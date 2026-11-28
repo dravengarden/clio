@@ -20,33 +20,45 @@
         overlays = [ rust-overlay.overlays.default ];
       };
       rustToolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
-      rustPlatform = pkgs.makeRustPlatform {
-        cargo = rustToolchain;
-        rustc = rustToolchain;
-      };
-      clio = rustPlatform.buildRustPackage {
-        pname = "clio";
-        version = "0.1.0";
-        src = ./.;
-        cargoRoot = "rust";
-        buildAndTestSubdir = "rust";
-        cargoLock.lockFile = ./rust/Cargo.lock;
-        cargoBuildFlags = [
-          "-p"
-          "clio-cli"
-        ];
+      clioFor =
+        platformPkgs: extra:
+        (platformPkgs.makeRustPlatform {
+          cargo = rustToolchain;
+          rustc = rustToolchain;
+        }).buildRustPackage
+          (
+            extra
+            // {
+              pname = "clio";
+              version = "0.1.0";
+              src = ./.;
+              cargoRoot = "rust";
+              buildAndTestSubdir = "rust";
+              cargoLock.lockFile = ./rust/Cargo.lock;
+              cargoBuildFlags = [
+                "-p"
+                "clio-cli"
+              ];
+              nativeBuildInputs = [ pkgs.pkg-config ];
+              meta = {
+                description = "Clio — low-cost observability query and log store CLI";
+                mainProgram = "clio";
+                platforms = pkgs.lib.platforms.linux;
+              };
+            }
+          );
+      clio = clioFor pkgs {
         cargoTestFlags = [ "--workspace" ];
-        nativeBuildInputs = [ pkgs.pkg-config ];
-        meta = {
-          description = "Clio — low-cost observability query and log store CLI";
-          mainProgram = "clio";
-        };
+      };
+      clio-static = clioFor pkgs.pkgsCross.musl64 {
+        doCheck = false;
+        CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS = "-C target-feature=+crt-static";
       };
     in
     {
       packages.${system} = {
         default = clio;
-        inherit clio;
+        inherit clio clio-static;
       };
       apps.${system}.default = {
         type = "app";
