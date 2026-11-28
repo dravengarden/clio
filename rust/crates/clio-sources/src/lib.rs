@@ -301,11 +301,7 @@ impl LogSource for JournaldSource {
                     .to_owned(),
                 code: None,
                 trace_id: None,
-                msg: v
-                    .get("MESSAGE")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or_default()
-                    .to_owned(),
+                msg: journald_message(&v),
                 fields: BTreeMap::new(),
             };
             if spec.matches(&rec) {
@@ -314,6 +310,20 @@ impl LogSource for JournaldSource {
         }
         let truncated = out.len() >= limit;
         Ok((out, truncated))
+    }
+}
+
+fn journald_message(v: &serde_json::Value) -> String {
+    match v.get("MESSAGE") {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(serde_json::Value::Array(arr)) => {
+            let bytes: Vec<u8> = arr
+                .iter()
+                .filter_map(|item| item.as_u64().and_then(|n| u8::try_from(n).ok()))
+                .collect();
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
+        _ => String::new(),
     }
 }
 
@@ -627,5 +637,15 @@ mod tests {
             ..QuerySpec::default()
         };
         assert!(spec.matches(&rec));
+    }
+
+    #[test]
+    fn journald_message_decodes_byte_arrays_with_ansi() {
+        let v = serde_json::json!({
+            "MESSAGE": [27, 91, 51, 50, 109, 73, 78, 70, 79, 27, 91, 48, 109, 32, 111, 107]
+        });
+        assert_eq!(journald_message(&v), "\u{001b}[32mINFO\u{001b}[0m ok");
+        let s = serde_json::json!({"MESSAGE": "plain text"});
+        assert_eq!(journald_message(&s), "plain text");
     }
 }
