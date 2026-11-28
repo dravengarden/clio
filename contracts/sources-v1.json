@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/dravengarden/clio/contracts/sources-v1.json",
+  "title": "Clio Multi-Source Query Config v1",
+  "description": "Declarative multi-backend source list so agents never depend on a single observability component.",
+  "type": "object",
+  "required": ["version", "sources"],
+  "properties": {
+    "version": { "const": 1 },
+    "sources": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "kind"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "kind": { "enum": ["log_fs", "victoria_logs", "journald", "command"] },
+          "priority": { "type": "integer", "minimum": 0, "maximum": 1000 },
+          "path": { "type": ["string", "null"] },
+          "endpoint": { "type": ["string", "null"] },
+          "unit": { "type": ["string", "null"] },
+          "command": { "type": "array", "items": { "type": "string" } },
+          "env": { "type": "object", "additionalProperties": { "type": "string" } }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": false
+}

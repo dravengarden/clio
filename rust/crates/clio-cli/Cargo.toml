@@ -1,0 +1,23 @@
+[package]
+name = "clio-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Fast, low-footprint CLI for querying, aggregating, rotating, and emitting Clio logs and events"
+
+[[bin]]
+name = "clio"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+clio-core.workspace = true
+clio-fs.workspace = true
+clio-sources.workspace = true
+clio-transport.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

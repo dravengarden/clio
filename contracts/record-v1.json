@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/dravengarden/clio/contracts/record-v1.json",
+  "title": "Clio Local Log Record v1",
+  "description": "Single NDJSON line inside a Clio segmented log file (active.jsonl or *.jsonl.zst).",
+  "type": "object",
+  "required": ["ts_ms", "level", "service", "msg"],
+  "properties": {
+    "ts_ms": { "type": "integer", "minimum": 0 },
+    "id": { "type": ["string", "null"], "maxLength": 128 },
+    "level": { "enum": ["trace", "debug", "info", "warning", "error", "critical"] },
+    "service": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "code": { "type": ["string", "null"], "maxLength": 128 },
+    "trace_id": { "type": ["string", "null"], "maxLength": 128 },
+    "msg": { "type": "string" },
+    "fields": { "type": "object" }
+  },
+  "additionalProperties": true
+}

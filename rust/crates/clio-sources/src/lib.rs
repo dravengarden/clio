@@ -1,0 +1,556 @@
+//! Multi-source, zero-SPOF diagnostic reader.
+
+use clio_core::{
+    Coverage, LogSource, QueryResult, QuerySpec, Record, Severity, SourceAttempt, SourceStatus,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum SourceError {
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("fs error: {0}")]
+    Fs(#[from] clio_fs::FsError),
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("http error: {0}")]
+    Http(String),
+    #[error("command failed ({status}): {stderr}")]
+    CommandFailed { status: i32, stderr: String },
+    #[error("unavailable: {0}")]
+    Unavailable(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChainMode {
+    Fallback,
+    FanOut,
+}
+
+pub struct LogFsSource {
+    name: String,
+    dir: PathBuf,
+}
+impl LogFsSource {
+    #[must_use]
+    pub fn new(name: impl Into<String>, dir: impl Into<PathBuf>) -> Self {
+        Self {
+            name: name.into(),
+            dir: dir.into(),
+        }
+    }
+}
+impl LogSource for LogFsSource {
+    type Error = SourceError;
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn kind(&self) -> &'static str {
+        "log_fs"
+    }
+    fn query(&self, spec: &QuerySpec) -> Result<(Vec<Record>, bool), Self::Error> {
+        if !self.dir.exists() {
+            return Err(SourceError::Unavailable(format!(
+                "directory not found: {}",
+                self.dir.display()
+            )));
+        }
+        Ok(clio_fs::query_dir(&self.dir, spec)?)
+    }
+}
+
+pub struct VictoriaLogsSource {
+    name: String,
+    endpoint: String,
+    timeout: Duration,
+}
+impl VictoriaLogsSource {
+    #[must_use]
+    pub fn new(name: impl Into<String>, endpoint: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            endpoint: endpoint.into(),
+            timeout: Duration::from_secs(5),
+        }
+    }
+}
+impl LogSource for VictoriaLogsSource {
+    type Error = SourceError;
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn kind(&self) -> &'static str {
+        "victoria_logs"
+    }
+    fn query(&self, spec: &QuerySpec) -> Result<(Vec<Record>, bool), Self::Error> {
+        let mut parts = Vec::new();
+        if let Some(svc) = &spec.service {
+            parts.push(format!("_systemd_unit:={svc}"));
+        }
+        if let Some(needle) = &spec.contains {
+            parts.push(format!("\"{}\"", needle.replace('"', "\\\"")));
+        }
+        let query = if parts.is_empty() {
+            "*".to_owned()
+        } else {
+            parts.join(" AND ")
+        };
+        let limit = if spec.limit == 0 { 200 } else { spec.limit };
+        let url = format!(
+            "{}/select/logsql/query",
+            self.endpoint.trim_end_matches('/')
+        );
+        let agent = ureq::Agent::config_builder()
+            .timeout_global(Some(self.timeout))
+            .build()
+            .new_agent();
+        let mut form = vec![("query", query), ("limit", limit.to_string())];
+        if let Some(from) = spec.from_ms {
+            form.push(("start", format!("{from}ms")));
+        }
+        if let Some(to) = spec.to_ms {
+            form.push(("end", format!("{to}ms")));
+        }
+        let mut resp = agent
+            .post(&url)
+            .send_form(form)
+            .map_err(|e| SourceError::Http(e.to_string()))?;
+        let text = resp
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| SourceError::Http(e.to_string()))?;
+        let mut out = Vec::new();
+        for line in text.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            let rec = Record {
+                ts_ms: v
+                    .get("ts_ms")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0),
+                id: None,
+                level: v
+                    .get("level")
+                    .and_then(|x| x.as_str())
+                    .and_then(Severity::parse)
+                    .unwrap_or(Severity::Info),
+                service: v
+                    .get("_systemd_unit")
+                    .or_else(|| v.get("service"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("victoria")
+                    .to_owned(),
+                code: None,
+                trace_id: None,
+                msg: v
+                    .get("_msg")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or(line)
+                    .to_owned(),
+                fields: BTreeMap::new(),
+            };
+            if spec.matches(&rec) {
+                out.push(rec);
+            }
+        }
+        Ok((out, false))
+    }
+}
+
+pub struct JournaldSource {
+    name: String,
+    unit: Option<String>,
+}
+impl JournaldSource {
+    #[must_use]
+    pub fn new(name: impl Into<String>, unit: Option<String>) -> Self {
+        Self {
+            name: name.into(),
+            unit,
+        }
+    }
+}
+impl LogSource for JournaldSource {
+    type Error = SourceError;
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn kind(&self) -> &'static str {
+        "journald"
+    }
+    fn query(&self, spec: &QuerySpec) -> Result<(Vec<Record>, bool), Self::Error> {
+        let mut cmd = Command::new("journalctl");
+        cmd.args(["--no-pager", "-o", "json"]);
+        if let Some(unit) = self.unit.as_deref().or(spec.service.as_deref()) {
+            cmd.args(["-u", unit]);
+        }
+        if let Some(from) = spec.from_ms {
+            cmd.args(["--since", &format!("@{}", from / 1000)]);
+        }
+        if let Some(to) = spec.to_ms {
+            cmd.args(["--until", &format!("@{}", (to / 1000).saturating_add(1))]);
+        }
+        let limit = if spec.limit == 0 { 200 } else { spec.limit };
+        cmd.args(["-n", &limit.to_string()]);
+        let output = cmd.output().map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                SourceError::Unavailable("journalctl not installed".into())
+            } else {
+                SourceError::Io(e)
+            }
+        })?;
+        if !output.status.success() {
+            return Err(SourceError::CommandFailed {
+                status: output.status.code().unwrap_or(-1),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            });
+        }
+        let mut out = Vec::new();
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            let prio = v
+                .get("PRIORITY")
+                .and_then(|x| x.as_str())
+                .and_then(|s| s.parse::<u8>().ok())
+                .unwrap_or(6);
+            let level = match prio {
+                0..=2 => Severity::Critical,
+                3 => Severity::Error,
+                4 => Severity::Warning,
+                5..=6 => Severity::Info,
+                _ => Severity::Debug,
+            };
+            let rec = Record {
+                ts_ms: v
+                    .get("__REALTIME_TIMESTAMP")
+                    .and_then(|x| x.as_str())
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .map_or(0, |us| us / 1000),
+                id: v
+                    .get("__CURSOR")
+                    .and_then(|x| x.as_str())
+                    .map(ToOwned::to_owned),
+                level,
+                service: v
+                    .get("_SYSTEMD_UNIT")
+                    .or_else(|| v.get("SYSLOG_IDENTIFIER"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("journald")
+                    .to_owned(),
+                code: None,
+                trace_id: None,
+                msg: v
+                    .get("MESSAGE")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or_default()
+                    .to_owned(),
+                fields: BTreeMap::new(),
+            };
+            if spec.matches(&rec) {
+                out.push(rec);
+            }
+        }
+        let truncated = out.len() >= limit;
+        Ok((out, truncated))
+    }
+}
+
+pub struct CommandSource {
+    name: String,
+    argv: Vec<String>,
+    env: BTreeMap<String, String>,
+}
+impl CommandSource {
+    #[must_use]
+    pub fn new(name: impl Into<String>, argv: Vec<String>, env: BTreeMap<String, String>) -> Self {
+        Self {
+            name: name.into(),
+            argv,
+            env,
+        }
+    }
+}
+impl LogSource for CommandSource {
+    type Error = SourceError;
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn kind(&self) -> &'static str {
+        "command"
+    }
+    fn query(&self, spec: &QuerySpec) -> Result<(Vec<Record>, bool), Self::Error> {
+        let Some((program, args)) = self.argv.split_first() else {
+            return Err(SourceError::Unavailable("empty command".into()));
+        };
+        let mut cmd = Command::new(program);
+        cmd.args(args);
+        for (k, v) in &self.env {
+            cmd.env(k, v);
+        }
+        let output = cmd.output()?;
+        if !output.status.success() {
+            return Err(SourceError::CommandFailed {
+                status: output.status.code().unwrap_or(-1),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            });
+        }
+        let limit = if spec.limit == 0 { 200 } else { spec.limit };
+        let mut out = Vec::new();
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            if let Ok(rec) = serde_json::from_str::<Record>(line)
+                && spec.matches(&rec)
+            {
+                if out.len() >= limit {
+                    return Ok((out, true));
+                }
+                out.push(rec);
+            }
+        }
+        Ok((out, false))
+    }
+}
+
+pub enum AnySource {
+    LogFs(LogFsSource),
+    VictoriaLogs(VictoriaLogsSource),
+    Journald(JournaldSource),
+    Command(CommandSource),
+}
+impl LogSource for AnySource {
+    type Error = SourceError;
+    fn name(&self) -> &str {
+        match self {
+            Self::LogFs(s) => s.name(),
+            Self::VictoriaLogs(s) => s.name(),
+            Self::Journald(s) => s.name(),
+            Self::Command(s) => s.name(),
+        }
+    }
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::LogFs(s) => s.kind(),
+            Self::VictoriaLogs(s) => s.kind(),
+            Self::Journald(s) => s.kind(),
+            Self::Command(s) => s.kind(),
+        }
+    }
+    fn query(&self, spec: &QuerySpec) -> Result<(Vec<Record>, bool), Self::Error> {
+        match self {
+            Self::LogFs(s) => s.query(spec),
+            Self::VictoriaLogs(s) => s.query(spec),
+            Self::Journald(s) => s.query(spec),
+            Self::Command(s) => s.query(spec),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceEntryConfig {
+    pub name: String,
+    pub kind: String,
+    #[serde(default)]
+    pub priority: u32,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub unit: Option<String>,
+    #[serde(default)]
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourcesConfig {
+    pub version: u8,
+    pub sources: Vec<SourceEntryConfig>,
+}
+
+impl SourcesConfig {
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, SourceError> {
+        let cfg: Self = serde_json::from_slice(&std::fs::read(path)?)?;
+        if cfg.version != 1 {
+            return Err(SourceError::Unavailable(format!(
+                "unsupported version {}",
+                cfg.version
+            )));
+        }
+        Ok(cfg)
+    }
+
+    pub fn build_chain(&self) -> Result<SourceChain, SourceError> {
+        let mut entries = self.sources.clone();
+        entries.sort_by_key(|e| e.priority);
+        let mut chain = SourceChain::new();
+        for e in entries {
+            let src = match e.kind.as_str() {
+                "log_fs" => AnySource::LogFs(LogFsSource::new(
+                    e.name,
+                    e.path
+                        .ok_or_else(|| SourceError::Unavailable("log_fs requires path".into()))?,
+                )),
+                "victoria_logs" => AnySource::VictoriaLogs(VictoriaLogsSource::new(
+                    e.name,
+                    e.endpoint.ok_or_else(|| {
+                        SourceError::Unavailable("victoria_logs requires endpoint".into())
+                    })?,
+                )),
+                "journald" => AnySource::Journald(JournaldSource::new(e.name, e.unit)),
+                "command" => AnySource::Command(CommandSource::new(e.name, e.command, e.env)),
+                other => {
+                    return Err(SourceError::Unavailable(format!(
+                        "unknown source kind `{other}`"
+                    )));
+                }
+            };
+            chain.push(src);
+        }
+        Ok(chain)
+    }
+}
+
+#[derive(Default)]
+pub struct SourceChain {
+    sources: Vec<AnySource>,
+}
+impl SourceChain {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            sources: Vec::new(),
+        }
+    }
+    pub fn push(&mut self, source: AnySource) {
+        self.sources.push(source);
+    }
+
+    #[must_use]
+    pub fn query(&self, spec: &QuerySpec, mode: ChainMode) -> QueryResult {
+        let mut attempts = Vec::new();
+        let mut records = Vec::new();
+        let mut seen = HashSet::new();
+        let mut truncated = false;
+        let mut failed_count = 0_usize;
+        let mut ok_count = 0_usize;
+
+        for src in &self.sources {
+            match src.query(spec) {
+                Ok((recs, trunc)) => {
+                    ok_count += 1;
+                    truncated |= trunc;
+                    let count = recs.len();
+                    for rec in recs {
+                        if seen.insert((rec.ts_ms, rec.service.clone(), rec.msg.clone())) {
+                            records.push(rec);
+                        }
+                    }
+                    attempts.push(SourceAttempt {
+                        name: src.name().to_owned(),
+                        kind: src.kind().to_owned(),
+                        status: SourceStatus::Ok,
+                        records: count,
+                        error: None,
+                    });
+                    if mode == ChainMode::Fallback && !records.is_empty() {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    failed_count += 1;
+                    let status = if matches!(err, SourceError::Unavailable(_)) {
+                        SourceStatus::Unavailable
+                    } else {
+                        SourceStatus::Error
+                    };
+                    attempts.push(SourceAttempt {
+                        name: src.name().to_owned(),
+                        kind: src.kind().to_owned(),
+                        status,
+                        records: 0,
+                        error: Some(err.to_string()),
+                    });
+                }
+            }
+        }
+        records.sort_by_key(|r| r.ts_ms);
+        let limit = if spec.limit == 0 { 200 } else { spec.limit };
+        if records.len() > limit {
+            records.truncate(limit);
+            truncated = true;
+        }
+        let bytes = serde_json::to_vec(&records).map_or(0, |b| b.len());
+        let coverage = if ok_count == 0 {
+            Coverage::Unavailable
+        } else if failed_count == 0 {
+            Coverage::Complete
+        } else if mode == ChainMode::Fallback {
+            Coverage::Fallback
+        } else {
+            Coverage::Partial
+        };
+        QueryResult {
+            coverage,
+            truncated,
+            bytes,
+            sources_tried: attempts,
+            records,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clio_fs::{LogFsStore, Policy, now_epoch_ms};
+
+    #[test]
+    fn fallback_chain_recovers_when_primary_source_is_unavailable() {
+        let dir = std::env::temp_dir().join(format!(
+            "clio-sources-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = LogFsStore::open(&dir, Some(Policy::default())).expect("open");
+        store
+            .write(&Record {
+                ts_ms: 1_795_800_001_000,
+                id: Some("e1".into()),
+                level: Severity::Error,
+                service: "demo".into(),
+                code: Some("E_DISK".into()),
+                trace_id: None,
+                msg: "disk full".into(),
+                fields: BTreeMap::new(),
+            })
+            .expect("write");
+        clio_core::LocalSink::flush(&mut store).expect("flush");
+        let mut chain = SourceChain::new();
+        chain.push(AnySource::VictoriaLogs(VictoriaLogsSource::new(
+            "victoria-local",
+            "http://127.0.0.1:1",
+        )));
+        chain.push(AnySource::LogFs(LogFsSource::new("disk-fallback", &dir)));
+        let res = chain.query(&QuerySpec::default(), ChainMode::Fallback);
+        assert_eq!(res.coverage, Coverage::Fallback);
+        assert_eq!(res.sources_tried[0].status, SourceStatus::Error);
+        assert_eq!(res.sources_tried[1].status, SourceStatus::Ok);
+        assert_eq!(res.records.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

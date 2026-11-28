@@ -1,0 +1,506 @@
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand, ValueEnum};
+use clio_core::{Event, EventTransport, LocalSink, QuerySpec, Record, Severity, Verdict};
+use clio_fs::{
+    AggregateSpec, LogFsStore, Policy, aggregate_dir, maintain_dir, now_epoch_ms, stats_dir,
+    tail_dir,
+};
+use clio_sources::{AnySource, ChainMode, JournaldSource, LogFsSource, SourceChain, SourcesConfig};
+use clio_transport::HttpEventTransport;
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(
+    name = "clio",
+    version,
+    about = "Fast, low-footprint CLI for segmented local logs, multi-source queries, streaming aggregation, and tiered events"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ModeArg {
+    Fallback,
+    Fanout,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ValidateKind {
+    Event,
+    Verdict,
+    Record,
+    Sources,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    Query {
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        #[arg(long)]
+        sources: Option<PathBuf>,
+        #[arg(long)]
+        journald_fallback: bool,
+        #[arg(long, value_enum, default_value = "fallback")]
+        mode: ModeArg,
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long)]
+        level: Option<String>,
+        #[arg(long)]
+        service: Option<String>,
+        #[arg(long)]
+        code: Option<String>,
+        #[arg(long)]
+        contains: Option<String>,
+        #[arg(long = "where")]
+        field_filters: Vec<String>,
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
+        #[arg(long, default_value_t = 262_144)]
+        max_bytes: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    Agg {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long, default_value = "service,level")]
+        group_by: String,
+        #[arg(long)]
+        bucket: Option<String>,
+        #[arg(long)]
+        metric_field: Option<String>,
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long)]
+        level: Option<String>,
+        #[arg(long)]
+        service: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        top: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    Stats {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    Tail {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(short = 'n', long, default_value_t = 50)]
+        lines: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    Maintain {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        retain: Option<String>,
+        #[arg(long)]
+        rotate: Option<String>,
+        #[arg(long)]
+        segment_bytes: Option<u64>,
+        #[arg(long)]
+        max_bytes: Option<u64>,
+        #[arg(long)]
+        force_rotate: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    Emit {
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        #[arg(long)]
+        http_url: Option<String>,
+        #[arg(long)]
+        unix_socket: Option<PathBuf>,
+        #[arg(long)]
+        token_env: Option<String>,
+        #[arg(long)]
+        file: Option<PathBuf>,
+        #[arg(long)]
+        service: Option<String>,
+        #[arg(long, default_value = "info")]
+        level: String,
+        #[arg(long)]
+        code: Option<String>,
+        #[arg(long)]
+        msg: Option<String>,
+    },
+    Validate {
+        #[arg(long, value_enum)]
+        kind: ValidateKind,
+        #[arg(long, default_value = "-")]
+        file: String,
+    },
+}
+
+fn parse_duration_ms(raw: &str) -> Result<u64> {
+    let s = raw.trim();
+    if let Ok(ms) = s.parse::<u64>() {
+        return Ok(ms);
+    }
+    let (num, mult) = if let Some(n) = s.strip_suffix("ms") {
+        (n, 1_u64)
+    } else if let Some(n) = s.strip_suffix('s') {
+        (n, 1000_u64)
+    } else if let Some(n) = s.strip_suffix('m') {
+        (n, 60_000_u64)
+    } else if let Some(n) = s.strip_suffix('h') {
+        (n, 3_600_000_u64)
+    } else if let Some(n) = s.strip_suffix('d') {
+        (n, 86_400_000_u64)
+    } else {
+        bail!("invalid duration `{raw}`");
+    };
+    Ok(num.parse::<u64>()?.saturating_mul(mult))
+}
+
+fn parse_ts_bound(raw: Option<&str>, now_ms: u64) -> Result<Option<u64>> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    if let Ok(epoch) = s.trim().parse::<u64>() {
+        return Ok(Some(epoch));
+    }
+    Ok(Some(now_ms.saturating_sub(parse_duration_ms(s)?)))
+}
+
+fn parse_field_filters(items: &[String]) -> Result<BTreeMap<String, String>> {
+    let mut map = BTreeMap::new();
+    for item in items {
+        let Some((k, v)) = item.split_once('=') else {
+            bail!("--where expects key=value, got `{item}`");
+        };
+        map.insert(k.to_owned(), v.to_owned());
+    }
+    Ok(map)
+}
+
+fn read_input(file: Option<&PathBuf>) -> Result<String> {
+    match file {
+        Some(p) if p.as_os_str() != "-" => Ok(std::fs::read_to_string(p)?),
+        _ => {
+            let mut buf = String::new();
+            std::io::stdin().read_to_string(&mut buf)?;
+            Ok(buf)
+        }
+    }
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let now_ms = now_epoch_ms();
+    match cli.command {
+        Commands::Query {
+            dir,
+            sources,
+            journald_fallback,
+            mode,
+            from,
+            to,
+            level,
+            service,
+            code,
+            contains,
+            field_filters,
+            limit,
+            max_bytes,
+            json,
+        } => {
+            let min_level = level
+                .as_deref()
+                .map(|l| Severity::parse(l).with_context(|| format!("unknown severity `{l}`")))
+                .transpose()?;
+            let spec = QuerySpec {
+                from_ms: parse_ts_bound(from.as_deref(), now_ms)?,
+                to_ms: parse_ts_bound(to.as_deref(), now_ms)?,
+                min_level,
+                service: service.clone(),
+                code,
+                contains,
+                field_equals: parse_field_filters(&field_filters)?,
+                limit,
+                max_bytes,
+            };
+            let chain = if let Some(cfg) = sources {
+                SourcesConfig::load(&cfg)?.build_chain()?
+            } else {
+                let mut c = SourceChain::new();
+                if let Some(d) = dir {
+                    c.push(AnySource::LogFs(LogFsSource::new("local-fs", d)));
+                }
+                if journald_fallback {
+                    c.push(AnySource::Journald(JournaldSource::new(
+                        "journald", service,
+                    )));
+                }
+                c
+            };
+            let result = chain.query(
+                &spec,
+                match mode {
+                    ModeArg::Fallback => ChainMode::Fallback,
+                    ModeArg::Fanout => ChainMode::FanOut,
+                },
+            );
+            if json {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else {
+                for rec in &result.records {
+                    println!(
+                        "{} {:8} {} {} {}",
+                        rec.ts_ms,
+                        rec.level.as_str(),
+                        rec.service,
+                        rec.code.as_deref().unwrap_or("-"),
+                        rec.msg
+                    );
+                }
+                eprintln!(
+                    "# coverage={:?} records={} truncated={}",
+                    result.coverage,
+                    result.records.len(),
+                    result.truncated
+                );
+            }
+        }
+        Commands::Agg {
+            dir,
+            group_by,
+            bucket,
+            metric_field,
+            from,
+            to,
+            level,
+            service,
+            top,
+            json,
+        } => {
+            let min_level = level
+                .as_deref()
+                .map(|l| Severity::parse(l).with_context(|| format!("unknown severity `{l}`")))
+                .transpose()?;
+            let bucket_ms = bucket.as_deref().map(parse_duration_ms).transpose()?;
+            let dims: Vec<String> = group_by
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+            let res = aggregate_dir(
+                &dir,
+                &AggregateSpec {
+                    filter: QuerySpec {
+                        from_ms: parse_ts_bound(from.as_deref(), now_ms)?,
+                        to_ms: parse_ts_bound(to.as_deref(), now_ms)?,
+                        min_level,
+                        service,
+                        ..QuerySpec::default()
+                    },
+                    group_by: dims,
+                    bucket_ms,
+                    metric_field,
+                    top,
+                },
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!(
+                    "scanned={} matched={} segments_scanned={} segments_pruned={}",
+                    res.scanned_records,
+                    res.matched_records,
+                    res.segments_scanned,
+                    res.segments_pruned
+                );
+                for g in &res.groups {
+                    let key_str = g
+                        .key
+                        .iter()
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let metric_str = g.metric.as_ref().map_or_else(String::new, |m| {
+                        format!(
+                            " avg={:.2} p50={:.2} p95={:.2} p99={:.2}",
+                            m.avg, m.p50, m.p95, m.p99
+                        )
+                    });
+                    println!(
+                        "{key_str} count={} errors={}{metric_str}",
+                        g.count, g.error_count
+                    );
+                }
+            }
+        }
+        Commands::Stats { dir, json } => {
+            let st = stats_dir(&dir)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&st)?);
+            } else {
+                println!(
+                    "dir={} segments={} hot_bytes={} cold_bytes={} compression={:.2}x retention_s={}",
+                    st.dir,
+                    st.health.segment_count,
+                    st.health.hot_bytes,
+                    st.health.cold_bytes,
+                    st.compression_ratio,
+                    st.health.actual_retention_seconds
+                );
+            }
+        }
+        Commands::Tail { dir, lines, json } => {
+            let recs = tail_dir(&dir, lines)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&recs)?);
+            } else {
+                for rec in recs {
+                    println!(
+                        "{} {:8} {} {}",
+                        rec.ts_ms,
+                        rec.level.as_str(),
+                        rec.service,
+                        rec.msg
+                    );
+                }
+            }
+        }
+        Commands::Maintain {
+            dir,
+            retain,
+            rotate,
+            segment_bytes,
+            max_bytes,
+            force_rotate,
+            json,
+        } => {
+            let override_policy = if retain.is_some()
+                || rotate.is_some()
+                || segment_bytes.is_some()
+                || max_bytes.is_some()
+            {
+                let mut p = stats_dir(&dir).map_or_else(|_| Policy::default(), |s| s.policy);
+                if let Some(r) = retain {
+                    p.retain_seconds = parse_duration_ms(&r)? / 1000;
+                }
+                if let Some(r) = rotate {
+                    p.rotate_seconds = parse_duration_ms(&r)? / 1000;
+                }
+                if let Some(b) = segment_bytes {
+                    p.segment_bytes = b;
+                }
+                if let Some(b) = max_bytes {
+                    p.max_bytes = b;
+                }
+                Some(p)
+            } else {
+                None
+            };
+            let report = maintain_dir(&dir, override_policy, now_ms, force_rotate)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "rotated={} pruned_age={} pruned_bytes={} segments={}",
+                    report.rotated,
+                    report.pruned_by_age,
+                    report.pruned_by_bytes,
+                    report.health.segment_count
+                );
+            }
+        }
+        Commands::Emit {
+            dir,
+            http_url,
+            unix_socket,
+            token_env,
+            file,
+            service,
+            level,
+            code,
+            msg,
+        } => {
+            if let Some(ref d) = dir
+                && let Some(m) = msg
+            {
+                let mut store = LogFsStore::open(d, None)?;
+                store.write_record(&Record {
+                    ts_ms: now_ms,
+                    id: None,
+                    level: Severity::parse(&level)
+                        .with_context(|| format!("unknown severity `{level}`"))?,
+                    service: service.unwrap_or_else(|| "clio".to_owned()),
+                    code,
+                    trace_id: None,
+                    msg: m,
+                    fields: BTreeMap::new(),
+                })?;
+                store.flush()?;
+                return Ok(());
+            }
+            let event: Event =
+                serde_json::from_str(&read_input(file.as_ref())?).context("parse event-v1 JSON")?;
+            event.validate()?;
+            if let Some(d) = dir {
+                let mut store = LogFsStore::open(&d, None)?;
+                let mut fields = BTreeMap::new();
+                fields.insert("event_id".into(), serde_json::json!(event.id));
+                store.write_record(&Record {
+                    ts_ms: now_ms,
+                    id: Some(event.id.clone()),
+                    level: event.severity,
+                    service: event.source.clone(),
+                    code: event.episode_key.clone(),
+                    trace_id: None,
+                    msg: format!("{}: {}", event.title, event.body),
+                    fields,
+                })?;
+                store.flush()?;
+            }
+            if let Some(url) = http_url {
+                let token = token_env
+                    .map(|v| std::env::var(&v).with_context(|| format!("missing env `{v}`")))
+                    .transpose()?;
+                HttpEventTransport::new(url, token).send_event(&event)?;
+            }
+            #[cfg(unix)]
+            if let Some(sock) = unix_socket {
+                clio_transport::UnixSocketEventTransport::new(sock).send_event(&event)?;
+            }
+            #[cfg(not(unix))]
+            let _ = unix_socket;
+        }
+        Commands::Validate { kind, file } => {
+            let p = if file == "-" {
+                None
+            } else {
+                Some(PathBuf::from(file))
+            };
+            let raw = read_input(p.as_ref())?;
+            match kind {
+                ValidateKind::Event => serde_json::from_str::<Event>(&raw)?.validate()?,
+                ValidateKind::Verdict => serde_json::from_str::<Verdict>(&raw)?.validate()?,
+                ValidateKind::Record => serde_json::from_str::<Record>(&raw)?.validate()?,
+                ValidateKind::Sources => {
+                    let _ = serde_json::from_str::<SourcesConfig>(&raw)?.build_chain()?;
+                }
+            }
+            println!("valid");
+        }
+    }
+    Ok(())
+}

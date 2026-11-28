@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/dravengarden/clio/contracts/evidence-ref-v1.json",
+  "title": "Clio Evidence Reference v1",
+  "description": "Backend-neutral pointer to full on-machine diagnostic evidence with multi-source fallback hints.",
+  "type": "object",
+  "required": ["machine", "window_ms"],
+  "properties": {
+    "machine": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "service": { "type": ["string", "null"], "maxLength": 128 },
+    "unit": { "type": ["string", "null"], "maxLength": 160 },
+    "evidence_id": { "type": ["string", "null"], "maxLength": 128 },
+    "scope": { "type": ["string", "null"], "maxLength": 256 },
+    "window_ms": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "items": { "type": "integer", "minimum": 0 }
+    },
+    "hints": {
+      "type": "array",
+      "maxItems": 16,
+      "items": {
+        "type": "object",
+        "required": ["kind"],
+        "properties": {
+          "kind": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "locator": { "type": ["string", "null"], "maxLength": 512 },
+          "query": { "type": ["string", "null"], "maxLength": 512 }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": false
+}

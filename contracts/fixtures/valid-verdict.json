@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "episode_id": "0195c30d-f8d6-71f8-b41f-eedc021a1c26",
+  "dispatch_id": "dsp_0195c30d",
+  "verdict": "escalate_human",
+  "summary": "Root cause identified: stale build cache grew by 14 GiB in 6h; awaiting approval before pruning.",
+  "actions_taken": [
+    "Queried node-a via log_fs fallback after victoria_logs timed out",
+    "Verified active services remain healthy"
+  ],
+  "recommended_next_step": "Run cache prune on /var/lib/data/cache",
+  "session_url": "https://triage.example.com/sessions/sess-123",
+  "sources_checked": ["log_fs", "journald"],
+  "created_at": "2026-11-28T05:03:12Z"
+}

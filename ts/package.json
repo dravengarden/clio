@@ -1,0 +1,13 @@
+{
+  "name": "@dravengarden/clio-core",
+  "version": "0.1.0",
+  "description": "Zero-dependency Clio v1 contracts, redaction, storm budgets, Cloudflare Worker Service Binding / HTTP event transport, and safe chunked D1 rotation",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "node --experimental-strip-types --test test/*.test.ts"
+  },
+  "license": "MIT"
+}

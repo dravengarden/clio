@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "id": "0195c30d-f8d6-71f8-b41f-eedc021a1c27",
+  "source": "monitor",
+  "tier": "L3",
+  "kind": "alert",
+  "severity": "critical",
+  "title": "   ",
+  "body": "Body is present",
+  "created_at": "2026-11-28T05:00:00Z"
+}

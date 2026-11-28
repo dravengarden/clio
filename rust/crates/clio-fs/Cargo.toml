@@ -1,0 +1,17 @@
+[package]
+name = "clio-fs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "High-speed, low-write-amplification segmented NDJSON + zstd local log store with sidecar pruning and streaming aggregation"
+
+[dependencies]
+clio-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+zstd.workspace = true
+
+[lints]
+workspace = true
