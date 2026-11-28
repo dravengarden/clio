@@ -562,7 +562,7 @@ impl QuerySpec {
             return false;
         }
         if let Some(svc) = &self.service
-            && rec.service != *svc
+            && !service_matches(&rec.service, svc)
         {
             return false;
         }
@@ -718,6 +718,104 @@ impl D1RotatePlan {
     }
 }
 
+/// Match service names treating an optional `.service` systemd unit suffix as equivalent.
+#[must_use]
+pub fn service_matches(record_service: &str, wanted: &str) -> bool {
+    if record_service == wanted {
+        return true;
+    }
+    let norm_rec = record_service
+        .strip_suffix(".service")
+        .unwrap_or(record_service);
+    let norm_want = wanted.strip_suffix(".service").unwrap_or(wanted);
+    norm_rec == norm_want
+}
+
+/// Zero-dependency RFC 3339 / ISO-8601 UTC/offset timestamp parser returning epoch milliseconds.
+#[must_use]
+pub fn parse_rfc3339_ms(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.len() < 20 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || (bytes[10] != b'T' && bytes[10] != b't' && bytes[10] != b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: u32 = s[5..7].parse().ok()?;
+    let day: u32 = s[8..10].parse().ok()?;
+    let hour: u32 = s[11..13].parse().ok()?;
+    let minute: u32 = s[14..16].parse().ok()?;
+    let second: u32 = s[17..19].parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+
+    let mut rest = &s[19..];
+    let mut millis: u64 = 0;
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let digits_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+        if digits_len == 0 {
+            return None;
+        }
+        let frac = &after_dot[..digits_len];
+        let mut scale = 100_u64;
+        for b in frac.bytes().take(3) {
+            millis += u64::from(b - b'0') * scale;
+            scale /= 10;
+        }
+        rest = &after_dot[digits_len..];
+    }
+
+    let offset_secs: i64 = if rest == "Z" || rest == "z" {
+        0
+    } else if rest.len() == 6
+        && (rest.starts_with('+') || rest.starts_with('-'))
+        && rest.as_bytes()[3] == b':'
+    {
+        let sign: i64 = if rest.starts_with('+') { 1 } else { -1 };
+        let oh: i64 = rest[1..3].parse().ok()?;
+        let om: i64 = rest[4..6].parse().ok()?;
+        if oh > 23 || om > 59 {
+            return None;
+        }
+        sign * (oh * 3600 + om * 60)
+    } else {
+        return None;
+    };
+
+    // Howard Hinnant civil-to-days algorithm (days since 1970-01-01).
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe.cast_signed() - 719_468;
+    let secs = days * 86_400 + i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second)
+        - offset_secs;
+    if secs < 0 {
+        return None;
+    }
+    Some(
+        secs.cast_unsigned()
+            .saturating_mul(1000)
+            .saturating_add(millis),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -787,5 +885,23 @@ mod tests {
             max_batches: 10,
         };
         assert!(bad.chunk_delete_sql().is_err());
+    }
+
+    #[test]
+    fn rfc3339_and_service_matching_work() {
+        assert_eq!(parse_rfc3339_ms("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            parse_rfc3339_ms("2026-11-28T13:29:42.905611Z"),
+            Some(1_795_872_582_905)
+        );
+        assert_eq!(
+            parse_rfc3339_ms("2026-11-28T21:29:42.5+08:00"),
+            Some(1_795_872_582_500)
+        );
+        assert_eq!(parse_rfc3339_ms("not-a-timestamp"), None);
+        assert!(service_matches("hermes-agent.service", "hermes-agent"));
+        assert!(service_matches("hermes-agent", "hermes-agent.service"));
+        assert!(service_matches("cowboy.service", "cowboy.service"));
+        assert!(!service_matches("cowboy.service", "hermes-agent"));
     }
 }

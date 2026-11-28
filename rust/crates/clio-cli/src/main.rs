@@ -41,7 +41,7 @@ enum Commands {
     Query {
         #[arg(long)]
         dir: Option<PathBuf>,
-        #[arg(long)]
+        #[arg(long, env = "CLIO_SOURCES")]
         sources: Option<PathBuf>,
         #[arg(long)]
         journald_fallback: bool,
@@ -173,10 +173,38 @@ fn parse_ts_bound(raw: Option<&str>, now_ms: u64) -> Result<Option<u64>> {
     let Some(s) = raw else {
         return Ok(None);
     };
-    if let Ok(epoch) = s.trim().parse::<u64>() {
+    let trimmed = s.trim();
+    if let Ok(epoch) = trimmed.parse::<u64>() {
         return Ok(Some(epoch));
     }
-    Ok(Some(now_ms.saturating_sub(parse_duration_ms(s)?)))
+    if let Some(epoch_ms) = clio_core::parse_rfc3339_ms(trimmed) {
+        return Ok(Some(epoch_ms));
+    }
+    Ok(Some(now_ms.saturating_sub(parse_duration_ms(trimmed)?)))
+}
+
+fn discover_default_sources() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg.trim().is_empty()
+    {
+        let p = PathBuf::from(xdg).join("clio/sources.json");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        let p = PathBuf::from(home).join(".config/clio/sources.json");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let sys = PathBuf::from("/etc/clio/sources.json");
+    if sys.is_file() {
+        return Some(sys);
+    }
+    None
 }
 
 fn parse_field_filters(items: &[String]) -> Result<BTreeMap<String, String>> {
@@ -238,16 +266,22 @@ fn main() -> Result<()> {
             };
             let chain = if let Some(cfg) = sources {
                 SourcesConfig::load(&cfg)?.build_chain()?
-            } else {
+            } else if let Some(d) = dir {
                 let mut c = SourceChain::new();
-                if let Some(d) = dir {
-                    c.push(AnySource::LogFs(LogFsSource::new("local-fs", d)));
-                }
+                c.push(AnySource::LogFs(LogFsSource::new("local-fs", d)));
                 if journald_fallback {
                     c.push(AnySource::Journald(JournaldSource::new(
                         "journald", service,
                     )));
                 }
+                c
+            } else if let Some(default_cfg) = discover_default_sources() {
+                SourcesConfig::load(&default_cfg)?.build_chain()?
+            } else {
+                let mut c = SourceChain::new();
+                c.push(AnySource::Journald(JournaldSource::new(
+                    "journald", service,
+                )));
                 c
             };
             let result = chain.query(
@@ -503,4 +537,27 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_ts_bound_accepts_epoch_rfc3339_and_relative() {
+        let now = 1_795_872_600_000_u64;
+        assert_eq!(
+            parse_ts_bound(Some("1795872500000"), now).unwrap(),
+            Some(1_795_872_500_000)
+        );
+        assert_eq!(
+            parse_ts_bound(Some("2026-11-28T13:29:42.905Z"), now).unwrap(),
+            Some(1_795_872_582_905)
+        );
+        assert_eq!(
+            parse_ts_bound(Some("10m"), now).unwrap(),
+            Some(now - 600_000)
+        );
+        assert_eq!(parse_ts_bound(None, now).unwrap(), None);
+    }
 }

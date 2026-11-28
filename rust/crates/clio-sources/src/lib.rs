@@ -90,7 +90,13 @@ impl LogSource for VictoriaLogsSource {
     fn query(&self, spec: &QuerySpec) -> Result<(Vec<Record>, bool), Self::Error> {
         let mut parts = Vec::new();
         if let Some(svc) = &spec.service {
-            parts.push(format!("_systemd_unit:={svc}"));
+            let base = svc.strip_suffix(".service").unwrap_or(svc);
+            let unit = format!("{base}.service");
+            let q_base = base.replace('"', "\\\"");
+            let q_unit = unit.replace('"', "\\\"");
+            parts.push(format!(
+                "(_SYSTEMD_UNIT:=\"{q_unit}\" OR _systemd_unit:=\"{q_unit}\" OR SYSLOG_IDENTIFIER:=\"{q_base}\" OR service:=\"{q_base}\")"
+            ));
         }
         if let Some(needle) = &spec.contains {
             parts.push(format!("\"{}\"", needle.replace('"', "\\\"")));
@@ -111,10 +117,10 @@ impl LogSource for VictoriaLogsSource {
             .new_agent();
         let mut form = vec![("query", query), ("limit", limit.to_string())];
         if let Some(from) = spec.from_ms {
-            form.push(("start", format!("{from}ms")));
+            form.push(("start", (from / 1000).to_string()));
         }
         if let Some(to) = spec.to_ms {
-            form.push(("end", format!("{to}ms")));
+            form.push(("end", to.saturating_add(999).div_euclid(1000).to_string()));
         }
         let mut resp = agent
             .post(&url)
@@ -132,37 +138,82 @@ impl LogSource for VictoriaLogsSource {
             let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
                 continue;
             };
-            let rec = Record {
-                ts_ms: v
-                    .get("ts_ms")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0),
-                id: None,
-                level: v
-                    .get("level")
-                    .and_then(|x| x.as_str())
-                    .and_then(Severity::parse)
-                    .unwrap_or(Severity::Info),
-                service: v
-                    .get("_systemd_unit")
-                    .or_else(|| v.get("service"))
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("victoria")
-                    .to_owned(),
-                code: None,
-                trace_id: None,
-                msg: v
-                    .get("_msg")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or(line)
-                    .to_owned(),
-                fields: BTreeMap::new(),
-            };
+            let rec = parse_victoria_record(&v, line);
             if spec.matches(&rec) {
                 out.push(rec);
             }
         }
         Ok((out, false))
+    }
+}
+
+fn severity_from_syslog_priority(prio: u8) -> Severity {
+    match prio {
+        0..=2 => Severity::Critical,
+        3 => Severity::Error,
+        4 => Severity::Warning,
+        5..=6 => Severity::Info,
+        _ => Severity::Debug,
+    }
+}
+
+fn parse_victoria_record(v: &serde_json::Value, raw_line: &str) -> Record {
+    let ts_ms = v
+        .get("ts_ms")
+        .and_then(serde_json::Value::as_u64)
+        .or_else(|| {
+            v.get("__REALTIME_TIMESTAMP")
+                .and_then(|x| x.as_str())
+                .and_then(|s| s.parse::<u64>().ok())
+                .map(|us| us / 1000)
+        })
+        .or_else(|| {
+            v.get("_time")
+                .and_then(|x| x.as_str())
+                .and_then(clio_core::parse_rfc3339_ms)
+        })
+        .unwrap_or(0);
+    let level = v
+        .get("level")
+        .and_then(|x| x.as_str())
+        .and_then(Severity::parse)
+        .or_else(|| {
+            v.get("PRIORITY")
+                .and_then(|x| x.as_str())
+                .and_then(|s| s.parse::<u8>().ok())
+                .map(severity_from_syslog_priority)
+        })
+        .unwrap_or(Severity::Info);
+    let service = v
+        .get("_SYSTEMD_UNIT")
+        .or_else(|| v.get("_systemd_unit"))
+        .or_else(|| v.get("service"))
+        .or_else(|| v.get("SYSLOG_IDENTIFIER"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("victoria")
+        .to_owned();
+    Record {
+        ts_ms,
+        id: v
+            .get("__SEQNUM")
+            .and_then(|x| x.as_str())
+            .map(ToOwned::to_owned),
+        level,
+        service,
+        code: v
+            .get("code")
+            .and_then(|x| x.as_str())
+            .map(ToOwned::to_owned),
+        trace_id: v
+            .get("trace_id")
+            .and_then(|x| x.as_str())
+            .map(ToOwned::to_owned),
+        msg: v
+            .get("_msg")
+            .and_then(|x| x.as_str())
+            .unwrap_or(raw_line)
+            .to_owned(),
+        fields: BTreeMap::new(),
     }
 }
 
@@ -552,5 +603,29 @@ mod tests {
         assert_eq!(res.sources_tried[1].status, SourceStatus::Ok);
         assert_eq!(res.records.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn victoria_record_parses_vector_journald_fields() {
+        let v = serde_json::json!({
+            "PRIORITY": "3",
+            "SYSLOG_IDENTIFIER": "hermes-agent",
+            "_SYSTEMD_UNIT": "hermes-agent.service",
+            "__REALTIME_TIMESTAMP": "1795872582905611",
+            "_time": "2026-11-28T13:29:42.905611Z",
+            "_msg": "connection dropped"
+        });
+        let rec = parse_victoria_record(&v, "{}");
+        assert_eq!(rec.ts_ms, 1_795_872_582_905);
+        assert_eq!(rec.level, Severity::Error);
+        assert_eq!(rec.service, "hermes-agent.service");
+        assert_eq!(rec.msg, "connection dropped");
+        let spec = QuerySpec {
+            from_ms: Some(1_795_872_500_000),
+            service: Some("hermes-agent".into()),
+            min_level: Some(Severity::Warning),
+            ..QuerySpec::default()
+        };
+        assert!(spec.matches(&rec));
     }
 }
