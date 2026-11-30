@@ -202,6 +202,10 @@ class IngestClient:
             self._child = _Child(self)
         except OSError:
             self._child = None
+        # close() may have expired while the child was starting.
+        if self._child is not None and self._expired:
+            self._child.proc.kill()
+            return None
         return self._child
 
     def _send(self) -> None:

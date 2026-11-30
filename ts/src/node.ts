@@ -87,6 +87,14 @@ export class IngestClient {
       closeTimeoutMs: 2000,
       ...options,
     };
+    // An explicit `undefined` (or a bad value) must not override a default.
+    const positive = (v: number | undefined, d: number) => (Number.isFinite(v) && (v as number) > 0 ? (v as number) : d);
+    this.opts.binary ||= "clio";
+    this.opts.maxQueuedBytes = positive(options.maxQueuedBytes, 8 << 20);
+    this.opts.maxRecordBytes = positive(options.maxRecordBytes, 256 << 10);
+    this.opts.flushIntervalMs = positive(options.flushIntervalMs, 1000);
+    this.opts.maxBatchLines = Math.floor(positive(options.maxBatchLines, 1000));
+    this.opts.closeTimeoutMs = positive(options.closeTimeoutMs, 2000);
     const out = execFileSync(this.opts.binary, ["--version"], { encoding: "utf8" }).trim().split(/\s+/);
     const version = out[out.length - 1];
     if (versionLess(version, MIN_CLI_VERSION)) {

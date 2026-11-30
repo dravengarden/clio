@@ -396,6 +396,11 @@ func (c *IngestClient) run() {
 		}
 		ch = next
 		c.current.Store(ch)
+		// The deadline may have fired while the child was starting.
+		if c.expired.Load() {
+			_ = ch.cmd.Process.Kill()
+			return false
+		}
 		return true
 	}
 	send := func() {
