@@ -65,11 +65,12 @@ clio query --dir /var/lib/myapp/logs --from 1h \
   equality; `--filter` is the full boolean language.
 - Filter paths: `body`, `level`/`severity`, `service`, `code`, `trace_id`,
   `ts`, `attributes.<key>` (a dotted key is one flat key), `resource.<key>`,
-  `scope.name`, `scope.version`, `event_name`, `span_id`. Quote values that
-  contain dots: `event_name = "db.timeout"`. A missing field makes a
+  `scope.name`, `scope.version`, `event_name`, `span_id`. Bare dotted words
+  are strings (`event_name = db.timeout`); quote anything else with spaces or
+  symbols. A missing field makes a
   comparison false; use `exists`.
-- `--limit` (default 200) keeps the newest matches for stream directories
-  but the **first** matches in file order for `--file`. Check `truncated`.
+- `--limit` (default 200) keeps the newest matches, for stream directories
+  and `--file` alike. Check `truncated`.
 
 ## Judge the answer before using it
 
@@ -107,9 +108,9 @@ clio agg --dir /var/lib/myapp/logs --from 1h --filter 'resource.host.name = node
 ```
 
 Groups carry `count`, `error_count`, and, with `--metric-field`, `samples`,
-`min`, `max`, `avg`, `p50`, `p95`, `p99`. `clio agg` reports no coverage
-value and exits `0` on success: check `segments_unreadable` (must be 0) and
-that `--from` lies within retention before calling the numbers complete.
+`min`, `max`, `avg`, `p50`, `p95`, `p99`. `clio agg` exits `3` when
+some input could not be read (`segments_unreadable > 0`); also check that
+`--from` lies within retention before calling the numbers complete.
 
 ## Read metric intervals
 

@@ -142,8 +142,10 @@ impl NdjsonFileSource {
         } else {
             spec.max_bytes
         };
-        let mut out = Vec::new();
-        let mut used = 0_usize;
+        // Keep the newest `limit` matches (by time; later lines win ties),
+        // trimming as we go so memory stays bounded.
+        let mut out: Vec<Record> = Vec::new();
+        let mut truncated = false;
         let mut bad_lines = 0_usize;
         for path in &self.paths {
             let file = File::open(path).map_err(|e| {
@@ -182,21 +184,29 @@ impl NdjsonFileSource {
                     bad_lines += 1;
                     continue;
                 };
-                for rec in recs {
-                    if !spec.matches(&rec) {
-                        continue;
-                    }
-                    // Charge each record by its own size, not its source line's.
-                    let est = serde_json::to_vec(&rec).map_or(0, |b| b.len()) + 2;
-                    if out.len() >= limit || (used + est > max_bytes && !out.is_empty()) {
-                        return Ok((out, true, bad_lines > 0));
-                    }
-                    used += est;
-                    out.push(rec);
+                out.extend(recs.into_iter().filter(|r| spec.matches(r)));
+                if out.len() >= limit.saturating_mul(2).max(1024) {
+                    out.sort_by_key(|r| r.ts_ms);
+                    out.drain(..out.len() - limit);
+                    truncated = true;
                 }
             }
         }
-        Ok((out, false, bad_lines > 0))
+        out.sort_by_key(|r| r.ts_ms);
+        // Newest records within the record and byte limits; each record is
+        // charged by its own serialized size.
+        let mut used = 0_usize;
+        let mut keep_from = out.len();
+        while keep_from > 0 {
+            let est = serde_json::to_vec(&out[keep_from - 1]).map_or(0, |b| b.len()) + 2;
+            if out.len() - keep_from >= limit || (used + est > max_bytes && keep_from < out.len()) {
+                truncated = true;
+                break;
+            }
+            used += est;
+            keep_from -= 1;
+        }
+        Ok((out.split_off(keep_from), truncated, bad_lines > 0))
     }
 
     /// Records of one line: Clio lines (v1, `record-v2`, definitions) through

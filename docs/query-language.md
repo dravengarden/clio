@@ -94,8 +94,8 @@ Keywords (`and`, `or`, `not`, `exists`) are case-insensitive.
   case-sensitive; use `(?i)` for case-insensitive). Non-string values are
   matched against their text form.
 - Quoted literals are always strings. A bare word is a string unless it is
-  `true`, `false`, `null`, or a number. Bare words cannot contain `.`, so
-  quote dotted values: `event_name = "db.timeout"`.
+  `true`, `false`, `null`, or a number. A bare dotted word is one string
+  (`event_name = db.timeout`).
 - Limits: 4 KiB of expression text, 64 predicates, regexes up to 1 MiB
   compiled.
 

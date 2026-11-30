@@ -493,6 +493,11 @@ fn main() -> Result<()> {
                     );
                 }
             }
+            // Some input could not be read: the totals are partial.
+            if res.segments_unreadable > 0 {
+                eprintln!("# partial: {} unreadable files", res.segments_unreadable);
+                std::process::exit(3);
+            }
         }
         Commands::Stats { dir, json } => {
             let st = stats_dir(&dir)?;

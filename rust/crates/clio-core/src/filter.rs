@@ -282,7 +282,25 @@ impl Parser {
                 "true" => Lit::Bool(true),
                 "false" => Lit::Bool(false),
                 "null" => Lit::Null,
-                _ => Lit::Str(s),
+                _ => {
+                    // A bare dotted word (`db.timeout`) is one string.
+                    let mut word = s;
+                    while self.peek() == Some(&Tok::Dot) {
+                        self.pos += 1;
+                        match self.next() {
+                            Some(Tok::Ident(part)) => {
+                                word.push('.');
+                                word.push_str(&part);
+                            }
+                            Some(Tok::Num(n)) => {
+                                word.push('.');
+                                word.push_str(&n.to_string());
+                            }
+                            _ => return Err(err("expected a word after `.`")),
+                        }
+                    }
+                    Lit::Str(word)
+                }
             },
             Some(Tok::Num(n)) => Lit::Num(n),
             _ => return Err(err("expected a value")),
@@ -574,6 +592,17 @@ mod tests {
         assert!(Filter::parse("scope.name = 'http'").unwrap().matches(&r));
         assert!(
             !Filter::parse("attributes.name = 'http'")
+                .unwrap()
+                .matches(&r)
+        );
+    }
+
+    #[test]
+    fn bare_dotted_words_are_strings() {
+        let mut r = rec();
+        r.fields.insert("event".into(), "db.timeout".into());
+        assert!(
+            Filter::parse("fields.event = db.timeout")
                 .unwrap()
                 .matches(&r)
         );
