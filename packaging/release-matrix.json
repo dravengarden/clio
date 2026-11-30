@@ -1,0 +1,57 @@
+{
+  "schema": "clio-release-matrix/v1",
+  "description": "Every artifact a Clio release publishes. {version} is the lockstep version. Each artifact is accompanied by <file>.sha256. Within a registry, entries are listed in publication order.",
+  "targets": [
+    {
+      "triple": "x86_64-unknown-linux-musl",
+      "builder": "nix .#release",
+      "elf_machine": "Advanced Micro Devices X86-64",
+      "npm_package": "@dravengarden/clio-linux-x64-musl",
+      "npm_os": "linux",
+      "npm_cpu": "x64",
+      "wheel_platform": "manylinux_2_17_x86_64.musllinux_1_2_x86_64"
+    },
+    {
+      "triple": "aarch64-unknown-linux-musl",
+      "builder": "nix .#release-aarch64",
+      "elf_machine": "AArch64",
+      "npm_package": "@dravengarden/clio-linux-arm64-musl",
+      "npm_os": "linux",
+      "npm_cpu": "arm64",
+      "wheel_platform": "manylinux_2_17_aarch64.musllinux_1_2_aarch64"
+    },
+    {
+      "triple": "aarch64-apple-darwin",
+      "builder": "release Mac: scripts/build-macos-release-assets",
+      "elf_machine": null,
+      "npm_package": "@dravengarden/clio-darwin-arm64",
+      "npm_os": "darwin",
+      "npm_cpu": "arm64",
+      "wheel_platform": "macosx_11_0_arm64"
+    }
+  ],
+  "artifacts": [
+    { "file": "clio-{version}-x86_64-unknown-linux-musl.tar.gz", "kind": "archive", "registry": "github", "target": "x86_64-unknown-linux-musl" },
+    { "file": "clio-{version}-aarch64-unknown-linux-musl.tar.gz", "kind": "archive", "registry": "github", "target": "aarch64-unknown-linux-musl" },
+    { "file": "clio-{version}-aarch64-apple-darwin.tar.gz", "kind": "archive", "registry": "github", "target": "aarch64-apple-darwin" },
+
+    { "file": "clio-core-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "clio-core" },
+    { "file": "clio-otlp-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "clio-otlp" },
+    { "file": "clio-fs-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "clio-fs" },
+    { "file": "clio-transport-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "clio-transport" },
+    { "file": "clio-sources-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "clio-sources" },
+    { "file": "clio-cli-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "clio-cli" },
+
+    { "file": "dravengarden-clio-core-{version}.tgz", "kind": "npm", "registry": "npm", "package": "@dravengarden/clio-core" },
+    { "file": "dravengarden-clio-linux-x64-musl-{version}.tgz", "kind": "npm", "registry": "npm", "package": "@dravengarden/clio-linux-x64-musl", "target": "x86_64-unknown-linux-musl" },
+    { "file": "dravengarden-clio-linux-arm64-musl-{version}.tgz", "kind": "npm", "registry": "npm", "package": "@dravengarden/clio-linux-arm64-musl", "target": "aarch64-unknown-linux-musl" },
+    { "file": "dravengarden-clio-darwin-arm64-{version}.tgz", "kind": "npm", "registry": "npm", "package": "@dravengarden/clio-darwin-arm64", "target": "aarch64-apple-darwin" },
+    { "file": "dravengarden-clio-{version}.tgz", "kind": "npm", "registry": "npm", "package": "@dravengarden/clio" },
+
+    { "file": "clio_sdk-{version}-py3-none-any.whl", "kind": "wheel", "registry": "pypi", "package": "clio-sdk" },
+    { "file": "clio_sdk-{version}.tar.gz", "kind": "sdist", "registry": "pypi", "package": "clio-sdk" },
+    { "file": "clio_cli-{version}-py3-none-manylinux_2_17_x86_64.musllinux_1_2_x86_64.whl", "kind": "wheel", "registry": "pypi", "package": "clio-cli", "target": "x86_64-unknown-linux-musl" },
+    { "file": "clio_cli-{version}-py3-none-manylinux_2_17_aarch64.musllinux_1_2_aarch64.whl", "kind": "wheel", "registry": "pypi", "package": "clio-cli", "target": "aarch64-unknown-linux-musl" },
+    { "file": "clio_cli-{version}-py3-none-macosx_11_0_arm64.whl", "kind": "wheel", "registry": "pypi", "package": "clio-cli", "target": "aarch64-apple-darwin" }
+  ]
+}

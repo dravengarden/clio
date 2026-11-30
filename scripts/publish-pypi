@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Publish the release wheels and sdist from DIST with `uv publish` (run by
+# publish-pypi.yml; uv exchanges the GitHub OIDC identity for a short-lived
+# PyPI token). Files already on PyPI with identical SHA-256 are skipped; a
+# file published with a different digest fails the job.
+set -euo pipefail
+
+dist=${1:?usage: publish-pypi DIST_DIRECTORY VERSION}
+version=${2:?usage: publish-pypi DIST_DIRECTORY VERSION}
+repo_root=$(git rev-parse --show-toplevel)
+cd "$repo_root"
+dist=$(cd "$dist" && pwd -P)
+
+mapfile -t files < <(scripts/release-matrix list "$version" --registry pypi)
+for file in "${files[@]}"; do
+  (cd "$dist" && sha256sum -c "$file.sha256")
+done
+
+package_of() {
+  case "$1" in
+    clio_sdk-*) echo clio-sdk ;;
+    clio_cli-*) echo clio-cli ;;
+    *) printf 'unknown PyPI file: %s\n' "$1" >&2; return 1 ;;
+  esac
+}
+
+pending=()
+for file in "${files[@]}"; do
+  state=$(scripts/registry-state pypi "$(package_of "$file")" "$version" "$dist/$file")
+  case "$state" in
+    same) printf '%s is already on PyPI with an identical digest\n' "$file" ;;
+    absent) pending+=("$dist/$file") ;;
+    *)
+      printf 'unexpected registry state for %s: %s\n' "$file" "$state" >&2
+      exit 1
+      ;;
+  esac
+done
+
+if [[ ${#pending[@]} -gt 0 ]]; then
+  uv publish --trusted-publishing always --check-url https://pypi.org/simple/ "${pending[@]}"
+fi
+
+for file in "${files[@]}"; do
+  for attempt in $(seq 1 30); do
+    state=$(scripts/registry-state pypi "$(package_of "$file")" "$version" "$dist/$file")
+    [[ $state == same ]] && break
+    [[ $attempt -lt 30 ]] || {
+      printf 'PyPI does not list %s with the released digest\n' "$file" >&2
+      exit 1
+    }
+    sleep 5
+  done
+done
+printf 'PyPI publication OK for Clio %s\n' "$version"

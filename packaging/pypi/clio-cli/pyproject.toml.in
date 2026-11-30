@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "clio-cli"
+version = "@VERSION@"
+description = "clio CLI: segmented local logs, zero-SPOF multi-source queries, streaming aggregation, and tiered events"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "dravengarden" }]
+keywords = ["cli", "logging", "observability", "opentelemetry", "journald"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Intended Audience :: System Administrators",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Rust",
+  "Topic :: System :: Logging",
+  "Topic :: System :: Monitoring",
+]
+
+[project.urls]
+Homepage = "https://dravengarden.github.io/clio/"
+Source = "https://github.com/dravengarden/clio"
+Issues = "https://github.com/dravengarden/clio/issues"
+Releases = "https://github.com/dravengarden/clio/releases"
+
+[project.scripts]
+clio = "clio_cli:main"
+
+[tool.setuptools]
+packages = ["clio_cli", "clio_cli.native"]
+
+[tool.setuptools.package-data]
+clio_cli = ["native/clio"]

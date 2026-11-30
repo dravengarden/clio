@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# Build every npm release tarball into DIST:
+#   - @dravengarden/clio-core from ts/ (compiled dist/ with .d.ts),
+#   - one @dravengarden/clio-<platform> package per CLI archive in DIST,
+#   - the @dravengarden/clio launcher (optionalDependencies on the above).
+# CLI archives must already be in DIST (scripts/build-release-assets puts them
+# there). CLIO_RELEASE_EXCLUDE_TARGETS="triple ..." skips absent targets for
+# local partial builds only.
+set -euo pipefail
+
+dist=${1:?usage: build-npm-release-assets DIST_DIRECTORY}
+repo_root=$(git rev-parse --show-toplevel)
+cd "$repo_root"
+mkdir -p "$dist"
+dist=$(cd "$dist" && pwd -P)
+version=$(scripts/release-version)
+read -r -a excluded <<<"${CLIO_RELEASE_EXCLUDE_TARGETS:-}"
+
+[[ $(node --version) == v22.* ]] || {
+  echo "the pinned dev shell (Node.js 22) is required" >&2
+  exit 1
+}
+
+work_dir=$(mktemp -d)
+trap 'rm -rf "$work_dir"' EXIT
+
+pack() {
+  local stage=$1 expected=$2 result tarball
+  result=$(npm pack "$stage" --pack-destination "$dist" --json --ignore-scripts)
+  tarball=$(node -e '
+    const result = JSON.parse(process.argv[1]);
+    if (result.length !== 1) process.exit(1);
+    process.stdout.write(result[0].filename);
+  ' "$result")
+  [[ $tarball == "$expected" ]] || {
+    printf 'npm pack produced %s, expected %s\n' "$tarball" "$expected" >&2
+    exit 1
+  }
+  (cd "$dist" && sha256sum "$tarball" >"$tarball.sha256")
+}
+
+is_excluded() {
+  local target
+  for target in "${excluded[@]}"; do
+    [[ $target == "$1" ]] && return 0
+  done
+  return 1
+}
+
+# 1. SDK: @dravengarden/clio-core.
+(
+  cd ts
+  test -d node_modules || npm ci --no-audit --no-fund --ignore-scripts
+  rm -rf dist
+  npm run build
+)
+core=$work_dir/clio-core
+mkdir -p "$core"
+cp -R ts/dist "$core/dist"
+install -m 0644 ts/package.json "$core/package.json"
+install -m 0644 LICENSE "$core/LICENSE"
+if [[ -f ts/README.md ]]; then
+  install -m 0644 ts/README.md "$core/README.md"
+else
+  echo 'warning: ts/README.md is missing; @dravengarden/clio-core has no README' >&2
+fi
+# npm always includes LICENSE and README.md from the package root.
+node -e '
+  const pkg = require(process.argv[1]);
+  if (pkg.name !== "@dravengarden/clio-core" || pkg.version !== process.argv[2]) process.exit(1);
+' "$core/package.json" "$version"
+pack "$core" "dravengarden-clio-core-$version.tgz"
+
+# 2. Platform packages, each carrying the binary from its release archive.
+for triple in x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple-darwin; do
+  archive=clio-$version-$triple.tar.gz
+  if [[ ! -f $dist/$archive ]]; then
+    if is_excluded "$triple"; then
+      printf 'skipping npm platform package for excluded target %s\n' "$triple" >&2
+      continue
+    fi
+    printf 'missing CLI archive %s in %s\n' "$archive" "$dist" >&2
+    exit 1
+  fi
+  (cd "$dist" && sha256sum -c "$archive.sha256" >/dev/null)
+  package=$(scripts/release-matrix target "$triple" npm_package)
+  npm_os=$(scripts/release-matrix target "$triple" npm_os)
+  npm_cpu=$(scripts/release-matrix target "$triple" npm_cpu)
+  stage=$work_dir/platform-$triple
+  mkdir -p "$stage/bin" "$work_dir/extract-$triple"
+  tar -xzf "$dist/$archive" -C "$work_dir/extract-$triple"
+  install -m 0755 "$work_dir/extract-$triple/clio-$version-$triple/clio" "$stage/bin/clio"
+  install -m 0644 LICENSE "$stage/LICENSE"
+  for template in package.json README.md; do
+    sed \
+      -e "s|@PACKAGE@|$package|g" \
+      -e "s|@VERSION@|$version|g" \
+      -e "s|@TRIPLE@|$triple|g" \
+      -e "s|@NPM_OS@|$npm_os|g" \
+      -e "s|@NPM_CPU@|$npm_cpu|g" \
+      "packaging/npm/platform/$template.in" >"$stage/$template"
+  done
+  pack "$stage" "dravengarden-${package#@dravengarden/}-$version.tgz"
+done
+
+# 3. Launcher: @dravengarden/clio.
+launcher=$work_dir/clio
+mkdir -p "$launcher/bin"
+install -m 0755 packaging/npm/clio/bin/clio.js "$launcher/bin/clio.js"
+install -m 0644 packaging/npm/clio/README.md "$launcher/README.md"
+install -m 0644 LICENSE "$launcher/LICENSE"
+sed "s/@VERSION@/$version/g" packaging/npm/clio/package.json.in >"$launcher/package.json"
+pack "$launcher" "dravengarden-clio-$version.tgz"
+
+printf 'built npm release assets for Clio %s in %s\n' "$version" "$dist"

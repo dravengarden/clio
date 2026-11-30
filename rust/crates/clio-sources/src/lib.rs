@@ -714,8 +714,8 @@ mod tests {
     fn victoria_record_parses_vector_journald_fields() {
         let v = serde_json::json!({
             "PRIORITY": "3",
-            "SYSLOG_IDENTIFIER": "hermes-agent",
-            "_SYSTEMD_UNIT": "hermes-agent.service",
+            "SYSLOG_IDENTIFIER": "billing-worker",
+            "_SYSTEMD_UNIT": "billing-worker.service",
             "__REALTIME_TIMESTAMP": "1795872582905611",
             "_time": "2026-11-28T13:29:42.905611Z",
             "_msg": "connection dropped"
@@ -723,11 +723,11 @@ mod tests {
         let rec = parse_victoria_record(&v, "{}");
         assert_eq!(rec.ts_ms, 1_795_872_582_905);
         assert_eq!(rec.level, Severity::Error);
-        assert_eq!(rec.service, "hermes-agent.service");
+        assert_eq!(rec.service, "billing-worker.service");
         assert_eq!(rec.msg, "connection dropped");
         let spec = QuerySpec {
             from_ms: Some(1_795_872_500_000),
-            service: Some("hermes-agent".into()),
+            service: Some("billing-worker".into()),
             min_level: Some(Severity::Warning),
             ..QuerySpec::default()
         };

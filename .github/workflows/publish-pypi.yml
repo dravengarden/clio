@@ -1,0 +1,55 @@
+name: Publish PyPI packages
+run-name: PyPI ${{ github.event.release.tag_name }}
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: publish-pypi-${{ github.event.release.tag_name }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: >-
+      github.event.release.prerelease == false &&
+      startsWith(github.event.release.tag_name, 'v')
+    runs-on: ubuntu-latest
+    environment: release
+    timeout-minutes: 20
+    steps:
+      - name: Check out the immutable release tag
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.event.release.tag_name }}
+          persist-credentials: false
+
+      - name: Install the pinned publishing CLI
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: "0.11.21"
+          enable-cache: false
+
+      - name: Download and verify the locally built wheels and sdist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          patterns=()
+          while IFS= read -r file; do
+            patterns+=(--pattern "$file" --pattern "$file.sha256")
+          done < <(scripts/release-matrix list "$version" --registry pypi)
+          mkdir dist
+          gh release download "$RELEASE_TAG" --dir dist "${patterns[@]}"
+          (cd dist && sha256sum -c ./*.sha256)
+
+      - name: Publish with the native uv CLI
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: scripts/publish-pypi dist "${RELEASE_TAG#v}"

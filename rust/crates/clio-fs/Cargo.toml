@@ -4,6 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+readme = "../../../packaging/cargo/clio-fs.md"
+keywords = ["logging", "log-store", "zstd", "ndjson", "observability"]
+categories = ["development-tools::debugging", "filesystem", "compression"]
 description = "High-speed, low-write-amplification segmented NDJSON + zstd local log store with sidecar pruning and streaming aggregation"
 
 [dependencies]

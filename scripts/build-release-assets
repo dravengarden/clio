@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# Build the complete release artifact set into an empty DIST directory:
+#   1. Linux CLI archives from pinned Nix (.#release, .#release-aarch64);
+#   2. the macOS archive from the release Mac (CLIO_MACOS_BUILD_HOST), or a
+#      prebuilt one copied from CLIO_MACOS_ARCHIVE_DIR;
+#   3. npm, PyPI, and crates.io assets derived from those archives/sources;
+#   4. an exact comparison against packaging/release-matrix.json.
+#
+# Local partial builds: --skip-macos excludes the aarch64-apple-darwin target
+# (and its npm/PyPI packages). Such a set can never be published.
+set -euo pipefail
+
+usage() {
+  printf '%s\n' 'usage: build-release-assets [--skip-macos] DIST_DIRECTORY'
+}
+
+skip_macos=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --skip-macos)
+      skip_macos=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --*)
+      usage >&2
+      exit 2
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+[[ $# -eq 1 ]] || { usage >&2; exit 2; }
+
+repo_root=$(git rev-parse --show-toplevel)
+cd "$repo_root"
+mkdir -p "$1"
+dist=$(cd "$1" && pwd -P)
+[[ -z $(find "$dist" -mindepth 1 -print -quit) ]] || {
+  printf 'release output directory must be empty: %s\n' "$dist" >&2
+  exit 1
+}
+
+version=$(scripts/release-version)
+nix_version=$(nix eval --raw .#packages.x86_64-linux.release.version)
+[[ $nix_version == "$version" ]] || {
+  printf 'flake release version %s differs from manifests %s\n' "$nix_version" "$version" >&2
+  exit 1
+}
+
+exclude=()
+if [[ $skip_macos == 1 ]]; then
+  exclude=(aarch64-apple-darwin)
+fi
+export CLIO_RELEASE_EXCLUDE_TARGETS="${exclude[*]}"
+
+x86_release=$(nix build .#release --print-out-paths --no-link -L)
+arm_release=$(nix build .#release-aarch64 --print-out-paths --no-link -L)
+install -m 0644 "$x86_release"/* "$arm_release"/* "$dist/"
+
+if [[ $skip_macos == 0 ]]; then
+  mac_archive=clio-$version-aarch64-apple-darwin.tar.gz
+  if [[ -n ${CLIO_MACOS_ARCHIVE_DIR:-} ]]; then
+    install -m 0644 "$CLIO_MACOS_ARCHIVE_DIR/$mac_archive" \
+      "$CLIO_MACOS_ARCHIVE_DIR/$mac_archive.sha256" "$dist/"
+  else
+    signing=()
+    if [[ ${CLIO_MACOS_SIGNING:-developer-id} == adhoc ]]; then
+      signing=(--adhoc)
+    fi
+    scripts/build-macos-release-assets-remote "${signing[@]}" "$dist"
+  fi
+  (cd "$dist" && sha256sum -c "$mac_archive.sha256")
+fi
+
+scripts/build-npm-release-assets "$dist"
+scripts/build-pypi-release-assets "$dist"
+scripts/build-cargo-release-assets "$dist"
+
+check_args=()
+for target in "${exclude[@]}"; do
+  check_args+=(--exclude-target "$target")
+done
+scripts/release-matrix check "$version" "$dist" "${check_args[@]}"
+printf 'built Clio %s release assets in %s\n' "$version" "$dist"

@@ -1,0 +1,56 @@
+name: Publish npm packages
+run-name: npm ${{ github.event.release.tag_name }}
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: publish-npm-${{ github.event.release.tag_name }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: >-
+      github.event.release.prerelease == false &&
+      startsWith(github.event.release.tag_name, 'v')
+    runs-on: ubuntu-latest
+    environment: release
+    timeout-minutes: 20
+    steps:
+      - name: Check out the immutable release tag
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.event.release.tag_name }}
+          persist-credentials: false
+
+      - name: Set up Node.js and npm
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "24"
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+
+      - name: Download and verify the locally built tarballs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          patterns=()
+          while IFS= read -r file; do
+            patterns+=(--pattern "$file" --pattern "$file.sha256")
+          done < <(scripts/release-matrix list "$version" --registry npm)
+          mkdir dist
+          gh release download "$RELEASE_TAG" --dir dist "${patterns[@]}"
+          (cd dist && sha256sum -c ./*.sha256)
+
+      - name: Publish platform packages before the launcher
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: scripts/publish-npm dist "${RELEASE_TAG#v}"

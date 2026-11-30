@@ -2,6 +2,14 @@
   "name": "@dravengarden/clio-core",
   "version": "0.2.0",
   "description": "Zero-dependency Clio SDK: record-v2 and event-v1 contracts, redaction, storm budgets, Service Binding/HTTP event transport, D1 rotation, and a Node ingest client",
+  "keywords": [
+    "observability",
+    "logging",
+    "opentelemetry",
+    "redaction",
+    "cloudflare-workers",
+    "clio"
+  ],
   "type": "module",
   "exports": {
     ".": {
@@ -19,6 +27,11 @@
     "test": "node --experimental-strip-types --test test/*.test.ts"
   },
   "license": "MIT",
+  "author": "dravengarden",
+  "homepage": "https://dravengarden.github.io/clio/",
+  "bugs": {
+    "url": "https://github.com/dravengarden/clio/issues"
+  },
   "devDependencies": {
     "@types/node": "^22.20.7"
   },
@@ -33,5 +46,8 @@
   },
   "engines": {
     "node": ">=22"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }

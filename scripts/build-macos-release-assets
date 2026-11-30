@@ -1,0 +1,223 @@
+#!/usr/bin/env bash
+# Build clio-VERSION-aarch64-apple-darwin.tar.gz (+ .sha256) natively on the
+# Apple-silicon release Mac. Default mode signs with a Developer ID
+# Application identity, enables Hardened Runtime with a secure timestamp,
+# notarizes the executable, and requires Gatekeeper acceptance. --adhoc builds
+# an ad hoc signed archive (package mechanics, or an explicitly chosen
+# unsigned release; see docs/releasing.md).
+set -euo pipefail
+
+mode=developer-id
+notary_profile=${CLIO_MACOS_NOTARY_PROFILE:-clio-notary}
+signing_identity_sha1=${CLIO_MACOS_SIGNING_IDENTITY_SHA1:-}
+bundle_identifier=io.github.dravengarden.clio
+
+usage() {
+  printf '%s\n' \
+    'usage: build-macos-release-assets [--adhoc] [--notary-profile NAME]' \
+    '       [--signing-identity-sha1 SHA1] OUTPUT_DIRECTORY'
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --adhoc)
+      mode=adhoc
+      shift
+      ;;
+    --notary-profile)
+      [[ $# -ge 2 ]] || { usage >&2; exit 2; }
+      notary_profile=$2
+      shift 2
+      ;;
+    --signing-identity-sha1)
+      [[ $# -ge 2 ]] || { usage >&2; exit 2; }
+      signing_identity_sha1=$2
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --*)
+      printf 'unknown option: %s\n' "$1" >&2
+      usage >&2
+      exit 2
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+[[ $# -eq 1 ]] || { usage >&2; exit 2; }
+output_arg=$1
+[[ $notary_profile =~ ^[A-Za-z0-9._-]+$ ]] || {
+  printf 'notary profile must contain only letters, digits, dot, underscore, or hyphen\n' >&2
+  exit 2
+}
+if [[ -n $signing_identity_sha1 && ! $signing_identity_sha1 =~ ^[[:xdigit:]]{40}$ ]]; then
+  printf 'signing identity must be a 40-character SHA-1 fingerprint\n' >&2
+  exit 2
+fi
+
+[[ $(uname -s) == Darwin ]] || {
+  printf 'macOS release assets must be built on macOS\n' >&2
+  exit 1
+}
+[[ $(uname -m) == arm64 ]] || {
+  printf 'macOS release assets require Apple silicon\n' >&2
+  exit 1
+}
+
+script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+repo_root=$(cd "$script_dir/.." && pwd -P)
+cd "$repo_root"
+mkdir -p "$output_arg"
+output=$(cd "$output_arg" && pwd -P)
+
+# The release Mac may lack tomllib (Python < 3.11): read the workspace version
+# directly. scripts/release-version enforces lockstep on the Linux host.
+version=$(awk '
+  /^\[workspace\.package\]/ { section = 1; next }
+  /^\[/ { section = 0 }
+  section && $1 == "version" { gsub(/"/, "", $3); print $3; exit }
+' rust/Cargo.toml)
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.+][A-Za-z0-9.]+)?$ ]] || {
+  printf 'cannot read a safe Clio workspace version: %s\n' "$version" >&2
+  exit 1
+}
+required_rust=$(sed -n 's/^channel = "\([^"]*\)"/\1/p' rust-toolchain.toml | head -n 1)
+actual_rust=$(cd rust && rustc --version | awk '{print $2}')
+[[ $actual_rust == "$required_rust" ]] || {
+  printf 'Rust %s is required; active rustc is %s\n' "$required_rust" "$actual_rust" >&2
+  exit 1
+}
+
+if [[ $mode == developer-id ]]; then
+  if [[ -n $signing_identity_sha1 ]]; then
+    signing_identity_sha1=$(tr '[:lower:]' '[:upper:]' <<<"$signing_identity_sha1")
+  fi
+  identities=$(
+    security find-identity -v -p codesigning 2>/dev/null |
+      awk '/Developer ID Application/{print $2}'
+  )
+  identity_count=$(printf '%s\n' "$identities" | awk 'NF{count++} END{print count+0}')
+  if [[ -n $signing_identity_sha1 ]]; then
+    grep -Fqx "$signing_identity_sha1" <<<"$identities" || {
+      printf 'selected signing identity is not an available Developer ID Application identity\n' >&2
+      exit 1
+    }
+  else
+    [[ $identity_count -eq 1 ]] || {
+      printf 'Developer ID release requires exactly one Developer ID Application identity; found %s\n' \
+        "$identity_count" >&2
+      exit 1
+    }
+    signing_identity_sha1=$identities
+  fi
+  xcrun notarytool history --keychain-profile "$notary_profile" \
+    --output-format json >/dev/null 2>&1 || {
+    printf 'cannot authenticate the macOS notary profile: %s\n' "$notary_profile" >&2
+    exit 1
+  }
+fi
+
+work_dir=$(mktemp -d "${TMPDIR:-/tmp}/clio-macos-release.XXXXXX")
+trap 'rm -rf "$work_dir"' EXIT
+triple=aarch64-apple-darwin
+archive_root=clio-$version-$triple
+bundle=$work_dir/$archive_root
+mkdir -p "$bundle"
+
+# Keep build-host paths out of the binary.
+separator=$'\x1f'
+cargo_root=${CARGO_HOME:-${HOME}/.cargo}
+export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$repo_root=/source/clio${separator}--remap-path-prefix=$cargo_root=/source/cargo"
+export MACOSX_DEPLOYMENT_TARGET=11.0
+export CARGO_TARGET_DIR=$work_dir/target
+unset RUSTFLAGS
+(
+  cd rust
+  cargo test --workspace --locked --release
+  cargo build --package clio-cli --locked --release --target "$triple"
+)
+
+install -m 0755 "$CARGO_TARGET_DIR/$triple/release/clio" "$bundle/clio"
+strip -S "$bundle/clio"
+install -m 0644 LICENSE "$bundle/LICENSE"
+install -m 0644 README.md "$bundle/README.md"
+
+if [[ $mode == adhoc ]]; then
+  codesign --force --sign - --options runtime \
+    --identifier "$bundle_identifier" "$bundle/clio" >/dev/null 2>&1
+else
+  codesign --force --sign "$signing_identity_sha1" --options runtime --timestamp \
+    --identifier "$bundle_identifier" "$bundle/clio" >/dev/null
+fi
+
+codesign --verify --strict "$bundle/clio" >/dev/null 2>&1 || {
+  printf 'macOS release binary has an invalid code signature\n' >&2
+  exit 1
+}
+signature=$(codesign -d --verbose=4 "$bundle/clio" 2>&1)
+grep -Eq 'flags=.*runtime' <<<"$signature" || {
+  printf 'macOS release binary is missing Hardened Runtime\n' >&2
+  exit 1
+}
+if [[ $mode == developer-id ]]; then
+  grep -Fq 'Authority=Developer ID Application:' <<<"$signature" || {
+    printf 'macOS release binary is not signed with Developer ID Application\n' >&2
+    exit 1
+  }
+  grep -Eq '^Timestamp=.+' <<<"$signature" || {
+    printf 'macOS release binary is missing a secure signing timestamp\n' >&2
+    exit 1
+  }
+fi
+entitlements=$(codesign -d --entitlements - "$bundle/clio" 2>/dev/null || true)
+if grep -Fq 'com.apple.security.get-task-allow' <<<"$entitlements"; then
+  printf 'macOS release binary enables get-task-allow\n' >&2
+  exit 1
+fi
+
+tests/package/check-artifact-hygiene.sh "$bundle/clio" macos-executable
+[[ $("$bundle/clio" --version) == "clio $version" ]]
+
+if [[ $mode == developer-id ]]; then
+  submission=$work_dir/clio-notary.zip
+  result=$work_dir/notary-result.json
+  log=$work_dir/notary-log.json
+  ditto -c -k --keepParent "$bundle/clio" "$submission"
+  xcrun notarytool submit "$submission" \
+    --keychain-profile "$notary_profile" --wait --output-format json >"$result"
+  submission_id=$(python3 -c '
+import json, sys
+value = json.load(open(sys.argv[1], encoding="utf-8"))
+assert value.get("status") == "Accepted", value.get("status")
+print(value["id"])
+' "$result")
+  xcrun notarytool log "$submission_id" \
+    --keychain-profile "$notary_profile" "$log" >/dev/null
+  python3 -c '
+import json, sys
+value = json.load(open(sys.argv[1], encoding="utf-8"))
+bad = [
+    item
+    for item in value.get("issues") or []
+    if str(item.get("severity", "")).lower() in {"warning", "error"}
+]
+assert not bad, bad
+' "$log"
+  spctl --assess --type execute "$bundle/clio" >/dev/null 2>&1 || {
+    printf 'Gatekeeper rejected the notarized clio executable\n' >&2
+    exit 1
+  }
+fi
+
+archive=$archive_root.tar.gz
+python3 scripts/create-release-archive.py "$bundle" "$output/$archive"
+digest=$(shasum -a 256 "$output/$archive" | awk '{print $1}')
+printf '%s  %s\n' "$digest" "$archive" >"$output/$archive.sha256"
+tests/package/run-macos-acceptance.sh "$output" "$version" "$mode"
+
+printf 'built %s macOS release assets for Clio %s in %s\n' "$mode" "$version" "$output"

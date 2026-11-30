@@ -4,6 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+readme = "../../../packaging/cargo/clio-cli.md"
+keywords = ["logging", "observability", "cli", "journald", "opentelemetry"]
+categories = ["command-line-utilities", "development-tools::debugging"]
 description = "Fast, low-footprint CLI for querying, aggregating, rotating, and emitting Clio logs and events"
 
 [[bin]]

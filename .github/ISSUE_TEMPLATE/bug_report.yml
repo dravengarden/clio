@@ -1,0 +1,70 @@
+name: Bug report
+description: Report a reproducible problem in the clio CLI, the log store, or an SDK.
+title: "[bug] "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please search existing issues first. Do not include credentials, private hostnames, internal addresses, personal paths, or unredacted log lines. Security vulnerabilities belong in the private process described by [SECURITY.md](https://github.com/dravengarden/clio/blob/main/SECURITY.md).
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - clio CLI
+        - Rust crates (clio-core, clio-fs, clio-otlp, clio-sources, clio-transport)
+        - TypeScript (@dravengarden/clio-core)
+        - Go (github.com/dravengarden/clio/go)
+        - Python (clio-sdk)
+        - Packaging or installation
+        - Documentation
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: What happened, and what did you expect instead?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal reproduction
+      description: The smallest command, sanitized sources.json, or code snippet that reproduces the issue.
+      render: shell
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Clio version
+      placeholder: clio --version (or the SDK package version)
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Platform and installation method
+      placeholder: e.g. Linux x86_64 via npm; macOS arm64 via GitHub Release archive
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics
+      description: Sanitized JSON output (for example `sources_tried` and `coverage` from `clio query --json`).
+      render: json
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I removed credentials, private hostnames, internal addresses, personal paths, and other sensitive data.
+          required: true
+        - label: I searched existing issues and did not find a duplicate.
+          required: true

@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Publish the release npm tarballs from DIST (run by publish-npm.yml; npm
+# authenticates through GitHub OIDC trusted publishing). Order comes from
+# packaging/release-matrix.json: the SDK, every platform package, then the
+# launcher, so the launcher's optionalDependencies always resolve. A package
+# already published with an identical tarball is skipped; one published with
+# a different tarball fails the job.
+set -euo pipefail
+
+dist=${1:?usage: publish-npm DIST_DIRECTORY VERSION}
+version=${2:?usage: publish-npm DIST_DIRECTORY VERSION}
+repo_root=$(git rev-parse --show-toplevel)
+cd "$repo_root"
+dist=$(cd "$dist" && pwd -P)
+
+mapfile -t tarballs < <(scripts/release-matrix list "$version" --registry npm)
+[[ ${tarballs[-1]} == "dravengarden-clio-$version.tgz" ]] || {
+  echo 'the release matrix must list the launcher last' >&2
+  exit 1
+}
+for tarball in "${tarballs[@]}"; do
+  (cd "$dist" && sha256sum -c "$tarball.sha256")
+done
+
+package_name() {
+  tar -xOzf "$dist/$1" package/package.json | node -e '
+    const pkg = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+    if (pkg.version !== process.argv[1]) process.exit(1);
+    process.stdout.write(pkg.name);
+  ' "$version"
+}
+
+for tarball in "${tarballs[@]}"; do
+  package=$(package_name "$tarball")
+  state=$(scripts/registry-state npm "$package" "$version" "$dist/$tarball")
+  case "$state" in
+    same)
+      printf '%s@%s is already published with an identical tarball\n' "$package" "$version"
+      ;;
+    absent)
+      npm publish "$dist/$tarball" --access public
+      ;;
+    *)
+      printf 'unexpected registry state for %s: %s\n' "$package" "$state" >&2
+      exit 1
+      ;;
+  esac
+done
+
+for tarball in "${tarballs[@]}"; do
+  package=$(package_name "$tarball")
+  for attempt in $(seq 1 30); do
+    state=$(scripts/registry-state npm "$package" "$version" "$dist/$tarball")
+    [[ $state == same ]] && break
+    [[ $attempt -lt 30 ]] || {
+      printf 'npm does not serve the released tarball for %s@%s\n' "$package" "$version" >&2
+      exit 1
+    }
+    sleep 5
+  done
+done
+printf 'npm publication OK for Clio %s\n' "$version"

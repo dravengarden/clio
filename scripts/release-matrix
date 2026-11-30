@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+"""Query and enforce packaging/release-matrix.json.
+
+  release-matrix list VERSION [--registry R] [--kind K] [--exclude-target T]...
+      Print expected artifact file names in publication order.
+  release-matrix check VERSION DIRECTORY [--exclude-target T]...
+      Require DIRECTORY to contain exactly the expected artifacts plus one
+      matching <file>.sha256 each; every checksum must verify.
+  release-matrix target TRIPLE FIELD
+      Print one field of a CLI target (for example npm_package).
+
+--exclude-target exists only for local partial builds (for example a Linux
+host without the release Mac); scripts/publish-github-release never uses it.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import pathlib
+import re
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+MATRIX = ROOT / "packaging" / "release-matrix.json"
+VERSION_PATTERN = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$")
+
+
+def load() -> dict:
+    return json.loads(MATRIX.read_text(encoding="utf-8"))
+
+
+def expected(version: str, registry: str | None, kind: str | None, excluded: list[str]) -> list[str]:
+    if not VERSION_PATTERN.match(version):
+        raise SystemExit(f"invalid version: {version}")
+    matrix = load()
+    known_targets = {target["triple"] for target in matrix["targets"]}
+    for target in excluded:
+        if target not in known_targets:
+            raise SystemExit(f"unknown target: {target}")
+    files = []
+    for artifact in matrix["artifacts"]:
+        if registry and artifact["registry"] != registry:
+            continue
+        if kind and artifact["kind"] != kind:
+            continue
+        if artifact.get("target") in excluded:
+            continue
+        files.append(artifact["file"].replace("{version}", version))
+    return files
+
+
+def sha256(path: pathlib.Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def check(version: str, directory: pathlib.Path, excluded: list[str]) -> int:
+    files = expected(version, None, None, excluded)
+    wanted = set(files) | {f"{name}.sha256" for name in files}
+    present = {path.name for path in directory.iterdir()}
+    errors = []
+    for name in sorted(wanted - present):
+        errors.append(f"missing: {name}")
+    for name in sorted(present - wanted):
+        errors.append(f"unexpected: {name}")
+    for name in files:
+        artifact = directory / name
+        checksum = directory / f"{name}.sha256"
+        if not artifact.is_file() or not checksum.is_file():
+            continue
+        if artifact.is_symlink() or artifact.stat().st_size == 0:
+            errors.append(f"not a regular non-empty file: {name}")
+            continue
+        fields = checksum.read_text(encoding="utf-8").split()
+        if len(fields) != 2 or fields[1].lstrip("*") != name:
+            errors.append(f"malformed checksum file: {checksum.name}")
+        elif fields[0] != sha256(artifact):
+            errors.append(f"checksum mismatch: {name}")
+    if errors:
+        print("\n".join(errors), file=sys.stderr)
+        print(f"release artifact set does not match {MATRIX.relative_to(ROOT)}", file=sys.stderr)
+        return 1
+    scope = f" (excluding {', '.join(excluded)})" if excluded else ""
+    print(f"release matrix OK: {len(files)} artifacts with checksums{scope}")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command", required=True)
+    list_parser = sub.add_parser("list")
+    list_parser.add_argument("version")
+    list_parser.add_argument("--registry")
+    list_parser.add_argument("--kind")
+    list_parser.add_argument("--exclude-target", action="append", default=[])
+    check_parser = sub.add_parser("check")
+    check_parser.add_argument("version")
+    check_parser.add_argument("directory", type=pathlib.Path)
+    check_parser.add_argument("--exclude-target", action="append", default=[])
+    target_parser = sub.add_parser("target")
+    target_parser.add_argument("triple")
+    target_parser.add_argument("field")
+    args = parser.parse_args(argv)
+
+    if args.command == "list":
+        for name in expected(args.version, args.registry, args.kind, args.exclude_target):
+            print(name)
+        return 0
+    if args.command == "check":
+        return check(args.version, args.directory, args.exclude_target)
+    for target in load()["targets"]:
+        if target["triple"] == args.triple:
+            value = target.get(args.field)
+            if value is None:
+                raise SystemExit(f"target {args.triple} has no {args.field}")
+            print(value)
+            return 0
+    raise SystemExit(f"unknown target: {args.triple}")
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

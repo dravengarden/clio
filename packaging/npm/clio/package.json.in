@@ -1,0 +1,42 @@
+{
+  "name": "@dravengarden/clio",
+  "version": "@VERSION@",
+  "description": "clio CLI: segmented local logs, zero-SPOF multi-source queries, streaming aggregation, and tiered events",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dravengarden/clio.git",
+    "directory": "packaging/npm/clio"
+  },
+  "homepage": "https://dravengarden.github.io/clio/",
+  "bugs": {
+    "url": "https://github.com/dravengarden/clio/issues"
+  },
+  "keywords": [
+    "cli",
+    "logging",
+    "observability",
+    "opentelemetry",
+    "journald",
+    "log-store"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "bin": {
+    "clio": "bin/clio.js"
+  },
+  "files": [
+    "bin/clio.js",
+    "LICENSE",
+    "README.md"
+  ],
+  "optionalDependencies": {
+    "@dravengarden/clio-linux-x64-musl": "@VERSION@",
+    "@dravengarden/clio-linux-arm64-musl": "@VERSION@",
+    "@dravengarden/clio-darwin-arm64": "@VERSION@"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

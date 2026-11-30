@@ -1,0 +1,38 @@
+name: Feature request
+description: Propose a focused improvement that fits Clio's low-cost, zero-SPOF observability core.
+title: "[feature] "
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check [ROADMAP.md](https://github.com/dravengarden/clio/blob/main/ROADMAP.md) first. Clio keeps raw logs local, sends only compact signal to the cloud, and versions every contract; proposals that change a contract need a version decision.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What workflow is blocked or too expensive today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: The smallest change and its CLI, contract, or SDK surface.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: Observable success and failure cases, ideally as shared contract fixtures.
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I searched existing issues and the roadmap.
+          required: true

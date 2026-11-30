@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# Build the macOS archive on the release Mac over SSH from `git archive HEAD`
+# (no working tree, credential, or key crosses the connection) and copy back
+# only the archive and its checksum.
+set -euo pipefail
+
+usage() {
+  printf '%s\n' \
+    'usage: CLIO_MACOS_BUILD_HOST=SSH_ALIAS build-macos-release-assets-remote' \
+    '       [--adhoc] [--notary-profile NAME] [--signing-identity-sha1 SHA1]' \
+    '       OUTPUT_DIRECTORY'
+}
+
+forwarded=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --adhoc)
+      forwarded+=(--adhoc)
+      shift
+      ;;
+    --notary-profile|--signing-identity-sha1)
+      [[ $# -ge 2 ]] || { usage >&2; exit 2; }
+      [[ $2 =~ ^[A-Za-z0-9._-]+$ ]] || {
+        printf 'unsafe value for %s\n' "$1" >&2
+        exit 2
+      }
+      forwarded+=("$1" "$2")
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --*)
+      printf 'unknown option: %s\n' "$1" >&2
+      usage >&2
+      exit 2
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+[[ $# -eq 1 ]] || { usage >&2; exit 2; }
+output_arg=$1
+host=${CLIO_MACOS_BUILD_HOST:-}
+[[ $host =~ ^[A-Za-z0-9._-]+$ ]] || {
+  printf 'CLIO_MACOS_BUILD_HOST must be a stable SSH alias\n' >&2
+  exit 2
+}
+
+repo_root=$(git rev-parse --show-toplevel)
+cd "$repo_root"
+git diff --quiet
+git diff --cached --quiet
+mkdir -p "$output_arg"
+output=$(cd "$output_arg" && pwd -P)
+version=$(scripts/release-version)
+archive_root=clio-$version-aarch64-apple-darwin
+
+remote_root=$(ssh "$host" 'mktemp -d /tmp/clio-macos-release.XXXXXX')
+[[ $remote_root =~ ^/tmp/clio-macos-release\.[A-Za-z0-9]+$ ]] || {
+  printf 'remote host returned an unsafe temporary path\n' >&2
+  exit 1
+}
+cleanup() {
+  # Why: remote_root is accepted only after the narrow /tmp pattern check.
+  # shellcheck disable=SC2029
+  ssh "$host" "find $remote_root -depth -delete" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
+# Why: remote_root cannot contain shell metacharacters after validation.
+# shellcheck disable=SC2029
+git archive HEAD | ssh "$host" "tar -x -C $remote_root"
+# Why: every forwarded value was validated against a metacharacter-free pattern.
+# shellcheck disable=SC2029
+ssh "$host" "/bin/bash -lc 'cd $remote_root && scripts/build-macos-release-assets ${forwarded[*]} $remote_root/dist'"
+
+scp "$host:$remote_root/dist/$archive_root.tar.gz" "$output/"
+scp "$host:$remote_root/dist/$archive_root.tar.gz.sha256" "$output/"
+(cd "$output" && sha256sum -c "$archive_root.tar.gz.sha256")
+
+printf 'copied macOS release assets for commit %s to %s\n' "$(git rev-parse HEAD)" "$output"

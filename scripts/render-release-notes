@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# Literal backticks, $ and ${{ }} in single quotes are intentional.
+# shellcheck disable=SC2016
+# Render the GitHub Release body for VERSION from the curated CHANGELOG.md
+# section `## [VERSION] - YYYY-MM-DD`, which must contain `### Highlights` and
+# `### Known limitations`. The artifact list comes from
+# packaging/release-matrix.json.
+set -euo pipefail
+
+version=${1:?usage: render-release-notes VERSION REPOSITORY_URL}
+repository_url=${2:?usage: render-release-notes VERSION REPOSITORY_URL}
+tag="v${version}"
+changelog_file=${CHANGELOG_FILE:-CHANGELOG.md}
+script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+
+section="$({
+  awk -v marker="## [${version}] - " '
+    index($0, marker) == 1 { found = 1; next }
+    found && /^## \[/ { exit }
+    found { print }
+    END { if (!found) exit 2 }
+  ' "$changelog_file"
+} | sed '/./,$!d')" || {
+  echo "${changelog_file} has no dated section for ${version}" >&2
+  exit 1
+}
+
+for required_heading in '### Highlights' '### Known limitations'; do
+  grep -Fqx "$required_heading" <<<"$section" || {
+    echo "${changelog_file} ${version} is missing ${required_heading}" >&2
+    exit 1
+  }
+done
+
+previous_tag="${PREVIOUS_TAG_OVERRIDE:-$({
+  git tag --merged HEAD --sort=-version:refname 'v[0-9]*' |
+    awk -v current="$tag" '$0 != current { print; exit }'
+})}"
+if [[ -n "$previous_tag" ]]; then
+  changelog_url="${repository_url}/compare/${previous_tag}...${tag}"
+else
+  changelog_url="${repository_url}/commits/${tag}"
+fi
+
+artifact_list() {
+  local registry=$1 file
+  while IFS= read -r file; do
+    printf -- '- `%s`\n' "$file"
+  done < <("$script_dir/release-matrix" list "$version" --registry "$registry")
+}
+
+cat <<EOF
+## Changes
+
+${section}
+
+## Install
+
+\`\`\`bash
+npm install --global @dravengarden/clio   # CLI via npm
+uv tool install clio-cli                  # CLI via PyPI
+cargo install clio-cli --locked           # CLI from source
+\`\`\`
+
+SDKs: \`clio-core\` and friends on crates.io, \`@dravengarden/clio-core\` on npm,
+\`clio-sdk\` on PyPI, and \`go get github.com/dravengarden/clio/go@${tag}\`.
+Every package carries version ${version}. The
+[versioned installation guide](${repository_url}/blob/${tag}/docs/install.md)
+covers archive checksum verification, upgrade, and uninstall.
+
+## Release artifacts
+
+One SHA-256 file accompanies each artifact.
+
+CLI archives (static Linux musl binaries; macOS Apple silicon):
+
+$(artifact_list github)
+
+crates.io (published in dependency order):
+
+$(artifact_list crates.io)
+
+npm (platform packages before the launcher):
+
+$(artifact_list npm)
+
+PyPI:
+
+$(artifact_list pypi)
+
+The Go module is tagged \`go/${tag}\` on the same commit as \`${tag}\`.
+
+## Verification
+
+Every artifact was built and verified locally before this release was
+created: all language gates passed; Linux binaries were built in pinned Nix
+environments and the macOS binary natively on Apple silicon; each archive,
+npm package, wheel, and crate was installed by its acceptance test, checked
+for version, target, and private strings, and compared against
+\`packaging/release-matrix.json\`. Registry publication re-verifies every
+checksum and reproduces each \`.crate\` byte for byte.
+
+## Full changelog
+
+[Compare the complete Git history](${changelog_url}).
+EOF

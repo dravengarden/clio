@@ -722,7 +722,7 @@ pub trait LogSource {
     fn query(&self, spec: &QuerySpec) -> Result<(Vec<Record>, bool), Self::Error>;
 }
 
-/// Extensible outbound event transport port (HTTP webhook, Hermes Service Binding, Unix socket, ...).
+/// Extensible outbound event transport port (HTTP webhook, Service Binding, Unix socket, ...).
 pub trait EventTransport {
     type Error;
     fn send_event(&self, event: &Event) -> Result<(), Self::Error>;
@@ -950,9 +950,9 @@ mod tests {
             Some(1_795_872_582_500)
         );
         assert_eq!(parse_rfc3339_ms("not-a-timestamp"), None);
-        assert!(service_matches("hermes-agent.service", "hermes-agent"));
-        assert!(service_matches("hermes-agent", "hermes-agent.service"));
-        assert!(service_matches("cowboy.service", "cowboy.service"));
-        assert!(!service_matches("cowboy.service", "hermes-agent"));
+        assert!(service_matches("billing-worker.service", "billing-worker"));
+        assert!(service_matches("billing-worker", "billing-worker.service"));
+        assert!(service_matches("gateway.service", "gateway.service"));
+        assert!(!service_matches("gateway.service", "billing-worker"));
     }
 }

@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# Build every PyPI release file into DIST:
+#   - clio-sdk wheel and sdist from python/ (pure Python, hatchling),
+#   - one clio-cli platform wheel per CLI archive in DIST.
+# Builds run offline with the pinned dev-shell build backends
+# (python -m build --no-isolation). CLIO_RELEASE_EXCLUDE_TARGETS="triple ..."
+# skips absent targets for local partial builds only.
+set -euo pipefail
+
+dist=${1:?usage: build-pypi-release-assets DIST_DIRECTORY}
+repo_root=$(git rev-parse --show-toplevel)
+cd "$repo_root"
+mkdir -p "$dist"
+dist=$(cd "$dist" && pwd -P)
+version=$(scripts/release-version)
+read -r -a excluded <<<"${CLIO_RELEASE_EXCLUDE_TARGETS:-}"
+# Stable timestamps inside wheels and sdists.
+export SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}
+
+work_dir=$(mktemp -d)
+trap 'rm -rf "$work_dir"' EXIT
+
+checksum() {
+  (cd "$dist" && sha256sum "$1" >"$1.sha256")
+}
+
+is_excluded() {
+  local target
+  for target in "${excluded[@]}"; do
+    [[ $target == "$1" ]] && return 0
+  done
+  return 1
+}
+
+# 1. clio-sdk: stage python/ with the repository LICENSE so both the wheel and
+#    the sdist carry it (hatchling picks up LICENSE* automatically).
+sdk=$work_dir/clio-sdk
+mkdir -p "$sdk"
+cp -R python/src "$sdk/src"
+find "$sdk/src" -name '__pycache__' -type d -prune -exec rm -rf {} +
+install -m 0644 python/pyproject.toml "$sdk/pyproject.toml"
+install -m 0644 python/README.md "$sdk/README.md"
+install -m 0644 LICENSE "$sdk/LICENSE"
+python3 -m build --no-isolation --wheel --sdist --outdir "$work_dir/sdk-dist" "$sdk"
+for name in "clio_sdk-$version-py3-none-any.whl" "clio_sdk-$version.tar.gz"; do
+  install -m 0644 "$work_dir/sdk-dist/$name" "$dist/$name"
+  checksum "$name"
+done
+[[ $(find "$work_dir/sdk-dist" -type f | wc -l) -eq 2 ]] || {
+  echo 'clio-sdk build produced unexpected files' >&2
+  exit 1
+}
+
+# 2. clio-cli platform wheels.
+for triple in x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple-darwin; do
+  archive=clio-$version-$triple.tar.gz
+  if [[ ! -f $dist/$archive ]]; then
+    if is_excluded "$triple"; then
+      printf 'skipping clio-cli wheel for excluded target %s\n' "$triple" >&2
+      continue
+    fi
+    printf 'missing CLI archive %s in %s\n' "$archive" "$dist" >&2
+    exit 1
+  fi
+  (cd "$dist" && sha256sum -c "$archive.sha256" >/dev/null)
+  platform=$(scripts/release-matrix target "$triple" wheel_platform)
+  stage=$work_dir/cli-$triple
+  mkdir -p "$stage/clio_cli/native" "$work_dir/extract-$triple"
+  install -m 0644 packaging/pypi/clio-cli/README.md "$stage/README.md"
+  install -m 0644 packaging/pypi/clio-cli/setup.py "$stage/setup.py"
+  install -m 0644 packaging/pypi/clio-cli/clio_cli/__init__.py "$stage/clio_cli/__init__.py"
+  install -m 0644 packaging/pypi/clio-cli/clio_cli/__main__.py "$stage/clio_cli/__main__.py"
+  install -m 0644 packaging/pypi/clio-cli/clio_cli/native/__init__.py \
+    "$stage/clio_cli/native/__init__.py"
+  install -m 0644 LICENSE "$stage/LICENSE"
+  sed "s/@VERSION@/$version/g" packaging/pypi/clio-cli/pyproject.toml.in >"$stage/pyproject.toml"
+  tar -xzf "$dist/$archive" -C "$work_dir/extract-$triple"
+  install -m 0755 "$work_dir/extract-$triple/clio-$version-$triple/clio" \
+    "$stage/clio_cli/native/clio"
+  CLIO_WHEEL_PLATFORM=$platform \
+    python3 -m build --no-isolation --wheel --outdir "$work_dir/cli-dist-$triple" "$stage"
+  wheel=clio_cli-$version-py3-none-$platform.whl
+  [[ -f $work_dir/cli-dist-$triple/$wheel ]] || {
+    printf 'expected wheel %s was not built\n' "$wheel" >&2
+    ls "$work_dir/cli-dist-$triple" >&2
+    exit 1
+  }
+  install -m 0644 "$work_dir/cli-dist-$triple/$wheel" "$dist/$wheel"
+  checksum "$wheel"
+done
+
+printf 'built PyPI release assets for Clio %s in %s\n' "$version" "$dist"

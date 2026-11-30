@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# The single local release transaction (run from a clean main checkout that
+# exactly matches origin/main, inside the pinned dev shell):
+#   1. render the release notes from CHANGELOG.md (fails early if missing);
+#   2. run every source gate (`just check`, `just release-tooling-check`);
+#   3. build the complete artifact set (Linux in Nix, macOS on the release Mac);
+#   4. run every acceptance test against those exact files and require the
+#      set to equal packaging/release-matrix.json;
+#   5. tag vX.Y.Z and go/vX.Y.Z on HEAD, push both tags, and create the GitHub
+#      Release with every artifact and checksum. Publishing the Release
+#      triggers the crates.io, npm, and PyPI workflows.
+set -euo pipefail
+
+repo_root=$(git rev-parse --show-toplevel)
+cd "$repo_root"
+version=$(scripts/release-version)
+tag="v${version}"
+go_tag="go/v${version}"
+head=$(git rev-parse HEAD)
+
+git diff --quiet
+git diff --cached --quiet
+[[ -z $(git ls-files --others --exclude-standard) ]] || {
+  echo 'the working tree has untracked files' >&2
+  exit 1
+}
+git fetch origin main
+test "$(git rev-list --left-right --count origin/main...HEAD)" = $'0\t0' || {
+  echo "HEAD must exactly match origin/main" >&2
+  exit 1
+}
+gh auth status >/dev/null
+
+if gh release view "$tag" >/dev/null 2>&1; then
+  echo "GitHub release $tag already exists" >&2
+  exit 1
+fi
+
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+mkdir "$stage/dist"
+repository_url=$(gh repo view --json url --jq .url)
+scripts/render-release-notes "$version" "$repository_url" >"$stage/release-notes.md"
+
+just check
+just release-tooling-check
+
+scripts/build-release-assets "$stage/dist"
+just release-verify "$stage/dist"
+scripts/release-matrix check "$version" "$stage/dist"
+
+for name in "$tag" "$go_tag"; do
+  if git rev-parse -q --verify "refs/tags/$name" >/dev/null; then
+    test "$(git rev-list -n 1 "$name")" = "$head" || {
+      echo "$name does not point to HEAD" >&2
+      exit 1
+    }
+  else
+    git tag -a "$name" -m "Clio $name" "$head"
+  fi
+  remote_tag=$(git ls-remote origin "refs/tags/$name^{}" | cut -f1)
+  if [[ -n $remote_tag ]]; then
+    test "$remote_tag" = "$head" || {
+      echo "origin/$name does not point to HEAD" >&2
+      exit 1
+    }
+  else
+    git push origin "refs/tags/$name"
+  fi
+done
+
+gh release create "$tag" "$stage/dist"/* \
+  --verify-tag \
+  --notes-file "$stage/release-notes.md" \
+  --title "Clio $tag"
+printf 'published GitHub Release %s; registry workflows start now\n' "$tag"

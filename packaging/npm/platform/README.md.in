@@ -1,0 +1,18 @@
+# @PACKAGE@
+
+The prebuilt `clio` executable for `@TRIPLE@`, released in lockstep with
+every other Clio package. Do not depend on this package directly: install
+[`@dravengarden/clio`](https://www.npmjs.com/package/@dravengarden/clio),
+whose launcher selects the matching platform package automatically.
+
+```bash
+npm install --global @dravengarden/clio
+clio --version
+```
+
+The binary is identical to the one in the `clio-@VERSION@-@TRIPLE@.tar.gz`
+archive attached to the
+[GitHub Release](https://github.com/dravengarden/clio/releases/tag/v@VERSION@).
+This package has no install lifecycle script.
+
+License: MIT.

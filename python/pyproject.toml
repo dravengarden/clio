@@ -10,8 +10,12 @@ readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
 authors = [{ name = "dravengarden" }]
+keywords = ["observability", "logging", "opentelemetry", "redaction", "events"]
 classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
   "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
   "Operating System :: POSIX",
   "Topic :: System :: Logging",
 ]
@@ -19,6 +23,8 @@ classifiers = [
 [project.urls]
 Homepage = "https://dravengarden.github.io/clio/"
 Source = "https://github.com/dravengarden/clio"
+Issues = "https://github.com/dravengarden/clio/issues"
+Releases = "https://github.com/dravengarden/clio/releases"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/clio_sdk"]

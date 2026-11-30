@@ -1,0 +1,107 @@
+name: Post-publish smoke tests
+run-name: smoke ${{ inputs.version || github.event.workflow_run.display_title }}
+
+on:
+  workflow_run:
+    workflows:
+      - Publish crates.io packages
+      - Publish npm packages
+      - Publish PyPI packages
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Released version without the leading v (for example 0.2.0)
+        required: true
+        type: string
+      ecosystems:
+        description: Space-separated subset of github npm pypi cargo go, or all
+        required: false
+        default: all
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    timeout-minutes: 30
+    steps:
+      - name: Select the version and ecosystems
+        id: select
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_ECOSYSTEMS: ${{ inputs.ecosystems }}
+          RUN_NAME: ${{ github.event.workflow_run.name }}
+          RUN_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          set -euo pipefail
+          if [[ $EVENT_NAME == workflow_dispatch ]]; then
+            version=$INPUT_VERSION
+            ecosystems=${INPUT_ECOSYSTEMS:-all}
+          else
+            # Release-triggered runs report the release tag as head_branch.
+            version=${RUN_HEAD_BRANCH#v}
+            case "$RUN_NAME" in
+              "Publish crates.io packages") ecosystems=cargo ;;
+              "Publish npm packages") ecosystems=npm ;;
+              "Publish PyPI packages") ecosystems=pypi ;;
+              *) echo "unexpected workflow: $RUN_NAME" >&2; exit 1 ;;
+            esac
+          fi
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+            echo "invalid version: $version" >&2
+            exit 1
+          }
+          printf 'version=%s\necosystems=%s\n' "$version" "$ecosystems" >>"$GITHUB_OUTPUT"
+
+      - name: Check out the release tag
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: v${{ steps.select.outputs.version }}
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: "0.11.21"
+          enable-cache: false
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$channel" --profile minimal
+          rustup default "$channel"
+
+      - name: Install clean packages by exact version and run them
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.select.outputs.version }}
+          ECOSYSTEMS: ${{ steps.select.outputs.ecosystems }}
+        run: |
+          set -euo pipefail
+          read -r -a selected <<<"$ECOSYSTEMS"
+          if [[ $RUNNER_OS == macOS ]]; then
+            # The release workflows run on Linux; macOS lacks sha256sum.
+            mkdir -p "$RUNNER_TEMP/bin"
+            printf '#!/bin/sh\nexec shasum -a 256 "$@"\n' >"$RUNNER_TEMP/bin/sha256sum"
+            chmod +x "$RUNNER_TEMP/bin/sha256sum"
+            export PATH="$RUNNER_TEMP/bin:$PATH"
+          fi
+          tests/smoke/post-publish.sh "$VERSION" "${selected[@]}"

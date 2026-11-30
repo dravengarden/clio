@@ -1,0 +1,30 @@
+{
+  "name": "@PACKAGE@",
+  "version": "@VERSION@",
+  "description": "Prebuilt clio CLI binary for @TRIPLE@ (installed through @dravengarden/clio)",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dravengarden/clio.git",
+    "directory": "packaging/npm/platform"
+  },
+  "homepage": "https://dravengarden.github.io/clio/",
+  "bugs": {
+    "url": "https://github.com/dravengarden/clio/issues"
+  },
+  "os": [
+    "@NPM_OS@"
+  ],
+  "cpu": [
+    "@NPM_CPU@"
+  ],
+  "files": [
+    "bin/clio",
+    "LICENSE",
+    "README.md"
+  ],
+  "preferUnplugged": true,
+  "publishConfig": {
+    "access": "public"
+  }
+}

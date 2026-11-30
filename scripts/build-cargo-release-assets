@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Package every publishable crate (`cargo package --workspace`) into DIST with
+# one SHA-256 file each. The publish-cargo workflow later re-runs the same
+# command at the release tag and refuses to publish unless every .crate is
+# byte-identical. Set CLIO_RELEASE_ALLOW_DIRTY=1 only for local test builds.
+set -euo pipefail
+
+dist=${1:?usage: build-cargo-release-assets DIST_DIRECTORY}
+repo_root=$(git rev-parse --show-toplevel)
+cd "$repo_root"
+mkdir -p "$dist"
+dist=$(cd "$dist" && pwd -P)
+version=$(scripts/release-version)
+
+work_dir=$(mktemp -d)
+trap 'rm -rf "$work_dir"' EXIT
+export CARGO_TARGET_DIR=$work_dir/target
+
+dirty=()
+if [[ ${CLIO_RELEASE_ALLOW_DIRTY:-} == 1 ]]; then
+  dirty=(--allow-dirty)
+fi
+(cd rust && cargo package --workspace --locked --no-verify "${dirty[@]}")
+
+mapfile -t crates < <(scripts/release-matrix list "$version" --kind crate)
+for crate in "${crates[@]}"; do
+  install -m 0644 "$CARGO_TARGET_DIR/package/$crate" "$dist/$crate"
+  (cd "$dist" && sha256sum "$crate" >"$crate.sha256")
+done
+packaged=$(find "$CARGO_TARGET_DIR/package" -maxdepth 1 -name '*.crate' | wc -l)
+[[ $packaged -eq ${#crates[@]} ]] || {
+  printf 'cargo packaged %s crates; the release matrix lists %s\n' \
+    "$packaged" "${#crates[@]}" >&2
+  exit 1
+}
+
+printf 'built crates.io release assets for Clio %s in %s\n' "$version" "$dist"

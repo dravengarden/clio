@@ -4,6 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+readme = "../../../packaging/cargo/clio-sources.md"
+keywords = ["logging", "journald", "victorialogs", "query", "observability"]
+categories = ["development-tools::debugging"]
 description = "Zero-SPOF multi-backend log query chain (LogFs, VictoriaLogs, journald, arbitrary CLI/SSH commands)"
 
 [dependencies]

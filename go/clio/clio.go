@@ -344,7 +344,7 @@ type EventTransport interface {
 	SendEvent(ctx context.Context, ev Event) error
 }
 
-// HTTPTransport posts event-v1 JSON to any HTTP webhook or Hermes ingress endpoint.
+// HTTPTransport posts event-v1 JSON to any HTTP webhook or event receiver.
 type HTTPTransport struct {
 	Endpoint    string
 	BearerToken string
