@@ -124,7 +124,8 @@ in bodies, attributes, definitions, and timestamps.
   owner has one. Rows read directly from an `otlp_file` source with both source
   timestamps zero have **no** effective time: they are excluded from
   time-windowed queries unless `--include-untimed` is given, and never feed
-  metric emission. Migrated v1 rows with `ts_ms = 0` have effective time 0;
+  metric emission. Legacy v1 rows read through the read-only mapping (§10.2)
+  with `ts_ms = 0` have effective time 0 (`--from 0 --to 0` returns them);
   they appear only in queries whose window includes 0 and never feed emission.
 - `--level` operates on `severity_number`; records with only
   `severity_text` match no level filter but remain queryable.
@@ -186,7 +187,11 @@ for `gauge`), `start_time_unix_nano`, `time_unix_nano`, `attributes`, `flags`,
 - Exemplars: `time_unix_nano`, `value` (int64 or double), optional
   `trace_id`/`span_id`, `filtered_attributes`; at most 1 per point by default
   (max 4), ≤ 1 KiB each. A `clio.evidence_ref` value is an `evidence-ref-v1`
-  object passed through the recursive sanitizer.
+  object passed through the recursive sanitizer; an evidence object whose
+  integers exceed int64 cannot be represented, so the exemplar is omitted and
+  counted (`exemplar_unrepresentable`) while the point is kept.
+- An interval frame with no rows still records the owner's commit time as its
+  receive bounds (storage §5.4), so age retention applies to it.
 
 ### 6.1 Intervals use OTLP boundaries
 
@@ -201,66 +206,88 @@ Fixtures cover observations exactly at both endpoints.
 
 ### 6.2 Exactly-once emission (`clio agg --emit-metrics`)
 
-- **Emitter identity** = (`emitter_id`, output `stream_uuid`, job definition
-  hash, `I`, source set). The job definition hash covers the query and
-  filter, grouping keys, aggregation operations, measured fields, metric
-  names and units, and every output-affecting limit; the source set lists the
-  stores/streams read. `stream_uuid` is a random id created with the emitter
-  stream, so two stores running the same job are different emitters and
-  their points are never added together. The emitter's stream is named
-  `metrics.<emitter_id>` and its manifest records the full identity in an
-  `emitter{…}` edit at creation (kept in every snapshot); reopening with a different identity is refused
-  (`emitter_identity_mismatch`) — a changed job needs a new `emitter_id`.
-- **Exhaustive sources only.** In v2.0, an emitter reads only `log_fs`
-  streams on a durable (non-volatile) filesystem, scans each configured
-  stream **completely** for the interval — no `--limit`, no `--top`, no
-  early exit, no fallback (every configured stream must be scanned), no
-  pruning by unauthenticated indexes — and requires every stream's coverage
-  to be `complete` with no truncation and no overlapping quarantined or
-  loss-acknowledged generation. Remote or capped sources cannot drive
-  emission.
-- **Interval-wide bounds during the scan:** ≤ `max_interval_points`
-  (default 100 000) output points, ≤ 256 definitions, and ≤
-  `max_interval_accumulator_bytes` (default 64 MiB). Exceeding a bound fails
-  the interval before any byte is written; it records `interval_failed{k,
-  reason}` and is reported `failed`, never receipted.
-- **One interval = one frame** (storage §4): the definitions it needs, its
-  points, then the commit line with `producer = emitter_id` and
-  `seq = interval_id`. Preflight guarantees the whole frame fits one
-  generation (the owner seals first if needed); a frame larger than
-  `max_frame_bytes` fails the interval (`interval_too_large`, counted) before
-  any byte is written. The interval is visible only once a storage frontier
-  covers its frame (storage §5.4), so it is never split or partially
-  visible; the emitter forces an immediate frontier tick after each interval.
-- **Receipts** are manifest edits `receipt{interval_id, generation, frame,
-  points}` recorded in the same frontier tick that makes the interval's frame
-  durable; an interval with no observations is receipted with `points: 0`
-  (committed-empty). On **every** start, owner recovery
-  (storage §8 step 8) first records receipts for committed interval frames
-  that lack one; only then does the emitter compute missing intervals.
-  Receipts within the lookback horizon (default 24 h) survive manifest
-  compaction **and retention of their generations**, so within the horizon
-  absence of a receipt proves the interval was never committed, and it is
-  retried (backfill). A receipt whose generation was quarantined reports that
-  interval as `lost`; one whose generation was pruned by retention reports
-  `expired`; neither is re-emitted.
-- The emitter processes every missing complete interval in the horizon,
-  oldest first. Complete means `(k+1)·I ≤ now − lateness` (default 2 m) and
-  the scan outcome for exactly that interval is `complete` and not truncated.
-- **Limitation:** records that arrive after an interval was committed are not
-  reflected and are not counted in v2.0 (no durable arrival cursor). This is
-  stated in the capability matrix.
-- Pipe replays of interval frames carry both identities (storage §4); the
-  owner checks the interval receipt as well as the producer sequence before
-  admitting a replay.
-- **SDK meters** are best-effort: they aggregate in memory and write each
-  closed interval as one frame — the Rust meter directly through the
-  embedded owner of its emitter stream, Go/Python/Node meters as one ingest
-  batch marked `metric_interval` (storage §9.2). The portable TypeScript entry
-  (Workers) has no meter; Workers report through events. An interval becomes
-  visible exactly when its frame commits.
-  Measurements of an interval not yet sent are lost on a crash; such loss
-  cannot be measured and is reported as `unknown` coverage for that emitter.
+**Identity.**
+
+- Emitter identity = (`emitter_id`, output `stream_uuid`, job definition
+  hash, `I`, input set). The job hash covers the query and filter, grouping
+  keys, aggregation operations, measured fields, metric names and units, and
+  every output-affecting limit. `stream_uuid` is a random id created with the
+  output stream and stored in its `stream{}` creation edit (storage §3.2), so
+  two stores running the same job are different emitters. The output stream
+  is `metrics.<emitter_id>`; its manifest stores the full identity in an
+  `emitter{…}` edit kept in every snapshot; reopening with a different
+  identity is refused (`stream_identity_mismatch`).
+- `I ≥ 10 s` and `horizon / I ≤ 8 640`, so receipt history is bounded.
+
+**Durable output, verified inputs.**
+
+- The output stream must be on a durable (non-volatile) filesystem; creating
+  or reopening an exactly-once emitter on a volatile one is refused.
+- The input set must resolve to **at least one** v2 log stream, each with a
+  verified manifest and frontier; legacy directories, remote sources, and
+  capped sources cannot be inputs. Each input stream is scanned completely
+  for the interval — no `--limit`, no `--top`, no early exit, no fallback, no
+  pruning except a whole-predicate proof from authenticated indexes (query
+  doc §2) — and each consumed sealed or committed generation is verified
+  against its manifest hash (verification is cached per immutable
+  generation).
+- Eligibility requires every input's coverage to be `complete`, untruncated,
+  and free of overlapping loss tombstones (storage §6.2), acknowledged or not.
+
+**When an interval is complete.** For each input, the emitter captures the
+published frontier (storage §10) at scan start and requires that frontier's
+**tick time** to be ≥ `(k+1)·I + lateness` (default lateness 2 m); idle
+streams advance their tick time through policy heartbeats (storage §5.4). The
+captured boundaries `(stream_uuid, manifest_seq, generation, end)` are stored
+in the receipt. A record that becomes durable after its stream's captured
+boundary is **late** by definition and not reflected in the committed
+interval; v2.0 does not count late records.
+
+**Bounds during accumulation.** The scan enforces the frame limits it will
+need: ≤ `max_interval_points` (default 9 000, below the 10 000-line frame
+limit after definitions and the commit line), ≤ 256 definitions, encoded size
+≤ `max_frame_bytes`, and accumulator memory ≤ 64 MiB. Exceeding a bound fails
+the interval before any byte is written and records
+`interval_failed{k, reason, terminal: true}`; terminal failures are reported
+and never retried automatically.
+
+**One interval = one frame** (storage §4): the definitions it needs, its
+points, then the commit line with
+`"interval":{"emitter":"<emitter_id>","interval_id":k}` (and the pipe's
+`transport` object when sent through ingest). Every point's `emitter`,
+`interval_id`, `start_time_unix_nano`, and `time_unix_nano` must match the
+commit line; the owner rejects the frame otherwise. The emitter forces a
+frontier tick after each interval; the interval is visible only once the
+frontier covers it.
+
+**Receipts.**
+
+- The frontier edit that covers an interval frame carries the full receipt
+  `{interval_id, generation, frame, points, inputs}` (`points` = physical
+  point rows, including no-recorded-value points); a committed interval with
+  no rows has `points: 0`.
+- Receipts are kept as compact run-length ranges with per-interval detail
+  only where needed, survive compaction, quarantine, and retention of their
+  generations, and are pruned only beyond the horizon.
+- The manifest also keeps `receipts_intact_from` — the lowest interval id from
+  which receipt history is provably complete. It is set at creation and
+  raised (never lowered) by `clio repair`: after a repair, intervals below it
+  are reported `unknown` and never backfilled.
+- On every start, recovery (storage §8) completes receipts from frontier
+  edits before the emitter computes work. Within
+  `[receipts_intact_from, horizon]`, absence of a receipt and of a terminal
+  failure proves the interval was never committed, so it is (re)tried.
+- A receipt whose generation was quarantined reports `lost`; one whose
+  generation was pruned reports `expired`; neither is re-emitted.
+
+**SDK meters** are best-effort: they aggregate in memory and write each closed
+interval as one frame with the same envelope — the Rust meter through the
+embedded owner of its emitter stream, Go/Python/Node meters as one ingest
+batch marked `metric_interval` (storage §9.2). The portable TypeScript entry
+(Workers) has no meter. Measurements not yet written are lost on a crash and
+reported as `unknown` coverage for that emitter. Pipe replays of interval
+frames are checked against both the producer sequence and the interval
+receipt.
 
 ### 6.3 Merge
 
@@ -275,9 +302,16 @@ Series identity = (`emitter`, `name`, `unit`, `type`, `temporality`,
   aggregated the same observations. `clio metrics --combine-emitters a,b`
   adds them only when the caller asserts disjointness, and only over windows
   aligned to every emitter's interval width.
-- **Window alignment:** a `clio metrics` window includes only intervals fully
-  inside it; if the window bisects an interval of any emitter read, that
+- **Window selection:** `clio metrics` takes exact nanosecond boundaries
+  `--after <ns> --through <ns>` (meaning `(after, through]`) or an
+  interval-id range `--intervals k1..k2`; millisecond `--from/--to` remain for
+  convenience. A window includes only intervals fully inside it; a bisected
   interval is excluded and the outcome is `partial` (`unaligned_window`).
+- **Reconciliation:** every closed interval in the window is reconciled
+  against the emitter's receipts and failures and reported per interval as
+  `committed` (including committed-zero), `missing`, `failed`, `lost`,
+  `expired`, or `unknown`. Any status other than `committed` makes the
+  outcome `partial` (exit 3), so a rollup never silently bridges a gap.
 - Only `sum` and `exp_histogram` are ever added; points flagged
   no-recorded-value are skipped for every type.
 - `exp_histogram` merge: before allocating, compute the combined index span
@@ -303,19 +337,26 @@ series selection and counted.
 
 For quantile `q` of a non-empty histogram, take rank `r = max(1, ⌈q·count⌉)`
 (`q = 0` returns `min` when present) and the bucket containing it (negative
-buckets, zero bucket, positive buckets in value order). A non-zero bucket
-`(lo, hi]` with `hi = lo·base` returns the harmonic midpoint computed as
-`lo · (2·base / (1 + base))` (sign-adjusted), which cannot overflow when `lo`
-and `hi` are finite; its relative error is at most `(base−1)/(base+1)`,
-`base = 2^(2^−scale)`. Bucket bounds and the estimate are computed in log space (`log2`
-of the bucket index scaled by `2^−scale`) and converted once; when the
-rounded estimate falls outside the normal binary64 range, the output reports
-the **actual** relative error of the rounded estimate for that bucket
-instead of the nominal bound. The zero bucket returns
-0 with absolute error ≤ `zero_threshold`. Results are clamped to `[min, max]`
-when present. An empty histogram returns no quantiles. Output reports
-`scale`, the bound, and `zero_threshold`; tests cover extreme exponents and
-subnormals against an independent computation.
+buckets, zero bucket, positive buckets in value order).
+
+- With `d = 2^−scale`, positive bucket index `i` (any integer, including
+  negative indices for values below 1) covers `(2^(i·d), 2^((i+1)·d)]`. The
+  estimate is the harmonic midpoint, computed in log space as
+  `log2(estimate) = i·d + 1 − log2(1 + 2^−d)`, then converted once with
+  `exp2`; negative buckets mirror this with the sign restored. Nothing
+  overflows for any representable bucket.
+- **Reported bound:** the returned binary64 value `e` is compared with the
+  bucket's attainable endpoints (`lo` exclusive, `hi` inclusive, each
+  rounded **outward**), and the output reports
+  `max((e − lo)/lo, (hi − e)/hi)` computed with outward rounding — a bound
+  that holds for every observation the bucket can contain, including after
+  rounding and outside the normal range. The nominal `(base−1)/(base+1)` is
+  shown only as documentation.
+- The zero bucket returns 0 with absolute error ≤ `zero_threshold`. Results
+  are clamped to `[min, max]` when present. An empty histogram returns no
+  quantiles. Tests cover scale 0 bucket `(1,2]`, negative indices, extreme
+  exponents, and subnormals against an independent computation, and the
+  benchmark uses the same reported bound.
 
 ## 7. Traces in v2.0
 

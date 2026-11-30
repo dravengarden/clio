@@ -49,7 +49,12 @@ decimal := "-"? digit+ "." digit+ exponent? | "-"? digit+ exponent
 - **Missing vs. null:** a missing key makes every comparison false and
   `exists` false; a present `null` satisfies only `= null` and `exists`.
 - **Numbers:** every numeric literal — integer or decimal — is parsed as an
-  **exact rational** (a decimal literal is never rounded to binary64).
+  **exact rational** (a decimal literal is never rounded to binary64),
+  represented as a bounded significand (≤ 40 decimal digits) and a decimal
+  exponent (|e| ≤ 400); longer literals are a parse error. Comparisons use the
+  significand/exponent form (and a double's exact binary expansion) without
+  materializing powers of ten, so work is bounded. The OTLP decoder applies the
+  same representation and limits to integer tokens before its range check.
   Stored int64, `bigint`, and finite double values are also exact rationals,
   so every comparison, in either operand order, is exact: `9007199254740993`
   ≠ `9007199254740992.0`, and stored `9007199254740992` ≠ literal
@@ -63,13 +68,20 @@ decimal := "-"? digit+ "." digit+ exponent? | "-"? digit+ exponent
 
 ## 2. Performance without dropping matches
 
-- **Segment pruning** by sidecar: effective-time range, severity ranges,
-  definitions, event names.
+- **Segment pruning** by authenticated sidecar indexes (effective-time range,
+  severity ranges, definitions, event names) skips a segment only when the
+  **entire** predicate is provably false for it: each index answers
+  true/false/unknown per atomic predicate, and the expression is evaluated in
+  three-valued logic; an omitted index yields unknown. A property test
+  compares indexed and full scans for disjunction, negation, and service-name
+  normalization.
 - **Byte prefilter.** Applied only to **canonical v2 data rows** (never to
   legacy sources, whose ids and spellings are normalized after parsing).
-  Control lines — definitions and commit lines, recognized by their leading
-  `{"clio_def"` / `{"clio_commit"` bytes — are always parsed, so frame counts
-  and definitions stay correct. Eligible literals are string operands of `=`
+  Control lines are written canonically — compact JSON with `clio_def` or
+  `clio_commit` as the **first** key (enforced by the writer and rejected
+  otherwise by the reader) — and any line containing the bytes `"clio_def"`
+  or `"clio_commit"` is always parsed, so frame counts and definitions stay
+  correct. Eligible literals are string operands of `=`
   or `--contains` on `body`, `attributes…`, or `event_name`, reachable from
   the root through `and` nodes only (never under `not`, `or`, `!=`, `!~`);
   `trace_id`/`span_id` literals are lowercased first, matching the stored
@@ -95,11 +107,16 @@ decimal := "-"? digit+ "." digit+ exponent? | "-"? digit+ exponent
 - Group by `attributes…`, `resource…`, `scope.name`, `severity`,
   `event_name`, optional time buckets; numeric summary = count, sum, min,
   max, and an exponential histogram (data model §6.5).
-- **Bounded memory** for interactive use: `--max-groups` (default 10 000) and
-  `--max-key-bytes` (default 1 KiB); excess measurements go to one
-  `__overflow__` group and the outcome reports `truncated.groups`.
-  `--exact` keeps exact percentiles up to a sample cap (default 1 M) and
-  reports `truncated.samples`. Emitting jobs use metric overflow instead
+- **Bounded memory** for interactive use: `--max-groups` (default 10 000),
+  `--max-key-bytes` (default 1 KiB), and a **query-wide** accumulator budget
+  (default 512 MiB, shared across groups and worker threads); excess
+  measurements go to one `__overflow__` group and the outcome reports
+  `truncated.groups`. `--exact` keeps exact percentiles up to a sample cap
+  that is **query-wide** (default 1 M values total) and reports
+  `truncated.samples`.
+- **Bounded output:** the serialized result — rows **and** the `resources`
+  dictionary — is capped by `max_bytes` (default 256 KiB); rows that would
+  exceed it are omitted and `truncated.bytes` is set. Emitting jobs use metric overflow instead
   (data model §6.4) and never apply `--max-groups`.
 - `--emit-metrics` follows data model §6.2: it disables `--limit`, `--top`,
   early exit, and fallback, scans every configured stream completely, and
@@ -152,11 +169,14 @@ ScanOutcome {
 - Built-in sources implement `query_v2`:
   - `log_fs`: `complete` when the storage reader proves it (storage §10);
   - VictoriaLogs, journald, command: `complete` **only** if the adapter
-    paginates through the whole requested window and observes exhaustion;
-    a server-side limit, an input cap applied before local filtering, or
-    skipped malformed rows yields `partial` (`backend_capped`,
-    `malformed_rows_skipped`). In v2.0 these adapters report `unverified`
-    whenever exhaustion is not proven.
+    paginates through the whole requested window, observes exhaustion,
+    **and** has evidence that the backend retains the window (journald: the
+    earliest retained entry of the matched journal files precedes the window
+    start; VictoriaLogs: the configured retention covers it); otherwise
+    `unverified`. A server-side limit, an input cap applied before local
+    filtering, or skipped malformed rows yields `partial` (`backend_capped`,
+    `malformed_rows_skipped`). Legacy adapters are `unverified` regardless of
+    their truncation flag.
 
 ### 4.3 Combining sources
 
@@ -237,8 +257,13 @@ owner (storage §9 for the pipe variant).
 - Each distinct definition content becomes a definition; records are stored
   unchanged otherwise. `received_unix_nano` is set by the owner; `origin` is
   never accepted.
-- Output `{accepted, rejected{reason}, unknown_fields}`; exit 3 if anything
-  was rejected.
+- Output `{durable, failed, uncertain, rejected{reason}, unknown_fields}`:
+  `durable` records are covered by a frontier; `failed` records hit a write
+  failure (`ENOSPC`, …) before their frame committed; `uncertain` records
+  were written when a fatal sync error stopped the owner. The command
+  finishes a final frontier tick before reporting. Exit 0 only when every
+  input record is `durable`; 3 when some are rejected or failed; 1 when any
+  are uncertain (the owner stopped).
 
 A read-only `otlp_file` source kind lets `clio query` read Collector
 file-exporter output directly (`sources-v2`; `sources-v1` files remain
@@ -247,10 +272,14 @@ untimed (data model §4). Its coverage is `complete` only when every line in
 the file was decoded and no record inside a decoded line was skipped.
 
 **Layout detection for `log_fs`.** A `log_fs` source (including unchanged
-`sources-v1` files and `--dir`) detects the layout read-only: a directory with
-`CURRENT` is a v2 stream; a directory with `active.jsonl` or `seg-*` and no
-`CURRENT` is a legacy v1 directory read through the legacy reader (storage
-§11); a directory with both is reported `failed` (`ambiguous_layout`).
+`sources-v1` files and `--dir`) detects the layout read-only by **distinct
+name formats**: v2 artifacts are `CURRENT`, `PUBLISHED`, `MANIFEST-<20
+digits>`, and `{active,sealed,seg}-<20 digits>.*`; v1 artifacts are
+`active.jsonl`, `.rotating-*`, and `seg-<min>-<max>-<seq>.jsonl.zst` with
+v1 sidecars. Only v2 artifacts with a valid `CURRENT` ⇒ v2 stream; v2
+artifacts without a valid manifest pointer ⇒ **damaged v2** (`failed`,
+`manifest_missing`), never legacy; only v1 artifacts ⇒ legacy reader
+(storage §11); both kinds ⇒ `failed` (`ambiguous_layout`).
 `log_fs_legacy` forces the legacy reader. Tests cover an unchanged v1 config
 and `--dir` against a legacy directory.
 

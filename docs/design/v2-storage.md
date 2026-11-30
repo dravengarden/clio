@@ -127,8 +127,8 @@ recovering it. Reads work on any POSIX kernel (component walk, `openat`).
   with coverage `unverified`. If the manifest it names was removed by
   compaction, readers re-read `PUBLISHED`.
 - **Stream identity** is the first edit of the first manifest and every
-  snapshot: `stream{signal, created_at, store_dev, store_ino, stream_dev,
-  stream_ino}` and, for metric emitter streams, `emitter{emitter_id,
+  snapshot: `stream{stream_uuid, signal, created_at, store_dev, store_ino,
+  stream_dev, stream_ino}` (`stream_uuid` is 128 random bits) and, for metric emitter streams, `emitter{emitter_id,
   job_hash, interval_ns, sources}`. An owner opening the stream with a
   different signal or emitter identity refuses (`stream_identity_mismatch`).
 - **Tail rule.** On open, if the file ends inside a record (fewer bytes than
@@ -165,12 +165,16 @@ allocated ──publish──▶ active ──seal──▶ sealed ──commit�
 ```
 
 Edits: `alloc{n}`, `publish{n}`, `abandon{n}`,
-`frontier{n, end, prefix_blake3, records, received_min, received_max,
-eff_min, eff_max, producers:{id: seq}, intervals:[…]}`,
+`frontier{n, end, prefix_blake3, records, tick_time, received_min,
+received_max, eff_min, eff_max, producers:{id: seq}, receipts:[{interval_id,
+frame, points, inputs}]}`, `heartbeat{tick_time}`,
 `seal{n, valid_len, lines, records, blake3, received_min, received_max}`,
 `commit{n, payload_len, payload_blake3, meta_blake3, eff_min, eff_max}`,
 `release{n}`, `quarantine{n, reason, received_max | unknown, eff_bounds |
-unknown}`, `prune{n}`, `receipt{interval_id}`, `policy{…}`, `ack_loss{n}`.
+unknown}`, `prune{n}`, `interval_failed{k, reason, terminal}`, `policy{…}`,
+`ack_loss{n}`, `producer_abandon{id, through}`, `repair{receipts_intact_from}`.
+Receipts live inside `frontier` edits and are carried into snapshots as
+compact ranges (data model §6.2).
 
 ## 4. Frames
 
@@ -227,8 +231,9 @@ interleave.
 
 ### 5.4 Frontier ticks
 
-Every `frontier_interval` (default 1 s), when frames were appended, and
-immediately for a frame whose client requires durability:
+Every `frontier_interval` (default 1 s) when frames were appended, and
+immediately for a frame whose client requires durability or that holds a
+metric interval:
 
 1. `fdatasync` the active file (failure is fatal);
 2. append and `fdatasync` a `frontier` edit with the new end offset, the
@@ -236,8 +241,15 @@ immediately for a frame whose client requires durability:
    committed record count, receive and effective ranges, the highest
    committed `seq` per producer within the prefix, and the interval ids
    committed within it;
-3. only then publish the new boundary to readers and send `durable` replies
-   for the covered frames, and record `receipt` edits for covered intervals.
+3. only then update `PUBLISHED` (3.2) and send `durable` replies for the
+   covered frames. Receipts are part of the frontier edit itself. Frames
+   with no rows get the tick time as their receive bounds.
+
+When no frames were appended, the owner writes a `heartbeat{tick_time}` edit
+every `heartbeat_interval` (default 60 s) and on clean shutdown, so idle
+streams keep advancing their tick time (used by emitter completeness and by
+trace policy coverage); recovery closes a policy session at its last
+`frontier` or `heartbeat` tick.
 
 Readers therefore see data with at most `frontier_interval` delay, and a
 frame that failed is never visible.
@@ -368,10 +380,11 @@ Run by a new owner before accepting frames.
    6.1 step 5; for committed generations whose sealed file is gone, record
    `release` after verifying the payload.
 7. Finish unlinks of pruned generations.
-8. Record `receipt` edits for committed intervals within frontiers that lack
-   one, and rebuild the producer table from frontier edits.
-9. Close the previous policy session at its last frontier tick and record the
-   downtime as `unknown` (data model §7).
+8. For interval frames recovered past the last frontier (step 4), the new
+   frontier edit carries their receipts; rebuild the producer table from
+   frontier edits.
+9. Close the previous policy session at its last `frontier`/`heartbeat` tick
+   and record the downtime as `unknown` (data model §7).
 
 ## 9. `clio ingest` (pipe owner)
 
