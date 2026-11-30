@@ -1,6 +1,7 @@
 # Clio v2 data model
 
-Status: **Draft, revision 3** (after data/query review rounds 1–2). Part of the
+Status: **Draft, revision 4** (after data/query reviews; aligned with storage
+revision 7). Part of the
 [v2 design](v2-overview.md).
 
 ## 1. Upstream baseline
@@ -32,10 +33,12 @@ OTLP wire fixtures from an independent implementation.
   - unknown fields inside a `LogRecord`, `ScopeLogs`, or `ResourceLogs`
     message are ignored (ProtoJSON rules) and counted in
     `ingest_unknown_fields`; the item is stored;
-  - unknown fields inside `Resource` or `InstrumentationScope` are treated
-    the same way (ignored, counted); definition identity is computed over the
-    known fields only, which is documented. `--strict-import` instead rejects
-    such groups;
+  - unknown fields inside `Resource`, `InstrumentationScope`, `KeyValue`,
+    `EntityRef`, and the request envelope are treated the same way (ignored,
+    counted); definition identity is computed over the known fields only,
+    which is documented. An `AnyValue` with an **unknown arm** cannot be
+    represented and makes its item malformed (rejected, counted).
+    `--strict-import` instead rejects any item containing unknown fields;
   - malformed items (duplicate key in any key-value list, wrong-length or
     all-zero id, out-of-range integer, conflicting `oneof` arms, a value above
     a hard size cap) are rejected whole and counted in
@@ -74,6 +77,12 @@ ambiguous. It applies to bodies and every attribute map at every depth.
   Go `json.Decoder.UseNumber`; Python `int`; TypeScript per §3.1). Integer
   vs. double is decided by the literal's text.
 - `jq` is a convenience viewer, not a conforming reader.
+- **Canonical encoding** (used for every hash and every definition
+  comparison): RFC 8785 (JCS) key ordering and string escaping, with Clio's
+  number rules — integers as minimal decimal literals; finite doubles as the
+  shortest round-trip form that contains `.` or an exponent (`1.0`, not
+  `1e0`); wrappers as `{"@t":…,"v":…}`. All SDKs produce identical bytes for
+  the shared fixtures.
 
 ### 3.1 TypeScript
 
@@ -212,7 +221,9 @@ interval can **never be counted twice**, because every (re)computation of an
 interval **replaces** it.
 
 - **Emitter identity** = (`emitter_id`, output `stream_uuid`, job definition
-  hash, `I`). The job hash covers the query and filter, grouping keys,
+  hash, `I`, input set). The input set is the sorted, de-duplicated list of
+  resolved input `stream_uuid`s (aliases collapse; a recreated stream has a
+  new uuid and therefore changes the identity). The job hash covers the query and filter, grouping keys,
   aggregation operations, measured fields, metric names and units, and every
   output-affecting limit. The output stream (`metrics.<emitter_id>`) stores
   the identity in its `stream` row; reopening with a different identity is
@@ -235,13 +246,22 @@ interval **replaces** it.
 - **Bounds:** ≤ `max_interval_points` (default 100 000) points and ≤ 64 MiB of
   accumulator memory per interval; exceeding either records the interval as
   `failed` (with reason) instead of writing points.
+- **Validation on write:** within an interval, series keys are unique; a
+  histogram's `count` equals `zero_count` plus all bucket counts; `sum`/`min`
+  /`max` are consistent with emptiness; values are int64 or finite doubles of
+  one type per series. Invalid sets are rejected.
+- **Drop counters:** each `metric_intervals` row records
+  `dropped_attributes`, `overflow_points`, and `exemplars_omitted`; span
+  summaries carry `dropped_attributes_count`.
 - Metric intervals are pruned by age (`retain`) in one transaction per
   interval; they are not compacted into segment files.
 - **SDK meters** are best-effort: they aggregate in memory and write each
   closed interval through the same replace operation — the Rust meter via the
   embedded owner, Go/Python/Node meters via an ingest batch marked
-  `metric_interval`. A meter's emitter id includes its `service.instance.id`,
-  so processes never overwrite each other. The portable TypeScript entry
+  `metric_interval`. A meter's emitter id includes its `service.instance.id`
+  and a per-process **session id**, so processes and restarts never overwrite
+  each other; an interval interrupted by a crash is simply missing for that
+  session (reported `missing`), never marked complete by a successor. The portable TypeScript entry
   (Workers) has no meter. Measurements not yet written are lost on a crash.
 
 ### 6.3 Merge
@@ -265,6 +285,10 @@ Series identity = (`emitter`, `name`, `unit`, `type`, `temporality`,
   `complete` (including intervals with zero points), `partial`, `failed`, or
   `missing` from its `metric_intervals` row; anything but `complete` makes the
   outcome `partial` (exit 3), so a rollup never silently bridges a gap.
+- **Overflow-safe rollups:** integer sums accumulate in 128-bit integers and
+  are reported exactly (as a decimal string when beyond int64); histogram
+  counts accumulate in u128; a series mixing int and double points is
+  reported as double with `precision_loss: true`.
 - Only `sum` and `exp_histogram` are ever added; points flagged
   no-recorded-value are skipped for every type.
 - `exp_histogram` merge: before allocating, compute the combined index span
@@ -305,6 +329,9 @@ buckets, zero bucket, positive buckets in value order).
   that holds for every observation the bucket can contain, including after
   rounding and outside the normal range. The nominal `(base−1)/(base+1)` is
   shown only as documentation.
+- If the outward-rounded lower edge is 0 or the upper edge is infinite (the
+  extreme subnormal and maximum-finite buckets), the bound for that bucket is
+  reported as `null` (unbounded) rather than computed.
 - The zero bucket returns 0 with absolute error ≤ `zero_threshold`. Results
   are clamped to `[min, max]` when present. An empty histogram returns no
   quantiles. Tests cover scale 0 bucket `(1,2]`, negative indices, extreme
@@ -346,7 +373,7 @@ buckets, zero bucket, positive buckets in value order).
 
 | event-v1 | OTel Event |
 |---|---|
-| `created_at` | `time_unix_nano`, parsed by a checked RFC 3339 parser that keeps all nine fractional digits and applies the offset; a date before the epoch or beyond `u64` nanoseconds makes the projection fail (`unrepresentable_time`, counted) while the event itself is still delivered |
+| `created_at` | `time_unix_nano`, parsed by a checked RFC 3339 parser that keeps all nine fractional digits and applies the offset; a date at or before the epoch (0 means "unknown" in OTel) or beyond `u64` nanoseconds makes the projection fail (`unrepresentable_time`, counted) while the event itself is still delivered |
 | `source` | resource `service.name` |
 | `machine` | resource `host.name` |
 | `severity` | `severity_number` (1/5/9/13/17/21) and `severity_text` = original |
@@ -403,7 +430,7 @@ keep their exact results:
 
 | v1 | v2 |
 |---|---|
-| `ts_ms` | `time_unix_nano = received_unix_nano = ts_ms × 10^6` (checked; overflow ⇒ row skipped and counted, coverage `partial`) |
+| `ts_ms` | `time_unix_nano = received_unix_nano = ts_ms × 10^6`; the original value is kept as `legacy.ts_ms`. If the multiplication overflows, the row is kept with **no** effective time: it is returned by queries without a time bound, filtered by `legacy.ts_ms` for millisecond bounds, and never used for metrics |
 | `level` | `severity_number` 1/5/9/13/17/21; `severity_text` = original |
 | `service` | resource `service.name` |
 | `msg` | `body` |
@@ -411,6 +438,12 @@ keep their exact results:
 | `id`, `code`, `trace_id` | `legacy.id`, `legacy.code`, `legacy.trace_id`, verbatim; additionally `trace_id` is set if the v1 value is 32 hex and non-zero |
 | any other top-level property | `legacy.extra.<name>`, verbatim (typed) |
 
+Legacy filters run on the **original v1 values** (kept alongside the mapped
+row), so `--where` compares exactly the text v1 compared, even for integers
+beyond int64 or objects containing `@t`. Lossless mapping of extra top-level
+properties requires the raw-row adapter method (query doc §4.2); the default
+compatibility method sees only v1's typed `Record` and documents that extras
+and absent-vs-null distinctions are lost.
 Legacy query semantics on legacy rows (query doc §1): `--code` and
 `--service` read the v1 namespaces (`legacy.code`, resource `service.name`),
 and `--where key=value` reads exactly the original field map

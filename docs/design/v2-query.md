@@ -1,6 +1,7 @@
 # Clio v2 query, aggregation, and ingest
 
-Status: **Draft, revision 3** (after data/query review rounds 1–2). Part of the
+Status: **Draft, revision 4** (after data/query reviews; aligned with storage
+revision 7). Part of the
 [v2 design](v2-overview.md).
 
 ## 1. Filters
@@ -38,7 +39,8 @@ path    := "body" | "severity" | "event_name" | "trace_id" | "span_id"
          | "attributes" key | "resource" key | "scope.name"
 key     := "." ident ("." ident)*  |  "[" string "]"
 ident   := [A-Za-z_][A-Za-z0-9_-]*
-literal := string | integer | decimal | "true" | "false" | "null"
+literal := string | integer | decimal | f64 | "true" | "false" | "null"
+f64     := "f64(" (decimal | integer) ")" | "f64x(" 16 hex digits ")"
 string  := '"' (any char except '"' and '\' | '\' escape)* '"'   (JSON escapes)
 integer := "-"? digit+                     (exact, i128 range)
 decimal := "-"? digit+ "." digit+ exponent? | "-"? digit+ exponent
@@ -53,14 +55,16 @@ decimal := "-"? digit+ "." digit+ exponent? | "-"? digit+ exponent
   represented as a bounded significand (≤ 40 decimal digits) and a decimal
   exponent (|e| ≤ 400); longer literals are a parse error. Comparisons use the
   significand/exponent form (and a double's exact binary expansion) without
-  materializing powers of ten, so work is bounded. The OTLP decoder applies the
-  same representation and limits to integer tokens before its range check.
+  materializing powers of ten, so work is bounded. These are **filter syntax**
+  limits only; the OTLP decoder (§6) has its own rule.
   Stored int64, `bigint`, and finite double values are also exact rationals,
   so every comparison, in either operand order, is exact: `9007199254740993`
   ≠ `9007199254740992.0`, and stored `9007199254740992` ≠ literal
   `9007199254740993.0`. Non-finite stored doubles compare unequal to every
   literal and satisfy no ordering predicate.
   Strings compare only with strings, booleans only with booleans.
+  `f64(0.1)` denotes the binary64 value nearest to 0.1 (so it equals a stored
+  `0.1`), and `f64x(3FB999999999999A)` a binary64 bit pattern.
 - `severity` compares as an integer (`severity_number`).
 - Regexes use the `regex` crate (linear time). Expressions ≤ 4 KiB, ≤ 64
   predicates, compiled regex size capped.
@@ -132,8 +136,12 @@ CLI's `aggregate_dir` — returns one shared outcome with an operation-specific
 payload:
 
 ```text
-QueryResultV2 { rows: [QueryRow], resources: {key -> definition}, outcome }
-AggResultV2   { groups: [Group], resources, outcome }
+Result = tagged by `operation`:
+  "query"   { rows: [QueryRow], resources, collection, deduplicated, outcome }
+  "agg"     { groups: [Group], resources, collection, outcome }
+  "metrics" { series: [Series], intervals: [IntervalStatusRange], outcome }
+IntervalStatusRange = { from_interval, to_interval, emitter, status }
+                      # contiguous equal statuses are one range
 QueryRow      = record-v2 fields, with `received_unix_nano` optional
                 (absent for rows read from read-only sources such as
                 otlp_file) and `res` rewritten to a query-local key
@@ -145,7 +153,7 @@ ScanOutcome {
             malformed_rows_skipped | corrupt_sidecar | unaligned_window |
             source_error | ...],
   limit_reached: bool,                 # user --limit hit
-  truncated: { bytes, groups, samples },
+  truncated: { bytes, groups, samples, legacy_cap },
   sources_tried: [ {name, kind, status: used|failed|bypassed|skipped,
                     coverage, reasons, rows, truncated} ],
   streams: [ {stream, stream_uuid, data_version} ],   # snapshot per stream
@@ -162,16 +170,17 @@ ScanOutcome {
   contains), calls `query`, maps rows through data model §10.2, then applies
   the **full** v2 predicate (including `--filter`, resource predicates, and
   exact bounds) to the mapped rows, so no false matches are returned. The v1
-  truncation flag becomes reason `legacy_capped` (cause unknown) with
-  coverage `unverified`.
+  truncation flag becomes `truncated.legacy_cap = true` (cause unknown),
+  which — like every truncation — makes the coverage `partial`. Adapters that
+  promise lossless legacy mapping override the raw-row method
+  `LogSource::query_raw_v1`, which returns the original JSON rows.
 - Built-in sources implement `query_v2`:
   - `log_fs`: `complete` when the storage reader proves it (storage §8);
   - VictoriaLogs, journald, command: `complete` **only** if the adapter
-    paginates through the whole requested window, observes exhaustion,
-    **and** has evidence that the backend retains the window (journald: the
-    earliest retained entry of the matched journal files precedes the window
-    start; VictoriaLogs: the configured retention covers it); otherwise
-    `unverified`. A server-side limit, an input cap applied before local
+    paginates through the whole requested window and observes exhaustion is
+    still only `unverified` in v2.0: neither backend offers a reliable proof
+    that it retained every record of a past window (retention settings can
+    change; journal files can be missing in the middle). A server-side limit, an input cap applied before local
     filtering, or skipped malformed rows yields `partial` (`backend_capped`,
     `malformed_rows_skipped`). Legacy adapters are `unverified` regardless of
     their truncation flag.
@@ -182,7 +191,8 @@ A source result is **good** if its coverage is `complete` and nothing is
 truncated (a user `limit_reached` alone is still good).
 
 - **Fallback mode** (priority order): the first good result is used and
-  later sources are `skipped`. If none is good, the result is the best one by
+  later sources are `skipped`. An `unverified` result with **zero rows** never
+  stops the chain; the next source is tried. If none is good, the result is the best one by
   (coverage `complete` > `partial` > `unverified` > `failed`, then fewer
   truncations, then priority); rows of other attempts are never mixed in;
   the final outcome takes that result's coverage, and any truncation makes it
@@ -194,6 +204,7 @@ truncated (a user `limit_reached` alone is still good).
 | all good | `complete` |
 | at least one `failed` and at least one usable | `partial` (`source_error`) |
 | all `failed` | `failed` |
+| no sources configured | `failed` (`no_sources`), empty `sources_tried` |
 | otherwise | worst of `partial`/`unverified`; any truncation ⇒ `partial` |
 
 Reasons are unioned; `backend_capped` (a known server limit) and
@@ -208,8 +219,9 @@ Reasons are unioned; `backend_capped` (a known server limit) and
 | `failed` | 1 |
 | usage error | 2 |
 
-JSON output carries `"clio_output": 2`, `rows`, `resources`, `collection`
-(trace policy coverage, data model §7), and the outcome. Consumers in other
+JSON output is the tagged result with `"clio_output": 2`. Interval statuses
+are run-length encoded and count toward `max_bytes`; when they would exceed
+it, the output is paginated (`next_interval`) instead of truncated. Consumers in other
 repositories (agent skills, scripts) are updated in the same release; no v1
 output shim before 1.0.
 
@@ -244,9 +256,12 @@ owner (storage §9 for the pipe variant).
   `resourceLogs: []` or `{}` is a valid empty request.
 - **ProtoJSON numbers.** For 64-bit integer fields and `intValue`, accept
   any numeric token or numeric string whose **mathematical value is an
-  integer** — `"12"`, `12`, `1e2`, `"1e2"`, `1.0`, `"1.0"` — checking
-  integrality and the destination range exactly on the token (never via a
-  binary double); `1.5` is rejected. Fixtures cover each form. `null` means unset. Enums
+  integer** — `"12"`, `12`, `1e2`, `"1e2"`, `1.0`, `"1.0"`, `0e401` — by
+  normalizing the token first (strip leading zeros, cancel trailing
+  fractional zeros against the exponent; any zero significand is 0) and then
+  checking integrality and range on the normalized significand/exponent
+  without expansion (an exponent that would exceed 20 decimal digits of
+  magnitude is out of range); `1.5` is rejected. Fixtures cover each form. `null` means unset. Enums
   are integers (names rejected). `bytes` accept standard and URL-safe base64
   with or without padding. A `oneof` with two arms set is malformed.
 - lowerCamelCase wire names; typed `AnyValue` arms map to data model §3;
@@ -260,8 +275,21 @@ owner (storage §9 for the pipe variant).
   (`persistence` is `durable` or `volatile`); `failed` records were in
   transactions rolled back by `SQLITE_FULL`; `unknown` records were pending
   when a fatal I/O error stopped the owner. The command commits all pending
-  frames before reporting. Exit 0 only when every input record is committed;
-  3 when some are rejected or failed; 1 when any are unknown.
+  frames before reporting. Records are submitted strictly in input order,
+  so the output also reports `committed_through` — the input position (file,
+  line, record index) up to which every record is committed — and
+  `clio ingest --resume-after <position>` continues from there without
+  duplicating committed rows. `--require-durable` refuses a volatile stream
+  before reading input. Exit 0 only when every input record is committed (and
+  durable, if required); 3 when some are rejected or failed; 1 when any are
+  unknown.
+
+**Composite sources.** `sources-v2` adds an entry kind
+`{"kind":"composite","name":…,"mode":"fanout","members":[…]}` that behaves as
+**one** source inside the outer chain (its outcome follows the fan-out table
+over its members). The v1→v2 cutover uses a composite of the legacy
+directory and the new stream, placed where the old source was, so a
+replica elsewhere in the fallback chain is unaffected.
 
 A read-only `otlp_file` source kind lets `clio query` read Collector
 file-exporter output directly (`sources-v2`; `sources-v1` files remain
@@ -298,7 +326,10 @@ corpus committed; a private real corpus may run locally only):
 - **Gates vs. v1:** total bytes ≤ +5%; write+compress throughput ≥ −10%;
   query p50/p99 latency ≤ +10%; agg throughput ≥ −10%; agg peak memory bounded
   by `--max-groups`; catalogue memory ≤ 64 bytes per generation.
-- **v2-only targets:** metric interval commit p99 ≤ 50 ms measured until the
-  receipt is durable; histogram quantile error within the bound.
+- **Write amplification:** bytes written to the filesystem (database, WAL,
+  checkpoints, segments) per input byte must be ≤ 2.5 (v1 is ≈ 1.1), measured
+  with `/proc/self/io` `write_bytes` over the whole run.
+- **v2-only targets:** metric interval replace p99 ≤ 50 ms; histogram
+  quantile error within the reported bound.
 - If the byte gate fails, a short-key profile of the same fields is measured
   as the fallback.
