@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#fbfaf6">
+    <meta name="description" content="Clio is a low-cost, OpenTelemetry-native logs and metrics core: an embedded plain-file store, zero-SPOF multi-source queries, idempotent metrics, and SDKs for Rust, Go, TypeScript, and Python.">
+    <link rel="icon" href="assets/clio-mark.svg" type="image/svg+xml">
+    <link rel="icon" href="assets/favicon.png" type="image/png" sizes="64x64">
+    <link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
+    <link rel="stylesheet" href="styles.css">
+    <title>Clio — keep the record, not the bill</title>
+  </head>
+  <body>
+    <a class="skip-link" href="#main-content">Skip to content</a>
+
+    <header class="site-header">
+      <div class="container nav-shell">
+        <a class="brand" href="./" aria-label="Clio home">
+          <img class="brand-mark" src="assets/clio-mark.svg" alt="">
+          <span class="brand-name">Clio</span>
+        </a>
+        <button class="menu-toggle" type="button" data-menu-toggle aria-expanded="false" aria-controls="site-nav" aria-label="Open navigation">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16" stroke-linecap="round" /></svg>
+        </button>
+        <nav class="nav-links" id="site-nav" data-site-nav aria-label="Primary navigation">
+          <a href="#quick-start">Quick start</a>
+          <a href="#cli">CLI</a>
+          <a href="#tiers">Cost tiers</a>
+          <a href="#sources">Sources</a>
+          <a href="#docs">Docs</a>
+          <a class="nav-github" href="https://github.com/dravengarden/clio">GitHub <span aria-hidden="true">↗</span></a>
+        </nav>
+      </div>
+    </header>
+
+    <main id="main-content">
+      <section class="hero">
+        <div class="container hero-grid">
+          <div class="hero-content">
+            <span class="eyebrow">OpenTelemetry-native logs &amp; metrics</span>
+            <h1>Keep the record.<br><em>Not the bill.</em></h1>
+            <p class="hero-lead">Clio keeps diagnostic logs on the machine that produced them, in plain NDJSON and zstd files. One binary queries them alongside journald and VictoriaLogs, turns them into metrics, and ingests OTLP logs. Only small aggregates and alerts leave the host.</p>
+            <div class="hero-actions">
+              <a class="button button-primary" href="#quick-start">Get started <span aria-hidden="true">→</span></a>
+              <a class="button button-quiet" href="https://github.com/dravengarden/clio/blob/main/docs/architecture.md">Read the architecture</a>
+            </div>
+            <ul class="hero-facts" aria-label="Product facts">
+              <li>One static binary</li>
+              <li>No daemon, no database</li>
+              <li><code>log</code> p99 ≈ 1.3 µs</li>
+              <li>Linux &amp; macOS</li>
+            </ul>
+          </div>
+          <div class="hero-mark">
+            <div class="mark-frame">
+              <img src="assets/clio-mark.svg" alt="The Clio mark: lines of a record on a dark tile, with a gold cursor on the newest line">
+            </div>
+            <p><strong>Clio is the muse of history.</strong> The lines are your records; the gold dot is the newest one.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="section quick-start" id="quick-start">
+        <div class="container">
+          <div class="section-heading">
+            <div><span class="section-kicker">Quick start</span><h2>From install to first query.</h2></div>
+            <p>The CLI and every SDK share one version. SDKs other than Rust send records through <code>clio ingest</code>.</p>
+          </div>
+          <div class="tabs" data-tabs>
+            <div class="tab-list" role="tablist" aria-label="Ecosystem">
+              <button role="tab" id="tab-cli" aria-controls="panel-cli" aria-selected="true">CLI</button>
+              <button role="tab" id="tab-rust" aria-controls="panel-rust" aria-selected="false">Rust</button>
+              <button role="tab" id="tab-go" aria-controls="panel-go" aria-selected="false">Go</button>
+              <button role="tab" id="tab-ts" aria-controls="panel-ts" aria-selected="false">TypeScript</button>
+              <button role="tab" id="tab-py" aria-controls="panel-py" aria-selected="false">Python</button>
+            </div>
+            <div class="code-card" role="tabpanel" id="panel-cli" aria-labelledby="tab-cli">
+              <div class="code-card-head"><span>terminal</span><button class="copy-button" type="button" data-copy="#code-cli">Copy</button></div>
+              <pre id="code-cli"><code><span class="c"># install (pick one)</span>
+cargo install clio-cli --locked
+npm install --global @dravengarden/clio
+uv tool install clio-logs
+
+<span class="c"># import OTel Collector file-exporter output, then ask questions</span>
+clio ingest --stream ./logs/api --format otlp-json logs.otlp.jsonl
+clio query  --dir ./logs/api --from 1h --level warning
+clio query  --dir ./logs/api --filter 'resource.deployment.environment.name = prod and attributes.latency_ms > 100'
+clio agg    --dir ./logs/api --group-by service,http.route --metric-field latency_ms --from 1h</code></pre>
+            </div>
+            <div class="code-card" role="tabpanel" id="panel-rust" aria-labelledby="tab-rust" hidden>
+              <div class="code-card-head"><span>cargo add clio-core clio-fs</span><button class="copy-button" type="button" data-copy="#code-rust">Copy</button></div>
+              <pre id="code-rust"><code><span class="c">// The process owns the stream; log() never blocks and never does I/O.</span>
+let writer = AsyncLogWriter::open("/var/lib/myapp/logs", None, &amp;WriterOptions::default())?;
+let log = writer.handle();
+let api = Arc::new(Definition::service("api"));
+let accepted = log.log_v2(&amp;rec, Some(&amp;api)); <span class="c">// false: dropped and counted</span>
+drop(writer); <span class="c">// appends everything queued, then releases ownership</span></code></pre>
+            </div>
+            <div class="code-card" role="tabpanel" id="panel-go" aria-labelledby="tab-go" hidden>
+              <div class="code-card-head"><span>go get github.com/dravengarden/clio/go</span><button class="copy-button" type="button" data-copy="#code-go">Copy</button></div>
+              <pre id="code-go"><code>c, err := clio.StartIngest(clio.IngestOptions{Stream: "/var/lib/myapp/logs"})
+if err != nil { return err }
+defer c.Close(context.Background())
+api := clio.ServiceDefinition("api", map[string]any{"host.name": "node-1"})
+c.Log(api, clio.NewRecord(clio.SeverityError, "upstream timeout", map[string]any{"http.route": "/v1"}))</code></pre>
+            </div>
+            <div class="code-card" role="tabpanel" id="panel-ts" aria-labelledby="tab-ts" hidden>
+              <div class="code-card-head"><span>npm install @dravengarden/clio-core</span><button class="copy-button" type="button" data-copy="#code-ts">Copy</button></div>
+              <pre id="code-ts"><code>import { newRecord, serviceDefinition } from "@dravengarden/clio-core";
+import { IngestClient } from "@dravengarden/clio-core/node";
+
+const client = new IngestClient({ stream: "/var/lib/myapp/logs" });
+client.log(serviceDefinition("api"), newRecord("error", "upstream timeout", { "http.route": "/v1" }));
+await client.close();</code></pre>
+            </div>
+            <div class="code-card" role="tabpanel" id="panel-py" aria-labelledby="tab-py" hidden>
+              <div class="code-card-head"><span>pip install clio-sdk</span><button class="copy-button" type="button" data-copy="#code-py">Copy</button></div>
+              <pre id="code-py"><code>from clio_sdk import IngestClient, new_record, service_definition
+
+with IngestClient(stream="/var/lib/myapp/logs") as client:
+    client.log(service_definition("api"), new_record("error", "upstream timeout", {"http.route": "/v1"}))</code></pre>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section section-tint" id="cli">
+        <div class="container">
+          <div class="section-heading">
+            <div><span class="section-kicker">CLI</span><h2>Answers that say how complete they are.</h2></div>
+            <p>Every query reports which sources answered and its coverage. Scripts branch on the exit code.</p>
+          </div>
+          <div class="showcase">
+            <div class="code-card dark">
+              <div class="code-card-head"><span>clio query --sources sources.json --level error --from 30m --json</span></div>
+              <pre><code>{
+  <span class="k">"clio_output"</span>: 2,
+  <span class="k">"coverage"</span>: <span class="s">"complete"</span>,
+  <span class="k">"reasons"</span>: [<span class="s">"source `victoria` failed: connection refused"</span>],
+  <span class="k">"truncated"</span>: false,
+  <span class="k">"sources_tried"</span>: [
+    { <span class="k">"name"</span>: <span class="s">"victoria"</span>, <span class="k">"status"</span>: <span class="s">"error"</span> },
+    { <span class="k">"name"</span>: <span class="s">"disk"</span>, <span class="k">"status"</span>: <span class="s">"ok"</span>, <span class="k">"records"</span>: 3 }
+  ],
+  <span class="k">"records"</span>: [ … ]
+}</code></pre>
+            </div>
+            <ul class="outcome-list">
+              <li><span class="pill ok">0</span><div><strong>complete</strong><p>Nothing is known to be missing — even when a fallback answered after the primary failed.</p></div></li>
+              <li><span class="pill warn">3</span><div><strong>unverified</strong><p>Remote sources (journald, VictoriaLogs, commands) cannot prove completeness.</p></div></li>
+              <li><span class="pill warn">3</span><div><strong>partial</strong><p>Unreadable files, retention, or a backend row cap removed some input.</p></div></li>
+              <li><span class="pill bad">1</span><div><strong>unavailable</strong><p>No source answered.</p></div></li>
+            </ul>
+          </div>
+          <div class="command-grid">
+            <div><code>clio query</code><p>Store, NDJSON/OTLP files, journald, VictoriaLogs, or a command. Boolean <code>--filter</code> over body, severity, attributes, resource, and scope.</p></div>
+            <div><code>clio agg</code><p>Group by any field and time bucket; count, errors, p50/p95/p99 from an exponential histogram.</p></div>
+            <div><code>clio agg --emit-metrics</code><p>OTel delta intervals written by atomic replace — recomputing never double counts.</p></div>
+            <div><code>clio metrics</code><p>Adds intervals up and names every missing, partial, or stale one.</p></div>
+            <div><code>clio ingest</code><p>OTLP/JSON logs or Clio NDJSON from files or stdin; the pipe the Go, Node, and Python SDKs use.</p></div>
+            <div><code>clio maintain · tail · stats</code><p>Rotation, compression, and retention by age and size; newest records; store health.</p></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="tiers">
+        <div class="container">
+          <div class="section-heading">
+            <div><span class="section-kicker">Cost tiers</span><h2>Raw logs stay home. Signals travel.</h2></div>
+            <p>Each tier is smaller than the one before it, so the expensive part never leaves the machine.</p>
+          </div>
+          <div class="tier-grid">
+            <article class="tier"><span class="tier-tag">L0</span><h3>Raw logs</h3><p>Local stream directories, queried on demand. Plain files, rotated, compressed, and expired by age and size.</p></article>
+            <article class="tier"><span class="tier-tag">L1</span><h3>Metrics</h3><p>Low-cardinality metric intervals computed locally; small enough to upload as bounded aggregates.</p></article>
+            <article class="tier"><span class="tier-tag">L2</span><h3>State changes</h3><p>Compact <code>event-v1</code> (≤ 4 KiB) with an <code>evidence_ref</code> pointing back to L0.</p></article>
+            <article class="tier tier-accent"><span class="tier-tag">L3</span><h3>Critical faults</h3><p>Events routed to an alert path, deduplicated per episode and capped per window.</p></article>
+          </div>
+        </div>
+      </section>
+
+      <section class="section section-tint" id="sources">
+        <div class="container">
+          <div class="section-heading">
+            <div><span class="section-kicker">Zero single point of failure</span><h2>When one source is down, ask the next.</h2></div>
+            <p>Fallback uses the first complete answer, else the first non-empty one. Fan-out merges every source and reports the weakest coverage.</p>
+          </div>
+          <div class="source-flow" aria-label="Source fallback diagram">
+            <div class="source-node"><small>question</small><strong>clio query</strong><span>filters · window · limit</span></div>
+            <div class="source-arrow" aria-hidden="true">→</div>
+            <div class="source-stack">
+              <div class="source-node remote"><small>1 · remote</small><strong>VictoriaLogs</strong><span>unverified</span></div>
+              <div class="source-node remote"><small>2 · local</small><strong>journald</strong><span>unverified</span></div>
+              <div class="source-node local"><small>3 · local</small><strong>Clio store</strong><span>can prove complete</span></div>
+            </div>
+            <div class="source-arrow" aria-hidden="true">→</div>
+            <div class="source-node answer"><small>answer</small><strong>records + coverage</strong><span>reasons · sources_tried · exit code</span></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="capabilities">
+        <div class="container">
+          <div class="section-heading">
+            <div><span class="section-kicker">Capabilities</span><h2>What 0.2.0 does — and does not.</h2></div>
+            <p>Logs need very-high-probability reliability, not absolute reliability. Clio never slows the application to prevent rare loss.</p>
+          </div>
+          <div class="table-wrap">
+            <table class="matrix">
+              <thead><tr><th scope="col">Capability</th><th scope="col">Rust</th><th scope="col">Go</th><th scope="col">TypeScript</th><th scope="col">Python</th><th scope="col">CLI</th></tr></thead>
+              <tbody>
+                <tr><th scope="row"><code>record-v2</code> logs</th><td>embedded owner</td><td>ingest client</td><td>ingest client (Node)</td><td>ingest client</td><td><code>ingest</code></td></tr>
+                <tr><th scope="row">Query &amp; filters</th><td><code>clio-sources</code></td><td>via CLI</td><td>via CLI</td><td>via CLI</td><td>✓</td></tr>
+                <tr><th scope="row">Metric intervals</th><td><code>clio-fs</code></td><td>—</td><td>—</td><td>—</td><td><code>agg --emit-metrics</code>, <code>metrics</code></td></tr>
+                <tr><th scope="row">OTLP/JSON logs import</th><td><code>clio-otlp</code></td><td>—</td><td>—</td><td>—</td><td>✓</td></tr>
+                <tr><th scope="row"><code>event-v1</code>, redaction, budgets</th><td>✓</td><td>✓</td><td>✓ (Workers too)</td><td>✓</td><td><code>emit</code>, <code>validate</code></td></tr>
+                <tr><th scope="row">Traces</th><td colspan="5" class="muted">Not in 0.2.0 — logs keep <code>trace_id</code>/<code>span_id</code>; span summaries are on the <a href="https://github.com/dravengarden/clio/blob/main/ROADMAP.md">roadmap</a>.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section class="section docs-section section-tint" id="docs">
+        <div class="container">
+          <div class="section-heading">
+            <div><span class="section-kicker">Documentation</span><h2>Go deeper when you need to.</h2></div>
+          </div>
+          <div class="docs-grid">
+            <a class="doc-card" href="https://github.com/dravengarden/clio/blob/main/docs/install.md"><span class="card-index">01</span><h3>Install</h3><p>Packages, archives, checksums, and upgrades.</p><span class="card-arrow">Open →</span></a>
+            <a class="doc-card" href="https://github.com/dravengarden/clio/blob/main/docs/query-language.md"><span class="card-index">02</span><h3>Query language</h3><p>Filters, sources, coverage, and exit codes.</p><span class="card-arrow">Open →</span></a>
+            <a class="doc-card" href="https://github.com/dravengarden/clio/blob/main/docs/architecture.md"><span class="card-index">03</span><h3>Architecture</h3><p>Components, write and read paths, failure behaviour.</p><span class="card-arrow">Open →</span></a>
+            <a class="doc-card" href="https://github.com/dravengarden/clio/blob/main/docs/storage.md"><span class="card-index">04</span><h3>Storage</h3><p>Plain-file layout, recovery, retention, metric intervals.</p><span class="card-arrow">Open →</span></a>
+            <a class="doc-card" href="https://github.com/dravengarden/clio/blob/main/docs/otel-mapping.md"><span class="card-index">05</span><h3>OTel mapping</h3><p><code>record-v2</code> and metric points versus OpenTelemetry.</p><span class="card-arrow">Open →</span></a>
+            <a class="doc-card" href="https://github.com/dravengarden/clio/blob/main/docs/product-contract.md"><span class="card-index">06</span><h3>Product contract</h3><p>Guarantees and non-guarantees, in plain terms.</p><span class="card-arrow">Open →</span></a>
+            <a class="doc-card" href="https://github.com/dravengarden/clio/blob/main/docs/runbook.md"><span class="card-index">07</span><h3>Runbook</h3><p>Operating a stream: retention, full disk, cutover.</p><span class="card-arrow">Open →</span></a>
+            <a class="doc-card" href="https://github.com/dravengarden/clio/tree/main/contracts"><span class="card-index">08</span><h3>Schemas</h3><p>JSON Schemas for events, verdicts, records, and sources.</p><span class="card-arrow">Open →</span></a>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="container footer-inner">
+        <a class="footer-brand" href="./"><img src="assets/clio-mark.svg" alt="">Clio</a>
+        <span class="footer-copy">Low-cost, OpenTelemetry-native logs and metrics. MIT.</span>
+        <nav class="footer-links" aria-label="Footer navigation"><a href="https://github.com/dravengarden/clio/blob/main/ROADMAP.md">Roadmap</a><a href="https://github.com/dravengarden/clio/blob/main/CHANGELOG.md">Changelog</a><a href="https://github.com/dravengarden/clio">GitHub</a><a href="https://github.com/dravengarden/clio/blob/main/SECURITY.md">Security</a></nav>
+      </div>
+    </footer>
+    <script src="app.js" defer></script>
+  </body>
+</html>
