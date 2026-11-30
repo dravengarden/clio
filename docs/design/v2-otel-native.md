@@ -1,7 +1,7 @@
 # Clio v2: OTel-native, local-first observability core
 
-Status: **Draft, revision 2** (revised after design review round 1; see
-Appendix B). Nothing here is implemented yet.
+Status: **Draft, revision 3** (revised after design review rounds 1 and 2;
+see Appendices B and C). Nothing here is implemented yet.
 
 This document defines the next Clio contract generation and the work needed to
 make Clio a first-class public project: an OpenTelemetry-native data model with
@@ -85,14 +85,21 @@ not reimplement the query engine.
 
 - **Clio-originated data** (SDK writers, `clio agg`) is always representable.
 - **Imported OTLP data** is stored faithfully for every field listed in the
-  section 2 table and in 4.6/4.7, including resource and scope schema URLs,
-  attributes, and dropped counts. Inputs Clio does not support (for example
-  OTLP Summary points, unknown future fields) are **rejected with a counted
-  reason** (`clio.ingest.rejected{signal,reason}`) and partial-success
-  responses (section 7.3), never coerced.
-- Policy truncation (attribute, event, link limits) is applied before storage
-  and recorded in the corresponding `dropped_*_count` field, exactly as OTel
-  SDK limits do.
+  section 2 table and in 4.5–4.7, including resource and scope schema URLs,
+  attributes, metric metadata, exemplars, and dropped counts.
+- Two distinct input failure classes, never mixed:
+  - **Unknown fields** inside an otherwise valid message are ignored, as
+    proto3 JSON parsing requires, and counted in
+    `clio.ingest.unknown_fields{signal}`. The item is stored.
+  - **Unsupported or malformed items** (an OTLP Summary point, a duplicate
+    attribute key, an invalid id, a value outside a hard cap) are rejected
+    whole, counted in `clio.ingest.rejected{signal,reason}`, and reported
+    through OTLP partial success (7.3). They are never coerced or truncated.
+- Policy limits on **Clio-originated** data (attribute, event, link limits)
+  are applied before storage and recorded in the corresponding
+  `dropped_*_count` field, as OTel SDK limits do. Imported data that exceeds a
+  hard cap is rejected, not truncated, because OTLP offers no dropped counter
+  for every capped field (for example exemplars).
 
 ### 4.2 Typed JSON values
 
@@ -132,26 +139,39 @@ Decision on open question 1: timestamps and all other 64-bit integers stay
 JSON integer literals. Rationale: decimal strings would make every typed
 64-bit field ambiguous with real strings inside attributes (requiring the
 wrapper anyway), slow every Rust/Go/Python reader, and still leave nested
-integers unsolved. Instead the TS SDK ships `parseLine()` — a small structural
-JSON tokenizer (no regex extraction, no `JSON.parse` on untrusted numeric
-text) that returns integers outside `Number.MIN_SAFE_INTEGER..MAX_SAFE_INTEGER`
-as `bigint`, distinguishes int from double by literal form, and range-checks
-against int64/uint64. Writers serialize `bigint` and integer fields by string
-concatenation. Conformance fixtures include `2^53−1`, `2^53`, `2^53+1`,
-`2^63−1`, `−2^63`, and `2^64−1` (where unsigned).
+integers unsolved.
+
+The TS SDK therefore exposes two representations:
+
+- **Typed** (`ClioValue`): `{int: bigint} | {double: number} | {string} |
+  {bool} | {bytes: Uint8Array} | {array: ClioValue[]} | {kvlist:
+  [string, ClioValue][]} | null`. `parseLine(text, {typed: true})` uses a
+  structural JSON tokenizer (no regex extraction, no `JSON.parse` on numeric
+  text) and returns this form; `encodeLine()` accepts it and reproduces the
+  input byte-for-byte for canonical lines, including `1` vs `1.0` and `-0.0`.
+- **Plain** (default for convenience): JavaScript values, with integers
+  outside the safe range returned as `bigint`. Plain mode does not preserve
+  int-vs-double for small values and is documented as lossy for re-encoding.
+
+Writers accept `bigint` for any integer field and **throw** when given a
+`number` that is not a safe integer for an integer field, so precision can
+never be lost silently before encoding. Conformance fixtures include
+`2^53−1`, `2^53`, `2^53+1`, `2^63−1`, `−2^63`, `2^64−1` (unsigned fields),
+and parse → modify → encode round trips for `1`, `1.0`, and `-0.0`.
 
 ### 4.4 `record-v2`: a flattened OTel LogRecord
 
 ```json
-{"time_unix_nano":1796028773002000000,"severity_number":17,"severity_text":"ERROR","body":"upstream timeout","attributes":{"http.request.method":"GET","retry.count":3,"backoff.ratio":1.5},"trace_id":"5b8efff798038103d269b633813fc60c","span_id":"eee19b7ec3c1b174","flags":1,"res":2}
+{"time_unix_nano":1796028773002000000,"observed_time_unix_nano":1796028773002104000,"received_unix_nano":1796028773002104000,"severity_number":17,"severity_text":"ERROR","body":"upstream timeout","attributes":{"http.request.method":"GET","retry.count":3,"backoff.ratio":1.5},"trace_id":"5b8efff798038103d269b633813fc60c","span_id":"eee19b7ec3c1b174","flags":1,"res":2}
 ```
 
 | Field | Required | Notes |
 |---|---|---|
-| `time_unix_nano` | no | Event time; omitted when unknown (OTLP 0). |
-| `observed_time_unix_nano` | yes | Set by the writer if the source did not provide it. Written even when equal to `time_unix_nano`; never elided. |
+| `time_unix_nano` | no | Source event time; omitted when unknown (OTLP 0). Never invented. |
+| `observed_time_unix_nano` | no | Source observed time; omitted when the source did not provide it. Never invented, never elided when provided. |
+| `received_unix_nano` | **yes** | Clio extension: when this writer received the record. Local only; never exported. |
 | `severity_number` | no | 0–24; omitted when unspecified. |
-| `severity_text` | no | Stored verbatim whenever the source provided it; never derived or elided. |
+| `severity_text` | no | Stored verbatim whenever the source provided it. |
 | `body` | no | Typed value (4.2). |
 | `attributes` | no | Typed values; flat dotted keys. |
 | `dropped_attributes_count` | no | |
@@ -160,12 +180,16 @@ concatenation. Conformance fixtures include `2^53−1`, `2^53`, `2^53+1`,
 | `event_name` | no | Non-empty when present. |
 | `res` | no | File-local definition id (4.5); absent means "no resource/scope". |
 
-- **Effective timestamp** (used for indexing, ordering, pruning, retention)
-  = `time_unix_nano` if present and non-zero, else `observed_time_unix_nano`.
-  Because `observed_time_unix_nano` is mandatory locally, no record is ever
-  indexed at epoch zero.
-- Clio's own `--level` filters and display operate on `severity_number`;
-  records with only `severity_text` match no level filter but remain queryable.
+- **Effective timestamp** (indexing, ordering, pruning, retention) = the
+  first non-zero of `time_unix_nano`, `observed_time_unix_nano`,
+  `received_unix_nano`. Because `received_unix_nano` is mandatory and set by
+  the writer, a v2 record is never indexed at epoch zero. (Legacy v1 records
+  with `ts_ms = 0` keep effective time 0 and are retained until their
+  segment ages out by its sidecar maximum.)
+- OTLP export emits `time_unix_nano` and `observed_time_unix_nano` exactly as
+  stored (0 when absent), so imported timestamps round-trip unchanged.
+- `--level` filters and display operate on `severity_number`; records with
+  only `severity_text` match no level filter but remain queryable.
 - Unknown top-level keys: rejected by validators, ignored by readers.
 
 ### 4.5 Resource and scope definitions (file-local)
@@ -175,12 +199,15 @@ Each active file has exactly one owning writer (section 5), so a per-file
 counter is collision-free and cheaper than hashing.
 
 ```json
-{"clio_def":"res","id":2,"resource":{"attributes":{"service.name":"api","host.name":"node-1"},"dropped_attributes_count":0,"schema_url":"https://opentelemetry.io/schemas/1.30.0"},"scope":{"name":"api.http","version":"1.4.0","attributes":{},"dropped_attributes_count":0,"schema_url":""}}
+{"clio_def":"res","id":2,"resource":{"attributes":{"service.name":"api","host.name":"node-1"},"dropped_attributes_count":0},"resource_schema_url":"https://opentelemetry.io/schemas/1.30.0","scope":{"name":"api.http","version":"1.4.0","attributes":{},"dropped_attributes_count":0},"scope_schema_url":""}
 ```
 
-- A definition preserves resource attributes, scope name/version/attributes,
-  both dropped counts, and **both** schema URLs. `resource` or `scope` may be
-  absent, which is distinct from present-but-empty.
+- `resource` and `scope` are the OTLP submessages and may each be **absent**,
+  which is distinct from present-but-empty. `resource_schema_url` and
+  `scope_schema_url` are stored **beside** them, independent of submessage
+  presence, because OTLP carries them on the enclosing `ResourceLogs` /
+  `ScopeLogs` (and their metrics/traces equivalents). Fixtures cover a URL
+  with an absent submessage in both positions.
 - Ids start at 1 per file and are never reused within that file. A writer
   emits a definition before the first record that references it. Readers
   reject a file region whose record references an undefined id (counted as
@@ -192,7 +219,7 @@ counter is collision-free and cheaper than hashing.
   always set it; imported data without it is stored as-is and matches
   `--service` filters only via an explicit `--service ''`.
 - Query, tail, and export output resolve `res`: JSON output carries a
-  `resources` dictionary keyed by `<file-generation>:<id>`, and every returned
+  `resources` dictionary keyed by `<generation>:<id>`, and every returned
   record references that key, so extracted records remain self-describing.
 
 Trade-off kept: `rg <service> active-*.jsonl` no longer finds records by
@@ -203,17 +230,18 @@ service; the CLI is the supported resource filter.
 One line per data point. Two profiles share one schema:
 
 - **Clio-generated** points (SDK instruments, `clio agg --emit-metrics`) are
-  always `sum` (delta, with `is_monotonic`), `gauge`, or `exp_histogram`
-  (delta).
-- **Imported** points additionally allow `sum` with cumulative temporality and
-  explicit-bucket `histogram` (delta or cumulative). OTLP **Summary** is
-  rejected with a counted reason.
+  always `sum` (delta), `gauge`, or `exp_histogram` (delta), and are written
+  only as committed interval batches (4.6.2).
+- **Imported** points additionally allow `sum` with cumulative temporality,
+  explicit-bucket `histogram`, and `exp_histogram` with either temporality.
+  OTLP **Summary** is rejected with a counted reason.
 
-Common fields: `name`, `description`, `unit`, `type`, `temporality`
-(`delta`/`cumulative`; absent for `gauge`), `start_time_unix_nano`
-(absent for gauge if the source omitted it), `time_unix_nano`, `attributes`,
-`flags` (bit 0 = no recorded value), `res`, `exemplars`, plus a writer-owned
-`emitter` and `interval_id` (4.6.2).
+Common fields: `name`, `description`, `unit`, `metadata` (the OTLP
+`Metric.metadata` key-values, typed), `type`, `temporality`
+(`delta`/`cumulative`; absent for `gauge`), `start_time_unix_nano` (absent if
+the source omitted it), `time_unix_nano`, `attributes`, `flags` (bit 0 = no
+recorded value), `res`, `exemplars`, `received_unix_nano`, and for
+Clio-generated points only `emitter` and `interval_id`.
 
 | `type` | Fields |
 |---|---|
@@ -225,60 +253,104 @@ Common fields: `name`, `description`, `unit`, `type`, `temporality`
 `?` fields are omitted when absent; absent is distinct from `0`.
 
 Exemplars: `time_unix_nano`, `value` (typed), optional `trace_id`/`span_id`,
-`filtered_attributes`. At most `max_exemplars_per_point` (default 1, cap 4),
-each at most 1 KiB encoded; a `clio.evidence_ref` attribute holds an
-`evidence-ref-v1` object passed through the event sanitizer.
+`filtered_attributes`. Clio-generated points keep at most
+`max_exemplars_per_point` (default 1, max 4), each ≤ 1 KiB encoded; a
+`clio.evidence_ref` attribute holds an `evidence-ref-v1` object passed
+through the event sanitizer. Imported points keep every exemplar up to a hard
+cap of 64 per point and 16 KiB encoded; a point above the cap is rejected
+whole (4.1).
 
-#### 4.6.1 Merge semantics
+#### 4.6.1 Merge and conversion semantics
 
-- **Series identity** = (`name`, `unit`, `type`, `temporality`, resolved
-  resource, scope, `attributes`).
-- Delta `sum`: add values of non-overlapping intervals of the same series.
-- Delta `exp_histogram`: downscale both to the smaller scale, align offsets,
-  require equal `zero_threshold` (else keep separate and report
-  `incompatible`), add counts; `sum` adds only if both present; `min`/`max`
-  combine only if both present.
-- Cumulative inputs: converted to deltas at query time per series by
-  differencing consecutive points; a changed `start_time_unix_nano` or a
-  decrease marks a reset and starts a new run.
-- `gauge`: never added. Window queries return `last` by default, or
+**Series identity** = (`name`, `unit`, `type`, `temporality`, `is_monotonic`
+for sums, resolved resource and scope including schema URLs, `attributes`).
+Imported points are never deduplicated: two valid observations of one series
+in the same window are both kept. OTLP intervals are start-exclusive,
+end-inclusive `(start, time]`; Clio preserves imported timestamps exactly.
+
+- **Delta `sum`:** add values of points whose intervals do not overlap.
+  Overlapping delta intervals of one series are reported as `overlap` and
+  summed only with `--allow-overlap`.
+- **Delta `exp_histogram`:** compute the combined bucket index span of both
+  inputs at the lower of the two scales **before allocating**; while the span
+  of either sign exceeds `MaxSize` (160), decrement the scale and recompute.
+  Then align offsets and add counts. Merging requires equal
+  `zero_threshold`, otherwise the inputs stay separate and are reported as
+  `incompatible`. `sum` adds only if both present; `min`/`max` combine only
+  if both present.
+- **Explicit `histogram`:** merged only when `explicit_bounds` are identical;
+  otherwise reported as `incompatible` (no re-bucketing).
+- **Cumulative → delta** (query time, per series, ordered by time): a point
+  converts only against a valid predecessor with the same
+  `start_time_unix_nano`. A changed start time is a reset: the point's own
+  value becomes the delta of `(start, time]`. A gap (predecessor missing from
+  the scanned window) yields no delta for that interval and is reported as
+  `gap`.
+  - monotonic `sum`: a decrease with the same start time is a reset (as
+    above) and is counted as `reset_inferred`;
+  - non-monotonic `sum` (up-down counter): delta = current − previous, which
+    may be negative; decreases are never resets;
+  - cumulative histograms: `count`, `sum`, and bucket counts are differenced;
+    `min`/`max` are **omitted** from converted deltas because interval
+    extrema cannot be recovered.
+- **`gauge`:** never added. Window queries return `last` by default, or
   `min`/`max`/`avg` on request.
 - Points with the no-recorded-value flag contribute nothing and are counted.
 
-#### 4.6.2 Exactly-once emission
+#### 4.6.2 Exactly-once emission for Clio-generated metrics
 
-- Interval boundaries are aligned: `[k·I, (k+1)·I)` for the configured
-  interval `I`. `interval_id = k`.
-- Each emitter (an SDK meter or an `agg --emit-metrics` job) has a stable
-  `emitter` id. Its checkpoint file `metrics/checkpoints/<emitter>.json`
-  records the highest emitted `interval_id`, updated with temp-file + rename
-  **after** the points' file is flushed.
-- `agg --emit-metrics` emits only intervals that are complete
-  (`end ≤ now − lateness`, default 2 m), whose source query coverage is
-  `complete` and not truncated, and that are above the checkpoint.
-- Readers deduplicate points with equal (`emitter`, `interval_id`, series
-  identity), keeping the last written, so a crash between flush and
-  checkpoint cannot double count.
+- Interval boundaries are aligned: interval `k` covers `[k·I, (k+1)·I)` for
+  the emitter's interval width `I`; emitted points carry
+  `start_time_unix_nano = k·I` and `time_unix_nano = (k+1)·I`.
+- An **emitter** is `(emitter_id, job definition hash, I)`; the job
+  definition hash covers the query, grouping, and metric names. One emitter
+  runs at a time: it holds `flock` on `metrics/emitters/<emitter>.lock`.
+- Each interval is committed as **one batch file**
+  `metrics/batch-<emitter>-<k>.jsonl`: write to `.tmp`, `fdatasync`, publish
+  with a no-replace rename (5.2), `fsync` the directory. The existence of the
+  committed batch **is** the checkpoint; there is no separate checkpoint file
+  that could become durable before the data.
+- Per-series uniqueness within a batch (one point per series per interval) is
+  enforced by the emitter; readers reject a batch that violates it.
+- **Contiguous progress, not a high-water mark:** within a lookback horizon
+  (default 24 h), the emitter lists committed batches and processes every
+  missing complete interval, oldest first. An interval is complete when
+  `(k+1)·I ≤ now − lateness` (default 2 m) and its source query coverage is
+  complete and not truncated. Intervals that cannot complete within the
+  horizon are recorded once as `gap` points in `clio.metrics.emitter_gaps`.
+- **Late data:** records whose effective time falls in an already-committed
+  interval are not re-emitted; they are counted per emitter in
+  `clio.metrics.late_records`.
+- Batch files are compressed and retained like other generations (their
+  generation id is `<emitter>-<k>`).
 
 #### 4.6.3 Cardinality
 
-Per writer, per metric, per interval: at most `max_series_per_metric`
-(default 2000, matching OTel) distinct non-overflow attribute sets; further
-measurements go to a single overflow series with attributes exactly
-`{"otel.metric.overflow": true}`. The per-interval bound is therefore
-`max_series_per_metric + 1` points per metric per writer, and nothing is
-double counted or dropped. Attributes not on a metric's allowlist are removed
-before series selection and counted. The metrics stream also has a byte
-budget (section 5.6). Any upload step must enforce its own aggregate series
-and byte caps across writers; that step is outside the local store.
+Per writer, per metric, per collection interval, the limit
+`max_points_per_metric` (default 2000, matching the OTel default) counts
+**all** points including overflow: at most `max_points_per_metric − 1`
+distinct ordinary attribute sets, and further measurements go to one overflow
+series with attributes exactly `{"otel.metric.overflow": true}`. A limit of 1
+means every measurement goes to the overflow series. Nothing is double counted
+or dropped. Attributes not on a metric's allowlist are removed before series
+selection and counted. Any cloud upload step must enforce its own aggregate
+series and byte caps across writers; that step is outside the local store.
 
 #### 4.6.4 Accuracy
 
 Clio-generated exponential histograms start at `MaxScale=20`, `MaxSize=160`
-and downscale as needed. For scale `s`, the bucket base is `2^(2^−s)` and the
-maximum relative error of a quantile estimate (bucket midpoint) is
-`(base − 1)/(base + 1)`; every agg/metrics output reports `scale` and this
-bound.
+and downscale as needed. For a quantile `q` of `count` observations, the
+estimator finds the bucket containing rank `⌈q·count⌉` (negative buckets,
+then the zero bucket, then positive buckets, in value order) and returns:
+
+- for a non-zero bucket `(lo, hi]`, the harmonic midpoint
+  `2·lo·hi / (lo + hi)` (sign-adjusted for negative buckets), whose maximum
+  relative error is `(base − 1)/(base + 1)` with `base = 2^(2^−scale)`;
+- for the zero bucket, `0`, with absolute error ≤ `zero_threshold`;
+- the result is clamped to `[min, max]` when both are present.
+
+Every agg/metrics output reports `scale`, the relative bound, and
+`zero_threshold`.
 
 ### 4.7 Spans and trace context
 
@@ -331,117 +403,177 @@ before sending. This is implemented in all SDKs in phase 1.
 
 ## 5. Local storage v2
 
-### 5.1 Layout
+### 5.1 Layout and names
 
 ```text
 <store>/
-  logs/      policy.json  maintain.lock
-             active-<w>.jsonl                 # owned by live writer <w>
+  logs/      policy.json  maintain.lock  budget.ledger
+             active-<w>-<n>.jsonl             # owned by live writer <w>
              sealed-<w>-<n>.jsonl             # immutable, awaiting compression
              seg-<w>-<n>.jsonl.zst            # immutable, compressed
              seg-<w>-<n>.meta.json            # commit marker + sidecar
-  metrics/   (same) + checkpoints/
+             status/writer-<w>.json           # heartbeat, policy intervals, counters
+             torn/<w>-<n>.jsonl               # bounded torn-line evidence
+  metrics/   (same) + batch-<emitter>-<k>.jsonl + emitters/
   traces/    (same; created only when the trace level is not `off`)
-  status/    writer-<w>.json                   # policy intervals and drop counters
 ```
 
-- `<w>` = writer id, 16 lowercase hex random; `<n>` = per-writer generation
-  counter, zero-padded decimal. **Generation id `<w>-<n>` is globally unique**
-  and every file name is derived from it; nothing is named by time range, so
-  two maintainers can never pick the same name.
-- All file names are validated against
-  `^(active|sealed|seg)-[0-9a-f]{16}(-[0-9]{10})?\.(jsonl|jsonl\.zst|meta\.json)$`
-  before use; a sidecar carries no path, and the payload path is derived from
-  the sidecar's own generation id. Anything else in the directory is ignored
-  and never deleted.
+- `<w>` = writer id, 32 lowercase hex (128 random bits); `<n>` = per-writer
+  generation number, 10-digit zero-padded decimal, contiguous from 1.
+  **Generation id `<w>-<n>`** names every file of that generation in every
+  state (active, sealed, segment), so a path never changes meaning and the
+  maintainer never needs to infer a number.
+- 128-bit random writer ids make collisions negligible; in addition every
+  publication into a final name is **no-replace** (`renameat2(...,
+  RENAME_NOREPLACE)` on Linux, `renamex_np(..., RENAME_EXCL)` on macOS); on
+  `EEXIST` the writer discards the id and starts over with a new one.
+- All names are validated against
+  `^(active|sealed|seg)-[0-9a-f]{32}-[0-9]{10}\.(jsonl|jsonl\.zst|meta\.json)$`
+  (and the batch/status/torn patterns) before any operation; everything else
+  is ignored and never modified or deleted.
+- **Safe file operations.** Every open is directory-relative (`openat` on the
+  stream directory descriptor) with `O_NOFOLLOW`; after open, `fstat` must
+  report a regular file owned by the store's owner uid. Symlinks and other
+  types are skipped and counted. Destructive steps (truncate, rename, unlink)
+  operate only on entries validated this way.
 
 ### 5.2 Writer lifecycle
 
-1. **Open.** Generate `<w>`; create `active-<w>.jsonl.new` with
-   `O_CREAT|O_EXCL|O_CLOEXEC` (retry with a new id on `EEXIST`); take
-   `flock(LOCK_EX)` **on that same descriptor**; write nothing yet; rename it
-   to `active-<w>.jsonl`. The lock travels with the inode, so the published
-   active file is locked from the moment it is visible. Maintainers ignore
-   `.new` files younger than 1 h; older lockable ones are deleted.
+1. **Open generation `n`.** Create `active-<w>-<n>.jsonl.new` with
+   `openat(O_CREAT|O_EXCL|O_WRONLY|O_APPEND|O_CLOEXEC|O_NOFOLLOW)`; take
+   `flock(LOCK_EX)` on that descriptor; publish it with a no-replace rename to
+   `active-<w>-<n>.jsonl`. The lock lives on the inode, so the published file
+   is locked from the moment it is visible.
 2. **Append.** Appends, flush ticks, sealing, and close are serialized by one
-   writer mutex. The writer re-emits any definitions needed by a new file.
-3. **Seal.** Under the mutex: flush the buffer, `fdatasync` (policy
-   `durability`: `none`/`seal`/`every_flush`, default `seal`), rename
-   `active-<w>.jsonl` → `sealed-<w>-<n>.jsonl`, `fsync` the directory, then
-   close the descriptor (releasing the lock) and open a fresh active file as
-   in step 1 with a new generation. The old descriptor is closed **before**
-   the next append, so no writable handle to a sealed file survives.
+   writer mutex. Records larger than `max_record_bytes` (default 64 KiB) are
+   rejected and counted. Definitions needed by a new file are re-emitted.
+3. **Seal.** Under the mutex: flush the buffer; `fdatasync` (policy
+   `durability`: `none`/`seal`/`every_flush`, default `seal`); no-replace
+   rename `active-<w>-<n>.jsonl` → `sealed-<w>-<n>.jsonl`; `fsync` the
+   directory; close the descriptor (releasing the lock). Then open generation
+   `n+1`. No writable handle to a sealed file survives the seal.
 4. **Triggers.** Size (`segment_bytes`), age at the next append, and a flush
-   tick (default 1 s) so idle writers still rotate.
-5. **Fork.** Descriptors are `O_CLOEXEC`. SDK writers record their pid; a
-   writer used from a forked child detects the pid change, abandons the
-   inherited buffer without writing, and opens a new writer id.
-6. **Close.** Seal, then mark `status/writer-<w>.json` as closed.
+   tick (default 1 s) so idle writers rotate.
+5. **Heartbeat.** Every 10 s the writer rewrites `status/writer-<w>.json`
+   (temp + rename, ≤ 64 KiB) with `last_heartbeat`, current generation,
+   policy intervals, and counters.
+6. **Fork.** A writer must not be used across `fork()`. Python and Node SDKs
+   register an after-fork handler in the child that closes the inherited
+   descriptor **without** unlocking (the parent's shared lock is unaffected)
+   and discards the buffer; Go has no `fork` without `exec`; the Rust crate
+   documents the rule and checks the pid on every append, refusing writes in
+   a child. Descriptors are `O_CLOEXEC` for `fork`+`exec`.
+7. **Close.** Seal, then write a final heartbeat marked `closed`.
 
 ### 5.3 Maintainer protocol
 
 Exactly one maintainer runs per stream at a time: it takes
-`flock(LOCK_EX|LOCK_NB)` on `maintain.lock` and exits as a no-op if the lock is
-held. SDK compressors (for example a Go writer with zstd) must take the same
-lock. Steps, each idempotent:
+`flock(LOCK_EX|LOCK_NB)` on `maintain.lock` and exits as a no-op if the lock
+is held. Any SDK that compresses must take the same lock and follow the same
+steps. Each step is idempotent.
 
-1. **Recover.** Delete `*.tmp`. For each generation: if `seg-*.meta.json`
-   exists, the generation is committed; delete any leftover
-   `sealed-<g>.jsonl`. If only `seg-*.jsonl.zst` exists without meta, delete
-   it (the sealed file is still present).
-2. **Orphans.** For each `active-<w>.jsonl`, open it and try
-   `flock(LOCK_EX|LOCK_NB)`. Success proves the owner is dead: truncate a
-   trailing partial line (after copying it to `status/torn-<w>.jsonl` for
-   forensics, bounded to 64 KiB) and rename to `sealed-<w>-<next>.jsonl`.
-   Failure means a live owner; never touch it.
-3. **Compress** each `sealed-<g>.jsonl`: write `seg-<g>.jsonl.zst.tmp` and
-   `seg-<g>.meta.json.tmp`, `fsync` both; rename payload to final; rename meta
-   to final — **this rename is the commit point**; `fsync` the directory;
-   unlink the sealed file; `fsync` the directory.
-4. **Retain** (section 5.6), always deleting meta first, then payload, so a
-   crash leaves at worst an orphan payload that step 1 deletes.
+1. **Recover committed state.** Delete validated `*.tmp` files. For each
+   generation `g` with a `seg-<g>.meta.json`:
+   - if `seg-<g>.jsonl.zst` is missing, or its length or content hash
+     (`blake3` recorded in the meta) does not match: delete the meta (the
+     sealed file is still present, because it is deleted only after a
+     verified commit — step 3);
+   - else if `sealed-<g>.jsonl` still exists: delete it.
+   A `seg-<g>.jsonl.zst` without meta is deleted (its sealed file still
+   exists).
+2. **Orphans.** For each validated `active-<g>.jsonl`: open it with
+   `O_NOFOLLOW`, try `flock(LOCK_EX|LOCK_NB)`. On success, **re-verify** that
+   the descriptor still is the directory entry (`fstat(fd).st_ino/st_dev ==
+   fstatat(dirfd, name, AT_SYMLINK_NOFOLLOW)`); if not, close and skip (the
+   owner sealed it in between and `<g>` is no longer active). If it is: copy a
+   trailing partial line (≤ 64 KiB) to `torn/<g>.jsonl`, truncate it away,
+   `fdatasync`, no-replace rename to `sealed-<g>.jsonl`, `fsync` the
+   directory. Because the generation is in the name and never reused, the
+   rename can only ever move that exact dead generation.
+3. **Compress** each `sealed-<g>.jsonl`:
+   1. write `seg-<g>.jsonl.zst.tmp`, `fdatasync`, no-replace rename to
+      `seg-<g>.jsonl.zst`, `fsync` the directory — the payload name is now
+      durable;
+   2. write `seg-<g>.meta.json.tmp` (including payload length and `blake3`),
+      `fdatasync`, no-replace rename to `seg-<g>.meta.json`, `fsync` the
+      directory — **the meta rename is the commit point**;
+   3. re-open the committed payload, verify length and hash against the meta,
+      then unlink `sealed-<g>.jsonl` and `fsync` the directory.
+4. **Retain** (5.6), deleting meta first and payload second, each followed by
+   a directory `fsync`.
+5. **Housekeeping.** Delete `status/writer-<w>.json` of writers that are
+   closed or whose last heartbeat is older than the longest stream retention
+   and which own no remaining files; keep at most 64 `torn/` files (oldest
+   deleted first); delete `.new` files older than 1 h that are lockable.
 
 ### 5.4 Reader protocol
 
-1. List the directory once and build a map generation → {committed segment,
-   sealed file, active file}. A generation is read from exactly one
-   representation: committed segment if its meta exists, else sealed, else
-   active. This prevents double counting during the compression overlap.
-2. Open each chosen file and keep the descriptor for the whole scan, so
-   later unlinks by retention do not affect the scan.
-3. If opening a sealed file fails with `ENOENT`, re-list once: if the
-   generation is now committed, read the segment; if it is gone entirely and
-   overlapped the query window, mark coverage `partial` with reason
-   `pruned_during_scan`.
-4. Active files: record the file length at open and read only up to the last
-   newline before that length.
+1. **Catalogue.** List the directory and build a map generation → best
+   representation (committed segment if its meta exists, else sealed, else
+   active). Per writer, generation numbers must be contiguous from the
+   oldest retained one; a hole not explained by retention marks coverage
+   `partial` with reason `missing_generation`.
+2. **Lazy, bounded opening.** Files are opened in effective-time order with
+   at most `2 × --jobs` descriptors pinned at once. When opening a
+   generation, if its chosen representation is gone, re-resolve that
+   generation (active → sealed → segment). A generation that no longer
+   exists and overlapped the window marks coverage `partial`
+   (`pruned_during_scan`).
+3. **Scan boundary.** After the scan the reader lists again; generations that
+   appeared in the second listing and overlap the window are scanned too.
+   Output reports `scan_started_at`; records appended after it may or may
+   not be included.
+4. Active files: record the length at open and read only up to the last
+   newline before it.
+5. Reader-pinned unlinked files still consume space; the budget therefore
+   also checks physical free space (5.6).
 
 ### 5.5 Migration from v1 writers
 
-Legacy writers (Rust `LogFsStore` v0.1, Go `AppendWriter`) write the shared
-root `active.jsonl` without locks. v2 handles them conservatively:
+Legacy writers (Rust `LogFsStore` 0.1, which self-rotates, and Go
+`AppendWriter`) use the shared root `active.jsonl` without locks, and a v1
+crash can leave `.rotating-*` staging files. v2 handles them conservatively:
 
-- v2 readers read the legacy layout (`<store>/active.jsonl`,
-  `<store>/seg-*` with v1 sidecars) as part of the `logs` stream.
-- v2 maintainers **never** rename or truncate the legacy `active.jsonl` and
-  never run v1-style rotation. They do prune legacy segments by retention.
-- Sealing the legacy file requires the explicit command
-  `clio migrate --seal-legacy <store>`, documented as: stop legacy writers
-  and legacy `clio maintain` timers, then run it. It refuses if the file was
-  modified in the last 60 s.
-- The v1 code paths in this repository are replaced, not kept.
+- v2 readers read the legacy layout (`active.jsonl`, `.rotating-*`, `seg-*`
+  with v1 sidecars) as part of the `logs` stream. v1 sidecars are loaded with
+  the 5.1 safe-open rules, and the payload name is **derived** from the
+  validated sidecar file name, never taken from `meta.file`.
+- v2 maintainers never rename, truncate, or rotate legacy files; they only
+  prune legacy segments by retention (deleting the derived payload only).
+- `clio migrate --seal-legacy <store>` is the only operation that converts
+  legacy files. It requires that no process holds any legacy file open
+  (checked via `/proc/*/fd` on Linux and `lsof` on macOS; it refuses if the
+  check is impossible), then inventories `active.jsonl`, `.rotating-*`, and
+  payloads without sidecars, converts each into a v2 sealed generation of a
+  dedicated migration writer id, and records an idempotent migration journal
+  in `status/migration.json`. Copies that cannot be classified are moved to
+  `torn/` and reported.
+- The v1 code paths in this repository are replaced, not kept. Phase 1 also
+  fixes the v1 sidecar path trust in the current code.
 
 ### 5.6 Disk budget and backpressure
 
-- `max_bytes` per stream counts **every** file class: active, `.new`, sealed,
-  temporaries, segments, sidecars, and `status/`.
-- The maintainer keeps headroom equal to the largest sealed file before
-  compressing; if absent it prunes oldest committed segments first.
-- Writers check a stream-level byte gauge (`stat` sum cached for 1 s). When
-  raw backlog (active + sealed) exceeds `max_raw_bytes` (default 25% of
-  `max_bytes`) or the stream exceeds `max_bytes`, new records are **dropped
-  and counted** (`clio.records.dropped{reason="budget"}`); application threads
-  never block on logging by default (`on_full: drop|block`, default `drop`).
+- `max_bytes` per stream counts every file class: active, `.new`, sealed,
+  temporaries, segments, sidecars, batches, `status/`, `torn/`.
+- **Reservation ledger.** Writers admit bytes from reservations, not from a
+  cached gauge. `budget.ledger` (guarded by `flock`) records the stream's
+  committed usage and each live writer's outstanding reservation. A writer
+  reserves chunks of `reserve_chunk` (default 1 MiB) before appending and
+  returns unused bytes at seal. The worst-case overshoot is therefore bounded
+  by the reservations already granted, all of which are counted. The
+  maintainer reconciles the ledger with actual file sizes on each run and
+  reclaims reservations of dead writers.
+- **Compression workspace.** Before compressing a sealed file of size `s`, the
+  maintainer reserves `zstd_bound(s) + 64 KiB` (incompressible worst case plus
+  sidecar); if unavailable it prunes oldest committed segments first.
+- **Physical free space.** Independently, writers refuse admission and the
+  maintainer refuses compression when `statvfs` free space is below
+  `min_free_bytes` (default 256 MiB), which also covers space held by
+  reader-pinned unlinked files.
+- When admission fails, new records are **dropped and counted**
+  (`clio.records.dropped{reason="budget"|"free_space"|"record_too_large"}`);
+  application threads never block on logging by default
+  (`on_full: drop|block`, default `drop`).
 - Who runs maintenance: the Rust in-process writer runs it in a background
   thread every `maintain_interval` (default 60 s). Other SDKs rely on
   `clio maintain` scheduled by the packaged systemd timer / launchd agent, or
@@ -450,9 +582,10 @@ root `active.jsonl` without locks. v2 handles them conservatively:
 
 ### 5.7 Filesystems
 
-`flock` and rename semantics are only trusted on local filesystems. Writers
-and maintainers check `statfs` on Linux (`NFS`, `SMB/CIFS`, `FUSE`, `9P`
-magic numbers) and `MNT_LOCAL` on macOS, and refuse to write with
+`flock`, no-replace rename, and directory `fsync` semantics are trusted only
+on an **allowlist** of tested local filesystems: ext4, xfs, btrfs, zfs,
+f2fs, and tmpfs on Linux; apfs on macOS. Any other filesystem (including
+NFS, SMB/CIFS, FUSE, 9P, CephFS) is refused for writes with
 `unsupported_filesystem` unless `allow_unverified_fs: true` is set. Reads are
 always allowed.
 
@@ -463,27 +596,38 @@ For environments without `flock` (Node.js), the SDK spawns
 
 - **Handshake:** the child prints `{"clio_pipe":1,"version":"x.y.z"}`; the
   parent refuses incompatible major versions.
-- **Framing:** NDJSON batches prefixed by a header line
-  `{"batch":<seq>,"lines":<n>}`.
-- **Acks:** the child writes `{"ack":<seq>,"durable":<bool>}` after the batch
-  is appended (and synced if the policy requires); errors are
-  `{"nack":<seq>,"reason":"…"}`.
-- **Backpressure:** the parent keeps a bounded queue (default 4 MiB); on
-  overflow it drops and counts, or blocks if configured.
-- **Delivery:** at-least-once. On child exit, unacked batches are resent to a
-  new child once; duplicates of the last unacked batch are possible and
-  documented. The child owns its writer, re-emits definitions after its own
-  rotations, and maps parent `res` ids to its file-local ids.
+- **Self-describing batches:** each batch is a header line
+  `{"batch":<seq>,"lines":<n>}` followed by the definitions its records
+  reference and then the records. A batch never depends on an earlier batch,
+  so it can be replayed to any child.
+- **Two acknowledgements:** `{"accepted":<seq>}` after the batch is appended
+  to the child's buffer, and `{"durable":<seq>}` after the data has been
+  `fdatasync`ed **and** its file name is durable (the active file was
+  published with a directory `fsync` before its first append). Errors:
+  `{"nack":<seq>,"reason":…,"retryable":<bool>}`.
+- **Retention:** the parent retains each batch until the acknowledgement its
+  `delivery` policy requires (`accepted` by default, `durable` when the
+  stream's durability is `every_flush`). The retention queue is bounded
+  (default 4 MiB); when full, new records are dropped and counted, or the
+  caller blocks if configured.
+- **Failure:** on child exit, retained batches are resent in order to a new
+  child, up to `max_respawns` (default 3 per minute). When respawn fails
+  permanently or a batch is nacked as non-retryable, the SDK drops the
+  retained batches, counts them, and surfaces a `delivery_failed` error to
+  the registered error callback. Delivery is at-least-once; batches resent
+  after an ambiguous child exit can be duplicated and are counted as
+  `possible_duplicates`.
 
 Cloudflare Workers cannot spawn processes and do not use the pipe writer.
 
 ### 5.9 Sidecar v2
 
-`seg-<g>.meta.json` (`version: 2`): `generation`, `signal`, effective-time
-min/max, `record_count`, `raw_bytes`, `compressed_bytes`,
-`severity_range_counts`, the definitions table, `event_names` (omitted when
-> 256 distinct), `trace_levels_seen`, and for the traces stream an optional
-Bloom filter over `trace_id` (≤ 64 KiB, target 1% false positives).
+`seg-<g>.meta.json` (`version: 2`): `generation`, `signal`, payload length
+and `blake3`, effective-time min/max, `record_count`, `raw_bytes`,
+`compressed_bytes`, `severity_range_counts`, the definitions table,
+`event_names` (omitted when > 256 distinct), `trace_levels_seen`, and for the
+traces stream an optional Bloom filter over `trace_id` (≤ 64 KiB, target 1%
+false positives).
 
 ## 6. Configurable trace levels
 
@@ -494,33 +638,53 @@ Bloom filter over `trace_id` (≤ 64 KiB, target 1% false positives).
 | `sampled` | Completed spans are stored as `span-v1` per the sampling rule below. |
 | `full` | All completed spans are stored. Optional export follows section 7.2. |
 
-**Sampling rule (`sampled`).** Clio stores only completed spans, so the
-decision is made when the span ends, with its final status and duration
-known:
+### 6.1 Sampling rule (`sampled`)
 
-1. If the span arrived with `tracestate` `ot=th:<hex>` (OTel consistent
-   probability sampling), keep it iff its randomness value `R` (the lower 56
-   bits of the trace id, or `rv` from tracestate when present) is ≥ the
-   **store-wide** threshold derived from `sample_ratio`; otherwise compute the
-   same comparison directly. The rule is a pure function of trace id and
-   ratio, so every process and language keeps or drops the same traces.
-2. Otherwise, keep it if `keep_errors` and status is ERROR, or if duration ≥
-   `slow_threshold_ms`. Such spans get attribute `clio.partial_trace=true`.
-3. Per-service overrides may change the **mode** only; the ratio is
-   store-wide, preserving consistency.
+Clio stores only completed spans, so the decision is made when a span ends.
+The base decision follows OTel consistent probability sampling
+(TraceState `ot` `th`/`rv`); test vectors are shared across SDKs.
 
-**Hard limits take precedence** over every keep rule: `max_spans_per_second`
-per writer (token bucket) and the traces stream byte budget. Every drop is
-counted by reason (`off`, `not_sampled`, `rate_limit`, `budget`,
-`unsupported`).
+1. **Randomness `R`** (56 bits): `rv` from the span's `tracestate` `ot`
+   entry if present and valid (14 hex digits); otherwise the lower 56 bits of
+   the trace id. When neither `rv` nor the W3C random flag (trace flags
+   bit 1) is present, randomness is still taken from the trace id, and the
+   span is counted in `clio.spans.nonrandom_ids` so possible bias is visible.
+2. **Local threshold `T_local`** = `round((1 − sample_ratio) · 2^56)`,
+   `sample_ratio` ∈ [0, 1], encoded and compared as 56-bit integers exactly as
+   the OTel `th` encoding defines (`ratio = 1` ⇒ `T = 0`, keep all;
+   `ratio = 0` ⇒ keep none by base decision).
+3. **Incoming threshold:** if the span carries `th` = `T_in` (it was already
+   sampled upstream at that threshold), the effective threshold is
+   `max(T_in, T_local)` — Clio can only reduce, never increase, the sampling
+   probability. If the span carries a sampled=false parent flag and no `th`,
+   it is treated as `T_in = 2^56` (not sampled) for the base decision.
+4. **Base decision:** keep iff `R ≥ T_effective`. Kept spans get their
+   tracestate `th` updated to `T_effective`.
+5. **Rescue (after the base decision):** a span rejected by step 4 is still
+   kept if `keep_errors` and its status is ERROR, or if its duration ≥
+   `slow_threshold_ms`. Rescued spans get `clio.partial_trace=true` and no
+   `th` update, so downstream consumers do not treat them as part of the
+   probability sample.
+6. Per-service overrides may change the **mode** only; `sample_ratio` is
+   store-wide, which keeps decisions consistent across processes.
 
-**Policy reporting.** Each writer appends to `status/writer-<w>.json` (bounded
-ring of 256 entries) the intervals `[from, to)` during which each
-(service, mode, ratio) was in effect plus drop counters, and exports
-`clio.trace.mode` and `clio.spans.dropped` metric points to the metrics
-stream even when the level is `off`. Query output adds a `collection`
-section: per service, the trace policy intervals overlapping the window, or
-`unknown` when no writer status covers it.
+### 6.2 Limits and accounting
+
+**Hard limits take precedence** over every keep and rescue rule:
+`max_spans_per_second` per writer (token bucket) and the traces stream byte
+budget. Every drop is counted by reason (`off`, `not_sampled`,
+`rate_limit`, `budget`, `unsupported`).
+
+### 6.3 Collection coverage
+
+Each writer's `status/writer-<w>.json` records, per service, the intervals
+during which each (mode, ratio) was in effect, bounded at the end by the
+**last heartbeat** (never an assumed end time), plus drop counters; writers
+also emit `clio.trace.mode` and `clio.spans.dropped` metric points even when
+the level is `off`. Query output adds a `collection` section: for each
+service and writer, the policy intervals overlapping the window; time not
+covered by any heartbeat-bounded interval is reported as `unknown`. Coverage
+from different writers is listed separately, never merged.
 
 Configuration is validated against the capability matrix of the running
 version: a mode not shipped in that version (for example `sampled` in 0.2.0)
@@ -536,14 +700,18 @@ fixtures generated from the pinned upstream protos with an independent
 implementation:
 
 - Field names lowerCamelCase on the wire; local snake_case.
-- `KeyValue` lists ↔ local objects; duplicate keys on input ⇒ last wins and
-  `dropped_attributes_count` + 1.
+- `KeyValue` lists ↔ local objects. A **duplicate key** in any key-value list
+  (attributes, scope/resource attributes, nested kvlists, exemplar
+  attributes, metric metadata) makes the containing item malformed: it is
+  rejected whole and counted (4.1). No `dropped_*_count` is synthesized.
 - `AnyValue` typed arms ↔ section 4.2.
 - int64/uint64/fixed64 accepted as decimal strings or JSON integers on input,
   emitted as decimal strings; range-checked.
-- Enums as integers on output; accept integers on input (names rejected).
-- `traceId`/`spanId` hex on JSON; zero or wrong-length ids rejected.
-- Unknown fields ignored and counted (`clio.ingest.unknown_fields`).
+- Enums as integers on output; integers accepted on input (names rejected).
+- `traceId`/`spanId` hex on JSON; zero or wrong-length ids make the item
+  malformed.
+- Unknown fields are ignored and counted (`clio.ingest.unknown_fields`); the
+  item is kept (4.1).
 
 ### 7.2 Export (crosses the L0 boundary deliberately)
 
@@ -558,16 +726,32 @@ therefore an **explicit policy exception**, disabled by default:
 
 - Requires `enabled: true`, an `https://` endpoint (or loopback `http://`),
   and a token file if the endpoint requires auth.
-- When `redact` is true (default), every string body, attribute, and exemplar
-  `clio.evidence_ref` field passes through `redact_str` before encoding; an
-  `attribute_allowlist`, when set, removes all other attributes.
-- `max_bytes_per_day` counts encoded bytes **including retries**; on
-  exhaustion export stops and counts.
+- **Key-aware recursive redaction** (default on) applies to every exported
+  signal before encoding:
+  - any key at any depth (attributes, resource/scope attributes, nested
+    kvlists, metric metadata, exemplar attributes, span event/link
+    attributes) matching the secret-key pattern already used by
+    `redact_str` (`token|secret|password|passwd|api_?key|authorization`,
+    case-insensitive) has its value replaced by `"[REDACTED]"`, whatever its
+    type;
+  - every string value, log body, span name, span status message, and event
+    name passes through `redact_str`;
+  - `bytes` values are dropped unless their key is on `attribute_allowlist`;
+  - `clio.evidence_ref` and `clio.event.evidence_ref` keep only `machine`,
+    `service`, `unit`, `window_ms`, and hint `kind`; hint `locator` and
+    `query` are removed.
+- `attribute_allowlist`, when set, removes all other attribute keys.
+- **Egress ledger:** `export/ledger-<UTC date>.json` under `flock`, shared by
+  all exporters of the store. Each attempt reserves its encoded byte size
+  (retries reserve again) before sending; when the daily budget is exhausted,
+  export stops and counts. The UTC day boundary resets the ledger.
 - `clio query --output otlp-json` writes to stdout only (local, not egress).
   Because an `ExportLogsServiceRequest` cannot carry coverage, the CLI writes
   the Clio status object (`sources_tried`, `coverage`, `truncated`,
-  `collection`) as one JSON line to **stderr** and exits `0` only when
-  coverage is complete and not truncated, `3` when partial, `1` on failure.
+  `collection`) as one JSON line to **stderr**. Exit codes for every query
+  output format: `0` complete and not truncated (a fallback source may have
+  served it; `fallback_used` says so), `3` partial or truncated, `1` failure,
+  `2` usage error.
 
 ### 7.3 Ingest and receiver
 
@@ -578,10 +762,19 @@ therefore an **explicit policy exception**, disabled by default:
   daemon-free. Limits: binds only to loopback addresses or a Unix socket
   (refuses others); accepts OTLP/HTTP JSON, and protobuf only when built with
   `proto` (otherwise `415`); `Content-Encoding: gzip` with compressed ≤ 4 MiB
-  and decoded ≤ 16 MiB per request; ≤ 4 concurrent requests; responses use
-  OTLP partial success (`rejectedLogRecords` etc.) for rejected items, `429`
-  with `Retry-After` when the stream budget or rate limit is hit, `400` for
-  undecodable payloads (non-retryable).
+  and decoded ≤ 16 MiB per request; ≤ 4 concurrent requests.
+- **Response semantics without replay duplication:**
+  1. Decode and validate the whole request first; undecodable ⇒ `400`
+     (non-retryable).
+  2. Reserve budget, rate tokens, and free space for **all** valid items
+     before appending anything. If the reservation fails, nothing is
+     appended and the response is `429` (or `503` for free space) with
+     `Retry-After`.
+  3. Append. If an append fails after some items were written (I/O error),
+     the response is `200` with OTLP partial success stating the exact
+     rejected count and message, never a retryable status.
+  4. Malformed items rejected in step 1 are reported as partial success
+     alongside the accepted ones.
 
 ### 7.4 Sources
 
@@ -592,12 +785,14 @@ New read-only `otlp_file` source kind (Collector file exporter, JSON lines).
 
 ### 8.1 Filters
 
-Existing flags are kept unchanged, including repeatable `--where key=value`
-(field equality; on v2 records `key` resolves to `attributes.key`, and the v1
-keys `service`, `code`, `id` resolve per section 9.2) and `--code`. New:
+Existing flags keep their exact semantics, including repeatable
+`--where key=value` (equality on the record's field map: `fields.key` for v1
+records and `attributes.key` for v2 records, for **every** key including
+`service`, `code`, and `id`) and `--code`. Top-level and resource fields are
+reached through dedicated flags or `--filter`. New:
 
 - `--event <name>`, `--trace-id <hex>`, `--attr k=v`, `--resource k=v`.
-- `--filter <expr>` (a new flag; `--where` keeps its meaning):
+- `--filter <expr>`:
 
   ```text
   expr  := or
@@ -618,12 +813,16 @@ keys `service`, `code`, `id` resolve per section 9.2) and `--code`. New:
 
 - **Segment pruning** by sidecar: time, severity ranges, definitions, event
   names, Bloom filter.
-- **Byte prefilter only on proven negatives.** For literal predicates on body
-  or attribute values the engine searches the raw line bytes for the needle;
-  a line is skipped without parsing only if the line contains no `\` (so no
-  JSON escapes could hide the needle) and the needle is absent. For
-  case-insensitive `--contains` the search is ASCII-case-insensitive. Lines
-  with `\` are always parsed.
+- **Byte prefilter only for logically necessary positive literals.** The
+  planner extracts string literals that every matching record must contain:
+  operands of `=` (string literal, compared as text) or `--contains` that
+  appear in a pure conjunction path from the root (not under `not`, `or`,
+  `!=`, or `!~`). Numeric literals are never used for prefiltering. A line is
+  skipped without parsing only if it contains no `\` and lacks at least one
+  necessary literal (ASCII-case-insensitively for case-insensitive
+  predicates). All other lines are parsed and evaluated fully.
+- **Differential testing:** a property test compares prefiltered results with
+  full evaluation over generated records and expressions.
 - **Parallel scan** across files with `std::thread::scope`, `--jobs` default
   = available parallelism capped at 8, merged by effective time.
 - **Early exit** for newest-first `--limit N`: stop only when the N-th result's
@@ -645,11 +844,20 @@ keys `service`, `code`, `id` resolve per section 9.2) and `--code`. New:
   is not complete, or for incomplete intervals (section 4.6.2).
 - `clio metrics` queries the metrics stream with the merge rules in 4.6.1.
 
-### 8.4 Output contract
+### 8.4 Coverage propagation and output contract
 
-JSON output gains `"clio_output": 2` and the `resources`/`collection`
-sections. Consumers in other repositories (agent skills, scripts) must be
-updated in the same release; there is no v1 output shim before 1.0.
+- The `LogSource` trait changes to return a `SourceOutcome { records,
+  truncated, coverage, reasons }`, where `coverage` is `complete`, `partial`,
+  or `failed` and `reasons` lists machine-readable causes
+  (`missing_generation`, `pruned_during_scan`, `unresolved_definition`, …).
+  `SourceChain` uses the source's own coverage instead of assuming `complete`
+  on success, so a LogFs read that lost a generation is reported as partial
+  and blocks `--emit-metrics`. All built-in sources implement it; the change
+  ships in phase 1 with the storage protocol.
+- JSON output gains `"clio_output": 2` and the `resources`, `collection`, and
+  per-source `coverage`/`reasons` sections. Exit codes are those of 7.2.
+- Consumers in other repositories (agent skills, scripts) must be updated in
+  the same release; there is no v1 output shim before 1.0.
 
 ## 9. Compatibility and migration
 
@@ -662,14 +870,15 @@ Applied in order to each line:
 2. Object with all of `ts_ms`, `level`, `service`, `msg` (the v1 required
    set) ⇒ `record-v1`, regardless of any extra keys (v1 allows additional
    properties).
-3. Object with `observed_time_unix_nano` ⇒ `record-v2`.
+3. Object with `received_unix_nano` ⇒ `record-v2` (or `metric-v1` /
+   `span-v1` according to the stream).
 4. Otherwise ⇒ invalid line, counted, skipped.
 
 ### 9.2 `record-v1` → `record-v2`
 
 | v1 | v2 |
 |---|---|
-| `ts_ms` | `time_unix_nano = observed_time_unix_nano = ts_ms × 10^6` (checked; overflow ⇒ record rejected and counted) |
+| `ts_ms` | `time_unix_nano = received_unix_nano = ts_ms × 10^6` (checked multiplication; overflow ⇒ record rejected and counted); `observed_time_unix_nano` absent |
 | `level` | `severity_number` 1/5/9/13/17/21 and `severity_text` = original string |
 | `service` | resource `service.name` (synthetic definition per distinct service) |
 | `msg` | `body` |
@@ -680,11 +889,20 @@ Applied in order to each line:
 
 ### 9.3 Deduplication
 
-Multi-source fan-out currently collapses records on (ms, service, message),
-which merges distinct records. v2 deduplicates fan-out results only on
-(`effective time`, `service.name`, `body`, `trace_id`, `span_id`,
-`severity_number`) and reports `deduplicated: <n>`; `--no-dedupe` disables it.
-Clio never treats `clio.v1.id` or any non-guaranteed id as a dedup key.
+Multiplicity is preserved by default: identical-looking records are distinct
+occurrences. The current behavior of collapsing fan-out records on (ms,
+service, message) is removed. Deduplication happens only:
+
+- when two sources expose the **same physical origin identity**: journald
+  entries carry `__CURSOR` (or `_BOOT_ID` + `__SEQNUM`), and the VictoriaLogs
+  and journald adapters map it to attribute `clio.origin_id`; records with
+  equal `clio.origin_id` are merged and counted as `deduplicated`;
+- or when the user passes `--dedupe heuristic`, which collapses records with
+  equal effective time, resolved resource, body, attributes, event name,
+  trace/span ids, and severity, and reports the count.
+
+Clio never treats `clio.v1.id` or any id without a uniqueness guarantee as a
+dedup key.
 
 ### 9.4 Contracts
 
@@ -747,33 +965,44 @@ id + ratio → decision). Every SDK's test suite runs all of them.
   package; PyPI `clio-sdk`, `clio-cli`. An availability check is not
   ownership; the release runbook records the owner of each.
 - **Trusted publishing bootstrap.** Configure crates.io, npm, and PyPI
-  trusted publishers (repository, workflow file, environment `release`) and
-  document each registry's first-publish procedure (pending publisher on
-  PyPI; initial manual publish where a registry requires one).
+  trusted publishers (repository, workflow file, environment `release` with
+  required reviewers) and document each registry's first-publish procedure
+  (pending publisher on PyPI; initial manual publish where required).
+- **Signed release manifest.** The local release builds and tests every
+  artifact and writes `release-manifest.json`: tag, commit, and for every
+  expected file its registry, package, filename, platform, and SHA-256. The
+  manifest is signed with the project's release signing key (minisign); the
+  public key is committed in the repository at `packaging/release.pub`, so
+  it is protected by the same branch protection as the source. Release
+  assets and the signature are attached to the GitHub Release. Each publish
+  job verifies the signature with the public key from the **tag's commit**,
+  checks the tag commit matches, and verifies each downloaded file's digest
+  before uploading. A substituted asset or manifest fails signature
+  verification.
 - **Cargo.** Internal dependencies declare `version = "=X.Y.Z"` alongside
   `path`; publishing follows dependency order (`clio-core` → `clio-otlp` →
   `clio-fs` → `clio-sources` → `clio-transport` → `clio-cli`,
-  `clio-receiver`); `cargo install clio-cli --version X.Y.Z` is tested from an
-  empty directory after publication.
+  `clio-receiver`). Because crates.io receives what `cargo publish`
+  packages, the job runs `cargo package` with the pinned toolchain at the tag
+  commit, requires each `.crate` digest to equal the signed manifest
+  **before** uploading, and then uploads with `cargo publish`, whose package
+  step is the same deterministic operation (CI asserts determinism by
+  packaging twice and comparing). After publication the index `cksum` is
+  compared with the manifest as a final check. `cargo install clio-cli
+  --version X.Y.Z` is tested from an empty directory.
 - **Go.** The release script creates both `vX.Y.Z` and `go/vX.Y.Z` at the same
   commit and verifies them; a clean consumer module runs
   `go get github.com/dravengarden/clio/go@vX.Y.Z` and imports
   `github.com/dravengarden/clio/go/clio`. A future major version ≥ 2 moves the
   module path to `…/go/v2`.
-- **Byte binding.** Release artifacts (CLI archives, npm tarballs, wheels,
-  `.crate` files) are built and tested locally, and their SHA-256 digests are
-  recorded in `SHA256SUMS` attached to the GitHub Release created from the
-  protected tag. Each OIDC publish job downloads the exact artifacts, verifies
-  them against `SHA256SUMS` and the tag commit, and publishes those bytes
-  For crates, which the registry always builds from a `cargo publish`
-  upload, the job runs `cargo package` with the pinned toolchain at the tag
-  commit, requires the `.crate` digest to equal the one in `SHA256SUMS`
-  (packaging is deterministic for identical source and toolchain), publishes,
-  then compares the registry index `cksum` with the same digest.
-- **Partial failure.** Publish jobs are idempotent: before publishing, each
-  checks whether the version exists; if it exists with the same digest it
-  succeeds, if with a different digest it fails loudly. A failed registry is
-  retried alone; versions are never reused with different bytes.
+- **Per-file idempotent publishing.** Each publish job reads the expected
+  file list for its registry from the manifest, queries which files already
+  exist for the version (for example each PyPI wheel filename and digest, each
+  npm platform package version and integrity), uploads only missing files,
+  fails loudly on any existing file with a different digest, and succeeds
+  only after verifying that every manifest entry for that registry is
+  present with the right digest. npm platform packages are published before
+  the meta package that depends on them.
 - **Capability matrix.** Each release's notes and website state which
   contract versions, trace levels, metric types, and platforms are supported.
   0.2.0 ships trace levels `off` and `summary` only.
@@ -814,14 +1043,20 @@ but is never committed.
 
 - **Equal-work comparison.** v1 and v2 runs both end after maintenance has
   compressed everything and all files are synced; time includes maintenance.
+- **Equal results.** Both runs must retain the same number of records and
+  return identical results for a fixed set of queries and aggregations, with
+  **zero** budget or rate drops. Multi-writer scenarios run v1 with a single
+  writer, because v1's multi-writer race loses data.
 - **Bytes:** total on-disk bytes of every file class, plus peak raw backlog.
 - **Scenarios:** steady logs; resource churn (new service every 100 records);
-  high group cardinality; overlapping segments from 4 writers; a metrics
-  stream; histogram accuracy against exact quantiles.
+  high group cardinality; overlapping segments from 4 writers (v2 only);
+  histogram accuracy against exact quantiles.
 - **Gates vs. v1:** total bytes ≤ +5%; write+maintain throughput ≥ −10%;
   query p50/p99 latency ≤ +10%; agg throughput ≥ −10%; agg peak memory
-  bounded by `--max-groups`, independent of record count; histogram quantile
-  error within the reported bound.
+  bounded by `--max-groups`, independent of record count.
+- **v2-only targets** (no v1 equivalent): metrics stream write ≥ 200 k
+  points/s per core; metric batch commit p99 ≤ 50 ms; histogram quantile
+  error within the reported bound for every scenario.
 - If the byte gate fails, the fallback is a short-key profile of the same
   fields, decided by measurement.
 
@@ -844,7 +1079,8 @@ but is never committed.
 1. `time_unix_nano` and all 64-bit integers: JSON integers, lossless readers
    required (4.2, 4.3).
 2. Definition ids: file-local counters (4.5).
-3. Network filesystems: refused for writes (5.7).
+3. Network and other unverified filesystems: refused for writes unless
+   explicitly overridden; allowlist of tested local filesystems (5.7).
 4. Span summaries: traces stream with its own budget (6).
 5. OTLP receiver: separate `clio-receiver` binary (7.3).
 6. CLI packages: always separate from SDK packages (10.1).
@@ -893,3 +1129,45 @@ but is never committed.
 | Go tags and import path | Dual tags, import test, path documented (10.4) |
 | OIDC byte binding | `SHA256SUMS` binding and idempotent publish (10.4) |
 | Release advertises unshipped traces | Capability matrix; load-time rejection (6, 10.4) |
+
+## Appendix C. Review round 2 resolution
+
+| Finding | Resolution |
+|---|---|
+| Orphan recovery seals a live replacement | Generation id in every name; inode re-verification after lock (5.1, 5.3 step 2) |
+| Recovery deletes only complete copy | Payload name made durable before meta; hash-verified commit before deleting the seal; recovery for bad payloads (5.3 steps 1, 3) |
+| Exclusive creation only protects temp name | 128-bit ids; no-replace publication for every final name; no inferred generation numbers (5.1, 5.2) |
+| Listing is not a reader snapshot | Generations in names; contiguity gap detection; re-resolution; second listing (5.4) |
+| Checkpoint durable before points | Committed batch file is the checkpoint (4.6.2) |
+| High-water mark skips gaps | Contiguous processing within a horizon; gaps and late data counted; emitter bound to job hash and width (4.6.2) |
+| Dedup discards imported points | Imported points never deduplicated; OTLP interval convention kept (4.6.1) |
+| Cumulative differencing errors | Per-type conversion; monotonicity in identity; extrema omitted (4.6.1) |
+| Histogram merge allocation | Span computed before allocation; downscale to MaxSize; explicit bounds must match (4.6.1) |
+| Cached usage cannot enforce budget | Reservation ledger, record size cap, compression workspace, free-space floor (5.6) |
+| Destructive ops follow symlinks | `openat` + `O_NOFOLLOW` + regular-file/owner checks; legacy payload names derived (5.1, 5.5) |
+| Pipe ack loses replay copy | Separate accepted/durable acks; retention by delivery policy; explicit failure (5.8) |
+| Pipe replay loses definitions | Self-describing batches (5.8) |
+| Mid-request 429 duplicates | Reserve-all-then-append; partial success after prefix (7.3) |
+| Redaction misses structured secrets | Key-aware recursive redaction across signals (7.2) |
+| Checksums share asset trust boundary | Signed manifest verified with key from the tag commit; Cargo digest checked before upload (10.4) |
+| Fan-out removes legitimate records | Multiplicity preserved; dedup only on physical origin id or explicit heuristic (9.3) |
+| Prefilter rejects matches | Only logically necessary positive string literals; differential tests (8.2) |
+| Sampling not consistently defined | Randomness, thresholds, incoming `th`, rounding, rescue order specified (6.1) |
+| v1 staging files in migration | Open-handle check, inventory of `.rotating-*` and orphan payloads, journal (5.5) |
+| Fork keeps dead parent's lock | After-fork handlers close without unlocking; Rust pid check (5.2) |
+| Filesystem denylist | Allowlist plus explicit override (5.7) |
+| Status/torn/checkpoint growth | Housekeeping with bounds and expiry (5.3 step 5) |
+| TS round trip | Typed `ClioValue` representation; unsafe numbers rejected (4.3) |
+| Invented observed time | Source timestamps verbatim; local `received_unix_nano` (4.4) |
+| Schema URL vs. absent submessage | URLs stored beside submessages (4.5) |
+| Metric metadata and exemplars | `metadata` field; import exemplar cap rejects instead of truncating (4.6) |
+| Unknown-field rules conflict | Unknown fields kept+counted vs. malformed items rejected (4.1, 7.1) |
+| Overflow exceeds limit | Limit counts the overflow point (4.6.3) |
+| Histogram midpoint | Harmonic midpoint estimator; zero-bucket absolute error (4.6.4) |
+| Export budget not shared | Durable per-day ledger with reservations (7.2) |
+| Crashed writer policy coverage | Heartbeat-bounded intervals; per-writer reporting (6.3) |
+| Partial coverage not propagated | `SourceOutcome` coverage in `LogSource` (8.4) |
+| `--where service=` changes meaning | Legacy field-map semantics for every key (8.1) |
+| Opening all files | Lazy bounded opening; free-space floor (5.4, 5.6) |
+| Benchmark can pass by dropping | Equal results, zero drops, v2-only targets (13) |
+| Release retries per file | Manifest-driven per-file idempotent publishing (10.4) |
