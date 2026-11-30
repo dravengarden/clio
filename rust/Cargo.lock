@@ -187,6 +187,7 @@ version = "0.1.0"
 dependencies = [
  "clio-core",
  "clio-fs",
+ "clio-otlp",
  "serde",
  "serde_json",
  "thiserror",

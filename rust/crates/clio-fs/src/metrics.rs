@@ -75,6 +75,14 @@ impl MetricJob {
         if self.interval_ms < MIN_INTERVAL_MS {
             return Err(FsError::InvalidJob("interval must be at least 10s".into()));
         }
+        if let Some(field) = &self.metric_field
+            && (field == "records" || field == "errors")
+        {
+            return Err(FsError::InvalidJob(format!(
+                "--metric-field `{field}` collides with the built-in `{}.{field}` metric",
+                self.name_prefix
+            )));
+        }
         if self.max_points_per_metric < 2 {
             return Err(FsError::InvalidJob(
                 "max_points_per_metric must be at least 2".into(),
@@ -204,19 +212,66 @@ fn overflow_key() -> Key {
     BTreeMap::from([(OVERFLOW_ATTR.to_owned(), "true".to_owned())])
 }
 
+/// Intervals computed per scan, bounding accumulator memory in backfills.
+const INTERVALS_PER_SCAN: usize = 64;
+
+/// Whether `new` misses input that `stored` had.
+fn weaker(new: &Coverage, stored: &Coverage) -> bool {
+    (new.retention_gap && !stored.retention_gap) || new.unreadable_files > stored.unreadable_files
+}
+
+fn fnv64(text: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
 /// Compute and write the metric intervals of `job` from the log streams in
 /// `inputs` into the metrics directory `out` (which this call owns while it
-/// runs). Recomputes the recent window, any stored partial interval, and,
-/// with `from_ms`, everything since then.
+/// runs). Recomputes the recent window and any stored interval that is not
+/// complete; with `from_ms`/`to_ms`, the closed intervals in that range
+/// instead of the recent window.
 pub fn emit_metrics(
     inputs: &[PathBuf],
     out: &Path,
     job: &MetricJob,
     now_ms: u64,
     from_ms: Option<u64>,
+    to_ms: Option<u64>,
 ) -> Result<EmitReport, FsError> {
     job.validate()?;
-    fs::create_dir_all(out)?;
+    // The job is bound to its inputs: the same emitter must not switch streams.
+    let mut canonical: Vec<String> = inputs
+        .iter()
+        .map(|p| {
+            fs::canonicalize(p)
+                .unwrap_or_else(|_| p.clone())
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    canonical.sort();
+    canonical.dedup();
+    if canonical.is_empty() {
+        return Err(FsError::InvalidJob(
+            "at least one input stream is required".into(),
+        ));
+    }
+    // Metrics live in their own directory, never inside a log stream.
+    let out_abs = fs::canonicalize(out).unwrap_or_else(|_| out.to_path_buf());
+    for dir in out_abs.ancestors() {
+        if dir.join(crate::POLICY_FILE).exists() || dir.join("active.jsonl").exists() {
+            return Err(FsError::InvalidJob(format!(
+                "--out {} is inside the log stream {}",
+                out.display(),
+                dir.display()
+            )));
+        }
+    }
+    crate::store::create_private_dir(out)?;
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -228,8 +283,8 @@ pub fn emit_metrics(
         Err(fs::TryLockError::Error(err)) => return Err(err.into()),
     }
     let dir = emitter_dir(out, &job.emitter);
-    fs::create_dir_all(&dir)?;
-    let job_hash = job.hash();
+    crate::store::create_private_dir(&dir)?;
+    let job_hash = fnv64(&format!("{}\n{}", job.hash(), canonical.join("\n")));
     let job_path = dir.join(JOB_FILE);
     match fs::read(&job_path) {
         Ok(bytes) => {
@@ -262,8 +317,9 @@ pub fn emit_metrics(
         }
     }
 
-    // Closed intervals only: (k+1)·I ≤ now.
-    let Some(last) = (now_ms / width).checked_sub(1) else {
+    // Closed intervals only: (k+1)·I ≤ now (and ≤ `to_ms` when given).
+    let end_ms = to_ms.map_or(now_ms, |t| t.min(now_ms));
+    let Some(last) = (end_ms / width).checked_sub(1) else {
         return Ok(report);
     };
     let window_ms = 2 * job.lateness_ms + width;
@@ -272,19 +328,58 @@ pub fn emit_metrics(
         |from| from / width,
     );
     let mut ks: BTreeSet<u64> = (first.max(oldest_kept)..=last).collect();
-    for k in list_intervals(&dir) {
-        if k >= oldest_kept
-            && k <= last
-            && read_interval(&dir, k).is_some_and(|f| f.status != IntervalStatus::Complete)
-        {
-            ks.insert(k);
+    if from_ms.is_none() && to_ms.is_none() {
+        for k in list_intervals(&dir) {
+            if k >= oldest_kept
+                && k <= last
+                && read_interval(&dir, k).is_some_and(|f| f.status != IntervalStatus::Complete)
+            {
+                ks.insert(k);
+            }
         }
     }
-    let (Some(&min_k), Some(&max_k)) = (ks.first(), ks.last()) else {
-        return Ok(report);
-    };
+    let ks: Vec<u64> = ks.into_iter().collect();
+    let computed_unix_nano = crate::now_epoch_ms().saturating_mul(1_000_000);
+    let inputs = inputs_dedup(inputs);
+    for chunk in ks.chunks(INTERVALS_PER_SCAN) {
+        emit_chunk(
+            &inputs,
+            job,
+            &job_hash,
+            &dir,
+            chunk,
+            computed_unix_nano,
+            &mut report,
+        )?;
+    }
+    drop(lock);
+    Ok(report)
+}
 
-    // One scan over the inputs for the whole range.
+/// Inputs without repeated paths, so a stream is never scanned twice.
+fn inputs_dedup(inputs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut seen = BTreeSet::new();
+    inputs
+        .iter()
+        .filter(|p| seen.insert(fs::canonicalize(p).unwrap_or_else(|_| (*p).clone())))
+        .cloned()
+        .collect()
+}
+
+fn emit_chunk(
+    inputs: &[PathBuf],
+    job: &MetricJob,
+    job_hash: &str,
+    dir: &Path,
+    ks: &[u64],
+    computed_unix_nano: u64,
+    report: &mut EmitReport,
+) -> Result<(), FsError> {
+    let width = job.interval_ms;
+    let (Some(&min_k), Some(&max_k)) = (ks.first(), ks.last()) else {
+        return Ok(());
+    };
+    let wanted: BTreeSet<u64> = ks.iter().copied().collect();
     let mut spec = job.filter.clone();
     spec.from_ms = Some(min_k * width + 1);
     spec.to_ms = Some((max_k + 1) * width);
@@ -293,6 +388,11 @@ pub fn emit_metrics(
     let mut unreadable = 0_usize;
     let mut pruned_until: Option<u64> = None;
     for input in inputs {
+        // A missing input is missing data, not an empty stream.
+        if !input.is_dir() {
+            unreadable += 1;
+            continue;
+        }
         let counts = scan_lines(
             input,
             |meta| meta.matches_query(&spec),
@@ -301,7 +401,7 @@ pub fn emit_metrics(
                     return ControlFlow::Continue(());
                 }
                 let k = rec.ts_ms.saturating_sub(1) / width;
-                if !ks.contains(&k) {
+                if !wanted.contains(&k) {
                     return ControlFlow::Continue(());
                 }
                 report.records_matched += 1;
@@ -334,8 +434,7 @@ pub fn emit_metrics(
         }
     }
 
-    let computed_unix_nano = crate::now_epoch_ms().saturating_mul(1_000_000);
-    for k in ks {
+    for &k in ks {
         let start_ms = k * width;
         // Retention removed records with effective time ≤ the watermark.
         let retention_gap = pruned_until.is_some_and(|p| p > start_ms);
@@ -344,18 +443,17 @@ pub fn emit_metrics(
             unreadable_files: unreadable,
             retention_gap,
         };
-        let path = interval_path(&dir, k);
-        if !coverage.complete
-            && let Some(mut stored) = read_interval(&dir, k)
-            && stored.coverage.complete
+        let path = interval_path(dir, k);
+        if let Some(mut stored) = read_interval(dir, k)
+            && weaker(&coverage, &stored.coverage)
         {
-            // Never replace a complete interval with a weaker scan.
+            // Never replace stored points with a scan that saw less input.
             if stored.status != IntervalStatus::Stale {
                 stored.status = IntervalStatus::Stale;
-                stored.stale_reason = Some(if retention_gap {
+                stored.stale_reason = Some(if coverage.retention_gap {
                     "recomputation saw input removed by retention".to_owned()
                 } else {
-                    format!("recomputation could not read {unreadable} input files")
+                    format!("recomputation could not read {unreadable} inputs or files")
                 });
                 atomic_write_json(&path, &stored)?;
             }
@@ -374,7 +472,7 @@ pub fn emit_metrics(
             &IntervalFile {
                 schema: SCHEMA.to_owned(),
                 emitter: job.emitter.clone(),
-                job_hash: job_hash.clone(),
+                job_hash: job_hash.to_owned(),
                 interval_ms: width,
                 k,
                 status,
@@ -386,8 +484,7 @@ pub fn emit_metrics(
         )?;
         report.intervals_written += 1;
     }
-    drop(lock);
-    Ok(report)
+    Ok(())
 }
 
 fn build_points(job: &MetricJob, k: u64, groups: BTreeMap<Key, Series>) -> Vec<DataPoint> {
@@ -483,13 +580,18 @@ pub struct MetricsReport {
     pub series: Vec<SeriesSummary>,
 }
 
-/// (emitter unless combined, metric name, canonical attributes JSON).
-type SeriesKey = (Option<String>, String, String);
+/// (emitter unless combined, metric name, point kind, canonical attributes
+/// JSON, histogram zero threshold bits).
+type SeriesKey = (Option<String>, String, &'static str, String, u64);
+
+/// Most intervals one read may cover per emitter.
+const MAX_READ_INTERVALS: u64 = 100_000;
 
 enum Acc {
     /// Integer total (128-bit), double total, and whether any double was seen.
     Sum(i128, f64, bool),
-    Gauge(Number),
+    /// Newest gauge value and its interval end.
+    Gauge(Number, u64),
     Hist(ExpHistogram, u64),
 }
 
@@ -499,6 +601,31 @@ fn number_value(n: Number) -> Value {
         (None, Some(d)) => Value::from(d),
         (None, None) => Value::Null,
     }
+}
+
+fn kind_of(v: &PointValue) -> &'static str {
+    match v {
+        PointValue::Sum(_) => "sum",
+        PointValue::Gauge(_) => "gauge",
+        PointValue::ExpHistogram(_) => "exp_histogram",
+    }
+}
+
+/// An interval file that belongs where it was found and is internally valid.
+fn valid_interval(file: &IntervalFile, job: &JobRecord, k: u64) -> bool {
+    file.schema == SCHEMA
+        && file.k == k
+        && file.emitter == job.emitter
+        && file.job_hash == job.job_hash
+        && file.interval_ms == job.interval_ms
+        && file.points.iter().all(|p| {
+            p.start_time_unix_nano == k * job.interval_ms * 1_000_000
+                && p.time_unix_nano == (k + 1) * job.interval_ms * 1_000_000
+                && match &p.value {
+                    PointValue::ExpHistogram(h) => h.is_valid(),
+                    _ => true,
+                }
+        })
 }
 
 /// Read interval files in `[from_ms, to_ms)` and add them up per series.
@@ -513,24 +640,50 @@ pub fn read_metrics(dir: &Path, q: &MetricsQuery) -> Result<MetricsReport, FsErr
         Err(err) => return Err(err.into()),
     };
     emitters.sort();
-    if let Some(only) = &q.emitter {
-        emitters.retain(|e| e == only);
-    }
     let mut complete = 0;
     let mut incomplete = Vec::new();
+    let whole = |emitter: &str, status, reason: &str| IntervalState {
+        emitter: emitter.to_owned(),
+        k: 0,
+        start_ms: q.from_ms,
+        end_ms: q.to_ms,
+        status,
+        reason: Some(reason.to_owned()),
+    };
+    if let Some(only) = &q.emitter {
+        if !emitters.contains(only) {
+            incomplete.push(whole(only, IntervalStatus::Missing, "no such emitter"));
+        }
+        emitters.retain(|e| e == only);
+    } else if emitters.is_empty() {
+        incomplete.push(whole("*", IntervalStatus::Missing, "no emitters"));
+    }
     let mut acc: BTreeMap<SeriesKey, (Map<String, Value>, Acc)> = BTreeMap::new();
     for emitter in emitters {
         let edir = root.join(&emitter);
-        let Ok(job) = File::open(edir.join(JOB_FILE))
+        let job = File::open(edir.join(JOB_FILE))
             .map_err(FsError::from)
-            .and_then(|f| serde_json::from_reader::<_, JobRecord>(f).map_err(FsError::from))
-        else {
-            continue;
+            .and_then(|f| serde_json::from_reader::<_, JobRecord>(f).map_err(FsError::from));
+        let job = match job {
+            Ok(job) if job.interval_ms >= MIN_INTERVAL_MS && job.emitter == emitter => job,
+            _ => {
+                incomplete.push(whole(
+                    &emitter,
+                    IntervalStatus::Missing,
+                    "unreadable job.json",
+                ));
+                continue;
+            }
         };
-        let width = job.interval_ms.max(1);
+        let width = job.interval_ms;
         // Intervals fully inside the window.
         let first = q.from_ms.div_ceil(width);
         let end = q.to_ms / width;
+        if end.saturating_sub(first) > MAX_READ_INTERVALS {
+            return Err(FsError::InvalidJob(format!(
+                "window covers more than {MAX_READ_INTERVALS} intervals of emitter `{emitter}`; narrow --from/--to"
+            )));
+        }
         for k in first..end {
             let state = |status, reason| IntervalState {
                 emitter: emitter.clone(),
@@ -544,6 +697,13 @@ pub fn read_metrics(dir: &Path, q: &MetricsQuery) -> Result<MetricsReport, FsErr
                 incomplete.push(state(IntervalStatus::Missing, None));
                 continue;
             };
+            if !valid_interval(&file, &job, k) {
+                incomplete.push(state(
+                    IntervalStatus::Missing,
+                    Some("invalid interval file".to_owned()),
+                ));
+                continue;
+            }
             match file.status {
                 IntervalStatus::Complete => complete += 1,
                 status => incomplete.push(state(status, file.stale_reason.clone())),
@@ -553,17 +713,25 @@ pub fn read_metrics(dir: &Path, q: &MetricsQuery) -> Result<MetricsReport, FsErr
                 if !q.names.is_empty() && !q.names.contains(&p.name) {
                     continue;
                 }
-                let attrs_key = Value::Object(p.attributes.clone()).to_string();
-                let slot = acc
-                    .entry((emitter_key.clone(), p.name.clone(), attrs_key))
-                    .or_insert_with(|| {
-                        let init = match &p.value {
-                            PointValue::Sum(_) => Acc::Sum(0, 0.0, false),
-                            PointValue::Gauge(_) => Acc::Gauge(Number::int(0)),
-                            PointValue::ExpHistogram(_) => Acc::Hist(ExpHistogram::default(), 0),
-                        };
-                        (p.attributes.clone(), init)
-                    });
+                let threshold = match &p.value {
+                    PointValue::ExpHistogram(h) => h.zero_threshold.to_bits(),
+                    _ => 0,
+                };
+                let key = (
+                    emitter_key.clone(),
+                    p.name.clone(),
+                    kind_of(&p.value),
+                    Value::Object(p.attributes.clone()).to_string(),
+                    threshold,
+                );
+                let slot = acc.entry(key).or_insert_with(|| {
+                    let init = match &p.value {
+                        PointValue::Sum(_) => Acc::Sum(0, 0.0, false),
+                        PointValue::Gauge(n) => Acc::Gauge(*n, 0),
+                        PointValue::ExpHistogram(_) => Acc::Hist(ExpHistogram::default(), 0),
+                    };
+                    (p.attributes.clone(), init)
+                });
                 match (&mut slot.1, p.value) {
                     (Acc::Sum(ints, doubles, any_double), PointValue::Sum(n)) => {
                         if let Some(i) = n.as_int {
@@ -574,7 +742,12 @@ pub fn read_metrics(dir: &Path, q: &MetricsQuery) -> Result<MetricsReport, FsErr
                             *any_double = true;
                         }
                     }
-                    (Acc::Gauge(last), PointValue::Gauge(n)) => *last = n,
+                    (Acc::Gauge(last, at), PointValue::Gauge(n)) => {
+                        if p.time_unix_nano >= *at {
+                            *last = n;
+                            *at = p.time_unix_nano;
+                        }
+                    }
                     (Acc::Hist(h, unmerged), PointValue::ExpHistogram(other)) => {
                         if !h.merge(&other) {
                             *unmerged += other.count;
@@ -587,7 +760,7 @@ pub fn read_metrics(dir: &Path, q: &MetricsQuery) -> Result<MetricsReport, FsErr
     }
     let series = acc
         .into_iter()
-        .map(|((emitter, name, _), (attributes, a))| {
+        .map(|((emitter, name, _, _, _), (attributes, a))| {
             let (kind, value, histogram) = match a {
                 Acc::Sum(ints, doubles, any_double) => {
                     let total = if any_double {
@@ -600,7 +773,7 @@ pub fn read_metrics(dir: &Path, q: &MetricsQuery) -> Result<MetricsReport, FsErr
                     };
                     ("sum", Some(total), None)
                 }
-                Acc::Gauge(n) => ("gauge", Some(number_value(n)), None),
+                Acc::Gauge(n, _) => ("gauge", Some(number_value(n)), None),
                 Acc::Hist(h, unmerged) => (
                     "exp_histogram",
                     None,

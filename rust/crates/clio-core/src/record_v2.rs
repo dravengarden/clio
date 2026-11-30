@@ -48,7 +48,9 @@ fn is_zero(v: &u32) -> bool {
 }
 
 /// Attribute holding a v1 record id after conversion to `record-v2`.
-pub const V1_ID_KEY: &str = "clio.v1.id";
+pub const V1_ID_KEY: &str = "legacy.id";
+/// Attribute holding a v1 record code after conversion to `record-v2`.
+pub const V1_CODE_KEY: &str = "legacy.code";
 
 /// Resource and instrumentation scope shared by many records.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -114,13 +116,21 @@ pub enum Line {
 pub fn classify(line: &str) -> Option<Line> {
     if line.starts_with("{\"clio_def\"") {
         let mut v: Map<String, Value> = serde_json::from_str(line).ok()?;
+        // Only resource definitions exist today; ignore other kinds.
+        if v.remove("clio_def")?.as_str()? != "res" {
+            return None;
+        }
         let id = u32::try_from(v.remove("id")?.as_u64()?).ok()?;
-        v.remove("clio_def");
         let def: Definition = serde_json::from_value(Value::Object(v)).ok()?;
         return Some(Line::Definition(id, def));
     }
-    if line.contains("\"received_unix_nano\"") {
-        return serde_json::from_str(line).ok().map(Line::V2);
+    // A v2 record has a top-level `received_unix_nano`; a v1 row that merely
+    // mentions the name (for example in `fields`) fails v2 parsing and is read
+    // as v1.
+    if line.contains("\"received_unix_nano\"")
+        && let Ok(rec) = serde_json::from_str::<RecordV2>(line)
+    {
+        return Some(Line::V2(rec));
     }
     serde_json::from_str(line).ok().map(Line::V1)
 }
@@ -193,10 +203,10 @@ impl RecordV2 {
             }
             None => None,
         };
-        let code = match fields.remove("code") {
+        let code = match fields.remove(V1_CODE_KEY) {
             Some(Value::String(s)) => Some(s),
             Some(other) => {
-                fields.insert("code".into(), other);
+                fields.insert(V1_CODE_KEY.into(), other);
                 None
             }
             None => None,
@@ -235,7 +245,7 @@ impl RecordV2 {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         if let Some(code) = &rec.code {
-            attributes.insert("code".into(), Value::from(code.as_str()));
+            attributes.insert(V1_CODE_KEY.into(), Value::from(code.as_str()));
         }
         if let Some(id) = &rec.id {
             attributes.insert(V1_ID_KEY.into(), Value::from(id.as_str()));
@@ -262,7 +272,12 @@ pub struct LineDecoder {
 impl LineDecoder {
     #[must_use]
     pub fn decode(&mut self, line: &str) -> Option<Record> {
-        match classify(line)? {
+        self.accept(classify(line)?)
+    }
+
+    /// Like [`Self::decode`] for an already classified line.
+    pub fn accept(&mut self, line: Line) -> Option<Record> {
+        match line {
             Line::Definition(id, def) => {
                 self.defs.insert(id, def);
                 None
@@ -326,5 +341,31 @@ mod tests {
         assert_eq!(back.level, Severity::Warning);
         assert_eq!(back.code.as_deref(), Some("E"));
         assert_eq!(back.fields["k"], 1);
+    }
+}
+
+#[cfg(test)]
+mod classify_tests {
+    use super::*;
+
+    #[test]
+    fn v1_rows_mentioning_v2_names_stay_v1_and_unknown_defs_are_ignored() {
+        let v1 = r#"{"ts_ms":1,"level":"info","service":"a","msg":"m","fields":{"received_unix_nano":5}}"#;
+        assert!(matches!(classify(v1), Some(Line::V1(_))));
+        assert!(classify(r#"{"clio_def":"scope","id":1}"#).is_none());
+        let rec = Record {
+            ts_ms: 1,
+            id: Some("x".into()),
+            level: Severity::Info,
+            service: "a".into(),
+            code: Some("C".into()),
+            trace_id: None,
+            msg: "m".into(),
+            fields: BTreeMap::from([("code".to_owned(), Value::from("field"))]),
+        };
+        let back = RecordV2::from_record(&rec, 1).to_record(None);
+        assert_eq!(back.code.as_deref(), Some("C"));
+        assert_eq!(back.id.as_deref(), Some("x"));
+        assert_eq!(back.fields["code"], "field");
     }
 }

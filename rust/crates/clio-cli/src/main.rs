@@ -439,7 +439,8 @@ fn main() -> Result<()> {
                 job.metric_field = metric_field;
                 job.max_points_per_metric = max_points;
                 job.filter = spec.clone();
-                let report = clio_fs::emit_metrics(&[dir], &out, &job, now_ms, spec.from_ms)?;
+                let report =
+                    clio_fs::emit_metrics(&[dir], &out, &job, now_ms, spec.from_ms, spec.to_ms)?;
                 println!("{}", serde_json::to_string_pretty(&report)?);
                 return Ok(());
             }

@@ -98,8 +98,9 @@ value is an in-range integer; files containing metrics or spans are rejected
 as unsupported. The command prints counts of committed, rejected, and failed
 records.
 
-A read-only `otlp_file` source lets `clio query` read Collector output
-directly.
+`clio query --file` (and the `ndjson_file` source) also reads Collector
+output directly: lines that are OTLP/JSON logs requests are decoded with the
+same decoder.
 
 ## 7. Benchmark gates
 

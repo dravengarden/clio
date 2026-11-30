@@ -15,6 +15,9 @@ use std::sync::Arc;
 pub const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 /// Deepest accepted `AnyValue` nesting.
 pub const MAX_DEPTH: usize = 32;
+/// Most bytes of resource copies materialized for one request (each scope
+/// holds its own copy of the resource in its definition).
+pub const MAX_DEFINITION_BYTES: usize = 64 * 1024 * 1024;
 
 /// One decoded request document.
 #[derive(Debug, Default)]
@@ -59,6 +62,7 @@ pub fn decode_request(line: &str, received_unix_nano: u64) -> Result<Decoded, De
         }
     }
     let mut out = Decoded::default();
+    let mut definition_bytes = 0_usize;
     let Some(resource_logs) = field(&doc, "resourceLogs", "resource_logs") else {
         return Ok(out);
     };
@@ -75,6 +79,9 @@ pub fn decode_request(line: &str, received_unix_nano: u64) -> Result<Decoded, De
             continue;
         };
         let resource_schema_url = string_field(rl, "schemaUrl", "schema_url");
+        let resource_bytes = resource
+            .as_ref()
+            .map_or(0, |r| Value::Object(r.clone()).to_string().len());
         let Some(Value::Array(scope_logs)) = field(rl, "scopeLogs", "scope_logs") else {
             continue;
         };
@@ -87,6 +94,11 @@ pub fn decode_request(line: &str, received_unix_nano: u64) -> Result<Decoded, De
                 out.rejected += count_scope_records(sl);
                 continue;
             };
+            definition_bytes += resource_bytes;
+            if definition_bytes > MAX_DEFINITION_BYTES {
+                out.rejected += count_scope_records(sl);
+                continue;
+            }
             let def = Arc::new(Definition {
                 resource: resource.clone(),
                 resource_schema_url: resource_schema_url.clone(),
@@ -324,7 +336,7 @@ fn parse_u64(v: &Value) -> Result<u64, Bad> {
         Value::String(s) => s
             .parse::<u64>()
             .ok()
-            .or_else(|| s.parse::<f64>().ok().and_then(exact_u64))
+            .or_else(|| decimal_integer(s).and_then(|n| u64::try_from(n).ok()))
             .ok_or(Bad),
         _ => Err(Bad),
     }
@@ -339,10 +351,61 @@ fn parse_i64(v: &Value) -> Result<i64, Bad> {
         Value::String(s) => s
             .parse::<i64>()
             .ok()
-            .or_else(|| s.parse::<f64>().ok().and_then(exact_i64))
+            .or_else(|| decimal_integer(s).and_then(|n| i64::try_from(n).ok()))
             .ok_or(Bad),
         _ => Err(Bad),
     }
+}
+
+/// An exact integer written in decimal or exponent form (`"1.0"`,
+/// `"1796028773002000001.0"`, `"1.5e3"`), without going through `f64`.
+fn decimal_integer(s: &str) -> Option<i128> {
+    let (neg, s) = match s.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, s.strip_prefix('+').unwrap_or(s)),
+    };
+    let (mantissa, exp) = match s.find(['e', 'E']) {
+        Some(i) => (&s[..i], s[i + 1..].parse::<i32>().ok()?),
+        None => (s, 0),
+    };
+    let (int_part, frac_part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    if int_part.is_empty() && frac_part.is_empty()
+        || !int_part
+            .bytes()
+            .chain(frac_part.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    // digits × 10^(exp − fraction length)
+    let digits = format!("{int_part}{frac_part}");
+    let shift = i64::from(exp) - i64::try_from(frac_part.len()).ok()?;
+    let digits = digits.trim_start_matches('0');
+    let (digits, shift) = if shift < 0 {
+        let cut = usize::try_from(-shift).ok()?;
+        if cut > digits.len() {
+            // Every digit is fractional: an integer only if all are zero.
+            return digits.is_empty().then_some(0);
+        }
+        let (keep, dropped) = digits.split_at(digits.len() - cut);
+        if dropped.bytes().any(|b| b != b'0') {
+            return None;
+        }
+        (keep, 0)
+    } else {
+        (digits, shift)
+    };
+    if digits.is_empty() {
+        return Some(0);
+    }
+    if i64::try_from(digits.len()).ok()? + shift > 39 {
+        return None;
+    }
+    let mut n: i128 = digits.parse().ok()?;
+    for _ in 0..shift {
+        n = n.checked_mul(10)?;
+    }
+    Some(if neg { -n } else { n })
 }
 
 // 2^64 and 2^63 as f64; values at or above them are out of range.

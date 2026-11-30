@@ -25,6 +25,8 @@ const FLUSH_EVERY: Duration = Duration::from_secs(1);
 const MAINTAIN_EVERY: Duration = Duration::from_mins(1);
 
 enum Input {
+    /// A new input file (or stdin) starts; NDJSON definitions are file-local.
+    FileStart,
     Line(Vec<u8>),
     TooLong,
     Error(String),
@@ -41,7 +43,13 @@ struct Counts {
 struct Batch {
     seq: u64,
     remaining: u64,
+    /// Store drop counter when the batch started; any increase fails it.
+    dropped_at_start: u64,
+    rejected: u64,
 }
+
+/// Most live NDJSON definitions per file or batch.
+const MAX_DEFS: usize = 4096;
 
 pub fn run(stream: &PathBuf, format: IngestFormat, files: Vec<PathBuf>) -> Result<()> {
     let mut store = LogFsStore::open(stream, None)
@@ -60,48 +68,79 @@ pub fn run(stream: &PathBuf, format: IngestFormat, files: Vec<PathBuf>) -> Resul
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => break,
         };
+        // A framed line that cannot be used still counts toward its batch.
+        let mut line_rejected = false;
+        let mut framed_line = false;
         match input {
             None => {}
-            Some(Input::TooLong) => counts.oversized_lines += 1,
+            Some(Input::FileStart) => defs.clear(),
+            Some(Input::TooLong) => {
+                counts.oversized_lines += 1;
+                line_rejected = true;
+                framed_line = true;
+            }
             Some(Input::Error(err)) => {
                 counts.input_errors += 1;
                 eprintln!("clio ingest: {err}");
             }
             Some(Input::Line(line)) => {
-                let Ok(text) = std::str::from_utf8(&line) else {
-                    counts.rejected += 1;
-                    continue;
-                };
-                let text = text.trim_end_matches(['\r', '\n']);
-                match format {
-                    IngestFormat::OtlpJson => ingest_otlp(&mut store, text, &mut counts),
-                    IngestFormat::Ndjson => {
-                        if let Some(header) = batch_header(text) {
-                            // A new batch: its definition ids are batch-local.
-                            defs.clear();
-                            batch = Some(header);
-                        } else {
-                            ingest_ndjson(&mut store, text, &mut defs, &mut counts);
-                            if let Some(b) = batch.as_mut() {
-                                b.remaining = b.remaining.saturating_sub(1);
-                            }
-                        }
-                        if let Some(b) = batch.as_ref().filter(|b| b.remaining == 0) {
-                            let reply = match store.flush() {
-                                Ok(()) => json!({"batch": b.seq, "ok": true}),
-                                Err(err) => {
-                                    json!({"batch": b.seq, "ok": false, "error": err.to_string()})
+                framed_line = true;
+                match std::str::from_utf8(&line) {
+                    Err(_) => {
+                        counts.rejected += 1;
+                        line_rejected = true;
+                    }
+                    Ok(text) => {
+                        let text = text.trim_end_matches(['\r', '\n']);
+                        match format {
+                            IngestFormat::OtlpJson => ingest_otlp(&mut store, text, &mut counts),
+                            IngestFormat::Ndjson => {
+                                if let Some((seq, lines)) = batch_header(text) {
+                                    if let Some(b) = batch.take() {
+                                        reply(
+                                            &stdout,
+                                            b.seq,
+                                            Some("batch ended early".into()),
+                                            b.rejected,
+                                        );
+                                    }
+                                    // A new batch: its definition ids are batch-local.
+                                    defs.clear();
+                                    let (_, dropped) = store.counters();
+                                    batch = Some(Batch {
+                                        seq,
+                                        remaining: lines,
+                                        dropped_at_start: dropped,
+                                        rejected: 0,
+                                    });
+                                    framed_line = false;
+                                } else {
+                                    line_rejected =
+                                        !ingest_ndjson(&mut store, text, &mut defs, &mut counts);
                                 }
-                            };
-                            last_flush = Instant::now();
-                            let mut out = stdout.lock();
-                            let _ = writeln!(out, "{reply}");
-                            let _ = out.flush();
-                            batch = None;
+                            }
                         }
                     }
                 }
             }
+        }
+        if framed_line && let Some(b) = batch.as_mut() {
+            b.remaining = b.remaining.saturating_sub(1);
+            b.rejected += u64::from(line_rejected);
+        }
+        if let Some(b) = batch.take_if(|b| b.remaining == 0) {
+            let flushed = store.flush();
+            last_flush = Instant::now();
+            let (_, dropped) = store.counters();
+            let error = match flushed {
+                Err(err) => Some(err.to_string()),
+                Ok(()) if dropped > b.dropped_at_start => Some(format!(
+                    "{} records failed to append",
+                    dropped - b.dropped_at_start
+                )),
+                Ok(()) => None,
+            };
+            reply(&stdout, b.seq, error, b.rejected);
         }
         if last_flush.elapsed() >= FLUSH_EVERY {
             if let Err(err) = store.flush() {
@@ -121,6 +160,7 @@ pub fn run(stream: &PathBuf, format: IngestFormat, files: Vec<PathBuf>) -> Resul
             "clio ingest: batch {} ended early (missing {} lines)",
             b.seq, b.remaining
         );
+        reply(&stdout, b.seq, Some("batch ended early".into()), b.rejected);
     }
     let flushed = store.flush();
     if let Err(err) = store.maintain_report(now_epoch_ms(), false) {
@@ -161,42 +201,68 @@ fn ingest_otlp(store: &mut LogFsStore, text: &str, counts: &mut Counts) {
     }
 }
 
-fn batch_header(text: &str) -> Option<Batch> {
+/// `(seq, lines)` of a batch header.
+fn batch_header(text: &str) -> Option<(u64, u64)> {
     if !text.starts_with("{\"batch\"") {
         return None;
     }
     let v: serde_json::Value = serde_json::from_str(text).ok()?;
-    Some(Batch {
-        seq: v.get("batch")?.as_u64()?,
-        remaining: v.get("lines")?.as_u64()?,
-    })
+    Some((v.get("batch")?.as_u64()?, v.get("lines")?.as_u64()?))
 }
 
+fn reply(stdout: &std::io::Stdout, seq: u64, error: Option<String>, rejected: u64) {
+    let msg = match error {
+        None => json!({"batch": seq, "ok": true, "rejected": rejected}),
+        Some(err) => json!({"batch": seq, "ok": false, "error": err, "rejected": rejected}),
+    };
+    let mut out = stdout.lock();
+    let _ = writeln!(out, "{msg}");
+    let _ = out.flush();
+}
+
+/// Returns `false` when the line was rejected.
 fn ingest_ndjson(
     store: &mut LogFsStore,
     text: &str,
     defs: &mut HashMap<u32, Arc<Definition>>,
     counts: &mut Counts,
-) {
+) -> bool {
     if text.trim().is_empty() {
-        return;
+        return true;
     }
-    match classify(text) {
+    let accepted = match classify(text) {
         Some(Line::Definition(id, def)) => {
-            defs.insert(id, Arc::new(def));
+            if defs.len() < MAX_DEFS || defs.contains_key(&id) {
+                defs.insert(id, Arc::new(def));
+                true
+            } else {
+                false
+            }
         }
         Some(Line::V2(mut rec)) => {
             if rec.received_unix_nano == 0 {
                 rec.received_unix_nano = now_epoch_ms().saturating_mul(1_000_000);
             }
-            let def = rec.res.and_then(|id| defs.get(&id)).cloned();
-            let _ = store.write_v2(&rec, def);
+            match rec.res {
+                // A reference to an unknown definition would lose the resource.
+                Some(id) if !defs.contains_key(&id) => false,
+                res => {
+                    let def = res.and_then(|id| defs.get(&id)).cloned();
+                    let _ = store.write_v2(&rec, def);
+                    true
+                }
+            }
         }
         Some(Line::V1(rec)) => {
             let _ = store.write_record(&rec);
+            true
         }
-        None => counts.rejected += 1,
+        None => false,
+    };
+    if !accepted {
+        counts.rejected += 1;
     }
+    accepted
 }
 
 /// Consume input up to and including the next newline without buffering it.
@@ -220,7 +286,8 @@ fn skip_line(reader: &mut impl BufRead) {
 /// Lines longer than [`clio_otlp::MAX_LINE_BYTES`] are skipped without being
 /// buffered whole.
 fn spawn_reader(files: Vec<PathBuf>) -> Receiver<Input> {
-    let (tx, rx) = sync_channel(1024);
+    // Few lines in flight: each may be up to 16 MiB.
+    let (tx, rx) = sync_channel(4);
     std::thread::spawn(move || {
         let sources: Vec<Option<PathBuf>> = if files.is_empty() {
             vec![None]
@@ -228,6 +295,9 @@ fn spawn_reader(files: Vec<PathBuf>) -> Receiver<Input> {
             files.into_iter().map(Some).collect()
         };
         for source in sources {
+            if tx.send(Input::FileStart).is_err() {
+                return;
+            }
             let reader: Box<dyn Read> = match &source {
                 None => Box::new(std::io::stdin()),
                 Some(path) => match std::fs::File::open(path) {

@@ -416,7 +416,11 @@ impl AnySource {
         match self {
             Self::LogFs(s) => s.query_ex(spec),
             Self::NdjsonFile(s) => s.query_ex(spec),
-            other => other.query(spec).map(|(r, t)| (r, t, false)),
+            // Remote sources cap rows before local predicates run; a capped
+            // result with a local filter may miss matches beyond the cap.
+            other => other
+                .query(spec)
+                .map(|(r, t)| (r, t, t && spec.filter.is_some())),
         }
     }
 }
@@ -554,24 +558,21 @@ impl SourceChain {
     pub fn query(&self, spec: &QuerySpec, mode: ChainMode) -> QueryResult {
         let mut attempts = Vec::new();
         let mut records = Vec::new();
-        let mut seen = HashSet::new();
         let mut truncated = false;
         let mut failed_count = 0_usize;
         let mut ok_count = 0_usize;
         let mut incomplete_count = 0_usize;
+        // Fallback: the first complete result wins; otherwise the first
+        // non-empty one. Fan-out: rows of all sources, deduplicated only across
+        // sources (never within one).
+        let mut fallback_pick: Option<(Vec<Record>, bool, bool)> = None;
+        let mut seen_before: HashSet<(u64, String, String)> = HashSet::new();
 
         for src in &self.sources {
             match src.query_ex(spec) {
                 Ok((recs, trunc, incomplete)) => {
                     ok_count += 1;
-                    truncated |= trunc;
-                    incomplete_count += usize::from(incomplete);
                     let count = recs.len();
-                    for rec in recs {
-                        if seen.insert((rec.ts_ms, rec.service.clone(), rec.msg.clone())) {
-                            records.push(rec);
-                        }
-                    }
                     attempts.push(SourceAttempt {
                         name: src.name().to_owned(),
                         kind: src.kind().to_owned(),
@@ -579,11 +580,28 @@ impl SourceChain {
                         records: count,
                         error: None,
                     });
-                    // An incomplete source does not end the fallback chain: a
-                    // later source may hold what it is missing.
-                    if mode == ChainMode::Fallback && !records.is_empty() && !incomplete {
-                        break;
+                    if mode == ChainMode::Fallback {
+                        if !incomplete {
+                            fallback_pick = Some((recs, trunc, false));
+                            break;
+                        }
+                        if fallback_pick.is_none() && count > 0 {
+                            fallback_pick = Some((recs, trunc, true));
+                        }
+                        continue;
                     }
+                    truncated |= trunc;
+                    incomplete_count += usize::from(incomplete);
+                    let keys: Vec<(u64, String, String)> = recs
+                        .iter()
+                        .map(|r| (r.ts_ms, r.service.clone(), r.msg.clone()))
+                        .collect();
+                    for (rec, key) in recs.into_iter().zip(&keys) {
+                        if !seen_before.contains(key) {
+                            records.push(rec);
+                        }
+                    }
+                    seen_before.extend(keys);
                 }
                 Err(err) => {
                     failed_count += 1;
@@ -602,6 +620,17 @@ impl SourceChain {
                 }
             }
         }
+        if mode == ChainMode::Fallback {
+            match fallback_pick {
+                Some((recs, trunc, incomplete)) => {
+                    records = recs;
+                    truncated = trunc;
+                    incomplete_count = usize::from(incomplete);
+                }
+                // Every successful source was incomplete and empty.
+                None => incomplete_count = usize::from(ok_count > 0),
+            }
+        }
         records.sort_by_key(|r| r.ts_ms);
         let limit = if spec.limit == 0 { 200 } else { spec.limit };
         if records.len() > limit {
@@ -611,10 +640,10 @@ impl SourceChain {
         let bytes = serde_json::to_vec(&records).map_or(0, |b| b.len());
         let coverage = if ok_count == 0 {
             Coverage::Unavailable
-        } else if failed_count == 0 && incomplete_count == 0 {
-            Coverage::Complete
-        } else if failed_count == 0 {
+        } else if incomplete_count > 0 {
             Coverage::Partial
+        } else if failed_count == 0 {
+            Coverage::Complete
         } else if mode == ChainMode::Fallback {
             Coverage::Fallback
         } else {

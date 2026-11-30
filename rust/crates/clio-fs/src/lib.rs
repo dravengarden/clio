@@ -237,7 +237,10 @@ pub(crate) fn scan_lines(
     mut visit: impl FnMut(&Record, usize) -> ControlFlow<()>,
 ) -> Result<ScanCounts, FsError> {
     let listing = layout::list(dir)?;
-    let mut counts = ScanCounts::default();
+    let mut counts = ScanCounts {
+        unreadable: listing.unreadable,
+        ..ScanCounts::default()
+    };
     for (path, meta) in &listing.segments {
         if !keep(meta) {
             counts.pruned += 1;
@@ -428,43 +431,77 @@ pub fn query_dir_report(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<Query
     } else {
         spec.max_bytes
     };
-    let mut records = Vec::new();
-    let mut used_bytes = 0_usize;
+    // Newest files first, so `--limit N` returns the newest matches and stops
+    // early; records are returned oldest first.
+    let listing = layout::list(dir)?;
+    let mut unreadable = listing.unreadable;
+    let mut newest: Vec<(Record, usize)> = Vec::new();
     let mut truncated = false;
-    let counts = scan_lines(
-        dir,
-        |meta| meta.matches_query(spec),
-        |rec, line_len| {
-            if !spec.matches(rec) {
-                return ControlFlow::Continue(());
-            }
-            let est = line_len + 2;
-            if records.len() >= limit || (used_bytes + est > max_bytes && !records.is_empty()) {
-                truncated = true;
-                return ControlFlow::Break(());
-            }
-            used_bytes += est;
-            records.push(rec.clone());
-            ControlFlow::Continue(())
-        },
-    )?;
+    for file in newest_first_files(&listing) {
+        if newest.len() >= limit {
+            truncated = true;
+            break;
+        }
+        if let Some(meta) = &file.meta
+            && !meta.matches_query(spec)
+        {
+            continue;
+        }
+        let Some(bytes) = read_store_file(&file) else {
+            unreadable += 1;
+            continue;
+        };
+        let mut decoder = LineDecoder::default();
+        let mut matched: Vec<(Record, usize)> = bytes
+            .split(|&b| b == b'\n')
+            .filter_map(|l| {
+                let l = std::str::from_utf8(l).ok()?;
+                decoder.decode(l).map(|r| (r, l.len()))
+            })
+            .filter(|(r, _)| spec.matches(r))
+            .collect();
+        matched.append(&mut newest);
+        newest = matched;
+    }
+    newest.sort_by_key(|(r, _)| r.ts_ms);
+    // Keep the newest records within the record and byte limits.
+    let mut used = 0_usize;
+    let mut keep_from = newest.len();
+    while keep_from > 0 {
+        let est = newest[keep_from - 1].1 + 2;
+        if newest.len() - keep_from >= limit || (used + est > max_bytes && keep_from < newest.len())
+        {
+            truncated = true;
+            break;
+        }
+        used += est;
+        keep_from -= 1;
+    }
+    let records = newest
+        .split_off(keep_from)
+        .into_iter()
+        .map(|(r, _)| r)
+        .collect();
     let retention_gap =
         pruned_watermark(dir).is_some_and(|pruned| spec.from_ms.is_none_or(|from| from <= pruned));
     Ok(QueryReport {
         records,
         truncated,
-        unreadable: counts.unreadable,
+        unreadable,
         retention_gap,
     })
 }
 
-/// The last `n` records, read newest file first so a small request does not
-/// decompress the whole store.
-pub fn tail_dir(dir: impl AsRef<Path>, n: usize) -> Result<Vec<Record>, FsError> {
-    let n = n.max(1);
-    let listing = layout::list(dir.as_ref())?;
-    // v2 files are ordered by generation number whether raw or compressed; v1
-    // segments by time, with v1's `active.jsonl` newest.
+/// One readable store file in newest-first order.
+struct StoreFile {
+    path: std::path::PathBuf,
+    compressed: bool,
+    meta: Option<SegmentMeta>,
+}
+
+/// Store files newest first: v2 files by generation whether raw or
+/// compressed, then v1 segments by time (v1's `active.jsonl` is newest).
+fn newest_first_files(listing: &layout::Listing) -> Vec<StoreFile> {
     let order = |path: &Path, fallback: u64| -> (u8, u64) {
         match path
             .file_name()
@@ -475,34 +512,56 @@ pub fn tail_dir(dir: impl AsRef<Path>, n: usize) -> Result<Vec<Record>, FsError>
             _ => (1, fallback),
         }
     };
-    let mut files: Vec<((u8, u64), std::path::PathBuf, bool)> = listing
+    let mut files: Vec<((u8, u64), StoreFile)> = listing
         .segments
         .iter()
-        .map(|(p, m)| (order(p, m.max_ts_ms), p.clone(), true))
+        .map(|(p, m)| {
+            (
+                order(p, m.max_ts_ms),
+                StoreFile {
+                    path: p.clone(),
+                    compressed: true,
+                    meta: Some(m.clone()),
+                },
+            )
+        })
         .collect();
-    files.extend(
-        listing
-            .actives
-            .iter()
-            .map(|p| (order(p, u64::MAX), p.clone(), false)),
-    );
-    files.sort_by_key(|(k, _, _)| std::cmp::Reverse(*k));
+    files.extend(listing.actives.iter().map(|p| {
+        (
+            order(p, u64::MAX),
+            StoreFile {
+                path: p.clone(),
+                compressed: false,
+                meta: None,
+            },
+        )
+    }));
+    files.sort_by_key(|(k, _)| std::cmp::Reverse(*k));
+    files.into_iter().map(|(_, f)| f).collect()
+}
+
+/// Bytes of a store file (complete lines of an active file; a compressed
+/// active file is read from its segment). `None` when unreadable.
+fn read_store_file(file: &StoreFile) -> Option<Vec<u8>> {
+    if file.compressed {
+        return read_segment(&file.path).ok();
+    }
+    match layout::read_complete_lines(&file.path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            read_segment(&layout::segment_for_active(&file.path)?).ok()
+        }
+        other => other.ok(),
+    }
+}
+
+/// The last `n` records, read newest file first so a small request does not
+/// decompress the whole store.
+pub fn tail_dir(dir: impl AsRef<Path>, n: usize) -> Result<Vec<Record>, FsError> {
+    let n = n.max(1);
+    let listing = layout::list(dir.as_ref())?;
     let mut out: Vec<Record> = Vec::new();
-    for (_, path, compressed) in files {
-        let bytes = if compressed {
-            read_segment(&path)
-        } else {
-            match layout::read_complete_lines(&path) {
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    match layout::segment_for_active(&path) {
-                        Some(seg) => read_segment(&seg),
-                        None => continue,
-                    }
-                }
-                other => other,
-            }
-        };
-        let Ok(bytes) = bytes else {
+    for file in newest_first_files(&listing) {
+        let Some(bytes) = read_store_file(&file) else {
             continue;
         };
         let mut recs = decode_all(&bytes);

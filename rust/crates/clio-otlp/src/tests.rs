@@ -88,3 +88,19 @@ fn rejects_metrics_spans_and_deep_values() {
     let out = decode(&line);
     assert_eq!(out.rejected, 1);
 }
+
+#[test]
+fn decimal_integers_are_exact() {
+    assert_eq!(decimal_integer("1.0"), Some(1));
+    assert_eq!(
+        decimal_integer("1796028773002000001.0"),
+        Some(1_796_028_773_002_000_001)
+    );
+    assert_eq!(decimal_integer("1.5e3"), Some(1500));
+    assert_eq!(decimal_integer("15e-1"), None);
+    assert_eq!(decimal_integer("1500e-2"), Some(15));
+    assert_eq!(decimal_integer("-0.0"), Some(0));
+    assert_eq!(decimal_integer("1.0000000000000000001"), None);
+    assert_eq!(decimal_integer("abc"), None);
+    assert_eq!(decimal_integer("."), None);
+}

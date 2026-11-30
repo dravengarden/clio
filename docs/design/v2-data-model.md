@@ -72,7 +72,10 @@ Resource and scope are written once per file, not on every record:
 ```
 
 The writer emits a definition line before the first record that references
-it in each file, so every active file and segment is self-describing. Ingest
+it in each file, so every active file and segment is self-describing.
+Readers decode a file in order: a definition applies to the lines after it
+until a later definition line with the same id replaces it (a new owner that
+reuses an active file starts its ids again and re-emits its definitions). Ingest
 batches carry their own definitions with batch-local ids, which the owner
 maps to file ids. Query output returns a `resources`
 dictionary with query-local keys.

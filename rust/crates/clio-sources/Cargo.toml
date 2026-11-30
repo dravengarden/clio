@@ -9,6 +9,7 @@ description = "Zero-SPOF multi-backend log query chain (LogFs, VictoriaLogs, jou
 [dependencies]
 clio-core.workspace = true
 clio-fs.workspace = true
+clio-otlp.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

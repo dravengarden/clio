@@ -28,6 +28,8 @@ pub(crate) struct StreamCore {
     pub(crate) finished: Vec<u64>,
     /// Definition ids by canonical definition JSON.
     def_ids: HashMap<String, u32>,
+    /// Bytes held by `def_ids` keys (canonical definition JSON).
+    def_key_bytes: usize,
     /// Definition ids by `Arc` address; holds the `Arc` so the address stays unique.
     ptr_ids: HashMap<usize, (Arc<Definition>, u32)>,
     /// Ids of the service-only definitions of the v1-shaped write API.
@@ -60,7 +62,7 @@ struct Active {
     opened_ms: u64,
 }
 
-fn create_private_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn create_private_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
@@ -143,6 +145,7 @@ impl StreamCore {
             next_n: 1,
             finished: Vec::new(),
             def_ids: HashMap::new(),
+            def_key_bytes: 0,
             ptr_ids: HashMap::new(),
             service_ids: HashMap::new(),
             next_def_id: 1,
@@ -247,7 +250,9 @@ impl StreamCore {
         }
         // The rotation clock starts when the file was created, not at its last
         // write, so repeated short-lived appends cannot keep it open forever.
-        let age_ms = meta.created().ok()?.elapsed().ok()?.as_millis() as u64;
+        // Without birth time (some filesystems) the last write is a fallback.
+        let born = meta.created().or_else(|_| meta.modified()).ok()?;
+        let age_ms = born.elapsed().map_or(0, |d| d.as_millis() as u64);
         let now = now_epoch_ms();
         let opened_ms = now.saturating_sub(age_ms);
         if now.saturating_sub(opened_ms) >= self.policy.rotate_seconds * 1000 {
@@ -306,6 +311,7 @@ impl StreamCore {
                 *id
             } else {
                 let id = self.alloc_def_id();
+                self.def_key_bytes += key.len();
                 self.def_ids.insert(key, id);
                 id
             };
@@ -343,8 +349,12 @@ impl StreamCore {
     /// re-emitted definition line with a fresh id.
     fn bound_def_maps(&mut self) {
         const MAX_DEFS: usize = 4096;
-        if self.def_ids.len() + self.service_ids.len() >= MAX_DEFS || self.ptr_ids.len() >= MAX_DEFS
+        const MAX_DEF_BYTES: usize = 8 * 1024 * 1024;
+        if self.def_ids.len() + self.service_ids.len() >= MAX_DEFS
+            || self.ptr_ids.len() >= MAX_DEFS
+            || self.def_key_bytes >= MAX_DEF_BYTES
         {
+            self.def_key_bytes = 0;
             self.def_ids.clear();
             self.ptr_ids.clear();
             self.service_ids.clear();
@@ -565,7 +575,16 @@ pub(crate) fn retain(dir: &Path, policy: &Policy, now_ms: u64) -> Result<(usize,
             break;
         }
         let len = size(path);
+        // The last write bounds the newest receive time in the file; use it as
+        // a conservative retention watermark without reading the file.
+        let written_ms = path
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(now_ms, |d| d.as_millis() as u64);
         if fs::remove_file(path).is_ok() {
+            pruned_max = Some(pruned_max.map_or(written_ms, |m: u64| m.max(written_ms)));
             total = total.saturating_sub(len);
             by_bytes += 1;
         }

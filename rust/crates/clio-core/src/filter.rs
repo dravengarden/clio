@@ -276,7 +276,9 @@ impl Parser {
             return Err(err("expected an operator after the path"));
         };
         let lit = match self.next() {
-            Some(Tok::Str(s) | Tok::Ident(s)) => match s.as_str() {
+            // Quoted text is always a string; bare words may be keywords.
+            Some(Tok::Str(s)) => Lit::Str(s),
+            Some(Tok::Ident(s)) => match s.as_str() {
                 "true" => Lit::Bool(true),
                 "false" => Lit::Bool(false),
                 "null" => Lit::Null,
@@ -539,6 +541,15 @@ mod tests {
         }
         let many = vec!["service = a"; 65].join(" or ");
         assert!(Filter::parse(&many).is_err());
+    }
+
+    #[test]
+    fn quoted_keywords_stay_strings() {
+        let mut r = rec();
+        r.msg = "true".into();
+        assert!(Filter::parse(r#"msg = "true""#).unwrap().matches(&r));
+        assert!(!Filter::parse("msg = true").unwrap().matches(&r));
+        assert!(Filter::parse(r#"msg =~ "null""#).is_ok());
     }
 
     #[test]

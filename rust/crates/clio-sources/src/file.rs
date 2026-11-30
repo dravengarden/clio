@@ -1,18 +1,54 @@
 //! Read-only NDJSON file source (`clio query --file`, sources kind `ndjson_file`).
 //!
-//! Each line may be a Clio v1 record, a v2 record (`time_unix_nano`,
-//! `severity_number`, `body`, `attributes`), or any JSON object whose time,
+//! Each line may be a Clio line (v1 record, `record-v2`, or a `clio_def`
+//! definition, so store files read correctly), an OTLP/JSON logs request (as
+//! written by the Collector file exporter), or any JSON object whose time,
 //! level, message, service, and code fields are found through a [`FieldMap`]
 //! (with common defaults such as `ts`, `timestamp`, `level`, `message`).
-//! `.zst` files are decompressed on the fly. Nothing is written.
+//! `.zst` files are decompressed on the fly. Lines over 16 MiB are skipped and
+//! reported. Nothing is written.
 
 use crate::SourceError;
-use clio_core::{QuerySpec, Record, Severity, parse_rfc3339_ms};
+use clio_core::{LineDecoder, QuerySpec, Record, Severity, classify, parse_rfc3339_ms};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
+
+const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Next line without its newline: `Ok(None)` at end of input,
+/// `Ok(Some(None))` for a line over [`MAX_LINE_BYTES`] (skipped without being
+/// buffered whole).
+#[allow(clippy::option_option)]
+fn read_bounded_line(reader: &mut impl BufRead) -> std::io::Result<Option<Option<Vec<u8>>>> {
+    let mut line = Vec::new();
+    let limit = MAX_LINE_BYTES as u64 + 1;
+    if reader.by_ref().take(limit).read_until(b'\n', &mut line)? == 0 {
+        return Ok(None);
+    }
+    if line.len() as u64 >= limit && line.last() != Some(&b'\n') {
+        loop {
+            let (done, used) = {
+                let buf = reader.fill_buf()?;
+                if buf.is_empty() {
+                    break;
+                }
+                match buf.iter().position(|&b| b == b'\n') {
+                    Some(i) => (true, i + 1),
+                    None => (false, buf.len()),
+                }
+            };
+            reader.consume(used);
+            if done {
+                break;
+            }
+        }
+        return Ok(Some(None));
+    }
+    Ok(Some(Some(line)))
+}
 
 /// Which JSON keys hold the record's core fields. Unset entries use defaults.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -118,36 +154,71 @@ impl NdjsonFileSource {
             } else {
                 Box::new(file)
             };
-            for line in BufReader::new(reader).lines() {
-                let Ok(line) = line else {
-                    bad_lines += 1;
-                    break;
+            let mut reader = BufReader::new(reader);
+            // Definitions are file-local.
+            let mut decoder = LineDecoder::default();
+            loop {
+                let line = match read_bounded_line(&mut reader) {
+                    Ok(None) => break,
+                    Ok(Some(Some(line))) => line,
+                    Ok(Some(None)) => {
+                        bad_lines += 1;
+                        continue;
+                    }
+                    Err(_) => {
+                        bad_lines += 1;
+                        break;
+                    }
                 };
+                let Ok(line) = std::str::from_utf8(&line) else {
+                    bad_lines += 1;
+                    continue;
+                };
+                let line = line.trim_end_matches(['\r', '\n']);
                 if line.trim().is_empty() {
                     continue;
                 }
-                let Some(rec) = self.parse_line(&line) else {
+                let Some(recs) = self.parse_line(line, &mut decoder) else {
                     bad_lines += 1;
                     continue;
                 };
-                if !spec.matches(&rec) {
-                    continue;
+                for rec in recs {
+                    if !spec.matches(&rec) {
+                        continue;
+                    }
+                    let est = line.len().min(64 * 1024) + 2;
+                    if out.len() >= limit || (used + est > max_bytes && !out.is_empty()) {
+                        return Ok((out, true, bad_lines > 0));
+                    }
+                    used += est;
+                    out.push(rec);
                 }
-                let est = line.len() + 2;
-                if out.len() >= limit || (used + est > max_bytes && !out.is_empty()) {
-                    return Ok((out, true, bad_lines > 0));
-                }
-                used += est;
-                out.push(rec);
             }
         }
         Ok((out, false, bad_lines > 0))
     }
 
-    fn parse_line(&self, line: &str) -> Option<Record> {
-        if let Ok(rec) = serde_json::from_str::<Record>(line) {
-            return Some(rec);
+    /// Records of one line: Clio lines (v1, `record-v2`, definitions) through
+    /// the file's decoder, an OTLP/JSON logs request, or a foreign JSON object
+    /// through the field map. `None` marks a bad line; definitions yield none.
+    fn parse_line(&self, line: &str, decoder: &mut LineDecoder) -> Option<Vec<Record>> {
+        if line.starts_with("{\"resourceLogs\"") || line.starts_with("{\"resource_logs\"") {
+            let request = clio_otlp::decode_request(line, 0).ok()?;
+            return Some(
+                request
+                    .records
+                    .iter()
+                    .map(|(def, rec)| rec.to_record(Some(def)))
+                    .collect(),
+            );
         }
+        if let Some(kind) = classify(line) {
+            return Some(decoder.accept(kind).into_iter().collect());
+        }
+        self.parse_foreign(line).map(|r| vec![r])
+    }
+
+    fn parse_foreign(&self, line: &str) -> Option<Record> {
         let Value::Object(mut obj) = serde_json::from_str::<Value>(line).ok()? else {
             return None;
         };

@@ -74,6 +74,10 @@ impl LogHandle {
     /// if the record was dropped (queue full, record too large, writer closed).
     #[must_use = "a `false` result means the record was dropped"]
     pub fn log(&self, record: &Record) -> bool {
+        // Check admission before converting, so dropped records cost no copy.
+        if !self.admit() {
+            return false;
+        }
         let v2 = RecordV2::from_record(record, now_epoch_ms().saturating_mul(1_000_000));
         self.enqueue(DefRef::Service(record.service.clone()), &v2)
     }
@@ -82,23 +86,35 @@ impl LogHandle {
     /// per resource; `res` is assigned by the writer).
     #[must_use = "a `false` result means the record was dropped"]
     pub fn log_v2(&self, record: &RecordV2, def: Option<&Arc<Definition>>) -> bool {
-        self.enqueue(
-            def.map_or(DefRef::None, |d| DefRef::Def(Arc::clone(d))),
-            record,
-        )
+        if !self.admit() {
+            return false;
+        }
+        let def = def.map_or(DefRef::None, |d| DefRef::Def(Arc::clone(d)));
+        if record.res.is_some() {
+            // `res` is file-local and assigned by the writer; never persist the caller's.
+            let mut record = record.clone();
+            record.res = None;
+            return self.enqueue(def, &record);
+        }
+        self.enqueue(def, record)
     }
 
-    fn enqueue(&self, def: DefRef, record: &RecordV2) -> bool {
+    /// Cheap rejection when closed or already full.
+    fn admit(&self) -> bool {
         let stats = &self.stats;
         if stats.closed.load(Ordering::Acquire) {
             stats.dropped_closed.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        // Cheap early rejection before serializing when the queue is already full.
         if stats.queued_bytes.load(Ordering::Relaxed) >= self.max_queued_bytes {
             stats.dropped_queue_full.fetch_add(1, Ordering::Relaxed);
             return false;
         }
+        true
+    }
+
+    fn enqueue(&self, def: DefRef, record: &RecordV2) -> bool {
+        let stats = &self.stats;
         // Serialize into a buffer that refuses to grow past the record limit, so
         // an oversized payload costs at most `max_record_bytes` of work.
         let mut out = Bounded {

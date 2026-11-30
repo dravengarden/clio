@@ -630,6 +630,7 @@ fn emitted_metric_intervals_are_idempotent_and_readable() {
             &job,
             now,
             Some(T0 - 60_000),
+            None,
         )
         .expect("emit");
         assert_eq!(report.records_matched, 80);
@@ -668,7 +669,7 @@ fn emitted_metric_intervals_are_idempotent_and_readable() {
     let mut changed = job.clone();
     changed.group_by = vec!["level".into()];
     assert!(matches!(
-        emit_metrics(&[logs], &out, &changed, now, None),
+        emit_metrics(&[logs], &out, &changed, now, None, None),
         Err(FsError::JobChanged(_))
     ));
 }
@@ -687,6 +688,7 @@ fn weaker_recomputation_keeps_stored_points_as_stale() {
         &job,
         now,
         Some(T0 - 60_000),
+        None,
     )
     .expect("emit");
     // Pretend retention removed everything up to the end of the data.
@@ -695,7 +697,7 @@ fn weaker_recomputation_keeps_stored_points_as_stale() {
         format!(r#"{{"pruned_effective_max_ms":{}}}"#, T0 + 90_000),
     )
     .expect("pruned");
-    let report = emit_metrics(&[logs], &out, &job, now, Some(T0 - 60_000)).expect("emit");
+    let report = emit_metrics(&[logs], &out, &job, now, Some(T0 - 60_000), None).expect("emit");
     assert!(report.intervals_stale >= 2, "{report:?}");
     let read = read_metrics(
         &out,
@@ -725,7 +727,15 @@ fn series_beyond_the_cap_go_to_the_overflow_series() {
     let mut job = metric_job("cap");
     job.group_by = vec!["latency_ms".into()];
     job.max_points_per_metric = 5;
-    emit_metrics(&[logs], &out, &job, T0 + 10 * 60_000, Some(T0 - 60_000)).expect("emit");
+    emit_metrics(
+        &[logs],
+        &out,
+        &job,
+        T0 + 10 * 60_000,
+        Some(T0 - 60_000),
+        None,
+    )
+    .expect("emit");
     let read = read_metrics(
         &out,
         &MetricsQuery {
@@ -761,4 +771,90 @@ fn series_beyond_the_cap_go_to_the_overflow_series() {
             .count();
         assert!(series <= 5, "{series}");
     }
+}
+
+#[test]
+fn query_limit_returns_the_newest_matches() {
+    let tmp = TempDir::new("newest");
+    let dir = &tmp.0;
+    let mut store = LogFsStore::open(dir, Some(small_policy())).expect("open");
+    for i in 0..30 {
+        store.write(&rec(i, T0)).expect("write");
+        if i % 10 == 9 {
+            store.rotate_now(T0).expect("rotate");
+        }
+    }
+    store.flush().expect("flush");
+    let report = query_dir_report(
+        dir,
+        &QuerySpec {
+            limit: 5,
+            ..QuerySpec::default()
+        },
+    )
+    .expect("query");
+    let ids: Vec<_> = report.records.iter().filter_map(|r| r.id.clone()).collect();
+    assert_eq!(ids, ["rec-25", "rec-26", "rec-27", "rec-28", "rec-29"]);
+    assert!(report.truncated);
+}
+
+#[test]
+fn missing_or_weaker_inputs_never_replace_stored_intervals() {
+    let tmp = TempDir::new("metrics-missing");
+    let logs = tmp.0.join("logs");
+    let out = tmp.0.join("out");
+    write_logs(&logs, 80);
+    let job = metric_job("m1");
+    let now = T0 + 10 * 60_000;
+    emit_metrics(
+        std::slice::from_ref(&logs),
+        &out,
+        &job,
+        now,
+        Some(T0 - 60_000),
+        None,
+    )
+    .expect("emit");
+    fs::rename(&logs, tmp.0.join("moved")).expect("move");
+    let report = emit_metrics(&[logs], &out, &job, now, Some(T0 - 60_000), None).expect("emit");
+    assert!(report.intervals_stale > 0, "{report:?}");
+    let read = read_metrics(
+        &out,
+        &MetricsQuery {
+            from_ms: T0 - 60_000,
+            to_ms: T0 + 3 * 60_000,
+            ..MetricsQuery::default()
+        },
+    )
+    .expect("read");
+    assert_eq!(sum_of(&read, "clio.logs.records", "alpha"), 40);
+    // A different input under the same emitter is refused.
+    assert!(matches!(
+        emit_metrics(&[tmp.0.join("moved")], &out, &job, now, None, None),
+        Err(FsError::JobChanged(_))
+    ));
+    // Metrics may not be written into a log stream.
+    assert!(matches!(
+        emit_metrics(
+            &[tmp.0.join("moved")],
+            &tmp.0.join("moved").join("m"),
+            &metric_job("m2"),
+            now,
+            None,
+            None
+        ),
+        Err(FsError::InvalidJob(_))
+    ));
+    // Unknown emitters are reported, not silently complete.
+    let none = read_metrics(
+        &out,
+        &MetricsQuery {
+            emitter: Some("nope".into()),
+            from_ms: T0,
+            to_ms: T0 + 60_000,
+            ..MetricsQuery::default()
+        },
+    )
+    .expect("read");
+    assert_eq!(none.coverage, "partial");
 }

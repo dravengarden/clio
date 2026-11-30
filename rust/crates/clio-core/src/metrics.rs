@@ -97,8 +97,12 @@ impl Buckets {
 pub struct ExpHistogram {
     pub scale: i32,
     pub count: u64,
+    /// May overflow to ±infinity, stored as `null` and read back as NaN.
+    #[serde(deserialize_with = "f64_or_null")]
     pub sum: f64,
+    #[serde(deserialize_with = "f64_or_null")]
     pub min: f64,
+    #[serde(deserialize_with = "f64_or_null")]
     pub max: f64,
     pub zero_count: u64,
     #[serde(default)]
@@ -123,6 +127,16 @@ impl Default for ExpHistogram {
             negative: Buckets::default(),
         }
     }
+}
+
+/// JSON writes non-finite numbers as `null`; read them back as NaN.
+fn f64_or_null<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    Ok(Option::<f64>::deserialize(d)?.unwrap_or(f64::NAN))
+}
+
+/// `v` clamped to `[lo, hi]` without panicking on NaN or inverted bounds.
+fn clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    v.max(lo).min(hi)
 }
 
 /// Bucket index of magnitude `v > 0` at `scale`.
@@ -272,7 +286,8 @@ impl ExpHistogram {
         let mid = |idx: i64| {
             let lo = lower_bound(idx, self.scale);
             let hi = lower_bound(idx + 1, self.scale);
-            2.0 * lo * hi / (lo + hi)
+            // Harmonic mean, written so large and small bounds cannot overflow.
+            2.0 / (1.0 / lo + 1.0 / hi)
         };
         let mut seen = 0_u64;
         // Most negative first: negative buckets from the largest magnitude down.
@@ -280,21 +295,44 @@ impl ExpHistogram {
             seen += n;
             if seen >= rank {
                 let idx = i64::from(self.negative.offset) + i as i64;
-                return Some((-mid(idx)).clamp(self.min, self.max));
+                return Some(clamp(-mid(idx), self.min, self.max));
             }
         }
         seen += self.zero_count;
         if seen >= rank {
-            return Some(0.0_f64.clamp(self.min, self.max));
+            return Some(clamp(0.0, self.min, self.max));
         }
         for (i, &n) in self.positive.bucket_counts.iter().enumerate() {
             seen += n;
             if seen >= rank {
                 let idx = i64::from(self.positive.offset) + i as i64;
-                return Some(mid(idx).clamp(self.min, self.max));
+                return Some(clamp(mid(idx), self.min, self.max));
             }
         }
         Some(self.max)
+    }
+
+    /// Whether a histogram read from disk is internally consistent (scale in
+    /// range, bucket counts adding up to `count`, bounded bucket ranges).
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        let buckets_ok = |b: &Buckets| {
+            b.bucket_counts.len() <= MAX_BUCKETS * 2
+                && i64::from(b.offset) + (b.bucket_counts.len() as i64) < i64::from(i32::MAX)
+        };
+        let total = self
+            .positive
+            .bucket_counts
+            .iter()
+            .chain(&self.negative.bucket_counts)
+            .try_fold(self.zero_count, |acc, &n| acc.checked_add(n));
+        (MIN_SCALE..=MAX_SCALE).contains(&self.scale)
+            && buckets_ok(&self.positive)
+            && buckets_ok(&self.negative)
+            && total == Some(self.count)
+            && self.zero_threshold >= 0.0
+            && (self.count == 0
+                || self.min.partial_cmp(&self.max) != Some(std::cmp::Ordering::Greater))
     }
 
     /// Worst-case relative error of [`Self::quantile`] at the current scale.
@@ -446,5 +484,29 @@ mod tests {
         assert!(json.contains(r#""kind":"exp_histogram""#), "{json}");
         let back: DataPoint = serde_json::from_str(&json).unwrap();
         assert_eq!(back.value, PointValue::ExpHistogram(a));
+    }
+}
+
+#[cfg(test)]
+mod robustness_tests {
+    use super::*;
+
+    #[test]
+    fn overflowed_sums_round_trip_and_invalid_histograms_are_detected() {
+        let mut h = ExpHistogram::default();
+        h.record(1e308);
+        h.record(1e308);
+        let back: ExpHistogram = serde_json::from_str(&serde_json::to_string(&h).unwrap()).unwrap();
+        assert!(back.sum.is_nan());
+        assert!(back.is_valid());
+        let mut bad = back.clone();
+        bad.min = 10.0;
+        bad.max = 1.0;
+        assert!(!bad.is_valid());
+        let mut big = ExpHistogram::default();
+        big.record(1e200);
+        big.record(2e200);
+        let p50 = big.quantile(0.5).unwrap();
+        assert!((p50 - 1e200).abs() / 1e200 < 0.01, "{p50}");
     }
 }

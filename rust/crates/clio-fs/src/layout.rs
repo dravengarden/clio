@@ -95,6 +95,8 @@ pub struct Listing {
     pub actives: Vec<PathBuf>,
     /// Highest v2 file number seen in any state.
     pub max_n: Option<u64>,
+    /// Segments whose index could not be read (their records are not listed).
+    pub unreadable: usize,
 }
 
 impl Listing {
@@ -168,6 +170,8 @@ pub fn list(dir: &Path) -> Result<Listing, FsError> {
     for n in &complete {
         if let Some(meta) = read_meta(&dir.join(idx_name(*n))) {
             listing.segments.push((dir.join(seg_name(*n)), meta));
+        } else {
+            listing.unreadable += 1;
         }
     }
     for (meta_name, payload) in v1_metas {
@@ -177,6 +181,8 @@ pub fn list(dir: &Path) -> Result<Listing, FsError> {
         }
         if let Some(meta) = read_meta(&dir.join(&meta_name)) {
             listing.segments.push((payload_path, meta));
+        } else {
+            listing.unreadable += 1;
         }
     }
     listing
