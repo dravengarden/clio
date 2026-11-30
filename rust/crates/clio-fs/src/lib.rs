@@ -2,7 +2,7 @@
 //!
 //! Modelled on journald and `VictoriaMetrics`: append-only plain NDJSON files,
 //! immutable zstd segments completed by an index rename, no write-ahead log,
-//! startup removes incomplete work, damaged files are quarantined (`~`).
+//! startup removes incomplete work, damaged segments are skipped and reported.
 //! One owner process (holding `owner.lock`) writes a directory; readers take no
 //! locks. v1 directories (`active.jsonl`, `seg-<min>-<max>-<seq>`) stay readable.
 //! See `docs/design/v2-storage.md`.
@@ -245,8 +245,21 @@ fn scan_lines(
         }
     }
     for path in &listing.actives {
-        let Ok(bytes) = layout::read_complete_lines(path) else {
-            continue;
+        let bytes = match layout::read_complete_lines(path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                // Compressed since the listing: read that file number's segment.
+                let Some(seg) = layout::segment_for_active(path) else {
+                    continue;
+                };
+                if let Ok(bytes) = read_segment(&seg) {
+                    bytes
+                } else {
+                    counts.unreadable += 1;
+                    continue;
+                }
+            }
+            Err(_) => continue,
         };
         counts.scanned += 1;
         for line in bytes.split(|&b| b == b'\n') {
@@ -259,6 +272,15 @@ fn scan_lines(
         }
     }
     Ok(counts)
+}
+
+fn read_segment(path: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(
+        &mut zstd::stream::read::Decoder::new(File::open(path)?)?,
+        &mut bytes,
+    )?;
+    Ok(bytes)
 }
 
 pub fn stats_dir(dir: impl AsRef<Path>) -> Result<StoreStats, FsError> {

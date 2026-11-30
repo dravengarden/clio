@@ -231,6 +231,8 @@ fn background_loop(dir: &Path, policy: &Policy, rx: &Receiver<u64>, interval: Du
         match rx.recv_timeout(Duration::from_secs(1)) {
             Ok(n) => {
                 let _ = compress(dir, n, policy.zstd_level);
+                // Reclaim space right away so a burst cannot outrun retention.
+                let _ = retain(dir, policy, now_epoch_ms());
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,

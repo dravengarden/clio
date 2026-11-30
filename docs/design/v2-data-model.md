@@ -105,6 +105,10 @@ delta semantics; points carry `start_time_unix_nano = k·I` and
 - Limits: ≤ 100 000 points and ≤ 64 MiB of accumulator memory per interval;
   a run that exceeds them keeps the previous points and marks the interval
   `stale`.
+- A recomputation whose input coverage is **weaker** than the stored
+  interval's (for example because retention removed some input) keeps the
+  stored points and marks the interval `stale` with the reason; only an equal
+  or better scan replaces it.
 - Inputs are v2 log streams, scanned completely for the interval.
 - SDK meters (best effort) aggregate in memory and write each closed interval
   the same way (Rust directly, Go/Python/Node as an ingest
@@ -152,9 +156,10 @@ delta semantics; points carry `start_time_unix_nano = k·I` and
 `created_at` → `time_unix_nano`; `source` → `service.name`; `machine` →
 `host.name`; severity → `severity_number` (1/5/9/13/17/21) plus the original
 text; `event_name = "clio.event"`; title and body → body; the remaining
-fields → attributes under `clio.event.*`. Every transport caps the final
-sanitized payload at 4 KiB (truncating the body, then dropping `attrs` and
-`labels`).
+fields → attributes under `clio.event.*`. Every transport checks the
+**final serialized** payload against 4 KiB and trims in a fixed order — body,
+then `attrs`, `labels`, evidence hint `query`/`locator` values, `actions` —
+and returns `payload_too_large` if the required fields alone exceed it.
 
 ## 9. Legacy v1 rows
 

@@ -1,7 +1,7 @@
 # Clio v2 storage
 
-Status: **Draft, revision 10** (re-evaluated: plain files, modelled on
-journald and VictoriaMetrics). Part of the [v2 design](v2-overview.md).
+Status: **Draft, revision 11** (plain files, modelled on journald and
+VictoriaMetrics; review round 1 applied; phase 1 implemented). Part of the [v2 design](v2-overview.md).
 
 ## 0. Principle and prior art
 
@@ -43,7 +43,7 @@ What v2.0 guarantees:
 
 Accepted: up to `flush_interval` (1 s) of records on a process crash; the
 active file's unsynced tail on power loss; a damaged file on hardware
-corruption (quarantined and skipped); approximate budgets; best-effort
+corruption (skipped and reported); approximate budgets; best-effort
 ingest.
 
 ## 1. Layout
@@ -55,8 +55,6 @@ ingest.
   active-<n>.jsonl                # current file, appended by the owner
   seg-<n>.jsonl.zst               # finished file, compressed, immutable
   seg-<n>.idx.json                # index; its presence marks the segment complete
-  seg-<n>.jsonl.zst~              # quarantined damaged segment (journald style)
-  metrics/<emitter>/<interval>.json   # metric interval, replaced atomically
 ```
 
 `<n>` is a 20-digit increasing file number. Only the owner creates, renames,
@@ -85,8 +83,10 @@ NDJSON (`seg-*`), readable with `rg`, `jq`, and `zstdcat`.
   file (data model §5), so every file is self-describing.
 - **No `fsync` on the write path.** Data written with `write` survives a
   process crash; only power loss can drop the OS cache.
-- **Write errors** (disk full): the batch is dropped and counted; the writer
-  retries with the next batch.
+- **Write errors** (disk full): the batch is dropped and counted, and the
+  active file is sealed immediately, so a partial line left by a short write is
+  never followed by more data (readers stop at the last newline). The next
+  batch starts a new file.
 - **Rotation:** when `active-<n>` reaches `segment_bytes` (default 8 MiB) or
   `rotate_seconds` (default 1 h), the writer `fsync`s it, closes it, and
   starts `active-<n+1>`. The finished file is handed to the background
@@ -111,8 +111,10 @@ limit (default 32 MiB/s) and pauses while the write queue is above half full.
 Like VictoriaMetrics, startup only removes incomplete work:
 
 - `*.tmp` files are deleted.
-- `seg-<n>.jsonl.zst` without its index is deleted if `active-<n>.jsonl` still
-  exists (compression is redone); otherwise its index is rebuilt.
+- `seg-<n>.jsonl.zst` without its index is deleted: either compression was
+  interrupted (the raw file is still there and is compressed again) or
+  retention was interrupted after removing the index (the data had expired and
+  must not come back).
 - `active-<n>.jsonl` with a complete segment is deleted (step 3 was
   interrupted).
 - Older `active-<n>` files (from a crashed owner) are compressed; the newest
@@ -121,30 +123,43 @@ Like VictoriaMetrics, startup only removes incomplete work:
 ## 6. Reading
 
 - List the directory. For each `n`, read the complete segment if its index
-  exists, otherwise `active-<n>.jsonl` up to its last newline. If a file
-  disappears during the scan (compression or retention), re-list once.
+  exists, otherwise `active-<n>.jsonl` up to its last newline. If an active
+  file disappears during the scan, that file number's segment is read instead
+  (it was just compressed); a vanished segment was removed by retention.
 - Indexes let queries skip segments by time, severity, service, and event
   name without decompressing them.
 - A segment that fails to decompress or whose checksum fails is skipped and
-  reported as `partial`; the owner renames it to `seg-<n>.jsonl.zst~` and
-  never touches it again.
-- Coverage is `partial` (`retention`) for windows older than the oldest
-  retained data.
+  counted as unreadable (`partial`). A later `clio maintain --verify` may
+  rename such files with a `~` suffix, journald style.
+- Retention uses **effective time** (the index's newest record time), the same
+  clock queries use. The owner keeps `pruned.json` with the newest effective
+  time ever pruned; a window starting at or before it is `partial`
+  (`retention`).
 
 ## 7. Retention and budget
 
 The owner deletes the oldest segments (index first, then data) when their
-newest receive time is older than `retain` (default 72 h) or while the
-stream exceeds `max_bytes` (default 512 MiB). When the active file cannot
-grow (disk full), records are dropped and counted. Budgets are approximate.
+newest effective time is older than `retain` (default 72 h) or while the
+stream exceeds `max_bytes` (default 512 MiB). If compression falls behind and
+segments alone cannot bring the stream under budget, finished raw files are
+deleted too, oldest first; the file being written is always kept. Retention
+runs after every compression and every minute. When the disk is full, records
+are dropped and counted. Budgets are approximate.
 
 ## 8. Metrics files
 
-`clio agg --emit-metrics` and SDK meters write each interval as
-`metrics/<emitter>/<interval_id>.json` (points plus the scan's coverage) via
-write-temp-then-rename, so recomputing an interval replaces it atomically and
-can never double-count (data model §6). Retention deletes interval files by
-age.
+Metrics live in their **own** stream directory, owned by whoever computes
+them (`clio agg --emit-metrics --out <dir>` or an SDK meter), never inside a
+log stream owned by another process. Each interval is
+`<dir>/metrics/<emitter>/<interval_id>.json` (points plus the scan's
+coverage), written via write-temp-then-rename, so recomputing an interval
+replaces it atomically and can never double-count (data model §6). The owner
+deletes interval files by age.
+
+Every write path follows the single-owner rule: `clio emit --dir` and
+`clio ingest` fail with `stream_busy` when an application already owns the
+directory; they are meant for directories they own (for example a CLI-only
+stream).
 
 ## 9. `clio ingest` (pipe owner)
 
@@ -153,9 +168,15 @@ age.
   (`{"batch":<seq>,"lines":<n>}`) and their own definition lines; a metric
   interval batch carries the complete point set and is written as one
   interval file.
-- Replies: `ok` or `error{reason}`. Delivery is best effort: no retries; a
-  batch without reply when the child exits is counted as unknown; the client
-  restarts the child (at most 3 times per minute) and drops records meanwhile.
+- **Client side:** the SDK logging call only enqueues into a bounded
+  in-memory queue (drops counted); a background thread writes batches to the
+  pipe and reads replies, so a slow or stuck child never blocks the caller.
+- **Replies:** `ok` (after the batch was appended) or `error{reason}`. On a
+  clean close the client sends EOF and waits briefly (default 2 s) for the
+  replies; the child appends everything it received before exiting.
+- Delivery is best effort: no retries; a batch without reply when the child
+  exits is counted as unknown; the client restarts the child (at most 3 times
+  per minute) and drops records meanwhile.
 
 ## 10. v1 compatibility
 
@@ -169,7 +190,10 @@ a new directory, and query both until the v1 data expires.
 ## 11. Tests
 
 - Kill the owner at every step of sections 3–5 and 7, restart, and read:
-  nothing half-written is visible; at most the last flush interval is lost.
+  nothing half-written is visible; at most the last flush interval is lost;
+  interrupted retention never brings data back. (Implemented in `clio-fs`
+  tests for each compression step, torn lines, interrupted retention, raw
+  backlog reclamation, v1 reading, corrupted segments, and the async writer.)
 - Disk full during writes and compression; readers during rotation,
   compression, and retention; a corrupted segment is quarantined and skipped.
 - Benchmarks (query doc §7).

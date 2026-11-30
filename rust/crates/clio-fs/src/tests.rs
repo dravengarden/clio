@@ -198,6 +198,46 @@ fn recovery_handles_every_interrupted_compression_step() {
 }
 
 #[test]
+fn interrupted_retention_does_not_resurrect_expired_data() {
+    let tmp = TempDir::new("noresurrect");
+    let dir = &tmp.0;
+    let mut store = LogFsStore::open(dir, None).expect("open");
+    for i in 0..5 {
+        store.write(&rec(i, T0)).expect("write");
+    }
+    store.rotate_now(T0).expect("rotate");
+    drop(store);
+    // Retention removed the index, then the process died before the payload.
+    fs::remove_file(dir.join(idx_name(1))).expect("unlink idx");
+    assert!(all_ids(dir).is_empty());
+    let _store = LogFsStore::open(dir, None).expect("reopen");
+    assert!(!dir.join(seg_name(1)).exists());
+    assert!(all_ids(dir).is_empty());
+}
+
+#[test]
+fn retention_reclaims_a_raw_backlog_but_keeps_the_newest_file() {
+    let tmp = TempDir::new("backlog");
+    let dir = &tmp.0;
+    fs::create_dir_all(dir).expect("dir");
+    let mut line = Vec::new();
+    serde_json::to_writer(&mut line, &rec(1, T0)).expect("ser");
+    line.push(b'\n');
+    for n in 1..=4 {
+        let body: Vec<u8> = line.repeat(40);
+        fs::write(dir.join(active_name(n)), body).expect("raw");
+    }
+    let policy = Policy {
+        max_bytes: 8192 * 2,
+        segment_bytes: 8192,
+        ..small_policy()
+    };
+    store::retain(dir, &policy, T0).expect("retain");
+    assert!(!dir.join(active_name(1)).exists());
+    assert!(dir.join(active_name(4)).exists());
+}
+
+#[test]
 fn v1_layout_stays_readable_and_sidecar_file_field_is_not_trusted() {
     let tmp = TempDir::new("v1");
     let dir = &tmp.0;

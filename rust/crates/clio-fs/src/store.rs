@@ -150,14 +150,10 @@ impl StreamCore {
             if indexes.contains(&n) {
                 continue;
             }
-            if actives.contains(&n) {
-                // Compression was interrupted before the index: redo it from the source.
-                let _ = fs::remove_file(self.dir.join(seg_name(n)));
-            } else if let Ok(meta) = index_segment(&self.dir.join(seg_name(n))) {
-                crate::atomic_write_json(&self.dir.join(idx_name(n)), &meta)?;
-            } else {
-                quarantine(&self.dir.join(seg_name(n)));
-            }
+            // Either compression was interrupted before the index (the raw file is
+            // still there and is recompressed) or retention was interrupted after
+            // removing the index (the data already expired). Never resurrect it.
+            let _ = fs::remove_file(self.dir.join(seg_name(n)));
         }
         for &n in &actives {
             if indexes.contains(&n) && self.dir.join(seg_name(n)).exists() {
@@ -192,7 +188,13 @@ impl StreamCore {
             });
         }
         let active = self.active.as_mut().expect("active file");
-        active.file.write_all(lines)?;
+        if let Err(err) = active.file.write_all(lines) {
+            // A short write (disk full) may leave a partial line. Seal the file so
+            // the next batch never joins that fragment; readers stop at the last
+            // newline.
+            let _ = self.rotate();
+            return Err(err.into());
+        }
         active.bytes += lines.len() as u64;
         Ok(())
     }
@@ -296,25 +298,6 @@ fn summarize(bytes: &[u8]) -> SegmentMeta {
     meta
 }
 
-fn index_segment(path: &Path) -> Result<SegmentMeta, FsError> {
-    let mut bytes = Vec::new();
-    zstd::stream::read::Decoder::new(File::open(path)?)?.read_to_end(&mut bytes)?;
-    let mut meta = summarize(&bytes);
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default()
-        .clone_into(&mut meta.file);
-    meta.compressed_bytes = path.metadata()?.len();
-    Ok(meta)
-}
-
-/// journald style: a damaged file is renamed with a `~` suffix and never touched again.
-pub(crate) fn quarantine(path: &Path) {
-    let mut target = path.as_os_str().to_owned();
-    target.push("~");
-    let _ = fs::rename(path, PathBuf::from(target));
-}
-
 /// Delete the oldest segments past `retain_seconds` or while over `max_bytes`.
 /// Only complete segments (v2 and v1) are removed; active files are left alone.
 pub(crate) fn retain(dir: &Path, policy: &Policy, now_ms: u64) -> Result<(usize, usize), FsError> {
@@ -331,12 +314,8 @@ pub(crate) fn retain(dir: &Path, policy: &Policy, now_ms: u64) -> Result<(usize,
             remaining.push((path, meta));
         }
     }
-    let active_bytes: u64 = listing
-        .actives
-        .iter()
-        .filter_map(|p| p.metadata().ok())
-        .map(|m| m.len())
-        .sum();
+    let size = |p: &PathBuf| p.metadata().map_or(0, |m| m.len());
+    let active_bytes: u64 = listing.actives.iter().map(size).sum();
     let mut total: u64 = active_bytes
         + remaining
             .iter()
@@ -349,6 +328,29 @@ pub(crate) fn retain(dir: &Path, policy: &Policy, now_ms: u64) -> Result<(usize,
         remove_segment(path);
         total = total.saturating_sub(meta.compressed_bytes);
         by_bytes += 1;
+    }
+    // If compression fell behind, finished raw files are reclaimed too (oldest
+    // first), so a backlog can never fill the disk. The newest v2 active file is
+    // the one being written and is kept.
+    let mut raw: Vec<&PathBuf> = listing
+        .actives
+        .iter()
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("active-"))
+        })
+        .collect();
+    raw.pop();
+    for path in raw {
+        if total <= policy.max_bytes {
+            break;
+        }
+        let len = size(path);
+        if fs::remove_file(path).is_ok() {
+            total = total.saturating_sub(len);
+            by_bytes += 1;
+        }
     }
     if by_age + by_bytes > 0 {
         sync_dir(dir);

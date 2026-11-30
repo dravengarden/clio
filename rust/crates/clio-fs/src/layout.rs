@@ -3,7 +3,6 @@
 //! v2 (written by this crate):
 //! - `active-<n>.jsonl` — appended by the single owner, never renamed
 //! - `seg-<n>.jsonl.zst` + `seg-<n>.idx.json` — the index rename completes a segment
-//! - `<name>~` — quarantined damaged file, never read or modified again
 //!
 //! v1 (read-only): `active.jsonl` and `seg-<min>-<max>-<seq>.jsonl.zst` with
 //! `.meta.json` sidecars. Payload names are always derived from the sidecar's own
@@ -193,6 +192,18 @@ pub fn list(dir: &Path) -> Result<Listing, FsError> {
         }
     }
     Ok(listing)
+}
+
+/// The completed segment that replaced a v2 active file, if any.
+pub(crate) fn segment_for_active(active: &Path) -> Option<PathBuf> {
+    let name = active.file_name()?.to_str()?;
+    let Some(V2Name::Active(n)) = parse_v2(name) else {
+        return None;
+    };
+    let dir = active.parent()?;
+    dir.join(idx_name(n))
+        .exists()
+        .then(|| dir.join(seg_name(n)))
 }
 
 /// Read an active file up to (and including) its last newline. A trailing partial

@@ -32,8 +32,11 @@ literal := "string" | number | true | false | null
   event names) cannot match are skipped without decompressing them.
 - **Byte prefilter:** for `--contains` and string equality on the body or an
   attribute that every match must satisfy (a pure `and` chain), lines that do
-  not contain the literal bytes are skipped before JSON parsing; lines with
-  JSON escapes (`\`) are always parsed.
+  not contain the literal bytes are skipped before JSON parsing, using the
+  same ASCII case folding as the predicate (v1 `--contains` folds case); lines
+  with JSON escapes (`\`) are always parsed, and the full predicate always
+  runs on the lines that pass. Service pruning by index uses the same
+  equivalence as row matching (`api` matches `api.service`).
 - **Parallel scan** across files (default up to 8 threads), merged by
   effective time.
 - **Early exit** for newest-first `--limit N` once no unscanned segment
@@ -67,8 +70,12 @@ literal := "string" | number | true | false | null
   source; the v1→v2 cutover uses a composite of the old directory and the new
   stream.
 - Exit codes: `0` complete, `3` partial or unverified, `1` failure, `2` usage.
-- The existing `LogSource` trait is unchanged; a new provided method returns
-  v2 rows and an outcome, defaulting to the old method plus `unverified`.
+- The existing `LogSource` trait is unchanged; a new method takes a v2
+  request. Adapters declare which predicates they can evaluate; the default
+  implementation passes the v1-expressible part down **without** a result
+  limit, applies every remaining predicate locally, then applies the limit,
+  and reports `unverified`. An adapter that caps rows before local filtering
+  reports `partial`.
 - JSON output has `"clio_output": 2`; consumers in other repositories are
   updated in the same release.
 
