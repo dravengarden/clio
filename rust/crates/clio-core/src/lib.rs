@@ -5,8 +5,12 @@
 //! cleanly to `wasm32-unknown-unknown` for edge runtimes such as Cloudflare Workers.
 
 mod filter;
+mod record_v2;
 
 pub use filter::{Filter, FilterError};
+pub use record_v2::{
+    Definition, Line, LineDecoder, RecordV2, classify, severity_from_number, severity_number,
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

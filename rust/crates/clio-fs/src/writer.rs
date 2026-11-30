@@ -5,9 +5,9 @@
 //! applies retention at low impact. If the queue is full, records are dropped and
 //! counted — logging never slows the application.
 
-use crate::store::{StreamCore, compress, pending_raw, retain};
+use crate::store::{DefRef, Pending, StreamCore, compress, pending_raw, retain};
 use crate::{FsError, Policy, now_epoch_ms};
-use clio_core::Record;
+use clio_core::{Definition, Record, RecordV2};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -55,7 +55,7 @@ pub struct WriterStats {
 }
 
 enum Msg {
-    Line(Vec<u8>),
+    Line(Pending),
     Flush(SyncSender<()>),
     Shutdown,
 }
@@ -74,6 +74,21 @@ impl LogHandle {
     /// if the record was dropped (queue full, record too large, writer closed).
     #[must_use = "a `false` result means the record was dropped"]
     pub fn log(&self, record: &Record) -> bool {
+        let v2 = RecordV2::from_record(record, now_epoch_ms().saturating_mul(1_000_000));
+        self.enqueue(DefRef::Service(record.service.clone()), &v2)
+    }
+
+    /// Enqueue a `record-v2` with its resource/scope definition (share one `Arc`
+    /// per resource; `res` is assigned by the writer).
+    #[must_use = "a `false` result means the record was dropped"]
+    pub fn log_v2(&self, record: &RecordV2, def: Option<&Arc<Definition>>) -> bool {
+        self.enqueue(
+            def.map_or(DefRef::None, |d| DefRef::Def(Arc::clone(d))),
+            record,
+        )
+    }
+
+    fn enqueue(&self, def: DefRef, record: &RecordV2) -> bool {
         let stats = &self.stats;
         if stats.closed.load(Ordering::Acquire) {
             stats.dropped_closed.fetch_add(1, Ordering::Relaxed);
@@ -97,9 +112,8 @@ impl LogHandle {
             }
             return false;
         }
-        let mut line = out.buf;
-        line.push(b'\n');
-        let len = line.len() as u64;
+        let line = out.buf;
+        let len = line.len() as u64 + 1;
         // Reserve before publishing so concurrent producers cannot overshoot.
         let before = stats.queued_bytes.fetch_add(len, Ordering::AcqRel);
         if before + len > self.max_queued_bytes {
@@ -107,7 +121,7 @@ impl LogHandle {
             stats.dropped_queue_full.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        match self.tx.try_send(Msg::Line(line)) {
+        match self.tx.try_send(Msg::Line(Pending { def, line })) {
             Ok(()) => {
                 stats.enqueued.fetch_add(1, Ordering::Relaxed);
                 true
@@ -242,23 +256,23 @@ fn writer_loop(
     stats: &WriterStats,
     flush_interval: Duration,
 ) -> StreamCore {
-    let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
-    let mut pending = 0_u64;
+    let mut buf: Vec<Pending> = Vec::with_capacity(1024);
+    let mut buf_bytes = 0_usize;
     let mut deadline = Instant::now() + flush_interval;
-    let flush = |core: &mut StreamCore, buf: &mut Vec<u8>, pending: &mut u64| {
+    let flush = |core: &mut StreamCore, buf: &mut Vec<Pending>, buf_bytes: &mut usize| {
         let now_ms = now_epoch_ms();
         if !buf.is_empty() {
-            if core.append(buf, now_ms).is_err() {
+            if core.append_records(buf, now_ms).is_err() {
                 // Disk full or similar: drop this batch, keep running.
                 stats
                     .dropped_write_error
-                    .fetch_add(*pending, Ordering::Relaxed);
+                    .fetch_add(buf.len() as u64, Ordering::Relaxed);
             }
             stats
                 .queued_bytes
-                .fetch_sub(buf.len() as u64, Ordering::AcqRel);
+                .fetch_sub(*buf_bytes as u64, Ordering::AcqRel);
             buf.clear();
-            *pending = 0;
+            *buf_bytes = 0;
         }
         if core.rotation_due(now_ms)
             && let Ok(Some(n)) = core.rotate()
@@ -269,29 +283,29 @@ fn writer_loop(
     loop {
         let timeout = deadline.saturating_duration_since(Instant::now());
         match rx.recv_timeout(timeout) {
-            Ok(Msg::Line(line)) => {
-                buf.extend_from_slice(&line);
-                pending += 1;
+            Ok(Msg::Line(rec)) => {
+                buf_bytes += rec.line.len() + 1;
+                buf.push(rec);
             }
             Ok(Msg::Flush(ack)) => {
-                flush(&mut core, &mut buf, &mut pending);
+                flush(&mut core, &mut buf, &mut buf_bytes);
                 let _ = ack.send(());
             }
             Err(RecvTimeoutError::Timeout) => {}
             Ok(Msg::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
                 // Drain what was accepted before the shutdown request.
-                while let Ok(Msg::Line(line)) = rx.try_recv() {
-                    buf.extend_from_slice(&line);
-                    pending += 1;
+                while let Ok(Msg::Line(rec)) = rx.try_recv() {
+                    buf_bytes += rec.line.len() + 1;
+                    buf.push(rec);
                 }
-                flush(&mut core, &mut buf, &mut pending);
+                flush(&mut core, &mut buf, &mut buf_bytes);
                 return core;
             }
         }
         // Why check here and not only on timeout: under a steady stream of
         // messages `recv_timeout` never times out, and records would wait.
-        if Instant::now() >= deadline || buf.len() >= MAX_BATCH_BYTES {
-            flush(&mut core, &mut buf, &mut pending);
+        if Instant::now() >= deadline || buf_bytes >= MAX_BATCH_BYTES {
+            flush(&mut core, &mut buf, &mut buf_bytes);
             deadline = Instant::now() + flush_interval;
         }
     }

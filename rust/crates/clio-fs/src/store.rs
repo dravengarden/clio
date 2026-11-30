@@ -9,11 +9,13 @@ use crate::layout::{
     self, LOCK_FILE, V2Name, active_name, idx_name, parse_v2, read_complete_lines, seg_name,
 };
 use crate::{FsError, MaintainReport, POLICY_FILE, Policy, SegmentMeta, now_epoch_ms};
-use clio_core::{LocalSink, Record, SinkHealth};
+use clio_core::{Definition, LineDecoder, LocalSink, Record, RecordV2, SinkHealth};
 use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Owner state of one stream directory. Holds the `owner.lock` for its lifetime.
 pub(crate) struct StreamCore {
@@ -24,6 +26,31 @@ pub(crate) struct StreamCore {
     next_n: u64,
     /// Finished active files (rotated, or left by a crashed owner) awaiting compression.
     pub(crate) finished: Vec<u64>,
+    /// Definition ids by canonical definition JSON.
+    def_ids: HashMap<String, u32>,
+    /// Definition ids by `Arc` address; holds the `Arc` so the address stays unique.
+    ptr_ids: HashMap<usize, (Arc<Definition>, u32)>,
+    /// Ids of the service-only definitions of the v1-shaped write API.
+    service_ids: HashMap<String, u32>,
+    next_def_id: u32,
+    /// Definitions already written into the current active file.
+    file_defs: HashSet<u32>,
+}
+
+/// Which resource/scope a pending record belongs to.
+#[derive(Debug, Clone)]
+pub(crate) enum DefRef {
+    None,
+    /// Only `service.name` (the v1 API); resolved by the owner.
+    Service(String),
+    Def(Arc<Definition>),
+}
+
+/// A serialized `record-v2` JSON object (no `res`, no newline) and its definition.
+#[derive(Debug, Clone)]
+pub(crate) struct Pending {
+    pub(crate) def: DefRef,
+    pub(crate) line: Vec<u8>,
 }
 
 struct Active {
@@ -115,6 +142,11 @@ impl StreamCore {
             active: None,
             next_n: 1,
             finished: Vec::new(),
+            def_ids: HashMap::new(),
+            ptr_ids: HashMap::new(),
+            service_ids: HashMap::new(),
+            next_def_id: 1,
+            file_defs: HashSet::new(),
         };
         core.recover()?;
         Ok(core)
@@ -230,11 +262,102 @@ impl StreamCore {
         })
     }
 
-    /// Append complete NDJSON lines (each ending in `\n`) to the active file.
-    pub(crate) fn append(&mut self, lines: &[u8], now_ms: u64) -> Result<(), FsError> {
-        if lines.is_empty() {
+    /// Append records, writing each resource/scope definition into the current
+    /// file before the first record that references it.
+    pub(crate) fn append_records(&mut self, recs: &[Pending], now_ms: u64) -> Result<(), FsError> {
+        if recs.is_empty() {
             return Ok(());
         }
+        self.ensure_active(now_ms)?;
+        let mut buf = Vec::with_capacity(recs.iter().map(|r| r.line.len() + 16).sum());
+        for rec in recs {
+            let def_id = match &rec.def {
+                DefRef::None => None,
+                DefRef::Def(def) => Some(self.def_id(def, &mut buf)),
+                DefRef::Service(name) => Some(self.service_id(name, &mut buf)),
+            };
+            let line = &rec.line;
+            match (def_id, line.last()) {
+                (Some(id), Some(b'}')) => {
+                    buf.extend_from_slice(&line[..line.len() - 1]);
+                    if line.len() > 2 {
+                        buf.push(b',');
+                    }
+                    buf.extend_from_slice(format!("\"res\":{id}}}").as_bytes());
+                }
+                _ => buf.extend_from_slice(line),
+            }
+            buf.push(b'\n');
+        }
+        self.append(&buf, now_ms)
+    }
+
+    /// Id of a shared definition, writing its definition line into the current
+    /// file on first use. Lookups go by `Arc` identity first (the map keeps the
+    /// `Arc` alive, so an address is never reused), then by content.
+    fn def_id(&mut self, def: &Arc<Definition>, buf: &mut Vec<u8>) -> u32 {
+        let ptr = Arc::as_ptr(def) as usize;
+        let id = if let Some((_, id)) = self.ptr_ids.get(&ptr) {
+            *id
+        } else {
+            self.bound_def_maps();
+            let key = serde_json::to_string(&**def).unwrap_or_default();
+            let id = if let Some(id) = self.def_ids.get(&key) {
+                *id
+            } else {
+                let id = self.alloc_def_id();
+                self.def_ids.insert(key, id);
+                id
+            };
+            self.ptr_ids.insert(ptr, (Arc::clone(def), id));
+            id
+        };
+        self.emit_def(id, def, buf);
+        id
+    }
+
+    /// Id of the service-only definition used by the v1-shaped write API.
+    fn service_id(&mut self, name: &str, buf: &mut Vec<u8>) -> u32 {
+        if let Some(id) = self.service_ids.get(name).copied() {
+            if !self.file_defs.contains(&id) {
+                self.emit_def(id, &Definition::service(name), buf);
+            }
+            return id;
+        }
+        self.bound_def_maps();
+        let def = Definition::service(name);
+        let id = self.alloc_def_id();
+        self.service_ids.insert(name.to_owned(), id);
+        self.emit_def(id, &def, buf);
+        id
+    }
+
+    fn emit_def(&mut self, id: u32, def: &Definition, buf: &mut Vec<u8>) {
+        if self.file_defs.insert(id) {
+            buf.extend_from_slice(def.to_line(id).as_bytes());
+            buf.push(b'\n');
+        }
+    }
+
+    /// Ids are never reused within a store, so forgetting the maps only costs a
+    /// re-emitted definition line with a fresh id.
+    fn bound_def_maps(&mut self) {
+        const MAX_DEFS: usize = 4096;
+        if self.def_ids.len() + self.service_ids.len() >= MAX_DEFS || self.ptr_ids.len() >= MAX_DEFS
+        {
+            self.def_ids.clear();
+            self.ptr_ids.clear();
+            self.service_ids.clear();
+        }
+    }
+
+    fn alloc_def_id(&mut self) -> u32 {
+        let id = self.next_def_id;
+        self.next_def_id = self.next_def_id.saturating_add(1);
+        id
+    }
+
+    fn ensure_active(&mut self, now_ms: u64) -> Result<(), FsError> {
         if self.active.is_none() {
             let n = self.next_n;
             self.next_n += 1;
@@ -248,7 +371,17 @@ impl StreamCore {
                 bytes: 0,
                 opened_ms: now_ms,
             });
+            self.file_defs.clear();
         }
+        Ok(())
+    }
+
+    /// Append complete NDJSON lines (each ending in `\n`) to the active file.
+    fn append(&mut self, lines: &[u8], now_ms: u64) -> Result<(), FsError> {
+        if lines.is_empty() {
+            return Ok(());
+        }
+        self.ensure_active(now_ms)?;
         let active = self.active.as_mut().expect("active file");
         if let Err(err) = active.file.write_all(lines) {
             // A short write (disk full) may leave a partial line. Seal the file so
@@ -274,6 +407,7 @@ impl StreamCore {
         let Some(active) = self.active.take() else {
             return Ok(None);
         };
+        self.file_defs.clear();
         active.file.sync_all()?;
         drop(active.file);
         self.finished.push(active.n);
@@ -354,8 +488,12 @@ fn summarize(bytes: &[u8]) -> SegmentMeta {
         services: Vec::new(),
     };
     let mut services = BTreeSet::new();
+    let mut decoder = LineDecoder::default();
     for line in bytes.split(|&b| b == b'\n') {
-        if let Ok(rec) = serde_json::from_slice::<Record>(line) {
+        let Ok(line) = std::str::from_utf8(line) else {
+            continue;
+        };
+        if let Some(rec) = decoder.decode(line) {
             meta.min_ts_ms = meta.min_ts_ms.min(rec.ts_ms);
             meta.max_ts_ms = meta.max_ts_ms.max(rec.ts_ms);
             meta.record_count += 1;
@@ -512,7 +650,8 @@ fn remove_segment(payload: &Path) {
 /// [`crate::AsyncLogWriter`].
 pub struct LogFsStore {
     core: StreamCore,
-    buffer: Vec<u8>,
+    buffer: Vec<Pending>,
+    buffered_bytes: usize,
     written_records: u64,
     dropped_records: u64,
     store_errors: u64,
@@ -527,6 +666,7 @@ impl LogFsStore {
         Ok(Self {
             core: StreamCore::open(dir.as_ref(), policy)?,
             buffer: Vec::new(),
+            buffered_bytes: 0,
             written_records: 0,
             dropped_records: 0,
             store_errors: 0,
@@ -543,11 +683,30 @@ impl LogFsStore {
         self.core.policy()
     }
 
+    /// Write a record given in the v1 shape; it is stored as `record-v2`.
     pub fn write(&mut self, record: &Record) -> Result<(), FsError> {
-        serde_json::to_writer(&mut self.buffer, record)?;
-        self.buffer.push(b'\n');
+        let v2 = RecordV2::from_record(record, now_epoch_ms().saturating_mul(1_000_000));
+        self.push(DefRef::Service(record.service.clone()), &v2)
+    }
+
+    /// Write a `record-v2` with its resource/scope definition (`res` is ignored
+    /// and assigned by the store).
+    pub fn write_v2(
+        &mut self,
+        record: &RecordV2,
+        def: Option<Arc<Definition>>,
+    ) -> Result<(), FsError> {
+        let mut record = record.clone();
+        record.res = None;
+        self.push(def.map_or(DefRef::None, DefRef::Def), &record)
+    }
+
+    fn push(&mut self, def: DefRef, record: &RecordV2) -> Result<(), FsError> {
+        let line = serde_json::to_vec(record)?;
+        self.buffered_bytes += line.len();
+        self.buffer.push(Pending { def, line });
         self.written_records += 1;
-        if self.buffer.len() >= SYNC_BUFFER_BYTES {
+        if self.buffered_bytes >= SYNC_BUFFER_BYTES {
             self.flush_buffer(now_epoch_ms())?;
         }
         Ok(())
@@ -555,9 +714,10 @@ impl LogFsStore {
 
     fn flush_buffer(&mut self, now_ms: u64) -> Result<(), FsError> {
         let buf = std::mem::take(&mut self.buffer);
-        if let Err(err) = self.core.append(&buf, now_ms) {
+        self.buffered_bytes = 0;
+        if let Err(err) = self.core.append_records(&buf, now_ms) {
             self.store_errors += 1;
-            self.dropped_records += memchr_count(&buf);
+            self.dropped_records += buf.len() as u64;
             return Err(err);
         }
         if self.core.rotation_due(now_ms) {
@@ -644,10 +804,6 @@ impl LocalSink for LogFsStore {
         h.store_errors = self.store_errors;
         Ok(h)
     }
-}
-
-fn memchr_count(buf: &[u8]) -> u64 {
-    buf.split(|&b| b == b'\n').skip(1).count() as u64
 }
 
 /// Count complete NDJSON lines in a reader (used by tests and stats).

@@ -15,7 +15,7 @@ pub use layout::{Listing, Source, list as list_dir};
 pub use store::LogFsStore;
 pub use writer::{AsyncLogWriter, LogHandle, WriterOptions, WriterStats};
 
-use clio_core::{QuerySpec, Record, Severity, SinkHealth};
+use clio_core::{LineDecoder, QuerySpec, Record, Severity, SinkHealth};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -218,12 +218,14 @@ struct ScanCounts {
     unreadable: usize,
 }
 
-/// Visit every complete record line of a directory once: segments whose index
-/// passes `keep`, then active files. Unreadable segments are skipped and counted.
+/// Visit every record of a directory once: segments whose index passes `keep`,
+/// then active files. Each file is decoded with its own definitions (v1 and v2
+/// lines). The visitor gets the record and its stored line length. Unreadable
+/// files are skipped and counted.
 fn scan_lines(
     dir: &Path,
     keep: impl Fn(&SegmentMeta) -> bool,
-    mut visit: impl FnMut(&str) -> ControlFlow<()>,
+    mut visit: impl FnMut(&Record, usize) -> ControlFlow<()>,
 ) -> Result<ScanCounts, FsError> {
     let listing = layout::list(dir)?;
     let mut counts = ScanCounts::default();
@@ -242,16 +244,19 @@ fn scan_lines(
             }
         };
         counts.scanned += 1;
-        let Ok(decoder) = zstd::stream::read::Decoder::new(file) else {
+        let Ok(zst) = zstd::stream::read::Decoder::new(file) else {
             counts.unreadable += 1;
             continue;
         };
-        for line in BufReader::new(decoder).lines() {
+        let mut decoder = LineDecoder::default();
+        for line in BufReader::new(zst).lines() {
             let Ok(line) = line else {
                 counts.unreadable += 1;
                 break;
             };
-            if visit(&line).is_break() {
+            if let Some(rec) = decoder.decode(&line)
+                && visit(&rec, line.len()).is_break()
+            {
                 return Ok(counts);
             }
         }
@@ -277,16 +282,29 @@ fn scan_lines(
             }
         };
         counts.scanned += 1;
+        let mut decoder = LineDecoder::default();
         for line in bytes.split(|&b| b == b'\n') {
             let Ok(line) = std::str::from_utf8(line) else {
                 continue;
             };
-            if visit(line).is_break() {
+            if let Some(rec) = decoder.decode(line)
+                && visit(&rec, line.len()).is_break()
+            {
                 return Ok(counts);
             }
         }
     }
     Ok(counts)
+}
+
+/// Decode every record of a byte buffer holding one file.
+fn decode_all(bytes: &[u8]) -> Vec<Record> {
+    let mut decoder = LineDecoder::default();
+    bytes
+        .split(|&b| b == b'\n')
+        .filter_map(|l| std::str::from_utf8(l).ok())
+        .filter_map(|l| decoder.decode(l))
+        .collect()
 }
 
 fn read_segment(path: &Path) -> io::Result<Vec<u8>> {
@@ -407,23 +425,17 @@ pub fn query_dir_report(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<Query
     let counts = scan_lines(
         dir,
         |meta| meta.matches_query(spec),
-        |line| {
-            if line.trim().is_empty() {
+        |rec, line_len| {
+            if !spec.matches(rec) {
                 return ControlFlow::Continue(());
             }
-            let Ok(rec) = serde_json::from_str::<Record>(line) else {
-                return ControlFlow::Continue(());
-            };
-            if !spec.matches(&rec) {
-                return ControlFlow::Continue(());
-            }
-            let est = line.len() + 2;
+            let est = line_len + 2;
             if records.len() >= limit || (used_bytes + est > max_bytes && !records.is_empty()) {
                 truncated = true;
                 return ControlFlow::Break(());
             }
             used_bytes += est;
-            records.push(rec);
+            records.push(rec.clone());
             ControlFlow::Continue(())
         },
     )?;
@@ -484,10 +496,7 @@ pub fn tail_dir(dir: impl AsRef<Path>, n: usize) -> Result<Vec<Record>, FsError>
         let Ok(bytes) = bytes else {
             continue;
         };
-        let mut recs: Vec<Record> = bytes
-            .split(|&b| b == b'\n')
-            .filter_map(|l| serde_json::from_slice(l).ok())
-            .collect();
+        let mut recs = decode_all(&bytes);
         recs.append(&mut out);
         out = recs;
         if out.len() >= n {
@@ -578,15 +587,9 @@ pub fn aggregate_dir(
     let counts = scan_lines(
         dir.as_ref(),
         |meta| meta.matches_query(&spec.filter),
-        |line| {
-            if line.trim().is_empty() {
-                return ControlFlow::Continue(());
-            }
+        |rec, _| {
             scanned_records += 1;
-            let Ok(rec) = serde_json::from_str::<Record>(line) else {
-                return ControlFlow::Continue(());
-            };
-            if !spec.filter.matches(&rec) {
+            if !spec.filter.matches(rec) {
                 return ControlFlow::Continue(());
             }
             matched_records += 1;
@@ -616,7 +619,7 @@ pub fn aggregate_dir(
             groups
                 .entry((bucket, key))
                 .or_default()
-                .observe(&rec, spec.metric_field.as_deref());
+                .observe(rec, spec.metric_field.as_deref());
             ControlFlow::Continue(())
         },
     )?;
@@ -661,11 +664,9 @@ pub(crate) fn dir_health(dir: &Path) -> Result<SinkHealth, FsError> {
         let Ok(bytes) = layout::read_complete_lines(path) else {
             continue;
         };
-        for line in bytes.split(|&b| b == b'\n') {
-            if let Ok(rec) = serde_json::from_slice::<Record>(line) {
-                oldest = Some(oldest.map_or(rec.ts_ms, |o| o.min(rec.ts_ms)));
-                newest = Some(newest.map_or(rec.ts_ms, |n| n.max(rec.ts_ms)));
-            }
+        for rec in decode_all(&bytes) {
+            oldest = Some(oldest.map_or(rec.ts_ms, |o| o.min(rec.ts_ms)));
+            newest = Some(newest.map_or(rec.ts_ms, |n| n.max(rec.ts_ms)));
         }
     }
     let actual_retention_seconds = match (oldest, newest) {

@@ -471,3 +471,116 @@ fn query_reports_unreadable_and_retention_gaps_as_incomplete() {
     };
     assert!(!query_dir_report(dir, &recent).expect("q").retention_gap);
 }
+
+fn active_text(dir: &Path, n: u64) -> String {
+    fs::read_to_string(dir.join(active_name(n))).expect("read active")
+}
+
+#[test]
+fn files_hold_definition_lines_and_v2_records() {
+    let tmp = TempDir::new("v2lines");
+    let dir = &tmp.0;
+    let mut store = LogFsStore::open(dir, None).expect("open");
+    for i in 0..3 {
+        store.write(&rec(i, T0)).expect("write");
+    }
+    store.write(&rec(45, T0)).expect("write");
+    store.flush().expect("flush");
+    let text = active_text(dir, 1);
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(
+        lines[0].starts_with(r#"{"clio_def":"res","id":1"#),
+        "{}",
+        lines[0]
+    );
+    assert!(lines[1].contains(r#""res":1"#), "{}", lines[1]);
+    assert!(lines[1].contains("time_unix_nano"));
+    // The second service gets its own definition before its first record.
+    assert_eq!(text.matches(r#""clio_def""#).count(), 2);
+    let (recs, _) = query_dir(dir, &QuerySpec::default()).expect("query");
+    let services: Vec<&str> = recs.iter().map(|r| r.service.as_str()).collect();
+    assert_eq!(services, ["alpha", "alpha", "alpha", "beta"]);
+    assert_eq!(recs[0].id.as_deref(), Some("rec-0"));
+    assert_eq!(recs[0].code.as_deref(), Some("E_TIMEOUT"));
+    assert_eq!(recs[0].ts_ms, T0);
+}
+
+#[test]
+fn definitions_are_reemitted_per_file_after_rotation_and_reuse() {
+    let tmp = TempDir::new("v2reemit");
+    let dir = &tmp.0;
+    {
+        let mut store = LogFsStore::open(dir, None).expect("open");
+        store.write(&rec(0, T0)).expect("write");
+        store.rotate_now(T0).expect("rotate");
+        store.write(&rec(1, T0)).expect("write");
+        store.flush().expect("flush");
+        assert!(active_text(dir, 2).starts_with(r#"{"clio_def""#));
+    }
+    // A new owner reuses active-2 and must not rely on the old owner's ids.
+    let mut store = LogFsStore::open(dir, None).expect("reopen");
+    store.write(&rec(2, T0)).expect("write");
+    store.flush().expect("flush");
+    let text = active_text(dir, 2);
+    assert_eq!(text.matches(r#""clio_def""#).count(), 2, "{text}");
+    let (recs, _) = query_dir(dir, &QuerySpec::default()).expect("query");
+    assert_eq!(recs.len(), 3);
+    assert!(recs.iter().all(|r| r.service == "alpha"));
+}
+
+#[test]
+fn v1_and_v2_lines_mix_in_one_file() {
+    let tmp = TempDir::new("v2mix");
+    let dir = &tmp.0;
+    fs::create_dir_all(dir).expect("mkdir");
+    let mut f = File::create(dir.join(active_name(1))).expect("create");
+    writeln!(f, "{}", serde_json::to_string(&rec(0, T0)).expect("json")).expect("w");
+    writeln!(
+        f,
+        r#"{{"clio_def":"res","id":7,"resource":{{"attributes":{{"service.name":"gamma"}}}}}}"#
+    )
+    .expect("w");
+    writeln!(
+        f,
+        r#"{{"time_unix_nano":{},"received_unix_nano":1,"severity_number":17,"body":"boom","res":7}}"#,
+        T0 * 1_000_000
+    )
+    .expect("w");
+    // Unknown definition id: the record keeps an empty service.
+    writeln!(
+        f,
+        r#"{{"received_unix_nano":{},"body":"orphan","res":9}}"#,
+        T0 * 1_000_000
+    )
+    .expect("w");
+    drop(f);
+    let (recs, _) = query_dir(dir, &QuerySpec::default()).expect("query");
+    assert_eq!(recs.len(), 3);
+    assert_eq!(recs[0].service, "alpha");
+    assert_eq!(recs[1].service, "gamma");
+    assert_eq!(recs[1].level, Severity::Error);
+    assert_eq!(recs[1].msg, "boom");
+    assert_eq!(recs[2].msg, "orphan");
+}
+
+#[test]
+fn write_v2_keeps_resource_and_scope_definitions() {
+    let tmp = TempDir::new("v2def");
+    let dir = &tmp.0;
+    let mut store = LogFsStore::open(dir, None).expect("open");
+    let mut def = clio_core::Definition::service("api");
+    def.scope = Some(serde_json::from_value(json!({"name": "http"})).expect("scope"));
+    let def = std::sync::Arc::new(def);
+    let mut r = clio_core::RecordV2::from_record(&rec(1, T0), 1);
+    r.res = Some(99);
+    store.write_v2(&r, Some(def.clone())).expect("write");
+    store.write_v2(&r, Some(def)).expect("write");
+    store.flush().expect("flush");
+    let text = active_text(dir, 1);
+    assert_eq!(text.matches(r#""clio_def""#).count(), 1, "{text}");
+    assert!(text.contains(r#""name":"http""#));
+    assert!(!text.contains(r#""res":99"#));
+    let (recs, _) = query_dir(dir, &QuerySpec::default()).expect("query");
+    assert_eq!(recs.len(), 2);
+    assert_eq!(recs[0].service, "api");
+}
