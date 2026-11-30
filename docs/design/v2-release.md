@@ -1,6 +1,6 @@
 # Clio v2 SDKs, packaging, repository standard, and release
 
-Status: **Draft, revision 6** (after release review rounds 1–5). Part of the
+Status: **Draft, revision 7** (after release review rounds 1–6). Part of the
 [v2 design](v2-overview.md). The pipeline reuses the heimdall repository's
 scheme, with the additions marked below.
 
@@ -19,7 +19,11 @@ CLI targets: `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`,
 `aarch64-apple-darwin`. The native CLI is always a separate package.
 `clio-fs` depends on `rusqlite` with the bundled SQLite amalgamation (pinned,
 statically linked, also under musl); `clio-core` and the other SDKs keep zero
-runtime dependencies.
+runtime dependencies. Because Cargo allows only one `libsqlite3-sys` per
+build, the `clio-fs` docs state the supported `rusqlite`/`libsqlite3-sys`
+line, a `system-sqlite` feature disables bundling, and CI builds an external
+crate that embeds `clio-fs` together with an application `rusqlite`
+dependency on the same line.
 
 ### 1.1 npm
 
@@ -76,9 +80,11 @@ All languages unless noted:
   collapse onto one idempotency key. The sanitized event is the only input to
   serialization, the idempotency header, and local projection. Input is
   bounded **before** any processing: depth ≤ 16, ≤ 4 096 nodes, each string
-  ≤ 64 KiB and all strings together ≤ 256 KiB (cycles rejected where the
-  language allows them); exceeding a bound fails with `event_too_large`
-  without copying or parsing the excess. After sanitization the event is
+  ≤ 64 KiB and all strings together ≤ 256 KiB, each number token ≤ 40
+  significant digits with |exponent| ≤ 400, compared without expansion
+  (cycles rejected where the language allows them); exceeding a bound fails
+  with `event_too_large` (distinct from schema invalidity) without copying or
+  parsing the excess. After sanitization the event is
   **re-validated**: an optional field (for example an evidence `locator`)
   that no longer fits its limit is dropped; a required field that cannot be
   kept valid fails with `sanitization_invalidated`.
@@ -88,8 +94,13 @@ All languages unless noted:
   integers in Rust/Go are written as numbers, not strings). Fixtures above
   `u64` round-trip through the actual serialized event bytes.
   **Every outbound URL** (`target_url`, `actions[].url`, URLs inside
-  `evidence_ref` and attributes) is parsed with the WHATWG URL algorithm and
-  reduced to **scheme and host** by default: userinfo, path, query, and
+  `evidence_ref` and attributes) is parsed with Clio's own **small URL
+  grammar**, implemented identically (hand-written, no dependencies) in every
+  SDK because Go's `net/url` and Python's `urllib.parse` differ from WHATWG:
+  `http`/`https` scheme, ASCII host (letters, digits, `-`, `.`, or a bracketed
+  IPv6 literal) without percent-escapes or backslashes, optional port, then
+  path/query/fragment; anything else is not a URL and the field is dropped.
+  A URL is reduced to **scheme and host** by default: userinfo, path, query, and
   fragment are removed. A path is kept only if it matches a configured public
   template in `url_path_templates` (e.g. `/runs/{int}`), and a query pair
   only if its name is on `url_query_allowlist` **and** does not match the
@@ -248,11 +259,15 @@ protected by hardware-key 2FA.
   artifact the member path that must contain exactly that binary. Native
   acceptance also hashes the binary actually executed by each installed
   launcher.
-- **Approval.** The record is added by a pull request whose description
-  states `C` and its tree hash; `M` is the **merge commit of that reviewed
-  pull request** on `main` (first-parent), and the record repeats `C`'s tree
-  hash, so the build tree itself is what was approved. The release script
-  verifies both via the API.
+- **Approval.** A single maintainer cannot approve their own pull request, so
+  the release script triggers `release-record.yml`, which commits the record
+  (naming `C` and its tree hash) on a new branch and opens the pull request
+  **as `github-actions[bot]`**. The owner reviews and approves it; branch
+  protection requires one approval of the **current head SHA** (stale
+  approvals dismissed). `M` is the first-parent merge commit of that pull
+  request on `main`. The release script verifies through the API that the
+  approved head SHA's tree is the one merged, and that the record's tree hash
+  equals `C`'s tree; the pull request description is display text only.
 - **Tags.** The release script, run by the owner, creates annotated tags
   `vX.Y.Z` and `go/vX.Y.Z` at `C`, both carrying the same `C`, `M`, and the
   SHA-256 of the record and matrix at `M`. It refuses unless the approval
@@ -337,14 +352,15 @@ protected by hardware-key 2FA.
     successful attempt of a workflow supersedes its earlier failed attempts.
 11. **Completion gate** `release-complete.yml` (environment `release`, global
     concurrency group `release-complete` so promotions are serialized):
-    - each of the four required workflows ends with
-      `actions/attest` producing a **result attestation** whose predicate
-      names the release ID, both tag object ids, `C`, `M`, the record digest,
-      its run id and attempt, and `status: success`. The gate requires one
-      verified attestation per workflow identity (signer claims: this
-      repository, that workflow file, the tag ref); a missing, failed, or
-      foreign attestation fails the gate. A later successful attempt
-      supersedes earlier ones;
+    - each of the four required workflows ends with `actions/attest`
+      producing a **result attestation** whose **subject is the record
+      digest** and whose predicate names the release ID, both tag object ids,
+      `C`, `M`, its run id and attempt. For each workflow identity the gate
+      selects the **latest attempt** of the run triggered by this release,
+      requires the Actions API to report that attempt `completed` with
+      `conclusion: success`, and requires a verified attestation from exactly
+      that run id and attempt (signer claims: this repository, that workflow
+      file, the tag ref). An attestation alone never counts as success;
     - every asset of the published immutable GitHub Release and every
       registry's file set are re-verified against the record (steps 7, 9);
     - exact-version smoke tests from empty directories on every supported
@@ -368,10 +384,12 @@ Trusted publishing on crates.io and npm requires an existing package, so the
 first version is bootstrapped once, after the name check (6.2 step 2) and
 before tagging finishes publication elsewhere:
 
-- **crates.io:** the owner uploads each new crate's verified `.crate` bytes
-  once from the release host, in dependency order, through the same publish
-  API client used in CI, with a short-lived crate-scoped token; verifies the
-  index `cksum`; configures the trusted publisher; revokes the token.
+- **crates.io:** the first upload of each new crate runs in the protected
+  `publish-cargo.yml` job, after the same tag, record, and immutable-asset
+  verification as every release, with a short-lived token (scoped to
+  publishing new crates) stored only in the `release` environment; it uploads
+  the verified `.crate` bytes in dependency order, verifies the index `cksum`,
+  then the owner configures the trusted publisher and revokes the token.
 - **npm:** the first publish runs in the protected `publish-npm.yml` job with
   a short-lived granular token stored only in the `release` environment,
   using the verified tarballs, `--provenance`, `--access public`, and
