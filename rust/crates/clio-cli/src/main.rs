@@ -2,8 +2,8 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use clio_core::{Event, EventTransport, Filter, LocalSink, QuerySpec, Record, Severity, Verdict};
 use clio_fs::{
-    AggregateSpec, LogFsStore, Policy, aggregate_dir, maintain_dir, now_epoch_ms, stats_dir,
-    tail_dir,
+    AggregateSpec, LogFsStore, MetricJob, MetricsQuery, Policy, aggregate_dir, maintain_dir,
+    now_epoch_ms, read_metrics, stats_dir, tail_dir,
 };
 use clio_sources::{
     AnySource, ChainMode, FieldMap, JournaldSource, LogFsSource, NdjsonFileSource, SourceChain,
@@ -104,6 +104,44 @@ enum Commands {
         filter: Option<String>,
         #[arg(long, default_value_t = 50)]
         top: usize,
+        #[arg(long)]
+        json: bool,
+        /// Write metric interval files instead of printing groups.
+        #[arg(long, requires_all = ["out", "emitter"])]
+        emit_metrics: bool,
+        /// Metrics directory (owned while emitting; never a log stream).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Emitter id; a changed job needs a new id.
+        #[arg(long)]
+        emitter: Option<String>,
+        /// Interval width for --emit-metrics (≥ 10s).
+        #[arg(long, default_value = "60s")]
+        interval: String,
+        /// Metric name prefix for --emit-metrics.
+        #[arg(long, default_value = "clio.logs")]
+        metric_prefix: String,
+        /// Series per metric and interval, including the overflow series.
+        #[arg(long, default_value_t = 2000)]
+        max_points: usize,
+    },
+    /// Read metric interval files and report totals per series.
+    Metrics {
+        /// Metrics directory written by `clio agg --emit-metrics`.
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        emitter: Option<String>,
+        /// Metric names to keep (repeatable).
+        #[arg(long)]
+        name: Vec<String>,
+        #[arg(long, default_value = "1h")]
+        from: String,
+        #[arg(long)]
+        to: Option<String>,
+        /// Add series of different emitters together.
+        #[arg(long)]
+        combine_emitters: bool,
         #[arg(long)]
         json: bool,
     },
@@ -365,6 +403,12 @@ fn main() -> Result<()> {
             filter,
             top,
             json,
+            emit_metrics,
+            out,
+            emitter,
+            interval,
+            metric_prefix,
+            max_points,
         } => {
             let min_level = level
                 .as_deref()
@@ -377,17 +421,32 @@ fn main() -> Result<()> {
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
                 .collect();
+            let spec = QuerySpec {
+                from_ms: parse_ts_bound(from.as_deref(), now_ms)?,
+                to_ms: parse_ts_bound(to.as_deref(), now_ms)?,
+                min_level,
+                service,
+                filter: filter.as_deref().map(Filter::parse).transpose()?,
+                ..QuerySpec::default()
+            };
+            if emit_metrics {
+                let (Some(out), Some(emitter)) = (out, emitter) else {
+                    bail!("--emit-metrics needs --out and --emitter");
+                };
+                let mut job = MetricJob::new(&emitter, parse_duration_ms(&interval)?);
+                job.name_prefix = metric_prefix;
+                job.group_by = dims;
+                job.metric_field = metric_field;
+                job.max_points_per_metric = max_points;
+                job.filter = spec.clone();
+                let report = clio_fs::emit_metrics(&[dir], &out, &job, now_ms, spec.from_ms)?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                return Ok(());
+            }
             let res = aggregate_dir(
                 &dir,
                 &AggregateSpec {
-                    filter: QuerySpec {
-                        from_ms: parse_ts_bound(from.as_deref(), now_ms)?,
-                        to_ms: parse_ts_bound(to.as_deref(), now_ms)?,
-                        min_level,
-                        service,
-                        filter: filter.as_deref().map(Filter::parse).transpose()?,
-                        ..QuerySpec::default()
-                    },
+                    filter: spec,
                     group_by: dims,
                     bucket_ms,
                     metric_field,
@@ -560,6 +619,56 @@ fn main() -> Result<()> {
             }
             #[cfg(not(unix))]
             let _ = unix_socket;
+        }
+        Commands::Metrics {
+            dir,
+            emitter,
+            name,
+            from,
+            to,
+            combine_emitters,
+            json,
+        } => {
+            let report = read_metrics(
+                &dir,
+                &MetricsQuery {
+                    emitter,
+                    names: name,
+                    from_ms: parse_ts_bound(Some(&from), now_ms)?.unwrap_or(0),
+                    to_ms: parse_ts_bound(to.as_deref(), now_ms)?.unwrap_or(now_ms),
+                    combine_emitters,
+                },
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "coverage={} complete_intervals={} incomplete_intervals={}",
+                    report.coverage,
+                    report.intervals_complete,
+                    report.intervals_incomplete.len()
+                );
+                for s in &report.series {
+                    let attrs = s
+                        .attributes
+                        .iter()
+                        .map(|(k, v)| match v {
+                            serde_json::Value::String(v) => format!("{k}={v}"),
+                            v => format!("{k}={v}"),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let emitter = s.emitter.as_deref().unwrap_or("*");
+                    match (&s.value, &s.histogram) {
+                        (Some(v), _) => println!("{emitter} {} {attrs} {}={v}", s.name, s.kind),
+                        (None, Some(h)) => println!(
+                            "{emitter} {} {attrs} count={} min={:.3} p50={:.3} p95={:.3} p99={:.3} max={:.3}",
+                            s.name, h.count, h.min, h.p50, h.p95, h.p99, h.max
+                        ),
+                        (None, None) => {}
+                    }
+                }
+            }
         }
         Commands::Ingest {
             stream,

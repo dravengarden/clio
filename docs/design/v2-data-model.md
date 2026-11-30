@@ -102,9 +102,10 @@ delta semantics; points carry `start_time_unix_nano = k·I` and
   2 × lateness + one interval, lateness 2 min) and any interval whose
   coverage was partial, so late records are picked up; records arriving
   later than that are not reflected.
-- Limits: ≤ 100 000 points and ≤ 64 MiB of accumulator memory per interval;
-  a run that exceeds them keeps the previous points and marks the interval
-  `stale`.
+- Memory is bounded while scanning: once an interval holds
+  `max_points_per_metric − 1` series, further new series are added to the
+  overflow series (§6.4), so a run never needs more than that many
+  accumulators per interval.
 - A recomputation whose input coverage is **weaker** than the stored
   interval's (for example because retention removed some input) keeps the
   stored points and marks the interval `stale` with the reason; only an equal

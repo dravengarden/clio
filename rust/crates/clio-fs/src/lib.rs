@@ -8,10 +8,15 @@
 //! See `docs/design/v2-storage.md`.
 
 mod layout;
+mod metrics;
 mod store;
 mod writer;
 
 pub use layout::{Listing, Source, list as list_dir};
+pub use metrics::{
+    Coverage, EmitReport, HistogramSummary, IntervalFile, IntervalState, IntervalStatus, MetricJob,
+    MetricsQuery, MetricsReport, SeriesSummary, emit_metrics, read_metrics,
+};
 pub use store::LogFsStore;
 pub use writer::{AsyncLogWriter, LogHandle, WriterOptions, WriterStats};
 
@@ -38,6 +43,10 @@ pub enum FsError {
     InvalidPolicy(&'static str),
     #[error("stream is owned by another process")]
     StreamBusy,
+    #[error("invalid metric job: {0}")]
+    InvalidJob(String),
+    #[error("emitter `{0}` was created with a different job definition; use a new emitter id")]
+    JobChanged(String),
     #[error(
         "legacy v1 directory: v2 only reads it; stop the v1 writer and write to a new directory"
     )]
@@ -212,17 +221,17 @@ pub struct AggregateResult {
 }
 
 #[derive(Default)]
-struct ScanCounts {
-    scanned: usize,
-    pruned: usize,
-    unreadable: usize,
+pub(crate) struct ScanCounts {
+    pub(crate) scanned: usize,
+    pub(crate) pruned: usize,
+    pub(crate) unreadable: usize,
 }
 
 /// Visit every record of a directory once: segments whose index passes `keep`,
 /// then active files. Each file is decoded with its own definitions (v1 and v2
 /// lines). The visitor gets the record and its stored line length. Unreadable
 /// files are skipped and counted.
-fn scan_lines(
+pub(crate) fn scan_lines(
     dir: &Path,
     keep: impl Fn(&SegmentMeta) -> bool,
     mut visit: impl FnMut(&Record, usize) -> ControlFlow<()>,
@@ -577,6 +586,31 @@ impl GroupAcc {
     }
 }
 
+/// Grouping key of a record: `level`, `service`, `code`, or a field
+/// (`field:<name>` or a bare name); missing values are `-`.
+pub(crate) fn group_key(rec: &Record, dims: &[String]) -> BTreeMap<String, String> {
+    let mut key = BTreeMap::new();
+    for dim in dims {
+        let val = match dim.as_str() {
+            "level" => rec.level.as_str().to_owned(),
+            "service" => rec.service.clone(),
+            "code" => rec.code.clone().unwrap_or_else(|| "-".to_owned()),
+            other => {
+                let field_name = other.strip_prefix("field:").unwrap_or(other);
+                rec.fields.get(field_name).map_or_else(
+                    || "-".to_owned(),
+                    |v| match v {
+                        serde_json::Value::String(s) => s.clone(),
+                        v => v.to_string(),
+                    },
+                )
+            }
+        };
+        key.insert(dim.clone(), val);
+    }
+    key
+}
+
 pub fn aggregate_dir(
     dir: impl AsRef<Path>,
     spec: &AggregateSpec,
@@ -597,25 +631,7 @@ pub fn aggregate_dir(
                 .bucket_ms
                 .filter(|&b| b > 0)
                 .map(|b| (rec.ts_ms / b) * b);
-            let mut key = BTreeMap::new();
-            for dim in &spec.group_by {
-                let val = match dim.as_str() {
-                    "level" => rec.level.as_str().to_owned(),
-                    "service" => rec.service.clone(),
-                    "code" => rec.code.clone().unwrap_or_else(|| "-".to_owned()),
-                    other => {
-                        let field_name = other.strip_prefix("field:").unwrap_or(other);
-                        rec.fields.get(field_name).map_or_else(
-                            || "-".to_owned(),
-                            |v| match v {
-                                serde_json::Value::String(s) => s.clone(),
-                                v => v.to_string(),
-                            },
-                        )
-                    }
-                };
-                key.insert(dim.clone(), val);
-            }
+            let key = group_key(rec, &spec.group_by);
             groups
                 .entry((bucket, key))
                 .or_default()

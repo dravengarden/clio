@@ -584,3 +584,181 @@ fn write_v2_keeps_resource_and_scope_definitions() {
     assert_eq!(recs.len(), 2);
     assert_eq!(recs[0].service, "api");
 }
+
+fn metric_job(emitter: &str) -> MetricJob {
+    let mut job = MetricJob::new(emitter, 60_000);
+    job.group_by = vec!["service".into()];
+    job.metric_field = Some("latency_ms".into());
+    job
+}
+
+fn sum_of(report: &MetricsReport, name: &str, service: &str) -> i64 {
+    report
+        .series
+        .iter()
+        .find(|s| s.name == name && s.attributes.get("service") == Some(&json!(service)))
+        .and_then(|s| s.value.as_ref())
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0)
+}
+
+fn write_logs(dir: &Path, n: u64) {
+    let mut store = LogFsStore::open(dir, None).expect("open");
+    for i in 0..n {
+        store.write(&rec(i, T0)).expect("write");
+    }
+    store.flush().expect("flush");
+}
+
+#[test]
+fn emitted_metric_intervals_are_idempotent_and_readable() {
+    let tmp = TempDir::new("metrics");
+    let logs = tmp.0.join("logs");
+    let out = tmp.0.join("metrics-out");
+    write_logs(&logs, 80);
+    let job = metric_job("api-summary");
+    let now = T0 + 10 * 60_000;
+    let q = MetricsQuery {
+        from_ms: T0 - 60_000,
+        to_ms: T0 + 3 * 60_000,
+        ..MetricsQuery::default()
+    };
+    for _ in 0..2 {
+        let report = emit_metrics(
+            std::slice::from_ref(&logs),
+            &out,
+            &job,
+            now,
+            Some(T0 - 60_000),
+        )
+        .expect("emit");
+        assert_eq!(report.records_matched, 80);
+        let read = read_metrics(&out, &q).expect("read");
+        // Recomputing replaces intervals instead of adding to them.
+        assert_eq!(sum_of(&read, "clio.logs.records", "alpha"), 40);
+        assert_eq!(sum_of(&read, "clio.logs.records", "beta"), 40);
+        assert_eq!(sum_of(&read, "clio.logs.errors", "alpha"), 4);
+        assert_eq!(read.coverage, "complete", "{:?}", read.intervals_incomplete);
+        let hist = read
+            .series
+            .iter()
+            .find(|s| s.name == "clio.logs.latency_ms" && s.attributes["service"] == "alpha")
+            .and_then(|s| s.histogram.clone())
+            .expect("histogram");
+        assert_eq!(hist.count, 40);
+        assert!((hist.min - 10.0).abs() < 1e-9 && (hist.max - 34.0).abs() < 1e-9);
+    }
+    // A wider read window reports the intervals nobody computed as missing.
+    let wide = read_metrics(
+        &out,
+        &MetricsQuery {
+            from_ms: T0 - 10 * 60_000,
+            to_ms: T0 + 3 * 60_000,
+            ..MetricsQuery::default()
+        },
+    )
+    .expect("read");
+    assert_eq!(wide.coverage, "partial");
+    assert!(
+        wide.intervals_incomplete
+            .iter()
+            .all(|i| i.status == IntervalStatus::Missing)
+    );
+
+    let mut changed = job.clone();
+    changed.group_by = vec!["level".into()];
+    assert!(matches!(
+        emit_metrics(&[logs], &out, &changed, now, None),
+        Err(FsError::JobChanged(_))
+    ));
+}
+
+#[test]
+fn weaker_recomputation_keeps_stored_points_as_stale() {
+    let tmp = TempDir::new("metrics-stale");
+    let logs = tmp.0.join("logs");
+    let out = tmp.0.join("out");
+    write_logs(&logs, 80);
+    let job = metric_job("e1");
+    let now = T0 + 10 * 60_000;
+    emit_metrics(
+        std::slice::from_ref(&logs),
+        &out,
+        &job,
+        now,
+        Some(T0 - 60_000),
+    )
+    .expect("emit");
+    // Pretend retention removed everything up to the end of the data.
+    fs::write(
+        logs.join("pruned.json"),
+        format!(r#"{{"pruned_effective_max_ms":{}}}"#, T0 + 90_000),
+    )
+    .expect("pruned");
+    let report = emit_metrics(&[logs], &out, &job, now, Some(T0 - 60_000)).expect("emit");
+    assert!(report.intervals_stale >= 2, "{report:?}");
+    let read = read_metrics(
+        &out,
+        &MetricsQuery {
+            from_ms: T0 - 60_000,
+            to_ms: T0 + 3 * 60_000,
+            ..MetricsQuery::default()
+        },
+    )
+    .expect("read");
+    assert_eq!(read.coverage, "partial");
+    assert!(
+        read.intervals_incomplete
+            .iter()
+            .any(|i| i.status == IntervalStatus::Stale)
+    );
+    // The stored counts survive.
+    assert_eq!(sum_of(&read, "clio.logs.records", "alpha"), 40);
+}
+
+#[test]
+fn series_beyond_the_cap_go_to_the_overflow_series() {
+    let tmp = TempDir::new("metrics-cap");
+    let logs = tmp.0.join("logs");
+    let out = tmp.0.join("out");
+    write_logs(&logs, 30);
+    let mut job = metric_job("cap");
+    job.group_by = vec!["latency_ms".into()];
+    job.max_points_per_metric = 5;
+    emit_metrics(&[logs], &out, &job, T0 + 10 * 60_000, Some(T0 - 60_000)).expect("emit");
+    let read = read_metrics(
+        &out,
+        &MetricsQuery {
+            from_ms: T0 - 60_000,
+            to_ms: T0 + 60_000,
+            names: vec!["clio.logs.records".into()],
+            ..MetricsQuery::default()
+        },
+    )
+    .expect("read");
+    let value = |s: &SeriesSummary| s.value.as_ref().and_then(serde_json::Value::as_i64);
+    let overflow: i64 = read
+        .series
+        .iter()
+        .filter(|s| s.attributes.get("otel.metric.overflow") == Some(&json!(true)))
+        .filter_map(value)
+        .sum();
+    let total: i64 = read.series.iter().filter_map(value).sum();
+    assert_eq!(total, 30);
+    assert!(overflow > 0);
+    // The cap holds per interval file.
+    let edir = out.join("metrics").join("cap");
+    for entry in fs::read_dir(&edir).expect("dir").flatten() {
+        if entry.file_name() == "job.json" {
+            continue;
+        }
+        let file: IntervalFile =
+            serde_json::from_slice(&fs::read(entry.path()).expect("read")).expect("json");
+        let series = file
+            .points
+            .iter()
+            .filter(|p| p.name == "clio.logs.records")
+            .count();
+        assert!(series <= 5, "{series}");
+    }
+}
