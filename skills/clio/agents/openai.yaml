@@ -1,0 +1,4 @@
+interface:
+  display_name: "Clio"
+  short_description: "Query, aggregate, and read metrics from Clio log streams with explicit coverage"
+  default_prompt: "Use $clio to find the errors in my service's logs from the last 30 minutes and tell me how complete the answer is."

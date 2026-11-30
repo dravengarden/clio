@@ -1,6 +1,6 @@
 # Clio v2 design overview
 
-Status: **Draft** (simplified). Nothing here is implemented yet.
+Status: **Draft** (simplified). Implemented in 0.2.0 except where docs/ROADMAP.md lists items as planned or deferred.
 
 ## Principle
 

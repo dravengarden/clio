@@ -1,0 +1,239 @@
+# Runbook
+
+Operating procedures for Clio streams, metric intervals, and queries. Paths
+below are examples (`/var/lib/myapp/logs`); use your own. The normative
+guarantees are in [product-contract.md](product-contract.md) and the file
+layout in [storage.md](storage.md).
+
+## Inspect a stream
+
+```bash
+clio stats --dir /var/lib/myapp/logs --json
+clio tail  --dir /var/lib/myapp/logs -n 20
+ls -l /var/lib/myapp/logs
+```
+
+`clio stats` reports the stored policy and `health`: `hot_bytes` (raw active
+files), `cold_bytes` (segments), `segment_count`, `oldest_ts_ms`,
+`newest_ts_ms`, and `actual_retention_seconds`, plus compression ratio and
+level/service counts from segment indexes. Its `written_records` and
+`dropped_records` are zero: those counters live in the writing process
+(`WriterStats` in Rust, `stats()` in the ingest clients).
+
+A healthy v2 stream contains `owner.lock`, `policy.json`, one or a few
+`active-<n>.jsonl` files, and `seg-<n>.jsonl.zst` / `seg-<n>.idx.json` pairs.
+Lingering `*.tmp` files or a segment without an index are cleaned up by the
+next owner start.
+
+## Who maintains a stream
+
+Rotation, compression, and retention are done by the **owner**:
+
+| Owner | Maintenance |
+| --- | --- |
+| Rust application with `AsyncLogWriter` | Background thread: compression after rotation, retention every minute |
+| `clio ingest` (Go, Node, Python SDKs, OTLP import) | Every minute and at exit |
+| Nobody (for example a stream written only by `clio emit --dir`) | Run `clio maintain` periodically |
+
+`clio maintain` takes ownership for its run. If another process owns the
+stream it prints `owner_busy: true`, changes nothing, and exits `0`; the
+running owner does the work itself. Scheduling `clio maintain` against an
+owned stream is therefore harmless but unnecessary.
+
+Example systemd units for a stream without a long-running owner:
+
+```ini
+# /etc/systemd/system/myapp-logs-maintain.service
+[Service]
+Type=oneshot
+User=myapp
+ExecStart=/usr/local/bin/clio maintain --dir /var/lib/myapp/logs --json
+
+# /etc/systemd/system/myapp-logs-maintain.timer
+[Timer]
+OnCalendar=*:0/10
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+Run maintenance as the same user that owns the directory. Note that
+`clio maintain` creates the directory (mode `0700`) if it does not exist.
+
+## Change retention or rotation
+
+```bash
+clio maintain --dir /var/lib/myapp/logs --retain 7d --max-bytes 2147483648 --json
+clio maintain --dir /var/lib/myapp/logs --rotate 30m --segment-bytes 16777216
+```
+
+The flags rewrite `policy.json` and apply it immediately. Durations accept
+`ms`, `s`, `m`, `h`, `d`. Constraints: `retain` ≥ 60 s, `rotate` between 1 s
+and `retain`, `segment-bytes` ≥ 4096, `max-bytes` ≥ 2 × `segment-bytes`.
+The flags only take effect when `clio maintain` becomes the owner; with a
+running owner, stop it, run `clio maintain` with the new flags, and restart
+it (or pass a `Policy` when opening the Rust writer).
+
+`--force-rotate` closes and compresses the current active file now, for
+example before copying the stream elsewhere.
+
+Retention removes whole segments by their newest effective time, so data can
+stay up to one segment longer than `retain`. Queries reaching into removed
+time are reported `partial` with a retention reason.
+
+## Disk full
+
+Symptoms: the writer's drop counters rise (`dropped_write_error` in Rust,
+`dropped` / `batches_failed` in ingest clients), and many `active-*.jsonl`
+files accumulate because compression cannot complete.
+
+1. The owner keeps running: each failed batch is dropped and counted, the
+   active file is sealed, and the next batch starts a new file. No
+   intervention is needed for correctness.
+2. Free space or lower the budget: `clio maintain --dir DIR --max-bytes N`
+   (as owner) applies retention **before** compression, and if compression
+   fell behind it deletes the oldest finished raw files too, keeping only the
+   newest active file.
+3. Once space is available, the owner compresses the backlog in the
+   background (at most 32 MiB/s).
+
+Records dropped while the disk was full are lost by design.
+
+## Owner busy
+
+`stream is owned by another process` means another process holds
+`owner.lock`.
+
+- Find it: `fuser /var/lib/myapp/logs/owner.lock` or
+  `lsof /var/lib/myapp/logs/owner.lock`.
+- A stream has exactly one writer. Point additional producers at their own
+  stream directories and query them together with a fan-out sources file.
+- `clio emit --dir` and `clio ingest` are meant for directories they own; do
+  not point them at an application's stream.
+- The lock is released when the owner exits, including on a crash; there is
+  no stale-lock cleanup to perform.
+
+## Damaged segments
+
+A segment that fails to decompress or fails its checksum is skipped, counted,
+and makes queries over it `partial` (`source ... is missing input`). It is
+not repaired. Retention deletes it in time; to remove it earlier, stop the
+owner and delete both `seg-<n>.jsonl.zst` and `seg-<n>.idx.json`, accepting
+the loss.
+
+## Cut over from a v1 directory
+
+Clio 0.2 reads v1 directories but never writes or maintains them; opening one
+as owner fails with "legacy v1 directory".
+
+1. Stop the v1 writer and its maintenance timer (the old
+   `clio maintain --dir OLD` would now fail).
+2. Start the v2 writer on a **new** directory. Go applications replace
+   `OpenAppendWriter` with `clio.StartIngest`; other languages use their
+   ingest client or the Rust `AsyncLogWriter`.
+3. Query both directories during the transition with a fan-out sources file:
+
+   ```json
+   {
+     "version": 1,
+     "sources": [
+       {"name": "v2", "kind": "log_fs", "priority": 0, "path": "/var/lib/myapp/logs-v2"},
+       {"name": "v1", "kind": "log_fs", "priority": 1, "path": "/var/lib/myapp/logs"}
+     ]
+   }
+   ```
+
+   ```bash
+   clio query --sources /etc/myapp/clio-cutover.json --mode fanout --from 24h --json
+   ```
+
+4. Nothing prunes the v1 directory any more. Once its newest data is older
+   than your retention window, delete it and drop it from the sources file.
+
+## Metric intervals
+
+### Emitting
+
+```bash
+clio agg --dir /var/lib/myapp/logs --emit-metrics \
+  --out /var/lib/myapp/metrics --emitter api-logs \
+  --interval 60s --group-by service,level --metric-field latency_ms
+```
+
+- Each run recomputes the closed intervals ending within the recent window
+  (2 × 2 min lateness + one interval) and every stored interval that is not
+  `complete`. Schedule it at least once per interval width; runs further
+  apart than the window leave `missing` intervals.
+- `--from`/`--to` backfill a range of closed intervals instead:
+  `clio agg ... --emit-metrics --from 6h`.
+- The emitter id is bound to its job (filters, grouping, metric field,
+  prefix, width, `--max-points`) and its input streams. A changed job fails
+  with "was created with a different job definition"; use a new `--emitter`.
+- `--out` must not be inside a log stream. Concurrent emitters on the same
+  `--out` fail with "stream is owned by another process"; serialize the runs
+  or use separate directories.
+- Interval files older than 30 days are deleted by the emitter.
+- The command prints a report: `intervals_written`, `intervals_partial`,
+  `intervals_stale`, `intervals_deleted`, `records_matched`.
+
+### Reading
+
+```bash
+clio metrics --dir /var/lib/myapp/metrics --from 1h
+clio metrics --dir /var/lib/myapp/metrics --emitter api-logs --name clio.logs.errors --from 24h --json
+```
+
+Exit `0` means every interval in the window is `complete`; exit `3` means at
+least one is not, and `intervals_incomplete` lists each one with a status and
+reason.
+
+| Status | Cause | Action |
+| --- | --- | --- |
+| `missing` | No file for the interval, unknown emitter, or unreadable `job.json` | Check the emitter schedule; backfill with `--from`/`--to` while the input logs still exist |
+| `partial` | The scan could not read some input files, or retention had already removed part of the interval | Recomputed automatically on the next run; persists if the input is gone |
+| `stale` | A recomputation saw **less** input than the stored interval (retention or unreadable files), so the stored points were kept | Usually benign: the stored values are the better ones. It cannot become `complete` again once the input is gone |
+
+The current, still-open interval is never emitted, and an interval that
+closed after the last emitter run is `missing` until the next run. After the
+first run only the recent window exists, so `clio metrics --from 1h` reports
+older intervals as `missing` until you backfill them.
+
+## Ingest
+
+`clio ingest --stream DIR [--format ndjson|otlp-json] [FILE...]` reads files
+or stdin and prints a summary on stderr when the input ends:
+
+```json
+{"committed":1200,"failed":0,"rejected":3,"unknown_fields":0,"oversized_lines":0,"input_errors":0}
+```
+
+- `rejected`: malformed lines or records (also unknown definition ids).
+- `failed`: accepted records the store could not append (for example disk
+  full).
+- `unknown_fields`: OTLP fields ignored.
+
+To import Collector output once:
+
+```bash
+clio ingest --stream /var/lib/otel/logs --format otlp-json /var/log/otel/logs.json
+```
+
+Ingest-client problems:
+
+| Symptom | Check |
+| --- | --- |
+| Client fails to start | `clio --version` must print 0.2.0 or newer, and `clio` must be on `PATH` (or pass the binary option) |
+| `batches_failed` rising | Child stderr; usually owner busy, legacy layout, or disk full |
+| `batches_unknown` / `restarts` rising | The child is exiting; the client restarts it at most three times per minute and drops records meanwhile |
+| `dropped` rising | Producer outpaces the pipe or records exceed the size limit (256 KiB default) |
+
+## Queries that do not exit 0
+
+| Exit | Meaning | Next step |
+| --- | --- | --- |
+| `3` with `unverified` | Answer came from journald, VictoriaLogs, or a command | Usable; it cannot be proven complete |
+| `3` with `partial` | Unreadable files, retention gap, row cap, or a failed fan-out member | Read `reasons`; narrow `--from` to inside the retention window |
+| `1` with `unavailable` | No source answered | Inspect `sources_tried[].error`; check paths, `journalctl`, endpoints |
+| `1` otherwise | Invalid filter or configuration | Fix the message shown; `clio validate --kind sources --file FILE` |
+| `2` | Invalid command line | `clio <command> --help` |
