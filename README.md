@@ -1,3 +1,5 @@
+<p align="center"><img src="site/assets/clio-mark.svg" width="96" height="96" alt="Clio"></p>
+
 <h1 align="center">Clio</h1>
 
 <p align="center">
