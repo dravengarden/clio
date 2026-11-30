@@ -213,11 +213,9 @@ impl StreamCore {
         if last[0] != b'\n' {
             return None;
         }
-        let age_ms = meta
-            .modified()
-            .ok()
-            .and_then(|m| m.elapsed().ok())
-            .map_or(0, |d| d.as_millis() as u64);
+        // The rotation clock starts when the file was created, not at its last
+        // write, so repeated short-lived appends cannot keep it open forever.
+        let age_ms = meta.created().ok()?.elapsed().ok()?.as_millis() as u64;
         let now = now_epoch_ms();
         let opened_ms = now.saturating_sub(age_ms);
         if now.saturating_sub(opened_ms) >= self.policy.rotate_seconds * 1000 {
@@ -327,8 +325,17 @@ pub(crate) fn compress(dir: &Path, n: u64, zstd_level: i32) -> Result<bool, FsEr
     fs::rename(&tmp, &seg)?;
     meta.file = seg_name(n);
     meta.compressed_bytes = seg.metadata()?.len();
-    // The index rename completes the segment.
-    crate::atomic_write_json(&dir.join(idx_name(n)), &meta)?;
+    // The index rename completes the segment. If that fails (disk full), remove
+    // the unpublished payload and index temp so a retry starts clean; the raw
+    // file stays authoritative.
+    let idx = dir.join(idx_name(n));
+    if let Err(err) = crate::atomic_write_json(&idx, &meta) {
+        let mut idx_tmp = idx.into_os_string();
+        idx_tmp.push(".tmp");
+        let _ = fs::remove_file(PathBuf::from(idx_tmp));
+        let _ = fs::remove_file(&seg);
+        return Err(err);
+    }
     fs::remove_file(&active)?;
     sync_dir(dir);
     Ok(true)

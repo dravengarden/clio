@@ -84,14 +84,21 @@ impl LogHandle {
             stats.dropped_queue_full.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        let Ok(mut line) = serde_json::to_vec(record) else {
-            return false;
+        // Serialize into a buffer that refuses to grow past the record limit, so
+        // an oversized payload costs at most `max_record_bytes` of work.
+        let mut out = Bounded {
+            buf: Vec::with_capacity(256),
+            cap: self.max_record_bytes.saturating_sub(1),
+            overflowed: false,
         };
-        line.push(b'\n');
-        if line.len() > self.max_record_bytes {
-            stats.dropped_too_large.fetch_add(1, Ordering::Relaxed);
+        if serde_json::to_writer(&mut out, record).is_err() {
+            if out.overflowed {
+                stats.dropped_too_large.fetch_add(1, Ordering::Relaxed);
+            }
             return false;
         }
+        let mut line = out.buf;
+        line.push(b'\n');
         let len = line.len() as u64;
         // Reserve before publishing so concurrent producers cannot overshoot.
         let before = stats.queued_bytes.fetch_add(len, Ordering::AcqRel);
@@ -116,6 +123,26 @@ impl LogHandle {
     #[must_use]
     pub fn stats(&self) -> &WriterStats {
         &self.stats
+    }
+}
+
+struct Bounded {
+    buf: Vec<u8>,
+    cap: usize,
+    overflowed: bool,
+}
+
+impl std::io::Write for Bounded {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len() + data.len() > self.cap {
+            self.overflowed = true;
+            return Err(std::io::Error::other("record too large"));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
@@ -288,9 +315,15 @@ impl Background {
     /// Compress one file, then sleep long enough to respect the rate limit, and
     /// yield while the application's queue is under pressure.
     fn compress_throttled(&self, n: u64) {
+        let mut next_retain = Instant::now();
         while self.stats.queued_bytes.load(Ordering::Relaxed) > self.queue_limit / 2
             && !self.stopping()
         {
+            // Compression waits, but space reclamation must not.
+            if Instant::now() >= next_retain {
+                let _ = retain(&self.dir, &self.policy, now_epoch_ms());
+                next_retain = Instant::now() + Duration::from_secs(5);
+            }
             std::thread::sleep(Duration::from_millis(50));
         }
         let raw = self

@@ -420,3 +420,54 @@ fn async_writer_drops_and_counts_when_the_queue_is_full() {
         100 - accepted as u64
     );
 }
+
+#[test]
+fn oversized_records_are_rejected_before_full_serialization() {
+    let tmp = TempDir::new("big");
+    let writer = AsyncLogWriter::open(
+        &tmp.0,
+        None,
+        &WriterOptions {
+            max_record_bytes: 512,
+            ..WriterOptions::default()
+        },
+    )
+    .expect("open");
+    let handle = writer.handle();
+    let mut big = rec(1, T0);
+    big.msg = "x".repeat(10_000);
+    assert!(!handle.log(&big));
+    assert_eq!(
+        handle
+            .stats()
+            .dropped_too_large
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    assert!(handle.log(&rec(2, T0)));
+}
+
+#[test]
+fn query_reports_unreadable_and_retention_gaps_as_incomplete() {
+    let tmp = TempDir::new("incomplete");
+    let dir = &tmp.0;
+    let mut store = LogFsStore::open(dir, Some(small_policy())).expect("open");
+    for i in 0..10 {
+        store.write(&rec(i, T0)).expect("write");
+    }
+    store.rotate_now(T0).expect("rotate");
+    let all = QuerySpec::default();
+    assert!(!query_dir_report(dir, &all).expect("q").incomplete());
+    fs::write(dir.join(seg_name(1)), b"not zstd").expect("corrupt");
+    assert!(query_dir_report(dir, &all).expect("q").incomplete());
+    store
+        .maintain_report(T0 + 10_000_000, false)
+        .expect("prune");
+    let report = query_dir_report(dir, &all).expect("q");
+    assert!(report.retention_gap);
+    let recent = QuerySpec {
+        from_ms: Some(T0 + 9_000_000),
+        ..QuerySpec::default()
+    };
+    assert!(!query_dir_report(dir, &recent).expect("q").retention_gap);
+}

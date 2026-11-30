@@ -33,7 +33,7 @@ pub(crate) fn idx_name(n: u64) -> String {
 
 /// A recognized v2 file name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum V2Name {
+pub enum V2Name {
     Active(u64),
     Segment(u64),
     Index(u64),
@@ -48,7 +48,7 @@ fn parse_number(digits: &str) -> Option<u64> {
 }
 
 #[must_use]
-pub(crate) fn parse_v2(name: &str) -> Option<V2Name> {
+pub fn parse_v2(name: &str) -> Option<V2Name> {
     if let Some(rest) = name.strip_prefix("active-") {
         return rest
             .strip_suffix(".jsonl")

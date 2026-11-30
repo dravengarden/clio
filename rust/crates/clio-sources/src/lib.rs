@@ -45,6 +45,22 @@ impl LogFsSource {
         }
     }
 }
+impl LogFsSource {
+    /// Records, output truncation, and whether input was incomplete (unreadable
+    /// files or a window reaching into data already removed by retention).
+    pub fn query_ex(&self, spec: &QuerySpec) -> Result<(Vec<Record>, bool, bool), SourceError> {
+        if !self.dir.exists() {
+            return Err(SourceError::Unavailable(format!(
+                "directory not found: {}",
+                self.dir.display()
+            )));
+        }
+        let report = clio_fs::query_dir_report(&self.dir, spec)?;
+        let incomplete = report.incomplete();
+        Ok((report.records, report.truncated, incomplete))
+    }
+}
+
 impl LogSource for LogFsSource {
     type Error = SourceError;
     fn name(&self) -> &str {
@@ -60,10 +76,8 @@ impl LogSource for LogFsSource {
                 self.dir.display()
             )));
         }
-        let report = clio_fs::query_dir_report(&self.dir, spec)?;
-        // Unreadable files mean the result may be missing records: report it as
-        // truncated so the chain marks coverage partial instead of complete.
-        Ok((report.records, report.truncated || report.unreadable > 0))
+        let (records, truncated, _) = self.query_ex(spec)?;
+        Ok((records, truncated))
     }
 }
 
@@ -391,6 +405,16 @@ pub enum AnySource {
     Journald(JournaldSource),
     Command(CommandSource),
 }
+impl AnySource {
+    /// Like `query`, plus whether the source's input was incomplete.
+    pub fn query_ex(&self, spec: &QuerySpec) -> Result<(Vec<Record>, bool, bool), SourceError> {
+        match self {
+            Self::LogFs(s) => s.query_ex(spec),
+            other => other.query(spec).map(|(r, t)| (r, t, false)),
+        }
+    }
+}
+
 impl LogSource for AnySource {
     type Error = SourceError;
     fn name(&self) -> &str {
@@ -511,12 +535,14 @@ impl SourceChain {
         let mut truncated = false;
         let mut failed_count = 0_usize;
         let mut ok_count = 0_usize;
+        let mut incomplete_count = 0_usize;
 
         for src in &self.sources {
-            match src.query(spec) {
-                Ok((recs, trunc)) => {
+            match src.query_ex(spec) {
+                Ok((recs, trunc, incomplete)) => {
                     ok_count += 1;
                     truncated |= trunc;
+                    incomplete_count += usize::from(incomplete);
                     let count = recs.len();
                     for rec in recs {
                         if seen.insert((rec.ts_ms, rec.service.clone(), rec.msg.clone())) {
@@ -530,7 +556,9 @@ impl SourceChain {
                         records: count,
                         error: None,
                     });
-                    if mode == ChainMode::Fallback && !records.is_empty() {
+                    // An incomplete source does not end the fallback chain: a
+                    // later source may hold what it is missing.
+                    if mode == ChainMode::Fallback && !records.is_empty() && !incomplete {
                         break;
                     }
                 }
@@ -560,8 +588,10 @@ impl SourceChain {
         let bytes = serde_json::to_vec(&records).map_or(0, |b| b.len());
         let coverage = if ok_count == 0 {
             Coverage::Unavailable
-        } else if failed_count == 0 {
+        } else if failed_count == 0 && incomplete_count == 0 {
             Coverage::Complete
+        } else if failed_count == 0 {
+            Coverage::Partial
         } else if mode == ChainMode::Fallback {
             Coverage::Fallback
         } else {

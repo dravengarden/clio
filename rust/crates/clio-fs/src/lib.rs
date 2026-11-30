@@ -370,6 +370,22 @@ pub struct QueryReport {
     pub truncated: bool,
     /// Files that exist but could not be read or decompressed.
     pub unreadable: usize,
+    /// The window reaches back into time already removed by retention.
+    pub retention_gap: bool,
+}
+
+impl QueryReport {
+    /// Some matching records may be missing (unreadable input or retention).
+    #[must_use]
+    pub fn incomplete(&self) -> bool {
+        self.unreadable > 0 || self.retention_gap
+    }
+}
+
+/// Newest effective time (ms) ever removed by retention, if any.
+#[must_use]
+pub fn pruned_watermark(dir: impl AsRef<Path>) -> Option<u64> {
+    store::read_pruned(dir.as_ref())
 }
 
 pub fn query_dir(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<(Vec<Record>, bool), FsError> {
@@ -378,6 +394,7 @@ pub fn query_dir(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<(Vec<Record>
 }
 
 pub fn query_dir_report(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<QueryReport, FsError> {
+    let dir = dir.as_ref();
     let limit = if spec.limit == 0 { 200 } else { spec.limit };
     let max_bytes = if spec.max_bytes == 0 {
         256 * 1024
@@ -388,7 +405,7 @@ pub fn query_dir_report(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<Query
     let mut used_bytes = 0_usize;
     let mut truncated = false;
     let counts = scan_lines(
-        dir.as_ref(),
+        dir,
         |meta| meta.matches_query(spec),
         |line| {
             if line.trim().is_empty() {
@@ -410,10 +427,13 @@ pub fn query_dir_report(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<Query
             ControlFlow::Continue(())
         },
     )?;
+    let retention_gap =
+        pruned_watermark(dir).is_some_and(|pruned| spec.from_ms.is_none_or(|from| from <= pruned));
     Ok(QueryReport {
         records,
         truncated,
         unreadable: counts.unreadable,
+        retention_gap,
     })
 }
 
@@ -422,20 +442,30 @@ pub fn query_dir_report(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<Query
 pub fn tail_dir(dir: impl AsRef<Path>, n: usize) -> Result<Vec<Record>, FsError> {
     let n = n.max(1);
     let listing = layout::list(dir.as_ref())?;
-    let mut files: Vec<(u64, std::path::PathBuf, bool)> = listing
+    // v2 files are ordered by generation number whether raw or compressed; v1
+    // segments by time, with v1's `active.jsonl` newest.
+    let order = |path: &Path, fallback: u64| -> (u8, u64) {
+        match path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(layout::parse_v2)
+        {
+            Some(layout::V2Name::Active(n) | layout::V2Name::Segment(n)) => (2, n),
+            _ => (1, fallback),
+        }
+    };
+    let mut files: Vec<((u8, u64), std::path::PathBuf, bool)> = listing
         .segments
         .iter()
-        .map(|(p, m)| (m.max_ts_ms, p.clone(), true))
+        .map(|(p, m)| (order(p, m.max_ts_ms), p.clone(), true))
         .collect();
-    // Active files are the newest data; order them after every segment.
-    files.extend(listing.actives.iter().enumerate().map(|(i, p)| {
-        (
-            u64::MAX - (listing.actives.len() - i) as u64,
-            p.clone(),
-            false,
-        )
-    }));
-    files.sort_by_key(|(t, _, _)| std::cmp::Reverse(*t));
+    files.extend(
+        listing
+            .actives
+            .iter()
+            .map(|p| (order(p, u64::MAX), p.clone(), false)),
+    );
+    files.sort_by_key(|(k, _, _)| std::cmp::Reverse(*k));
     let mut out: Vec<Record> = Vec::new();
     for (_, path, compressed) in files {
         let bytes = if compressed {
