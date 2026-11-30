@@ -1,7 +1,7 @@
 # Clio v2 data model
 
-Status: **Draft, revision 4** (after data/query reviews; aligned with storage
-revision 7). Part of the
+Status: **Draft, revision 5** (after data/query reviews; aligned with storage
+revision 8). Part of the
 [v2 design](v2-overview.md).
 
 ## 1. Upstream baseline
@@ -34,7 +34,8 @@ OTLP wire fixtures from an independent implementation.
     message are ignored (ProtoJSON rules) and counted in
     `ingest_unknown_fields`; the item is stored;
   - unknown fields inside `Resource`, `InstrumentationScope`, `KeyValue`,
-    `EntityRef`, and the request envelope are treated the same way (ignored,
+    `EntityRef`, `ArrayValue`, `KeyValueList`, and the request envelope are
+    treated the same way (ignored,
     counted); definition identity is computed over the known fields only,
     which is documented. An `AnyValue` with an **unknown arm** cannot be
     represented and makes its item malformed (rejected, counted).
@@ -62,10 +63,11 @@ ambiguous. It applies to bodies and every attribute map at every depth.
 | double, non-finite | `{"@t":"f64","v":"NaN"\|"Infinity"\|"-Infinity"}` |
 | bytes | `{"@t":"bytes","v":"<base64>"}` |
 | array | JSON array of encoded values |
-| kvlist | JSON object; **if any key is `@t`**, the kvlist is written as `{"@t":"kvlist","v":[["k",value],…]}` |
+| kvlist | JSON object; **if any key is `@t`**, the kvlist is written as `{"@t":"kvlist","v":[["k",value],…]}` with pairs **sorted by the canonical key order** |
 | `AnyValue` present with no arm set | `null` |
 | `KeyValue` with **no** `value` submessage | `{"@t":"unset"}` |
 | integer outside int64 (legacy v1 rows and event projections only; local) | `{"@t":"bigint","v":"<decimal>"}` |
+| legacy v1 number not exactly representable as binary64 (legacy rows only; local) | `{"@t":"decimal","v":"<original token>"}` |
 
 - An object is a wrapper iff its keys are exactly `@t` and `v` (or only `@t`
   for `unset`) and `@t` is one of the kinds above. A kvlist containing key `@t`
@@ -252,7 +254,13 @@ interval **replaces** it.
   recorded `failed`; if it had one, the old points are kept and the row
   becomes `stale` with `last_error`. Readers report `stale` intervals as
   non-complete.
-- **Validation on write:** within an interval, series keys are unique; a
+- **Keys are owned by the writer:** a point's `emitter`, `interval_id`,
+  `start_time_unix_nano`, and `time_unix_nano` are **not** accepted from the
+  producer; the owner derives them from the replacement key (batch header or
+  emitter run) and rejects a point that supplies conflicting values.
+- **Validation on write:** within an interval, series keys are unique; every
+  populated histogram bucket must contain at least one finite binary64 value
+  (its lower edge is below `f64::MAX`); `MaxSize ≥ 2`; a
   histogram's `count` equals `zero_count` plus all bucket counts; `sum`/`min`
   /`max` are consistent with emptiness; values are int64 or finite doubles of
   one type per series. Invalid sets are rejected.
@@ -261,6 +269,16 @@ interval **replaces** it.
   summaries carry `dropped_attributes_count`.
 - Metric intervals are pruned by age (`retain`) in one transaction per
   interval; they are not compacted into segment files.
+- **Valid inputs only:** the input set must be non-empty and consist of v2
+  log streams; legacy directories, `otlp_file`, and remote sources are
+  rejected when the emitter is configured. If every input fails to scan, the
+  interval is written as `failed` (or `stale` if it had points) without
+  points.
+- **SDK meter sessions:** a meter commits `meter_start{session}` before its
+  first interval and `meter_stop{session}` on clean shutdown; the owner's
+  heartbeat records the last time each open session was seen. Intervals are
+  expected only between start and stop (or, for a session that never stopped,
+  up to its last heartbeat — later intervals are `unknown`, not `missing`).
 - **SDK meters** are best-effort: they aggregate in memory and write each
   closed interval through the same replace operation — the Rust meter via the
   embedded owner, Go/Python/Node meters via an ingest batch marked
@@ -299,11 +317,15 @@ Series identity = (`emitter`, `name`, `unit`, `type`, `temporality`,
 - **Overflow-safe rollups:** integer sums accumulate in 128-bit integers and
   are reported exactly (as a decimal string when beyond int64); histogram
   counts accumulate in u128; a series mixing int and double points is
-  reported as double with `precision_loss: true`.
+  reported as double with `precision_loss: true`. Double sums (including
+  histogram `sum`) are checked: a non-finite result is reported as `null`
+  with `overflow: true` and makes the outcome `partial`.
 - Only `sum` and `exp_histogram` are ever added; points flagged
   no-recorded-value are skipped for every type.
 - `exp_histogram` merge: before allocating, compute the combined index span
-  at the lower scale and decrement the scale until each sign fits `MaxSize`;
+  at the lower scale and decrement the scale until each sign fits `MaxSize`
+  (never below scale −10; a merge that still does not fit is reported as
+  `incompatible` instead of looping);
   then align and add. Different `zero_threshold` ⇒ kept separate,
   `incompatible`. `sum`/`min`/`max` combine only if present on both.
 
@@ -336,7 +358,8 @@ buckets, zero bucket, positive buckets in value order).
 - **Reported bound:** the returned binary64 value `e` is compared with the
   bucket's attainable endpoints (`lo` exclusive, `hi` inclusive, each
   rounded **outward**), and the output reports
-  `max((e − lo)/lo, (hi − e)/hi)` computed with outward rounding — a bound
+  `max((|e| − |lo|)/|lo|, (|hi| − |e|)/|hi|)` over **magnitudes** (negative
+  buckets mirror the endpoint inclusivity), computed with outward rounding — a bound
   that holds for every observation the bucket can contain, including after
   rounding and outside the normal range. The nominal `(base−1)/(base+1)` is
   shown only as documentation.
@@ -384,7 +407,7 @@ buckets, zero bucket, positive buckets in value order).
 
 | event-v1 | OTel Event |
 |---|---|
-| `created_at` | `time_unix_nano`, parsed by a checked RFC 3339 parser that keeps all nine fractional digits and applies the offset; a date at or before the epoch (0 means "unknown" in OTel) or beyond `u64` nanoseconds makes the projection fail (`unrepresentable_time`, counted) while the event itself is still delivered |
+| `created_at` | `time_unix_nano`, parsed by a checked RFC 3339 parser that keeps all nine fractional digits (further digits must be zero, otherwise the projection fails) and applies the offset; a date at or before the epoch (0 means "unknown" in OTel) or beyond `u64` nanoseconds makes the projection fail (`unrepresentable_time`, counted) while the event itself is still delivered |
 | `source` | resource `service.name` |
 | `machine` | resource `host.name` |
 | `severity` | `severity_number` (1/5/9/13/17/21) and `severity_text` = original |
@@ -424,7 +447,9 @@ Fan-out deduplication uses only equal `origin` values (query doc §5).
   counted.
 - **v2 hot frames** (frame `body`) contain only record lines of the stream's
   signal; definitions live in the `definitions` table.
-- **v2 cold segments** begin with the generation's definition lines
+- **Metric streams have no frames or segments**: metric points live only in
+  the `metric_points` table and change only through interval replacement.
+- **v2 cold segments** (logs and traces streams only) begin with the generation's definition lines
   (canonical, compact, `clio_def` as the first key; keys a subset of
   {`clio_def`, `id`, `resource`, `resource_schema_url`, `scope`,
   `scope_schema_url`}), followed by record lines. By stream signal, a record

@@ -130,6 +130,7 @@ the stream directory; queries that would need more memory fail with
 
 ```sql
 stream(singleton, stream_uuid, signal, created_at, created_complete,
+       data_since, stream_rev,  -- first commit time; per-transaction counter
        schema_version, store_dev, store_ino, stream_dev, stream_ino,
        emitter_json NULL)
 generations(n PRIMARY KEY,
@@ -170,7 +171,8 @@ policy(from_ns, to_ns, mode)   heartbeat(singleton, tick_ns)
 - **WAL cap:** the owner measures the actual WAL file size and the
   checkpoint's reported progress; when the WAL exceeds `wal_max_bytes`
   (default 64 MiB), **all** writes except checkpoints — frames, metric
-  replacements, compaction switches, heartbeats — wait (`wal_full`) until a
+  replacements, compaction switches, heartbeats — wait (`wal_full`); metric
+  replacements also go through the same space admission as frames (6.2), until a
   checkpoint reports full progress. Readers bound their read transactions by the query
   timeout (default 60 s).
 - A single commit tick is bounded (≤ 32 MiB of frame bytes), so one
@@ -396,7 +398,9 @@ acknowledged it). Phase 1 also fixes the current v1 code that trusts
    state; if now `pruned`, the result is `partial` (`retention`) when its
    effective range overlaps the window; otherwise it is a loss
    (`missing_segment`) and the owner quarantines it.
-4. Coverage: `partial` (`retention`) for windows starting at or before
+4. Coverage: `partial` (`before_stream_start`) for windows starting before
+   `data_since` (a new or replacement stream never claims history it does not
+   have); `partial` (`retention`) for windows starting at or before
    `pruned_effective_max` or when `pruned_effective_unknown` is set and the
    window could overlap; `partial` (`lost_generation`) for overlapping
    `losses`.

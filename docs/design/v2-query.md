@@ -1,7 +1,7 @@
 # Clio v2 query, aggregation, and ingest
 
-Status: **Draft, revision 4** (after data/query reviews; aligned with storage
-revision 7). Part of the
+Status: **Draft, revision 5** (after data/query reviews; aligned with storage
+revision 8). Part of the
 [v2 design](v2-overview.md).
 
 ## 1. Filters
@@ -17,7 +17,8 @@ revision 7). Part of the
 - `--code`: legacy rows `legacy.code`; v2 rows `attributes["code"]`.
 - `--service`: v1 `service`; v2 resource `service.name`.
 - `--level`, `--contains`, `--from`/`--to`: inclusive millisecond bounds,
-  evaluated as `from_ms ≤ floor(effective_ns / 10^6) ≤ to_ms`, so the whole
+  evaluated as `from_ms ≤ floor(effective_ns / 10^6) ≤ to_ms` — or, for a
+  legacy row without effective nanoseconds, on `legacy.ts_ms` directly — so the whole
   final millisecond is included. (Emission uses its own nanosecond
   intervals, data model §6.1.)
 
@@ -137,11 +138,17 @@ payload:
 
 ```text
 Result = tagged by `operation`:
-  "query"   { rows: [QueryRow], resources, collection, deduplicated, outcome }
+  "query"   { rows: [QueryRow | SpanSummaryRow], resources, collection,
+              deduplicated, outcome }
   "agg"     { groups: [Group], resources, collection, outcome }
   "metrics" { series: [Series], intervals: [IntervalStatusRange], outcome }
 IntervalStatusRange = { from_interval, to_interval, emitter, status }
                       # contiguous equal statuses are one range
+SpanSummaryRow = span-summary-v1 fields + query-local `res`
+Pagination cursors carry the stream snapshot (`stream_rev`, a counter every
+transaction increments) and the emitter; if the snapshot changed, the next
+page fails with `snapshot_changed` instead of mixing replacements. Series
+are returned once, on the first page.
 QueryRow      = record-v2 fields, with `received_unix_nano` optional
                 (absent for rows read from read-only sources such as
                 otlp_file) and `res` rewritten to a query-local key
@@ -164,21 +171,25 @@ ScanOutcome {
 ### 4.2 Source ports
 
 - The existing `LogSource::query` port is unchanged. A new provided method
-  `LogSource::query_v2(&QuerySpecV2)` has a default implementation that
-  pushes down the subset of the request that `QuerySpec` can express
+  `LogSource::query_v2(&QuerySpecV2)` has a default implementation that calls
+  the provided method `LogSource::query_raw_v1` (whose own default wraps
+  `query`; adapters that can return original JSON override it), after
+  pushing down the subset of the request that `QuerySpec` can express
   conservatively (time widened to whole milliseconds, level, service,
   contains), calls `query`, maps rows through data model §10.2, then applies
   the **full** v2 predicate (including `--filter`, resource predicates, and
   exact bounds) to the mapped rows, so no false matches are returned. The v1
-  truncation flag becomes `truncated.legacy_cap = true` (cause unknown),
-  which — like every truncation — makes the coverage `partial`. Adapters that
+  truncation flag becomes `truncated.legacy_cap = true` (cause unknown).
+  Coverage conversion for legacy adapters is one rule everywhere: capped ⇒
+  `partial`; otherwise `unverified`. Adapters that
   promise lossless legacy mapping override the raw-row method
   `LogSource::query_raw_v1`, which returns the original JSON rows.
 - Built-in sources implement `query_v2`:
   - `log_fs`: `complete` when the storage reader proves it (storage §8);
   - VictoriaLogs, journald, command: `complete` **only** if the adapter
     paginates through the whole requested window and observes exhaustion is
-    still only `unverified` in v2.0: neither backend offers a reliable proof
+    still only `unverified` in v2.0 (a capped legacy-style response is
+    `partial`): neither backend offers a reliable proof
     that it retained every record of a past window (retention settings can
     change; journal files can be missing in the middle). A server-side limit, an input cap applied before local
     filtering, or skipped malformed rows yields `partial` (`backend_capped`,
@@ -191,8 +202,10 @@ A source result is **good** if its coverage is `complete` and nothing is
 truncated (a user `limit_reached` alone is still good).
 
 - **Fallback mode** (priority order): the first good result is used and
-  later sources are `skipped`. An `unverified` result with **zero rows** never
-  stops the chain; the next source is tried. If none is good, the result is the best one by
+  later sources are `skipped`. If no source is good, `unverified` results are
+  considered in priority order and the **first non-empty** one is used; an
+  all-empty chain returns an empty `unverified` result. Rows of different
+  attempts are never mixed. If none is good, the result is the best one by
   (coverage `complete` > `partial` > `unverified` > `failed`, then fewer
   truncations, then priority); rows of other attempts are never mixed in;
   the final outcome takes that result's coverage, and any truncation makes it
@@ -219,7 +232,10 @@ Reasons are unioned; `backend_capped` (a known server limit) and
 | `failed` | 1 |
 | usage error | 2 |
 
-JSON output is the tagged result with `"clio_output": 2`. Interval statuses
+JSON output is the tagged result with `"clio_output": 2`. Metadata
+(`sources_tried`, `collection`, outcome) has its own 64 KiB budget, and a
+sources configuration may list at most 64 sources, so the envelope is bounded
+even with zero rows. Interval statuses
 are run-length encoded and count toward `max_bytes`; when they would exceed
 it, the output is paginated (`next_interval`) instead of truncated. Consumers in other
 repositories (agent skills, scripts) are updated in the same release; no v1
@@ -276,8 +292,14 @@ owner (storage §9 for the pipe variant).
   transactions rolled back by `SQLITE_FULL`; `unknown` records were pending
   when a fatal I/O error stopped the owner. The command commits all pending
   frames before reporting. Records are submitted strictly in input order,
-  so the output also reports `committed_through` — the input position (file,
-  line, record index) up to which every record is committed — and
+  so the output also reports `settled_through` — the input position (file,
+  line, record index) up to which every record is **settled** (committed, or
+  rejected with a reported reason); it never advances past a record whose
+  outcome is unknown or that was never submitted — and also
+  `requests_rejected` (whole requests rejected before their records were
+  counted) and `records_unsubmitted` (decoded but not submitted after a fatal
+  stop). `--resume-after <settled_through>`, valid only for the same unchanged
+  input (size and BLAKE3 recorded in the output), and
   `clio ingest --resume-after <position>` continues from there without
   duplicating committed rows. `--require-durable` refuses a volatile stream
   before reading input. Exit 0 only when every input record is committed (and
@@ -328,7 +350,10 @@ corpus committed; a private real corpus may run locally only):
   by `--max-groups`; catalogue memory ≤ 64 bytes per generation.
 - **Write amplification:** bytes written to the filesystem (database, WAL,
   checkpoints, segments) per input byte must be ≤ 2.5 (v1 is ≈ 1.1), measured
-  with `/proc/self/io` `write_bytes` over the whole run.
+  with `/proc/self/io` `write_bytes` after a final successful
+  `wal_checkpoint(TRUNCATE)` and close, so deferred checkpoint writes count.
+- Quantile checks use the **independently computed** bound for each bucket,
+  never the bound reported by the implementation under test.
 - **v2-only targets:** metric interval replace p99 ≤ 50 ms; histogram
   quantile error within the reported bound.
 - If the byte gate fails, a short-key profile of the same fields is measured
