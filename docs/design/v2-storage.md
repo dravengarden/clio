@@ -12,8 +12,10 @@ Clio is a local diagnostic log store. v2.0 promises:
    exactly the transactions that committed durably, nothing partial; and
    every committed record is stored in **exactly one** authoritative place
    (a hot frame row or a verified cold segment) until retention removes it.
-2. **Durable commit on request.** A committed transaction on a durable
-   filesystem survives power loss; results report `volatile` otherwise.
+2. **Durable commit on request.** Every commit survives a crash of the
+   process; a stream opened with `durability=power` additionally survives
+   power loss. Results report the level actually provided:
+   `power` (durable), `process` (default), or `volatile` (tmpfs).
 3. **Idempotent metrics.** Recomputing a metric interval replaces it; it can
    never be counted twice (data model §6).
 4. **Path safety.** Clio never reads, writes, or deletes files outside its
@@ -116,7 +118,11 @@ other owner is alive.
 
 ### 3.1 Settings
 
-`journal_mode=WAL`, `synchronous=FULL`, `auto_vacuum=INCREMENTAL`,
+`journal_mode=WAL`, `synchronous=NORMAL` by default (WAL commits are
+atomic and survive process crashes; a power loss can drop the commits since
+the last checkpoint, never corrupt the database) or `synchronous=FULL` for
+streams or ingest sessions with `durability=power` / `--require-durable`;
+`auto_vacuum=INCREMENTAL`,
 `foreign_keys=ON`; on macOS additionally `fullfsync=ON` and
 `checkpoint_fullfsync=ON` (verified with `PRAGMA` reads on every writing
 connection). Automatic checkpoints are disabled (`wal_autocheckpoint=0`);
@@ -160,8 +166,10 @@ policy(from_ns, to_ns, mode)   heartbeat(singleton, tick_ns)
 
 ### 3.3 Checkpoints and WAL size
 
-- After each commit tick the owner runs `wal_checkpoint(PASSIVE)`; every
-  `rotate_seconds` and before any destructive file operation it runs
+- The owner runs `wal_checkpoint(PASSIVE)` when the WAL exceeds
+  `checkpoint_bytes` (default 16 MiB) or every `checkpoint_interval`
+  (default 60 s) — not after every commit; every `rotate_seconds` and before
+  any destructive file operation it runs
   `wal_checkpoint(TRUNCATE)` through `sqlite3_wal_checkpoint_v2` and requires
   the returned `checkpointed == log` (all frames copied) and `SQLITE_OK`;
   anything less defers the destructive operation. Checkpoints run **after**
@@ -183,6 +191,40 @@ policy(from_ns, to_ns, mode)   heartbeat(singleton, tick_ns)
 All `u64` nanosecond values (times, ranges, watermarks) are stored as signed
 `INTEGER` `v − 2^63`, which preserves order exactly; conversions are
 checked. Tests compare values on both sides of `2^63`.
+
+## 3.5 Performance budget (application impact)
+
+Logging must not slow the application. The design keeps all I/O off the
+caller's path:
+
+- **Caller cost.** An embedded `log` call validates bounded fields,
+  serializes the record into a pre-allocated buffer, and pushes it onto a
+  bounded lock-free queue; it never blocks, never allocates beyond the
+  record, never performs I/O, and never takes a lock shared with the writer
+  thread. When the queue is full the record is dropped and counted
+  (`on_full: drop`, default). Go/Python/Node clients do the same and write
+  to the ingest pipe from a background thread.
+- **Writer thread** (one per stream): one SQLite transaction per
+  `commit_interval` (default 1 s) batching every queued frame; zstd level 1
+  and BLAKE3 per frame. Default `synchronous=NORMAL` means **no `fsync` per
+  commit**; syncs happen only at checkpoints (by size or every 60 s) and
+  when compaction publishes a segment. `durability=power` adds one WAL
+  `fsync` per commit tick.
+- **Background work** (compaction, retention, integrity scans, incremental
+  vacuum) runs on a separate thread at the lowest CPU and I/O priority
+  (`nice 19`, `ioprio IDLE` on Linux; `PRIO_DARWIN_BG` on macOS), with a
+  configurable I/O rate limit (default 32 MiB/s) and pauses while the commit
+  queue is above half full.
+- **Bytes written.** Hot frames are zstd-1 compressed (typically 4–8× on
+  logs) before they reach the WAL, so WAL + checkpoint writes are usually
+  well below the raw log size; the cold segment adds roughly another
+  compressed copy. Total bytes written per input byte are expected to be
+  **below v1's ≈ 1.1×**; the benchmark gate (query doc §7) enforces ≤ 1.2×.
+- **Memory:** queue ≤ 32 MiB, SQLite page cache ≤ 16 MiB, heap limit for
+  queries, compaction buffers ≤ 2 × `segment_bytes` streaming.
+- **Gates** (query doc §7): caller `log` p99 ≤ 2 µs and zero allocations
+  beyond the record; writer CPU ≤ 2% of one core at 10 000 records/s of
+  200-byte records; no `fsync` on the commit path in default mode.
 
 ## 4. Writing
 
@@ -214,7 +256,8 @@ checked. Tests compare values on both sides of `2^63`.
   owner stops.
 - **Any other error** stops the owner; frames not yet committed have unknown
   outcome.
-- Commits are reported as `durable`, or `volatile` on tmpfs, everywhere
+- Commits are reported with their persistence level (`power`, `process`, or
+  `volatile`) everywhere
   (embedded API, ingest replies, OTLP ingest output).
 
 ### 4.3 Generations
@@ -340,7 +383,9 @@ automatic repair or salvage in v2.0.
   version before 1.0, protocol `pipe/1`) and spawns
   `clio ingest --expect-version X.Y.Z --protocol pipe/1 --stream …`; the child
   checks the version and the path before creating or opening anything, then
-  prints `{"clio_pipe":1,"version":"x.y.z","persistence":"durable"|"volatile"}`.
+  prints `{"clio_pipe":1,"version":"x.y.z","persistence":"power"|"process"|"volatile"}`
+  (`--require-durable` selects `durability=power` and refuses volatile
+  filesystems).
 - **Framing.** Header `{"batch":<seq>,"lines":<n>,"bytes":<b>}` (`seq` is
   only a client correlation id), then exactly `n` lines totalling `b` bytes:
   batch-local definitions, then records. A **metric interval** batch's header

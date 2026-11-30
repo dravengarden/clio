@@ -348,8 +348,12 @@ corpus committed; a private real corpus may run locally only):
 - **Gates vs. v1:** total bytes ≤ +5%; write+compress throughput ≥ −10%;
   query p50/p99 latency ≤ +10%; agg throughput ≥ −10%; agg peak memory bounded
   by `--max-groups`; catalogue memory ≤ 64 bytes per generation.
+- **Application impact** (storage §3.5): caller `log` p99 ≤ 2 µs with no
+  allocation beyond the record and no I/O; writer CPU ≤ 2% of one core at
+  10 000 records/s of 200-byte records; zero `fsync` calls on the commit path
+  with default durability.
 - **Write amplification:** bytes written to the filesystem (database, WAL,
-  checkpoints, segments) per input byte must be ≤ 2.5 (v1 is ≈ 1.1), measured
+  checkpoints, segments) per input byte must be ≤ 1.2 (v1 is ≈ 1.1), measured
   with `/proc/self/io` `write_bytes` after a final successful
   `wal_checkpoint(TRUNCATE)` and close, so deferred checkpoint writes count.
 - Quantile checks use the **independently computed** bound for each bucket,
