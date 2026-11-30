@@ -107,7 +107,7 @@ All languages unless noted:
   describe the constructor change.
 - D1 rotate helper (TS).
 - Storage writer: Rust only (`clio-fs`). Go, Python, and Node use the
-  **ingest client** (storage §9). **Version check:** before 1.0 the client
+  **ingest client** (storage §10; best-effort delivery). **Version check:** before 1.0 the client
   requires the child's version to equal its own release version exactly;
   any mismatch fails before the first batch (`ingest_version_mismatch`).
 - **Metric instruments are best-effort in every SDK** (data model §6.2):
@@ -392,4 +392,5 @@ Release notes and the website state supported contract versions, trace
 levels, metric types, platforms, and SDK features per version. 0.2.0:
 record-v2, metric-v1 (generated delta sum/gauge/exp_histogram),
 span-summary-v1, trace levels `off`/`summary`, OTLP logs ingest, best-effort
-SDK meters, exactly-once `agg --emit-metrics`.
+SDK meters, idempotent (replace-on-recompute) `agg --emit-metrics`,
+best-effort ingest delivery.

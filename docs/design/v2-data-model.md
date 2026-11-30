@@ -171,7 +171,9 @@ v2.0 stores only metrics Clio generates: delta `sum`, `gauge`, and delta
 
 Fields: `name`, `description`, `unit`, `type`, `temporality` (`delta`; absent
 for `gauge`), `start_time_unix_nano`, `time_unix_nano`, `attributes`, `flags`,
-`res`, `exemplars`, `received_unix_nano`, `emitter`, `interval_id`.
+`res`, `exemplars`, `emitter`, `interval_id`. Points are stored in the
+`metric_points` table of the emitter's stream (storage §3.2), one row per
+series, keyed by (`emitter`, `interval_id`, series key).
 
 | `type` | Fields |
 |---|---|
@@ -191,8 +193,6 @@ for `gauge`), `start_time_unix_nano`, `time_unix_nano`, `attributes`, `flags`,
   object passed through the recursive sanitizer; an evidence object whose
   integers exceed int64 cannot be represented, so the exemplar is omitted and
   counted (`exemplar_unrepresentable`) while the point is kept.
-- An interval frame with no rows still records the owner's commit time as its
-  receive bounds, so age retention applies to it.
 
 ### 6.1 Intervals use OTLP boundaries
 
@@ -205,90 +205,53 @@ points carry `start_time_unix_nano = k·I`, `time_unix_nano = (k+1)·I`, and
 `(k·I, (k+1)·I]`, independent of the CLI's inclusive millisecond bounds.
 Fixtures cover observations exactly at both endpoints.
 
-### 6.2 Exactly-once emission (`clio agg --emit-metrics`)
+### 6.2 Idempotent emission (`clio agg --emit-metrics`)
 
-**Identity.**
+v2.0 does not promise exactly-once *delivery*; it guarantees that a metric
+interval can **never be counted twice**, because every (re)computation of an
+interval **replaces** it.
 
-- Emitter identity = (`emitter_id`, output `stream_uuid`, job definition
-  hash, `I`, input set). The job hash covers the query and filter, grouping
-  keys, aggregation operations, measured fields, metric names and units, and
-  every output-affecting limit. `stream_uuid` is created with the output
-  stream (storage §3.2), so two stores running the same job are different
-  emitters. The output stream is `metrics.<emitter_id>`; its `stream` row
-  stores the full identity; reopening with a different identity is refused
-  (`stream_identity_mismatch`).
-- `I ≥ 10 s` and `horizon / I ≤ 8 640`, so receipt history is bounded.
-
-**Durable output, verified inputs.**
-
-- The output stream must be on a durable (non-volatile) filesystem.
-- The input set must resolve to **at least one** v2 log stream; legacy
-  directories, remote sources, capped sources, and incomplete (salvage)
-  streams cannot be inputs. Each input is read in one read transaction
-  (snapshot) and scanned completely for the interval — no `--limit`, no
-  `--top`, no early exit, no fallback; pruning only by whole-predicate proofs
-  (query doc §2) — with every hot frame and cold segment verified by hash
-  (storage §6.3).
-- Eligibility requires every input's coverage to be `complete`, untruncated,
-  and free of overlapping `losses` rows, acknowledged or not.
-
-**When an interval is complete.** For each input, the snapshot's
-`heartbeat.tick_ns` (or the latest commit time in it, whichever is later)
-must be ≥ `(k+1)·I + lateness` (default lateness 2 m); idle streams advance
-it through heartbeats (storage §5.4). The input boundaries
-(`stream_uuid`, snapshot `data_version`, tick) are stored with the receipt. A
-record committed to an input after its captured snapshot is **late** by
-definition and not reflected; v2.0 does not count late records.
-
-**Bounds during accumulation.** ≤ `max_interval_points` (default 9 000, below
-the 10 000-record frame limit), ≤ 256 definitions, encoded size within the
-frame limit, accumulator memory ≤ 64 MiB. Exceeding a bound fails the
-interval before anything is written and records
-`interval_failures{k, reason, terminal: 1}`; terminal failures are reported
-and never retried automatically.
-
-**One interval = one frame, committed with its receipt.** The interval's
-points are one frame of kind `interval` (storage §4); every point's
-`emitter`, `interval_id`, and timestamps must match the frame, or the owner
-rejects it. The frame row **and** its `receipts` row
-(`interval_id, n, frame_no, points, inputs_json, status='committed'`) are
-inserted in the **same transaction**, so an interval is never visible
-without its receipt and never receipted without its points. `points`
-counts physical point rows (including no-recorded-value points); a committed
-interval without rows has `points = 0` and uses the commit time as its
-receive bounds.
-
-**Receipts and backfill.**
-
-- Receipts survive compaction, quarantine, and retention of their
-  generations, and are deleted only beyond the horizon.
-- `stream.receipts_intact_from` is the lowest interval id from which receipt
-  history is provably complete; it is set at creation and raised (never
-  lowered) only by `clio repair`. Intervals below it are reported `unknown`
-  and never backfilled.
-- Within `[receipts_intact_from, horizon]`, absence of both a receipt and a
-  terminal failure proves the interval was never committed, so it is
-  (re)tried. A receipt whose generation was quarantined becomes `lost`; one
-  whose generation was pruned becomes `expired`; neither is re-emitted.
-- Pipe replays of interval frames are checked against the producer sequence
-  and the receipt.
-
-**SDK meters** are best-effort: they aggregate in memory and write each closed
-interval as one frame — the Rust meter through the embedded owner of its
-emitter stream, Go/Python/Node meters as one ingest batch marked
-`metric_interval` (storage §9.3). The portable TypeScript entry (Workers) has
-no meter. Measurements not yet written are lost on a crash and reported as
-`unknown` coverage for that emitter.
+- **Emitter identity** = (`emitter_id`, output `stream_uuid`, job definition
+  hash, `I`). The job hash covers the query and filter, grouping keys,
+  aggregation operations, measured fields, metric names and units, and every
+  output-affecting limit. The output stream (`metrics.<emitter_id>`) stores
+  the identity in its `stream` row; reopening with a different identity is
+  refused (`stream_identity_mismatch`). `I ≥ 10 s`.
+- **Replace, never append.** Computing interval `k` writes, in **one**
+  transaction, `DELETE FROM metric_points WHERE emitter=? AND
+  interval_id=k`, the new points, and the `metric_intervals` row
+  (`computed_at`, `coverage`, `points`). Readers see either the old or the new
+  set, never both.
+- **Coverage is recorded, not enforced.** The emitter reads its input streams
+  in read transactions and stores the outcome (`complete`, or `partial` with
+  reasons) on the interval row. `clio metrics` reports, per interval,
+  `complete`, `partial`, or `missing`, and any non-complete interval makes the
+  result `partial` (exit 3).
+- **Recomputation picks up late data.** The emitter recomputes every interval
+  still inside `recompute_window` (default 2 × lateness + 1 interval) on each
+  run, and any interval whose coverage was `partial`, while its inputs are
+  retained. A record that arrives later than that window is not reflected —
+  the documented limitation.
+- **Bounds:** ≤ `max_interval_points` (default 100 000) points and ≤ 64 MiB of
+  accumulator memory per interval; exceeding either records the interval as
+  `failed` (with reason) instead of writing points.
+- Metric intervals are pruned by age (`retain`) in one transaction per
+  interval; they are not compacted into segment files.
+- **SDK meters** are best-effort: they aggregate in memory and write each
+  closed interval through the same replace operation — the Rust meter via the
+  embedded owner, Go/Python/Node meters via an ingest batch marked
+  `metric_interval`. A meter's emitter id includes its `service.instance.id`,
+  so processes never overwrite each other. The portable TypeScript entry
+  (Workers) has no meter. Measurements not yet written are lost on a crash.
 
 ### 6.3 Merge
 
 Series identity = (`emitter`, `name`, `unit`, `type`, `temporality`,
 `is_monotonic`, resolved resource and scope, `attributes`).
 
-- **Within one emitter:** committed intervals never overlap; `sum` and
+- **Within one emitter:** intervals never overlap; `sum` and
   `exp_histogram` add across intervals; `gauge` returns `last` by default, or
-  `min`/`max`/`avg` (ties on equal end time broken by larger `interval_id`,
-  then by later generation).
+  `min`/`max`/`avg` (ties broken by larger `interval_id`).
 - **Across emitters:** never added by default, because two emitters may have
   aggregated the same observations. `clio metrics --combine-emitters a,b`
   adds them only when the caller asserts disjointness, and only over windows
@@ -298,10 +261,9 @@ Series identity = (`emitter`, `name`, `unit`, `type`, `temporality`,
   interval-id range `--intervals k1..k2`; millisecond `--from/--to` remain for
   convenience. A window includes only intervals fully inside it; a bisected
   interval is excluded and the outcome is `partial` (`unaligned_window`).
-- **Reconciliation:** every closed interval in the window is reconciled
-  against the emitter's receipts and failures and reported per interval as
-  `committed` (including committed-zero), `missing`, `failed`, `lost`,
-  `expired`, or `unknown`. Any status other than `committed` makes the
+- **Reconciliation:** every closed interval in the window is reported as
+  `complete` (including intervals with zero points), `partial`, `failed`, or
+  `missing` from its `metric_intervals` row; anything but `complete` makes the
   outcome `partial` (exit 3), so a rollup never silently bridges a gap.
 - Only `sum` and `exp_histogram` are ever added; points flagged
   no-recorded-value are skipped for every type.

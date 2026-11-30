@@ -1,409 +1,365 @@
 # Clio v2 storage: SQLite metadata and hot frames, zstd cold segments
 
-Status: **Draft, revision 6** (SQLite redesign). Part of the
-[v2 design](v2-overview.md).
+Status: **Draft, revision 7** (SQLite design with reduced guarantees). Part
+of the [v2 design](v2-overview.md).
 
-Revisions 2–5 used a hand-written CRC manifest, an append-only active file,
-and a "durable frontier". Three review rounds kept finding crash-ordering
-defects in exactly those mechanisms (manifest tail handling, compaction,
-publication pointers, active-file rollback and suffix recovery). Revision 6
-delegates all of them to SQLite, a storage engine with decades of
-crash-recovery validation, and keeps only one small file protocol of our own:
-writing immutable compressed segments.
+## 0. Guarantees (and non-guarantees)
+
+Clio is a local diagnostic log store. v2.0 promises:
+
+1. **Crash consistency.** After any crash or power loss, a stream contains
+   exactly the transactions that committed durably, nothing partial; and
+   every committed record is stored in **exactly one** authoritative place
+   (a hot frame row or a verified cold segment) until retention removes it.
+2. **Durable commit on request.** A committed transaction on a durable
+   filesystem survives power loss; results report `volatile` otherwise.
+3. **Idempotent metrics.** Recomputing a metric interval replaces it; it can
+   never be counted twice (data model §6).
+4. **Path safety.** Clio never reads, writes, or deletes files outside its
+   stream directories.
+
+Not promised in v2.0 (documented non-goals): exactly-once or at-least-once
+delivery from producers (ingest is **best effort**), exact disk budgets
+(budgets are **soft**), automatic repair or salvage of a corrupted database,
+and tracking of records that arrive after a metric interval was computed
+(recomputation picks them up; see data model §6.2).
 
 ## 1. Invariants
 
-1. **The database is the truth.** Each stream has one SQLite database. Every
-   piece of state — stream identity, generations, hot frames, segment
-   references and hashes, producers, receipts, losses, retention watermarks,
-   policy history — lives in it. A file on disk that the database does not
-   reference is never read and may be deleted.
-2. **Commit = SQLite transaction.** A frame becomes visible, durable, and
-   acknowledged exactly when the transaction that inserts it commits. Readers
-   use read transactions, so they see a consistent snapshot of committed
-   state and never anything else.
-3. **One authoritative copy.** Hot data lives in frame rows; cold data lives
-   in a segment file referenced by its generation row. Compaction switches
-   from rows to file in **one** transaction that both references the verified
-   file and deletes the rows.
-4. **Single owner.** One process — the owner, holding `flock` on
-   `owner.lock` — writes a stream. Readers are any number of processes.
-5. **Fatal I/O.** An I/O error reported by SQLite during commit or
-   checkpoint (`SQLITE_IOERR*`), or a failed `fsync` of a segment or
-   directory, stops the owner; SQLite's own recovery decides on restart.
-   `SQLITE_FULL` is not fatal (section 5.3).
+1. **The database is the truth.** Each stream has one SQLite database holding
+   all state: identity, generations, hot frames, segment references and
+   hashes, definitions, metric intervals, retention watermarks, policy
+   history. Files are trusted only through it.
+2. **Commit = SQLite transaction.** Readers use read transactions and see
+   only committed state.
+3. **One authoritative copy.** Compaction switches a generation from frame
+   rows to a verified segment file in one transaction.
+4. **Single owner.** One process holding `flock` on `owner.lock` writes a
+   stream.
+5. **Fail closed on I/O errors.** `SQLITE_IOERR*`, `SQLITE_CORRUPT`, a failed
+   rollback, or a failed `fsync` stops the owner. A database failing
+   `quick_check` is never written again (section 9).
 
-Owners: a Rust program embedding `clio-fs`; `clio ingest` (the pipe owner for
-Go, Python, and Node SDKs and any NDJSON/OTLP producer); `clio maintain` when
-no other owner is alive.
+Owners: a Rust program embedding `clio-fs`; `clio ingest` (used by the Go,
+Python, and Node SDKs and any NDJSON/OTLP producer); `clio maintain` when no
+other owner is alive.
 
-## 2. Layout and trusted paths
+## 2. Layout and path safety
 
 ```text
-<root>/                        # trusted parent: not writable by others
-  <store>/                     # 0700, owned by the store uid
-    <stream>/                  # 0700, owned by the store uid, same device as <store>
-      owner.lock               # stable inode; never replaced or deleted
-      stream.db                # SQLite database (WAL mode)
-      stream.db-wal, stream.db-shm
-      seg-<n>-<token>.jsonl.zst            # immutable cold segment
-      seg-<n>-<token>.jsonl.zst.tmp        # segment being written
+<root>/…/<store>/<stream>/
+  owner.lock                       # stable inode; never replaced or deleted
+  stream.db  stream.db-wal  stream.db-shm
+  seg-<n>-<token>.jsonl.zst        # immutable cold segment
+  seg-<n>-<token>.jsonl.zst.tmp    # segment being written
 ```
 
 - `<stream>` matches `^[a-z0-9][a-z0-9._-]{0,63}$`; `<n>` is a 20-digit
-  generation number; `<token>` is 16 random hex characters chosen per
-  compaction attempt, so a retry never collides with a leftover file.
-- **Component walk.** The store path is resolved from `/` one component at a
-  time with `openat(…, O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC)`; the store's parent
-  must be owned by the uid or root and not writable by group/others; store and
-  stream must be owned by the uid with mode `0700`; the stream must be on the
-  store's device (no mount crossing). The owner records the store and stream
-  `(st_dev, st_ino)` in the database at creation and re-checks them on every
-  heartbeat (section 5.4); a mismatch stops it (`store_replaced`).
-- SQLite opens `stream.db` by its canonical absolute path (just verified by
-  the component walk, whose directories nobody else can modify) with
-  `SQLITE_OPEN_NOFOLLOW`; after open the owner verifies that the database
-  file's `(st_dev, st_ino)` equals `fstatat(dirfd, "stream.db",
-  AT_SYMLINK_NOFOLLOW)` and that the stream path still resolves to the pinned
-  directory inode, and refuses otherwise.
-- Segment files are opened only by name relative to the stream descriptor,
-  with `O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC`; `fstat` must show a regular file
-  owned by the uid with `st_nlink == 1`. Temporaries are only ever created
-  with `O_EXCL` and removed with `unlinkat`. Final names are installed with
-  no-replace renames relative to the stream descriptor (`renameat2(…,
-  RENAME_NOREPLACE)` / `renameatx_np(…, RENAME_EXCL)`).
+  generation number; `<token>` is 16 random hex characters per compaction
+  attempt. A segment name is valid only if it matches this grammar **and** its
+  `<n>` equals the generation that references it; the database stores only
+  the token, and the name is always derived, never taken from data.
+- **Trusted path (StrictModes).** Every directory from `/` to the stream must
+  be owned by root or the store uid and not writable by group/others; the
+  store and stream are `0700`. The path is resolved by a component walk with
+  `openat(…, O_DIRECTORY|O_NOFOLLOW)`. Because no other user can modify any
+  ancestor, absolute-path opens by SQLite cannot be redirected. The owner
+  repeats the check on a timer (default 60 s) and stops on change.
+- **Checked files.** Before SQLite opens the database, the owner and readers
+  check `owner.lock`, `stream.db`, and (if present) `stream.db-wal` and
+  `stream.db-shm` with `fstatat(…, AT_SYMLINK_NOFOLLOW)`: regular file, owned
+  by the uid, mode `0600`, `st_nlink == 1`; the same checks apply to every
+  segment opened (`O_NOFOLLOW|O_NONBLOCK`). The lock is taken on the inode just
+  checked, and after SQLite opens the database the owner compares its inode
+  with the checked one.
+- Temporaries are created only with `O_EXCL` and removed with `unlinkat`;
+  final names are installed with no-replace renames relative to the stream
+  descriptor (`renameat2(RENAME_NOREPLACE)` / `renameatx_np(RENAME_EXCL)`).
+- **Creation.** Creating a stream creates the directory, `owner.lock`, and the
+  database, then `fsync`s the stream directory **and each parent whose entry
+  was created**, before the first commit is reported.
 
-### 2.1 Platform requirements
+### 2.1 Platforms
 
-Writing requires Linux ≥ 4.19 or macOS ≥ 11 on an allowlisted filesystem
-(ext4, xfs, btrfs, zfs, f2fs, apfs); `tmpfs` is allowed as **volatile**.
-Other filesystems (NFS, SMB/CIFS, FUSE, 9P, CephFS, …) cannot be owned: SQLite
-WAL mode requires shared memory and correct locking. The owner probes the
-filesystem type and primitives on the **stream** descriptor (or the store
-descriptor before the stream exists) before creating, locking, or opening the
-database. Reads work on any POSIX kernel, as the store uid (WAL readers need
-write access to `stream.db-shm`).
+- **Owning** requires Linux ≥ 4.19 or macOS ≥ 11 and a filesystem on the
+  allowlist (ext4, xfs, btrfs, zfs, f2fs, apfs). `tmpfs` is allowed and
+  reported as `volatile`. The filesystem type is probed on the stream
+  directory itself.
+- **Reading a live stream** uses SQLite WAL shared memory and locks, so
+  readers must run on the same host as the owner, as the store uid, on an
+  allowlisted local filesystem. Other access (remote mounts, other hosts) uses
+  `clio stream export`, which produces a checkpointed, closed copy.
+- **Fork.** After `fork` without `exec`, a child must not use SQLite or the
+  embedded writer at all (inherited SQLite mutexes may be held by vanished
+  threads); after-fork handlers poison the writer and close its descriptors
+  without flushing or unlocking.
 
 ## 3. Database
 
 ### 3.1 Settings
 
-`journal_mode=WAL`, `synchronous=FULL` (every commit `fsync`s the WAL),
-`foreign_keys=ON`, `wal_autocheckpoint` default, `busy_timeout` 5 s for
-readers. SQLite is linked statically (`rusqlite` with the bundled amalgamation,
-pinned version). On open the owner runs `PRAGMA quick_check`; a failure stops
-it (`database_corrupt`) and readers report `failed`.
+`journal_mode=WAL`, `synchronous=FULL`, `auto_vacuum=INCREMENTAL`,
+`foreign_keys=ON`; on macOS additionally `fullfsync=ON` and
+`checkpoint_fullfsync=ON` (verified with `PRAGMA` reads on every writing
+connection). Automatic checkpoints are disabled (`wal_autocheckpoint=0`);
+the owner runs checkpoints explicitly and checks their results (3.3).
+SQLite is the pinned bundled amalgamation.
 
 ### 3.2 Schema (essentials)
 
 ```sql
-stream(singleton, stream_uuid, signal, created_at, store_dev, store_ino,
-       stream_dev, stream_ino, emitter_json NULL, incomplete INTEGER,
-       receipts_intact_from INTEGER, schema_version)
-generations(n PRIMARY KEY, state CHECK(state IN ('open','sealed','committed',
-       'quarantined','pruned')), opened_at, sealed_at,
-       records, received_min, received_max, eff_min, eff_max,
-       segment_name NULL, segment_len NULL, segment_blake3 NULL,
-       raw_blake3 NULL, index_json NULL)
+stream(singleton, stream_uuid, signal, created_at, schema_version,
+       store_dev, store_ino, stream_dev, stream_ino, emitter_json NULL)
+generations(n PRIMARY KEY,
+       state CHECK(state IN ('open','sealed','committed','quarantined','pruned')),
+       opened_at, sealed_at, records, raw_bytes,
+       received_min, received_max, eff_min, eff_max,          -- ordered u64 (3.4)
+       segment_token NULL, segment_len NULL, segment_blake3 NULL,
+       raw_blake3 NULL, index_json NULL,
+       meta_blake3 NULL)  -- digest of (ranges, counts, index_json, definitions)
 definitions(n, id, def_json, PRIMARY KEY(n, id))
-frames(n, frame_no, kind, producer NULL, seq NULL, interval_id NULL,
-       records, lines, received_min, received_max, eff_min, eff_max,
-       body BLOB,              -- zstd level-1 compressed NDJSON
-       body_blake3, PRIMARY KEY(n, frame_no))
-producers(id PRIMARY KEY, epoch, mode, last_seq, last_active, expires_at,
-          state CHECK(state IN ('active','expired')))
-seq_outcomes(producer, seq, outcome CHECK(outcome IN ('rejected','abandoned')),
-             reason, PRIMARY KEY(producer, seq))
-receipts(interval_id PRIMARY KEY, n, frame_no, points, inputs_json,
-         status CHECK(status IN ('committed','lost','expired')))
-interval_failures(interval_id PRIMARY KEY, reason, terminal)
-losses(n PRIMARY KEY, reason, received_min, received_max,
-       eff_min NULL, eff_max NULL, acked INTEGER, keep_until)
+frames(n, frame_no, records, raw_bytes, received_min, received_max,
+       eff_min, eff_max, body BLOB /* zstd-1 NDJSON */, body_blake3,
+       PRIMARY KEY(n, frame_no))
+metric_intervals(emitter, interval_id, computed_at, coverage, points,
+       PRIMARY KEY(emitter, interval_id))
+metric_points(emitter, interval_id, series_key, point_json,
+       PRIMARY KEY(emitter, interval_id, series_key))
 watermarks(singleton, pruned_effective_max, pruned_effective_unknown)
-policy(from_ns, to_ns, mode)      heartbeat(singleton, tick_ns)
+losses(n PRIMARY KEY, reason, received_min, received_max,
+       eff_min NULL, eff_max NULL)
+policy(from_ns, to_ns, mode)   heartbeat(singleton, tick_ns)
 ```
 
-Schema migrations are versioned and run by the owner in one transaction.
+### 3.3 Checkpoints and WAL size
 
-## 4. Frames
+- After each commit tick the owner runs `wal_checkpoint(PASSIVE)` and checks
+  the result; every `rotate_seconds` and before any destructive file
+  operation it runs `wal_checkpoint(TRUNCATE)`. Checkpoint I/O errors stop
+  the owner.
+- **WAL cap:** when the WAL exceeds `wal_max_bytes` (default 64 MiB) because
+  readers block the checkpoint, new frames are rejected (`wal_full`) until a
+  checkpoint completes. Readers bound their read transactions by the query
+  timeout (default 60 s).
+- A single commit tick is bounded (≤ 32 MiB of frame bytes), so one
+  transaction cannot exceed the WAL cap by more than that.
 
-A frame is one embedded-writer flush, one pipe batch, or one metric interval.
-Its records reference definitions by generation-local id; new definitions are
-inserted into `definitions` in the same transaction.
+### 3.4 Timestamps
 
-- Bounds: a frame ≤ 16 MiB uncompressed, ≤ 10 000 records; a record ≤ 1 MiB;
-  ≤ 256 definitions per generation (the owner seals early when more are
-  needed), each ≤ 16 KiB.
-- `body` is the frame's records as NDJSON compressed with zstd level 1;
-  `body_blake3` covers the uncompressed bytes.
-- `kind` is `flush`, `batch` (with `producer`/`seq`), or `interval` (with
-  `interval_id`; a metric interval sent through the pipe also has
-  `producer`/`seq`).
+All `u64` nanosecond values (times, ranges, watermarks) are stored as signed
+`INTEGER` `v − 2^63`, which preserves order exactly; conversions are
+checked. Tests compare values on both sides of `2^63`.
 
-## 5. Writing
+## 4. Writing
 
-### 5.1 Writer thread and transactions
+### 4.1 Frames and commit ticks
 
-One writer thread performs all writes. Frames submitted by application
-threads or the pipe reader are queued (after admission, 5.3) and written in a
-transaction per **commit tick**: every `commit_interval` (default 1 s), or
-immediately for frames whose client requires durability and for metric
-intervals. Each transaction inserts the frames (and definitions, producer
-updates, receipts) of that tick. When it commits, the frames are durable and
-visible; durable replies are sent only after commit.
+- A frame is one embedded-writer flush or one ingest batch: records (≤ 10 000,
+  each ≤ 1 MiB, frame ≤ 16 MiB uncompressed) stored as zstd-1 NDJSON with
+  `body_blake3` over the uncompressed bytes. Definitions it needs are inserted
+  into `definitions` (≤ 256 per generation, each ≤ 16 KiB; the owner seals
+  early when needed). A batch whose definitions cannot fit an empty
+  generation is rejected.
+- **Batch-local definitions.** Ingest batches carry their own definition
+  lines with batch-local ids; the owner maps them to generation-local ids in
+  the same transaction that inserts the frame.
+- One writer thread commits queued frames once per `commit_interval`
+  (default 1 s) in one transaction, updating generation ranges and
+  `heartbeat.tick_ns`.
 
-### 5.2 Generations
+### 4.2 Failure handling
 
-A generation is the unit of compaction. The owner keeps one `open`
-generation; it seals it (`state='sealed'`, `sealed_at`) in a transaction when
-its uncompressed size reaches `segment_bytes`, its age reaches
-`rotate_seconds`, its definitions cap is reached, or on close. A generation
-with no frames is deleted instead of sealed.
+- **`SQLITE_FULL`:** the owner checks `sqlite3_get_autocommit`; if a
+  transaction is still open it issues `ROLLBACK` and confirms autocommit is
+  restored. Only then are that tick's frames reported failed (`write_failed`)
+  and the owner continues. If rollback fails or cannot be confirmed, the
+  owner stops.
+- **Any other error** stops the owner; frames not yet committed have unknown
+  outcome.
+- Commits are reported as `durable`, or `volatile` on tmpfs, everywhere
+  (embedded API, ingest replies, OTLP ingest output).
 
-### 5.3 Failure handling
+### 4.3 Generations
 
-- `SQLITE_FULL` (disk full) during a commit: SQLite rolls the transaction
-  back; the frames of that tick are reported `nack{write_failed,
-  retryable:true}` (pipe) or failed (embedded); the owner continues.
-- `SQLITE_IOERR*` or any other unexpected error: the owner stops; frames not
-  yet committed have outcome **unknown** (pipe replies `failed`), resolved by
-  replay against the producer table after restart.
-- A failed commit never leaves partial state visible: that is SQLite's
-  atomicity guarantee.
+The owner keeps one `open` generation and seals it (one transaction) when its
+uncompressed size would exceed `segment_bytes` with the next frame (so the
+cap is exact), at `rotate_seconds`, at the definition cap, or on close. A
+generation with no frames is deleted instead.
 
-### 5.4 Heartbeat
+### 4.4 Heartbeat and path checks
 
-When nothing was committed for `heartbeat_interval` (default 60 s), and on
-clean shutdown, the owner commits `heartbeat.tick_ns = now`. Emitter
-completeness (data model §6.2) and trace policy coverage use it.
+Independently of activity, every `heartbeat_interval` (default 60 s) and on
+clean shutdown the owner commits `heartbeat.tick_ns` and re-runs the trusted
+path check. Trace policy coverage uses the heartbeat (data model §7).
 
-## 6. Compaction, verification, quarantine
+## 5. Compaction
 
-### 6.1 Compaction of a sealed generation
+For a `sealed` generation `n`, on the compactor thread:
 
-1. In a read transaction, stream the generation's frames in order,
-   decompressing each and checking its `body_blake3`; any mismatch ⇒
-   quarantine (6.3). The concatenation's BLAKE3 is `raw_blake3`.
-2. Create `seg-<n>-<token>.jsonl.zst.tmp` with `O_EXCL`, write the zstd
-   stream (level per policy), `fsync`; decompress it back and require the
-   same `raw_blake3`; build the sidecar index from the decoded bytes.
-3. No-replace rename to `seg-<n>-<token>.jsonl.zst`; `fsync` the directory.
-4. **One transaction:** check the generation is still `sealed`; set
-   `state='committed'`, `segment_name`, `segment_len`, `segment_blake3` (of
-   the compressed file), `raw_blake3`, `index_json`, ranges; delete its
-   `frames` rows. This is the switch from rows to file.
+1. In one read transaction, read its definitions and frames; verify every
+   `body_blake3`. Serialize the **cold format**: canonical definition lines
+   first (data model §10.1), then the frame bodies in order. `raw_blake3` is
+   the BLAKE3 of exactly these bytes. A frame hash mismatch ⇒ quarantine
+   (section 7).
+2. Create `seg-<n>-<token>.jsonl.zst.tmp` (`O_EXCL`), compress, `fsync` (with
+   `F_FULLFSYNC` on macOS); decompress and require `raw_blake3`; build
+   `index_json` from the decoded bytes and compute `meta_blake3`.
+3. No-replace rename to the final name; `fsync` the directory.
+4. One write transaction: require `state='sealed'`; set `committed`,
+   `segment_token`, `segment_len`, `segment_blake3`, `raw_blake3`,
+   `index_json`, `meta_blake3`; delete the frame rows.
 
-If the owner dies anywhere before step 4 commits, the frames are still the
-authoritative copy and the file is unreferenced; startup removes it. There is
-no state in which both or neither copy is authoritative.
+Before step 4 commits, frame rows are authoritative and the file is
+unreferenced; after it, the file is authoritative.
 
-### 6.2 Startup cleanup
+## 6. Retention and soft budget
 
-After `quick_check`, the owner lists the stream directory once and removes,
-with `unlinkat`, every entry matching the segment patterns that is **not**
-the `segment_name` of a `committed` or `quarantined` generation. This is safe
-because a referenced file is never removed, and an unreferenced one is either
-an interrupted compaction (rows still authoritative) or a pruned generation
-(already decided by a committed transaction). Unknown names are preserved.
+### 6.1 Retention
 
-### 6.3 Verification and quarantine
+- Generations are pruned oldest first in number order; `open` and `sealed`
+  generations stop the scan; `quarantined` generations are pruned like
+  committed ones (their loss is already recorded).
+- A generation is pruned when its `received_max` is older than `retain`, or
+  while the stream's **logical size** exceeds `max_bytes`.
+- One transaction: `state='pruned'`; fold `eff_max` into
+  `pruned_effective_max` (or set `pruned_effective_unknown` if the range is
+  unknown); delete its definitions; for a quarantined generation also delete
+  its frame rows. The `losses` row is kept until `pruned_effective_max`
+  covers its effective bounds (or forever while they are unknown and the
+  unknown flag is set, which already marks overlapping windows partial).
+- Then `wal_checkpoint(TRUNCATE)` (durability barrier), `unlinkat` the
+  segment, `fsync` the directory. Periodically `incremental_vacuum` returns
+  freed pages to the filesystem.
+- Pruned generation rows older than `retain` are compacted into the
+  watermark and deleted.
 
-- **Every read of a cold segment verifies `segment_blake3` while streaming.**
-  Rows from a segment are released to the caller only after its hash
-  verified; aggregations discard the segment's contribution on mismatch. A
-  mismatch makes the scan `partial` (`corrupt_segment`) and the owner
-  records quarantine on its next pass.
-- Hot frames are verified by `body_blake3` on every read.
-- Quarantine is a transaction: `state='quarantined'` and a `losses` row with
-  the generation's receive and effective bounds (known from the generation
-  row). Quarantined data is never read; queries whose windows overlap its
-  bounds are `partial` (`lost_generation`).
-- The index (`index_json`) is in the database, protected by SQLite, so a
-  damaged index cannot hide records; an index never decides deletion.
-- `clio loss ack <stream> <n>` requires ownership (`stream_busy` otherwise),
-  verifies the stream identity and that `n` is quarantined, and sets
-  `acked`. Acknowledgement only lets retention delete the file; the `losses`
-  row stays until `keep_until` = receive bound + max(retain, longest emitter
-  horizon), continuing to make overlapping queries `partial` and disqualify
-  overlapping emission scans.
-- `clio salvage <stream> <n> --to <new-stream>` reads the quarantined
-  segment read-only and writes parseable records into a **new** stream whose
-  `stream.incomplete = 1` and whose frames carry provenance
-  (`salvaged_from`); queries and emission treat an incomplete stream as
-  `partial` until salvage finishes and clears the flag.
-- `clio repair <stream>` handles a database that fails `quick_check`: it
-  uses SQLite's recovery API into a new database, quarantines every
-  generation whose frames or segment cannot be verified, raises
-  `receipts_intact_from` past every interval whose receipt cannot be proven,
-  and installs the new database only while holding ownership.
+### 6.2 Soft budget
 
-## 7. Retention and budget
+`logical size` = (`page_count − freelist_count`) × `page_size` + WAL size +
+segment bytes. Admission rejects frames (`budget`) when logical size plus the
+queued bytes plus a compaction reserve (`zstd_compress_bound(segment_bytes)`
++ 64 KiB) exceeds `max_bytes`, or when filesystem free space is below
+`min_free_bytes` plus the same amounts, after trying to prune. The limit is
+soft: concurrent growth of other files on the filesystem can still exhaust
+it, in which case `SQLITE_FULL` handling (4.2) applies.
 
-### 7.1 Retention
+## 7. Verification and quarantine
 
-Generations are pruned oldest first, in number order, skipping none: an
-`open` or `sealed` generation blocks the prefix; a `quarantined` one blocks it
-until acknowledged. A generation is pruned when its `received_max` is older
-than `retain`, or while the stream exceeds `max_bytes`. Pruning is one
-transaction (`state='pruned'`, fold `eff_max` into `pruned_effective_max`,
-mark the segment unreferenced), followed by `unlinkat` of the file and a
-directory `fsync`; a crash in between leaves an unreferenced file that
-startup removes. Emitter streams never prune generations holding intervals
-without a receipt (receipts are written in the same transaction as the
-interval, so this is always satisfied).
+- Hot frames are verified by `body_blake3` and cold segments by
+  `segment_blake3` on every read; rows from a segment are released only after
+  its hash verified. Before a sidecar index or range is used to **skip** a
+  generation, the reader verifies `meta_blake3`; on mismatch it scans the
+  generation instead.
+- A verification failure makes the scan `partial` and is recorded by the
+  owner as quarantine: one transaction sets `state='quarantined'` and inserts
+  a `losses` row with the generation's bounds (or unknown). Quarantined data
+  is never read; queries overlapping a loss are `partial`
+  (`lost_generation`).
 
-### 7.2 Budget
+## 8. Startup
 
-- `used` = database + WAL + segment files + reserved bytes of queued frames.
-- Permanent reservations: compaction workspace `W` =
-  `zstd_compress_bound(segment_bytes) + max_index_bytes`, and WAL headroom
-  equal to the checkpoint threshold.
-- A frame is admitted only if `used + frame + W + WAL headroom ≤ max_bytes`
-  and filesystem free space ≥ `min_free_bytes + frame + W`; otherwise the
-  owner prunes the oldest eligible generation if that can make room, or
-  rejects (`budget`/`free_space`). Application threads never block by
-  default (`on_full: drop|block`).
-- Bounded tables: `producers` (≤ 4 096 active; expired rows kept for
-  2 × `replay_horizon`), `receipts` (≤ `horizon / I` per emitter stream),
-  `policy` (merged per 10 minutes when older than the retention window).
+1. Trusted path and file checks (section 2); acquire `owner.lock`.
+2. Open the database, verify settings, run `quick_check`; failure ⇒ section 9.
+3. Verify stream identity and schema version.
+4. **Durability barrier:** `wal_checkpoint(TRUNCATE)` must succeed before any
+   file is deleted, so cleanup only acts on durably committed state.
+5. List the directory once. For each name matching the segment grammar:
+   - `.tmp`: unlink;
+   - final name whose generation row is `committed` (or `quarantined`) with
+     the same token: keep;
+   - final name whose generation row is `sealed` (an interrupted compaction;
+     its frame rows are verified authoritative) or `pruned`: unlink;
+   - any other case (no row, different token, unexpected state): **keep**
+     and report `unexplained_segment` in `clio doctor`.
+   Unknown names are never touched.
+6. A `committed` generation whose segment is missing ⇒ quarantine.
 
-## 8. Reading
+## 9. Corruption
 
-1. Open the database read-only through the pinned path; begin a read
-   transaction (snapshot). Every query result is computed from that snapshot,
-   which also defines its scan boundary (reported as the WAL frame count /
-   `data_version` and `scan_started_at`).
-2. Hot data: frames of `open` and `sealed` generations, verified by
-   `body_blake3`. Cold data: segments of `committed` generations, verified by
-   `segment_blake3` (6.3). Quarantined and pruned generations are never read.
-3. A segment whose file disappears during the scan was pruned after the
-   snapshot: the result is `partial` (`retention`) if the generation's
-   effective range overlaps the window, otherwise unaffected.
-4. Coverage: `partial` (`retention`) when the window starts at or before
-   `pruned_effective_max` (or `pruned_effective_unknown`); `partial`
-   (`lost_generation`) for overlapping `losses` rows; `partial`
-   (`incomplete_stream`) for an incomplete salvage destination.
-5. Readers bound their read transaction by the query timeout (default 60 s)
-   so the WAL can be checkpointed.
-6. Pruning by `index_json` is allowed (it is inside the database).
+A database that fails `quick_check`, or an owner that stopped with
+`SQLITE_CORRUPT`, is never written again. Readers report the stream `failed`.
+The operator runs `clio stream retire <stream>`, which renames the stream
+directory to `<stream>.retired-<timestamp>` (kept for inspection and
+`clio stream export --read-only`), and starts a new stream. There is no
+automatic repair or salvage in v2.0.
 
-## 9. `clio ingest` (pipe owner)
+## 10. `clio ingest` (pipe owner)
 
-### 9.1 Negotiation
-
-The client runs `clio version --json` (exact release version before 1.0,
-protocol `pipe/1`) and spawns `clio ingest --expect-version X.Y.Z --protocol
-pipe/1 --stream … [--require-durable]`. The child checks the version, walks
-and probes the stream directory (or store), and rejects `--require-durable`
-on a volatile filesystem before creating, locking, or opening anything. It
-then becomes owner and prints
-`{"clio_pipe":1,"version":"x.y.z","persistence":"durable"|"volatile"}`.
-
-### 9.2 Producers
-
-- `best_effort` clients send batches without a producer; they are never
-  sequenced.
-- `at_least_once` clients send `{"hello":{"resume":<id>|null}}`. With `null`
-  the owner registers a **new** random 128-bit id with an epoch and expiry
-  (`replay_horizon`, default 24 h) **in a committed transaction** and returns
-  it; with an id it resumes that producer if it is `active`, or replies
-  `replay_expired` if it is `expired` (expired rows are kept for
-  2 × horizon) or `unknown_producer` otherwise. A new client always gets a
-  fresh id, so an expired producer's replay can never be mistaken for a new
-  one.
-
-### 9.3 Framing and replies
-
-Header `{"batch":<seq>,"producer":"<id>"?,"lines":<n>,"bytes":<b>[,
-"metric_interval":{…}]}` then exactly `n` lines totalling `b` bytes; limits
-enforced while reading; violations are a protocol error (`nack framing`,
-non-retryable) and the child exits.
-
-| Case | Replies (terminal reply in bold) |
-|---|---|
-| batch admitted and committed | `accepted` → **`durable`** (on tmpfs: **`durable{volatile:true}`**) |
-| batch rejected before admission (validation, budget) | **`nack{reason, retryable}`** |
-| batch admitted, commit failed with `SQLITE_FULL` | `accepted` → **`nack{write_failed, retryable:true}`** |
-| owner stopping with the batch uncommitted | `accepted` → **`failed`** (outcome unknown) |
-| replay of a committed batch | **`duplicate`** (terminal; same guarantee as `durable`) |
-| replay of a rejected or abandoned seq | the recorded terminal outcome again |
-
-- **Sequencing** (sequenced producers only): the owner accepts
-  `seq = last + 1`, where `last` advances past every seq that is committed,
-  rejected, or abandoned. A non-retryable rejection of `k` is recorded in
-  `seq_outcomes` in the same transaction that would have committed it, so it
-  never blocks `k + 1`. A client that gives up on retryable batches sends
-  `{"abandon":{"through":k}}`; the owner records `abandoned` for every
-  uncommitted seq ≤ `k`. A larger `seq` than `last + 1` is nacked
-  `sequence_gap` (retryable).
-- Producer `last_seq` and outcomes are updated in the **same transaction** as
-  the frames, so they can never disagree with stored data.
-
-### 9.4 Delivery modes
-
-- `best_effort` (default): release at `accepted`; losses (commit failure,
-  child crash) are counted; never duplicates; a loss never blocks later
-  batches.
-- `at_least_once`: retain until `durable`/`duplicate`; on `failed` or child
-  exit, start a new child with `hello{resume:id}` and resend in order;
-  retryable nacks back off until `retry_deadline` (30 s) and are then
-  abandoned. Never duplicates within `replay_horizon`. On a volatile
-  filesystem this mode requires the client option `accept_volatile`, and its
-  guarantee covers process restarts only.
-- The retained queue (default 32 MiB) is never smaller than the frame limit;
-  a batch larger than the queue is rejected immediately. Respawns are
-  limited (3 per minute), then retained batches fail explicitly. A client
-  process crash loses its retained batches.
-
-## 10. Fork
-
-The embedded writer and the Python pipe client register after-fork child
-handlers that poison the object and close its descriptors without flushing,
-unlocking, or touching the database (SQLite connections are never used
-across `fork`). A child must open its own writer or client.
+- **Negotiation.** The client runs `clio version --json` (exact release
+  version before 1.0, protocol `pipe/1`) and spawns
+  `clio ingest --expect-version X.Y.Z --protocol pipe/1 --stream …`; the child
+  checks the version and the path before creating or opening anything, then
+  prints `{"clio_pipe":1,"version":"x.y.z","persistence":"durable"|"volatile"}`.
+- **Framing.** Header `{"batch":<seq>,"lines":<n>,"bytes":<b>}` (`seq` is
+  only a client correlation id), then exactly `n` lines totalling `b` bytes:
+  batch-local definitions, then records. Limits are enforced while reading;
+  violations are a protocol error and the child exits.
+- **Replies:** `accepted` → `committed{persistence}` or `failed{reason}`;
+  or `rejected{reason}` before admission. If the child exits between
+  `accepted` and a terminal reply, the outcome is **unknown**: the client
+  counts it as `unknown` (not as lost) and never resends it.
+- Delivery is **best effort**: no retries, no duplicates. The client queue is
+  bounded (default 32 MiB, never smaller than the batch limit); when full the
+  client drops and counts, or blocks if configured. Respawns are limited (3
+  per minute).
 
 ## 11. Legacy v1 directories (read-only)
 
 v2 does not migrate v1 stores. Cutover: stop the v1 writer and maintenance
 (release doc §2.1), write to a new v2 stream, and configure the old directory
 as a `log_fs_legacy` source combined with the new stream in one composite
-fan-out source. Layout detection is exact: a directory containing
-`stream.db` is a v2 stream; a directory containing only v1 names
-(`active.jsonl`, `.rotating-*`, `seg-<min>-<max>-<seq>.jsonl.zst` and their
-sidecars) is legacy; anything else is `failed` (`ambiguous_layout`).
+fan-out source.
+
+**Layout detection** (shared with query doc §6): a directory is **v1** if all
+entries match the v1 grammar — `policy.json`, `active.jsonl`,
+`seg-<min>-<max>-<seq>.jsonl.zst` and `.meta.json`, `.rotating-*`,
+`.seg-*.jsonl.zst.tmp`, and the v1 atomic-write temporaries; **v2** if it
+contains `owner.lock` and `stream.db` and only v2 names; anything else
+(including any mix) ⇒ `failed` (`ambiguous_layout`), before reading or
+creating anything.
 
 The legacy reader uses checked opens, derives payload names from validated
 sidecar file names (never `meta.file`), reads committed v1 segments and
-`active.jsonl` up to its last newline, and never reads `.rotating-*` files.
-Coverage is `partial` when any recognized entry cannot be accounted for
-(`legacy_staging_present`, `legacy_unpaired_entry`, unreadable file). The old
-directory may be deleted only after its data expired and `clio legacy check`
-reports nothing unresolved (or the operator exported, archived, or
+`active.jsonl` up to its last newline, and never reads staging or temporary
+files; their presence, unpaired entries, or unreadable files make coverage
+`partial`. The old directory may be deleted after its data expired and
+`clio legacy check` reports nothing unresolved (or the operator exported or
 acknowledged it). Phase 1 also fixes the current v1 code that trusts
 `meta.file`.
 
-## 12. Model checking and tests
+## 12. Reading
 
-- **Model checking.** The compaction/retention/startup-cleanup protocol (the
-  only file protocol of our own) is modeled with `stateright` (Rust), with
-  crashes allowed between every step, a reader running concurrently, and
-  SQLite transactions modeled as atomic. Invariants: every committed record
-  is readable exactly once from exactly one authoritative copy until pruned;
-  no referenced file is deleted; no unreferenced file is ever read.
-- **Crash injection** on the real implementation (kill at every step of
-  sections 5, 6, 7, 9), then restart and full read. Oracle: every record
-  whose transaction committed and whose generation was not pruned is
-  returned exactly once; nothing uncommitted is visible; sequenced replays
-  within the horizon never duplicate.
-- **Fault injection:** `SQLITE_FULL`, injected `SQLITE_IOERR` (via a test
-  VFS), segment corruption after commit, short writes and `ENOSPC` during
-  compaction, failed `fsync`.
-- Concurrent readers during commits, compaction, retention, checkpointing.
-- Path safety: symlinked ancestors, replaced store/stream, mount crossing,
-  hard links, FIFOs, wrong owner, unsafe modes.
-- Pipe: every reply in 9.3, gaps, rejections, abandonment, resume, expiry,
-  volatile filesystem, oversized batch.
-- **Benchmark** (query doc §7) additionally reports write amplification: hot
-  frames are written to the WAL and checkpointed into the database (≈ 2× of
-  the zstd-1 frame size) and then once more into the cold segment; the gate
-  compares total bytes written per input byte against v1.
+1. Trusted path and file checks; open read-only; begin a read transaction.
+2. Hot data: frames of `open`/`sealed` generations. Cold data: segments of
+   `committed` generations. Verification per section 7.
+3. A segment missing during the scan: re-read the generation's current
+   state; if now `pruned`, the result is `partial` (`retention`) when its
+   effective range overlaps the window; otherwise it is a loss
+   (`missing_segment`) and the owner quarantines it.
+4. Coverage: `partial` (`retention`) for windows starting at or before
+   `pruned_effective_max` or when `pruned_effective_unknown` is set and the
+   window could overlap; `partial` (`lost_generation`) for overlapping
+   `losses`.
+
+## 13. Model checking and tests
+
+- **Model checking** (`stateright`): compaction, retention, startup cleanup,
+  and reads, with SQLite transactions atomic, a volatile/durable split for
+  file contents, directory entries, and the WAL, crashes and power losses
+  between every step (including during startup cleanup), and concurrent
+  readers. Invariants: each committed record has exactly one authoritative
+  copy until pruned; no referenced or unexplained file is deleted; readers
+  never return unverified bytes.
+- **Power-loss tests** with a fault-injecting filesystem layer that drops
+  unsynced writes and directory entries, run against the real
+  implementation, with an **independent ledger** of committed batches and
+  prune decisions as the oracle.
+- **Fault injection:** `SQLITE_FULL` in the middle of a tick, injected
+  `SQLITE_IOERR` (test VFS), segment and metadata corruption, failed
+  `fsync`, `ENOSPC` during compaction.
+- Path safety: symlinks, writable ancestors, hard-linked or special SQLite
+  files, wrong owner or mode.
+- Ingest: framing, reply sequences, child exit with unknown outcome, volatile
+  filesystem, oversized batch.
+- Benchmark (query doc §7) also reports write amplification (WAL +
+  checkpoint + segment) per input byte against v1.

@@ -19,19 +19,24 @@ invariants, and defers the rest.
 ## Goals of v2.0
 
 1. **OTel-native data model** for logs, Clio-generated metrics, and span
-   summaries, with Clio's own compact local encoding (NDJSON + zstd).
-2. **Clio remains the local engine**: fast query, complex filtering,
+   summaries, with Clio's own compact local storage (SQLite for metadata and
+   hot data, NDJSON + zstd cold segments).
+2. **Simple, explicit guarantees** (storage §0): crash consistency with one
+   authoritative copy of every committed record, durable commits on request,
+   idempotent metrics, path safety. Ingest is best effort and budgets are
+   soft.
+3. **Clio remains the local engine**: fast query, complex filtering,
    aggregation into metrics, rotation, compression, retention.
-3. **One owner per stream.** Exactly one process writes a stream directory.
+4. **One owner per stream.** Exactly one process writes a stream directory.
    That single invariant replaces the cross-process protocols of the earlier
    drafts and fixes the existing v1 rename-while-writing data-loss race.
-4. **Only the Rust engine writes stores.** Rust programs embed the writer;
+5. **Only the Rust engine writes stores.** Rust programs embed the writer;
    Go, Python, and Node.js programs write through `clio ingest` (a child
    process that owns the stream). SDKs in those languages provide contracts,
    events, transports, and the ingest client — not a storage implementation.
-5. **Traces: `off` (default) and `summary`.** Trace context on logs is always
+6. **Traces: `off` (default) and `summary`.** Trace context on logs is always
    kept.
-6. **Top-level project standard** and public release of SDKs for crates.io,
+7. **Top-level project standard** and public release of SDKs for crates.io,
    npm, PyPI, and Go, using the heimdall release pipeline.
 
 ## Responsibility boundary
@@ -56,8 +61,10 @@ Each item needs its own design and review before it is built:
   cumulative-to-delta conversion.
 - Full span storage (`sampled`/`full`), probability sampling, span import.
 - OTLP export of local data and the `clio-receiver` daemon.
-- SDK-side in-memory meters with exactly-once guarantees (v2.0 SDK meters are
-  best-effort; exactly-once applies to `clio agg --emit-metrics`).
+- Exactly-once or at-least-once delivery from producers (ingest is best
+  effort), exactly-once metric emission (v2.0 metrics are idempotent:
+  recomputation replaces an interval), exact disk budgets (soft in v2.0), and
+  automatic repair or salvage of a corrupted database (storage §0, §9).
 - Signed release manifests beyond the tag-bound release record.
 - Migration of v1 stores: v1 directories are read-only sources until their
   data expires (storage §11).

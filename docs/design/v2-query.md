@@ -118,9 +118,8 @@ decimal := "-"? digit+ "." digit+ exponent? | "-"? digit+ exponent
   exceed it are omitted and `truncated.bytes` is set. Emitting jobs use metric overflow instead
   (data model §6.4) and never apply `--max-groups`.
 - `--emit-metrics` follows data model §6.2: it disables `--limit`, `--top`,
-  early exit, and fallback, scans every configured stream completely, and
-  commits an interval only when every stream's outcome is `complete` with no
-  truncation of any kind.
+  early exit, and fallback, scans every input completely, and writes each
+  interval by replacement together with the scan's coverage.
 - `clio metrics` reads committed metric intervals and merges them per data
   model §6.3.
 
@@ -256,13 +255,13 @@ owner (storage §9 for the pipe variant).
 - Each distinct definition content becomes a definition; records are stored
   unchanged otherwise. `received_unix_nano` is set by the owner; `origin` is
   never accepted.
-- Output `{durable, failed, uncertain, rejected{reason}, unknown_fields}`:
-  `durable` records are in committed transactions; `failed` records were in
-  transactions rolled back by `SQLITE_FULL`; `uncertain` records were pending
+- Output `{committed, persistence, failed, unknown, rejected{reason},
+  unknown_fields}`: `committed` records are in committed transactions
+  (`persistence` is `durable` or `volatile`); `failed` records were in
+  transactions rolled back by `SQLITE_FULL`; `unknown` records were pending
   when a fatal I/O error stopped the owner. The command commits all pending
-  frames before reporting. Exit 0 only when every
-  input record is `durable`; 3 when some are rejected or failed; 1 when any
-  are uncertain (the owner stopped).
+  frames before reporting. Exit 0 only when every input record is committed;
+  3 when some are rejected or failed; 1 when any are unknown.
 
 A read-only `otlp_file` source kind lets `clio query` read Collector
 file-exporter output directly (`sources-v2`; `sources-v1` files remain
@@ -271,11 +270,9 @@ untimed (data model §4). Its coverage is `complete` only when every line in
 the file was decoded and no record inside a decoded line was skipped.
 
 **Layout detection for `log_fs`.** A `log_fs` source (including unchanged
-`sources-v1` files and `--dir`) detects the layout read-only and exactly
-(storage §11): `stream.db` present ⇒ v2 stream; only v1 names
-(`active.jsonl`, `.rotating-*`, `seg-<min>-<max>-<seq>.jsonl.zst` and their
-v1 sidecars) ⇒ legacy reader; anything else ⇒ `failed`
-(`ambiguous_layout`). `log_fs_legacy` forces the legacy reader. Tests cover an unchanged v1 config
+`sources-v1` files and `--dir`) uses the exact classifier of storage §11:
+v1 grammar only ⇒ legacy reader; `owner.lock` + `stream.db` and only v2
+names ⇒ v2 stream; anything else ⇒ `failed` (`ambiguous_layout`). `log_fs_legacy` forces the legacy reader. Tests cover an unchanged v1 config
 and `--dir` against a legacy directory.
 
 ## 7. Benchmark gates
