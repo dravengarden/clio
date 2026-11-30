@@ -78,7 +78,9 @@ fn all_ids(dir: &Path) -> Vec<String> {
     ids
 }
 
-const T0: u64 = 1_795_800_000_000;
+// Far in the future (2100-01-01, a whole minute) so wall-clock retention never
+// ages the fixtures out; tests that need "now" pass it explicitly.
+const T0: u64 = 4_102_444_800_000;
 
 #[test]
 fn rotates_compresses_prunes_and_aggregates_with_segment_skipping() {
