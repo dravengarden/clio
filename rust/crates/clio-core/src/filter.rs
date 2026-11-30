@@ -324,10 +324,13 @@ impl Parser {
             "id" => return Ok(Path::Id),
             "trace_id" => return Ok(Path::TraceId),
             "ts" | "time" => return Ok(Path::Ts),
-            "fields" | "attributes" => head,
+            "fields" | "attributes" => "",
+            // Resource attributes and the scope are projected into the record
+            // as `resource.<key>` and `scope.name`/`scope.version`.
+            "resource" => "resource.",
+            "scope" => "scope.",
             other => return Ok(Path::Field(other.to_owned())),
         };
-        let _ = base;
         match self.next() {
             Some(Tok::Dot) => {
                 // A dotted key (`attributes.http.route`) is one flat key.
@@ -345,7 +348,7 @@ impl Parser {
                         break;
                     }
                 }
-                Ok(Path::Field(key))
+                Ok(Path::Field(format!("{base}{key}")))
             }
             Some(Tok::LBracket) => {
                 let Some(Tok::Str(key)) = self.next() else {
@@ -354,7 +357,7 @@ impl Parser {
                 if self.next() != Some(Tok::RBracket) {
                     return Err(err("expected `]`"));
                 }
-                Ok(Path::Field(key))
+                Ok(Path::Field(format!("{base}{key}")))
             }
             _ => Err(err("expected `.key` or `[\"key\"]`")),
         }
@@ -550,6 +553,30 @@ mod tests {
         assert!(Filter::parse(r#"msg = "true""#).unwrap().matches(&r));
         assert!(!Filter::parse("msg = true").unwrap().matches(&r));
         assert!(Filter::parse(r#"msg =~ "null""#).is_ok());
+    }
+
+    #[test]
+    fn resource_and_scope_paths_read_projected_fields() {
+        let mut r = rec();
+        r.fields
+            .insert("resource.host.name".into(), "node-1".into());
+        r.fields.insert("scope.name".into(), "http".into());
+        assert!(
+            Filter::parse("resource.host.name = 'node-1'")
+                .unwrap()
+                .matches(&r)
+        );
+        assert!(
+            Filter::parse(r#"resource["host.name"] = "node-1""#)
+                .unwrap()
+                .matches(&r)
+        );
+        assert!(Filter::parse("scope.name = 'http'").unwrap().matches(&r));
+        assert!(
+            !Filter::parse("attributes.name = 'http'")
+                .unwrap()
+                .matches(&r)
+        );
     }
 
     #[test]

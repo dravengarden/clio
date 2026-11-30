@@ -384,11 +384,21 @@ fn main() -> Result<()> {
                     );
                 }
                 eprintln!(
-                    "# coverage={:?} records={} truncated={}",
-                    result.coverage,
+                    "# coverage={} records={} truncated={}",
+                    serde_json::to_value(result.coverage)?
+                        .as_str()
+                        .unwrap_or_default(),
                     result.records.len(),
                     result.truncated
                 );
+                for reason in &result.reasons {
+                    eprintln!("# {reason}");
+                }
+            }
+            // 0 complete, 3 partial or unverified, 1 no source answered.
+            let code = result.coverage.exit_code();
+            if code != 0 {
+                std::process::exit(code);
             }
         }
         Commands::Agg {
@@ -669,6 +679,9 @@ fn main() -> Result<()> {
                         (None, None) => {}
                     }
                 }
+            }
+            if report.coverage != "complete" {
+                std::process::exit(3);
             }
         }
         Commands::Ingest {

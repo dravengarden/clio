@@ -641,18 +641,50 @@ pub struct SourceAttempt {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// How completely a query result covers what was asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Coverage {
+    /// Nothing is known to be missing (also when a fallback source answered
+    /// completely after an earlier source failed).
     Complete,
-    Fallback,
+    /// The source cannot prove completeness (journald, `VictoriaLogs`, command).
+    Unverified,
+    /// Some input is known to be missing (unreadable files, retention, caps,
+    /// failed sources in fan-out).
     Partial,
+    /// No source answered.
     Unavailable,
+}
+
+impl Coverage {
+    /// CLI exit code: `0` complete, `3` partial or unverified, `1` failure.
+    #[must_use]
+    pub fn exit_code(self) -> i32 {
+        match self {
+            Self::Complete => 0,
+            Self::Unverified | Self::Partial => 3,
+            Self::Unavailable => 1,
+        }
+    }
+}
+
+/// Version marker of the query JSON output.
+pub const QUERY_OUTPUT_VERSION: u8 = 2;
+
+const fn query_output_version() -> u8 {
+    QUERY_OUTPUT_VERSION
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueryResult {
+    #[serde(default = "query_output_version")]
+    pub clio_output: u8,
     pub coverage: Coverage,
+    /// Why coverage is not complete, or which sources failed before a
+    /// fallback answered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasons: Vec<String>,
     pub truncated: bool,
     pub bytes: usize,
     pub sources_tried: Vec<SourceAttempt>,

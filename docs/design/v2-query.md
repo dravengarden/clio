@@ -22,6 +22,9 @@ path  := body | severity | event_name | trace_id | span_id
 literal := "string" | number | true | false | null
 ```
 
+- `resource.<key>` and `scope.name`/`scope.version` read the record's
+  definition; query output shows them as `resource.<key>` and `scope.*`
+  fields (`service.name` is the record's service).
 - Regexes use the linear-time `regex` crate; expressions are limited in size.
 - Numbers compare numerically; strings only with strings. A missing key makes
   comparisons false.

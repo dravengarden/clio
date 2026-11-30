@@ -218,6 +218,29 @@ impl RecordV2 {
                 .entry("event_name".into())
                 .or_insert_with(|| Value::from(name.as_str()));
         }
+        // Resource attributes (besides `service.name`, which is the service)
+        // and the scope are visible to filters as `resource.<key>` and
+        // `scope.name`/`scope.version`.
+        if let Some(def) = def {
+            if let Some(Value::Object(attrs)) =
+                def.resource.as_ref().and_then(|r| r.get("attributes"))
+            {
+                for (k, v) in attrs {
+                    if k != "service.name" {
+                        fields
+                            .entry(format!("resource.{k}"))
+                            .or_insert_with(|| v.clone());
+                    }
+                }
+            }
+            for key in ["name", "version"] {
+                if let Some(v) = def.scope.as_ref().and_then(|s| s.get(key)) {
+                    fields
+                        .entry(format!("scope.{key}"))
+                        .or_insert_with(|| v.clone());
+                }
+            }
+        }
         if let Some(span) = &self.span_id {
             fields
                 .entry("span_id".into())

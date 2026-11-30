@@ -416,6 +416,12 @@ pub enum AnySource {
     Command(CommandSource),
 }
 impl AnySource {
+    /// Whether the source can prove a result complete (local files).
+    #[must_use]
+    pub fn verifiable(&self) -> bool {
+        matches!(self, Self::LogFs(_) | Self::NdjsonFile(_))
+    }
+
     /// Like `query`, plus whether the source's input was incomplete.
     pub fn query_ex(&self, spec: &QuerySpec) -> Result<(Vec<Record>, bool, bool), SourceError> {
         match self {
@@ -560,43 +566,37 @@ impl SourceChain {
     #[must_use]
     pub fn query(&self, spec: &QuerySpec, mode: ChainMode) -> QueryResult {
         let mut attempts = Vec::new();
-        let mut records = Vec::new();
-        let mut truncated = false;
-        let mut failed_count = 0_usize;
-        let mut ok_count = 0_usize;
-        let mut incomplete_count = 0_usize;
-        // Fallback: the first complete result wins; otherwise the first
-        // non-empty one. Fan-out: rows of all sources (never deduplicated).
-        let mut fallback_pick: Option<(Vec<Record>, bool, bool)> = None;
-
+        let mut reasons = Vec::new();
+        // (records, truncated, coverage) of each successful source, in order.
+        let mut answers: Vec<(Vec<Record>, bool, Coverage)> = Vec::new();
+        let mut failed = false;
         for src in &self.sources {
             match src.query_ex(spec) {
                 Ok((recs, trunc, incomplete)) => {
-                    ok_count += 1;
-                    let count = recs.len();
+                    let coverage = if incomplete {
+                        reasons.push(format!("source `{}` is missing input", src.name()));
+                        Coverage::Partial
+                    } else if src.verifiable() {
+                        Coverage::Complete
+                    } else {
+                        Coverage::Unverified
+                    };
                     attempts.push(SourceAttempt {
                         name: src.name().to_owned(),
                         kind: src.kind().to_owned(),
                         status: SourceStatus::Ok,
-                        records: count,
+                        records: recs.len(),
                         error: None,
                     });
-                    if mode == ChainMode::Fallback {
-                        if !incomplete {
-                            fallback_pick = Some((recs, trunc, false));
-                            break;
-                        }
-                        if fallback_pick.is_none() && count > 0 {
-                            fallback_pick = Some((recs, trunc, true));
-                        }
-                        continue;
+                    let done = mode == ChainMode::Fallback && coverage == Coverage::Complete;
+                    answers.push((recs, trunc, coverage));
+                    if done {
+                        break;
                     }
-                    truncated |= trunc;
-                    incomplete_count += usize::from(incomplete);
-                    records.extend(recs);
                 }
                 Err(err) => {
-                    failed_count += 1;
+                    failed = true;
+                    reasons.push(format!("source `{}` failed: {err}", src.name()));
                     let status = if matches!(err, SourceError::Unavailable(_)) {
                         SourceStatus::Unavailable
                     } else {
@@ -612,37 +612,53 @@ impl SourceChain {
                 }
             }
         }
-        if mode == ChainMode::Fallback {
-            match fallback_pick {
-                Some((recs, trunc, incomplete)) => {
-                    records = recs;
-                    truncated = trunc;
-                    incomplete_count = usize::from(incomplete);
-                }
-                // Every successful source was incomplete and empty.
-                None => incomplete_count = usize::from(ok_count > 0),
+        let (mut records, mut truncated, coverage) = if answers.is_empty() {
+            (Vec::new(), false, Coverage::Unavailable)
+        } else if mode == ChainMode::Fallback {
+            // The first complete result; else the first non-empty one; else the
+            // strongest empty answer.
+            let pick = answers
+                .iter()
+                .position(|a| a.2 == Coverage::Complete)
+                .or_else(|| answers.iter().position(|a| !a.0.is_empty()))
+                .unwrap_or_else(|| {
+                    (0..answers.len())
+                        .min_by_key(|&i| answers[i].2)
+                        .unwrap_or(0)
+                });
+            answers.swap_remove(pick)
+        } else {
+            let mut coverage = answers
+                .iter()
+                .map(|a| a.2)
+                .max()
+                .unwrap_or(Coverage::Unavailable);
+            if failed {
+                coverage = coverage.max(Coverage::Partial);
             }
+            let mut records = Vec::new();
+            let mut truncated = false;
+            for (recs, trunc, _) in answers {
+                records.extend(recs);
+                truncated |= trunc;
+            }
+            (records, truncated, coverage)
+        };
+        if coverage == Coverage::Unverified {
+            reasons.push("remote sources cannot prove completeness".to_owned());
         }
         records.sort_by_key(|r| r.ts_ms);
         let limit = if spec.limit == 0 { 200 } else { spec.limit };
         if records.len() > limit {
-            records.truncate(limit);
+            // Keep the newest records.
+            records.drain(..records.len() - limit);
             truncated = true;
         }
         let bytes = serde_json::to_vec(&records).map_or(0, |b| b.len());
-        let coverage = if ok_count == 0 {
-            Coverage::Unavailable
-        } else if incomplete_count > 0 {
-            Coverage::Partial
-        } else if failed_count == 0 {
-            Coverage::Complete
-        } else if mode == ChainMode::Fallback {
-            Coverage::Fallback
-        } else {
-            Coverage::Partial
-        };
         QueryResult {
+            clio_output: clio_core::QUERY_OUTPUT_VERSION,
             coverage,
+            reasons,
             truncated,
             bytes,
             sources_tried: attempts,
@@ -685,7 +701,9 @@ mod tests {
         )));
         chain.push(AnySource::LogFs(LogFsSource::new("disk-fallback", &dir)));
         let res = chain.query(&QuerySpec::default(), ChainMode::Fallback);
-        assert_eq!(res.coverage, Coverage::Fallback);
+        // The fallback answered completely after the primary failed.
+        assert_eq!(res.coverage, Coverage::Complete);
+        assert_eq!(res.reasons.len(), 1);
         assert_eq!(res.sources_tried[0].status, SourceStatus::Error);
         assert_eq!(res.sources_tried[1].status, SourceStatus::Ok);
         assert_eq!(res.records.len(), 1);
