@@ -1,21 +1,30 @@
-//! High-speed, low-machine-cost segmented local log store (`LogFs`).
+//! Clio local log store (`LogFs`), v2 layout.
 //!
-//! Layout inside a store directory:
-//! - `policy.json` — atomic retention & rotation configuration
-//! - `active.jsonl` — append-only hot NDJSON segment (~1.0x write amplification)
-//! - `seg-<min_ts>-<max_ts>-<seq>.jsonl.zst` — immutable zstd-compressed cold segment
-//! - `seg-<min_ts>-<max_ts>-<seq>.meta.json` — sidecar metadata for zero-decompression pruning.
+//! Modelled on journald and `VictoriaMetrics`: append-only plain NDJSON files,
+//! immutable zstd segments completed by an index rename, no write-ahead log,
+//! startup removes incomplete work, damaged files are quarantined (`~`).
+//! One owner process (holding `owner.lock`) writes a directory; readers take no
+//! locks. v1 directories (`active.jsonl`, `seg-<min>-<max>-<seq>`) stay readable.
+//! See `docs/design/v2-storage.md`.
 
-use clio_core::{LocalSink, QuerySpec, Record, Severity, SinkHealth};
+mod layout;
+mod store;
+mod writer;
+
+pub use layout::{Listing, Source, list as list_dir};
+pub use store::LogFsStore;
+pub use writer::{AsyncLogWriter, LogHandle, WriterOptions, WriterStats};
+
+use clio_core::{QuerySpec, Record, Severity, SinkHealth};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader};
+use std::ops::ControlFlow;
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
-pub const ACTIVE_FILE: &str = "active.jsonl";
 pub const POLICY_FILE: &str = "policy.json";
 const MAX_SAMPLES_PER_GROUP: usize = 4096;
 
@@ -27,6 +36,8 @@ pub enum FsError {
     Json(#[from] serde_json::Error),
     #[error("invalid policy: {0}")]
     InvalidPolicy(&'static str),
+    #[error("stream is owned by another process")]
+    StreamBusy,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,7 +53,7 @@ impl Default for Policy {
     fn default() -> Self {
         Self {
             retain_seconds: 72 * 3600,
-            rotate_seconds: 6 * 3600,
+            rotate_seconds: 3600,
             segment_bytes: 8 * 1024 * 1024,
             max_bytes: 512 * 1024 * 1024,
             zstd_level: 3,
@@ -123,6 +134,9 @@ pub struct MaintainReport {
     pub rotated: bool,
     pub pruned_by_age: usize,
     pub pruned_by_bytes: usize,
+    /// Another process owns the stream; it maintains the stream itself.
+    #[serde(default)]
+    pub owner_busy: bool,
     pub health: SinkHealth,
 }
 
@@ -184,170 +198,67 @@ pub struct AggregateResult {
     pub matched_records: u64,
     pub segments_scanned: usize,
     pub segments_pruned: usize,
+    /// Segments skipped because they could not be decompressed (reported, not fatal).
+    #[serde(default)]
+    pub segments_unreadable: usize,
     pub groups: Vec<AggregateGroup>,
 }
 
-pub struct LogFsStore {
-    dir: PathBuf,
-    policy: Policy,
-    writer: Option<BufWriter<File>>,
-    active_bytes: u64,
-    active_first_ts_ms: Option<u64>,
-    written_records: u64,
-    dropped_records: u64,
-    store_errors: u64,
+#[derive(Default)]
+struct ScanCounts {
+    scanned: usize,
+    pruned: usize,
+    unreadable: usize,
 }
 
-impl LogFsStore {
-    pub fn open(dir: impl AsRef<Path>, policy: Option<Policy>) -> Result<Self, FsError> {
-        let dir = dir.as_ref().to_path_buf();
-        fs::create_dir_all(&dir)?;
-        let policy_path = dir.join(POLICY_FILE);
-        let policy = match policy {
-            Some(p) => {
-                p.validate()?;
-                atomic_write_json(&policy_path, &p)?;
-                p
-            }
-            None if policy_path.exists() => {
-                let loaded: Policy = serde_json::from_slice(&fs::read(&policy_path)?)?;
-                loaded.validate()?;
-                loaded
-            }
-            None => {
-                let default_policy = Policy::default();
-                atomic_write_json(&policy_path, &default_policy)?;
-                default_policy
-            }
+/// Visit every complete record line of a directory once: segments whose index
+/// passes `keep`, then active files. Unreadable segments are skipped and counted.
+fn scan_lines(
+    dir: &Path,
+    keep: impl Fn(&SegmentMeta) -> bool,
+    mut visit: impl FnMut(&str) -> ControlFlow<()>,
+) -> Result<ScanCounts, FsError> {
+    let listing = layout::list(dir)?;
+    let mut counts = ScanCounts::default();
+    for (path, meta) in &listing.segments {
+        if !keep(meta) {
+            counts.pruned += 1;
+            continue;
+        }
+        let Ok(file) = File::open(path) else {
+            // Removed by retention after listing: nothing to read.
+            continue;
         };
-        let active_path = dir.join(ACTIVE_FILE);
-        let active_bytes = active_path.metadata().map_or(0, |m| m.len());
-        let active_first_ts_ms = first_record_ts(&active_path);
-        Ok(Self {
-            dir,
-            policy,
-            writer: None,
-            active_bytes,
-            active_first_ts_ms,
-            written_records: 0,
-            dropped_records: 0,
-            store_errors: 0,
-        })
-    }
-
-    #[must_use]
-    pub fn dir(&self) -> &Path {
-        &self.dir
-    }
-
-    #[must_use]
-    pub fn policy(&self) -> &Policy {
-        &self.policy
-    }
-
-    fn ensure_writer(&mut self) -> Result<&mut BufWriter<File>, FsError> {
-        if self.writer.is_none() {
-            let file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(self.dir.join(ACTIVE_FILE))?;
-            self.active_bytes = file.metadata()?.len();
-            self.writer = Some(BufWriter::with_capacity(16 * 1024, file));
-        }
-        Ok(self.writer.as_mut().expect("writer initialized"))
-    }
-
-    pub fn write(&mut self, record: &Record) -> Result<(), FsError> {
-        let line = serde_json::to_string(record)?;
-        let needed = (line.len() + 1) as u64;
-        if self.active_first_ts_ms.is_none() {
-            self.active_first_ts_ms = Some(record.ts_ms);
-        }
-        let writer = self.ensure_writer()?;
-        writer.write_all(line.as_bytes())?;
-        writer.write_all(b"\n")?;
-        self.active_bytes = self.active_bytes.saturating_add(needed);
-        self.written_records = self.written_records.saturating_add(1);
-
-        let age_exceeded = self.active_first_ts_ms.is_some_and(|first| {
-            record.ts_ms.saturating_sub(first) >= self.policy.rotate_seconds * 1000
-        });
-        if self.active_bytes >= self.policy.segment_bytes || age_exceeded {
-            self.rotate_now(record.ts_ms)?;
-        }
-        Ok(())
-    }
-
-    pub fn rotate_now(&mut self, now_ms: u64) -> Result<bool, FsError> {
-        if let Some(mut w) = self.writer.take() {
-            w.flush()?;
-        }
-        let rotated = rotate_active_file(&self.dir, self.policy.zstd_level, now_ms)?;
-        self.active_bytes = 0;
-        self.active_first_ts_ms = None;
-        Ok(rotated)
-    }
-
-    pub fn maintain_report(
-        &mut self,
-        now_ms: u64,
-        force_rotate: bool,
-    ) -> Result<MaintainReport, FsError> {
-        if let Some(mut w) = self.writer.take() {
-            w.flush()?;
-        }
-        let active_path = self.dir.join(ACTIVE_FILE);
-        let active_len = active_path.metadata().map_or(0, |m| m.len());
-        let first_ts = first_record_ts(&active_path);
-        let age_due = first_ts
-            .is_some_and(|first| now_ms.saturating_sub(first) >= self.policy.rotate_seconds * 1000);
-        let rotated = if active_len > 0
-            && (force_rotate || active_len >= self.policy.segment_bytes || age_due)
-        {
-            rotate_active_file(&self.dir, self.policy.zstd_level, now_ms)?
-        } else {
-            false
+        counts.scanned += 1;
+        let Ok(decoder) = zstd::stream::read::Decoder::new(file) else {
+            counts.unreadable += 1;
+            continue;
         };
-        self.active_bytes = active_path.metadata().map_or(0, |m| m.len());
-        self.active_first_ts_ms = first_record_ts(&active_path);
-        let (pruned_by_age, pruned_by_bytes) = prune_segments(&self.dir, &self.policy, now_ms)?;
-        let health = self.health()?;
-        Ok(MaintainReport {
-            rotated,
-            pruned_by_age,
-            pruned_by_bytes,
-            health,
-        })
-    }
-}
-
-impl LocalSink for LogFsStore {
-    type Error = FsError;
-    fn write_record(&mut self, record: &Record) -> Result<(), Self::Error> {
-        if let Err(err) = self.write(record) {
-            self.store_errors = self.store_errors.saturating_add(1);
-            self.dropped_records = self.dropped_records.saturating_add(1);
-            return Err(err);
+        for line in BufReader::new(decoder).lines() {
+            let Ok(line) = line else {
+                counts.unreadable += 1;
+                break;
+            };
+            if visit(&line).is_break() {
+                return Ok(counts);
+            }
         }
-        Ok(())
     }
-    fn flush(&mut self) -> Result<(), Self::Error> {
-        if let Some(w) = &mut self.writer {
-            w.flush()?;
+    for path in &listing.actives {
+        let Ok(bytes) = layout::read_complete_lines(path) else {
+            continue;
+        };
+        counts.scanned += 1;
+        for line in bytes.split(|&b| b == b'\n') {
+            let Ok(line) = std::str::from_utf8(line) else {
+                continue;
+            };
+            if visit(line).is_break() {
+                return Ok(counts);
+            }
         }
-        Ok(())
     }
-    fn maintain(&mut self, now_ms: u64) -> Result<(), Self::Error> {
-        let _ = self.maintain_report(now_ms, false)?;
-        Ok(())
-    }
-    fn health(&self) -> Result<SinkHealth, Self::Error> {
-        let mut h = dir_health(&self.dir)?;
-        h.written_records = self.written_records;
-        h.dropped_records = self.dropped_records;
-        h.store_errors = self.store_errors;
-        Ok(h)
-    }
+    Ok(counts)
 }
 
 pub fn stats_dir(dir: impl AsRef<Path>) -> Result<StoreStats, FsError> {
@@ -359,13 +270,13 @@ pub fn stats_dir(dir: impl AsRef<Path>) -> Result<StoreStats, FsError> {
         Policy::default()
     };
     let health = dir_health(dir)?;
-    let metas = load_cold_metas(dir)?;
+    let listing = layout::list(dir)?;
     let mut total_records_in_cold = 0_u64;
     let mut total_raw_bytes_in_cold = 0_u64;
     let mut total_comp = 0_u64;
     let mut level_counts_in_cold = BTreeMap::new();
     let mut services = BTreeSet::new();
-    for (_, meta) in &metas {
+    for (_, meta) in &listing.segments {
         total_records_in_cold += meta.record_count;
         total_raw_bytes_in_cold += meta.raw_bytes;
         total_comp += meta.compressed_bytes;
@@ -393,18 +304,29 @@ pub fn stats_dir(dir: impl AsRef<Path>) -> Result<StoreStats, FsError> {
     })
 }
 
+/// Run recovery, compression, and retention as the owner. If another process owns
+/// the stream, it maintains it itself: report `owner_busy` and change nothing.
 pub fn maintain_dir(
     dir: impl AsRef<Path>,
     policy: Option<Policy>,
     now_ms: u64,
     force_rotate: bool,
 ) -> Result<MaintainReport, FsError> {
-    let mut store = LogFsStore::open(dir, policy)?;
-    store.maintain_report(now_ms, force_rotate)
+    let dir = dir.as_ref();
+    match LogFsStore::open(dir, policy) {
+        Ok(mut store) => store.maintain_report(now_ms, force_rotate),
+        Err(FsError::StreamBusy) => Ok(MaintainReport {
+            rotated: false,
+            pruned_by_age: 0,
+            pruned_by_bytes: 0,
+            owner_busy: true,
+            health: dir_health(dir)?,
+        }),
+        Err(err) => Err(err),
+    }
 }
 
 pub fn query_dir(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<(Vec<Record>, bool), FsError> {
-    let dir = dir.as_ref();
     let limit = if spec.limit == 0 { 200 } else { spec.limit };
     let max_bytes = if spec.max_bytes == 0 {
         256 * 1024
@@ -413,110 +335,49 @@ pub fn query_dir(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<(Vec<Record>
     };
     let mut records = Vec::new();
     let mut used_bytes = 0_usize;
-
-    for (seg_path, meta) in load_cold_metas(dir)? {
-        if !meta.matches_query(spec) {
-            continue;
-        }
-        let file = match File::open(&seg_path) {
-            Ok(f) => f,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(err.into()),
-        };
-        let decoder = zstd::stream::read::Decoder::new(file)?;
-        if scan_reader(
-            BufReader::new(decoder),
-            spec,
-            limit,
-            max_bytes,
-            &mut records,
-            &mut used_bytes,
-        )? {
-            return Ok((records, true));
-        }
-    }
-
-    let active_path = dir.join(ACTIVE_FILE);
-    if active_path.exists() {
-        let file = File::open(active_path)?;
-        if scan_reader(
-            BufReader::new(file),
-            spec,
-            limit,
-            max_bytes,
-            &mut records,
-            &mut used_bytes,
-        )? {
-            return Ok((records, true));
-        }
-    }
-    Ok((records, false))
-}
-
-fn scan_reader<R: BufRead>(
-    reader: R,
-    spec: &QuerySpec,
-    limit: usize,
-    max_bytes: usize,
-    out: &mut Vec<Record>,
-    used_bytes: &mut usize,
-) -> Result<bool, FsError> {
-    for line in reader.lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let Ok(rec) = serde_json::from_str::<Record>(&line) else {
-            continue;
-        };
-        if !spec.matches(&rec) {
-            continue;
-        }
-        let est = line.len() + 2;
-        if out.len() >= limit || (*used_bytes + est > max_bytes && !out.is_empty()) {
-            return Ok(true);
-        }
-        *used_bytes += est;
-        out.push(rec);
-    }
-    Ok(false)
+    let mut truncated = false;
+    scan_lines(
+        dir.as_ref(),
+        |meta| meta.matches_query(spec),
+        |line| {
+            if line.trim().is_empty() {
+                return ControlFlow::Continue(());
+            }
+            let Ok(rec) = serde_json::from_str::<Record>(line) else {
+                return ControlFlow::Continue(());
+            };
+            if !spec.matches(&rec) {
+                return ControlFlow::Continue(());
+            }
+            let est = line.len() + 2;
+            if records.len() >= limit || (used_bytes + est > max_bytes && !records.is_empty()) {
+                truncated = true;
+                return ControlFlow::Break(());
+            }
+            used_bytes += est;
+            records.push(rec);
+            ControlFlow::Continue(())
+        },
+    )?;
+    Ok((records, truncated))
 }
 
 pub fn tail_dir(dir: impl AsRef<Path>, n: usize) -> Result<Vec<Record>, FsError> {
-    let dir = dir.as_ref();
     let n = n.max(1);
     let mut ring = VecDeque::with_capacity(n);
-    let active_path = dir.join(ACTIVE_FILE);
-    if active_path.exists() {
-        for line in BufReader::new(File::open(&active_path)?).lines() {
-            let line = line?;
-            if let Ok(rec) = serde_json::from_str::<Record>(&line) {
+    scan_lines(
+        dir.as_ref(),
+        |_| true,
+        |line| {
+            if let Ok(rec) = serde_json::from_str::<Record>(line) {
                 if ring.len() == n {
                     ring.pop_front();
                 }
                 ring.push_back(rec);
             }
-        }
-    }
-    if ring.len() < n {
-        let metas = load_cold_metas(dir)?;
-        if let Some((seg_path, _)) = metas.last()
-            && let Ok(file) = File::open(seg_path)
-        {
-            let mut cold = Vec::new();
-            let decoder = zstd::stream::read::Decoder::new(file)?;
-            for line in BufReader::new(decoder).lines() {
-                if let Ok(rec) = serde_json::from_str::<Record>(&line?) {
-                    cold.push(rec);
-                }
-            }
-            let need = n.saturating_sub(ring.len());
-            let start = cold.len().saturating_sub(need);
-            let mut combined = cold[start..].to_vec();
-            combined.extend(ring);
-            return Ok(combined);
-        }
-    }
+            ControlFlow::Continue(())
+        },
+    )?;
     Ok(ring.into_iter().collect())
 }
 
@@ -594,77 +455,54 @@ pub fn aggregate_dir(
     dir: impl AsRef<Path>,
     spec: &AggregateSpec,
 ) -> Result<AggregateResult, FsError> {
-    let dir = dir.as_ref();
     let mut groups: BTreeMap<(Option<u64>, BTreeMap<String, String>), GroupAcc> = BTreeMap::new();
     let mut scanned_records = 0_u64;
     let mut matched_records = 0_u64;
-    let mut segments_scanned = 0_usize;
-    let mut segments_pruned = 0_usize;
-
-    let mut consume = |line: &str| {
-        if line.trim().is_empty() {
-            return;
-        }
-        scanned_records += 1;
-        let Ok(rec) = serde_json::from_str::<Record>(line) else {
-            return;
-        };
-        if !spec.filter.matches(&rec) {
-            return;
-        }
-        matched_records += 1;
-        let bucket = spec
-            .bucket_ms
-            .filter(|&b| b > 0)
-            .map(|b| (rec.ts_ms / b) * b);
-        let mut key = BTreeMap::new();
-        for dim in &spec.group_by {
-            let val = match dim.as_str() {
-                "level" => rec.level.as_str().to_owned(),
-                "service" => rec.service.clone(),
-                "code" => rec.code.clone().unwrap_or_else(|| "-".to_owned()),
-                other => {
-                    let field_name = other.strip_prefix("field:").unwrap_or(other);
-                    rec.fields.get(field_name).map_or_else(
-                        || "-".to_owned(),
-                        |v| match v {
-                            serde_json::Value::String(s) => s.clone(),
-                            v => v.to_string(),
-                        },
-                    )
-                }
+    let counts = scan_lines(
+        dir.as_ref(),
+        |meta| meta.matches_query(&spec.filter),
+        |line| {
+            if line.trim().is_empty() {
+                return ControlFlow::Continue(());
+            }
+            scanned_records += 1;
+            let Ok(rec) = serde_json::from_str::<Record>(line) else {
+                return ControlFlow::Continue(());
             };
-            key.insert(dim.clone(), val);
-        }
-        groups
-            .entry((bucket, key))
-            .or_default()
-            .observe(&rec, spec.metric_field.as_deref());
-    };
-
-    for (seg_path, meta) in load_cold_metas(dir)? {
-        if !meta.matches_query(&spec.filter) {
-            segments_pruned += 1;
-            continue;
-        }
-        let Ok(file) = File::open(&seg_path) else {
-            continue;
-        };
-        segments_scanned += 1;
-        let decoder = zstd::stream::read::Decoder::new(file)?;
-        for line in BufReader::new(decoder).lines() {
-            consume(&line?);
-        }
-    }
-
-    let active_path = dir.join(ACTIVE_FILE);
-    if active_path.exists() {
-        segments_scanned += 1;
-        for line in BufReader::new(File::open(active_path)?).lines() {
-            consume(&line?);
-        }
-    }
-
+            if !spec.filter.matches(&rec) {
+                return ControlFlow::Continue(());
+            }
+            matched_records += 1;
+            let bucket = spec
+                .bucket_ms
+                .filter(|&b| b > 0)
+                .map(|b| (rec.ts_ms / b) * b);
+            let mut key = BTreeMap::new();
+            for dim in &spec.group_by {
+                let val = match dim.as_str() {
+                    "level" => rec.level.as_str().to_owned(),
+                    "service" => rec.service.clone(),
+                    "code" => rec.code.clone().unwrap_or_else(|| "-".to_owned()),
+                    other => {
+                        let field_name = other.strip_prefix("field:").unwrap_or(other);
+                        rec.fields.get(field_name).map_or_else(
+                            || "-".to_owned(),
+                            |v| match v {
+                                serde_json::Value::String(s) => s.clone(),
+                                v => v.to_string(),
+                            },
+                        )
+                    }
+                };
+                key.insert(dim.clone(), val);
+            }
+            groups
+                .entry((bucket, key))
+                .or_default()
+                .observe(&rec, spec.metric_field.as_deref());
+            ControlFlow::Continue(())
+        },
+    )?;
     let mut out: Vec<AggregateGroup> = groups
         .into_iter()
         .map(|((bucket, key), acc)| acc.finish(bucket, key))
@@ -677,178 +515,41 @@ pub fn aggregate_dir(
     if spec.top > 0 && out.len() > spec.top {
         out.truncate(spec.top);
     }
-
     Ok(AggregateResult {
         scanned_records,
         matched_records,
-        segments_scanned,
-        segments_pruned,
+        segments_scanned: counts.scanned,
+        segments_pruned: counts.pruned,
+        segments_unreadable: counts.unreadable,
         groups: out,
     })
 }
 
-fn rotate_active_file(dir: &Path, zstd_level: i32, now_ms: u64) -> Result<bool, FsError> {
-    let active = dir.join(ACTIVE_FILE);
-    if !active.exists() || active.metadata()?.len() == 0 {
-        return Ok(false);
-    }
-    let staged = dir.join(format!(".rotating-{now_ms}-{}.jsonl", std::process::id()));
-    fs::rename(&active, &staged)?;
-
-    let mut min_ts = u64::MAX;
-    let mut max_ts = 0_u64;
-    let mut count = 0_u64;
-    let mut raw_bytes = 0_u64;
-    let mut level_counts = BTreeMap::new();
-    let mut services = BTreeSet::new();
-
-    let tmp_zst = dir.join(format!(
-        ".seg-{now_ms}-{}.jsonl.zst.tmp",
-        std::process::id()
-    ));
-    {
-        let reader = BufReader::new(File::open(&staged)?);
-        let out_file = File::create(&tmp_zst)?;
-        let mut encoder = zstd::stream::write::Encoder::new(out_file, zstd_level)?;
-        for line in reader.lines() {
-            let line = line?;
-            if line.trim().is_empty() {
-                continue;
+pub(crate) fn dir_health(dir: &Path) -> Result<SinkHealth, FsError> {
+    let listing = layout::list(dir)?;
+    let hot_bytes: u64 = listing
+        .actives
+        .iter()
+        .filter_map(|p| p.metadata().ok())
+        .map(|m| m.len())
+        .sum();
+    let cold_bytes: u64 = listing
+        .segments
+        .iter()
+        .map(|(_, m)| m.compressed_bytes)
+        .sum();
+    let mut oldest = listing.segments.first().map(|(_, m)| m.min_ts_ms);
+    let mut newest = listing.segments.iter().map(|(_, m)| m.max_ts_ms).max();
+    for path in &listing.actives {
+        let Ok(bytes) = layout::read_complete_lines(path) else {
+            continue;
+        };
+        for line in bytes.split(|&b| b == b'\n') {
+            if let Ok(rec) = serde_json::from_slice::<Record>(line) {
+                oldest = Some(oldest.map_or(rec.ts_ms, |o| o.min(rec.ts_ms)));
+                newest = Some(newest.map_or(rec.ts_ms, |n| n.max(rec.ts_ms)));
             }
-            raw_bytes += (line.len() + 1) as u64;
-            if let Ok(rec) = serde_json::from_str::<Record>(&line) {
-                min_ts = min_ts.min(rec.ts_ms);
-                max_ts = max_ts.max(rec.ts_ms);
-                count += 1;
-                *level_counts
-                    .entry(rec.level.as_str().to_owned())
-                    .or_insert(0) += 1;
-                services.insert(rec.service);
-            }
-            encoder.write_all(line.as_bytes())?;
-            encoder.write_all(b"\n")?;
         }
-        encoder.finish()?;
-    }
-
-    if count == 0 {
-        let _ = fs::remove_file(&tmp_zst);
-        let _ = fs::remove_file(&staged);
-        return Ok(false);
-    }
-
-    let compressed_bytes = tmp_zst.metadata()?.len();
-    let mut seq = 0_u32;
-    let base = loop {
-        let candidate = format!("seg-{min_ts:016}-{max_ts:016}-{seq:04}");
-        if !dir.join(format!("{candidate}.jsonl.zst")).exists() {
-            break candidate;
-        }
-        seq += 1;
-    };
-    let final_zst_name = format!("{base}.jsonl.zst");
-    let final_zst = dir.join(&final_zst_name);
-    let final_meta = dir.join(format!("{base}.meta.json"));
-
-    fs::rename(&tmp_zst, &final_zst)?;
-    let meta = SegmentMeta {
-        version: 1,
-        file: final_zst_name,
-        min_ts_ms: min_ts,
-        max_ts_ms: max_ts,
-        record_count: count,
-        raw_bytes,
-        compressed_bytes,
-        level_counts,
-        services: services.into_iter().collect(),
-    };
-    atomic_write_json(&final_meta, &meta)?;
-    let _ = fs::remove_file(&staged);
-    Ok(true)
-}
-
-fn prune_segments(dir: &Path, policy: &Policy, now_ms: u64) -> Result<(usize, usize), FsError> {
-    let cutoff_ms = now_ms.saturating_sub(policy.retain_seconds.saturating_mul(1000));
-    let mut metas = load_cold_metas(dir)?;
-    let mut pruned_by_age = 0_usize;
-    let mut pruned_by_bytes = 0_usize;
-
-    let mut remaining = Vec::new();
-    for (seg_path, meta) in metas.drain(..) {
-        if meta.max_ts_ms < cutoff_ms {
-            remove_segment_pair(&seg_path);
-            pruned_by_age += 1;
-        } else {
-            remaining.push((seg_path, meta));
-        }
-    }
-
-    let active_bytes = dir.join(ACTIVE_FILE).metadata().map_or(0, |m| m.len());
-    let mut total_bytes: u64 = active_bytes
-        + remaining
-            .iter()
-            .map(|(_, m)| m.compressed_bytes)
-            .sum::<u64>();
-    let mut idx = 0;
-    while total_bytes > policy.max_bytes && idx < remaining.len() {
-        let (seg_path, meta) = &remaining[idx];
-        remove_segment_pair(seg_path);
-        total_bytes = total_bytes.saturating_sub(meta.compressed_bytes);
-        pruned_by_bytes += 1;
-        idx += 1;
-    }
-    Ok((pruned_by_age, pruned_by_bytes))
-}
-
-fn remove_segment_pair(seg_path: &Path) {
-    let _ = fs::remove_file(seg_path);
-    if let Some(name) = seg_path.file_name().and_then(|s| s.to_str())
-        && let Some(stem) = name.strip_suffix(".jsonl.zst")
-    {
-        let _ = fs::remove_file(seg_path.with_file_name(format!("{stem}.meta.json")));
-    }
-}
-
-fn load_cold_metas(dir: &Path) -> Result<Vec<(PathBuf, SegmentMeta)>, FsError> {
-    let mut items = Vec::new();
-    if !dir.exists() {
-        return Ok(items);
-    }
-    for entry in fs::read_dir(dir)? {
-        let path = entry?.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if !name.ends_with(".meta.json") {
-            continue;
-        }
-        let Ok(bytes) = fs::read(&path) else {
-            continue;
-        };
-        let Ok(meta) = serde_json::from_slice::<SegmentMeta>(&bytes) else {
-            continue;
-        };
-        let seg_path = dir.join(&meta.file);
-        if seg_path.exists() {
-            items.push((seg_path, meta));
-        }
-    }
-    items.sort_by_key(|(_, m)| (m.min_ts_ms, m.max_ts_ms));
-    Ok(items)
-}
-
-fn dir_health(dir: &Path) -> Result<SinkHealth, FsError> {
-    let active_path = dir.join(ACTIVE_FILE);
-    let hot_bytes = active_path.metadata().map_or(0, |m| m.len());
-    let metas = load_cold_metas(dir)?;
-    let cold_bytes: u64 = metas.iter().map(|(_, m)| m.compressed_bytes).sum();
-    let mut oldest = metas.first().map(|(_, m)| m.min_ts_ms);
-    let mut newest = metas.last().map(|(_, m)| m.max_ts_ms);
-    if let Some(first_active) = first_record_ts(&active_path) {
-        oldest = Some(oldest.map_or(first_active, |o| o.min(first_active)));
-    }
-    if let Some(last_active) = last_record_ts(&active_path) {
-        newest = Some(newest.map_or(last_active, |n| n.max(last_active)));
     }
     let actual_retention_seconds = match (oldest, newest) {
         (Some(o), Some(n)) if n >= o => (n - o) / 1000,
@@ -860,37 +561,22 @@ fn dir_health(dir: &Path) -> Result<SinkHealth, FsError> {
         store_errors: 0,
         hot_bytes,
         cold_bytes,
-        segment_count: metas.len() + usize::from(hot_bytes > 0),
+        segment_count: listing.segments.len() + listing.actives.len(),
         oldest_ts_ms: oldest,
         newest_ts_ms: newest,
         actual_retention_seconds,
     })
 }
 
-fn first_record_ts(path: &Path) -> Option<u64> {
-    let file = File::open(path).ok()?;
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
-        if let Ok(rec) = serde_json::from_str::<Record>(&line) {
-            return Some(rec.ts_ms);
-        }
+pub(crate) fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), FsError> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = std::path::PathBuf::from(tmp);
+    {
+        let mut f = File::create(&tmp)?;
+        std::io::Write::write_all(&mut f, &serde_json::to_vec_pretty(value)?)?;
+        f.sync_all()?;
     }
-    None
-}
-
-fn last_record_ts(path: &Path) -> Option<u64> {
-    let file = File::open(path).ok()?;
-    let mut last = None;
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
-        if let Ok(rec) = serde_json::from_str::<Record>(&line) {
-            last = Some(rec.ts_ms);
-        }
-    }
-    last
-}
-
-fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), FsError> {
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    fs::write(&tmp, serde_json::to_vec_pretty(value)?)?;
     fs::rename(&tmp, path)?;
     Ok(())
 }
@@ -903,78 +589,4 @@ pub fn now_epoch_ms() -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn rotates_compresses_prunes_and_aggregates_with_segment_skipping() {
-        let dir =
-            std::env::temp_dir().join(format!("clio-fs-{}-{}", std::process::id(), now_epoch_ms()));
-        let _ = fs::remove_dir_all(&dir);
-        let policy = Policy {
-            retain_seconds: 3600,
-            rotate_seconds: 600,
-            segment_bytes: 4096,
-            max_bytes: 16 * 1024,
-            zstd_level: 3,
-        };
-        let mut store = LogFsStore::open(&dir, Some(policy)).expect("open");
-        let t0 = 1_795_800_000_000_u64;
-        for i in 0..80_u64 {
-            let mut fields = BTreeMap::new();
-            fields.insert("latency_ms".into(), json!(10.0 + (i % 25) as f64));
-            store
-                .write(&Record {
-                    ts_ms: t0 + i * 1000,
-                    id: Some(format!("rec-{i}")),
-                    level: if i % 10 == 0 {
-                        Severity::Error
-                    } else {
-                        Severity::Info
-                    },
-                    service: if i < 40 {
-                        "alpha".into()
-                    } else {
-                        "beta".into()
-                    },
-                    code: Some(if i % 10 == 0 {
-                        "E_TIMEOUT".into()
-                    } else {
-                        "OK".into()
-                    }),
-                    trace_id: None,
-                    msg: format!("processed request #{i} with payload padding for compression"),
-                    fields,
-                })
-                .expect("write");
-        }
-        store.rotate_now(t0 + 90_000).expect("rotate");
-        let st = stats_dir(&dir).expect("stats");
-        assert_eq!(st.total_records_in_cold, 80);
-        assert!(st.compression_ratio > 2.0);
-        let agg = aggregate_dir(
-            &dir,
-            &AggregateSpec {
-                filter: QuerySpec {
-                    service: Some("beta".into()),
-                    ..QuerySpec::default()
-                },
-                group_by: vec!["service".into(), "level".into()],
-                bucket_ms: None,
-                metric_field: Some("latency_ms".into()),
-                top: 10,
-            },
-        )
-        .expect("agg");
-        assert_eq!(agg.matched_records, 40);
-        assert!(agg.segments_pruned >= 1);
-        assert!(agg.groups[0].metric.as_ref().expect("metric").p95 >= 20.0);
-        let rep = store
-            .maintain_report(t0 + 10_000_000, false)
-            .expect("maintain");
-        assert!(rep.pruned_by_age >= 1);
-        assert_eq!(rep.health.cold_bytes, 0);
-        let _ = fs::remove_dir_all(&dir);
-    }
-}
+mod tests;

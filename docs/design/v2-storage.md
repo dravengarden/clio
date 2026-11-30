@@ -51,6 +51,7 @@ ingest.
 ```text
 <store>/<stream>/                 # 0700, owned by the store uid
   owner.lock                      # flock held by the single writer
+  policy.json                     # retention and rotation settings
   active-<n>.jsonl                # current file, appended by the owner
   seg-<n>.jsonl.zst               # finished file, compressed, immutable
   seg-<n>.idx.json                # index; its presence marks the segment complete

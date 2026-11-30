@@ -1,0 +1,528 @@
+//! The single-owner stream: append, rotate, compress, recover, retain.
+//!
+//! Why a single owner: v1 let `clio maintain` rename `active.jsonl` while a
+//! writer still held a buffered handle, so later writes went into a file that was
+//! then compressed and deleted. In v2 only the process holding `owner.lock`
+//! creates, renames, or deletes files, and the active file is never renamed.
+
+use crate::layout::{
+    self, LOCK_FILE, V2Name, active_name, idx_name, parse_v2, read_complete_lines, seg_name,
+};
+use crate::{FsError, MaintainReport, POLICY_FILE, Policy, SegmentMeta, now_epoch_ms};
+use clio_core::{LocalSink, Record, SinkHealth};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+
+/// Owner state of one stream directory. Holds the `owner.lock` for its lifetime.
+pub(crate) struct StreamCore {
+    dir: PathBuf,
+    policy: Policy,
+    _lock: File,
+    active: Option<Active>,
+    next_n: u64,
+    /// Finished active files (rotated, or left by a crashed owner) awaiting compression.
+    pub(crate) finished: Vec<u64>,
+}
+
+struct Active {
+    n: u64,
+    file: File,
+    bytes: u64,
+    opened_ms: u64,
+}
+
+fn create_private_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir)
+    }
+}
+
+pub(crate) fn sync_dir(dir: &Path) {
+    // Why best effort: directory fsync is not supported on every platform, and a
+    // missed directory sync only risks losing the latest rename on power loss.
+    if let Ok(d) = File::open(dir) {
+        let _ = d.sync_all();
+    }
+}
+
+fn load_or_store_policy(dir: &Path, policy: Option<Policy>) -> Result<Policy, FsError> {
+    let path = dir.join(POLICY_FILE);
+    match policy {
+        Some(p) => {
+            p.validate()?;
+            crate::atomic_write_json(&path, &p)?;
+            Ok(p)
+        }
+        None if path.exists() => {
+            let p: Policy = serde_json::from_slice(&fs::read(&path)?)?;
+            p.validate()?;
+            Ok(p)
+        }
+        None => {
+            let p = Policy::default();
+            crate::atomic_write_json(&path, &p)?;
+            Ok(p)
+        }
+    }
+}
+
+impl StreamCore {
+    /// Become the owner of `dir` and run startup recovery.
+    pub(crate) fn open(dir: &Path, policy: Option<Policy>) -> Result<Self, FsError> {
+        create_private_dir(dir)?;
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(LOCK_FILE))?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => return Err(FsError::StreamBusy),
+            Err(fs::TryLockError::Error(err)) => return Err(err.into()),
+        }
+        let policy = load_or_store_policy(dir, policy)?;
+        let mut core = Self {
+            dir: dir.to_path_buf(),
+            policy,
+            _lock: lock,
+            active: None,
+            next_n: 1,
+            finished: Vec::new(),
+        };
+        core.recover()?;
+        Ok(core)
+    }
+
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub(crate) fn policy(&self) -> &Policy {
+        &self.policy
+    }
+
+    /// Startup recovery, `VictoriaMetrics` style: only incomplete work is removed.
+    fn recover(&mut self) -> Result<(), FsError> {
+        let mut actives = BTreeSet::new();
+        let mut segments = BTreeSet::new();
+        let mut indexes = BTreeSet::new();
+        let mut max_n = 0_u64;
+        for entry in fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let is_tmp = Path::new(&name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("tmp"));
+            if is_tmp && (name.starts_with("seg-") || name.starts_with("policy")) {
+                let _ = fs::remove_file(entry.path());
+                continue;
+            }
+            match parse_v2(&name) {
+                Some(V2Name::Active(n)) => {
+                    actives.insert(n);
+                    max_n = max_n.max(n);
+                }
+                Some(V2Name::Segment(n)) => {
+                    segments.insert(n);
+                    max_n = max_n.max(n);
+                }
+                Some(V2Name::Index(n)) => {
+                    indexes.insert(n);
+                    max_n = max_n.max(n);
+                }
+                None => {}
+            }
+        }
+        for &n in &segments {
+            if indexes.contains(&n) {
+                continue;
+            }
+            if actives.contains(&n) {
+                // Compression was interrupted before the index: redo it from the source.
+                let _ = fs::remove_file(self.dir.join(seg_name(n)));
+            } else if let Ok(meta) = index_segment(&self.dir.join(seg_name(n))) {
+                crate::atomic_write_json(&self.dir.join(idx_name(n)), &meta)?;
+            } else {
+                quarantine(&self.dir.join(seg_name(n)));
+            }
+        }
+        for &n in &actives {
+            if indexes.contains(&n) && self.dir.join(seg_name(n)).exists() {
+                // The segment completed; only the final unlink was interrupted.
+                let _ = fs::remove_file(self.dir.join(active_name(n)));
+            } else {
+                self.finished.push(n);
+            }
+        }
+        sync_dir(&self.dir);
+        self.next_n = max_n + 1;
+        Ok(())
+    }
+
+    /// Append complete NDJSON lines (each ending in `\n`) to the active file.
+    pub(crate) fn append(&mut self, lines: &[u8], now_ms: u64) -> Result<(), FsError> {
+        if lines.is_empty() {
+            return Ok(());
+        }
+        if self.active.is_none() {
+            let n = self.next_n;
+            self.next_n += 1;
+            let file = OpenOptions::new()
+                .create_new(true)
+                .append(true)
+                .open(self.dir.join(active_name(n)))?;
+            self.active = Some(Active {
+                n,
+                file,
+                bytes: 0,
+                opened_ms: now_ms,
+            });
+        }
+        let active = self.active.as_mut().expect("active file");
+        active.file.write_all(lines)?;
+        active.bytes += lines.len() as u64;
+        Ok(())
+    }
+
+    #[must_use]
+    pub(crate) fn rotation_due(&self, now_ms: u64) -> bool {
+        self.active.as_ref().is_some_and(|a| {
+            a.bytes >= self.policy.segment_bytes
+                || now_ms.saturating_sub(a.opened_ms) >= self.policy.rotate_seconds * 1000
+        })
+    }
+
+    /// Close the active file (after `fsync`) and queue it for compression.
+    pub(crate) fn rotate(&mut self) -> Result<Option<u64>, FsError> {
+        let Some(active) = self.active.take() else {
+            return Ok(None);
+        };
+        active.file.sync_all()?;
+        drop(active.file);
+        self.finished.push(active.n);
+        Ok(Some(active.n))
+    }
+
+    #[must_use]
+    pub(crate) fn active_bytes(&self) -> u64 {
+        self.active.as_ref().map_or(0, |a| a.bytes)
+    }
+}
+
+/// Compress a finished `active-<n>` into a complete segment. Safe to run from a
+/// background thread of the owner process; only touches generation `n`.
+pub(crate) fn compress(dir: &Path, n: u64, zstd_level: i32) -> Result<bool, FsError> {
+    let active = dir.join(active_name(n));
+    let bytes = match read_complete_lines(&active) {
+        Ok(b) => b,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err.into()),
+    };
+    if bytes.is_empty() {
+        let _ = fs::remove_file(&active);
+        sync_dir(dir);
+        return Ok(false);
+    }
+    let mut meta = summarize(&bytes);
+    let seg = dir.join(seg_name(n));
+    let tmp = dir.join(format!("{}.tmp", seg_name(n)));
+    {
+        let out = File::create(&tmp)?;
+        let mut enc = zstd::stream::write::Encoder::new(out, zstd_level)?;
+        enc.include_checksum(true)?;
+        enc.write_all(&bytes)?;
+        let out = enc.finish()?;
+        out.sync_all()?;
+    }
+    // Verify the compressed copy before it replaces the source.
+    let mut check = Vec::with_capacity(bytes.len());
+    zstd::stream::read::Decoder::new(File::open(&tmp)?)?.read_to_end(&mut check)?;
+    if check != bytes {
+        let _ = fs::remove_file(&tmp);
+        return Err(FsError::Io(io::Error::other("compressed segment mismatch")));
+    }
+    fs::rename(&tmp, &seg)?;
+    meta.file = seg_name(n);
+    meta.compressed_bytes = seg.metadata()?.len();
+    // The index rename completes the segment.
+    crate::atomic_write_json(&dir.join(idx_name(n)), &meta)?;
+    fs::remove_file(&active)?;
+    sync_dir(dir);
+    Ok(true)
+}
+
+fn summarize(bytes: &[u8]) -> SegmentMeta {
+    let mut meta = SegmentMeta {
+        version: 2,
+        file: String::new(),
+        min_ts_ms: u64::MAX,
+        max_ts_ms: 0,
+        record_count: 0,
+        raw_bytes: bytes.len() as u64,
+        compressed_bytes: 0,
+        level_counts: BTreeMap::new(),
+        services: Vec::new(),
+    };
+    let mut services = BTreeSet::new();
+    for line in bytes.split(|&b| b == b'\n') {
+        if let Ok(rec) = serde_json::from_slice::<Record>(line) {
+            meta.min_ts_ms = meta.min_ts_ms.min(rec.ts_ms);
+            meta.max_ts_ms = meta.max_ts_ms.max(rec.ts_ms);
+            meta.record_count += 1;
+            *meta
+                .level_counts
+                .entry(rec.level.as_str().to_owned())
+                .or_insert(0) += 1;
+            services.insert(rec.service);
+        }
+    }
+    if meta.record_count == 0 {
+        meta.min_ts_ms = 0;
+    }
+    meta.services = services.into_iter().collect();
+    meta
+}
+
+fn index_segment(path: &Path) -> Result<SegmentMeta, FsError> {
+    let mut bytes = Vec::new();
+    zstd::stream::read::Decoder::new(File::open(path)?)?.read_to_end(&mut bytes)?;
+    let mut meta = summarize(&bytes);
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .clone_into(&mut meta.file);
+    meta.compressed_bytes = path.metadata()?.len();
+    Ok(meta)
+}
+
+/// journald style: a damaged file is renamed with a `~` suffix and never touched again.
+pub(crate) fn quarantine(path: &Path) {
+    let mut target = path.as_os_str().to_owned();
+    target.push("~");
+    let _ = fs::rename(path, PathBuf::from(target));
+}
+
+/// Delete the oldest segments past `retain_seconds` or while over `max_bytes`.
+/// Only complete segments (v2 and v1) are removed; active files are left alone.
+pub(crate) fn retain(dir: &Path, policy: &Policy, now_ms: u64) -> Result<(usize, usize), FsError> {
+    let listing = layout::list(dir)?;
+    let cutoff = now_ms.saturating_sub(policy.retain_seconds.saturating_mul(1000));
+    let mut by_age = 0;
+    let mut by_bytes = 0;
+    let mut remaining = Vec::new();
+    for (path, meta) in listing.segments {
+        if meta.max_ts_ms < cutoff {
+            remove_segment(&path);
+            by_age += 1;
+        } else {
+            remaining.push((path, meta));
+        }
+    }
+    let active_bytes: u64 = listing
+        .actives
+        .iter()
+        .filter_map(|p| p.metadata().ok())
+        .map(|m| m.len())
+        .sum();
+    let mut total: u64 = active_bytes
+        + remaining
+            .iter()
+            .map(|(_, m)| m.compressed_bytes)
+            .sum::<u64>();
+    for (path, meta) in &remaining {
+        if total <= policy.max_bytes {
+            break;
+        }
+        remove_segment(path);
+        total = total.saturating_sub(meta.compressed_bytes);
+        by_bytes += 1;
+    }
+    if by_age + by_bytes > 0 {
+        sync_dir(dir);
+    }
+    Ok((by_age, by_bytes))
+}
+
+fn remove_segment(payload: &Path) {
+    let Some(name) = payload.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    // Index first: once it is gone, readers no longer consider the segment.
+    let sidecar = if let Some(V2Name::Segment(n)) = parse_v2(name) {
+        payload.with_file_name(idx_name(n))
+    } else if let Some(stem) = name.strip_suffix(".jsonl.zst") {
+        payload.with_file_name(format!("{stem}.meta.json"))
+    } else {
+        return;
+    };
+    let _ = fs::remove_file(sidecar);
+    let _ = fs::remove_file(payload);
+}
+
+/// Synchronous owner API, used by the CLI and by simple embedders. Records are
+/// buffered in memory and appended in batches; `flush`, `rotate_now`, and drop
+/// write the buffer. For applications that must never block, use
+/// [`crate::AsyncLogWriter`].
+pub struct LogFsStore {
+    core: StreamCore,
+    buffer: Vec<u8>,
+    written_records: u64,
+    dropped_records: u64,
+    store_errors: u64,
+}
+
+const SYNC_BUFFER_BYTES: usize = 64 * 1024;
+
+impl LogFsStore {
+    /// Become the owner of `dir`. Fails with [`FsError::StreamBusy`] if another
+    /// process owns it.
+    pub fn open(dir: impl AsRef<Path>, policy: Option<Policy>) -> Result<Self, FsError> {
+        Ok(Self {
+            core: StreamCore::open(dir.as_ref(), policy)?,
+            buffer: Vec::new(),
+            written_records: 0,
+            dropped_records: 0,
+            store_errors: 0,
+        })
+    }
+
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        self.core.dir()
+    }
+
+    #[must_use]
+    pub fn policy(&self) -> &Policy {
+        self.core.policy()
+    }
+
+    pub fn write(&mut self, record: &Record) -> Result<(), FsError> {
+        serde_json::to_writer(&mut self.buffer, record)?;
+        self.buffer.push(b'\n');
+        self.written_records += 1;
+        if self.buffer.len() >= SYNC_BUFFER_BYTES {
+            self.flush_buffer(now_epoch_ms())?;
+        }
+        Ok(())
+    }
+
+    fn flush_buffer(&mut self, now_ms: u64) -> Result<(), FsError> {
+        let buf = std::mem::take(&mut self.buffer);
+        if let Err(err) = self.core.append(&buf, now_ms) {
+            self.store_errors += 1;
+            self.dropped_records += memchr_count(&buf);
+            return Err(err);
+        }
+        if self.core.rotation_due(now_ms) {
+            self.core.rotate()?;
+        }
+        Ok(())
+    }
+
+    /// Close the active file and compress every finished file now.
+    pub fn rotate_now(&mut self, now_ms: u64) -> Result<bool, FsError> {
+        self.flush_buffer(now_ms)?;
+        let rotated = self.core.rotate()?.is_some();
+        self.compress_finished()?;
+        Ok(rotated)
+    }
+
+    fn compress_finished(&mut self) -> Result<(), FsError> {
+        let level = self.core.policy().zstd_level;
+        for n in std::mem::take(&mut self.core.finished) {
+            if let Err(err) = compress(self.core.dir(), n, level) {
+                self.store_errors += 1;
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn maintain_report(
+        &mut self,
+        now_ms: u64,
+        force_rotate: bool,
+    ) -> Result<MaintainReport, FsError> {
+        self.flush_buffer(now_ms)?;
+        let rotated = if force_rotate || self.core.rotation_due(now_ms) {
+            self.core.rotate()?.is_some()
+        } else {
+            false
+        };
+        self.compress_finished()?;
+        let (pruned_by_age, pruned_by_bytes) = retain(self.core.dir(), self.core.policy(), now_ms)?;
+        Ok(MaintainReport {
+            rotated,
+            pruned_by_age,
+            pruned_by_bytes,
+            owner_busy: false,
+            health: self.health()?,
+        })
+    }
+
+    #[must_use]
+    pub fn active_bytes(&self) -> u64 {
+        self.core.active_bytes()
+    }
+}
+
+impl Drop for LogFsStore {
+    fn drop(&mut self) {
+        let _ = self.flush_buffer(now_epoch_ms());
+    }
+}
+
+impl LocalSink for LogFsStore {
+    type Error = FsError;
+    fn write_record(&mut self, record: &Record) -> Result<(), Self::Error> {
+        self.write(record)
+    }
+    fn flush(&mut self) -> Result<(), Self::Error> {
+        self.flush_buffer(now_epoch_ms())
+    }
+    fn maintain(&mut self, now_ms: u64) -> Result<(), Self::Error> {
+        self.maintain_report(now_ms, false).map(|_| ())
+    }
+    fn health(&self) -> Result<SinkHealth, Self::Error> {
+        let mut h = crate::dir_health(self.core.dir())?;
+        h.written_records = self.written_records;
+        h.dropped_records = self.dropped_records;
+        h.store_errors = self.store_errors;
+        Ok(h)
+    }
+}
+
+fn memchr_count(buf: &[u8]) -> u64 {
+    buf.split(|&b| b == b'\n').skip(1).count() as u64
+}
+
+/// Count complete NDJSON lines in a reader (used by tests and stats).
+#[allow(dead_code)]
+pub(crate) fn count_lines<R: Read>(r: R) -> usize {
+    BufReader::new(r).lines().map_while(Result::ok).count()
+}
+
+#[cfg(test)]
+pub(crate) fn tests_summarize(raw: &[u8], seg: &Path) -> SegmentMeta {
+    let mut meta = summarize(raw);
+    meta.file = seg
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_owned();
+    meta.compressed_bytes = seg.metadata().map_or(0, |m| m.len());
+    meta
+}
