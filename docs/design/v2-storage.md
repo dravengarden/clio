@@ -1,6 +1,7 @@
 # Clio v2 storage: single-owner streams
 
-Status: **Draft, revision 4** (after storage review rounds 1–2). Part of the
+Status: **Draft, revision 5** (after storage review rounds 1–2 and release
+review cross-findings). Part of the
 [v2 design](v2-overview.md).
 
 Revision 2 introduced the CRC manifest and atomic frames. Revision 4 adds the
@@ -41,6 +42,7 @@ NDJSON or OTLP/JSON); `clio maintain` when no other owner is alive.
       owner.lock                  # stable inode; never replaced or deleted
       CURRENT                     # names the live manifest
       MANIFEST-<m>                # CRC-framed snapshot + edit log
+      PUBLISHED                   # last durable edit sequence readers may use
       active-<n>.jsonl            # current generation
       sealed-<n>.jsonl            # sealed, awaiting compression
       seg-<n>.jsonl.zst           # compressed payload
@@ -50,13 +52,17 @@ NDJSON or OTLP/JSON); `clio maintain` when no other owner is alive.
 - `<stream>` matches `^[a-z0-9][a-z0-9._-]{0,63}$`; `<n>`, `<m>` are 20-digit
   zero-padded `u64`.
 - **Owner temporaries** have exactly these names: `seg-<n>.jsonl.zst.tmp`,
-  `seg-<n>.meta.json.tmp`, `MANIFEST-<m>.tmp`, `CURRENT.tmp`. They are only
+  `seg-<n>.meta.json.tmp`, `MANIFEST-<m>.tmp`, `CURRENT.tmp`,
+  `PUBLISHED.tmp`. They are only
   ever **created** with `O_CREAT|O_EXCL`; an existing temporary is never
   opened, only removed with `unlinkat` (which cannot modify another file's
   contents). Unknown entries are preserved.
-- **Pinned directories.** The store is opened with
-  `openat2(RESOLVE_NO_SYMLINKS|RESOLVE_NO_MAGICLINKS)` (Linux ≥ 5.6) or
-  `O_NOFOLLOW_ANY` (macOS ≥ 11). The store's parent must be owned by the uid
+- **Pinned directories.** The store path is resolved by a **component walk**:
+  starting from `/`, each component is opened with
+  `openat(dirfd, name, O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC)`, so no component can
+  be a symlink, on every supported kernel (readers and owners alike). The
+  stream directory must be on the same device as the store (`st_dev` equal;
+  no mount crossing). The store's parent must be owned by the uid
   or root and not writable by group/others, the store and stream must be
   owned by the uid with mode `0700`. The owner records the store and stream
   `(st_dev, st_ino)` in the manifest at creation and, on every frontier tick,
@@ -77,13 +83,14 @@ NDJSON or OTLP/JSON); `clio maintain` when no other owner is alive.
 
 ### 2.1 Platform requirements
 
-Writing requires Linux ≥ 5.6 or macOS ≥ 11 and an allowlisted filesystem:
+Writing requires Linux ≥ 4.19 or macOS ≥ 11 and an allowlisted filesystem:
 ext4, xfs, btrfs, zfs, f2fs, apfs; `tmpfs` with **volatile** persistence.
 Other filesystems (NFS, SMB/CIFS, FUSE, 9P, CephFS, …) cannot be owned; there
-is no override. The owner probes the primitives (`openat2`/`O_NOFOLLOW_ANY`,
-no-replace rename, `flock`, directory `fsync`) through the pinned **store**
-descriptor before creating, locking, or recovering any stream. Reads work
-everywhere.
+is no override. The owner probes the primitives (no-replace rename, `flock`,
+directory `fsync`) and the filesystem type through the pinned **stream**
+descriptor (after checking it does not cross a mount) — or the store
+descriptor when the stream does not exist yet — before creating, locking, or
+recovering it. Reads work on any POSIX kernel (component walk, `openat`).
 
 ## 3. Ownership and the manifest
 
@@ -108,6 +115,17 @@ everywhere.
 - **One manifest writer** under the owner's state mutex appends each edit and
   `fdatasync`s it **before** the change is acted on or acknowledged. The
   in-memory state is the only source of new edits.
+- **Publication pointer.** After an edit (or batch of edits) is synced, the
+  owner writes `PUBLISHED.tmp` (`{"manifest":"MANIFEST-<m>","seq":<k>}`) and
+  renames it over `PUBLISHED`. Readers use manifest edits only up to the
+  sequence named by `PUBLISHED`, so an edit that is appended but not yet
+  synced — or whose sync then fails — is never used by a reader. `PUBLISHED`
+  itself need not be durable: it is renamed only after the edits it names
+  are synced, so whatever version survives a crash names durable edits.
+  Recovery rewrites it as its first action after loading the manifest. If it
+  is missing (a stream that never published), readers see an empty stream
+  with coverage `unverified`. If the manifest it names was removed by
+  compaction, readers re-read `PUBLISHED`.
 - **Stream identity** is the first edit of the first manifest and every
   snapshot: `stream{signal, created_at, store_dev, store_ino, stream_dev,
   stream_ino}` and, for metric emitter streams, `emitter{emitter_id,
@@ -123,11 +141,20 @@ everywhere.
   every `MANIFEST-*` present; create `MANIFEST-<m'>.tmp` exclusively, write a
   snapshot, `fdatasync`, no-replace rename to `MANIFEST-<m'>`, `fsync` the
   directory; create `CURRENT.tmp`, `fdatasync`, `renameat` over `CURRENT`,
-  `fsync` the directory; unlink the old manifest. On open, the owner first
+  `fsync` the directory; update `PUBLISHED` to the new manifest's snapshot
+  sequence; unlink the old manifest. On open, the owner first
   unlinks every `MANIFEST-*` and temporary other than the one `CURRENT`
   names, so an interrupted compaction never blocks the next one.
-- **Control space** `C` = `2 × 4 MiB + 64 KiB` is permanently reserved in the
-  budget (section 7.2). A failed manifest write (including `ENOSPC`) is fatal.
+- **Bounded snapshot.** Snapshot content is bounded by construction: at most
+  4 096 producers (9.3), receipts for at most `horizon / interval` intervals
+  (emitter streams), at most 1 024 retained generations' summaries (older
+  generations are force-compacted by sealing larger ones), and loss
+  tombstones (6.2). The owner computes the maximal encoded snapshot size
+  `S_max` from these limits at open; compaction triggers at `max(4 MiB,
+  2·S_max)` and the control space `C = 2 × that threshold + 64 KiB` is
+  permanently reserved in the budget (section 7.2). Admission refuses a new
+  producer or receipt that would exceed its bound. A failed manifest write
+  (including `ENOSPC`) is fatal.
 
 ### 3.3 Generation states and edits
 
@@ -232,7 +259,11 @@ On the compressor thread, one `sealed` generation at a time:
 1. Checked-open `sealed-<n>.jsonl`; verify `[0, valid_len)` against
    `seal.blake3`. Mismatch ⇒ `quarantine{n, "sealed_hash_mismatch"}` with the
    seal's receive range and the last frontier's effective bounds.
-2. Create `seg-<n>.jsonl.zst.tmp` exclusively, compress, `fdatasync`;
+2. If final `seg-<n>.*` files exist from an interrupted attempt (no `commit`
+   edit), the sealed source was verified in step 1, so they are derived and
+   uncommitted: `unlinkat` them and `fsync` the directory. (If step 1 failed,
+   the generation is already quarantined and nothing is unlinked.)
+   Create `seg-<n>.jsonl.zst.tmp` exclusively, compress, `fdatasync`;
    decompress it and verify its BLAKE3 equals `seal.blake3`; build the sidecar
    from the decoded bytes. Mismatch ⇒ unlink the temporary, retry once, then
    stop compressing this generation (`compression_failed`; the sealed file
@@ -253,9 +284,14 @@ Nothing deletes a committed payload except retention.
 - `quarantine{…}` is recorded before anything else happens to the
   generation; files keep their names. Quarantined data is excluded from
   queries and makes every query whose window may overlap its bounds
-  `partial` (`lost_generation`); unknown bounds overlap every window. This
-  persists until the operator records `ack_loss{n}` with
-  `clio loss ack <stream> <n>` — there is no automatic expiry.
+  `partial` (`lost_generation`); unknown bounds overlap every window.
+- `clio loss ack <stream> <n>` records `ack_loss{n}`, which only allows
+  retention to remove the files. The **loss tombstone** (generation,
+  receive bounds, effective bounds or `unknown`) stays in the manifest and in
+  every snapshot until both `retain` and the longest emitter horizon reading
+  the stream have passed beyond its receive bound; until then it keeps making
+  overlapping queries `partial` and disqualifies overlapping emission scans.
+  There is no other expiry.
 - `clio salvage <stream> <n> --to <new-stream>` is **read-only** on the
   source: it extracts parseable committed frames into a new stream through the
   ingest path (new producer id, new frames) and never republishes data in the
@@ -359,33 +395,50 @@ framing, non-retryable) and the child exits.
 
 ### 9.3 Replies and sequencing
 
+**Producer ids are issued by the owner.** A client that wants
+`at_least_once` delivery sends `{"hello":{"mode":"at_least_once"}}` and
+receives `{"producer":"<id>","epoch":<owner-start counter>}` with a random
+128-bit id; `best_effort` clients send batches without a producer and are
+never sequenced. A batch naming an id the owner did not issue, or one that
+expired from the table, is nacked `unknown_producer` / `replay_expired`
+(non-retryable), so a new client can never be confused with an expired one.
+
 Per batch, exactly one of these reply sequences:
 
 | Case | Replies |
 |---|---|
 | new batch, written | `accepted` → `durable` (or `failed` if the owner stops before the frontier covers it — outcome unknown, resolve by replay) |
 | new batch, rejected before writing | `nack{reason, retryable}` |
-| replay of a batch whose frame is covered by a frontier | `duplicate{durable:true}` (terminal) |
+| replay of a batch covered by a frontier | `duplicate{durable:true}` (terminal) |
 | replay of a batch written but not yet covered | `duplicate{durable:false}` → `durable` when the frontier covers it |
 
-- **Gap-free:** per producer the owner accepts only `seq = last + 1`, where
-  `last` is the highest `seq` whose frame is written (covered or not); a
-  larger `seq` is nacked `sequence_gap` (retryable) and the client resends
-  from its oldest unresolved batch; a smaller `seq` is a replay.
+- **Gap-free** for sequenced producers: the owner accepts only
+  `seq = last + 1`, where `last` is the highest `seq` written or explicitly
+  abandoned; a larger `seq` is nacked `sequence_gap` (retryable) and the
+  client resends from its oldest unresolved batch; a smaller `seq` is a
+  replay.
+- **Abandonment.** When a sequenced client gives up on batches (retry
+  deadline, non-retryable nack, or a batch it no longer holds after a crash
+  of the child), it sends `{"abandon":{"producer":id,"through":k}}`; the
+  owner records `producer_abandon{id, through: k}` (only for seqs not
+  written) and accepts `k + 1` next. Abandoned seqs are reported as lost by
+  the client. Tests cover commits after each failure path.
 - The durable producer table is part of each `frontier` edit, so a persisted
-  `seq` always refers to data inside a synced prefix. It retains every
-  producer active within `replay_horizon` (default 24 h); a replay from a
-  producer older than the horizon is nacked `replay_expired`
-  (non-retryable) rather than risk a duplicate.
+  `seq` always refers to data inside a synced prefix. It retains up to 4 096
+  producers active within `replay_horizon` (default 24 h); admission of a new
+  producer beyond that bound evicts the least recently active one, whose
+  later replays are nacked `replay_expired`.
 
 ### 9.4 Client delivery modes
 
-- `best_effort` (default): release a batch at `accepted`; later `failed` or a
-  child crash before the frontier loses it (counted). No duplicates.
-- `at_least_once`: retain until `durable`/`duplicate{durable:true}`; on child
-  exit or `failed`, start a new child and resend retained batches in order
-  with the same `producer`/`seq`; retryable nacks back off until
-  `retry_deadline` (default 30 s). Within `replay_horizon` this never
+- `best_effort` (default): unsequenced; release a batch at `accepted`; a later
+  `failed` or a child crash before the frontier loses it (counted). No
+  duplicates, and a loss never blocks later batches.
+- `at_least_once`: sequenced; retain until `durable` /
+  `duplicate{durable:true}`; on child exit or `failed`, start a new child,
+  present the same producer id, and resend retained batches in order;
+  retryable nacks back off until `retry_deadline` (default 30 s), after
+  which the client abandons them (9.3). Within `replay_horizon` this never
   duplicates.
 - The retained queue (default 32 MiB) is never smaller than
   `max_frame_bytes`; a batch larger than the queue capacity is rejected
@@ -396,8 +449,8 @@ Per batch, exactly one of these reply sequences:
 
 ## 10. Reading
 
-1. Load the manifest from `CURRENT` (tail rule: a torn last record is
-   ignored; a bad CRC ⇒ `failed`).
+1. Read `PUBLISHED`, then the manifest it names, using edits only up to its
+   sequence (a bad CRC within that range ⇒ `failed`).
 2. Choose per generation: committed segment (after `commit`) > sealed file
    over `[0, valid_len)` > active file over `[0, last frontier end)`.
    Quarantined and pruned generations are not read. Bytes beyond a frontier
@@ -422,8 +475,12 @@ Per batch, exactly one of these reply sequences:
 v2 does not migrate v1 stores. Cutover: stop the v1 writer and maintenance
 (release doc §2.1), write to a new v2 stream, and configure the old directory
 as a `log_fs_legacy` source combined with the new stream in one composite
-fan-out source, so windows spanning the cutover return both sides; delete the
-old directory after its data expires. A test covers a window with one record
+fan-out source, so windows spanning the cutover return both sides. The old
+directory may be deleted only after its data has expired **and**
+`clio legacy check <dir>` reports no unresolved `.rotating-*`, unpaired, or
+unreadable entries; such entries must first be extracted
+(`clio legacy export`), archived, or explicitly acknowledged as lost
+(`clio legacy ack-loss`). A test covers a window with one record
 on each side.
 
 The legacy reader uses checked opens, derives payload names from validated

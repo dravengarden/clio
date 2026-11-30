@@ -1,6 +1,6 @@
 # Clio v2 SDKs, packaging, repository standard, and release
 
-Status: **Draft, revision 5** (after release review rounds 1–4). Part of the
+Status: **Draft, revision 6** (after release review rounds 1–5). Part of the
 [v2 design](v2-overview.md). The pipeline reuses the heimdall repository's
 scheme, with the additions marked below.
 
@@ -48,9 +48,10 @@ A console-script launcher execs the packaged binary. Acceptance installs
 environments and runs `clio --version` from the installed path, then an
 ingest → seal → reopen → query cycle in the oldest supported environment of
 each target. Wheel compatibility (glibc/musl tags) is not the write-support
-floor: **writing** stores requires Linux ≥ 5.6 or macOS ≥ 11 on an
-allowlisted filesystem (storage §2.1); reading works anywhere the wheel
-installs. Both floors are published, and every owner probes on open and
+floor: **writing** stores requires Linux ≥ 4.19 or macOS ≥ 11 on an
+allowlisted filesystem (storage §2.1); **reading** uses only `openat`
+component walks and works on any supported POSIX kernel (tested separately on
+the oldest manylinux target). Both floors are published, and every owner probes on open and
 refuses with `unsupported_platform` instead of failing later.
 
 ## 2. SDK surface
@@ -66,23 +67,34 @@ All languages unless noted:
   `episode_key`, `source`, `machine`, `title`, `body`, `labels`, `attrs`,
   `actions`, `target_url`, and `evidence_ref` (all members). Values under a
   key matching `token|secret|password|passwd|api_?key|authorization` at any
-  depth are replaced; every string passes `redact_str`, which is
-  deterministic, so a redacted `id` stays a stable idempotency key. The
-  sanitized event is the only input to serialization, the idempotency
-  header, and local projection. Traversal is bounded (depth ≤ 16, ≤ 4 096
-  nodes, cycles rejected where the language allows them); exceeding a bound
-  fails with `event_too_complex`. After sanitization the event is
+  depth are replaced; every string passes `redact_str`. **Identifiers are
+  never redacted**: if `id` or `episode_key` would be changed by redaction,
+  the event is rejected (`unsafe_identifier`), so two events can never
+  collapse onto one idempotency key. The sanitized event is the only input to
+  serialization, the idempotency header, and local projection. Input is
+  bounded **before** any processing: depth ≤ 16, ≤ 4 096 nodes, each string
+  ≤ 64 KiB and all strings together ≤ 256 KiB (cycles rejected where the
+  language allows them); exceeding a bound fails with `event_too_large`
+  without copying or parsing the excess. After sanitization the event is
   **re-validated**: an optional field (for example an evidence `locator`)
   that no longer fits its limit is dropped; a required field that cannot be
   kept valid fails with `sanitization_invalidated`.
+- **Lossless outbound encoding.** Every transport and the size guard use a
+  JSON encoder that writes lossless integers as JSON number literals (the TS
+  SDK's own encoder, never `JSON.stringify` on `bigint`; decimal-backed
+  integers in Rust/Go are written as numbers, not strings). Fixtures above
+  `u64` round-trip through the actual serialized event bytes.
   **Every outbound URL** (`target_url`, `actions[].url`, URLs inside
-  `evidence_ref` and attributes) passes one shared URL policy: userinfo and
-  fragment are removed; **every query pair is removed** unless its name is
-  on `url_query_allowlist` (default empty), including bare components; path
-  segments of ≥ 20 characters drawn only from `[A-Za-z0-9+/=_.-]` that
-  contain both letters and digits are replaced with `[REDACTED]`. Shared
-  tests check each transport's final serialized bytes with credentials in
-  userinfo, query names and values, path segments, and fragments.
+  `evidence_ref` and attributes) is parsed with the WHATWG URL algorithm and
+  reduced to **scheme and host** by default: userinfo, path, query, and
+  fragment are removed. A path is kept only if it matches a configured public
+  template in `url_path_templates` (e.g. `/runs/{int}`), and a query pair
+  only if its name is on `url_query_allowlist` **and** does not match the
+  secret-key pattern (denial wins). An unparsable value in a URL field drops
+  the field. URLs embedded in free text are found by `redact_str` and
+  reduced the same way. Shared tests check each transport's final serialized
+  bytes with credentials in userinfo, short and long path segments, query
+  names and values, fragments, and embedded text.
 - Event transports: HTTP (all), Unix socket (Rust/Go/Python), Service Binding
   (TS). Every network transport requires an explicit endpoint; the current TS
   default pointing at an internal URL is removed. The Service Binding
@@ -228,17 +240,26 @@ protected by hardware-key 2FA.
   `C` and lists every artifact with **typed digests**: `sha256` for files
   (crate, wheel, archive, npm tarball), `sri_sha512` for npm `integrity`,
   `go_h1` and `go_mod_h1` for the Go module (from the canonical module zip of
-  `golang.org/x/mod/zip.CreateFromVCS` at `C` and from `go.mod`), and
-  `member_sha256` for the `clio` binary inside each native artifact.
+  `golang.org/x/mod/zip.CreateFromVCS` at `C` and from `go.mod`), a single
+  accepted `binary_sha256` **per target triple**, and for each native
+  artifact the member path that must contain exactly that binary. Native
+  acceptance also hashes the binary actually executed by each installed
+  launcher.
+- **Approval.** The record is added by a pull request whose description
+  states `C` and its tree hash; `M` is the **merge commit of that reviewed
+  pull request** on `main` (first-parent), and the record repeats `C`'s tree
+  hash, so the build tree itself is what was approved. The release script
+  verifies both via the API.
 - **Tags.** The release script, run by the owner, creates annotated tags
   `vX.Y.Z` and `go/vX.Y.Z` at `C`, both carrying the same `C`, `M`, and the
-  SHA-256 of the record and matrix at `M`. It refuses unless `C` and `M` are
-  ancestors of `main`, the record names `C`, and the record's file set equals
-  the matrix. One ruleset restricts creation of `v*` and `go/v*` to the
+  SHA-256 of the record and matrix at `M`. It refuses unless the approval
+  checks pass, the record names `C`, and the record's file set equals the
+  matrix. One ruleset restricts creation of `v*` and `go/v*` to the
   owner; a second ruleset, with no bypass actors, forbids updates and
   deletions of both patterns.
-- Every publish job reads `C` and `M` from the tag, requires both tags to
-  carry identical values, loads record and matrix **at `M`** and checks their
+- Every publish job reads `C` and `M` from the tag, requires both tags'
+  **peeled targets** to equal `C` and their messages to carry identical
+  values, loads record and matrix **at `M`** and checks their
   hashes against the tag message.
 
 ### 6.2 Steps
@@ -252,21 +273,26 @@ protected by hardware-key 2FA.
 3. **Builders** at commit `C`. Linux artifacts in pinned Nix environments
    (x86_64 native; aarch64 via the Nix cross toolchain); the macOS artifact on
    the release Mac over SSH from `git archive C`. Every binary passes a
-   launch-and-ingest smoke test on a matching host (Linux ≥ 5.6, macOS ≥ 11,
+   launch-and-ingest smoke test on a matching host (Linux ≥ 4.19, macOS ≥ 11,
    allowlisted filesystem), and `clio version --json` must report the
    expected version and target triple.
 4. **Local verification** (authoritative): all gates, every artifact
    installed by its acceptance test, hygiene checks, packaging determinism
    (Cargo, npm, Python SDK packaged twice and compared).
-5. **Cargo staging.** `cargo package --workspace --locked` at a clean
-   checkout of `C` with the pinned toolchain, against the local overlay of
-   unpublished workspace crates; packaged crates are built and tested from an
-   extracted copy.
+5. **Cargo staging.** Every internal dependency declares `path` **and** an
+   exact lockstep `version = "=X.Y.Z"` (checked by CI). `cargo package
+   --workspace --locked` at a clean checkout of `C` with the pinned
+   toolchain packages against the local overlay of unpublished workspace
+   crates; the extracted packages are built and tested outside the checkout,
+   and their normalized manifests must resolve internal crates by version
+   only.
 6. **Release record** committed to `main` (6.1); **tags** created (6.1).
 7. **GitHub Release**: the release script uploads artifacts and sidecars to a
-   draft, then publishes it; GitHub immutable releases are enabled. The
-   completion gate (step 11) re-verifies **every** asset of the published,
-   immutable release against the record.
+   draft, **downloads and verifies every draft asset's bytes and the exact
+   asset set** against the record and matrix, and only then publishes it
+   (GitHub immutable releases enabled). Each publish job first re-verifies
+   the complete immutable asset set **before** requesting any registry
+   credential.
 8. **Publish workflows** `publish-cargo.yml`, `publish-npm.yml`,
    `publish-pypi.yml`, and `verify-go.yml` (OIDC where applicable;
    environment `release` with required reviewers; one concurrency group per
@@ -282,11 +308,11 @@ protected by hardware-key 2FA.
      nothing is repackaged.
    - **npm:** `clio-core` and the launcher are rebuilt and compared with the
      record; each platform tarball must contain the recorded
-     `member_sha256`. Pinned OIDC-capable npm; platform packages first; all
+     target `binary_sha256`. Pinned OIDC-capable npm; platform packages first; all
      with `--provenance`, matching `repository` metadata, and dist-tag
      `next`.
    - **PyPI:** `clio-sdk` is rebuilt with `SOURCE_DATE_EPOCH` and compared;
-     each `clio-cli` wheel must contain the recorded `member_sha256`;
+     each `clio-cli` wheel must contain the recorded target `binary_sha256`;
      `uv publish --trusted-publishing always`.
    - **Go:** with an empty module cache and `GOPROXY=https://proxy.golang.org`
      (no `direct` fallback), `go mod download -json
@@ -308,10 +334,14 @@ protected by hardware-key 2FA.
     successful attempt of a workflow supersedes its earlier failed attempts.
 11. **Completion gate** `release-complete.yml` (environment `release`, global
     concurrency group `release-complete` so promotions are serialized):
-    - for each of the four required workflows, the latest attempt of its run
-      triggered by **this release ID** must exist and have
-      `conclusion: success`; a missing, pending, or failed required run fails
-      the gate;
+    - each of the four required workflows ends with
+      `actions/attest` producing a **result attestation** whose predicate
+      names the release ID, both tag object ids, `C`, `M`, the record digest,
+      its run id and attempt, and `status: success`. The gate requires one
+      verified attestation per workflow identity (signer claims: this
+      repository, that workflow file, the tag ref); a missing, failed, or
+      foreign attestation fails the gate. A later successful attempt
+      supersedes earlier ones;
     - every asset of the published immutable GitHub Release and every
       registry's file set are re-verified against the record (steps 7, 9);
     - exact-version smoke tests from empty directories on every supported
@@ -323,10 +353,11 @@ protected by hardware-key 2FA.
       concurrency lock it re-reads `latest`; it sets `latest` to the verified
       `package@X.Y.Z` (not to whatever `next` points at) only if `latest` is
       missing or semver-lower; it is idempotent for partial promotions;
-    - finally it creates a GitHub check run `clio-release-verified` on `C`
-      whose output names the release ID, both tag objects, and `M`. The Pages
-      workflow advances the website's current release only when that check
-      run exists for the release; release notes merely display the result.
+    - finally it publishes a **completion attestation** (same mechanism,
+      signer `release-complete.yml`) naming the release ID, tag objects, and
+      `M`. The Pages workflow advances the website's current release only
+      after verifying that attestation's signer and subject; release notes
+      merely display the result.
 
 ### 6.3 First publication
 
