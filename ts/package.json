@@ -33,7 +33,7 @@
     "url": "https://github.com/dravengarden/clio/issues"
   },
   "devDependencies": {
-    "@types/node": "^22.20.7"
+    "@types/node": "^26.6.11"
   },
   "files": [
     "dist",
