@@ -228,6 +228,9 @@ interval **replaces** it.
   output-affecting limit. The output stream (`metrics.<emitter_id>`) stores
   the identity in its `stream` row; reopening with a different identity is
   refused (`stream_identity_mismatch`). `I ≥ 10 s`.
+- **Resources of points** are stored content-addressed (`metric_resources`,
+  keyed by the hash of the canonical definition), so they live exactly as
+  long as the points that reference them.
 - **Replace, never append.** Computing interval `k` writes, in **one**
   transaction, `DELETE FROM metric_points WHERE emitter=? AND
   interval_id=k`, the new points, and the `metric_intervals` row
@@ -244,8 +247,11 @@ interval **replaces** it.
   retained. A record that arrives later than that window is not reflected —
   the documented limitation.
 - **Bounds:** ≤ `max_interval_points` (default 100 000) points and ≤ 64 MiB of
-  accumulator memory per interval; exceeding either records the interval as
-  `failed` (with reason) instead of writing points.
+  accumulator memory per interval. A computation that exceeds a bound or
+  overflows writes **no** points: if the interval had no previous set it is
+  recorded `failed`; if it had one, the old points are kept and the row
+  becomes `stale` with `last_error`. Readers report `stale` intervals as
+  non-complete.
 - **Validation on write:** within an interval, series keys are unique; a
   histogram's `count` equals `zero_count` plus all bucket counts; `sum`/`min`
   /`max` are consistent with emptiness; values are int64 or finite doubles of
@@ -272,6 +278,11 @@ Series identity = (`emitter`, `name`, `unit`, `type`, `temporality`,
 - **Within one emitter:** intervals never overlap; `sum` and
   `exp_histogram` add across intervals; `gauge` returns `last` by default, or
   `min`/`max`/`avg` (ties broken by larger `interval_id`).
+- **Same emitter in several sources** (for example a live stream and its
+  export): rows with the same emitter identity (`stream_uuid`, `emitter_id`)
+  and `interval_id` are deduplicated before merging — the one with the latest
+  `computed_at` wins — and the count is reported, so an interval is never
+  added twice.
 - **Across emitters:** never added by default, because two emitters may have
   aggregated the same observations. `clio metrics --combine-emitters a,b`
   adds them only when the caller asserts disjointness, and only over windows

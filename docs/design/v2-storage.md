@@ -1,6 +1,7 @@
 # Clio v2 storage: SQLite metadata and hot frames, zstd cold segments
 
-Status: **Draft, revision 7** (SQLite design with reduced guarantees). Part
+Status: **Draft, revision 8** (SQLite design with reduced guarantees; storage
+review round 2 addressed). Part
 of the [v2 design](v2-overview.md).
 
 ## 0. Guarantees (and non-guarantees)
@@ -49,6 +50,8 @@ other owner is alive.
 ```text
 <root>/…/<store>/<stream>/
   owner.lock                       # stable inode; never replaced or deleted
+  readers.lock                     # shared by readers, exclusive for retire/export
+  CORRUPT                          # present only after detected corruption
   stream.db  stream.db-wal  stream.db-shm
   seg-<n>-<token>.jsonl.zst        # immutable cold segment
   seg-<n>-<token>.jsonl.zst.tmp    # segment being written
@@ -61,8 +64,11 @@ other owner is alive.
   the token, and the name is always derived, never taken from data.
 - **Trusted path (StrictModes).** Every directory from `/` to the stream must
   be owned by root or the store uid and not writable by group/others; the
-  store and stream are `0700`. The path is resolved by a component walk with
-  `openat(…, O_DIRECTORY|O_NOFOLLOW)`. Because no other user can modify any
+  store and stream are `0700`; **no directory on the path may carry an ACL
+  that grants write or delete rights to another principal** (POSIX ACLs on
+  Linux via `system.posix_acl_access`; extended ACLs on macOS via
+  `acl_get_link_np`) — any such ACL fails the check. The path is resolved by
+  a component walk with `openat(…, O_DIRECTORY|O_NOFOLLOW)`. Because no other user can modify any
   ancestor, absolute-path opens by SQLite cannot be redirected. The owner
   repeats the check on a timer (default 60 s) and stops on change.
 - **Checked files.** Before SQLite opens the database, the owner and readers
@@ -71,13 +77,20 @@ other owner is alive.
   by the uid, mode `0600`, `st_nlink == 1`; the same checks apply to every
   segment opened (`O_NOFOLLOW|O_NONBLOCK`). The lock is taken on the inode just
   checked, and after SQLite opens the database the owner compares its inode
-  with the checked one.
+  with the checked one. **Every one of these files must be on the stream
+  directory's mount**: same `st_dev` and same mount id (`statx` `STATX_MNT_ID`
+  on Linux; `statfs` `f_mntonname`/`f_fsid` on macOS), so a bind-mounted
+  database or WAL from another filesystem is refused and persistence is
+  determined by the files SQLite actually uses.
 - Temporaries are created only with `O_EXCL` and removed with `unlinkat`;
   final names are installed with no-replace renames relative to the stream
   descriptor (`renameat2(RENAME_NOREPLACE)` / `renameatx_np(RENAME_EXCL)`).
-- **Creation.** Creating a stream creates the directory, `owner.lock`, and the
-  database, then `fsync`s the stream directory **and each parent whose entry
-  was created**, before the first commit is reported.
+- **Creation.** Creating a stream creates the directory, `owner.lock`,
+  `readers.lock`, and the database, then `fsync`s the stream directory **and
+  each parent whose entry was created**, and only then sets
+  `stream.created_complete = 1`. An owner opening a stream whose flag is 0
+  (interrupted creation) repeats the directory `fsync`s up to the store and
+  sets the flag before reporting any commit.
 
 ### 2.1 Platforms
 
@@ -87,8 +100,13 @@ other owner is alive.
   directory itself.
 - **Reading a live stream** uses SQLite WAL shared memory and locks, so
   readers must run on the same host as the owner, as the store uid, on an
-  allowlisted local filesystem. Other access (remote mounts, other hosts) uses
-  `clio stream export`, which produces a checkpointed, closed copy.
+  allowlisted local filesystem; they hold `readers.lock` shared during each
+  read transaction. Other access (remote mounts, other hosts) uses
+  `clio stream export`, which requires `owner.lock` (it is offline: the owner
+  is stopped, or `clio maintain` holds the lock), takes `readers.lock`
+  exclusively, copies the database with the SQLite backup API and every
+  referenced segment, verifies the copy, and writes it as a new closed stream
+  with the same `stream_uuid` marked `exported`.
 - **Fork.** After `fork` without `exec`, a child must not use SQLite or the
   embedded writer at all (inherited SQLite mutexes may be held by vanished
   threads); after-fork handlers poison the writer and close its descriptors
@@ -103,28 +121,36 @@ other owner is alive.
 `checkpoint_fullfsync=ON` (verified with `PRAGMA` reads on every writing
 connection). Automatic checkpoints are disabled (`wal_autocheckpoint=0`);
 the owner runs checkpoints explicitly and checks their results (3.3).
-SQLite is the pinned bundled amalgamation.
+`temp_store=MEMORY` with a bounded `cache_size` and
+`sqlite3_hard_heap_limit64`, so SQLite never writes temporary files outside
+the stream directory; queries that would need more memory fail with
+`query_too_large`. SQLite is the pinned amalgamation.
 
 ### 3.2 Schema (essentials)
 
 ```sql
-stream(singleton, stream_uuid, signal, created_at, schema_version,
-       store_dev, store_ino, stream_dev, stream_ino, emitter_json NULL)
+stream(singleton, stream_uuid, signal, created_at, created_complete,
+       schema_version, store_dev, store_ino, stream_dev, stream_ino,
+       emitter_json NULL)
 generations(n PRIMARY KEY,
        state CHECK(state IN ('open','sealed','committed','quarantined','pruned')),
        opened_at, sealed_at, records, raw_bytes,
        received_min, received_max, eff_min, eff_max,          -- ordered u64 (3.4)
        segment_token NULL, segment_len NULL, segment_blake3 NULL,
        raw_blake3 NULL, index_json NULL,
+       hot_chain BLOB,    -- running digest over definitions and frames, in order
        meta_blake3 NULL)  -- digest of (ranges, counts, index_json, definitions)
 definitions(n, id, def_json, PRIMARY KEY(n, id))
 frames(n, frame_no, records, raw_bytes, received_min, received_max,
        eff_min, eff_max, body BLOB /* zstd-1 NDJSON */, body_blake3,
        PRIMARY KEY(n, frame_no))
 metric_intervals(emitter, interval_id, computed_at, coverage, points,
-       PRIMARY KEY(emitter, interval_id))
-metric_points(emitter, interval_id, series_key, point_json,
+       status, last_error NULL, PRIMARY KEY(emitter, interval_id))
+metric_points(emitter, interval_id, series_key, resource_hash, point_json,
        PRIMARY KEY(emitter, interval_id, series_key))
+metric_resources(resource_hash PRIMARY KEY, def_json)  -- content-addressed
+       -- (canonical encoding); unreferenced rows are deleted with the last
+       -- interval that used them
 watermarks(singleton, pruned_effective_max, pruned_effective_unknown)
 losses(n PRIMARY KEY, reason, received_min, received_max,
        eff_min NULL, eff_max NULL)
@@ -133,13 +159,19 @@ policy(from_ns, to_ns, mode)   heartbeat(singleton, tick_ns)
 
 ### 3.3 Checkpoints and WAL size
 
-- After each commit tick the owner runs `wal_checkpoint(PASSIVE)` and checks
-  the result; every `rotate_seconds` and before any destructive file
-  operation it runs `wal_checkpoint(TRUNCATE)`. Checkpoint I/O errors stop
-  the owner.
-- **WAL cap:** when the WAL exceeds `wal_max_bytes` (default 64 MiB) because
-  readers block the checkpoint, new frames are rejected (`wal_full`) until a
-  checkpoint completes. Readers bound their read transactions by the query
+- After each commit tick the owner runs `wal_checkpoint(PASSIVE)`; every
+  `rotate_seconds` and before any destructive file operation it runs
+  `wal_checkpoint(TRUNCATE)` through `sqlite3_wal_checkpoint_v2` and requires
+  the returned `checkpointed == log` (all frames copied) and `SQLITE_OK`;
+  anything less defers the destructive operation. Checkpoints run **after**
+  the commit's outcome is recorded: a checkpoint `SQLITE_FULL` never changes
+  an already committed tick, it only applies backpressure; other checkpoint
+  I/O errors stop the owner.
+- **WAL cap:** the owner measures the actual WAL file size and the
+  checkpoint's reported progress; when the WAL exceeds `wal_max_bytes`
+  (default 64 MiB), **all** writes except checkpoints — frames, metric
+  replacements, compaction switches, heartbeats — wait (`wal_full`) until a
+  checkpoint reports full progress. Readers bound their read transactions by the query
   timeout (default 60 s).
 - A single commit tick is bounded (≤ 32 MiB of frame bytes), so one
   transaction cannot exceed the WAL cap by more than that.
@@ -164,8 +196,12 @@ checked. Tests compare values on both sides of `2^63`.
   lines with batch-local ids; the owner maps them to generation-local ids in
   the same transaction that inserts the frame.
 - One writer thread commits queued frames once per `commit_interval`
-  (default 1 s) in one transaction, updating generation ranges and
-  `heartbeat.tick_ns`.
+  (default 1 s) in one transaction, updating generation ranges, the
+  generation's `hot_chain` (`blake3(previous ‖ each new definition ‖ frame_no
+  ‖ body_blake3)`), and `heartbeat.tick_ns`.
+- Configuration requires `segment_bytes ≥ max_frame_bytes + 256 × 16 KiB`, so
+  every legal frame fits an empty generation together with a full
+  definition prefix.
 
 ### 4.2 Failure handling
 
@@ -197,7 +233,8 @@ path check. Trace policy coverage uses the heartbeat (data model §7).
 For a `sealed` generation `n`, on the compactor thread:
 
 1. In one read transaction, read its definitions and frames; verify every
-   `body_blake3`. Serialize the **cold format**: canonical definition lines
+   `body_blake3` and recompute `hot_chain` — a mismatch (changed definition,
+   missing or reordered frame) ⇒ quarantine. Serialize the **cold format**: canonical definition lines
    first (data model §10.1), then the frame bodies in order. `raw_blake3` is
    the BLAKE3 of exactly these bytes. A frame hash mismatch ⇒ quarantine
    (section 7).
@@ -220,7 +257,10 @@ unreferenced; after it, the file is authoritative.
   generations stop the scan; `quarantined` generations are pruned like
   committed ones (their loss is already recorded).
 - A generation is pruned when its `received_max` is older than `retain`, or
-  while the stream's **logical size** exceeds `max_bytes`.
+  while the stream's **projected size** (the same quantity admission uses,
+  6.2) exceeds `max_bytes`. Before an age-based decision the owner verifies
+  `meta_blake3` (which covers the ranges); on mismatch it does not prune by
+  age, quarantines the generation for verification, and reports it.
 - One transaction: `state='pruned'`; fold `eff_max` into
   `pruned_effective_max` (or set `pruned_effective_unknown` if the range is
   unknown); delete its definitions; for a quarantined generation also delete
@@ -228,17 +268,19 @@ unreferenced; after it, the file is authoritative.
   covers its effective bounds (or forever while they are unknown and the
   unknown flag is set, which already marks overlapping windows partial).
 - Then `wal_checkpoint(TRUNCATE)` (durability barrier), `unlinkat` the
-  segment, `fsync` the directory. Periodically `incremental_vacuum` returns
+  segment, `fsync` the directory. The pruned row keeps its `segment_token`
+  until that directory `fsync` has succeeded, so startup can always identify
+  the exact file a prune decided to delete. Periodically `incremental_vacuum` returns
   freed pages to the filesystem.
 - Pruned generation rows older than `retain` are compacted into the
   watermark and deleted.
 
 ### 6.2 Soft budget
 
-`logical size` = (`page_count − freelist_count`) × `page_size` + WAL size +
-segment bytes. Admission rejects frames (`budget`) when logical size plus the
-queued bytes plus a compaction reserve (`zstd_compress_bound(segment_bytes)`
-+ 64 KiB) exceeds `max_bytes`, or when filesystem free space is below
+`projected size` = (`page_count − freelist_count`) × `page_size` + WAL size +
+segment bytes + queued bytes + compaction reserve
+(`zstd_compress_bound(segment_bytes)` + 64 KiB). Admission rejects frames
+(`budget`) when it exceeds `max_bytes`, or when filesystem free space is below
 `min_free_bytes` plus the same amounts, after trying to prune. The limit is
 soft: concurrent growth of other files on the filesystem can still exhaust
 it, in which case `SQLITE_FULL` handling (4.2) applies.
@@ -268,7 +310,9 @@ it, in which case `SQLITE_FULL` handling (4.2) applies.
    - final name whose generation row is `committed` (or `quarantined`) with
      the same token: keep;
    - final name whose generation row is `sealed` (an interrupted compaction;
-     its frame rows are verified authoritative) or `pruned`: unlink;
+     its frame rows are verified authoritative), or `pruned` **with the same
+     token**: unlink, then `fsync` the directory before the pruned row's token
+     is cleared;
    - any other case (no row, different token, unexpected state): **keep**
      and report `unexplained_segment` in `clio doctor`.
    Unknown names are never touched.
@@ -276,11 +320,16 @@ it, in which case `SQLITE_FULL` handling (4.2) applies.
 
 ## 9. Corruption
 
-A database that fails `quick_check`, or an owner that stopped with
-`SQLITE_CORRUPT`, is never written again. Readers report the stream `failed`.
-The operator runs `clio stream retire <stream>`, which renames the stream
-directory to `<stream>.retired-<timestamp>` (kept for inspection and
-`clio stream export --read-only`), and starts a new stream. There is no
+When a `quick_check` fails or SQLite reports `SQLITE_CORRUPT` anywhere, the
+owner first creates `CORRUPT` (`O_EXCL`, contents: time and error), `fsync`s
+it and the directory, then exits. Any owner or reader that finds `CORRUPT`
+refuses the stream (`failed`, `corrupt`); the refusal survives restarts.
+The operator runs `clio stream retire <stream>`: it takes `owner.lock` and
+`readers.lock` **exclusively** (readers hold `readers.lock` shared for the
+whole read transaction, so retirement waits for them or times out), renames
+the directory to `<stream>.retired-<timestamp>`, `fsync`s the parent, and
+releases the locks; a new stream may then be created at the old path. Retired
+directories are kept for inspection and `clio stream export`. There is no
 automatic repair or salvage in v2.0.
 
 ## 10. `clio ingest` (pipe owner)
@@ -292,7 +341,12 @@ automatic repair or salvage in v2.0.
   prints `{"clio_pipe":1,"version":"x.y.z","persistence":"durable"|"volatile"}`.
 - **Framing.** Header `{"batch":<seq>,"lines":<n>,"bytes":<b>}` (`seq` is
   only a client correlation id), then exactly `n` lines totalling `b` bytes:
-  batch-local definitions, then records. Limits are enforced while reading;
+  batch-local definitions, then records. A **metric interval** batch's header
+  adds `"metric_interval":{"emitter":…,"interval_id":k,"points":p}`; its
+  lines are the definitions and the interval's complete point set
+  (`p ≤ 9 000`, `p` may be 0), applied as **one** replace transaction (data
+  model §6.2). An interval that does not fit one batch is rejected; it is
+  never split. Limits are enforced while reading;
   violations are a protocol error and the child exits.
 - **Replies:** `accepted` → `committed{persistence}` or `failed{reason}`;
   or `rejected{reason}` before admission. Every batch the client has fully
@@ -320,11 +374,15 @@ contains `owner.lock` and `stream.db` and only v2 names; anything else
 (including any mix) ⇒ `failed` (`ambiguous_layout`), before reading or
 creating anything.
 
-The legacy reader uses checked opens, derives payload names from validated
-sidecar file names (never `meta.file`), reads committed v1 segments and
-`active.jsonl` up to its last newline, and never reads staging or temporary
-files; their presence, unpaired entries, or unreadable files make coverage
-`partial`. The old directory may be deleted after its data expired and
+The legacy reader uses read-only checked opens with the **v1** policy:
+directories owned by the uid and not writable by others (v1 created `0750`),
+regular files owned by the uid, not group/world-writable (v1 segments are
+commonly `0644`), `st_nlink == 1`, no symlinks. It derives payload names from
+validated sidecar file names (never `meta.file`), reads committed v1 segments
+and `active.jsonl` up to its last newline, and never reads staging or
+temporary files. Their presence, unpaired entries, unreadable files, or a
+**non-empty unterminated tail** in `active.jsonl` make coverage `partial`,
+and `clio legacy check` reports each of them as unresolved. The old directory may be deleted after its data expired and
 `clio legacy check` reports nothing unresolved (or the operator exported or
 acknowledged it). Phase 1 also fixes the current v1 code that trusts
 `meta.file`.
@@ -352,6 +410,11 @@ acknowledged it). Phase 1 also fixes the current v1 code that trusts
   readers. Invariants: each committed record has exactly one authoritative
   copy until pruned; no referenced or unexplained file is deleted; readers
   never return unverified bytes.
+- **Per-interval oracle** for metric replacement: after any crash, each
+  interval holds exactly its old or its new point set (including shrinking to
+  fewer or zero points, and failed recomputations that keep the old set).
+- **Lifecycle tests:** interrupted creation then power loss; retire with live
+  readers; export during load; corruption marker persistence.
 - **Power-loss tests** with a fault-injecting filesystem layer that drops
   unsynced writes and directory entries, run against the real
   implementation, with an **independent ledger** of committed batches and
