@@ -287,6 +287,56 @@ impl RecordV2 {
     }
 }
 
+/// A v1 record serialized as `record-v2` without copying it: the same JSON
+/// as `RecordV2::from_record(rec, received_unix_nano)`.
+pub struct V1AsV2<'a> {
+    pub record: &'a Record,
+    pub received_unix_nano: u64,
+}
+
+struct V1Attributes<'a>(&'a Record);
+
+impl Serialize for V1Attributes<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let rec = self.0;
+        let mut map = s.serialize_map(None)?;
+        for (k, v) in &rec.fields {
+            let shadowed =
+                (k == V1_CODE_KEY && rec.code.is_some()) || (k == V1_ID_KEY && rec.id.is_some());
+            if !shadowed {
+                map.serialize_entry(k, v)?;
+            }
+        }
+        if let Some(code) = &rec.code {
+            map.serialize_entry(V1_CODE_KEY, code)?;
+        }
+        if let Some(id) = &rec.id {
+            map.serialize_entry(V1_ID_KEY, id)?;
+        }
+        map.end()
+    }
+}
+
+impl Serialize for V1AsV2<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let rec = self.record;
+        let mut map = s.serialize_map(None)?;
+        map.serialize_entry("time_unix_nano", &rec.ts_ms.saturating_mul(1_000_000))?;
+        map.serialize_entry("received_unix_nano", &self.received_unix_nano)?;
+        map.serialize_entry("severity_number", &severity_number(rec.level))?;
+        map.serialize_entry("body", &rec.msg)?;
+        if !rec.fields.is_empty() || rec.code.is_some() || rec.id.is_some() {
+            map.serialize_entry("attributes", &V1Attributes(rec))?;
+        }
+        if let Some(trace) = &rec.trace_id {
+            map.serialize_entry("trace_id", trace)?;
+        }
+        map.end()
+    }
+}
+
 /// Most live definitions a reader keeps per file.
 pub const MAX_FILE_DEFS: usize = 4096;
 
@@ -398,5 +448,36 @@ mod classify_tests {
         assert_eq!(back.code.as_deref(), Some("C"));
         assert_eq!(back.id.as_deref(), Some("x"));
         assert_eq!(back.fields["code"], "field");
+    }
+}
+
+#[cfg(test)]
+mod view_tests {
+    use super::*;
+
+    #[test]
+    fn v1_view_serializes_like_from_record() {
+        let mut fields = BTreeMap::new();
+        fields.insert("legacy.code".to_owned(), Value::from("shadowed"));
+        fields.insert("k".to_owned(), Value::from(1));
+        for (code, id, trace) in [(Some("C"), Some("i"), Some("t")), (None, None, None)] {
+            let rec = Record {
+                ts_ms: 5,
+                id: id.map(Into::into),
+                level: Severity::Warning,
+                service: "s".into(),
+                code: code.map(Into::into),
+                trace_id: trace.map(Into::into),
+                msg: "m".into(),
+                fields: fields.clone(),
+            };
+            let a: Value = serde_json::to_value(RecordV2::from_record(&rec, 9)).unwrap();
+            let b: Value = serde_json::to_value(V1AsV2 {
+                record: &rec,
+                received_unix_nano: 9,
+            })
+            .unwrap();
+            assert_eq!(a, b);
+        }
     }
 }

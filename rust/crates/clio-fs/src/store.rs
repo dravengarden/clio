@@ -714,8 +714,11 @@ impl LogFsStore {
 
     /// Write a record given in the v1 shape; it is stored as `record-v2`.
     pub fn write(&mut self, record: &Record) -> Result<(), FsError> {
-        let v2 = RecordV2::from_record(record, now_epoch_ms().saturating_mul(1_000_000));
-        self.push(DefRef::Service(record.service.clone()), &v2)
+        let view = clio_core::V1AsV2 {
+            record,
+            received_unix_nano: now_epoch_ms().saturating_mul(1_000_000),
+        };
+        self.push(DefRef::Service(record.service.clone()), &view)
     }
 
     /// Write a `record-v2` with its resource/scope definition (`res` is ignored
@@ -730,7 +733,7 @@ impl LogFsStore {
         self.push(def.map_or(DefRef::None, DefRef::Def), &record)
     }
 
-    fn push(&mut self, def: DefRef, record: &RecordV2) -> Result<(), FsError> {
+    fn push(&mut self, def: DefRef, record: &impl serde::Serialize) -> Result<(), FsError> {
         let line = serde_json::to_vec(record)?;
         self.buffered_bytes += line.len();
         self.buffer.push(Pending { def, line });

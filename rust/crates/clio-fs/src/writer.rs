@@ -7,11 +7,11 @@
 
 use crate::store::{DefRef, Pending, StreamCore, compress, pending_raw, retain};
 use crate::{FsError, Policy, now_epoch_ms};
-use clio_core::{Definition, Record, RecordV2};
+use clio_core::{Definition, Record, RecordV2, V1AsV2};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -78,8 +78,11 @@ impl LogHandle {
         if !self.admit() {
             return false;
         }
-        let v2 = RecordV2::from_record(record, now_epoch_ms().saturating_mul(1_000_000));
-        self.enqueue(DefRef::Service(record.service.clone()), &v2)
+        let view = V1AsV2 {
+            record,
+            received_unix_nano: now_epoch_ms().saturating_mul(1_000_000),
+        };
+        self.enqueue(DefRef::Service(record.service.clone()), &view)
     }
 
     /// Enqueue a `record-v2` with its resource/scope definition (share one `Arc`
@@ -113,12 +116,12 @@ impl LogHandle {
         true
     }
 
-    fn enqueue(&self, def: DefRef, record: &RecordV2) -> bool {
+    fn enqueue(&self, def: DefRef, record: &impl serde::Serialize) -> bool {
         let stats = &self.stats;
         // Serialize into a buffer that refuses to grow past the record limit, so
         // an oversized payload costs at most `max_record_bytes` of work.
         let mut out = Bounded {
-            buf: Vec::with_capacity(256),
+            buf: Vec::with_capacity(512),
             cap: self.max_record_bytes.saturating_sub(1),
             overflowed: false,
         };
@@ -239,7 +242,14 @@ impl AsyncLogWriter {
     pub fn flush(&self) {
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
         if self.handle.tx.send(Msg::Flush(ack_tx)).is_ok() {
+            self.wake_writer();
             let _ = ack_rx.recv();
+        }
+    }
+
+    fn wake_writer(&self) {
+        if let Some(w) = &self.writer {
+            w.thread().unpark();
         }
     }
 }
@@ -251,6 +261,7 @@ impl Drop for AsyncLogWriter {
         // 2. The writer appends everything already queued, then returns the core
         //    (which still holds owner.lock).
         let _ = self.handle.tx.send(Msg::Shutdown);
+        self.wake_writer();
         let core = self.writer.take().and_then(|w| w.join().ok());
         // 3. Background work stops after its current job.
         self.stop_background.store(true, Ordering::Release);
@@ -296,34 +307,42 @@ fn writer_loop(
             let _ = bg_tx.send(n);
         }
     };
+    // Why poll instead of blocking on the channel: a receiver blocked in
+    // `recv` makes every `log` call wake it (a futex syscall and a context
+    // switch per record). Parked between polls, the writer is woken only by
+    // `flush` and shutdown, and producers never make a syscall.
+    let poll = flush_interval.min(Duration::from_millis(50));
     loop {
-        let timeout = deadline.saturating_duration_since(Instant::now());
-        match rx.recv_timeout(timeout) {
-            Ok(Msg::Line(rec)) => {
-                buf_bytes += rec.line.len() + 1;
-                buf.push(rec);
-            }
-            Ok(Msg::Flush(ack)) => {
-                flush(&mut core, &mut buf, &mut buf_bytes);
-                let _ = ack.send(());
-            }
-            Err(RecvTimeoutError::Timeout) => {}
-            Ok(Msg::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
-                // Drain what was accepted before the shutdown request.
-                while let Ok(Msg::Line(rec)) = rx.try_recv() {
+        loop {
+            match rx.try_recv() {
+                Ok(Msg::Line(rec)) => {
                     buf_bytes += rec.line.len() + 1;
                     buf.push(rec);
+                    if buf_bytes >= MAX_BATCH_BYTES {
+                        flush(&mut core, &mut buf, &mut buf_bytes);
+                    }
                 }
-                flush(&mut core, &mut buf, &mut buf_bytes);
-                return core;
+                Ok(Msg::Flush(ack)) => {
+                    flush(&mut core, &mut buf, &mut buf_bytes);
+                    let _ = ack.send(());
+                }
+                Err(TryRecvError::Empty) => break,
+                Ok(Msg::Shutdown) | Err(TryRecvError::Disconnected) => {
+                    // Drain what was accepted before the shutdown request.
+                    while let Ok(Msg::Line(rec)) = rx.try_recv() {
+                        buf_bytes += rec.line.len() + 1;
+                        buf.push(rec);
+                    }
+                    flush(&mut core, &mut buf, &mut buf_bytes);
+                    return core;
+                }
             }
         }
-        // Why check here and not only on timeout: under a steady stream of
-        // messages `recv_timeout` never times out, and records would wait.
-        if Instant::now() >= deadline || buf_bytes >= MAX_BATCH_BYTES {
+        if Instant::now() >= deadline {
             flush(&mut core, &mut buf, &mut buf_bytes);
             deadline = Instant::now() + flush_interval;
         }
+        std::thread::park_timeout(poll);
     }
 }
 
