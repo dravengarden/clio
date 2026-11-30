@@ -278,30 +278,31 @@ impl Parser {
         let lit = match self.next() {
             // Quoted text is always a string; bare words may be keywords.
             Some(Tok::Str(s)) => Lit::Str(s),
-            Some(Tok::Ident(s)) => match s.as_str() {
-                "true" => Lit::Bool(true),
-                "false" => Lit::Bool(false),
-                "null" => Lit::Null,
-                _ => {
-                    // A bare dotted word (`db.timeout`) is one string.
-                    let mut word = s;
-                    while self.peek() == Some(&Tok::Dot) {
-                        self.pos += 1;
-                        match self.next() {
-                            Some(Tok::Ident(part)) => {
-                                word.push('.');
-                                word.push_str(&part);
-                            }
-                            Some(Tok::Num(n)) => {
-                                word.push('.');
-                                word.push_str(&n.to_string());
-                            }
-                            _ => return Err(err("expected a word after `.`")),
+            Some(Tok::Ident(s)) => {
+                // Read the whole bare word first (`db.timeout`, `true.x`), so a
+                // keyword prefix does not end it.
+                let mut word = s;
+                while self.peek() == Some(&Tok::Dot) {
+                    self.pos += 1;
+                    match self.next() {
+                        Some(Tok::Ident(part)) => {
+                            word.push('.');
+                            word.push_str(&part);
                         }
+                        Some(Tok::Num(n)) => {
+                            word.push('.');
+                            word.push_str(&n.to_string());
+                        }
+                        _ => return Err(err("expected a word after `.`")),
                     }
-                    Lit::Str(word)
                 }
-            },
+                match word.as_str() {
+                    "true" => Lit::Bool(true),
+                    "false" => Lit::Bool(false),
+                    "null" => Lit::Null,
+                    _ => Lit::Str(word),
+                }
+            }
             Some(Tok::Num(n)) => Lit::Num(n),
             _ => return Err(err("expected a value")),
         };

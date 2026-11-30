@@ -19,7 +19,7 @@ mapfile -t tarballs < <(scripts/release-matrix list "$version" --registry npm)
   exit 1
 }
 for tarball in "${tarballs[@]}"; do
-  (cd "$dist" && sha256sum -c "$tarball.sha256")
+  scripts/verify-sidecar "$dist" "$tarball"
 done
 
 package_name() {
@@ -30,7 +30,8 @@ package_name() {
   ' "$version"
 }
 
-for tarball in "${tarballs[@]}"; do
+publish_one() {
+  local tarball=$1 package state
   package=$(package_name "$tarball")
   state=$(scripts/registry-state npm "$package" "$version" "$dist/$tarball")
   case "$state" in
@@ -45,18 +46,26 @@ for tarball in "${tarballs[@]}"; do
       exit 1
       ;;
   esac
-done
+}
 
-for tarball in "${tarballs[@]}"; do
+# Wait until npm serves the exact tarball, so installs can resolve it.
+wait_visible() {
+  local tarball=$1 package state _
   package=$(package_name "$tarball")
-  for attempt in $(seq 1 30); do
+  for _ in $(seq 1 30); do
     state=$(scripts/registry-state npm "$package" "$version" "$dist/$tarball")
-    [[ $state == same ]] && break
-    [[ $attempt -lt 30 ]] || {
-      printf 'npm does not serve the released tarball for %s@%s\n' "$package" "$version" >&2
-      exit 1
-    }
+    [[ $state == same ]] && return 0
     sleep 5
   done
-done
+  printf 'npm does not serve the released tarball for %s@%s\n' "$package" "$version" >&2
+  exit 1
+}
+
+launcher=${tarballs[-1]}
+others=("${tarballs[@]:0:${#tarballs[@]}-1}")
+for tarball in "${others[@]}"; do publish_one "$tarball"; done
+# The launcher's optionalDependencies must be installable before it appears.
+for tarball in "${others[@]}"; do wait_visible "$tarball"; done
+publish_one "$launcher"
+wait_visible "$launcher"
 printf 'npm publication OK for Clio %s\n' "$version"

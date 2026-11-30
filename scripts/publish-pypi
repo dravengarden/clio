@@ -13,7 +13,7 @@ dist=$(cd "$dist" && pwd -P)
 
 mapfile -t files < <(scripts/release-matrix list "$version" --registry pypi)
 for file in "${files[@]}"; do
-  (cd "$dist" && sha256sum -c "$file.sha256")
+  scripts/verify-sidecar "$dist" "$file"
 done
 
 package_of() {

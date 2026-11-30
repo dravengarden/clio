@@ -38,9 +38,9 @@ for registry in cargo npm pypi; do
   grep -Fq 'environment: release' "$workflow" || fail "$workflow: must use environment release"
   grep -Fq 'github.event.release.prerelease == false' "$workflow" ||
     fail "$workflow: must skip prereleases"
-  grep -Fq 'ref: ${{ github.event.release.tag_name }}' "$workflow" ||
-    fail "$workflow: must check out the release tag"
-  grep -Fq 'sha256sum -c' "$workflow" || fail "$workflow: must verify checksums"
+  grep -Fq 'ref: refs/tags/${{ github.event.release.tag_name }}' "$workflow" ||
+    fail "$workflow: must check out the fully qualified release tag"
+  grep -Fq 'scripts/verify-sidecar' "$workflow" || fail "$workflow: must verify checksums"
   grep -Fq 'scripts/release-matrix list' "$workflow" ||
     fail "$workflow: must download exactly the release-matrix files"
   for forbidden in workflow_dispatch 'secrets.' NODE_AUTH_TOKEN UV_PUBLISH_TOKEN \

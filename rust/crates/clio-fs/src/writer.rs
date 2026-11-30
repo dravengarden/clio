@@ -318,8 +318,12 @@ fn writer_loop(
                 Ok(Msg::Line(rec)) => {
                     buf_bytes += rec.line.len() + 1;
                     buf.push(rec);
-                    if buf_bytes >= MAX_BATCH_BYTES {
+                    // A queue that never empties still flushes on time.
+                    if buf_bytes >= MAX_BATCH_BYTES
+                        || (buf.len().is_multiple_of(256) && Instant::now() >= deadline)
+                    {
                         flush(&mut core, &mut buf, &mut buf_bytes);
+                        deadline = Instant::now() + flush_interval;
                     }
                 }
                 Ok(Msg::Flush(ack)) => {
@@ -342,7 +346,7 @@ fn writer_loop(
             flush(&mut core, &mut buf, &mut buf_bytes);
             deadline = Instant::now() + flush_interval;
         }
-        std::thread::park_timeout(poll);
+        std::thread::park_timeout(poll.min(deadline.saturating_duration_since(Instant::now())));
     }
 }
 

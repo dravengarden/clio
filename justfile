@@ -56,8 +56,8 @@ test-release-contracts:
     tests/release/matrix.sh
     tests/release/archive.sh
 
-# Build the complete artifact set (needs CLIO_MACOS_BUILD_HOST or
-# CLIO_MACOS_ARCHIVE_DIR for the macOS archive) into an empty directory.
+# Build the complete artifact set (needs CLIO_MACOS_BUILD_HOST for the macOS
+# archive) into an empty directory.
 release-build dist:
     scripts/build-release-assets {{dist}}
 

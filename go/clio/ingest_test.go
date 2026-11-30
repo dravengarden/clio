@@ -63,3 +63,35 @@ func TestIngestClientDropsWhenFullAndChecksVersion(t *testing.T) {
 		t.Fatal("expected a missing binary to fail")
 	}
 }
+
+func TestIngestConcurrentLogAndCloseNeverPanics(t *testing.T) {
+	bin := os.Getenv("CLIO_BIN")
+	if bin == "" {
+		t.Skip("CLIO_BIN not set")
+	}
+	c, err := StartIngest(IngestOptions{Stream: filepath.Join(t.TempDir(), "s"), Binary: bin})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	for g := 0; g < 4; g++ {
+		go func() {
+			for {
+				select {
+				case <-done:
+					return
+				default:
+					c.Log(nil, NewRecord(SeverityInfo, "x", nil))
+				}
+			}
+		}()
+	}
+	time.Sleep(20 * time.Millisecond)
+	if err := c.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	close(done)
+	if c.Stats().Enqueued == 0 {
+		t.Fatal("nothing enqueued")
+	}
+}

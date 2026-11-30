@@ -227,17 +227,14 @@ impl RecordV2 {
             {
                 for (k, v) in attrs {
                     if k != "service.name" {
-                        fields
-                            .entry(format!("resource.{k}"))
-                            .or_insert_with(|| v.clone());
+                        // The definition is authoritative for `resource.*`.
+                        fields.insert(format!("resource.{k}"), v.clone());
                     }
                 }
             }
             for key in ["name", "version"] {
                 if let Some(v) = def.scope.as_ref().and_then(|s| s.get(key)) {
-                    fields
-                        .entry(format!("scope.{key}"))
-                        .or_insert_with(|| v.clone());
+                    fields.insert(format!("scope.{key}"), v.clone());
                 }
             }
         }
@@ -345,12 +342,19 @@ pub const MAX_FILE_DEFS: usize = 4096;
 #[derive(Debug, Default)]
 pub struct LineDecoder {
     defs: BTreeMap<u32, Definition>,
+    unresolved: usize,
 }
 
 impl LineDecoder {
     #[must_use]
     pub fn decode(&mut self, line: &str) -> Option<Record> {
         self.accept(classify(line)?)
+    }
+
+    /// Records seen whose `res` named no known definition.
+    #[must_use]
+    pub fn unresolved(&self) -> usize {
+        self.unresolved
     }
 
     /// Like [`Self::decode`] for an already classified line.
@@ -366,6 +370,9 @@ impl LineDecoder {
             Line::V1(rec) => Some(rec),
             Line::V2(rec) => {
                 let def = rec.res.and_then(|id| self.defs.get(&id));
+                if rec.res.is_some() && def.is_none() {
+                    self.unresolved += 1;
+                }
                 Some(rec.to_record(def))
             }
         }

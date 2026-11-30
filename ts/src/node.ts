@@ -59,6 +59,7 @@ export class IngestClient {
   private queue: Queued[] = [];
   private queuedBytes = 0;
   private closed = false;
+  private flushScheduled = false;
   private seq = 0;
   private child?: Child;
   private pending = new Set<number>();
@@ -97,7 +98,9 @@ export class IngestClient {
   /** Enqueue a record with its definition; `false` when it was dropped. */
   log(def: Definition | undefined, record: RecordV2): boolean {
     if (this.closed || this.queuedBytes >= this.opts.maxQueuedBytes) return this.drop(1);
-    const rec = record.received_unix_nano ? record : { ...record, received_unix_nano: nowUnixNano() };
+    // `res` is assigned per batch; never forward a caller's (stale) id.
+    const { res: _res, ...rest } = record as RecordV2 & { res?: unknown };
+    const rec = rest.received_unix_nano ? rest : { ...rest, received_unix_nano: nowUnixNano() };
     let line: string;
     try {
       line = toJson(rec);
@@ -110,7 +113,14 @@ export class IngestClient {
     this.queue.push({ def, line });
     this.queuedBytes += line.length;
     this.counts.enqueued++;
-    if (this.queue.length >= this.opts.maxBatchLines) this.flush();
+    // Never do subprocess I/O inside log(): send on the next tick.
+    if (this.queue.length >= this.opts.maxBatchLines && !this.flushScheduled) {
+      this.flushScheduled = true;
+      setImmediate(() => {
+        this.flushScheduled = false;
+        this.flush();
+      });
+    }
     return true;
   }
 
@@ -130,6 +140,9 @@ export class IngestClient {
     await new Promise<void>((resolve) => {
       const t = setTimeout(() => {
         child.kill();
+        // Outstanding batches will never be answered.
+        this.counts.batches_unknown += this.pending.size;
+        this.pending.clear();
         resolve();
       }, this.opts.closeTimeoutMs);
       child.once("close", () => {
@@ -172,6 +185,8 @@ export class IngestClient {
     child.once("close", () => {
       this.counts.batches_unknown += pending.size;
       pending.clear();
+      // A child that exited (also on a signal) is replaced on the next flush.
+      if (this.child === child) this.child = undefined;
     });
     this.child = child;
     return child;
@@ -188,21 +203,30 @@ export class IngestClient {
       this.drop(records.length);
       return;
     }
+    // Batch-local definition ids. A definition that cannot be encoded drops
+    // its records (counted) instead of throwing out of the timer.
     const ids = new Map<Definition, number>();
-    const defs: Definition[] = [];
+    const bad = new Set<Definition>();
+    const defs: string[] = [];
     for (const r of records) {
-      if (r.def && !ids.has(r.def)) {
-        defs.push(r.def);
-        ids.set(r.def, defs.length);
+      if (r.def && !ids.has(r.def) && !bad.has(r.def)) {
+        try {
+          defs.push(toJson(r.def));
+          ids.set(r.def, defs.length);
+        } catch {
+          bad.add(r.def);
+        }
       }
     }
+    const kept = records.filter((r) => !(r.def && bad.has(r.def)));
+    this.drop(records.length - kept.length);
+    if (kept.length === 0) return;
     const seq = ++this.seq;
-    const out: string[] = [toJson({ batch: seq, lines: defs.length + records.length })];
-    defs.forEach((d, i) => {
-      const body = toJson(d);
+    const out: string[] = [toJson({ batch: seq, lines: defs.length + kept.length })];
+    defs.forEach((body, i) => {
       out.push(`{"clio_def":"res","id":${i + 1}${body.length > 2 ? "," + body.slice(1, -1) : ""}}`);
     });
-    for (const r of records) {
+    for (const r of kept) {
       const id = r.def ? ids.get(r.def) : undefined;
       out.push(id === undefined ? r.line : `${r.line.slice(0, -1)},"res":${id}}`);
     }

@@ -61,9 +61,9 @@ GitHub. With more than one Developer ID Application identity, set
 an ad hoc signed archive instead. Gatekeeper does not quarantine binaries
 installed through npm, pip, or Cargo, but a browser-downloaded ad hoc archive
 needs `xattr -d com.apple.quarantine clio`; state that in the release notes if
-you choose it. If the release Mac is reached differently, build the archive on
-the Mac with `scripts/build-macos-release-assets OUT` and point
-`CLIO_MACOS_ARCHIVE_DIR=OUT` at the copied files.
+you choose it. The macOS archive is always built from the release commit on
+the release Mac, where its native acceptance test runs; prebuilt archives
+are not accepted.
 
 ## Changelog
 

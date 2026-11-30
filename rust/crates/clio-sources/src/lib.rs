@@ -393,18 +393,18 @@ impl LogSource for CommandSource {
             });
         }
         let limit = if spec.limit == 0 { 200 } else { spec.limit };
-        let mut out = Vec::new();
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
-            if let Ok(rec) = serde_json::from_str::<Record>(line)
-                && spec.matches(&rec)
-            {
-                if out.len() >= limit {
-                    return Ok((out, true));
-                }
-                out.push(rec);
-            }
+        let mut out: Vec<Record> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Record>(line).ok())
+            .filter(|rec| spec.matches(rec))
+            .collect();
+        // Keep the newest matches, whatever order the command printed them in.
+        out.sort_by_key(|r| r.ts_ms);
+        let truncated = out.len() > limit;
+        if truncated {
+            out.drain(..out.len() - limit);
         }
-        Ok((out, false))
+        Ok((out, truncated))
     }
 }
 
@@ -612,6 +612,9 @@ impl SourceChain {
                 }
             }
         }
+        if self.sources.is_empty() {
+            reasons.push("no sources are configured".to_owned());
+        }
         let (mut records, mut truncated, coverage) = if answers.is_empty() {
             (Vec::new(), false, Coverage::Unavailable)
         } else if mode == ChainMode::Fallback {
@@ -649,9 +652,26 @@ impl SourceChain {
         }
         records.sort_by_key(|r| r.ts_ms);
         let limit = if spec.limit == 0 { 200 } else { spec.limit };
-        if records.len() > limit {
-            // Keep the newest records.
-            records.drain(..records.len() - limit);
+        let max_bytes = if spec.max_bytes == 0 {
+            256 * 1024
+        } else {
+            spec.max_bytes
+        };
+        // Keep the newest records within the record and byte limits.
+        let mut used = 0_usize;
+        let mut keep_from = records.len();
+        while keep_from > 0 {
+            let est = serde_json::to_vec(&records[keep_from - 1]).map_or(0, |b| b.len()) + 2;
+            if records.len() - keep_from >= limit
+                || (used + est > max_bytes && keep_from < records.len())
+            {
+                break;
+            }
+            used += est;
+            keep_from -= 1;
+        }
+        if keep_from > 0 {
+            records.drain(..keep_from);
             truncated = true;
         }
         let bytes = serde_json::to_vec(&records).map_or(0, |b| b.len());

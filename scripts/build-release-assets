@@ -64,16 +64,13 @@ install -m 0644 "$x86_release"/* "$arm_release"/* "$dist/"
 
 if [[ $skip_macos == 0 ]]; then
   mac_archive=clio-$version-aarch64-apple-darwin.tar.gz
-  if [[ -n ${CLIO_MACOS_ARCHIVE_DIR:-} ]]; then
-    install -m 0644 "$CLIO_MACOS_ARCHIVE_DIR/$mac_archive" \
-      "$CLIO_MACOS_ARCHIVE_DIR/$mac_archive.sha256" "$dist/"
-  else
-    signing=()
-    if [[ ${CLIO_MACOS_SIGNING:-developer-id} == adhoc ]]; then
-      signing=(--adhoc)
-    fi
-    scripts/build-macos-release-assets-remote "${signing[@]}" "$dist"
+  # Always built from this commit on the release Mac, where its native
+  # acceptance test runs; prebuilt archives are not accepted.
+  signing=()
+  if [[ ${CLIO_MACOS_SIGNING:-developer-id} == adhoc ]]; then
+    signing=(--adhoc)
   fi
+  scripts/build-macos-release-assets-remote "${signing[@]}" "$dist"
   (cd "$dist" && sha256sum -c "$mac_archive.sha256")
 fi
 

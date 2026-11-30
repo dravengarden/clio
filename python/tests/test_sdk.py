@@ -56,8 +56,13 @@ class Ingest(unittest.TestCase):
             for i in range(10):
                 self.assertTrue(client.log(api, new_record("error", "upstream timeout", {"i": i})))
             self.assertFalse(client.log(api, new_record("info", float("nan"))))
+            # A definition that cannot be encoded drops only its records.
+            self.assertTrue(client.log({"resource": {"attributes": {"bad": object()}}}, new_record("info", "x")))
+            # A stale caller `res` is ignored.
+            self.assertTrue(client.log(api, {**new_record("error", "again"), "res": 77}))
         st = client.stats()
-        self.assertEqual(st.enqueued, 10)
+        self.assertEqual(st.enqueued, 12)
+        self.assertEqual(st.dropped, 2)
         self.assertGreaterEqual(st.batches_ok, 1, st)
         self.assertEqual(st.batches_failed + st.batches_unknown, 0)
         out = subprocess.run(
@@ -68,7 +73,7 @@ class Ingest(unittest.TestCase):
         ).stdout
         res = json.loads(out)
         self.assertEqual(res["coverage"], "complete")
-        self.assertEqual(len(res["records"]), 10)
+        self.assertEqual(len(res["records"]), 11)
 
 
 if __name__ == "__main__":

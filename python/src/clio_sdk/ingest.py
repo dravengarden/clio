@@ -130,15 +130,19 @@ class IngestClient:
         """
         if self._closed or self._queued_bytes >= self.max_queued_bytes:
             return self._drop(1)
-        if not record.get("received_unix_nano"):
-            record = {**record, "received_unix_nano": time.time_ns()}
+        # `res` is assigned per batch; never forward a caller's (stale) id.
+        if "res" in record or not record.get("received_unix_nano"):
+            record = {k: v for k, v in record.items() if k != "res"}
+            if not record.get("received_unix_nano"):
+                record["received_unix_nano"] = time.time_ns()
         try:
             line = json.dumps(record, separators=(",", ":"), allow_nan=False)
         except (TypeError, ValueError):
             return self._drop(1)
         n = len(line)
         with self._lock:
-            if n > self.max_record_bytes or self._queued_bytes + n > self.max_queued_bytes:
+            # Checked again here: close() may have drained meanwhile.
+            if self._closed or n > self.max_record_bytes or self._queued_bytes + n > self.max_queued_bytes:
                 self._stats.dropped += 1
                 return False
             self._queue.append((definition, line))
@@ -159,7 +163,13 @@ class IngestClient:
             return
         self._closed = True
         self._wake.set()
-        self._thread.join(self.close_timeout_s + self.flush_interval_s + 1)
+        self._thread.join(self.close_timeout_s)
+        if self._thread.is_alive():
+            # The child stopped reading: kill it so the sender unblocks.
+            child = self._child
+            if child is not None:
+                child.proc.kill()
+            self._thread.join(self.close_timeout_s)
 
     def __enter__(self) -> "IngestClient":
         return self
@@ -190,27 +200,41 @@ class IngestClient:
         return self._child
 
     def _send(self) -> None:
+        # Detach the queue in O(1) so producers never wait on a copy.
         with self._lock:
-            records = list(self._queue)
-            self._queue.clear()
+            queue, self._queue = self._queue, deque()
             self._queued_bytes = 0
-        if not records:
-            return
+        # Bounded batches keep each one within the receiver's limits.
+        while queue:
+            n = min(len(queue), self.max_batch_lines, 4000)
+            self._send_batch([queue.popleft() for _ in range(n)])
+
+    def _send_batch(self, records: list[tuple[Optional[dict[str, Any]], str]]) -> None:
         child = self._ensure_child()
         if child is None:
             self._drop(len(records))
             return
+        # A definition that cannot be encoded drops its records (counted).
         ids: dict[int, int] = {}
-        defs: list[dict[str, Any]] = []
+        bad: set[int] = set()
+        bodies: list[str] = []
         for d, _ in records:
-            if d is not None and id(d) not in ids:
-                defs.append(d)
-                ids[id(d)] = len(defs)
+            if d is not None and id(d) not in ids and id(d) not in bad:
+                try:
+                    bodies.append(json.dumps(d, separators=(",", ":"), allow_nan=False))
+                    ids[id(d)] = len(bodies)
+                except (TypeError, ValueError):
+                    bad.add(id(d))
+        kept = [(d, line) for d, line in records if d is None or id(d) not in bad]
+        if len(kept) < len(records):
+            self._drop(len(records) - len(kept))
+        if not kept:
+            return
+        records = kept
         self._seq += 1
         seq = self._seq
-        out = [json.dumps({"batch": seq, "lines": len(defs) + len(records)})]
-        for i, d in enumerate(defs, 1):
-            body = json.dumps(d, separators=(",", ":"))
+        out = [json.dumps({"batch": seq, "lines": len(bodies) + len(records)})]
+        for i, body in enumerate(bodies, 1):
             out.append('{"clio_def":"res","id":%d%s}' % (i, "," + body[1:-1] if len(body) > 2 else ""))
         for d, line in records:
             out.append(line if d is None else '%s,"res":%d}' % (line[:-1], ids[id(d)]))

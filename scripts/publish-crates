@@ -21,7 +21,7 @@ dist=$(cd "$dist" && pwd -P)
 
 mapfile -t crates < <(scripts/release-matrix list "$version" --kind crate)
 for crate in "${crates[@]}"; do
-  (cd "$dist" && sha256sum -c "$crate.sha256")
+  scripts/verify-sidecar "$dist" "$crate"
 done
 
 package_dir=$(mktemp -d)

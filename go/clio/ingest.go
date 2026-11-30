@@ -122,7 +122,10 @@ type IngestClient struct {
 	queue  chan queued
 	bytes  atomic.Int64
 	closed atomic.Bool
+	stop   chan struct{}
 	done   chan struct{}
+	// current child, so Close can kill it when the pipe is stuck.
+	current atomic.Pointer[child]
 
 	enqueued, dropped, ok, failed, unknown, restarts atomic.Uint64
 }
@@ -159,6 +162,7 @@ func StartIngest(opts IngestOptions) (*IngestClient, error) {
 	c := &IngestClient{
 		opts:  opts,
 		queue: make(chan queued, 65536),
+		stop:  make(chan struct{}),
 		done:  make(chan struct{}),
 	}
 	go c.run()
@@ -243,12 +247,22 @@ func (c *IngestClient) Stats() IngestStats {
 }
 
 // Close stops accepting records, sends what is queued, and waits up to
-// CloseTimeout (or ctx) for the child to answer and exit.
+// CloseTimeout (or ctx) for the child to answer and exit. A child that stops
+// reading is killed when CloseTimeout expires; its pending batches count as
+// unknown.
 func (c *IngestClient) Close(ctx context.Context) error {
 	if c.closed.Swap(true) {
 		return nil
 	}
-	close(c.queue)
+	// The queue is never closed: a concurrent Log must not send on a closed
+	// channel. The sender drains what is queued after stop.
+	close(c.stop)
+	kill := time.AfterFunc(c.opts.CloseTimeout, func() {
+		if ch := c.current.Load(); ch != nil && ch.cmd.Process != nil {
+			_ = ch.cmd.Process.Kill()
+		}
+	})
+	defer kill.Stop()
 	select {
 	case <-c.done:
 		return nil
@@ -366,6 +380,7 @@ func (c *IngestClient) run() {
 			return false
 		}
 		ch = next
+		c.current.Store(ch)
 		return true
 	}
 	send := func() {
@@ -383,16 +398,33 @@ func (c *IngestClient) run() {
 			c.dropped.Add(uint64(len(records)))
 			return
 		}
-		// Batch-local definition ids, by identity.
+		// Batch-local definition ids, by identity. A definition that cannot
+		// be encoded drops its records (counted) instead of losing metadata.
 		ids := map[*Definition]int{}
-		var defs []*Definition
+		bad := map[*Definition]bool{}
+		var defs [][]byte
+		kept := records[:0:0]
 		for _, q := range records {
-			if q.def != nil {
+			if q.def != nil && !bad[q.def] {
 				if _, ok := ids[q.def]; !ok {
-					defs = append(defs, q.def)
-					ids[q.def] = len(defs)
+					body, err := json.Marshal(q.def)
+					if err != nil {
+						bad[q.def] = true
+					} else {
+						defs = append(defs, body)
+						ids[q.def] = len(defs)
+					}
 				}
 			}
+			if q.def != nil && bad[q.def] {
+				c.dropped.Add(1)
+				continue
+			}
+			kept = append(kept, q)
+		}
+		records = kept
+		if len(records) == 0 {
+			return
 		}
 		seq++
 		ch.mu.Lock()
@@ -400,8 +432,7 @@ func (c *IngestClient) run() {
 		ch.mu.Unlock()
 		w := ch.w
 		fmt.Fprintf(w, `{"batch":%d,"lines":%d}`+"\n", seq, len(defs)+len(records))
-		for i, d := range defs {
-			body, _ := json.Marshal(d)
+		for i, body := range defs {
 			fmt.Fprintf(w, `{"clio_def":"res","id":%d`, i+1)
 			if len(body) > 2 {
 				w.WriteByte(',')
@@ -432,17 +463,27 @@ func (c *IngestClient) run() {
 	}
 	for !draining {
 		select {
-		case q, ok := <-c.queue:
-			if !ok {
-				draining = true
-				break
-			}
+		case q := <-c.queue:
 			batch = append(batch, q)
 			if len(batch) >= c.opts.MaxBatchLines {
 				send()
 			}
 		case <-ticker.C:
 			send()
+		case <-c.stop:
+			draining = true
+		}
+	}
+	// Drain what was admitted before Close.
+	for more := true; more; {
+		select {
+		case q := <-c.queue:
+			batch = append(batch, q)
+			if len(batch) >= c.opts.MaxBatchLines {
+				send()
+			}
+		default:
+			more = false
 		}
 	}
 	send()

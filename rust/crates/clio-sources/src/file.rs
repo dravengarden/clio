@@ -147,14 +147,23 @@ impl NdjsonFileSource {
         let mut out: Vec<Record> = Vec::new();
         let mut truncated = false;
         let mut bad_lines = 0_usize;
+        let mut failed_paths: Vec<String> = Vec::new();
+        let mut decoders_unresolved = 0_usize;
         for path in &self.paths {
-            let file = File::open(path).map_err(|e| {
-                SourceError::Unavailable(format!("cannot open {}: {e}", path.display()))
-            })?;
-            let reader: Box<dyn Read> = if path.extension().is_some_and(|e| e == "zst") {
-                Box::new(zstd::stream::read::Decoder::new(file)?)
-            } else {
-                Box::new(file)
+            // An unreadable file makes the answer partial; the others still count.
+            let opened = File::open(path).and_then(|file| -> std::io::Result<Box<dyn Read>> {
+                if path.extension().is_some_and(|e| e == "zst") {
+                    Ok(Box::new(zstd::stream::read::Decoder::new(file)?))
+                } else {
+                    Ok(Box::new(file))
+                }
+            });
+            let reader = match opened {
+                Ok(reader) => reader,
+                Err(e) => {
+                    failed_paths.push(format!("{}: {e}", path.display()));
+                    continue;
+                }
             };
             let mut reader = BufReader::new(reader);
             // Definitions are file-local.
@@ -191,6 +200,8 @@ impl NdjsonFileSource {
                     truncated = true;
                 }
             }
+            // Records that point at a missing definition lost their resource.
+            decoders_unresolved += decoder.unresolved();
         }
         out.sort_by_key(|r| r.ts_ms);
         // Newest records within the record and byte limits; each record is
@@ -206,7 +217,14 @@ impl NdjsonFileSource {
             used += est;
             keep_from -= 1;
         }
-        Ok((out.split_off(keep_from), truncated, bad_lines > 0))
+        if failed_paths.len() == self.paths.len() && !self.paths.is_empty() {
+            return Err(SourceError::Unavailable(format!(
+                "cannot open {}",
+                failed_paths.join("; ")
+            )));
+        }
+        let incomplete = bad_lines > 0 || !failed_paths.is_empty() || decoders_unresolved > 0;
+        Ok((out.split_off(keep_from), truncated, incomplete))
     }
 
     /// Records of one line: Clio lines (v1, `record-v2`, definitions) through

@@ -26,7 +26,8 @@ jobs:
       - name: Check out the immutable release tag
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          ref: ${{ github.event.release.tag_name }}
+          # Fully qualified: a branch with the tag's name can never be checked out.
+          ref: refs/tags/${{ github.event.release.tag_name }}
           persist-credentials: false
 
       - name: Install the pinned Rust toolchain
@@ -51,7 +52,7 @@ jobs:
           done < <(scripts/release-matrix list "$version" --kind crate)
           mkdir dist
           gh release download "$RELEASE_TAG" --dir dist "${patterns[@]}"
-          (cd dist && sha256sum -c ./*.sha256)
+          for f in dist/*.sha256; do scripts/verify-sidecar dist "$(basename "${f%.sha256}")"; done
 
       - name: Obtain a short-lived crates.io token
         id: auth

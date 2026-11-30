@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# verify-sidecar DIST FILE: FILE.sha256 must hold exactly one digest, for
+# exactly FILE, and that digest must match. `sha256sum -c` alone trusts the
+# name inside the sidecar, so a mislabeled sidecar could vouch for another
+# file.
+set -euo pipefail
+dist=${1:?usage: verify-sidecar DIST FILE}
+file=${2:?usage: verify-sidecar DIST FILE}
+sidecar="$dist/$file.sha256"
+[[ -f "$dist/$file" && -f "$sidecar" ]] || {
+  printf 'missing %s or its .sha256\n' "$file" >&2
+  exit 1
+}
+mapfile -t lines <"$sidecar"
+[[ ${#lines[@]} -eq 1 ]] || {
+  printf '%s.sha256 must contain exactly one line\n' "$file" >&2
+  exit 1
+}
+read -r digest name <<<"${lines[0]}"
+name=${name#\*}
+[[ $name == "$file" && $digest =~ ^[0-9a-f]{64}$ ]] || {
+  printf '%s.sha256 does not name %s\n' "$file" "$file" >&2
+  exit 1
+}
+actual=$(sha256sum "$dist/$file" | cut -d' ' -f1)
+[[ $actual == "$digest" ]] || {
+  printf 'checksum mismatch for %s\n' "$file" >&2
+  exit 1
+}
