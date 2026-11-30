@@ -168,6 +168,7 @@ impl NdjsonFileSource {
             let mut reader = BufReader::new(reader);
             // Definitions are file-local.
             let mut decoder = LineDecoder::default();
+            let mut read_any = false;
             loop {
                 let line = match read_bounded_line(&mut reader) {
                     Ok(None) => break,
@@ -176,11 +177,18 @@ impl NdjsonFileSource {
                         bad_lines += 1;
                         continue;
                     }
-                    Err(_) => {
-                        bad_lines += 1;
+                    Err(e) => {
+                        // Failing before any input (a directory, a corrupt
+                        // zstd header) means the file could not be read.
+                        if read_any {
+                            bad_lines += 1;
+                        } else {
+                            failed_paths.push(format!("{}: {e}", path.display()));
+                        }
                         break;
                     }
                 };
+                read_any = true;
                 let Ok(line) = std::str::from_utf8(&line) else {
                     bad_lines += 1;
                     continue;

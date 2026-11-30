@@ -60,6 +60,7 @@ export class IngestClient {
   private queuedBytes = 0;
   private closed = false;
   private flushScheduled = false;
+  private started = false;
   private seq = 0;
   private child?: Child;
   private pending = new Set<number>();
@@ -163,7 +164,8 @@ export class IngestClient {
     const now = Date.now();
     this.starts = this.starts.filter((t) => now - t < 60_000);
     if (this.starts.length >= 3) return undefined;
-    if (this.child) this.counts.restarts++;
+    if (this.started) this.counts.restarts++;
+    this.started = true;
     this.starts.push(now);
     const child = spawn(this.opts.binary, ["ingest", "--stream", this.opts.stream, "--format", "ndjson"], {
       stdio: ["pipe", "pipe", "ignore"],
@@ -193,10 +195,15 @@ export class IngestClient {
   }
 
   private flush(): void {
-    if (this.queue.length === 0) return;
-    const records = this.queue;
+    const all = this.queue;
     this.queue = [];
     this.queuedBytes = 0;
+    // Bounded batches keep each one within the receiver's 4096-definition cap.
+    const size = Math.max(1, Math.min(this.opts.maxBatchLines, 4000));
+    for (let i = 0; i < all.length; i += size) this.sendBatch(all.slice(i, i + size));
+  }
+
+  private sendBatch(records: Queued[]): void {
     const child = this.ensureChild();
     // Do not let a stuck child grow the pipe buffer without bound.
     if (!child || child.stdin.writableLength > this.opts.maxQueuedBytes) {

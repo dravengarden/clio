@@ -126,6 +126,9 @@ type IngestClient struct {
 	done   chan struct{}
 	// current child, so Close can kill it when the pipe is stuck.
 	current atomic.Pointer[child]
+	// expired is set when the shutdown deadline passed: no child is started
+	// any more, and what remains is dropped.
+	expired atomic.Bool
 
 	enqueued, dropped, ok, failed, unknown, restarts atomic.Uint64
 }
@@ -152,6 +155,10 @@ func StartIngest(opts IngestOptions) (*IngestClient, error) {
 	}
 	if opts.MaxBatchLines <= 0 {
 		opts.MaxBatchLines = 1000
+	}
+	// The receiver keeps at most 4096 definitions per batch.
+	if opts.MaxBatchLines > 4000 {
+		opts.MaxBatchLines = 4000
 	}
 	if opts.CloseTimeout <= 0 {
 		opts.CloseTimeout = 2 * time.Second
@@ -257,12 +264,17 @@ func (c *IngestClient) Close(ctx context.Context) error {
 	// The queue is never closed: a concurrent Log must not send on a closed
 	// channel. The sender drains what is queued after stop.
 	close(c.stop)
+	// One shutdown deadline, independent of the caller's context.
 	kill := time.AfterFunc(c.opts.CloseTimeout, func() {
+		c.expired.Store(true)
 		if ch := c.current.Load(); ch != nil && ch.cmd.Process != nil {
 			_ = ch.cmd.Process.Kill()
 		}
 	})
-	defer kill.Stop()
+	go func() {
+		<-c.done
+		kill.Stop()
+	}()
 	select {
 	case <-c.done:
 		return nil
@@ -359,6 +371,9 @@ func (c *IngestClient) run() {
 	ensureChild := func() bool {
 		if ch != nil && ch.alive() {
 			return true
+		}
+		if c.expired.Load() {
+			return false
 		}
 		now := time.Now()
 		recent := starts[:0]

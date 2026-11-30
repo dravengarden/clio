@@ -106,7 +106,7 @@ class IngestClient:
         self.max_queued_bytes = max_queued_bytes
         self.max_record_bytes = max_record_bytes
         self.flush_interval_s = flush_interval_s
-        self.max_batch_lines = max_batch_lines
+        self.max_batch_lines = max_batch_lines if max_batch_lines > 0 else 1000
         self.close_timeout_s = close_timeout_s
         out = subprocess.run([binary, "--version"], capture_output=True, text=True, check=True).stdout.split()
         if not out or version_less(out[-1], MIN_CLI_VERSION):
@@ -119,6 +119,7 @@ class IngestClient:
         self._wake = threading.Event()
         self._child: Optional[_Child] = None
         self._starts: list[float] = []
+        self._expired = False
         self._seq = 0
         self._thread = threading.Thread(target=self._run, name="clio-ingest", daemon=True)
         self._thread.start()
@@ -165,7 +166,9 @@ class IngestClient:
         self._wake.set()
         self._thread.join(self.close_timeout_s)
         if self._thread.is_alive():
-            # The child stopped reading: kill it so the sender unblocks.
+            # The child stopped reading: kill it so the sender unblocks, and
+            # start no replacement; what remains is dropped.
+            self._expired = True
             child = self._child
             if child is not None:
                 child.proc.kill()
@@ -185,6 +188,8 @@ class IngestClient:
     def _ensure_child(self) -> Optional[_Child]:
         if self._child is not None and self._child.alive():
             return self._child
+        if self._expired:
+            return None
         now = time.monotonic()
         self._starts = [t for t in self._starts if now - t < 60]
         if len(self._starts) >= 3:
