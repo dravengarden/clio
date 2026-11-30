@@ -12,7 +12,7 @@ invariants, and defers the rest.
 | Document | Scope | Review risk |
 |---|---|---|
 | [`v2-data-model.md`](v2-data-model.md) | OTel-native contracts: records, typed values, definitions, generated metrics, span summaries, event projection, v1 mapping | high (public contracts) |
-| [`v2-storage.md`](v2-storage.md) | Single-owner stream store with a CRC manifest and atomic frames: write, seal, compress, retain, recover, read, ingest pipe, legacy read-only access | high (data loss, concurrency) |
+| [`v2-storage.md`](v2-storage.md) | Single-owner stream store: SQLite (WAL) holds all metadata and hot frames, zstd files hold cold segments; ingest pipe; legacy read-only access | high (data loss, concurrency) |
 | [`v2-query.md`](v2-query.md) | Filters, `--filter` language, aggregation, coverage, OTLP logs ingest | high (correctness of results) |
 | [`v2-release.md`](v2-release.md) | SDK packages, CLI distribution, repository standard, website, release pipeline (heimdall pattern) | routine |
 

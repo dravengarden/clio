@@ -17,6 +17,9 @@ One lockstep version for every package.
 
 CLI targets: `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`,
 `aarch64-apple-darwin`. The native CLI is always a separate package.
+`clio-fs` depends on `rusqlite` with the bundled SQLite amalgamation (pinned,
+statically linked, also under musl); `clio-core` and the other SDKs keep zero
+runtime dependencies.
 
 ### 1.1 npm
 

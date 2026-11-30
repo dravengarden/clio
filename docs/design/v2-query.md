@@ -77,11 +77,10 @@ decimal := "-"? digit+ "." digit+ exponent? | "-"? digit+ exponent
   normalization.
 - **Byte prefilter.** Applied only to **canonical v2 data rows** (never to
   legacy sources, whose ids and spellings are normalized after parsing).
-  Control lines are written canonically — compact JSON with `clio_def` or
-  `clio_commit` as the **first** key (enforced by the writer and rejected
-  otherwise by the reader) — and any line containing the bytes `"clio_def"`
-  or `"clio_commit"` is always parsed, so frame counts and definitions stay
-  correct. Eligible literals are string operands of `=`
+  Definition lines at the start of cold segments are written canonically
+  (compact JSON, `clio_def` first) and any line containing the bytes
+  `"clio_def"` is always parsed, so definitions stay correct; hot frames
+  contain no control lines. Eligible literals are string operands of `=`
   or `--contains` on `body`, `attributes…`, or `event_name`, reachable from
   the root through `and` nodes only (never under `not`, `or`, `!=`, `!~`);
   `trace_id`/`span_id` literals are lowercased first, matching the stored
@@ -150,7 +149,7 @@ ScanOutcome {
   truncated: { bytes, groups, samples },
   sources_tried: [ {name, kind, status: used|failed|bypassed|skipped,
                     coverage, reasons, rows, truncated} ],
-  streams: [ {stream, manifest_seq, max_generation_scanned} ],
+  streams: [ {stream, stream_uuid, data_version} ],   # snapshot per stream
   scan_started_at,
 }
 ```
@@ -167,7 +166,7 @@ ScanOutcome {
   truncation flag becomes reason `legacy_capped` (cause unknown) with
   coverage `unverified`.
 - Built-in sources implement `query_v2`:
-  - `log_fs`: `complete` when the storage reader proves it (storage §10);
+  - `log_fs`: `complete` when the storage reader proves it (storage §8);
   - VictoriaLogs, journald, command: `complete` **only** if the adapter
     paginates through the whole requested window, observes exhaustion,
     **and** has evidence that the backend retains the window (journald: the
@@ -258,10 +257,10 @@ owner (storage §9 for the pipe variant).
   unchanged otherwise. `received_unix_nano` is set by the owner; `origin` is
   never accepted.
 - Output `{durable, failed, uncertain, rejected{reason}, unknown_fields}`:
-  `durable` records are covered by a frontier; `failed` records hit a write
-  failure (`ENOSPC`, …) before their frame committed; `uncertain` records
-  were written when a fatal sync error stopped the owner. The command
-  finishes a final frontier tick before reporting. Exit 0 only when every
+  `durable` records are in committed transactions; `failed` records were in
+  transactions rolled back by `SQLITE_FULL`; `uncertain` records were pending
+  when a fatal I/O error stopped the owner. The command commits all pending
+  frames before reporting. Exit 0 only when every
   input record is `durable`; 3 when some are rejected or failed; 1 when any
   are uncertain (the owner stopped).
 
@@ -272,15 +271,11 @@ untimed (data model §4). Its coverage is `complete` only when every line in
 the file was decoded and no record inside a decoded line was skipped.
 
 **Layout detection for `log_fs`.** A `log_fs` source (including unchanged
-`sources-v1` files and `--dir`) detects the layout read-only by **distinct
-name formats**: v2 artifacts are `CURRENT`, `PUBLISHED`, `MANIFEST-<20
-digits>`, and `{active,sealed,seg}-<20 digits>.*`; v1 artifacts are
-`active.jsonl`, `.rotating-*`, and `seg-<min>-<max>-<seq>.jsonl.zst` with
-v1 sidecars. Only v2 artifacts with a valid `CURRENT` ⇒ v2 stream; v2
-artifacts without a valid manifest pointer ⇒ **damaged v2** (`failed`,
-`manifest_missing`), never legacy; only v1 artifacts ⇒ legacy reader
-(storage §11); both kinds ⇒ `failed` (`ambiguous_layout`).
-`log_fs_legacy` forces the legacy reader. Tests cover an unchanged v1 config
+`sources-v1` files and `--dir`) detects the layout read-only and exactly
+(storage §11): `stream.db` present ⇒ v2 stream; only v1 names
+(`active.jsonl`, `.rotating-*`, `seg-<min>-<max>-<seq>.jsonl.zst` and their
+v1 sidecars) ⇒ legacy reader; anything else ⇒ `failed`
+(`ambiguous_layout`). `log_fs_legacy` forces the legacy reader. Tests cover an unchanged v1 config
 and `--dir` against a legacy directory.
 
 ## 7. Benchmark gates

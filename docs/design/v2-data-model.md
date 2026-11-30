@@ -115,7 +115,7 @@ in bodies, attributes, definitions, and timestamps.
 | `span_id` | no | 16 lowercase hex, non-zero; empty on import means absent. Validated **independently** of `trace_id` (a span-only record is valid, as OTel allows). |
 | `flags` | no | Full 32-bit value preserved. |
 | `event_name` | no | Non-empty when present; an imported empty string means absent. |
-| `res` | no | File-local definition id (section 5). |
+| `res` | no | Generation-local definition id (section 5). |
 | `origin` | no | Clio extension, set only by the journald source (section 9); stripped from ingest input. Local only. |
 | `legacy` | no | Present only on rows read from legacy v1 directories (section 10). Never stored in v2 streams. |
 
@@ -133,7 +133,8 @@ in bodies, attributes, definitions, and timestamps.
 
 ## 5. Resource and scope definitions
 
-File-local integer ids; each generation has one owner, so a counter is
+Generation-local integer ids (stored in the `definitions` table and written at
+the start of each cold segment); each generation has one owner, so a counter is
 collision-free.
 
 ```json
@@ -191,7 +192,7 @@ for `gauge`), `start_time_unix_nano`, `time_unix_nano`, `attributes`, `flags`,
   integers exceed int64 cannot be represented, so the exemplar is omitted and
   counted (`exemplar_unrepresentable`) while the point is kept.
 - An interval frame with no rows still records the owner's commit time as its
-  receive bounds (storage §5.4), so age retention applies to it.
+  receive bounds, so age retention applies to it.
 
 ### 6.1 Intervals use OTLP boundaries
 
@@ -211,83 +212,73 @@ Fixtures cover observations exactly at both endpoints.
 - Emitter identity = (`emitter_id`, output `stream_uuid`, job definition
   hash, `I`, input set). The job hash covers the query and filter, grouping
   keys, aggregation operations, measured fields, metric names and units, and
-  every output-affecting limit. `stream_uuid` is a random id created with the
-  output stream and stored in its `stream{}` creation edit (storage §3.2), so
-  two stores running the same job are different emitters. The output stream
-  is `metrics.<emitter_id>`; its manifest stores the full identity in an
-  `emitter{…}` edit kept in every snapshot; reopening with a different
-  identity is refused (`stream_identity_mismatch`).
+  every output-affecting limit. `stream_uuid` is created with the output
+  stream (storage §3.2), so two stores running the same job are different
+  emitters. The output stream is `metrics.<emitter_id>`; its `stream` row
+  stores the full identity; reopening with a different identity is refused
+  (`stream_identity_mismatch`).
 - `I ≥ 10 s` and `horizon / I ≤ 8 640`, so receipt history is bounded.
 
 **Durable output, verified inputs.**
 
-- The output stream must be on a durable (non-volatile) filesystem; creating
-  or reopening an exactly-once emitter on a volatile one is refused.
-- The input set must resolve to **at least one** v2 log stream, each with a
-  verified manifest and frontier; legacy directories, remote sources, and
-  capped sources cannot be inputs. Each input stream is scanned completely
-  for the interval — no `--limit`, no `--top`, no early exit, no fallback, no
-  pruning except a whole-predicate proof from authenticated indexes (query
-  doc §2) — and each consumed sealed or committed generation is verified
-  against its manifest hash (verification is cached per immutable
-  generation).
+- The output stream must be on a durable (non-volatile) filesystem.
+- The input set must resolve to **at least one** v2 log stream; legacy
+  directories, remote sources, capped sources, and incomplete (salvage)
+  streams cannot be inputs. Each input is read in one read transaction
+  (snapshot) and scanned completely for the interval — no `--limit`, no
+  `--top`, no early exit, no fallback; pruning only by whole-predicate proofs
+  (query doc §2) — with every hot frame and cold segment verified by hash
+  (storage §6.3).
 - Eligibility requires every input's coverage to be `complete`, untruncated,
-  and free of overlapping loss tombstones (storage §6.2), acknowledged or not.
+  and free of overlapping `losses` rows, acknowledged or not.
 
-**When an interval is complete.** For each input, the emitter captures the
-published frontier (storage §10) at scan start and requires that frontier's
-**tick time** to be ≥ `(k+1)·I + lateness` (default lateness 2 m); idle
-streams advance their tick time through policy heartbeats (storage §5.4). The
-captured boundaries `(stream_uuid, manifest_seq, generation, end)` are stored
-in the receipt. A record that becomes durable after its stream's captured
-boundary is **late** by definition and not reflected in the committed
-interval; v2.0 does not count late records.
+**When an interval is complete.** For each input, the snapshot's
+`heartbeat.tick_ns` (or the latest commit time in it, whichever is later)
+must be ≥ `(k+1)·I + lateness` (default lateness 2 m); idle streams advance
+it through heartbeats (storage §5.4). The input boundaries
+(`stream_uuid`, snapshot `data_version`, tick) are stored with the receipt. A
+record committed to an input after its captured snapshot is **late** by
+definition and not reflected; v2.0 does not count late records.
 
-**Bounds during accumulation.** The scan enforces the frame limits it will
-need: ≤ `max_interval_points` (default 9 000, below the 10 000-line frame
-limit after definitions and the commit line), ≤ 256 definitions, encoded size
-≤ `max_frame_bytes`, and accumulator memory ≤ 64 MiB. Exceeding a bound fails
-the interval before any byte is written and records
-`interval_failed{k, reason, terminal: true}`; terminal failures are reported
+**Bounds during accumulation.** ≤ `max_interval_points` (default 9 000, below
+the 10 000-record frame limit), ≤ 256 definitions, encoded size within the
+frame limit, accumulator memory ≤ 64 MiB. Exceeding a bound fails the
+interval before anything is written and records
+`interval_failures{k, reason, terminal: 1}`; terminal failures are reported
 and never retried automatically.
 
-**One interval = one frame** (storage §4): the definitions it needs, its
-points, then the commit line with
-`"interval":{"emitter":"<emitter_id>","interval_id":k}` (and the pipe's
-`transport` object when sent through ingest). Every point's `emitter`,
-`interval_id`, `start_time_unix_nano`, and `time_unix_nano` must match the
-commit line; the owner rejects the frame otherwise. The emitter forces a
-frontier tick after each interval; the interval is visible only once the
-frontier covers it.
+**One interval = one frame, committed with its receipt.** The interval's
+points are one frame of kind `interval` (storage §4); every point's
+`emitter`, `interval_id`, and timestamps must match the frame, or the owner
+rejects it. The frame row **and** its `receipts` row
+(`interval_id, n, frame_no, points, inputs_json, status='committed'`) are
+inserted in the **same transaction**, so an interval is never visible
+without its receipt and never receipted without its points. `points`
+counts physical point rows (including no-recorded-value points); a committed
+interval without rows has `points = 0` and uses the commit time as its
+receive bounds.
 
-**Receipts.**
+**Receipts and backfill.**
 
-- The frontier edit that covers an interval frame carries the full receipt
-  `{interval_id, generation, frame, points, inputs}` (`points` = physical
-  point rows, including no-recorded-value points); a committed interval with
-  no rows has `points: 0`.
-- Receipts are kept as compact run-length ranges with per-interval detail
-  only where needed, survive compaction, quarantine, and retention of their
-  generations, and are pruned only beyond the horizon.
-- The manifest also keeps `receipts_intact_from` — the lowest interval id from
-  which receipt history is provably complete. It is set at creation and
-  raised (never lowered) by `clio repair`: after a repair, intervals below it
-  are reported `unknown` and never backfilled.
-- On every start, recovery (storage §8) completes receipts from frontier
-  edits before the emitter computes work. Within
-  `[receipts_intact_from, horizon]`, absence of a receipt and of a terminal
-  failure proves the interval was never committed, so it is (re)tried.
-- A receipt whose generation was quarantined reports `lost`; one whose
-  generation was pruned reports `expired`; neither is re-emitted.
+- Receipts survive compaction, quarantine, and retention of their
+  generations, and are deleted only beyond the horizon.
+- `stream.receipts_intact_from` is the lowest interval id from which receipt
+  history is provably complete; it is set at creation and raised (never
+  lowered) only by `clio repair`. Intervals below it are reported `unknown`
+  and never backfilled.
+- Within `[receipts_intact_from, horizon]`, absence of both a receipt and a
+  terminal failure proves the interval was never committed, so it is
+  (re)tried. A receipt whose generation was quarantined becomes `lost`; one
+  whose generation was pruned becomes `expired`; neither is re-emitted.
+- Pipe replays of interval frames are checked against the producer sequence
+  and the receipt.
 
 **SDK meters** are best-effort: they aggregate in memory and write each closed
-interval as one frame with the same envelope — the Rust meter through the
-embedded owner of its emitter stream, Go/Python/Node meters as one ingest
-batch marked `metric_interval` (storage §9.2). The portable TypeScript entry
-(Workers) has no meter. Measurements not yet written are lost on a crash and
-reported as `unknown` coverage for that emitter. Pipe replays of interval
-frames are checked against both the producer sequence and the interval
-receipt.
+interval as one frame — the Rust meter through the embedded owner of its
+emitter stream, Go/Python/Node meters as one ingest batch marked
+`metric_interval` (storage §9.3). The portable TypeScript entry (Workers) has
+no meter. Measurements not yet written are lost on a crash and reported as
+`unknown` coverage for that emitter.
 
 ### 6.3 Merge
 
@@ -371,10 +362,10 @@ buckets, zero bucket, positive buckets in value order).
   `start_time_unix_nano`, `duration_ns`, `status_code`, `res`, and at most 8
   allowlisted attributes. Summaries are produced only by the Clio span helper.
   A summary's time extent is `[start, start + duration_ns]` (checked); a
-  window matches it on overlap, and sidecar/frontier effective bounds use
+  window matches it on overlap, and frame/generation effective bounds use
   that extent.
-- **Collection coverage:** manifest `policy{…}` edits (kept in snapshots for
-  the retention window) record owner sessions: each entry is `{from, to, mode}` where an open session's `to` is
+- **Collection coverage:** `policy` rows in the stream database record owner
+  sessions: each entry is `{from, to, mode}` where an open session's `to` is
   its latest durable heartbeat. When a new owner starts, it first closes the
   previous session at that session's last durable heartbeat and appends an
   explicit `{from: last_heartbeat, to: now, mode: "unknown"}` entry for the
@@ -431,14 +422,16 @@ Fan-out deduplication uses only equal `origin` values (query doc §5).
   every object with all of `ts_ms`, `level`, `service`, `msg` is a
   `record-v1` regardless of extra keys; anything else is invalid and
   counted.
-- **v2 streams** (all signals): an object whose keys are a subset of
+- **v2 hot frames** (frame `body`) contain only record lines of the stream's
+  signal; definitions live in the `definitions` table.
+- **v2 cold segments** begin with the generation's definition lines
+  (canonical, compact, `clio_def` as the first key; keys a subset of
   {`clio_def`, `id`, `resource`, `resource_schema_url`, `scope`,
-  `scope_schema_url`}, including `clio_def` with a known kind and `id`, is a
-  definition (section 5); an object whose only key is `clio_commit` with a
-  valid envelope (storage §4) is a commit line; otherwise, by stream signal, an object
-  with `received_unix_nano` is a `record-v2` (logs), `metric-v1` (metrics),
-  or — with `"kind":"span_summary"` — a `span-summary-v1` (traces). Anything
-  else is invalid and counted. v1 rows never appear in v2 streams.
+  `scope_schema_url`}), followed by record lines. By stream signal, a record
+  line with `received_unix_nano` is a `record-v2` (logs), `metric-v1`
+  (metrics), or — with `"kind":"span_summary"` — a `span-summary-v1`
+  (traces). Anything else is invalid and counted. v1 rows never appear in v2
+  streams.
 
 ### 10.2 Read mapping (lossless)
 
