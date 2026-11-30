@@ -85,7 +85,8 @@ shares one version.
   `0`). Scripts that treat any non-zero exit as fatal must accept `3`.
 - **Breaking:** journald, VictoriaLogs, and command sources report
   `unverified` because they cannot prove completeness. In fallback mode the
-  first `complete` answer wins; otherwise the first non-empty one.
+  first answer with records wins, in priority order; when every source is
+  empty, coverage is the weakest of the sources asked.
 - **Breaking:** writers produce the v2 layout only. Opening a v1 directory
   (`active.jsonl`, `seg-<min>-<max>-<seq>.jsonl.zst`) for writing or running
   `clio maintain` on it fails with a legacy-layout error. v1 directories stay

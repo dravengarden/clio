@@ -183,7 +183,7 @@ with IngestClient(stream="/var/lib/myapp/logs") as client:
         <div class="container">
           <div class="section-heading">
             <div><span class="section-kicker">Zero single point of failure</span><h2>When one source is down, ask the next.</h2></div>
-            <p>Fallback uses the first complete answer, else the first non-empty one. Fan-out merges every source and reports the weakest coverage.</p>
+            <p>Fallback uses the first source that has records, in priority order. Fan-out merges every source and reports the weakest coverage.</p>
           </div>
           <div class="source-flow" aria-label="Source fallback diagram">
             <div class="source-node"><small>question</small><strong>clio query</strong><span>filters · window · limit</span></div>

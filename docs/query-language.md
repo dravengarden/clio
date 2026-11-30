@@ -234,9 +234,12 @@ command-line usage exits `2`.
 
 Rules:
 
-- **Fallback:** the first `complete` answer is used. Failures before it are
-  listed in `reasons` but do not lower coverage. If no answer is complete,
-  the first non-empty answer is used with its own coverage.
+- **Fallback:** sources are asked in priority order and the first answer
+  with records is used, with its own coverage. Failures before it are listed
+  in `reasons` but do not lower coverage. An empty answer never wins over
+  records (sources often hold different data, for example a remote log
+  service followed by unrelated local stores). When every source is empty,
+  coverage is the weakest of the sources that answered.
 - **Fan-out:** coverage is the weakest member's; any failed member makes the
   result at least `partial`.
 - `truncated` by `--limit` or `--max-bytes` alone does not lower the coverage

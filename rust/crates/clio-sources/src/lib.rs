@@ -427,9 +427,21 @@ impl AnySource {
         match self {
             Self::LogFs(s) => s.query_ex(spec),
             Self::NdjsonFile(s) => s.query_ex(spec),
-            // Remote sources cap rows before local predicates run; a capped
-            // result may miss matches beyond the cap.
-            other => other.query(spec).map(|(r, t)| (r, t, t)),
+            // VictoriaLogs and journald cap rows before Clio's own predicates
+            // run. A capped result is only missing matches when some predicate
+            // was applied after the cap; otherwise the cap is plain `--limit`
+            // truncation and the newest rows are all there.
+            Self::VictoriaLogs(_) | Self::Journald(_) => {
+                let pushed_contains = matches!(self, Self::VictoriaLogs(_));
+                let local_only = spec.min_level.is_some()
+                    || spec.code.is_some()
+                    || !spec.field_equals.is_empty()
+                    || spec.filter.is_some()
+                    || (spec.contains.is_some() && !pushed_contains);
+                self.query(spec).map(|(r, t)| (r, t, t && local_only))
+            }
+            // A command's whole output is read, so its limit only truncates.
+            other @ Self::Command(_) => other.query(spec).map(|(r, t)| (r, t, false)),
         }
     }
 }
@@ -588,7 +600,8 @@ impl SourceChain {
                         records: recs.len(),
                         error: None,
                     });
-                    let done = mode == ChainMode::Fallback && coverage == Coverage::Complete;
+                    // Fallback stops at the first source that has records.
+                    let done = mode == ChainMode::Fallback && !recs.is_empty();
                     answers.push((recs, trunc, coverage));
                     if done {
                         break;
@@ -618,18 +631,22 @@ impl SourceChain {
         let (mut records, mut truncated, coverage) = if answers.is_empty() {
             (Vec::new(), false, Coverage::Unavailable)
         } else if mode == ChainMode::Fallback {
-            // The first complete result; else the first non-empty one; else the
-            // strongest empty answer.
-            let pick = answers
-                .iter()
-                .position(|a| a.2 == Coverage::Complete)
-                .or_else(|| answers.iter().position(|a| !a.0.is_empty()))
-                .unwrap_or_else(|| {
-                    (0..answers.len())
-                        .min_by_key(|&i| answers[i].2)
-                        .unwrap_or(0)
-                });
-            answers.swap_remove(pick)
+            // The first answer with records, in priority order. Sources often
+            // hold different data (a remote log service, then unrelated local
+            // stores), so an empty answer never wins over records, however
+            // complete it is. When every answer is empty, "nothing found" is
+            // only as certain as the weakest source that was asked.
+            if let Some(pick) = answers.iter().position(|a| !a.0.is_empty()) {
+                answers.swap_remove(pick)
+            } else {
+                let coverage = answers
+                    .iter()
+                    .map(|a| a.2)
+                    .max()
+                    .unwrap_or(Coverage::Unavailable);
+                let truncated = answers.iter().any(|a| a.1);
+                (Vec::new(), truncated, coverage)
+            }
         } else {
             let mut coverage = answers
                 .iter()
@@ -691,6 +708,46 @@ impl SourceChain {
 mod tests {
     use super::*;
     use clio_fs::{LogFsStore, Policy, now_epoch_ms};
+
+    #[test]
+    fn fallback_prefers_records_over_an_empty_complete_source() {
+        let base = std::env::temp_dir().join(format!(
+            "clio-sources-pick-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let empty = base.join("empty");
+        let full = base.join("full");
+        drop(LogFsStore::open(&empty, None).expect("open empty"));
+        let mut store = LogFsStore::open(&full, None).expect("open full");
+        store
+            .write(&Record {
+                ts_ms: 1_795_800_001_000,
+                id: None,
+                level: Severity::Error,
+                service: "demo".into(),
+                code: None,
+                trace_id: None,
+                msg: "found".into(),
+                fields: BTreeMap::new(),
+            })
+            .expect("write");
+        clio_core::LocalSink::flush(&mut store).expect("flush");
+        drop(store);
+        let mut chain = SourceChain::new();
+        chain.push(AnySource::LogFs(LogFsSource::new("empty", &empty)));
+        chain.push(AnySource::LogFs(LogFsSource::new("full", &full)));
+        let res = chain.query(&QuerySpec::default(), ChainMode::Fallback);
+        assert_eq!(res.records.len(), 1);
+        assert_eq!(res.coverage, Coverage::Complete);
+        // Nothing anywhere: as certain as the weakest source asked.
+        let mut both_empty = SourceChain::new();
+        both_empty.push(AnySource::LogFs(LogFsSource::new("empty", &empty)));
+        let res = both_empty.query(&QuerySpec::default(), ChainMode::Fallback);
+        assert!(res.records.is_empty());
+        assert_eq!(res.coverage, Coverage::Complete);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn fallback_chain_recovers_when_primary_source_is_unavailable() {

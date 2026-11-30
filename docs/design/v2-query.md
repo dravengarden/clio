@@ -62,8 +62,10 @@ literal := "string" | number | true | false | null
 - `log_fs` streams report `complete` when nothing was missing. Remote sources
   (journald, VictoriaLogs, command) cannot prove completeness and report
   `unverified`.
-- **Fallback:** sources are tried in priority order; the first `complete`
-  result is used; if none is complete, the first non-empty result is used.
+- **Fallback:** sources are tried in priority order; the first result with
+  records is used (an empty complete result never wins over records, since
+  sources may hold different data); when all are empty, coverage is the
+  weakest of the sources asked.
   **Fan-out:** rows from all sources are merged; coverage is the weakest of
   them.
 - Records from the same journald entry (same `__SEQNUM_ID`/`__SEQNUM`) are

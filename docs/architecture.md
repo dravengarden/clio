@@ -97,7 +97,8 @@ See [storage.md](storage.md) for the file layout and recovery rules.
 these it queries journald.
 
 - **Fallback** tries sources in priority order and stops at the first
-  `complete` answer; if none is complete, the first non-empty answer is used.
+  answer with records; when every source is empty, coverage is the weakest
+  of the sources asked.
   Failures before the answer are listed in `reasons` but do not lower its
   coverage.
 - **Fan-out** queries every source, merges the rows by time, and reports the
