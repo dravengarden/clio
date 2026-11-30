@@ -1,7 +1,7 @@
 # Clio v2 data model
 
-Status: **Draft, revision 6** (simplified; follows the principle in
-storage §0). Part of the [v2 design](v2-overview.md).
+Status: **Draft, revision 7** (aligned with the file-based storage,
+revision 10). Part of the [v2 design](v2-overview.md).
 
 ## 1. Upstream baseline
 
@@ -58,22 +58,23 @@ integers as `bigint` and writes them without going through `number`.
 | `body`, `attributes`, `dropped_attributes_count` | no | Values per §3. |
 | `trace_id`, `span_id`, `flags` | no | Lowercase hex; empty or all-zero means absent. |
 | `event_name` | no | Non-empty when present. |
-| `res` | no | Resource/scope definition id within the generation (§5). |
+| `res` | no | Resource/scope definition id within the file (§5). |
 
 **Effective time** (ordering, filtering, retention) is the first non-zero of
 `time_unix_nano`, `observed_time_unix_nano`, `received_unix_nano`.
 
 ## 5. Resource and scope definitions
 
-Resource and scope are stored once per generation, not on every record:
+Resource and scope are written once per file, not on every record:
 
 ```json
 {"clio_def":"res","id":2,"resource":{"attributes":{"service.name":"api","host.name":"node-1"}},"resource_schema_url":"","scope":{"name":"api.http","version":"1.4.0"},"scope_schema_url":""}
 ```
 
-Definitions live in the `definitions` table and at the start of each cold
-segment. Ingest batches carry their own definitions with batch-local ids,
-which the owner maps to generation ids. Query output returns a `resources`
+The writer emits a definition line before the first record that references
+it in each file, so every active file and segment is self-describing. Ingest
+batches carry their own definitions with batch-local ids, which the owner
+maps to file ids. Query output returns a `resources`
 dictionary with query-local keys.
 
 ## 6. Metrics
@@ -93,10 +94,10 @@ delta semantics; points carry `start_time_unix_nano = k·I` and
 - An emitter is identified by `emitter_id` plus a hash of its job definition
   (query, grouping, aggregations, names, width); reopening its stream with a
   different definition is refused, so a changed job needs a new id.
-- Computing interval `k` **replaces** it: one transaction deletes the
-  interval's previous points and inserts the new ones together with its
-  `metric_intervals` row (time computed, points, and the scan's coverage).
-  An interval can never be counted twice.
+- Computing interval `k` **replaces** it: the emitter writes the interval's
+  points and the scan's coverage to `metrics/<emitter>/<k>.json` via a
+  temporary file and an atomic rename (storage §8). An interval can never be
+  counted twice.
 - Each run recomputes the intervals inside `recompute_window` (default
   2 × lateness + one interval, lateness 2 min) and any interval whose
   coverage was partial, so late records are picked up; records arriving
@@ -141,8 +142,8 @@ delta semantics; points carry `start_time_unix_nano = k·I` and
   (`"kind":"span_summary"`, trace and span ids, parent, name, kind, start,
   duration, status, `res`, ≤ 8 allowlisted attributes) is written by the Clio
   span helper into a traces stream. `sampled` and `full` are later work.
-- Query output lists the trace-level periods recorded in the stream's
-  `policy` table.
+- The writer records trace-level changes as `{"clio_policy":…}` lines in the
+  traces stream, and query output lists those periods.
 
 ## 8. `event-v1`
 

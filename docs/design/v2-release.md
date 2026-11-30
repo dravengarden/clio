@@ -16,9 +16,8 @@ One lockstep version for every package.
 
 - CLI targets: `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`,
   `aarch64-apple-darwin`.
-- `clio-fs` uses `rusqlite`; bundling SQLite is the opt-in feature
-  `bundled-sqlite`, enabled by the CLI build. Other SDKs have no runtime
-  dependencies.
+- `clio-fs` depends only on `zstd` (as v1 does); the other SDKs have no
+  runtime dependencies.
 - npm: TypeScript is compiled to `dist/` with `.d.ts`; the launcher finds the
   platform binary or prints how to install it. PyPI CLI wheels are tagged
   `manylinux`/`musllinux`/`macosx` and contain the same static binary.

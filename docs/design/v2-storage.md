@@ -1,186 +1,174 @@
 # Clio v2 storage
 
-Status: **Draft, revision 9** (simplified). Part of the
-[v2 design](v2-overview.md).
+Status: **Draft, revision 10** (re-evaluated: plain files, modelled on
+journald and VictoriaMetrics). Part of the [v2 design](v2-overview.md).
 
-## 0. Principle
+## 0. Principle and prior art
 
-Clio stores diagnostic logs. **Losing a few records in a rare failure is
-acceptable; slowing the application or adding complexity to prevent rare
-losses is not.** The design therefore handles the common cases well —
-process crashes, disk full, concurrent readers, restarts — and accepts that
-power loss, hardware corruption, or hostile local users may lose or damage
-recent data. Every mechanism below exists for a common case.
+Clio stores diagnostic logs. **Logs must be reliable with very high
+probability, not absolutely.** Losing the last second of records on a crash
+or power loss, or a damaged file on bad hardware, is acceptable; slowing the
+application or adding machinery to prevent such rare losses is not.
+
+Two widely deployed systems make exactly this trade-off, and Clio follows
+them rather than a database:
+
+- **VictoriaMetrics/VictoriaLogs** have no write-ahead log: ingested data is
+  buffered in memory for about a second and then written as an immutable
+  part; an unclean shutdown can lose the last seconds, but new parts and
+  merges are all-or-nothing, so stored data is never left half-written, and
+  incomplete parts are deleted at the next start.
+  ([docs](https://docs.victoriametrics.com/victoriametrics/single-server-victoriametrics/))
+- **systemd-journald** appends to mostly append-only files, rotates them by
+  size or time, never modifies a rotated file again, and when a file is
+  found corrupted it is renamed with a `~` suffix and a fresh file is
+  started; readers work around damage instead of repairing it.
+  ([systemd-journald.service(8)](https://man7.org/linux/man-pages/man8/systemd-journald.service.8.html),
+  [design rationale](https://bugs.freedesktop.org/show_bug.cgi?id=64116))
+
+Revisions 6–9 used SQLite. It worked, but it added a native dependency,
+roughly doubled bytes written (WAL plus checkpoint), made hot data opaque to
+`rg`/`jq`, and bought transactional guarantees logs do not need. Revision 10
+returns to plain files — essentially v1's format with its one real bug fixed.
 
 What v2.0 guarantees:
 
-1. **Crash consistency.** A process crash never corrupts a stream and never
-   duplicates records; committed records survive it.
-2. **One copy.** Each committed record is stored once: in a hot frame row or
-   in a cold segment, never both, never neither (until retention removes it).
-3. **No application impact.** Logging never blocks or does I/O on the caller's
-   thread (section 3).
-4. **Idempotent metrics.** Recomputing a metric interval replaces it.
+1. **Crash consistency at file granularity.** A completed segment is either
+   fully present or absent; a crash never leaves a half-written segment or
+   index visible.
+2. **No application impact.** The caller only enqueues; writes happen once per
+   second on a background thread; `fsync` only at rotation.
+3. **Idempotent metrics.** Recomputing a metric interval atomically replaces
+   its file.
 
-Accepted: a power loss may drop the last minute of records; a corrupted
-database is detected by SQLite and the stream is set aside; ingest is best
-effort; budgets are approximate.
+Accepted: up to `flush_interval` (1 s) of records on a process crash; the
+active file's unsynced tail on power loss; a damaged file on hardware
+corruption (quarantined and skipped); approximate budgets; best-effort
+ingest.
 
 ## 1. Layout
 
 ```text
-<store>/<stream>/            # directory 0700, owned by the store uid
-  owner.lock                 # flock held by the single writer
-  stream.db, stream.db-wal, stream.db-shm      # SQLite (WAL)
-  seg-<n>-<token>.jsonl.zst                    # cold segment (immutable)
+<store>/<stream>/                 # 0700, owned by the store uid
+  owner.lock                      # flock held by the single writer
+  active-<n>.jsonl                # current file, appended by the owner
+  seg-<n>.jsonl.zst               # finished file, compressed, immutable
+  seg-<n>.idx.json                # index; its presence marks the segment complete
+  seg-<n>.jsonl.zst~              # quarantined damaged segment (journald style)
+  metrics/<emitter>/<interval>.json   # metric interval, replaced atomically
 ```
 
-- One **owner** process writes a stream, holding `flock(owner.lock)`; a second
-  writer gets `stream_busy`. Readers are any number of processes on the same
-  host using SQLite read transactions.
+`<n>` is a 20-digit increasing file number. Only the owner creates, renames,
+or deletes files. Everything is plain NDJSON (`active-*`) or zstd-compressed
+NDJSON (`seg-*`), readable with `rg`, `jq`, and `zstdcat`.
+
+## 2. Ownership
+
+- One owner per stream holds `flock(owner.lock)`; another writer gets
+  `stream_busy`. This removes v1's data-loss race, where `clio maintain`
+  renamed `active.jsonl` while a writer still held it: in v2 nobody but the
+  owner ever touches the active file.
 - Owners: a Rust program embedding `clio-fs`; `clio ingest` (used by the Go,
-  Python, and Node SDKs and by any NDJSON/OTLP producer); `clio maintain`
-  when no other owner runs.
-- Paths: the stream directory is created `0700`; files are opened without
-  following symlinks; segment names are derived from the generation number
-  and a random token stored in the database, never read from data.
-- Writing requires a local filesystem (ext4, xfs, btrfs, zfs, f2fs, apfs,
-  tmpfs); network filesystems are refused because SQLite WAL needs local
-  locking.
+  Python, and Node SDKs and any NDJSON/OTLP producer); `clio maintain` when no
+  other owner is running.
+- Readers take no locks.
 
-## 2. Database
+## 3. Writing
 
-- Settings: `journal_mode=WAL`, `synchronous=NORMAL` (no `fsync` per commit;
-  commits survive process crashes), `auto_vacuum=INCREMENTAL`,
-  `temp_store=MEMORY`, bounded page cache. SQLite is the pinned bundled
-  amalgamation.
-- Tables (essentials):
+- **Caller:** validates bounded fields, serializes the record, and pushes it
+  onto a bounded in-memory queue (default 32 MiB). It never blocks and never
+  does I/O; when the queue is full the record is dropped and counted.
+- **Writer thread:** every `flush_interval` (default 1 s) it appends the queued
+  records to `active-<n>.jsonl` with one `write`. Before the first record that
+  references a resource/scope, it writes that definition line into the same
+  file (data model §5), so every file is self-describing.
+- **No `fsync` on the write path.** Data written with `write` survives a
+  process crash; only power loss can drop the OS cache.
+- **Write errors** (disk full): the batch is dropped and counted; the writer
+  retries with the next batch.
+- **Rotation:** when `active-<n>` reaches `segment_bytes` (default 8 MiB) or
+  `rotate_seconds` (default 1 h), the writer `fsync`s it, closes it, and
+  starts `active-<n+1>`. The finished file is handed to the background
+  thread; nothing renames it.
 
-```sql
-stream(stream_uuid, signal, created_at, schema_version, emitter_json NULL)
-generations(n PRIMARY KEY, state IN ('open','sealed','committed','pruned'),
-            records, raw_bytes, received_min, received_max, eff_min, eff_max,
-            segment_token NULL, index_json NULL)
-definitions(n, id, def_json, PRIMARY KEY(n, id))
-frames(n, frame_no, records, received_min, received_max, eff_min, eff_max,
-       body BLOB,              -- zstd level 1 NDJSON, with zstd checksum
-       PRIMARY KEY(n, frame_no))
-metric_intervals(emitter, interval_id, computed_at, coverage, points,
-                 PRIMARY KEY(emitter, interval_id))
-metric_points(emitter, interval_id, series_key, point_json,  -- resource inline
-              PRIMARY KEY(emitter, interval_id, series_key))
-watermark(pruned_effective_max)       policy(from_ns, to_ns, mode)
-```
+## 4. Compression (background, low priority)
 
-- `u64` nanosecond times are stored as signed `INTEGER` `v − 2^63`, which
-  keeps ordering.
+For a finished `active-<n>.jsonl`:
 
-## 3. Writing and performance
+1. Compress it to `seg-<n>.jsonl.zst.tmp` (zstd with content checksum),
+   ignoring a trailing partial line; `fsync`; rename to `seg-<n>.jsonl.zst`.
+2. Write `seg-<n>.idx.json.tmp` (record count, effective and received time
+   range, severity counts, services, event names), `fsync`, rename to
+   `seg-<n>.idx.json`. **The index rename completes the segment.**
+3. Delete `active-<n>.jsonl`; `fsync` the directory.
 
-- **Caller:** an embedded `log` call validates bounded fields, serializes
-  the record, and pushes it onto a bounded queue. It never blocks and never
-  does I/O; when the queue (default 32 MiB) is full the record is dropped and
-  counted. Go/Python/Node clients write to the ingest pipe from a background
-  thread in the same way.
-- **Writer thread** (one per stream): every `commit_interval` (default 1 s)
-  it compresses the queued records into one frame (zstd level 1, built-in
-  checksum), inserts the frame and any new definitions in **one
-  transaction**, and updates the open generation's counters. A frame holds at
-  most 10 000 records / 16 MiB; definitions are capped at 256 per generation.
-- **Checkpoints:** `wal_checkpoint(PASSIVE)` when the WAL exceeds 16 MiB or
-  every 60 s. These are the only regular `fsync`s.
-- **Disk full** (`SQLITE_FULL`): the transaction is rolled back, the frame's
-  records are dropped and counted, the owner keeps running. Other I/O errors
-  stop the owner; it restarts from the last committed state.
-- **Generations:** the open generation is sealed when its size reaches
-  `segment_bytes` (default 8 MiB), after `rotate_seconds`, at the definition
-  cap, or on close; an empty generation is deleted.
-- **Background work** (compaction, retention, vacuum) runs on a separate
-  low-priority thread (`nice 19`, idle I/O class) with an I/O rate limit
-  (default 32 MiB/s), pausing while the write queue is above half full.
-- **Bytes written:** frames are compressed before they reach the WAL, so WAL,
-  checkpoint, and segment writes together are expected to stay at or below
-  v1's ≈ 1.1× of raw input (benchmark gate, query doc §7).
+The background thread runs at the lowest CPU and I/O priority with a rate
+limit (default 32 MiB/s) and pauses while the write queue is above half full.
 
-## 4. Compaction
+## 5. Startup recovery
 
-For a sealed generation:
+Like VictoriaMetrics, startup only removes incomplete work:
 
-1. Read its definitions and frames (zstd checksums verify each frame) and
-   write `seg-<n>-<token>.jsonl.zst`: definition lines first, then the
-   records; `fsync` the file and the directory.
-2. Decompress it once and compare record counts.
-3. In **one transaction**: mark the generation `committed` with its token and
-   index, and delete its frame rows.
+- `*.tmp` files are deleted.
+- `seg-<n>.jsonl.zst` without its index is deleted if `active-<n>.jsonl` still
+  exists (compression is redone); otherwise its index is rebuilt.
+- `active-<n>.jsonl` with a complete segment is deleted (step 3 was
+  interrupted).
+- Older `active-<n>` files (from a crashed owner) are compressed; the newest
+  becomes the next file's predecessor, and writing continues in a new file.
 
-If the process dies before step 3, the frames remain authoritative and the
-unreferenced file is removed at startup. After step 3, the file is
-authoritative. This is the only file protocol Clio owns.
+## 6. Reading
 
-## 5. Retention and budget
+- List the directory. For each `n`, read the complete segment if its index
+  exists, otherwise `active-<n>.jsonl` up to its last newline. If a file
+  disappears during the scan (compression or retention), re-list once.
+- Indexes let queries skip segments by time, severity, service, and event
+  name without decompressing them.
+- A segment that fails to decompress or whose checksum fails is skipped and
+  reported as `partial`; the owner renames it to `seg-<n>.jsonl.zst~` and
+  never touches it again.
+- Coverage is `partial` (`retention`) for windows older than the oldest
+  retained data.
 
-- Oldest committed generations are pruned when `received_max` is older than
-  `retain`, or while the stream's size exceeds `max_bytes`. One transaction
-  marks the generation `pruned` and raises `pruned_effective_max`; then the
-  segment file is deleted. Freed database pages are returned with
-  `incremental_vacuum`.
-- Size = database pages in use + WAL + segment files. When it exceeds
-  `max_bytes` after pruning, new records are dropped and counted. The limit
-  is approximate.
+## 7. Retention and budget
 
-## 6. Startup
+The owner deletes the oldest segments (index first, then data) when their
+newest receive time is older than `retain` (default 72 h) or while the
+stream exceeds `max_bytes` (default 512 MiB). When the active file cannot
+grow (disk full), records are dropped and counted. Budgets are approximate.
 
-Acquire `owner.lock`; open the database (if SQLite reports corruption, the
-stream is refused — `clio stream retire` moves the directory aside and a new
-stream is started); run `wal_checkpoint(TRUNCATE)`; delete segment files
-whose token is not referenced by a `committed` generation (interrupted
-compactions or prunes); leave unknown files alone.
+## 8. Metrics files
 
-## 7. Reading
+`clio agg --emit-metrics` and SDK meters write each interval as
+`metrics/<emitter>/<interval_id>.json` (points plus the scan's coverage) via
+write-temp-then-rename, so recomputing an interval replaces it atomically and
+can never double-count (data model §6). Retention deletes interval files by
+age.
 
-- A query opens a read transaction (a consistent snapshot of committed
-  state) and reads hot frames and cold segments of the snapshot's
-  generations; zstd checksums detect damaged data, which is skipped and
-  reported as `partial`.
-- If a segment was pruned while the query ran, its records are simply absent
-  and the result is `partial` (`retention`) when it overlapped the window.
-- Coverage is `partial` (`retention`) for windows that start at or before
-  `pruned_effective_max`, and `partial` (`before_stream_start`) for windows
-  before the stream's `created_at`.
-- `clio stream export` copies a stream (SQLite backup API plus segments) for
-  reading on another host.
+## 9. `clio ingest` (pipe owner)
 
-## 8. `clio ingest` (pipe owner)
+- The client checks `clio version --json` and spawns
+  `clio ingest --stream <dir>`; batches are NDJSON with a small header
+  (`{"batch":<seq>,"lines":<n>}`) and their own definition lines; a metric
+  interval batch carries the complete point set and is written as one
+  interval file.
+- Replies: `ok` or `error{reason}`. Delivery is best effort: no retries; a
+  batch without reply when the child exits is counted as unknown; the client
+  restarts the child (at most 3 times per minute) and drops records meanwhile.
 
-- The client checks `clio version --json` (exact release version before 1.0)
-  and spawns `clio ingest --stream …`, which prints
-  `{"clio_pipe":1,"version":"x.y.z"}`.
-- Each batch is a header `{"batch":<seq>,"lines":<n>,"bytes":<b>}` followed by
-  its definition lines and records (limits enforced while reading; a framing
-  error ends the child). A metric interval batch adds
-  `"metric_interval":{"emitter":…,"interval_id":k}` and carries the complete
-  point set (≤ 9 000 points), applied as one replacement.
-- Replies: `committed` or `failed{reason}`. Delivery is best effort: the
-  client never retries; batches without a reply when the child exits are
-  counted as `unknown`. The client restarts the child (at most 3 times per
-  minute) and drops records while it is unavailable.
+## 10. v1 compatibility
 
-## 9. Legacy v1 directories
+v2's layout is v1's plus the owner lock and file numbers. A `log_fs` source
+reads both layouts: v1's `active.jsonl` (up to the last newline) and
+`seg-<min>-<max>-<seq>.jsonl.zst` with v1 sidecars (payload names derived
+from sidecar file names, fixing the current code that trusts `meta.file`).
+Cutover: stop the v1 writer and its maintenance timer, start the v2 writer on
+a new directory, and query both until the v1 data expires.
 
-v2 does not migrate v1 stores; their default retention is 72 hours.
-Cutover: stop the v1 writer and its maintenance timer, start writing to a new
-v2 stream, and query the old directory read-only (a `log_fs` source detects
-the v1 layout) together with the new stream until the old data expires; then
-delete it. The legacy reader reads committed v1 segments and `active.jsonl`
-up to its last newline, derives payload names from sidecar file names (fixing
-the current code that trusts `meta.file`), and reports `partial` if staging
-files are present.
+## 11. Tests
 
-## 10. Tests
-
-- Crash tests: kill the owner at every step of sections 3, 4, 5, and 6, then
-  restart and read; every committed record is present exactly once and no
-  uncommitted record is visible.
-- `SQLITE_FULL` in the middle of a commit; readers running during commits,
-  compaction, and retention.
-- Benchmarks (query doc §7): caller latency, writer CPU, bytes written.
+- Kill the owner at every step of sections 3–5 and 7, restart, and read:
+  nothing half-written is visible; at most the last flush interval is lost.
+- Disk full during writes and compression; readers during rotation,
+  compression, and retention; a corrupted segment is quarantined and skipped.
+- Benchmarks (query doc §7).

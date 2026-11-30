@@ -16,7 +16,7 @@ history and were deliberately abandoned.
 
 | Document | Scope |
 |---|---|
-| [`v2-storage.md`](v2-storage.md) | One SQLite database per stream (hot frames, metadata) plus zstd cold segments; single writer; compaction, retention, ingest pipe, legacy read-only access |
+| [`v2-storage.md`](v2-storage.md) | Plain files modelled on journald and VictoriaMetrics: append-only active NDJSON, immutable zstd segments with indexes, single writer, ingest pipe, v1 compatibility |
 | [`v2-data-model.md`](v2-data-model.md) | OTel-native records, values, definitions, idempotent metrics, span summaries, event projection, v1 mapping |
 | [`v2-query.md`](v2-query.md) | Filters, performance, aggregation, outcomes, OTLP logs ingest, benchmark gates |
 | [`v2-release.md`](v2-release.md) | SDK packages, repository standard, website, release pipeline (heimdall scheme) |

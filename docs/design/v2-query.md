@@ -1,7 +1,7 @@
 # Clio v2 query, aggregation, and ingest
 
-Status: **Draft, revision 6** (simplified; follows the principle in
-storage §0). Part of the [v2 design](v2-overview.md).
+Status: **Draft, revision 7** (aligned with the file-based storage,
+revision 10). Part of the [v2 design](v2-overview.md).
 
 ## 1. Filters
 
@@ -28,15 +28,15 @@ literal := "string" | number | true | false | null
 
 ## 2. Performance
 
-- **Pruning:** generations whose effective-time range, severity counts, or
-  resource/event-name index cannot match are skipped without reading them.
+- **Pruning:** segments whose index (time range, severity counts, services,
+  event names) cannot match are skipped without decompressing them.
 - **Byte prefilter:** for `--contains` and string equality on the body or an
   attribute that every match must satisfy (a pure `and` chain), lines that do
   not contain the literal bytes are skipped before JSON parsing; lines with
   JSON escapes (`\`) are always parsed.
-- **Parallel scan** across generations (default up to 8 threads), merged by
+- **Parallel scan** across files (default up to 8 threads), merged by
   effective time.
-- **Early exit** for newest-first `--limit N` once no unscanned generation
+- **Early exit** for newest-first `--limit N` once no unscanned segment
   can hold a newer record.
 
 ## 3. Aggregation
@@ -74,9 +74,11 @@ literal := "string" | number | true | false | null
 
 ## 5. `log_fs` layout detection
 
-A directory containing `stream.db` is a v2 stream; a directory containing v1
-files (`active.jsonl`, `seg-<min>-<max>-<seq>.jsonl.zst`, `policy.json`) is
-read by the legacy reader; a directory containing both is an error.
+A `log_fs` source reads both layouts in the same directory listing: v2 files
+(`active-<n>.jsonl`, `seg-<n>.jsonl.zst` + `.idx.json`) and v1 files
+(`active.jsonl`, `seg-<min>-<max>-<seq>.jsonl.zst` + v1 sidecars). A plain
+NDJSON file can be queried directly with `clio query --file` (read-only;
+v1/v2 records detected automatically, other JSON lines via `--map`).
 
 ## 6. OTLP logs ingest
 
