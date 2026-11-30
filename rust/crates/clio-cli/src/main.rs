@@ -14,6 +14,8 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::PathBuf;
 
+mod ingest;
+
 #[derive(Parser)]
 #[command(
     name = "clio",
@@ -154,6 +156,17 @@ enum Commands {
         code: Option<String>,
         #[arg(long)]
         msg: Option<String>,
+    },
+    /// Own a stream directory and append records read from files or stdin
+    /// (best effort; prints a JSON summary on stderr).
+    Ingest {
+        /// Stream directory to own.
+        #[arg(long, alias = "dir")]
+        stream: PathBuf,
+        #[arg(long, value_enum, default_value = "ndjson")]
+        format: ingest::IngestFormat,
+        /// Input files (stdin when none).
+        files: Vec<PathBuf>,
     },
     Validate {
         #[arg(long, value_enum)]
@@ -547,6 +560,13 @@ fn main() -> Result<()> {
             }
             #[cfg(not(unix))]
             let _ = unix_socket;
+        }
+        Commands::Ingest {
+            stream,
+            format,
+            files,
+        } => {
+            ingest::run(&stream, format, files)?;
         }
         Commands::Validate { kind, file } => {
             let p = if file == "-" {

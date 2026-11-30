@@ -145,6 +145,7 @@ dependencies = [
  "clap",
  "clio-core",
  "clio-fs",
+ "clio-otlp",
  "clio-sources",
  "clio-transport",
  "serde_json",
@@ -169,6 +170,15 @@ dependencies = [
  "serde_json",
  "thiserror",
  "zstd",
+]
+
+[[package]]
+name = "clio-otlp"
+version = "0.1.0"
+dependencies = [
+ "clio-core",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]

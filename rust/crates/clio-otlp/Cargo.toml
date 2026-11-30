@@ -1,0 +1,15 @@
+[package]
+name = "clio-otlp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "OTLP/JSON logs decoding into Clio record-v2 records and resource definitions"
+
+[dependencies]
+clio-core.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

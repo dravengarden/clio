@@ -1,0 +1,454 @@
+//! Decode OTLP/JSON logs (`ExportLogsServiceRequest`, as written by the
+//! `OTel` Collector file exporter) into Clio `record-v2` records with shared
+//! resource/scope [`Definition`]s.
+//!
+//! Decoding is lenient where `ProtoJSON` allows several forms (integers as
+//! strings or numbers, enum names or numbers) and strict where a value would
+//! be stored wrongly: a malformed log record is rejected and counted, and its
+//! valid siblings continue.
+
+use clio_core::{Definition, RecordV2};
+use serde_json::{Map, Value};
+use std::sync::Arc;
+
+/// Longest accepted input line (one request document).
+pub const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+/// Deepest accepted `AnyValue` nesting.
+pub const MAX_DEPTH: usize = 32;
+
+/// One decoded request document.
+#[derive(Debug, Default)]
+pub struct Decoded {
+    /// Records with the definition they belong to.
+    pub records: Vec<(Arc<Definition>, RecordV2)>,
+    /// Malformed log records that were skipped.
+    pub rejected: u64,
+    /// Unknown fields that were ignored.
+    pub unknown_fields: u64,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum DecodeError {
+    #[error("line exceeds {MAX_LINE_BYTES} bytes")]
+    TooLarge,
+    #[error("invalid JSON: {0}")]
+    Json(String),
+    #[error("not an ExportLogsServiceRequest object")]
+    NotLogs,
+    #[error("contains {0}; only logs are supported")]
+    Unsupported(&'static str),
+}
+
+/// Decode one `ExportLogsServiceRequest` JSON document.
+pub fn decode_request(line: &str, received_unix_nano: u64) -> Result<Decoded, DecodeError> {
+    if line.len() > MAX_LINE_BYTES {
+        return Err(DecodeError::TooLarge);
+    }
+    let doc: Value = serde_json::from_str(line).map_err(|e| DecodeError::Json(e.to_string()))?;
+    let Value::Object(doc) = doc else {
+        return Err(DecodeError::NotLogs);
+    };
+    for (key, what) in [
+        ("resourceMetrics", "metrics"),
+        ("resource_metrics", "metrics"),
+        ("resourceSpans", "spans"),
+        ("resource_spans", "spans"),
+    ] {
+        if doc.get(key).is_some_and(|v| !is_empty(v)) {
+            return Err(DecodeError::Unsupported(what));
+        }
+    }
+    let mut out = Decoded::default();
+    let Some(resource_logs) = field(&doc, "resourceLogs", "resource_logs") else {
+        return Ok(out);
+    };
+    let Value::Array(resource_logs) = resource_logs else {
+        return Err(DecodeError::NotLogs);
+    };
+    for rl in resource_logs {
+        let Value::Object(rl) = rl else {
+            out.rejected += 1;
+            continue;
+        };
+        let Ok(resource) = rl.get("resource").map(decode_resource).transpose() else {
+            out.rejected += count_records(rl);
+            continue;
+        };
+        let resource_schema_url = string_field(rl, "schemaUrl", "schema_url");
+        let Some(Value::Array(scope_logs)) = field(rl, "scopeLogs", "scope_logs") else {
+            continue;
+        };
+        for sl in scope_logs {
+            let Value::Object(sl) = sl else {
+                out.rejected += 1;
+                continue;
+            };
+            let Ok(scope) = sl.get("scope").map(decode_scope).transpose() else {
+                out.rejected += count_scope_records(sl);
+                continue;
+            };
+            let def = Arc::new(Definition {
+                resource: resource.clone(),
+                resource_schema_url: resource_schema_url.clone(),
+                scope,
+                scope_schema_url: string_field(sl, "schemaUrl", "schema_url"),
+            });
+            let Some(Value::Array(records)) = field(sl, "logRecords", "log_records") else {
+                continue;
+            };
+            for lr in records {
+                match decode_record(lr, received_unix_nano, &mut out.unknown_fields) {
+                    Some(rec) => out.records.push((Arc::clone(&def), rec)),
+                    None => out.rejected += 1,
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn is_empty(v: &Value) -> bool {
+    matches!(v, Value::Null) || v.as_array().is_some_and(Vec::is_empty)
+}
+
+fn field<'a>(obj: &'a Map<String, Value>, camel: &str, snake: &str) -> Option<&'a Value> {
+    obj.get(camel).or_else(|| obj.get(snake))
+}
+
+fn string_field(obj: &Map<String, Value>, camel: &str, snake: &str) -> String {
+    field(obj, camel, snake)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn count_scope_records(sl: &Map<String, Value>) -> u64 {
+    field(sl, "logRecords", "log_records")
+        .and_then(Value::as_array)
+        .map_or(0, |a| a.len() as u64)
+}
+
+fn count_records(rl: &Map<String, Value>) -> u64 {
+    field(rl, "scopeLogs", "scope_logs")
+        .and_then(Value::as_array)
+        .map_or(0, |a| {
+            a.iter()
+                .filter_map(Value::as_object)
+                .map(count_scope_records)
+                .sum()
+        })
+}
+
+/// Bad input marker; the caller decides what is rejected.
+struct Bad;
+
+fn decode_resource(v: &Value) -> Result<Map<String, Value>, Bad> {
+    let obj = v.as_object().ok_or(Bad)?;
+    let mut out = Map::new();
+    if let Some(attrs) = obj.get("attributes") {
+        out.insert("attributes".into(), Value::Object(decode_kvs(attrs, 0)?));
+    }
+    let dropped = field(obj, "droppedAttributesCount", "dropped_attributes_count")
+        .map(parse_u64)
+        .transpose()?
+        .unwrap_or(0);
+    if dropped > 0 {
+        out.insert("dropped_attributes_count".into(), Value::from(dropped));
+    }
+    Ok(out)
+}
+
+fn decode_scope(v: &Value) -> Result<Map<String, Value>, Bad> {
+    let obj = v.as_object().ok_or(Bad)?;
+    let mut out = decode_resource(v)?;
+    for key in ["name", "version"] {
+        if let Some(s) = obj
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            out.insert(key.into(), Value::from(s));
+        }
+    }
+    Ok(out)
+}
+
+const RECORD_FIELDS: &[&str] = &[
+    "timeUnixNano",
+    "time_unix_nano",
+    "observedTimeUnixNano",
+    "observed_time_unix_nano",
+    "severityNumber",
+    "severity_number",
+    "severityText",
+    "severity_text",
+    "body",
+    "attributes",
+    "droppedAttributesCount",
+    "dropped_attributes_count",
+    "flags",
+    "traceId",
+    "trace_id",
+    "spanId",
+    "span_id",
+    "eventName",
+    "event_name",
+];
+
+fn decode_record(v: &Value, received: u64, unknown: &mut u64) -> Option<RecordV2> {
+    let obj = v.as_object()?;
+    *unknown += obj
+        .keys()
+        .filter(|k| !RECORD_FIELDS.contains(&k.as_str()))
+        .count() as u64;
+    let time = |camel, snake| -> Result<Option<u64>, Bad> {
+        Ok(field(obj, camel, snake)
+            .map(parse_u64)
+            .transpose()?
+            .filter(|&t| t > 0))
+    };
+    let time_unix_nano = time("timeUnixNano", "time_unix_nano").ok()?;
+    let observed_time_unix_nano = time("observedTimeUnixNano", "observed_time_unix_nano").ok()?;
+    let severity_number = match field(obj, "severityNumber", "severity_number") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(parse_severity(v)?).filter(|&n| n > 0),
+    };
+    let severity_text = field(obj, "severityText", "severity_text")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let body = match obj.get("body") {
+        None | Some(Value::Null) => None,
+        Some(v) => decode_any(v, 0).ok()?,
+    };
+    let attributes = match obj.get("attributes") {
+        None | Some(Value::Null) => Map::new(),
+        Some(v) => decode_kvs(v, 0).ok()?,
+    };
+    let dropped_attributes_count = field(obj, "droppedAttributesCount", "dropped_attributes_count")
+        .map(parse_u64)
+        .transpose()
+        .ok()?
+        .map_or(Some(0), |n| u32::try_from(n).ok())?;
+    let flags = obj
+        .get("flags")
+        .map(parse_u64)
+        .transpose()
+        .ok()?
+        .map_or(Some(0), |n| u32::try_from(n).ok())?;
+    let trace_id = hex_id(field(obj, "traceId", "trace_id"), 32)?;
+    let span_id = hex_id(field(obj, "spanId", "span_id"), 16)?;
+    let event_name = field(obj, "eventName", "event_name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    Some(RecordV2 {
+        time_unix_nano,
+        observed_time_unix_nano,
+        received_unix_nano: received,
+        severity_number,
+        severity_text,
+        body,
+        attributes,
+        dropped_attributes_count,
+        trace_id,
+        span_id,
+        flags,
+        event_name,
+        res: None,
+    })
+}
+
+/// `Some(None)`: absent (missing, empty, or all zero); `None`: invalid.
+#[allow(clippy::option_option)]
+fn hex_id(v: Option<&Value>, len: usize) -> Option<Option<String>> {
+    let s = match v {
+        None | Some(Value::Null) => return Some(None),
+        Some(Value::String(s)) => s,
+        Some(_) => return None,
+    };
+    if s.is_empty() {
+        return Some(None);
+    }
+    if s.len() != len || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    if s.bytes().all(|b| b == b'0') {
+        return Some(None);
+    }
+    Some(Some(s.to_ascii_lowercase()))
+}
+
+fn parse_severity(v: &Value) -> Option<u8> {
+    if let Some(name) = v.as_str()
+        && let Some(rest) = name.strip_prefix("SEVERITY_NUMBER_")
+    {
+        return severity_by_name(rest);
+    }
+    let n = parse_u64(v).ok()?;
+    u8::try_from(n).ok().filter(|&n| n <= 24)
+}
+
+fn severity_by_name(name: &str) -> Option<u8> {
+    let (base, rest) = [
+        ("UNSPECIFIED", 0),
+        ("TRACE", 1),
+        ("DEBUG", 5),
+        ("INFO", 9),
+        ("WARN", 13),
+        ("ERROR", 17),
+        ("FATAL", 21),
+    ]
+    .into_iter()
+    .find_map(|(prefix, base)| name.strip_prefix(prefix).map(|rest| (base, rest)))?;
+    if base == 0 {
+        return rest.is_empty().then_some(0);
+    }
+    match rest {
+        "" => Some(base),
+        "2" => Some(base + 1),
+        "3" => Some(base + 2),
+        "4" => Some(base + 3),
+        _ => None,
+    }
+}
+
+/// An unsigned integer in any `ProtoJSON` form: number, string, exponent, or
+/// `1.0`, as long as it is an exact in-range integer.
+fn parse_u64(v: &Value) -> Result<u64, Bad> {
+    match v {
+        Value::Number(n) => n
+            .as_u64()
+            .or_else(|| n.as_f64().and_then(exact_u64))
+            .ok_or(Bad),
+        Value::String(s) => s
+            .parse::<u64>()
+            .ok()
+            .or_else(|| s.parse::<f64>().ok().and_then(exact_u64))
+            .ok_or(Bad),
+        _ => Err(Bad),
+    }
+}
+
+fn parse_i64(v: &Value) -> Result<i64, Bad> {
+    match v {
+        Value::Number(n) => n
+            .as_i64()
+            .or_else(|| n.as_f64().and_then(exact_i64))
+            .ok_or(Bad),
+        Value::String(s) => s
+            .parse::<i64>()
+            .ok()
+            .or_else(|| s.parse::<f64>().ok().and_then(exact_i64))
+            .ok_or(Bad),
+        _ => Err(Bad),
+    }
+}
+
+// 2^64 and 2^63 as f64; values at or above them are out of range.
+const TWO_POW_64: f64 = 18_446_744_073_709_551_616.0;
+const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+
+fn exact_u64(f: f64) -> Option<u64> {
+    (f.fract() == 0.0 && (0.0..TWO_POW_64).contains(&f)).then_some(f as u64)
+}
+
+fn exact_i64(f: f64) -> Option<i64> {
+    (f.fract() == 0.0 && (-TWO_POW_63..TWO_POW_63).contains(&f)).then_some(f as i64)
+}
+
+/// A `KeyValue` list as a JSON object (later duplicates win).
+fn decode_kvs(v: &Value, depth: usize) -> Result<Map<String, Value>, Bad> {
+    if depth > MAX_DEPTH {
+        return Err(Bad);
+    }
+    let list = v.as_array().ok_or(Bad)?;
+    let mut out = Map::new();
+    for kv in list {
+        let kv = kv.as_object().ok_or(Bad)?;
+        let key = kv.get("key").and_then(Value::as_str).ok_or(Bad)?;
+        let value = match kv.get("value") {
+            None | Some(Value::Null) => Value::Null,
+            Some(v) => decode_any(v, depth + 1)?.unwrap_or(Value::Null),
+        };
+        out.insert(key.to_owned(), value);
+    }
+    Ok(out)
+}
+
+/// An `AnyValue` as local JSON (`Ok(None)` for an empty value).
+fn decode_any(v: &Value, depth: usize) -> Result<Option<Value>, Bad> {
+    if depth > MAX_DEPTH {
+        return Err(Bad);
+    }
+    let obj = v.as_object().ok_or(Bad)?;
+    let Some((kind, inner)) = obj.iter().next() else {
+        return Ok(None);
+    };
+    if obj.len() > 1 {
+        return Err(Bad);
+    }
+    let out = match kind.as_str() {
+        "stringValue" | "string_value" => Value::from(inner.as_str().ok_or(Bad)?),
+        "boolValue" | "bool_value" => Value::from(inner.as_bool().ok_or(Bad)?),
+        "intValue" | "int_value" => Value::from(parse_i64(inner)?),
+        "doubleValue" | "double_value" => double(inner)?,
+        "bytesValue" | "bytes_value" => {
+            let b64 = inner.as_str().ok_or(Bad)?;
+            serde_json::json!({"@t": "bytes", "v": b64})
+        }
+        "arrayValue" | "array_value" => {
+            let values =
+                inner
+                    .as_object()
+                    .ok_or(Bad)?
+                    .get("values")
+                    .map_or(Ok(Vec::new()), |vals| {
+                        vals.as_array()
+                            .ok_or(Bad)?
+                            .iter()
+                            .map(|v| Ok(decode_any(v, depth + 1)?.unwrap_or(Value::Null)))
+                            .collect::<Result<Vec<_>, Bad>>()
+                    })?;
+            Value::Array(values)
+        }
+        "kvlistValue" | "kvlist_value" => {
+            let values = inner.as_object().ok_or(Bad)?.get("values");
+            let map = match values {
+                None => Map::new(),
+                Some(vals) => decode_kvs(vals, depth + 1)?,
+            };
+            if map.contains_key("@t") {
+                let pairs = map
+                    .into_iter()
+                    .map(|(k, v)| Value::Array(vec![Value::from(k), v]))
+                    .collect();
+                serde_json::json!({"@t": "kvlist", "v": Value::Array(pairs)})
+            } else {
+                Value::Object(map)
+            }
+        }
+        _ => return Err(Bad),
+    };
+    Ok(Some(out))
+}
+
+fn double(v: &Value) -> Result<Value, Bad> {
+    let f = match v {
+        Value::Number(n) => n.as_f64().ok_or(Bad)?,
+        Value::String(s) => match s.as_str() {
+            "NaN" | "Infinity" | "-Infinity" => {
+                return Ok(serde_json::json!({"@t": "f64", "v": s}));
+            }
+            other => other.parse::<f64>().map_err(|_| Bad)?,
+        },
+        _ => return Err(Bad),
+    };
+    // serde_json writes finite f64 with a `.` or exponent, keeping the type.
+    serde_json::Number::from_f64(f)
+        .map(Value::Number)
+        .ok_or(Bad)
+}
+
+#[cfg(test)]
+mod tests;

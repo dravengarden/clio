@@ -15,6 +15,7 @@ anyhow.workspace = true
 clap.workspace = true
 clio-core.workspace = true
 clio-fs.workspace = true
+clio-otlp.workspace = true
 clio-sources.workspace = true
 clio-transport.workspace = true
 serde_json.workspace = true

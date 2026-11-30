@@ -778,6 +778,13 @@ impl LogFsStore {
     pub fn active_bytes(&self) -> u64 {
         self.core.active_bytes()
     }
+
+    /// Records accepted by `write`/`write_v2`, and those of them lost to store
+    /// errors.
+    #[must_use]
+    pub fn counters(&self) -> (u64, u64) {
+        (self.written_records, self.dropped_records)
+    }
 }
 
 impl Drop for LogFsStore {
