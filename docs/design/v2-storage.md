@@ -284,10 +284,16 @@ reads batches from stdin.
 
 ### 9.1 Handshake and batches
 
-- The child prints `{"clio_pipe":1,"version":"x.y.z"}`. Before 1.0 the
-  client requires the child's version to equal its own release version
-  exactly and fails before sending any batch otherwise
-  (`ingest_version_mismatch`).
+- **Side-effect-free negotiation first.** The client runs
+  `clio version --json` and requires the exact same release version (before
+  1.0) and protocol `pipe/1`, then spawns
+  `clio ingest --expect-version X.Y.Z --protocol pipe/1 --stream …`. The
+  child checks `--expect-version` against itself **before** opening the
+  stream directory, so a mismatched binary exits with
+  `ingest_version_mismatch` without acquiring ownership, running recovery,
+  or touching any file. Only then does it become owner and print
+  `{"clio_pipe":1,"version":"x.y.z"}`. A test runs a mismatched child
+  against an existing store and asserts it is byte-for-byte unchanged.
 - A batch is a header line `{"batch":<seq>,"lines":<n>}` followed by exactly
   `n` lines: the definitions its records reference, then the records. Every
   batch is self-describing, so it can be replayed to any new child.
@@ -338,9 +344,11 @@ v1 sidecars) are migrated by **copy**, never in place.
   2. Becomes owner of the target stream.
   3. Inventories inputs: committed v1 segments (payload name **derived from
      the validated sidecar filename**, never from `meta.file`),
-     `active.jsonl`, and `.rotating-*`. A `.rotating-*` file whose committed
-     segment exists with equal record count and time range is already
-     committed and is skipped; other ambiguous inputs are listed as
+     `active.jsonl`, and `.rotating-*`. A `.rotating-*` file is skipped as
+     already committed **only** if some committed segment's decompressed
+     content is byte-identical to the staging file's content up to its last
+     newline (compared by BLAKE3); every other `.rotating-*` file is
+     converted. Inputs that cannot be read or classified are listed as
      `ambiguous` and not converted.
   4. Converts each input into one v2 generation (sealed, then compressed and
      committed as in section 5) whose meta records `migrated_from` = (relative
@@ -349,8 +357,10 @@ v1 sidecars) are migrated by **copy**, never in place.
      idempotent.
 - Legacy files are never modified or deleted by migration.
   `clio migrate --finalize <legacy-dir>.migrating --to …` deletes the fenced
-  directory only when every input is converted or explicitly discarded with
-  `--discard <relative-path>`.
+  directory only when every input is converted (its generation committed and
+  its content hash verified against `migrated_from`) or explicitly discarded
+  with `--discard <relative-path>`; any remaining `ambiguous` input blocks
+  finalization.
 - Until migrated, a legacy directory is readable as a read-only legacy
   source: committed v1 segments plus `active.jsonl`. `.rotating-*` files are
   not read; their presence makes coverage `partial`

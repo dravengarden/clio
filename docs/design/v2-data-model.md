@@ -175,9 +175,16 @@ observations exactly at both endpoints.
 - **Receipts survive retention:** the emitter keeps `receipts.json` in its
   stream directory (owner-written, durable): the set of committed interval
   ids within the lookback horizon (default 24 h), updated after each commit
-  is durable. Compression and retention do not touch it. Rebuild rule after
-  loss: re-derive from commit lines still present; intervals not provable are
-  treated as committed (never re-emitted) and listed as `unknown`.
+  is durable. Compression and retention do not touch it.
+- **Reconciliation on every start:** before processing, the emitter takes
+  the union of `receipts.json` and the commit lines present in all
+  non-pruned generations of its stream (after the owner's recovery has
+  truncated any uncommitted tail), persists that union, and only then
+  computes missing intervals. A crash between a durable commit line and the
+  receipt update therefore cannot cause re-emission. Intervals inside the
+  horizon that are older than the oldest retained generation and absent from
+  the receipts are not provable: they are treated as committed (never
+  re-emitted) and listed as `unknown`.
 - The emitter processes every missing complete interval in the horizon,
   oldest first. Complete means `(k+1)·I ≤ now − lateness` (default 2 m) and
   the source scan outcome for exactly that interval is `complete` and not
