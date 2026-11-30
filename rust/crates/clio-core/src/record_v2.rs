@@ -114,10 +114,12 @@ pub enum Line {
 /// (`ts_ms`/`level`/`service`/`msg`), or a v2 record (`received_unix_nano`).
 #[must_use]
 pub fn classify(line: &str) -> Option<Line> {
-    if line.starts_with("{\"clio_def\"") {
-        let mut v: Map<String, Value> = serde_json::from_str(line).ok()?;
+    if line.contains("\"clio_def\"")
+        && let Ok(mut v) = serde_json::from_str::<Map<String, Value>>(line)
+        && let Some(kind) = v.remove("clio_def")
+    {
         // Only resource definitions exist today; ignore other kinds.
-        if v.remove("clio_def")?.as_str()? != "res" {
+        if kind.as_str()? != "res" {
             return None;
         }
         let id = u32::try_from(v.remove("id")?.as_u64()?).ok()?;
@@ -262,6 +264,9 @@ impl RecordV2 {
     }
 }
 
+/// Most live definitions a reader keeps per file.
+pub const MAX_FILE_DEFS: usize = 4096;
+
 /// Per-file decoder: remembers definitions and turns every record line into
 /// the v1 query shape.
 #[derive(Debug, Default)]
@@ -279,7 +284,10 @@ impl LineDecoder {
     pub fn accept(&mut self, line: Line) -> Option<Record> {
         match line {
             Line::Definition(id, def) => {
-                self.defs.insert(id, def);
+                // Bounded table: a file never needs more than a few thousand.
+                if self.defs.len() < MAX_FILE_DEFS || self.defs.contains_key(&id) {
+                    self.defs.insert(id, def);
+                }
                 None
             }
             Line::V1(rec) => Some(rec),

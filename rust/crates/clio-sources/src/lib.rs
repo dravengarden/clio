@@ -8,7 +8,7 @@ use clio_core::{
     Coverage, LogSource, QueryResult, QuerySpec, Record, Severity, SourceAttempt, SourceStatus,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -152,10 +152,12 @@ impl LogSource for VictoriaLogsSource {
             .read_to_string()
             .map_err(|e| SourceError::Http(e.to_string()))?;
         let mut out = Vec::new();
+        let mut raw_rows = 0_usize;
         for line in text.lines() {
             if line.trim().is_empty() {
                 continue;
             }
+            raw_rows += 1;
             let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
                 continue;
             };
@@ -164,7 +166,8 @@ impl LogSource for VictoriaLogsSource {
                 out.push(rec);
             }
         }
-        Ok((out, false))
+        // The backend stopped at its row cap: more rows may exist.
+        Ok((out, raw_rows >= limit))
     }
 }
 
@@ -287,7 +290,9 @@ impl LogSource for JournaldSource {
             });
         }
         let mut out = Vec::new();
+        let mut raw_rows = 0_usize;
         for line in String::from_utf8_lossy(&output.stdout).lines() {
+            raw_rows += 1;
             let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
                 continue;
             };
@@ -329,8 +334,8 @@ impl LogSource for JournaldSource {
                 out.push(rec);
             }
         }
-        let truncated = out.len() >= limit;
-        Ok((out, truncated))
+        // journalctl stopped at its row cap: more rows may exist.
+        Ok((out, raw_rows >= limit))
     }
 }
 
@@ -563,10 +568,8 @@ impl SourceChain {
         let mut ok_count = 0_usize;
         let mut incomplete_count = 0_usize;
         // Fallback: the first complete result wins; otherwise the first
-        // non-empty one. Fan-out: rows of all sources, deduplicated only across
-        // sources (never within one).
+        // non-empty one. Fan-out: rows of all sources (never deduplicated).
         let mut fallback_pick: Option<(Vec<Record>, bool, bool)> = None;
-        let mut seen_before: HashSet<(u64, String, String)> = HashSet::new();
 
         for src in &self.sources {
             match src.query_ex(spec) {
@@ -592,16 +595,7 @@ impl SourceChain {
                     }
                     truncated |= trunc;
                     incomplete_count += usize::from(incomplete);
-                    let keys: Vec<(u64, String, String)> = recs
-                        .iter()
-                        .map(|r| (r.ts_ms, r.service.clone(), r.msg.clone()))
-                        .collect();
-                    for (rec, key) in recs.into_iter().zip(&keys) {
-                        if !seen_before.contains(key) {
-                            records.push(rec);
-                        }
-                    }
-                    seen_before.extend(keys);
+                    records.extend(recs);
                 }
                 Err(err) => {
                     failed_count += 1;

@@ -858,3 +858,25 @@ fn missing_or_weaker_inputs_never_replace_stored_intervals() {
     .expect("read");
     assert_eq!(none.coverage, "partial");
 }
+
+#[test]
+fn a_late_old_record_in_the_active_file_does_not_hide_newer_segments() {
+    let tmp = TempDir::new("late");
+    let dir = &tmp.0;
+    let mut store = LogFsStore::open(dir, Some(small_policy())).expect("open");
+    store.write(&rec(50, T0)).expect("write");
+    store.rotate_now(T0).expect("rotate");
+    // Arrives later but carries an older source time.
+    store.write(&rec(1, T0)).expect("write");
+    store.flush().expect("flush");
+    let report = query_dir_report(
+        dir,
+        &QuerySpec {
+            limit: 1,
+            ..QuerySpec::default()
+        },
+    )
+    .expect("query");
+    assert_eq!(report.records[0].id.as_deref(), Some("rec-50"));
+    assert!(report.truncated);
+}

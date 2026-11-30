@@ -73,7 +73,13 @@ pub fn run(stream: &PathBuf, format: IngestFormat, files: Vec<PathBuf>) -> Resul
         let mut framed_line = false;
         match input {
             None => {}
-            Some(Input::FileStart) => defs.clear(),
+            Some(Input::FileStart) => {
+                // Batches and definitions never span input files.
+                if let Some(b) = batch.take() {
+                    reply(&stdout, b.seq, Some("batch ended early".into()), b.rejected);
+                }
+                defs.clear();
+            }
             Some(Input::TooLong) => {
                 counts.oversized_lines += 1;
                 line_rejected = true;
@@ -138,8 +144,11 @@ pub fn run(stream: &PathBuf, format: IngestFormat, files: Vec<PathBuf>) -> Resul
                     "{} records failed to append",
                     dropped - b.dropped_at_start
                 )),
+                Ok(()) if b.rejected > 0 => Some(format!("{} lines rejected", b.rejected)),
                 Ok(()) => None,
             };
+            // Batch-local definitions end with the batch.
+            defs.clear();
             reply(&stdout, b.seq, error, b.rejected);
         }
         if last_flush.elapsed() >= FLUSH_EVERY {

@@ -438,32 +438,37 @@ pub fn query_dir_report(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<Query
     let mut newest: Vec<(Record, usize)> = Vec::new();
     let mut truncated = false;
     for file in newest_first_files(&listing) {
-        if newest.len() >= limit {
-            truncated = true;
-            break;
-        }
-        if let Some(meta) = &file.meta
-            && !meta.matches_query(spec)
-        {
-            continue;
+        if let Some(meta) = &file.meta {
+            if !meta.matches_query(spec) {
+                continue;
+            }
+            // Once `limit` matches are held, a segment whose newest record is
+            // not newer than the oldest held one cannot improve the result.
+            if newest.len() >= limit && meta.max_ts_ms <= newest[newest.len() - limit].0.ts_ms {
+                truncated = true;
+                continue;
+            }
         }
         let Some(bytes) = read_store_file(&file) else {
             unreadable += 1;
             continue;
         };
         let mut decoder = LineDecoder::default();
-        let mut matched: Vec<(Record, usize)> = bytes
-            .split(|&b| b == b'\n')
-            .filter_map(|l| {
-                let l = std::str::from_utf8(l).ok()?;
-                decoder.decode(l).map(|r| (r, l.len()))
-            })
-            .filter(|(r, _)| spec.matches(r))
-            .collect();
-        matched.append(&mut newest);
-        newest = matched;
+        newest.extend(
+            bytes
+                .split(|&b| b == b'\n')
+                .filter_map(|l| {
+                    let l = std::str::from_utf8(l).ok()?;
+                    decoder.decode(l).map(|r| (r, l.len()))
+                })
+                .filter(|(r, _)| spec.matches(r)),
+        );
+        newest.sort_by_key(|(r, _)| r.ts_ms);
+        if newest.len() > limit {
+            newest.drain(..newest.len() - limit);
+            truncated = true;
+        }
     }
-    newest.sort_by_key(|(r, _)| r.ts_ms);
     // Keep the newest records within the record and byte limits.
     let mut used = 0_usize;
     let mut keep_from = newest.len();

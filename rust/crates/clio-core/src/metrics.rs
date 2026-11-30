@@ -229,7 +229,9 @@ impl ExpHistogram {
             *self = other.clone();
             return true;
         }
-        if self.zero_threshold.to_bits() != other.zero_threshold.to_bits() {
+        if self.zero_threshold.to_bits() != other.zero_threshold.to_bits()
+            || self.count.checked_add(other.count).is_none()
+        {
             return false;
         }
         let mut a = self.clone();

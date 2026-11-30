@@ -141,6 +141,9 @@ pub struct Coverage {
     pub unreadable_files: usize,
     /// Retention had already removed input from this interval.
     pub retention_gap: bool,
+    /// Newest effective time (ms) retention had removed from the inputs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pruned_until_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -217,7 +220,9 @@ const INTERVALS_PER_SCAN: usize = 64;
 
 /// Whether `new` misses input that `stored` had.
 fn weaker(new: &Coverage, stored: &Coverage) -> bool {
-    (new.retention_gap && !stored.retention_gap) || new.unreadable_files > stored.unreadable_files
+    let more_pruned = new.retention_gap
+        && (!stored.retention_gap || new.pruned_until_ms > stored.pruned_until_ms);
+    more_pruned || new.unreadable_files > stored.unreadable_files
 }
 
 fn fnv64(text: &str) -> String {
@@ -247,7 +252,11 @@ pub fn emit_metrics(
     let mut canonical: Vec<String> = inputs
         .iter()
         .map(|p| {
+            // An absolute path even when the input is missing right now, so a
+            // temporarily missing input reports stale intervals rather than a
+            // changed job.
             fs::canonicalize(p)
+                .or_else(|_| std::path::absolute(p))
                 .unwrap_or_else(|_| p.clone())
                 .to_string_lossy()
                 .into_owned()
@@ -388,8 +397,10 @@ fn emit_chunk(
     let mut unreadable = 0_usize;
     let mut pruned_until: Option<u64> = None;
     for input in inputs {
-        // A missing input is missing data, not an empty stream.
-        if !input.is_dir() {
+        // A missing (or emptied and recreated) input is missing data, not an
+        // empty stream.
+        let has_entries = fs::read_dir(input).is_ok_and(|mut d| d.next().is_some());
+        if !has_entries {
             unreadable += 1;
             continue;
         }
@@ -442,6 +453,7 @@ fn emit_chunk(
             complete: unreadable == 0 && !retention_gap,
             unreadable_files: unreadable,
             retention_gap,
+            pruned_until_ms: pruned_until,
         };
         let path = interval_path(dir, k);
         if let Some(mut stored) = read_interval(dir, k)
@@ -488,8 +500,10 @@ fn emit_chunk(
 }
 
 fn build_points(job: &MetricJob, k: u64, groups: BTreeMap<Key, Series>) -> Vec<DataPoint> {
-    let start = k * job.interval_ms * 1_000_000;
-    let end = (k + 1) * job.interval_ms * 1_000_000;
+    let start = k.saturating_mul(job.interval_ms).saturating_mul(1_000_000);
+    let end = (k + 1)
+        .saturating_mul(job.interval_ms)
+        .saturating_mul(1_000_000);
     let mut points = Vec::new();
     for (key, series) in groups {
         let attributes: Map<String, Value> = key
@@ -566,6 +580,8 @@ pub struct HistogramSummary {
     pub p95: f64,
     pub p99: f64,
     pub relative_error: f64,
+    /// Values with magnitude up to this were counted as zero.
+    pub zero_threshold: f64,
     /// Histograms with a different zero threshold that could not be merged.
     pub unmerged: u64,
 }
@@ -619,8 +635,11 @@ fn valid_interval(file: &IntervalFile, job: &JobRecord, k: u64) -> bool {
         && file.job_hash == job.job_hash
         && file.interval_ms == job.interval_ms
         && file.points.iter().all(|p| {
-            p.start_time_unix_nano == k * job.interval_ms * 1_000_000
-                && p.time_unix_nano == (k + 1) * job.interval_ms * 1_000_000
+            p.start_time_unix_nano == k.saturating_mul(job.interval_ms).saturating_mul(1_000_000)
+                && p.time_unix_nano
+                    == (k + 1)
+                        .saturating_mul(job.interval_ms)
+                        .saturating_mul(1_000_000)
                 && match &p.value {
                     PointValue::ExpHistogram(h) => h.is_valid(),
                     _ => true,
@@ -786,6 +805,7 @@ pub fn read_metrics(dir: &Path, q: &MetricsQuery) -> Result<MetricsReport, FsErr
                         p95: h.quantile(0.95).unwrap_or(0.0),
                         p99: h.quantile(0.99).unwrap_or(0.0),
                         relative_error: h.relative_error(),
+                        zero_threshold: h.zero_threshold,
                         unmerged,
                     }),
                 ),

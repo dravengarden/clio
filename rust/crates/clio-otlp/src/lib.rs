@@ -81,7 +81,8 @@ pub fn decode_request(line: &str, received_unix_nano: u64) -> Result<Decoded, De
         let resource_schema_url = string_field(rl, "schemaUrl", "schema_url");
         let resource_bytes = resource
             .as_ref()
-            .map_or(0, |r| Value::Object(r.clone()).to_string().len());
+            .map_or(0, |r| Value::Object(r.clone()).to_string().len())
+            + resource_schema_url.len();
         let Some(Value::Array(scope_logs)) = field(rl, "scopeLogs", "scope_logs") else {
             continue;
         };
@@ -94,10 +95,15 @@ pub fn decode_request(line: &str, received_unix_nano: u64) -> Result<Decoded, De
                 out.rejected += count_scope_records(sl);
                 continue;
             };
-            definition_bytes += resource_bytes;
-            if definition_bytes > MAX_DEFINITION_BYTES {
-                out.rejected += count_scope_records(sl);
-                continue;
+            // Only scopes with records keep a definition; charge those, and
+            // leave the budget unchanged for one that does not fit.
+            let records = count_scope_records(sl);
+            if records > 0 {
+                if definition_bytes + resource_bytes > MAX_DEFINITION_BYTES {
+                    out.rejected += records;
+                    continue;
+                }
+                definition_bytes += resource_bytes;
             }
             let def = Arc::new(Definition {
                 resource: resource.clone(),

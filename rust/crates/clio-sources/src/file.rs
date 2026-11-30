@@ -178,7 +178,7 @@ impl NdjsonFileSource {
                 if line.trim().is_empty() {
                     continue;
                 }
-                let Some(recs) = self.parse_line(line, &mut decoder) else {
+                let Some(recs) = self.parse_line(line, &mut decoder, &mut bad_lines) else {
                     bad_lines += 1;
                     continue;
                 };
@@ -186,7 +186,10 @@ impl NdjsonFileSource {
                     if !spec.matches(&rec) {
                         continue;
                     }
-                    let est = line.len().min(64 * 1024) + 2;
+                    // Charge each record by its own size, not its source line's.
+                    let est = rec.msg.len()
+                        + serde_json::to_vec(&rec.fields).map_or(0, |b| b.len())
+                        + 128;
                     if out.len() >= limit || (used + est > max_bytes && !out.is_empty()) {
                         return Ok((out, true, bad_lines > 0));
                     }
@@ -201,9 +204,18 @@ impl NdjsonFileSource {
     /// Records of one line: Clio lines (v1, `record-v2`, definitions) through
     /// the file's decoder, an OTLP/JSON logs request, or a foreign JSON object
     /// through the field map. `None` marks a bad line; definitions yield none.
-    fn parse_line(&self, line: &str, decoder: &mut LineDecoder) -> Option<Vec<Record>> {
-        if line.starts_with("{\"resourceLogs\"") || line.starts_with("{\"resource_logs\"") {
-            let request = clio_otlp::decode_request(line, 0).ok()?;
+    fn parse_line(
+        &self,
+        line: &str,
+        decoder: &mut LineDecoder,
+        rejected: &mut usize,
+    ) -> Option<Vec<Record>> {
+        let line = line.trim_start();
+        if (line.contains("\"resourceLogs\"") || line.contains("\"resource_logs\""))
+            && let Ok(request) = clio_otlp::decode_request(line, 0)
+        {
+            // Records the decoder rejected make the read incomplete.
+            *rejected += usize::try_from(request.rejected).unwrap_or(usize::MAX);
             return Some(
                 request
                     .records
