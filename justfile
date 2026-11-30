@@ -11,8 +11,15 @@ check-rust:
 check-ts:
     cd ts && npm test
 
-check-go:
-    cd go && go vet ./... && go test -race ./...
+check-go: build-cli-debug
+    cd go && go vet ./... && CLIO_BIN="$(just cli-path)" go test -race ./...
+
+# Debug CLI used by the SDK ingest tests.
+build-cli-debug:
+    cd rust && cargo build -q -p clio-cli
+
+cli-path:
+    @echo "$(cd rust && cargo metadata --format-version 1 --no-deps | jq -r .target_directory)/debug/clio"
 
 build-cli:
     cd rust && cargo build --release -p clio-cli

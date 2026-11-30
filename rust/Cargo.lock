@@ -139,7 +139,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "clio-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -153,7 +153,7 @@ dependencies = [
 
 [[package]]
 name = "clio-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "regex",
  "serde",
@@ -163,7 +163,7 @@ dependencies = [
 
 [[package]]
 name = "clio-fs"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clio-core",
  "serde",
@@ -174,7 +174,7 @@ dependencies = [
 
 [[package]]
 name = "clio-otlp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clio-core",
  "serde_json",
@@ -183,7 +183,7 @@ dependencies = [
 
 [[package]]
 name = "clio-sources"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clio-core",
  "clio-fs",
@@ -197,7 +197,7 @@ dependencies = [
 
 [[package]]
 name = "clio-transport"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clio-core",
  "serde_json",

@@ -12,8 +12,6 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -429,53 +427,4 @@ func (t *UnixSocketTransport) SendEvent(ctx context.Context, ev Event) error {
 		return fmt.Errorf("receiver rejected event: %s", strings.TrimSpace(string(line)))
 	}
 	return nil
-}
-
-// AppendWriter appends Clio NDJSON records directly to `active.jsonl` compatible with `clio` CLI.
-type AppendWriter struct {
-	mu   sync.Mutex
-	path string
-	file *os.File
-	buf  *bufio.Writer
-}
-
-func OpenAppendWriter(dir string) (*AppendWriter, error) {
-	if err := os.MkdirAll(dir, 0o750); err != nil {
-		return nil, err
-	}
-	p := filepath.Join(dir, "active.jsonl")
-	f, err := os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	return &AppendWriter{path: p, file: f, buf: bufio.NewWriterSize(f, 16*1024)}, nil
-}
-
-func (w *AppendWriter) WriteRecord(rec Record) error {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	b, err := json.Marshal(rec)
-	if err != nil {
-		return err
-	}
-	if _, err := w.buf.Write(b); err != nil {
-		return err
-	}
-	return w.buf.WriteByte('\n')
-}
-
-func (w *AppendWriter) Flush() error {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.buf.Flush()
-}
-
-func (w *AppendWriter) Close() error {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if err := w.buf.Flush(); err != nil {
-		_ = w.file.Close()
-		return err
-	}
-	return w.file.Close()
 }
