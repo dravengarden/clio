@@ -1,16 +1,16 @@
 //! Non-blocking writer for applications: the caller only serializes and enqueues.
 //!
-//! A writer thread appends queued records once per `flush_interval` (no `fsync`
-//! on that path); a background thread compresses finished files and applies
-//! retention. If the queue is full, records are dropped and counted — logging
-//! never slows the application.
+//! A writer thread appends queued records at least every `flush_interval` (no
+//! `fsync` on that path); a background thread compresses finished files and
+//! applies retention at low impact. If the queue is full, records are dropped and
+//! counted — logging never slows the application.
 
-use crate::store::{StreamCore, compress, retain};
+use crate::store::{StreamCore, compress, pending_raw, retain};
 use crate::{FsError, Policy, now_epoch_ms};
 use clio_core::Record;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -18,12 +18,16 @@ use std::time::{Duration, Instant};
 /// Tunables for [`AsyncLogWriter`].
 #[derive(Debug, Clone)]
 pub struct WriterOptions {
-    /// How often queued records are appended to the active file.
+    /// Longest time a queued record waits before it is appended.
     pub flush_interval: Duration,
     /// Approximate memory bound for queued records; beyond it records are dropped.
     pub max_queued_bytes: u64,
-    /// How often retention runs in the background.
+    /// Largest single record accepted (serialized bytes).
+    pub max_record_bytes: usize,
+    /// How often retention and catch-up compression run in the background.
     pub maintain_interval: Duration,
+    /// Background compression rate limit, in bytes of raw input per second.
+    pub compress_bytes_per_sec: u64,
 }
 
 impl Default for WriterOptions {
@@ -31,7 +35,9 @@ impl Default for WriterOptions {
         Self {
             flush_interval: Duration::from_secs(1),
             max_queued_bytes: 32 * 1024 * 1024,
+            max_record_bytes: 1024 * 1024,
             maintain_interval: Duration::from_mins(1),
+            compress_bytes_per_sec: 32 * 1024 * 1024,
         }
     }
 }
@@ -41,8 +47,11 @@ impl Default for WriterOptions {
 pub struct WriterStats {
     pub enqueued: AtomicU64,
     pub dropped_queue_full: AtomicU64,
+    pub dropped_too_large: AtomicU64,
+    pub dropped_closed: AtomicU64,
     pub dropped_write_error: AtomicU64,
     pub queued_bytes: AtomicU64,
+    closed: AtomicBool,
 }
 
 enum Msg {
@@ -57,34 +66,48 @@ pub struct LogHandle {
     tx: SyncSender<Msg>,
     stats: Arc<WriterStats>,
     max_queued_bytes: u64,
+    max_record_bytes: usize,
 }
 
 impl LogHandle {
     /// Enqueue one record. Never blocks and never performs I/O; returns `false`
-    /// if the record was dropped because the queue is full or the writer stopped.
+    /// if the record was dropped (queue full, record too large, writer closed).
     #[must_use = "a `false` result means the record was dropped"]
     pub fn log(&self, record: &Record) -> bool {
+        let stats = &self.stats;
+        if stats.closed.load(Ordering::Acquire) {
+            stats.dropped_closed.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        // Cheap early rejection before serializing when the queue is already full.
+        if stats.queued_bytes.load(Ordering::Relaxed) >= self.max_queued_bytes {
+            stats.dropped_queue_full.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
         let Ok(mut line) = serde_json::to_vec(record) else {
             return false;
         };
         line.push(b'\n');
+        if line.len() > self.max_record_bytes {
+            stats.dropped_too_large.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
         let len = line.len() as u64;
-        if self.stats.queued_bytes.load(Ordering::Relaxed) + len > self.max_queued_bytes {
-            self.stats
-                .dropped_queue_full
-                .fetch_add(1, Ordering::Relaxed);
+        // Reserve before publishing so concurrent producers cannot overshoot.
+        let before = stats.queued_bytes.fetch_add(len, Ordering::AcqRel);
+        if before + len > self.max_queued_bytes {
+            stats.queued_bytes.fetch_sub(len, Ordering::AcqRel);
+            stats.dropped_queue_full.fetch_add(1, Ordering::Relaxed);
             return false;
         }
         match self.tx.try_send(Msg::Line(line)) {
             Ok(()) => {
-                self.stats.queued_bytes.fetch_add(len, Ordering::Relaxed);
-                self.stats.enqueued.fetch_add(1, Ordering::Relaxed);
+                stats.enqueued.fetch_add(1, Ordering::Relaxed);
                 true
             }
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
-                self.stats
-                    .dropped_queue_full
-                    .fetch_add(1, Ordering::Relaxed);
+                stats.queued_bytes.fetch_sub(len, Ordering::AcqRel);
+                stats.dropped_queue_full.fetch_add(1, Ordering::Relaxed);
                 false
             }
         }
@@ -99,8 +122,9 @@ impl LogHandle {
 /// Owns a stream directory and its writer and background threads.
 pub struct AsyncLogWriter {
     handle: LogHandle,
-    writer: Option<JoinHandle<()>>,
+    writer: Option<JoinHandle<StreamCore>>,
     background: Option<JoinHandle<()>>,
+    stop_background: Arc<AtomicBool>,
 }
 
 impl AsyncLogWriter {
@@ -111,14 +135,11 @@ impl AsyncLogWriter {
         policy: Option<Policy>,
         options: &WriterOptions,
     ) -> Result<Self, FsError> {
-        let mut core = StreamCore::open(dir.as_ref(), policy)?;
+        let core = StreamCore::open(dir.as_ref(), policy)?;
         let stats = Arc::new(WriterStats::default());
         // Why a count bound as well: it caps per-message overhead for tiny records.
         let (tx, rx) = mpsc::sync_channel::<Msg>(65_536);
         let (bg_tx, bg_rx) = mpsc::channel::<u64>();
-        for n in std::mem::take(&mut core.finished) {
-            let _ = bg_tx.send(n);
-        }
         let dir: PathBuf = core.dir().to_path_buf();
         let policy = core.policy().clone();
         let w_stats = Arc::clone(&stats);
@@ -126,18 +147,29 @@ impl AsyncLogWriter {
         let writer = std::thread::Builder::new()
             .name("clio-writer".into())
             .spawn(move || writer_loop(core, &rx, &bg_tx, &w_stats, flush_interval))?;
-        let maintain_interval = options.maintain_interval;
+        let stop_background = Arc::new(AtomicBool::new(false));
+        let bg = Background {
+            dir,
+            policy,
+            interval: options.maintain_interval,
+            rate: options.compress_bytes_per_sec.max(1),
+            queue_limit: options.max_queued_bytes,
+            stats: Arc::clone(&stats),
+            stop: Arc::clone(&stop_background),
+        };
         let background = std::thread::Builder::new()
             .name("clio-background".into())
-            .spawn(move || background_loop(&dir, &policy, &bg_rx, maintain_interval))?;
+            .spawn(move || bg.run(&bg_rx))?;
         Ok(Self {
             handle: LogHandle {
                 tx,
                 stats,
                 max_queued_bytes: options.max_queued_bytes,
+                max_record_bytes: options.max_record_bytes,
             },
             writer: Some(writer),
             background: Some(background),
+            stop_background,
         })
     }
 
@@ -157,18 +189,24 @@ impl AsyncLogWriter {
 
 impl Drop for AsyncLogWriter {
     fn drop(&mut self) {
-        // Why an explicit message: cloned handles keep the channel open, so the
-        // writer cannot rely on disconnection to stop. It flushes, then exits;
-        // dropping its end of the background channel stops the background thread.
+        // 1. Close admission: records logged from now on are dropped and counted.
+        self.handle.stats.closed.store(true, Ordering::Release);
+        // 2. The writer appends everything already queued, then returns the core
+        //    (which still holds owner.lock).
         let _ = self.handle.tx.send(Msg::Shutdown);
-        if let Some(w) = self.writer.take() {
-            let _ = w.join();
-        }
+        let core = self.writer.take().and_then(|w| w.join().ok());
+        // 3. Background work stops after its current job.
+        self.stop_background.store(true, Ordering::Release);
         if let Some(b) = self.background.take() {
             let _ = b.join();
         }
+        // 4. Only now release ownership.
+        drop(core);
     }
 }
+
+/// Cap for one batch so a sustained burst is still appended in bounded steps.
+const MAX_BATCH_BYTES: usize = 1024 * 1024;
 
 fn writer_loop(
     mut core: StreamCore,
@@ -176,7 +214,7 @@ fn writer_loop(
     bg_tx: &mpsc::Sender<u64>,
     stats: &WriterStats,
     flush_interval: Duration,
-) {
+) -> StreamCore {
     let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
     let mut pending = 0_u64;
     let mut deadline = Instant::now() + flush_interval;
@@ -191,7 +229,7 @@ fn writer_loop(
             }
             stats
                 .queued_bytes
-                .fetch_sub(buf.len() as u64, Ordering::Relaxed);
+                .fetch_sub(buf.len() as u64, Ordering::AcqRel);
             buf.clear();
             *pending = 0;
         }
@@ -212,34 +250,84 @@ fn writer_loop(
                 flush(&mut core, &mut buf, &mut pending);
                 let _ = ack.send(());
             }
-            Err(RecvTimeoutError::Timeout) => {
-                flush(&mut core, &mut buf, &mut pending);
-                deadline = Instant::now() + flush_interval;
-            }
+            Err(RecvTimeoutError::Timeout) => {}
             Ok(Msg::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
+                // Drain what was accepted before the shutdown request.
+                while let Ok(Msg::Line(line)) = rx.try_recv() {
+                    buf.extend_from_slice(&line);
+                    pending += 1;
+                }
                 flush(&mut core, &mut buf, &mut pending);
-                // The active file stays as is; the next owner compresses it.
-                return;
+                return core;
             }
+        }
+        // Why check here and not only on timeout: under a steady stream of
+        // messages `recv_timeout` never times out, and records would wait.
+        if Instant::now() >= deadline || buf.len() >= MAX_BATCH_BYTES {
+            flush(&mut core, &mut buf, &mut pending);
+            deadline = Instant::now() + flush_interval;
         }
     }
 }
 
-fn background_loop(dir: &Path, policy: &Policy, rx: &Receiver<u64>, interval: Duration) {
-    let mut next_retain = Instant::now();
-    loop {
-        match rx.recv_timeout(Duration::from_secs(1)) {
-            Ok(n) => {
-                let _ = compress(dir, n, policy.zstd_level);
-                // Reclaim space right away so a burst cannot outrun retention.
-                let _ = retain(dir, policy, now_epoch_ms());
-            }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return,
+struct Background {
+    dir: PathBuf,
+    policy: Policy,
+    interval: Duration,
+    rate: u64,
+    queue_limit: u64,
+    stats: Arc<WriterStats>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Background {
+    fn stopping(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+
+    /// Compress one file, then sleep long enough to respect the rate limit, and
+    /// yield while the application's queue is under pressure.
+    fn compress_throttled(&self, n: u64) {
+        while self.stats.queued_bytes.load(Ordering::Relaxed) > self.queue_limit / 2
+            && !self.stopping()
+        {
+            std::thread::sleep(Duration::from_millis(50));
         }
-        if Instant::now() >= next_retain {
-            let _ = retain(dir, policy, now_epoch_ms());
-            next_retain = Instant::now() + interval;
+        let raw = self
+            .dir
+            .join(crate::layout::active_name(n))
+            .metadata()
+            .map_or(0, |m| m.len());
+        let _ = compress(&self.dir, n, self.policy.zstd_level);
+        let _ = retain(&self.dir, &self.policy, now_epoch_ms());
+        let pause = Duration::from_secs_f64(raw as f64 / self.rate as f64);
+        let until = Instant::now() + pause;
+        while Instant::now() < until && !self.stopping() {
+            std::thread::sleep(Duration::from_millis(50).min(pause));
+        }
+    }
+
+    fn run(&self, rx: &Receiver<u64>) {
+        // Catch up on files left by a previous owner or by a failed compression.
+        let mut next_sweep = Instant::now();
+        loop {
+            if self.stopping() {
+                return;
+            }
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(n) => self.compress_throttled(n),
+                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
+            }
+            if Instant::now() >= next_sweep {
+                for n in pending_raw(&self.dir) {
+                    if self.stopping() {
+                        return;
+                    }
+                    self.compress_throttled(n);
+                }
+                let _ = retain(&self.dir, &self.policy, now_epoch_ms());
+                next_sweep = Instant::now() + self.interval;
+            }
         }
     }
 }

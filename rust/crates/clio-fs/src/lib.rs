@@ -17,7 +17,7 @@ pub use writer::{AsyncLogWriter, LogHandle, WriterOptions, WriterStats};
 
 use clio_core::{QuerySpec, Record, Severity, SinkHealth};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader};
 use std::ops::ControlFlow;
@@ -38,6 +38,10 @@ pub enum FsError {
     InvalidPolicy(&'static str),
     #[error("stream is owned by another process")]
     StreamBusy,
+    #[error(
+        "legacy v1 directory: v2 only reads it; stop the v1 writer and write to a new directory"
+    )]
+    LegacyLayout,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,7 +116,10 @@ impl SegmentMeta {
             return false;
         }
         if let Some(svc) = &spec.service
-            && !self.services.iter().any(|s| s == svc)
+            && !self
+                .services
+                .iter()
+                .any(|s| clio_core::service_matches(s, svc))
         {
             return false;
         }
@@ -225,9 +232,14 @@ fn scan_lines(
             counts.pruned += 1;
             continue;
         }
-        let Ok(file) = File::open(path) else {
+        let file = match File::open(path) {
+            Ok(f) => f,
             // Removed by retention after listing: nothing to read.
-            continue;
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                counts.unreadable += 1;
+                continue;
+            }
         };
         counts.scanned += 1;
         let Ok(decoder) = zstd::stream::read::Decoder::new(file) else {
@@ -259,7 +271,10 @@ fn scan_lines(
                     continue;
                 }
             }
-            Err(_) => continue,
+            Err(_) => {
+                counts.unreadable += 1;
+                continue;
+            }
         };
         counts.scanned += 1;
         for line in bytes.split(|&b| b == b'\n') {
@@ -348,7 +363,21 @@ pub fn maintain_dir(
     }
 }
 
+/// Records plus what the scan could not read.
+#[derive(Debug, Clone, Default)]
+pub struct QueryReport {
+    pub records: Vec<Record>,
+    pub truncated: bool,
+    /// Files that exist but could not be read or decompressed.
+    pub unreadable: usize,
+}
+
 pub fn query_dir(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<(Vec<Record>, bool), FsError> {
+    let report = query_dir_report(dir, spec)?;
+    Ok((report.records, report.truncated))
+}
+
+pub fn query_dir_report(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<QueryReport, FsError> {
     let limit = if spec.limit == 0 { 200 } else { spec.limit };
     let max_bytes = if spec.max_bytes == 0 {
         256 * 1024
@@ -358,7 +387,7 @@ pub fn query_dir(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<(Vec<Record>
     let mut records = Vec::new();
     let mut used_bytes = 0_usize;
     let mut truncated = false;
-    scan_lines(
+    let counts = scan_lines(
         dir.as_ref(),
         |meta| meta.matches_query(spec),
         |line| {
@@ -381,26 +410,62 @@ pub fn query_dir(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<(Vec<Record>
             ControlFlow::Continue(())
         },
     )?;
-    Ok((records, truncated))
+    Ok(QueryReport {
+        records,
+        truncated,
+        unreadable: counts.unreadable,
+    })
 }
 
+/// The last `n` records, read newest file first so a small request does not
+/// decompress the whole store.
 pub fn tail_dir(dir: impl AsRef<Path>, n: usize) -> Result<Vec<Record>, FsError> {
     let n = n.max(1);
-    let mut ring = VecDeque::with_capacity(n);
-    scan_lines(
-        dir.as_ref(),
-        |_| true,
-        |line| {
-            if let Ok(rec) = serde_json::from_str::<Record>(line) {
-                if ring.len() == n {
-                    ring.pop_front();
+    let listing = layout::list(dir.as_ref())?;
+    let mut files: Vec<(u64, std::path::PathBuf, bool)> = listing
+        .segments
+        .iter()
+        .map(|(p, m)| (m.max_ts_ms, p.clone(), true))
+        .collect();
+    // Active files are the newest data; order them after every segment.
+    files.extend(listing.actives.iter().enumerate().map(|(i, p)| {
+        (
+            u64::MAX - (listing.actives.len() - i) as u64,
+            p.clone(),
+            false,
+        )
+    }));
+    files.sort_by_key(|(t, _, _)| std::cmp::Reverse(*t));
+    let mut out: Vec<Record> = Vec::new();
+    for (_, path, compressed) in files {
+        let bytes = if compressed {
+            read_segment(&path)
+        } else {
+            match layout::read_complete_lines(&path) {
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    match layout::segment_for_active(&path) {
+                        Some(seg) => read_segment(&seg),
+                        None => continue,
+                    }
                 }
-                ring.push_back(rec);
+                other => other,
             }
-            ControlFlow::Continue(())
-        },
-    )?;
-    Ok(ring.into_iter().collect())
+        };
+        let Ok(bytes) = bytes else {
+            continue;
+        };
+        let mut recs: Vec<Record> = bytes
+            .split(|&b| b == b'\n')
+            .filter_map(|l| serde_json::from_slice(l).ok())
+            .collect();
+        recs.append(&mut out);
+        out = recs;
+        if out.len() >= n {
+            break;
+        }
+    }
+    let start = out.len().saturating_sub(n);
+    Ok(out.split_off(start))
 }
 
 #[derive(Default)]

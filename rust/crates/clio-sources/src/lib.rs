@@ -60,7 +60,10 @@ impl LogSource for LogFsSource {
                 self.dir.display()
             )));
         }
-        Ok(clio_fs::query_dir(&self.dir, spec)?)
+        let report = clio_fs::query_dir_report(&self.dir, spec)?;
+        // Unreadable files mean the result may be missing records: report it as
+        // truncated so the chain marks coverage partial instead of complete.
+        Ok((report.records, report.truncated || report.unreadable > 0))
     }
 }
 

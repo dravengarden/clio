@@ -104,8 +104,11 @@ For a finished `active-<n>.jsonl`:
    `seg-<n>.idx.json`. **The index rename completes the segment.**
 3. Delete `active-<n>.jsonl`; `fsync` the directory.
 
-The background thread runs at the lowest CPU and I/O priority with a rate
-limit (default 32 MiB/s) and pauses while the write queue is above half full.
+The background thread is rate limited (default 32 MiB/s of raw input), pauses
+while the write queue is above half full, and periodically picks up any
+finished raw file that was not compressed yet (for example after a failed
+attempt on a full disk). `clio maintain` frees space by retention before it
+compresses. (Lowering the OS CPU/I/O priority is planned.)
 
 ## 5. Startup recovery
 
@@ -118,8 +121,11 @@ Like VictoriaMetrics, startup only removes incomplete work:
   must not come back).
 - `active-<n>.jsonl` with a complete segment is deleted (step 3 was
   interrupted).
-- Older `active-<n>` files (from a crashed owner) are compressed; the newest
-  becomes the next file's predecessor, and writing continues in a new file.
+- Older `active-<n>` files (from a crashed owner, or sealed after a write
+  error) are compressed in the background. The newest one is reused as the
+  active file if it ends with a newline and is within the rotation limits, so
+  short-lived owners (one `clio emit` per call) do not create a segment per
+  run.
 
 ## 6. Reading
 
@@ -157,6 +163,10 @@ coverage), written via write-temp-then-rename, so recomputing an interval
 replaces it atomically and can never double-count (data model §6). The owner
 deletes interval files by age.
 
+On shutdown the writer stops accepting records, appends everything already
+queued, lets the background thread finish its current job, and only then
+releases `owner.lock`.
+
 Every write path follows the single-owner rule: `clio emit --dir` and
 `clio ingest` fail with `stream_busy` when an application already owns the
 directory; they are meant for directories they own (for example a CLI-only
@@ -181,8 +191,9 @@ stream).
 
 ## 10. v1 compatibility
 
-v2's layout is v1's plus the owner lock and file numbers. A `log_fs` source
-reads both layouts: v1's `active.jsonl` (up to the last newline) and
+v2 never owns or maintains a v1 directory: opening one for writing or
+`clio maintain` fails with `legacy_layout` and explains the cutover. A
+`log_fs` source reads both layouts: v1's `active.jsonl` (up to the last newline) and
 `seg-<min>-<max>-<seq>.jsonl.zst` with v1 sidecars (payload names derived
 from sidecar file names, fixing the current code that trusts `meta.file`).
 Cutover: stop the v1 writer and its maintenance timer, start the v2 writer on

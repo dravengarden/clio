@@ -56,6 +56,19 @@ pub(crate) fn sync_dir(dir: &Path) {
     }
 }
 
+/// A directory written by Clio v1 (shared `active.jsonl` or v1 segment sidecars).
+fn is_legacy_v1(dir: &Path) -> Result<bool, FsError> {
+    for entry in fs::read_dir(dir)? {
+        let Ok(name) = entry?.file_name().into_string() else {
+            continue;
+        };
+        if name == layout::V1_ACTIVE || layout::v1_payload_for_meta(&name).is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn load_or_store_policy(dir: &Path, policy: Option<Policy>) -> Result<Policy, FsError> {
     let path = dir.join(POLICY_FILE);
     match policy {
@@ -90,6 +103,9 @@ impl StreamCore {
             Ok(()) => {}
             Err(fs::TryLockError::WouldBlock) => return Err(FsError::StreamBusy),
             Err(fs::TryLockError::Error(err)) => return Err(err.into()),
+        }
+        if is_legacy_v1(dir)? {
+            return Err(FsError::LegacyLayout);
         }
         let policy = load_or_store_policy(dir, policy)?;
         let mut core = Self {
@@ -159,17 +175,61 @@ impl StreamCore {
             // removing the index (the data already expired). Never resurrect it.
             let _ = fs::remove_file(self.dir.join(seg_name(n)));
         }
+        let mut open_raw = Vec::new();
         for &n in &actives {
             if indexes.contains(&n) && self.dir.join(seg_name(n)).exists() {
                 // The segment completed; only the final unlink was interrupted.
                 let _ = fs::remove_file(self.dir.join(active_name(n)));
             } else {
-                self.finished.push(n);
+                open_raw.push(n);
             }
         }
         sync_dir(&self.dir);
         self.next_n = max_n + 1;
+        // Keep appending to the newest raw file if it ends cleanly and is small,
+        // so short-lived owners (one `clio emit` per call) do not create one
+        // segment per run.
+        if let Some(&last) = open_raw.last()
+            && let Some(active) = self.reopen(last)
+        {
+            open_raw.pop();
+            self.active = Some(active);
+        }
+        self.finished = open_raw;
         Ok(())
+    }
+
+    fn reopen(&self, n: u64) -> Option<Active> {
+        let path = self.dir.join(active_name(n));
+        let meta = fs::metadata(&path).ok()?;
+        let len = meta.len();
+        if len == 0 || len >= self.policy.segment_bytes {
+            return None;
+        }
+        let mut file = File::open(&path).ok()?;
+        let mut last = [0_u8; 1];
+        std::io::Seek::seek(&mut file, std::io::SeekFrom::End(-1)).ok()?;
+        file.read_exact(&mut last).ok()?;
+        if last[0] != b'\n' {
+            return None;
+        }
+        let age_ms = meta
+            .modified()
+            .ok()
+            .and_then(|m| m.elapsed().ok())
+            .map_or(0, |d| d.as_millis() as u64);
+        let now = now_epoch_ms();
+        let opened_ms = now.saturating_sub(age_ms);
+        if now.saturating_sub(opened_ms) >= self.policy.rotate_seconds * 1000 {
+            return None;
+        }
+        let file = OpenOptions::new().append(true).open(&path).ok()?;
+        Some(Active {
+            n,
+            file,
+            bytes: len,
+            opened_ms,
+        })
     }
 
     /// Append complete NDJSON lines (each ending in `\n`) to the active file.
@@ -245,13 +305,17 @@ pub(crate) fn compress(dir: &Path, n: u64, zstd_level: i32) -> Result<bool, FsEr
     let mut meta = summarize(&bytes);
     let seg = dir.join(seg_name(n));
     let tmp = dir.join(format!("{}.tmp", seg_name(n)));
-    {
+    let written = (|| -> io::Result<()> {
         let out = File::create(&tmp)?;
         let mut enc = zstd::stream::write::Encoder::new(out, zstd_level)?;
         enc.include_checksum(true)?;
         enc.write_all(&bytes)?;
-        let out = enc.finish()?;
-        out.sync_all()?;
+        enc.finish()?.sync_all()
+    })();
+    if let Err(err) = written {
+        // Disk full: drop the partial output; the raw file stays for a retry.
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
     }
     // Verify the compressed copy before it replaces the source.
     let mut check = Vec::with_capacity(bytes.len());
@@ -370,6 +434,26 @@ pub(crate) fn retain(dir: &Path, policy: &Policy, now_ms: u64) -> Result<(usize,
     Ok((by_age, by_bytes))
 }
 
+/// v2 raw files that are finished (every active file except the newest) and not
+/// yet compressed — including files sealed after a failed append.
+pub(crate) fn pending_raw(dir: &Path) -> Vec<u64> {
+    let Ok(listing) = layout::list(dir) else {
+        return Vec::new();
+    };
+    let mut ns: Vec<u64> = listing
+        .actives
+        .iter()
+        .filter_map(|p| p.file_name()?.to_str().and_then(parse_v2))
+        .filter_map(|v| match v {
+            V2Name::Active(n) => Some(n),
+            _ => None,
+        })
+        .collect();
+    ns.sort_unstable();
+    ns.pop();
+    ns
+}
+
 /// `pruned.json`: the newest effective time ever removed by retention. Queries
 /// whose window starts at or before it are reported as partial.
 #[derive(serde::Serialize, serde::Deserialize, Default)]
@@ -479,19 +563,22 @@ impl LogFsStore {
     pub fn rotate_now(&mut self, now_ms: u64) -> Result<bool, FsError> {
         self.flush_buffer(now_ms)?;
         let rotated = self.core.rotate()?.is_some();
-        self.compress_finished()?;
+        self.compress_finished();
         Ok(rotated)
     }
 
-    fn compress_finished(&mut self) -> Result<(), FsError> {
+    /// Compress every finished raw file. Failures (disk full) are counted and the
+    /// file stays queued for the next attempt.
+    fn compress_finished(&mut self) {
         let level = self.core.policy().zstd_level;
+        let mut retry = Vec::new();
         for n in std::mem::take(&mut self.core.finished) {
-            if let Err(err) = compress(self.core.dir(), n, level) {
+            if compress(self.core.dir(), n, level).is_err() {
                 self.store_errors += 1;
-                return Err(err);
+                retry.push(n);
             }
         }
-        Ok(())
+        self.core.finished = retry;
     }
 
     pub fn maintain_report(
@@ -505,8 +592,12 @@ impl LogFsStore {
         } else {
             false
         };
-        self.compress_finished()?;
-        let (pruned_by_age, pruned_by_bytes) = retain(self.core.dir(), self.core.policy(), now_ms)?;
+        // Free space first so a full disk cannot block compression, then compress,
+        // then apply retention to the new segments.
+        let (a1, b1) = retain(self.core.dir(), self.core.policy(), now_ms)?;
+        self.compress_finished();
+        let (a2, b2) = retain(self.core.dir(), self.core.policy(), now_ms)?;
+        let (pruned_by_age, pruned_by_bytes) = (a1 + a2, b1 + b2);
         Ok(MaintainReport {
             rotated,
             pruned_by_age,

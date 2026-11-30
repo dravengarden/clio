@@ -190,7 +190,9 @@ fn recovery_handles_every_interrupted_compression_step() {
         // Readers already see each record once, even before recovery.
         assert_eq!(all_ids(dir).len(), 20, "step {step} before recovery");
         let mut store = LogFsStore::open(dir, None).expect("reopen");
-        store.maintain_report(T0, false).expect("maintain");
+        // The newest small raw file is reused as the active file; force the
+        // rotation that a size or age trigger would cause.
+        store.maintain_report(T0, true).expect("maintain");
         assert_eq!(all_ids(dir).len(), 20, "step {step} after recovery");
         assert!(!dir.join(format!("{}.tmp", seg_name(1))).exists());
         assert!(!active.exists(), "step {step}: finished file compressed");
@@ -271,11 +273,73 @@ fn v1_layout_stays_readable_and_sidecar_file_field_is_not_trusted() {
     serde_json::to_writer(&mut active, &rec(5, T0)).expect("ser");
     active.extend_from_slice(b"\n{\"partial");
     fs::write(dir.join("active.jsonl"), active).expect("active");
-    // A v2 writer in the same directory adds new records alongside.
+    // v1 directories are read-only to v2: readable, never owned or maintained.
+    assert_eq!(all_ids(dir).len(), 6);
+    assert!(matches!(
+        LogFsStore::open(dir, None),
+        Err(FsError::LegacyLayout)
+    ));
+    assert!(matches!(
+        maintain_dir(dir, None, T0, true),
+        Err(FsError::LegacyLayout)
+    ));
+    assert!(dir.join(format!("{base}.jsonl.zst")).exists());
+}
+
+#[test]
+fn short_lived_owners_reuse_the_newest_raw_file() {
+    let tmp = TempDir::new("reuse");
+    let dir = &tmp.0;
+    for i in 0..5 {
+        let mut store = LogFsStore::open(dir, None).expect("open");
+        store.write(&rec(i, now_epoch_ms())).expect("write");
+    }
+    let raw: Vec<_> = fs::read_dir(dir)
+        .expect("dir")
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with("active-"))
+        .collect();
+    assert_eq!(raw.len(), 1);
+    assert_eq!(all_ids(dir).len(), 5);
+}
+
+#[test]
+fn service_filter_matches_the_same_records_before_and_after_compression() {
+    let tmp = TempDir::new("svc");
+    let dir = &tmp.0;
     let mut store = LogFsStore::open(dir, None).expect("open");
-    store.write(&rec(6, T0)).expect("write");
+    let mut r = rec(1, T0);
+    r.service = "api.service".into();
+    store.write(&r).expect("write");
     store.flush().expect("flush");
-    assert_eq!(all_ids(dir).len(), 7);
+    let spec = QuerySpec {
+        service: Some("api".into()),
+        ..QuerySpec::default()
+    };
+    assert_eq!(query_dir(dir, &spec).expect("q").0.len(), 1);
+    store.rotate_now(T0).expect("rotate");
+    assert_eq!(query_dir(dir, &spec).expect("q").0.len(), 1);
+}
+
+#[test]
+fn tail_returns_the_newest_records_in_order() {
+    let tmp = TempDir::new("tail");
+    let dir = &tmp.0;
+    let mut store = LogFsStore::open(dir, None).expect("open");
+    for i in 0..30 {
+        store.write(&rec(i, T0)).expect("write");
+        if i == 19 {
+            store.rotate_now(T0).expect("rotate");
+        }
+    }
+    store.flush().expect("flush");
+    let ids: Vec<String> = tail_dir(dir, 15)
+        .expect("tail")
+        .into_iter()
+        .filter_map(|r| r.id)
+        .collect();
+    let want: Vec<String> = (15..30).map(|i| format!("rec-{i}")).collect();
+    assert_eq!(ids, want);
 }
 
 #[test]
@@ -318,13 +382,15 @@ fn async_writer_never_blocks_and_flushes_on_drop() {
         }
         writer.flush();
         assert_eq!(all_ids(dir).len(), 500);
-        drop(clone);
+        drop(writer);
+        // Logging after close is refused and counted, never silently lost.
+        assert!(!clone.log(&rec(999, T0)));
     }
     assert_eq!(all_ids(dir).len(), 500);
-    // The next owner compresses what the previous one left behind.
+    // The next owner continues the file and compresses it on rotation.
     let mut store = LogFsStore::open(dir, None).expect("reopen");
     store
-        .maintain_report(now_epoch_ms(), false)
+        .maintain_report(now_epoch_ms(), true)
         .expect("maintain");
     assert_eq!(all_ids(dir).len(), 500);
     assert!(!dir.join(active_name(1)).exists());
