@@ -1,0 +1,249 @@
+"""Best-effort ingest client: feeds records to a `clio ingest` child process.
+
+`log` never blocks on I/O: records go to a bounded in-memory queue, and a
+background thread writes batches (header, batch-local definitions, records)
+and reads replies. Records are dropped and counted when the queue is full or
+the child is unavailable; a child that dies is restarted at most three times
+per minute.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import threading
+import time
+from collections import deque
+from dataclasses import asdict, dataclass
+from typing import Any, Optional
+
+MIN_CLI_VERSION = "0.2.0"
+
+
+@dataclass
+class IngestStats:
+    enqueued: int = 0
+    dropped: int = 0
+    batches_ok: int = 0
+    batches_failed: int = 0
+    batches_unknown: int = 0
+    restarts: int = 0
+
+    def as_dict(self) -> dict[str, int]:
+        return asdict(self)
+
+
+def version_less(a: str, b: str) -> bool:
+    def parts(v: str) -> list[int]:
+        out = []
+        for p in v.split("-")[0].split(".")[:3]:
+            try:
+                out.append(int(p))
+            except ValueError:
+                out.append(0)
+        return out + [0] * (3 - len(out))
+
+    return parts(a) < parts(b)
+
+
+class _Child:
+    def __init__(self, client: "IngestClient") -> None:
+        self.proc = subprocess.Popen(
+            [client.binary, "ingest", "--stream", client.stream, "--format", "ndjson"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        self.pending: set[int] = set()
+        self.lock = threading.Lock()
+        self.reader = threading.Thread(target=self._read, args=(client,), daemon=True)
+        self.reader.start()
+
+    def _read(self, client: "IngestClient") -> None:
+        assert self.proc.stdout is not None
+        for raw in self.proc.stdout:
+            try:
+                reply = json.loads(raw)
+            except ValueError:
+                continue
+            seq = reply.get("batch") if isinstance(reply, dict) else None
+            with self.lock:
+                if seq not in self.pending:
+                    continue
+                self.pending.discard(seq)
+            with client._lock:
+                if reply.get("ok"):
+                    client._stats.batches_ok += 1
+                else:
+                    client._stats.batches_failed += 1
+        self.proc.stdout.close()
+        self.proc.wait()
+        with self.lock:
+            lost = len(self.pending)
+            self.pending.clear()
+        with client._lock:
+            client._stats.batches_unknown += lost
+
+    def alive(self) -> bool:
+        return self.proc.poll() is None
+
+
+class IngestClient:
+    def __init__(
+        self,
+        stream: str,
+        binary: str = "clio",
+        max_queued_bytes: int = 8 << 20,
+        max_record_bytes: int = 256 << 10,
+        flush_interval_s: float = 1.0,
+        max_batch_lines: int = 1000,
+        close_timeout_s: float = 2.0,
+    ) -> None:
+        if not stream:
+            raise ValueError("stream is required")
+        self.stream = stream
+        self.binary = binary
+        self.max_queued_bytes = max_queued_bytes
+        self.max_record_bytes = max_record_bytes
+        self.flush_interval_s = flush_interval_s
+        self.max_batch_lines = max_batch_lines
+        self.close_timeout_s = close_timeout_s
+        out = subprocess.run([binary, "--version"], capture_output=True, text=True, check=True).stdout.split()
+        if not out or version_less(out[-1], MIN_CLI_VERSION):
+            raise RuntimeError(f"clio CLI {out[-1] if out else '?'} is older than {MIN_CLI_VERSION}")
+        self._lock = threading.Lock()
+        self._stats = IngestStats()
+        self._queue: deque[tuple[Optional[dict[str, Any]], str]] = deque()
+        self._queued_bytes = 0
+        self._closed = False
+        self._wake = threading.Event()
+        self._child: Optional[_Child] = None
+        self._starts: list[float] = []
+        self._seq = 0
+        self._thread = threading.Thread(target=self._run, name="clio-ingest", daemon=True)
+        self._thread.start()
+
+    def log(self, definition: Optional[dict[str, Any]], record: dict[str, Any]) -> bool:
+        """Enqueue a record with its definition (shared dict; None for none).
+
+        Returns False when the record was dropped.
+        """
+        if self._closed or self._queued_bytes >= self.max_queued_bytes:
+            return self._drop(1)
+        if not record.get("received_unix_nano"):
+            record = {**record, "received_unix_nano": time.time_ns()}
+        try:
+            line = json.dumps(record, separators=(",", ":"), allow_nan=False)
+        except (TypeError, ValueError):
+            return self._drop(1)
+        n = len(line)
+        with self._lock:
+            if n > self.max_record_bytes or self._queued_bytes + n > self.max_queued_bytes:
+                self._stats.dropped += 1
+                return False
+            self._queue.append((definition, line))
+            self._queued_bytes += n
+            self._stats.enqueued += 1
+            full = len(self._queue) >= self.max_batch_lines
+        if full:
+            self._wake.set()
+        return True
+
+    def stats(self) -> IngestStats:
+        with self._lock:
+            return IngestStats(**self._stats.as_dict())
+
+    def close(self) -> None:
+        """Stop accepting records, send what is queued, and wait for replies."""
+        if self._closed:
+            return
+        self._closed = True
+        self._wake.set()
+        self._thread.join(self.close_timeout_s + self.flush_interval_s + 1)
+
+    def __enter__(self) -> "IngestClient":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def _drop(self, n: int) -> bool:
+        with self._lock:
+            self._stats.dropped += n
+        return False
+
+    def _ensure_child(self) -> Optional[_Child]:
+        if self._child is not None and self._child.alive():
+            return self._child
+        now = time.monotonic()
+        self._starts = [t for t in self._starts if now - t < 60]
+        if len(self._starts) >= 3:
+            return None
+        if self._child is not None:
+            with self._lock:
+                self._stats.restarts += 1
+        self._starts.append(now)
+        try:
+            self._child = _Child(self)
+        except OSError:
+            self._child = None
+        return self._child
+
+    def _send(self) -> None:
+        with self._lock:
+            records = list(self._queue)
+            self._queue.clear()
+            self._queued_bytes = 0
+        if not records:
+            return
+        child = self._ensure_child()
+        if child is None:
+            self._drop(len(records))
+            return
+        ids: dict[int, int] = {}
+        defs: list[dict[str, Any]] = []
+        for d, _ in records:
+            if d is not None and id(d) not in ids:
+                defs.append(d)
+                ids[id(d)] = len(defs)
+        self._seq += 1
+        seq = self._seq
+        out = [json.dumps({"batch": seq, "lines": len(defs) + len(records)})]
+        for i, d in enumerate(defs, 1):
+            body = json.dumps(d, separators=(",", ":"))
+            out.append('{"clio_def":"res","id":%d%s}' % (i, "," + body[1:-1] if len(body) > 2 else ""))
+        for d, line in records:
+            out.append(line if d is None else '%s,"res":%d}' % (line[:-1], ids[id(d)]))
+        with child.lock:
+            child.pending.add(seq)
+        try:
+            assert child.proc.stdin is not None
+            child.proc.stdin.write(("\n".join(out) + "\n").encode())
+            child.proc.stdin.flush()
+        except (OSError, ValueError):
+            with child.lock:
+                lost = seq in child.pending
+                child.pending.discard(seq)
+            if lost:
+                with self._lock:
+                    self._stats.batches_unknown += 1
+
+    def _run(self) -> None:
+        while not self._closed:
+            self._wake.wait(self.flush_interval_s)
+            self._wake.clear()
+            self._send()
+        self._send()
+        child = self._child
+        if child is None:
+            return
+        try:
+            assert child.proc.stdin is not None
+            child.proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            child.proc.wait(self.close_timeout_s)
+        except subprocess.TimeoutExpired:
+            child.proc.kill()
+        child.reader.join(self.close_timeout_s)

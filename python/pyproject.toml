@@ -1,0 +1,24 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "clio-sdk"
+version = "0.2.0"
+description = "Zero-dependency Clio SDK: record-v2 and event-v1 contracts, redaction, storm budgets, event transports, and a clio ingest client"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+authors = [{ name = "dravengarden" }]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Operating System :: POSIX",
+  "Topic :: System :: Logging",
+]
+
+[project.urls]
+Homepage = "https://dravengarden.github.io/clio/"
+Source = "https://github.com/dravengarden/clio"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/clio_sdk"]

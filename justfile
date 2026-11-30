@@ -2,7 +2,7 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 
 default: check
 
-check: check-rust check-ts check-go
+check: check-rust check-ts check-go check-python
 
 check-rust:
     cd rust && cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
@@ -13,6 +13,9 @@ check-ts: build-cli-debug
 
 check-go: build-cli-debug
     cd go && go vet ./... && CLIO_BIN="$(just cli-path)" go test -race ./...
+
+check-python: build-cli-debug
+    cd python && PYTHONPATH=src CLIO_BIN="$(just cli-path)" python3 -m unittest discover -s tests -v
 
 # Debug CLI used by the SDK ingest tests.
 build-cli-debug:
