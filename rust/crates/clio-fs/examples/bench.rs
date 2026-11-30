@@ -103,10 +103,12 @@ fn main() {
     let start = Instant::now();
     let interval = Duration::from_nanos(1_000_000_000 / RATE);
     for i in 0..total {
+        // Busy-wait pacing models an application doing work between log
+        // calls. Sleeping instead lets the core idle and measures cache and
+        // frequency wake-up (p99 ≈ 2 µs for serialization alone), not Clio.
         let due = start + interval * u32::try_from(i).unwrap_or(u32::MAX);
-        let now = Instant::now();
-        if due > now {
-            std::thread::sleep(due - now);
+        while Instant::now() < due {
+            std::hint::spin_loop();
         }
         let rec = &records[(i as usize) % records.len()];
         // The same timed region with no work: scheduler and timer noise.

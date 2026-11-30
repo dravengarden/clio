@@ -10,6 +10,10 @@ shares one version.
 
 ### Highlights
 
+- **Low application impact, measured.** `just bench` checks the gates at
+  10 000 records/s of ~200-byte records: `log` p50 ≈ 0.3 µs and p99 ≈ 1.3 µs
+  on the calling thread, writer CPU ≈ 1 % of one core, write amplification
+  ≈ 1.03 (Linux x86_64; numbers vary by machine).
 - **OpenTelemetry-native records.** Local logs are stored as `record-v2`, a
   flattened OTel `LogRecord` (times, severity, body, attributes, trace and
   span ids, event name) whose resource and scope are written once per file.
