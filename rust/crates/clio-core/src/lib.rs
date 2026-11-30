@@ -11,7 +11,8 @@ mod record_v2;
 pub use filter::{Filter, FilterError};
 pub use metrics::{Buckets, DataPoint, ExpHistogram, Number, PointValue};
 pub use record_v2::{
-    Definition, Line, LineDecoder, RecordV2, classify, severity_from_number, severity_number,
+    Definition, Line, LineDecoder, MAX_FILE_DEFS, RecordV2, classify, severity_from_number,
+    severity_number,
 };
 
 use serde::{Deserialize, Serialize};

@@ -276,6 +276,16 @@ impl StreamCore {
         self.ensure_active(now_ms)?;
         let mut buf = Vec::with_capacity(recs.iter().map(|r| r.line.len() + 16).sum());
         for rec in recs {
+            // Readers keep at most `MAX_FILE_DEFS` definitions per file; start a
+            // new file before a file could need more.
+            if self.file_defs.len() >= clio_core::MAX_FILE_DEFS - 1
+                && !matches!(rec.def, DefRef::None)
+            {
+                self.append(&buf, now_ms)?;
+                buf.clear();
+                self.rotate()?;
+                self.ensure_active(now_ms)?;
+            }
             let def_id = match &rec.def {
                 DefRef::None => None,
                 DefRef::Def(def) => Some(self.def_id(def, &mut buf)),

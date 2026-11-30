@@ -422,10 +422,8 @@ impl AnySource {
             Self::LogFs(s) => s.query_ex(spec),
             Self::NdjsonFile(s) => s.query_ex(spec),
             // Remote sources cap rows before local predicates run; a capped
-            // result with a local filter may miss matches beyond the cap.
-            other => other
-                .query(spec)
-                .map(|(r, t)| (r, t, t && spec.filter.is_some())),
+            // result may miss matches beyond the cap.
+            other => other.query(spec).map(|(r, t)| (r, t, t)),
         }
     }
 }

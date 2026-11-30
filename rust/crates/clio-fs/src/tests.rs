@@ -880,3 +880,30 @@ fn a_late_old_record_in_the_active_file_does_not_hide_newer_segments() {
     assert_eq!(report.records[0].id.as_deref(), Some("rec-50"));
     assert!(report.truncated);
 }
+
+#[test]
+fn many_definitions_roll_files_instead_of_exceeding_the_reader_cap() {
+    let tmp = TempDir::new("manydefs");
+    let dir = &tmp.0;
+    let mut policy = small_policy();
+    policy.segment_bytes = 64 * 1024 * 1024;
+    policy.max_bytes = 256 * 1024 * 1024;
+    let mut store = LogFsStore::open(dir, Some(policy)).expect("open");
+    for i in 0..5000_u64 {
+        let mut r = rec(i, T0);
+        r.service = format!("svc-{i}");
+        store.write(&r).expect("write");
+    }
+    store.flush().expect("flush");
+    let (recs, _) = query_dir(
+        dir,
+        &QuerySpec {
+            limit: 10_000,
+            max_bytes: usize::MAX,
+            ..QuerySpec::default()
+        },
+    )
+    .expect("query");
+    assert_eq!(recs.len(), 5000);
+    assert!(recs.iter().all(|r| r.service.starts_with("svc-")));
+}

@@ -38,6 +38,8 @@ pub enum DecodeError {
     Json(String),
     #[error("not an ExportLogsServiceRequest object")]
     NotLogs,
+    #[error("malformed ExportLogsServiceRequest: `resourceLogs` is not an array")]
+    Malformed,
     #[error("contains {0}; only logs are supported")]
     Unsupported(&'static str),
 }
@@ -64,10 +66,10 @@ pub fn decode_request(line: &str, received_unix_nano: u64) -> Result<Decoded, De
     let mut out = Decoded::default();
     let mut definition_bytes = 0_usize;
     let Some(resource_logs) = field(&doc, "resourceLogs", "resource_logs") else {
-        return Ok(out);
+        return Err(DecodeError::NotLogs);
     };
     let Value::Array(resource_logs) = resource_logs else {
-        return Err(DecodeError::NotLogs);
+        return Err(DecodeError::Malformed);
     };
     for rl in resource_logs {
         let Value::Object(rl) = rl else {

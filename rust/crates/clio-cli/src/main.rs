@@ -663,8 +663,8 @@ fn main() -> Result<()> {
                     match (&s.value, &s.histogram) {
                         (Some(v), _) => println!("{emitter} {} {attrs} {}={v}", s.name, s.kind),
                         (None, Some(h)) => println!(
-                            "{emitter} {} {attrs} count={} min={:.3} p50={:.3} p95={:.3} p99={:.3} max={:.3}",
-                            s.name, h.count, h.min, h.p50, h.p95, h.p99, h.max
+                            "{emitter} {} {attrs} count={} min={:.3} p50={:.3} p95={:.3} p99={:.3} max={:.3} zero_threshold={}",
+                            s.name, h.count, h.min, h.p50, h.p95, h.p99, h.max, h.zero_threshold
                         ),
                         (None, None) => {}
                     }

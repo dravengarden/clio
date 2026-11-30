@@ -212,10 +212,13 @@ fn ingest_otlp(store: &mut LogFsStore, text: &str, counts: &mut Counts) {
 
 /// `(seq, lines)` of a batch header.
 fn batch_header(text: &str) -> Option<(u64, u64)> {
-    if !text.starts_with("{\"batch\"") {
+    if !text.contains("\"batch\"") {
         return None;
     }
-    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+    let v: serde_json::Map<String, serde_json::Value> = serde_json::from_str(text).ok()?;
+    if v.len() != 2 {
+        return None;
+    }
     Some((v.get("batch")?.as_u64()?, v.get("lines")?.as_u64()?))
 }
 

@@ -399,8 +399,10 @@ fn emit_chunk(
     for input in inputs {
         // A missing (or emptied and recreated) input is missing data, not an
         // empty stream.
-        let has_entries = fs::read_dir(input).is_ok_and(|mut d| d.next().is_some());
-        if !has_entries {
+        let is_stream = input.join(crate::POLICY_FILE).exists()
+            || crate::layout::list(input)
+                .is_ok_and(|l| !l.segments.is_empty() || !l.actives.is_empty());
+        if !is_stream {
             unreadable += 1;
             continue;
         }
@@ -769,7 +771,7 @@ pub fn read_metrics(dir: &Path, q: &MetricsQuery) -> Result<MetricsReport, FsErr
                     }
                     (Acc::Hist(h, unmerged), PointValue::ExpHistogram(other)) => {
                         if !h.merge(&other) {
-                            *unmerged += other.count;
+                            *unmerged = unmerged.saturating_add(other.count);
                         }
                     }
                     _ => {}

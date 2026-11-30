@@ -187,9 +187,7 @@ impl NdjsonFileSource {
                         continue;
                     }
                     // Charge each record by its own size, not its source line's.
-                    let est = rec.msg.len()
-                        + serde_json::to_vec(&rec.fields).map_or(0, |b| b.len())
-                        + 128;
+                    let est = serde_json::to_vec(&rec).map_or(0, |b| b.len()) + 2;
                     if out.len() >= limit || (used + est > max_bytes && !out.is_empty()) {
                         return Ok((out, true, bad_lines > 0));
                     }
@@ -211,18 +209,23 @@ impl NdjsonFileSource {
         rejected: &mut usize,
     ) -> Option<Vec<Record>> {
         let line = line.trim_start();
-        if (line.contains("\"resourceLogs\"") || line.contains("\"resource_logs\""))
-            && let Ok(request) = clio_otlp::decode_request(line, 0)
-        {
-            // Records the decoder rejected make the read incomplete.
-            *rejected += usize::try_from(request.rejected).unwrap_or(usize::MAX);
-            return Some(
-                request
-                    .records
-                    .iter()
-                    .map(|(def, rec)| rec.to_record(Some(def)))
-                    .collect(),
-            );
+        if line.contains("\"resourceLogs\"") || line.contains("\"resource_logs\"") {
+            match clio_otlp::decode_request(line, 0) {
+                Ok(request) => {
+                    // Records the decoder rejected make the read incomplete.
+                    *rejected += usize::try_from(request.rejected).unwrap_or(usize::MAX);
+                    return Some(
+                        request
+                            .records
+                            .iter()
+                            .map(|(def, rec)| rec.to_record(Some(def)))
+                            .collect(),
+                    );
+                }
+                // No top-level `resourceLogs`: an ordinary row mentioning it.
+                Err(clio_otlp::DecodeError::NotLogs) => {}
+                Err(_) => return None,
+            }
         }
         if let Some(kind) = classify(line) {
             return Some(decoder.accept(kind).into_iter().collect());
