@@ -194,11 +194,11 @@ Fixtures cover observations exactly at both endpoints.
   `seq = interval_id`. Preflight guarantees the whole frame fits one
   generation (the owner seals first if needed); a frame larger than
   `max_frame_bytes` fails the interval (`interval_too_large`, counted) before
-  any byte is written. The frame is `fdatasync`ed. Readers see an interval's
-  points only through its commit line, so an interval is never split or
-  partially visible.
-- **Receipts** are manifest edits `receipt{emitter, interval_id}` recorded
-  after the interval's frame is durable. On **every** start, owner recovery
+  any byte is written. The interval is visible only once a storage frontier
+  covers its frame (storage §5.4), so it is never split or partially
+  visible; the emitter forces an immediate frontier tick after each interval.
+- **Receipts** are manifest edits `receipt{interval_id}` recorded in the
+  same frontier tick that makes the interval's frame durable. On **every** start, owner recovery
   (storage §8 step 8) first records receipts for committed interval frames
   that lack one; only then does the emitter compute missing intervals.
   Receipts within the lookback horizon (default 24 h) survive manifest

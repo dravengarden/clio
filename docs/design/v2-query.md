@@ -128,7 +128,7 @@ ScanOutcome {
   `truncated.bytes`, and reports coverage `unverified` with reason
   `legacy_adapter`.
 - Built-in sources implement `query_v2`:
-  - `log_fs`: `complete` when the storage reader proves it (storage §8);
+  - `log_fs`: `complete` when the storage reader proves it (storage §10);
   - VictoriaLogs, journald, command: `complete` **only** if the adapter
     paginates through the whole requested window and observes exhaustion;
     a server-side limit, an input cap applied before local filtering, or
