@@ -118,6 +118,7 @@ fn rotates_compresses_prunes_and_aggregates_with_segment_skipping() {
         .expect("maintain");
     assert!(rep.pruned_by_age >= 1);
     assert_eq!(rep.health.cold_bytes, 0);
+    assert_eq!(store::read_pruned(dir), Some(T0 + 79_000));
 }
 
 #[test]

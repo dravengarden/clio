@@ -126,7 +126,11 @@ impl StreamCore {
             let is_tmp = Path::new(&name)
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("tmp"));
-            if is_tmp && (name.starts_with("seg-") || name.starts_with("policy")) {
+            if is_tmp
+                && (name.starts_with("seg-")
+                    || name.starts_with("policy")
+                    || name.starts_with("pruned"))
+            {
                 let _ = fs::remove_file(entry.path());
                 continue;
             }
@@ -306,9 +310,14 @@ pub(crate) fn retain(dir: &Path, policy: &Policy, now_ms: u64) -> Result<(usize,
     let mut by_age = 0;
     let mut by_bytes = 0;
     let mut remaining = Vec::new();
+    let mut pruned_max = None::<u64>;
+    let mut prune = |path: &Path, meta: &SegmentMeta| {
+        pruned_max = Some(pruned_max.map_or(meta.max_ts_ms, |m: u64| m.max(meta.max_ts_ms)));
+        remove_segment(path);
+    };
     for (path, meta) in listing.segments {
         if meta.max_ts_ms < cutoff {
-            remove_segment(&path);
+            prune(&path, &meta);
             by_age += 1;
         } else {
             remaining.push((path, meta));
@@ -325,7 +334,7 @@ pub(crate) fn retain(dir: &Path, policy: &Policy, now_ms: u64) -> Result<(usize,
         if total <= policy.max_bytes {
             break;
         }
-        remove_segment(path);
+        prune(path, meta);
         total = total.saturating_sub(meta.compressed_bytes);
         by_bytes += 1;
     }
@@ -352,10 +361,42 @@ pub(crate) fn retain(dir: &Path, policy: &Policy, now_ms: u64) -> Result<(usize,
             by_bytes += 1;
         }
     }
+    if let Some(max) = pruned_max {
+        record_pruned(dir, max)?;
+    }
     if by_age + by_bytes > 0 {
         sync_dir(dir);
     }
     Ok((by_age, by_bytes))
+}
+
+/// `pruned.json`: the newest effective time ever removed by retention. Queries
+/// whose window starts at or before it are reported as partial.
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+pub(crate) struct Pruned {
+    pub(crate) pruned_effective_max_ms: u64,
+}
+
+pub(crate) const PRUNED_FILE: &str = "pruned.json";
+
+pub(crate) fn read_pruned(dir: &Path) -> Option<u64> {
+    let bytes = fs::read(dir.join(PRUNED_FILE)).ok()?;
+    serde_json::from_slice::<Pruned>(&bytes)
+        .ok()
+        .map(|p| p.pruned_effective_max_ms)
+}
+
+fn record_pruned(dir: &Path, max: u64) -> Result<(), FsError> {
+    let current = read_pruned(dir).unwrap_or(0);
+    if max > current {
+        crate::atomic_write_json(
+            &dir.join(PRUNED_FILE),
+            &Pruned {
+                pruned_effective_max_ms: max,
+            },
+        )?;
+    }
+    Ok(())
 }
 
 fn remove_segment(payload: &Path) {
