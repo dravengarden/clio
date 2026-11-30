@@ -1,13 +1,37 @@
 {
   "name": "@dravengarden/clio-core",
-  "version": "0.1.0",
-  "description": "Zero-dependency Clio v1 contracts, redaction, storm budgets, Cloudflare Worker Service Binding / HTTP event transport, and safe chunked D1 rotation",
+  "version": "0.2.0",
+  "description": "Zero-dependency Clio SDK: record-v2 and event-v1 contracts, redaction, storm budgets, Service Binding/HTTP event transport, D1 rotation, and a Node ingest client",
   "type": "module",
   "exports": {
-    ".": "./src/index.ts"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./node": {
+      "types": "./dist/node.d.ts",
+      "default": "./dist/node.js"
+    }
   },
   "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json",
     "test": "node --experimental-strip-types --test test/*.test.ts"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "devDependencies": {
+    "@types/node": "^22.20.7"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dravengarden/clio.git",
+    "directory": "ts"
+  },
+  "engines": {
+    "node": ">=22"
+  }
 }

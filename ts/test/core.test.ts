@@ -45,7 +45,7 @@ test("ServiceBindingTransport sends sanitized event", async () => {
         return new Response(JSON.stringify({ accepted: true }), { status: 202 });
       },
     },
-    "https://events.internal/api/events",
+    "https://receiver.example.test/api/events",
     "secret-tok",
   );
   const ev = loadFixture("valid-event-critical.json") as Event;

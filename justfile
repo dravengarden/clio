@@ -8,8 +8,8 @@ check-rust:
     cd rust && cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
     cd rust && cargo check -p clio-core --target wasm32-unknown-unknown
 
-check-ts:
-    cd ts && npm test
+check-ts: build-cli-debug
+    cd ts && (test -d node_modules || npm ci --no-audit --no-fund) && npm run typecheck && CLIO_BIN="$(just cli-path)" npm test && npm run build
 
 check-go: build-cli-debug
     cd go && go vet ./... && CLIO_BIN="$(just cli-path)" go test -race ./...

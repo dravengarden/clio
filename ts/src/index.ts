@@ -215,7 +215,9 @@ export class ServiceBindingTransport implements EventTransport {
   private readonly endpointUrl: string;
   private readonly bearerToken?: string;
 
-  constructor(fetcher: FetcherLike, endpointUrl = "https://events.internal/api/events", bearerToken?: string) {
+  /** `endpointUrl` is required: there is no default receiver. */
+  constructor(fetcher: FetcherLike, endpointUrl: string, bearerToken?: string) {
+    if (!/^https?:\/\//.test(endpointUrl)) throw new Error("ServiceBindingTransport needs an http(s) endpoint URL");
     this.fetcher = fetcher;
     this.endpointUrl = endpointUrl;
     this.bearerToken = bearerToken;
@@ -286,4 +288,75 @@ export async function d1Rotate(db: D1DatabaseLike, plan: D1RotatePlan): Promise<
     batchesRun,
     hasMore: batchesRun === maxBatches && lastChanges >= batchSize,
   };
+}
+
+/** Resource/scope definition shared by many records (data model §5). */
+export interface Definition {
+  resource?: { attributes?: Record<string, unknown>; dropped_attributes_count?: number };
+  resource_schema_url?: string;
+  scope?: { name?: string; version?: string; attributes?: Record<string, unknown> };
+  scope_schema_url?: string;
+}
+
+/** A definition with `service.name` and optional extra resource attributes. */
+export function serviceDefinition(service: string, attributes: Record<string, unknown> = {}): Definition {
+  return { resource: { attributes: { "service.name": service, ...attributes } } };
+}
+
+/** One log record in the OTel log data model (data model §4). */
+export interface RecordV2 {
+  time_unix_nano?: number | bigint;
+  observed_time_unix_nano?: number | bigint;
+  received_unix_nano?: number | bigint;
+  severity_number?: number;
+  severity_text?: string;
+  body?: unknown;
+  attributes?: Record<string, unknown>;
+  trace_id?: string;
+  span_id?: string;
+  flags?: number;
+  event_name?: string;
+}
+
+const SEVERITY_NUMBERS: Record<Severity, number> = {
+  trace: 1,
+  debug: 5,
+  info: 9,
+  warning: 13,
+  error: 17,
+  critical: 21,
+};
+
+/** Canonical OTel severity number of a Clio severity. */
+export function severityNumber(severity: Severity): number {
+  return SEVERITY_NUMBERS[severity];
+}
+
+/** Current time in Unix nanoseconds (millisecond precision). */
+export function nowUnixNano(): bigint {
+  return BigInt(Date.now()) * 1_000_000n;
+}
+
+/** A record with the current time, a severity, a body, and attributes. */
+export function newRecord(severity: Severity, body: string, attributes?: Record<string, unknown>): RecordV2 {
+  return {
+    time_unix_nano: nowUnixNano(),
+    severity_number: severityNumber(severity),
+    severity_text: severity.toUpperCase(),
+    body,
+    ...(attributes ? { attributes } : {}),
+  };
+}
+
+/** JSON text of a value; `bigint`s are written as exact integers. */
+export function toJson(value: unknown): string {
+  const marks: string[] = [];
+  const text = JSON.stringify(value, (_k, v) => {
+    if (typeof v === "bigint") {
+      marks.push(v.toString());
+      return `\u0000bigint${marks.length - 1}\u0000`;
+    }
+    return v;
+  });
+  return text.replace(/"\\u0000bigint(\d+)\\u0000"/g, (_m, i: string) => marks[Number(i)]);
 }

@@ -1,0 +1,212 @@
+/**
+ * Node.js ingest client: sends records to a `clio ingest` child process
+ * (storage §9). `log` never blocks and never performs I/O; batches are
+ * written by a timer, replies are counted. Delivery is best effort.
+ */
+import { spawn, execFileSync, type ChildProcessByStdio } from "node:child_process";
+import type { Readable, Writable } from "node:stream";
+
+type Child = ChildProcessByStdio<Writable, Readable, null>;
+import { createInterface } from "node:readline";
+import { type Definition, type RecordV2, nowUnixNano, toJson } from "./index.ts";
+
+export const MIN_CLI_VERSION = "0.2.0";
+
+export interface IngestOptions {
+  /** Directory `clio ingest` owns (required). */
+  stream: string;
+  /** The clio CLI (default `clio` on PATH). */
+  binary?: string;
+  /** Memory bound for records not yet sent (default 8 MiB). */
+  maxQueuedBytes?: number;
+  /** Larger records are dropped (default 256 KiB). */
+  maxRecordBytes?: number;
+  /** Longest a record waits before being sent (default 1000 ms). */
+  flushIntervalMs?: number;
+  /** Records per batch (default 1000). */
+  maxBatchLines?: number;
+  /** How long `close` waits for replies (default 2000 ms). */
+  closeTimeoutMs?: number;
+}
+
+export interface IngestStats {
+  enqueued: number;
+  dropped: number;
+  batches_ok: number;
+  batches_failed: number;
+  batches_unknown: number;
+  restarts: number;
+}
+
+interface Queued {
+  def?: Definition;
+  line: string;
+}
+
+export function versionLess(a: string, b: string): boolean {
+  const pa = a.split("-")[0].split(".").map(Number);
+  const pb = b.split(".").map(Number);
+  for (let i = 0; i < 3; i++) {
+    const x = pa[i] || 0;
+    const y = pb[i] || 0;
+    if (x !== y) return x < y;
+  }
+  return false;
+}
+
+export class IngestClient {
+  private readonly opts: Required<IngestOptions>;
+  private queue: Queued[] = [];
+  private queuedBytes = 0;
+  private closed = false;
+  private seq = 0;
+  private child?: Child;
+  private pending = new Set<number>();
+  private starts: number[] = [];
+  private readonly timer: ReturnType<typeof setInterval>;
+  private readonly counts: IngestStats = {
+    enqueued: 0,
+    dropped: 0,
+    batches_ok: 0,
+    batches_failed: 0,
+    batches_unknown: 0,
+    restarts: 0,
+  };
+
+  /** Checks the CLI version; throws when it is missing or too old. */
+  constructor(options: IngestOptions) {
+    if (!options.stream) throw new Error("IngestOptions.stream is required");
+    this.opts = {
+      binary: "clio",
+      maxQueuedBytes: 8 << 20,
+      maxRecordBytes: 256 << 10,
+      flushIntervalMs: 1000,
+      maxBatchLines: 1000,
+      closeTimeoutMs: 2000,
+      ...options,
+    };
+    const out = execFileSync(this.opts.binary, ["--version"], { encoding: "utf8" }).trim().split(/\s+/);
+    const version = out[out.length - 1];
+    if (versionLess(version, MIN_CLI_VERSION)) {
+      throw new Error(`clio CLI ${version} is older than ${MIN_CLI_VERSION}`);
+    }
+    this.timer = setInterval(() => this.flush(), this.opts.flushIntervalMs);
+    this.timer.unref?.();
+  }
+
+  /** Enqueue a record with its definition; `false` when it was dropped. */
+  log(def: Definition | undefined, record: RecordV2): boolean {
+    if (this.closed || this.queuedBytes >= this.opts.maxQueuedBytes) return this.drop(1);
+    const rec = record.received_unix_nano ? record : { ...record, received_unix_nano: nowUnixNano() };
+    let line: string;
+    try {
+      line = toJson(rec);
+    } catch {
+      return this.drop(1);
+    }
+    if (line.length > this.opts.maxRecordBytes || this.queuedBytes + line.length > this.opts.maxQueuedBytes) {
+      return this.drop(1);
+    }
+    this.queue.push({ def, line });
+    this.queuedBytes += line.length;
+    this.counts.enqueued++;
+    if (this.queue.length >= this.opts.maxBatchLines) this.flush();
+    return true;
+  }
+
+  stats(): IngestStats {
+    return { ...this.counts };
+  }
+
+  /** Stop accepting records, send what is queued, and wait for replies. */
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    clearInterval(this.timer);
+    this.flush();
+    const child = this.child;
+    if (!child) return;
+    child.stdin.end();
+    await new Promise<void>((resolve) => {
+      const t = setTimeout(() => {
+        child.kill();
+        resolve();
+      }, this.opts.closeTimeoutMs);
+      child.once("close", () => {
+        clearTimeout(t);
+        resolve();
+      });
+    });
+  }
+
+  private drop(n: number): false {
+    this.counts.dropped += n;
+    return false;
+  }
+
+  /** The running child, restarted at most 3 times per minute. */
+  private ensureChild(): Child | undefined {
+    if (this.child && this.child.exitCode === null && !this.child.killed) return this.child;
+    const now = Date.now();
+    this.starts = this.starts.filter((t) => now - t < 60_000);
+    if (this.starts.length >= 3) return undefined;
+    if (this.child) this.counts.restarts++;
+    this.starts.push(now);
+    const child = spawn(this.opts.binary, ["ingest", "--stream", this.opts.stream, "--format", "ndjson"], {
+      stdio: ["pipe", "pipe", "ignore"],
+    });
+    const pending = new Set<number>();
+    this.pending = pending;
+    child.on("error", () => {});
+    child.stdin.on("error", () => {});
+    createInterface({ input: child.stdout }).on("line", (line) => {
+      try {
+        const reply = JSON.parse(line) as { batch?: number; ok?: boolean };
+        if (typeof reply.batch !== "number" || !pending.delete(reply.batch)) return;
+        if (reply.ok) this.counts.batches_ok++;
+        else this.counts.batches_failed++;
+      } catch {
+        // not a reply
+      }
+    });
+    child.once("close", () => {
+      this.counts.batches_unknown += pending.size;
+      pending.clear();
+    });
+    this.child = child;
+    return child;
+  }
+
+  private flush(): void {
+    if (this.queue.length === 0) return;
+    const records = this.queue;
+    this.queue = [];
+    this.queuedBytes = 0;
+    const child = this.ensureChild();
+    // Do not let a stuck child grow the pipe buffer without bound.
+    if (!child || child.stdin.writableLength > this.opts.maxQueuedBytes) {
+      this.drop(records.length);
+      return;
+    }
+    const ids = new Map<Definition, number>();
+    const defs: Definition[] = [];
+    for (const r of records) {
+      if (r.def && !ids.has(r.def)) {
+        defs.push(r.def);
+        ids.set(r.def, defs.length);
+      }
+    }
+    const seq = ++this.seq;
+    const out: string[] = [toJson({ batch: seq, lines: defs.length + records.length })];
+    defs.forEach((d, i) => {
+      const body = toJson(d);
+      out.push(`{"clio_def":"res","id":${i + 1}${body.length > 2 ? "," + body.slice(1, -1) : ""}}`);
+    });
+    for (const r of records) {
+      const id = r.def ? ids.get(r.def) : undefined;
+      out.push(id === undefined ? r.line : `${r.line.slice(0, -1)},"res":${id}}`);
+    }
+    this.pending.add(seq);
+    child.stdin.write(out.join("\n") + "\n");
+  }
+}

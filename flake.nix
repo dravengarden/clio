@@ -70,6 +70,8 @@
           rustToolchain
           pkgs.go
           pkgs.nodejs_22
+          pkgs.typescript
+          pkgs.python3
           pkgs.just
           pkgs.jq
           pkgs.nixfmt
