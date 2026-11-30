@@ -185,9 +185,10 @@ observations exactly at both endpoints.
   horizon become `emitter_gaps` counters.
 - Late records (effective time in a committed interval) are not re-emitted;
   they are counted in `late_records`.
-- SDK meters in Go/Python/Node are best-effort: they aggregate in memory and
-  send points through ingest; intervals lost to process exit are counted as
-  gaps, not replayed.
+- SDK meters in every language, including Rust, are best-effort: they
+  aggregate in memory, so measurements of an uncommitted interval are lost on
+  a crash and counted as gaps, not replayed. Exactly-once applies only to
+  `clio agg --emit-metrics`, which can recompute intervals from logs.
 
 ### 6.3 Merge
 

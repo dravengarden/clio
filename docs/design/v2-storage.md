@@ -284,8 +284,10 @@ reads batches from stdin.
 
 ### 9.1 Handshake and batches
 
-- The child prints `{"clio_pipe":1,"version":"x.y.z"}`; the client refuses an
-  incompatible major version.
+- The child prints `{"clio_pipe":1,"version":"x.y.z"}`. Before 1.0 the
+  client requires the child's version to equal its own release version
+  exactly and fails before sending any batch otherwise
+  (`ingest_version_mismatch`).
 - A batch is a header line `{"batch":<seq>,"lines":<n>}` followed by exactly
   `n` lines: the definitions its records reference, then the records. Every
   batch is self-describing, so it can be replayed to any new child.
