@@ -1,382 +1,440 @@
 # Clio v2 storage: single-owner streams
 
-Status: **Draft**. Part of the [v2 design](v2-overview.md).
+Status: **Draft, revision 2** (after storage review round 1). Part of the
+[v2 design](v2-overview.md).
 
-## 1. Invariant
+Revision 2 replaces directory-inferred state with a LevelDB-style
+**manifest**, makes every write unit an atomic **frame**, pins directories
+by descriptor, and drops in-place v1 migration (legacy directories are read
+only until they expire, section 11).
 
-**Exactly one process — the owner — mutates a stream directory.** It
-creates, appends, renames, truncates, compresses, and deletes every file in
-it. Readers never mutate anything. There is no separate maintainer process,
-no cross-process ledger, and no orphan detection of other live writers.
+## 1. Invariants
 
-This replaces v1, where `clio maintain` renamed `active.jsonl` while an
-in-process `LogFsStore` or Go `AppendWriter` still held a buffered handle, so
-later writes landed in a file that was then compressed and deleted.
+1. **Single owner.** Exactly one process — the owner — mutates a stream
+   directory. Readers never mutate anything.
+2. **Manifest is the truth.** Which generations exist, their state, valid
+   byte lengths, hashes, time ranges, and retention watermarks are recorded
+   only in the CRC-protected manifest. Directory listings are never used to
+   decide what exists or what may be deleted.
+3. **Frames are atomic.** A record is visible only if a commit line covering
+   it follows in the same generation within the generation's valid length.
+   Generations rotate only between frames.
+4. **No unverified deletion.** A byte sequence that may be the last copy of
+   committed data is deleted only after the manifest durably records a
+   verified replacement or an explicit retention decision.
 
-Who can own a stream:
+Who can own a stream: a Rust program embedding the `clio-fs` writer;
+`clio ingest` (the pipe owner used by the Go, Python, and Node SDKs and any
+program writing NDJSON or OTLP/JSON); `clio maintain` when no other owner is
+alive. Several programs need several streams; a store is a directory of
+streams.
 
-- a Rust program embedding the `clio-fs` writer;
-- `clio ingest` (the pipe owner used by Go, Python, and Node.js SDKs, and by
-  any program that writes NDJSON or OTLP/JSON logs to stdin), section 9;
-- `clio maintain`, which takes ownership only when no other owner is alive,
-  performs recovery and retention, and releases it.
-
-Several programs need several streams; a store is a directory of streams and
-readers scan all streams of a signal.
-
-## 2. Layout
+## 2. Layout and trusted paths
 
 ```text
-<store>/
+<store>/                          # 0700, owned by the store uid
   <stream>/                       # 0700, owned by the store uid
     owner.lock                    # stable inode; never replaced or deleted
-    state.json                    # owner-maintained stream state
-    active-<n>.jsonl              # the current generation, appended by the owner
+    CURRENT                       # names the live manifest file
+    MANIFEST-<m>                  # CRC-framed snapshot + edit log
+    active-<n>.jsonl              # current generation
     sealed-<n>.jsonl              # sealed, awaiting compression
-    sealed-<n>.limit              # optional: valid byte length of sealed-<n>
     seg-<n>.jsonl.zst             # compressed payload
-    seg-<n>.meta.json             # sidecar; its presence commits the generation
-    corrupt-<n>.<suffix>          # quarantined, never deleted by recovery
-    receipts.json                 # metric emitter streams only (data model §6.2)
-    <name>.tmp                    # owner temporaries
+    seg-<n>.meta.json             # sidecar (query index only; never authorizes deletion)
 ```
 
-- `<stream>` matches `^[a-z0-9][a-z0-9._-]{0,63}$`. The signal (`logs`,
-  `metrics`, `traces`) is fixed in `state.json` at creation.
-- `<n>` is the generation number, a 20-digit zero-padded `u64`. Generation
-  numbers are allocated from `state.json.next_generation`, which is made
-  durable **before** the generation's first file is created, so a number is
-  never reused, even after every file of the stream has been pruned.
-- Every name is validated against the patterns above before any operation.
-  Unknown names are ignored and never modified or deleted.
+- `<stream>` matches `^[a-z0-9][a-z0-9._-]{0,63}$`; `<n>` and `<m>` are
+  20-digit zero-padded `u64`.
+- **Owner temporaries** have exactly these names: `seg-<n>.jsonl.zst.tmp`,
+  `seg-<n>.meta.json.tmp`, `MANIFEST-<m>.tmp`, `CURRENT.tmp`. No other name
+  is ever created, deleted, or trusted; unknown entries are preserved.
+- **Pinned directories.** The store directory is opened with
+  `openat2(RESOLVE_NO_SYMLINKS|RESOLVE_NO_MAGICLINKS)` on Linux (≥ 5.6) or
+  with `O_NOFOLLOW_ANY` on macOS (≥ 11), so no path component is a symlink.
+  It must be owned by the effective uid and not group/world-writable; the
+  stream directory is opened relative to it with the same checks. After
+  taking the lock, and again before every seal, the owner verifies that the
+  stream path still resolves (descriptor-relative) to the inode it holds;
+  on mismatch it stops writing (`stream_replaced`).
+- **Checked opens for every file**, reads included: descriptor-relative,
+  `O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC`, then `fstat` must show a regular file
+  owned by the uid with `st_nlink == 1`; otherwise the file is skipped and
+  the outcome is `partial` (`unsafe_entry`).
+- Renames into final names use no-replace semantics (`renameat2(...,
+  RENAME_NOREPLACE)` on Linux, `renamex_np(..., RENAME_EXCL)` on macOS); the
+  only replacing rename is `CURRENT.tmp` → `CURRENT`. `EEXIST` is an
+  invariant violation: the owner stops and reports it.
+- **Directory durability.** Creating a stream `fsync`s the stream directory
+  and then the store directory before any acknowledgement.
 
-### 2.1 Safe file operations
+### 2.1 Platform requirements
 
-- The stream directory is opened once with `O_DIRECTORY|O_NOFOLLOW`; it must
-  be owned by the effective uid and not group- or world-writable, otherwise
-  the owner refuses to start (`unsafe_directory`). Streams have no
-  subdirectories.
-- Every file operation is relative to that descriptor (`openat`, `renameat`,
-  `unlinkat`) with `O_NOFOLLOW`/`AT_SYMLINK_NOFOLLOW`, and new files use
-  `O_EXCL`.
-- Before an in-place destructive operation (`ftruncate`), `fstat` must show a
-  regular file, owned by the uid, with `st_nlink == 1`.
-- Renames into a final name use no-replace semantics (`renameat2(...,
-  RENAME_NOREPLACE)` on Linux, `renamex_np(..., RENAME_EXCL)` on macOS).
-  Because generation numbers are unique, `EEXIST` is an invariant violation:
-  the owner stops writing and reports `invariant_violation`.
+Ownership requires, and the owner probes on open: `openat2` (Linux) or
+`O_NOFOLLOW_ANY` (macOS), no-replace rename (`renameat2` / `renamex_np`),
+`flock`, and directory `fsync`, on an allowlisted filesystem: ext4, xfs,
+btrfs, zfs, f2fs (Linux), apfs (macOS). `tmpfs` is allowed with **volatile**
+persistence (section 9.1). Any other filesystem (NFS, SMB/CIFS, FUSE, 9P,
+CephFS, …) cannot be owned at all; there is no override. Reads are allowed
+everywhere.
 
-### 2.2 Filesystems
+## 3. Ownership and the manifest
 
-Durability and locking semantics are trusted on an allowlist: ext4, xfs,
-btrfs, zfs, f2fs (Linux) and apfs (macOS). `tmpfs` is allowed but marked
-**volatile**: nothing on it is ever acknowledged as durable (section 9.3).
-Any other filesystem (NFS, SMB/CIFS, FUSE, 9P, CephFS, …) is refused for
-ownership with `unsupported_filesystem` unless `allow_unverified_fs: true`.
-Reads are always allowed.
+### 3.1 Ownership
 
-## 3. Ownership
+- `owner.lock` is created once with `O_CREAT|O_EXCL` at stream creation and
+  never renamed or unlinked. A process becomes owner by taking
+  `flock(LOCK_EX|LOCK_NB)` on it; on failure it touches nothing
+  (`stream_busy`).
+- The owner runs recovery (section 8) before its first append, and joins all
+  of its worker threads (compressor, retention, integrity scan) before
+  releasing the lock.
+- **Fork.** The embedded writer registers an after-fork child handler that
+  poisons the writer and disposes of it without flushing buffers and without
+  `LOCK_UN`: descriptors are closed with `close(2)` only, buffers are leaked.
+  A child that keeps running still holds the inherited lock description, so
+  the stream stays busy until it exits, but it cannot write. `clio doctor`
+  reports lock holders.
 
-- `owner.lock` is created once with `O_CREAT|O_EXCL` when the stream is
-  created and is never renamed or unlinked, so its inode is stable.
-- A process becomes owner by opening it with `O_RDWR|O_CLOEXEC|O_NOFOLLOW`
-  and taking `flock(LOCK_EX|LOCK_NB)`. If the lock is held, the attempt fails
-  with `stream_busy`; nothing else is touched.
-- The owner runs recovery (section 7) before its first append.
-- **Fork.** The owning library records its pid and refuses every operation
-  from a different pid. A child created by `fork` without `exec` still holds
-  the inherited lock description until it exits; this keeps the stream busy
-  but cannot corrupt it, because the child cannot write. `clio doctor`
-  reports lock holders (via `/proc/locks` on Linux).
+### 3.2 Manifest
 
-### 3.1 `state.json`
+- Format: the LevelDB pattern. `MANIFEST-<m>` is a sequence of records, each
+  `length (u32) | crc32c (u32) | JSON edit`. It starts with a **snapshot**
+  edit (the full state) followed by incremental edits. `CURRENT` contains the
+  name of the live manifest.
+- Every state change is one edit, appended and `fdatasync`ed **before** the
+  change is acted upon or acknowledged, by a single manifest writer under the
+  owner's state mutex. All worker threads submit edits through it; the
+  in-memory state is the only source for new edits, so no thread can publish
+  a stale snapshot.
+- **Compaction:** write `MANIFEST-<m+1>.tmp` with a snapshot, `fdatasync`,
+  no-replace rename to `MANIFEST-<m+1>`, `fsync` the directory; write
+  `CURRENT.tmp`, `fdatasync`, rename over `CURRENT`, `fsync` the directory;
+  then unlink `MANIFEST-<m>`.
+- Readers read `CURRENT`, then the named manifest up to the last record with
+  a valid CRC. A torn tail is ignored (the owner never acted on it). If the
+  named manifest was just unlinked by compaction, the reader re-reads
+  `CURRENT`.
+- **Integrity:** a CRC failure before the tail, or a snapshot that
+  contradicts itself, stops the owner (`manifest_corrupt`) and makes readers
+  report `failed`; no destructive work proceeds without a valid manifest.
+
+### 3.3 Generation states
+
+```text
+allocated ──publish──▶ active ──seal──▶ sealed ──commit──▶ committed ──release──▶ segment
+     │                                     │                                      │
+     └──abandon                            └──quarantine        quarantine ◀──────┤
+                                                                         prune ◀──┘
+```
+
+Edit kinds: `alloc{n, at}`, `publish{n}`, `abandon{n}`,
+`seal{n, valid_len, lines, records, blake3}`,
+`commit{n, payload_len, payload_blake3, meta_blake3, eff_min, eff_max,
+received_min, received_max, records}`, `release{n}`,
+`quarantine{n, reason, received_max}`, `prune{n}`, `policy{…}`,
+`producer{id, last_seq}`, `receipt{emitter, interval_id}`, `counters{…}`.
+
+Generation numbers are allocated from the manifest and never reused.
+
+## 4. Frames
+
+A **frame** is the atomic write unit: one embedded-writer flush, one pipe
+batch, or one metric interval block. Its lines are the definitions it needs
+that are not yet in the destination generation, then its records, then one
+commit line:
 
 ```json
-{"version":1,"signal":"logs","next_generation":42,
- "pruned_through_generation":17,"pruned_max_time_unix_nano":1796000000000000000,
- "lost_generations":[],"heartbeat_unix_nano":1796028773002000000,
- "policy_history":[{"from":1795900000000000000,"mode":"off"}],
- "counters":{"records_dropped_budget":0,"records_rejected_too_large":0,"torn_bytes":0}}
+{"clio_commit":{"frame":17,"lines":42,"records":40,"producer":"9f…","seq":118}}
 ```
 
-Updated only by the owner: write `state.json.tmp`, `fdatasync`, `renameat` over
-`state.json`, `fsync` the directory. (This is the single deliberate
-replace-rename; `state.json` is not a lock and is read only after the rename
-completes.) The heartbeat and counters are refreshed every 10 s;
-`policy_history` (trace mode intervals, ≤ 256 entries) keeps every entry that
-overlaps the retention window and coalesces older ones.
+- The commit line is valid only if it is the exact envelope above and its
+  `lines` equals the number of lines since the previous commit line (or the
+  generation start). Readers count records only inside committed frames.
+- `producer`/`seq` are present for pipe batches (section 9) and for metric
+  intervals (`producer` = emitter, `seq` = interval id).
+- **Bounds:** a frame is ≤ `max_frame_bytes` (default 16 MiB) and ≤ 10 000
+  lines; a record line ≤ 1 MiB.
+- **Preflight:** before writing a frame the writer computes its exact encoded
+  size and definition count; if it does not fit the current generation
+  (`segment_bytes`, 256 definitions), the writer seals first; a frame that
+  cannot fit an empty generation is rejected before any byte is written.
+- Definition ids in a frame's input are **frame-local**; the owner maps them
+  to generation-local ids and writes each needed definition into the
+  destination generation before its first use.
+- Overhead: one commit line per flush (≈ 60 bytes per flush interval, default
+  1 s) — measured by the benchmark gate.
 
-## 4. Writing
+## 5. Writing
 
-### 4.1 Starting generation `n`
+### 5.1 Starting generation `n`
 
-1. Persist `next_generation = n + 1` (section 3.1).
-2. Create `active-<n>.jsonl` with
-   `O_CREAT|O_EXCL|O_WRONLY|O_APPEND|O_CLOEXEC|O_NOFOLLOW`.
-3. `fsync` the directory, so the name is durable before any record is
-   acknowledged as durable.
+1. Manifest edit `alloc{n}`.
+2. Create `active-<n>.jsonl` (`O_CREAT|O_EXCL|O_WRONLY|O_APPEND|O_CLOEXEC`),
+   `fsync` the directory.
+3. Manifest edit `publish{n}`. Only published generations can hold
+   acknowledged data. An `alloc` without `publish` is resolved by recovery as
+   `abandon` (deleting the empty file if present).
 
-### 4.2 Appending
+### 5.2 Appending a frame
 
-- Records are serialized by the writer, which holds one mutex for append,
-  flush, seal, and close. A record larger than `max_record_bytes` (default
-  64 KiB) is rejected and counted.
-- The writer tracks `valid_len`, the file offset after the last complete
-  line it has flushed.
-- **Write failure.** If a write or flush fails (including short writes), the
-  records of that flush are reported as failed. The writer then
-  `ftruncate`s to `valid_len`. If truncation succeeds, it continues. If it
-  fails, it writes `sealed-<n>.limit` containing `valid_len` (temp + rename,
-  synced), seals the generation (4.3), and starts a new one; nothing is ever
-  appended after an unrepaired partial write.
-- **Durability policy** `durability`: `seal` (default; `fdatasync` at seal) or
-  `every_flush` (`fdatasync` after each flush; flushes happen at least every
-  `flush_interval`, default 1 s, or when the buffer is full).
+- **Admission reserves the whole frame** against the in-memory budget
+  (section 7.2) before any write; the reservation is released at the next
+  commit or rollback.
+- The writer keeps `committed_len` (the offset after the last written commit
+  line) and a running BLAKE3 over `[0, committed_len)`.
+- It writes the frame bytes with `write(2)` loops (no library buffering
+  beyond the frame), then optionally `fdatasync` (policy `durability`:
+  `frame` = every frame, `seal` = at seal only; default `seal`; pipe clients
+  that require durability force `frame`).
+- **Write failure** (error, short write, `ENOSPC`): the frame is failed; its
+  bytes are discarded from memory; the writer `ftruncate`s to
+  `committed_len` and `fdatasync`s. If that succeeds, writing continues. If it
+  fails, the writer seals the generation with `valid_len = committed_len`
+  (section 5.3) — readers and recovery honor `valid_len` from the manifest,
+  so the uncommitted tail is never visible — and continues in a new
+  generation. If sealing also fails, the owner stops
+  (`write_unrecoverable`).
 
-### 4.3 Sealing
+### 5.3 Sealing
 
-Triggers: `segment_bytes` reached, age (`rotate_seconds`) at the next append
-or flush tick, a write failure, or close. Steps: flush; `fdatasync`;
-no-replace rename `active-<n>.jsonl` → `sealed-<n>.jsonl`; `fsync` the
-directory; close the descriptor; start generation `n + 1` (unless closing).
+Triggers: size, age (`rotate_seconds`) at the next frame or flush tick, a
+write failure, a definition-cap or preflight overflow, or close. Steps:
+`fdatasync` the active file; no-replace rename to `sealed-<n>.jsonl`;
+`fsync` the directory; manifest edit `seal{n, valid_len = committed_len,
+lines, records, blake3}`; close the descriptor; start `n + 1` unless
+closing.
 
-## 5. Compression
+## 6. Compression and release
 
-Run by the owner (a background thread in the Rust engine), one sealed
-generation at a time, oldest first. For `sealed-<n>`, with content limited to
-`sealed-<n>.limit` if present and always to the last complete line:
+Run by the owner's compressor thread, one generation at a time, oldest first.
+For a `sealed` generation `n`:
 
-1. If `seg-<n>.meta.json` exists, `fsync` the directory and go to step 4.
-2. If `seg-<n>.jsonl.zst` exists (an earlier attempt crashed before the
-   commit), unlink it and `fsync` the directory. Write
-   `seg-<n>.jsonl.zst.tmp`, `fdatasync`, no-replace rename to
-   `seg-<n>.jsonl.zst`, `fsync` the directory.
-3. Write `seg-<n>.meta.json.tmp` (section 5.1), `fdatasync`, no-replace
-   rename to `seg-<n>.meta.json`, `fsync` the directory. **The meta rename is
-   the commit point.**
-4. **Release:** read the payload once and verify its length and BLAKE3 hash
-   against the meta and that it decodes to `record_count` lines. On success
-   unlink `sealed-<n>.jsonl` and `sealed-<n>.limit` and `fsync` the
-   directory. On failure, unlink the meta, `fsync`, unlink the payload,
-   `fsync`, and retry from step 2 (the sealed file is still the source).
+1. Read `sealed-<n>.jsonl` over `[0, valid_len)` with a checked open and
+   verify its BLAKE3 equals the manifest's `seal.blake3`. On mismatch, record
+   `quarantine{n, reason: "sealed_hash_mismatch"}` (section 6.1) and stop.
+2. Write `seg-<n>.jsonl.zst.tmp`; `fdatasync`. **Verify the candidate before
+   publishing anything:** decompress it and compare its BLAKE3 with the
+   sealed hash; compute the sidecar (time ranges, counts, definitions,
+   indexes) from the decoded content. On mismatch, unlink the temporary and
+   retry once; a second mismatch stops compression for this generation and
+   reports `compression_failed` (the sealed file stays).
+3. No-replace rename the payload to `seg-<n>.jsonl.zst`; write and rename
+   `seg-<n>.meta.json` the same way; `fsync` the directory.
+4. Manifest edit `commit{…}` with the payload and meta hashes and the ranges
+   computed in step 2. **This edit is the commit point.** Readers use the
+   segment only after it.
+5. Unlink `sealed-<n>.jsonl`, `fsync` the directory, manifest edit
+   `release{n}`.
 
-The sealed file is the only copy until step 4 has verified a durable,
-committed payload; after that the committed segment is the only copy and no
-routine operation deletes it except retention.
+No step deletes a file that the manifest records as committed, and no
+committed payload is ever deleted except by retention. A leftover payload or
+meta for a generation that is not committed (crash between 3 and 4) is
+deleted only while the sealed file still verifies against `seal.blake3`;
+otherwise both are kept and the generation is quarantined.
 
-### 5.1 Sidecar
+### 6.1 Quarantine
 
-`seg-<n>.meta.json`: `version`, `generation`, `signal`, payload `length` and
-`blake3`, `record_count`, `raw_bytes`, effective-time `min`/`max`,
-`severity_range_counts`, the generation's definitions table, `event_names`
-(omitted when > 256 distinct), optional `migrated_from` (section 10). Size is
-bounded: at most 256 definitions per generation (a writer seals early when a
-257th is needed), each ≤ 4 KiB encoded, so `max_meta_bytes` ≤ 1.1 MiB.
+`quarantine{n, reason, received_max}` is recorded **before** anything else
+happens to the generation; files keep their names, so there are no renames to
+reconcile. Quarantined data is excluded from queries, makes every query whose
+window could overlap it `partial` (`lost_generation`; an unknown time range
+counts as overlapping every window), and is removed only by retention (7.1).
+Salvage is a separate explicit command (`clio salvage`), never automatic.
 
-## 6. Retention and disk budget
+## 7. Retention and budget
 
-### 6.1 Retention
+### 7.1 Retention
 
-Generations are pruned **strictly in generation order**, oldest first, so no
-gap is ever created in the middle. The oldest committed generation is pruned
-when its sidecar max effective time is older than `retain`, or while the
-stream exceeds `max_bytes`. Steps:
+- Retention acts only on a **contiguous prefix** of generations in number
+  order, each with a final disposition (`committed`/released, `quarantined`,
+  or `abandoned`). A generation still `sealed` or `active` blocks the prefix.
+- Age is judged by the manifest's `received_max` (every record has a receive
+  time; it is CRC-protected and independent of sidecars). A generation is
+  pruned when `received_max < now − retain`, or while the stream exceeds
+  `max_bytes`.
+- Steps: manifest edit `prune{n}`, which also folds the generation's
+  `eff_max` into the stream's `pruned_effective_max` (or sets
+  `pruned_effective_unknown` for quarantined generations); then unlink its
+  files, each followed by a directory `fsync`. Recovery finishes interrupted
+  unlinks of generations the manifest marks pruned.
+- Emitter streams never prune a generation containing an interval commit not
+  yet recorded as a `receipt` edit (data model §6.2).
 
-1. Update `state.json`: `pruned_through_generation = n`,
-   `pruned_max_time_unix_nano = max(previous, sidecar max)`; durable.
-2. Unlink the meta, `fsync`; unlink the payload, `fsync`.
+### 7.2 Budget
 
-A crash between 1 and 2 leaves files of a generation already marked pruned;
-recovery deletes them (they are at or below `pruned_through_generation`).
-`corrupt-<n>.*` files are pruned by the same rule when their generation
-number is reached.
-
-### 6.2 Budget
-
-The owner knows every file it created, so accounting is in-process:
-
-- `used` = sum of sizes of all files in the stream.
-- `W` = `zstd_compress_bound(segment_bytes) + max_meta_bytes` is a permanent
-  reservation, so one compression can always run.
-- A record is admitted only if `used + size + W ≤ max_bytes` and the
-  filesystem free space (`statvfs`) is at least `min_free_bytes + W`
-  (`min_free_bytes` default 256 MiB, also covering space held by readers of
-  unlinked files). If not, the owner first prunes the oldest committed
-  generation (6.1) and retries; otherwise the record is dropped and counted
-  (`records_dropped_budget` or `records_dropped_free_space`).
-- Raw backlog: if sealed-but-uncompressed bytes exceed
-  `max_raw_backlog` (default `4 × segment_bytes`), records are dropped and
-  counted until compression catches up.
+- **In-memory accounting** under the state mutex: `used` = bytes of all
+  files plus **reserved** bytes (pending frames, temporaries in progress).
+- `W` = `zstd_compress_bound(segment_bytes + max_frame_bytes) +
+  max_meta_bytes` is permanently reserved. `max_meta_bytes` is a hard
+  encoded limit (default 2 MiB) enforced while building the sidecar: optional
+  indexes (event names, definitions copy) are omitted when they would exceed
+  it, and the reader then cannot prune by them.
+- A frame is admitted only if `used + frame + W ≤ max_bytes` **and** the
+  filesystem free space (`statvfs`) is at least `min_free_bytes + frame + W`.
+  If not, and pruning the oldest eligible generation could make room under
+  `max_bytes`, it prunes and re-checks; it never prunes to make room for a
+  frame that could not fit even in an empty stream. Otherwise the frame is
+  rejected (`budget`/`free_space`).
+- `ENOSPC` during any write follows 5.2.
+- Raw backlog cap: if sealed-but-uncompressed bytes exceed
+  `max_raw_backlog` (default `4 × segment_bytes`), frames are rejected until
+  compression catches up.
 - Application threads never block on logging by default
-  (`on_full: drop|block`, default `drop`).
+  (`on_full: drop|block`).
 
-### 6.3 Integrity scanning
+### 7.3 Integrity scanning
 
-Committed segments are not re-verified by routine work. An optional
-background scan verifies hashes at a bounded I/O rate (default 8 MiB/s). A
-mismatching segment is renamed to `corrupt-<n>.*` (no-replace), recorded in
-`state.json.lost_generations`, and kept until retention reaches it.
+Optional, bounded by an I/O rate (default 8 MiB/s): verifies committed
+payload hashes against the manifest. A mismatch records
+`quarantine{n, "payload_hash_mismatch"}`.
 
-## 7. Recovery
+## 8. Recovery
 
-Run by a new owner before its first append. Because the new owner is the only
-mutator, every step is unambiguous:
+Run by a new owner before its first append; it is the only mutator.
 
-1. Unlink validated `*.tmp` files (all were created by an owner, and no
-   other owner exists).
-2. Unlink files of generations `≤ pruned_through_generation`.
-3. **Previous active file** `active-<n>.jsonl` (the previous owner died):
-   `ftruncate` to the last newline — for metric emitter streams, to the end
-   of the last commit line (data model §6.2) — with the safe-operation checks
-   of 2.1; removed bytes are counted in `torn_bytes`. Then `fdatasync`, rename
-   to `sealed-<n>.jsonl`, `fsync` the directory.
-4. For every `sealed-<n>`: run compression (section 5) from the applicable
-   step.
-5. For every generation without a sealed file:
-   - meta and payload present: committed; nothing to do;
-   - payload without meta: **keep** it and rebuild the meta by decoding the
-     payload (reindex); if decoding fails, rename the payload to
-     `corrupt-<n>.jsonl.zst` and add `n` to `lost_generations`;
-   - meta without payload: rename it to `corrupt-<n>.meta.json` and add `n`
-     to `lost_generations`.
-6. Persist `state.json`.
-
-Recovery never deletes a payload that might be the last copy of data.
-
-## 8. Reading
-
-Readers are read-only and take no lock.
-
-1. Read `state.json` (`pruned_through_generation`,
-   `pruned_max_time_unix_nano`, `lost_generations`).
-2. List the directory. For each generation `n > pruned_through_generation`
-   choose one representation: committed segment (meta present) > sealed >
-   active. This prevents double counting during compression.
-3. Re-read `state.json`. If `pruned_through_generation` advanced, drop those
-   generations from the catalogue.
-4. Generation numbers between `pruned_through_generation + 1` and the
-   largest listed number must be contiguous; a hole not in
-   `lost_generations` marks coverage `partial` (`missing_generation`).
-   (Holes can only come from loss, because pruning is in order.)
-5. **Scan boundary:** the scanned set is the catalogue plus, for the active
-   generation, the bytes up to the last newline before its length at open.
-   Records written later are outside the boundary; output reports
-   `max_generation_scanned` and `scan_started_at`.
-6. Files are opened lazily in effective-time order (using sidecar ranges;
-   sealed and active files are always scanned), with at most `2 × jobs`
-   descriptors open. On `ENOENT`, re-resolve the generation (active → sealed
-   → segment). If it is gone, re-read `state.json`: if it was pruned, the
-   result is `partial` (`retention`) when the query window starts at or
-   before `pruned_max_time_unix_nano`; otherwise `partial`
-   (`missing_generation`).
-7. A query whose window starts at or before `pruned_max_time_unix_nano` is
-   `partial` with reason `retention`, even if nothing vanished during the
-   scan. Generations in `lost_generations` that may overlap the window make
-   it `partial` (`lost_generation`).
-8. Catalogue memory is O(generations) at ≤ 64 bytes per generation;
-   sidecars and definition tables are loaded per file while it is scanned
-   and released afterwards. The benchmark measures this bound.
+1. Load the manifest (3.2); stop on corruption.
+2. For generations that are not committed, delete owner temporaries and
+   uncommitted payload/meta files (exact names, section 2) **only after**
+   confirming the sealed file verifies against `seal.blake3`, or that the
+   generation is `abandoned` or pruned; otherwise keep them and record
+   `quarantine`.
+3. `alloc` without `publish`: record `abandon`, delete the empty active file
+   if present.
+4. `active` generation (previous owner died): find the last valid commit line
+   by scanning from the start (lines and counts must match); `ftruncate` to
+   its end (checked open), `fdatasync`, then seal as in 5.3 with that
+   `valid_len`. Records after the last commit were never acknowledged.
+5. Sealed file present but manifest still says `active` (crash between rename
+   and `seal` edit): compute `valid_len` the same way and record `seal`.
+6. Resume compression (section 6) for `sealed` generations and finish
+   `release` for committed ones whose sealed file still exists.
+7. Finish unlinks for pruned generations.
+8. Rebuild the producer table (9.3) and emitter receipts (data model §6.2)
+   from committed frames not yet reflected in the manifest, and record them.
+9. Close the previous **policy session** at its last durable heartbeat and
+   record the downtime as `unknown` (data model §7).
 
 ## 9. `clio ingest` (pipe owner)
 
-`clio ingest --stream <store>/<stream> --protocol pipe/1` owns the stream and
-reads batches from stdin.
+### 9.1 Negotiation (side-effect free)
 
-### 9.1 Handshake and batches
+The client runs `clio version --json` and requires its own exact release
+version (before 1.0) and protocol `pipe/1`. It then spawns
+`clio ingest --expect-version X.Y.Z --protocol pipe/1 --stream …
+[--require-durable]`. The child validates `--expect-version` before opening
+anything. Then it becomes owner and prints
+`{"clio_pipe":1,"version":"x.y.z","persistence":"durable"|"volatile"}`.
+With `--require-durable` on a volatile filesystem, the child exits
+`volatile_not_allowed` before accepting any batch.
 
-- **Side-effect-free negotiation first.** The client runs
-  `clio version --json` and requires the exact same release version (before
-  1.0) and protocol `pipe/1`, then spawns
-  `clio ingest --expect-version X.Y.Z --protocol pipe/1 --stream …`. The
-  child checks `--expect-version` against itself **before** opening the
-  stream directory, so a mismatched binary exits with
-  `ingest_version_mismatch` without acquiring ownership, running recovery,
-  or touching any file. Only then does it become owner and print
-  `{"clio_pipe":1,"version":"x.y.z"}`. A test runs a mismatched child
-  against an existing store and asserts it is byte-for-byte unchanged.
-- A batch is a header line `{"batch":<seq>,"lines":<n>}` followed by exactly
-  `n` lines: the definitions its records reference, then the records. Every
-  batch is self-describing, so it can be replayed to any new child.
+### 9.2 Framing
 
-### 9.2 Acknowledgements
+- Header: `{"batch":<seq>,"producer":"<id>","lines":<n>,"bytes":<b>}`, then
+  exactly `n` lines totalling `b` bytes. Limits (`n ≤ 10 000`, line ≤ 1 MiB,
+  `b ≤ max_frame_bytes`) are enforced **while reading**; a violation or an
+  incomplete frame at EOF is a protocol error: the child replies
+  `{"nack":seq,"reason":"framing","retryable":false}`, discards the frame,
+  and exits (the client restarts it).
+- `producer` is a random 128-bit id chosen once per client process; `seq`
+  increases by one per batch.
+- A batch marked `metric_interval` is written as an interval frame (data
+  model §6.2).
 
-- `{"accepted":<seq>}`: the whole batch was validated and appended to the
-  owner's buffer.
-- `{"durable":<seq>}`: those records were `fdatasync`ed in a generation whose
-  name was already durable (4.1). On a volatile filesystem the child sends
-  `{"durable":<seq>,"volatile":true}` instead.
-- `{"nack":<seq>,"reason":"…","retryable":<bool>}`: nothing from the batch was
-  appended (validation happens before any append; on a write failure the
-  writer truncates back to `valid_len` per 4.2, and if that fails the batch is
-  nacked only after the generation is sealed with its limit, so no partial
-  batch is ever visible).
+### 9.3 Replies and idempotent replay
 
-### 9.3 Client delivery modes
+Legal transitions per batch: `accepted` → (`durable` | `failed`), or
+`nack`. `accepted` means validated and admitted; `durable` means its commit
+line is `fdatasync`ed in a published generation whose directory entries are
+durable; `failed` reports a post-accept write failure (5.2). On a volatile
+filesystem `durable` carries `"volatile":true`.
 
-- `best_effort` (default): the client releases a batch when it is
-  `accepted`. A child crash can lose accepted-but-unsynced batches; the client
-  counts child restarts.
-- `at_least_once`: the client retains each batch until `durable` (and treats
-  `volatile` as not durable if configured to require durability). On child
-  exit it starts a new child and resends retained batches in order; resent
-  batches may duplicate records and are counted as `possible_duplicates`.
-- A non-retryable `nack` fails only that batch (reported to the error
-  callback); other batches continue. A retryable `nack` (budget) is retried
-  with backoff until `retry_deadline` (default 30 s), then fails that batch.
+The owner keeps, in memory and in the manifest (`producer{id, last_seq}`,
+bounded to the 4 096 most recently active producers), the highest committed
+`seq` per producer, rebuilt during recovery from committed frames. A batch
+whose `seq` is ≤ the producer's committed `seq` is **not rewritten**; the
+owner replies `durable` (or `accepted` if not yet synced). Replay after a
+lost reply is therefore idempotent.
+
+### 9.4 Client delivery modes
+
+- `best_effort` (default): the batch is released at `accepted`. A later
+  `failed`, or a child crash before the commit is synced, loses it; such
+  losses are counted. No duplicates.
+- `at_least_once`: the batch is retained until `durable`; on child exit the
+  client starts a new child and resends retained batches in order with the
+  same `producer`/`seq`. Because of 9.3 replay does not duplicate while the
+  producer is in the owner's table; a producer evicted from the table can
+  duplicate, which is counted (`possible_duplicates`). A `failed` or
+  retryable `nack` is retried with backoff until `retry_deadline` (default
+  30 s); a non-retryable `nack` fails only that batch.
 - The retained queue is bounded (default 4 MiB); when full the client drops
-  and counts new records, or blocks if configured. Respawns are limited
-  (default 3 per minute); when exceeded the client fails all retained batches
-  explicitly.
-- A crash of the client process itself loses its retained batches; this
-  boundary is documented.
+  and counts, or blocks if configured. Respawns are limited (default 3 per
+  minute); beyond that, retained batches fail explicitly. A crash of the
+  client process loses its retained batches.
 
-## 10. Migration from v1
+## 10. Reading
 
-v1 stores (shared `active.jsonl`, `.rotating-*` staging files, `seg-*` with
-v1 sidecars) are migrated by **copy**, never in place.
+Readers are read-only and take no lock.
 
-- `clio migrate <legacy-dir> --to <store>/<stream>`:
-  1. Refuses unless no process has any file under `<legacy-dir>` open
-     (`/proc/*/fd` on Linux, `lsof` on macOS; refuses when the check cannot
-     run), then fences by renaming `<legacy-dir>` to `<legacy-dir>.migrating`
-     and re-checks open handles into it; if any appeared, renames it back
-     and aborts.
-  2. Becomes owner of the target stream.
-  3. Inventories inputs: committed v1 segments (payload name **derived from
-     the validated sidecar filename**, never from `meta.file`),
-     `active.jsonl`, and `.rotating-*`. A `.rotating-*` file is skipped as
-     already committed **only** if some committed segment's decompressed
-     content is byte-identical to the staging file's content up to its last
-     newline (compared by BLAKE3); every other `.rotating-*` file is
-     converted. Inputs that cannot be read or classified are listed as
-     `ambiguous` and not converted.
-  4. Converts each input into one v2 generation (sealed, then compressed and
-     committed as in section 5) whose meta records `migrated_from` = (relative
-     path, size, mtime, BLAKE3). Before converting an input, it checks
-     existing metas for the same `migrated_from`, so a restarted migration is
-     idempotent.
-- Legacy files are never modified or deleted by migration.
-  `clio migrate --finalize <legacy-dir>.migrating --to …` deletes the fenced
-  directory only when every input is converted (its generation committed and
-  its content hash verified against `migrated_from`) or explicitly discarded
-  with `--discard <relative-path>`; any remaining `ambiguous` input blocks
-  finalization.
-- Until migrated, a legacy directory is readable as a read-only legacy
-  source: committed v1 segments plus `active.jsonl`. `.rotating-*` files are
-  not read; their presence makes coverage `partial`
-  (`legacy_staging_present`). After the fence rename the old path no longer
-  exists, so legacy and migrated data are never both read.
-- Phase 1 also fixes the current v1 code that trusts `meta.file` when
-  pruning.
+1. Load the manifest from `CURRENT` (3.2). It lists every published
+   generation, its state, `valid_len`, and hashes; nothing is inferred from
+   the directory. An allocated but unpublished generation holds no data.
+2. Choose per generation: committed segment (after `commit`) > sealed file
+   (bounded by the manifest `valid_len`) > active file (bounded by the last
+   valid commit line within the length observed at open). Quarantined and
+   pruned generations are not read.
+3. Every open is a checked open (section 2). On `ENOENT`, re-load the
+   manifest and re-resolve that generation (it may have advanced or been
+   pruned). A generation that is missing while the manifest still lists it
+   makes the outcome `partial` (`missing_generation`).
+4. **Scan boundary:** the generations listed by the manifest read in step 1,
+   plus the active file up to its last commit line at open time. Output
+   reports `manifest_seq` and `scan_started_at`.
+5. Coverage: `partial` (`retention`) when the window starts at or before
+   `pruned_effective_max`, or whenever `pruned_effective_unknown` is set and
+   still within `lost_generation_report_ttl` (default = `retain`);
+   `partial` (`lost_generation`) for quarantined generations (6.1).
+6. Files are opened lazily in effective-time order, at most `2 × jobs`
+   descriptors; the catalogue costs ≤ 64 bytes per generation; sidecars and
+   definitions are loaded per file and released.
+7. Records are counted by commit lines and the manifest `records`; physical
+   line counts are verified against `lines`.
 
-## 11. Tests required before release
+## 11. Legacy v1 directories (read-only)
 
-- Crash injection (kill at every numbered step of sections 4, 5, 6.1, 7, 10)
-  followed by recovery and a full read, asserting no lost, duplicated, or
-  partial-line records relative to acknowledged-durable input.
-- Fault injection for short writes, `ENOSPC`, and failed `ftruncate`.
-- Concurrent readers during sealing, compression, retention, and recovery.
-- Symlink, hard-link, wrong-owner, and unsafe-mode directory fixtures.
-- Pipe protocol: child crash before/after accepted/durable, nacks,
-  respawn limits, replay of self-describing batches.
-- Migration: fence races, `.rotating-*` ambiguity, idempotent restart.
+v2 does not migrate v1 stores. v1 retention is short (default 72 h), so the
+supported upgrade is a cutover:
+
+1. Stop the v1 writer (its `Close` flushes the buffer) and any v1
+   `clio maintain` timer.
+2. Start writing to a **new** v2 stream directory (embedded Rust writer or
+   the ingest client).
+3. Configure the old directory as a `log_fs_legacy` source; it is queried
+   read-only until its data expires, then the operator deletes it.
+
+The legacy reader uses checked opens for every file, derives payload names
+from validated sidecar file names (never `meta.file`), reads committed v1
+segments and `active.jsonl` up to its last newline, and never reads
+`.rotating-*` staging files; their presence makes the legacy source's
+coverage `partial` (`legacy_staging_present`). Legacy and v2 data live in
+different directories written at different times, so nothing is read twice.
+Phase 1 also fixes the current v1 code that trusts `meta.file`.
+
+## 12. Tests required before release
+
+- Crash injection at every numbered step and manifest edit of sections 3.2,
+  5, 6, 7.1, 8, and 9, followed by recovery and a full read, asserting:
+  every acknowledged-durable record is present exactly once; no record from
+  an uncommitted or failed frame is visible; no committed payload was
+  deleted.
+- Fault injection: short writes, `ENOSPC`, failed `ftruncate`, failed
+  `fdatasync`, manifest CRC corruption, sidecar corruption (must not affect
+  retention decisions).
+- Concurrent readers during sealing, compression, retention, compaction, and
+  recovery.
+- Path safety: symlinked ancestors, replaced stream directory, hard links,
+  FIFOs, wrong owner, unsafe modes.
+- Pipe: framing limits, every reply transition, child crash at each point,
+  replay idempotence, producer table eviction, volatile filesystem with
+  `--require-durable`.
+- Fork with an open writer in Rust, Python, and Node children.

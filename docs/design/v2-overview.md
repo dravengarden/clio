@@ -12,7 +12,7 @@ invariants, and defers the rest.
 | Document | Scope | Review risk |
 |---|---|---|
 | [`v2-data-model.md`](v2-data-model.md) | OTel-native contracts: records, typed values, definitions, generated metrics, span summaries, event projection, v1 mapping | high (public contracts) |
-| [`v2-storage.md`](v2-storage.md) | Single-owner stream store: write, seal, compress, retain, recover, read, migrate | high (data loss, concurrency) |
+| [`v2-storage.md`](v2-storage.md) | Single-owner stream store with a CRC manifest and atomic frames: write, seal, compress, retain, recover, read, ingest pipe, legacy read-only access | high (data loss, concurrency) |
 | [`v2-query.md`](v2-query.md) | Filters, `--filter` language, aggregation, coverage, OTLP logs ingest | high (correctness of results) |
 | [`v2-release.md`](v2-release.md) | SDK packages, CLI distribution, repository standard, website, release pipeline (heimdall pattern) | routine |
 
@@ -58,12 +58,14 @@ Each item needs its own design and review before it is built:
 - OTLP export of local data and the `clio-receiver` daemon.
 - SDK-side in-memory meters with exactly-once guarantees (v2.0 SDK meters are
   best-effort; exactly-once applies to `clio agg --emit-metrics`).
-- Signed release manifests beyond the heimdall checksum/reproduction scheme.
+- Signed release manifests beyond the tag-bound release record.
+- Migration of v1 stores: v1 directories are read-only sources until their
+  data expires (storage §11).
 
 ## Phases
 
-1. Storage (`v2-storage.md`) with crash-injection tests, v1 sidecar path fix,
-   migration command.
+1. Storage (`v2-storage.md`) with crash- and fault-injection tests and the
+   v1 sidecar path fix.
 2. Data model and query (`v2-data-model.md`, `v2-query.md`), OTLP logs ingest,
    coverage reporting, bounded aggregation, `--emit-metrics`, benchmark gate.
 3. SDKs, ingest clients, packaging, CI (`v2-release.md`).

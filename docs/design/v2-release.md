@@ -1,6 +1,6 @@
 # Clio v2 SDKs, packaging, repository standard, and release
 
-Status: **Draft, revision 3** (after release review rounds 1–2). Part of the
+Status: **Draft, revision 4** (after release review rounds 1–3). Part of the
 [v2 design](v2-overview.md). The pipeline reuses the heimdall repository's
 scheme, with the additions marked below.
 
@@ -69,8 +69,9 @@ All languages unless noted:
   **Every outbound URL** (`target_url`, `actions[].url`, URLs inside
   `evidence_ref` and attributes) passes one shared URL policy: userinfo is
   replaced, values of query parameters whose names match the secret-key
-  pattern or the signed-URL list (`sig`, `signature`, `x-amz-*`, `code`,
-  `key`, `access_token`, `id_token`) are replaced with `[REDACTED]`, and the
+  pattern are replaced with `[REDACTED]` — and, because signed-link
+  parameter names are open-ended, **all other query values are also replaced
+  unless their name is on `url_query_allowlist`** (default empty) — and the
   fragment is removed. Shared tests check each transport's final serialized
   bytes with credentials in userinfo, query, and fragment.
 - Event transports: HTTP (all), Unix socket (Rust/Go/Python), Service Binding
@@ -105,15 +106,15 @@ All languages unless noted:
 removed in 0.2.0 (pre-1.0 breaking change, called out in Highlights).
 Upgrade path, documented in `docs/install.md` and the release notes:
 
-1. stop the application (and any v1 `clio maintain` timer);
-2. run `clio migrate <legacy-dir> --to <store>/<stream>` and verify with
-   `clio stats`/`clio query` that the copied data is present;
-3. switch the application to the Go ingest client targeting the new stream
-   and restart;
-4. after verification, `clio migrate --finalize`.
+1. stop the application gracefully so `AppendWriter.Close` flushes its
+   buffer (a killed process can lose its unflushed buffer, exactly as in
+   0.1), and stop any v1 `clio maintain` timer;
+2. switch the application to the Go ingest client targeting a **new** v2
+   stream directory and restart;
+3. configure the old directory as a `log_fs_legacy` source until its data
+   expires, then delete it (storage §11).
 
-The 0.1 module keeps working for applications that do not upgrade; nothing
-reads both layouts at once (storage §10).
+The 0.1 module keeps working for applications that do not upgrade.
 
 ## 3. Parity and conformance
 
@@ -134,10 +135,16 @@ their own fixtures. Where current SDK validators reject schema-valid input,
 the reject moves to the transport check.
 
 Conformance runs from the repository harness (`just conformance`) against
-the canonical `contracts/fixtures/`; published crates and module zips do not
-ship tests that read files outside their archive roots (crate `include`
-lists exclude them; Go tests that need shared fixtures move to the harness).
-Python joins `just check`.
+the canonical `contracts/fixtures/`. Tests that read shared fixtures —
+including inline `#[cfg(test)]` modules — compile only with the non-default
+Cargo feature `repo-fixtures`, which the harness enables, so a packaged
+crate's default test build never references files outside its archive. Go
+tests that need shared fixtures live in the harness module, not in the
+published module. Python joins `just check`.
+
+Integers in JSON Schemas (`minimum`, `maxLength`, `window_ms`, …) are
+validated with exact arbitrary-precision comparison in every SDK, never via
+binary doubles.
 
 ## 4. Repository standard
 
@@ -191,18 +198,27 @@ docs, schemas.
   `main` through a reviewed pull request **after** the artifacts are
   accepted: the build commit `C`, and for every artifact its registry,
   package, version, filename, platform, SHA-256 (npm `integrity`; Cargo
-  `.crate` SHA-256; Go module `h1:` hash computed locally with the
-  `dirhash` algorithm). Publishers read it from `main` and require
-  `record.commit == tag commit`.
+  `.crate` SHA-256; Go module `h1:` hash computed locally over the canonical
+  module zip produced by `golang.org/x/mod/zip.CreateFromVCS` at `C`, the
+  same zip the Go proxy serves). Publishers read it at the commit `M` pinned
+  by the tag (below) and require `record.commit == tag commit`.
 - **Tags** `vX.Y.Z` and `go/vX.Y.Z` both point at the build commit `C` itself
   (so `.cargo_vcs_info.json` is identical everywhere). They are created only
   by the `release-tag.yml` workflow (`workflow_dispatch` on `main`,
   environment `release` with required reviewers), which checks that `C` is
   an ancestor of `main`, that the release record for `X.Y.Z` exists on `main`
-  and names `C`, that the record's file set equals the matrix, and then
-  creates both tags. Repository rulesets allow only that workflow's identity
-  to create `v*` and `go/v*` tags and forbid updates and deletions of both
-  patterns.
+  at commit `M` and names `C`, and that the record's file set equals the
+  matrix at `M`. It creates **annotated** tags whose message records `M` and
+  the BLAKE3 of the record and matrix files at `M`.
+- **Exclusive tag identity.** The workflow authenticates as a dedicated
+  GitHub App (`clio-release-tagger`) whose private key exists only as a secret
+  of the `release` environment. Repository rulesets for `v*` and `go/v*`
+  restrict creation to that App (sole bypass actor) and forbid updates and
+  deletions for everyone. Maintainers' own tokens cannot create these tags.
+- **Publishers pin `M`.** Every publish job reads `M` from the annotated tag,
+  verifies `M` is an ancestor of `main`, loads the record and matrix from `M`
+  (never from the moving `main` head), and checks their hashes against the
+  tag message.
 
 ### 6.2 Steps
 
@@ -231,7 +247,8 @@ docs, schemas.
    GitHub immutable releases are enabled.
 8. **Publish workflows** (OIDC; environment `release` with required
    reviewers), triggered by the published release. Each job checks out `C`,
-   reads the record from `main`, downloads only its artifacts, verifies their
+   reads the record and matrix at the tag-pinned `M`, downloads only its
+   artifacts, verifies their
    digests against the record, reproduces what is reproducible, and
    publishes:
    - **Cargo:** `cargo package --workspace --locked --no-verify` at `C` must
@@ -263,14 +280,19 @@ docs, schemas.
     `go mod download -json` `Sum` must equal the recorded `h1:` hash, and the
     package imports. For major `N ≥ 2` the module path becomes
     `…/go/vN` (imports `…/go/vN/clio`) and tags remain `go/vN.X.Y`.
-11. **Release-wide completion gate.** Exact-version smoke tests from empty
-    directories using installed executable paths (never a `clio` already on
-    `PATH`): `cargo install clio-cli --version X.Y.Z`, `npm install
-    @dravengarden/clio@X.Y.Z`, `pip install clio-cli==X.Y.Z clio-sdk==X.Y.Z`,
-    and the Go fetch. Only when all pass does it promote npm `next` →
-    `latest`, mark the release verified in its notes, and let Pages advance
-    the website's current release. Retries always use the same tag, record,
-    and assets.
+11. **Release-wide completion gate** (`release-complete.yml`, environment
+    `release` with required reviewers). It first queries the GitHub API for
+    the publish workflow runs of this release and requires each to have
+    `conclusion: success` (including the Go checksum check); it then
+    re-enumerates every registry against the record (step 9). Only then does
+    it run exact-version smoke tests from empty directories using installed
+    executable paths (never a `clio` already on `PATH`): `cargo install
+    clio-cli --version X.Y.Z`, `npm install @dravengarden/clio@X.Y.Z`,
+    `pip install clio-cli==X.Y.Z clio-sdk==X.Y.Z`, and the Go fetch. When all
+    pass it promotes npm `next` → `latest` — only if `X.Y.Z` is greater
+    (semver) than the current `latest` — marks the release verified in its
+    notes, and lets Pages advance the website's current release. Retries
+    always use the same tag, record, and assets.
 
 ### 6.3 First publication
 
@@ -293,8 +315,12 @@ first version is bootstrapped once:
 - **PyPI:** pending publishers for `clio-sdk` and `clio-cli` are registered
   before the first release; the first workflow run creates the projects.
 
-Ownership of every normalized name is confirmed first and recorded, with
-these procedures, in `docs/releasing.md`.
+**Name claims.** New names cannot be owned before their first upload, so
+immediately before bootstrapping each one the owner checks that it is either
+unregistered or already owned by the project account; the bootstrap upload
+is the claim, and the resulting owner is recorded with these procedures in
+`docs/releasing.md`. If a name was taken in the meantime, the release stops
+before any other registry is touched.
 
 ## 7. Capability matrix
 

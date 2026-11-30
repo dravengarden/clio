@@ -60,7 +60,7 @@ ambiguous. It applies to bodies and every attribute map at every depth.
 | kvlist | JSON object; **if any key is `@t`**, the kvlist is written as `{"@t":"kvlist","v":[["k",value],…]}` |
 | `AnyValue` present with no arm set | `null` |
 | `KeyValue` with **no** `value` submessage | `{"@t":"unset"}` |
-| legacy integer outside int64 (v1 migration only) | `{"@t":"bigint","v":"<decimal>"}` |
+| legacy integer outside int64 (legacy v1 rows only) | `{"@t":"bigint","v":"<decimal>"}` |
 
 - An object is a wrapper iff its keys are exactly `@t` and `v` (or only `@t`
   for `unset`) and `@t` is one of the kinds above. A kvlist containing key `@t`
@@ -95,7 +95,7 @@ ambiguous. It applies to bodies and every attribute map at every depth.
 | `event_name` | no | Non-empty when present. |
 | `res` | no | File-local definition id (section 5). |
 | `origin` | no | Clio extension, set only by the journald source (section 9); stripped from ingest input. Local only. |
-| `legacy` | no | Present only on records migrated from v1 (section 10). Local only. |
+| `legacy` | no | Present only on rows read from legacy v1 directories (section 10). Never stored in v2 streams. |
 
 - **Effective timestamp** = first non-zero of `time_unix_nano`,
   `observed_time_unix_nano`, `received_unix_nano`. Every record written by an
@@ -189,23 +189,22 @@ Fixtures cover observations exactly at both endpoints.
   outcome can prove the scanned window was exhausted: `log_fs` streams. Remote
   or capped sources (VictoriaLogs, journald, command) return coverage
   `unverified` and cannot drive emission (query doc §4).
-- **One interval = one block.** Each interval is written as one contiguous
-  block: the definitions it needs, its points, then the commit line
-  `{"clio_commit":{"emitter":"…","interval_id":k,"points":<n>}}`. Before
-  writing, the owner checks that the whole block fits in the current
-  generation (size and the 256-definition cap) and seals first if not; a
-  block larger than `max_interval_block_bytes` (default 16 MiB) fails the
-  interval (`interval_too_large`, counted). The block is followed by
-  `fdatasync`. Readers count an interval's points only when the commit line
-  follows them in the same generation with the matching count.
-- **Receipts:** `receipts.json` in the emitter stream (owner-written,
-  durable) holds the committed interval ids within the lookback horizon
-  (default 24 h). On **every** start, before processing, the emitter takes
-  the union of `receipts.json` and the commit lines in all non-pruned
-  generations (after recovery truncated any uncommitted tail), persists it,
-  and only then computes missing intervals. After each commit the receipt is
-  updated. Retention never prunes a generation containing a commit line that
-  is not yet in `receipts.json`.
+- **One interval = one frame** (storage §4): the definitions it needs, its
+  points, then the commit line with `producer = emitter_id` and
+  `seq = interval_id`. Preflight guarantees the whole frame fits one
+  generation (the owner seals first if needed); a frame larger than
+  `max_frame_bytes` fails the interval (`interval_too_large`, counted) before
+  any byte is written. The frame is `fdatasync`ed. Readers see an interval's
+  points only through its commit line, so an interval is never split or
+  partially visible.
+- **Receipts** are manifest edits `receipt{emitter, interval_id}` recorded
+  after the interval's frame is durable. On **every** start, owner recovery
+  (storage §8 step 8) first records receipts for committed interval frames
+  that lack one; only then does the emitter compute missing intervals.
+  Receipts within the lookback horizon (default 24 h) survive manifest
+  compaction. Retention never prunes a generation holding an interval frame
+  without a receipt. A receipt whose generation was later quarantined reports
+  that interval as `lost`, never as complete.
 - Intervals inside the horizon older than the oldest retained generation and
   absent from receipts are not provable: they are treated as committed (never
   re-emitted) and reported as `unknown`.
@@ -333,31 +332,26 @@ Fan-out deduplication uses only equal `origin` values (query doc §5).
 
 ### 10.1 Line classification
 
-Classification depends on the stream's signal, and legacy rows win in log
-streams:
+- **Legacy v1 directories** (read-only, storage §11) contain only v1 rows:
+  every object with all of `ts_ms`, `level`, `service`, `msg` is a
+  `record-v1` regardless of extra keys; anything else is invalid and
+  counted.
+- **v2 streams** (all signals): an object whose only key is `clio_def` with a
+  known kind is a definition; an object whose only key is `clio_commit` with
+  a valid envelope is a commit line; otherwise, by stream signal, an object
+  with `received_unix_nano` is a `record-v2` (logs), `metric-v1` (metrics),
+  or — with `"kind":"span_summary"` — a `span-summary-v1` (traces). Anything
+  else is invalid and counted. v1 rows never appear in v2 streams.
 
-- **Log streams and legacy directories:**
-  1. object with all of `ts_ms`, `level`, `service`, `msg` ⇒ `record-v1`
-     (regardless of extra keys, including `clio_def` or `clio_commit`);
-  2. object whose only keys are those of a definition envelope and whose
-     `clio_def` is a known kind ⇒ definition;
-  3. object with `received_unix_nano` ⇒ `record-v2`;
-  4. otherwise invalid, counted, skipped.
-- **Metric emitter streams:** definition envelope; exact commit envelope
-  (only key `clio_commit`, validated); object with `received_unix_nano` ⇒
-  `metric-v1`; otherwise invalid.
-- **Traces streams:** definition envelope; object with
-  `"kind":"span_summary"` and `received_unix_nano` ⇒ `span-summary-v1`;
-  otherwise invalid.
+### 10.2 Read mapping (lossless)
 
-### 10.2 Mapping (lossless)
-
-Migrated records keep the v1 namespaces separately, so legacy filters keep
-their exact results and nothing is lost when the source is finalized:
+Rows read from legacy directories are presented as v2 records in query
+output. The mapping keeps the v1 namespaces separately, so legacy filters
+keep their exact results:
 
 | v1 | v2 |
 |---|---|
-| `ts_ms` | `time_unix_nano = received_unix_nano = ts_ms × 10^6` (checked; overflow ⇒ input `ambiguous`, not converted) |
+| `ts_ms` | `time_unix_nano = received_unix_nano = ts_ms × 10^6` (checked; overflow ⇒ row skipped and counted, coverage `partial`) |
 | `level` | `severity_number` 1/5/9/13/17/21; `severity_text` = original |
 | `service` | resource `service.name` |
 | `msg` | `body` |
@@ -365,7 +359,7 @@ their exact results and nothing is lost when the source is finalized:
 | `id`, `code`, `trace_id` | `legacy.id`, `legacy.code`, `legacy.trace_id`, verbatim; additionally `trace_id` is set if the v1 value is 32 hex and non-zero |
 | any other top-level property | `legacy.extra.<name>`, verbatim (typed) |
 
-Legacy query semantics on migrated rows (query doc §1): `--code` and
+Legacy query semantics on legacy rows (query doc §1): `--code` and
 `--service` read the v1 namespaces (`legacy.code`, resource `service.name`),
 and `--where key=value` reads exactly the original field map
 (`attributes`), so results equal the v1 results on the same data.

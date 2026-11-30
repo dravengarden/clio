@@ -9,11 +9,11 @@ Status: **Draft, revision 2** (after data/query review round 1). Part of the
 
 - `--where key=value` (repeatable; for a repeated key the last value wins):
   textual equality on the record's **original field map** — `fields` for v1
-  rows, `attributes` for v2 and migrated rows (data model §10.2). As in v1,
+  rows (presented as `attributes`, data model §10.2), `attributes` for v2
+  rows. As in v1,
   a string value compares as itself and any other value compares as its
   compact JSON text.
-- `--code`: v1 rows `code`; migrated rows `legacy.code`; native v2 rows
-  `attributes["code"]`.
+- `--code`: legacy rows `legacy.code`; v2 rows `attributes["code"]`.
 - `--service`: v1 `service`; v2 resource `service.name`.
 - `--level`, `--contains`, `--from`/`--to` (inclusive millisecond bounds,
   converted exactly to nanoseconds).
