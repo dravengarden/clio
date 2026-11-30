@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build every PyPI release file into DIST:
 #   - clio-sdk wheel and sdist from python/ (pure Python, hatchling),
-#   - one clio-cli platform wheel per CLI archive in DIST.
+#   - one clio-logs platform wheel per CLI archive in DIST.
 # Builds run offline with the pinned dev-shell build backends
 # (python -m build --no-isolation). CLIO_RELEASE_EXCLUDE_TARGETS="triple ..."
 # skips absent targets for local partial builds only.
@@ -51,12 +51,12 @@ done
   exit 1
 }
 
-# 2. clio-cli platform wheels.
+# 2. clio-logs platform wheels.
 for triple in x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple-darwin; do
   archive=clio-$version-$triple.tar.gz
   if [[ ! -f $dist/$archive ]]; then
     if is_excluded "$triple"; then
-      printf 'skipping clio-cli wheel for excluded target %s\n' "$triple" >&2
+      printf 'skipping clio-logs wheel for excluded target %s\n' "$triple" >&2
       continue
     fi
     printf 'missing CLI archive %s in %s\n' "$archive" "$dist" >&2
@@ -65,21 +65,21 @@ for triple in x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple
   (cd "$dist" && sha256sum -c "$archive.sha256" >/dev/null)
   platform=$(scripts/release-matrix target "$triple" wheel_platform)
   stage=$work_dir/cli-$triple
-  mkdir -p "$stage/clio_cli/native" "$work_dir/extract-$triple"
-  install -m 0644 packaging/pypi/clio-cli/README.md "$stage/README.md"
-  install -m 0644 packaging/pypi/clio-cli/setup.py "$stage/setup.py"
-  install -m 0644 packaging/pypi/clio-cli/clio_cli/__init__.py "$stage/clio_cli/__init__.py"
-  install -m 0644 packaging/pypi/clio-cli/clio_cli/__main__.py "$stage/clio_cli/__main__.py"
-  install -m 0644 packaging/pypi/clio-cli/clio_cli/native/__init__.py \
-    "$stage/clio_cli/native/__init__.py"
+  mkdir -p "$stage/clio_logs/native" "$work_dir/extract-$triple"
+  install -m 0644 packaging/pypi/clio-logs/README.md "$stage/README.md"
+  install -m 0644 packaging/pypi/clio-logs/setup.py "$stage/setup.py"
+  install -m 0644 packaging/pypi/clio-logs/clio_logs/__init__.py "$stage/clio_logs/__init__.py"
+  install -m 0644 packaging/pypi/clio-logs/clio_logs/__main__.py "$stage/clio_logs/__main__.py"
+  install -m 0644 packaging/pypi/clio-logs/clio_logs/native/__init__.py \
+    "$stage/clio_logs/native/__init__.py"
   install -m 0644 LICENSE "$stage/LICENSE"
-  sed "s/@VERSION@/$version/g" packaging/pypi/clio-cli/pyproject.toml.in >"$stage/pyproject.toml"
+  sed "s/@VERSION@/$version/g" packaging/pypi/clio-logs/pyproject.toml.in >"$stage/pyproject.toml"
   tar -xzf "$dist/$archive" -C "$work_dir/extract-$triple"
   install -m 0755 "$work_dir/extract-$triple/clio-$version-$triple/clio" \
-    "$stage/clio_cli/native/clio"
+    "$stage/clio_logs/native/clio"
   CLIO_WHEEL_PLATFORM=$platform \
     python3 -m build --no-isolation --wheel --outdir "$work_dir/cli-dist-$triple" "$stage"
-  wheel=clio_cli-$version-py3-none-$platform.whl
+  wheel=clio_logs-$version-py3-none-$platform.whl
   [[ -f $work_dir/cli-dist-$triple/$wheel ]] || {
     printf 'expected wheel %s was not built\n' "$wheel" >&2
     ls "$work_dir/cli-dist-$triple" >&2

@@ -11,7 +11,7 @@ One lockstep version for every package.
 |---|---|---|
 | crates.io | `clio-core`, `clio-otlp`, `clio-fs`, `clio-sources`, `clio-transport` | `clio-cli` (`cargo install clio-cli`) |
 | npm | `@dravengarden/clio-core` (entry `.` for Workers/Node/Bun; entry `./node` with the ingest client) | `@dravengarden/clio` launcher + per-platform packages |
-| PyPI | `clio-sdk` (pure Python ≥ 3.10) | `clio-cli` (platform wheels with the binary) |
+| PyPI | `clio-sdk` (pure Python ≥ 3.10) | `clio-logs` (platform wheels with the binary; `clio-cli` is taken on PyPI) |
 | Go | `github.com/dravengarden/clio/go`, package `…/go/clio` | GitHub Release archives |
 
 - CLI targets: `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`,

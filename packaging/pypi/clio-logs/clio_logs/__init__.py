@@ -8,7 +8,7 @@ from pathlib import Path
 
 def native_path() -> Path:
     """Return the absolute path of the bundled clio executable."""
-    return Path(str(files("clio_cli").joinpath("native", "clio")))
+    return Path(str(files("clio_logs").joinpath("native", "clio")))
 
 
 def main() -> None:

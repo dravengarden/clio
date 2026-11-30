@@ -191,7 +191,7 @@ if help_output=$("$project/node_modules/.bin/clio" --version 2>&1); then
   exit 1
 fi
 grep -Fq 'is not installed' <<<"$help_output"
-grep -Fq 'uv tool install clio-cli' <<<"$help_output"
+grep -Fq 'uv tool install clio-logs' <<<"$help_output"
 grep -Fq 'https://github.com/dravengarden/clio/releases' <<<"$help_output"
 
 python3 tests/package/scan-private-strings.py "${tarballs[@]/#/$dist/}"

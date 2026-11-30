@@ -6,7 +6,7 @@ version.
 
 | What | crates.io | npm | PyPI | Go | GitHub Release |
 |---|---|---|---|---|---|
-| CLI | `clio-cli` (source build) | `@dravengarden/clio` | `clio-cli` | — | `clio-VERSION-TRIPLE.tar.gz` |
+| CLI | `clio-cli` (source build) | `@dravengarden/clio` | `clio-logs` | — | `clio-VERSION-TRIPLE.tar.gz` |
 | SDK | `clio-core`, `clio-otlp`, `clio-fs`, `clio-sources`, `clio-transport` | `@dravengarden/clio-core` | `clio-sdk` | `github.com/dravengarden/clio/go` | — |
 
 ## Supported CLI platforms
@@ -47,16 +47,16 @@ npx --yes --package=@dravengarden/clio -- clio --version
 ## CLI through PyPI
 
 ```bash
-uv tool install clio-cli
-# or: pipx install clio-cli
-# or inside a virtual environment: python -m pip install clio-cli
+uv tool install clio-logs
+# or: pipx install clio-logs
+# or inside a virtual environment: python -m pip install clio-logs
 clio --version
 ```
 
-Each `clio-cli` wheel (Python 3.9+) contains one static binary and is tagged
+Each `clio-logs` wheel (Python 3.9+) contains one static binary and is tagged
 `manylinux_2_17`/`musllinux_1_2` (x86_64, aarch64) or `macosx_11_0_arm64`.
 There is no source distribution of the CLI wheel: it would have to rebuild the
-binary. Run once with `uvx --from clio-cli clio --version`.
+binary. Run once with `uvx --from clio-logs clio --version`.
 
 ## CLI from a GitHub Release archive
 
@@ -122,7 +122,7 @@ previous `clio` in place. Keep the CLI and SDK versions in lockstep.
 | Channel | Uninstall |
 |---|---|
 | npm | `npm uninstall --global @dravengarden/clio` |
-| PyPI | `uv tool uninstall clio-cli` (or `pipx uninstall clio-cli`) |
+| PyPI | `uv tool uninstall clio-logs` (or `pipx uninstall clio-logs`) |
 | Cargo | `cargo uninstall clio-cli` |
 | Archive | delete the installed `clio` file |
 

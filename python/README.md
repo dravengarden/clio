@@ -15,4 +15,4 @@ client.close()
 ```
 
 The CLI (`clio`, ≥ 0.2.0) must be on `PATH`; install it with
-`pip install clio-cli`, `cargo install clio-cli`, or `npm i -g @dravengarden/clio`.
+`pip install clio-logs`, `cargo install clio-cli`, or `npm i -g @dravengarden/clio`.

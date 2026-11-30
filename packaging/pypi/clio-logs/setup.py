@@ -1,4 +1,4 @@
-"""Tag the clio-cli wheel for one platform (CLIO_WHEEL_PLATFORM)."""
+"""Tag the clio-logs wheel for one platform (CLIO_WHEEL_PLATFORM)."""
 
 import os
 

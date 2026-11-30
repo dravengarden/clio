@@ -58,7 +58,7 @@ ${section}
 
 \`\`\`bash
 npm install --global @dravengarden/clio   # CLI via npm
-uv tool install clio-cli                  # CLI via PyPI
+uv tool install clio-logs                  # CLI via PyPI
 cargo install clio-cli --locked           # CLI from source
 \`\`\`
 

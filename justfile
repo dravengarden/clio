@@ -48,7 +48,7 @@ scan-private:
     python3 tests/package/scan-private-strings.py --tree .
 
 test-release-contracts:
-    python3 -c 'import sys; [compile(open(p, encoding="utf-8").read(), p, "exec") for p in sys.argv[1:]]' scripts/release-matrix scripts/release-version scripts/registry-state scripts/create-release-archive.py tests/package/scan-private-strings.py packaging/pypi/clio-cli/setup.py packaging/pypi/clio-cli/clio_cli/__init__.py
+    python3 -c 'import sys; [compile(open(p, encoding="utf-8").read(), p, "exec") for p in sys.argv[1:]]' scripts/release-matrix scripts/release-version scripts/registry-state scripts/create-release-archive.py tests/package/scan-private-strings.py packaging/pypi/clio-logs/setup.py packaging/pypi/clio-logs/clio_logs/__init__.py
     node --check packaging/npm/clio/bin/clio.js
     scripts/release-version >/dev/null
     tests/release/workflows.sh

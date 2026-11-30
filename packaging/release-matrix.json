@@ -50,8 +50,8 @@
 
     { "file": "clio_sdk-{version}-py3-none-any.whl", "kind": "wheel", "registry": "pypi", "package": "clio-sdk" },
     { "file": "clio_sdk-{version}.tar.gz", "kind": "sdist", "registry": "pypi", "package": "clio-sdk" },
-    { "file": "clio_cli-{version}-py3-none-manylinux_2_17_x86_64.musllinux_1_2_x86_64.whl", "kind": "wheel", "registry": "pypi", "package": "clio-cli", "target": "x86_64-unknown-linux-musl" },
-    { "file": "clio_cli-{version}-py3-none-manylinux_2_17_aarch64.musllinux_1_2_aarch64.whl", "kind": "wheel", "registry": "pypi", "package": "clio-cli", "target": "aarch64-unknown-linux-musl" },
-    { "file": "clio_cli-{version}-py3-none-macosx_11_0_arm64.whl", "kind": "wheel", "registry": "pypi", "package": "clio-cli", "target": "aarch64-apple-darwin" }
+    { "file": "clio_logs-{version}-py3-none-manylinux_2_17_x86_64.musllinux_1_2_x86_64.whl", "kind": "wheel", "registry": "pypi", "package": "clio-logs", "target": "x86_64-unknown-linux-musl" },
+    { "file": "clio_logs-{version}-py3-none-manylinux_2_17_aarch64.musllinux_1_2_aarch64.whl", "kind": "wheel", "registry": "pypi", "package": "clio-logs", "target": "aarch64-unknown-linux-musl" },
+    { "file": "clio_logs-{version}-py3-none-macosx_11_0_arm64.whl", "kind": "wheel", "registry": "pypi", "package": "clio-logs", "target": "aarch64-apple-darwin" }
   ]
 }

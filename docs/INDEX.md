@@ -64,7 +64,7 @@ describe the shipped 0.2.0 behaviour.
 
 - [`../python/README.md`](../python/README.md) — Python `clio-sdk` package
 - [`../packaging/npm/clio/README.md`](../packaging/npm/clio/README.md) — npm `@dravengarden/clio` CLI launcher
-- [`../packaging/pypi/clio-cli/README.md`](../packaging/pypi/clio-cli/README.md) — PyPI `clio-cli` wheels
+- [`../packaging/pypi/clio-logs/README.md`](../packaging/pypi/clio-logs/README.md) — PyPI `clio-logs` wheels
 - [`../packaging/cargo/clio-cli.md`](../packaging/cargo/clio-cli.md), [`clio-core.md`](../packaging/cargo/clio-core.md), [`clio-fs.md`](../packaging/cargo/clio-fs.md), [`clio-otlp.md`](../packaging/cargo/clio-otlp.md), [`clio-sources.md`](../packaging/cargo/clio-sources.md), [`clio-transport.md`](../packaging/cargo/clio-transport.md) — crates.io READMEs
 - [`../skills/clio/SKILL.md`](../skills/clio/SKILL.md) — Agent skill for querying, aggregating, and reading metrics with the `clio` CLI
 - [`../skills/clio/references/output.md`](../skills/clio/references/output.md) — JSON output shapes for the skill

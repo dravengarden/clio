@@ -27,7 +27,7 @@ function installHelp(reason) {
       `${packageName ?? "@dravengarden/clio-<platform>"} package is installed.`,
       "",
       "Other ways to install clio:",
-      "  uv tool install clio-cli          # PyPI wheel with the same binary",
+      "  uv tool install clio-logs         # PyPI wheel with the same binary",
       "  cargo install clio-cli --locked   # build from source (Rust 1.97+)",
       "  https://github.com/dravengarden/clio/releases",
     ].join("\n"),

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Acceptance for the PyPI release files in DIST (built by
 # scripts/build-pypi-release-assets): twine metadata check, wheel inventories
-# and tags, offline installs of clio-sdk and the host clio-cli wheel into a
+# and tags, offline installs of clio-sdk and the host clio-logs wheel into a
 # clean virtual environment, `clio --version`, and binary hygiene for every
 # platform wheel.
 set -euo pipefail
@@ -44,41 +44,41 @@ if grep -Ev "^(clio_sdk/.*|clio_sdk-$version\.dist-info/.*)$" <<<"$sdk_files"; t
 fi
 tar -tzf "$dist/clio_sdk-$version.tar.gz" | grep -Fxq "clio_sdk-$version/pyproject.toml"
 
-# clio-cli platform wheels.
+# clio-logs platform wheels.
 for triple in x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple-darwin; do
   platform=$(scripts/release-matrix target "$triple" wheel_platform)
-  wheel=clio_cli-$version-py3-none-$platform.whl
+  wheel=clio_logs-$version-py3-none-$platform.whl
   if [[ ! -f $dist/$wheel ]]; then
     printf 'skipping absent wheel %s\n' "$wheel" >&2
     continue
   fi
   expected=$(printf '%s\n' \
-    clio_cli/__init__.py clio_cli/__main__.py clio_cli/native/__init__.py clio_cli/native/clio \
-    "clio_cli-$version.dist-info/METADATA" "clio_cli-$version.dist-info/RECORD" \
-    "clio_cli-$version.dist-info/WHEEL" "clio_cli-$version.dist-info/entry_points.txt" \
-    "clio_cli-$version.dist-info/licenses/LICENSE" "clio_cli-$version.dist-info/top_level.txt" | sort)
+    clio_logs/__init__.py clio_logs/__main__.py clio_logs/native/__init__.py clio_logs/native/clio \
+    "clio_logs-$version.dist-info/METADATA" "clio_logs-$version.dist-info/RECORD" \
+    "clio_logs-$version.dist-info/WHEEL" "clio_logs-$version.dist-info/entry_points.txt" \
+    "clio_logs-$version.dist-info/licenses/LICENSE" "clio_logs-$version.dist-info/top_level.txt" | sort)
   actual=$(unzip -Z1 "$dist/$wheel" | sort)
   [[ $actual == "$expected" ]] || {
     printf '%s has unexpected files:\n%s\n' "$wheel" "$actual" >&2
     exit 1
   }
-  unzip -p "$dist/$wheel" "clio_cli-$version.dist-info/WHEEL" |
+  unzip -p "$dist/$wheel" "clio_logs-$version.dist-info/WHEEL" |
     grep -Fxq "Tag: py3-none-$platform" || {
       # Compressed tag sets are expanded one tag per line.
       for tag in ${platform//./ }; do
-        unzip -p "$dist/$wheel" "clio_cli-$version.dist-info/WHEEL" | grep -Fxq "Tag: py3-none-$tag"
+        unzip -p "$dist/$wheel" "clio_logs-$version.dist-info/WHEEL" | grep -Fxq "Tag: py3-none-$tag"
       done
     }
-  unzip -p "$dist/$wheel" "clio_cli-$version.dist-info/WHEEL" | grep -Fxq 'Root-Is-Purelib: false'
+  unzip -p "$dist/$wheel" "clio_logs-$version.dist-info/WHEEL" | grep -Fxq 'Root-Is-Purelib: false'
   mkdir -p "$work_dir/wheel/$triple" "$work_dir/archive/$triple"
   unzip -q "$dist/$wheel" -d "$work_dir/wheel/$triple"
-  binary=$work_dir/wheel/$triple/clio_cli/native/clio
+  binary=$work_dir/wheel/$triple/clio_logs/native/clio
   tar -xzf "$dist/clio-$version-$triple.tar.gz" -C "$work_dir/archive/$triple"
   cmp "$binary" "$work_dir/archive/$triple/clio-$version-$triple/clio"
   # The executable bit must survive in the zip's external attributes.
   python3 - "$dist/$wheel" <<'PY'
 import sys, zipfile
-info = zipfile.ZipFile(sys.argv[1]).getinfo("clio_cli/native/clio")
+info = zipfile.ZipFile(sys.argv[1]).getinfo("clio_logs/native/clio")
 assert (info.external_attr >> 16) & 0o111, "native clio is not executable in the wheel"
 PY
   case "$triple" in
@@ -87,14 +87,14 @@ PY
   esac
 done
 
-host_wheel=clio_cli-$version-py3-none-$(scripts/release-matrix target x86_64-unknown-linux-musl wheel_platform).whl
+host_wheel=clio_logs-$version-py3-none-$(scripts/release-matrix target x86_64-unknown-linux-musl wheel_platform).whl
 uv venv --quiet --python python3 "$work_dir/venv"
 uv pip install --quiet --offline --no-index --python "$work_dir/venv/bin/python" \
   "$dist/$host_wheel" "$dist/$sdk_wheel"
 [[ $("$work_dir/venv/bin/clio" --version) == "clio $version" ]]
-[[ $("$work_dir/venv/bin/python" -m clio_cli --version) == "clio $version" ]]
+[[ $("$work_dir/venv/bin/python" -m clio_logs --version) == "clio $version" ]]
 native=$(CLIO_PYPI_PRINT_NATIVE_PATH=1 "$work_dir/venv/bin/clio")
-[[ $native == "$work_dir/venv/lib/python"*/site-packages/clio_cli/native/clio ]]
+[[ $native == "$work_dir/venv/lib/python"*/site-packages/clio_logs/native/clio ]]
 [[ -x $native && ! -L $native ]]
 "$work_dir/venv/bin/python" -c 'import clio_sdk'
 

@@ -68,7 +68,7 @@ upgrades.
 ```bash
 cargo install clio-cli --locked        # crates.io
 npm install --global @dravengarden/clio
-uv tool install clio-cli               # or: pip install clio-cli
+uv tool install clio-logs              # or: pip install clio-logs
 clio --version
 ```
 

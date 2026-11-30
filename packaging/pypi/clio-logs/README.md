@@ -1,4 +1,4 @@
-# clio-cli
+# clio-logs
 
 The PyPI distribution of the `clio` CLI: segmented local logs, zero-SPOF
 multi-source queries with explicit coverage, single-pass streaming
@@ -8,19 +8,19 @@ aggregation, and tiered, redacted events.
 
 ```bash
 # uv (recommended)
-uv tool install clio-cli
+uv tool install clio-logs
 
 # pipx
-pipx install clio-cli
+pipx install clio-logs
 
 # pip inside a virtual environment
-python -m pip install clio-cli
+python -m pip install clio-logs
 ```
 
 Run once without installing:
 
 ```bash
-uvx --from clio-cli clio --version
+uvx --from clio-logs clio --version
 ```
 
 Each wheel contains one static native binary, selected by the installer from
@@ -50,7 +50,7 @@ client that drives this CLI) is a separate package:
 [`clio-sdk`](https://pypi.org/project/clio-sdk/).
 
 ```bash
-python -m pip install clio-sdk clio-cli
+python -m pip install clio-sdk clio-logs
 ```
 
 ## Links

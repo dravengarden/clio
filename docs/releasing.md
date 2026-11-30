@@ -25,7 +25,7 @@ Normative design: [design/v2-release.md](design/v2-release.md) §1, §3, §5.
 | GitHub Release | `clio-VERSION-{x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,aarch64-apple-darwin}.tar.gz` |
 | crates.io | `clio-core`, `clio-otlp`, `clio-fs`, `clio-transport`, `clio-sources`, `clio-cli` (dependency order) |
 | npm | `@dravengarden/clio-core`, the three `@dravengarden/clio-<platform>` packages, then the `@dravengarden/clio` launcher |
-| PyPI | `clio-sdk` wheel + sdist, three `clio-cli` platform wheels |
+| PyPI | `clio-sdk` wheel + sdist, three `clio-logs` platform wheels |
 | Go | tag `go/vVERSION` on the release commit |
 
 ## Build hosts
@@ -105,7 +105,7 @@ Acceptance tests install the final files, not the sources:
   imports, and byte equality of every bundled binary with its archive.
 - `tests/pypi/run-acceptance.sh` — `twine check --strict`, wheel inventories,
   tags, and executable bits, offline install into a clean venv, `clio
-  --version` and `python -m clio_cli`, SDK import, sdist rebuild.
+  --version` and `python -m clio_logs`, SDK import, sdist rebuild.
 - `tests/cargo/run-acceptance.sh` — crate manifests (exact internal version
   pins, no paths, metadata), a verifying `cargo package --workspace` whose
   `.crate` bytes must equal the release files, and `cargo install` of the

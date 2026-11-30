@@ -3,7 +3,7 @@ requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "clio-cli"
+name = "clio-logs"
 version = "@VERSION@"
 description = "clio CLI: segmented local logs, zero-SPOF multi-source queries, streaming aggregation, and tiered events"
 readme = "README.md"
@@ -32,10 +32,10 @@ Issues = "https://github.com/dravengarden/clio/issues"
 Releases = "https://github.com/dravengarden/clio/releases"
 
 [project.scripts]
-clio = "clio_cli:main"
+clio = "clio_logs:main"
 
 [tool.setuptools]
-packages = ["clio_cli", "clio_cli.native"]
+packages = ["clio_logs", "clio_logs.native"]
 
 [tool.setuptools.package-data]
-clio_cli = ["native/clio"]
+clio_logs = ["native/clio"]

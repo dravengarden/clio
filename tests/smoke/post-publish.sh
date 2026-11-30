@@ -86,9 +86,9 @@ smoke_pypi() {
   local dir=$work_dir/pypi
   mkdir -p "$dir"
   export UV_CACHE_DIR=$dir/cache UV_NO_CONFIG=1
-  uvx --from "clio-cli==$version" clio --version | grep -Fxq "clio $version"
+  uvx --from "clio-logs==$version" clio --version | grep -Fxq "clio $version"
   uv venv --quiet "$dir/venv"
-  uv pip install --quiet --python "$dir/venv/bin/python" "clio-cli==$version" "clio-sdk==$version"
+  uv pip install --quiet --python "$dir/venv/bin/python" "clio-logs==$version" "clio-sdk==$version"
   expect_version "$dir/venv/bin/clio" --version
   "$dir/venv/bin/python" -c '
 import sys, clio_sdk
