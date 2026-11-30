@@ -1,6 +1,6 @@
 # Clio v2 SDKs, packaging, repository standard, and release
 
-Status: **Draft, revision 4** (after release review rounds 1–3). Part of the
+Status: **Draft, revision 5** (after release review rounds 1–4). Part of the
 [v2 design](v2-overview.md). The pipeline reuses the heimdall repository's
 scheme, with the additions marked below.
 
@@ -47,10 +47,11 @@ A console-script launcher execs the packaged binary. Acceptance installs
 `clio-sdk` and `clio-cli` with pip in clean glibc, musl, and macOS
 environments and runs `clio --version` from the installed path, then an
 ingest → seal → reopen → query cycle in the oldest supported environment of
-each target. Storage requires `renameat2(RENAME_NOREPLACE)`, `flock`, and
-directory `fsync` on an allowlisted filesystem (Linux ≥ 4.19); every owner
-probes these on open and refuses with `unsupported_platform` instead of
-failing later at seal time.
+each target. Wheel compatibility (glibc/musl tags) is not the write-support
+floor: **writing** stores requires Linux ≥ 5.6 or macOS ≥ 11 on an
+allowlisted filesystem (storage §2.1); reading works anywhere the wheel
+installs. Both floors are published, and every owner probes on open and
+refuses with `unsupported_platform` instead of failing later.
 
 ## 2. SDK surface
 
@@ -61,19 +62,27 @@ All languages unless noted:
   lossless line parser (data model §3). String length limits use the JSON
   Schema definition (Unicode code points) in every language.
 - Redaction, `sanitize_event`, `EpisodeBudget`, the 4 KiB payload guard.
-  **`sanitize_event` redacts recursively and key-aware** (the
-  `token|secret|password|passwd|api_?key|authorization` key pattern at any
-  depth replaces the value; every string passes `redact_str`) across
-  `title`, `body`, `labels`, `attrs`, `actions`, and `evidence_ref`
-  (`locator`/`query` included), before the size guard.
+  **`sanitize_event`** covers **every user-controlled field**: `id`,
+  `episode_key`, `source`, `machine`, `title`, `body`, `labels`, `attrs`,
+  `actions`, `target_url`, and `evidence_ref` (all members). Values under a
+  key matching `token|secret|password|passwd|api_?key|authorization` at any
+  depth are replaced; every string passes `redact_str`, which is
+  deterministic, so a redacted `id` stays a stable idempotency key. The
+  sanitized event is the only input to serialization, the idempotency
+  header, and local projection. Traversal is bounded (depth ≤ 16, ≤ 4 096
+  nodes, cycles rejected where the language allows them); exceeding a bound
+  fails with `event_too_complex`. After sanitization the event is
+  **re-validated**: an optional field (for example an evidence `locator`)
+  that no longer fits its limit is dropped; a required field that cannot be
+  kept valid fails with `sanitization_invalidated`.
   **Every outbound URL** (`target_url`, `actions[].url`, URLs inside
-  `evidence_ref` and attributes) passes one shared URL policy: userinfo is
-  replaced, values of query parameters whose names match the secret-key
-  pattern are replaced with `[REDACTED]` — and, because signed-link
-  parameter names are open-ended, **all other query values are also replaced
-  unless their name is on `url_query_allowlist`** (default empty) — and the
-  fragment is removed. Shared tests check each transport's final serialized
-  bytes with credentials in userinfo, query, and fragment.
+  `evidence_ref` and attributes) passes one shared URL policy: userinfo and
+  fragment are removed; **every query pair is removed** unless its name is
+  on `url_query_allowlist` (default empty), including bare components; path
+  segments of ≥ 20 characters drawn only from `[A-Za-z0-9+/=_.-]` that
+  contain both letters and digits are replaced with `[REDACTED]`. Shared
+  tests check each transport's final serialized bytes with credentials in
+  userinfo, query names and values, path segments, and fragments.
 - Event transports: HTTP (all), Unix socket (Rust/Go/Python), Service Binding
   (TS). Every network transport requires an explicit endpoint; the current TS
   default pointing at an internal URL is removed. The Service Binding
@@ -86,16 +95,14 @@ All languages unless noted:
   **ingest client** (storage §9). **Version check:** before 1.0 the client
   requires the child's version to equal its own release version exactly;
   any mismatch fails before the first batch (`ingest_version_mismatch`).
-- **Metric instruments are best-effort in every SDK, including Rust**:
-  measurements live in memory until their interval commits, so a crash can
-  lose them (counted as gaps on restart). Exactly-once applies only to
-  `clio agg --emit-metrics` (data model §6.2). An SDK meter sends each closed
-  interval as **one** ingest batch marked
-  `{"metric_interval":{"emitter":…,"interval_id":k}}` in its header; the
-  owner writes the points followed by the commit line in that single batch,
-  so an accepted interval is visible to `clio metrics` exactly when it is
-  committed. The client-to-CLI-to-query round trip, including owner crash
-  and recovery, is an acceptance test.
+- **Metric instruments are best-effort in every SDK** (data model §6.2):
+  measurements live in memory until their interval frame commits; a crash
+  loses them and the loss is reported as `unknown` coverage. Sinks: the Rust
+  meter writes interval frames through the embedded owner of its own emitter
+  stream; Go, Python, and Node meters send one ingest batch per interval
+  marked `metric_interval`; the portable TypeScript entry (Workers) has no
+  meter. Round trips (meter → owner → `clio metrics`), including owner crash
+  and recovery, are acceptance tests.
 - Span helper: accepts levels `off` (default; spans are counted, no summary is
   written) and `summary`; `sampled`/`full` are rejected at configuration
   load. Both accepted levels are tested.
@@ -106,13 +113,19 @@ All languages unless noted:
 removed in 0.2.0 (pre-1.0 breaking change, called out in Highlights).
 Upgrade path, documented in `docs/install.md` and the release notes:
 
-1. stop the application gracefully so `AppendWriter.Close` flushes its
-   buffer (a killed process can lose its unflushed buffer, exactly as in
-   0.1), and stop any v1 `clio maintain` timer;
+1. disable every v1 `clio maintain` timer and wait for running maintenance
+   jobs to finish (so no rotation can rename the file under the writer);
+   then stop the application gracefully. The 0.1.x patch release that ships
+   alongside 0.2.0 makes `AppendWriter.Close` return flush errors and verify
+   that its open file is still the directory's `active.jsonl` (same inode);
+   the operator proceeds only after a clean close. Existing `.rotating-*`
+   files are left in place and remain visible as `partial` coverage through
+   the legacy source;
 2. switch the application to the Go ingest client targeting a **new** v2
    stream directory and restart;
-3. configure the old directory as a `log_fs_legacy` source until its data
-   expires, then delete it (storage §11).
+3. configure the old directory and the new stream as one composite source
+   (storage §11) until the old data expires, then delete the old
+   directory.
 
 The 0.1 module keeps working for applications that do not upgrade.
 
@@ -143,8 +156,12 @@ tests that need shared fixtures live in the harness module, not in the
 published module. Python joins `just check`.
 
 Integers in JSON Schemas (`minimum`, `maxLength`, `window_ms`, …) are
-validated with exact arbitrary-precision comparison in every SDK, never via
-binary doubles.
+validated on the **raw JSON token** with exact arbitrary-precision
+comparison in every SDK, before binding to typed fields; integral exponent
+forms such as `1e2` are accepted where the schema type is `integer`. Public
+SDK types for such fields are lossless (Rust/Go: a decimal-string-backed
+integer type; TypeScript: `bigint`). Shared fixtures cover values above
+`u64`, `2^53 ± 1`, and exponent forms.
 
 ## 4. Repository standard
 
@@ -187,140 +204,153 @@ docs, schemas.
 
 ## 6. Release pipeline
 
+### 6.0 Threat model
+
+Clio is maintained by a single owner. The pipeline defends against:
+accidental mistakes (wrong commit, missing platform, partial publication,
+nondeterministic packaging), corruption or substitution of release **assets
+and registry contents** by parties without repository admin rights, and
+registry-side inconsistencies (yanked files, missing provenance). The owner's
+GitHub account, the repository's protected `main`, and GitHub Actions are
+trusted. A malicious repository administrator is **out of scope**; nobody
+else has write access to releases, tags, or environments. Accounts are
+protected by hardware-key 2FA.
+
 ### 6.1 Trust anchors
 
 - **Release matrix** `packaging/release-matrix.json` (checked in, reviewed
   like code): every expected artifact by registry, normalized package name,
-  platform, and filename pattern, plus the GitHub-only archives and their
-  checksum sidecars. It is independent of build output, so a missing ARM
-  wheel cannot shrink the expected set.
+  platform, filename pattern, and for native packages the member path of the
+  `clio` binary inside it; plus the GitHub-only archives and their checksum
+  sidecars.
 - **Release record** `packaging/releases/X.Y.Z.json`, committed to protected
-  `main` through a reviewed pull request **after** the artifacts are
-  accepted: the build commit `C`, and for every artifact its registry,
-  package, version, filename, platform, SHA-256 (npm `integrity`; Cargo
-  `.crate` SHA-256; Go module `h1:` hash computed locally over the canonical
-  module zip produced by `golang.org/x/mod/zip.CreateFromVCS` at `C`, the
-  same zip the Go proxy serves). Publishers read it at the commit `M` pinned
-  by the tag (below) and require `record.commit == tag commit`.
-- **Tags** `vX.Y.Z` and `go/vX.Y.Z` both point at the build commit `C` itself
-  (so `.cargo_vcs_info.json` is identical everywhere). They are created only
-  by the `release-tag.yml` workflow (`workflow_dispatch` on `main`,
-  environment `release` with required reviewers), which checks that `C` is
-  an ancestor of `main`, that the release record for `X.Y.Z` exists on `main`
-  at commit `M` and names `C`, and that the record's file set equals the
-  matrix at `M`. It creates **annotated** tags whose message records `M` and
-  the BLAKE3 of the record and matrix files at `M`.
-- **Exclusive tag identity.** The workflow authenticates as a dedicated
-  GitHub App (`clio-release-tagger`) whose private key exists only as a secret
-  of the `release` environment. Repository rulesets for `v*` and `go/v*`
-  restrict creation to that App (sole bypass actor) and forbid updates and
-  deletions for everyone. Maintainers' own tokens cannot create these tags.
-- **Publishers pin `M`.** Every publish job reads `M` from the annotated tag,
-  verifies `M` is an ancestor of `main`, loads the record and matrix from `M`
-  (never from the moving `main` head), and checks their hashes against the
-  tag message.
+  `main` (commit `M`) after artifacts are accepted. It names the build commit
+  `C` and lists every artifact with **typed digests**: `sha256` for files
+  (crate, wheel, archive, npm tarball), `sri_sha512` for npm `integrity`,
+  `go_h1` and `go_mod_h1` for the Go module (from the canonical module zip of
+  `golang.org/x/mod/zip.CreateFromVCS` at `C` and from `go.mod`), and
+  `member_sha256` for the `clio` binary inside each native artifact.
+- **Tags.** The release script, run by the owner, creates annotated tags
+  `vX.Y.Z` and `go/vX.Y.Z` at `C`, both carrying the same `C`, `M`, and the
+  SHA-256 of the record and matrix at `M`. It refuses unless `C` and `M` are
+  ancestors of `main`, the record names `C`, and the record's file set equals
+  the matrix. One ruleset restricts creation of `v*` and `go/v*` to the
+  owner; a second ruleset, with no bypass actors, forbids updates and
+  deletions of both patterns.
+- Every publish job reads `C` and `M` from the tag, requires both tags to
+  carry identical values, loads record and matrix **at `M`** and checks their
+  hashes against the tag message.
 
 ### 6.2 Steps
 
 1. **Changelog and notes.** A dated `CHANGELOG.md` section with Highlights,
    change sections, and Known limitations; `scripts/render-release-notes`
    renders the GitHub Release body and fails on missing headings.
-2. **Builders** at commit `C`. Linux artifacts in pinned Nix environments
-   (x86_64 native; aarch64 via the Nix cross toolchain, the Rust toolchain
-   file listing both musl targets); the macOS artifact on the release Mac over
-   SSH from `git archive C`, as heimdall does. Every binary passes a
-   launch-and-ingest smoke test on a matching host, and `clio version --json`
-   must report the expected version and target triple.
-3. **Local verification** (authoritative): all gates, every artifact
-   installed by its acceptance test, hygiene checks.
-4. **Cargo staging.** `cargo package --workspace --locked` at a clean
+2. **Name check before anything public:** every normalized name in the matrix
+   is either owned by the project account or unregistered (section 6.3);
+   otherwise the release stops.
+3. **Builders** at commit `C`. Linux artifacts in pinned Nix environments
+   (x86_64 native; aarch64 via the Nix cross toolchain); the macOS artifact on
+   the release Mac over SSH from `git archive C`. Every binary passes a
+   launch-and-ingest smoke test on a matching host (Linux ≥ 5.6, macOS ≥ 11,
+   allowlisted filesystem), and `clio version --json` must report the
+   expected version and target triple.
+4. **Local verification** (authoritative): all gates, every artifact
+   installed by its acceptance test, hygiene checks, packaging determinism
+   (Cargo, npm, Python SDK packaged twice and compared).
+5. **Cargo staging.** `cargo package --workspace --locked` at a clean
    checkout of `C` with the pinned toolchain, against the local overlay of
-   unpublished workspace crates (internal dependencies declare
-   `version = "=X.Y.Z"` alongside `path`); packaged crates are built and
-   tested from an extracted copy.
-5. **Release record PR** to `main` (6.1); review checks the record against
-   the matrix.
-6. **Tagging** by `release-tag.yml` (6.1).
-7. **Draft GitHub Release** from `vX.Y.Z`; the release script uploads the
-   artifacts and checksum sidecars, then compares the **complete** draft
-   asset set with the matrix and record before publishing the release.
-   GitHub immutable releases are enabled.
-8. **Publish workflows** (OIDC; environment `release` with required
-   reviewers), triggered by the published release. Each job checks out `C`,
-   reads the record and matrix at the tag-pinned `M`, downloads only its
-   artifacts, verifies their
-   digests against the record, reproduces what is reproducible, and
-   publishes:
-   - **Cargo:** `cargo package --workspace --locked --no-verify` at `C` must
-     be byte-identical to the recorded `.crate` files (packaging determinism
-     is also a CI gate). Then `cargo publish --workspace --locked
-     --no-verify` (dependency order, waits for the index), and every index
-     `cksum` must equal the record. A residual risk remains because publish
-     repackages; the determinism gate and the `cksum` check bound it.
-   - **npm:** `clio-core` and the launcher package are pure JavaScript and are
-     rebuilt (`tsc`, `npm pack` with pinned npm) and compared with the
-     record. Platform packages carry the native binary accepted from the
-     verified local build; the job checks that each tarball's binary digest
-     equals the corresponding recorded Linux/macOS archive binary. Pinned
-     OIDC-capable npm; platform packages first; all with `--provenance`,
-     matching `repository` metadata, and dist-tag `next`.
+   unpublished workspace crates; packaged crates are built and tested from an
+   extracted copy.
+6. **Release record** committed to `main` (6.1); **tags** created (6.1).
+7. **GitHub Release**: the release script uploads artifacts and sidecars to a
+   draft, then publishes it; GitHub immutable releases are enabled. The
+   completion gate (step 11) re-verifies **every** asset of the published,
+   immutable release against the record.
+8. **Publish workflows** `publish-cargo.yml`, `publish-npm.yml`,
+   `publish-pypi.yml`, and `verify-go.yml` (OIDC where applicable;
+   environment `release` with required reviewers; one concurrency group per
+   registry), triggered by the published release. Each job checks out `C`,
+   pins record and matrix as above, downloads only its artifacts, verifies
+   their typed digests, and:
+   - **Cargo:** uploads the **verified `.crate` bytes themselves**, in
+     dependency order, through the crates.io publish API (the same
+     `PUT /api/v1/crates/new` request Cargo sends, with metadata generated
+     from the verified archive's `Cargo.toml`), using the short-lived token
+     from `rust-lang/crates-io-auth-action`; waits for each crate in the index
+     and compares its `cksum` with the record. `cargo publish` is not used, so
+     nothing is repackaged.
+   - **npm:** `clio-core` and the launcher are rebuilt and compared with the
+     record; each platform tarball must contain the recorded
+     `member_sha256`. Pinned OIDC-capable npm; platform packages first; all
+     with `--provenance`, matching `repository` metadata, and dist-tag
+     `next`.
    - **PyPI:** `clio-sdk` is rebuilt with `SOURCE_DATE_EPOCH` and compared;
-     `clio-cli` wheels are checked to contain the recorded binary digests;
+     each `clio-cli` wheel must contain the recorded `member_sha256`;
      `uv publish --trusted-publishing always`.
-9. **Per-file idempotence and set equality.** Each job enumerates the
+   - **Go:** with an empty module cache and `GOPROXY=https://proxy.golang.org`
+     (no `direct` fallback), `go mod download -json
+     github.com/dravengarden/clio/go@vX.Y.Z` must return `Sum == go_h1` and
+     `GoModSum == go_mod_h1`; a clean consumer module imports
+     `…/go/clio`. For major `N ≥ 2` the module path is `…/go/vN`, imports
+     `…/go/vN/clio`, tags `go/vN.X.Y`.
+9. **Per-file idempotence and set equality.** Each registry job enumerates the
    registry's actual files for the version independently (crates.io index
-   `cksum`; npm `dist.integrity` per package version; PyPI JSON API file list
-   with digests), uploads only missing recorded files, fails loudly on a
-   digest mismatch or any unexpected extra file, and polls until the actual
-   set equals the recorded set. **npm provenance** is verified separately
-   (`npm audit signatures` and the registry attestation endpoint) for every
-   package version; integrity equality alone never counts as success.
-10. **Go.** After tagging, a clean consumer module fetches
-    `github.com/dravengarden/clio/go@vX.Y.Z` through the Go proxy; the
-    `go mod download -json` `Sum` must equal the recorded `h1:` hash, and the
-    package imports. For major `N ≥ 2` the module path becomes
-    `…/go/vN` (imports `…/go/vN/clio`) and tags remain `go/vN.X.Y`.
-11. **Release-wide completion gate** (`release-complete.yml`, environment
-    `release` with required reviewers). It first queries the GitHub API for
-    the publish workflow runs of this release and requires each to have
-    `conclusion: success` (including the Go checksum check); it then
-    re-enumerates every registry against the record (step 9). Only then does
-    it run exact-version smoke tests from empty directories using installed
-    executable paths (never a `clio` already on `PATH`): `cargo install
-    clio-cli --version X.Y.Z`, `npm install @dravengarden/clio@X.Y.Z`,
-    `pip install clio-cli==X.Y.Z clio-sdk==X.Y.Z`, and the Go fetch. When all
-    pass it promotes npm `next` → `latest` — only if `X.Y.Z` is greater
-    (semver) than the current `latest` — marks the release verified in its
-    notes, and lets Pages advance the website's current release. Retries
-    always use the same tag, record, and assets.
+   `cksum` and yank state; npm `dist.integrity` per package version; PyPI JSON
+   API file list with digests and `yanked`), uploads only missing recorded
+   files, fails on a digest mismatch, any unexpected extra file, or any yanked
+   file, and polls until the actual set equals the recorded set.
+   **npm provenance** is verified per exact package version: the attestation
+   subject digest must equal the recorded tarball digest and the signer claims
+   must name this repository, `publish-npm.yml`, the tag `vX.Y.Z`, and commit
+   `C`.
+10. **Retries** re-run the same workflow for the same release; a later
+    successful attempt of a workflow supersedes its earlier failed attempts.
+11. **Completion gate** `release-complete.yml` (environment `release`, global
+    concurrency group `release-complete` so promotions are serialized):
+    - for each of the four required workflows, the latest attempt of its run
+      triggered by **this release ID** must exist and have
+      `conclusion: success`; a missing, pending, or failed required run fails
+      the gate;
+    - every asset of the published immutable GitHub Release and every
+      registry's file set are re-verified against the record (steps 7, 9);
+    - exact-version smoke tests from empty directories on every supported
+      platform, using installed executable paths (never a `clio` already on
+      `PATH`): `cargo install`, `npm install @dravengarden/clio@X.Y.Z`,
+      `pip install clio-cli==X.Y.Z clio-sdk==X.Y.Z`, and the Go import;
+    - then npm promotion with a package-scoped granular token stored only in
+      the `release` environment (exercised during bootstrap): under the
+      concurrency lock it re-reads `latest`; it sets `latest` to the verified
+      `package@X.Y.Z` (not to whatever `next` points at) only if `latest` is
+      missing or semver-lower; it is idempotent for partial promotions;
+    - finally it creates a GitHub check run `clio-release-verified` on `C`
+      whose output names the release ID, both tag objects, and `M`. The Pages
+      workflow advances the website's current release only when that check
+      run exists for the release; release notes merely display the result.
 
 ### 6.3 First publication
 
 Trusted publishing on crates.io and npm requires an existing package, so the
-first version is bootstrapped once:
+first version is bootstrapped once, after the name check (6.2 step 2) and
+before tagging finishes publication elsewhere:
 
-- **crates.io:** the owner publishes each new crate once from the release
-  host at `C`, in dependency order, with a short-lived crate-scoped API token
-  (crates.io has no provenance requirement), verifies index `cksum` against
-  the record, configures the trusted publisher (repository,
-  `publish-cargo.yml`, environment `release`), and revokes the token. Later
-  jobs exchange OIDC for a short-lived token via
-  `rust-lang/crates-io-auth-action`.
-- **npm:** the first publish runs in the protected `publish-npm.yml` job,
-  with a short-lived granular automation token stored only in the `release`
-  environment, using the same verified tarballs, `--provenance`,
-  `--access public`, and `--tag next`, so even the first version carries
-  GitHub Actions provenance. Trusted publishers are then configured for each
-  package and the token is revoked.
+- **crates.io:** the owner uploads each new crate's verified `.crate` bytes
+  once from the release host, in dependency order, through the same publish
+  API client used in CI, with a short-lived crate-scoped token; verifies the
+  index `cksum`; configures the trusted publisher; revokes the token.
+- **npm:** the first publish runs in the protected `publish-npm.yml` job with
+  a short-lived granular token stored only in the `release` environment,
+  using the verified tarballs, `--provenance`, `--access public`, and
+  `--tag next`; trusted publishers are then configured, and the separate
+  promotion token (6.2 step 11) is created and tested once.
 - **PyPI:** pending publishers for `clio-sdk` and `clio-cli` are registered
-  before the first release; the first workflow run creates the projects.
+  before the first release.
 
-**Name claims.** New names cannot be owned before their first upload, so
-immediately before bootstrapping each one the owner checks that it is either
-unregistered or already owned by the project account; the bootstrap upload
-is the claim, and the resulting owner is recorded with these procedures in
-`docs/releasing.md`. If a name was taken in the meantime, the release stops
-before any other registry is touched.
+The bootstrap upload is the claim of a new name. If any upload finds the name
+taken despite the check, every registry job stops, and the runbook's
+partial-release procedure applies: no promotion, no verification check run,
+the GitHub Release is marked as failed in its notes, and the next release uses
+a new version after renaming the affected package.
 
 ## 7. Capability matrix
 

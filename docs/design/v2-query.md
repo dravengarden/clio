@@ -113,7 +113,9 @@ ScanOutcome {
             malformed_rows_skipped | legacy_adapter | source_error | ...],
   limit_reached: bool,                       # user --limit hit
   truncated: { bytes, groups, samples },     # engine caps hit
-  sources: [ per-source outcome ],
+  sources_tried: [ {name, kind, status, coverage, reasons, rows} ],  # every
+                                                     # attempted, failed, or
+                                                     # bypassed source
   max_generation_scanned, scan_started_at,
 }
 ```

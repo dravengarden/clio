@@ -1,6 +1,7 @@
 # Clio v2 storage: single-owner streams
 
-Status: **Draft, revision 2** (after storage review round 1). Part of the
+Status: **Draft, revision 3** (after storage review round 1 and release
+review cross-findings). Part of the
 [v2 design](v2-overview.md).
 
 Revision 2 replaces directory-inferred state with a LevelDB-style
@@ -69,8 +70,8 @@ streams.
 
 ### 2.1 Platform requirements
 
-Ownership requires, and the owner probes on open: `openat2` (Linux) or
-`O_NOFOLLOW_ANY` (macOS), no-replace rename (`renameat2` / `renamex_np`),
+Ownership (writing) requires Linux ≥ 5.6 or macOS ≥ 11, and the owner probes
+on open: `openat2` (Linux) or `O_NOFOLLOW_ANY` (macOS), no-replace rename (`renameat2` / `renamex_np`),
 `flock`, and directory `fsync`, on an allowlisted filesystem: ext4, xfs,
 btrfs, zfs, f2fs (Linux), apfs (macOS). `tmpfs` is allowed with **volatile**
 persistence (section 9.1). Any other filesystem (NFS, SMB/CIFS, FUSE, 9P,
@@ -106,10 +107,13 @@ everywhere.
   owner's state mutex. All worker threads submit edits through it; the
   in-memory state is the only source for new edits, so no thread can publish
   a stale snapshot.
-- **Compaction:** write `MANIFEST-<m+1>.tmp` with a snapshot, `fdatasync`,
-  no-replace rename to `MANIFEST-<m+1>`, `fsync` the directory; write
-  `CURRENT.tmp`, `fdatasync`, rename over `CURRENT`, `fsync` the directory;
-  then unlink `MANIFEST-<m>`.
+- **Compaction:** choose `m'` greater than every `MANIFEST-*` number present;
+  write `MANIFEST-<m'>.tmp` with a snapshot, `fdatasync`, no-replace rename
+  to `MANIFEST-<m'>`, `fsync` the directory; write `CURRENT.tmp`,
+  `fdatasync`, rename over `CURRENT`, `fsync` the directory; then unlink the
+  old manifest. Recovery deletes every `MANIFEST-*` other than the one
+  `CURRENT` names (an interrupted compaction's output is never
+  authoritative).
 - Readers read `CURRENT`, then the named manifest up to the last record with
   a valid CRC. A torn tail is ignored (the owner never acted on it). If the
   named manifest was just unlinked by compaction, the reader re-reads
@@ -144,14 +148,16 @@ that are not yet in the destination generation, then its records, then one
 commit line:
 
 ```json
-{"clio_commit":{"frame":17,"lines":42,"records":40,"producer":"9f…","seq":118}}
+{"clio_commit":{"frame":17,"lines":42,"records":40,"kind":"batch","producer":"9f…","seq":118}}
 ```
+
+`kind` is `flush` (embedded writer), `batch` (pipe, with `producer`/`seq`),
+or `interval` (metric emitter, with `emitter`/`interval_id`); batch and
+interval keys never share a namespace.
 
 - The commit line is valid only if it is the exact envelope above and its
   `lines` equals the number of lines since the previous commit line (or the
   generation start). Readers count records only inside committed frames.
-- `producer`/`seq` are present for pipe batches (section 9) and for metric
-  intervals (`producer` = emitter, `seq` = interval id).
 - **Bounds:** a frame is ≤ `max_frame_bytes` (default 16 MiB) and ≤ 10 000
   lines; a record line ≤ 1 MiB.
 - **Preflight:** before writing a frame the writer computes its exact encoded
@@ -182,18 +188,24 @@ commit line:
   commit or rollback.
 - The writer keeps `committed_len` (the offset after the last written commit
   line) and a running BLAKE3 over `[0, committed_len)`.
-- It writes the frame bytes with `write(2)` loops (no library buffering
-  beyond the frame), then optionally `fdatasync` (policy `durability`:
-  `frame` = every frame, `seal` = at seal only; default `seal`; pipe clients
-  that require durability force `frame`).
-- **Write failure** (error, short write, `ENOSPC`): the frame is failed; its
-  bytes are discarded from memory; the writer `ftruncate`s to
-  `committed_len` and `fdatasync`s. If that succeeds, writing continues. If it
-  fails, the writer seals the generation with `valid_len = committed_len`
-  (section 5.3) — readers and recovery honor `valid_len` from the manifest,
-  so the uncommitted tail is never visible — and continues in a new
-  generation. If sealing also fails, the owner stops
-  (`write_unrecoverable`).
+- It writes the frame body, then the commit line, with `write(2)` loops (no
+  library buffering beyond the frame), then optionally `fdatasync` (policy
+  `durability`: `frame` = every frame, `seal` = at seal only; default
+  `seal`; pipe clients that require durability force `frame`).
+- **Write failure before the commit line is fully written** (error, short
+  write, `ENOSPC`): the commit line is not complete, so the frame is
+  invisible to readers and to recovery. The writer discards the frame from
+  memory, `ftruncate`s to `committed_len`, and `fdatasync`s; if that
+  succeeds, writing continues and the frame is reported `failed`. If the
+  truncation or its sync fails, the owner **stops** (below).
+- **`fdatasync` failure is fatal** (the PostgreSQL "fsyncgate" rule: after a
+  failed sync the kernel may have dropped dirty pages and a retry can report
+  false success). The owner stops accepting frames, reports `failed` for
+  every unacknowledged frame — meaning *outcome unknown* — and exits.
+  Recovery then decides from the bytes on disk: a frame whose commit line is
+  intact is committed. Pipe clients resolve the unknown outcome by replay;
+  because the commit line carries `producer`/`seq`, a replay of a frame that
+  did commit is acknowledged without rewriting (section 9.3).
 
 ### 5.3 Sealing
 
@@ -223,8 +235,9 @@ For a `sealed` generation `n`:
 4. Manifest edit `commit{…}` with the payload and meta hashes and the ranges
    computed in step 2. **This edit is the commit point.** Readers use the
    segment only after it.
-5. Unlink `sealed-<n>.jsonl`, `fsync` the directory, manifest edit
-   `release{n}`.
+5. Re-read the published payload and meta and verify them against the
+   hashes in the `commit` edit; only then unlink `sealed-<n>.jsonl`, `fsync`
+   the directory, and record `release{n}`.
 
 No step deletes a file that the manifest records as committed, and no
 committed payload is ever deleted except by retention. A leftover payload or
@@ -306,8 +319,12 @@ Run by a new owner before its first append; it is the only mutator.
    `valid_len`. Records after the last commit were never acknowledged.
 5. Sealed file present but manifest still says `active` (crash between rename
    and `seal` edit): compute `valid_len` the same way and record `seal`.
-6. Resume compression (section 6) for `sealed` generations and finish
-   `release` for committed ones whose sealed file still exists.
+6. Resume compression (section 6) for `sealed` generations. For a
+   `committed` generation whose sealed file still exists, re-verify the
+   payload and meta against the manifest hashes before unlinking the sealed
+   file; on mismatch keep the sealed file, record `quarantine` for the
+   payload, and recompress from the sealed source. For a `committed`
+   generation whose sealed file is gone, record the missing `release`.
 7. Finish unlinks for pruned generations.
 8. Rebuild the producer table (9.3) and emitter receipts (data model §6.2)
    from committed frames not yet reflected in the manifest, and record them.
@@ -348,12 +365,18 @@ line is `fdatasync`ed in a published generation whose directory entries are
 durable; `failed` reports a post-accept write failure (5.2). On a volatile
 filesystem `durable` carries `"volatile":true`.
 
-The owner keeps, in memory and in the manifest (`producer{id, last_seq}`,
-bounded to the 4 096 most recently active producers), the highest committed
-`seq` per producer, rebuilt during recovery from committed frames. A batch
-whose `seq` is ≤ the producer's committed `seq` is **not rewritten**; the
-owner replies `durable` (or `accepted` if not yet synced). Replay after a
-lost reply is therefore idempotent.
+**Gap-free sequencing.** Per producer the owner accepts only
+`seq = last_committed + 1`; a batch with `seq ≤ last_committed` is a replay
+and is **not rewritten** (the owner replies `durable`, or `accepted` if the
+original is not yet synced); a batch with a larger `seq` is a gap and is
+nacked (`sequence_gap`, retryable) — the client then resends from its oldest
+unconfirmed batch. Since a frame is either committed or invisible,
+`last_committed` always equals the highest `seq` whose commit line is on
+disk. The manifest `producer{id, last_seq}` cache (4 096 most recently active
+producers) is advanced only after the corresponding frame is durable, and
+recovery rebuilds it from committed frames. Replay after a lost reply or an
+unknown outcome is therefore idempotent and never acknowledges a batch that
+was not written.
 
 ### 9.4 Client delivery modes
 
@@ -397,6 +420,11 @@ Readers are read-only and take no lock.
 6. Files are opened lazily in effective-time order, at most `2 × jobs`
    descriptors; the catalogue costs ≤ 64 bytes per generation; sidecars and
    definitions are loaded per file and released.
+   **Sidecars are authenticated** against the manifest `meta_blake3` before
+   any index field is used for pruning or early exit; on mismatch the reader
+   scans the payload without pruning and, if the payload cannot be read,
+   reports `partial` (`corrupt_sidecar`). Pruning by manifest time ranges
+   (CRC-protected) is always allowed.
 7. Records are counted by commit lines and the manifest `records`; physical
    line counts are verified against `lines`.
 
@@ -409,8 +437,12 @@ supported upgrade is a cutover:
    `clio maintain` timer.
 2. Start writing to a **new** v2 stream directory (embedded Rust writer or
    the ingest client).
-3. Configure the old directory as a `log_fs_legacy` source; it is queried
-   read-only until its data expires, then the operator deletes it.
+3. Configure the old directory as a `log_fs_legacy` source **combined with
+   the new stream in one composite source** (fan-out of exactly those two,
+   placed where the old source was in the fallback order), so a window
+   spanning the cutover returns records from both sides; it is queried
+   read-only until its data expires, then the operator deletes it. A test
+   covers a window with one record on each side.
 
 The legacy reader uses checked opens for every file, derives payload names
 from validated sidecar file names (never `meta.file`), reads committed v1

@@ -182,8 +182,8 @@ Fixtures cover observations exactly at both endpoints.
 - **Emitter identity** = (`emitter_id`, job definition hash, `I`, source set).
   The job definition hash covers the query, grouping, and metric names; the
   source set lists the stores/streams read. The emitter's stream is named
-  `metrics.<emitter_id>` and its `state.json` stores the full identity at
-  creation; reopening with a different identity is refused
+  `metrics.<emitter_id>` and its manifest records the full identity in an
+  `emitter{…}` edit at creation (kept in every snapshot); reopening with a different identity is refused
   (`emitter_identity_mismatch`) — a changed job needs a new `emitter_id`.
 - **Exhaustive sources only.** In v2.0, an emitter may read only sources whose
   outcome can prove the scanned window was exhausted: `log_fs` streams. Remote
@@ -214,10 +214,12 @@ Fixtures cover observations exactly at both endpoints.
 - **Limitation:** records that arrive after an interval was committed are not
   reflected and are not counted in v2.0 (no durable arrival cursor). This is
   stated in the capability matrix.
-- **SDK meters** (every language, including Rust) are best-effort: they
-  aggregate in memory and send each closed interval as one ingest batch
-  marked `metric_interval` (storage §9.1); the owner writes it as the block
-  above, so an accepted interval becomes visible exactly when committed.
+- **SDK meters** are best-effort: they aggregate in memory and write each
+  closed interval as one frame — the Rust meter directly through the
+  embedded owner of its emitter stream, Go/Python/Node meters as one ingest
+  batch marked `metric_interval` (storage §9.2). The portable TypeScript entry
+  (Workers) has no meter; Workers report through events. An interval becomes
+  visible exactly when its frame commits.
   Measurements of an interval not yet sent are lost on a crash; such loss
   cannot be measured and is reported as `unknown` coverage for that emitter.
 
@@ -278,8 +280,8 @@ subnormals against an independent computation.
   `span_id`, `parent_span_id?`, `flags`, `name`, `span_kind`,
   `start_time_unix_nano`, `duration_ns`, `status_code`, `res`, and at most 8
   allowlisted attributes. Summaries are produced only by the Clio span helper.
-- **Collection coverage:** `state.json.policy_history` records owner
-  sessions: each entry is `{from, to, mode}` where an open session's `to` is
+- **Collection coverage:** manifest `policy{…}` edits (kept in snapshots for
+  the retention window) record owner sessions: each entry is `{from, to, mode}` where an open session's `to` is
   its latest durable heartbeat. When a new owner starts, it first closes the
   previous session at that session's last durable heartbeat and appends an
   explicit `{from: last_heartbeat, to: now, mode: "unknown"}` entry for the
@@ -336,9 +338,11 @@ Fan-out deduplication uses only equal `origin` values (query doc §5).
   every object with all of `ts_ms`, `level`, `service`, `msg` is a
   `record-v1` regardless of extra keys; anything else is invalid and
   counted.
-- **v2 streams** (all signals): an object whose only key is `clio_def` with a
-  known kind is a definition; an object whose only key is `clio_commit` with
-  a valid envelope is a commit line; otherwise, by stream signal, an object
+- **v2 streams** (all signals): an object whose keys are a subset of
+  {`clio_def`, `id`, `resource`, `resource_schema_url`, `scope`,
+  `scope_schema_url`}, including `clio_def` with a known kind and `id`, is a
+  definition (section 5); an object whose only key is `clio_commit` with a
+  valid envelope (storage §4) is a commit line; otherwise, by stream signal, an object
   with `received_unix_nano` is a `record-v2` (logs), `metric-v1` (metrics),
   or — with `"kind":"span_summary"` — a `span-summary-v1` (traces). Anything
   else is invalid and counted. v1 rows never appear in v2 streams.
