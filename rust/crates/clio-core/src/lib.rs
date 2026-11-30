@@ -4,6 +4,10 @@
 //! This crate intentionally performs no filesystem or network I/O and compiles
 //! cleanly to `wasm32-unknown-unknown` for edge runtimes such as Cloudflare Workers.
 
+mod filter;
+
+pub use filter::{Filter, FilterError};
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -530,6 +534,9 @@ pub struct QuerySpec {
     pub contains: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub field_equals: BTreeMap<String, String>,
+    /// Boolean `--filter` expression, evaluated after the simple predicates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<Filter>,
     #[serde(default = "default_limit")]
     pub limit: usize,
     #[serde(default = "default_max_bytes")]
@@ -599,6 +606,11 @@ impl QuerySpec {
             if !matches {
                 return false;
             }
+        }
+        if let Some(filter) = &self.filter
+            && !filter.matches(rec)
+        {
+            return false;
         }
         true
     }

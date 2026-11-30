@@ -10,6 +10,7 @@ description = "WASM-ready, zero-I/O core contracts, redaction, storm budgets, an
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+regex.workspace = true
 
 [lints]
 workspace = true

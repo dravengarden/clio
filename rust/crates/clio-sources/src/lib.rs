@@ -1,5 +1,9 @@
 //! Multi-source, zero-SPOF diagnostic reader.
 
+mod file;
+
+pub use file::{FieldMap, NdjsonFileSource};
+
 use clio_core::{
     Coverage, LogSource, QueryResult, QuerySpec, Record, Severity, SourceAttempt, SourceStatus,
 };
@@ -401,6 +405,7 @@ impl LogSource for CommandSource {
 
 pub enum AnySource {
     LogFs(LogFsSource),
+    NdjsonFile(NdjsonFileSource),
     VictoriaLogs(VictoriaLogsSource),
     Journald(JournaldSource),
     Command(CommandSource),
@@ -410,6 +415,7 @@ impl AnySource {
     pub fn query_ex(&self, spec: &QuerySpec) -> Result<(Vec<Record>, bool, bool), SourceError> {
         match self {
             Self::LogFs(s) => s.query_ex(spec),
+            Self::NdjsonFile(s) => s.query_ex(spec),
             other => other.query(spec).map(|(r, t)| (r, t, false)),
         }
     }
@@ -420,6 +426,7 @@ impl LogSource for AnySource {
     fn name(&self) -> &str {
         match self {
             Self::LogFs(s) => s.name(),
+            Self::NdjsonFile(s) => s.name(),
             Self::VictoriaLogs(s) => s.name(),
             Self::Journald(s) => s.name(),
             Self::Command(s) => s.name(),
@@ -428,6 +435,7 @@ impl LogSource for AnySource {
     fn kind(&self) -> &'static str {
         match self {
             Self::LogFs(s) => s.kind(),
+            Self::NdjsonFile(_) => "ndjson_file",
             Self::VictoriaLogs(s) => s.kind(),
             Self::Journald(s) => s.kind(),
             Self::Command(s) => s.kind(),
@@ -436,6 +444,7 @@ impl LogSource for AnySource {
     fn query(&self, spec: &QuerySpec) -> Result<(Vec<Record>, bool), Self::Error> {
         match self {
             Self::LogFs(s) => s.query(spec),
+            Self::NdjsonFile(s) => s.query_ex(spec).map(|(r, t, _)| (r, t)),
             Self::VictoriaLogs(s) => s.query(spec),
             Self::Journald(s) => s.query(spec),
             Self::Command(s) => s.query(spec),
@@ -460,6 +469,9 @@ pub struct SourceEntryConfig {
     pub command: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// Field mapping for `ndjson_file` sources.
+    #[serde(default)]
+    pub map: Option<FieldMap>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -491,6 +503,17 @@ impl SourcesConfig {
                     e.name,
                     e.path
                         .ok_or_else(|| SourceError::Unavailable("log_fs requires path".into()))?,
+                )),
+                "ndjson_file" => AnySource::NdjsonFile(NdjsonFileSource::new(
+                    e.name,
+                    vec![
+                        e.path
+                            .ok_or_else(|| {
+                                SourceError::Unavailable("ndjson_file requires path".into())
+                            })?
+                            .into(),
+                    ],
+                    e.map.unwrap_or_default(),
                 )),
                 "victoria_logs" => AnySource::VictoriaLogs(VictoriaLogsSource::new(
                     e.name,

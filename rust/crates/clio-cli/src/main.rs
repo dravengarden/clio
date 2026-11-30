@@ -1,11 +1,14 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
-use clio_core::{Event, EventTransport, LocalSink, QuerySpec, Record, Severity, Verdict};
+use clio_core::{Event, EventTransport, Filter, LocalSink, QuerySpec, Record, Severity, Verdict};
 use clio_fs::{
     AggregateSpec, LogFsStore, Policy, aggregate_dir, maintain_dir, now_epoch_ms, stats_dir,
     tail_dir,
 };
-use clio_sources::{AnySource, ChainMode, JournaldSource, LogFsSource, SourceChain, SourcesConfig};
+use clio_sources::{
+    AnySource, ChainMode, FieldMap, JournaldSource, LogFsSource, NdjsonFileSource, SourceChain,
+    SourcesConfig,
+};
 use clio_transport::HttpEventTransport;
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -41,6 +44,15 @@ enum Commands {
     Query {
         #[arg(long)]
         dir: Option<PathBuf>,
+        /// Query NDJSON files directly (read-only; `.zst` supported). Repeatable.
+        #[arg(long = "file")]
+        files: Vec<PathBuf>,
+        /// Field mapping for --file, e.g. `time=ts,level=lvl,msg=message,service=app`.
+        #[arg(long)]
+        map: Option<String>,
+        /// Boolean filter, e.g. `level >= warning and attributes.http.route =~ '^/v1'`.
+        #[arg(long)]
+        filter: Option<String>,
         #[arg(long, env = "CLIO_SOURCES")]
         sources: Option<PathBuf>,
         #[arg(long)]
@@ -85,6 +97,9 @@ enum Commands {
         level: Option<String>,
         #[arg(long)]
         service: Option<String>,
+        /// Boolean filter applied before grouping.
+        #[arg(long)]
+        filter: Option<String>,
         #[arg(long, default_value_t = 50)]
         top: usize,
         #[arg(long)]
@@ -235,6 +250,9 @@ fn main() -> Result<()> {
     match cli.command {
         Commands::Query {
             dir,
+            files,
+            map,
+            filter,
             sources,
             journald_fallback,
             mode,
@@ -261,10 +279,20 @@ fn main() -> Result<()> {
                 code,
                 contains,
                 field_equals: parse_field_filters(&field_filters)?,
+                filter: filter.as_deref().map(Filter::parse).transpose()?,
                 limit,
                 max_bytes,
             };
-            let chain = if let Some(cfg) = sources {
+            let chain = if !files.is_empty() {
+                let mut c = SourceChain::new();
+                let field_map = map.as_deref().map(FieldMap::parse).transpose()?;
+                c.push(AnySource::NdjsonFile(NdjsonFileSource::new(
+                    "file",
+                    files,
+                    field_map.unwrap_or_default(),
+                )));
+                c
+            } else if let Some(cfg) = sources {
                 SourcesConfig::load(&cfg)?.build_chain()?
             } else if let Some(d) = dir {
                 let mut c = SourceChain::new();
@@ -321,6 +349,7 @@ fn main() -> Result<()> {
             to,
             level,
             service,
+            filter,
             top,
             json,
         } => {
@@ -343,6 +372,7 @@ fn main() -> Result<()> {
                         to_ms: parse_ts_bound(to.as_deref(), now_ms)?,
                         min_level,
                         service,
+                        filter: filter.as_deref().map(Filter::parse).transpose()?,
                         ..QuerySpec::default()
                     },
                     group_by: dims,

@@ -20,6 +20,7 @@ clap = { version = "4", features = ["derive", "env"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode"] }
 ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
 zstd = { version = "0.13", default-features = false }
 clio-core = { path = "crates/clio-core" }
