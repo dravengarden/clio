@@ -295,9 +295,11 @@ automatic repair or salvage in v2.0.
   batch-local definitions, then records. Limits are enforced while reading;
   violations are a protocol error and the child exits.
 - **Replies:** `accepted` → `committed{persistence}` or `failed{reason}`;
-  or `rejected{reason}` before admission. If the child exits between
-  `accepted` and a terminal reply, the outcome is **unknown**: the client
-  counts it as `unknown` (not as lost) and never resends it.
+  or `rejected{reason}` before admission. Every batch the client has fully
+  written to the pipe without receiving a **terminal** reply (whether or not
+  `accepted` arrived) has outcome **unknown** if the child or the reply
+  channel is lost: the client counts it as `unknown` (not as lost) and never
+  resends it.
 - Delivery is **best effort**: no retries, no duplicates. The client queue is
   bounded (default 32 MiB, never smaller than the batch limit); when full the
   client drops and counts, or blocks if configured. Respawns are limited (3

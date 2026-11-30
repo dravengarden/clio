@@ -1,6 +1,6 @@
 # Clio v2 SDKs, packaging, repository standard, and release
 
-Status: **Draft, revision 7** (after release review rounds 1–6). Part of the
+Status: **Draft, revision 8** (after release review rounds 1–7). Part of the
 [v2 design](v2-overview.md). The pipeline reuses the heimdall repository's
 scheme, with the additions marked below.
 
@@ -20,10 +20,11 @@ CLI targets: `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`,
 `clio-fs` depends on `rusqlite` with the bundled SQLite amalgamation (pinned,
 statically linked, also under musl); `clio-core` and the other SDKs keep zero
 runtime dependencies. Because Cargo allows only one `libsqlite3-sys` per
-build, the `clio-fs` docs state the supported `rusqlite`/`libsqlite3-sys`
-line, a `system-sqlite` feature disables bundling, and CI builds an external
-crate that embeds `clio-fs` together with an application `rusqlite`
-dependency on the same line.
+build and features are additive, bundling is an **opt-in** feature
+`bundled-sqlite` (off by default in `clio-fs` and `clio-sources`, enabled only
+by the `clio-cli` release build); the docs state the supported
+`rusqlite`/`libsqlite3-sys` line, and CI builds an external crate that embeds
+`clio-fs` with its own `rusqlite` on that line, with and without bundling.
 
 ### 1.1 npm
 
@@ -56,9 +57,11 @@ environments and runs `clio --version` from the installed path, then an
 ingest → seal → reopen → query cycle in the oldest supported environment of
 each target. Wheel compatibility (glibc/musl tags) is not the write-support
 floor: **writing** stores requires Linux ≥ 4.19 or macOS ≥ 11 on an
-allowlisted filesystem (storage §2.1); **reading** uses only `openat`
-component walks and works on any supported POSIX kernel (tested separately on
-the oldest manylinux target). Both floors are published, and every owner probes on open and
+allowlisted filesystem; **reading a live stream** requires the same host as
+the owner, the store uid, and an allowlisted local filesystem; reading
+**exported** streams and legacy v1 directories works on any supported POSIX
+kernel (storage §2.1). These are published as three separate requirements
+and tested separately on the oldest manylinux target. Both floors are published, and every owner probes on open and
 refuses with `unsupported_platform` instead of failing later.
 
 ## 2. SDK surface
@@ -74,12 +77,15 @@ All languages unless noted:
   `episode_key`, `source`, `machine`, `title`, `body`, `labels`, `attrs`,
   `actions`, `target_url`, and `evidence_ref` (all members). Values under a
   key matching `token|secret|password|passwd|api_?key|authorization` at any
-  depth are replaced; every string passes `redact_str`. **Identifiers are
-  never redacted**: if `id` or `episode_key` would be changed by redaction,
+  depth are replaced; every string passes `redact_str`. `id` and
+  `episode_key` must match `^[A-Za-z0-9._:-]{8,128}$` (header-safe, so the
+  `Idempotency-Key` is an injective copy of `id`); others are rejected
+  (`unsafe_identifier`). **Identifiers are never redacted**: if `id` or `episode_key` would be changed by redaction,
   the event is rejected (`unsafe_identifier`), so two events can never
   collapse onto one idempotency key. The sanitized event is the only input to
   serialization, the idempotency header, and local projection. Input is
-  bounded **before** any processing: depth ≤ 16, ≤ 4 096 nodes, each string
+  bounded **before** any processing: raw serialized input ≤ 1 MiB, each number
+  token ≤ 64 bytes, depth ≤ 16, ≤ 4 096 nodes, each string
   ≤ 64 KiB and all strings together ≤ 256 KiB, each number token ≤ 40
   significant digits with |exponent| ≤ 400, compared without expansion
   (cycles rejected where the language allows them); exceeding a bound fails
@@ -102,11 +108,11 @@ All languages unless noted:
   path/query/fragment; anything else is not a URL and the field is dropped.
   A URL is reduced to **scheme and host** by default: userinfo, path, query, and
   fragment are removed. A path is kept only if it matches a configured public
-  template in `url_path_templates` (e.g. `/runs/{int}`), and a query pair
-  only if its name is on `url_query_allowlist` **and** does not match the
-  secret-key pattern (denial wins). An unparsable value in a URL field drops
-  the field. URLs embedded in free text are found by `redact_str` and
-  reduced the same way. Shared tests check each transport's final serialized
+  template in `url_path_templates` (e.g. `/runs/{int}`); **query pairs are
+  always removed** (no allowlist in v2.0). An unparsable value in a URL field
+  drops the field. In free text, every token beginning with a scheme and
+  `://` is either reduced the same way or, if it does not parse (including
+  any userinfo `@` form), replaced entirely by `[URL]`. Shared tests check each transport's final serialized
   bytes with credentials in userinfo, short and long path segments, query
   names and values, fragments, and embedded text.
 - Event transports: HTTP (all), Unix socket (Rust/Go/Python), Service Binding
@@ -126,8 +132,12 @@ All languages unless noted:
   loses them and the loss is reported as `unknown` coverage. Sinks: the Rust
   meter writes interval frames through the embedded owner of its own emitter
   stream; Go, Python, and Node meters send one ingest batch per interval
-  marked `metric_interval`; the portable TypeScript entry (Workers) has no
-  meter. Round trips (meter → owner → `clio metrics`), including owner crash
+  marked `metric_interval` (≤ 9 000 points per interval, within the ingest
+  frame limit; larger intervals must use `clio agg --emit-metrics`, which
+  writes in-process). A meter registers its session with the owner
+  (`meter_start`, committed) before its first interval, so a crash before any
+  interval is reported as `unknown` for that session. The portable TypeScript
+  entry (Workers) has no meter. Round trips (meter → owner → `clio metrics`), including owner crash
   and recovery, are acceptance tests.
 - Span helper: accepts levels `off` (default; spans are counted, no summary is
   written) and `summary`; `sampled`/`full` are rejected at configuration
@@ -150,8 +160,9 @@ Upgrade path, documented in `docs/install.md` and the release notes:
 2. switch the application to the Go ingest client targeting a **new** v2
    stream directory and restart;
 3. configure the old directory and the new stream as one composite source
-   (storage §11) until the old data expires, then delete the old
-   directory.
+   (storage §11, query §6); after the old data expires, delete the old
+   directory only when `clio legacy check` reports nothing unresolved (or
+   after `clio legacy export`/acknowledgement of each reported entry).
 
 The 0.1 module keeps working for applications that do not upgrade.
 
@@ -266,19 +277,27 @@ protected by hardware-key 2FA.
   protection requires one approval of the **current head SHA** (stale
   approvals dismissed). `M` is the first-parent merge commit of that pull
   request on `main`. The release script verifies through the API that the
-  approved head SHA's tree is the one merged, and that the record's tree hash
-  equals `C`'s tree; the pull request description is display text only.
-- **Tags.** The release script, run by the owner, creates annotated tags
-  `vX.Y.Z` and `go/vX.Y.Z` at `C`, both carrying the same `C`, `M`, and the
-  SHA-256 of the record and matrix at `M`. It refuses unless the approval
-  checks pass, the record names `C`, and the record's file set equals the
-  matrix. One ruleset restricts creation of `v*` and `go/v*` to the
-  owner; a second ruleset, with no bypass actors, forbids updates and
-  deletions of both patterns.
-- Every publish job reads `C` and `M` from the tag, requires both tags'
-  **peeled targets** to equal `C` and their messages to carry identical
-  values, loads record and matrix **at `M`** and checks their
-  hashes against the tag message.
+  approved head SHA's tree is the one merged, that the record's tree hash
+  equals `C`'s tree, and that **`C` is on `main`'s first-parent history**
+  (so `C` itself passed protected-branch review). The pull request
+  description is display text only.
+- **Bot pull request setup.** The repository enables "Allow GitHub Actions
+  to create and approve pull requests" (approval stays with the owner by
+  branch protection), and `release-record.yml` dispatches the required check
+  workflows on the bot's branch itself (`workflow_dispatch` with the head
+  SHA), because events from `GITHUB_TOKEN` do not trigger them.
+- **Tags.** The release script, run by the owner, creates the annotated tag
+  `vX.Y.Z` at `C`, carrying `C`, `M`, and the SHA-256 of the record and
+  matrix at `M`; it refuses unless the approval checks pass, the record names
+  `C`, and the record's file set equals the matrix. The completion reconciler
+  later creates `go/vX.Y.Z` at `C` with the same message (step 11). One
+  ruleset restricts creation of `v*` and `go/v*` to the owner and the
+  release workflows; a second ruleset, with no bypass actors, forbids updates
+  and deletions of both patterns.
+- Every job reads `C` and `M` from the tag, requires the **peeled target** to
+  equal `C` (and, once it exists, `go/vX.Y.Z` to carry identical values),
+  loads record and matrix **at `M`**, and checks their hashes against the tag
+  message.
 
 ### 6.2 Steps
 
@@ -304,79 +323,85 @@ protected by hardware-key 2FA.
    crates; the extracted packages are built and tested outside the checkout,
    and their normalized manifests must resolve internal crates by version
    only.
-6. **Release record** committed to `main` (6.1); **tags** created (6.1).
+6. **Release record** committed to `main` (6.1). Before approval, the script
+   checks every artifact's **embedded identity** against the record: npm
+   `package.json` name/version, wheel `METADATA` name/version and tags,
+   `.crate` `Cargo.toml` name/version and normalized dependency/feature
+   tables, archive and binary `clio version --json`. **Tag** `vX.Y.Z` is
+   created (6.1); `go/vX.Y.Z` is created only at step 11.
 7. **GitHub Release**: the release script uploads artifacts and sidecars to a
-   draft, **downloads and verifies every draft asset's bytes and the exact
-   asset set** against the record and matrix, and only then publishes it
-   (GitHub immutable releases enabled). Each publish job first re-verifies
-   the complete immutable asset set **before** requesting any registry
-   credential.
+   draft, downloads and verifies every draft asset's bytes and the exact asset
+   set against the record and matrix, and publishes it as a **prerelease**
+   (not "latest"; immutable releases enabled). Step 11 promotes it.
 8. **Publish workflows** `publish-cargo.yml`, `publish-npm.yml`,
-   `publish-pypi.yml`, and `verify-go.yml` (OIDC where applicable;
-   environment `release` with required reviewers; one concurrency group per
-   registry), triggered by the published release. Each job checks out `C`,
-   pins record and matrix as above, downloads only its artifacts, verifies
-   their typed digests, and:
-   - **Cargo:** uploads the **verified `.crate` bytes themselves**, in
-     dependency order, through the crates.io publish API (the same
-     `PUT /api/v1/crates/new` request Cargo sends, with metadata generated
-     from the verified archive's `Cargo.toml`), using the short-lived token
-     from `rust-lang/crates-io-auth-action`; waits for each crate in the index
-     and compares its `cksum` with the record. `cargo publish` is not used, so
-     nothing is repackaged.
-   - **npm:** `clio-core` and the launcher are rebuilt and compared with the
-     record; each platform tarball must contain the recorded
-     target `binary_sha256`. Pinned OIDC-capable npm; platform packages first; all
-     with `--provenance`, matching `repository` metadata, and dist-tag
-     `next`.
-   - **PyPI:** `clio-sdk` is rebuilt with `SOURCE_DATE_EPOCH` and compared;
-     each `clio-cli` wheel must contain the recorded target `binary_sha256`;
-     `uv publish --trusted-publishing always`.
-   - **Go:** with an empty module cache and `GOPROXY=https://proxy.golang.org`
-     (no `direct` fallback), `go mod download -json
-     github.com/dravengarden/clio/go@vX.Y.Z` must return `Sum == go_h1` and
-     `GoModSum == go_mod_h1`; a clean consumer module imports
-     `…/go/clio`. For major `N ≥ 2` the module path is `…/go/vN`, imports
-     `…/go/vN/clio`, tags `go/vN.X.Y`.
-9. **Per-file idempotence and set equality.** Each registry job enumerates the
-   registry's actual files for the version independently (crates.io index
-   `cksum` and yank state; npm `dist.integrity` per package version; PyPI JSON
-   API file list with digests and `yanked`), uploads only missing recorded
-   files, fails on a digest mismatch, any unexpected extra file, or any yanked
-   file, and polls until the actual set equals the recorded set.
-   **npm provenance** is verified per exact package version: the attestation
-   subject digest must equal the recorded tarball digest and the signer claims
-   must name this repository, `publish-npm.yml`, the tag `vX.Y.Z`, and commit
-   `C`.
+   `publish-pypi.yml` (triggered by the published release; environment
+   `release` with required reviewers; one concurrency group per registry,
+   never cancelling in-progress runs). Each workflow has **separate jobs** so
+   credentials never coexist with untrusted execution:
+   - `verify` (no `id-token`, no secrets): checks out `C`, pins record and
+     matrix, downloads only its artifacts, re-verifies the immutable asset
+     set and typed digests, re-checks embedded identities, reproduces what is
+     reproducible (Cargo `cargo package`, pure-JS npm packages, the Python
+     SDK), and checks each native member against the target
+     `binary_sha256`; uploads the verified files as a job artifact with
+     their digests.
+   - `publish` (`id-token: write` or the environment token; runs **no**
+     project code and installs nothing): re-hashes the files received from
+     `verify`, confirms **ownership** of each name through the registry API
+     (crates.io owners, npm maintainers, PyPI roles must be the project
+     account; a name owned by anyone else stops the workflow even if the
+     bytes match), then uploads only missing files — Cargo through the
+     crates.io publish API in dependency order (its separately sent
+     dependency/feature metadata is generated from the verified `.crate` and
+     compared with the index entry afterwards), npm with `--provenance` and
+     dist-tag `next`, PyPI with `uv publish --trusted-publishing always`.
+   - Smoke tests that install and run published code run in a separate job
+     without any credentials (step 11).
+9. **Per-file idempotence and set equality.** Each `publish` job enumerates
+   the registry's actual files for the version (crates.io index `cksum`,
+   dependency/feature metadata, and yank state; npm `dist.integrity` per
+   package version; PyPI file list with digests and `yanked`), uploads only
+   missing recorded files, fails on any digest or metadata mismatch, any
+   unexpected extra file, or any yanked file, and polls until the actual set
+   equals the record. **Downloaded bytes are hashed too**: the job fetches
+   each file from the registry's public download endpoint and compares its
+   SHA-256 with the record, so metadata cannot mask different content. npm
+   provenance is verified per exact package version (subject digest equals
+   the recorded tarball; signer claims name this repository,
+   `publish-npm.yml`, the tag, and `C`).
 10. **Retries** re-run the same workflow for the same release; a later
-    successful attempt of a workflow supersedes its earlier failed attempts.
-11. **Completion gate** `release-complete.yml` (environment `release`, global
-    concurrency group `release-complete` so promotions are serialized):
-    - each of the four required workflows ends with `actions/attest`
-      producing a **result attestation** whose **subject is the record
-      digest** and whose predicate names the release ID, both tag object ids,
-      `C`, `M`, its run id and attempt. For each workflow identity the gate
-      selects the **latest attempt** of the run triggered by this release,
-      requires the Actions API to report that attempt `completed` with
-      `conclusion: success`, and requires a verified attestation from exactly
-      that run id and attempt (signer claims: this repository, that workflow
-      file, the tag ref). An attestation alone never counts as success;
-    - every asset of the published immutable GitHub Release and every
-      registry's file set are re-verified against the record (steps 7, 9);
-    - exact-version smoke tests from empty directories on every supported
-      platform, using installed executable paths (never a `clio` already on
-      `PATH`): `cargo install`, `npm install @dravengarden/clio@X.Y.Z`,
-      `pip install clio-cli==X.Y.Z clio-sdk==X.Y.Z`, and the Go import;
-    - then npm promotion with a package-scoped granular token stored only in
-      the `release` environment (exercised during bootstrap): under the
-      concurrency lock it re-reads `latest`; it sets `latest` to the verified
-      `package@X.Y.Z` (not to whatever `next` points at) only if `latest` is
-      missing or semver-lower; it is idempotent for partial promotions;
-    - finally it publishes a **completion attestation** (same mechanism,
-      signer `release-complete.yml`) naming the release ID, tag objects, and
-      `M`. The Pages workflow advances the website's current release only
-      after verifying that attestation's signer and subject; release notes
-      merely display the result.
+    successful attempt of a workflow supersedes earlier failed attempts.
+11. **Completion** `release-complete.yml` is an idempotent **reconciler**
+    triggered by `workflow_run` of each publish workflow and by a schedule
+    (every 15 minutes until the release is complete or marked failed);
+    concurrency group `release-complete` without cancellation. Under that
+    lock it:
+    - selects, per required workflow, the latest attempt of the run triggered
+      by this release, requires the Actions API to report it `completed`
+      with `conclusion: success`, and requires a verified result attestation
+      (subject = record digest; predicate names the release ID, tag object,
+      `C`, `M`, run id and attempt) from exactly that run and attempt;
+    - re-verifies the immutable GitHub Release assets and every registry's
+      downloaded bytes against the record;
+    - runs exact-version smoke tests from empty directories on every
+      supported platform in **credential-less jobs**, hashing the executable
+      actually invoked against the target `binary_sha256`;
+    - creates `go/vX.Y.Z` at `C` and verifies the Go proxy `Sum`/`GoModSum`
+      (empty cache, no `direct` fallback) and a clean import — Go becomes
+      discoverable only after every other registry is verified;
+    - **re-checks** the selected run ids, attempts, and conclusions, then,
+      in a separate job holding only the npm promotion token and running no
+      project code, sets `latest` to the verified `package@X.Y.Z` only if
+      `latest` is missing or semver-lower (idempotent);
+    - marks the GitHub Release as latest (no longer prerelease) and
+      publishes a completion attestation (subject = record digest, signer
+      `release-complete.yml`).
+    If any check fails permanently, the release is marked failed in its notes
+    and stays a prerelease; no promotion happens.
+12. **Pages** deploys in a concurrency group without cancellation; inside it,
+    it resolves the **highest** release version with a verified completion
+    attestation and deploys that version's docs and schemas, so an older run
+    can never overwrite a newer site.
 
 ### 6.3 First publication
 
