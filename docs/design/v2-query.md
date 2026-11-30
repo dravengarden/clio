@@ -1,6 +1,6 @@
 # Clio v2 query, aggregation, and ingest
 
-Status: **Draft, revision 2** (after data/query review round 1). Part of the
+Status: **Draft, revision 3** (after data/query review rounds 1–2). Part of the
 [v2 design](v2-overview.md).
 
 ## 1. Filters
@@ -15,8 +15,10 @@ Status: **Draft, revision 2** (after data/query review round 1). Part of the
   compact JSON text.
 - `--code`: legacy rows `legacy.code`; v2 rows `attributes["code"]`.
 - `--service`: v1 `service`; v2 resource `service.name`.
-- `--level`, `--contains`, `--from`/`--to` (inclusive millisecond bounds,
-  converted exactly to nanoseconds).
+- `--level`, `--contains`, `--from`/`--to`: inclusive millisecond bounds,
+  evaluated as `from_ms ≤ floor(effective_ns / 10^6) ≤ to_ms`, so the whole
+  final millisecond is included. (Emission uses its own nanosecond
+  intervals, data model §6.1.)
 
 ### 1.2 New flags
 
@@ -46,9 +48,13 @@ decimal := "-"? digit+ "." digit+ exponent? | "-"? digit+ exponent
   that contain other characters use `attributes["k with spaces"]`.
 - **Missing vs. null:** a missing key makes every comparison false and
   `exists` false; a present `null` satisfies only `= null` and `exists`.
-- **Numbers:** an integer literal is compared with an int64 value exactly,
-  and with a double value by exact rational comparison (no conversion of
-  the integer to double), so `9007199254740993` ≠ `9007199254740992.0`.
+- **Numbers:** every numeric literal — integer or decimal — is parsed as an
+  **exact rational** (a decimal literal is never rounded to binary64).
+  Stored int64, `bigint`, and finite double values are also exact rationals,
+  so every comparison, in either operand order, is exact: `9007199254740993`
+  ≠ `9007199254740992.0`, and stored `9007199254740992` ≠ literal
+  `9007199254740993.0`. Non-finite stored doubles compare unequal to every
+  literal and satisfy no ordering predicate.
   Strings compare only with strings, booleans only with booleans.
 - `severity` compares as an integer (`severity_number`).
 - Regexes use the `regex` crate (linear time). Expressions ≤ 4 KiB, ≤ 64
@@ -59,10 +65,15 @@ decimal := "-"? digit+ "." digit+ exponent? | "-"? digit+ exponent
 
 - **Segment pruning** by sidecar: effective-time range, severity ranges,
   definitions, event names.
-- **Byte prefilter.** Eligible literals are string operands of `=` or
-  `--contains` on **line-resident paths only** (`body`, `attributes…`,
-  `event_name`, `trace_id`, `span_id`) reachable from the root through `and`
-  nodes only (never under `not`, `or`, `!=`, `!~`). Resource and scope
+- **Byte prefilter.** Applied only to **canonical v2 data rows** (never to
+  legacy sources, whose ids and spellings are normalized after parsing).
+  Control lines — definitions and commit lines, recognized by their leading
+  `{"clio_def"` / `{"clio_commit"` bytes — are always parsed, so frame counts
+  and definitions stay correct. Eligible literals are string operands of `=`
+  or `--contains` on `body`, `attributes…`, or `event_name`, reachable from
+  the root through `and` nodes only (never under `not`, `or`, `!=`, `!~`);
+  `trace_id`/`span_id` literals are lowercased first, matching the stored
+  canonical form. Resource and scope
   predicates are never prefiltered (their values live in definition lines);
   numeric literals are never used. A line is skipped without parsing only if
   it contains no `\` and lacks an eligible literal (ASCII case-insensitive
@@ -72,7 +83,9 @@ decimal := "-"? digit+ "." digit+ exponent? | "-"? digit+ exponent
   parallelism capped at 8; results merged by effective time with the stable
   tie-breaker (source index, stream, generation, line number).
 - **Early exit** for newest-first `--limit N`: N counts records after
-  filtering and origin deduplication. The scan stops when the N-th result's
+  filtering and **after the selected deduplication mode** (origin or
+  heuristic); if deduplication removes rows, scanning continues until N
+  survivors or exhaustion. The scan stops when the N-th result's
   time exceeds the maximum effective time of every unscanned input (sidecar
   max; sealed and active files are always scanned); the outcome then reports
   `limit_reached: true` (section 4).
@@ -88,45 +101,54 @@ decimal := "-"? digit+ "." digit+ exponent? | "-"? digit+ exponent
   `--exact` keeps exact percentiles up to a sample cap (default 1 M) and
   reports `truncated.samples`. Emitting jobs use metric overflow instead
   (data model §6.4) and never apply `--max-groups`.
-- `--emit-metrics` follows data model §6.2 and commits an interval only when
-  its outcome is `complete` with no truncation of any kind.
+- `--emit-metrics` follows data model §6.2: it disables `--limit`, `--top`,
+  early exit, and fallback, scans every configured stream completely, and
+  commits an interval only when every stream's outcome is `complete` with no
+  truncation of any kind.
 - `clio metrics` reads committed metric intervals and merges them per data
   model §6.3.
 
 ## 4. Results, outcomes, and exit codes
 
-### 4.1 Result type
+### 4.1 Result types
 
-Every read path — `SourceChain` queries **and** direct filesystem calls such
-as the CLI's `aggregate_dir` — produces:
+Every read path — `SourceChain` queries **and** direct calls such as the
+CLI's `aggregate_dir` — returns one shared outcome with an operation-specific
+payload:
 
 ```text
-QueryResultV2 {
-  rows: [RecordV2 with query-local `res` keys],
-  resources: { key -> definition },
-  outcome: ScanOutcome,
-}
+QueryResultV2 { rows: [QueryRow], resources: {key -> definition}, outcome }
+AggResultV2   { groups: [Group], resources, outcome }
+QueryRow      = record-v2 fields, with `received_unix_nano` optional
+                (absent for rows read from read-only sources such as
+                otlp_file) and `res` rewritten to a query-local key
 ScanOutcome {
   coverage: complete | partial | unverified | failed,
   reasons: [missing_generation | lost_generation | retention |
-            unresolved_definition | legacy_staging_present | backend_capped |
-            malformed_rows_skipped | legacy_adapter | source_error | ...],
-  limit_reached: bool,                       # user --limit hit
-  truncated: { bytes, groups, samples },     # engine caps hit
-  sources_tried: [ {name, kind, status, coverage, reasons, rows} ],  # every
-                                                     # attempted, failed, or
-                                                     # bypassed source
-  max_generation_scanned, scan_started_at,
+            unresolved_definition | legacy_staging_present |
+            legacy_unpaired_entry | backend_capped | legacy_capped |
+            malformed_rows_skipped | corrupt_sidecar | unaligned_window |
+            source_error | ...],
+  limit_reached: bool,                 # user --limit hit
+  truncated: { bytes, groups, samples },
+  sources_tried: [ {name, kind, status: used|failed|bypassed|skipped,
+                    coverage, reasons, rows, truncated} ],
+  streams: [ {stream, manifest_seq, max_generation_scanned} ],
+  scan_started_at,
 }
 ```
 
 ### 4.2 Source ports
 
 - The existing `LogSource::query` port is unchanged. A new provided method
-  `LogSource::query_v2` has a default implementation that calls `query`,
-  maps v1 rows through data model §10.2, preserves the v1 truncation flag as
-  `truncated.bytes`, and reports coverage `unverified` with reason
-  `legacy_adapter`.
+  `LogSource::query_v2(&QuerySpecV2)` has a default implementation that
+  pushes down the subset of the request that `QuerySpec` can express
+  conservatively (time widened to whole milliseconds, level, service,
+  contains), calls `query`, maps rows through data model §10.2, then applies
+  the **full** v2 predicate (including `--filter`, resource predicates, and
+  exact bounds) to the mapped rows, so no false matches are returned. The v1
+  truncation flag becomes reason `legacy_capped` (cause unknown) with
+  coverage `unverified`.
 - Built-in sources implement `query_v2`:
   - `log_fs`: `complete` when the storage reader proves it (storage §10);
   - VictoriaLogs, journald, command: `complete` **only** if the adapter
@@ -138,21 +160,33 @@ ScanOutcome {
 
 ### 4.3 Combining sources
 
-- **Fallback mode** (sources in priority order): a source's result is
-  accepted only if its coverage is `complete`; otherwise the chain records it
-  and tries the next. If no source is complete, the result is the one with
-  the best coverage (`partial` > `unverified` > `failed`, then priority),
-  marked accordingly; rows from rejected attempts are not mixed in.
-  `fallback_used` reports whether a lower-priority source served the result.
-- **Fan-out mode:** rows from all sources are merged; the combined coverage
-  is the **worst** coverage of any source, and reasons are unioned.
+A source result is **good** if its coverage is `complete` and nothing is
+truncated (a user `limit_reached` alone is still good).
+
+- **Fallback mode** (priority order): the first good result is used and
+  later sources are `skipped`. If none is good, the result is the best one by
+  (coverage `complete` > `partial` > `unverified` > `failed`, then fewer
+  truncations, then priority); rows of other attempts are never mixed in;
+  the final outcome takes that result's coverage, and any truncation makes it
+  `partial`.
+- **Fan-out mode:** rows from all sources are merged.
+
+| Source outcomes in a fan-out | Combined coverage |
+|---|---|
+| all good | `complete` |
+| at least one `failed` and at least one usable | `partial` (`source_error`) |
+| all `failed` | `failed` |
+| otherwise | worst of `partial`/`unverified`; any truncation ⇒ `partial` |
+
+Reasons are unioned; `backend_capped` (a known server limit) and
+`unverified` (exhaustion not proven) stay distinct.
 
 ### 4.4 Exit codes (every output format)
 
 | Outcome | Exit |
 |---|---|
 | `complete`, no `truncated.*` (a `limit_reached` alone is still 0) | 0 |
-| `partial`, `unverified`, or any `truncated.*` | 3 |
+| `partial` or `unverified` (truncation always yields `partial`) | 3 |
 | `failed` | 1 |
 | usage error | 2 |
 
@@ -178,17 +212,23 @@ on (ms, service, message) is removed. Records are merged only when:
 OTel Collector file exporter, or from stdin) and writes them as the stream's
 owner (storage §9 for the pipe variant).
 
-- **Bounded decoding.** A streaming decoder enforces, before allocation: line
-  ≤ 16 MiB, nesting depth ≤ 32, ≤ 100 000 log records per line. A line over a
-  limit is rejected whole (`request_too_large`), counted, and skipped to the
-  next newline; ingestion continues.
+- **Bounded decoding, validated before writing.** A streaming decoder
+  enforces, before allocation: line ≤ 16 MiB, nesting depth ≤ 32, ≤ 100 000
+  log records per line. Each request line is **fully decoded and validated
+  in memory before its first frame is written**; a line over a limit is
+  rejected whole (`request_too_large`), counted, and skipped to the next
+  newline. A valid request may span several storage frames; if a later frame
+  fails to write (for example `ENOSPC`), the command reports the exact
+  accepted and failed record counts for that request rather than claiming
+  whole-request rejection.
 - **Wrong signal.** A line whose top-level keys are `resourceMetrics` or
   `resourceSpans` is rejected as `unsupported_signal`; a line with
   `resourceLogs: []` or `{}` is a valid empty request.
 - **ProtoJSON numbers.** For 64-bit integer fields and `intValue`, accept
-  decimal strings, JSON integers, and integral exponent forms (`"1e2"`,
-  `1e2`) as ProtoJSON allows; the original token is range-checked exactly
-  before conversion (never via a binary double). `null` means unset. Enums
+  any numeric token or numeric string whose **mathematical value is an
+  integer** — `"12"`, `12`, `1e2`, `"1e2"`, `1.0`, `"1.0"` — checking
+  integrality and the destination range exactly on the token (never via a
+  binary double); `1.5` is rejected. Fixtures cover each form. `null` means unset. Enums
   are integers (names rejected). `bytes` accept standard and URL-safe base64
   with or without padding. A `oneof` with two arms set is malformed.
 - lowerCamelCase wire names; typed `AnyValue` arms map to data model §3;
@@ -204,7 +244,15 @@ A read-only `otlp_file` source kind lets `clio query` read Collector
 file-exporter output directly (`sources-v2`; `sources-v1` files remain
 accepted). It uses the same decoder; rows without source timestamps are
 untimed (data model §4). Its coverage is `complete` only when every line in
-the file was decoded.
+the file was decoded and no record inside a decoded line was skipped.
+
+**Layout detection for `log_fs`.** A `log_fs` source (including unchanged
+`sources-v1` files and `--dir`) detects the layout read-only: a directory with
+`CURRENT` is a v2 stream; a directory with `active.jsonl` or `seg-*` and no
+`CURRENT` is a legacy v1 directory read through the legacy reader (storage
+§11); a directory with both is reported `failed` (`ambiguous_layout`).
+`log_fs_legacy` forces the legacy reader. Tests cover an unchanged v1 config
+and `--dir` against a legacy directory.
 
 ## 7. Benchmark gates
 
@@ -214,9 +262,11 @@ corpus committed; a private real corpus may run locally only):
 - **Equal work:** v1 and v2 runs end after all compression has committed and
   all files are synced; time includes compression. Single writer for both.
 - **Equal results on shared semantics:** the corpus has unique (ms, service,
-  message) keys so v1's collapse does not apply; counts, sums, min, and max
-  are compared after normalizing v1's output (v1 average × count = sum).
-  Ordering ties and overflow groups are excluded from equality. Quantiles are
+  message) keys so v1's collapse does not apply; record counts, min, and max
+  are compared with v1; **sums** are compared against an independent exact
+  oracle (not reconstructed from v1's average). Row comparisons use identical
+  unpaginated row sets (or explicitly aligned pages); ordering ties and
+  overflow groups are excluded from equality. Quantiles are
   checked against an independent exact oracle within the bound computed from
   each histogram's scale and `zero_threshold`. Zero budget drops in both runs.
 - **v2-only semantics** (multiplicity, overflow, untimed rows) are checked by

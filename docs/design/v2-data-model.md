@@ -1,6 +1,6 @@
 # Clio v2 data model
 
-Status: **Draft, revision 2** (after data/query review round 1). Part of the
+Status: **Draft, revision 3** (after data/query review rounds 1–2). Part of the
 [v2 design](v2-overview.md).
 
 ## 1. Upstream baseline
@@ -32,8 +32,10 @@ OTLP wire fixtures from an independent implementation.
   - unknown fields inside a `LogRecord`, `ScopeLogs`, or `ResourceLogs`
     message are ignored (ProtoJSON rules) and counted in
     `ingest_unknown_fields`; the item is stored;
-  - unknown fields inside `Resource` or `InstrumentationScope` reject the
-    records that reference it, because they could change resource identity;
+  - unknown fields inside `Resource` or `InstrumentationScope` are treated
+    the same way (ignored, counted); definition identity is computed over the
+    known fields only, which is documented. `--strict-import` instead rejects
+    such groups;
   - malformed items (duplicate key in any key-value list, wrong-length or
     all-zero id, out-of-range integer, conflicting `oneof` arms, a value above
     a hard size cap) are rejected whole and counted in
@@ -60,7 +62,7 @@ ambiguous. It applies to bodies and every attribute map at every depth.
 | kvlist | JSON object; **if any key is `@t`**, the kvlist is written as `{"@t":"kvlist","v":[["k",value],…]}` |
 | `AnyValue` present with no arm set | `null` |
 | `KeyValue` with **no** `value` submessage | `{"@t":"unset"}` |
-| legacy integer outside int64 (legacy v1 rows only) | `{"@t":"bigint","v":"<decimal>"}` |
+| integer outside int64 (legacy v1 rows and event projections only; local) | `{"@t":"bigint","v":"<decimal>"}` |
 
 - An object is a wrapper iff its keys are exactly `@t` and `v` (or only `@t`
   for `unset`) and `@t` is one of the kinds above. A kvlist containing key `@t`
@@ -69,9 +71,29 @@ ambiguous. It applies to bodies and every attribute map at every depth.
   as a decimal string and count it.
 - **Integers are exact.** Conforming readers parse JSON integers losslessly
   across the signed and unsigned 64-bit ranges (Rust `serde_json` integers;
-  Go `json.Decoder.UseNumber`; Python `int`; TypeScript as below). Integer
+  Go `json.Decoder.UseNumber`; Python `int`; TypeScript per §3.1). Integer
   vs. double is decided by the literal's text.
 - `jq` is a convenience viewer, not a conforming reader.
+
+### 3.1 TypeScript
+
+Timestamps and all 64-bit integers stay JSON integer literals (decimal
+strings would collide with real string attributes). The TS SDK offers:
+
+- **Typed** `ClioValue` (`{int: bigint} | {double: number} | {string} |
+  {bool} | {bytes: Uint8Array} | {array} | {kvlist: [string, ClioValue][]} |
+  {unset: true} | null`) via `parseLine(text, {typed: true})`, a structural
+  tokenizer that never runs `JSON.parse` on numeric text; `encodeLine()`
+  round-trips it byte-for-byte for canonical lines, including `1` vs `1.0`,
+  `-0.0`, and uint64 timestamps.
+- **Plain** values (default) with unsafe integers as `bigint`; documented as
+  lossy for re-encoding small doubles.
+- Writers accept `bigint` for integer fields and throw on a `number` that is
+  not a safe integer.
+
+Fixtures: `2^53−1`, `2^53`, `2^53+1`, `2^63−1`, `−2^63`, `2^64−1`
+(unsigned), and parse → modify → encode round trips for `1`, `1.0`, `-0.0`
+in bodies, attributes, definitions, and timestamps.
 
 ## 4. `record-v2`
 
@@ -89,10 +111,10 @@ ambiguous. It applies to bodies and every attribute map at every depth.
 | `body` | no | Typed value; absent body is distinct from `null`. |
 | `attributes` | no | Typed values; flat dotted keys. |
 | `dropped_attributes_count` | no | |
-| `trace_id` | no | 32 lowercase hex, non-zero. |
-| `span_id` | no | 16 lowercase hex, non-zero. Validated **independently** of `trace_id` (a span-only record is valid, as OTel allows). |
+| `trace_id` | no | 32 lowercase hex, non-zero. On import, an empty value (the protobuf default, e.g. `"traceId":""`) means absent. |
+| `span_id` | no | 16 lowercase hex, non-zero; empty on import means absent. Validated **independently** of `trace_id` (a span-only record is valid, as OTel allows). |
 | `flags` | no | Full 32-bit value preserved. |
-| `event_name` | no | Non-empty when present. |
+| `event_name` | no | Non-empty when present; an imported empty string means absent. |
 | `res` | no | File-local definition id (section 5). |
 | `origin` | no | Clio extension, set only by the journald source (section 9); stripped from ingest input. Local only. |
 | `legacy` | no | Present only on rows read from legacy v1 directories (section 10). Never stored in v2 streams. |
@@ -179,16 +201,29 @@ Fixtures cover observations exactly at both endpoints.
 
 ### 6.2 Exactly-once emission (`clio agg --emit-metrics`)
 
-- **Emitter identity** = (`emitter_id`, job definition hash, `I`, source set).
-  The job definition hash covers the query, grouping, and metric names; the
-  source set lists the stores/streams read. The emitter's stream is named
+- **Emitter identity** = (`emitter_id`, output `stream_uuid`, job definition
+  hash, `I`, source set). The job definition hash covers the query and
+  filter, grouping keys, aggregation operations, measured fields, metric
+  names and units, and every output-affecting limit; the source set lists the
+  stores/streams read. `stream_uuid` is a random id created with the emitter
+  stream, so two stores running the same job are different emitters and
+  their points are never added together. The emitter's stream is named
   `metrics.<emitter_id>` and its manifest records the full identity in an
   `emitter{…}` edit at creation (kept in every snapshot); reopening with a different identity is refused
   (`emitter_identity_mismatch`) — a changed job needs a new `emitter_id`.
-- **Exhaustive sources only.** In v2.0, an emitter may read only sources whose
-  outcome can prove the scanned window was exhausted: `log_fs` streams. Remote
-  or capped sources (VictoriaLogs, journald, command) return coverage
-  `unverified` and cannot drive emission (query doc §4).
+- **Exhaustive sources only.** In v2.0, an emitter reads only `log_fs`
+  streams on a durable (non-volatile) filesystem, scans each configured
+  stream **completely** for the interval — no `--limit`, no `--top`, no
+  early exit, no fallback (every configured stream must be scanned), no
+  pruning by unauthenticated indexes — and requires every stream's coverage
+  to be `complete` with no truncation and no overlapping quarantined or
+  loss-acknowledged generation. Remote or capped sources cannot drive
+  emission.
+- **Interval-wide bounds during the scan:** ≤ `max_interval_points`
+  (default 100 000) output points, ≤ 256 definitions, and ≤
+  `max_interval_accumulator_bytes` (default 64 MiB). Exceeding a bound fails
+  the interval before any byte is written; it records `interval_failed{k,
+  reason}` and is reported `failed`, never receipted.
 - **One interval = one frame** (storage §4): the definitions it needs, its
   points, then the commit line with `producer = emitter_id` and
   `seq = interval_id`. Preflight guarantees the whole frame fits one
@@ -197,23 +232,27 @@ Fixtures cover observations exactly at both endpoints.
   any byte is written. The interval is visible only once a storage frontier
   covers its frame (storage §5.4), so it is never split or partially
   visible; the emitter forces an immediate frontier tick after each interval.
-- **Receipts** are manifest edits `receipt{interval_id}` recorded in the
-  same frontier tick that makes the interval's frame durable. On **every** start, owner recovery
+- **Receipts** are manifest edits `receipt{interval_id, generation, frame,
+  points}` recorded in the same frontier tick that makes the interval's frame
+  durable; an interval with no observations is receipted with `points: 0`
+  (committed-empty). On **every** start, owner recovery
   (storage §8 step 8) first records receipts for committed interval frames
   that lack one; only then does the emitter compute missing intervals.
   Receipts within the lookback horizon (default 24 h) survive manifest
-  compaction. Retention never prunes a generation holding an interval frame
-  without a receipt. A receipt whose generation was later quarantined reports
-  that interval as `lost`, never as complete.
-- Intervals inside the horizon older than the oldest retained generation and
-  absent from receipts are not provable: they are treated as committed (never
-  re-emitted) and reported as `unknown`.
+  compaction **and retention of their generations**, so within the horizon
+  absence of a receipt proves the interval was never committed, and it is
+  retried (backfill). A receipt whose generation was quarantined reports that
+  interval as `lost`; one whose generation was pruned by retention reports
+  `expired`; neither is re-emitted.
 - The emitter processes every missing complete interval in the horizon,
   oldest first. Complete means `(k+1)·I ≤ now − lateness` (default 2 m) and
   the scan outcome for exactly that interval is `complete` and not truncated.
 - **Limitation:** records that arrive after an interval was committed are not
   reflected and are not counted in v2.0 (no durable arrival cursor). This is
   stated in the capability matrix.
+- Pipe replays of interval frames carry both identities (storage §4); the
+  owner checks the interval receipt as well as the producer sequence before
+  admitting a replay.
 - **SDK meters** are best-effort: they aggregate in memory and write each
   closed interval as one frame — the Rust meter directly through the
   embedded owner of its emitter stream, Go/Python/Node meters as one ingest
@@ -236,6 +275,11 @@ Series identity = (`emitter`, `name`, `unit`, `type`, `temporality`,
   aggregated the same observations. `clio metrics --combine-emitters a,b`
   adds them only when the caller asserts disjointness, and only over windows
   aligned to every emitter's interval width.
+- **Window alignment:** a `clio metrics` window includes only intervals fully
+  inside it; if the window bisects an interval of any emitter read, that
+  interval is excluded and the outcome is `partial` (`unaligned_window`).
+- Only `sum` and `exp_histogram` are ever added; points flagged
+  no-recorded-value are skipped for every type.
 - `exp_histogram` merge: before allocating, compute the combined index span
   at the lower scale and decrement the scale until each sign fits `MaxSize`;
   then align and add. Different `zero_threshold` ⇒ kept separate,
@@ -243,10 +287,12 @@ Series identity = (`emitter`, `name`, `unit`, `type`, `temporality`,
 
 ### 6.4 Cardinality
 
-Per emitter, per (resource, scope, metric), per interval:
-`max_points_per_metric` (default 2000) counts all points including overflow —
-at most `max_points_per_metric − 1` ordinary attribute sets, then a single
-series with attributes exactly `{"otel.metric.overflow": true}`. The
+Per emitter, per metric, per interval — **across all resources and
+scopes** — `max_points_per_metric` (default 2000) counts all points
+including overflow: at most `max_points_per_metric − 1` ordinary
+(resource, scope, attributes) series, then a single series attributed to the
+emitter's own resource (`service.name = clio-emitter/<emitter_id>`) with
+attributes exactly `{"otel.metric.overflow": true}`. The
 attribute key `otel.metric.overflow` is reserved: a measurement or group key
 that supplies it is rejected. Overflow is applied during accumulation, so
 the generic `--max-groups` truncation (query doc §3) never applies to an
@@ -261,8 +307,11 @@ buckets, zero bucket, positive buckets in value order). A non-zero bucket
 `(lo, hi]` with `hi = lo·base` returns the harmonic midpoint computed as
 `lo · (2·base / (1 + base))` (sign-adjusted), which cannot overflow when `lo`
 and `hi` are finite; its relative error is at most `(base−1)/(base+1)`,
-`base = 2^(2^−scale)`. For buckets whose bounds are not representable as
-finite doubles, the computation is done in log space. The zero bucket returns
+`base = 2^(2^−scale)`. Bucket bounds and the estimate are computed in log space (`log2`
+of the bucket index scaled by `2^−scale`) and converted once; when the
+rounded estimate falls outside the normal binary64 range, the output reports
+the **actual** relative error of the rounded estimate for that bucket
+instead of the nominal bound. The zero bucket returns
 0 with absolute error ≤ `zero_threshold`. Results are clamped to `[min, max]`
 when present. An empty histogram returns no quantiles. Output reports
 `scale`, the bound, and `zero_threshold`; tests cover extreme exponents and
@@ -280,6 +329,9 @@ subnormals against an independent computation.
   `span_id`, `parent_span_id?`, `flags`, `name`, `span_kind`,
   `start_time_unix_nano`, `duration_ns`, `status_code`, `res`, and at most 8
   allowlisted attributes. Summaries are produced only by the Clio span helper.
+  A summary's time extent is `[start, start + duration_ns]` (checked); a
+  window matches it on overlap, and sidecar/frontier effective bounds use
+  that extent.
 - **Collection coverage:** manifest `policy{…}` edits (kept in snapshots for
   the retention window) record owner sessions: each entry is `{from, to, mode}` where an open session's `to` is
   its latest durable heartbeat. When a new owner starts, it first closes the
@@ -310,7 +362,7 @@ subnormals against an independent computation.
 | `labels.*` | `clio.event.label.<key>` |
 | `actions` | `clio.event.actions` (array of kvlists) |
 | `evidence_ref` | `clio.event.evidence_ref` (kvlist) |
-| `attrs.*` | `clio.event.attr.<key>`; valid non-zero hex `attrs.trace_id`/`span_id` also set `trace_id`/`span_id` |
+| `attrs.*` | `clio.event.attr.<key>`; valid non-zero hex `attrs.trace_id`/`span_id` also set `trace_id`/`span_id`; integers outside int64 (valid in `event-v1`) use the local-only `bigint` wrapper (§3) |
 
 Fixtures: `valid-event-critical.json` and its projection; an offset with nine
 fractional digits; a valid event whose time is out of range.
