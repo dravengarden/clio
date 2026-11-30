@@ -395,6 +395,11 @@ automatic repair or salvage in v2.0.
   model §6.2). An interval that does not fit one batch is rejected; it is
   never split. Limits are enforced while reading;
   violations are a protocol error and the child exits.
+- **Control messages:** `{"meter_start":{"session":…,"meter":…}}` and
+  `{"meter_stop":{"session":…}}` are committed like batches and answered with
+  `committed`/`failed`; they define an SDK meter session (data model §6.2).
+  A session started but never stopped reports intervals after its last
+  heartbeat as `unknown`.
 - **Replies:** `accepted` → `committed{persistence}` or `failed{reason}`;
   or `rejected{reason}` before admission. Every batch the client has fully
   written to the pipe without receiving a **terminal** reply (whether or not

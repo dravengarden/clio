@@ -1,6 +1,6 @@
 # Clio v2 SDKs, packaging, repository standard, and release
 
-Status: **Draft, revision 8** (after release review rounds 1–7). Part of the
+Status: **Draft, revision 9** (after release review rounds 1–8). Part of the
 [v2 design](v2-overview.md). The pipeline reuses the heimdall repository's
 scheme, with the additions marked below.
 
@@ -77,9 +77,11 @@ All languages unless noted:
   `episode_key`, `source`, `machine`, `title`, `body`, `labels`, `attrs`,
   `actions`, `target_url`, and `evidence_ref` (all members). Values under a
   key matching `token|secret|password|passwd|api_?key|authorization` at any
-  depth are replaced; every string passes `redact_str`. `id` and
-  `episode_key` must match `^[A-Za-z0-9._:-]{8,128}$` (header-safe, so the
-  `Idempotency-Key` is an injective copy of `id`); others are rejected
+  depth are replaced; every string passes `redact_str`. `id` must match
+  `^[A-Za-z0-9._:-]{8,128}$` (header-safe, so the `Idempotency-Key` is an
+  injective copy of it); `episode_key` must be printable ASCII without
+  control characters (≤ 256), so the shared fixture
+  `monitor:node-a:disk-used:/var/lib/data` stays valid. Others are rejected
   (`unsafe_identifier`). **Identifiers are never redacted**: if `id` or `episode_key` would be changed by redaction,
   the event is rejected (`unsafe_identifier`), so two events can never
   collapse onto one idempotency key. The sanitized event is the only input to
@@ -110,9 +112,12 @@ All languages unless noted:
   fragment are removed. A path is kept only if it matches a configured public
   template in `url_path_templates` (e.g. `/runs/{int}`); **query pairs are
   always removed** (no allowlist in v2.0). An unparsable value in a URL field
-  drops the field. In free text, every token beginning with a scheme and
-  `://` is either reduced the same way or, if it does not parse (including
-  any userinfo `@` form), replaced entirely by `[URL]`. Shared tests check each transport's final serialized
+  drops the field. In free text, **every occurrence** of `scheme://` — at any
+  position, including inside Markdown links, parentheses, quotes, and
+  `key=value` pairs — starts a URL run that extends to the next whitespace or
+  one of `)]>"'`; the run is reduced the same way or, if it does not parse
+  (including any userinfo `@` form), replaced entirely by `[URL]`. Fixtures
+  cover Markdown links and `url=https://…?code=…`. Shared tests check each transport's final serialized
   bytes with credentials in userinfo, short and long path segments, query
   names and values, fragments, and embedded text.
 - Event transports: HTTP (all), Unix socket (Rust/Go/Python), Service Binding
@@ -150,8 +155,14 @@ removed in 0.2.0 (pre-1.0 breaking change, called out in Highlights).
 Upgrade path, documented in `docs/install.md` and the release notes:
 
 1. disable every v1 `clio maintain` timer and wait for running maintenance
-   jobs to finish (so no rotation can rename the file under the writer);
-   then stop the application gracefully. The 0.1.x patch release that ships
+   jobs to finish (so no rotation can rename the file under the writer).
+   For a writer still running the **0.1** binary, first run
+   `clio legacy check --live <pid>`: on Linux it compares the writer's open
+   `active.jsonl` descriptor (`/proc/<pid>/fd`) with the directory entry and,
+   if the open inode was already unlinked by an earlier rotation, copies its
+   contents from `/proc/<pid>/fd/<n>` into the directory as a recoverable
+   staging file before the process is stopped. Then stop the application
+   gracefully. The 0.1.x patch release that ships
    alongside 0.2.0 makes `AppendWriter.Close` return flush errors and verify
    that its open file is still the directory's `active.jsonl` (same inode);
    the operator proceeds only after a clean close. Existing `.rotating-*`
@@ -278,7 +289,10 @@ protected by hardware-key 2FA.
   approvals dismissed). `M` is the first-parent merge commit of that pull
   request on `main`. The release script verifies through the API that the
   approved head SHA's tree is the one merged, that the record's tree hash
-  equals `C`'s tree, and that **`C` is on `main`'s first-parent history**
+  equals `C`'s tree, that `packaging/release-matrix.json` at `M` is
+  **byte-identical** to the matrix at `C` (the matrix is reviewed with the
+  source, never changed by a record PR), and that **`C` is on `main`'s
+  first-parent history**
   (so `C` itself passed protected-branch review). The pull request
   description is display text only.
 - **Bot pull request setup.** The repository enables "Allow GitHub Actions
@@ -290,10 +304,13 @@ protected by hardware-key 2FA.
   `vX.Y.Z` at `C`, carrying `C`, `M`, and the SHA-256 of the record and
   matrix at `M`; it refuses unless the approval checks pass, the record names
   `C`, and the record's file set equals the matrix. The completion reconciler
-  later creates `go/vX.Y.Z` at `C` with the same message (step 11). One
-  ruleset restricts creation of `v*` and `go/v*` to the owner and the
-  release workflows; a second ruleset, with no bypass actors, forbids updates
-  and deletions of both patterns.
+  later creates `go/vX.Y.Z` at `C` with the same message (step 11). Rulesets
+  authorize actors, not workflow files, so workflows that create tags,
+  publish the Release, or dispatch other workflows authenticate as the
+  dedicated GitHub App `clio-release` (private key only in the `release`
+  environment). One ruleset restricts creation of `v*` and `go/v*` to the
+  owner and that App; a second ruleset, with no bypass actors, forbids
+  updates and deletions of both patterns.
 - Every job reads `C` and `M` from the tag, requires the **peeled target** to
   equal `C` (and, once it exists, `go/vX.Y.Z` to carry identical values),
   loads record and matrix **at `M`**, and checks their hashes against the tag
@@ -325,29 +342,37 @@ protected by hardware-key 2FA.
    only.
 6. **Release record** committed to `main` (6.1). Before approval, the script
    checks every artifact's **embedded identity** against the record: npm
-   `package.json` name/version, wheel `METADATA` name/version and tags,
+   `package.json` name/version and `repository` (must name this repository,
+   as npm provenance requires), wheel `METADATA` name/version and tags,
    `.crate` `Cargo.toml` name/version and normalized dependency/feature
    tables, archive and binary `clio version --json`. **Tag** `vX.Y.Z` is
    created (6.1); `go/vX.Y.Z` is created only at step 11.
-7. **GitHub Release**: the release script uploads artifacts and sidecars to a
-   draft, downloads and verifies every draft asset's bytes and the exact asset
-   set against the record and matrix, and publishes it as a **prerelease**
-   (not "latest"; immutable releases enabled). Step 11 promotes it.
+7. **Draft GitHub Release**: the release script uploads artifacts and
+   sidecars to a **draft**, downloads and verifies every draft asset's bytes
+   and the exact asset set against the record and matrix, and leaves it a
+   draft. Because an immutable release cannot change its prerelease/latest
+   state after publication, the release is **published only once, at the end
+   of step 11**, directly as latest.
+   **Pre-publication smoke tests** run before any registry write: the exact
+   verified files are installed from a local registry/index (Verdaccio, a
+   local PyPI index, an extracted crate source) on every supported platform.
 8. **Publish workflows** `publish-cargo.yml`, `publish-npm.yml`,
-   `publish-pypi.yml` (triggered by the published release; environment
+   `publish-pypi.yml` (started by the release script via `workflow_dispatch`
+   with the draft release id, as the `clio-release` App; environment
    `release` with required reviewers; one concurrency group per registry,
    never cancelling in-progress runs). Each workflow has **separate jobs** so
    credentials never coexist with untrusted execution:
    - `verify` (no `id-token`, no secrets): checks out `C`, pins record and
-     matrix, downloads only its artifacts, re-verifies the immutable asset
-     set and typed digests, re-checks embedded identities, reproduces what is
+     matrix, downloads only its artifacts from the draft, re-verifies the
+     asset set and typed digests, re-checks embedded identities, reproduces what is
      reproducible (Cargo `cargo package`, pure-JS npm packages, the Python
      SDK), and checks each native member against the target
      `binary_sha256`; uploads the verified files as a job artifact with
      their digests.
    - `publish` (`id-token: write` or the environment token; runs **no**
-     project code and installs nothing): re-hashes the files received from
-     `verify`, confirms **ownership** of each name through the registry API
+     project code and installs nothing): **independently** loads the record
+     from `M` (never from `verify`'s output) and requires every file received
+     from `verify` to hash to the recorded digest, then confirms **ownership** of each name through the registry API
      (crates.io owners, npm maintainers, PyPI roles must be the project
      account; a name owned by anyone else stops the workflow even if the
      bytes match), then uploads only missing files — Cargo through the
@@ -355,6 +380,10 @@ protected by hardware-key 2FA.
      dependency/feature metadata is generated from the verified `.crate` and
      compared with the index entry afterwards), npm with `--provenance` and
      dist-tag `next`, PyPI with `uv publish --trusted-publishing always`.
+     After step 9's set equality holds, the job's final step emits the
+     **result attestation** (`actions/attest`; subject = record digest;
+     predicate names the draft release id, tag object, `C`, `M`, run id and
+     attempt).
    - Smoke tests that install and run published code run in a separate job
      without any credentials (step 11).
 9. **Per-file idempotence and set equality.** Each `publish` job enumerates
@@ -381,24 +410,33 @@ protected by hardware-key 2FA.
       with `conclusion: success`, and requires a verified result attestation
       (subject = record digest; predicate names the release ID, tag object,
       `C`, `M`, run id and attempt) from exactly that run and attempt;
-    - re-verifies the immutable GitHub Release assets and every registry's
-      downloaded bytes against the record;
+    - re-verifies the draft's assets and every registry's downloaded bytes
+      and **yank state** against the record;
     - runs exact-version smoke tests from empty directories on every
-      supported platform in **credential-less jobs**, hashing the executable
-      actually invoked against the target `binary_sha256`;
+      supported platform in **credential-less jobs**: for npm and PyPI the
+      executable actually invoked must hash to the target `binary_sha256`;
+      `cargo install clio-cli --version X.Y.Z` builds from source for the
+      host, so it is checked by successful build, `clio version --json`
+      (version and source commit `C`), and an ingest/query smoke run — not by
+      binary digest;
     - creates `go/vX.Y.Z` at `C` and verifies the Go proxy `Sum`/`GoModSum`
       (empty cache, no `direct` fallback) and a clean import — Go becomes
       discoverable only after every other registry is verified;
-    - **re-checks** the selected run ids, attempts, and conclusions, then,
-      in a separate job holding only the npm promotion token and running no
-      project code, sets `latest` to the verified `package@X.Y.Z` only if
-      `latest` is missing or semver-lower (idempotent);
-    - marks the GitHub Release as latest (no longer prerelease) and
-      publishes a completion attestation (subject = record digest, signer
-      `release-complete.yml`).
-    If any check fails permanently, the release is marked failed in its notes
-    and stays a prerelease; no promotion happens.
-12. **Pages** deploys in a concurrency group without cancellation; inside it,
+    - **re-checks** the selected run ids, attempts, conclusions, and yank
+      states, then, in a separate job holding only the npm promotion token
+      and running no project code, sets `latest` to the verified
+      `package@X.Y.Z` only if `latest` is missing or semver-lower
+      (idempotent);
+    - publishes the draft GitHub Release (as the `clio-release` App) as
+      latest, publishes a completion attestation (subject = record digest,
+      signer `release-complete.yml`), and dispatches the Pages workflow.
+    **Failure after registry writes** (a later name conflict or smoke
+    failure): the reconciler stops; the runbook's rollback yanks the version
+    on crates.io and PyPI, deprecates it on npm (never promoted from `next`),
+    leaves the GitHub Release a draft annotated as failed, and the next
+    release uses a new version.
+12. **Pages** (dispatched by step 11, and on a daily schedule as a safety
+    net) deploys in a concurrency group without cancellation; inside it,
     it resolves the **highest** release version with a verified completion
     attestation and deploys that version's docs and schemas, so an older run
     can never overwrite a newer site.
