@@ -171,3 +171,14 @@ type upstreamTimeoutPtr struct{ Route string }
 func (e *upstreamTimeoutPtr) EventName() string     { return "x." + e.Route }
 func (*upstreamTimeoutPtr) EventSeverity() Severity { return SeverityError }
 func (e *upstreamTimeoutPtr) EventAttrs() []Attr    { return []Attr{String("r", e.Route)} }
+
+func TestCyclicResourceIsRejectedNotCloned(t *testing.T) {
+	items := []AttrValue{IntValue(1)}
+	v := ArrayValue(items...)
+	v.array[0] = v // a cycle: the value contains itself
+	sink := &Sink{opts: SinkOptions{MaxQueuedBytes: 1 << 20, MaxRecordBytes: 1 << 16}, queue: make(chan queued, 4)}
+	log := sink.Logger(Resource{Service: "api", Attributes: []Attr{{Key: "c", Value: v}}})
+	if log.Info("x") {
+		t.Fatal("a cyclic resource must be rejected")
+	}
+}

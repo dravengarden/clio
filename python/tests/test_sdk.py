@@ -81,6 +81,12 @@ class Encoding(unittest.TestCase):
         self.assertEqual(Resource("api", {"service.name": 7}).encode(), '{"resource":{"attributes":{"service.name":"api"}}}')
         self.assertIsNone(Resource("").encode())
         self.assertEqual(encode_attributes({"r": range(3)}), '{"r":[0,1,2]}')
+        from clio_sdk.ingest import Logger
+        mv = memoryview(b"abc")
+        attrs = {"m": mv, "l": [1]}
+        log = Logger(None, Resource("api", attrs))  # type: ignore[arg-type]
+        attrs["l"].append(2)
+        self.assertEqual(log.scope("http")._definition, '{"resource":{"attributes":{"m":[97,98,99],"l":[1],"service.name":"api"}},"scope":{"name":"http"}}')
 
 
 @unittest.skipUnless(os.environ.get("CLIO_BIN"), "CLIO_BIN not set")

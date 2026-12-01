@@ -9,7 +9,6 @@ per minute.
 
 from __future__ import annotations
 
-import copy
 import dataclasses
 import json
 import subprocess
@@ -19,7 +18,6 @@ from collections import deque
 from dataclasses import asdict, dataclass
 from typing import Optional
 
-from collections.abc import Mapping
 
 from .records import Attributes, LogEvent, Resource, Severity, encode_record
 
@@ -273,6 +271,21 @@ class Sink:
         child.reader.join(self.close_timeout_s)
 
 
+def _with_scope(resource_part: Optional[str], scope: Optional[str]) -> Optional[str]:
+    """A definition from an encoded resource part and an optional scope."""
+    if resource_part is None:
+        return None
+    if not scope:
+        return resource_part
+    if not isinstance(scope, str):
+        return None
+    try:
+        scope.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return '%s,"scope":{"name":%s}}' % (resource_part[:-1], json.dumps(scope))
+
+
 class Logger:
     """Logs on behalf of one registered resource. Create it with
     ``sink.logger(Resource(...))``. Every call is non-blocking and returns
@@ -281,19 +294,22 @@ class Logger:
 
     def __init__(self, sink: Sink, resource: Resource) -> None:
         self._sink = sink
-        # Snapshot: later changes by the caller must not reach this logger or
-        # loggers derived from it with scope().
+        # The resource is validated and encoded once from the caller's values;
+        # scopes derive from the encoded form, so nothing caller-owned is kept.
         try:
-            attrs = copy.deepcopy(dict(resource.attributes)) if isinstance(resource.attributes, Mapping) else None
-            self._resource = dataclasses.replace(resource, attributes=attrs) if attrs is not None else None
-        except Exception:  # an uncopyable value makes the resource invalid
-            self._resource = None
-        self._definition = self._resource.encode() if self._resource is not None else None
+            part = dataclasses.replace(resource, scope=None).encode() if isinstance(resource, Resource) else None
+        except Exception:  # untyped input must not escape logger creation
+            part = None
+        self._resource_part: Optional[str] = part
+        self._definition = _with_scope(part, resource.scope if isinstance(resource, Resource) else None)
 
     def scope(self, name: str) -> "Logger":
         """A logger for the same resource with an instrumentation scope."""
-        base = self._resource if self._resource is not None else Resource("")
-        return Logger(self._sink, dataclasses.replace(base, scope=name))
+        child = Logger.__new__(Logger)
+        child._sink = self._sink
+        child._resource_part = self._resource_part
+        child._definition = _with_scope(self._resource_part, name)
+        return child
 
     def log(self, severity: Severity, body: str, attributes: Optional[Attributes] = None) -> bool:
         if not self._sink._accepting():

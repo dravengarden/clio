@@ -183,9 +183,16 @@ pub struct Logger {
 fn new_logger(handle: LogHandle, resource: Resource) -> Logger {
     let valid =
         !resource.service.is_empty() && resource.attributes.iter().all(|a| a.value.depth_ok());
+    // An invalid resource is never serialized (deep values could exhaust the
+    // stack); its logger drops every call.
+    let def = if valid {
+        resource.definition()
+    } else {
+        Definition::default()
+    };
     Logger {
         handle,
-        def: Arc::new(resource.definition()),
+        def: Arc::new(def),
         resource: Arc::new(resource),
         valid,
     }

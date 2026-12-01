@@ -14,8 +14,9 @@ import {
   type Resource,
   type Severity,
   encodeRecord,
-  encodeResource,
+  encodeResourcePart,
   isEventType,
+  withScope,
 } from "./index.ts";
 
 export const MIN_CLI_VERSION = "0.2.0";
@@ -273,27 +274,27 @@ export class Sink {
 export class Logger {
   readonly #def: string | undefined;
   readonly #port: SinkPort;
-  readonly #resource: Resource | undefined;
+  /** Encoded resource without scope; scopes derive from it, never from caller values. */
+  readonly #resourcePart: string | undefined;
 
   /** @internal Use `sink.logger(resource)`. */
-  constructor(port: SinkPort, resource: Resource) {
+  constructor(port: SinkPort, resource: Resource | { resourcePart: string | undefined; scope?: string }) {
     this.#port = port;
-    // Deep snapshot of a validated resource: later changes by the caller
-    // must not reach this logger or loggers derived from it with `scope`.
-    // An invalid container is kept invalid (never normalized away).
-    let snapshot: Resource | undefined;
-    try {
-      snapshot = typeof resource === "object" && resource !== null ? structuredClone(resource) : undefined;
-    } catch {
-      snapshot = undefined;
-    }
-    this.#resource = snapshot;
-    this.#def = snapshot ? encodeResource(snapshot) : undefined;
+    // The resource is validated and encoded once, from the caller's original
+    // values; nothing caller-owned is kept.
+    this.#resourcePart =
+      "resourcePart" in resource
+        ? resource.resourcePart
+        : typeof resource === "object" && resource !== null
+          ? encodeResourcePart(resource)
+          : undefined;
+    const scope = "resourcePart" in resource ? resource.scope : (resource as Resource).scope;
+    this.#def = this.#resourcePart === undefined ? undefined : withScope(this.#resourcePart, scope);
   }
 
   /** A logger for the same resource with an instrumentation scope. */
   scope(name: string): Logger {
-    return new Logger(this.#port, { ...(this.#resource ?? { service: "" }), scope: name });
+    return new Logger(this.#port, { resourcePart: this.#resourcePart, scope: name });
   }
 
   log(severity: Severity, body: string, attributes?: Attributes): boolean {

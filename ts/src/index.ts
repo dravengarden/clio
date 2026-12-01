@@ -330,7 +330,7 @@ export interface EventType<A extends Attributes> {
 const DECLARED_EVENTS = new WeakSet<object>();
 
 /** Whether `v` is a descriptor returned by `defineEvent` (not a copy). */
-export function isEventType(v: unknown): v is EventType<Attributes> {
+export function isEventType(v: unknown): boolean {
   return typeof v === "object" && v !== null && DECLARED_EVENTS.has(v);
 }
 
@@ -442,6 +442,23 @@ export function encodeAttributes(attrs: Attributes): string | undefined {
 }
 
 /** The stored definition body of a resource, or `undefined` if invalid. */
+/**
+ * The resource part of a definition (`{"resource":{...}}`, no scope), or
+ * `undefined` if invalid. Scoped loggers reuse it, so a registered resource
+ * is encoded once and never re-read from caller-owned values.
+ */
+export function encodeResourcePart(r: Resource): string | undefined {
+  const full = encodeResource({ service: r.service, attributes: r.attributes });
+  return full;
+}
+
+/** A definition from an encoded resource part and an optional scope. */
+export function withScope(resourcePart: string, scope: string | undefined): string | undefined {
+  if (scope === undefined || scope === "") return resourcePart;
+  if (typeof scope !== "string" || !wellFormed(scope)) return undefined;
+  return `${resourcePart.slice(0, -1)},"scope":{"name":${JSON.stringify(scope)}}}`;
+}
+
 export function encodeResource(r: Resource): string | undefined {
   if (typeof r.service !== "string" || r.service === "") return undefined;
   if (r.scope !== undefined && (typeof r.scope !== "string" || !wellFormed(r.scope))) return undefined;

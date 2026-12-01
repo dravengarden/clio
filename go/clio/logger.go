@@ -2,6 +2,7 @@ package clio
 
 import (
 	"encoding/json"
+	"reflect"
 	"strconv"
 	"time"
 	"unicode/utf8"
@@ -22,6 +23,13 @@ type Logger struct {
 func (s *Sink) Logger(r Resource) *Logger {
 	// Snapshot the attributes: later changes by the caller must not reach
 	// this logger or loggers derived from it with Scope.
+	// Validate before copying: validation is depth-bounded, so a cyclic or
+	// over-deep value is rejected instead of being cloned forever.
+	for _, a := range r.Attributes {
+		if !a.Value.valid() {
+			return &Logger{sink: s, resource: Resource{}, def: nil}
+		}
+	}
 	r.Attributes = cloneAttrs(r.Attributes)
 	return &Logger{sink: s, resource: r, def: newDefinition(r)}
 }
@@ -51,7 +59,7 @@ func (l *Logger) Log(sev Severity, body string, attrs ...Attr) bool {
 // Event logs a typed event; its name, severity, and attributes come from e.
 // A nil event or an empty name drops the record.
 func (l *Logger) Event(e LogEvent) (ok bool) {
-	if e == nil || !l.sink.admit() {
+	if e == nil || isNilValue(e) || !l.sink.admit() {
 		l.sink.dropped.Add(1)
 		return false
 	}
@@ -69,6 +77,17 @@ func (l *Logger) Event(e LogEvent) (ok bool) {
 		return false
 	}
 	return l.emit(e.EventSeverity(), "", e.EventAttrs(), name)
+}
+
+// isNilValue reports a typed nil (for example a nil *MyEvent) held in an
+// interface.
+func isNilValue(v any) bool {
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Interface, reflect.Func, reflect.Chan:
+		return rv.IsNil()
+	}
+	return false
 }
 
 // cloneAttrs copies attributes deeply (byte and array storage included), so
