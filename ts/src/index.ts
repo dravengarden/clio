@@ -64,7 +64,8 @@ export interface Verdict {
   created_at: string;
 }
 
-export interface RecordLine {
+/** A legacy (0.1) row, as read from legacy directories. */
+export interface LegacyRow {
   ts_ms: number;
   id?: string | null;
   level: Severity;
@@ -312,12 +313,22 @@ export interface Resource {
   readonly scope?: string;
 }
 
-/** A typed event: name, severity, and attribute shape fixed by its definition. */
+declare const eventBrand: unique symbol;
+const EVENT_BRAND: unique symbol = Symbol("clio.event");
+
+/**
+ * A typed event: name, severity, and attribute shape fixed by its
+ * declaration. Only `defineEvent` creates one (it is branded).
+ */
 export interface EventType<A extends Attributes> {
   readonly name: string;
   readonly severity: Severity;
-  /** Phantom field carrying the attribute type; never set at runtime. */
-  readonly __attributes?: A;
+  readonly [eventBrand]: A;
+}
+
+/** Whether `v` was created by `defineEvent`. */
+export function isEventType(v: unknown): v is EventType<Attributes> {
+  return typeof v === "object" && v !== null && (v as Record<symbol, unknown>)[EVENT_BRAND] === true;
 }
 
 /**
@@ -327,8 +338,13 @@ export interface EventType<A extends Attributes> {
  *     const UpstreamTimeout = defineEvent<{ "http.route": string; latency_ms: number }>(
  *       "http.upstream_timeout", "error");
  */
-export function defineEvent<A extends Attributes>(name: string, severity: Severity): EventType<A> {
-  return { name, severity };
+export function defineEvent<A extends Attributes = never>(name: string, severity: Severity): EventType<A> {
+  if (typeof name !== "string" || name === "" || !SEVERITIES.has(severity)) {
+    throw new Error("defineEvent needs a non-empty name and a known severity");
+  }
+  // The type parameter is required in practice: without it the payload type
+  // is `never`, so `logger.event` cannot be called.
+  return { name, severity, [EVENT_BRAND]: true } as unknown as EventType<A>;
 }
 
 const SEVERITY_NUMBERS: Record<Severity, number> = {
@@ -356,24 +372,41 @@ function base64(bytes: Uint8Array): string {
   return btoa(bin);
 }
 
-/** JSON of one attribute value per data model §3, or `undefined` if invalid. */
-export function encodeAttrValue(v: unknown): string | undefined {
+/** Deepest array nesting accepted (the same in every SDK). */
+export const MAX_ATTR_DEPTH = 8;
+const I64_MIN = -(2n ** 63n);
+const I64_MAX = 2n ** 63n - 1n;
+
+/** Well-formed text: no lone UTF-16 surrogates (they cannot be UTF-8). */
+function wellFormed(s: string): boolean {
+  return (s as unknown as { isWellFormed(): boolean }).isWellFormed();
+}
+
+/**
+ * JSON of one attribute value per data model §3, or `undefined` if invalid.
+ * Integers must fit in a signed 64-bit value; a `number` integer beyond the
+ * safe range is rejected (use `bigint` for exact large integers).
+ */
+export function encodeAttrValue(v: unknown, depth = 0): string | undefined {
   switch (typeof v) {
     case "string":
+      return wellFormed(v) ? JSON.stringify(v) : undefined;
     case "boolean":
       return JSON.stringify(v);
     case "bigint":
-      return v.toString();
+      return v >= I64_MIN && v <= I64_MAX ? v.toString() : undefined;
     case "number":
       if (Number.isNaN(v)) return '{"@t":"f64","v":"NaN"}';
       if (!Number.isFinite(v)) return `{"@t":"f64","v":"${v > 0 ? "Infinity" : "-Infinity"}"}`;
-      return Number.isInteger(v) ? String(v) : JSON.stringify(v);
+      if (Number.isInteger(v)) return Number.isSafeInteger(v) ? String(v) : undefined;
+      return JSON.stringify(v);
     case "object":
       if (v instanceof Uint8Array) return `{"@t":"bytes","v":"${base64(v)}"}`;
       if (Array.isArray(v)) {
+        if (depth >= MAX_ATTR_DEPTH) return undefined;
         const parts: string[] = [];
         for (const e of v) {
-          const enc = encodeAttrValue(e);
+          const enc = encodeAttrValue(e, depth + 1);
           if (enc === undefined) return undefined;
           parts.push(enc);
         }
@@ -385,12 +418,19 @@ export function encodeAttrValue(v: unknown): string | undefined {
   }
 }
 
-/** JSON object of attributes, or `undefined` if any value is invalid. */
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  if (typeof v !== "object" || v === null) return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+}
+
+/** JSON object of attributes, or `undefined` if the container or any value is invalid. */
 export function encodeAttributes(attrs: Attributes): string | undefined {
+  if (!isPlainObject(attrs)) return undefined;
   const parts: string[] = [];
   for (const [k, v] of Object.entries(attrs)) {
     const enc = encodeAttrValue(v);
-    if (enc === undefined) return undefined;
+    if (enc === undefined || !wellFormed(k)) return undefined;
     parts.push(`${JSON.stringify(k)}:${enc}`);
   }
   return `{${parts.join(",")}}`;
@@ -398,8 +438,12 @@ export function encodeAttributes(attrs: Attributes): string | undefined {
 
 /** The stored definition body of a resource, or `undefined` if invalid. */
 export function encodeResource(r: Resource): string | undefined {
-  const attrs = encodeAttributes({ "service.name": r.service, ...(r.attributes ?? {}) });
-  if (attrs === undefined || typeof r.service !== "string" || r.service === "") return undefined;
+  if (typeof r.service !== "string" || r.service === "") return undefined;
+  if (r.scope !== undefined && (typeof r.scope !== "string" || !wellFormed(r.scope))) return undefined;
+  if (r.attributes !== undefined && !isPlainObject(r.attributes)) return undefined;
+  // service.name always comes from `service`; an attribute cannot change it.
+  const attrs = encodeAttributes({ ...(r.attributes ?? {}), "service.name": r.service });
+  if (attrs === undefined) return undefined;
   const scope = r.scope ? `,"scope":{"name":${JSON.stringify(r.scope)}}` : "";
   return `{"resource":{"attributes":${attrs}}${scope}}`;
 }
@@ -411,6 +455,10 @@ export function encodeRecord(
   attrs: Attributes | undefined,
   eventName?: string,
 ): string | undefined {
+  if (!SEVERITIES.has(severity)) return undefined;
+  if (body !== undefined && (typeof body !== "string" || !wellFormed(body))) return undefined;
+  if (eventName !== undefined && (typeof eventName !== "string" || eventName === "")) return undefined;
+  if (attrs !== undefined && !isPlainObject(attrs)) return undefined;
   const now = nowUnixNano().toString();
   let line = `{"time_unix_nano":${now},"received_unix_nano":${now},"severity_number":${severityNumber(severity)}`;
   if (body !== undefined && body !== "") line += `,"body":${JSON.stringify(body)}`;

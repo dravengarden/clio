@@ -130,3 +130,26 @@ func TestConcurrentLogAndCloseNeverPanics(t *testing.T) {
 		t.Fatal("nothing enqueued")
 	}
 }
+
+func TestInvalidInputIsRejected(t *testing.T) {
+	nested := IntValue(1)
+	for i := 0; i < MaxAttrDepth+1; i++ {
+		nested = ArrayValue(nested)
+	}
+	if _, ok := appendAttrs(nil, []Attr{{Key: "deep", Value: nested}}); ok {
+		t.Fatal("over-deep arrays must be rejected")
+	}
+	if _, ok := appendAttrs(nil, []Attr{String("bad", "\xff")}); ok {
+		t.Fatal("invalid UTF-8 must be rejected")
+	}
+	body, ok := Resource{Service: "api", Attributes: []Attr{Int("service.name", 7)}}.definitionJSON()
+	if !ok || string(body) != `{"resource":{"attributes":{"service.name":"api"}}}` {
+		t.Fatalf("service.name must come from Service: %s", body)
+	}
+	if _, ok := (Resource{}).definitionJSON(); ok {
+		t.Fatal("an empty service must be rejected")
+	}
+	if knownSeverity("warn") {
+		t.Fatal("unknown severities must be rejected")
+	}
+}

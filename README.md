@@ -132,7 +132,7 @@ clio stats     --dir DIR
 clio maintain  --dir DIR [--retain 72h] [--rotate 1h] [--segment-bytes N] [--max-bytes N] [--force-rotate]
 clio ingest    --stream DIR [--format ndjson|otlp-json] [FILE...]
 clio emit      [--dir DIR] [--http-url URL | --unix-socket PATH] [--file EVENT.json] [--msg TEXT]
-clio validate  --kind event|verdict|record|sources [--file FILE]
+clio validate  --kind event|verdict|legacy-row|sources [--file FILE]
 ```
 
 Every command accepts `--help`. The filter language, flags, coverage, and exit

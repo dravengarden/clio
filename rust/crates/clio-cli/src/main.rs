@@ -37,7 +37,8 @@ enum ModeArg {
 enum ValidateKind {
     Event,
     Verdict,
-    Row,
+    /// A legacy (0.1) row.
+    LegacyRow,
     Sources,
 }
 
@@ -706,7 +707,7 @@ fn main() -> Result<()> {
             match kind {
                 ValidateKind::Event => serde_json::from_str::<Event>(&raw)?.validate()?,
                 ValidateKind::Verdict => serde_json::from_str::<Verdict>(&raw)?.validate()?,
-                ValidateKind::Row => serde_json::from_str::<Row>(&raw)?.validate()?,
+                ValidateKind::LegacyRow => serde_json::from_str::<Row>(&raw)?.validate()?,
                 ValidateKind::Sources => {
                     let _ = serde_json::from_str::<SourcesConfig>(&raw)?.build_chain()?;
                 }

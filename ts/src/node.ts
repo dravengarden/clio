@@ -15,6 +15,7 @@ import {
   type Severity,
   encodeRecord,
   encodeResource,
+  isEventType,
 } from "./index.ts";
 
 export const MIN_CLI_VERSION = "0.2.0";
@@ -117,15 +118,17 @@ export class Sink {
     return new Logger(this, resource);
   }
 
-  /** @internal Queue one encoded record line; `false` when dropped. */
+  /** @internal Queue one encoded record line; `false` when dropped. Not part of the API. */
   enqueue(def: string | undefined, line: string | undefined): boolean {
     if (def === undefined || line === undefined) return this.drop(1);
     if (this.closed || this.queuedBytes >= this.opts.maxQueuedBytes) return this.drop(1);
-    if (line.length > this.opts.maxRecordBytes || this.queuedBytes + line.length > this.opts.maxQueuedBytes) {
+    // Limits are in UTF-8 bytes, as the receiver counts them.
+    const size = Buffer.byteLength(line);
+    if (size > this.opts.maxRecordBytes || this.queuedBytes + size > this.opts.maxQueuedBytes) {
       return this.drop(1);
     }
     this.queue.push({ def, line });
-    this.queuedBytes += line.length;
+    this.queuedBytes += size;
     this.counts.enqueued++;
     // Never do subprocess I/O inside a log call: send on the next tick.
     if (this.queue.length >= this.opts.maxBatchLines && !this.flushScheduled) {
@@ -263,10 +266,16 @@ export class Logger {
   private readonly sink: Sink;
   private readonly resource: Resource;
 
+  /** @internal Use `sink.logger(resource)`. */
   constructor(sink: Sink, resource: Resource) {
     this.sink = sink;
-    this.resource = resource;
-    this.def = encodeResource(resource);
+    // Snapshot: later changes by the caller must not reach this logger or
+    // loggers derived from it with `scope`.
+    this.resource = Object.freeze({
+      ...resource,
+      attributes: resource.attributes ? Object.freeze({ ...resource.attributes }) : undefined,
+    });
+    this.def = encodeResource(this.resource);
   }
 
   /** A logger for the same resource with an instrumentation scope. */
@@ -299,7 +308,7 @@ export class Logger {
 
   /** Log a typed event declared with `defineEvent`. */
   event<A extends Attributes>(type: EventType<A>, attributes: A): boolean {
-    if (!this.sink.accepting()) return this.sink.enqueue(undefined, undefined);
+    if (!this.sink.accepting() || !isEventType(type)) return this.sink.enqueue(undefined, undefined);
     return this.sink.enqueue(this.def, encodeRecord(type.severity, undefined, attributes, type.name));
   }
 }

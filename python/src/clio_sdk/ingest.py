@@ -18,7 +18,9 @@ from collections import deque
 from dataclasses import asdict, dataclass
 from typing import Optional
 
-from .records import Attributes, LogEvent, Resource, encode_record
+from collections.abc import Mapping
+
+from .records import Attributes, LogEvent, Resource, Severity, encode_record
 
 MIN_CLI_VERSION = "0.2.0"
 
@@ -278,14 +280,17 @@ class Logger:
 
     def __init__(self, sink: Sink, resource: Resource) -> None:
         self._sink = sink
-        self._resource = resource
-        self._definition = resource.encode()
+        # Snapshot: later changes by the caller must not reach this logger or
+        # loggers derived from it with scope().
+        attrs = dict(resource.attributes) if isinstance(resource.attributes, Mapping) else resource.attributes
+        self._resource = dataclasses.replace(resource, attributes=attrs)
+        self._definition = self._resource.encode()
 
     def scope(self, name: str) -> "Logger":
         """A logger for the same resource with an instrumentation scope."""
         return Logger(self._sink, dataclasses.replace(self._resource, scope=name))
 
-    def log(self, severity: str, body: str, attributes: Optional[Attributes] = None) -> bool:
+    def log(self, severity: Severity, body: str, attributes: Optional[Attributes] = None) -> bool:
         if not self._sink._accepting():
             return self._sink._drop(1)
         return self._sink._enqueue(self._definition, encode_record(severity, body, attributes))
@@ -310,7 +315,11 @@ class Logger:
 
     def event(self, event: LogEvent) -> bool:
         """Log a typed event (a ``LogEvent`` dataclass)."""
-        if not self._sink._accepting():
+        if not self._sink._accepting() or not isinstance(event, LogEvent):
             return self._sink._drop(1)
-        line = encode_record(type(event).severity, None, event.attributes(), type(event).name)
+        cls = type(event)
+        try:
+            line = encode_record(getattr(cls, "severity", ""), None, event.attributes(), getattr(cls, "name", ""))
+        except Exception:  # a broken attributes() must not escape a log call
+            return self._sink._drop(1)
         return self._sink._enqueue(self._definition, line)

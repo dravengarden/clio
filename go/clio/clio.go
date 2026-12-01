@@ -113,17 +113,6 @@ type Verdict struct {
 	CreatedAt           string   `json:"created_at"`
 }
 
-type Record struct {
-	TsMs    uint64         `json:"ts_ms"`
-	ID      *string        `json:"id,omitempty"`
-	Level   Severity       `json:"level"`
-	Service string         `json:"service"`
-	Code    *string        `json:"code,omitempty"`
-	TraceID *string        `json:"trace_id,omitempty"`
-	Msg     string         `json:"msg"`
-	Fields  map[string]any `json:"fields,omitempty"`
-}
-
 func validURL(u string) bool {
 	return (strings.HasPrefix(u, "https://") || strings.HasPrefix(u, "http://")) && len(u) <= 1024
 }
@@ -332,12 +321,6 @@ func (b *EpisodeBudget) Admit(episodeKey string, nowMs uint64) BudgetDecision {
 	b.writes++
 	b.seen[episodeKey] = nowMs
 	return BudgetAllow
-}
-
-// LocalSink is the extensible write-side port for local log storage.
-type LocalSink interface {
-	WriteRecord(rec Record) error
-	Flush() error
 }
 
 // EventTransport is the extensible outbound delivery port for event envelopes.

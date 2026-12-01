@@ -38,6 +38,11 @@ shares one version.
   typed event. There is no global logger. Rust embeds the store; Go, Node,
   and Python use a best-effort `Sink` that feeds a `clio ingest` child
   process.
+  The same input rules everywhere: attribute values are strings, signed
+  64-bit integers, floats, booleans, bytes, or arrays nested at most 8 deep;
+  text must be valid Unicode; `service.name` always comes from the
+  resource's service; severities and event names are checked. Anything else
+  drops the call and counts it instead of writing a loose record.
 - **No version suffixes.** Clio is pre-1.0, so names carry no versions: the
   stored format is `record`, query rows are `Row`, and the 0.1 layout and rows
   are called legacy.

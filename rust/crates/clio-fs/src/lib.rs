@@ -19,7 +19,7 @@ pub use metrics::{
     MetricsQuery, MetricsReport, SeriesSummary, emit_metrics, read_metrics,
 };
 pub use store::LogFsStore;
-pub use writer::{AsyncLogWriter, LogHandle, Logger, WriterOptions, WriterStats};
+pub use writer::{AsyncLogWriter, Logger, WriterOptions, WriterStats};
 
 use clio_core::{LineDecoder, QuerySpec, Row, Severity, SinkHealth};
 use serde::{Deserialize, Serialize};

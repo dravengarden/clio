@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strconv"
 	"time"
+	"unicode/utf8"
 )
 
 // Logger logs on behalf of one registered Resource. Create it with
@@ -19,6 +20,9 @@ type Logger struct {
 // Logger registers a resource once and returns a logger for it. A resource
 // with an invalid attribute value yields a logger whose records are dropped.
 func (s *Sink) Logger(r Resource) *Logger {
+	// Snapshot the attributes: later changes by the caller must not reach
+	// this logger or loggers derived from it with Scope.
+	r.Attributes = append([]Attr(nil), r.Attributes...)
 	return &Logger{sink: s, resource: r, def: newDefinition(r)}
 }
 
@@ -39,18 +43,36 @@ func (l *Logger) Fatal(body string, attrs ...Attr) bool {
 	return l.Log(SeverityCritical, body, attrs...)
 }
 
-// Log logs with an explicit severity.
+// Log logs with an explicit severity; an unknown severity drops the record.
 func (l *Logger) Log(sev Severity, body string, attrs ...Attr) bool {
 	return l.emit(sev, body, attrs, "")
 }
 
 // Event logs a typed event; its name, severity, and attributes come from e.
+// A nil event or an empty name drops the record.
 func (l *Logger) Event(e LogEvent) bool {
-	return l.emit(e.EventSeverity(), "", e.EventAttrs(), e.EventName())
+	if e == nil || !l.sink.admit() {
+		l.sink.dropped.Add(1)
+		return false
+	}
+	name := e.EventName()
+	if name == "" {
+		l.sink.dropped.Add(1)
+		return false
+	}
+	return l.emit(e.EventSeverity(), "", e.EventAttrs(), name)
+}
+
+func knownSeverity(s Severity) bool {
+	switch s {
+	case SeverityTrace, SeverityDebug, SeverityInfo, SeverityWarning, SeverityError, SeverityCritical:
+		return true
+	}
+	return false
 }
 
 func (l *Logger) emit(sev Severity, body string, attrs []Attr, event string) bool {
-	if l.def == nil || !l.sink.admit() {
+	if l.def == nil || !knownSeverity(sev) || !utf8.ValidString(body) || !l.sink.admit() {
 		l.sink.dropped.Add(1)
 		return false
 	}

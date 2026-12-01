@@ -10,7 +10,12 @@ use serde::{Serialize, Serializer};
 use serde_json::{Map, Value as Json};
 use std::borrow::Cow;
 
-/// An attribute value.
+/// Deepest array nesting accepted in an attribute value (the same limit in
+/// every SDK).
+pub const MAX_ATTR_DEPTH: usize = 8;
+
+/// An attribute value. Integers are signed 64-bit; wider unsigned values have
+/// no implicit conversion, so out-of-range values cannot be clamped silently.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AttrValue {
     Str(Cow<'static, str>),
@@ -51,23 +56,6 @@ impl From<u16> for AttrValue {
         Self::Int(i64::from(v))
     }
 }
-impl From<u8> for AttrValue {
-    fn from(v: u8) -> Self {
-        Self::Int(i64::from(v))
-    }
-}
-/// Values above `i64::MAX` saturate.
-impl From<u64> for AttrValue {
-    fn from(v: u64) -> Self {
-        Self::Int(i64::try_from(v).unwrap_or(i64::MAX))
-    }
-}
-/// Values above `i64::MAX` saturate.
-impl From<usize> for AttrValue {
-    fn from(v: usize) -> Self {
-        Self::Int(i64::try_from(v).unwrap_or(i64::MAX))
-    }
-}
 impl From<f64> for AttrValue {
     fn from(v: f64) -> Self {
         Self::Float(v)
@@ -86,6 +74,22 @@ impl From<bool> for AttrValue {
 impl<T: Into<AttrValue>> From<Vec<T>> for AttrValue {
     fn from(v: Vec<T>) -> Self {
         Self::Array(v.into_iter().map(Into::into).collect())
+    }
+}
+
+impl AttrValue {
+    /// Whether array nesting stays within [`MAX_ATTR_DEPTH`].
+    #[must_use]
+    pub fn depth_ok(&self) -> bool {
+        fn depth(v: &AttrValue, d: usize) -> bool {
+            match v {
+                AttrValue::Array(items) => {
+                    d < MAX_ATTR_DEPTH && items.iter().all(|i| depth(i, d + 1))
+                }
+                _ => true,
+            }
+        }
+        depth(self, 0)
     }
 }
 

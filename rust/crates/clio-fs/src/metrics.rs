@@ -631,7 +631,8 @@ fn kind_of(v: &PointValue) -> &'static str {
 
 /// An interval file that belongs where it was found and is internally valid.
 fn valid_interval(file: &IntervalFile, job: &JobRecord, k: u64) -> bool {
-    file.schema == SCHEMA
+    // Files written before the rename say `clio-metric-interval-v1`.
+    (file.schema == SCHEMA || file.schema == "clio-metric-interval-v1")
         && file.k == k
         && file.emitter == job.emitter
         && file.job_hash == job.job_hash

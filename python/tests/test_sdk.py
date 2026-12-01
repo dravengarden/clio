@@ -70,6 +70,15 @@ class Encoding(unittest.TestCase):
         )
         self.assertIsNone(encode_attributes({"bad": None}))
         self.assertIsNone(encode_attributes({"bad": {"nested": 1}}))
+        deep: object = 1
+        for _ in range(9):
+            deep = [deep]
+        self.assertIsNone(encode_attributes({"deep": deep}))
+        self.assertIsNone(encode_attributes({"big": 2**63}))
+        self.assertIsNone(encode_attributes({"s": "\ud800"}))
+        self.assertIsNone(encode_attributes(["not", "a", "mapping"]))  # type: ignore[arg-type]
+        self.assertEqual(Resource("api", {"service.name": 7}).encode(), '{"resource":{"attributes":{"service.name":"api"}}}')
+        self.assertIsNone(Resource("").encode())
 
 
 @unittest.skipUnless(os.environ.get("CLIO_BIN"), "CLIO_BIN not set")

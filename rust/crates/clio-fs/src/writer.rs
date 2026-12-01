@@ -7,10 +7,9 @@
 
 use crate::store::{DefRef, Pending, StreamCore, compress, pending_raw, retain};
 use crate::{FsError, Policy, now_epoch_ms};
-use clio_core::{
-    Attr, AttrMap, Definition, LegacyRowView, LogEvent, LogRecord, Resource, Row, Severity,
-    severity_number,
-};
+use clio_core::{Attr, AttrMap, Definition, LogEvent, Resource, Severity, severity_number};
+#[cfg(test)]
+use clio_core::{LegacyRowView, Row};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -53,6 +52,9 @@ pub struct WriterStats {
     pub dropped_too_large: AtomicU64,
     pub dropped_closed: AtomicU64,
     pub dropped_write_error: AtomicU64,
+    /// Calls rejected for invalid input (empty service or event name, arrays
+    /// nested deeper than [`clio_core::MAX_ATTR_DEPTH`]).
+    pub dropped_invalid: AtomicU64,
     pub queued_bytes: AtomicU64,
     closed: AtomicBool,
 }
@@ -63,9 +65,9 @@ enum Msg {
     Shutdown,
 }
 
-/// Cheap, cloneable handle used by application threads.
+/// Internal queue handle; applications log through [`Logger`].
 #[derive(Clone)]
-pub struct LogHandle {
+pub(crate) struct LogHandle {
     tx: SyncSender<Msg>,
     stats: Arc<WriterStats>,
     max_queued_bytes: u64,
@@ -76,7 +78,8 @@ impl LogHandle {
     /// Enqueue a legacy (0.1) row, stored as a record with a service-only
     /// definition. Prefer [`Logger`] for new code.
     #[must_use = "a `false` result means the record was dropped"]
-    pub fn write_legacy_row(&self, row: &Row) -> bool {
+    #[cfg(test)]
+    pub(crate) fn write_legacy_row(&self, row: &Row) -> bool {
         // Check admission before converting, so dropped records cost no copy.
         if !self.admit() {
             return false;
@@ -86,25 +89,6 @@ impl LogHandle {
             received_unix_nano: now_epoch_ms().saturating_mul(1_000_000),
         };
         self.enqueue(DefRef::Service(row.service.clone()), &view)
-    }
-
-    /// Enqueue a record with its resource/scope definition (share one `Arc`
-    /// per resource; `res` is assigned by the writer). Never blocks and never
-    /// performs I/O; returns `false` if the record was dropped (queue full,
-    /// record too large, writer closed). Prefer [`Logger`].
-    #[must_use = "a `false` result means the record was dropped"]
-    pub fn write(&self, record: &LogRecord, def: Option<&Arc<Definition>>) -> bool {
-        if !self.admit() {
-            return false;
-        }
-        let def = def.map_or(DefRef::None, |d| DefRef::Def(Arc::clone(d)));
-        if record.res.is_some() {
-            // `res` is file-local and assigned by the writer; never persist the caller's.
-            let mut record = record.clone();
-            record.res = None;
-            return self.enqueue(def, &record);
-        }
-        self.enqueue(def, record)
     }
 
     /// Cheap rejection when closed or already full.
@@ -159,7 +143,7 @@ impl LogHandle {
     }
 
     #[must_use]
-    pub fn stats(&self) -> &WriterStats {
+    pub(crate) fn stats(&self) -> &WriterStats {
         &self.stats
     }
 }
@@ -363,8 +347,9 @@ impl AsyncLogWriter {
         })
     }
 
+    #[cfg(test)]
     #[must_use]
-    pub fn handle(&self) -> LogHandle {
+    pub(crate) fn handle(&self) -> LogHandle {
         self.handle.clone()
     }
 

@@ -106,7 +106,7 @@ if err != nil {
 defer sink.Close(context.Background())
 log := sink.Logger(clio.Resource{Service: "api", Attributes: []clio.Attr{clio.String("host.name", "node-1")}})
 log.Error("upstream timeout", clio.String("http.route", "/v1"), clio.Int("latency_ms", 120))
-log.Event(UpstreamTimeout{Route: "/v1", LatencyMs: 900}) <span class="c">// implements clio.LogEvent</span></code></pre>
+<span class="c">// typed events implement clio.LogEvent and are logged with log.Event(e)</span></code></pre>
             </div>
             <div class="code-card" role="tabpanel" id="panel-ts" aria-labelledby="tab-ts" hidden>
               <div class="code-card-head"><span>npm install @dravengarden/clio-core</span><button class="copy-button" type="button" data-copy="#code-ts">Copy</button></div>
@@ -127,7 +127,7 @@ await sink.close();</code></pre>
 with Sink("/var/lib/myapp/logs") as sink:
     log = sink.logger(Resource("api", {"host.name": "node-1"}))
     log.error("upstream timeout", {"http.route": "/v1", "latency_ms": 120})
-    log.event(UpstreamTimeout(route="/v1", latency_ms=900))  <span class="c"># a LogEvent dataclass</span></code></pre>
+    <span class="c"># typed events are LogEvent dataclasses, logged with log.event(e)</span></code></pre>
             </div>
           </div>
         </div>

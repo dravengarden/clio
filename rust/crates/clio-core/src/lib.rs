@@ -9,7 +9,7 @@ mod filter;
 mod metrics;
 mod record;
 
-pub use attr::{Attr, AttrMap, AttrValue, LogEvent, Resource};
+pub use attr::{Attr, AttrMap, AttrValue, LogEvent, MAX_ATTR_DEPTH, Resource};
 pub use filter::{Filter, FilterError};
 pub use metrics::{Buckets, DataPoint, ExpHistogram, Number, PointValue};
 pub use record::{

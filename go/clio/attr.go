@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"math"
 	"strconv"
+	"unicode/utf8"
 )
 
 // valueKind tags an AttrValue.
@@ -47,17 +48,30 @@ func boolInt(b bool) int64 {
 	return 0
 }
 
+// MaxAttrDepth is the deepest array nesting accepted (the same in every SDK).
+const MaxAttrDepth = 8
+
 // valid reports whether the value (and every array element) was built with
-// a constructor.
-func (v AttrValue) valid() bool {
-	if v.kind == kindArray {
+// a constructor, holds valid UTF-8 text, and nests at most MaxAttrDepth deep.
+func (v AttrValue) valid() bool { return v.validAt(0) }
+
+func (v AttrValue) validAt(depth int) bool {
+	switch v.kind {
+	case 0:
+		return false
+	case kindString:
+		return utf8.ValidString(v.str)
+	case kindArray:
+		if depth >= MaxAttrDepth {
+			return false
+		}
 		for _, e := range v.array {
-			if !e.valid() {
+			if !e.validAt(depth + 1) {
 				return false
 			}
 		}
 	}
-	return v.kind != 0
+	return true
 }
 
 // appendJSON writes the value per data model §3: natural JSON, with
@@ -125,7 +139,7 @@ func appendAttrs(b []byte, attrs []Attr) ([]byte, bool) {
 	b = append(b, '{')
 	first := true
 	for i, a := range attrs {
-		if !a.Value.valid() {
+		if !a.Value.valid() || !utf8.ValidString(a.Key) {
 			return b, false
 		}
 		replaced := false
@@ -161,7 +175,12 @@ type Resource struct {
 
 // definitionJSON is the stored resource/scope definition body.
 func (r Resource) definitionJSON() ([]byte, bool) {
-	attrs := append([]Attr{String("service.name", r.Service)}, r.Attributes...)
+	if r.Service == "" || !utf8.ValidString(r.Service) || !utf8.ValidString(r.Scope) {
+		return nil, false
+	}
+	// service.name always comes from Service (it is written last, and later
+	// keys win), so an attribute can never change the service identity.
+	attrs := append(append([]Attr{}, r.Attributes...), String("service.name", r.Service))
 	b := []byte(`{"resource":{"attributes":`)
 	b, ok := appendAttrs(b, attrs)
 	if !ok {

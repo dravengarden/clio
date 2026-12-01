@@ -7,11 +7,17 @@ import dataclasses
 import json
 import math
 import time
-from collections.abc import Mapping, Sequence
-from typing import ClassVar, Optional, Union
+from collections.abc import Mapping
+from typing import ClassVar, Literal, Optional, Union
 
 #: A typed attribute value. ``None``, dicts, and other objects are rejected.
-AttrValue = Union[str, int, float, bool, bytes, Sequence["AttrValue"]]
+#: Integers must fit in a signed 64-bit value.
+AttrValue = Union[str, int, float, bool, bytes, list["AttrValue"], tuple["AttrValue", ...]]
+#: A Clio severity.
+Severity = Literal["trace", "debug", "info", "warning", "error", "critical"]
+#: Deepest array nesting accepted (the same in every SDK).
+MAX_ATTR_DEPTH = 8
+_I64_MIN, _I64_MAX = -(2**63), 2**63 - 1
 #: Attributes of one record or resource.
 Attributes = Mapping[str, AttrValue]
 
@@ -24,12 +30,20 @@ def severity_number(severity: str) -> int:
     return _SEVERITY_NUMBERS[severity]
 
 
-def encode_value(v: object) -> Optional[str]:
+def _well_formed(s: str) -> bool:
+    try:
+        s.encode("utf-8")
+    except UnicodeEncodeError:  # lone surrogates cannot be UTF-8
+        return False
+    return True
+
+
+def encode_value(v: object, depth: int = 0) -> Optional[str]:
     """JSON of one attribute value per data model §3, or None if invalid."""
     if isinstance(v, bool):
         return "true" if v else "false"
     if isinstance(v, int):
-        return str(v)
+        return str(v) if _I64_MIN <= v <= _I64_MAX else None
     if isinstance(v, float):
         if math.isnan(v):
             return '{"@t":"f64","v":"NaN"}'
@@ -37,11 +51,13 @@ def encode_value(v: object) -> Optional[str]:
             return '{"@t":"f64","v":"%s"}' % ("Infinity" if v > 0 else "-Infinity")
         return json.dumps(v)
     if isinstance(v, str):
-        return json.dumps(v)
+        return json.dumps(v) if _well_formed(v) else None
     if isinstance(v, (bytes, bytearray)):
         return '{"@t":"bytes","v":"%s"}' % base64.b64encode(bytes(v)).decode()
     if isinstance(v, (list, tuple)):
-        parts = [encode_value(e) for e in v]
+        if depth >= MAX_ATTR_DEPTH:
+            return None
+        parts = [encode_value(e, depth + 1) for e in v]
         if any(p is None for p in parts):
             return None
         return "[" + ",".join(parts) + "]"  # type: ignore[arg-type]
@@ -49,11 +65,13 @@ def encode_value(v: object) -> Optional[str]:
 
 
 def encode_attributes(attrs: Attributes) -> Optional[str]:
-    """JSON object of attributes, or None if any key or value is invalid."""
+    """JSON object of attributes, or None if the container, a key, or a value is invalid."""
+    if not isinstance(attrs, Mapping):
+        return None
     parts = []
     for k, v in attrs.items():
         enc = encode_value(v)
-        if enc is None or not isinstance(k, str):
+        if enc is None or not isinstance(k, str) or not _well_formed(k):
             return None
         parts.append(json.dumps(k) + ":" + enc)
     return "{" + ",".join(parts) + "}"
@@ -71,9 +89,14 @@ class Resource:
 
     def encode(self) -> Optional[str]:
         """The stored definition body, or None if invalid."""
-        if not isinstance(self.service, str) or not self.service:
+        if not isinstance(self.service, str) or not self.service or not _well_formed(self.service):
             return None
-        attrs = encode_attributes({"service.name": self.service, **dict(self.attributes)})
+        if not isinstance(self.attributes, Mapping):
+            return None
+        if self.scope is not None and (not isinstance(self.scope, str) or not _well_formed(self.scope)):
+            return None
+        # service.name always comes from `service`; an attribute cannot change it.
+        attrs = encode_attributes({**dict(self.attributes), "service.name": self.service})
         if attrs is None:
             return None
         scope = ',"scope":{"name":%s}' % json.dumps(self.scope) if self.scope else ""
@@ -97,7 +120,7 @@ class LogEvent:
     """
 
     name: ClassVar[str]
-    severity: ClassVar[str]
+    severity: ClassVar[Severity]
 
     def attributes(self) -> Attributes:
         return {f.name: getattr(self, f.name) for f in dataclasses.fields(self)}  # type: ignore[arg-type]
@@ -107,7 +130,13 @@ def encode_record(
     severity: str, body: Optional[str], attrs: Optional[Attributes], event_name: Optional[str] = None
 ) -> Optional[str]:
     """One record line (without ``res``), or None if invalid."""
-    if severity not in _SEVERITY_NUMBERS or (body is not None and not isinstance(body, str)):
+    if severity not in _SEVERITY_NUMBERS:
+        return None
+    if body is not None and (not isinstance(body, str) or not _well_formed(body)):
+        return None
+    if event_name is not None and (not isinstance(event_name, str) or not event_name):
+        return None
+    if attrs is not None and not isinstance(attrs, Mapping):
         return None
     now = time.time_ns()
     line = '{"time_unix_nano":%d,"received_unix_nano":%d,"severity_number":%d' % (

@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { defineEvent, encodeAttributes } from "../src/index.ts";
+import { defineEvent, encodeAttributes, encodeResource } from "../src/index.ts";
 import { Sink, versionLess } from "../src/node.ts";
 
 const UpstreamTimeout = defineEvent<{ "http.route": string; latency_ms: number }>("http.upstream_timeout", "error");
@@ -43,4 +43,20 @@ test("logger round trip through the clio CLI", { skip: !process.env.CLIO_BIN }, 
   assert.equal(out.records.length, 12);
   assert.equal(out.records[10].code, "http.upstream_timeout");
   assert.equal(out.records[11].fields["scope.name"], "http");
+});
+
+test("invalid input is rejected, not loosely serialized", () => {
+  let deep: unknown = 1;
+  for (let i = 0; i < 9; i++) deep = [deep];
+  assert.equal(encodeAttributes({ deep: deep as number }), undefined);
+  assert.equal(encodeAttributes({ big: 2 ** 60 }), undefined);
+  assert.equal(encodeAttributes({ big: 2n ** 63n }), undefined);
+  assert.equal(encodeAttributes({ s: "\ud800" }), undefined);
+  assert.equal(encodeAttributes(new Date() as unknown as Record<string, number>), undefined);
+  assert.equal(
+    encodeResource({ service: "api", attributes: { "service.name": 7 } }),
+    '{"resource":{"attributes":{"service.name":"api"}}}',
+  );
+  assert.equal(encodeResource({ service: "" }), undefined);
+  assert.throws(() => defineEvent("", "error"));
 });

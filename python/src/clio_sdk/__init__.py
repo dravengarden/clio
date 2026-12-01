@@ -8,7 +8,7 @@ from .contracts import (
     validate_verdict,
 )
 from .ingest import Logger, Sink, SinkStats
-from .records import Attributes, AttrValue, LogEvent, Resource, severity_number
+from .records import MAX_ATTR_DEPTH, Attributes, AttrValue, LogEvent, Resource, Severity, severity_number
 from .redact import redact_str, sanitize_event, strip_url_userinfo
 from .transport import HttpTransport, TransportError, UnixSocketTransport
 
@@ -22,7 +22,9 @@ __all__ = [
     "AttrValue",
     "LogEvent",
     "Logger",
+    "MAX_ATTR_DEPTH",
     "Resource",
+    "Severity",
     "Sink",
     "SinkStats",
     "TransportError",
