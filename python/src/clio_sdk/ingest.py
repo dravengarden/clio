@@ -9,6 +9,7 @@ per minute.
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import json
 import subprocess
@@ -282,18 +283,26 @@ class Logger:
         self._sink = sink
         # Snapshot: later changes by the caller must not reach this logger or
         # loggers derived from it with scope().
-        attrs = dict(resource.attributes) if isinstance(resource.attributes, Mapping) else resource.attributes
-        self._resource = dataclasses.replace(resource, attributes=attrs)
-        self._definition = self._resource.encode()
+        try:
+            attrs = copy.deepcopy(dict(resource.attributes)) if isinstance(resource.attributes, Mapping) else None
+            self._resource = dataclasses.replace(resource, attributes=attrs) if attrs is not None else None
+        except Exception:  # an uncopyable value makes the resource invalid
+            self._resource = None
+        self._definition = self._resource.encode() if self._resource is not None else None
 
     def scope(self, name: str) -> "Logger":
         """A logger for the same resource with an instrumentation scope."""
-        return Logger(self._sink, dataclasses.replace(self._resource, scope=name))
+        base = self._resource if self._resource is not None else Resource("")
+        return Logger(self._sink, dataclasses.replace(base, scope=name))
 
     def log(self, severity: Severity, body: str, attributes: Optional[Attributes] = None) -> bool:
         if not self._sink._accepting():
             return self._sink._drop(1)
-        return self._sink._enqueue(self._definition, encode_record(severity, body, attributes))
+        try:
+            line = encode_record(severity, body, attributes)
+        except Exception:  # untyped input must not escape a log call
+            return self._sink._drop(1)
+        return self._sink._enqueue(self._definition, line)
 
     def trace(self, body: str, attributes: Optional[Attributes] = None) -> bool:
         return self.log("trace", body, attributes)
@@ -318,8 +327,11 @@ class Logger:
         if not self._sink._accepting() or not isinstance(event, LogEvent):
             return self._sink._drop(1)
         cls = type(event)
+        name = getattr(cls, "name", None)
+        if not isinstance(name, str) or not name:
+            return self._sink._drop(1)
         try:
-            line = encode_record(getattr(cls, "severity", ""), None, event.attributes(), getattr(cls, "name", ""))
+            line = encode_record(getattr(cls, "severity", ""), None, event.attributes(), name)
         except Exception:  # a broken attributes() must not escape a log call
             return self._sink._drop(1)
         return self._sink._enqueue(self._definition, line)

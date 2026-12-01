@@ -176,6 +176,19 @@ pub struct Logger {
     handle: LogHandle,
     resource: Arc<Resource>,
     def: Arc<Definition>,
+    /// Non-empty service and resource values within the nesting depth.
+    valid: bool,
+}
+
+fn new_logger(handle: LogHandle, resource: Resource) -> Logger {
+    let valid =
+        !resource.service.is_empty() && resource.attributes.iter().all(|a| a.value.depth_ok());
+    Logger {
+        handle,
+        def: Arc::new(resource.definition()),
+        resource: Arc::new(resource),
+        valid,
+    }
 }
 
 /// One log call serialized directly as a stored record (no intermediate copy).
@@ -257,12 +270,7 @@ impl Logger {
     /// example a module or library name).
     #[must_use]
     pub fn scope(&self, name: &str) -> Logger {
-        let resource = (*self.resource).clone().scope(name);
-        Logger {
-            handle: self.handle.clone(),
-            def: Arc::new(resource.definition()),
-            resource: Arc::new(resource),
-        }
+        new_logger(self.handle.clone(), (*self.resource).clone().scope(name))
     }
 
     /// Delivery counters of the underlying writer.
@@ -279,6 +287,18 @@ impl Logger {
         event: Option<&str>,
     ) -> bool {
         if !self.handle.admit() {
+            return false;
+        }
+        // A registered resource must be valid, an event must have a name, and
+        // values must stay within the readable nesting depth.
+        if !self.valid
+            || event.is_some_and(str::is_empty)
+            || !attrs.iter().all(|a| a.value.depth_ok())
+        {
+            self.handle
+                .stats
+                .dropped_invalid
+                .fetch_add(1, Ordering::Relaxed);
             return false;
         }
         let call = Call {
@@ -356,11 +376,7 @@ impl AsyncLogWriter {
     /// Register a resource once and get a logger for it.
     #[must_use]
     pub fn logger(&self, resource: Resource) -> Logger {
-        Logger {
-            handle: self.handle.clone(),
-            def: Arc::new(resource.definition()),
-            resource: Arc::new(resource),
-        }
+        new_logger(self.handle.clone(), resource)
     }
 
     /// Append everything queued so far (blocks until the writer thread did it).

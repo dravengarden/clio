@@ -22,7 +22,7 @@ type Logger struct {
 func (s *Sink) Logger(r Resource) *Logger {
 	// Snapshot the attributes: later changes by the caller must not reach
 	// this logger or loggers derived from it with Scope.
-	r.Attributes = append([]Attr(nil), r.Attributes...)
+	r.Attributes = cloneAttrs(r.Attributes)
 	return &Logger{sink: s, resource: r, def: newDefinition(r)}
 }
 
@@ -50,17 +50,49 @@ func (l *Logger) Log(sev Severity, body string, attrs ...Attr) bool {
 
 // Event logs a typed event; its name, severity, and attributes come from e.
 // A nil event or an empty name drops the record.
-func (l *Logger) Event(e LogEvent) bool {
+func (l *Logger) Event(e LogEvent) (ok bool) {
 	if e == nil || !l.sink.admit() {
 		l.sink.dropped.Add(1)
 		return false
 	}
+	// A typed nil (for example a nil *MyEvent) or a panicking method must not
+	// escape a log call.
+	defer func() {
+		if recover() != nil {
+			l.sink.dropped.Add(1)
+			ok = false
+		}
+	}()
 	name := e.EventName()
-	if name == "" {
+	if name == "" || !utf8.ValidString(name) {
 		l.sink.dropped.Add(1)
 		return false
 	}
 	return l.emit(e.EventSeverity(), "", e.EventAttrs(), name)
+}
+
+// cloneAttrs copies attributes deeply (byte and array storage included), so
+// later changes by the caller cannot reach a registered resource.
+func cloneAttrs(attrs []Attr) []Attr {
+	out := make([]Attr, len(attrs))
+	for i, a := range attrs {
+		out[i] = Attr{Key: a.Key, Value: cloneValue(a.Value)}
+	}
+	return out
+}
+
+func cloneValue(v AttrValue) AttrValue {
+	switch v.kind {
+	case kindBytes:
+		v.bytes = append([]byte(nil), v.bytes...)
+	case kindArray:
+		items := make([]AttrValue, len(v.array))
+		for i, e := range v.array {
+			items[i] = cloneValue(e)
+		}
+		v.array = items
+	}
+	return v
 }
 
 func knownSeverity(s Severity) bool {

@@ -153,3 +153,21 @@ func TestInvalidInputIsRejected(t *testing.T) {
 		t.Fatal("unknown severities must be rejected")
 	}
 }
+
+func TestTypedNilEventIsDropped(t *testing.T) {
+	sink := &Sink{opts: SinkOptions{MaxQueuedBytes: 1 << 20, MaxRecordBytes: 1 << 16}, queue: make(chan queued, 4)}
+	log := sink.Logger(Resource{Service: "api"})
+	var nilEvent *upstreamTimeoutPtr
+	if log.Event(nilEvent) {
+		t.Fatal("a typed nil event must be dropped")
+	}
+	if sink.Stats().Dropped != 1 {
+		t.Fatalf("dropped=%d", sink.Stats().Dropped)
+	}
+}
+
+type upstreamTimeoutPtr struct{ Route string }
+
+func (e *upstreamTimeoutPtr) EventName() string     { return "x." + e.Route }
+func (*upstreamTimeoutPtr) EventSeverity() Severity { return SeverityError }
+func (e *upstreamTimeoutPtr) EventAttrs() []Attr    { return []Attr{String("r", e.Route)} }

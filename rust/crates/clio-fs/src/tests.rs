@@ -972,3 +972,25 @@ fn logger_writes_typed_records_under_its_registered_resource() {
         "{text}"
     );
 }
+
+#[test]
+fn logger_rejects_invalid_input_and_counts_it() {
+    use clio_core::{Attr, AttrValue, Resource};
+    use std::sync::atomic::Ordering;
+    let tmp = TempDir::new("logger-invalid");
+    let writer = AsyncLogWriter::open(&tmp.0, None, &WriterOptions::default()).expect("open");
+    let mut deep = AttrValue::Int(1);
+    for _ in 0..9 {
+        deep = AttrValue::Array(vec![deep]);
+    }
+    let log = writer.logger(Resource::service("api"));
+    assert!(!log.info("deep", &[Attr::new("x", deep.clone())]));
+    assert!(!writer.logger(Resource::service("")).info("no service", &[]));
+    assert!(
+        !writer
+            .logger(Resource::service("api").attr("x", deep))
+            .info("deep resource", &[])
+    );
+    assert!(log.info("ok", &[]));
+    assert_eq!(log.stats().dropped_invalid.load(Ordering::Relaxed), 3);
+}

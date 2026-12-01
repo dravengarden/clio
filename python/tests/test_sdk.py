@@ -13,6 +13,7 @@ from clio_sdk import (
     EpisodeBudget,
     LogEvent,
     Resource,
+    Severity,
     Sink,
     redact_str,
     sanitize_event,
@@ -54,7 +55,7 @@ class SharedFixtures(unittest.TestCase):
 @dataclass(frozen=True)
 class UpstreamTimeout(LogEvent):
     name: ClassVar[str] = "http.upstream_timeout"
-    severity: ClassVar[str] = "error"
+    severity: ClassVar[Severity] = "error"
     route: str
     latency_ms: int
 
@@ -79,6 +80,7 @@ class Encoding(unittest.TestCase):
         self.assertIsNone(encode_attributes(["not", "a", "mapping"]))  # type: ignore[arg-type]
         self.assertEqual(Resource("api", {"service.name": 7}).encode(), '{"resource":{"attributes":{"service.name":"api"}}}')
         self.assertIsNone(Resource("").encode())
+        self.assertEqual(encode_attributes({"r": range(3)}), '{"r":[0,1,2]}')
 
 
 @unittest.skipUnless(os.environ.get("CLIO_BIN"), "CLIO_BIN not set")

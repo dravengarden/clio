@@ -148,7 +148,7 @@ legacy directories keep their shape (`ts_ms`, `level`, `service`, `code`,
 (`--where`, `--code`, `--service`) behave as in Clio 0.1.
 
 When a legacy row is written (`LogFsStore::write_legacy_row`,
-`LogHandle::write_legacy_row`, `clio emit --dir`, or a legacy row sent to
+`clio emit --dir`, or a legacy row sent to
 `clio ingest`), it is stored as `record`:
 
 | Legacy row field | `record` |

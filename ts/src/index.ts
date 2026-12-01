@@ -314,7 +314,6 @@ export interface Resource {
 }
 
 declare const eventBrand: unique symbol;
-const EVENT_BRAND: unique symbol = Symbol("clio.event");
 
 /**
  * A typed event: name, severity, and attribute shape fixed by its
@@ -323,12 +322,16 @@ const EVENT_BRAND: unique symbol = Symbol("clio.event");
 export interface EventType<A extends Attributes> {
   readonly name: string;
   readonly severity: Severity;
-  readonly [eventBrand]: A;
+  /** Invariant phantom: the payload type can be neither widened nor narrowed. */
+  readonly [eventBrand]: (payload: A) => A;
 }
 
-/** Whether `v` was created by `defineEvent`. */
+/** Descriptors created by `defineEvent`, recognized by identity (copies are not). */
+const DECLARED_EVENTS = new WeakSet<object>();
+
+/** Whether `v` is a descriptor returned by `defineEvent` (not a copy). */
 export function isEventType(v: unknown): v is EventType<Attributes> {
-  return typeof v === "object" && v !== null && (v as Record<symbol, unknown>)[EVENT_BRAND] === true;
+  return typeof v === "object" && v !== null && DECLARED_EVENTS.has(v);
 }
 
 /**
@@ -339,12 +342,14 @@ export function isEventType(v: unknown): v is EventType<Attributes> {
  *       "http.upstream_timeout", "error");
  */
 export function defineEvent<A extends Attributes = never>(name: string, severity: Severity): EventType<A> {
-  if (typeof name !== "string" || name === "" || !SEVERITIES.has(severity)) {
-    throw new Error("defineEvent needs a non-empty name and a known severity");
+  if (typeof name !== "string" || name === "" || !wellFormed(name) || !SEVERITIES.has(severity)) {
+    throw new Error("defineEvent needs a non-empty, well-formed name and a known severity");
   }
   // The type parameter is required in practice: without it the payload type
   // is `never`, so `logger.event` cannot be called.
-  return { name, severity, [EVENT_BRAND]: true } as unknown as EventType<A>;
+  const descriptor = Object.freeze({ name, severity });
+  DECLARED_EVENTS.add(descriptor);
+  return descriptor as unknown as EventType<A>;
 }
 
 const SEVERITY_NUMBERS: Record<Severity, number> = {
@@ -457,7 +462,9 @@ export function encodeRecord(
 ): string | undefined {
   if (!SEVERITIES.has(severity)) return undefined;
   if (body !== undefined && (typeof body !== "string" || !wellFormed(body))) return undefined;
-  if (eventName !== undefined && (typeof eventName !== "string" || eventName === "")) return undefined;
+  if (eventName !== undefined && (typeof eventName !== "string" || eventName === "" || !wellFormed(eventName))) {
+    return undefined;
+  }
   if (attrs !== undefined && !isPlainObject(attrs)) return undefined;
   const now = nowUnixNano().toString();
   let line = `{"time_unix_nano":${now},"received_unix_nano":${now},"severity_number":${severityNumber(severity)}`;

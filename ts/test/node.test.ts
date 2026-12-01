@@ -28,10 +28,16 @@ test("logger round trip through the clio CLI", { skip: !process.env.CLIO_BIN }, 
   assert.ok(api.event(UpstreamTimeout, { "http.route": "/v1", latency_ms: 900 }));
   assert.ok(api.scope("http").info("scoped"));
   assert.equal(api.info("bad", { x: undefined as unknown as string }), false);
+  // A copied descriptor is not a declared event; Map attributes are invalid.
+  assert.equal(api.event({ ...UpstreamTimeout, name: "forged" } as typeof UpstreamTimeout, { "http.route": "/x", latency_ms: 1 }), false);
+  assert.equal(
+    sink.logger({ service: "x", attributes: new Map([["a", 1]]) as unknown as Record<string, number> }).info("m"),
+    false,
+  );
   await sink.close();
   const stats = sink.stats();
   assert.equal(stats.enqueued, 12);
-  assert.equal(stats.dropped, 1);
+  assert.equal(stats.dropped, 3);
   assert.ok(stats.batches_ok >= 1, JSON.stringify(stats));
   assert.equal(stats.batches_failed + stats.batches_unknown, 0);
   const out = JSON.parse(

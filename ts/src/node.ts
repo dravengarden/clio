@@ -46,6 +46,12 @@ export interface SinkStats {
   restarts: number;
 }
 
+/** @internal How a logger submits to its sink. */
+interface SinkPort {
+  submit(def: string | undefined, line: string | undefined): boolean;
+  accepting(): boolean;
+}
+
 interface Queued {
   /** Encoded resource definition (shared per logger). */
   def: string;
@@ -115,11 +121,15 @@ export class Sink {
 
   /** Register a resource once and get a logger for it. */
   logger(resource: Resource): Logger {
-    return new Logger(this, resource);
+    // Loggers get a private submission port; the queue itself is runtime-private.
+    const port: SinkPort = {
+      submit: (def, line) => this.#enqueue(def, line),
+      accepting: () => this.#accepting(),
+    };
+    return new Logger(port, resource);
   }
 
-  /** @internal Queue one encoded record line; `false` when dropped. Not part of the API. */
-  enqueue(def: string | undefined, line: string | undefined): boolean {
+  #enqueue(def: string | undefined, line: string | undefined): boolean {
     if (def === undefined || line === undefined) return this.drop(1);
     if (this.closed || this.queuedBytes >= this.opts.maxQueuedBytes) return this.drop(1);
     // Limits are in UTF-8 bytes, as the receiver counts them.
@@ -141,8 +151,7 @@ export class Sink {
     return true;
   }
 
-  /** @internal Cheap rejection before encoding. */
-  accepting(): boolean {
+  #accepting(): boolean {
     return !this.closed && this.queuedBytes < this.opts.maxQueuedBytes;
   }
 
@@ -262,30 +271,34 @@ export class Sink {
  * `sink.stats()`).
  */
 export class Logger {
-  private readonly def: string | undefined;
-  private readonly sink: Sink;
-  private readonly resource: Resource;
+  readonly #def: string | undefined;
+  readonly #port: SinkPort;
+  readonly #resource: Resource | undefined;
 
   /** @internal Use `sink.logger(resource)`. */
-  constructor(sink: Sink, resource: Resource) {
-    this.sink = sink;
-    // Snapshot: later changes by the caller must not reach this logger or
-    // loggers derived from it with `scope`.
-    this.resource = Object.freeze({
-      ...resource,
-      attributes: resource.attributes ? Object.freeze({ ...resource.attributes }) : undefined,
-    });
-    this.def = encodeResource(this.resource);
+  constructor(port: SinkPort, resource: Resource) {
+    this.#port = port;
+    // Deep snapshot of a validated resource: later changes by the caller
+    // must not reach this logger or loggers derived from it with `scope`.
+    // An invalid container is kept invalid (never normalized away).
+    let snapshot: Resource | undefined;
+    try {
+      snapshot = typeof resource === "object" && resource !== null ? structuredClone(resource) : undefined;
+    } catch {
+      snapshot = undefined;
+    }
+    this.#resource = snapshot;
+    this.#def = snapshot ? encodeResource(snapshot) : undefined;
   }
 
   /** A logger for the same resource with an instrumentation scope. */
   scope(name: string): Logger {
-    return new Logger(this.sink, { ...this.resource, scope: name });
+    return new Logger(this.#port, { ...(this.#resource ?? { service: "" }), scope: name });
   }
 
   log(severity: Severity, body: string, attributes?: Attributes): boolean {
-    if (!this.sink.accepting()) return this.sink.enqueue(undefined, undefined);
-    return this.sink.enqueue(this.def, encodeRecord(severity, body, attributes));
+    if (!this.#port.accepting()) return this.#port.submit(undefined, undefined);
+    return this.#port.submit(this.#def, encodeRecord(severity, body, attributes));
   }
   trace(body: string, attributes?: Attributes): boolean {
     return this.log("trace", body, attributes);
@@ -308,7 +321,7 @@ export class Logger {
 
   /** Log a typed event declared with `defineEvent`. */
   event<A extends Attributes>(type: EventType<A>, attributes: A): boolean {
-    if (!this.sink.accepting() || !isEventType(type)) return this.sink.enqueue(undefined, undefined);
-    return this.sink.enqueue(this.def, encodeRecord(type.severity, undefined, attributes, type.name));
+    if (!this.#port.accepting() || !isEventType(type)) return this.#port.submit(undefined, undefined);
+    return this.#port.submit(this.#def, encodeRecord(type.severity, undefined, attributes, type.name));
   }
 }

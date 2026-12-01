@@ -7,12 +7,12 @@ import dataclasses
 import json
 import math
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import ClassVar, Literal, Optional, Union
 
 #: A typed attribute value. ``None``, dicts, and other objects are rejected.
 #: Integers must fit in a signed 64-bit value.
-AttrValue = Union[str, int, float, bool, bytes, list["AttrValue"], tuple["AttrValue", ...]]
+AttrValue = Union[str, int, float, bool, bytes, Sequence["AttrValue"]]
 #: A Clio severity.
 Severity = Literal["trace", "debug", "info", "warning", "error", "critical"]
 #: Deepest array nesting accepted (the same in every SDK).
@@ -54,7 +54,7 @@ def encode_value(v: object, depth: int = 0) -> Optional[str]:
         return json.dumps(v) if _well_formed(v) else None
     if isinstance(v, (bytes, bytearray)):
         return '{"@t":"bytes","v":"%s"}' % base64.b64encode(bytes(v)).decode()
-    if isinstance(v, (list, tuple)):
+    if isinstance(v, Sequence):  # str and bytes were handled above
         if depth >= MAX_ATTR_DEPTH:
             return None
         parts = [encode_value(e, depth + 1) for e in v]
@@ -111,7 +111,7 @@ class LogEvent:
         @dataclass(frozen=True)
         class UpstreamTimeout(LogEvent):
             name: ClassVar[str] = "http.upstream_timeout"
-            severity: ClassVar[str] = "error"
+            severity: ClassVar[Severity] = "error"
             route: str
             latency_ms: int
 
@@ -130,11 +130,11 @@ def encode_record(
     severity: str, body: Optional[str], attrs: Optional[Attributes], event_name: Optional[str] = None
 ) -> Optional[str]:
     """One record line (without ``res``), or None if invalid."""
-    if severity not in _SEVERITY_NUMBERS:
+    if not isinstance(severity, str) or severity not in _SEVERITY_NUMBERS:
         return None
     if body is not None and (not isinstance(body, str) or not _well_formed(body)):
         return None
-    if event_name is not None and (not isinstance(event_name, str) or not event_name):
+    if event_name is not None and (not isinstance(event_name, str) or not event_name or not _well_formed(event_name)):
         return None
     if attrs is not None and not isinstance(attrs, Mapping):
         return None

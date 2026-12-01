@@ -37,8 +37,8 @@ One lockstep version for every package.
   Every `Logger` has `trace`, `debug`, `info`, `warn`, `error`, `fatal`,
   `log` (explicit severity), `event`, and `scope(name)`; every call is
   non-blocking and returns `false` when the record was dropped (counted).
-  Rust also keeps the low-level `LogHandle::write(&LogRecord, def)` and
-  `LogFsStore::write`, plus `write_legacy_row` for legacy rows.
+  The async writer has no other public write path; importers use the
+  synchronous `LogFsStore::write` and `write_legacy_row`.
 - Types and validators for `record`, `metric`, `span summary`,
   `event`, `verdict`, `evidence-ref`; the value codec of data model
   §3.

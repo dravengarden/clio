@@ -54,8 +54,9 @@ shares one version.
   recovery that only removes incomplete work, background compression rate
   limited to 32 MiB/s, retention by effective time and total bytes, and the
   non-blocking `AsyncLogWriter` with a bounded 32 MiB queue and drop
-  counters. Low-level writes go through `LogHandle::write(&LogRecord, def)`
-  and `LogFsStore::write`; legacy rows through `write_legacy_row`.
+  counters; applications log only through its `Logger`. The synchronous
+  `LogFsStore::write` (records) and `write_legacy_row` (legacy rows) serve
+  importers such as `clio ingest`.
 - `record` with per-file resource/scope definition lines
   (`{"clio_def":"res",...}`), effective time (source time, else observed,
   else received), and lossless JSON values (`{"@t":"bytes"|"f64"|"kvlist"}`).

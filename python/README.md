@@ -15,13 +15,13 @@ record was dropped (counted in `sink.stats()`).
 from dataclasses import dataclass
 from typing import ClassVar
 
-from clio_sdk import Attributes, LogEvent, Resource, Sink
+from clio_sdk import Attributes, LogEvent, Resource, Severity, Sink
 
 
 @dataclass(frozen=True)
 class UpstreamTimeout(LogEvent):
     name: ClassVar[str] = "http.upstream_timeout"
-    severity: ClassVar[str] = "error"
+    severity: ClassVar[Severity] = "error"
     route: str
     latency_ms: int
 
