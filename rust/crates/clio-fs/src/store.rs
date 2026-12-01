@@ -49,11 +49,28 @@ pub(crate) enum DefRef {
     Def(Arc<Definition>),
 }
 
+/// RAII accounting token for a queued definition's byte footprint.
+/// Decrements `WriterStats::queued_bytes` when the last queued reference drops.
+#[derive(Debug)]
+pub(crate) struct DefCharge {
+    pub(crate) bytes: u64,
+    pub(crate) stats: Arc<crate::writer::WriterStats>,
+}
+
+impl Drop for DefCharge {
+    fn drop(&mut self) {
+        self.stats
+            .queued_bytes
+            .fetch_sub(self.bytes, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 /// A serialized `record` JSON object (no `res`, no newline) and its definition.
 #[derive(Debug, Clone)]
 pub(crate) struct Pending {
     pub(crate) def: DefRef,
     pub(crate) line: Vec<u8>,
+    pub(crate) _def_charge: Option<Arc<DefCharge>>,
 }
 
 struct Active {
@@ -609,26 +626,80 @@ pub(crate) fn retain(dir: &Path, policy: &Policy, now_ms: u64) -> Result<(usize,
     Ok((by_age, by_bytes))
 }
 
-/// Return `(max_ts_ms, compressed_bytes)` for the oldest finalized segment in `dir`.
-pub(crate) fn oldest_evictable_segment(dir: &Path) -> Result<Option<(u64, u64)>, FsError> {
+/// Return `(max_ts_ms, compressed_bytes, filename)` for the oldest finalized segment in `dir`.
+pub fn oldest_evictable_segment_dir(dir: &Path) -> Result<Option<(u64, u64, String)>, FsError> {
     let listing = layout::list(dir)?;
-    Ok(listing
-        .segments
-        .first()
-        .map(|(_, m)| (m.max_ts_ms, m.compressed_bytes)))
+    Ok(listing.segments.first().and_then(|(p, m)| {
+        let name = p.file_name()?.to_str()?.to_owned();
+        Some((m.max_ts_ms, m.compressed_bytes, name))
+    }))
 }
 
-/// Evict the oldest finalized segment in `dir`, updating `pruned.json` before unlinking
-/// so readers always see a conservative retention watermark even across crashes.
-pub(crate) fn evict_oldest_segment(dir: &Path) -> Result<Option<u64>, FsError> {
+pub(crate) fn oldest_evictable_segment(dir: &Path) -> Result<Option<(u64, u64, String)>, FsError> {
+    oldest_evictable_segment_dir(dir)
+}
+
+/// Evict the oldest finalized segment in `dir` only if its filename still equals `expected_name`.
+///
+/// Persists and syncs `pruned.json` before unlinking, unlinks the payload before its sidecar index,
+/// propagates removal errors, and returns only bytes actually reclaimed on disk.
+pub(crate) fn evict_segment_if_oldest(dir: &Path, expected_name: &str) -> Result<u64, FsError> {
     let listing = layout::list(dir)?;
     let Some((path, meta)) = listing.segments.into_iter().next() else {
-        return Ok(None);
+        return Ok(0);
     };
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return Ok(0);
+    };
+    if name != expected_name {
+        return Ok(0);
+    }
     record_pruned(dir, meta.max_ts_ms)?;
-    remove_segment(&path);
     sync_dir(dir);
-    Ok(Some(meta.compressed_bytes))
+
+    let payload_len = path.metadata().map_or(0, |m| m.len());
+    let mut freed = 0_u64;
+    match fs::remove_file(&path) {
+        Ok(()) => freed = freed.saturating_add(payload_len),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+
+    let sidecar = if let Some(StoreName::Segment(n)) = parse_store_name(name) {
+        Some(path.with_file_name(idx_name(n)))
+    } else {
+        name.strip_suffix(".jsonl.zst")
+            .map(|stem| path.with_file_name(format!("{stem}.meta.json")))
+    };
+    if let Some(sc) = sidecar {
+        let sc_len = sc.metadata().map_or(0, |m| m.len());
+        match fs::remove_file(&sc) {
+            Ok(()) => freed = freed.saturating_add(sc_len),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    sync_dir(dir);
+    Ok(freed)
+}
+
+/// Acquire `owner.lock` non-blockingly on an unopened stream directory and evict `expected_name`
+/// if it is still the oldest finalized segment (used for startup over-cap recovery).
+pub fn evict_oldest_segment_locked(dir: &Path, expected_name: &str) -> Result<u64, FsError> {
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(LOCK_FILE))?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Err(FsError::StreamBusy),
+        Err(fs::TryLockError::Error(err)) => return Err(err.into()),
+    }
+    let res = evict_segment_if_oldest(dir, expected_name);
+    drop(lock);
+    res
 }
 
 /// Raw store files that are finished (every active file except the newest) and not
@@ -762,7 +833,11 @@ impl LogFsStore {
     fn push(&mut self, def: DefRef, record: &impl serde::Serialize) -> Result<(), FsError> {
         let line = serde_json::to_vec(record)?;
         self.buffered_bytes += line.len();
-        self.buffer.push(Pending { def, line });
+        self.buffer.push(Pending {
+            def,
+            line,
+            _def_charge: None,
+        });
         self.written_records += 1;
         if self.buffered_bytes >= SYNC_BUFFER_BYTES {
             self.flush_buffer(now_epoch_ms())?;

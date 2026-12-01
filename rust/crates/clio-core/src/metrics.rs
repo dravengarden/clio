@@ -271,8 +271,16 @@ impl ExpHistogram {
         a.count += b.count;
         a.sum += b.sum;
         a.zero_count += b.zero_count;
-        a.min = a.min.min(b.min);
-        a.max = a.max.max(b.max);
+        a.min = if a.min.is_nan() || b.min.is_nan() {
+            f64::NAN
+        } else {
+            a.min.min(b.min)
+        };
+        a.max = if a.max.is_nan() || b.max.is_nan() {
+            f64::NAN
+        } else {
+            a.max.max(b.max)
+        };
         *self = a;
         true
     }
@@ -311,7 +319,17 @@ impl ExpHistogram {
                 return Some(clamp(mid(idx), self.min, self.max));
             }
         }
-        Some(self.max)
+        if self.max.is_finite() {
+            Some(self.max)
+        } else if !self.positive.is_empty() {
+            Some(mid(self.positive.end() - 1))
+        } else if self.zero_count > 0 {
+            Some(0.0)
+        } else if !self.negative.is_empty() {
+            Some(-mid(i64::from(self.negative.offset)))
+        } else {
+            None
+        }
     }
 
     /// Whether a histogram read from disk is internally consistent (scale in

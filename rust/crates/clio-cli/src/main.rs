@@ -646,7 +646,7 @@ fn main() -> Result<()> {
                 RemotePipeline::from_loaded_config(&loaded).map_err(anyhow::Error::msg)?,
             );
             let observer: Option<std::sync::Arc<dyn clio_server::IngestObserver>> =
-                (!pipeline.is_empty()).then_some(pipeline);
+                (!pipeline.is_empty()).then(|| std::sync::Arc::clone(&pipeline) as _);
             rt.block_on(async move {
                 let server = start_server(&loaded.config, observer)
                     .await
@@ -660,6 +660,13 @@ fn main() -> Result<()> {
                 wait_for_shutdown_signal().await;
                 eprintln!("clio serve shutting down...");
                 server.shutdown().await;
+                if !pipeline.is_empty() {
+                    let p = std::sync::Arc::clone(&pipeline);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        p.shutdown(std::time::Duration::from_secs(5));
+                    })
+                    .await;
+                }
                 Ok::<(), anyhow::Error>(())
             })?;
         }
@@ -732,6 +739,11 @@ fn main() -> Result<()> {
                 match outcome {
                     DeliveryOutcome::Delivered => {
                         println!("webhook `{sink}` delivered in {elapsed_ms}ms");
+                    }
+                    DeliveryOutcome::Partial { rejected, reason } => {
+                        println!(
+                            "webhook `{sink}` partially accepted in {elapsed_ms}ms ({rejected} rejected: {reason})"
+                        );
                     }
                     DeliveryOutcome::Retryable { reason, .. } => {
                         bail!("webhook `{sink}` retryable failure ({elapsed_ms}ms): {reason}");

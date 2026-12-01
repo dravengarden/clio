@@ -1,14 +1,14 @@
 //! Decoupled outbound `RemoteSink` trait and async per-sink `RemotePipeline`.
 //!
 //! Remote uploads never block OTLP ingress or local `clio-fs` storage: each
-//! configured sink owns a bounded queue and dedicated worker thread that runs
-//! allowlist filtering, key-aware redaction, `<= 4 KiB` webhook capping,
+//! configured sink owns a bounded item + byte queue and dedicated worker thread
+//! that runs allowlist filtering, key-aware redaction, `<= 4 KiB` webhook capping,
 //! delivery-settled `EpisodeBudget` storm protection, `flush_interval` OTLP
-//! batching, send-boundary hourly byte budgets, per-attempt HMAC signing, and
-//! capped backoff retries.
+//! batching, send-boundary hourly byte budgets, per-attempt HMAC signing,
+//! process-group command timeouts, and `Retry-After`-compliant backoff retries.
 
 use crate::config::{
-    ClioConfig, CommandRemoteConfig, CompressionKind, LoadedConfig, RemoteSignal,
+    ClioConfig, CommandRemoteConfig, CompressionKind, LoadedConfig, OtlpEncoding, RemoteSignal,
     WebhookRemoteConfig, parse_byte_size, parse_duration_ms,
 };
 use crate::store_manager::{IngestObserver, RemoteSinkStats};
@@ -19,10 +19,11 @@ use clio_core::{
     WebhookEvent, WebhookKind, is_sensitive_key, redact_json_value, redact_str,
 };
 use clio_fs::now_epoch_ms;
-use clio_otlp::{OtlpMetricPoint, encode_logs_protobuf, encode_metrics_protobuf};
+use clio_otlp::{
+    OtlpMetricPoint, decode_partial_success_protobuf, encode_logs_protobuf, encode_metrics_protobuf,
+};
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -34,12 +35,19 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const MAX_OTLP_BATCH_ITEMS: usize = 128;
+const MAX_SINK_QUEUED_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_COMMAND_STDERR_BYTES: usize = 4096;
-static FALLBACK_UUID_SEQ: AtomicU64 = AtomicU64::new(0);
+const MAX_OTLP_RESPONSE_BYTES: usize = 16 * 1024;
+const MAX_RETRY_WAIT_MS: u64 = 30_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeliveryOutcome {
     Delivered,
+    /// HTTP 2xx where the downstream OTLP receiver reported `partialSuccess` rejections.
+    Partial {
+        rejected: u64,
+        reason: String,
+    },
     Retryable {
         reason: String,
         retry_after_ms: Option<u64>,
@@ -129,7 +137,7 @@ impl RemoteSink for OtlpHttpSink {
         if let Some(tok) = &self.bearer_token {
             req = req.header("Authorization", &format!("Bearer {tok}"));
         }
-        map_ureq_response(req.send(body.as_slice()))
+        map_otlp_response(req.send(body.as_slice()))
     }
 }
 
@@ -184,8 +192,8 @@ impl RemoteSink for WebhookHttpSink {
     }
 }
 
-/// Extensible external command sink: writes one JSON payload to stdin with an enforced timeout
-/// and bounded, redacted stderr capture.
+/// Extensible external command sink: writes one JSON payload to stdin inside an isolated
+/// process group with strict timeout enforcement and non-blocking, drained, redacted stderr.
 pub struct CommandSink {
     name: String,
     argv: Vec<String>,
@@ -223,13 +231,17 @@ impl RemoteSink for CommandSink {
                 reason: "empty command argv".into(),
             };
         };
-        let mut child = match Command::new(program)
-            .args(args)
+        let mut cmd = Command::new(program);
+        cmd.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
         {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(err) => {
                 return DeliveryOutcome::Retryable {
@@ -238,27 +250,38 @@ impl RemoteSink for CommandSink {
                 };
             }
         };
+        let child_pid = child.id();
 
-        // Write stdin asynchronously so a hung child cannot block before timeout enforcement.
-        let stdin_handle = child.stdin.take().map(|mut stdin| {
+        let (stdin_tx, stdin_rx) = mpsc::sync_channel::<()>(1);
+        if let Some(mut stdin) = child.stdin.take() {
             std::thread::spawn(move || {
                 let _ = stdin.write_all(&body);
                 drop(stdin);
-            })
-        });
+                let _ = stdin_tx.send(());
+            });
+        } else {
+            let _ = stdin_tx.send(());
+        }
 
-        // Drain stderr continuously with a strict cap so a noisy child never deadlocks or OOMs.
-        let stderr_handle = child.stderr.take().map(|stderr| {
+        let (stderr_tx, stderr_rx) = mpsc::sync_channel::<Vec<u8>>(1);
+        if let Some(mut stderr) = child.stderr.take() {
             std::thread::spawn(move || {
-                let mut buf = Vec::new();
-                let _ = stderr
-                    .take(MAX_COMMAND_STDERR_BYTES as u64)
-                    .read_to_end(&mut buf);
-                // Drain remaining bytes to EOF into sink without retaining them so the child
-                // cannot block on a full stderr pipe.
-                buf
-            })
-        });
+                let mut captured = Vec::new();
+                let mut buf = [0u8; 1024];
+                while let Ok(n) = stderr.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    if captured.len() < MAX_COMMAND_STDERR_BYTES {
+                        let take = (MAX_COMMAND_STDERR_BYTES - captured.len()).min(n);
+                        captured.extend_from_slice(&buf[..take]);
+                    }
+                }
+                let _ = stderr_tx.send(captured);
+            });
+        } else {
+            let _ = stderr_tx.send(Vec::new());
+        }
 
         let deadline = Instant::now() + self.timeout;
         let exit_status = loop {
@@ -266,6 +289,7 @@ impl RemoteSink for CommandSink {
                 Ok(Some(status)) => break Ok(status),
                 Ok(None) => {
                     if Instant::now() >= deadline {
+                        kill_process_group(child_pid);
                         let _ = child.kill();
                         let _ = child.wait();
                         break Err(format!(
@@ -276,6 +300,7 @@ impl RemoteSink for CommandSink {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 Err(err) => {
+                    kill_process_group(child_pid);
                     let _ = child.kill();
                     let _ = child.wait();
                     break Err(format!("wait command `{program}`: {err}"));
@@ -283,18 +308,16 @@ impl RemoteSink for CommandSink {
             }
         };
 
-        if let Some(h) = stdin_handle {
-            let _ = h.join();
-        }
-        let stderr_bytes = stderr_handle
-            .and_then(|h| h.join().ok())
+        let _ = stdin_rx.recv_timeout(Duration::from_millis(200));
+        let stderr_bytes = stderr_rx
+            .recv_timeout(Duration::from_millis(200))
             .unwrap_or_default();
 
         match exit_status {
             Ok(status) if status.success() => DeliveryOutcome::Delivered,
             Ok(status) => {
                 let raw_err = String::from_utf8_lossy(&stderr_bytes);
-                let scrubbed = redact_str(raw_err.trim());
+                let scrubbed = redact_diagnostic_text(raw_err.trim());
                 DeliveryOutcome::Retryable {
                     reason: if scrubbed.is_empty() {
                         format!("command exited {status}")
@@ -312,27 +335,60 @@ impl RemoteSink for CommandSink {
     }
 }
 
-fn map_ureq_response(result: Result<http::Response<ureq::Body>, ureq::Error>) -> DeliveryOutcome {
+fn kill_process_group(pid: u32) {
+    #[cfg(unix)]
+    if let Ok(pgid) = i32::try_from(pid)
+        && pgid > 0
+    {
+        unsafe {
+            let _ = libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
+fn redact_diagnostic_text(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
+        return redact_json_value(&val, None).to_string();
+    }
+    redact_str(raw)
+}
+
+fn map_otlp_response(result: Result<http::Response<ureq::Body>, ureq::Error>) -> DeliveryOutcome {
     match result {
         Ok(resp) => {
             let code = resp.status().as_u16();
             if (200..300).contains(&code) {
-                DeliveryOutcome::Delivered
-            } else if code == 429 || code >= 500 {
-                let retry_after_ms = resp
+                let is_json = resp
                     .headers()
-                    .get("retry-after")
+                    .get("content-type")
                     .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.trim().parse::<u64>().ok())
-                    .map(|secs| secs.saturating_mul(1000).min(30_000));
-                DeliveryOutcome::Retryable {
-                    reason: format!("HTTP {code}"),
-                    retry_after_ms,
+                    .is_some_and(|ct| ct.to_ascii_lowercase().contains("application/json"));
+                let mut body = Vec::new();
+                let _ = resp
+                    .into_body()
+                    .into_reader()
+                    .take(MAX_OTLP_RESPONSE_BYTES as u64)
+                    .read_to_end(&mut body);
+                if let Some((rejected, msg)) = parse_otlp_partial_success(&body, is_json)
+                    && rejected > 0
+                {
+                    return DeliveryOutcome::Partial {
+                        rejected,
+                        reason: if msg.is_empty() {
+                            format!("downstream OTLP partialSuccess rejected {rejected} item(s)")
+                        } else {
+                            format!("downstream OTLP partialSuccess ({rejected} rejected): {msg}")
+                        },
+                    };
                 }
+                DeliveryOutcome::Delivered
             } else {
-                DeliveryOutcome::Permanent {
-                    reason: format!("HTTP {code}"),
-                }
+                map_non_2xx_response(code, resp.headers())
             }
         }
         Err(err) => DeliveryOutcome::Retryable {
@@ -340,6 +396,140 @@ fn map_ureq_response(result: Result<http::Response<ureq::Body>, ureq::Error>) ->
             retry_after_ms: None,
         },
     }
+}
+
+fn parse_otlp_partial_success(body: &[u8], is_json: bool) -> Option<(u64, String)> {
+    if body.is_empty() {
+        return None;
+    }
+    if is_json {
+        let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+        let ps = v
+            .get("partialSuccess")
+            .or_else(|| v.get("partial_success"))?;
+        let rej = ps
+            .get("rejectedLogRecords")
+            .or_else(|| ps.get("rejected_log_records"))
+            .or_else(|| ps.get("rejectedDataPoints"))
+            .or_else(|| ps.get("rejected_data_points"))
+            .or_else(|| ps.get("rejectedSpans"))
+            .or_else(|| ps.get("rejected_spans"))
+            .and_then(|n| {
+                n.as_u64()
+                    .or_else(|| n.as_str().and_then(|s| s.parse::<u64>().ok()))
+            })
+            .unwrap_or(0);
+        let msg = ps
+            .get("errorMessage")
+            .or_else(|| ps.get("error_message"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if rej > 0 || !msg.is_empty() {
+            return Some((rej, msg));
+        }
+        None
+    } else {
+        decode_partial_success_protobuf(body)
+    }
+}
+
+fn map_ureq_response(result: Result<http::Response<ureq::Body>, ureq::Error>) -> DeliveryOutcome {
+    match result {
+        Ok(resp) => {
+            let code = resp.status().as_u16();
+            if (200..300).contains(&code) {
+                DeliveryOutcome::Delivered
+            } else {
+                map_non_2xx_response(code, resp.headers())
+            }
+        }
+        Err(err) => DeliveryOutcome::Retryable {
+            reason: err.to_string(),
+            retry_after_ms: None,
+        },
+    }
+}
+
+fn map_non_2xx_response(code: u16, headers: &http::HeaderMap) -> DeliveryOutcome {
+    if code == 429 || code >= 500 {
+        let retry_after_ms = headers
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| parse_retry_after_ms(s, now_epoch_ms()));
+        DeliveryOutcome::Retryable {
+            reason: format!("HTTP {code}"),
+            retry_after_ms,
+        }
+    } else {
+        DeliveryOutcome::Permanent {
+            reason: format!("HTTP {code}"),
+        }
+    }
+}
+
+/// Parse HTTP `Retry-After` supporting both delta-seconds and IMF-fixdate (RFC 7231) (#38).
+fn parse_retry_after_ms(raw: &str, now_ms: u64) -> Option<u64> {
+    let trimmed = raw.trim();
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return Some(secs.saturating_mul(1000));
+    }
+    let target_secs = parse_imf_fixdate_unix_secs(trimmed)?;
+    let now_secs = now_ms / 1000;
+    Some(target_secs.saturating_sub(now_secs).saturating_mul(1000))
+}
+
+fn parse_imf_fixdate_unix_secs(raw: &str) -> Option<u64> {
+    let (_, rest) = raw.split_once(',')?;
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    if parts.len() != 5 || !parts[4].eq_ignore_ascii_case("GMT") {
+        return None;
+    }
+    let day: u32 = parts[0].parse().ok()?;
+    let month: u32 = match parts[1] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[2].parse().ok()?;
+    let time_parts: Vec<&str> = parts[3].split(':').collect();
+    if time_parts.len() != 3 {
+        return None;
+    }
+    let hour: u64 = time_parts[0].parse().ok()?;
+    let min: u64 = time_parts[1].parse().ok()?;
+    let sec: u64 = time_parts[2].parse().ok()?;
+    if !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    if days < 0 {
+        return None;
+    }
+    let secs = (days as u64)
+        .checked_mul(86_400)?
+        .checked_add(hour * 3600 + min * 60 + sec)?;
+    Some(secs)
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe.cast_signed() - 719_468
 }
 
 // ---------------------------------------------------------------------------
@@ -351,7 +541,9 @@ struct SinkMetrics {
     sent: AtomicU64,
     retried: AtomicU64,
     dropped: AtomicU64,
+    rejected: AtomicU64,
     backlog: AtomicU64,
+    queued_bytes: AtomicU64,
     last_success_unix_ms: AtomicU64,
     last_error: Mutex<Option<String>>,
 }
@@ -364,7 +556,9 @@ impl SinkMetrics {
             sent: AtomicU64::new(0),
             retried: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
+            rejected: AtomicU64::new(0),
             backlog: AtomicU64::new(0),
+            queued_bytes: AtomicU64::new(0),
             last_success_unix_ms: AtomicU64::new(0),
             last_error: Mutex::new(None),
         }
@@ -390,6 +584,7 @@ impl SinkMetrics {
             sent: self.sent.load(Ordering::Relaxed),
             retried: self.retried.load(Ordering::Relaxed),
             dropped: self.dropped.load(Ordering::Relaxed),
+            rejected: self.rejected.load(Ordering::Relaxed),
             backlog: self.backlog.load(Ordering::Relaxed),
             last_success_unix_ms: (last_ok > 0).then_some(last_ok),
             last_error,
@@ -426,36 +621,43 @@ impl HourByteBudget {
 }
 
 struct RawLogJob {
-    def: Definition,
-    record: LogRecord,
+    def: Arc<Definition>,
+    record: Arc<LogRecord>,
+    est_bytes: u64,
 }
 
 struct RawAlertJob {
-    service: String,
-    stream_dir: PathBuf,
-    record: LogRecord,
+    service: Arc<str>,
+    stream_dir: Arc<PathBuf>,
+    record: Arc<LogRecord>,
     severity: AlertSeverity,
+    est_bytes: u64,
+}
+
+struct MetricJob {
+    point: Arc<OtlpMetricPoint>,
+    est_bytes: u64,
 }
 
 struct OtlpLogRoute {
     min_severity: AlertSeverity,
-    tx: SyncSender<RawLogJob>,
+    tx: Mutex<Option<SyncSender<RawLogJob>>>,
     metrics: Arc<SinkMetrics>,
-    _thread: JoinHandle<()>,
+    thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 struct OtlpMetricRoute {
     allow_metrics: HashSet<String>,
-    tx: SyncSender<OtlpMetricPoint>,
+    tx: Mutex<Option<SyncSender<MetricJob>>>,
     metrics: Arc<SinkMetrics>,
-    _thread: JoinHandle<()>,
+    thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 struct AlertRoute {
     min_severity: AlertSeverity,
-    tx: SyncSender<RawAlertJob>,
+    tx: Mutex<Option<SyncSender<RawAlertJob>>>,
     metrics: Arc<SinkMetrics>,
-    _thread: JoinHandle<()>,
+    thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 /// Coordinates all configured remote sinks behind `IngestObserver`.
@@ -521,6 +723,12 @@ impl RemotePipeline {
         let mut otlp_logs = Vec::new();
         let mut otlp_metrics = Vec::new();
         for oc in &cfg.remote.otlp {
+            if oc.encoding == OtlpEncoding::Json {
+                return Err(format!(
+                    "remote.otlp `{}`: JSON encoding is not supported yet; use protobuf",
+                    oc.name
+                ));
+            }
             let bearer = otlp_tokens.get(&oc.name).cloned();
             let max_bytes = parse_byte_size(&oc.max_bytes_per_hour)?;
             let flush_interval = Duration::from_millis(parse_duration_ms(&oc.flush_interval)?);
@@ -593,58 +801,126 @@ impl RemotePipeline {
             && self.webhooks.is_empty()
             && self.commands.is_empty()
     }
+
+    /// Close all sink queues and wait up to `timeout` for worker threads to flush pending
+    /// OTLP batches and alerts before process exit (#32).
+    pub fn shutdown(&self, timeout: Duration) {
+        let mut handles = Vec::new();
+        for r in &self.otlp_logs {
+            let _ = r.tx.lock().map(|mut g| g.take());
+            if let Ok(mut g) = r.thread.lock()
+                && let Some(h) = g.take()
+            {
+                handles.push(h);
+            }
+        }
+        for r in &self.otlp_metrics {
+            let _ = r.tx.lock().map(|mut g| g.take());
+            if let Ok(mut g) = r.thread.lock()
+                && let Some(h) = g.take()
+            {
+                handles.push(h);
+            }
+        }
+        for r in &self.webhooks {
+            let _ = r.tx.lock().map(|mut g| g.take());
+            if let Ok(mut g) = r.thread.lock()
+                && let Some(h) = g.take()
+            {
+                handles.push(h);
+            }
+        }
+        for r in &self.commands {
+            let _ = r.tx.lock().map(|mut g| g.take());
+            if let Ok(mut g) = r.thread.lock()
+                && let Some(h) = g.take()
+            {
+                handles.push(h);
+            }
+        }
+
+        let deadline = Instant::now() + timeout;
+        for h in handles {
+            while !h.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if h.is_finished() {
+                let _ = h.join();
+            }
+        }
+    }
 }
 
 impl IngestObserver for RemotePipeline {
-    fn on_log(&self, service: &str, stream_dir: &Path, def: &Definition, record: &LogRecord) {
+    fn on_log(
+        &self,
+        service: &str,
+        stream_dir: &Path,
+        def: &Arc<Definition>,
+        record: &Arc<LogRecord>,
+    ) {
         let Some(sev) = alert_severity_of(record) else {
             return;
         };
 
+        let est_bytes = estimate_log_job_bytes(def, record);
         for route in &self.otlp_logs {
             if sev < route.min_severity {
                 continue;
             }
-            let job = RawLogJob {
-                def: def.clone(),
-                record: record.clone(),
-            };
-            enqueue_job(&route.tx, &route.metrics, job);
+            enqueue_bounded(&route.tx, &route.metrics, est_bytes, || RawLogJob {
+                def: Arc::clone(def),
+                record: Arc::clone(record),
+                est_bytes,
+            });
         }
+
+        let need_alerts = self.webhooks.iter().any(|r| sev >= r.min_severity)
+            || self.commands.iter().any(|r| sev >= r.min_severity);
+        if !need_alerts {
+            return;
+        }
+        let service_arc: Arc<str> = Arc::from(service);
+        let dir_arc = Arc::new(stream_dir.to_path_buf());
+        let alert_bytes = estimate_record_bytes(record) + service.len() as u64 + 64;
 
         for route in &self.webhooks {
             if sev < route.min_severity {
                 continue;
             }
-            let job = RawAlertJob {
-                service: service.to_owned(),
-                stream_dir: stream_dir.to_path_buf(),
-                record: record.clone(),
+            enqueue_bounded(&route.tx, &route.metrics, alert_bytes, || RawAlertJob {
+                service: Arc::clone(&service_arc),
+                stream_dir: Arc::clone(&dir_arc),
+                record: Arc::clone(record),
                 severity: sev,
-            };
-            enqueue_job(&route.tx, &route.metrics, job);
+                est_bytes: alert_bytes,
+            });
         }
 
         for route in &self.commands {
             if sev < route.min_severity {
                 continue;
             }
-            let job = RawAlertJob {
-                service: service.to_owned(),
-                stream_dir: stream_dir.to_path_buf(),
-                record: record.clone(),
+            enqueue_bounded(&route.tx, &route.metrics, alert_bytes, || RawAlertJob {
+                service: Arc::clone(&service_arc),
+                stream_dir: Arc::clone(&dir_arc),
+                record: Arc::clone(record),
                 severity: sev,
-            };
-            enqueue_job(&route.tx, &route.metrics, job);
+                est_bytes: alert_bytes,
+            });
         }
     }
 
-    fn on_metric(&self, point: &OtlpMetricPoint) {
+    fn on_metric(&self, point: &Arc<OtlpMetricPoint>) {
+        let est_bytes = 128 + point.name.len() as u64 + (point.attributes.len() as u64) * 48;
         for route in &self.otlp_metrics {
             if !route.allow_metrics.contains(point.name.as_ref()) {
                 continue;
             }
-            enqueue_job(&route.tx, &route.metrics, point.clone());
+            enqueue_bounded(&route.tx, &route.metrics, est_bytes, || MetricJob {
+                point: Arc::clone(point),
+                est_bytes,
+            });
         }
     }
 
@@ -666,12 +942,47 @@ impl IngestObserver for RemotePipeline {
     }
 }
 
-fn enqueue_job<T>(tx: &SyncSender<T>, metrics: &SinkMetrics, job: T) {
+fn estimate_record_bytes(rec: &LogRecord) -> u64 {
+    let body = rec.body.as_ref().map_or(0, |v| v.to_string().len() as u64);
+    let attrs: u64 = rec
+        .attributes
+        .iter()
+        .map(|(k, v)| k.len() as u64 + v.to_string().len() as u64 + 16)
+        .sum();
+    128 + body + attrs
+}
+
+fn estimate_log_job_bytes(def: &Definition, rec: &LogRecord) -> u64 {
+    let def_b = serde_json::to_vec(def).map_or(128, |v| v.len() as u64);
+    def_b.saturating_add(estimate_record_bytes(rec))
+}
+
+fn enqueue_bounded<T>(
+    tx_slot: &Mutex<Option<SyncSender<T>>>,
+    metrics: &SinkMetrics,
+    est_bytes: u64,
+    build_job: impl FnOnce() -> T,
+) {
+    let prev = metrics.queued_bytes.fetch_add(est_bytes, Ordering::AcqRel);
+    if prev.saturating_add(est_bytes) > MAX_SINK_QUEUED_BYTES {
+        metrics.queued_bytes.fetch_sub(est_bytes, Ordering::AcqRel);
+        metrics.dropped.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let guard = tx_slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(tx) = guard.as_ref() else {
+        metrics.queued_bytes.fetch_sub(est_bytes, Ordering::AcqRel);
+        metrics.dropped.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
     metrics.backlog.fetch_add(1, Ordering::Relaxed);
-    match tx.try_send(job) {
+    match tx.try_send(build_job()) {
         Ok(()) => {}
         Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
             metrics.backlog.fetch_sub(1, Ordering::Relaxed);
+            metrics.queued_bytes.fetch_sub(est_bytes, Ordering::AcqRel);
             metrics.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -707,11 +1018,18 @@ fn spawn_otlp_log_route(
                 match recv_res {
                     Ok(job) => {
                         worker_metrics.backlog.fetch_sub(1, Ordering::Relaxed);
-                        let sanitized = sanitize_otlp_log(job.def, job.record, &allow_attributes);
+                        worker_metrics
+                            .queued_bytes
+                            .fetch_sub(job.est_bytes, Ordering::AcqRel);
+                        let (def, rec) = sanitize_otlp_log(
+                            (*job.def).clone(),
+                            (*job.record).clone(),
+                            &allow_attributes,
+                        );
                         if batch.is_empty() {
                             deadline = Some(Instant::now() + flush_interval);
                         }
-                        batch.push((Arc::new(sanitized.0), sanitized.1));
+                        batch.push((Arc::new(def), rec));
                         if batch.len() >= MAX_OTLP_BATCH_ITEMS {
                             flush_otlp_logs_batch(
                                 sink.as_ref(),
@@ -754,9 +1072,9 @@ fn spawn_otlp_log_route(
 
     Ok(OtlpLogRoute {
         min_severity,
-        tx,
+        tx: Mutex::new(Some(tx)),
         metrics,
-        _thread: thread,
+        thread: Mutex::new(Some(thread)),
     })
 }
 
@@ -788,7 +1106,7 @@ fn spawn_otlp_metric_route(
     queue_capacity: usize,
 ) -> Result<OtlpMetricRoute, String> {
     let metrics = Arc::new(SinkMetrics::new(sink.name().to_owned(), sink.kind()));
-    let (tx, rx) = mpsc::sync_channel::<OtlpMetricPoint>(queue_capacity.max(1));
+    let (tx, rx) = mpsc::sync_channel::<MetricJob>(queue_capacity.max(1));
     let worker_metrics = Arc::clone(&metrics);
     let thread = std::thread::Builder::new()
         .name(format!("clio-otlp-met-{}", sink.name()))
@@ -806,9 +1124,13 @@ fn spawn_otlp_metric_route(
                 };
 
                 match recv_res {
-                    Ok(pt) => {
+                    Ok(job) => {
                         worker_metrics.backlog.fetch_sub(1, Ordering::Relaxed);
-                        let sanitized = sanitize_otlp_metric(pt, &allow_attributes);
+                        worker_metrics
+                            .queued_bytes
+                            .fetch_sub(job.est_bytes, Ordering::AcqRel);
+                        let sanitized =
+                            sanitize_otlp_metric((*job.point).clone(), &allow_attributes);
                         if batch.is_empty() {
                             deadline = Some(Instant::now() + flush_interval);
                         }
@@ -855,9 +1177,9 @@ fn spawn_otlp_metric_route(
 
     Ok(OtlpMetricRoute {
         allow_metrics,
-        tx,
+        tx: Mutex::new(Some(tx)),
         metrics,
-        _thread: thread,
+        thread: Mutex::new(Some(thread)),
     })
 }
 
@@ -910,6 +1232,15 @@ fn deliver_otlp_with_budget(
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                 return;
             }
+            DeliveryOutcome::Partial { rejected, reason } => {
+                metrics.sent.fetch_add(1, Ordering::Relaxed);
+                metrics.rejected.fetch_add(rejected, Ordering::Relaxed);
+                metrics
+                    .last_success_unix_ms
+                    .store(now_epoch_ms(), Ordering::Relaxed);
+                metrics.set_error(reason);
+                return;
+            }
             DeliveryOutcome::Permanent { reason } => {
                 metrics.dropped.fetch_add(1, Ordering::Relaxed);
                 metrics.set_error(reason);
@@ -924,8 +1255,12 @@ fn deliver_otlp_with_budget(
                     metrics.dropped.fetch_add(1, Ordering::Relaxed);
                     return;
                 }
+                let Some(sleep_ms) = compute_retry_sleep_ms(attempt, retry_after_ms) else {
+                    metrics.dropped.fetch_add(1, Ordering::Relaxed);
+                    metrics.set_error("Retry-After exceeded allowed retry budget".into());
+                    return;
+                };
                 metrics.retried.fetch_add(1, Ordering::Relaxed);
-                let sleep_ms = retry_after_ms.unwrap_or(500_u64 << attempt).min(5_000);
                 std::thread::sleep(Duration::from_millis(sleep_ms));
             }
         }
@@ -954,7 +1289,17 @@ fn spawn_webhook_route(
             let mut budget = EpisodeBudget::new(cooldown_ms, 3_600_000, max_events_per_hour);
             while let Ok(job) = rx.recv() {
                 worker_metrics.backlog.fetch_sub(1, Ordering::Relaxed);
-                let delivery_id = new_delivery_id();
+                worker_metrics
+                    .queued_bytes
+                    .fetch_sub(job.est_bytes, Ordering::AcqRel);
+                let delivery_id = match new_delivery_id() {
+                    Ok(id) => id,
+                    Err(err) => {
+                        worker_metrics.dropped.fetch_add(1, Ordering::Relaxed);
+                        worker_metrics.set_error(format!("OS randomness failure: {err}"));
+                        continue;
+                    }
+                };
                 let event = match build_webhook_event(
                     delivery_id.clone(),
                     &machine,
@@ -974,7 +1319,6 @@ fn spawn_webhook_route(
                     }
                 };
 
-                // Check eligibility without committing; commit ONLY on DeliveryOutcome::Delivered.
                 if budget.check(&event.episode_key, now_epoch_ms()) != BudgetDecision::Allow {
                     worker_metrics.dropped.fetch_add(1, Ordering::Relaxed);
                     continue;
@@ -986,8 +1330,6 @@ fn spawn_webhook_route(
                 };
 
                 let delivered = deliver_alert_with_backoff(&worker_metrics, || {
-                    // Fresh timestamp and signature on EVERY attempt while keeping body and
-                    // delivery_id immutable for receiver-side deduplication.
                     let ts = (now_epoch_ms() / 1000).to_string();
                     let sig = sign_webhook(signing_secret.as_bytes(), &ts, &body);
                     let payload = OutboundPayload::Webhook {
@@ -1007,9 +1349,9 @@ fn spawn_webhook_route(
 
     Ok(AlertRoute {
         min_severity: wc.min_severity,
-        tx,
+        tx: Mutex::new(Some(tx)),
         metrics,
-        _thread: thread,
+        thread: Mutex::new(Some(thread)),
     })
 }
 
@@ -1029,7 +1371,17 @@ fn spawn_command_route(machine: &str, cc: &CommandRemoteConfig) -> Result<AlertR
             let mut budget = EpisodeBudget::new(300_000, 3_600_000, 30);
             while let Ok(job) = rx.recv() {
                 worker_metrics.backlog.fetch_sub(1, Ordering::Relaxed);
-                let delivery_id = new_delivery_id();
+                worker_metrics
+                    .queued_bytes
+                    .fetch_sub(job.est_bytes, Ordering::AcqRel);
+                let delivery_id = match new_delivery_id() {
+                    Ok(id) => id,
+                    Err(err) => {
+                        worker_metrics.dropped.fetch_add(1, Ordering::Relaxed);
+                        worker_metrics.set_error(format!("OS randomness failure: {err}"));
+                        continue;
+                    }
+                };
                 let event = match build_webhook_event(
                     delivery_id,
                     &machine,
@@ -1067,10 +1419,18 @@ fn spawn_command_route(machine: &str, cc: &CommandRemoteConfig) -> Result<AlertR
 
     Ok(AlertRoute {
         min_severity: cc.min_severity,
-        tx,
+        tx: Mutex::new(Some(tx)),
         metrics,
-        _thread: thread,
+        thread: Mutex::new(Some(thread)),
     })
+}
+
+fn compute_retry_sleep_ms(attempt: usize, retry_after_ms: Option<u64>) -> Option<u64> {
+    if let Some(requested) = retry_after_ms {
+        (requested <= MAX_RETRY_WAIT_MS).then_some(requested)
+    } else {
+        Some((500_u64 << attempt).min(5_000))
+    }
 }
 
 fn deliver_alert_with_backoff(
@@ -1091,6 +1451,12 @@ fn deliver_alert_with_backoff(
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                 return true;
             }
+            DeliveryOutcome::Partial { rejected, reason } => {
+                metrics.sent.fetch_add(1, Ordering::Relaxed);
+                metrics.rejected.fetch_add(rejected, Ordering::Relaxed);
+                metrics.set_error(reason);
+                return true;
+            }
             DeliveryOutcome::Permanent { reason } => {
                 metrics.dropped.fetch_add(1, Ordering::Relaxed);
                 metrics.set_error(reason);
@@ -1105,8 +1471,12 @@ fn deliver_alert_with_backoff(
                     metrics.dropped.fetch_add(1, Ordering::Relaxed);
                     return false;
                 }
+                let Some(sleep_ms) = compute_retry_sleep_ms(attempt, retry_after_ms) else {
+                    metrics.dropped.fetch_add(1, Ordering::Relaxed);
+                    metrics.set_error("Retry-After exceeded allowed retry budget".into());
+                    return false;
+                };
                 metrics.retried.fetch_add(1, Ordering::Relaxed);
-                let sleep_ms = retry_after_ms.unwrap_or(500_u64 << attempt).min(5_000);
                 std::thread::sleep(Duration::from_millis(sleep_ms));
             }
         }
@@ -1114,8 +1484,6 @@ fn deliver_alert_with_backoff(
     false
 }
 
-/// Classify a `LogRecord` as `Error` or `Fatal` from `severity_number`, falling back to
-/// `severity_text` when `severity_number` is absent or zero.
 fn alert_severity_of(rec: &LogRecord) -> Option<AlertSeverity> {
     if let Some(num) = rec.severity_number
         && num > 0
@@ -1141,8 +1509,6 @@ fn sanitize_otlp_log(
     mut rec: LogRecord,
     allow_attributes: &HashSet<String>,
 ) -> (Definition, LogRecord) {
-    // Preserve `service.name` in resource attributes; filter all other resource/scope/record
-    // attributes through the explicit allowlist and redact every retained value.
     if let Some(res) = def.resource.as_mut()
         && let Some(serde_json::Value::Object(attrs)) = res.get_mut("attributes")
     {
@@ -1298,31 +1664,61 @@ fn gzip_bytes(raw: &[u8]) -> Vec<u8> {
     enc.finish().unwrap_or_else(|_| raw.to_vec())
 }
 
-/// Generate a globally unique `UUIDv4` delivery/event identifier from OS entropy.
-#[must_use]
-pub fn new_delivery_id() -> String {
-    let mut bytes = [0u8; 16];
-    let filled_from_os = std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut bytes))
-        .is_ok();
-    if !filled_from_os {
-        let mut h = Sha256::new();
-        h.update(now_epoch_ms().to_le_bytes());
-        h.update(std::process::id().to_le_bytes());
-        h.update(
-            FALLBACK_UUID_SEQ
-                .fetch_add(1, Ordering::Relaxed)
-                .to_le_bytes(),
-        );
-        let addr = (&raw const bytes) as usize;
-        h.update(addr.to_le_bytes());
-        let digest = h.finalize();
-        bytes.copy_from_slice(&digest[..16]);
+fn fill_os_random(buf: &mut [u8]) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut filled = 0_usize;
+        while filled < buf.len() {
+            let ret = unsafe {
+                libc::getrandom(buf[filled..].as_mut_ptr().cast(), buf.len() - filled, 0)
+            };
+            if ret < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(format!("getrandom failed: {err}"));
+            }
+            if ret == 0 {
+                return Err("getrandom returned 0 bytes".into());
+            }
+            filled += ret as usize;
+        }
+        Ok(())
     }
-    // Set RFC 4122 UUID version 4 and variant 1 bits.
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    {
+        unsafe {
+            libc::arc4random_buf(buf.as_mut_ptr().cast(), buf.len());
+        }
+        Ok(())
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    )))]
+    {
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(buf))
+            .map_err(|e| format!("OS CSPRNG unavailable: {e}"))
+    }
+}
+
+/// Generate a globally unique `UUIDv4` delivery/event identifier strictly from OS CSPRNG (#39).
+pub fn new_delivery_id() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    fill_os_random(&mut bytes)?;
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    format!(
+    Ok(format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
         bytes[0],
         bytes[1],
@@ -1340,7 +1736,7 @@ pub fn new_delivery_id() -> String {
         bytes[13],
         bytes[14],
         bytes[15],
-    )
+    ))
 }
 
 /// Send one synthetic signed `kind = "test"` webhook using a pre-validated `LoadedConfig`.
@@ -1363,7 +1759,7 @@ pub fn send_test_webhook(
     let occurred_at = format_rfc3339_utc(now_ms);
     let from = format_rfc3339_utc(now_ms.saturating_sub(300_000));
     let to = format_rfc3339_utc(now_ms.saturating_add(60_000));
-    let delivery_id = new_delivery_id();
+    let delivery_id = new_delivery_id()?;
     let event = WebhookEvent {
         event_id: delivery_id.clone(),
         kind: WebhookKind::Test,
@@ -1417,7 +1813,6 @@ pub fn format_rfc3339_utc(epoch_ms: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
-// Howard Hinnant's civil-from-days algorithm (days since 1970-01-01).
 const fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
     let z = days_since_epoch + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
@@ -1441,12 +1836,19 @@ mod tests {
     use std::net::TcpListener;
 
     #[test]
-    fn formats_rfc3339_utc_accurately() {
+    fn formats_rfc3339_utc_and_parses_retry_after() {
         assert_eq!(format_rfc3339_utc(0), "1970-01-01T00:00:00Z");
         assert_eq!(
             format_rfc3339_utc(1_776_754_800_000),
             "2026-04-21T07:00:00Z"
         );
+        assert_eq!(parse_retry_after_ms("12", 1_000_000), Some(12_000));
+        assert_eq!(
+            parse_retry_after_ms("Tue, 21 Apr 2026 07:00:10 GMT", 1_776_754_800_000),
+            Some(10_000)
+        );
+        assert_eq!(compute_retry_sleep_ms(0, Some(60_000)), None);
+        assert_eq!(compute_retry_sleep_ms(0, Some(10_000)), Some(10_000));
     }
 
     #[test]
@@ -1459,6 +1861,7 @@ mod tests {
             time_unix_nano: Some(1_700_000_000_000_000_000),
             observed_time_unix_nano: None,
             received_unix_nano: 1_700_000_000_000_000_000,
+            res: None,
             severity_number: None,
             severity_text: Some("ERROR".into()),
             body: Some(serde_json::json!({"msg": "db failed", "api_key": "supersecret"})),
@@ -1468,12 +1871,11 @@ mod tests {
             span_id: None,
             flags: 0,
             event_name: Some("db.failed".into()),
-            res: None,
         };
         assert_eq!(alert_severity_of(&rec), Some(AlertSeverity::Error));
         let allow = HashSet::from(["region".to_owned(), "authorization".to_owned()]);
         let ev = build_webhook_event(
-            new_delivery_id(),
+            new_delivery_id().unwrap(),
             "node-1",
             "api",
             Path::new("/var/lib/clio/logs/api"),

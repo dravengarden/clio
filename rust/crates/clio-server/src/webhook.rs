@@ -1,7 +1,7 @@
 //! Deterministic HMAC-SHA256 signing and constant-time verification for
 //! outbound Clio webhooks (`spec/openapi.yaml`).
 
-use clio_core::WebhookEvent;
+use clio_core::{MAX_WEBHOOK_PAYLOAD_BYTES, WebhookEvent};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use thiserror::Error;
@@ -29,6 +29,8 @@ pub enum VerifyError {
     InvalidPayload(String),
     #[error("X-Clio-Delivery-Id header does not match authenticated body event_id")]
     DeliveryIdMismatch,
+    #[error("raw webhook body exceeds {MAX_WEBHOOK_PAYLOAD_BYTES} bytes")]
+    PayloadTooLarge,
 }
 
 /// Compute `X-Clio-Signature` (`sha256=<64-lowercase-hex>`) for `"{timestamp}.{raw_body}"`.
@@ -94,6 +96,9 @@ pub fn verify_and_parse_webhook(
     now_unix_seconds: u64,
     max_skew_seconds: u64,
 ) -> Result<WebhookEvent, VerifyError> {
+    if raw_body.len() > MAX_WEBHOOK_PAYLOAD_BYTES {
+        return Err(VerifyError::PayloadTooLarge);
+    }
     verify_webhook(
         secret,
         timestamp,
@@ -107,7 +112,7 @@ pub fn verify_and_parse_webhook(
     event
         .validate()
         .map_err(|e| VerifyError::InvalidPayload(e.to_string()))?;
-    if delivery_id_header.trim() != event.event_id {
+    if delivery_id_header != event.event_id {
         return Err(VerifyError::DeliveryIdMismatch);
     }
     Ok(event)

@@ -143,10 +143,19 @@ pub fn run_trace(
     // Optional `sources.json` fan-out / fallback (e.g. journald or VictoriaLogs).
     if let Some(src_path) = sources_path {
         let label = format!("sources:{}", src_path.display());
-        sources_tried.push(label.clone());
         match SourcesConfig::load(src_path).and_then(|cfg| cfg.build_chain()) {
             Ok(chain) => {
                 let res = chain.query(&spec, ChainMode::Fallback);
+                for attempt in &res.sources_tried {
+                    sources_tried.push(format!("{} ({:?})", attempt.name, attempt.status));
+                }
+                for reason in &res.reasons {
+                    reasons.push(reason.clone());
+                }
+                if res.truncated {
+                    partial = true;
+                    reasons.push(format!("{label}: configured source results were truncated"));
+                }
                 match res.coverage {
                     Coverage::Complete => {
                         succeeded_sources += 1;
@@ -154,12 +163,13 @@ pub fn run_trace(
                     Coverage::Partial | Coverage::Unverified => {
                         succeeded_sources += 1;
                         partial = true;
-                        reasons.push(format!("{label}: partial coverage"));
                     }
                     Coverage::Unavailable => {
                         partial = true;
                         failed_sources += 1;
-                        reasons.push(format!("{label}: all configured sources unavailable"));
+                        if res.reasons.is_empty() {
+                            reasons.push(format!("{label}: all configured sources unavailable"));
+                        }
                     }
                 }
                 for row in res.records {
@@ -173,6 +183,7 @@ pub fn run_trace(
                 }
             }
             Err(err) => {
+                sources_tried.push(label.clone());
                 partial = true;
                 failed_sources += 1;
                 reasons.push(format!("{label}: {err}"));
@@ -205,19 +216,29 @@ pub fn run_trace(
                 .get("span_id")
                 .and_then(serde_json::Value::as_str)
                 .map(ToOwned::to_owned);
-            let parent_span_id = is_span
+            let canonical_span = is_span
                 .then(|| {
                     row.fields
-                        .get("span.parent_id")
-                        .and_then(serde_json::Value::as_str)
+                        .get("otel.span")
+                        .and_then(serde_json::Value::as_object)
+                })
+                .flatten();
+            let parent_span_id = is_span
+                .then(|| {
+                    canonical_span
+                        .and_then(|obj| obj.get("parent_id").and_then(serde_json::Value::as_str))
                         .map(ToOwned::to_owned)
                 })
                 .flatten();
             let duration_ms = is_span
                 .then(|| {
-                    row.fields
-                        .get("duration_ms")
-                        .and_then(serde_json::Value::as_f64)
+                    canonical_span
+                        .and_then(|obj| obj.get("duration_ms").and_then(serde_json::Value::as_f64))
+                        .or_else(|| {
+                            row.fields
+                                .get("duration_ms")
+                                .and_then(serde_json::Value::as_f64)
+                        })
                 })
                 .flatten();
             TraceTimelineEntry {
@@ -346,12 +367,21 @@ mod tests {
             dropped_events_count: 0,
             links: Vec::new(),
             dropped_links_count: 0,
+            flags: 1,
         };
         assert!(trace_w.write_record(Arc::clone(&def), &span.to_log_record(true)));
         trace_w.flush();
         drop(trace_w);
 
-        let report = run_trace(trace_id, &dir, &[], None, None, None, 2);
+        let report = run_trace(
+            &trace_id.to_ascii_uppercase(),
+            &dir,
+            &[],
+            None,
+            None,
+            None,
+            2,
+        );
         assert_eq!(report.coverage, "complete");
         assert_eq!(report.spans, 1);
         assert_eq!(report.logs, 1);

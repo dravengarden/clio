@@ -8,27 +8,40 @@ use clio_fs::now_epoch_ms;
 use clio_otlp::{
     decode_logs_protobuf, decode_metrics_json, decode_metrics_protobuf, decode_request,
     decode_traces_json, decode_traces_protobuf, encode_partial_success_protobuf,
+    encode_rpc_status_protobuf,
 };
 use flate2::read::MultiGzDecoder;
 use http::{HeaderValue, Method, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoBuilder;
+use std::future::Future;
 use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::task::Poll;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, Semaphore, watch};
 
 const MAX_CONCURRENT_CONNECTIONS: usize = 128;
+const MAX_HTTP2_CONCURRENT_STREAMS: u32 = 32;
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_mins(1);
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const UNIX_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 const PERMIT_UNIT_BYTES: usize = 1024;
+
+// Standard google.rpc.Code values for OTLP/HTTP Status responses.
+const RPC_INVALID_ARGUMENT: i32 = 3;
+const RPC_DEADLINE_EXCEEDED: i32 = 4;
+const RPC_UNAVAILABLE: i32 = 14;
 
 #[cfg(unix)]
 #[derive(Clone, Copy)]
@@ -41,28 +54,29 @@ struct AppState {
     manager: Arc<StreamManager>,
     max_request_bytes: usize,
     body_budget_kib: Arc<Semaphore>,
+    accepting: Arc<AtomicBool>,
     active_requests: Arc<AtomicUsize>,
     requests_drained: Arc<Notify>,
 }
 
-struct RequestGuard {
-    active: Arc<AtomicUsize>,
+struct CounterGuard {
+    counter: Arc<AtomicUsize>,
     drained: Arc<Notify>,
 }
 
-impl RequestGuard {
-    fn enter(state: &AppState) -> Self {
-        state.active_requests.fetch_add(1, Ordering::AcqRel);
+impl CounterGuard {
+    fn enter(counter: &Arc<AtomicUsize>, drained: &Arc<Notify>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
         Self {
-            active: Arc::clone(&state.active_requests),
-            drained: Arc::clone(&state.requests_drained),
+            counter: Arc::clone(counter),
+            drained: Arc::clone(drained),
         }
     }
 }
 
-impl Drop for RequestGuard {
+impl Drop for CounterGuard {
     fn drop(&mut self) {
-        if self.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+        if self.counter.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.drained.notify_waiters();
         }
     }
@@ -75,16 +89,22 @@ pub struct RunningServer {
     #[cfg(unix)]
     unix_identity: Option<UnixSocketIdentity>,
     pub manager: Arc<StreamManager>,
+    accepting: Arc<AtomicBool>,
     shutdown_tx: watch::Sender<bool>,
     accept_tasks: Vec<tokio::task::JoinHandle<()>>,
     active_requests: Arc<AtomicUsize>,
     requests_drained: Arc<Notify>,
+    active_connections: Arc<AtomicUsize>,
+    connections_drained: Arc<Notify>,
 }
 
 impl RunningServer {
-    /// Gracefully stop accepting connections, drain in-flight requests, flush all streams,
-    /// and clean up our own Unix socket.
+    /// Gracefully close request admission, shut down active connections, wait for all
+    /// in-flight blocking ingests to finish, flush writers, and clean up our own Unix socket.
     pub async fn shutdown(self) {
+        // 1. Refuse any new OTLP requests immediately (even on already-established keep-alives).
+        self.accepting.store(false, Ordering::Release);
+        // 2. Signal accept loops and active connections to gracefully shut down.
         let _ = self.shutdown_tx.send(true);
         for task in &self.accept_tasks {
             task.abort();
@@ -93,27 +113,38 @@ impl RunningServer {
             let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
         }
 
-        // Wait for in-flight requests to finish before flushing writers.
+        // 3. Wait for all admitted requests (including spawn_blocking ingests) and connections to drain.
         let deadline = tokio::time::Instant::now() + SHUTDOWN_DRAIN_TIMEOUT;
-        while self.active_requests.load(Ordering::Acquire) > 0 {
-            let notified = self.requests_drained.notified();
-            if self.active_requests.load(Ordering::Acquire) == 0 {
-                break;
-            }
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            if tokio::time::timeout(remaining, notified).await.is_err() {
-                break;
-            }
-        }
+        wait_counter_zero(&self.active_requests, &self.requests_drained, deadline).await;
+        wait_counter_zero(
+            &self.active_connections,
+            &self.connections_drained,
+            deadline,
+        )
+        .await;
 
+        // 4. Flush all local writers before releasing ownership locks.
         self.manager.flush_all();
 
         #[cfg(unix)]
         if let (Some(sock), Some(ident)) = (&self.unix_socket, self.unix_identity) {
             remove_unix_socket_if_owned(sock, ident);
+        }
+    }
+}
+
+async fn wait_counter_zero(counter: &AtomicUsize, notify: &Notify, deadline: tokio::time::Instant) {
+    while counter.load(Ordering::Acquire) > 0 {
+        let notified = notify.notified();
+        if counter.load(Ordering::Acquire) == 0 {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        if tokio::time::timeout(remaining, notified).await.is_err() {
+            break;
         }
     }
 }
@@ -148,7 +179,7 @@ pub async fn start_server(
     #[cfg(unix)]
     let unix_bound: Option<(tokio::net::UnixListener, PathBuf, UnixSocketIdentity)> =
         if let Some(sock) = &cfg.server.unix_socket {
-            Some(bind_unix_socket_safely(sock)?)
+            Some(bind_unix_socket_safely(sock).await?)
         } else {
             None
         };
@@ -164,17 +195,27 @@ pub async fn start_server(
         }
     };
 
+    // Budget covers expanded payloads + decoded structures; always >= 4 * max_request_bytes so
+    // one maximum-size compressed request can be admitted.
+    let min_budget = max_request_bytes.saturating_mul(4).max(8 * 1024 * 1024);
     let total_body_budget = max_request_bytes
         .saturating_mul(8)
-        .clamp(8 * 1024 * 1024, 64 * 1024 * 1024);
+        .max(min_budget)
+        .min(64 * 1024 * 1024)
+        .max(min_budget);
     let budget_units = total_body_budget.div_ceil(PERMIT_UNIT_BYTES);
 
+    let accepting = Arc::new(AtomicBool::new(true));
     let active_requests = Arc::new(AtomicUsize::new(0));
     let requests_drained = Arc::new(Notify::new());
+    let active_connections = Arc::new(AtomicUsize::new(0));
+    let connections_drained = Arc::new(Notify::new());
+
     let state = Arc::new(AppState {
         manager: Arc::clone(&manager),
         max_request_bytes,
         body_budget_kib: Arc::new(Semaphore::new(budget_units)),
+        accepting: Arc::clone(&accepting),
         active_requests: Arc::clone(&active_requests),
         requests_drained: Arc::clone(&requests_drained),
     });
@@ -188,6 +229,8 @@ pub async fn start_server(
         let st = Arc::clone(&state);
         let conns = Arc::clone(&conn_limit);
         let rx = shutdown_rx.clone();
+        let active_c = Arc::clone(&active_connections);
+        let drained_c = Arc::clone(&connections_drained);
         accept_tasks.push(tokio::spawn(async move {
             while !*rx.borrow() {
                 let Ok((stream, _)) = listener.accept().await else {
@@ -198,18 +241,12 @@ pub async fn start_server(
                     continue;
                 };
                 let st = Arc::clone(&st);
+                let conn_rx = rx.clone();
+                let conn_guard = CounterGuard::enter(&active_c, &drained_c);
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let io = TokioIo::new(stream);
-                    let svc = service_fn(move |req| {
-                        let st = Arc::clone(&st);
-                        async move {
-                            Ok::<_, std::convert::Infallible>(handle_request(st, req).await)
-                        }
-                    });
-                    let _ = AutoBuilder::new(TokioExecutor::new())
-                        .serve_connection(io, svc)
-                        .await;
+                    let _conn_guard = conn_guard;
+                    serve_connection_bounded(TokioIo::new(stream), st, conn_rx).await;
                 });
             }
         }));
@@ -220,6 +257,8 @@ pub async fn start_server(
         let st = Arc::clone(&state);
         let conns = Arc::clone(&conn_limit);
         let rx = shutdown_rx.clone();
+        let active_c = Arc::clone(&active_connections);
+        let drained_c = Arc::clone(&connections_drained);
         accept_tasks.push(tokio::spawn(async move {
             while !*rx.borrow() {
                 let Ok((stream, _)) = listener.accept().await else {
@@ -230,18 +269,12 @@ pub async fn start_server(
                     continue;
                 };
                 let st = Arc::clone(&st);
+                let conn_rx = rx.clone();
+                let conn_guard = CounterGuard::enter(&active_c, &drained_c);
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let io = TokioIo::new(stream);
-                    let svc = service_fn(move |req| {
-                        let st = Arc::clone(&st);
-                        async move {
-                            Ok::<_, std::convert::Infallible>(handle_request(st, req).await)
-                        }
-                    });
-                    let _ = AutoBuilder::new(TokioExecutor::new())
-                        .serve_connection(io, svc)
-                        .await;
+                    let _conn_guard = conn_guard;
+                    serve_connection_bounded(TokioIo::new(stream), st, conn_rx).await;
                 });
             }
         }));
@@ -276,18 +309,100 @@ pub async fn start_server(
         #[cfg(unix)]
         unix_identity,
         manager,
+        accepting,
         shutdown_tx,
         accept_tasks,
         active_requests,
         requests_drained,
+        active_connections,
+        connections_drained,
     })
 }
 
+/// Serve a single HTTP/1.1 or HTTP/2 connection with header deadlines, bounded HTTP/2 streams,
+/// idle connection eviction, and cooperative graceful shutdown.
+async fn serve_connection_bounded<I>(
+    io: I,
+    state: Arc<AppState>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) where
+    I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
+{
+    let last_activity_ms = Arc::new(AtomicU64::new(now_epoch_ms()));
+    let act = Arc::clone(&last_activity_ms);
+    let svc = service_fn(move |req| {
+        let st = Arc::clone(&state);
+        let act = Arc::clone(&act);
+        async move {
+            act.store(now_epoch_ms(), Ordering::Relaxed);
+            let resp = handle_request(st, req).await;
+            act.store(now_epoch_ms(), Ordering::Relaxed);
+            Ok::<_, std::convert::Infallible>(resp)
+        }
+    });
+
+    let mut builder = AutoBuilder::new(TokioExecutor::new());
+    builder
+        .http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(HEADER_READ_TIMEOUT);
+    builder
+        .http2()
+        .timer(TokioTimer::new())
+        .max_concurrent_streams(MAX_HTTP2_CONCURRENT_STREAMS);
+
+    let mut conn = pin!(builder.serve_connection(io, svc));
+    let mut graceful_sent = false;
+    let mut idle_tick = pin!(tokio::time::sleep(Duration::from_secs(5)));
+    let mut shutdown_wait = pin!(shutdown_rx.changed());
+
+    let _ = std::future::poll_fn(|cx| {
+        if let Poll::Ready(res) = conn.as_mut().poll(cx) {
+            return Poll::Ready(res);
+        }
+        if !graceful_sent && shutdown_wait.as_mut().poll(cx).is_ready() {
+            conn.as_mut().graceful_shutdown();
+            graceful_sent = true;
+            idle_tick
+                .as_mut()
+                .reset(tokio::time::Instant::now() + SHUTDOWN_DRAIN_TIMEOUT);
+            let _ = idle_tick.as_mut().poll(cx);
+            if let Poll::Ready(res) = conn.as_mut().poll(cx) {
+                return Poll::Ready(res);
+            }
+        }
+        if idle_tick.as_mut().poll(cx).is_ready() {
+            if graceful_sent {
+                return Poll::Ready(Ok(()));
+            }
+            let idle_expired = now_epoch_ms()
+                .saturating_sub(last_activity_ms.load(Ordering::Relaxed))
+                >= CONNECTION_IDLE_TIMEOUT.as_millis() as u64;
+            if idle_expired {
+                conn.as_mut().graceful_shutdown();
+                graceful_sent = true;
+                idle_tick
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + SHUTDOWN_DRAIN_TIMEOUT);
+            } else {
+                idle_tick
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + Duration::from_secs(5));
+            }
+            let _ = idle_tick.as_mut().poll(cx);
+        }
+        Poll::Pending
+    })
+    .await;
+}
+
 #[cfg(unix)]
-fn bind_unix_socket_safely(
+async fn bind_unix_socket_safely(
     sock: &Path,
 ) -> Result<(tokio::net::UnixListener, PathBuf, UnixSocketIdentity), String> {
-    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{
+        DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt,
+    };
 
     if let Some(parent) = sock.parent()
         && !parent.as_os_str().is_empty()
@@ -299,6 +414,34 @@ fn bind_unix_socket_safely(
             .map_err(|e| format!("create unix socket parent `{}`: {e}", parent.display()))?;
     }
 
+    // Serialize probe -> unlink -> bind across concurrent starts using an adjacent lock file (#16).
+    let mut lock_os = sock.as_os_str().to_owned();
+    lock_os.push(".lock");
+    let lock_path = PathBuf::from(lock_os);
+    let mut lock_opts = std::fs::OpenOptions::new();
+    lock_opts
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW);
+    let lock_file = lock_opts
+        .open(&lock_path)
+        .map_err(|e| format!("open unix socket lock `{}`: {e}", lock_path.display()))?;
+    match lock_file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            return Err(format!(
+                "another clio process is concurrently binding `{}`",
+                sock.display()
+            ));
+        }
+        Err(std::fs::TryLockError::Error(err)) => {
+            return Err(format!("lock `{}`: {err}", lock_path.display()));
+        }
+    }
+
     match std::fs::symlink_metadata(sock) {
         Ok(meta) => {
             if !meta.file_type().is_socket() {
@@ -307,19 +450,44 @@ fn bind_unix_socket_safely(
                     sock.display()
                 ));
             }
-            match std::os::unix::net::UnixStream::connect(sock) {
-                Ok(_) => {
+            let probed_ident = UnixSocketIdentity {
+                dev: meta.dev(),
+                ino: meta.ino(),
+            };
+            // Bounded async connect probe so a saturated listener cannot hang startup.
+            match tokio::time::timeout(UNIX_PROBE_TIMEOUT, tokio::net::UnixStream::connect(sock))
+                .await
+            {
+                Ok(Ok(_)) => {
                     return Err(format!(
                         "unix socket `{}` is already in use by another process",
                         sock.display()
                     ));
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => {
+                Err(_) => {
+                    return Err(format!(
+                        "unix socket `{}` timed out during liveness probe (assumed live)",
+                        sock.display()
+                    ));
+                }
+                Ok(Err(err)) if err.kind() == std::io::ErrorKind::ConnectionRefused => {
+                    // Re-verify the inode matches what we probed before unlinking.
+                    let current = std::fs::symlink_metadata(sock)
+                        .map_err(|e| format!("re-stat stale socket `{}`: {e}", sock.display()))?;
+                    if !current.file_type().is_socket()
+                        || current.dev() != probed_ident.dev
+                        || current.ino() != probed_ident.ino
+                    {
+                        return Err(format!(
+                            "unix socket `{}` changed concurrently; refusing unlink",
+                            sock.display()
+                        ));
+                    }
                     std::fs::remove_file(sock).map_err(|e| {
                         format!("remove stale unix socket `{}`: {e}", sock.display())
                     })?;
                 }
-                Err(err) => {
+                Ok(Err(err)) => {
                     return Err(format!(
                         "probe existing unix socket `{}`: {err}",
                         sock.display()
@@ -352,6 +520,7 @@ fn bind_unix_socket_safely(
         dev: meta.dev(),
         ino: meta.ino(),
     };
+    drop(lock_file);
     Ok((listener, sock.to_path_buf(), ident))
 }
 
@@ -368,15 +537,27 @@ fn remove_unix_socket_if_owned(sock: &Path, expected: UnixSocketIdentity) {
 }
 
 async fn handle_request(state: Arc<AppState>, req: Request<Incoming>) -> Response<Full<Bytes>> {
-    let _guard = RequestGuard::enter(&state);
+    if !state.accepting.load(Ordering::Acquire) {
+        let mut resp = plain_response(StatusCode::SERVICE_UNAVAILABLE, "server shutting down");
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        resp.headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+        return resp;
+    }
+    let req_guard = CounterGuard::enter(&state.active_requests, &state.requests_drained);
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
     match (method, path.as_str()) {
         (Method::GET, "/healthz") => json_response(StatusCode::OK, &state.manager.health()),
         (Method::GET, "/stats") => json_response(StatusCode::OK, &state.manager.stats()),
-        (Method::POST, "/v1/logs") => handle_otlp(&state, req, SignalPath::Logs).await,
-        (Method::POST, "/v1/metrics") => handle_otlp(&state, req, SignalPath::Metrics).await,
-        (Method::POST, "/v1/traces") => handle_otlp(&state, req, SignalPath::Traces).await,
+        (Method::POST, "/v1/logs") => handle_otlp(&state, req, SignalPath::Logs, req_guard).await,
+        (Method::POST, "/v1/metrics") => {
+            handle_otlp(&state, req, SignalPath::Metrics, req_guard).await
+        }
+        (Method::POST, "/v1/traces") => {
+            handle_otlp(&state, req, SignalPath::Traces, req_guard).await
+        }
         _ => plain_response(StatusCode::NOT_FOUND, "not found"),
     }
 }
@@ -403,6 +584,7 @@ async fn handle_otlp(
     state: &AppState,
     req: Request<Incoming>,
     signal: SignalPath,
+    req_guard: CounterGuard,
 ) -> Response<Full<Bytes>> {
     let content_type = req
         .headers()
@@ -417,9 +599,12 @@ async fn handle_otlp(
     let is_json = content_type == "application/json";
     let is_proto = content_type.is_empty() || content_type == "application/x-protobuf";
     if !is_json && !is_proto {
-        return plain_response(
+        return otlp_error_response(
+            false,
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            RPC_INVALID_ARGUMENT,
             "expected application/x-protobuf or application/json",
+            false,
         );
     }
 
@@ -433,9 +618,12 @@ async fn handle_otlp(
         Some(enc) if enc.is_empty() || enc == "identity" => false,
         Some(enc) if enc == "gzip" => true,
         Some(_) => {
-            return plain_response(
+            return otlp_error_response(
+                is_json,
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                RPC_INVALID_ARGUMENT,
                 "unsupported Content-Encoding; only identity and gzip are supported",
+                false,
             );
         }
     };
@@ -449,19 +637,36 @@ async fn handle_otlp(
     if let Some(len) = declared_len
         && len > state.max_request_bytes
     {
-        return plain_response(StatusCode::PAYLOAD_TOO_LARGE, "request body exceeds limit");
+        return otlp_error_response(
+            is_json,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            RPC_INVALID_ARGUMENT,
+            "request body exceeds limit",
+            false,
+        );
     }
 
-    // Reserve aggregate in-flight body memory budget before buffering.
-    let reserve_bytes = declared_len
-        .unwrap_or(state.max_request_bytes)
-        .clamp(PERMIT_UNIT_BYTES, state.max_request_bytes);
+    // Reserve aggregate in-flight memory budget covering expanded gzip payloads + decoded data (#2).
+    let expand_cap = state.max_request_bytes.saturating_mul(4);
+    let reserve_bytes = if is_gzip {
+        expand_cap
+    } else {
+        declared_len
+            .unwrap_or(state.max_request_bytes)
+            .clamp(PERMIT_UNIT_BYTES, state.max_request_bytes)
+    };
     let reserve_units =
         u32::try_from(reserve_bytes.div_ceil(PERMIT_UNIT_BYTES)).unwrap_or(u32::MAX);
-    let Ok(_budget_permit) =
+    let Ok(budget_permit) =
         Arc::clone(&state.body_budget_kib).try_acquire_many_owned(reserve_units)
     else {
-        return service_unavailable("server busy: in-flight body budget exhausted");
+        return otlp_error_response(
+            is_json,
+            StatusCode::SERVICE_UNAVAILABLE,
+            RPC_UNAVAILABLE,
+            "server busy: in-flight memory budget exhausted",
+            true,
+        );
     };
 
     let limited = Limited::new(req.into_body(), state.max_request_bytes);
@@ -469,73 +674,116 @@ async fn handle_otlp(
         Ok(Ok(c)) => c.to_bytes(),
         Ok(Err(err)) => {
             if err.downcast_ref::<LengthLimitError>().is_some() {
-                return plain_response(StatusCode::PAYLOAD_TOO_LARGE, "request body exceeds limit");
-            }
-            return plain_response(StatusCode::BAD_REQUEST, "failed to read request body");
-        }
-        Err(_) => {
-            return plain_response(StatusCode::REQUEST_TIMEOUT, "request body read timed out");
-        }
-    };
-
-    let payload = if is_gzip {
-        let cap = state.max_request_bytes.saturating_mul(4);
-        match decompress_gzip_bounded(&collected, cap) {
-            Ok(bytes) => bytes,
-            Err(DecompressError::TooLarge) => {
-                return plain_response(
+                return otlp_error_response(
+                    is_json,
                     StatusCode::PAYLOAD_TOO_LARGE,
-                    "decompressed gzip payload exceeds limit",
+                    RPC_INVALID_ARGUMENT,
+                    "request body exceeds limit",
+                    false,
                 );
             }
-            Err(DecompressError::Invalid(msg)) => {
-                return plain_response(StatusCode::BAD_REQUEST, &msg);
-            }
+            return otlp_error_response(
+                is_json,
+                StatusCode::BAD_REQUEST,
+                RPC_INVALID_ARGUMENT,
+                "failed to read request body",
+                false,
+            );
         }
-    } else {
-        collected.to_vec()
+        Err(_) => {
+            return otlp_error_response(
+                is_json,
+                StatusCode::REQUEST_TIMEOUT,
+                RPC_DEADLINE_EXCEEDED,
+                "request body read timed out",
+                false,
+            );
+        }
     };
 
+    // Move BOTH `budget_permit` and `req_guard` into `spawn_blocking` so gzip expansion runs
+    // off the Tokio runtime AND shutdown/admission wait until ingestion finishes (#2, #14).
     let received_ns = now_epoch_ms().saturating_mul(1_000_000);
     let mgr = Arc::clone(&state.manager);
-    let ingest_res = tokio::task::spawn_blocking(move || match signal {
-        SignalPath::Logs => {
-            let decoded = if is_json {
-                std::str::from_utf8(&payload)
-                    .map_err(|_| "invalid UTF-8".to_owned())
-                    .and_then(|s| decode_request(s, received_ns).map_err(|e| e.to_string()))
-            } else {
-                decode_logs_protobuf(&payload, received_ns).map_err(|e| e.to_string())
-            };
-            decoded.map(|d| (d.rejected, mgr.ingest_logs(d.records)))
-        }
-        SignalPath::Metrics => {
-            let decoded = if is_json {
-                std::str::from_utf8(&payload)
-                    .map_err(|_| "invalid UTF-8".to_owned())
-                    .and_then(|s| decode_metrics_json(s, received_ns).map_err(|e| e.to_string()))
-            } else {
-                decode_metrics_protobuf(&payload, received_ns).map_err(|e| e.to_string())
-            };
-            decoded.map(|d| (d.rejected, mgr.ingest_metrics(d.points)))
-        }
-        SignalPath::Traces => {
-            let decoded = if is_json {
-                std::str::from_utf8(&payload)
-                    .map_err(|_| "invalid UTF-8".to_owned())
-                    .and_then(|s| decode_traces_json(s, received_ns).map_err(|e| e.to_string()))
-            } else {
-                decode_traces_protobuf(&payload, received_ns).map_err(|e| e.to_string())
-            };
-            decoded.map(|d| (d.rejected, mgr.ingest_traces(d.spans)))
+    let ingest_res = tokio::task::spawn_blocking(move || {
+        let _permit = budget_permit;
+        let _guard = req_guard;
+
+        let payload = if is_gzip {
+            match decompress_gzip_bounded(&collected, expand_cap) {
+                Ok(bytes) => bytes,
+                Err(DecompressError::TooLarge) => {
+                    return Err((
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        RPC_INVALID_ARGUMENT,
+                        "decompressed gzip payload exceeds limit".to_owned(),
+                    ));
+                }
+                Err(DecompressError::Invalid(msg)) => {
+                    return Err((StatusCode::BAD_REQUEST, RPC_INVALID_ARGUMENT, msg));
+                }
+            }
+        } else {
+            collected.to_vec()
+        };
+
+        match signal {
+            SignalPath::Logs => {
+                let decoded = if is_json {
+                    std::str::from_utf8(&payload)
+                        .map_err(|_| "invalid UTF-8".to_owned())
+                        .and_then(|s| decode_request(s, received_ns).map_err(|e| e.to_string()))
+                } else {
+                    decode_logs_protobuf(&payload, received_ns).map_err(|e| e.to_string())
+                };
+                decoded
+                    .map(|d| (d.rejected, mgr.ingest_logs(d.records)))
+                    .map_err(|e| (StatusCode::BAD_REQUEST, RPC_INVALID_ARGUMENT, e))
+            }
+            SignalPath::Metrics => {
+                let decoded = if is_json {
+                    std::str::from_utf8(&payload)
+                        .map_err(|_| "invalid UTF-8".to_owned())
+                        .and_then(|s| {
+                            decode_metrics_json(s, received_ns).map_err(|e| e.to_string())
+                        })
+                } else {
+                    decode_metrics_protobuf(&payload, received_ns).map_err(|e| e.to_string())
+                };
+                decoded
+                    .map(|d| (d.rejected, mgr.ingest_metrics(d.points)))
+                    .map_err(|e| (StatusCode::BAD_REQUEST, RPC_INVALID_ARGUMENT, e))
+            }
+            SignalPath::Traces => {
+                let decoded = if is_json {
+                    std::str::from_utf8(&payload)
+                        .map_err(|_| "invalid UTF-8".to_owned())
+                        .and_then(|s| decode_traces_json(s, received_ns).map_err(|e| e.to_string()))
+                } else {
+                    decode_traces_protobuf(&payload, received_ns).map_err(|e| e.to_string())
+                };
+                decoded
+                    .map(|d| (d.rejected, mgr.ingest_traces(d.spans)))
+                    .map_err(|e| (StatusCode::BAD_REQUEST, RPC_INVALID_ARGUMENT, e))
+            }
         }
     })
     .await;
 
     let (decode_rejected, outcome) = match ingest_res {
         Ok(Ok(pair)) => pair,
-        Ok(Err(err)) => return plain_response(StatusCode::BAD_REQUEST, &err),
-        Err(_) => return service_unavailable("ingest worker failed"),
+        Ok(Err((status, rpc_code, msg))) => {
+            return otlp_error_response(is_json, status, rpc_code, &msg, false);
+        }
+        Err(_) => {
+            return otlp_error_response(
+                is_json,
+                StatusCode::SERVICE_UNAVAILABLE,
+                RPC_UNAVAILABLE,
+                "ingest worker failed",
+                true,
+            );
+        }
     };
 
     build_otlp_response(signal, is_json, decode_rejected, &outcome)
@@ -547,13 +795,19 @@ fn build_otlp_response(
     decode_rejected: u64,
     outcome: &IngestOutcome,
 ) -> Response<Full<Bytes>> {
-    // Full local storage failure with zero accepted items -> 503 so compliant OTLP exporters retry.
+    // Full local storage failure with zero accepted items -> 503 google.rpc.Status so OTLP retries.
     if outcome.storage_failed > 0 && outcome.accepted == 0 {
         let msg = outcome
             .error_message
             .as_deref()
             .unwrap_or("local telemetry storage unavailable");
-        return service_unavailable(msg);
+        return otlp_error_response(
+            is_json,
+            StatusCode::SERVICE_UNAVAILABLE,
+            RPC_UNAVAILABLE,
+            msg,
+            true,
+        );
     }
 
     let total_rejected = decode_rejected
@@ -604,6 +858,37 @@ fn build_otlp_response(
     }
 }
 
+/// Emit a compliant OTLP/HTTP `google.rpc.Status` error response in the request's encoding (#25).
+fn otlp_error_response(
+    is_json: bool,
+    status: StatusCode,
+    rpc_code: i32,
+    msg: &str,
+    retry_after: bool,
+) -> Response<Full<Bytes>> {
+    let mut resp = if is_json {
+        let body = serde_json::json!({
+            "code": rpc_code,
+            "message": msg,
+        });
+        json_response(status, &body)
+    } else {
+        let bytes = encode_rpc_status_protobuf(rpc_code, msg);
+        let mut r = Response::new(Full::new(Bytes::from(bytes)));
+        *r.status_mut() = status;
+        r.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/x-protobuf"),
+        );
+        r
+    };
+    if retry_after {
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    }
+    resp
+}
+
 enum DecompressError {
     TooLarge,
     Invalid(String),
@@ -620,13 +905,6 @@ fn decompress_gzip_bounded(input: &[u8], cap: usize) -> Result<Vec<u8>, Decompre
         return Err(DecompressError::TooLarge);
     }
     Ok(out)
-}
-
-fn service_unavailable(msg: &str) -> Response<Full<Bytes>> {
-    let mut resp = plain_response(StatusCode::SERVICE_UNAVAILABLE, msg);
-    resp.headers_mut()
-        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
-    resp
 }
 
 fn json_response<T: serde::Serialize>(status: StatusCode, body: &T) -> Response<Full<Bytes>> {
@@ -719,6 +997,7 @@ mod tests {
                 time_unix_nano: Some(1_700_000_000_000_000_000),
                 observed_time_unix_nano: None,
                 received_unix_nano: 1_700_000_000_000_000_000,
+                res: None,
                 severity_number: Some(17),
                 severity_text: Some("ERROR".into()),
                 body: Some(serde_json::json!("payment failed")),
@@ -728,7 +1007,6 @@ mod tests {
                 span_id: Some("0102030405060708".into()),
                 flags: 0,
                 event_name: Some("payment.failed".into()),
-                res: None,
             };
             let pb = encode_logs_protobuf(&[(def, rec)]);
             let mid = pb.len() / 2;
@@ -750,6 +1028,7 @@ mod tests {
             let pts = vec![
                 OtlpMetricPoint {
                     service: Arc::from("payments"),
+                    stream_fingerprint: Arc::from(""),
                     name: Arc::from("http.requests"),
                     unit: Arc::from("1"),
                     attributes: std::collections::BTreeMap::new(),
@@ -763,6 +1042,7 @@ mod tests {
                 },
                 OtlpMetricPoint {
                     service: Arc::from("payments"),
+                    stream_fingerprint: Arc::from(""),
                     name: Arc::from("queue.depth"),
                     unit: Arc::from("1"),
                     attributes: std::collections::BTreeMap::new(),
@@ -772,6 +1052,7 @@ mod tests {
                 },
                 OtlpMetricPoint {
                     service: Arc::from("payments"),
+                    stream_fingerprint: Arc::from(""),
                     name: Arc::from("queue.depth"),
                     unit: Arc::from("1"),
                     attributes: std::collections::BTreeMap::new(),
@@ -798,6 +1079,26 @@ mod tests {
                 .send(traces_json)
                 .expect("post traces");
             assert_eq!(rt_resp.status(), 200);
+
+            // 5. Verify non-2xx OTLP response returns google.rpc.Status JSON for JSON requests (#25).
+            let bad_agent = ureq::Agent::config_builder()
+                .http_status_as_error(false)
+                .build()
+                .new_agent();
+            let bad = bad_agent
+                .post(&format!("{base}/v1/logs"))
+                .header("Content-Type", "application/json")
+                .send("{not-json")
+                .expect("post bad json");
+            assert_eq!(bad.status(), 400);
+            let bad_ct = bad
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert!(bad_ct.contains("application/json"), "ct={bad_ct}");
+            let status_json: serde_json::Value = bad.into_body().read_json().expect("status json");
+            assert_eq!(status_json["code"], 3);
 
             srv.manager.flush_all();
 
@@ -826,7 +1127,11 @@ mod tests {
             )
             .expect("read_metrics");
             assert_eq!(report.intervals_complete, 1, "report: {report:?}");
-            assert!(report.intervals_incomplete.is_empty(), "incomplete: {:?}", report.intervals_incomplete);
+            assert!(
+                report.intervals_incomplete.is_empty(),
+                "incomplete: {:?}",
+                report.intervals_incomplete
+            );
             let req_series = report
                 .series
                 .iter()
@@ -838,7 +1143,6 @@ mod tests {
                 .iter()
                 .find(|s| s.name == "queue.depth")
                 .expect("queue.depth series");
-            // Timestamp ts_base + 5s (value 7) is newer than ts_base + 1s (value 99)!
             assert_eq!(gauge_series.value, Some(serde_json::json!(7)));
 
             // Verify /stats

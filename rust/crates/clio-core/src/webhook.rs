@@ -128,6 +128,31 @@ pub fn redact_json_value(value: &serde_json::Value, key_hint: Option<&str>) -> s
                 .collect(),
         ),
         serde_json::Value::Object(map) => {
+            // Handle canonical OTLP key-value list `{"@t":"kvlist","v":[[key, val], ...]}`
+            // so sensitive keys inside nested kvlist bodies are redacted using each pair's key.
+            if map.len() == 2
+                && map.get("@t").and_then(serde_json::Value::as_str) == Some("kvlist")
+                && let Some(serde_json::Value::Array(pairs)) = map.get("v")
+            {
+                let mut redacted_pairs = Vec::with_capacity(pairs.len());
+                for pair in pairs {
+                    if let serde_json::Value::Array(items) = pair
+                        && items.len() == 2
+                        && let Some(k) = items[0].as_str()
+                    {
+                        redacted_pairs.push(serde_json::Value::Array(vec![
+                            serde_json::Value::String(k.to_owned()),
+                            redact_json_value(&items[1], Some(k)),
+                        ]));
+                    } else {
+                        redacted_pairs.push(redact_json_value(pair, None));
+                    }
+                }
+                let mut out = serde_json::Map::with_capacity(2);
+                out.insert("@t".into(), serde_json::Value::String("kvlist".into()));
+                out.insert("v".into(), serde_json::Value::Array(redacted_pairs));
+                return serde_json::Value::Object(out);
+            }
             let mut out = serde_json::Map::with_capacity(map.len());
             for (k, v) in map {
                 out.insert(k.clone(), redact_json_value(v, Some(k)));
@@ -372,6 +397,23 @@ mod tests {
             vec.event.evidence_ref.to_query_command(),
             vec.expected_query_command
         );
+    }
+
+    #[test]
+    fn redacts_sensitive_keys_inside_otlp_kvlist_values() {
+        let kv = serde_json::json!({
+            "@t": "kvlist",
+            "v": [
+                ["@t", "literal"],
+                ["api_key", "super-secret-value"],
+                ["safe", "hello"]
+            ]
+        });
+        let redacted = redact_json_value(&kv, None);
+        let serialized = redacted.to_string();
+        assert!(!serialized.contains("super-secret-value"), "{serialized}");
+        assert!(serialized.contains("[REDACTED]"), "{serialized}");
+        assert!(serialized.contains("hello"), "{serialized}");
     }
 
     #[test]

@@ -176,6 +176,7 @@ fn round_trips_logs_and_metrics_protobuf_preserving_types() {
     let exact_big: i64 = 9_007_199_254_740_993; // 2^53 + 1 (not exactly representable in f64)
     let pt = OtlpMetricPoint {
         service: std::sync::Arc::from("payments"),
+        stream_fingerprint: std::sync::Arc::from(""),
         name: std::sync::Arc::from("orders.total"),
         unit: std::sync::Arc::from("1"),
         start_time_unix_nano: 1_795_999_940_000_000_000,
@@ -229,12 +230,12 @@ fn decodes_traces_json_preserving_events_links_in_full_mode() {
     assert_eq!(span.events.len(), 1);
     assert_eq!(span.links.len(), 1);
     let summary = span.to_log_record(true);
-    assert!(!summary.attributes.contains_key("span.events"));
+    assert!(summary.attributes["otel.span"].get("events").is_none());
     let full = span.to_log_record(false);
-    assert!(full.attributes.contains_key("span.events"));
-    assert!(full.attributes.contains_key("span.links"));
+    assert!(full.attributes["otel.span"].get("events").is_some());
+    assert!(full.attributes["otel.span"].get("links").is_some());
     assert_eq!(
-        full.attributes["span.trace_state"],
+        full.attributes["otel.span"]["trace_state"],
         serde_json::json!("vendor=1")
     );
 }

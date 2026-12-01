@@ -11,8 +11,9 @@ pub mod proto;
 pub mod signals;
 
 pub use proto::{
-    decode_logs_protobuf, decode_metrics_protobuf, decode_traces_protobuf, encode_logs_protobuf,
-    encode_metrics_protobuf, encode_partial_success_protobuf,
+    decode_logs_protobuf, decode_metrics_protobuf, decode_partial_success_protobuf,
+    decode_traces_protobuf, encode_logs_protobuf, encode_metrics_protobuf,
+    encode_partial_success_protobuf, encode_rpc_status_protobuf,
 };
 pub use signals::{
     AggregationTemporality, DecodedMetrics, DecodedSpans, MAX_DECODED_BYTES, MAX_ITEMS_PER_REQUEST,
@@ -78,6 +79,7 @@ pub fn decode_request(line: &str, received_unix_nano: u64) -> Result<Decoded, De
     }
     let mut out = Decoded::default();
     let mut definition_bytes = 0_usize;
+    let mut decoded_bytes = 0_usize;
     let Some(resource_logs) = field(&doc, "resourceLogs", "resource_logs") else {
         return Err(DecodeError::NotLogs);
     };
@@ -98,8 +100,10 @@ pub fn decode_request(line: &str, received_unix_nano: u64) -> Result<Decoded, De
             .as_ref()
             .map_or(0, |r| Value::Object(r.clone()).to_string().len())
             + resource_schema_url.len();
-        let Some(Value::Array(scope_logs)) = field(rl, "scopeLogs", "scope_logs") else {
-            continue;
+        let scope_logs = match field(rl, "scopeLogs", "scope_logs") {
+            None | Some(Value::Null) => continue,
+            Some(Value::Array(arr)) => arr,
+            Some(_) => return Err(DecodeError::Malformed),
         };
         for sl in scope_logs {
             let Value::Object(sl) = sl else {
@@ -110,28 +114,48 @@ pub fn decode_request(line: &str, received_unix_nano: u64) -> Result<Decoded, De
                 out.rejected += count_scope_records(sl);
                 continue;
             };
-            // Only scopes with records keep a definition; charge those, and
-            // leave the budget unchanged for one that does not fit.
-            let records = count_scope_records(sl);
-            if records > 0 {
-                if definition_bytes + resource_bytes > MAX_DEFINITION_BYTES {
-                    out.rejected += records;
-                    continue;
-                }
-                definition_bytes += resource_bytes;
+            let scope_schema_url = string_field(sl, "schemaUrl", "schema_url");
+            let scope_cost =
+                scope.as_ref().map_or(0, signals::estimate_map_bytes) + scope_schema_url.len();
+            let def_cost = resource_bytes.saturating_add(scope_cost);
+            let records_arr = match field(sl, "logRecords", "log_records") {
+                None | Some(Value::Null) => continue,
+                Some(Value::Array(arr)) => arr,
+                Some(_) => return Err(DecodeError::Malformed),
+            };
+            if records_arr.is_empty() {
+                continue;
             }
+            if definition_bytes.saturating_add(def_cost) > MAX_DEFINITION_BYTES
+                || decoded_bytes.saturating_add(def_cost) > MAX_DECODED_BYTES
+            {
+                out.rejected += records_arr.len() as u64;
+                continue;
+            }
+            definition_bytes = definition_bytes.saturating_add(def_cost);
+            decoded_bytes = decoded_bytes.saturating_add(def_cost);
             let def = Arc::new(Definition {
                 resource: resource.clone(),
                 resource_schema_url: resource_schema_url.clone(),
                 scope,
-                scope_schema_url: string_field(sl, "schemaUrl", "schema_url"),
+                scope_schema_url,
             });
-            let Some(Value::Array(records)) = field(sl, "logRecords", "log_records") else {
-                continue;
-            };
-            for lr in records {
+            for lr in records_arr {
+                if out.records.len() >= MAX_ITEMS_PER_REQUEST || decoded_bytes >= MAX_DECODED_BYTES
+                {
+                    out.rejected += 1;
+                    continue;
+                }
                 match decode_record(lr, received_unix_nano, &mut out.unknown_fields) {
-                    Some(rec) => out.records.push((Arc::clone(&def), rec)),
+                    Some(rec) => {
+                        let rec_cost = signals::estimate_log_record_bytes(&rec);
+                        if decoded_bytes.saturating_add(rec_cost) > MAX_DECODED_BYTES {
+                            out.rejected += 1;
+                            continue;
+                        }
+                        decoded_bytes = decoded_bytes.saturating_add(rec_cost);
+                        out.records.push((Arc::clone(&def), rec));
+                    }
                     None => out.rejected += 1,
                 }
             }

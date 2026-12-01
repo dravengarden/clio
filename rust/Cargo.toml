@@ -29,6 +29,7 @@ bytes = "1"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 hmac = "0.12"
 http = "1"
+libc = "0.2"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto"] }

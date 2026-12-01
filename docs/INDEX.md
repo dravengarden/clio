@@ -7,17 +7,19 @@ description: Clio OTel-native logs and metrics core — product contract, archit
 
 ## Scope
 
-Clio is a low-cost, OpenTelemetry-native logs and metrics core: an embedded
-single-owner plain-file store, zero-SPOF multi-source queries, aggregation
-into idempotent metric intervals, OTLP logs ingest, and SDKs for Rust, Go,
-TypeScript, and Python. This index lists every Markdown document in the
+Clio is a single-binary, OpenTelemetry-compatible local telemetry blackbox
+(`clio serve`) and zero-SPOF offline diagnostic CLI (`clio query`, `clio trace`,
+`clio agg`, `clio metrics`, `clio stats`, `clio config check`, `clio webhook test`).
+Applications integrate with official OpenTelemetry SDKs over standard OTLP/HTTP
+with zero proprietary client SDKs. This index lists every Markdown document in the
 repository and separates the normative contract, reference material,
 operations, and design records.
 
 ## Reading order
 
-1. [`README.md`](../README.md) — Overview, design and AI-first API principles, install, quick start, CLI and SDK snippets
-2. [`product-contract.md`](product-contract.md) — Normative guarantees and non-guarantees
+1. [`README.md`](../README.md) — Overview, install, `clio serve`, and CLI quick start
+2. [`integration.md`](integration.md) — Official OpenTelemetry SDK recipes (Rust, Go, TypeScript, Python) and signed webhooks
+3. [`design/otel-blackbox.md`](design/otel-blackbox.md) — 0.3.0 architecture, local OTLP blackbox, `RemoteSink`, and OpenAPI 3.1 contract
 3. [`architecture.md`](architecture.md) — Components, write and read paths, source chain, metrics, events, failure behaviour
 4. [`query-language.md`](query-language.md) — Filters, sources, output, coverage, and exit codes
 5. [`runbook.md`](runbook.md) — Operating streams, retention, full disk, owner busy, legacy cutover, metric intervals
@@ -27,7 +29,7 @@ operations, and design records.
 ### Project
 
 - [`README.md`](../README.md) — Project overview and quick start
-- [`CHANGELOG.md`](../CHANGELOG.md) — Curated release notes (0.2.0 highlights, breaking changes, known limitations)
+- [`CHANGELOG.md`](../CHANGELOG.md) — Curated release notes (0.3.0 OTel blackbox redesign, breaking changes, known limitations)
 - [`ROADMAP.md`](../ROADMAP.md) — Available, planned, deferred, and non-goal capabilities
 - [`CONTRIBUTING.md`](../CONTRIBUTING.md) — Dev shell, `just check`, code style, Conventional Commits
 - [`SECURITY.md`](../SECURITY.md) — Vulnerability reporting and threat model
@@ -44,7 +46,7 @@ operations, and design records.
 ### Operations
 
 - [`runbook.md`](runbook.md) — Inspecting and maintaining streams, retention changes, disk full, owner busy, damaged segments, legacy cutover, metric intervals, ingest, non-zero exits
-- [`install.md`](install.md) — Installing and upgrading the CLI and SDK packages
+- [`install.md`](install.md) — Installing and upgrading the `clio` CLI (npm, PyPI, Cargo, GitHub Releases)
 - [`releasing.md`](releasing.md) — Release process and artifact verification
 - [`integration.md`](integration.md) — Integrating applications via official OTel SDKs and OpenAPI 3.1 webhooks
 
@@ -52,7 +54,7 @@ operations, and design records.
 
 Design documents explain why Clio works the way it does. Where they differ
 from the documents above, the product contract and reference documents
-describe the shipped 0.2.0 behaviour.
+describe the shipped 0.3.0 behaviour (note: `product-contract.md` covers the foundational `clio-fs` storage guarantees; see `integration.md`, `design/otel-blackbox.md`, and `spec/openapi.yaml` for 0.3.0 OTLP/HTTP and remote sinks).
 
 - [`design/otel-blackbox.md`](design/otel-blackbox.md) — Local OTel blackbox redesign, `RemoteSink`, and OpenAPI 3.1 contract
 - [`design/overview.md`](design/overview.md) — Historical 0.2 design overview

@@ -275,7 +275,19 @@ impl LogSource for JournaldSource {
             cmd.args(["--until", &format!("@{}", (to / 1000).saturating_add(1))]);
         }
         let limit = if spec.limit == 0 { 200 } else { spec.limit };
-        cmd.args(["-n", &limit.to_string()]);
+        let has_client_filter = spec.filter.is_some()
+            || spec.min_level.is_some()
+            || spec.code.is_some()
+            || spec.contains.is_some()
+            || !spec.field_equals.is_empty();
+        // When filtering client-side (e.g. trace_id correlation), scan a larger window before
+        // applying `limit` so matching records are not clipped by unrelated entries (#30).
+        let scan_cap = if has_client_filter {
+            limit.saturating_mul(20).max(10_000)
+        } else {
+            limit
+        };
+        cmd.args(["-n", &scan_cap.to_string()]);
         let output = cmd.output().map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 SourceError::Unavailable("journalctl not installed".into())
@@ -308,6 +320,12 @@ impl LogSource for JournaldSource {
                 5..=6 => Severity::Info,
                 _ => Severity::Debug,
             };
+            let msg = journald_message(&v);
+            let (trace_id, span_id) = journald_correlation_ids(&v, &msg);
+            let mut fields = BTreeMap::new();
+            if let Some(sid) = span_id {
+                fields.insert("span_id".into(), serde_json::Value::String(sid));
+            }
             let rec = Row {
                 ts_ms: v
                     .get("__REALTIME_TIMESTAMP")
@@ -326,17 +344,48 @@ impl LogSource for JournaldSource {
                     .unwrap_or("journald")
                     .to_owned(),
                 code: None,
-                trace_id: None,
-                msg: journald_message(&v),
-                fields: BTreeMap::new(),
+                trace_id,
+                msg,
+                fields,
             };
             if spec.matches(&rec) {
                 out.push(rec);
             }
         }
-        // journalctl stopped at its row cap: more rows may exist.
-        Ok((out, raw_rows >= limit))
+        let mut truncated = raw_rows >= scan_cap;
+        if out.len() > limit {
+            let drop_n = out.len() - limit;
+            out.drain(..drop_n);
+            truncated = true;
+        }
+        Ok((out, truncated))
     }
+}
+
+fn journald_correlation_ids(v: &serde_json::Value, msg: &str) -> (Option<String>, Option<String>) {
+    let pick_str = |obj: &serde_json::Value, keys: &[&str]| -> Option<String> {
+        keys.iter().find_map(|k| {
+            obj.get(*k)
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })
+    };
+    let mut trace_id = pick_str(v, &["TRACE_ID", "OTEL_TRACE_ID", "trace_id", "traceId"]);
+    let mut span_id = pick_str(v, &["SPAN_ID", "OTEL_SPAN_ID", "span_id", "spanId"]);
+    if (trace_id.is_none() || span_id.is_none())
+        && msg.trim_start().starts_with('{')
+        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(msg)
+    {
+        if trace_id.is_none() {
+            trace_id = pick_str(&parsed, &["trace_id", "traceId", "otel.trace_id"]);
+        }
+        if span_id.is_none() {
+            span_id = pick_str(&parsed, &["span_id", "spanId", "otel.span_id"]);
+        }
+    }
+    (trace_id, span_id)
 }
 
 fn journald_message(v: &serde_json::Value) -> String {

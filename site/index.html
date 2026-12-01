@@ -65,69 +65,54 @@
         <div class="container">
           <div class="section-heading">
             <div><span class="section-kicker">Quick start</span><h2>From install to first query.</h2></div>
-            <p>The CLI and every SDK share one version. Every SDK has one explicit, typed <code>Logger</code> — built for code that AI writes, with mistakes caught by the compiler or type checker. SDKs other than Rust send records through <code>clio ingest</code>.</p>
+            <p>One static <code>clio</code> binary runs both the local OTLP/HTTP telemetry blackbox (<code>clio serve</code>) and the offline diagnostic CLI. Applications use official OpenTelemetry SDKs — zero proprietary client SDKs.</p>
           </div>
           <div class="tabs" data-tabs>
             <div class="tab-list" role="tablist" aria-label="Ecosystem">
               <button role="tab" id="tab-cli" aria-controls="panel-cli" aria-selected="true">CLI</button>
-              <button role="tab" id="tab-rust" aria-controls="panel-rust" aria-selected="false">Rust</button>
-              <button role="tab" id="tab-go" aria-controls="panel-go" aria-selected="false">Go</button>
-              <button role="tab" id="tab-ts" aria-controls="panel-ts" aria-selected="false">TypeScript</button>
-              <button role="tab" id="tab-py" aria-controls="panel-py" aria-selected="false">Python</button>
+              <button role="tab" id="tab-rust" aria-controls="panel-rust" aria-selected="false">Rust (OTel)</button>
+              <button role="tab" id="tab-go" aria-controls="panel-go" aria-selected="false">Go (OTel)</button>
+              <button role="tab" id="tab-ts" aria-controls="panel-ts" aria-selected="false">Node / TS (OTel)</button>
+              <button role="tab" id="tab-py" aria-controls="panel-py" aria-selected="false">Python (OTel)</button>
             </div>
             <div class="code-card" role="tabpanel" id="panel-cli" aria-labelledby="tab-cli">
               <div class="code-card-head"><span>terminal</span><button class="copy-button" type="button" data-copy="#code-cli">Copy</button></div>
-              <pre id="code-cli"><code><span class="c"># install (pick one)</span>
+              <pre id="code-cli"><code><span class="c"># install single binary (pick one)</span>
 cargo install clio-cli --locked
 npm install --global @dravengarden/clio
 uv tool install clio-logs
 
-<span class="c"># import OTel Collector file-exporter output, then ask questions</span>
-clio ingest --stream ./logs/api --format otlp-json logs.otlp.jsonl
-clio query  --dir ./logs/api --from 1h --level warning
-clio query  --dir ./logs/api --filter 'resource.deployment.environment.name = prod and attributes.latency_ms > 100'
-clio agg    --dir ./logs/api --group-by service,http.route --metric-field latency_ms --from 1h</code></pre>
+<span class="c"># validate config, start local OTLP/HTTP receiver (127.0.0.1:4318), query offline</span>
+clio config check --file /etc/clio/clio.toml --json
+clio serve --config /etc/clio/clio.toml
+clio query --dir /var/lib/clio/logs/api --from 1h --level error
+clio trace &lt;trace_id&gt; --data-dir /var/lib/clio --json</code></pre>
             </div>
             <div class="code-card" role="tabpanel" id="panel-rust" aria-labelledby="tab-rust" hidden>
-              <div class="code-card-head"><span>cargo add clio-core clio-fs</span><button class="copy-button" type="button" data-copy="#code-rust">Copy</button></div>
-              <pre id="code-rust"><code><span class="c">// The process owns the stream; a log call never blocks and never does I/O.</span>
-let writer = AsyncLogWriter::open("/var/lib/myapp/logs", None, &amp;WriterOptions::default())?;
-let log = writer.logger(Resource::service("api").attr("host.name", "node-1"));
-let accepted = log.error("upstream timeout", &amp;[Attr::str("http.route", "/v1"), Attr::int("latency_ms", 120)]);
-<span class="c">// false: dropped and counted; typed events: log.event(&amp;e) with e: impl LogEvent</span>
-drop(writer); <span class="c">// appends everything queued, then releases ownership</span></code></pre>
+              <div class="code-card-head"><span>Rust · tracing + opentelemetry-otlp</span><button class="copy-button" type="button" data-copy="#code-rust">Copy</button></div>
+              <pre id="code-rust"><code><span class="c">// Export via standard OTLP/HTTP to http://127.0.0.1:4318 (see examples/rust/README.md)</span>
+OTEL_SERVICE_NAME=api OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 ./target/release/api
+
+<span class="c">// Application code uses standard tracing macros:</span>
+tracing::error!(http.route = "/v1", latency_ms = 120, "upstream timeout");</code></pre>
             </div>
             <div class="code-card" role="tabpanel" id="panel-go" aria-labelledby="tab-go" hidden>
-              <div class="code-card-head"><span>go get github.com/dravengarden/clio/go</span><button class="copy-button" type="button" data-copy="#code-go">Copy</button></div>
-              <pre id="code-go"><code>sink, err := clio.Open(clio.SinkOptions{Stream: "/var/lib/myapp/logs"})
-if err != nil {
-	return err
-}
-defer sink.Close(context.Background())
-log := sink.Logger(clio.Resource{Service: "api", Attributes: []clio.Attr{clio.String("host.name", "node-1")}})
-log.Error("upstream timeout", clio.String("http.route", "/v1"), clio.Int("latency_ms", 120))
-<span class="c">// typed events implement clio.LogEvent and are logged with log.Event(e)</span></code></pre>
+              <div class="code-card-head"><span>Go · log/slog + official OTel SDK</span><button class="copy-button" type="button" data-copy="#code-go">Copy</button></div>
+              <pre id="code-go"><code>exp, _ := otlploghttp.New(ctx) // honors OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
+lp := sdklog.NewLoggerProvider(sdklog.WithProcessor(sdklog.NewBatchProcessor(exp)))
+defer lp.Shutdown(ctx)
+slog.SetDefault(otelslog.NewLogger("api", otelslog.WithLoggerProvider(lp)))
+slog.ErrorContext(ctx, "upstream timeout", slog.String("http.route", "/v1"), slog.Int64("latency_ms", 120))</code></pre>
             </div>
             <div class="code-card" role="tabpanel" id="panel-ts" aria-labelledby="tab-ts" hidden>
-              <div class="code-card-head"><span>npm install @dravengarden/clio-core</span><button class="copy-button" type="button" data-copy="#code-ts">Copy</button></div>
-              <pre id="code-ts"><code>import { defineEvent } from "@dravengarden/clio-core";
-import { Sink } from "@dravengarden/clio-core/node";
-
-const UpstreamTimeout = defineEvent&lt;{ "http.route": string; latency_ms: number }&gt;("http.upstream_timeout", "error");
-const sink = new Sink({ stream: "/var/lib/myapp/logs" });
-const log = sink.logger({ service: "api", attributes: { "host.name": "node-1" } });
-log.error("upstream timeout", { "http.route": "/v1", latency_ms: 120 });
-log.event(UpstreamTimeout, { "http.route": "/v1", latency_ms: 900 });
-await sink.close();</code></pre>
+              <div class="code-card-head"><span>Node.js · @opentelemetry/auto-instrumentations-node</span><button class="copy-button" type="button" data-copy="#code-ts">Copy</button></div>
+              <pre id="code-ts"><code>npm install @opentelemetry/auto-instrumentations-node @opentelemetry/exporter-logs-otlp-proto
+OTEL_SERVICE_NAME=api OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318   node --require @opentelemetry/auto-instrumentations-node/register dist/server.js</code></pre>
             </div>
             <div class="code-card" role="tabpanel" id="panel-py" aria-labelledby="tab-py" hidden>
-              <div class="code-card-head"><span>pip install clio-sdk</span><button class="copy-button" type="button" data-copy="#code-py">Copy</button></div>
-              <pre id="code-py"><code>from clio_sdk import Resource, Sink
-
-with Sink("/var/lib/myapp/logs") as sink:
-    log = sink.logger(Resource("api", {"host.name": "node-1"}))
-    log.error("upstream timeout", {"http.route": "/v1", "latency_ms": 120})
-    <span class="c"># typed events are LogEvent dataclasses, logged with log.event(e)</span></code></pre>
+              <div class="code-card-head"><span>Python · opentelemetry-instrument</span><button class="copy-button" type="button" data-copy="#code-py">Copy</button></div>
+              <pre id="code-py"><code>pip install opentelemetry-distro opentelemetry-exporter-otlp
+OTEL_SERVICE_NAME=api OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318   opentelemetry-instrument python app.py</code></pre>
             </div>
           </div>
         </div>
@@ -165,7 +150,7 @@ with Sink("/var/lib/myapp/logs") as sink:
             <div><code>clio agg</code><p>Group by any field and time bucket; count, errors, p50/p95/p99 from an exponential histogram.</p></div>
             <div><code>clio agg --emit-metrics</code><p>OTel delta intervals written by atomic replace — recomputing never double counts.</p></div>
             <div><code>clio metrics</code><p>Adds intervals up and names every missing, partial, or stale one.</p></div>
-            <div><code>clio ingest</code><p>OTLP/JSON logs or Clio NDJSON from files or stdin; the pipe the Go, Node, and Python SDKs use.</p></div>
+            <div><code>clio serve · trace</code><p>Local OTLP/HTTP Protobuf &amp; JSON receiver plus cross-service <code>clio trace &lt;trace_id&gt;</code> timeline correlation.</p></div>
             <div><code>clio maintain · tail · stats</code><p>Rotation, compression, and retention by age and size; newest records; store health.</p></div>
           </div>
         </div>
@@ -209,19 +194,18 @@ with Sink("/var/lib/myapp/logs") as sink:
       <section class="section" id="capabilities">
         <div class="container">
           <div class="section-heading">
-            <div><span class="section-kicker">Capabilities</span><h2>What 0.2.0 does — and does not.</h2></div>
-            <p>Logs need very-high-probability reliability, not absolute reliability. Clio never slows the application to prevent rare loss.</p>
+            <div><span class="section-kicker">Capabilities</span><h2>What 0.3.0 ships.</h2></div>
+            <p>One static binary handles local OTLP/HTTP ingest, bounded plain-file retention, offline diagnosis, and optional signed remote uploads.</p>
           </div>
           <div class="table-wrap">
             <table class="matrix">
-              <thead><tr><th scope="col">Capability</th><th scope="col">Rust</th><th scope="col">Go</th><th scope="col">TypeScript</th><th scope="col">Python</th><th scope="col">CLI</th></tr></thead>
+              <thead><tr><th scope="col">Capability</th><th scope="col">Local Daemon (<code>clio serve</code>)</th><th scope="col">Offline CLI (<code>clio</code>)</th><th scope="col">Application SDK</th></tr></thead>
               <tbody>
-                <tr><th scope="row"><code>record</code> logs</th><td>embedded <code>Logger</code></td><td><code>Sink</code> + <code>Logger</code></td><td><code>Sink</code> + <code>Logger</code> (Node)</td><td><code>Sink</code> + <code>Logger</code></td><td><code>ingest</code></td></tr>
-                <tr><th scope="row">Query &amp; filters</th><td><code>clio-sources</code></td><td>via CLI</td><td>via CLI</td><td>via CLI</td><td>✓</td></tr>
-                <tr><th scope="row">Metric intervals</th><td><code>clio-fs</code></td><td>—</td><td>—</td><td>—</td><td><code>agg --emit-metrics</code>, <code>metrics</code></td></tr>
-                <tr><th scope="row">OTLP/JSON logs import</th><td><code>clio-otlp</code></td><td>—</td><td>—</td><td>—</td><td>✓</td></tr>
-                <tr><th scope="row"><code>event</code>, redaction, budgets</th><td>✓</td><td>✓</td><td>✓ (Workers too)</td><td>✓</td><td><code>emit</code>, <code>validate</code></td></tr>
-                <tr><th scope="row">Traces</th><td colspan="5" class="muted">Not in 0.2.0 — logs keep <code>trace_id</code>/<code>span_id</code>; span summaries are on the <a href="https://github.com/dravengarden/clio/blob/main/ROADMAP.md">roadmap</a>.</td></tr>
+                <tr><th scope="row">OTLP/HTTP Logs</th><td><code>POST /v1/logs</code> (Protobuf &amp; JSON, gzip)</td><td><code>query</code>, <code>agg</code>, <code>tail</code>, <code>ingest</code></td><td>Any official OTel SDK</td></tr>
+                <tr><th scope="row">OTLP/HTTP Metrics</th><td><code>POST /v1/metrics</code> (Gauge, Delta Sum &amp; ExpHistogram)</td><td><code>metrics</code>, <code>agg --emit-metrics</code></td><td>Any official OTel SDK</td></tr>
+                <tr><th scope="row">OTLP/HTTP Traces</th><td><code>POST /v1/traces</code> (<code>off</code> / <code>errors_slow</code> / <code>summary</code> / <code>full</code>)</td><td><code>clio trace &lt;trace_id&gt;</code></td><td>Any official OTel SDK</td></tr>
+                <tr><th scope="row">Remote Sinks</th><td>Opt-in <code>otlp</code>, signed HMAC <code>webhook</code> (&le; 4 KiB), <code>command</code></td><td><code>config check</code>, <code>webhook test</code></td><td><code>spec/openapi.yaml</code></td></tr>
+                <tr><th scope="row">Embedded Rust store</th><td colspan="2">Workspace crates <code>clio-core</code>, <code>clio-fs</code>, <code>clio-otlp</code>, <code>clio-sources</code>, <code>clio-server</code></td><td>Optional direct embed</td></tr>
               </tbody>
             </table>
           </div>
@@ -239,9 +223,9 @@ with Sink("/var/lib/myapp/logs") as sink:
             <a class="doc-card" href="https://github.com/dravengarden/clio/blob/main/docs/architecture.md"><span class="card-index">03</span><h3>Architecture</h3><p>Components, write and read paths, failure behaviour.</p><span class="card-arrow">Open →</span></a>
             <a class="doc-card" href="https://github.com/dravengarden/clio/blob/main/docs/storage.md"><span class="card-index">04</span><h3>Storage</h3><p>Plain-file layout, recovery, retention, metric intervals.</p><span class="card-arrow">Open →</span></a>
             <a class="doc-card" href="https://github.com/dravengarden/clio/blob/main/docs/otel-mapping.md"><span class="card-index">05</span><h3>OTel mapping</h3><p><code>record</code> and metric points versus OpenTelemetry.</p><span class="card-arrow">Open →</span></a>
-            <a class="doc-card" href="https://github.com/dravengarden/clio/blob/main/docs/product-contract.md"><span class="card-index">06</span><h3>Product contract</h3><p>Guarantees and non-guarantees, in plain terms.</p><span class="card-arrow">Open →</span></a>
+            <a class="doc-card" href="https://github.com/dravengarden/clio/blob/main/docs/integration.md"><span class="card-index">06</span><h3>Integration guide</h3><p>Official OTel SDK recipes and signed webhook receivers.</p><span class="card-arrow">Open →</span></a>
             <a class="doc-card" href="https://github.com/dravengarden/clio/blob/main/docs/runbook.md"><span class="card-index">07</span><h3>Runbook</h3><p>Operating a stream: retention, full disk, cutover.</p><span class="card-arrow">Open →</span></a>
-            <a class="doc-card" href="https://github.com/dravengarden/clio/tree/main/contracts"><span class="card-index">08</span><h3>Schemas</h3><p>JSON Schemas for events, verdicts, records, and sources.</p><span class="card-arrow">Open →</span></a>
+            <a class="doc-card" href="https://github.com/dravengarden/clio/blob/main/spec/openapi.yaml"><span class="card-index">08</span><h3>OpenAPI 3.1 spec</h3><p>Wire contract and deterministic signing vectors.</p><span class="card-arrow">Open →</span></a>
           </div>
         </div>
       </section>

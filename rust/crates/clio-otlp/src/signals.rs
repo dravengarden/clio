@@ -119,6 +119,7 @@ pub struct SpanLink {
     pub trace_state: Option<String>,
     pub attributes: Map<String, Value>,
     pub dropped_attributes_count: u32,
+    pub flags: u32,
 }
 
 /// One decoded OTLP span (carrying full `events`/`links`/`trace_state` for `full` mode).
@@ -141,6 +142,7 @@ pub struct OtlpSpan {
     pub dropped_events_count: u32,
     pub links: Vec<SpanLink>,
     pub dropped_links_count: u32,
+    pub flags: u32,
 }
 
 impl OtlpSpan {
@@ -168,32 +170,33 @@ impl OtlpSpan {
         } else {
             self.attributes.clone()
         };
-        attrs.insert("span.kind".into(), Value::from(self.kind.as_str()));
-        attrs.insert("span.status".into(), Value::from(self.status_code.as_str()));
-        attrs.insert("duration_ms".into(), Value::from(self.duration_ms()));
-        attrs.insert(
-            "span.start_unix_nano".into(),
+        let mut canonical = Map::new();
+        canonical.insert("kind".into(), Value::from(self.kind.as_str()));
+        canonical.insert("status".into(), Value::from(self.status_code.as_str()));
+        canonical.insert("duration_ms".into(), Value::from(self.duration_ms()));
+        canonical.insert(
+            "start_unix_nano".into(),
             Value::from(self.start_time_unix_nano.to_string()),
         );
-        attrs.insert(
-            "span.end_unix_nano".into(),
+        canonical.insert(
+            "end_unix_nano".into(),
             Value::from(self.end_time_unix_nano.to_string()),
         );
         if let Some(parent) = &self.parent_span_id
             && !parent.is_empty()
         {
-            attrs.insert("span.parent_id".into(), Value::from(parent.as_str()));
+            canonical.insert("parent_id".into(), Value::from(parent.as_str()));
         }
         if let Some(msg) = &self.status_message
             && !msg.is_empty()
         {
-            attrs.insert("span.status_message".into(), Value::from(msg.as_str()));
+            canonical.insert("status_message".into(), Value::from(msg.as_str()));
         }
         if !summary_only {
             if let Some(ts) = &self.trace_state
                 && !ts.is_empty()
             {
-                attrs.insert("span.trace_state".into(), Value::from(ts.as_str()));
+                canonical.insert("trace_state".into(), Value::from(ts.as_str()));
             }
             if !self.events.is_empty() {
                 let evs: Vec<Value> = self
@@ -208,11 +211,11 @@ impl OtlpSpan {
                         })
                     })
                     .collect();
-                attrs.insert("span.events".into(), Value::Array(evs));
+                canonical.insert("events".into(), Value::Array(evs));
             }
             if self.dropped_events_count > 0 {
-                attrs.insert(
-                    "span.dropped_events_count".into(),
+                canonical.insert(
+                    "dropped_events_count".into(),
                     Value::from(self.dropped_events_count),
                 );
             }
@@ -227,18 +230,22 @@ impl OtlpSpan {
                             "trace_state": l.trace_state,
                             "attributes": l.attributes,
                             "dropped_attributes_count": l.dropped_attributes_count,
+                            "flags": l.flags,
                         })
                     })
                     .collect();
-                attrs.insert("span.links".into(), Value::Array(lks));
+                canonical.insert("links".into(), Value::Array(lks));
             }
             if self.dropped_links_count > 0 {
-                attrs.insert(
-                    "span.dropped_links_count".into(),
+                canonical.insert(
+                    "dropped_links_count".into(),
                     Value::from(self.dropped_links_count),
                 );
             }
         }
+        // Keep canonical span fields under reserved `otel.span` so application attributes
+        // (such as an app-supplied `span.parent_id`) can never collide with or spoof them.
+        attrs.insert("otel.span".into(), Value::Object(canonical));
         let sev = match self.status_code {
             SpanStatusCode::Error => 17,
             SpanStatusCode::Unset | SpanStatusCode::Ok => 9,
@@ -261,7 +268,7 @@ impl OtlpSpan {
             body: Some(Value::from(self.name.as_str())),
             attributes: attrs,
             dropped_attributes_count: self.dropped_attributes_count,
-            flags: 0,
+            flags: self.flags,
             trace_id: (!self.trace_id.is_empty()).then(|| self.trace_id.clone()),
             span_id: (!self.span_id.is_empty()).then(|| self.span_id.clone()),
             event_name: Some("otel.span".into()),
@@ -332,6 +339,9 @@ pub enum OtlpMetricData {
 #[derive(Debug, Clone)]
 pub struct OtlpMetricPoint {
     pub service: Arc<str>,
+    /// Canonical hash of non-service resource & instrumentation scope metadata so distinct
+    /// OTLP metric streams are never conflated into one local series.
+    pub stream_fingerprint: Arc<str>,
     pub name: Arc<str>,
     pub unit: Arc<str>,
     pub start_time_unix_nano: u64,
@@ -373,6 +383,93 @@ pub(crate) fn estimate_value_bytes(v: &Value) -> usize {
                 .sum::<usize>()
         }
     }
+}
+
+pub(crate) fn metric_stream_fingerprint(
+    resource: Option<&Map<String, Value>>,
+    resource_schema_url: &str,
+    scope: Option<&Map<String, Value>>,
+    scope_schema_url: &str,
+) -> String {
+    let mut parts = Vec::<String>::new();
+    if !resource_schema_url.is_empty() {
+        parts.push(format!("rs={resource_schema_url}"));
+    }
+    if let Some(res) = resource
+        && let Some(Value::Object(attrs)) = res.get("attributes")
+    {
+        let mut keys: Vec<&String> = attrs
+            .keys()
+            .filter(|k| k.as_str() != "service.name")
+            .collect();
+        keys.sort();
+        for k in keys {
+            parts.push(format!("r.{k}={}", attrs[k]));
+        }
+    }
+    if !scope_schema_url.is_empty() {
+        parts.push(format!("ss={scope_schema_url}"));
+    }
+    if let Some(sc) = scope {
+        for field in ["name", "version"] {
+            if let Some(v) = sc.get(field).and_then(Value::as_str)
+                && !v.is_empty()
+            {
+                parts.push(format!("s.{field}={v}"));
+            }
+        }
+        if let Some(Value::Object(attrs)) = sc.get("attributes") {
+            let mut keys: Vec<&String> = attrs.keys().collect();
+            keys.sort();
+            for k in keys {
+                parts.push(format!("sa.{k}={}", attrs[k]));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return String::new();
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in parts {
+        for b in part.as_bytes() {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+pub(crate) fn estimate_log_record_bytes(rec: &LogRecord) -> usize {
+    128 + rec.body.as_ref().map_or(0, estimate_value_bytes)
+        + estimate_map_bytes(&rec.attributes)
+        + rec.event_name.as_ref().map_or(0, String::len)
+        + rec.severity_text.as_ref().map_or(0, String::len)
+}
+
+pub(crate) fn estimate_span_bytes(span: &OtlpSpan) -> usize {
+    let ev_bytes: usize = span
+        .events
+        .iter()
+        .map(|e| 64 + e.name.len() + estimate_map_bytes(&e.attributes))
+        .sum();
+    let link_bytes: usize = span
+        .links
+        .iter()
+        .map(|l| {
+            64 + l.trace_id.len()
+                + l.span_id.len()
+                + l.trace_state.as_ref().map_or(0, String::len)
+                + estimate_map_bytes(&l.attributes)
+        })
+        .sum();
+    128 + span.name.len()
+        + span.trace_state.as_ref().map_or(0, String::len)
+        + span.status_message.as_ref().map_or(0, String::len)
+        + estimate_map_bytes(&span.attributes)
+        + ev_bytes
+        + link_bytes
 }
 
 pub(crate) fn estimate_map_bytes(m: &Map<String, Value>) -> usize {
@@ -435,9 +532,10 @@ pub fn decode_traces_json(
     let Value::Object(doc) = doc else {
         return Err(DecodeError::Malformed);
     };
-    let Some(Value::Array(resource_spans)) = json_field(&doc, "resourceSpans", "resource_spans")
-    else {
-        return Ok(DecodedSpans::default());
+    let resource_spans = match json_field(&doc, "resourceSpans", "resource_spans") {
+        None | Some(Value::Null) => return Ok(DecodedSpans::default()),
+        Some(Value::Array(arr)) => arr,
+        Some(_) => return Err(DecodeError::Malformed),
     };
     let mut out = DecodedSpans::default();
     let mut def_bytes = 0_usize;
@@ -450,16 +548,20 @@ pub fn decode_traces_json(
         let resource = rs.get("resource").and_then(|r| decode_resource(r).ok());
         let resource_schema_url = json_str(rs, "schemaUrl", "schema_url");
         let res_cost = resource.as_ref().map_or(0, estimate_map_bytes) + resource_schema_url.len();
-        let Some(Value::Array(scope_spans)) = json_field(rs, "scopeSpans", "scope_spans") else {
-            continue;
+        let scope_spans = match json_field(rs, "scopeSpans", "scope_spans") {
+            None | Some(Value::Null) => continue,
+            Some(Value::Array(arr)) => arr,
+            Some(_) => return Err(DecodeError::Malformed),
         };
         for ss in scope_spans {
             let Value::Object(ss) = ss else {
                 out.rejected += 1;
                 continue;
             };
-            let Some(Value::Array(spans)) = ss.get("spans") else {
-                continue;
+            let spans = match ss.get("spans") {
+                None | Some(Value::Null) => continue,
+                Some(Value::Array(arr)) => arr,
+                Some(_) => return Err(DecodeError::Malformed),
             };
             if spans.is_empty() {
                 continue;
@@ -486,11 +588,7 @@ pub fn decode_traces_json(
                     continue;
                 };
                 let span = decode_json_span(sp, received_unix_nano);
-                decoded_bytes += 128
-                    + span.name.len()
-                    + estimate_map_bytes(&span.attributes)
-                    + span.events.len() * 64
-                    + span.links.len() * 64;
+                decoded_bytes = decoded_bytes.saturating_add(estimate_span_bytes(&span));
                 if decoded_bytes > MAX_DECODED_BYTES {
                     out.rejected += 1;
                     continue;
@@ -599,6 +697,7 @@ fn decode_json_span(sp: &Map<String, Value>, received_unix_nano: u64) -> OtlpSpa
                         )
                         .and_then(json_u64)
                         .unwrap_or(0) as u32,
+                        flags: lk.get("flags").and_then(json_u64).unwrap_or(0) as u32,
                     }
                 })
                 .collect()
@@ -607,6 +706,7 @@ fn decode_json_span(sp: &Map<String, Value>, received_unix_nano: u64) -> OtlpSpa
     let dropped_links_count = json_field(sp, "droppedLinksCount", "dropped_links_count")
         .and_then(json_u64)
         .unwrap_or(0) as u32;
+    let flags = sp.get("flags").and_then(json_u64).unwrap_or(0) as u32;
     OtlpSpan {
         trace_id,
         span_id,
@@ -625,6 +725,7 @@ fn decode_json_span(sp: &Map<String, Value>, received_unix_nano: u64) -> OtlpSpa
         dropped_events_count,
         links,
         dropped_links_count,
+        flags,
     }
 }
 
@@ -640,10 +741,10 @@ pub fn decode_metrics_json(
     let Value::Object(doc) = doc else {
         return Err(DecodeError::Malformed);
     };
-    let Some(Value::Array(resource_metrics)) =
-        json_field(&doc, "resourceMetrics", "resource_metrics")
-    else {
-        return Ok(DecodedMetrics::default());
+    let resource_metrics = match json_field(&doc, "resourceMetrics", "resource_metrics") {
+        None | Some(Value::Null) => return Ok(DecodedMetrics::default()),
+        Some(Value::Array(arr)) => arr,
+        Some(_) => return Err(DecodeError::Malformed),
     };
     let mut out = DecodedMetrics::default();
     let mut decoded_bytes = 0_usize;
@@ -653,24 +754,36 @@ pub fn decode_metrics_json(
             continue;
         };
         let resource = rm.get("resource").and_then(|r| decode_resource(r).ok());
+        let resource_schema_url = json_str(rm, "schemaUrl", "schema_url");
         let def = Definition {
-            resource,
-            resource_schema_url: String::new(),
+            resource: resource.clone(),
+            resource_schema_url: resource_schema_url.clone(),
             scope: None,
             scope_schema_url: String::new(),
         };
         let service: Arc<str> = Arc::from(service_name_from_def(&def));
-        let Some(Value::Array(scope_metrics)) = json_field(rm, "scopeMetrics", "scope_metrics")
-        else {
-            continue;
+        let scope_metrics = match json_field(rm, "scopeMetrics", "scope_metrics") {
+            None | Some(Value::Null) => continue,
+            Some(Value::Array(arr)) => arr,
+            Some(_) => return Err(DecodeError::Malformed),
         };
         for sm in scope_metrics {
             let Value::Object(sm) = sm else {
                 out.rejected += 1;
                 continue;
             };
-            let Some(Value::Array(metrics)) = sm.get("metrics") else {
-                continue;
+            let scope = sm.get("scope").and_then(|s| decode_scope(s).ok());
+            let scope_schema_url = json_str(sm, "schemaUrl", "schema_url");
+            let stream_fp: Arc<str> = Arc::from(metric_stream_fingerprint(
+                resource.as_ref(),
+                &resource_schema_url,
+                scope.as_ref(),
+                &scope_schema_url,
+            ));
+            let metrics = match sm.get("metrics") {
+                None | Some(Value::Null) => continue,
+                Some(Value::Array(arr)) => arr,
+                Some(_) => return Err(DecodeError::Malformed),
             };
             for raw in metrics {
                 let Value::Object(m) = raw else {
@@ -687,6 +800,7 @@ pub fn decode_metrics_json(
                 if let Some(Value::Object(gauge)) = m.get("gauge") {
                     decode_json_number_points(
                         &service,
+                        &stream_fp,
                         &name,
                         &unit,
                         None,
@@ -707,6 +821,7 @@ pub fn decode_metrics_json(
                         .unwrap_or(false);
                     decode_json_number_points(
                         &service,
+                        &stream_fp,
                         &name,
                         &unit,
                         Some(temp),
@@ -721,6 +836,7 @@ pub fn decode_metrics_json(
                 {
                     decode_json_exp_hist_points(
                         &service,
+                        &stream_fp,
                         &name,
                         &unit,
                         eh,
@@ -744,6 +860,7 @@ pub fn decode_metrics_json(
 #[allow(clippy::too_many_arguments)]
 fn decode_json_number_points(
     service: &Arc<str>,
+    stream_fingerprint: &Arc<str>,
     name: &Arc<str>,
     unit: &Arc<str>,
     sum_temporality: Option<AggregationTemporality>,
@@ -765,6 +882,10 @@ fn decode_json_number_points(
             out.rejected += 1;
             continue;
         };
+        if dp.get("flags").and_then(json_u64).unwrap_or(0) & 1 != 0 {
+            out.rejected += 1;
+            continue;
+        }
         let num = if let Some(i) = json_field(dp, "asInt", "as_int").and_then(json_i64) {
             Number::int(i)
         } else if let Some(f) = json_field(dp, "asDouble", "as_double").and_then(json_f64) {
@@ -792,6 +913,7 @@ fn decode_json_number_points(
         };
         out.points.push(OtlpMetricPoint {
             service: Arc::clone(service),
+            stream_fingerprint: Arc::clone(stream_fingerprint),
             name: Arc::clone(name),
             unit: Arc::clone(unit),
             start_time_unix_nano: json_field(dp, "startTimeUnixNano", "start_time_unix_nano")
@@ -806,8 +928,10 @@ fn decode_json_number_points(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_json_exp_hist_points(
     service: &Arc<str>,
+    stream_fingerprint: &Arc<str>,
     name: &Arc<str>,
     unit: &Arc<str>,
     container: &Map<String, Value>,
@@ -836,6 +960,10 @@ fn decode_json_exp_hist_points(
             out.rejected += 1;
             continue;
         };
+        if dp.get("flags").and_then(json_u64).unwrap_or(0) & 1 != 0 {
+            out.rejected += 1;
+            continue;
+        }
         let count = dp.get("count").and_then(json_u64).unwrap_or(0);
         let sum = dp.get("sum").and_then(json_f64);
         let scale = dp.get("scale").and_then(json_i64).unwrap_or(0) as i32;
@@ -851,9 +979,9 @@ fn decode_json_exp_hist_points(
         let max = dp.get("max").and_then(json_f64);
         let hist = ExpHistogram {
             count,
-            sum: sum.unwrap_or(0.0),
-            min: min.unwrap_or(0.0),
-            max: max.unwrap_or(0.0),
+            sum: sum.unwrap_or(f64::NAN),
+            min: min.unwrap_or(f64::NAN),
+            max: max.unwrap_or(f64::NAN),
             scale,
             zero_count,
             zero_threshold,
@@ -873,6 +1001,7 @@ fn decode_json_exp_hist_points(
         }
         out.points.push(OtlpMetricPoint {
             service: Arc::clone(service),
+            stream_fingerprint: Arc::clone(stream_fingerprint),
             name: Arc::clone(name),
             unit: Arc::clone(unit),
             start_time_unix_nano: json_field(dp, "startTimeUnixNano", "start_time_unix_nano")

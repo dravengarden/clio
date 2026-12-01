@@ -88,10 +88,15 @@ tracing::error!(http.route = "/v1", latency_ms = 120, "upstream timeout");
 ### Triggering Critical Remote Alerts
 
 To route a critical fault through a configured `[[remote.webhook]]` sink
-(default `min_severity = "fatal"`), emit a `FATAL`/`CRITICAL` log record with
-an optional stable `clio.episode_key` attribute for storm deduplication:
+(default `min_severity = "fatal"`), emit an OTLP `FATAL` (`severity_number` 21–24)
+log record — or set `min_severity = "error"` on the webhook sink if using
+standard `ERROR` (17–20) calls — with an optional stable `clio.episode_key`
+attribute for storm deduplication:
 
-- Rust: `tracing::error!(severity = "fatal", clio.episode_key = "db.primary.down", ...)`
+- Rust (`tracing`): `tracing::error!` emits OTLP `ERROR` (17). Pair it with
+  `min_severity = "error"` on `[[remote.webhook]]`, or emit an OTLP `FATAL`
+  record directly through the OpenTelemetry `Logger` with
+  `opentelemetry::logs::Severity::Fatal` and attribute `clio.episode_key`.
 - Go: `slog.Log(ctx, slog.LevelError+4, "primary db unreachable", slog.String("clio.episode_key", "db.primary.down"))`
 
 Clio automatically redacts secrets, caps the payload at `<= 4096` bytes,

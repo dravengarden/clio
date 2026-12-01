@@ -6,8 +6,8 @@
 //! counted — logging never slows the application.
 
 use crate::store::{
-    DefRef, Pending, StreamCore, compress, evict_oldest_segment, oldest_evictable_segment,
-    pending_raw, retain,
+    DefCharge, DefRef, Pending, StreamCore, compress, evict_segment_if_oldest,
+    oldest_evictable_segment, pending_raw, retain,
 };
 use crate::{FsError, Policy, now_epoch_ms};
 use clio_core::{Attr, AttrMap, Definition, LogEvent, Resource, Severity, severity_number};
@@ -62,8 +62,20 @@ pub struct WriterStats {
     closed: AtomicBool,
 }
 
+/// Per-record admission and append outcome for synchronous OTLP batch ingestion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteOutcome {
+    Accepted,
+    TooLarge,
+    Invalid,
+    QueueFull,
+    WriteError,
+    Closed,
+}
+
 enum Msg {
     Line(Pending),
+    SyncBatch(Vec<Pending>, u64, SyncSender<Result<(), ()>>),
     Flush(SyncSender<()>),
     Shutdown,
 }
@@ -109,6 +121,15 @@ impl LogHandle {
     }
 
     fn enqueue(&self, def: DefRef, record: &impl serde::Serialize) -> bool {
+        self.enqueue_with_def_bytes(def, None, record)
+    }
+
+    fn enqueue_with_def_bytes(
+        &self,
+        def: DefRef,
+        precomputed_def_bytes: Option<u64>,
+        record: &impl serde::Serialize,
+    ) -> bool {
         let stats = &self.stats;
         // Serialize into a buffer that refuses to grow past the record limit, so
         // an oversized payload costs at most `max_record_bytes` of work.
@@ -132,7 +153,32 @@ impl LogHandle {
             stats.dropped_queue_full.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        match self.tx.try_send(Msg::Line(Pending { def, line })) {
+        let def_charge = match &def {
+            DefRef::Def(d) => {
+                let dbytes = precomputed_def_bytes.unwrap_or_else(|| estimate_def_bytes(d));
+                if dbytes > self.max_record_bytes as u64 {
+                    stats.queued_bytes.fetch_sub(len, Ordering::AcqRel);
+                    stats.dropped_too_large.fetch_add(1, Ordering::Relaxed);
+                    return false;
+                }
+                let prev = stats.queued_bytes.fetch_add(dbytes, Ordering::AcqRel);
+                if prev + dbytes > self.max_queued_bytes {
+                    stats.queued_bytes.fetch_sub(dbytes + len, Ordering::AcqRel);
+                    stats.dropped_queue_full.fetch_add(1, Ordering::Relaxed);
+                    return false;
+                }
+                Some(Arc::new(DefCharge {
+                    bytes: dbytes,
+                    stats: Arc::clone(stats),
+                }))
+            }
+            DefRef::None | DefRef::Service(_) => None,
+        };
+        match self.tx.try_send(Msg::Line(Pending {
+            def,
+            line,
+            _def_charge: def_charge,
+        })) {
             Ok(()) => {
                 stats.enqueued.fetch_add(1, Ordering::Relaxed);
                 true
@@ -149,6 +195,10 @@ impl LogHandle {
     pub(crate) fn stats(&self) -> &WriterStats {
         &self.stats
     }
+}
+
+fn estimate_def_bytes(def: &Definition) -> u64 {
+    serde_json::to_vec(def).map_or(256, |v| v.len() as u64)
 }
 
 struct Bounded {
@@ -179,6 +229,7 @@ pub struct Logger {
     handle: LogHandle,
     resource: Arc<Resource>,
     def: Arc<Definition>,
+    def_bytes: u64,
     /// Non-empty service and resource values within the nesting depth.
     valid: bool,
 }
@@ -193,9 +244,11 @@ fn new_logger(handle: LogHandle, resource: Resource) -> Logger {
     } else {
         Definition::default()
     };
+    let def_bytes = if valid { estimate_def_bytes(&def) } else { 0 };
     Logger {
         handle,
         def: Arc::new(def),
+        def_bytes,
         resource: Arc::new(resource),
         valid,
     }
@@ -318,8 +371,11 @@ impl Logger {
             attrs,
             event_name: event,
         };
-        self.handle
-            .enqueue(DefRef::Def(Arc::clone(&self.def)), &call)
+        self.handle.enqueue_with_def_bytes(
+            DefRef::Def(Arc::clone(&self.def)),
+            Some(self.def_bytes),
+            &call,
+        )
     }
 }
 
@@ -416,9 +472,149 @@ impl AsyncLogWriter {
         &self.dir
     }
 
-    /// Return `(max_ts_ms, compressed_bytes)` for the oldest finalized segment in this stream.
+    /// Synchronously validate, enqueue, and append a batch of OTLP records, returning per-item
+    /// outcomes (distinguishing permanent `TooLarge`/`Invalid` from transient `QueueFull`/`WriteError`)
+    /// and total serialized bytes written on success.
     #[must_use]
-    pub fn oldest_evictable_segment(&self) -> Option<(u64, u64)> {
+    pub fn write_batch_sync(
+        &self,
+        items: &[(Arc<Definition>, clio_core::LogRecord)],
+    ) -> (Vec<WriteOutcome>, u64) {
+        let stats = &self.handle.stats;
+        let mut outcomes = vec![WriteOutcome::QueueFull; items.len()];
+        if stats.closed.load(Ordering::Acquire) {
+            stats
+                .dropped_closed
+                .fetch_add(items.len() as u64, Ordering::Relaxed);
+            outcomes.fill(WriteOutcome::Closed);
+            return (outcomes, 0);
+        }
+
+        // Deduplicate definition byte accounting across records sharing the same Arc<Definition>.
+        let mut def_charges: std::collections::HashMap<
+            usize,
+            Result<Arc<DefCharge>, WriteOutcome>,
+        > = std::collections::HashMap::new();
+        let mut pending: Vec<Pending> = Vec::with_capacity(items.len());
+        let mut pending_indices: Vec<usize> = Vec::with_capacity(items.len());
+        let mut batch_line_bytes = 0_u64;
+
+        for (idx, (def, record)) in items.iter().enumerate() {
+            let ptr = Arc::as_ptr(def) as usize;
+            let charge_res = def_charges.entry(ptr).or_insert_with(|| {
+                let dbytes = estimate_def_bytes(def);
+                if dbytes > self.handle.max_record_bytes as u64 {
+                    stats.dropped_too_large.fetch_add(1, Ordering::Relaxed);
+                    return Err(WriteOutcome::TooLarge);
+                }
+                let prev = stats.queued_bytes.fetch_add(dbytes, Ordering::AcqRel);
+                if prev + dbytes > self.handle.max_queued_bytes {
+                    stats.queued_bytes.fetch_sub(dbytes, Ordering::AcqRel);
+                    stats.dropped_queue_full.fetch_add(1, Ordering::Relaxed);
+                    return Err(WriteOutcome::QueueFull);
+                }
+                Ok(Arc::new(DefCharge {
+                    bytes: dbytes,
+                    stats: Arc::clone(stats),
+                }))
+            });
+            let def_charge = match charge_res {
+                Ok(c) => Arc::clone(c),
+                Err(outcome) => {
+                    outcomes[idx] = *outcome;
+                    continue;
+                }
+            };
+
+            let mut out = Bounded {
+                buf: Vec::with_capacity(256),
+                cap: self.handle.max_record_bytes,
+                overflowed: false,
+            };
+            if serde_json::to_writer(&mut out, record).is_err() {
+                if out.overflowed {
+                    stats.dropped_too_large.fetch_add(1, Ordering::Relaxed);
+                    outcomes[idx] = WriteOutcome::TooLarge;
+                } else {
+                    stats.dropped_invalid.fetch_add(1, Ordering::Relaxed);
+                    outcomes[idx] = WriteOutcome::Invalid;
+                }
+                continue;
+            }
+            let line = out.buf;
+            let len = line.len() as u64 + 1;
+            let before = stats.queued_bytes.fetch_add(len, Ordering::AcqRel);
+            if before + len > self.handle.max_queued_bytes {
+                stats.queued_bytes.fetch_sub(len, Ordering::AcqRel);
+                stats.dropped_queue_full.fetch_add(1, Ordering::Relaxed);
+                outcomes[idx] = WriteOutcome::QueueFull;
+                continue;
+            }
+            batch_line_bytes = batch_line_bytes.saturating_add(len);
+            pending.push(Pending {
+                def: DefRef::Def(Arc::clone(def)),
+                line,
+                _def_charge: Some(def_charge),
+            });
+            pending_indices.push(idx);
+        }
+        // Release local HashMap refs so queued Pending items own the only remaining DefCharge refs.
+        drop(def_charges);
+
+        if pending.is_empty() {
+            return (outcomes, 0);
+        }
+
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        match self
+            .handle
+            .tx
+            .try_send(Msg::SyncBatch(pending, batch_line_bytes, ack_tx))
+        {
+            Ok(()) => {
+                stats
+                    .enqueued
+                    .fetch_add(pending_indices.len() as u64, Ordering::Relaxed);
+                self.wake_writer();
+                match ack_rx.recv() {
+                    Ok(Ok(())) => {
+                        for idx in pending_indices {
+                            outcomes[idx] = WriteOutcome::Accepted;
+                        }
+                        (outcomes, batch_line_bytes)
+                    }
+                    Ok(Err(())) => {
+                        for idx in pending_indices {
+                            outcomes[idx] = WriteOutcome::WriteError;
+                        }
+                        (outcomes, 0)
+                    }
+                    Err(_) => {
+                        for idx in pending_indices {
+                            outcomes[idx] = WriteOutcome::Closed;
+                        }
+                        (outcomes, 0)
+                    }
+                }
+            }
+            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
+                stats
+                    .queued_bytes
+                    .fetch_sub(batch_line_bytes, Ordering::AcqRel);
+                stats
+                    .dropped_queue_full
+                    .fetch_add(pending_indices.len() as u64, Ordering::Relaxed);
+                for idx in pending_indices {
+                    outcomes[idx] = WriteOutcome::QueueFull;
+                }
+                (outcomes, 0)
+            }
+        }
+    }
+
+    /// Return `(max_ts_ms, compressed_bytes, filename)` for the oldest finalized segment in this stream.
+    #[must_use]
+    pub fn oldest_evictable_segment(&self) -> Option<(u64, u64, String)> {
         if self.handle.stats.closed.load(Ordering::Acquire) {
             return None;
         }
@@ -429,17 +625,17 @@ impl AsyncLogWriter {
         oldest_evictable_segment(&self.dir).ok().flatten()
     }
 
-    /// Evict the oldest finalized segment in this stream under owner coordination,
-    /// updating `pruned.json` before unlinking files.
-    pub fn evict_oldest_segment(&self) -> Result<Option<u64>, FsError> {
+    /// Evict the oldest finalized segment in this stream under owner coordination only if its
+    /// filename still equals `expected_name`.
+    pub fn evict_segment_if_oldest(&self, expected_name: &str) -> Result<u64, FsError> {
         if self.handle.stats.closed.load(Ordering::Acquire) {
-            return Ok(None);
+            return Ok(0);
         }
         let _guard = self
             .retain_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        evict_oldest_segment(&self.dir)
+        evict_segment_if_oldest(&self.dir, expected_name)
     }
 
     /// Append everything queued so far (blocks until the writer thread did it).
@@ -530,6 +726,24 @@ fn writer_loop(
                         deadline = Instant::now() + flush_interval;
                     }
                 }
+                Ok(Msg::SyncBatch(batch, batch_bytes, ack)) => {
+                    flush(&mut core, &mut buf, &mut buf_bytes);
+                    let now_ms = now_epoch_ms();
+                    let res = core.append_records(&batch, now_ms);
+                    if res.is_err() {
+                        stats
+                            .dropped_write_error
+                            .fetch_add(batch.len() as u64, Ordering::Relaxed);
+                    }
+                    stats.queued_bytes.fetch_sub(batch_bytes, Ordering::AcqRel);
+                    drop(batch);
+                    if core.rotation_due(now_ms)
+                        && let Ok(Some(n)) = core.rotate()
+                    {
+                        let _ = bg_tx.send(n);
+                    }
+                    let _ = ack.send(res.map_err(|_| ()));
+                }
                 Ok(Msg::Flush(ack)) => {
                     flush(&mut core, &mut buf, &mut buf_bytes);
                     let _ = ack.send(());
@@ -537,9 +751,31 @@ fn writer_loop(
                 Err(TryRecvError::Empty) => break,
                 Ok(Msg::Shutdown) | Err(TryRecvError::Disconnected) => {
                     // Drain what was accepted before the shutdown request.
-                    while let Ok(Msg::Line(rec)) = rx.try_recv() {
-                        buf_bytes += rec.line.len() + 1;
-                        buf.push(rec);
+                    while let Ok(msg) = rx.try_recv() {
+                        match msg {
+                            Msg::Line(rec) => {
+                                buf_bytes += rec.line.len() + 1;
+                                buf.push(rec);
+                            }
+                            Msg::SyncBatch(batch, batch_bytes, ack) => {
+                                flush(&mut core, &mut buf, &mut buf_bytes);
+                                let now_ms = now_epoch_ms();
+                                let res = core.append_records(&batch, now_ms);
+                                if res.is_err() {
+                                    stats
+                                        .dropped_write_error
+                                        .fetch_add(batch.len() as u64, Ordering::Relaxed);
+                                }
+                                stats.queued_bytes.fetch_sub(batch_bytes, Ordering::AcqRel);
+                                drop(batch);
+                                let _ = ack.send(res.map_err(|_| ()));
+                            }
+                            Msg::Flush(ack) => {
+                                flush(&mut core, &mut buf, &mut buf_bytes);
+                                let _ = ack.send(());
+                            }
+                            Msg::Shutdown => {}
+                        }
                     }
                     flush(&mut core, &mut buf, &mut buf_bytes);
                     return core;

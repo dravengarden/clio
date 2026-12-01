@@ -23,11 +23,26 @@ logging.error("upstream timeout", extra={"http.route": "/v1", "latency_ms": 120}
 ## Verifying Outbound Clio Alert Webhooks (`spec/openapi.yaml`)
 
 ```python
-import hashlib, hmac, time
+import hashlib, hmac, json, time
 
-def verify_clio_webhook(secret: str, timestamp: str, signature: str, raw_body: bytes, max_skew: int = 300) -> bool:
+def verify_and_parse_clio_webhook(
+    secret: str,
+    delivery_id_header: str,
+    timestamp: str,
+    signature: str,
+    raw_body: bytes,
+    max_skew: int = 300,
+) -> dict | None:
+    if len(raw_body) > 4096:
+        return None
     if abs(int(time.time()) - int(timestamp)) > max_skew:
-        return False
+        return None
     digest = hmac.new(secret.encode(), timestamp.encode() + b"." + raw_body, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(f"sha256={digest}", signature)
+    if not hmac.compare_digest(f"sha256={digest}", signature):
+        return None
+    event = json.loads(raw_body.decode("utf-8"))
+    if not isinstance(event, dict) or delivery_id_header != event.get("event_id"):
+        return None
+    # Deduplicate retries using the authenticated event["event_id"].
+    return event
 ```

@@ -5,7 +5,8 @@
 use crate::signals::{
     AggregationTemporality, DecodedMetrics, DecodedSpans, MAX_DECODED_BYTES, MAX_ITEMS_PER_REQUEST,
     OtlpMetricData, OtlpMetricPoint, OtlpSpan, SpanEvent, SpanKind, SpanLink, SpanStatusCode,
-    estimate_map_bytes, estimate_value_bytes, service_name_from_def,
+    estimate_map_bytes, estimate_span_bytes, estimate_value_bytes, metric_stream_fingerprint,
+    service_name_from_def,
 };
 use crate::{DecodeError, Decoded, MAX_DEFINITION_BYTES, MAX_DEPTH, MAX_LINE_BYTES};
 use clio_core::{Buckets, Definition, ExpHistogram, LogRecord, Number};
@@ -401,7 +402,12 @@ fn decode_scope_logs_pb(
                 scope = Some(decode_scope_pb(sub)?);
             }
             2 if wire == WireType::LengthDelimited => {
-                record_slices.push(decode_len_delimited(&mut buf)?);
+                let slice = decode_len_delimited(&mut buf)?;
+                if out.records.len().saturating_add(record_slices.len()) < MAX_ITEMS_PER_REQUEST {
+                    record_slices.push(slice);
+                } else {
+                    out.rejected += 1;
+                }
             }
             3 => encoding::string::merge(wire, &mut scope_schema_url, &mut buf, ctx.clone())?,
             _ => encoding::skip_field(wire, tag, &mut buf, ctx.clone())?,
@@ -616,7 +622,12 @@ fn decode_scope_spans_pb(
                 scope = Some(decode_scope_pb(decode_len_delimited(&mut buf)?)?);
             }
             2 if wire == WireType::LengthDelimited => {
-                span_slices.push(decode_len_delimited(&mut buf)?);
+                let slice = decode_len_delimited(&mut buf)?;
+                if out.spans.len().saturating_add(span_slices.len()) < MAX_ITEMS_PER_REQUEST {
+                    span_slices.push(slice);
+                } else {
+                    out.rejected += 1;
+                }
             }
             3 => encoding::string::merge(wire, &mut scope_schema_url, &mut buf, ctx.clone())?,
             _ => encoding::skip_field(wire, tag, &mut buf, ctx.clone())?,
@@ -643,11 +654,7 @@ fn decode_scope_spans_pb(
         }
         match decode_span_pb(raw, received_unix_nano) {
             Ok(span) => {
-                let cost = 128
-                    + span.name.len()
-                    + estimate_map_bytes(&span.attributes)
-                    + span.events.len() * 64
-                    + span.links.len() * 64;
+                let cost = estimate_span_bytes(&span);
                 if decoded_bytes.saturating_add(cost) > MAX_DECODED_BYTES {
                     out.rejected += 1;
                     continue;
@@ -679,6 +686,7 @@ fn decode_span_pb(mut buf: &[u8], received_unix_nano: u64) -> Result<OtlpSpan, P
     let mut dropped_links_count = 0_u32;
     let mut status_code = SpanStatusCode::Unset;
     let mut status_message = None;
+    let mut flags = 0_u32;
 
     while !buf.is_empty() {
         let (tag, wire) = encoding::decode_key(&mut buf)?;
@@ -736,6 +744,7 @@ fn decode_span_pb(mut buf: &[u8], received_unix_nano: u64) -> Result<OtlpSpan, P
                     status_message = Some(msg);
                 }
             }
+            16 => encoding::fixed32::merge(wire, &mut flags, &mut buf, ctx.clone())?,
             _ => encoding::skip_field(wire, tag, &mut buf, ctx.clone())?,
         }
     }
@@ -759,6 +768,7 @@ fn decode_span_pb(mut buf: &[u8], received_unix_nano: u64) -> Result<OtlpSpan, P
         dropped_events_count,
         links,
         dropped_links_count,
+        flags,
     })
 }
 
@@ -805,6 +815,7 @@ fn decode_span_link_pb(mut buf: &[u8]) -> Result<SpanLink, ProtoErr> {
     let mut trace_state = String::new();
     let mut attributes = Map::new();
     let mut dropped_attributes_count = 0_u32;
+    let mut flags = 0_u32;
     while !buf.is_empty() {
         let (tag, wire) = encoding::decode_key(&mut buf)?;
         match tag {
@@ -825,6 +836,7 @@ fn decode_span_link_pb(mut buf: &[u8]) -> Result<SpanLink, ProtoErr> {
                     ctx.clone(),
                 )?;
             }
+            6 => encoding::fixed32::merge(wire, &mut flags, &mut buf, ctx.clone())?,
             _ => encoding::skip_field(wire, tag, &mut buf, ctx.clone())?,
         }
     }
@@ -834,6 +846,7 @@ fn decode_span_link_pb(mut buf: &[u8]) -> Result<SpanLink, ProtoErr> {
         trace_state: (!trace_state.is_empty()).then_some(trace_state),
         attributes,
         dropped_attributes_count,
+        flags,
     })
 }
 
@@ -868,6 +881,7 @@ fn decode_resource_metrics_pb(
 ) -> Result<(), ProtoErr> {
     let ctx = DecodeContext::default();
     let mut resource = None;
+    let mut resource_schema_url = String::new();
     let mut scope_slices: Vec<&[u8]> = Vec::new();
     while !buf.is_empty() {
         let (tag, wire) = encoding::decode_key(&mut buf)?;
@@ -878,18 +892,27 @@ fn decode_resource_metrics_pb(
             2 if wire == WireType::LengthDelimited => {
                 scope_slices.push(decode_len_delimited(&mut buf)?);
             }
+            3 => encoding::string::merge(wire, &mut resource_schema_url, &mut buf, ctx.clone())?,
             _ => encoding::skip_field(wire, tag, &mut buf, ctx.clone())?,
         }
     }
     let def = Definition {
-        resource,
-        resource_schema_url: String::new(),
+        resource: resource.clone(),
+        resource_schema_url: resource_schema_url.clone(),
         scope: None,
         scope_schema_url: String::new(),
     };
     let service: Arc<str> = Arc::from(service_name_from_def(&def));
     for sm in scope_slices {
-        decode_scope_metrics_pb(sm, &service, received_unix_nano, decoded_bytes, out)?;
+        decode_scope_metrics_pb(
+            sm,
+            &service,
+            resource.as_ref(),
+            &resource_schema_url,
+            received_unix_nano,
+            decoded_bytes,
+            out,
+        )?;
     }
     Ok(())
 }
@@ -897,19 +920,44 @@ fn decode_resource_metrics_pb(
 fn decode_scope_metrics_pb(
     mut buf: &[u8],
     service: &Arc<str>,
+    resource: Option<&Map<String, Value>>,
+    resource_schema_url: &str,
     received_unix_nano: u64,
     decoded_bytes: &mut usize,
     out: &mut DecodedMetrics,
 ) -> Result<(), ProtoErr> {
     let ctx = DecodeContext::default();
+    let mut scope = None;
+    let mut scope_schema_url = String::new();
+    let mut metric_slices: Vec<&[u8]> = Vec::new();
     while !buf.is_empty() {
         let (tag, wire) = encoding::decode_key(&mut buf)?;
-        if tag == 2 && wire == WireType::LengthDelimited {
-            let sub = decode_len_delimited(&mut buf)?;
-            decode_metric_pb(sub, service, received_unix_nano, decoded_bytes, out)?;
-        } else {
-            encoding::skip_field(wire, tag, &mut buf, ctx.clone())?;
+        match tag {
+            1 if wire == WireType::LengthDelimited => {
+                scope = Some(decode_scope_pb(decode_len_delimited(&mut buf)?)?);
+            }
+            2 if wire == WireType::LengthDelimited => {
+                metric_slices.push(decode_len_delimited(&mut buf)?);
+            }
+            3 => encoding::string::merge(wire, &mut scope_schema_url, &mut buf, ctx.clone())?,
+            _ => encoding::skip_field(wire, tag, &mut buf, ctx.clone())?,
         }
+    }
+    let stream_fp: Arc<str> = Arc::from(metric_stream_fingerprint(
+        resource,
+        resource_schema_url,
+        scope.as_ref(),
+        &scope_schema_url,
+    ));
+    for sub in metric_slices {
+        decode_metric_pb(
+            sub,
+            service,
+            &stream_fp,
+            received_unix_nano,
+            decoded_bytes,
+            out,
+        )?;
     }
     Ok(())
 }
@@ -917,6 +965,7 @@ fn decode_scope_metrics_pb(
 fn decode_metric_pb(
     mut buf: &[u8],
     service: &Arc<str>,
+    stream_fp: &Arc<str>,
     received_unix_nano: u64,
     decoded_bytes: &mut usize,
     out: &mut DecodedMetrics,
@@ -928,6 +977,7 @@ fn decode_metric_pb(
     let mut sum_buf = None;
     let mut hist_buf = None;
     let mut exp_hist_buf = None;
+    let mut summary_buf = None;
     while !buf.is_empty() {
         let (tag, wire) = encoding::decode_key(&mut buf)?;
         match tag {
@@ -945,6 +995,9 @@ fn decode_metric_pb(
             10 if wire == WireType::LengthDelimited => {
                 exp_hist_buf = Some(decode_len_delimited(&mut buf)?);
             }
+            11 if wire == WireType::LengthDelimited => {
+                summary_buf = Some(decode_len_delimited(&mut buf)?);
+            }
             _ => encoding::skip_field(wire, tag, &mut buf, ctx.clone())?,
         }
     }
@@ -958,6 +1011,7 @@ fn decode_metric_pb(
         decode_number_container_pb(
             g,
             service,
+            stream_fp,
             &name,
             &unit,
             false,
@@ -970,6 +1024,7 @@ fn decode_metric_pb(
         decode_number_container_pb(
             s,
             service,
+            stream_fp,
             &name,
             &unit,
             true,
@@ -982,10 +1037,15 @@ fn decode_metric_pb(
         // Explicit-bucket histograms are not collapsed into scalar sums; reject explicitly.
         out.rejected += count_pb_data_points(h).max(1);
     }
+    if let Some(sum_raw) = summary_buf {
+        // Legacy Summary data points are unsupported; reject explicitly.
+        out.rejected += count_pb_data_points(sum_raw).max(1);
+    }
     if let Some(eh) = exp_hist_buf {
         decode_exp_hist_container_pb(
             eh,
             service,
+            stream_fp,
             &name,
             &unit,
             received_unix_nano,
@@ -1019,6 +1079,7 @@ fn count_pb_data_points(mut buf: &[u8]) -> u64 {
 fn decode_number_container_pb(
     mut buf: &[u8],
     service: &Arc<str>,
+    stream_fp: &Arc<str>,
     name: &Arc<str>,
     unit: &Arc<str>,
     is_sum: bool,
@@ -1034,7 +1095,12 @@ fn decode_number_container_pb(
         let (tag, wire) = encoding::decode_key(&mut buf)?;
         match tag {
             1 if wire == WireType::LengthDelimited => {
-                dp_slices.push(decode_len_delimited(&mut buf)?);
+                let slice = decode_len_delimited(&mut buf)?;
+                if out.points.len().saturating_add(dp_slices.len()) < MAX_ITEMS_PER_REQUEST {
+                    dp_slices.push(slice);
+                } else {
+                    out.rejected += 1;
+                }
             }
             2 if is_sum => {
                 let mut t = 0_i32;
@@ -1056,6 +1122,7 @@ fn decode_number_container_pb(
         let mut start_ns = 0_u64;
         let mut time_ns = received_unix_nano;
         let mut num: Option<Number> = None;
+        let mut flags = 0_u32;
         let mut attr_bytes = 0_usize;
         while !dp.is_empty() {
             let (dtag, dwire) = encoding::decode_key(&mut dp)?;
@@ -1081,8 +1148,13 @@ fn decode_number_container_pb(
                         attrs.insert(k, v);
                     }
                 }
+                8 => encoding::uint32::merge(dwire, &mut flags, &mut dp, ctx.clone())?,
                 _ => encoding::skip_field(dwire, dtag, &mut dp, ctx.clone())?,
             }
+        }
+        if flags & 1 != 0 {
+            out.rejected += 1;
+            continue;
         }
         if let Some(val) = num {
             let cost = 96 + attr_bytes;
@@ -1102,6 +1174,7 @@ fn decode_number_container_pb(
             };
             out.points.push(OtlpMetricPoint {
                 service: Arc::clone(service),
+                stream_fingerprint: Arc::clone(stream_fp),
                 name: Arc::clone(name),
                 unit: Arc::clone(unit),
                 start_time_unix_nano: start_ns,
@@ -1116,9 +1189,11 @@ fn decode_number_container_pb(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_exp_hist_container_pb(
     mut buf: &[u8],
     service: &Arc<str>,
+    stream_fp: &Arc<str>,
     name: &Arc<str>,
     unit: &Arc<str>,
     received_unix_nano: u64,
@@ -1132,7 +1207,12 @@ fn decode_exp_hist_container_pb(
         let (tag, wire) = encoding::decode_key(&mut buf)?;
         match tag {
             1 if wire == WireType::LengthDelimited => {
-                dp_slices.push(decode_len_delimited(&mut buf)?);
+                let slice = decode_len_delimited(&mut buf)?;
+                if out.points.len().saturating_add(dp_slices.len()) < MAX_ITEMS_PER_REQUEST {
+                    dp_slices.push(slice);
+                } else {
+                    out.rejected += 1;
+                }
             }
             2 => {
                 let mut t = 0_i32;
@@ -1160,6 +1240,7 @@ fn decode_exp_hist_container_pb(
         let mut min = None;
         let mut max = None;
         let mut zero_threshold = 0.0_f64;
+        let mut flags = 0_u32;
 
         while !dp.is_empty() {
             let (dtag, dwire) = encoding::decode_key(&mut dp)?;
@@ -1189,6 +1270,7 @@ fn decode_exp_hist_container_pb(
                 9 if dwire == WireType::LengthDelimited => {
                     negative = decode_buckets_pb(decode_len_delimited(&mut dp)?)?;
                 }
+                10 => encoding::uint32::merge(dwire, &mut flags, &mut dp, ctx.clone())?,
                 12 => {
                     let mut f = 0.0_f64;
                     encoding::double::merge(dwire, &mut f, &mut dp, ctx.clone())?;
@@ -1213,11 +1295,15 @@ fn decode_exp_hist_container_pb(
                 _ => encoding::skip_field(dwire, dtag, &mut dp, ctx.clone())?,
             }
         }
+        if flags & 1 != 0 {
+            out.rejected += 1;
+            continue;
+        }
         let hist = ExpHistogram {
             count,
-            sum: sum.unwrap_or(0.0),
-            min: min.unwrap_or(0.0),
-            max: max.unwrap_or(0.0),
+            sum: sum.unwrap_or(f64::NAN),
+            min: min.unwrap_or(f64::NAN),
+            max: max.unwrap_or(f64::NAN),
             scale,
             zero_count,
             zero_threshold,
@@ -1234,6 +1320,7 @@ fn decode_exp_hist_container_pb(
         *decoded_bytes += cost;
         out.points.push(OtlpMetricPoint {
             service: Arc::clone(service),
+            stream_fingerprint: Arc::clone(stream_fp),
             name: Arc::clone(name),
             unit: Arc::clone(unit),
             start_time_unix_nano: start_ns,
@@ -1572,7 +1659,7 @@ pub fn encode_metrics_protobuf(points: &[OtlpMetricPoint]) -> Vec<u8> {
                 }
                 encoding::fixed64::encode(3, &pt.time_unix_nano, &mut dp);
                 encoding::fixed64::encode(4, &histogram.count, &mut dp);
-                if histogram.count > 0 {
+                if histogram.sum.is_finite() {
                     encoding::double::encode(5, &histogram.sum, &mut dp);
                 }
                 if histogram.scale != 0 {
@@ -1587,8 +1674,10 @@ pub fn encode_metrics_protobuf(points: &[OtlpMetricPoint]) -> Vec<u8> {
                 if !histogram.negative.bucket_counts.is_empty() {
                     write_len_delimited(9, &encode_buckets_pb(&histogram.negative), &mut dp);
                 }
-                if histogram.count > 0 {
+                if histogram.min.is_finite() {
                     encoding::double::encode(12, &histogram.min, &mut dp);
+                }
+                if histogram.max.is_finite() {
                     encoding::double::encode(13, &histogram.max, &mut dp);
                 }
                 if histogram.zero_threshold != 0.0 {
@@ -1620,4 +1709,47 @@ pub fn encode_metrics_protobuf(points: &[OtlpMetricPoint]) -> Vec<u8> {
         write_len_delimited(1, &rm, &mut req);
     }
     req
+}
+
+/// Encode a `google.rpc.Status` Protobuf message (`code` + `message`) for non-2xx OTLP HTTP errors.
+#[must_use]
+pub fn encode_rpc_status_protobuf(code: i32, message: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    if code != 0 {
+        encoding::int32::encode(1, &code, &mut out);
+    }
+    if !message.is_empty() {
+        encoding::string::encode(2, &message.to_owned(), &mut out);
+    }
+    out
+}
+
+/// Decode an OTLP `Export{Logs,Metrics,Trace}ServiceResponse` Protobuf body, returning
+/// `Some((rejected_count, error_message))` when `partial_success` (field 1) reports rejections.
+#[must_use]
+pub fn decode_partial_success_protobuf(mut buf: &[u8]) -> Option<(u64, String)> {
+    let ctx = DecodeContext::default();
+    while !buf.is_empty() {
+        let (tag, wire) = encoding::decode_key(&mut buf).ok()?;
+        if tag == 1 && wire == WireType::LengthDelimited {
+            let mut ps = decode_len_delimited(&mut buf).ok()?;
+            let mut rejected = 0_i64;
+            let mut message = String::new();
+            while !ps.is_empty() {
+                let (ptag, pwire) = encoding::decode_key(&mut ps).ok()?;
+                match ptag {
+                    1 => encoding::int64::merge(pwire, &mut rejected, &mut ps, ctx.clone()).ok()?,
+                    2 => encoding::string::merge(pwire, &mut message, &mut ps, ctx.clone()).ok()?,
+                    _ => encoding::skip_field(pwire, ptag, &mut ps, ctx.clone()).ok()?,
+                }
+            }
+            let rej = u64::try_from(rejected).unwrap_or(0);
+            if rej > 0 || !message.is_empty() {
+                return Some((rej, message));
+            }
+        } else {
+            encoding::skip_field(wire, tag, &mut buf, ctx.clone()).ok()?;
+        }
+    }
+    None
 }

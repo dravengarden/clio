@@ -491,7 +491,15 @@ fn eval(node: &Node, rec: &Row) -> bool {
                     Some(want) => level.cmp(&want),
                     None => return false,
                 },
-                (Val::Str(have), Lit::Str(want)) => have.as_ref().cmp(want.as_str()),
+                (Val::Str(have), Lit::Str(want)) => {
+                    if matches!(path, Path::TraceId) {
+                        have.as_ref()
+                            .to_ascii_lowercase()
+                            .cmp(&want.to_ascii_lowercase())
+                    } else {
+                        have.as_ref().cmp(want.as_str())
+                    }
+                }
                 (Val::Num(have), Lit::Num(want)) => match have.partial_cmp(want) {
                     Some(o) => o,
                     None => return false,

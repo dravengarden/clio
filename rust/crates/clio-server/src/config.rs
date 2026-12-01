@@ -606,6 +606,15 @@ fn validate_config_and_load_secrets(
         );
     } else {
         check_writable_dir("storage.data_dir", &cfg.storage.data_dir, report);
+        let resolved_data = resolve_against_cwd(&cfg.storage.data_dir);
+        if resolved_data.is_dir() {
+            for sub in ["logs", "traces", "metrics"] {
+                let sub_path = resolved_data.join(sub);
+                if sub_path.exists() {
+                    check_writable_dir(&format!("storage.data_dir/{sub}"), &sub_path, report);
+                }
+            }
+        }
     }
     let global_max = check_size_field(
         "storage.global_max_bytes",
@@ -960,7 +969,17 @@ fn check_secret_file(field: &str, path: &Path, report: &mut ConfigCheckReport) -
     }
 }
 
+fn resolve_against_cwd(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
+    }
+}
+
 fn check_writable_dir(field: &str, path: &Path, report: &mut ConfigCheckReport) {
+    let resolved = resolve_against_cwd(path);
+    let path = resolved.as_path();
     if path.exists() {
         if !path.is_dir() {
             report.error(
@@ -1015,6 +1034,8 @@ fn check_writable_dir(field: &str, path: &Path, report: &mut ConfigCheckReport) 
 }
 
 fn check_unix_socket_path(field: &str, sock: &Path, report: &mut ConfigCheckReport) {
+    let resolved = resolve_against_cwd(sock);
+    let sock = resolved.as_path();
     if let Ok(meta) = std::fs::symlink_metadata(sock) {
         #[cfg(unix)]
         {

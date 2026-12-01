@@ -51,21 +51,42 @@ export async function emitOtlpLog(
 ```ts
 import { createHmac, timingSafeEqual } from "node:crypto";
 
-export function verifyClioWebhook(
+export interface ClioWebhookEvent {
+  event_id: string;
+  kind: "alert" | "test";
+  severity: "error" | "fatal";
+  episode_key: string;
+  summary: string;
+}
+
+export function verifyAndParseClioWebhook(
   secret: string,
+  deliveryIdHeader: string,
   timestamp: string,
   signatureHeader: string,
-  rawBody: string,
+  rawBody: Buffer,
   maxSkewSeconds = 300,
-): boolean {
+): ClioWebhookEvent | null {
+  if (rawBody.length > 4096) return null;
   const ts = Number(timestamp);
   if (!Number.isInteger(ts) || Math.abs(Math.floor(Date.now() / 1000) - ts) > maxSkewSeconds) {
-    return false;
+    return null;
   }
-  const expected = `sha256=${createHmac("sha256", secret).update(`${timestamp}.${rawBody}`).digest("hex")}`;
-  const a = Buffer.from(expected, "utf8");
-  const b = Buffer.from(signatureHeader, "utf8");
-  return a.length === b.length && timingSafeEqual(a, b);
+  const mac = createHmac("sha256", secret);
+  mac.update(timestamp, "utf8");
+  mac.update(".");
+  mac.update(rawBody);
+  const expected = Buffer.from(`sha256=${mac.digest("hex")}`, "utf8");
+  const actual = Buffer.from(signatureHeader, "utf8");
+  if (expected.length !== actual.length || !timingSafeEqual(expected, actual)) {
+    return null;
+  }
+  const event = JSON.parse(rawBody.toString("utf8")) as ClioWebhookEvent;
+  if (typeof event.event_id !== "string" || deliveryIdHeader !== event.event_id) {
+    return null;
+  }
+  // Deduplicate retries using the authenticated `event.event_id`.
+  return event;
 }
 ```
 

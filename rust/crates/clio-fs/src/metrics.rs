@@ -649,6 +649,10 @@ pub fn ensure_otlp_job_record(
         {
             return Ok(());
         }
+        return Err(FsError::InvalidJob(format!(
+            "emitter `{emitter}` already has a conflicting job.json (job_hash={}, interval_ms={})",
+            existing.job_hash, existing.interval_ms
+        )));
     }
     let record = JobRecord {
         emitter: emitter.to_owned(),
@@ -662,6 +666,17 @@ pub fn ensure_otlp_job_record(
         let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
     }
     Ok(())
+}
+
+/// Return `true` only when `emitter_dir/job.json` exists and belongs to the daemon's
+/// OTLP ingestion namespace (`job_hash == OTLP_INGEST_JOB_HASH`).
+#[must_use]
+pub fn is_otlp_emitter_dir(emitter_dir: &Path) -> bool {
+    let Ok(bytes) = fs::read(emitter_dir.join(JOB_FILE)) else {
+        return false;
+    };
+    serde_json::from_slice::<JobRecord>(&bytes)
+        .is_ok_and(|job| job.job_hash == OTLP_INGEST_JOB_HASH)
 }
 
 /// An interval file that belongs where it was found and is internally valid.
