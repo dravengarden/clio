@@ -15,7 +15,15 @@ description = "Clio local OTLP/HTTP server, TOML configuration validation, and s
 [dependencies]
 clio-core.workspace = true
 clio-fs.workspace = true
+bytes.workspace = true
 clio-otlp.workspace = true
+flate2.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+prost.workspace = true
+tokio.workspace = true
 hmac.workspace = true
 serde.workspace = true
 serde_json.workspace = true

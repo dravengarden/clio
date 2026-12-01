@@ -1,0 +1,254 @@
+//! `clio trace <trace_id>`: correlate spans and logs across local `clio serve`
+//! stream directories (and optional configured sources) into a single
+//! chronological timeline with explicit `coverage`.
+
+use clio_core::{QuerySpec, Row};
+use clio_fs::query_dir_report;
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Serialize)]
+pub struct TraceTimelineEntry {
+    pub kind: &'static str,
+    pub ts_ms: u64,
+    pub service: String,
+    pub level: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub span_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_span_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    pub msg: String,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub fields: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TraceReport {
+    pub trace_id: String,
+    pub coverage: &'static str,
+    pub reasons: Vec<String>,
+    pub sources_tried: Vec<String>,
+    pub spans: usize,
+    pub logs: usize,
+    pub entries: Vec<TraceTimelineEntry>,
+}
+
+/// Scan `<data_dir>/traces/*/` and `<data_dir>/logs/*/` (plus any extra stream
+/// directories) for records matching `trace_id`.
+pub fn run_trace(
+    trace_id: &str,
+    data_dir: &Path,
+    extra_dirs: &[PathBuf],
+    from_ms: Option<u64>,
+    to_ms: Option<u64>,
+    limit: usize,
+) -> TraceReport {
+    let target = trace_id.trim().to_ascii_lowercase();
+    let mut dirs: Vec<(PathBuf, bool)> = Vec::new();
+    for (sub, is_trace_dir) in [("traces", true), ("logs", false)] {
+        let base = data_dir.join(sub);
+        if let Ok(entries) = std::fs::read_dir(&base) {
+            let mut subdirs: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            subdirs.sort();
+            for p in subdirs {
+                dirs.push((p, is_trace_dir));
+            }
+        }
+    }
+    for d in extra_dirs {
+        if d.is_dir() {
+            dirs.push((d.clone(), false));
+        }
+    }
+
+    let spec = QuerySpec {
+        from_ms,
+        to_ms,
+        limit: limit.max(1) * 4,
+        ..QuerySpec::default()
+    };
+
+    let mut sources_tried = Vec::new();
+    let mut reasons = Vec::new();
+    let mut partial = false;
+    let mut matched: Vec<(bool, Row)> = Vec::new();
+
+    for (dir, is_trace_dir) in dirs {
+        let label = dir.display().to_string();
+        sources_tried.push(label.clone());
+        match query_dir_report(&dir, &spec) {
+            Ok(report) => {
+                if report.unreadable > 0 || report.retention_gap || report.truncated {
+                    partial = true;
+                    reasons.push(format!(
+                        "{label}: incomplete scan (unreadable={}, retention_gap={}, truncated={})",
+                        report.unreadable, report.retention_gap, report.truncated
+                    ));
+                }
+                for row in report.records {
+                    if row
+                        .trace_id
+                        .as_deref()
+                        .is_some_and(|t| t.eq_ignore_ascii_case(&target))
+                    {
+                        let is_span = is_trace_dir || row.code.as_deref() == Some("otel.span");
+                        matched.push((is_span, row));
+                    }
+                }
+            }
+            Err(err) => {
+                partial = true;
+                reasons.push(format!("{label}: {err}"));
+            }
+        }
+    }
+
+    matched.sort_by_key(|(is_span, row)| (row.ts_ms, u8::from(!*is_span)));
+    if matched.len() > limit {
+        matched.truncate(limit);
+        partial = true;
+        reasons.push(format!("truncated to limit {limit}"));
+    }
+
+    let mut spans = 0_usize;
+    let mut logs = 0_usize;
+    let entries = matched
+        .into_iter()
+        .map(|(is_span, row)| {
+            if is_span {
+                spans += 1;
+            } else {
+                logs += 1;
+            }
+            let span_id = row
+                .fields
+                .get("span_id")
+                .and_then(serde_json::Value::as_str)
+                .map(ToOwned::to_owned);
+            let parent_span_id = row
+                .fields
+                .get("span.parent_id")
+                .and_then(serde_json::Value::as_str)
+                .map(ToOwned::to_owned);
+            let duration_ms = row
+                .fields
+                .get("duration_ms")
+                .and_then(serde_json::Value::as_f64);
+            TraceTimelineEntry {
+                kind: if is_span { "span" } else { "log" },
+                ts_ms: row.ts_ms,
+                service: row.service,
+                level: row.level.as_str().to_owned(),
+                span_id,
+                parent_span_id,
+                duration_ms,
+                code: row.code,
+                msg: row.msg,
+                fields: row.fields,
+            }
+        })
+        .collect();
+
+    let coverage = if sources_tried.is_empty() {
+        "unavailable"
+    } else if partial {
+        "partial"
+    } else {
+        "complete"
+    };
+
+    TraceReport {
+        trace_id: target,
+        coverage,
+        reasons,
+        sources_tried,
+        spans,
+        logs,
+        entries,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clio_core::{Definition, LogRecord};
+    use clio_fs::{AsyncLogWriter, WriterOptions};
+    use clio_otlp::{OtlpSpan, SpanKind, SpanStatusCode};
+    use std::sync::Arc;
+
+    #[test]
+    fn correlates_spans_and_logs_by_trace_id() {
+        let dir = std::env::temp_dir().join(format!("clio-trace-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+
+        let mut res_attrs = serde_json::Map::new();
+        res_attrs.insert("service.name".into(), serde_json::json!("api"));
+        let mut res = serde_json::Map::new();
+        res.insert("attributes".into(), serde_json::Value::Object(res_attrs));
+        let def = Arc::new(Definition {
+            resource: Some(res),
+            resource_schema_url: String::new(),
+            scope: None,
+            scope_schema_url: String::new(),
+        });
+
+        let log_w =
+            AsyncLogWriter::open(dir.join("logs/api"), None, &WriterOptions::default()).unwrap();
+        let rec = LogRecord {
+            time_unix_nano: Some(1_796_000_000_200_000_000),
+            observed_time_unix_nano: None,
+            received_unix_nano: 1_796_000_000_200_000_000,
+            res: None,
+            severity_number: Some(17),
+            severity_text: Some("ERROR".into()),
+            body: Some(serde_json::json!("db query timed out")),
+            attributes: serde_json::Map::new(),
+            dropped_attributes_count: 0,
+            flags: 0,
+            trace_id: Some(trace_id.into()),
+            span_id: Some("00f067aa0ba902b7".into()),
+            event_name: Some("db.timeout".into()),
+        };
+        assert!(log_w.write_record(Arc::clone(&def), &rec));
+        drop(log_w);
+
+        let trace_w =
+            AsyncLogWriter::open(dir.join("traces/api"), None, &WriterOptions::default()).unwrap();
+        let span = OtlpSpan {
+            trace_id: trace_id.into(),
+            span_id: "00f067aa0ba902b7".into(),
+            parent_span_id: None,
+            name: "GET /v1/orders".into(),
+            kind: SpanKind::Server,
+            start_time_unix_nano: 1_796_000_000_000_000_000,
+            end_time_unix_nano: 1_796_000_000_900_000_000,
+            received_unix_nano: 1_796_000_000_900_000_000,
+            status_code: SpanStatusCode::Error,
+            status_message: Some("timeout".into()),
+            attributes: serde_json::Map::new(),
+            dropped_attributes_count: 0,
+        };
+        assert!(trace_w.write_record(def, &span.to_log_record(true)));
+        drop(trace_w);
+
+        let report = run_trace(trace_id, &dir, &[], None, None, 100);
+        assert_eq!(report.coverage, "complete");
+        assert_eq!(report.spans, 1);
+        assert_eq!(report.logs, 1);
+        assert_eq!(report.entries[0].kind, "span");
+        assert_eq!(report.entries[0].msg, "GET /v1/orders");
+        assert_eq!(report.entries[1].kind, "log");
+        assert_eq!(report.entries[1].msg, "db query timed out");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

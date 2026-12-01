@@ -386,6 +386,21 @@ impl AsyncLogWriter {
         new_logger(self.handle.clone(), resource)
     }
 
+    /// Enqueue a pre-decoded OTLP `LogRecord` with its `Definition` (non-blocking).
+    #[must_use = "a `false` result means the record was dropped"]
+    pub fn write_record(&self, def: Arc<Definition>, record: &clio_core::LogRecord) -> bool {
+        if !self.handle.admit() {
+            return false;
+        }
+        self.handle.enqueue(DefRef::Def(def), record)
+    }
+
+    /// Live admission and drop counters for this writer.
+    #[must_use]
+    pub fn stats(&self) -> &WriterStats {
+        self.handle.stats()
+    }
+
     /// Append everything queued so far (blocks until the writer thread did it).
     pub fn flush(&self) {
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);

@@ -1,13 +1,20 @@
-//! Clio server configuration validation, signed webhook cryptography, and
-//! (in Phase 2/3) the local OTLP/HTTP receiver and `RemoteSink` pipeline.
+//! Clio local OTLP/HTTP server, strict `clio.toml` configuration validation,
+//! signed webhook cryptography, and outbound `RemoteSink` pipeline.
 
 pub mod config;
+pub mod server;
+pub mod store_manager;
 pub mod webhook;
 
 pub use config::{
-    CheckDiagnostic, CheckSeverity, ClioConfig, ConfigCheckReport, OtlpEncoding, OtlpRemoteConfig,
-    RemoteSignal, TraceMode, WebhookRemoteConfig, check_config_file, parse_byte_size,
-    parse_duration_ms,
+    CheckDiagnostic, CheckSeverity, ClioConfig, CommandRemoteConfig, CompressionKind,
+    ConfigCheckReport, OtlpEncoding, OtlpRemoteConfig, RemoteSignal, TraceMode,
+    WebhookRemoteConfig, check_config_file, parse_byte_size, parse_duration_ms,
+};
+pub use server::{RunningServer, start_server};
+pub use store_manager::{
+    HealthResponse, IngestObserver, IngestStats, RemoteSinkStats, StatsResponse, StorageStats,
+    StreamManager, sanitize_service_slug,
 };
 pub use webhook::{
     HEADER_DELIVERY_ID, HEADER_SIGNATURE, HEADER_TIMESTAMP, VerifyError, sign_webhook,

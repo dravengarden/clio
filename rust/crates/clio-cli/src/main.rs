@@ -5,7 +5,7 @@ use clio_fs::{
     AggregateSpec, MetricJob, MetricsQuery, Policy, aggregate_dir, maintain_dir, now_epoch_ms,
     read_metrics, stats_dir, tail_dir,
 };
-use clio_server::check_config_file;
+use clio_server::{ClioConfig, check_config_file, start_server};
 use clio_sources::{
     AnySource, ChainMode, FieldMap, JournaldSource, LogFsSource, NdjsonFileSource, SourceChain,
     SourcesConfig,
@@ -15,6 +15,7 @@ use std::io::Read;
 use std::path::PathBuf;
 
 mod ingest;
+mod trace;
 
 #[derive(Parser)]
 #[command(
@@ -186,6 +187,32 @@ enum Commands {
         max_bytes: Option<u64>,
         #[arg(long)]
         force_rotate: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run the local OTLP/HTTP receiver (`POST /v1/logs`, `/v1/metrics`, `/v1/traces`),
+    /// local storage manager, `/healthz`, `/stats`, and configured remote sinks.
+    Serve {
+        /// Path to `clio.toml`.
+        #[arg(long, env = "CLIO_CONFIG")]
+        config: PathBuf,
+    },
+    /// Correlate spans and logs for a single `trace_id` into one chronological timeline.
+    Trace {
+        /// 32-hex OpenTelemetry trace ID.
+        trace_id: String,
+        /// Clio data directory containing `logs/` and `traces/` streams.
+        #[arg(long, default_value = "/var/lib/clio")]
+        data_dir: PathBuf,
+        /// Additional stream directories to scan. Repeatable.
+        #[arg(long = "dir")]
+        dirs: Vec<PathBuf>,
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long, default_value_t = 500)]
+        limit: usize,
         #[arg(long)]
         json: bool,
     },
@@ -574,6 +601,78 @@ fn main() -> Result<()> {
                 );
             }
         }
+        Commands::Serve { config } => {
+            let report = check_config_file(&config);
+            if !report.ok {
+                for diag in &report.diagnostics {
+                    eprintln!(
+                        "[{:?}] {} ({}): {}",
+                        diag.severity, diag.field, diag.code, diag.message
+                    );
+                }
+                bail!("configuration check failed for {}", config.display());
+            }
+            let raw = std::fs::read_to_string(&config)
+                .with_context(|| format!("read {}", config.display()))?;
+            let cfg: ClioConfig = toml::from_str(&raw).context("parse clio.toml")?;
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .context("build tokio runtime")?;
+            rt.block_on(async move {
+                let server = start_server(&cfg, None).await.map_err(anyhow::Error::msg)?;
+                if let Some(addr) = server.http_addr {
+                    eprintln!("clio serve listening on http://{addr}");
+                }
+                if let Some(sock) = &server.unix_socket {
+                    eprintln!("clio serve listening on unix://{}", sock.display());
+                }
+                wait_for_shutdown_signal().await;
+                eprintln!("clio serve shutting down...");
+                server.shutdown().await;
+                Ok::<(), anyhow::Error>(())
+            })?;
+        }
+        Commands::Trace {
+            trace_id,
+            data_dir,
+            dirs,
+            from,
+            to,
+            limit,
+            json,
+        } => {
+            let from_ms = parse_ts_bound(from.as_deref(), now_ms)?;
+            let to_ms = parse_ts_bound(to.as_deref(), now_ms)?;
+            let report = trace::run_trace(&trace_id, &data_dir, &dirs, from_ms, to_ms, limit);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "trace_id={} coverage={} spans={} logs={}",
+                    report.trace_id, report.coverage, report.spans, report.logs
+                );
+                for entry in &report.entries {
+                    let dur = entry
+                        .duration_ms
+                        .map_or_else(String::new, |d| format!(" duration_ms={d:.2}"));
+                    println!(
+                        "{} [{}] {} {} {}{}",
+                        entry.ts_ms,
+                        entry.kind.to_ascii_uppercase(),
+                        entry.service,
+                        entry.level,
+                        entry.msg,
+                        dur
+                    );
+                }
+            }
+            match report.coverage {
+                "complete" => {}
+                "unavailable" => std::process::exit(1),
+                _ => std::process::exit(3),
+            }
+        }
         Commands::Config { command } => match command {
             ConfigCommand::Check { file, json } => {
                 let report = check_config_file(&file);
@@ -681,6 +780,30 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        if let Ok(mut sigterm) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            let ctrl_c = tokio::signal::ctrl_c();
+            let mut ctrl_c = std::pin::pin!(ctrl_c);
+            std::future::poll_fn(|cx| {
+                if std::future::Future::poll(ctrl_c.as_mut(), cx).is_ready()
+                    || sigterm.poll_recv(cx).is_ready()
+                {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 #[cfg(test)]

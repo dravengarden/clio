@@ -104,3 +104,103 @@ fn decimal_integers_are_exact() {
     assert_eq!(decimal_integer("abc"), None);
     assert_eq!(decimal_integer("."), None);
 }
+
+#[test]
+fn round_trips_logs_and_metrics_protobuf() {
+    let mut res_attrs = serde_json::Map::new();
+    res_attrs.insert("service.name".into(), serde_json::json!("payments"));
+    let mut res = serde_json::Map::new();
+    res.insert("attributes".into(), serde_json::Value::Object(res_attrs));
+    let def = std::sync::Arc::new(clio_core::Definition {
+        resource: Some(res),
+        resource_schema_url: String::new(),
+        scope: None,
+        scope_schema_url: String::new(),
+    });
+    let mut attrs = serde_json::Map::new();
+    attrs.insert("http.route".into(), serde_json::json!("/charge"));
+    attrs.insert("latency_ms".into(), serde_json::json!(42));
+    let rec = clio_core::LogRecord {
+        time_unix_nano: Some(1_796_000_000_000_000_000),
+        observed_time_unix_nano: None,
+        received_unix_nano: 1_796_000_000_000_000_000,
+        res: None,
+        severity_number: Some(17),
+        severity_text: Some("ERROR".into()),
+        body: Some(serde_json::json!("upstream timeout")),
+        attributes: attrs,
+        dropped_attributes_count: 0,
+        flags: 0,
+        trace_id: Some("4bf92f3577b34da6a3ce929d0e0e4736".into()),
+        span_id: Some("00f067aa0ba902b7".into()),
+        event_name: Some("http.timeout".into()),
+    };
+    let wire = encode_logs_protobuf(&[(std::sync::Arc::clone(&def), rec)]);
+    let decoded = decode_logs_protobuf(&wire, 1_796_000_001_000_000_000).unwrap();
+    assert_eq!(decoded.records.len(), 1);
+    let (d2, r2) = &decoded.records[0];
+    assert_eq!(service_name_from_def(d2), "payments");
+    assert_eq!(r2.severity_number, Some(17));
+    assert_eq!(
+        r2.trace_id.as_deref(),
+        Some("4bf92f3577b34da6a3ce929d0e0e4736")
+    );
+    assert_eq!(r2.event_name.as_deref(), Some("http.timeout"));
+    assert_eq!(r2.attributes["latency_ms"], serde_json::json!(42));
+
+    let pt = OtlpMetricPoint {
+        service: "payments".into(),
+        name: "http.server.request.duration".into(),
+        unit: "ms".into(),
+        kind: OtlpMetricKind::Gauge,
+        start_time_unix_nano: 0,
+        time_unix_nano: 1_796_000_000_000_000_000,
+        attributes: [("route".into(), serde_json::json!("/charge"))]
+            .into_iter()
+            .collect(),
+        value: 12.5,
+        count: None,
+        min: None,
+        max: None,
+    };
+    let mwire = encode_metrics_protobuf(&[pt]);
+    let mdec = decode_metrics_protobuf(&mwire, 1_796_000_001_000_000_000).unwrap();
+    assert_eq!(mdec.points.len(), 1);
+    assert_eq!(mdec.points[0].service, "payments");
+    assert_eq!(mdec.points[0].name, "http.server.request.duration");
+    assert!((mdec.points[0].value - 12.5).abs() < 1e-9);
+}
+
+#[test]
+fn decodes_traces_json_and_projects_to_log_record() {
+    let raw = r#"{
+        "resourceSpans": [{
+            "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "gateway"}}]},
+            "scopeSpans": [{
+                "spans": [{
+                    "traceId": "4bf92f3577b34da6a3ce929d0e0e4736",
+                    "spanId": "00f067aa0ba902b7",
+                    "name": "GET /v1/items",
+                    "kind": "SPAN_KIND_SERVER",
+                    "startTimeUnixNano": "1796000000000000000",
+                    "endTimeUnixNano": "1796000001500000000",
+                    "status": {"code": "STATUS_CODE_ERROR", "message": "timeout"},
+                    "attributes": [{"key": "http.route", "value": {"stringValue": "/v1/items"}}]
+                }]
+            }]
+        }]
+    }"#;
+    let dec = decode_traces_json(raw, 1_796_000_002_000_000_000).unwrap();
+    assert_eq!(dec.spans.len(), 1);
+    let (def, span) = &dec.spans[0];
+    assert_eq!(service_name_from_def(def), "gateway");
+    assert_eq!(span.status_code, SpanStatusCode::Error);
+    assert!((span.duration_ms() - 1500.0).abs() < 1e-6);
+    let lr = span.to_log_record(true);
+    assert_eq!(lr.event_name.as_deref(), Some("otel.span"));
+    assert_eq!(lr.severity_number, Some(17));
+    assert_eq!(
+        lr.trace_id.as_deref(),
+        Some("4bf92f3577b34da6a3ce929d0e0e4736")
+    );
+}

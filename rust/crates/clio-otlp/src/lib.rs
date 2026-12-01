@@ -7,6 +7,18 @@
 //! be stored wrongly: a malformed log record is rejected and counted, and its
 //! valid siblings continue.
 
+pub mod proto;
+pub mod signals;
+
+pub use proto::{
+    decode_logs_protobuf, decode_metrics_protobuf, decode_traces_protobuf, encode_logs_protobuf,
+    encode_metrics_protobuf,
+};
+pub use signals::{
+    DecodedMetrics, DecodedSpans, OtlpMetricKind, OtlpMetricPoint, OtlpSpan, SpanKind,
+    SpanStatusCode, decode_metrics_json, decode_traces_json, service_name_from_def,
+};
+
 use clio_core::{Definition, LogRecord};
 use serde_json::{Map, Value};
 use std::sync::Arc;
@@ -160,9 +172,9 @@ fn count_records(rl: &Map<String, Value>) -> u64 {
 }
 
 /// Bad input marker; the caller decides what is rejected.
-struct Bad;
+pub(crate) struct Bad;
 
-fn decode_resource(v: &Value) -> Result<Map<String, Value>, Bad> {
+pub(crate) fn decode_resource(v: &Value) -> Result<Map<String, Value>, Bad> {
     let obj = v.as_object().ok_or(Bad)?;
     let mut out = Map::new();
     if let Some(attrs) = obj.get("attributes") {
@@ -178,7 +190,7 @@ fn decode_resource(v: &Value) -> Result<Map<String, Value>, Bad> {
     Ok(out)
 }
 
-fn decode_scope(v: &Value) -> Result<Map<String, Value>, Bad> {
+pub(crate) fn decode_scope(v: &Value) -> Result<Map<String, Value>, Bad> {
     let obj = v.as_object().ok_or(Bad)?;
     let mut out = decode_resource(v)?;
     for key in ["name", "version"] {
@@ -429,7 +441,7 @@ fn exact_i64(f: f64) -> Option<i64> {
 }
 
 /// A `KeyValue` list as a JSON object (later duplicates win).
-fn decode_kvs(v: &Value, depth: usize) -> Result<Map<String, Value>, Bad> {
+pub(crate) fn decode_kvs(v: &Value, depth: usize) -> Result<Map<String, Value>, Bad> {
     if depth > MAX_DEPTH {
         return Err(Bad);
     }

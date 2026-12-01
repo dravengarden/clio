@@ -24,7 +24,10 @@ clio-fs.workspace = true
 clio-otlp.workspace = true
 clio-sources.workspace = true
 clio-server.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
+toml.workspace = true
 
 [lints]
 workspace = true
