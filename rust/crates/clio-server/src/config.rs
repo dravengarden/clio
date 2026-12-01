@@ -81,6 +81,9 @@ pub struct ServerConfig {
     /// TCP listen address. Omit when using `unix_socket` alone; set `""` to explicitly disable TCP.
     #[serde(default)]
     pub http_listen: Option<String>,
+    /// Explicit opt-in required before binding `http_listen` to a non-loopback IP address (#28).
+    #[serde(default)]
+    pub allow_non_loopback: bool,
     #[serde(default)]
     pub unix_socket: Option<PathBuf>,
     #[serde(default = "default_max_request_bytes")]
@@ -91,6 +94,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             http_listen: None,
+            allow_non_loopback: false,
             unix_socket: None,
             max_request_bytes: default_max_request_bytes(),
         }
@@ -558,12 +562,25 @@ fn validate_config_and_load_secrets(
         match listen.parse::<std::net::SocketAddr>() {
             Ok(addr) => {
                 if !addr.ip().is_loopback() {
-                    report.warning(
-                        "server.http_listen",
-                        "non_loopback_listener",
-                        format!("`{listen}` binds outside loopback"),
-                        Some("prefer `127.0.0.1:4318` or a Unix socket unless remote OTLP ingress is intentionally required"),
-                    );
+                    if cfg.server.allow_non_loopback {
+                        report.warning(
+                            "server.http_listen",
+                            "non_loopback_listener",
+                            format!(
+                                "`{listen}` binds outside loopback (`server.allow_non_loopback = true`); endpoints are unauthenticated"
+                            ),
+                            Some("only expose behind a private overlay network or authenticated reverse proxy"),
+                        );
+                    } else {
+                        report.error(
+                            "server.http_listen",
+                            "non_loopback_not_allowed",
+                            format!(
+                                "`{listen}` binds outside loopback without `server.allow_non_loopback = true`"
+                            ),
+                            Some("use `127.0.0.1:4318` or a Unix socket, or explicitly set `allow_non_loopback = true` behind a private overlay or authenticated proxy"),
+                        );
+                    }
                 }
             }
             Err(err) => {
@@ -1389,6 +1406,53 @@ signal = "metrics"
         let r2 = check_config_file(&no_allowlist);
         assert!(!r2.ok);
         assert!(r2.diagnostics.iter().any(|d| d.code == "missing_allowlist"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_loopback_http_listen_requires_explicit_opt_in() {
+        let dir = std::env::temp_dir().join(format!("clio-cfg-nonloop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let denied = dir.join("denied.toml");
+        std::fs::write(
+            &denied,
+            format!(
+                "machine = \"node-1\"\n[server]\nhttp_listen = \"0.0.0.0:4318\"\n[storage]\ndata_dir = \"{}\"\n",
+                dir.display()
+            ),
+        )
+        .unwrap();
+        let r1 = check_config_file(&denied);
+        assert!(!r1.ok);
+        assert!(
+            r1.diagnostics
+                .iter()
+                .any(|d| d.code == "non_loopback_not_allowed"),
+            "{:?}",
+            r1.diagnostics
+        );
+
+        let allowed = dir.join("allowed.toml");
+        std::fs::write(
+            &allowed,
+            format!(
+                "machine = \"node-1\"\n[server]\nhttp_listen = \"0.0.0.0:4318\"\nallow_non_loopback = true\n[storage]\ndata_dir = \"{}\"\n",
+                dir.display()
+            ),
+        )
+        .unwrap();
+        let r2 = check_config_file(&allowed);
+        assert!(r2.ok, "{:?}", r2.diagnostics);
+        assert!(
+            r2.diagnostics
+                .iter()
+                .any(|d| d.code == "non_loopback_listener" && d.severity == CheckSeverity::Warning),
+            "{:?}",
+            r2.diagnostics
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

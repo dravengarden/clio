@@ -295,8 +295,8 @@ fn outbound_metrics_protobuf_preserves_resource_and_scope_identity() {
     let mut scope_attrs = std::collections::BTreeMap::new();
     scope_attrs.insert("scope.key".into(), serde_json::json!("v1"));
     let identity = Arc::new(MetricStreamIdentity {
-        resource_attributes: res_attrs,
-        resource_schema_url: "https://example.org/res".into(),
+        resource_attributes: Arc::new(res_attrs),
+        resource_schema_url: Arc::from("https://example.org/res"),
         scope_name: "my.meter".into(),
         scope_version: "1.2.3".into(),
         scope_attributes: scope_attrs,
@@ -318,4 +318,30 @@ fn outbound_metrics_protobuf_preserves_resource_and_scope_identity() {
     assert_eq!(decoded.points.len(), 1);
     assert_eq!(*decoded.points[0].stream_identity, *identity);
     assert!(!decoded.points[0].stream_fingerprint.is_empty());
+}
+
+#[test]
+fn json_exp_histogram_rejects_malformed_bucket_without_shifting_indices() {
+    let bad = r#"{
+        "resourceMetrics": [{
+            "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "svc"}}]},
+            "scopeMetrics": [{
+                "metrics": [{
+                    "name": "lat",
+                    "exponentialHistogram": {
+                        "aggregationTemporality": 1,
+                        "dataPoints": [{
+                            "count": 2,
+                            "scale": 0,
+                            "positive": {"offset": 0, "bucketCounts": ["bad", 2]}
+                        }]
+                    }
+                }]
+            }]
+        }]
+    }"#;
+    let decoded = decode_metrics_json(bad, 1_000_000_000).unwrap();
+    assert_eq!(decoded.points.len(), 0);
+    assert_eq!(decoded.rejected, 1);
+    assert_eq!(decoded.rejected_meta.len(), 1);
 }

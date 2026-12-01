@@ -42,12 +42,23 @@ const MAX_COMMAND_DIAG_READ_BYTES: usize = 64 * 1024;
 const MAX_OTLP_RESPONSE_BYTES: usize = 16 * 1024;
 const MAX_RETRY_WAIT_MS: u64 = 30_000;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OtlpSignalKind {
+    Logs,
+    Metrics,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeliveryOutcome {
     Delivered,
-    /// HTTP 2xx where the downstream OTLP receiver reported `partialSuccess` rejections.
+    /// HTTP 2xx where the downstream OTLP receiver reported a valid `partialSuccess`.
     Partial {
         rejected: u64,
+        reason: String,
+    },
+    /// HTTP 2xx whose acknowledgment body could not be read or validated (#26).
+    /// Recorded in `last_error` without incrementing `sent`, advancing `last_success_unix_ms`, or retrying.
+    Indeterminate {
         reason: String,
     },
     Retryable {
@@ -62,6 +73,7 @@ pub enum DeliveryOutcome {
 #[derive(Debug, Clone)]
 pub enum OutboundPayload {
     OtlpBytes {
+        signal: OtlpSignalKind,
         content_type: &'static str,
         gzip: bool,
         body: Vec<u8>,
@@ -124,6 +136,7 @@ impl RemoteSink for OtlpHttpSink {
 
     fn send(&self, payload: &OutboundPayload) -> DeliveryOutcome {
         let OutboundPayload::OtlpBytes {
+            signal,
             content_type,
             gzip,
             body,
@@ -143,7 +156,7 @@ impl RemoteSink for OtlpHttpSink {
         if let Some(tok) = &self.bearer_token {
             req = req.header("Authorization", &format!("Bearer {tok}"));
         }
-        map_otlp_response(req.send(body.as_slice()))
+        map_otlp_response(req.send(body.as_slice()), *signal)
     }
 }
 
@@ -267,127 +280,167 @@ impl RemoteSink for CommandSink {
             }
         };
         let child_pid = child.id();
-
-        let (stdin_tx, stdin_rx) = mpsc::sync_channel::<Result<(), String>>(1);
-        let stdin_handle = if let Some(mut stdin) = child.stdin.take() {
-            Some(std::thread::spawn(move || {
-                let res = stdin
-                    .write_all(&body)
-                    .and_then(|()| stdin.flush())
-                    .map_err(|e| e.to_string());
-                drop(stdin);
-                let _ = stdin_tx.send(res);
-            }))
-        } else {
-            let _ = stdin_tx.send(Err("stdin pipe unavailable".into()));
-            None
-        };
-
-        let (stderr_tx, stderr_rx) = mpsc::sync_channel::<(Vec<u8>, bool)>(1);
-        let stderr_handle = if let Some(mut stderr) = child.stderr.take() {
-            Some(std::thread::spawn(move || {
-                let mut captured = Vec::new();
-                let mut truncated = false;
-                let mut buf = [0u8; 1024];
-                while let Ok(n) = stderr.read(&mut buf) {
-                    if n == 0 {
-                        break;
-                    }
-                    if captured.len() < MAX_COMMAND_DIAG_READ_BYTES {
-                        let take = (MAX_COMMAND_DIAG_READ_BYTES - captured.len()).min(n);
-                        captured.extend_from_slice(&buf[..take]);
-                        if take < n {
-                            truncated = true;
-                        }
-                    } else {
-                        truncated = true;
-                    }
-                }
-                let _ = stderr_tx.send((captured, truncated));
-            }))
-        } else {
-            let _ = stderr_tx.send((Vec::new(), false));
-            None
-        };
+        let mut stdin = child.stdin.take();
+        let mut stderr = child.stderr.take();
+        #[cfg(unix)]
+        {
+            if let Some(ref s) = stdin {
+                set_nonblocking_fd(s);
+            }
+            if let Some(ref s) = stderr {
+                set_nonblocking_fd(s);
+            }
+        }
 
         let deadline = Instant::now() + self.timeout;
         let mut killed_group = false;
-        let exit_status = loop {
-            if cancel.load(Ordering::Acquire) {
-                kill_process_group(child_pid);
-                killed_group = true;
-                let _ = child.kill();
-                let _ = child.wait();
-                break Err("cancelled during shutdown".to_owned());
+        let mut stdin_pos = 0_usize;
+        let mut stdin_outcome: Result<(), String> = if stdin.is_some() {
+            Ok(())
+        } else {
+            Err("stdin pipe unavailable".into())
+        };
+        let mut stderr_bytes = Vec::new();
+        let mut stderr_truncated = false;
+        let mut read_buf = [0_u8; 1024];
+        let mut exit_status: Option<Result<std::process::ExitStatus, String>> = None;
+        let mut pipe_timed_out = false;
+
+        loop {
+            let mut progressed = false;
+
+            if let Some(ref mut sin) = stdin {
+                if stdin_pos >= body.len() {
+                    let _ = sin.flush();
+                    stdin = None;
+                    progressed = true;
+                } else {
+                    match sin.write(&body[stdin_pos..]) {
+                        Ok(0) => {
+                            stdin_outcome = Err("stdin closed early".into());
+                            stdin = None;
+                            progressed = true;
+                        }
+                        Ok(n) => {
+                            stdin_pos += n;
+                            progressed = true;
+                            if stdin_pos >= body.len() {
+                                let _ = sin.flush();
+                                stdin = None;
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {
+                            progressed = true;
+                        }
+                        Err(err) => {
+                            stdin_outcome = Err(err.to_string());
+                            stdin = None;
+                            progressed = true;
+                        }
+                    }
+                }
             }
-            match child.try_wait() {
-                Ok(Some(status)) => break Ok(status),
-                Ok(None) => {
-                    if Instant::now() >= deadline {
+
+            if let Some(ref mut serr) = stderr {
+                match serr.read(&mut read_buf) {
+                    Ok(0) => {
+                        stderr = None;
+                        progressed = true;
+                    }
+                    Ok(n) => {
+                        progressed = true;
+                        if stderr_bytes.len() < MAX_COMMAND_DIAG_READ_BYTES {
+                            let take = (MAX_COMMAND_DIAG_READ_BYTES - stderr_bytes.len()).min(n);
+                            stderr_bytes.extend_from_slice(&read_buf[..take]);
+                            if take < n {
+                                stderr_truncated = true;
+                            }
+                        } else {
+                            stderr_truncated = true;
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {
+                        progressed = true;
+                    }
+                    Err(_) => {
+                        stderr = None;
+                        progressed = true;
+                    }
+                }
+            }
+
+            if exit_status.is_none() {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        exit_status = Some(Ok(status));
+                        progressed = true;
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
                         kill_process_group(child_pid);
                         killed_group = true;
                         let _ = child.kill();
                         let _ = child.wait();
-                        break Err(format!(
-                            "command `{program}` timed out after {}ms",
-                            self.timeout.as_millis()
-                        ));
+                        exit_status = Some(Err(format!("wait command `{program}`: {err}")));
+                        progressed = true;
                     }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(err) => {
-                    kill_process_group(child_pid);
-                    killed_group = true;
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break Err(format!("wait command `{program}`: {err}"));
                 }
             }
-        };
 
-        let mut pipe_timed_out = false;
-        let mut stdin_res: Option<Result<(), String>> = None;
-        let mut stderr_res: Option<(Vec<u8>, bool)> = None;
-        while stdin_res.is_none() || stderr_res.is_none() {
-            if stdin_res.is_none()
-                && let Ok(r) = stdin_rx.try_recv()
+            // Done once child exited and pipes reached EOF/closed.
+            if exit_status.is_some()
+                && stderr.is_none()
+                && (stdin.is_none() || stdin_outcome.is_err())
             {
-                stdin_res = Some(r);
-            }
-            if stderr_res.is_none()
-                && let Ok(r) = stderr_rx.try_recv()
-            {
-                stderr_res = Some(r);
-            }
-            if stdin_res.is_some() && stderr_res.is_some() {
                 break;
             }
-            if Instant::now() >= deadline || cancel.load(Ordering::Acquire) {
-                pipe_timed_out = true;
+
+            if cancel.load(Ordering::Acquire) {
                 if !killed_group {
                     kill_process_group(child_pid);
-                    killed_group = true;
+                }
+                if exit_status.is_none() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    exit_status = Some(Err("cancelled during shutdown".to_owned()));
+                } else {
+                    pipe_timed_out = true;
                 }
                 break;
             }
-            std::thread::sleep(Duration::from_millis(5));
+
+            if Instant::now() >= deadline {
+                if !killed_group {
+                    kill_process_group(child_pid);
+                }
+                if exit_status.is_none() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    exit_status = Some(Err(format!(
+                        "command `{program}` timed out after {}ms",
+                        self.timeout.as_millis()
+                    )));
+                } else {
+                    pipe_timed_out = true;
+                }
+                break;
+            }
+
+            if !progressed {
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
 
-        if !killed_group && pipe_timed_out {
-            kill_process_group(child_pid);
+        // Drop parent pipe endpoints immediately at deadline without blocking on detached descendants (#14).
+        drop(stdin);
+        drop(stderr);
+        if stdin_pos < body.len() && stdin_outcome.is_ok() {
+            stdin_outcome = Err("stdin delivery did not complete".into());
         }
-        if let Some(h) = stdin_handle {
-            let _ = h.join();
-        }
-        if let Some(h) = stderr_handle {
-            let _ = h.join();
-        }
-        let stdin_outcome = stdin_res
-            .or_else(|| stdin_rx.try_recv().ok())
-            .unwrap_or_else(|| Err("stdin delivery did not complete".into()));
-        let (stderr_bytes, stderr_truncated) = stderr_res
-            .or_else(|| stderr_rx.try_recv().ok())
-            .unwrap_or_default();
+        let exit_status = exit_status
+            .unwrap_or_else(|| Err(format!("command `{program}` exited without status")));
 
         match exit_status {
             Ok(status) if status.success() => {
@@ -434,6 +487,17 @@ impl RemoteSink for CommandSink {
 }
 
 #[cfg(unix)]
+#[cfg(unix)]
+fn set_nonblocking_fd<T: std::os::unix::io::AsRawFd>(fd_owner: &T) {
+    let fd = fd_owner.as_raw_fd();
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+}
+
 fn kill_process_group(pid: u32) {
     if let Ok(pgid) = i32::try_from(pid)
         && pgid > 0
@@ -538,11 +602,57 @@ fn redact_structured_text_line(line: &str) -> String {
                         }
                     }
                 } else {
-                    while v_end < bytes.len()
-                        && !bytes[v_end].is_ascii_whitespace()
-                        && !matches!(bytes[v_end], b',' | b';' | b'}' | b']')
-                    {
-                        v_end += 1;
+                    let key_lower = key.to_ascii_lowercase();
+                    let full_header_value = matches!(
+                        key_lower.as_str(),
+                        "authorization"
+                            | "proxy-authorization"
+                            | "cookie"
+                            | "set-cookie"
+                            | "x-api-key"
+                            | "x-auth-token"
+                    );
+                    if full_header_value {
+                        // Consume complete unquoted header value (e.g. `Bearer <jwt>` or multi-value `Cookie: a=1; b=2`) (#7).
+                        while v_end < bytes.len()
+                            && !matches!(bytes[v_end], b'\r' | b'\n' | b'}' | b']')
+                        {
+                            v_end += 1;
+                        }
+                    } else {
+                        let rest = &line[v_start..];
+                        let has_auth_scheme = [
+                            "bearer ",
+                            "basic ",
+                            "token ",
+                            "digest ",
+                            "apikey ",
+                            "aws4-hmac-sha256 ",
+                        ]
+                        .iter()
+                        .any(|p| {
+                            rest.len() >= p.len()
+                                && rest.is_char_boundary(p.len())
+                                && rest[..p.len()].eq_ignore_ascii_case(p)
+                        });
+                        if has_auth_scheme {
+                            // Consume scheme + whitespace + credential token(s).
+                            while v_end < bytes.len()
+                                && !bytes[v_end].is_ascii_whitespace()
+                                && !matches!(bytes[v_end], b',' | b';' | b'}' | b']')
+                            {
+                                v_end += 1;
+                            }
+                            while v_end < bytes.len() && bytes[v_end].is_ascii_whitespace() {
+                                v_end += 1;
+                            }
+                        }
+                        while v_end < bytes.len()
+                            && !bytes[v_end].is_ascii_whitespace()
+                            && !matches!(bytes[v_end], b',' | b';' | b'}' | b']')
+                        {
+                            v_end += 1;
+                        }
                     }
                 }
                 out.push_str(&line[start..v_start]);
@@ -568,7 +678,10 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> String {
     format!("{}...", &s[..end])
 }
 
-fn map_otlp_response(result: Result<http::Response<ureq::Body>, ureq::Error>) -> DeliveryOutcome {
+fn map_otlp_response(
+    result: Result<http::Response<ureq::Body>, ureq::Error>,
+    signal: OtlpSignalKind,
+) -> DeliveryOutcome {
     match result {
         Ok(resp) => {
             let code = resp.status().as_u16();
@@ -585,20 +698,18 @@ fn map_otlp_response(result: Result<http::Response<ureq::Body>, ureq::Error>) ->
                     .take((MAX_OTLP_RESPONSE_BYTES + 1) as u64)
                     .read_to_end(&mut body);
                 if let Err(err) = read_res {
-                    return DeliveryOutcome::Partial {
-                        rejected: 0,
+                    return DeliveryOutcome::Indeterminate {
                         reason: format!(
                             "downstream OTLP 2xx acknowledgment read error (indeterminate): {err}"
                         ),
                     };
                 }
                 if body.len() > MAX_OTLP_RESPONSE_BYTES {
-                    return DeliveryOutcome::Partial {
-                        rejected: 0,
+                    return DeliveryOutcome::Indeterminate {
                         reason: "downstream OTLP 2xx acknowledgment truncated beyond cap (indeterminate)".into(),
                     };
                 }
-                match parse_otlp_partial_success(&body, is_json) {
+                match parse_otlp_partial_success(&body, is_json, signal) {
                     Ok(Some((rejected, msg))) => {
                         let reason = if rejected > 0 {
                             if msg.is_empty() {
@@ -616,8 +727,7 @@ fn map_otlp_response(result: Result<http::Response<ureq::Body>, ureq::Error>) ->
                         DeliveryOutcome::Partial { rejected, reason }
                     }
                     Ok(None) => DeliveryOutcome::Delivered,
-                    Err(err) => DeliveryOutcome::Partial {
-                        rejected: 0,
+                    Err(err) => DeliveryOutcome::Indeterminate {
                         reason: format!(
                             "downstream OTLP 2xx acknowledgment unreadable (indeterminate): {err}"
                         ),
@@ -634,14 +744,24 @@ fn map_otlp_response(result: Result<http::Response<ureq::Body>, ureq::Error>) ->
     }
 }
 
-fn parse_otlp_partial_success(body: &[u8], is_json: bool) -> Result<Option<(u64, String)>, String> {
+fn parse_otlp_partial_success(
+    body: &[u8],
+    is_json: bool,
+    signal: OtlpSignalKind,
+) -> Result<Option<(u64, String)>, String> {
     if body.is_empty() {
         return Ok(None);
     }
     if is_json {
         let v: serde_json::Value =
             serde_json::from_slice(body).map_err(|e| format!("invalid JSON: {e}"))?;
-        let Some(ps) = v.get("partialSuccess").or_else(|| v.get("partial_success")) else {
+        let Some(root) = v.as_object() else {
+            return Err("OTLP JSON response root is not an object".into());
+        };
+        let Some(ps) = root
+            .get("partialSuccess")
+            .or_else(|| root.get("partial_success"))
+        else {
             return Ok(None);
         };
         if ps.is_null() {
@@ -650,24 +770,38 @@ fn parse_otlp_partial_success(body: &[u8], is_json: bool) -> Result<Option<(u64,
         let Some(ps_obj) = ps.as_object() else {
             return Err("partialSuccess is not an object".into());
         };
-        let rej = ps_obj
-            .get("rejectedLogRecords")
-            .or_else(|| ps_obj.get("rejected_log_records"))
-            .or_else(|| ps_obj.get("rejectedDataPoints"))
-            .or_else(|| ps_obj.get("rejected_data_points"))
-            .or_else(|| ps_obj.get("rejectedSpans"))
-            .or_else(|| ps_obj.get("rejected_spans"))
-            .and_then(|n| {
-                n.as_u64()
-                    .or_else(|| n.as_str().and_then(|s| s.parse::<u64>().ok()))
-            })
-            .unwrap_or(0);
-        let msg = ps_obj
+        let (camel_field, snake_field) = match signal {
+            OtlpSignalKind::Logs => ("rejectedLogRecords", "rejected_log_records"),
+            OtlpSignalKind::Metrics => ("rejectedDataPoints", "rejected_data_points"),
+        };
+        let rej = if let Some(val) = ps_obj.get(camel_field).or_else(|| ps_obj.get(snake_field)) {
+            if val.is_null() {
+                0
+            } else if let Some(u) = val.as_u64() {
+                u
+            } else if let Some(s) = val.as_str() {
+                s.parse::<u64>()
+                    .map_err(|_| format!("invalid `{camel_field}` integer string"))?
+            } else {
+                return Err(format!("invalid `{camel_field}` value"));
+            }
+        } else {
+            0
+        };
+        let msg = if let Some(val) = ps_obj
             .get("errorMessage")
             .or_else(|| ps_obj.get("error_message"))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("")
-            .to_owned();
+        {
+            if val.is_null() {
+                String::new()
+            } else if let Some(s) = val.as_str() {
+                s.to_owned()
+            } else {
+                return Err("partialSuccess.errorMessage is not a string".into());
+            }
+        } else {
+            String::new()
+        };
         if rej > 0 || !msg.is_empty() {
             return Ok(Some((rej, msg)));
         }
@@ -716,15 +850,28 @@ fn parse_retry_after_ms(raw: &str, now_ms: u64) -> Option<u64> {
     if let Ok(secs) = trimmed.parse::<u64>() {
         return Some(secs.saturating_mul(1000));
     }
-    let target_secs = parse_http_date_unix_secs(trimmed)?;
     let now_secs = now_ms / 1000;
+    let now_year = civil_year_from_unix_secs(now_secs);
+    let target_secs = parse_http_date_unix_secs(trimmed, now_year)?;
     Some(target_secs.saturating_sub(now_secs).saturating_mul(1000))
 }
 
-fn parse_http_date_unix_secs(raw: &str) -> Option<u64> {
+fn parse_http_date_unix_secs(raw: &str, now_year: i64) -> Option<u64> {
     parse_imf_fixdate_unix_secs(raw)
-        .or_else(|| parse_rfc850_date_unix_secs(raw))
+        .or_else(|| parse_rfc850_date_unix_secs(raw, now_year))
         .or_else(|| parse_asctime_date_unix_secs(raw))
+}
+
+fn civil_year_from_unix_secs(unix_secs: u64) -> i64 {
+    let z = (unix_secs / 86_400).cast_signed() + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe.cast_signed() + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    y + i64::from(m <= 2)
 }
 
 fn parse_month_abbr(m: &str) -> Option<u32> {
@@ -777,7 +924,7 @@ fn parse_imf_fixdate_unix_secs(raw: &str) -> Option<u64> {
     assemble_utc_secs(year, month, day, parts[3])
 }
 
-fn parse_rfc850_date_unix_secs(raw: &str) -> Option<u64> {
+fn parse_rfc850_date_unix_secs(raw: &str, now_year: i64) -> Option<u64> {
     let (_, rest) = raw.split_once(',')?;
     let parts: Vec<&str> = rest.split_whitespace().collect();
     if parts.len() != 3 || !parts[2].eq_ignore_ascii_case("GMT") {
@@ -793,7 +940,14 @@ fn parse_rfc850_date_unix_secs(raw: &str) -> Option<u64> {
     if !(0..=99).contains(&yy) {
         return None;
     }
-    let year = if yy >= 70 { 1900 + yy } else { 2000 + yy };
+    // RFC 9110 §5.6.7 rolling 50-year window relative to current clock year (#29).
+    let century = (now_year / 100) * 100;
+    let mut year = century + yy;
+    if year - now_year > 50 {
+        year -= 100;
+    } else if now_year - year >= 50 {
+        year += 100;
+    }
     assemble_utc_secs(year, month, day, parts[1])
 }
 
@@ -829,6 +983,8 @@ struct SinkMetrics {
     dropped: AtomicU64,
     rejected: AtomicU64,
     backlog: AtomicU64,
+    /// Unsettled items from enqueue through batching and delivery completion (#16).
+    in_flight: AtomicU64,
     queued_bytes: AtomicU64,
     last_success_unix_ms: AtomicU64,
     last_error: Mutex<Option<String>>,
@@ -844,6 +1000,7 @@ impl SinkMetrics {
             dropped: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
             backlog: AtomicU64::new(0),
+            in_flight: AtomicU64::new(0),
             queued_bytes: AtomicU64::new(0),
             last_success_unix_ms: AtomicU64::new(0),
             last_error: Mutex::new(None),
@@ -915,6 +1072,7 @@ struct QueueBytePermit {
 
 impl Drop for QueueBytePermit {
     fn drop(&mut self) {
+        self.metrics.in_flight.fetch_sub(1, Ordering::AcqRel);
         self.metrics
             .queued_bytes
             .fetch_sub(self.bytes, Ordering::AcqRel);
@@ -1200,24 +1358,24 @@ impl RemotePipeline {
             }
         }
 
-        let mut remaining_backlog = 0_u64;
+        let mut remaining_in_flight = 0_u64;
         for r in &self.otlp_logs {
-            remaining_backlog += r.metrics.backlog.load(Ordering::Relaxed);
+            remaining_in_flight += r.metrics.in_flight.load(Ordering::Acquire);
         }
         for r in &self.otlp_metrics {
-            remaining_backlog += r.metrics.backlog.load(Ordering::Relaxed);
+            remaining_in_flight += r.metrics.in_flight.load(Ordering::Acquire);
         }
         for r in &self.webhooks {
-            remaining_backlog += r.metrics.backlog.load(Ordering::Relaxed);
+            remaining_in_flight += r.metrics.in_flight.load(Ordering::Acquire);
         }
         for r in &self.commands {
-            remaining_backlog += r.metrics.backlog.load(Ordering::Relaxed);
+            remaining_in_flight += r.metrics.in_flight.load(Ordering::Acquire);
         }
 
         let abandoned = self
             .abandoned_jobs
             .load(Ordering::Acquire)
-            .saturating_add(remaining_backlog);
+            .saturating_add(remaining_in_flight);
         RemoteShutdownReport {
             drained_cleanly: abandoned == 0 && unjoined == 0,
             abandoned_jobs: abandoned,
@@ -1347,6 +1505,7 @@ fn enqueue_bounded<T>(
         metrics.dropped.fetch_add(1, Ordering::Relaxed);
         return;
     }
+    metrics.in_flight.fetch_add(1, Ordering::AcqRel);
     let permit = QueueBytePermit {
         bytes: est_bytes,
         metrics: Arc::clone(metrics),
@@ -1504,6 +1663,7 @@ fn flush_otlp_logs_batch(
     let raw = encode_logs_protobuf(batch);
     let body = if gzip { gzip_bytes(&raw) } else { raw };
     let payload = OutboundPayload::OtlpBytes {
+        signal: OtlpSignalKind::Logs,
         content_type: "application/x-protobuf",
         gzip,
         body,
@@ -1652,6 +1812,7 @@ fn flush_otlp_metrics_batch(
     let raw = encode_metrics_protobuf(batch);
     let body = if gzip { gzip_bytes(&raw) } else { raw };
     let payload = OutboundPayload::OtlpBytes {
+        signal: OtlpSignalKind::Metrics,
         content_type: "application/x-protobuf",
         gzip,
         body,
@@ -1739,6 +1900,11 @@ fn deliver_otlp_with_budget(
                 metrics
                     .last_success_unix_ms
                     .store(now_epoch_ms(), Ordering::Relaxed);
+                metrics.set_error(reason);
+                return;
+            }
+            DeliveryOutcome::Indeterminate { reason } => {
+                // Do not increment `sent`, advance `last_success_unix_ms`, or retry an indeterminate 2xx (#26).
                 metrics.set_error(reason);
                 return;
             }
@@ -2004,6 +2170,10 @@ fn deliver_alert_with_backoff(
                 metrics.set_error(reason);
                 return true;
             }
+            DeliveryOutcome::Indeterminate { reason } => {
+                metrics.set_error(reason);
+                return false;
+            }
             DeliveryOutcome::Permanent { reason } => {
                 metrics.dropped.fetch_add(1, Ordering::Relaxed);
                 metrics.set_error(reason);
@@ -2096,20 +2266,21 @@ fn sanitize_otlp_metric(
     let id = &pt.stream_identity;
     if !id.is_empty() {
         let mut res_attrs = BTreeMap::new();
-        for (k, v) in &id.resource_attributes {
-            if !is_sensitive_key(k) {
+        for (k, v) in id.resource_attributes.as_ref() {
+            let keep = k == "service.name" || allow_attributes.contains(k);
+            if keep && !is_sensitive_key(k) {
                 res_attrs.insert(k.clone(), redact_json_value(v, Some(k)));
             }
         }
         let mut scope_attrs = BTreeMap::new();
         for (k, v) in &id.scope_attributes {
-            if !is_sensitive_key(k) {
+            if allow_attributes.contains(k) && !is_sensitive_key(k) {
                 scope_attrs.insert(k.clone(), redact_json_value(v, Some(k)));
             }
         }
         pt.stream_identity = Arc::new(MetricStreamIdentity {
-            resource_attributes: res_attrs,
-            resource_schema_url: redact_str(&id.resource_schema_url),
+            resource_attributes: Arc::new(res_attrs),
+            resource_schema_url: Arc::from(redact_str(&id.resource_schema_url)),
             scope_name: redact_str(&id.scope_name),
             scope_version: redact_str(&id.scope_version),
             scope_attributes: scope_attrs,
@@ -2170,7 +2341,7 @@ fn build_webhook_event(
     let evidence_service = if scrubbed_service == service {
         scrubbed_service.clone()
     } else {
-        format!("svc-{}", fnv1a64_hex(service))
+        format!("redacted-{}", fnv1a64_hex(service))
     };
     let evidence_locator = redact_str(&stream_dir.display().to_string());
 
@@ -2486,11 +2657,14 @@ mod tests {
             span_id: None,
             event_name: None,
         };
+        let raw_service = "svc Bearer tok1234567890";
+        let slug = crate::store_manager::sanitize_service_slug(raw_service);
+        let stream_dir = PathBuf::from("/tmp/logs").join(&slug);
         let ev = build_webhook_event(
             "01950000-0000-7000-8000-000000000001".into(),
             "host-a",
-            "svc Bearer tok1234567890",
-            Path::new("/tmp/logs/svc"),
+            raw_service,
+            &stream_dir,
             "clio.episode_key",
             &HashSet::new(),
             &rec,
@@ -2498,22 +2672,33 @@ mod tests {
             MAX_WEBHOOK_PAYLOAD_BYTES,
         )
         .expect("event");
-        assert!(!ev.service.contains("tok1234567890"), "{:?}", ev.service);
+        let json = serde_json::to_string(&ev).expect("serialize");
         assert!(
-            !ev.evidence_ref.service.contains("tok1234567890"),
-            "{:?}",
-            ev.evidence_ref.service
+            !json.contains("tok1234567890"),
+            "credential leaked in event: {json}"
         );
-        assert!(ev.evidence_ref.service.starts_with("svc-"));
+        assert!(ev.evidence_ref.service.starts_with("redacted-"));
+        assert!(
+            ev.evidence_ref.hints[0].locator.contains("_enc-redacted-"),
+            "{:?}",
+            ev.evidence_ref.hints
+        );
+        let argv = ev.evidence_ref.to_query_argv();
+        assert!(!argv.iter().any(|a| a == "--service"), "argv={argv:?}");
+        assert!(
+            argv.iter().any(|a| a == &ev.evidence_ref.hints[0].locator),
+            "argv={argv:?}"
+        );
     }
 
     #[test]
     fn partial_success_preserves_zero_rejected_warning_and_rejects_corrupt_body() {
         let warn_json =
             br#"{"partialSuccess":{"rejectedLogRecords":0,"errorMessage":"slow downstream"}}"#;
-        let parsed = parse_otlp_partial_success(warn_json, true).expect("valid");
+        let parsed =
+            parse_otlp_partial_success(warn_json, true, OtlpSignalKind::Logs).expect("valid");
         assert_eq!(parsed, Some((0, "slow downstream".to_owned())));
-        assert!(parse_otlp_partial_success(b"{not-json", true).is_err());
+        assert!(parse_otlp_partial_success(b"{not-json", true, OtlpSignalKind::Logs).is_err());
     }
 
     #[test]
@@ -2687,5 +2872,201 @@ mod tests {
         assert_eq!(parsed.event_id, *delivery_id);
         assert_eq!(parsed.kind, WebhookKind::Test);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_otlp_metric_enforces_allowlist_on_resource_and_scope_attrs() {
+        let mut res_attrs = BTreeMap::new();
+        res_attrs.insert("service.name".into(), serde_json::json!("payments"));
+        res_attrs.insert("host.name".into(), serde_json::json!("internal-host-01"));
+        res_attrs.insert("env".into(), serde_json::json!("prod"));
+        let mut scope_attrs = BTreeMap::new();
+        scope_attrs.insert("tenant.id".into(), serde_json::json!("secret-tenant"));
+        scope_attrs.insert("env".into(), serde_json::json!("prod"));
+
+        let pt = OtlpMetricPoint {
+            service: Arc::from("payments"),
+            stream_fingerprint: Arc::from("fp"),
+            stream_identity: Arc::new(MetricStreamIdentity {
+                resource_attributes: Arc::new(res_attrs),
+                resource_schema_url: Arc::from(""),
+                scope_name: "meter".into(),
+                scope_version: "1.0".into(),
+                scope_attributes: scope_attrs,
+                scope_schema_url: String::new(),
+            }),
+            name: Arc::from("http.requests"),
+            unit: Arc::from("1"),
+            attributes: BTreeMap::from([
+                ("env".into(), serde_json::json!("prod")),
+                ("user.email".into(), serde_json::json!("alice@example.com")),
+            ]),
+            start_time_unix_nano: 0,
+            time_unix_nano: 1,
+            data: clio_otlp::OtlpMetricData::Gauge(clio_core::Number::int(1)),
+        };
+
+        // Empty allowlist: only `service.name` remains in resource_attributes; scope & point attrs are empty.
+        let strict = sanitize_otlp_metric(pt.clone(), &HashSet::new());
+        assert!(strict.attributes.is_empty());
+        assert!(strict.stream_identity.scope_attributes.is_empty());
+        assert_eq!(strict.stream_identity.resource_attributes.len(), 1);
+        assert!(
+            strict
+                .stream_identity
+                .resource_attributes
+                .contains_key("service.name")
+        );
+
+        // Allowlist `env`: permitted across all three maps, while `host.name`, `tenant.id`, `user.email` stay dropped.
+        let allow = HashSet::from(["env".to_owned()]);
+        let filtered = sanitize_otlp_metric(pt, &allow);
+        assert_eq!(filtered.attributes.len(), 1);
+        assert!(filtered.attributes.contains_key("env"));
+        assert!(
+            filtered
+                .stream_identity
+                .resource_attributes
+                .contains_key("env")
+        );
+        assert!(
+            !filtered
+                .stream_identity
+                .resource_attributes
+                .contains_key("host.name")
+        );
+        assert!(
+            filtered
+                .stream_identity
+                .scope_attributes
+                .contains_key("env")
+        );
+        assert!(
+            !filtered
+                .stream_identity
+                .scope_attributes
+                .contains_key("tenant.id")
+        );
+    }
+
+    #[test]
+    fn diagnostic_redactor_scrubs_full_unquoted_authorization_and_cookie_headers() {
+        let auth_line = "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig";
+        let scrubbed_auth = redact_diagnostic_text(auth_line, false);
+        assert!(
+            !scrubbed_auth.contains("eyJhbGciOiJIUzI1NiJ9"),
+            "{scrubbed_auth}"
+        );
+        assert!(!scrubbed_auth.contains("payload"), "{scrubbed_auth}");
+        assert!(scrubbed_auth.contains("[REDACTED]"), "{scrubbed_auth}");
+
+        let cookie_line = "Cookie: theme=dark; session=super_secret_cookie_val; lang=en";
+        let scrubbed_cookie = redact_diagnostic_text(cookie_line, false);
+        assert!(
+            !scrubbed_cookie.contains("super_secret_cookie_val"),
+            "{scrubbed_cookie}"
+        );
+        assert!(scrubbed_cookie.contains("[REDACTED]"), "{scrubbed_cookie}");
+    }
+
+    #[test]
+    fn malformed_otlp_ack_is_indeterminate_and_does_not_increment_sent() {
+        struct IndeterminateSink;
+        impl RemoteSink for IndeterminateSink {
+            fn name(&self) -> &'static str {
+                "indet"
+            }
+            fn kind(&self) -> &'static str {
+                "otlp_http"
+            }
+            fn send(&self, _payload: &OutboundPayload) -> DeliveryOutcome {
+                DeliveryOutcome::Indeterminate {
+                    reason: "unreadable 2xx body".into(),
+                }
+            }
+        }
+        assert!(parse_otlp_partial_success(b"[]", true, OtlpSignalKind::Logs).is_err());
+        assert!(
+            parse_otlp_partial_success(
+                br#"{"partialSuccess":{"rejectedLogRecords":"bad"}}"#,
+                true,
+                OtlpSignalKind::Logs
+            )
+            .is_err()
+        );
+        assert!(
+            parse_otlp_partial_success(
+                br#"{"partialSuccess":{"rejectedLogRecords":-5}}"#,
+                true,
+                OtlpSignalKind::Logs
+            )
+            .is_err()
+        );
+        // Indeterminate delivery must NOT increment `sent` or `last_success_unix_ms`.
+        let metrics = SinkMetrics::new("indet".into(), "otlp_http");
+        let cancel = AtomicBool::new(false);
+        let abandoned = AtomicU64::new(0);
+        let mut budget = HourByteBudget::new(1024 * 1024);
+        let payload = OutboundPayload::OtlpBytes {
+            signal: OtlpSignalKind::Logs,
+            content_type: "application/x-protobuf",
+            gzip: false,
+            body: vec![1, 2, 3],
+        };
+        deliver_otlp_with_budget(
+            &IndeterminateSink,
+            &payload,
+            1,
+            &mut budget,
+            &metrics,
+            &cancel,
+            &abandoned,
+        );
+        let snap = metrics.snapshot();
+        assert_eq!(snap.sent, 0);
+        assert_eq!(snap.last_success_unix_ms, None);
+        assert!(
+            snap.last_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("unreadable 2xx")
+        );
+    }
+
+    #[test]
+    fn rfc850_date_uses_50_year_rolling_window_across_century_boundary() {
+        // Clock at 2099-12-31T23:59:50Z; Retry-After is 2100-01-01T00:00:00Z (`01-Jan-00`).
+        let dec_31_2099 = assemble_utc_secs(2099, 12, 31, "23:59:50").expect("2099 ts");
+        let delay = parse_retry_after_ms("Friday, 01-Jan-00 00:00:00 GMT", dec_31_2099 * 1000);
+        assert_eq!(delay, Some(10_000));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_sink_returns_within_deadline_when_detached_descendant_holds_stderr() {
+        let sink = CommandSink::new(
+            "detached".into(),
+            vec![
+                "sh".into(),
+                "-c".into(),
+                "setsid sh -c 'sleep 3' </dev/null >/dev/null & exit 0".into(),
+            ],
+            Duration::from_millis(200),
+        );
+        let cancel = AtomicBool::new(false);
+        let payload = OutboundPayload::CommandJson {
+            body: b"{}".to_vec(),
+        };
+        let t0 = Instant::now();
+        let outcome = sink.send_with_cancel(&payload, &cancel);
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(1200),
+            "command sink hung waiting on detached stderr descendant: {elapsed:?}"
+        );
+        assert!(
+            matches!(outcome, DeliveryOutcome::Retryable { .. }),
+            "expected timeout retryable, got {outcome:?}"
+        );
     }
 }

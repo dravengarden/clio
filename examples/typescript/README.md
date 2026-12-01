@@ -60,7 +60,7 @@ export interface ClioWebhookEvent {
 }
 
 const HEX64 = /^[0-9a-f]{64}$/;
-const DIGITS = /^[0-9]+$/;
+const DIGITS = /^[0-9]{10,13}$/;
 
 export function verifyAndParseClioWebhook(
   secret: string,

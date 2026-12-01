@@ -268,9 +268,24 @@ impl ExpHistogram {
                 }
             }
         }
-        a.count += b.count;
-        a.sum += b.sum;
-        a.zero_count += b.zero_count;
+        let Some(new_count) = a.count.checked_add(b.count) else {
+            return false;
+        };
+        let Some(new_zero) = a.zero_count.checked_add(b.zero_count) else {
+            return false;
+        };
+        let new_sum = if a.sum.is_nan() || b.sum.is_nan() {
+            f64::NAN
+        } else {
+            let s = a.sum + b.sum;
+            if !s.is_finite() {
+                return false;
+            }
+            s
+        };
+        a.count = new_count;
+        a.sum = new_sum;
+        a.zero_count = new_zero;
         a.min = if a.min.is_nan() || b.min.is_nan() {
             f64::NAN
         } else {

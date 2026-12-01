@@ -228,18 +228,26 @@ impl EvidenceRef {
             .iter()
             .find(|h| h.kind == EvidenceHintKind::LogFs)
         {
-            return vec![
+            let mut argv = vec![
                 "clio".into(),
                 "query".into(),
                 "--dir".into(),
                 hint.locator.clone(),
-                "--service".into(),
-                self.service.clone(),
+            ];
+            // When the service identifier was redacted/hashed, `--dir` already resolves the
+            // dedicated opaque stream directory; omitting `--service` avoids filtering out the
+            // stored raw service name while keeping credentials out of the evidence payload (#5).
+            if !self.service.starts_with("redacted-") && !self.service.contains("[REDACTED]") {
+                argv.push("--service".into());
+                argv.push(self.service.clone());
+            }
+            argv.extend([
                 "--from".into(),
                 self.from.clone(),
                 "--to".into(),
                 self.to.clone(),
-            ];
+            ]);
+            return argv;
         }
         if let Some(trace_id) = &self.trace_id {
             return vec![

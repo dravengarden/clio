@@ -626,7 +626,7 @@ fn main() -> Result<()> {
             }
         }
         Commands::Serve { config } => {
-            let (loaded, _report) = match load_and_check_config_file(&config) {
+            let (loaded, report) = match load_and_check_config_file(&config) {
                 Ok(pair) => pair,
                 Err(report) => {
                     for diag in &report.diagnostics {
@@ -638,6 +638,12 @@ fn main() -> Result<()> {
                     bail!("configuration check failed for {}", config.display());
                 }
             };
+            for diag in &report.diagnostics {
+                eprintln!(
+                    "clio serve [{:?}] {} ({}): {}",
+                    diag.severity, diag.field, diag.code, diag.message
+                );
+            }
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
@@ -662,8 +668,10 @@ fn main() -> Result<()> {
                 let server_report = server.shutdown().await;
                 if !server_report.drained_cleanly {
                     eprintln!(
-                        "clio serve warning: shutdown deadline expired with {} active request(s) and {} active connection(s)",
-                        server_report.remaining_requests, server_report.remaining_connections
+                        "clio serve warning: shutdown did not drain cleanly (active_requests={}, active_connections={}, flush_timed_out={})",
+                        server_report.remaining_requests,
+                        server_report.remaining_connections,
+                        server_report.flush_timed_out
                     );
                 }
                 let mut remote_clean = true;
@@ -765,6 +773,11 @@ fn main() -> Result<()> {
                     }
                     DeliveryOutcome::Retryable { reason, .. } => {
                         bail!("webhook `{sink}` retryable failure ({elapsed_ms}ms): {reason}");
+                    }
+                    DeliveryOutcome::Indeterminate { reason } => {
+                        bail!(
+                            "webhook `{sink}` indeterminate 2xx response ({elapsed_ms}ms): {reason}"
+                        );
                     }
                     DeliveryOutcome::Permanent { reason } => {
                         bail!("webhook `{sink}` permanent rejection ({elapsed_ms}ms): {reason}");

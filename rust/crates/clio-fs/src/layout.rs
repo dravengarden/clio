@@ -120,7 +120,7 @@ impl Listing {
 }
 
 fn read_meta(path: &Path) -> Option<SegmentMeta> {
-    let bytes = fs::read(path).ok()?;
+    let bytes = crate::fs_security::read_regular_file(path).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 

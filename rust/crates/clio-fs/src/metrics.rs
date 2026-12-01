@@ -12,6 +12,7 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 const SCHEMA: &str = "clio-metric-interval";
+pub const INTERVAL_SCHEMA_V2: &str = "clio-metric-interval-v2";
 pub const OTLP_INGEST_JOB_HASH: &str = "otlp-ingest";
 const JOB_FILE: &str = "job.json";
 const LOCK_FILE: &str = "owner.lock";
@@ -73,7 +74,7 @@ impl MetricJob {
                 self.emitter
             )));
         }
-        if self.emitter.starts_with("otlp-") {
+        if self.emitter.to_ascii_lowercase().starts_with("otlp-") {
             return Err(FsError::InvalidJob(format!(
                 "emitter id `{}` uses the reserved `otlp-` daemon namespace",
                 self.emitter
@@ -205,7 +206,7 @@ fn list_intervals(dir: &Path) -> Vec<u64> {
 }
 
 fn read_interval(dir: &Path, k: u64) -> Option<IntervalFile> {
-    let bytes = fs::read(interval_path(dir, k)).ok()?;
+    let bytes = fs_security::read_regular_file(&interval_path(dir, k)).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 
@@ -310,7 +311,7 @@ pub fn emit_metrics(
     match fs_security::write_new_private_excl(&job_path, &encoded) {
         Ok(()) => {}
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            let bytes = fs::read(&job_path)?;
+            let bytes = fs_security::read_private_file(&job_path)?;
             let stored: JobRecord = serde_json::from_slice(&bytes)?;
             if stored.emitter != job.emitter
                 || stored.job_hash != job_hash
@@ -686,7 +687,8 @@ pub fn ensure_otlp_job_record(
     match fs_security::write_new_private_excl(&path, &encoded) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            let existing: JobRecord = serde_json::from_slice(&fs::read(&path)?)?;
+            let existing: JobRecord =
+                serde_json::from_slice(&fs_security::read_private_file(&path)?)?;
             if existing.emitter == emitter
                 && existing.job_hash == OTLP_INGEST_JOB_HASH
                 && existing.interval_ms == interval_ms
@@ -707,11 +709,30 @@ pub fn ensure_otlp_job_record(
 /// OTLP ingestion namespace (`job_hash == OTLP_INGEST_JOB_HASH`).
 #[must_use]
 pub fn is_otlp_emitter_dir(emitter_dir: &Path) -> bool {
-    let Ok(bytes) = fs::read(emitter_dir.join(JOB_FILE)) else {
+    let Ok(bytes) = fs_security::read_regular_file(&emitter_dir.join(JOB_FILE)) else {
         return false;
     };
     serde_json::from_slice::<JobRecord>(&bytes)
         .is_ok_and(|job| job.job_hash == OTLP_INGEST_JOB_HASH)
+}
+
+/// Migrate legacy v1 OTLP interval `clio.*` stream attributes into `stream_meta`
+/// so series written before `clio-metric-interval-v2` merge cleanly with v2 points
+/// without ever altering ordinary user attributes in v2 files (#25).
+pub fn normalize_legacy_otlp_point(schema: &str, dp: &mut DataPoint) {
+    if schema == INTERVAL_SCHEMA_V2 || !dp.stream_meta.is_empty() {
+        return;
+    }
+    for (old_key, new_key) in [
+        ("clio.service", "service"),
+        ("clio.stream", "stream"),
+        ("clio.unit", "unit"),
+        ("clio.monotonic", "monotonic"),
+    ] {
+        if let Some(v) = dp.attributes.remove(old_key) {
+            dp.stream_meta.insert(new_key.to_owned(), v);
+        }
+    }
 }
 
 /// An interval file that belongs where it was found and is internally valid.
@@ -721,7 +742,9 @@ fn valid_interval(file: &IntervalFile, job: &JobRecord, k: u64) -> bool {
         .saturating_mul(job.interval_ms)
         .saturating_mul(1_000_000);
     // Files written before the rename say `clio-metric-interval-v1`.
-    (file.schema == SCHEMA || file.schema == "clio-metric-interval-v1")
+    (file.schema == INTERVAL_SCHEMA_V2
+        || file.schema == SCHEMA
+        || file.schema == "clio-metric-interval-v1")
         && file.k == k
         && file.emitter == job.emitter
         && file.job_hash == job.job_hash
@@ -824,7 +847,10 @@ pub fn read_metrics(dir: &Path, q: &MetricsQuery) -> Result<MetricsReport, FsErr
                 status => incomplete.push(state(status, file.stale_reason.clone())),
             }
             let emitter_key = (!q.combine_emitters).then(|| emitter.clone());
-            for p in file.points {
+            for mut p in file.points {
+                if job.job_hash == OTLP_INGEST_JOB_HASH {
+                    normalize_legacy_otlp_point(&file.schema, &mut p);
+                }
                 if !q.names.is_empty() && !q.names.contains(&p.name) {
                     continue;
                 }

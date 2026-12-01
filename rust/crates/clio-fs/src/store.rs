@@ -7,8 +7,7 @@
 
 use crate::fs_security;
 use crate::layout::{
-    self, LOCK_FILE, StoreName, active_name, idx_name, parse_store_name, read_complete_lines,
-    seg_name,
+    self, LOCK_FILE, StoreName, active_name, idx_name, parse_store_name, seg_name,
 };
 use crate::{FsError, MaintainReport, POLICY_FILE, Policy, SegmentMeta, now_epoch_ms};
 use clio_core::{Definition, LineDecoder, LocalSink, LogRecord, Row, SinkHealth};
@@ -300,13 +299,14 @@ impl StreamCore {
         let mut buf = Vec::with_capacity(recs.iter().map(|r| r.line.len() + 16).sum());
         let mut committed = 0_usize;
         let mut total_written = 0_u64;
+        let mut saved_file_defs = self.file_defs.clone();
         for (idx, rec) in recs.iter().enumerate() {
             // Readers keep at most `MAX_FILE_DEFS` definitions per file; start a
             // new file before a file could need more.
             if self.file_defs.len() >= clio_core::MAX_FILE_DEFS - 1
                 && !matches!(rec.def, DefRef::None)
             {
-                if let Err(err) = self.append(&buf, now_ms) {
+                if let Err(err) = self.append_with_def_rollback(&buf, now_ms, &saved_file_defs) {
                     return (committed, total_written, Err(err));
                 }
                 total_written = total_written.saturating_add(buf.len() as u64);
@@ -318,6 +318,7 @@ impl StreamCore {
                 if let Err(err) = self.ensure_active(now_ms) {
                     return (committed, total_written, Err(err));
                 }
+                saved_file_defs = self.file_defs.clone();
             }
             let def_id = match &rec.def {
                 DefRef::None => None,
@@ -337,7 +338,7 @@ impl StreamCore {
             }
             buf.push(b'\n');
         }
-        if let Err(err) = self.append(&buf, now_ms) {
+        if let Err(err) = self.append_with_def_rollback(&buf, now_ms, &saved_file_defs) {
             return (committed, total_written, Err(err));
         }
         total_written = total_written.saturating_add(buf.len() as u64);
@@ -440,9 +441,16 @@ impl StreamCore {
     }
 
     /// Append complete NDJSON lines (each ending in `\n`) to the active file.
-    /// On short write, truncates back to the pre-append committed boundary so
-    /// no partial or leading uncommitted prefix becomes visible to readers.
-    fn append(&mut self, lines: &[u8], now_ms: u64) -> Result<(), FsError> {
+    /// On short write, truncates back to the pre-append committed boundary and
+    /// restores `saved_file_defs` so retries re-emit any rolled-back definition lines (#6).
+    /// If truncation itself fails, detaches and quarantines/drops the torn file so
+    /// compression never publishes uncommitted bytes.
+    fn append_with_def_rollback(
+        &mut self,
+        lines: &[u8],
+        now_ms: u64,
+        saved_file_defs: &HashSet<u32>,
+    ) -> Result<(), FsError> {
         if lines.is_empty() {
             return Ok(());
         }
@@ -450,8 +458,19 @@ impl StreamCore {
         let active = self.active.as_mut().expect("active file");
         let start_len = active.bytes;
         if let Err(err) = active.file.write_all(lines) {
-            if active.file.set_len(start_len).is_err() {
-                let _ = self.rotate();
+            if active.file.set_len(start_len).is_ok() {
+                self.file_defs.clone_from(saved_file_defs);
+            } else if let Some(torn) = self.active.take() {
+                self.file_defs.clear();
+                drop(torn.file);
+                let torn_path = self.dir.join(active_name(torn.n));
+                if start_len == 0 {
+                    let _ = fs::remove_file(&torn_path);
+                } else {
+                    let mut quarantined = torn_path.as_os_str().to_owned();
+                    quarantined.push("~");
+                    let _ = fs::rename(&torn_path, PathBuf::from(quarantined));
+                }
             }
             return Err(err.into());
         }
@@ -487,9 +506,19 @@ impl StreamCore {
 
 /// Compress a finished `active-<n>` into a complete segment. Safe to run from a
 /// background thread of the owner process; only touches generation `n`.
+fn read_private_complete_lines(path: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = fs_security::read_private_file(path)?;
+    if let Some(last_nl) = bytes.iter().rposition(|&b| b == b'\n') {
+        bytes.truncate(last_nl + 1);
+    } else {
+        bytes.clear();
+    }
+    Ok(bytes)
+}
+
 pub(crate) fn compress(dir: &Path, n: u64, zstd_level: i32) -> Result<bool, FsError> {
     let active = dir.join(active_name(n));
-    let bytes = match read_complete_lines(&active) {
+    let bytes = match read_private_complete_lines(&active) {
         Ok(b) => b,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(err) => return Err(err.into()),
@@ -665,13 +694,15 @@ pub(crate) fn retain(dir: &Path, policy: &Policy, now_ms: u64) -> Result<(usize,
             break;
         }
         let len = size(path);
-        let written_ms = path
+        let mtime_ms = path
             .metadata()
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map_or(now_ms, |d| d.as_millis() as u64);
-        pruned_max = Some(pruned_max.map_or(written_ms, |m: u64| m.max(written_ms)));
+        let content_max = read_private_complete_lines(path).map_or(0, |b| summarize(&b).max_ts_ms);
+        let effective_max = content_max.max(mtime_ms);
+        pruned_max = Some(pruned_max.map_or(effective_max, |m: u64| m.max(effective_max)));
         to_remove_raw.push(path.clone());
         total = total.saturating_sub(len);
     }

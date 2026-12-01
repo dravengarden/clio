@@ -188,6 +188,7 @@ fn decode_any_value(
     if depth > MAX_DEPTH {
         return Err(ProtoErr::Wire("AnyValue nesting too deep".into()));
     }
+    budget.charge(16)?;
     let ctx = DecodeContext::default();
     let mut out = Value::Null;
     while !buf.is_empty() {
@@ -271,6 +272,8 @@ fn decode_array_value(
         let (tag, wire) = encoding::decode_key(&mut buf)?;
         if tag == 1 && wire == WireType::LengthDelimited {
             let sub = decode_len_delimited(&mut buf)?;
+            // Charge every Value slot in the Vec before allocating/growing (#3).
+            budget.charge(24)?;
             values.push(decode_any_value(sub, depth + 1, budget)?);
         } else {
             encoding::skip_field(wire, tag, &mut buf, ctx.clone())?;
@@ -1147,6 +1150,14 @@ fn decode_resource_metrics_pb(
         scope_schema_url: String::new(),
     };
     let service: Arc<str> = Arc::from(service_name_from_def(&def));
+    let shared_res_attrs = MetricStreamIdentity::resource_attrs_from_map(resource.as_ref());
+    let shared_res_schema: Arc<str> = Arc::from(resource_schema_url.as_str());
+    let res_cost = resource.as_ref().map_or(0, estimate_map_bytes) + shared_res_schema.len() + 32;
+    if decoded_bytes.saturating_add(res_cost) > budget_limit {
+        out.record_reject(&service, received_unix_nano);
+        return Ok(());
+    }
+    *decoded_bytes = decoded_bytes.saturating_add(res_cost);
 
     let mut scan = buf;
     while !scan.is_empty() {
@@ -1157,7 +1168,8 @@ fn decode_resource_metrics_pb(
                 sm,
                 &service,
                 resource.as_ref(),
-                &resource_schema_url,
+                &shared_res_attrs,
+                &shared_res_schema,
                 received_unix_nano,
                 budget_limit,
                 decoded_bytes,
@@ -1175,7 +1187,8 @@ fn decode_scope_metrics_pb(
     buf: &[u8],
     service: &Arc<str>,
     resource: Option<&Map<String, Value>>,
-    resource_schema_url: &str,
+    shared_res_attrs: &Arc<BTreeMap<String, Value>>,
+    shared_res_schema: &Arc<str>,
     received_unix_nano: u64,
     budget_limit: usize,
     decoded_bytes: &mut usize,
@@ -1210,19 +1223,20 @@ fn decode_scope_metrics_pb(
     }
     let stream_fp: Arc<str> = Arc::from(metric_stream_fingerprint(
         resource,
-        resource_schema_url,
+        shared_res_schema,
         scope.as_ref(),
         &scope_schema_url,
     ));
-    let stream_id = Arc::new(MetricStreamIdentity::from_parts(
-        resource,
-        resource_schema_url,
+    let stream_id = Arc::new(MetricStreamIdentity::from_shared_resource(
+        Arc::clone(shared_res_attrs),
+        Arc::clone(shared_res_schema),
         scope.as_ref(),
         &scope_schema_url,
     ));
-    let id_cost = stream_id.estimate_bytes();
+    let id_cost = stream_id.estimate_scope_bytes();
     if decoded_bytes.saturating_add(id_cost) > budget_limit {
-        return Err(ProtoErr::BudgetExceeded);
+        out.record_reject(service, received_unix_nano);
+        return Ok(());
     }
     *decoded_bytes = decoded_bytes.saturating_add(id_cost);
 
@@ -1328,12 +1342,14 @@ fn decode_metric_pb(
         )?;
     }
     if let Some(h) = hist_buf {
-        // Explicit-bucket histograms are not collapsed into scalar sums; reject explicitly.
-        out.rejected += count_pb_data_points(h).max(1);
+        for _ in 0..count_pb_data_points(h).max(1) {
+            out.record_reject(service, received_unix_nano);
+        }
     }
     if let Some(sum_raw) = summary_buf {
-        // Legacy Summary data points are unsupported; reject explicitly.
-        out.rejected += count_pb_data_points(sum_raw).max(1);
+        for _ in 0..count_pb_data_points(sum_raw).max(1) {
+            out.record_reject(service, received_unix_nano);
+        }
     }
     if let Some(eh) = exp_hist_buf {
         decode_exp_hist_container_pb(
@@ -1421,7 +1437,7 @@ fn decode_number_container_pb(
         if tag == 1 && wire == WireType::LengthDelimited {
             let dp = decode_len_delimited(&mut scan)?;
             if out.points.len() >= MAX_ITEMS_PER_REQUEST || *decoded_bytes >= budget_limit {
-                out.rejected += 1;
+                out.record_reject(service, received_unix_nano);
                 continue;
             }
             let avail = budget_limit.saturating_sub(*decoded_bytes);
@@ -1430,7 +1446,7 @@ fn decode_number_container_pb(
                 Ok(Some((start_ns, time_ns, attrs, val))) => {
                     let cost = item_budget.spent(avail).max(96);
                     if decoded_bytes.saturating_add(cost) > budget_limit {
-                        out.rejected += 1;
+                        out.record_reject(service, time_ns);
                         continue;
                     }
                     *decoded_bytes = decoded_bytes.saturating_add(cost);
@@ -1455,7 +1471,9 @@ fn decode_number_container_pb(
                         data,
                     });
                 }
-                Ok(None) | Err(ProtoErr::BudgetExceeded) => out.rejected += 1,
+                Ok(None) | Err(ProtoErr::BudgetExceeded) => {
+                    out.record_reject(service, received_unix_nano);
+                }
                 Err(e @ ProtoErr::Wire(_)) => return Err(e),
             }
         } else {
@@ -1555,7 +1573,7 @@ fn decode_exp_hist_container_pb(
         if tag == 1 && wire == WireType::LengthDelimited {
             let dp = decode_len_delimited(&mut scan)?;
             if out.points.len() >= MAX_ITEMS_PER_REQUEST || *decoded_bytes >= budget_limit {
-                out.rejected += 1;
+                out.record_reject(service, received_unix_nano);
                 continue;
             }
             let avail = budget_limit.saturating_sub(*decoded_bytes);
@@ -1564,7 +1582,7 @@ fn decode_exp_hist_container_pb(
                 Ok(Some((start_ns, time_ns, attrs, hist))) => {
                     let cost = item_budget.spent(avail).max(128);
                     if decoded_bytes.saturating_add(cost) > budget_limit {
-                        out.rejected += 1;
+                        out.record_reject(service, time_ns);
                         continue;
                     }
                     *decoded_bytes = decoded_bytes.saturating_add(cost);
@@ -1583,7 +1601,9 @@ fn decode_exp_hist_container_pb(
                         },
                     });
                 }
-                Ok(None) | Err(ProtoErr::BudgetExceeded) => out.rejected += 1,
+                Ok(None) | Err(ProtoErr::BudgetExceeded) => {
+                    out.record_reject(service, received_unix_nano);
+                }
                 Err(e @ ProtoErr::Wire(_)) => return Err(e),
             }
         } else {
@@ -2089,7 +2109,7 @@ pub fn encode_metrics_protobuf(points: &[OtlpMetricPoint]) -> Vec<u8> {
             1,
             &mut rb,
         );
-        for (k, v) in &id.resource_attributes {
+        for (k, v) in id.resource_attributes.as_ref() {
             if k != "service.name" {
                 encode_kv(k, v, 1, &mut rb);
             }
@@ -2098,7 +2118,7 @@ pub fn encode_metrics_protobuf(points: &[OtlpMetricPoint]) -> Vec<u8> {
         write_len_delimited(1, &rb, &mut rm);
         write_len_delimited(2, &sm, &mut rm);
         if !id.resource_schema_url.is_empty() {
-            encoding::string::encode(3, &id.resource_schema_url, &mut rm);
+            encoding::string::encode(3, &id.resource_schema_url.to_string(), &mut rm);
         }
         write_len_delimited(1, &rm, &mut req);
     }
@@ -2139,7 +2159,7 @@ pub fn decode_partial_success_protobuf(
                     _ => encoding::skip_field(pwire, ptag, &mut ps, ctx.clone())?,
                 }
             }
-            let rej = u64::try_from(rejected).unwrap_or(0);
+            let rej = u64::try_from(rejected).map_err(|_| DecodeError::Malformed)?;
             if rej > 0 || !message.is_empty() {
                 return Ok(Some((rej, message)));
             }

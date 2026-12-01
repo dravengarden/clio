@@ -9,7 +9,7 @@ check-rust:
     cd rust && cargo check -p clio-core --target wasm32-unknown-unknown
 
 check-spec:
-    python3 -c 'import hashlib, hmac, json, pathlib; spec = pathlib.Path("spec/openapi.yaml").read_text(encoding="utf-8"); assert "openapi: 3.1.0" in spec and "webhooks:" in spec and "X-Clio-Delivery-Id == event_id" in spec; vec_bytes = pathlib.Path("spec/vectors/webhook-signed.json").read_bytes(); assert pathlib.Path("rust/crates/clio-core/src/webhook_vector.json").read_bytes() == vec_bytes, "clio-core webhook_vector.json drifted"; assert pathlib.Path("rust/crates/clio-server/src/webhook_vector.json").read_bytes() == vec_bytes, "clio-server webhook_vector.json drifted"; v = json.loads(vec_bytes); hdrs = v["headers"]; msg = hdrs["X-Clio-Timestamp"] + "." + v["raw_body"]; sig = "sha256=" + hmac.new(v["secret"].encode(), msg.encode(), hashlib.sha256).hexdigest(); assert hdrs["X-Clio-Signature"] == sig, "vector HMAC mismatch"; body = json.loads(v["raw_body"]); assert body["event_id"] == hdrs["X-Clio-Delivery-Id"], "delivery id mismatch"; assert "rejected:" in spec.split("RemoteSinkStats:")[1].split("HealthResponse:")[0], "RemoteSinkStats missing rejected field in OpenAPI"'
+    python3 scripts/check-openapi-contract.py
 
 cli-path:
     @echo "$(cd rust && cargo metadata --format-version 1 --no-deps | jq -r .target_directory)/debug/clio"

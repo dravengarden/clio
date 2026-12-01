@@ -224,14 +224,15 @@ pub fn open_private_file_append(path: &Path, create_new: bool) -> io::Result<Fil
     Ok(file)
 }
 
-/// Open an existing private file for reading without following symlinks.
-pub fn open_private_file_read(path: &Path) -> io::Result<File> {
+/// Open an existing regular file for reading with `O_NOFOLLOW | O_NONBLOCK` on Unix
+/// so symlinks are rejected and FIFOs/named pipes can never block before `fstat` (#13).
+pub fn open_regular_file_read(path: &Path) -> io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = opts.open(path)?;
     let meta = file.metadata()?;
@@ -241,9 +242,25 @@ pub fn open_private_file_read(path: &Path) -> io::Result<File> {
             format!("path `{}` is not a regular file", path.display()),
         ));
     }
+    Ok(file)
+}
+
+/// Read an existing regular file into memory using `open_regular_file_read` (#13).
+pub fn read_regular_file(path: &Path) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut file = open_regular_file_read(path)?;
+    let mut out = Vec::new();
+    file.read_to_end(&mut out)?;
+    Ok(out)
+}
+
+/// Open an existing private file for reading with `O_NOFOLLOW | O_NONBLOCK` and UID check (#13).
+pub fn open_private_file_read(path: &Path) -> io::Result<File> {
+    let file = open_regular_file_read(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata()?;
         let euid = unsafe { libc::geteuid() };
         if meta.uid() != euid {
             return Err(io::Error::new(
@@ -257,6 +274,15 @@ pub fn open_private_file_read(path: &Path) -> io::Result<File> {
         }
     }
     Ok(file)
+}
+
+/// Read an existing daemon-owned private file safely without following symlinks or blocking on FIFOs (#13).
+pub fn read_private_file(path: &Path) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut file = open_private_file_read(path)?;
+    let mut out = Vec::new();
+    file.read_to_end(&mut out)?;
+    Ok(out)
 }
 
 /// Exclusively create a new private `0600` file (`O_CREAT | O_EXCL | O_NOFOLLOW`).
@@ -302,9 +328,18 @@ pub fn sync_dir(dir: &Path) -> io::Result<()> {
     file.sync_all()
 }
 
+/// Outcome of [`atomic_write_private_checked`], distinguishing a pre-rename error
+/// (where `path` was untouched) from a post-rename directory sync error (where the
+/// replacement is already visible to readers) (#19).
+#[derive(Debug)]
+pub enum AtomicWriteOutcome {
+    Synced,
+    PublishedUnsynced(io::Error),
+}
+
 /// Atomically write `bytes` to `path` via an unpredictable `0600` temporary file,
 /// `fsync` of the file, `rename`, and `fsync` of the parent directory.
-pub fn atomic_write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub fn atomic_write_private_checked(path: &Path, bytes: &[u8]) -> io::Result<AtomicWriteOutcome> {
     let parent = path.parent().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -327,12 +362,23 @@ pub fn atomic_write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
-    sync_dir(parent)?;
-    Ok(())
+    match sync_dir(parent) {
+        Ok(()) => Ok(AtomicWriteOutcome::Synced),
+        Err(err) => Ok(AtomicWriteOutcome::PublishedUnsynced(err)),
+    }
 }
 
-/// Atomically create a new private file at `path` WITHOUT replacing an existing
-/// file (`O_CREAT | O_EXCL | O_NOFOLLOW`), syncing file and parent directory.
+/// Atomically write `bytes` to `path`, returning `Err` if any step including `sync_dir` fails.
+pub fn atomic_write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    match atomic_write_private_checked(path, bytes)? {
+        AtomicWriteOutcome::Synced => Ok(()),
+        AtomicWriteOutcome::PublishedUnsynced(err) => Err(err),
+    }
+}
+
+/// Atomically publish a complete private file at `path` WITHOUT replacing an existing
+/// file: writes and fsyncs a private temp file first, installs it via atomic no-replace
+/// `hard_link` (`EEXIST` if `path` exists), unlinks the temp name, and fsyncs the parent (#18).
 pub fn write_new_private_excl(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = path.parent().ok_or_else(|| {
         io::Error::new(
@@ -340,7 +386,8 @@ pub fn write_new_private_excl(path: &Path, bytes: &[u8]) -> io::Result<()> {
             format!("path `{}` has no parent directory", path.display()),
         )
     })?;
-    let mut file = create_private_file_excl(path)?;
+    let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("clio");
+    let (tmp_path, mut file) = create_private_temp_file(parent, stem)?;
     let write_res = (|| -> io::Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
@@ -348,9 +395,33 @@ pub fn write_new_private_excl(path: &Path, bytes: &[u8]) -> io::Result<()> {
     })();
     drop(file);
     if let Err(err) = write_res {
-        let _ = fs::remove_file(path);
+        let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
-    sync_dir(parent)?;
-    Ok(())
+    match fs::hard_link(&tmp_path, path) {
+        Ok(()) => {
+            let _ = fs::remove_file(&tmp_path);
+            sync_dir(parent)?;
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+            if fs::symlink_metadata(path).is_ok() {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("file `{}` already exists", path.display()),
+                ));
+            }
+            if let Err(ren_err) = fs::rename(&tmp_path, path) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(ren_err);
+            }
+            sync_dir(parent)?;
+            Ok(())
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            Err(err)
+        }
+    }
 }

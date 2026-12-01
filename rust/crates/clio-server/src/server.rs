@@ -67,6 +67,11 @@ impl std::ops::Deref for PayloadBuf {
     }
 }
 
+struct StatsRefreshState {
+    cached: Option<(tokio::time::Instant, StatsResponse)>,
+    in_flight: Option<watch::Receiver<Option<Result<StatsResponse, ()>>>>,
+}
+
 struct AppState {
     manager: Arc<StreamManager>,
     max_request_bytes: usize,
@@ -74,7 +79,7 @@ struct AppState {
     accepting: Arc<AtomicBool>,
     active_requests: Arc<AtomicUsize>,
     requests_drained: Arc<Notify>,
-    stats_cache: Arc<tokio::sync::Mutex<Option<(tokio::time::Instant, StatsResponse)>>>,
+    stats_state: Arc<std::sync::Mutex<StatsRefreshState>>,
 }
 
 struct CounterGuard {
@@ -123,12 +128,13 @@ pub struct ServerShutdownReport {
     pub drained_cleanly: bool,
     pub remaining_requests: usize,
     pub remaining_connections: usize,
+    pub flush_timed_out: bool,
 }
 
 impl RunningServer {
     /// Gracefully close request admission, shut down active connections, wait for all
-    /// in-flight blocking ingests (logs, traces, and metrics) to finish, flush writers,
-    /// and clean up our own Unix socket under the bind lock.
+    /// in-flight blocking ingests (logs, traces, and metrics) to finish, stop further
+    /// observer notifications, run a bounded writer flush, and clean up our Unix socket (#15).
     pub async fn shutdown(self) -> ServerShutdownReport {
         self.accepting.store(false, Ordering::Release);
         let _ = self.shutdown_tx.send(true);
@@ -148,20 +154,38 @@ impl RunningServer {
         )
         .await;
 
-        let remaining_requests = self.active_requests.load(Ordering::Acquire);
-        let remaining_connections = self.active_connections.load(Ordering::Acquire);
+        // Fence observer notifications BEFORE returning so late-finishing blocking ingests
+        // cannot emit into remote queues after callers close the remote pipeline (#15).
+        let mgr_close = Arc::clone(&self.manager);
+        let _ = tokio::task::spawn_blocking(move || mgr_close.close_observer()).await;
 
-        self.manager.flush_all();
+        // Bound writer flush so a stalled writer cannot hang shutdown indefinitely (#15).
+        let flush_budget = deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .max(Duration::from_secs(3));
+        let mgr_flush = Arc::clone(&self.manager);
+        let flush_timed_out = tokio::time::timeout(
+            flush_budget,
+            tokio::task::spawn_blocking(move || mgr_flush.flush_all()),
+        )
+        .await
+        .is_err();
 
         #[cfg(unix)]
         if let (Some(sock), Some(ident)) = (&self.unix_socket, self.unix_identity) {
             remove_unix_socket_if_owned(sock, ident);
         }
 
+        let remaining_requests = self.active_requests.load(Ordering::Acquire);
+        let remaining_connections = self.active_connections.load(Ordering::Acquire);
+
         ServerShutdownReport {
-            drained_cleanly: remaining_requests == 0 && remaining_connections == 0,
+            drained_cleanly: remaining_requests == 0
+                && remaining_connections == 0
+                && !flush_timed_out,
             remaining_requests,
             remaining_connections,
+            flush_timed_out,
         }
     }
 }
@@ -193,21 +217,27 @@ pub async fn start_server(
 
     // Bind ALL configured listeners before spawning any tasks so partial startup failures
     // never leak background loops or sockets.
-    let tcp_bound: Option<(TcpListener, SocketAddr)> =
-        if let Some(listen) = cfg.server.effective_http_listen() {
-            let addr: SocketAddr = listen
-                .parse()
-                .map_err(|e| format!("invalid http_listen `{listen}`: {e}"))?;
-            let listener = TcpListener::bind(addr)
-                .await
-                .map_err(|e| format!("bind {addr}: {e}"))?;
-            let actual = listener
-                .local_addr()
-                .map_err(|e| format!("local_addr: {e}"))?;
-            Some((listener, actual))
-        } else {
-            None
-        };
+    let tcp_bound: Option<(TcpListener, SocketAddr)> = if let Some(listen) =
+        cfg.server.effective_http_listen()
+    {
+        let addr: SocketAddr = listen
+            .parse()
+            .map_err(|e| format!("invalid http_listen `{listen}`: {e}"))?;
+        if !addr.ip().is_loopback() && !cfg.server.allow_non_loopback {
+            return Err(format!(
+                "refusing to bind unauthenticated http_listen `{listen}` outside loopback without `server.allow_non_loopback = true`"
+            ));
+        }
+        let listener = TcpListener::bind(addr)
+            .await
+            .map_err(|e| format!("bind {addr}: {e}"))?;
+        let actual = listener
+            .local_addr()
+            .map_err(|e| format!("local_addr: {e}"))?;
+        Some((listener, actual))
+    } else {
+        None
+    };
 
     #[cfg(unix)]
     let unix_bound: Option<(tokio::net::UnixListener, PathBuf, UnixSocketIdentity)> =
@@ -228,18 +258,19 @@ pub async fn start_server(
         }
     };
 
-    // Budget covers simultaneously live wire + expanded + decoded memory so at least one
-    // maximum-size compressed request can always be admitted.
+    // Budget covers overlapping wire (chunked + contiguous), expanded, JSON parse tree,
+    // and decoded output buffers so at least one max-size compressed JSON request fits (#12).
     let max_expand = max_request_bytes.saturating_mul(4).min(16 * 1024 * 1024);
     let max_decoded_one = max_expand
         .saturating_mul(2)
         .clamp(256 * 1024, MAX_DECODED_BYTES);
     let min_budget = max_request_bytes
+        .saturating_mul(2)
         .saturating_add(max_expand)
-        .max(max_expand.saturating_add(max_decoded_one))
+        .max(max_expand.saturating_add(max_decoded_one.saturating_mul(2)))
         .max(16 * 1024 * 1024);
     let total_body_budget = max_request_bytes
-        .saturating_mul(12)
+        .saturating_mul(16)
         .clamp(min_budget, 128 * 1024 * 1024_usize.max(min_budget));
     let budget_units = total_body_budget.div_ceil(PERMIT_UNIT_BYTES);
 
@@ -256,7 +287,10 @@ pub async fn start_server(
         accepting: Arc::clone(&accepting),
         active_requests: Arc::clone(&active_requests),
         requests_drained: Arc::clone(&requests_drained),
-        stats_cache: Arc::new(tokio::sync::Mutex::new(None)),
+        stats_state: Arc::new(std::sync::Mutex::new(StatsRefreshState {
+            cached: None,
+            in_flight: None,
+        })),
     });
     let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
 
@@ -638,24 +672,51 @@ async fn handle_request(state: Arc<AppState>, req: Request<Incoming>) -> Respons
     }
 }
 
-/// Serve `/stats` from a short-TTL singleflight cache refreshed off the Tokio runtime
-/// so disk walks and active-file scans never block HTTP workers (#18).
+/// Serve `/stats` from a short-TTL singleflight cache owned by a detached refresh task
+/// so cancelling an HTTP request never cancels the in-flight scan or spawns duplicates (#17).
 async fn handle_stats(state: &AppState) -> Response<Full<Bytes>> {
-    let mut cache = state.stats_cache.lock().await;
-    if let Some((captured_at, ref snapshot)) = *cache
-        && captured_at.elapsed() < STATS_CACHE_TTL
+    let mut rx = {
+        let mut guard = state
+            .stats_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((captured_at, ref snapshot)) = guard.cached
+            && captured_at.elapsed() < STATS_CACHE_TTL
+        {
+            return json_response(StatusCode::OK, snapshot);
+        }
+        if let Some(existing) = &guard.in_flight {
+            existing.clone()
+        } else {
+            let (tx, rx) = watch::channel(None);
+            guard.in_flight = Some(rx.clone());
+            let stats_state = Arc::clone(&state.stats_state);
+            let mgr = Arc::clone(&state.manager);
+            tokio::spawn(async move {
+                let result = tokio::task::spawn_blocking(move || mgr.stats())
+                    .await
+                    .map_err(|_| ());
+                {
+                    let mut st = stats_state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Ok(ref snapshot) = result {
+                        st.cached = Some((tokio::time::Instant::now(), snapshot.clone()));
+                    }
+                    st.in_flight = None;
+                }
+                let _ = tx.send(Some(result));
+            });
+            rx
+        }
+    };
+
+    if rx.wait_for(Option::is_some).await.is_ok()
+        && let Some(Ok(snapshot)) = rx.borrow().as_ref()
     {
         return json_response(StatusCode::OK, snapshot);
     }
-    let mgr = Arc::clone(&state.manager);
-    match tokio::task::spawn_blocking(move || mgr.stats()).await {
-        Ok(snapshot) => {
-            let resp = json_response(StatusCode::OK, &snapshot);
-            *cache = Some((tokio::time::Instant::now(), snapshot));
-            resp
-        }
-        Err(_) => plain_response(StatusCode::SERVICE_UNAVAILABLE, "stats refresh failed"),
-    }
+    plain_response(StatusCode::SERVICE_UNAVAILABLE, "stats refresh failed")
 }
 
 #[derive(Clone, Copy)]
@@ -754,12 +815,21 @@ async fn handle_otlp(
     let decoded_cap = if is_gzip { expand_cap } else { wire_cap }
         .saturating_mul(2)
         .clamp(256 * 1024, MAX_DECODED_BYTES);
-    let reserve_bytes = if is_gzip {
-        wire_cap
-            .saturating_add(expand_cap)
-            .max(expand_cap.saturating_add(decoded_cap))
+    // Account for overlapping live buffers (#12):
+    // - Multi-frame collection can hold chunks + contiguous wire bytes (`wire_cap * 2`).
+    // - JSON decoding retains the bounded JSON tree alongside the decoded output (`decoded_cap * 2`).
+    let decode_peak = if is_json {
+        decoded_cap.saturating_mul(2)
     } else {
-        wire_cap.saturating_add(decoded_cap)
+        decoded_cap
+    };
+    let wire_peak = wire_cap.saturating_mul(2);
+    let reserve_bytes = if is_gzip {
+        wire_peak
+            .saturating_add(expand_cap)
+            .max(expand_cap.saturating_add(decode_peak))
+    } else {
+        wire_peak.saturating_add(decode_peak)
     };
     let reserve_units =
         u32::try_from(reserve_bytes.div_ceil(PERMIT_UNIT_BYTES)).unwrap_or(u32::MAX);
@@ -883,7 +953,10 @@ async fn handle_otlp(
                         .map_err(map_decode_err)?
                 };
                 drop(payload);
-                Ok((decoded.rejected, mgr.ingest_metrics(decoded.points)))
+                Ok((
+                    decoded.rejected,
+                    mgr.ingest_metrics_with_rejects(decoded.points, decoded.rejected_meta),
+                ))
             }
             SignalPath::Traces => {
                 let decoded = if is_json {
@@ -1032,14 +1105,26 @@ enum DecompressError {
 }
 
 fn decompress_gzip_bounded(input: &[u8], cap: usize) -> Result<Vec<u8>, DecompressError> {
-    let decoder = MultiGzDecoder::new(input);
-    let mut limited = decoder.take((cap as u64).saturating_add(1));
-    let mut out = Vec::new();
-    limited
-        .read_to_end(&mut out)
-        .map_err(|e| DecompressError::Invalid(format!("invalid gzip payload: {e}")))?;
-    if out.len() > cap {
-        return Err(DecompressError::TooLarge);
+    let mut decoder = MultiGzDecoder::new(input);
+    let mut out = Vec::with_capacity(input.len().min(cap));
+    let mut chunk = [0_u8; 16 * 1024];
+    loop {
+        let n = decoder
+            .read(&mut chunk)
+            .map_err(|e| DecompressError::Invalid(format!("invalid gzip payload: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        let next_len = out.len().saturating_add(n);
+        if next_len > cap {
+            return Err(DecompressError::TooLarge);
+        }
+        // Grow strictly within `cap` instead of letting Vec double past the memory budget (#12).
+        if out.capacity() < next_len {
+            let target = next_len.max(out.capacity().saturating_mul(2)).min(cap);
+            out.reserve_exact(target.saturating_sub(out.len()));
+        }
+        out.extend_from_slice(&chunk[..n]);
     }
     Ok(out)
 }
@@ -1096,6 +1181,7 @@ mod tests {
                 machine: "test-host".into(),
                 server: ServerConfig {
                     http_listen: Some("127.0.0.1:0".into()),
+                    allow_non_loopback: false,
                     unix_socket: None,
                     max_request_bytes: "1 MiB".into(),
                 },
@@ -1161,7 +1247,7 @@ mod tests {
             assert_eq!(r.status(), 200);
 
             // 3. Delta Sum & Gauge metrics -> verify offline `clio_fs::read_metrics` reads them back!
-            let ts_base = 1_700_000_010_000_000_000_u64;
+            let ts_base = (now_epoch_ms() / 60_000) * 60_000 * 1_000_000 + 10_000_000_000;
             let pts = vec![
                 OtlpMetricPoint {
                     service: Arc::from("payments"),
@@ -1301,8 +1387,101 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
         });
     }
+    fn parse_openapi_schema(
+        spec: &str,
+        schema_name: &str,
+    ) -> (
+        bool,
+        std::collections::BTreeSet<String>,
+        std::collections::BTreeSet<String>,
+    ) {
+        let mut in_components = false;
+        let mut in_schemas = false;
+        let mut in_target = false;
+        let mut schema_indent = 0usize;
+        let mut section: Option<&str> = None;
+        let mut section_indent = 0usize;
+        let mut additional_false = false;
+        let mut required = std::collections::BTreeSet::new();
+        let mut properties = std::collections::BTreeSet::new();
+
+        for raw in spec.lines() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let indent = raw.len() - raw.trim_start_matches(' ').len();
+            if indent == 0 {
+                in_components = trimmed == "components:";
+                in_schemas = false;
+                in_target = false;
+                section = None;
+                continue;
+            }
+            if in_components && indent == 2 {
+                in_schemas = trimmed == "schemas:";
+                in_target = false;
+                section = None;
+                continue;
+            }
+            if in_schemas && !in_target {
+                if trimmed == format!("{schema_name}:") {
+                    in_target = true;
+                    schema_indent = indent;
+                    section = None;
+                }
+                continue;
+            }
+            if in_target {
+                if indent <= schema_indent {
+                    break;
+                }
+                if indent == schema_indent + 2 {
+                    section = None;
+                    if trimmed == "additionalProperties: false" {
+                        additional_false = true;
+                    } else if trimmed == "required:" {
+                        section = Some("required");
+                        section_indent = indent;
+                    } else if trimmed == "properties:" {
+                        section = Some("properties");
+                        section_indent = indent;
+                    }
+                } else if section == Some("required") && indent == section_indent + 2 {
+                    if let Some(item) = trimmed.strip_prefix("- ") {
+                        required.insert(item.trim().trim_matches('"').to_owned());
+                    }
+                } else if section == Some("properties")
+                    && indent == section_indent + 2
+                    && let Some((k, _)) = trimmed.split_once(':')
+                {
+                    properties.insert(k.trim().trim_matches('"').to_owned());
+                }
+            }
+        }
+        (additional_false, required, properties)
+    }
+
     #[test]
     fn stats_response_with_configured_sink_matches_openapi_schema() {
+        let spec_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../spec/openapi.yaml");
+        let spec = std::fs::read_to_string(&spec_path).expect("read spec/openapi.yaml");
+        let (sink_strict, sink_required, sink_props) =
+            parse_openapi_schema(&spec, "RemoteSinkStats");
+        assert!(
+            sink_strict,
+            "RemoteSinkStats must set additionalProperties: false"
+        );
+        assert!(!sink_props.is_empty(), "RemoteSinkStats schema not parsed");
+
+        let (stats_strict, stats_required, stats_props) =
+            parse_openapi_schema(&spec, "StatsResponse");
+        assert!(
+            stats_strict,
+            "StatsResponse must set additionalProperties: false"
+        );
+
         let stats = StatsResponse {
             uptime_seconds: 12,
             ingest: crate::store_manager::IngestStats::default(),
@@ -1320,24 +1499,31 @@ mod tests {
             }],
         };
         let val = serde_json::to_value(&stats).expect("serialize stats");
+        let root_obj = val.as_object().expect("stats root");
+        for req in &stats_required {
+            assert!(
+                root_obj.contains_key(req),
+                "missing required StatsResponse key `{req}`"
+            );
+        }
+        for key in root_obj.keys() {
+            assert!(
+                stats_props.contains(key),
+                "unexpected StatsResponse key `{key}`"
+            );
+        }
+
         let sink = val["remote_sinks"][0].as_object().expect("sink obj");
-        let allowed: std::collections::HashSet<&str> = [
-            "name",
-            "kind",
-            "sent",
-            "retried",
-            "dropped",
-            "rejected",
-            "backlog",
-            "last_success_unix_ms",
-            "last_error",
-        ]
-        .into_iter()
-        .collect();
+        for req in &sink_required {
+            assert!(
+                sink.contains_key(req),
+                "missing required RemoteSinkStats key `{req}`"
+            );
+        }
         for key in sink.keys() {
             assert!(
-                allowed.contains(key.as_str()),
-                "RemoteSinkStats key `{key}` missing from OpenAPI schema"
+                sink_props.contains(key),
+                "RemoteSinkStats key `{key}` missing from spec/openapi.yaml"
             );
         }
         assert_eq!(

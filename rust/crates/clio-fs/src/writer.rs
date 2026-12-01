@@ -77,6 +77,7 @@ enum Msg {
     Line(Pending),
     SyncBatch(Vec<Pending>, u64, SyncSender<(usize, u64)>),
     Flush(SyncSender<()>),
+    ForceRotate(SyncSender<Option<(u64, i32)>>),
     Shutdown,
 }
 
@@ -633,6 +634,27 @@ impl AsyncLogWriter {
         evict_segment_if_oldest(&self.dir, expected_name)
     }
 
+    /// Flush, seal/rotate the current active file, and compress it so global cap pressure
+    /// can reclaim active bytes even when `global_max_bytes < segment_bytes` (#11).
+    pub fn force_rotate_and_compress(&self) -> bool {
+        if self.handle.stats.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        if self.handle.tx.send(Msg::ForceRotate(tx)).is_err() {
+            return false;
+        }
+        self.wake_writer();
+        let Ok(Some((n, zstd_level))) = rx.recv() else {
+            return false;
+        };
+        let _guard = self
+            .retain_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::store::compress(&self.dir, n, zstd_level).unwrap_or(false)
+    }
+
     /// Append everything queued so far (blocks until the writer thread did it).
     pub fn flush(&self) {
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
@@ -746,6 +768,12 @@ fn writer_loop(
                     flush(&mut core, &mut buf, &mut buf_bytes);
                     let _ = ack.send(());
                 }
+                Ok(Msg::ForceRotate(ack)) => {
+                    flush(&mut core, &mut buf, &mut buf_bytes);
+                    let zstd_level = core.policy().zstd_level;
+                    let rotated = core.rotate().ok().flatten().map(|n| (n, zstd_level));
+                    let _ = ack.send(rotated);
+                }
                 Err(TryRecvError::Empty) => break,
                 Ok(Msg::Shutdown) | Err(TryRecvError::Disconnected) => {
                     // Drain what was accepted before the shutdown request.
@@ -774,6 +802,10 @@ fn writer_loop(
                             Msg::Flush(ack) => {
                                 flush(&mut core, &mut buf, &mut buf_bytes);
                                 let _ = ack.send(());
+                            }
+                            Msg::ForceRotate(ack) => {
+                                flush(&mut core, &mut buf, &mut buf_bytes);
+                                let _ = ack.send(None);
                             }
                             Msg::Shutdown => {}
                         }

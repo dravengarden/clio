@@ -84,8 +84,13 @@ uv tool install clio-logs
 
 <span class="c"># terminal 1: create a minimal config, validate, and start the local OTLP/HTTP receiver</span>
 cat &lt;&lt;'EOF' &gt; /tmp/clio.toml
+machine = "dev-host"
+
 [storage]
 data_dir = "/tmp/clio-data"
+
+[signals.traces]
+mode = "summary"
 EOF
 clio config check --file /tmp/clio.toml --json
 clio serve --config /tmp/clio.toml

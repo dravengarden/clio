@@ -42,7 +42,12 @@ def verify_and_parse_clio_webhook(
 ) -> dict | None:
     if len(raw_body) > 4096:
         return None
-    if not isinstance(timestamp, str) or not timestamp.isascii() or not timestamp.isdigit():
+    if (
+        not isinstance(timestamp, str)
+        or not (10 <= len(timestamp) <= 13)
+        or not timestamp.isascii()
+        or not timestamp.isdigit()
+    ):
         return None
     ts = int(timestamp)
     if abs(int(time.time()) - ts) > max_skew:
