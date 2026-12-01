@@ -3,7 +3,7 @@
 This document describes the on-disk layout of a Clio stream directory as
 written by Clio 0.2 (`clio-fs`), and how the read-only v1 layout of Clio 0.1
 is handled. The design rationale is in
-[design/v2-storage.md](design/v2-storage.md).
+[design/storage.md](design/storage.md).
 
 Everything is plain NDJSON or zstd-compressed NDJSON, readable without Clio:
 
@@ -55,7 +55,7 @@ Each line is one of:
   {"clio_def":"res","id":1,"resource":{"attributes":{"service.name":"api","host.name":"node-1"}},"scope":{"name":"api.http","version":"1.4.0"}}
   ```
 
-- a **`record-v2` line**, which references a definition through `res`:
+- a **`record` line**, which references a definition through `res`:
 
   ```json
   {"time_unix_nano":1796028773002000000,"received_unix_nano":1796028773002104000,"severity_number":17,"severity_text":"ERROR","body":"upstream timeout","attributes":{"http.route":"/v1/items"},"trace_id":"5b8efff798038103d269b633813fc60c","span_id":"eee19b7ec3c1b174","res":1}

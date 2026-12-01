@@ -6,7 +6,7 @@ on the release hosts before anything is tagged; GitHub stores the tags, the
 release notes, and the exact verified files; registry workflows only re-check
 and upload those files. Nothing is compiled in GitHub Actions for a release.
 
-Normative design: [design/v2-release.md](design/v2-release.md) §1, §3, §5.
+Normative design: [design/release.md](design/release.md) §1, §3, §5.
 
 ## Version and artifacts
 

@@ -88,7 +88,7 @@ adding complexity to prevent rare losses, is not.
 
 1. Clio opens no listening socket.
 2. Stream and metric directories are created with mode `0700`.
-3. Outbound `event-v1` payloads are sanitized and capped at 4 KiB.
+3. Outbound `event` payloads are sanitized and capped at 4 KiB.
 
 ## Non-guarantees
 

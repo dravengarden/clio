@@ -209,7 +209,7 @@ export interface FetcherLike {
   fetch(request: Request): Promise<Response>;
 }
 
-/** Outbound event-v1 transport for Cloudflare Worker Service Bindings or standard fetch. */
+/** Outbound event transport for Cloudflare Worker Service Bindings or standard fetch. */
 export class ServiceBindingTransport implements EventTransport {
   private readonly fetcher: FetcherLike;
   private readonly endpointUrl: string;

@@ -1,4 +1,4 @@
-"""Validators for event-v1, verdict-v1, and evidence-ref-v1 (same rules as Rust/Go/TS)."""
+"""Validators for event, verdict, and evidence-ref (same rules as Rust/Go/TS)."""
 
 from __future__ import annotations
 

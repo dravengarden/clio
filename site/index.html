@@ -173,7 +173,7 @@ with IngestClient(stream="/var/lib/myapp/logs") as client:
           <div class="tier-grid">
             <article class="tier"><span class="tier-tag">L0</span><h3>Raw logs</h3><p>Local stream directories, queried on demand. Plain files, rotated, compressed, and expired by age and size.</p></article>
             <article class="tier"><span class="tier-tag">L1</span><h3>Metrics</h3><p>Low-cardinality metric intervals computed locally; small enough to upload as bounded aggregates.</p></article>
-            <article class="tier"><span class="tier-tag">L2</span><h3>State changes</h3><p>Compact <code>event-v1</code> (≤ 4 KiB) with an <code>evidence_ref</code> pointing back to L0.</p></article>
+            <article class="tier"><span class="tier-tag">L2</span><h3>State changes</h3><p>Compact <code>event</code> (≤ 4 KiB) with an <code>evidence_ref</code> pointing back to L0.</p></article>
             <article class="tier tier-accent"><span class="tier-tag">L3</span><h3>Critical faults</h3><p>Events routed to an alert path, deduplicated per episode and capped per window.</p></article>
           </div>
         </div>
@@ -209,11 +209,11 @@ with IngestClient(stream="/var/lib/myapp/logs") as client:
             <table class="matrix">
               <thead><tr><th scope="col">Capability</th><th scope="col">Rust</th><th scope="col">Go</th><th scope="col">TypeScript</th><th scope="col">Python</th><th scope="col">CLI</th></tr></thead>
               <tbody>
-                <tr><th scope="row"><code>record-v2</code> logs</th><td>embedded owner</td><td>ingest client</td><td>ingest client (Node)</td><td>ingest client</td><td><code>ingest</code></td></tr>
+                <tr><th scope="row"><code>record</code> logs</th><td>embedded owner</td><td>ingest client</td><td>ingest client (Node)</td><td>ingest client</td><td><code>ingest</code></td></tr>
                 <tr><th scope="row">Query &amp; filters</th><td><code>clio-sources</code></td><td>via CLI</td><td>via CLI</td><td>via CLI</td><td>✓</td></tr>
                 <tr><th scope="row">Metric intervals</th><td><code>clio-fs</code></td><td>—</td><td>—</td><td>—</td><td><code>agg --emit-metrics</code>, <code>metrics</code></td></tr>
                 <tr><th scope="row">OTLP/JSON logs import</th><td><code>clio-otlp</code></td><td>—</td><td>—</td><td>—</td><td>✓</td></tr>
-                <tr><th scope="row"><code>event-v1</code>, redaction, budgets</th><td>✓</td><td>✓</td><td>✓ (Workers too)</td><td>✓</td><td><code>emit</code>, <code>validate</code></td></tr>
+                <tr><th scope="row"><code>event</code>, redaction, budgets</th><td>✓</td><td>✓</td><td>✓ (Workers too)</td><td>✓</td><td><code>emit</code>, <code>validate</code></td></tr>
                 <tr><th scope="row">Traces</th><td colspan="5" class="muted">Not in 0.2.0 — logs keep <code>trace_id</code>/<code>span_id</code>; span summaries are on the <a href="https://github.com/dravengarden/clio/blob/main/ROADMAP.md">roadmap</a>.</td></tr>
               </tbody>
             </table>
@@ -231,7 +231,7 @@ with IngestClient(stream="/var/lib/myapp/logs") as client:
             <a class="doc-card" href="https://github.com/dravengarden/clio/blob/main/docs/query-language.md"><span class="card-index">02</span><h3>Query language</h3><p>Filters, sources, coverage, and exit codes.</p><span class="card-arrow">Open →</span></a>
             <a class="doc-card" href="https://github.com/dravengarden/clio/blob/main/docs/architecture.md"><span class="card-index">03</span><h3>Architecture</h3><p>Components, write and read paths, failure behaviour.</p><span class="card-arrow">Open →</span></a>
             <a class="doc-card" href="https://github.com/dravengarden/clio/blob/main/docs/storage.md"><span class="card-index">04</span><h3>Storage</h3><p>Plain-file layout, recovery, retention, metric intervals.</p><span class="card-arrow">Open →</span></a>
-            <a class="doc-card" href="https://github.com/dravengarden/clio/blob/main/docs/otel-mapping.md"><span class="card-index">05</span><h3>OTel mapping</h3><p><code>record-v2</code> and metric points versus OpenTelemetry.</p><span class="card-arrow">Open →</span></a>
+            <a class="doc-card" href="https://github.com/dravengarden/clio/blob/main/docs/otel-mapping.md"><span class="card-index">05</span><h3>OTel mapping</h3><p><code>record</code> and metric points versus OpenTelemetry.</p><span class="card-arrow">Open →</span></a>
             <a class="doc-card" href="https://github.com/dravengarden/clio/blob/main/docs/product-contract.md"><span class="card-index">06</span><h3>Product contract</h3><p>Guarantees and non-guarantees, in plain terms.</p><span class="card-arrow">Open →</span></a>
             <a class="doc-card" href="https://github.com/dravengarden/clio/blob/main/docs/runbook.md"><span class="card-index">07</span><h3>Runbook</h3><p>Operating a stream: retention, full disk, cutover.</p><span class="card-arrow">Open →</span></a>
             <a class="doc-card" href="https://github.com/dravengarden/clio/tree/main/contracts"><span class="card-index">08</span><h3>Schemas</h3><p>JSON Schemas for events, verdicts, records, and sources.</p><span class="card-arrow">Open →</span></a>

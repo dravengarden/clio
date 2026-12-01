@@ -3,15 +3,15 @@
 Clio stores logs in the OpenTelemetry (OTel) logs data model and computes
 metrics as OTel delta data points. This document maps Clio's local JSON to
 the OTel model and explains the conversions Clio performs. Rationale is in
-[design/v2-data-model.md](design/v2-data-model.md).
+[design/data-model.md](design/data-model.md).
 
-## `record-v2` and `LogRecord`
+## `record` and `LogRecord`
 
-A `record-v2` line is a flattened OTel `LogRecord` in natural JSON with
+A `record` line is a flattened OTel `LogRecord` in natural JSON with
 snake-case field names. Resource and scope are not repeated on every line;
 `res` points to a [definition line](#resource-and-scope-definitions).
 
-| `record-v2` field | OTel `LogRecord` field | Notes |
+| `record` field | OTel `LogRecord` field | Notes |
 | --- | --- | --- |
 | `time_unix_nano` | `time_unix_nano` | Optional; as provided by the source, never invented |
 | `observed_time_unix_nano` | `observed_time_unix_nano` | Optional |
@@ -104,7 +104,7 @@ journald and VictoriaLogs rows carry syslog priorities: 0–2 → `critical`,
 one per line, as written by the OTel Collector file exporter:
 
 - `resourceLogs[].resource` and `scopeLogs[].scope` become definitions; every
-  `logRecords[]` entry becomes a `record-v2` with `received_unix_nano` set to
+  `logRecords[]` entry becomes a `record` with `received_unix_nano` set to
   the ingest time.
 - camelCase and snake_case field names are both accepted. Integers may be
   numbers, strings, or exact decimal/exponent forms (`"1.0"`, `"1.5e3"`).
@@ -123,7 +123,7 @@ lines directly, without ingesting them.
 ## Query projection
 
 Query, tail, and aggregation output use a compact record shape (the same
-shape Clio 0.1 used), projected from `record-v2`:
+shape Clio 0.1 used), projected from `record`:
 
 | Output field | Source |
 | --- | --- |
@@ -147,9 +147,9 @@ the v1 filters (`--where`, `--code`, `--service`) behave as in Clio 0.1.
 
 When a v1-shaped record is written through the v1 write API
 (`LogFsStore::write`, `LogHandle::log`, `clio emit --dir`, or a v1 line sent
-to `clio ingest`), it is stored as `record-v2`:
+to `clio ingest`), it is stored as `record`:
 
-| v1 field | `record-v2` |
+| v1 field | `record` |
 | --- | --- |
 | `ts_ms` | `time_unix_nano` (× 1 000 000) |
 | `level` | `severity_number` (canonical number) |
@@ -184,7 +184,7 @@ One interval file:
 
 ```json
 {
-  "schema": "clio-metric-interval-v1",
+  "schema": "clio-metric-interval",
   "emitter": "api-logs",
   "job_hash": "9c1d2e3f4a5b6c7d",
   "interval_ms": 60000,

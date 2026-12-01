@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/dravengarden/clio/contracts/verdict-v1.json",
-  "title": "Clio Triage Verdict v1",
+  "$id": "https://github.com/dravengarden/clio/contracts/verdict.json",
+  "title": "Clio Triage Verdict",
   "description": "Structured terminal outcome returned by an AI or automated triage session back to an alert router.",
   "type": "object",
   "required": ["version", "episode_id", "verdict", "summary", "created_at"],

@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/dravengarden/clio/contracts/event-v1.json",
-  "title": "Clio Event v1",
+  "$id": "https://github.com/dravengarden/clio/contracts/event.json",
+  "title": "Clio Event",
   "description": "Compact, bounded, tiered structured event envelope for low-cost edge/cloud storage and alert routing.",
   "type": "object",
   "required": [
@@ -45,7 +45,7 @@
         "additionalProperties": false
       }
     },
-    "evidence_ref": { "$ref": "evidence-ref-v1.json" },
+    "evidence_ref": { "$ref": "evidence-ref.json" },
     "attrs": { "type": "object" },
     "created_at": { "type": "string", "format": "date-time" }
   },

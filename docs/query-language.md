@@ -31,7 +31,7 @@ by `clio agg --emit-metrics`.
 - a duration before now: `500ms`, `30s`, `15m`, `6h`, `7d`
 
 Bounds compare against each record's effective time
-([otel-mapping.md](otel-mapping.md#record-v2-and-logrecord)).
+([otel-mapping.md](otel-mapping.md#record-and-logrecord)).
 
 ## Simple filters
 
@@ -138,7 +138,7 @@ reason on stderr.
 
 `clio query --file` reads, line by line:
 
-- Clio lines: v1 records, `record-v2`, and definition lines (so a store's
+- Clio lines: v1 records, `record`, and definition lines (so a store's
   `active-*.jsonl` or `seg-*.jsonl.zst` can be read directly);
 - OTLP/JSON `ExportLogsServiceRequest` lines (Collector file exporter);
 - any other JSON object, whose core fields are found by `--map` or by

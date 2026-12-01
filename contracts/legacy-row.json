@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/dravengarden/clio/contracts/record-v1.json",
-  "title": "Clio Local Log Record v1",
+  "$id": "https://github.com/dravengarden/clio/contracts/legacy-row.json",
+  "title": "Clio Legacy Log Row (0.1, read-only)",
   "description": "Single NDJSON line inside a Clio segmented log file (active.jsonl or *.jsonl.zst).",
   "type": "object",
   "required": ["ts_ms", "level", "service", "msg"],

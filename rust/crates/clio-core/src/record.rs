@@ -1,4 +1,4 @@
-//! `record-v2`: a flattened `OTel` `LogRecord`, plus resource/scope definition lines.
+//! `record`: a flattened `OTel` `LogRecord`, plus resource/scope definition lines.
 //!
 //! Records reference their resource and scope by a small id (`res`) declared by a
 //! definition line earlier in the same file (`{"clio_def":"res","id":1,...}`), so
@@ -47,9 +47,9 @@ fn is_zero(v: &u32) -> bool {
     *v == 0
 }
 
-/// Attribute holding a v1 record id after conversion to `record-v2`.
+/// Attribute holding a v1 record id after conversion to `record`.
 pub const LEGACY_ID_KEY: &str = "legacy.id";
-/// Attribute holding a v1 record code after conversion to `record-v2`.
+/// Attribute holding a v1 record code after conversion to `record`.
 pub const LEGACY_CODE_KEY: &str = "legacy.code";
 
 /// Resource and instrumentation scope shared by many records.
@@ -285,7 +285,7 @@ impl LogRecord {
     }
 }
 
-/// A v1 record serialized as `record-v2` without copying it: the same JSON
+/// A v1 record serialized as `record` without copying it: the same JSON
 /// as `LogRecord::from_row(rec, received_unix_nano)`.
 pub struct LegacyRowView<'a> {
     pub record: &'a Row,

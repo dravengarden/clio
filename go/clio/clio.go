@@ -1,6 +1,6 @@
 // Package clio provides zero-dependency Go contracts, validation, secret redaction,
 // storm-protection budgets, extensible observability interfaces, and HTTP/Unix-socket
-// event-v1 transports.
+// event transports.
 package clio
 
 import (
@@ -339,12 +339,12 @@ type LocalSink interface {
 	Flush() error
 }
 
-// EventTransport is the extensible outbound delivery port for event-v1 envelopes.
+// EventTransport is the extensible outbound delivery port for event envelopes.
 type EventTransport interface {
 	SendEvent(ctx context.Context, ev Event) error
 }
 
-// HTTPTransport posts event-v1 JSON to any HTTP webhook or event receiver.
+// HTTPTransport posts event JSON to any HTTP webhook or event receiver.
 type HTTPTransport struct {
 	Endpoint    string
 	BearerToken string
@@ -385,7 +385,7 @@ func (t *HTTPTransport) SendEvent(ctx context.Context, ev Event) error {
 	return nil
 }
 
-// UnixSocketTransport sends newline-delimited event-v1 JSON over a local Unix socket.
+// UnixSocketTransport sends newline-delimited event JSON over a local Unix socket.
 type UnixSocketTransport struct {
 	SocketPath string
 	Timeout    time.Duration

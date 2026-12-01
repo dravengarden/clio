@@ -13,8 +13,8 @@ principle in [README.md](README.md#design-principle)).
 - Read [docs/product-contract.md](docs/product-contract.md) and
   [docs/architecture.md](docs/architecture.md) to see which guarantee and
   which component your change touches. The design rationale lives in
-  [docs/design/](docs/design/v2-overview.md).
-- Contract changes (`record-v2`, `clio_output`, exit codes, `contracts/`
+  [docs/design/](docs/design/overview.md).
+- Contract changes (`record`, `clio_output`, exit codes, `contracts/`
   schemas, the ingest batch protocol) must update every SDK, the docs, and the
   bundled [skill](skills/clio/SKILL.md) together.
 

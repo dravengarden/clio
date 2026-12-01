@@ -10,7 +10,7 @@ authors.workspace = true
 readme = "../../../packaging/cargo/clio-transport.md"
 keywords = ["observability", "events", "http", "unix-socket", "telemetry"]
 categories = ["development-tools::debugging", "network-programming"]
-description = "Pluggable HTTP and Unix domain socket event-v1 transports for Clio"
+description = "Pluggable HTTP and Unix domain socket event transports for Clio"
 
 [dependencies]
 clio-core.workspace = true

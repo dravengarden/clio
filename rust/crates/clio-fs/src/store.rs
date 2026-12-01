@@ -48,7 +48,7 @@ pub(crate) enum DefRef {
     Def(Arc<Definition>),
 }
 
-/// A serialized `record-v2` JSON object (no `res`, no newline) and its definition.
+/// A serialized `record` JSON object (no `res`, no newline) and its definition.
 #[derive(Debug, Clone)]
 pub(crate) struct Pending {
     pub(crate) def: DefRef,

@@ -38,7 +38,7 @@ operations, and design records.
 - [`product-contract.md`](product-contract.md) — What writing, reading, metrics, and ingest guarantee, and what they deliberately do not
 - [`architecture.md`](architecture.md) — Crates and SDKs, data flow, fallback and fan-out, L0–L3 event tiers, failure table
 - [`storage.md`](storage.md) — v2 stream layout, `policy.json`, index and retention files, write lifecycle, recovery, metrics directories, v1 compatibility
-- [`otel-mapping.md`](otel-mapping.md) — `record-v2` versus OTel `LogRecord`, definitions, values, severity, OTLP import, query projection, legacy rows, metric data points
+- [`otel-mapping.md`](otel-mapping.md) — `record` versus OTel `LogRecord`, definitions, values, severity, OTLP import, query projection, legacy rows, metric data points
 - [`query-language.md`](query-language.md) — Input selection, time bounds, filter grammar and semantics, `--file`/`--map`, sources, result document, coverage and exit codes, `agg`, `metrics`, `tail`
 
 ### Operations
@@ -54,11 +54,11 @@ Design documents explain why Clio works the way it does. Where they differ
 from the documents above, the product contract and reference documents
 describe the shipped 0.2.0 behaviour.
 
-- [`design/v2-overview.md`](design/v2-overview.md) — Principle, goals, and phases of v2
-- [`design/v2-storage.md`](design/v2-storage.md) — Plain-file storage modelled on journald and VictoriaMetrics, single owner, ingest pipe, v1 compatibility
-- [`design/v2-data-model.md`](design/v2-data-model.md) — OTel-native records, values, definitions, idempotent metrics, traces, event projection, v1 mapping
-- [`design/v2-query.md`](design/v2-query.md) — Filters, performance, aggregation, outcomes, OTLP logs ingest, benchmark gates
-- [`design/v2-release.md`](design/v2-release.md) — Packages, SDK surface, repository standard, website, release pipeline
+- [`design/overview.md`](design/overview.md) — Principle, goals, and phases of v2
+- [`design/storage.md`](design/storage.md) — Plain-file storage modelled on journald and VictoriaMetrics, single owner, ingest pipe, v1 compatibility
+- [`design/data-model.md`](design/data-model.md) — OTel-native records, values, definitions, idempotent metrics, traces, event projection, v1 mapping
+- [`design/query.md`](design/query.md) — Filters, performance, aggregation, outcomes, OTLP logs ingest, benchmark gates
+- [`design/release.md`](design/release.md) — Packages, SDK surface, repository standard, website, release pipeline
 
 ### Package READMEs, SDK, and skill
 

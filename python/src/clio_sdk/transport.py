@@ -1,4 +1,4 @@
-"""event-v1 transports. Every network transport needs an explicit endpoint."""
+"""event transports. Every network transport needs an explicit endpoint."""
 
 from __future__ import annotations
 

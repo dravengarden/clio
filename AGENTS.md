@@ -12,16 +12,16 @@ Operating rules for coding agents and humans working in this repository.
   [`docs/product-contract.md`](docs/product-contract.md) (what is guaranteed)
   and [`docs/architecture.md`](docs/architecture.md). The full document list
   is [`docs/INDEX.md`](docs/INDEX.md); design rationale is in
-  [`docs/design/`](docs/design/v2-overview.md).
+  [`docs/design/`](docs/design/overview.md).
 - **Start coding:**
 
   | Directory | Contents |
   | --- | --- |
-  | `rust/crates/clio-core` | Contracts, `record-v2`, filter language, histograms, query result and coverage (WASM-compatible) |
+  | `rust/crates/clio-core` | Contracts, `record`, filter language, histograms, query result and coverage (WASM-compatible) |
   | `rust/crates/clio-fs` | Store: owner lock, writer, compression, retention, query/agg scans, metric intervals |
   | `rust/crates/clio-otlp` | OTLP/JSON logs decoder |
   | `rust/crates/clio-sources` | `log_fs`, `ndjson_file`, journald, VictoriaLogs, command sources; fallback and fan-out |
-  | `rust/crates/clio-transport` | HTTP and Unix-socket `event-v1` transports |
+  | `rust/crates/clio-transport` | HTTP and Unix-socket `event` transports |
   | `rust/crates/clio-cli` | The `clio` binary |
   | `go/clio` | Go SDK and ingest client |
   | `ts/src` | `@dravengarden/clio-core` (`index.ts`) and the Node ingest client (`node.ts`) |

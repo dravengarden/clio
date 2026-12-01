@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 pub enum IngestFormat {
     /// `ExportLogsServiceRequest` documents, one per line.
     OtlpJson,
-    /// Clio lines: v1 or `record-v2` records, definition lines, and optional
+    /// Clio lines: v1 or `record` records, definition lines, and optional
     /// `{"batch":<seq>,"lines":<n>}` headers (answered on stdout).
     Ndjson,
 }

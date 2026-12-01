@@ -1,5 +1,5 @@
 //! Decode OTLP/JSON logs (`ExportLogsServiceRequest`, as written by the
-//! `OTel` Collector file exporter) into Clio `record-v2` records with shared
+//! `OTel` Collector file exporter) into Clio `record` records with shared
 //! resource/scope [`Definition`]s.
 //!
 //! Decoding is lenient where `ProtoJSON` allows several forms (integers as

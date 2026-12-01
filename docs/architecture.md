@@ -5,7 +5,7 @@ contracts) from application policy (what to log, where events go, how long to
 keep data). This document describes the 0.2.0 components and how data flows
 between them. Guarantees are stated normatively in
 [product-contract.md](product-contract.md); design rationale is in
-[design/](design/v2-overview.md).
+[design/](design/overview.md).
 
 ## Components
 
@@ -34,17 +34,17 @@ flowchart LR
 
 | Crate / package | Role |
 | --- | --- |
-| `clio-core` | `record-v2`, definitions, `event-v1`/`verdict-v1`/`evidence-ref-v1`, redaction, `EpisodeBudget`, D1 rotation SQL, filter language, exponential histograms, `QueryResult` and `Coverage`. Compiles to `wasm32`. |
+| `clio-core` | `record`, definitions, `event`/`verdict`/`evidence-ref`, redaction, `EpisodeBudget`, D1 rotation SQL, filter language, exponential histograms, `QueryResult` and `Coverage`. Compiles to `wasm32`. |
 | `clio-fs` | The stream owner: lock, writer thread, compression, recovery, retention; read-side scans for query, tail, stats, aggregation; metric interval files. |
 | `clio-otlp` | Bounded decoder for OTLP/JSON `ExportLogsServiceRequest` documents. |
 | `clio-sources` | `log_fs`, `ndjson_file`, `journald`, `victoria_logs`, and `command` sources plus the fallback / fan-out chain. |
-| `clio-transport` | HTTP (bearer token optional) and Unix-socket `event-v1` transports. |
+| `clio-transport` | HTTP (bearer token optional) and Unix-socket `event` transports. |
 | `clio-cli` | The `clio` binary. |
 | Go / TS / Python SDKs | Contracts, redaction, budgets, transports, and the ingest client. |
 
 ## Write path
 
-1. **Caller.** Validates bounded fields, serializes one `record-v2` line, and
+1. **Caller.** Validates bounded fields, serializes one `record` line, and
    pushes it onto a bounded in-memory queue (32 MiB, records over 1 MiB are
    dropped). It never blocks; a full queue drops and counts the record.
 2. **Writer thread.** About once per second it appends the queued lines to
@@ -80,7 +80,7 @@ See [storage.md](storage.md) for the file layout and recovery rules.
    first; once `--limit` matches are held, segments that cannot contain a
    newer record are skipped.
 3. **Decoding.** Each file is decoded in order. Definition lines populate a
-   per-file table; each `record-v2` line is projected into the query shape
+   per-file table; each `record` line is projected into the query shape
    (time, level, service, code, message, fields). Resource attributes appear
    as `resource.<key>` fields and the scope as `scope.name`/`scope.version`.
 4. **Predicates.** Simple flags (`--from`, `--to`, `--level`, `--service`,
@@ -132,13 +132,13 @@ Clio's cost model keeps raw data local and sends only signal upstream:
 | --- | --- | --- |
 | `L0` | Raw logs | Local stream directories only; queried on demand |
 | `L1` | Low-cardinality metrics | Local metric intervals; optionally uploaded as bounded aggregates |
-| `L2` | State transitions | Compact `event-v1` (≤ 4 KiB) with an `evidence_ref` back to `L0` |
-| `L3` | Critical faults | `event-v1` routed to an alert path (`triage_policy` `ai_first` or `human_direct`) |
+| `L2` | State transitions | Compact `event` (≤ 4 KiB) with an `evidence_ref` back to `L0` |
+| `L3` | Critical faults | `event` routed to an alert path (`triage_policy` `ai_first` or `human_direct`) |
 
-`event-v1` transports sanitize and cap every payload; `EpisodeBudget`
+`event` transports sanitize and cap every payload; `EpisodeBudget`
 deduplicates repeated alerts per episode and caps writes per window. An `L3`
 event with `triage_policy: "ai_first"` carries an `evidence_ref` so an
-automated agent can query the machine's logs and answer with a `verdict-v1`
+automated agent can query the machine's logs and answer with a `verdict`
 (`resolved_by_ai`, `suppress_noise`, `escalate_human`, or `needs_approval`).
 Alert routers should escalate to a human when triage does not answer in time.
 See [cloudflare-guide.md](cloudflare-guide.md) for an edge deployment

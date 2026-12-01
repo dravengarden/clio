@@ -1,7 +1,7 @@
 # clio-transport
 
 HTTP and Unix domain socket transports that deliver redacted
-[Clio](https://github.com/dravengarden/clio) `event-v1` envelopes. Every
+[Clio](https://github.com/dravengarden/clio) `event` envelopes. Every
 network transport requires an explicit endpoint; there is no default
 destination.
 

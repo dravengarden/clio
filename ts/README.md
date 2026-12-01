@@ -2,7 +2,7 @@
 
 Zero-dependency TypeScript SDK for [Clio](https://dravengarden.github.io/clio/).
 
-- Entry `.` (Cloudflare Workers, Node 22+, Bun): `record-v2` and `event-v1`
+- Entry `.` (Cloudflare Workers, Node 22+, Bun): `record` and `event`
   types and validators, secret redaction, episode storm budgets, a Service
   Binding / fetch event transport (explicit endpoint required), and chunked
   D1 rotation.

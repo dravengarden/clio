@@ -22,7 +22,7 @@ cost bounded. The same rules apply to any edge or hosted database. The tiers
    (`DELETE ... LIMIT N` per statement) and emit an `L3` health event if
    cleanup fails.
 5. **Send events through a Service Binding.** `ServiceBindingTransport`
-   (TypeScript) sends sanitized `event-v1` payloads, capped at 4 KiB, to an
+   (TypeScript) sends sanitized `event` payloads, capped at 4 KiB, to an
    explicit endpoint URL on another Worker without a public hop.
 6. **Query full machine logs on demand.** Attach an `evidence_ref` to every
    `L2`/`L3` event so operators and agents pull bounded evidence from the

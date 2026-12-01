@@ -1,10 +1,10 @@
-//! Benchmark gates (v2-query §7), Linux only:
+//! Benchmark gates (design/query.md §7), Linux only:
 //!
 //! - application impact: `LogHandle::log` p99 ≤ 2 µs at 10 000 records/s of
 //!   ~200-byte records;
 //! - writer CPU (all threads except the caller) ≤ 2 % of one core;
 //! - bytes written per stored line byte (write amplification) ≤ 1.2; the
-//!   size of `record-v2` lines relative to v1 lines is reported too.
+//!   size of `record` lines relative to v1 lines is reported too.
 //!
 //! `cargo run --release -p clio-fs --example bench [-- <seconds>]`; exits 1
 //! when a gate fails.

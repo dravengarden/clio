@@ -19,7 +19,7 @@ application impact, and no complexity for rare losses.
 
 - Single-owner plain-file store with crash consistency at file granularity,
   background compression, and retention by age and bytes.
-- `record-v2` (OTel `LogRecord`) with per-file resource/scope definitions;
+- `record` (OTel `LogRecord`) with per-file resource/scope definitions;
   read-only compatibility with v1 directories.
 - `clio query` over stores, NDJSON/OTLP files, journald, VictoriaLogs, and
   commands with fallback and fan-out, `--filter` expressions, explicit
@@ -28,7 +28,7 @@ application impact, and no complexity for rare losses.
   `--emit-metrics` read back by `clio metrics`.
 - OTLP/JSON logs ingest; best-effort ingest clients for Go, Node, and Python;
   embedded writer for Rust.
-- `event-v1` / `verdict-v1` / `evidence-ref-v1` contracts, redaction, storm
+- `event` / `verdict` / `evidence-ref` contracts, redaction, storm
   budgets, and HTTP, Unix-socket, and Service Binding transports.
 - CLI packages for Linux x86_64/aarch64 and macOS Apple silicon.
 
@@ -68,7 +68,7 @@ application impact, and no complexity for rare losses.
 
 ### Traces
 
-- Span summaries (`span-summary-v1`) written by a span helper into a traces
+- Span summaries (`span summary`) written by a span helper into a traces
   stream, with `off` and `summary` trace levels recorded in the stream.
 
 ## Deferred

@@ -14,7 +14,7 @@ shares one version.
   10 000 records/s of ~200-byte records: `log` p50 ≈ 0.3 µs and p99 ≈ 1.3 µs
   on the calling thread, writer CPU ≈ 1 % of one core, write amplification
   ≈ 1.03 (Linux x86_64; numbers vary by machine).
-- **OpenTelemetry-native records.** Local logs are stored as `record-v2`, a
+- **OpenTelemetry-native records.** Local logs are stored as `record`, a
   flattened OTel `LogRecord` (times, severity, body, attributes, trace and
   span ids, event name) whose resource and scope are written once per file.
 - **A single-owner plain-file store.** Each stream directory has exactly one
@@ -42,7 +42,7 @@ shares one version.
   limited to 32 MiB/s, retention by effective time and total bytes, and the
   non-blocking `AsyncLogWriter` / `LogHandle` with a bounded 32 MiB queue and
   drop counters.
-- `record-v2` with per-file resource/scope definition lines
+- `record` with per-file resource/scope definition lines
   (`{"clio_def":"res",...}`), effective time (source time, else observed,
   else received), and lossless JSON values (`{"@t":"bytes"|"f64"|"kvlist"}`).
 - `clio query --filter EXPR` and `clio agg --filter EXPR` with paths over
@@ -70,7 +70,7 @@ shares one version.
   (`@dravengarden/clio-core/node`), and the new Python package `clio-sdk`
   with contracts, redaction, `EpisodeBudget`, HTTP and Unix-socket
   transports, and `IngestClient`.
-- `RecordV2`, `Definition`, `serviceDefinition`/`ServiceDefinition`/
+- `LogRecord`, `Definition`, `serviceDefinition`/`ServiceDefinition`/
   `service_definition`, `newRecord`/`NewRecord`/`new_record`, and
   `severityNumber` helpers in every SDK.
 
@@ -130,8 +130,8 @@ shares one version.
 
 ### Highlights
 
-- First public cut of the multi-language core: `event-v1`, `verdict-v1`,
-  `evidence-ref-v1`, `record-v1`, and `sources-v1` contracts verified in Rust,
+- First public cut of the multi-language core: `event`, `verdict`,
+  `evidence-ref`, `legacy row`, and `sources` contracts verified in Rust,
   TypeScript, and Go against shared fixtures.
 - `LogFs`: append-only `active.jsonl` plus zstd cold segments with sidecar
   metadata for decompression-free pruning.

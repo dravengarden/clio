@@ -58,7 +58,7 @@ Out of scope:
   them before logging (the SDKs export `redact_str` / `redactString` /
   `Redact`).
 - **Outbound events are sanitized.** HTTP and Unix-socket transports send a
-  sanitized copy of `event-v1`: token-like strings (`Bearer ...`, common API
+  sanitized copy of `event`: token-like strings (`Bearer ...`, common API
   key prefixes, `token=`/`password=`/`api_key=`-style pairs) are replaced
   with `[REDACTED]`, URL userinfo is stripped, and the body is capped at
   4 KiB. Redaction is pattern based; it is a safety net, not a guarantee.

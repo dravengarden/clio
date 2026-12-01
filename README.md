@@ -25,7 +25,7 @@ logs stay local; only small aggregates and alerts need to leave the host.
 Website: <https://dravengarden.github.io/clio/>
 
 > [!NOTE]
-> Clio is pre-1.0. The `record-v2` format, the query output (`clio_output: 2`),
+> Clio is pre-1.0. The `record` format, the query output (`clio_output: 2`),
 > and the exit codes below are the 0.2.0 contract; read the
 > [changelog](CHANGELOG.md) before upgrading from 0.1.
 
@@ -51,12 +51,12 @@ prevent rare losses, is not.
 | Area | What you get |
 | --- | --- |
 | Embedded store (`clio-fs`) | One owner per stream directory, append-only `active-<n>.jsonl`, immutable `seg-<n>.jsonl.zst` + index, rotation, background compression, retention by age and size |
-| Data model | `record-v2`: a flattened OTel `LogRecord` with resource and scope written once per file |
+| Data model | `record`: a flattened OTel `LogRecord` with resource and scope written once per file |
 | Query | `clio query` over a store, NDJSON files, journald, VictoriaLogs, or a command; boolean `--filter` expressions; fallback and fan-out; explicit coverage and exit codes |
 | Aggregation and metrics | `clio agg` groups and computes count, errors, and p50/p95/p99; `--emit-metrics` writes idempotent OTel delta intervals read back by `clio metrics` |
 | OTLP ingest | `clio ingest --format otlp-json` stores Collector file-exporter output as received |
 | SDKs | Rust embeds the store; Go, TypeScript (Node), and Python send records through a best-effort `clio ingest` child process |
-| Events | `event-v1`, `verdict-v1`, and `evidence-ref-v1` contracts with redaction, storm budgets, HTTP, Unix socket, and Cloudflare Service Binding transports |
+| Events | `event`, `verdict`, and `evidence-ref` contracts with redaction, storm budgets, HTTP, Unix socket, and Cloudflare Service Binding transports |
 
 See [docs/product-contract.md](docs/product-contract.md) for exactly what is
 and is not guaranteed, and [ROADMAP.md](ROADMAP.md) for deferred work.
@@ -134,7 +134,7 @@ The bundled agent skill lives in [skills/clio/](skills/clio/).
 Rust (embedded owner; the call never blocks):
 
 ```rust
-use clio_core::{Definition, RecordV2};
+use clio_core::{Definition, LogRecord};
 use clio_fs::{AsyncLogWriter, WriterOptions};
 use std::sync::Arc;
 
@@ -142,12 +142,12 @@ let writer = AsyncLogWriter::open("/var/lib/myapp/logs", None, &WriterOptions::d
 let log = writer.handle();
 let api = Arc::new(Definition::service("api"));
 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos() as u64;
-let rec = RecordV2 {
+let rec = LogRecord {
     time_unix_nano: Some(now),
     received_unix_nano: now,
     severity_number: Some(17),
     body: Some("upstream timeout".into()),
-    ..RecordV2::default()
+    ..LogRecord::default()
 };
 let accepted = log.log_v2(&rec, Some(&api)); // false: dropped and counted
 drop(writer); // appends everything queued, then releases ownership
@@ -195,7 +195,7 @@ counters.
 | [docs/product-contract.md](docs/product-contract.md) | Guarantees and non-guarantees |
 | [docs/architecture.md](docs/architecture.md) | Components, data flow, and failure behaviour |
 | [docs/storage.md](docs/storage.md) | On-disk layout (v2 and read-only v1) |
-| [docs/otel-mapping.md](docs/otel-mapping.md) | `record-v2` and metric points versus OpenTelemetry |
+| [docs/otel-mapping.md](docs/otel-mapping.md) | `record` and metric points versus OpenTelemetry |
 | [docs/query-language.md](docs/query-language.md) | Filters, sources, coverage, and exit codes |
 | [docs/runbook.md](docs/runbook.md) | Operating a stream |
 | [docs/install.md](docs/install.md) | Installation and upgrades |

@@ -1,4 +1,4 @@
-//! Vendor-neutral `event-v1` outbound transports (HTTP webhook and Unix domain socket).
+//! Vendor-neutral `event` outbound transports (HTTP webhook and Unix domain socket).
 
 use clio_core::{Event, EventTransport, ValidationError};
 use std::io::{BufRead, BufReader, Write};

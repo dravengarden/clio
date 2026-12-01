@@ -1,7 +1,7 @@
 {
   "name": "@dravengarden/clio-core",
   "version": "0.2.0",
-  "description": "Zero-dependency Clio SDK: record-v2 and event-v1 contracts, redaction, storm budgets, Service Binding/HTTP event transport, D1 rotation, and a Node ingest client",
+  "description": "Zero-dependency Clio SDK: record and event contracts, redaction, storm budgets, Service Binding/HTTP event transport, D1 rotation, and a Node ingest client",
   "keywords": [
     "observability",
     "logging",

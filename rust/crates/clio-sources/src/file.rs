@@ -1,6 +1,6 @@
 //! Read-only NDJSON file source (`clio query --file`, sources kind `ndjson_file`).
 //!
-//! Each line may be a Clio line (v1 record, `record-v2`, or a `clio_def`
+//! Each line may be a Clio line (v1 record, `record`, or a `clio_def`
 //! definition, so store files read correctly), an OTLP/JSON logs request (as
 //! written by the Collector file exporter), or any JSON object whose time,
 //! level, message, service, and code fields are found through a [`FieldMap`]
@@ -235,7 +235,7 @@ impl NdjsonFileSource {
         Ok((out.split_off(keep_from), truncated, incomplete))
     }
 
-    /// Records of one line: Clio lines (v1, `record-v2`, definitions) through
+    /// Records of one line: Clio lines (v1, `record`, definitions) through
     /// the file's decoder, an OTLP/JSON logs request, or a foreign JSON object
     /// through the field map. `None` marks a bad line; definitions yield none.
     fn parse_line(

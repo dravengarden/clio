@@ -28,7 +28,7 @@ def redact_str(text: str) -> str:
 
 
 def sanitize_event(event: dict[str, Any], max_body_chars: int = 4096) -> dict[str, Any]:
-    """A copy of an event-v1 with secrets redacted and title/body truncated."""
+    """A copy of an event with secrets redacted and title/body truncated."""
     out = dict(event)
     title = redact_str(str(event.get("title", "")))
     body = redact_str(str(event.get("body", "")))

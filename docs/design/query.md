@@ -1,7 +1,7 @@
 # Clio v2 query, aggregation, and ingest
 
 Status: **Draft, revision 7** (aligned with the file-based storage,
-revision 10). Part of the [v2 design](v2-overview.md).
+revision 10). Part of the [v2 design](overview.md).
 
 ## 1. Filters
 

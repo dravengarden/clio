@@ -1,7 +1,7 @@
 # clio-otlp
 
 Decodes OTLP/JSON log export requests into
-[Clio](https://github.com/dravengarden/clio) `record-v2` records and resource
+[Clio](https://github.com/dravengarden/clio) `record` records and resource
 definitions. Pure Rust, no I/O.
 
 ```toml

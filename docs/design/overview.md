@@ -16,10 +16,10 @@ history and were deliberately abandoned.
 
 | Document | Scope |
 |---|---|
-| [`v2-storage.md`](v2-storage.md) | Plain files modelled on journald and VictoriaMetrics: append-only active NDJSON, immutable zstd segments with indexes, single writer, ingest pipe, v1 compatibility |
-| [`v2-data-model.md`](v2-data-model.md) | OTel-native records, values, definitions, idempotent metrics, span summaries, event projection, v1 mapping |
-| [`v2-query.md`](v2-query.md) | Filters, performance, aggregation, outcomes, OTLP logs ingest, benchmark gates |
-| [`v2-release.md`](v2-release.md) | SDK packages, repository standard, website, release pipeline (heimdall scheme) |
+| [`storage.md`](storage.md) | Plain files modelled on journald and VictoriaMetrics: append-only active NDJSON, immutable zstd segments with indexes, single writer, ingest pipe, v1 compatibility |
+| [`data-model.md`](data-model.md) | OTel-native records, values, definitions, idempotent metrics, span summaries, event projection, v1 mapping |
+| [`query.md`](query.md) | Filters, performance, aggregation, outcomes, OTLP logs ingest, benchmark gates |
+| [`release.md`](release.md) | SDK packages, repository standard, website, release pipeline (heimdall scheme) |
 
 ## Goals of v2.0
 

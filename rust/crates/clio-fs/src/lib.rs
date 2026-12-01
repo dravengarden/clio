@@ -5,7 +5,7 @@
 //! startup removes incomplete work, damaged segments are skipped and reported.
 //! One owner process (holding `owner.lock`) writes a directory; readers take no
 //! locks. v1 directories (`active.jsonl`, `seg-<min>-<max>-<seq>`) stay readable.
-//! See `docs/design/v2-storage.md`.
+//! See `docs/design/storage.md`.
 
 mod layout;
 mod metrics;

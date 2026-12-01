@@ -1,7 +1,7 @@
 # Clio v2 storage
 
 Status: **Draft, revision 11** (plain files, modelled on journald and
-VictoriaMetrics; review round 1 applied; phase 1 implemented). Part of the [v2 design](v2-overview.md).
+VictoriaMetrics; review round 1 applied; phase 1 implemented). Part of the [v2 design](overview.md).
 
 ## 0. Principle and prior art
 

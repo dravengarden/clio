@@ -605,7 +605,7 @@ fn main() -> Result<()> {
                 return Ok(());
             }
             let event: Event =
-                serde_json::from_str(&read_input(file.as_ref())?).context("parse event-v1 JSON")?;
+                serde_json::from_str(&read_input(file.as_ref())?).context("parse event JSON")?;
             event.validate()?;
             if let Some(d) = dir {
                 let mut store = LogFsStore::open(&d, None)?;

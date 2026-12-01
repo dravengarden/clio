@@ -1,7 +1,7 @@
 # clio-sdk
 
 Zero-dependency Python SDK for [Clio](https://dravengarden.github.io/clio/):
-`record-v2` and `event-v1` contracts and validators, secret redaction,
+`record` and `event` contracts and validators, secret redaction,
 episode storm budgets, HTTP and Unix-socket event transports, and a
 best-effort ingest client that feeds records to `clio ingest`.
 

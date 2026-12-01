@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/dravengarden/clio/contracts/evidence-ref-v1.json",
-  "title": "Clio Evidence Reference v1",
+  "$id": "https://github.com/dravengarden/clio/contracts/evidence-ref.json",
+  "title": "Clio Evidence Reference",
   "description": "Backend-neutral pointer to full on-machine diagnostic evidence with multi-source fallback hints.",
   "type": "object",
   "required": ["machine", "window_ms"],

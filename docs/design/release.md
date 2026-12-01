@@ -1,7 +1,7 @@
 # Clio v2 SDKs, packaging, repository standard, and release
 
 Status: **Draft, revision 10** (simplified: the heimdall release scheme plus
-a few Clio-specific checks). Part of the [v2 design](v2-overview.md).
+a few Clio-specific checks). Part of the [v2 design](overview.md).
 
 ## 1. Packages
 
@@ -24,8 +24,8 @@ One lockstep version for every package.
 
 ## 2. SDK surface
 
-- Types and validators for `record-v2`, `metric-v1`, `span-summary-v1`,
-  `event-v1`, `verdict-v1`, `evidence-ref-v1`; the value codec of data model
+- Types and validators for `record`, `metric`, `span summary`,
+  `event`, `verdict`, `evidence-ref`; the value codec of data model
   §3.
 - Redaction and `sanitize_event`: values under secret-looking keys
   (`token|secret|password|passwd|api_?key|authorization`) are replaced at any
@@ -101,6 +101,6 @@ owner as several HTML-rendered options before adoption.
 
 ## 6. Capability matrix (0.2.0)
 
-record-v2, metric-v1 (computed delta sum/gauge/exp_histogram, idempotent),
-span-summary-v1, trace levels `off`/`summary`, OTLP logs ingest, best-effort
+record, metric (computed delta sum/gauge/exp_histogram, idempotent),
+span summary, trace levels `off`/`summary`, OTLP logs ingest, best-effort
 ingest and SDK meters; Linux and macOS (Apple silicon) for the CLI.

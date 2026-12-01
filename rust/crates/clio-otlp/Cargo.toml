@@ -10,7 +10,7 @@ authors.workspace = true
 readme = "../../../packaging/cargo/clio-otlp.md"
 keywords = ["opentelemetry", "otlp", "logging", "observability", "telemetry"]
 categories = ["development-tools::debugging", "parser-implementations"]
-description = "OTLP/JSON logs decoding into Clio record-v2 records and resource definitions"
+description = "OTLP/JSON logs decoding into Clio record records and resource definitions"
 
 [dependencies]
 clio-core.workspace = true

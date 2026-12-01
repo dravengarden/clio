@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/dravengarden/clio/contracts/sources-v1.json",
-  "title": "Clio Multi-Source Query Config v1",
+  "$id": "https://github.com/dravengarden/clio/contracts/sources.json",
+  "title": "Clio Multi-Source Query Config",
   "description": "Declarative multi-backend source list so agents never depend on a single observability component.",
   "type": "object",
   "required": ["version", "sources"],

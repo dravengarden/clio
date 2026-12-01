@@ -1,7 +1,7 @@
 # Clio v2 data model
 
 Status: **Draft, revision 7** (aligned with the file-based storage,
-revision 10). Part of the [v2 design](v2-overview.md).
+revision 10). Part of the [v2 design](overview.md).
 
 ## 1. Upstream baseline
 
@@ -44,7 +44,7 @@ A kvlist that itself contains the key `@t` is written as
 `serde_json`, Go `UseNumber`, Python `int`); the TS SDK parses large
 integers as `bigint` and writes them without going through `number`.
 
-## 4. `record-v2`
+## 4. `record`
 
 ```json
 {"time_unix_nano":1796028773002000000,"received_unix_nano":1796028773002104000,"severity_number":17,"severity_text":"ERROR","body":"upstream timeout","attributes":{"http.request.method":"GET"},"trace_id":"5b8efff798038103d269b633813fc60c","span_id":"eee19b7ec3c1b174","res":2}
@@ -146,16 +146,16 @@ delta semantics; points carry `start_time_unix_nano = k·I` and
 
 - Logs keep `trace_id`/`span_id` always; evidence references may carry a
   trace hint `{"kind":"trace","query":"<trace id>"}`.
-- Trace levels: `off` (default) and `summary`. A `span-summary-v1` line
+- Trace levels: `off` (default) and `summary`. A `span summary` line
   (`"kind":"span_summary"`, trace and span ids, parent, name, kind, start,
   duration, status, `res`, ≤ 8 allowlisted attributes) is written by the Clio
   span helper into a traces stream. `sampled` and `full` are later work.
 - The writer records trace-level changes as `{"clio_policy":…}` lines in the
   traces stream, and query output lists those periods.
 
-## 8. `event-v1`
+## 8. `event`
 
-`event-v1`, `verdict-v1`, and `evidence-ref-v1` are unchanged. When
+`event`, `verdict`, and `evidence-ref` are unchanged. When
 `clio emit` also logs an event locally it is projected to an OTel Event:
 `created_at` → `time_unix_nano`; `source` → `service.name`; `machine` →
 `host.name`; severity → `severity_number` (1/5/9/13/17/21) plus the original
