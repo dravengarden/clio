@@ -2,12 +2,12 @@
 //! streams, one file per emitter and interval, replaced atomically so an
 //! interval can never be counted twice.
 
-use crate::{FsError, atomic_write_json, group_key, pruned_watermark, scan_lines};
+use crate::{FsError, atomic_write_json, fs_security, group_key, pruned_watermark, scan_lines};
 use clio_core::{DataPoint, ExpHistogram, Number, PointValue, QuerySpec, Severity};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
@@ -70,6 +70,12 @@ impl MetricJob {
         if !ok_id {
             return Err(FsError::InvalidJob(format!(
                 "emitter id `{}` must match [A-Za-z0-9._-]{{1,64}}",
+                self.emitter
+            )));
+        }
+        if self.emitter.starts_with("otlp-") {
+            return Err(FsError::InvalidJob(format!(
+                "emitter id `{}` uses the reserved `otlp-` daemon namespace",
                 self.emitter
             )));
         }
@@ -281,36 +287,38 @@ pub fn emit_metrics(
             )));
         }
     }
-    crate::store::create_private_dir(out)?;
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(out.join(LOCK_FILE))?;
+    fs_security::ensure_private_dir(out)?;
+    let lock = fs_security::open_private_file_rw(&out.join(LOCK_FILE), true)?;
     match lock.try_lock() {
         Ok(()) => {}
         Err(fs::TryLockError::WouldBlock) => return Err(FsError::StreamBusy),
         Err(fs::TryLockError::Error(err)) => return Err(err.into()),
     }
+    let metrics_root = out.join("metrics");
+    fs_security::ensure_private_dir(&metrics_root)?;
     let dir = emitter_dir(out, &job.emitter);
-    crate::store::create_private_dir(&dir)?;
+    fs_security::ensure_private_dir(&dir)?;
+    let _emitter_lock = lock_metrics_emitter(&dir)?;
     let job_hash = fnv64(&format!("{}\n{}", job.hash(), canonical.join("\n")));
     let job_path = dir.join(JOB_FILE);
-    match fs::read(&job_path) {
-        Ok(bytes) => {
+    let record = JobRecord {
+        emitter: job.emitter.clone(),
+        job_hash: job_hash.clone(),
+        interval_ms: job.interval_ms,
+    };
+    let encoded = serde_json::to_vec_pretty(&record)?;
+    match fs_security::write_new_private_excl(&job_path, &encoded) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let bytes = fs::read(&job_path)?;
             let stored: JobRecord = serde_json::from_slice(&bytes)?;
-            if stored.job_hash != job_hash {
+            if stored.emitter != job.emitter
+                || stored.job_hash != job_hash
+                || stored.interval_ms != job.interval_ms
+            {
                 return Err(FsError::JobChanged(job.emitter.clone()));
             }
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => atomic_write_json(
-            &job_path,
-            &JobRecord {
-                emitter: job.emitter.clone(),
-                job_hash: job_hash.clone(),
-                interval_ms: job.interval_ms,
-            },
-        )?,
         Err(err) => return Err(err.into()),
     }
 
@@ -522,6 +530,7 @@ fn build_points(job: &MetricJob, k: u64, groups: BTreeMap<Key, Series>) -> Vec<D
         let point = |name: &str, value: PointValue| DataPoint {
             name: format!("{}.{name}", job.name_prefix),
             attributes: attributes.clone(),
+            stream_meta: Map::new(),
             start_time_unix_nano: start,
             time_unix_nano: end,
             value,
@@ -565,6 +574,8 @@ pub struct SeriesSummary {
     pub emitter: Option<String>,
     pub name: String,
     pub attributes: Map<String, Value>,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub stream_meta: Map<String, Value>,
     pub kind: &'static str,
     /// Sum total (an integer when every point was), or the last gauge value.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -591,24 +602,30 @@ pub struct HistogramSummary {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MetricsReport {
-    /// `complete` only when every interval of every emitter is complete.
+    /// `complete` only when every interval of every emitter is complete and all
+    /// series aggregated without precision loss, overflow, or unmerged histograms.
     pub coverage: &'static str,
     pub intervals_complete: usize,
     /// Intervals that are partial, stale, or missing.
     pub intervals_incomplete: Vec<IntervalState>,
+    /// Aggregation-level partial coverage reasons (e.g. unmerged histograms, float overflow).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasons: Vec<String>,
     pub series: Vec<SeriesSummary>,
 }
 
-/// (emitter unless combined, metric name, point kind, canonical attributes
-/// JSON, histogram zero threshold bits).
-type SeriesKey = (Option<String>, String, &'static str, String, u64);
+/// (emitter unless combined, metric name, point kind, canonical attributes JSON,
+/// canonical `stream_meta` JSON, histogram zero threshold bits).
+type SeriesKey = (Option<String>, String, &'static str, String, String, u64);
+type SeriesSlot = (Map<String, Value>, Map<String, Value>, Acc);
 
 /// Most intervals one read may cover per emitter.
 const MAX_READ_INTERVALS: u64 = 100_000;
 
 enum Acc {
-    /// Integer total (128-bit), double total, and whether any double was seen.
-    Sum(i128, f64, bool),
+    /// Integer total (128-bit), double total, whether any double was seen, and whether
+    /// overflow or precision loss occurred during aggregation.
+    Sum(i128, f64, bool, bool),
     /// Newest gauge value and its interval end.
     Gauge(Number, u64),
     Hist(ExpHistogram, u64),
@@ -630,42 +647,60 @@ fn kind_of(v: &PointValue) -> &'static str {
     }
 }
 
+/// Acquire an exclusive non-blocking `owner.lock` inside `emitter_dir`, coordinating
+/// ownership between CLI `clio metrics emit` and daemon OTLP ingestion.
+pub fn lock_metrics_emitter(emitter_dir: &Path) -> Result<File, FsError> {
+    fs_security::ensure_private_dir(emitter_dir)?;
+    let lock = fs_security::open_private_file_rw(&emitter_dir.join(LOCK_FILE), true)?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(fs::TryLockError::WouldBlock) => Err(FsError::StreamBusy),
+        Err(fs::TryLockError::Error(err)) => Err(err.into()),
+    }
+}
+
 /// Ensure `job.json` exists for an OTLP-ingested metric emitter directory so `read_metrics`
-/// recognizes and validates its interval files.
+/// recognizes and validates its interval files. Uses exclusive non-replacing file creation
+/// (`O_CREAT | O_EXCL | O_NOFOLLOW`) under the emitter's `owner.lock`.
 pub fn ensure_otlp_job_record(
     emitter_dir: &Path,
     emitter: &str,
     interval_ms: u64,
 ) -> Result<(), FsError> {
+    if !emitter.starts_with("otlp-") {
+        return Err(FsError::InvalidJob(format!(
+            "OTLP metric emitter `{emitter}` must start with `otlp-`"
+        )));
+    }
     if interval_ms < MIN_INTERVAL_MS {
         return Err(FsError::InvalidJob("interval must be at least 10s".into()));
     }
+    let _lock = lock_metrics_emitter(emitter_dir)?;
     let path = emitter_dir.join(JOB_FILE);
-    if path.exists() {
-        let existing: JobRecord = serde_json::from_slice(&fs::read(&path)?)?;
-        if existing.emitter == emitter
-            && existing.job_hash == OTLP_INGEST_JOB_HASH
-            && existing.interval_ms == interval_ms
-        {
-            return Ok(());
-        }
-        return Err(FsError::InvalidJob(format!(
-            "emitter `{emitter}` already has a conflicting job.json (job_hash={}, interval_ms={})",
-            existing.job_hash, existing.interval_ms
-        )));
-    }
     let record = JobRecord {
         emitter: emitter.to_owned(),
         job_hash: OTLP_INGEST_JOB_HASH.to_owned(),
         interval_ms,
     };
-    atomic_write_json(&path, &record)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    let encoded = serde_json::to_vec_pretty(&record)?;
+    match fs_security::write_new_private_excl(&path, &encoded) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let existing: JobRecord = serde_json::from_slice(&fs::read(&path)?)?;
+            if existing.emitter == emitter
+                && existing.job_hash == OTLP_INGEST_JOB_HASH
+                && existing.interval_ms == interval_ms
+            {
+                Ok(())
+            } else {
+                Err(FsError::InvalidJob(format!(
+                    "emitter `{emitter}` already has a conflicting job.json (job_hash={}, interval_ms={})",
+                    existing.job_hash, existing.interval_ms
+                )))
+            }
+        }
+        Err(err) => Err(err.into()),
     }
-    Ok(())
 }
 
 /// Return `true` only when `emitter_dir/job.json` exists and belongs to the daemon's
@@ -738,7 +773,7 @@ pub fn read_metrics(dir: &Path, q: &MetricsQuery) -> Result<MetricsReport, FsErr
     } else if emitters.is_empty() {
         incomplete.push(whole("*", IntervalStatus::Missing, "no emitters"));
     }
-    let mut acc: BTreeMap<SeriesKey, (Map<String, Value>, Acc)> = BTreeMap::new();
+    let mut acc: BTreeMap<SeriesKey, SeriesSlot> = BTreeMap::new();
     for emitter in emitters {
         let edir = root.join(&emitter);
         let job = File::open(edir.join(JOB_FILE))
@@ -802,23 +837,32 @@ pub fn read_metrics(dir: &Path, q: &MetricsQuery) -> Result<MetricsReport, FsErr
                     p.name.clone(),
                     kind_of(&p.value),
                     Value::Object(p.attributes.clone()).to_string(),
+                    Value::Object(p.stream_meta.clone()).to_string(),
                     threshold,
                 );
                 let slot = acc.entry(key).or_insert_with(|| {
                     let init = match &p.value {
-                        PointValue::Sum(_) => Acc::Sum(0, 0.0, false),
+                        PointValue::Sum(_) => Acc::Sum(0, 0.0, false, false),
                         PointValue::Gauge(n) => Acc::Gauge(*n, 0),
                         PointValue::ExpHistogram(_) => Acc::Hist(ExpHistogram::default(), 0),
                     };
-                    (p.attributes.clone(), init)
+                    (p.attributes.clone(), p.stream_meta.clone(), init)
                 });
-                match (&mut slot.1, p.value) {
-                    (Acc::Sum(ints, doubles, any_double), PointValue::Sum(n)) => {
+                match (&mut slot.2, p.value) {
+                    (Acc::Sum(ints, doubles, any_double, lossy), PointValue::Sum(n)) => {
                         if let Some(i) = n.as_int {
-                            *ints += i128::from(i);
+                            match ints.checked_add(i128::from(i)) {
+                                Some(next) => *ints = next,
+                                None => *lossy = true,
+                            }
                         }
                         if let Some(d) = n.as_double {
-                            *doubles += d;
+                            let next = *doubles + d;
+                            if !d.is_finite() || !next.is_finite() {
+                                *lossy = true;
+                            } else {
+                                *doubles = next;
+                            }
                             *any_double = true;
                         }
                     }
@@ -830,7 +874,7 @@ pub fn read_metrics(dir: &Path, q: &MetricsQuery) -> Result<MetricsReport, FsErr
                     }
                     (Acc::Hist(h, unmerged), PointValue::ExpHistogram(other)) => {
                         if !h.merge(&other) {
-                            *unmerged = unmerged.saturating_add(other.count);
+                            *unmerged = unmerged.saturating_add(other.count.max(1));
                         }
                     }
                     _ => {}
@@ -838,57 +882,78 @@ pub fn read_metrics(dir: &Path, q: &MetricsQuery) -> Result<MetricsReport, FsErr
             }
         }
     }
-    let series = acc
+    let mut reasons = Vec::new();
+    let series: Vec<SeriesSummary> = acc
         .into_iter()
-        .map(|((emitter, name, _, _, _), (attributes, a))| {
+        .map(|((emitter, name, _, _, _, _), (attributes, stream_meta, a))| {
             let (kind, value, histogram) = match a {
-                Acc::Sum(ints, doubles, any_double) => {
+                Acc::Sum(ints, doubles, any_double, mut lossy) => {
                     let total = if any_double {
-                        Value::from(ints as f64 + doubles)
+                        if ints.unsigned_abs() > (1_u128 << 53) {
+                            lossy = true;
+                        }
+                        let combined = ints as f64 + doubles;
+                        if combined.is_finite() {
+                            Value::from(combined)
+                        } else {
+                            lossy = true;
+                            Value::Null
+                        }
                     } else if let Ok(i) = i64::try_from(ints) {
                         Value::from(i)
                     } else {
                         // Beyond i64: a decimal string, never wrapped.
                         Value::from(ints.to_string())
                     };
+                    if lossy {
+                        reasons.push(format!(
+                            "metric `{name}` sum aggregation encountered overflow or mixed int/float precision loss"
+                        ));
+                    }
                     ("sum", Some(total), None)
                 }
                 Acc::Gauge(n, _) => ("gauge", Some(number_value(n)), None),
-                Acc::Hist(h, unmerged) => (
-                    "exp_histogram",
-                    None,
-                    (h.count > 0).then(|| HistogramSummary {
-                        count: h.count,
-                        sum: h.sum,
-                        min: h.min,
-                        max: h.max,
-                        p50: h.quantile(0.5).unwrap_or(0.0),
-                        p95: h.quantile(0.95).unwrap_or(0.0),
-                        p99: h.quantile(0.99).unwrap_or(0.0),
-                        relative_error: h.relative_error(),
-                        zero_threshold: h.zero_threshold,
-                        unmerged,
-                    }),
-                ),
+                Acc::Hist(h, unmerged) => {
+                    if unmerged > 0 {
+                        reasons.push(format!(
+                            "metric `{name}` left {unmerged} histogram observations unmerged across intervals"
+                        ));
+                    }
+                    (
+                        "exp_histogram",
+                        None,
+                        (h.count > 0).then(|| HistogramSummary {
+                            count: h.count,
+                            sum: h.sum,
+                            min: h.min,
+                            max: h.max,
+                            p50: h.quantile(0.5).unwrap_or(0.0),
+                            p95: h.quantile(0.95).unwrap_or(0.0),
+                            p99: h.quantile(0.99).unwrap_or(0.0),
+                            relative_error: h.relative_error(),
+                            zero_threshold: h.zero_threshold,
+                            unmerged,
+                        }),
+                    )
+                }
             };
             SeriesSummary {
                 emitter,
                 name,
                 attributes,
+                stream_meta,
                 kind,
                 value,
                 histogram,
             }
         })
         .collect();
+    let complete_cov = incomplete.is_empty() && reasons.is_empty();
     Ok(MetricsReport {
-        coverage: if incomplete.is_empty() {
-            "complete"
-        } else {
-            "partial"
-        },
+        coverage: if complete_cov { "complete" } else { "partial" },
         intervals_complete: complete,
         intervals_incomplete: incomplete,
+        reasons,
         series,
     })
 }

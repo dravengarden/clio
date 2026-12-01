@@ -234,6 +234,10 @@ components:
         dropped:
           type: integer
           minimum: 0
+        rejected:
+          type: integer
+          minimum: 0
+          description: Records or data points reported rejected in downstream OTLP partialSuccess responses.
         backlog:
           type: integer
           minimum: 0

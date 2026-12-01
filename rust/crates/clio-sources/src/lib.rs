@@ -642,11 +642,18 @@ impl SourceChain {
                     } else {
                         Coverage::Unverified
                     };
+                    if trunc {
+                        reasons.push(format!(
+                            "source `{}` hit its scan truncation cap",
+                            src.name()
+                        ));
+                    }
                     attempts.push(SourceAttempt {
                         name: src.name().to_owned(),
                         kind: src.kind().to_owned(),
                         status: SourceStatus::Ok,
                         records: recs.len(),
+                        truncated: trunc,
                         error: None,
                     });
                     // Fallback stops at the first source that has records.
@@ -669,6 +676,7 @@ impl SourceChain {
                         kind: src.kind().to_owned(),
                         status,
                         records: 0,
+                        truncated: false,
                         error: Some(err.to_string()),
                     });
                 }
@@ -686,7 +694,12 @@ impl SourceChain {
             // complete it is. When every answer is empty, "nothing found" is
             // only as certain as the weakest source that was asked.
             if let Some(pick) = answers.iter().position(|a| !a.0.is_empty()) {
-                answers.swap_remove(pick)
+                let any_truncated = answers.iter().any(|a| a.1);
+                let (recs, pick_trunc, mut pick_cov) = answers.swap_remove(pick);
+                if any_truncated && !pick_trunc {
+                    pick_cov = pick_cov.max(Coverage::Partial);
+                }
+                (recs, pick_trunc || any_truncated, pick_cov)
             } else {
                 let coverage = answers
                     .iter()

@@ -765,7 +765,7 @@ fn series_beyond_the_cap_go_to_the_overflow_series() {
     // The cap holds per interval file.
     let edir = out.join("metrics").join("cap");
     for entry in fs::read_dir(&edir).expect("dir").flatten() {
-        if entry.file_name() == "job.json" {
+        if entry.file_name() == "job.json" || entry.file_name() == "owner.lock" {
             continue;
         }
         let file: IntervalFile =
@@ -993,4 +993,106 @@ fn logger_rejects_invalid_input_and_counts_it() {
     );
     assert!(log.info("ok", &[]));
     assert_eq!(log.stats().dropped_invalid.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn cli_rejects_reserved_otlp_emitter_namespace() {
+    let tmp = TempDir::new("otlp-ns");
+    let logs = tmp.0.join("logs");
+    let out = tmp.0.join("out");
+    let _store = LogFsStore::open(&logs, None).expect("open");
+    let job = MetricJob::new("otlp-svc", 60_000);
+    let err = emit_metrics(&[logs], &out, &job, 120_000, None, None).unwrap_err();
+    assert!(matches!(err, FsError::InvalidJob(_)));
+}
+
+#[test]
+fn eviction_retires_duplicate_raw_generation_without_resurrection() {
+    let tmp = TempDir::new("dup-raw");
+    let dir = &tmp.0;
+    {
+        let mut store = LogFsStore::open(dir, None).expect("open");
+        store.write_legacy_row(&rec(0, 10_000)).expect("write");
+        store.maintain_report(10_000, true).expect("compress");
+    }
+    let listing = list_dir(dir).expect("list");
+    assert_eq!(listing.segments.len(), 1);
+    let seg_name = listing.segments[0]
+        .0
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    // Simulate a crash that left both `active-1.jsonl` and `seg-1.jsonl.zst`+`seg-1.idx.json`.
+    let raw_dup = dir.join(active_name(1));
+    fs::write(
+        &raw_dup,
+        "{\"ts_ms\":10000,\"level\":\"info\",\"service\":\"s\",\"msg\":\"a\"}\n",
+    )
+    .expect("write dup raw");
+    let freed = evict_oldest_segment_locked(dir, &seg_name).expect("evict");
+    assert!(freed > 0);
+    assert!(
+        !raw_dup.exists(),
+        "duplicate raw generation must be removed"
+    );
+    let (rows, _) = query_dir(dir, &QuerySpec::default()).expect("query");
+    assert!(rows.is_empty(), "evicted data must not be resurrected");
+    assert!(
+        pruned_watermark(dir).is_some(),
+        "pruned watermark must be recorded"
+    );
+}
+
+#[test]
+fn offline_metric_aggregation_marks_precision_loss_as_partial() {
+    let tmp = TempDir::new("partial-agg");
+    let out = &tmp.0;
+    let edir = out.join("metrics").join("otlp-svc");
+    ensure_otlp_job_record(&edir, "otlp-svc", 60_000).expect("job");
+    // Interval 1: large integer > 2^53. Interval 2: float 0.5 -> mixed int/float loses precision.
+    for (k, val) in [
+        (1_u64, clio_core::Number::int((1_i64 << 54) + 1)),
+        (2_u64, clio_core::Number::double(0.5)),
+    ] {
+        let f = IntervalFile {
+            schema: "clio-metric-interval".into(),
+            emitter: "otlp-svc".into(),
+            job_hash: OTLP_INGEST_JOB_HASH.into(),
+            interval_ms: 60_000,
+            k,
+            status: IntervalStatus::Complete,
+            stale_reason: None,
+            coverage: Coverage {
+                complete: true,
+                unreadable_files: 0,
+                retention_gap: false,
+                pruned_until_ms: None,
+            },
+            computed_unix_nano: (k + 1) * 60_000 * 1_000_000,
+            points: vec![clio_core::DataPoint {
+                name: "big.sum".into(),
+                attributes: serde_json::Map::new(),
+                stream_meta: serde_json::Map::new(),
+                start_time_unix_nano: k * 60_000 * 1_000_000,
+                time_unix_nano: (k + 1) * 60_000 * 1_000_000,
+                value: clio_core::PointValue::Sum(val),
+            }],
+        };
+        crate::atomic_write_json(&edir.join(format!("{k:020}.json")), &f).expect("write");
+    }
+    let report = read_metrics(
+        out,
+        &MetricsQuery {
+            emitter: Some("otlp-svc".into()),
+            names: Vec::new(),
+            from_ms: 60_000,
+            to_ms: 180_000,
+            combine_emitters: false,
+        },
+    )
+    .expect("read");
+    assert_eq!(report.coverage, "partial");
+    assert!(!report.reasons.is_empty());
 }

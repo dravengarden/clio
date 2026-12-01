@@ -446,6 +446,8 @@ pub struct SourceAttempt {
     pub kind: String,
     pub status: SourceStatus,
     pub records: usize,
+    #[serde(default)]
+    pub truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }

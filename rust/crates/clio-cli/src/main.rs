@@ -659,13 +659,31 @@ fn main() -> Result<()> {
                 }
                 wait_for_shutdown_signal().await;
                 eprintln!("clio serve shutting down...");
-                server.shutdown().await;
+                let server_report = server.shutdown().await;
+                if !server_report.drained_cleanly {
+                    eprintln!(
+                        "clio serve warning: shutdown deadline expired with {} active request(s) and {} active connection(s)",
+                        server_report.remaining_requests, server_report.remaining_connections
+                    );
+                }
+                let mut remote_clean = true;
                 if !pipeline.is_empty() {
                     let p = std::sync::Arc::clone(&pipeline);
-                    let _ = tokio::task::spawn_blocking(move || {
-                        p.shutdown(std::time::Duration::from_secs(5));
+                    let remote_report = tokio::task::spawn_blocking(move || {
+                        p.shutdown(std::time::Duration::from_secs(12))
                     })
-                    .await;
+                    .await
+                    .context("join remote pipeline shutdown")?;
+                    if !remote_report.drained_cleanly {
+                        remote_clean = false;
+                        eprintln!(
+                            "clio serve warning: remote shutdown abandoned {} queued/in-flight job(s)",
+                            remote_report.abandoned_jobs
+                        );
+                    }
+                }
+                if !server_report.drained_cleanly || !remote_clean {
+                    anyhow::bail!("clio serve shutdown did not drain cleanly before deadline");
                 }
                 Ok::<(), anyhow::Error>(())
             })?;

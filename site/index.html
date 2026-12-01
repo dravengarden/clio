@@ -82,11 +82,17 @@ cargo install clio-cli --locked
 npm install --global @dravengarden/clio
 uv tool install clio-logs
 
-<span class="c"># validate config, start local OTLP/HTTP receiver (127.0.0.1:4318), query offline</span>
-clio config check --file /etc/clio/clio.toml --json
-clio serve --config /etc/clio/clio.toml
-clio query --dir /var/lib/clio/logs/api --from 1h --level error
-clio trace &lt;trace_id&gt; --data-dir /var/lib/clio --json</code></pre>
+<span class="c"># terminal 1: create a minimal config, validate, and start the local OTLP/HTTP receiver</span>
+cat &lt;&lt;'EOF' &gt; /tmp/clio.toml
+[storage]
+data_dir = "/tmp/clio-data"
+EOF
+clio config check --file /tmp/clio.toml --json
+clio serve --config /tmp/clio.toml
+
+<span class="c"># terminal 2: query and correlate traces offline from the same data_dir</span>
+clio query --dir /tmp/clio-data/logs/api --from 1h --level error
+clio trace &lt;trace_id&gt; --data-dir /tmp/clio-data --json</code></pre>
             </div>
             <div class="code-card" role="tabpanel" id="panel-rust" aria-labelledby="tab-rust" hidden>
               <div class="code-card-head"><span>Rust · tracing + opentelemetry-otlp</span><button class="copy-button" type="button" data-copy="#code-rust">Copy</button></div>

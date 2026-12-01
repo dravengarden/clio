@@ -75,7 +75,7 @@ pub enum WriteOutcome {
 
 enum Msg {
     Line(Pending),
-    SyncBatch(Vec<Pending>, u64, SyncSender<Result<(), ()>>),
+    SyncBatch(Vec<Pending>, u64, SyncSender<(usize, u64)>),
     Flush(SyncSender<()>),
     Shutdown,
 }
@@ -576,25 +576,20 @@ impl AsyncLogWriter {
                     .enqueued
                     .fetch_add(pending_indices.len() as u64, Ordering::Relaxed);
                 self.wake_writer();
-                match ack_rx.recv() {
-                    Ok(Ok(())) => {
-                        for idx in pending_indices {
-                            outcomes[idx] = WriteOutcome::Accepted;
-                        }
-                        (outcomes, batch_line_bytes)
+                if let Ok((committed, written_bytes)) = ack_rx.recv() {
+                    let committed = committed.min(pending_indices.len());
+                    for &idx in &pending_indices[..committed] {
+                        outcomes[idx] = WriteOutcome::Accepted;
                     }
-                    Ok(Err(())) => {
-                        for idx in pending_indices {
-                            outcomes[idx] = WriteOutcome::WriteError;
-                        }
-                        (outcomes, 0)
+                    for &idx in &pending_indices[committed..] {
+                        outcomes[idx] = WriteOutcome::WriteError;
                     }
-                    Err(_) => {
-                        for idx in pending_indices {
-                            outcomes[idx] = WriteOutcome::Closed;
-                        }
-                        (outcomes, 0)
+                    (outcomes, written_bytes)
+                } else {
+                    for idx in pending_indices {
+                        outcomes[idx] = WriteOutcome::Closed;
                     }
+                    (outcomes, 0)
                 }
             }
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
@@ -729,11 +724,14 @@ fn writer_loop(
                 Ok(Msg::SyncBatch(batch, batch_bytes, ack)) => {
                     flush(&mut core, &mut buf, &mut buf_bytes);
                     let now_ms = now_epoch_ms();
-                    let res = core.append_records(&batch, now_ms);
-                    if res.is_err() {
+                    let total_batch = batch.len();
+                    let (committed, written_bytes, _res) =
+                        core.append_records_counted(&batch, now_ms);
+                    let failed = total_batch.saturating_sub(committed);
+                    if failed > 0 {
                         stats
                             .dropped_write_error
-                            .fetch_add(batch.len() as u64, Ordering::Relaxed);
+                            .fetch_add(failed as u64, Ordering::Relaxed);
                     }
                     stats.queued_bytes.fetch_sub(batch_bytes, Ordering::AcqRel);
                     drop(batch);
@@ -742,7 +740,7 @@ fn writer_loop(
                     {
                         let _ = bg_tx.send(n);
                     }
-                    let _ = ack.send(res.map_err(|_| ()));
+                    let _ = ack.send((committed, written_bytes));
                 }
                 Ok(Msg::Flush(ack)) => {
                     flush(&mut core, &mut buf, &mut buf_bytes);
@@ -760,15 +758,18 @@ fn writer_loop(
                             Msg::SyncBatch(batch, batch_bytes, ack) => {
                                 flush(&mut core, &mut buf, &mut buf_bytes);
                                 let now_ms = now_epoch_ms();
-                                let res = core.append_records(&batch, now_ms);
-                                if res.is_err() {
+                                let total_batch = batch.len();
+                                let (committed, written_bytes, _res) =
+                                    core.append_records_counted(&batch, now_ms);
+                                let failed = total_batch.saturating_sub(committed);
+                                if failed > 0 {
                                     stats
                                         .dropped_write_error
-                                        .fetch_add(batch.len() as u64, Ordering::Relaxed);
+                                        .fetch_add(failed as u64, Ordering::Relaxed);
                                 }
                                 stats.queued_bytes.fetch_sub(batch_bytes, Ordering::AcqRel);
                                 drop(batch);
-                                let _ = ack.send(res.map_err(|_| ()));
+                                let _ = ack.send((committed, written_bytes));
                             }
                             Msg::Flush(ack) => {
                                 flush(&mut core, &mut buf, &mut buf_bytes);

@@ -20,7 +20,8 @@ use clio_core::{
 };
 use clio_fs::now_epoch_ms;
 use clio_otlp::{
-    OtlpMetricPoint, decode_partial_success_protobuf, encode_logs_protobuf, encode_metrics_protobuf,
+    MetricStreamIdentity, OtlpMetricPoint, decode_partial_success_protobuf, encode_logs_protobuf,
+    encode_metrics_protobuf, estimate_metric_point_bytes,
 };
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -28,7 +29,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -37,6 +38,7 @@ use std::time::{Duration, Instant};
 const MAX_OTLP_BATCH_ITEMS: usize = 128;
 const MAX_SINK_QUEUED_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_COMMAND_STDERR_BYTES: usize = 4096;
+const MAX_COMMAND_DIAG_READ_BYTES: usize = 64 * 1024;
 const MAX_OTLP_RESPONSE_BYTES: usize = 16 * 1024;
 const MAX_RETRY_WAIT_MS: u64 = 30_000;
 
@@ -80,6 +82,10 @@ pub trait RemoteSink: Send + Sync {
     fn name(&self) -> &str;
     fn kind(&self) -> &'static str;
     fn send(&self, payload: &OutboundPayload) -> DeliveryOutcome;
+    fn send_with_cancel(&self, payload: &OutboundPayload, cancel: &AtomicBool) -> DeliveryOutcome {
+        let _ = cancel;
+        self.send(payload)
+    }
 }
 
 /// Standard OTLP/HTTP outbound sink (`application/x-protobuf`).
@@ -221,6 +227,11 @@ impl RemoteSink for CommandSink {
     }
 
     fn send(&self, payload: &OutboundPayload) -> DeliveryOutcome {
+        let never_cancel = AtomicBool::new(false);
+        self.send_with_cancel(payload, &never_cancel)
+    }
+
+    fn send_with_cancel(&self, payload: &OutboundPayload, cancel: &AtomicBool) -> DeliveryOutcome {
         let body = match payload {
             OutboundPayload::CommandJson { body }
             | OutboundPayload::Webhook { body, .. }
@@ -231,6 +242,11 @@ impl RemoteSink for CommandSink {
                 reason: "empty command argv".into(),
             };
         };
+        if cancel.load(Ordering::Acquire) {
+            return DeliveryOutcome::Permanent {
+                reason: "cancelled during shutdown".into(),
+            };
+        }
         let mut cmd = Command::new(program);
         cmd.args(args)
             .stdin(Stdio::piped())
@@ -252,44 +268,64 @@ impl RemoteSink for CommandSink {
         };
         let child_pid = child.id();
 
-        let (stdin_tx, stdin_rx) = mpsc::sync_channel::<()>(1);
-        if let Some(mut stdin) = child.stdin.take() {
-            std::thread::spawn(move || {
-                let _ = stdin.write_all(&body);
+        let (stdin_tx, stdin_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        let stdin_handle = if let Some(mut stdin) = child.stdin.take() {
+            Some(std::thread::spawn(move || {
+                let res = stdin
+                    .write_all(&body)
+                    .and_then(|()| stdin.flush())
+                    .map_err(|e| e.to_string());
                 drop(stdin);
-                let _ = stdin_tx.send(());
-            });
+                let _ = stdin_tx.send(res);
+            }))
         } else {
-            let _ = stdin_tx.send(());
-        }
+            let _ = stdin_tx.send(Err("stdin pipe unavailable".into()));
+            None
+        };
 
-        let (stderr_tx, stderr_rx) = mpsc::sync_channel::<Vec<u8>>(1);
-        if let Some(mut stderr) = child.stderr.take() {
-            std::thread::spawn(move || {
+        let (stderr_tx, stderr_rx) = mpsc::sync_channel::<(Vec<u8>, bool)>(1);
+        let stderr_handle = if let Some(mut stderr) = child.stderr.take() {
+            Some(std::thread::spawn(move || {
                 let mut captured = Vec::new();
+                let mut truncated = false;
                 let mut buf = [0u8; 1024];
                 while let Ok(n) = stderr.read(&mut buf) {
                     if n == 0 {
                         break;
                     }
-                    if captured.len() < MAX_COMMAND_STDERR_BYTES {
-                        let take = (MAX_COMMAND_STDERR_BYTES - captured.len()).min(n);
+                    if captured.len() < MAX_COMMAND_DIAG_READ_BYTES {
+                        let take = (MAX_COMMAND_DIAG_READ_BYTES - captured.len()).min(n);
                         captured.extend_from_slice(&buf[..take]);
+                        if take < n {
+                            truncated = true;
+                        }
+                    } else {
+                        truncated = true;
                     }
                 }
-                let _ = stderr_tx.send(captured);
-            });
+                let _ = stderr_tx.send((captured, truncated));
+            }))
         } else {
-            let _ = stderr_tx.send(Vec::new());
-        }
+            let _ = stderr_tx.send((Vec::new(), false));
+            None
+        };
 
         let deadline = Instant::now() + self.timeout;
+        let mut killed_group = false;
         let exit_status = loop {
+            if cancel.load(Ordering::Acquire) {
+                kill_process_group(child_pid);
+                killed_group = true;
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err("cancelled during shutdown".to_owned());
+            }
             match child.try_wait() {
                 Ok(Some(status)) => break Ok(status),
                 Ok(None) => {
                     if Instant::now() >= deadline {
                         kill_process_group(child_pid);
+                        killed_group = true;
                         let _ = child.kill();
                         let _ = child.wait();
                         break Err(format!(
@@ -301,6 +337,7 @@ impl RemoteSink for CommandSink {
                 }
                 Err(err) => {
                     kill_process_group(child_pid);
+                    killed_group = true;
                     let _ = child.kill();
                     let _ = child.wait();
                     break Err(format!("wait command `{program}`: {err}"));
@@ -308,16 +345,71 @@ impl RemoteSink for CommandSink {
             }
         };
 
-        let _ = stdin_rx.recv_timeout(Duration::from_millis(200));
-        let stderr_bytes = stderr_rx
-            .recv_timeout(Duration::from_millis(200))
+        let mut pipe_timed_out = false;
+        let mut stdin_res: Option<Result<(), String>> = None;
+        let mut stderr_res: Option<(Vec<u8>, bool)> = None;
+        while stdin_res.is_none() || stderr_res.is_none() {
+            if stdin_res.is_none()
+                && let Ok(r) = stdin_rx.try_recv()
+            {
+                stdin_res = Some(r);
+            }
+            if stderr_res.is_none()
+                && let Ok(r) = stderr_rx.try_recv()
+            {
+                stderr_res = Some(r);
+            }
+            if stdin_res.is_some() && stderr_res.is_some() {
+                break;
+            }
+            if Instant::now() >= deadline || cancel.load(Ordering::Acquire) {
+                pipe_timed_out = true;
+                if !killed_group {
+                    kill_process_group(child_pid);
+                    killed_group = true;
+                }
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        if !killed_group && pipe_timed_out {
+            kill_process_group(child_pid);
+        }
+        if let Some(h) = stdin_handle {
+            let _ = h.join();
+        }
+        if let Some(h) = stderr_handle {
+            let _ = h.join();
+        }
+        let stdin_outcome = stdin_res
+            .or_else(|| stdin_rx.try_recv().ok())
+            .unwrap_or_else(|| Err("stdin delivery did not complete".into()));
+        let (stderr_bytes, stderr_truncated) = stderr_res
+            .or_else(|| stderr_rx.try_recv().ok())
             .unwrap_or_default();
 
         match exit_status {
-            Ok(status) if status.success() => DeliveryOutcome::Delivered,
+            Ok(status) if status.success() => {
+                if let Err(err) = stdin_outcome {
+                    return DeliveryOutcome::Retryable {
+                        reason: format!("command `{program}` failed writing stdin: {err}"),
+                        retry_after_ms: None,
+                    };
+                }
+                if pipe_timed_out {
+                    return DeliveryOutcome::Retryable {
+                        reason: format!(
+                            "command `{program}` child process held stderr open past timeout"
+                        ),
+                        retry_after_ms: None,
+                    };
+                }
+                DeliveryOutcome::Delivered
+            }
             Ok(status) => {
                 let raw_err = String::from_utf8_lossy(&stderr_bytes);
-                let scrubbed = redact_diagnostic_text(raw_err.trim());
+                let scrubbed = redact_diagnostic_text(raw_err.trim(), stderr_truncated);
                 DeliveryOutcome::Retryable {
                     reason: if scrubbed.is_empty() {
                         format!("command exited {status}")
@@ -327,16 +419,22 @@ impl RemoteSink for CommandSink {
                     retry_after_ms: None,
                 }
             }
-            Err(reason) => DeliveryOutcome::Retryable {
-                reason,
-                retry_after_ms: None,
-            },
+            Err(reason) => {
+                if cancel.load(Ordering::Acquire) {
+                    DeliveryOutcome::Permanent { reason }
+                } else {
+                    DeliveryOutcome::Retryable {
+                        reason,
+                        retry_after_ms: None,
+                    }
+                }
+            }
         }
     }
 }
 
+#[cfg(unix)]
 fn kill_process_group(pid: u32) {
-    #[cfg(unix)]
     if let Ok(pgid) = i32::try_from(pid)
         && pgid > 0
     {
@@ -344,18 +442,130 @@ fn kill_process_group(pid: u32) {
             let _ = libc::kill(-pgid, libc::SIGKILL);
         }
     }
-    #[cfg(not(unix))]
-    let _ = pid;
 }
 
-fn redact_diagnostic_text(raw: &str) -> String {
+#[cfg(not(unix))]
+fn kill_process_group(_pid: u32) {}
+
+fn redact_diagnostic_text(raw: &str, was_truncated: bool) -> String {
     if raw.is_empty() {
         return String::new();
     }
-    if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
-        return redact_json_value(&val, None).to_string();
+    let trimmed = raw.trim();
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        return truncate_utf8(
+            &redact_json_value(&val, None).to_string(),
+            MAX_COMMAND_STDERR_BYTES,
+        );
     }
-    redact_str(raw)
+    if (trimmed.starts_with('{') || trimmed.starts_with('[')) && was_truncated {
+        return "[redacted truncated structured diagnostic]".into();
+    }
+
+    let mut out_lines = Vec::new();
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(t) {
+            out_lines.push(redact_json_value(&val, None).to_string());
+        } else if t.starts_with('{') || t.starts_with('[') || (was_truncated && t.contains("\":")) {
+            out_lines.push("[redacted incomplete structured diagnostic]".into());
+        } else {
+            out_lines.push(redact_structured_text_line(t));
+        }
+    }
+    let joined = out_lines.join(" | ");
+    truncate_utf8(&joined, MAX_COMMAND_STDERR_BYTES)
+}
+
+fn redact_structured_text_line(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let ch = line[i..].chars().next().unwrap_or(' ');
+        if ch == '"' || ch.is_ascii_alphabetic() || ch == '_' {
+            let start = i;
+            let quoted = ch == '"';
+            let key_start = if quoted { i + 1 } else { i };
+            let mut j = key_start;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if quoted {
+                    if b == b'"' {
+                        break;
+                    }
+                    j += 1;
+                } else if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.') {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            let key = &line[key_start..j];
+            let after_key = if quoted && j < bytes.len() && bytes[j] == b'"' {
+                j + 1
+            } else {
+                j
+            };
+            let mut k = after_key;
+            while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if !key.is_empty()
+                && is_sensitive_key(key)
+                && k < bytes.len()
+                && matches!(bytes[k], b':' | b'=')
+            {
+                let mut v_start = k + 1;
+                while v_start < bytes.len() && bytes[v_start].is_ascii_whitespace() {
+                    v_start += 1;
+                }
+                let mut v_end = v_start;
+                if v_end < bytes.len() && matches!(bytes[v_end], b'"' | b'\'') {
+                    let q = bytes[v_end];
+                    v_end += 1;
+                    while v_end < bytes.len() {
+                        if bytes[v_end] == b'\\' && v_end + 1 < bytes.len() {
+                            v_end += 2;
+                        } else if bytes[v_end] == q {
+                            v_end += 1;
+                            break;
+                        } else {
+                            v_end += 1;
+                        }
+                    }
+                } else {
+                    while v_end < bytes.len()
+                        && !bytes[v_end].is_ascii_whitespace()
+                        && !matches!(bytes[v_end], b',' | b';' | b'}' | b']')
+                    {
+                        v_end += 1;
+                    }
+                }
+                out.push_str(&line[start..v_start]);
+                out.push_str("[REDACTED]");
+                i = v_end;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    redact_str(&out)
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &s[..end])
 }
 
 fn map_otlp_response(result: Result<http::Response<ureq::Body>, ureq::Error>) -> DeliveryOutcome {
@@ -369,24 +579,50 @@ fn map_otlp_response(result: Result<http::Response<ureq::Body>, ureq::Error>) ->
                     .and_then(|v| v.to_str().ok())
                     .is_some_and(|ct| ct.to_ascii_lowercase().contains("application/json"));
                 let mut body = Vec::new();
-                let _ = resp
+                let read_res = resp
                     .into_body()
                     .into_reader()
-                    .take(MAX_OTLP_RESPONSE_BYTES as u64)
+                    .take((MAX_OTLP_RESPONSE_BYTES + 1) as u64)
                     .read_to_end(&mut body);
-                if let Some((rejected, msg)) = parse_otlp_partial_success(&body, is_json)
-                    && rejected > 0
-                {
+                if let Err(err) = read_res {
                     return DeliveryOutcome::Partial {
-                        rejected,
-                        reason: if msg.is_empty() {
-                            format!("downstream OTLP partialSuccess rejected {rejected} item(s)")
-                        } else {
-                            format!("downstream OTLP partialSuccess ({rejected} rejected): {msg}")
-                        },
+                        rejected: 0,
+                        reason: format!(
+                            "downstream OTLP 2xx acknowledgment read error (indeterminate): {err}"
+                        ),
                     };
                 }
-                DeliveryOutcome::Delivered
+                if body.len() > MAX_OTLP_RESPONSE_BYTES {
+                    return DeliveryOutcome::Partial {
+                        rejected: 0,
+                        reason: "downstream OTLP 2xx acknowledgment truncated beyond cap (indeterminate)".into(),
+                    };
+                }
+                match parse_otlp_partial_success(&body, is_json) {
+                    Ok(Some((rejected, msg))) => {
+                        let reason = if rejected > 0 {
+                            if msg.is_empty() {
+                                format!(
+                                    "downstream OTLP partialSuccess rejected {rejected} item(s)"
+                                )
+                            } else {
+                                format!(
+                                    "downstream OTLP partialSuccess ({rejected} rejected): {msg}"
+                                )
+                            }
+                        } else {
+                            format!("downstream OTLP partialSuccess warning: {msg}")
+                        };
+                        DeliveryOutcome::Partial { rejected, reason }
+                    }
+                    Ok(None) => DeliveryOutcome::Delivered,
+                    Err(err) => DeliveryOutcome::Partial {
+                        rejected: 0,
+                        reason: format!(
+                            "downstream OTLP 2xx acknowledgment unreadable (indeterminate): {err}"
+                        ),
+                    },
+                }
             } else {
                 map_non_2xx_response(code, resp.headers())
             }
@@ -398,39 +634,46 @@ fn map_otlp_response(result: Result<http::Response<ureq::Body>, ureq::Error>) ->
     }
 }
 
-fn parse_otlp_partial_success(body: &[u8], is_json: bool) -> Option<(u64, String)> {
+fn parse_otlp_partial_success(body: &[u8], is_json: bool) -> Result<Option<(u64, String)>, String> {
     if body.is_empty() {
-        return None;
+        return Ok(None);
     }
     if is_json {
-        let v: serde_json::Value = serde_json::from_slice(body).ok()?;
-        let ps = v
-            .get("partialSuccess")
-            .or_else(|| v.get("partial_success"))?;
-        let rej = ps
+        let v: serde_json::Value =
+            serde_json::from_slice(body).map_err(|e| format!("invalid JSON: {e}"))?;
+        let Some(ps) = v.get("partialSuccess").or_else(|| v.get("partial_success")) else {
+            return Ok(None);
+        };
+        if ps.is_null() {
+            return Ok(None);
+        }
+        let Some(ps_obj) = ps.as_object() else {
+            return Err("partialSuccess is not an object".into());
+        };
+        let rej = ps_obj
             .get("rejectedLogRecords")
-            .or_else(|| ps.get("rejected_log_records"))
-            .or_else(|| ps.get("rejectedDataPoints"))
-            .or_else(|| ps.get("rejected_data_points"))
-            .or_else(|| ps.get("rejectedSpans"))
-            .or_else(|| ps.get("rejected_spans"))
+            .or_else(|| ps_obj.get("rejected_log_records"))
+            .or_else(|| ps_obj.get("rejectedDataPoints"))
+            .or_else(|| ps_obj.get("rejected_data_points"))
+            .or_else(|| ps_obj.get("rejectedSpans"))
+            .or_else(|| ps_obj.get("rejected_spans"))
             .and_then(|n| {
                 n.as_u64()
                     .or_else(|| n.as_str().and_then(|s| s.parse::<u64>().ok()))
             })
             .unwrap_or(0);
-        let msg = ps
+        let msg = ps_obj
             .get("errorMessage")
-            .or_else(|| ps.get("error_message"))
+            .or_else(|| ps_obj.get("error_message"))
             .and_then(serde_json::Value::as_str)
             .unwrap_or("")
             .to_owned();
         if rej > 0 || !msg.is_empty() {
-            return Some((rej, msg));
+            return Ok(Some((rej, msg)));
         }
-        None
+        Ok(None)
     } else {
-        decode_partial_success_protobuf(body)
+        decode_partial_success_protobuf(body).map_err(|e| e.to_string())
     }
 }
 
@@ -468,41 +711,42 @@ fn map_non_2xx_response(code: u16, headers: &http::HeaderMap) -> DeliveryOutcome
     }
 }
 
-/// Parse HTTP `Retry-After` supporting both delta-seconds and IMF-fixdate (RFC 7231) (#38).
 fn parse_retry_after_ms(raw: &str, now_ms: u64) -> Option<u64> {
     let trimmed = raw.trim();
     if let Ok(secs) = trimmed.parse::<u64>() {
         return Some(secs.saturating_mul(1000));
     }
-    let target_secs = parse_imf_fixdate_unix_secs(trimmed)?;
+    let target_secs = parse_http_date_unix_secs(trimmed)?;
     let now_secs = now_ms / 1000;
     Some(target_secs.saturating_sub(now_secs).saturating_mul(1000))
 }
 
-fn parse_imf_fixdate_unix_secs(raw: &str) -> Option<u64> {
-    let (_, rest) = raw.split_once(',')?;
-    let parts: Vec<&str> = rest.split_whitespace().collect();
-    if parts.len() != 5 || !parts[4].eq_ignore_ascii_case("GMT") {
-        return None;
+fn parse_http_date_unix_secs(raw: &str) -> Option<u64> {
+    parse_imf_fixdate_unix_secs(raw)
+        .or_else(|| parse_rfc850_date_unix_secs(raw))
+        .or_else(|| parse_asctime_date_unix_secs(raw))
+}
+
+fn parse_month_abbr(m: &str) -> Option<u32> {
+    match m {
+        "Jan" => Some(1),
+        "Feb" => Some(2),
+        "Mar" => Some(3),
+        "Apr" => Some(4),
+        "May" => Some(5),
+        "Jun" => Some(6),
+        "Jul" => Some(7),
+        "Aug" => Some(8),
+        "Sep" => Some(9),
+        "Oct" => Some(10),
+        "Nov" => Some(11),
+        "Dec" => Some(12),
+        _ => None,
     }
-    let day: u32 = parts[0].parse().ok()?;
-    let month: u32 = match parts[1] {
-        "Jan" => 1,
-        "Feb" => 2,
-        "Mar" => 3,
-        "Apr" => 4,
-        "May" => 5,
-        "Jun" => 6,
-        "Jul" => 7,
-        "Aug" => 8,
-        "Sep" => 9,
-        "Oct" => 10,
-        "Nov" => 11,
-        "Dec" => 12,
-        _ => return None,
-    };
-    let year: i64 = parts[2].parse().ok()?;
-    let time_parts: Vec<&str> = parts[3].split(':').collect();
+}
+
+fn assemble_utc_secs(year: i64, month: u32, day: u32, hms: &str) -> Option<u64> {
+    let time_parts: Vec<&str> = hms.split(':').collect();
     if time_parts.len() != 3 {
         return None;
     }
@@ -516,10 +760,52 @@ fn parse_imf_fixdate_unix_secs(raw: &str) -> Option<u64> {
     if days < 0 {
         return None;
     }
-    let secs = (days as u64)
+    (days as u64)
         .checked_mul(86_400)?
-        .checked_add(hour * 3600 + min * 60 + sec)?;
-    Some(secs)
+        .checked_add(hour * 3600 + min * 60 + sec)
+}
+
+fn parse_imf_fixdate_unix_secs(raw: &str) -> Option<u64> {
+    let (_, rest) = raw.split_once(',')?;
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    if parts.len() != 5 || !parts[4].eq_ignore_ascii_case("GMT") {
+        return None;
+    }
+    let day: u32 = parts[0].parse().ok()?;
+    let month = parse_month_abbr(parts[1])?;
+    let year: i64 = parts[2].parse().ok()?;
+    assemble_utc_secs(year, month, day, parts[3])
+}
+
+fn parse_rfc850_date_unix_secs(raw: &str) -> Option<u64> {
+    let (_, rest) = raw.split_once(',')?;
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    if parts.len() != 3 || !parts[2].eq_ignore_ascii_case("GMT") {
+        return None;
+    }
+    let dmy: Vec<&str> = parts[0].split('-').collect();
+    if dmy.len() != 3 {
+        return None;
+    }
+    let day: u32 = dmy[0].parse().ok()?;
+    let month = parse_month_abbr(dmy[1])?;
+    let yy: i64 = dmy[2].parse().ok()?;
+    if !(0..=99).contains(&yy) {
+        return None;
+    }
+    let year = if yy >= 70 { 1900 + yy } else { 2000 + yy };
+    assemble_utc_secs(year, month, day, parts[1])
+}
+
+fn parse_asctime_date_unix_secs(raw: &str) -> Option<u64> {
+    let parts: Vec<&str> = raw.split_whitespace().collect();
+    if parts.len() != 5 {
+        return None;
+    }
+    let month = parse_month_abbr(parts[1])?;
+    let day: u32 = parts[2].parse().ok()?;
+    let year: i64 = parts[4].parse().ok()?;
+    assemble_utc_secs(year, month, day, parts[3])
 }
 
 fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
@@ -620,10 +906,25 @@ impl HourByteBudget {
     }
 }
 
+/// RAII charge holding a queued/in-flight item's byte footprint in `SinkMetrics::queued_bytes`
+/// through worker batch accumulation and delivery (#14).
+struct QueueBytePermit {
+    bytes: u64,
+    metrics: Arc<SinkMetrics>,
+}
+
+impl Drop for QueueBytePermit {
+    fn drop(&mut self) {
+        self.metrics
+            .queued_bytes
+            .fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
 struct RawLogJob {
     def: Arc<Definition>,
     record: Arc<LogRecord>,
-    est_bytes: u64,
+    permit: QueueBytePermit,
 }
 
 struct RawAlertJob {
@@ -631,12 +932,20 @@ struct RawAlertJob {
     stream_dir: Arc<PathBuf>,
     record: Arc<LogRecord>,
     severity: AlertSeverity,
-    est_bytes: u64,
+    permit: QueueBytePermit,
 }
 
 struct MetricJob {
     point: Arc<OtlpMetricPoint>,
-    est_bytes: u64,
+    permit: QueueBytePermit,
+}
+
+/// Outcome returned by [`RemotePipeline::shutdown`] reporting whether all queued jobs
+/// drained cleanly before the shutdown deadline (#29).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemoteShutdownReport {
+    pub drained_cleanly: bool,
+    pub abandoned_jobs: u64,
 }
 
 struct OtlpLogRoute {
@@ -666,6 +975,8 @@ pub struct RemotePipeline {
     otlp_metrics: Vec<OtlpMetricRoute>,
     webhooks: Vec<AlertRoute>,
     commands: Vec<AlertRoute>,
+    cancel: Arc<AtomicBool>,
+    abandoned_jobs: Arc<AtomicU64>,
 }
 
 impl RemotePipeline {
@@ -720,6 +1031,8 @@ impl RemotePipeline {
         otlp_tokens: &BTreeMap<String, String>,
         webhook_secrets: &BTreeMap<String, String>,
     ) -> Result<Self, String> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let abandoned_jobs = Arc::new(AtomicU64::new(0));
         let mut otlp_logs = Vec::new();
         let mut otlp_metrics = Vec::new();
         for oc in &cfg.remote.otlp {
@@ -751,6 +1064,8 @@ impl RemotePipeline {
                         max_bytes,
                         allow_attrs,
                         oc.queue_capacity,
+                        Arc::clone(&cancel),
+                        Arc::clone(&abandoned_jobs),
                     )?);
                 }
                 RemoteSignal::Metrics => {
@@ -762,6 +1077,8 @@ impl RemotePipeline {
                         max_bytes,
                         allow_attrs,
                         oc.queue_capacity,
+                        Arc::clone(&cancel),
+                        Arc::clone(&abandoned_jobs),
                     )?);
                 }
                 RemoteSignal::Traces => {
@@ -778,12 +1095,23 @@ impl RemotePipeline {
             let secret = webhook_secrets.get(&wc.name).cloned().ok_or_else(|| {
                 format!("missing preloaded signing secret for webhook `{}`", wc.name)
             })?;
-            webhooks.push(spawn_webhook_route(&cfg.machine, wc, secret)?);
+            webhooks.push(spawn_webhook_route(
+                &cfg.machine,
+                wc,
+                secret,
+                Arc::clone(&cancel),
+                Arc::clone(&abandoned_jobs),
+            )?);
         }
 
         let mut commands = Vec::new();
         for cc in &cfg.remote.command {
-            commands.push(spawn_command_route(&cfg.machine, cc)?);
+            commands.push(spawn_command_route(
+                &cfg.machine,
+                cc,
+                Arc::clone(&cancel),
+                Arc::clone(&abandoned_jobs),
+            )?);
         }
 
         Ok(Self {
@@ -791,6 +1119,8 @@ impl RemotePipeline {
             otlp_metrics,
             webhooks,
             commands,
+            cancel,
+            abandoned_jobs,
         })
     }
 
@@ -802,9 +1132,11 @@ impl RemotePipeline {
             && self.commands.is_empty()
     }
 
-    /// Close all sink queues and wait up to `timeout` for worker threads to flush pending
-    /// OTLP batches and alerts before process exit (#32).
-    pub fn shutdown(&self, timeout: Duration) {
+    /// Close all sink queues and wait up to `timeout` for worker threads to drain pending
+    /// OTLP batches and alerts. If the deadline expires, signals cancellation so retries and
+    /// command children terminate promptly and accounts all undelivered jobs (#29).
+    #[must_use]
+    pub fn shutdown(&self, timeout: Duration) -> RemoteShutdownReport {
         let mut handles = Vec::new();
         for r in &self.otlp_logs {
             let _ = r.tx.lock().map(|mut g| g.take());
@@ -840,13 +1172,55 @@ impl RemotePipeline {
         }
 
         let deadline = Instant::now() + timeout;
+        let mut remaining = Vec::new();
         for h in handles {
             while !h.is_finished() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(20));
             }
             if h.is_finished() {
                 let _ = h.join();
+            } else {
+                remaining.push(h);
             }
+        }
+
+        let mut unjoined = 0_usize;
+        if !remaining.is_empty() {
+            self.cancel.store(true, Ordering::Release);
+            let cancel_deadline = Instant::now() + Duration::from_secs(2);
+            for h in remaining {
+                while !h.is_finished() && Instant::now() < cancel_deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                if h.is_finished() {
+                    let _ = h.join();
+                } else {
+                    unjoined += 1;
+                }
+            }
+        }
+
+        let mut remaining_backlog = 0_u64;
+        for r in &self.otlp_logs {
+            remaining_backlog += r.metrics.backlog.load(Ordering::Relaxed);
+        }
+        for r in &self.otlp_metrics {
+            remaining_backlog += r.metrics.backlog.load(Ordering::Relaxed);
+        }
+        for r in &self.webhooks {
+            remaining_backlog += r.metrics.backlog.load(Ordering::Relaxed);
+        }
+        for r in &self.commands {
+            remaining_backlog += r.metrics.backlog.load(Ordering::Relaxed);
+        }
+
+        let abandoned = self
+            .abandoned_jobs
+            .load(Ordering::Acquire)
+            .saturating_add(remaining_backlog);
+        RemoteShutdownReport {
+            drained_cleanly: abandoned == 0 && unjoined == 0,
+            abandoned_jobs: abandoned,
         }
     }
 }
@@ -868,10 +1242,10 @@ impl IngestObserver for RemotePipeline {
             if sev < route.min_severity {
                 continue;
             }
-            enqueue_bounded(&route.tx, &route.metrics, est_bytes, || RawLogJob {
+            enqueue_bounded(&route.tx, &route.metrics, est_bytes, |permit| RawLogJob {
                 def: Arc::clone(def),
                 record: Arc::clone(record),
-                est_bytes,
+                permit,
             });
         }
 
@@ -888,12 +1262,14 @@ impl IngestObserver for RemotePipeline {
             if sev < route.min_severity {
                 continue;
             }
-            enqueue_bounded(&route.tx, &route.metrics, alert_bytes, || RawAlertJob {
-                service: Arc::clone(&service_arc),
-                stream_dir: Arc::clone(&dir_arc),
-                record: Arc::clone(record),
-                severity: sev,
-                est_bytes: alert_bytes,
+            enqueue_bounded(&route.tx, &route.metrics, alert_bytes, |permit| {
+                RawAlertJob {
+                    service: Arc::clone(&service_arc),
+                    stream_dir: Arc::clone(&dir_arc),
+                    record: Arc::clone(record),
+                    severity: sev,
+                    permit,
+                }
             });
         }
 
@@ -901,25 +1277,27 @@ impl IngestObserver for RemotePipeline {
             if sev < route.min_severity {
                 continue;
             }
-            enqueue_bounded(&route.tx, &route.metrics, alert_bytes, || RawAlertJob {
-                service: Arc::clone(&service_arc),
-                stream_dir: Arc::clone(&dir_arc),
-                record: Arc::clone(record),
-                severity: sev,
-                est_bytes: alert_bytes,
+            enqueue_bounded(&route.tx, &route.metrics, alert_bytes, |permit| {
+                RawAlertJob {
+                    service: Arc::clone(&service_arc),
+                    stream_dir: Arc::clone(&dir_arc),
+                    record: Arc::clone(record),
+                    severity: sev,
+                    permit,
+                }
             });
         }
     }
 
     fn on_metric(&self, point: &Arc<OtlpMetricPoint>) {
-        let est_bytes = 128 + point.name.len() as u64 + (point.attributes.len() as u64) * 48;
+        let est_bytes = estimate_metric_point_bytes(point) as u64;
         for route in &self.otlp_metrics {
             if !route.allow_metrics.contains(point.name.as_ref()) {
                 continue;
             }
-            enqueue_bounded(&route.tx, &route.metrics, est_bytes, || MetricJob {
+            enqueue_bounded(&route.tx, &route.metrics, est_bytes, |permit| MetricJob {
                 point: Arc::clone(point),
-                est_bytes,
+                permit,
             });
         }
     }
@@ -959,9 +1337,9 @@ fn estimate_log_job_bytes(def: &Definition, rec: &LogRecord) -> u64 {
 
 fn enqueue_bounded<T>(
     tx_slot: &Mutex<Option<SyncSender<T>>>,
-    metrics: &SinkMetrics,
+    metrics: &Arc<SinkMetrics>,
     est_bytes: u64,
-    build_job: impl FnOnce() -> T,
+    build_job: impl FnOnce(QueueBytePermit) -> T,
 ) {
     let prev = metrics.queued_bytes.fetch_add(est_bytes, Ordering::AcqRel);
     if prev.saturating_add(est_bytes) > MAX_SINK_QUEUED_BYTES {
@@ -969,25 +1347,30 @@ fn enqueue_bounded<T>(
         metrics.dropped.fetch_add(1, Ordering::Relaxed);
         return;
     }
+    let permit = QueueBytePermit {
+        bytes: est_bytes,
+        metrics: Arc::clone(metrics),
+    };
     let guard = tx_slot
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(tx) = guard.as_ref() else {
-        metrics.queued_bytes.fetch_sub(est_bytes, Ordering::AcqRel);
+        drop(permit);
         metrics.dropped.fetch_add(1, Ordering::Relaxed);
         return;
     };
     metrics.backlog.fetch_add(1, Ordering::Relaxed);
-    match tx.try_send(build_job()) {
+    match tx.try_send(build_job(permit)) {
         Ok(()) => {}
-        Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
+        Err(TrySendError::Full(job) | TrySendError::Disconnected(job)) => {
+            drop(job);
             metrics.backlog.fetch_sub(1, Ordering::Relaxed);
-            metrics.queued_bytes.fetch_sub(est_bytes, Ordering::AcqRel);
             metrics.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_otlp_log_route(
     sink: Arc<dyn RemoteSink>,
     min_severity: AlertSeverity,
@@ -996,6 +1379,8 @@ fn spawn_otlp_log_route(
     max_bytes_per_hour: u64,
     allow_attributes: HashSet<String>,
     queue_capacity: usize,
+    cancel: Arc<AtomicBool>,
+    abandoned_jobs: Arc<AtomicU64>,
 ) -> Result<OtlpLogRoute, String> {
     let metrics = Arc::new(SinkMetrics::new(sink.name().to_owned(), sink.kind()));
     let (tx, rx) = mpsc::sync_channel::<RawLogJob>(queue_capacity.max(1));
@@ -1005,22 +1390,34 @@ fn spawn_otlp_log_route(
         .spawn(move || {
             let mut budget = HourByteBudget::new(max_bytes_per_hour);
             let mut batch: Vec<(Arc<Definition>, LogRecord)> = Vec::new();
+            let mut permits: Vec<QueueBytePermit> = Vec::new();
             let mut deadline: Option<Instant> = None;
 
             loop {
+                if cancel.load(Ordering::Acquire) {
+                    let dropped = batch.len() as u64 + drain_abandoned(&rx, &worker_metrics);
+                    if dropped > 0 {
+                        worker_metrics
+                            .dropped
+                            .fetch_add(batch.len() as u64, Ordering::Relaxed);
+                        abandoned_jobs.fetch_add(dropped, Ordering::AcqRel);
+                    }
+                    batch.clear();
+                    permits.clear();
+                    break;
+                }
                 let recv_res = if let Some(dl) = deadline {
-                    let wait = dl.saturating_duration_since(Instant::now());
+                    let wait = dl
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(100));
                     rx.recv_timeout(wait)
                 } else {
-                    rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+                    rx.recv_timeout(Duration::from_millis(100))
                 };
 
                 match recv_res {
                     Ok(job) => {
                         worker_metrics.backlog.fetch_sub(1, Ordering::Relaxed);
-                        worker_metrics
-                            .queued_bytes
-                            .fetch_sub(job.est_bytes, Ordering::AcqRel);
                         let (def, rec) = sanitize_otlp_log(
                             (*job.def).clone(),
                             (*job.record).clone(),
@@ -1030,37 +1427,51 @@ fn spawn_otlp_log_route(
                             deadline = Some(Instant::now() + flush_interval);
                         }
                         batch.push((Arc::new(def), rec));
+                        permits.push(job.permit);
                         if batch.len() >= MAX_OTLP_BATCH_ITEMS {
                             flush_otlp_logs_batch(
                                 sink.as_ref(),
                                 &mut batch,
+                                &mut permits,
                                 gzip,
                                 &mut budget,
                                 &worker_metrics,
+                                &cancel,
+                                &abandoned_jobs,
                             );
                             deadline = None;
                         }
                     }
                     Err(RecvTimeoutError::Timeout) => {
-                        if !batch.is_empty() {
-                            flush_otlp_logs_batch(
-                                sink.as_ref(),
-                                &mut batch,
-                                gzip,
-                                &mut budget,
-                                &worker_metrics,
-                            );
+                        if let Some(dl) = deadline
+                            && Instant::now() >= dl
+                        {
+                            if !batch.is_empty() {
+                                flush_otlp_logs_batch(
+                                    sink.as_ref(),
+                                    &mut batch,
+                                    &mut permits,
+                                    gzip,
+                                    &mut budget,
+                                    &worker_metrics,
+                                    &cancel,
+                                    &abandoned_jobs,
+                                );
+                            }
+                            deadline = None;
                         }
-                        deadline = None;
                     }
                     Err(RecvTimeoutError::Disconnected) => {
                         if !batch.is_empty() {
                             flush_otlp_logs_batch(
                                 sink.as_ref(),
                                 &mut batch,
+                                &mut permits,
                                 gzip,
                                 &mut budget,
                                 &worker_metrics,
+                                &cancel,
+                                &abandoned_jobs,
                             );
                         }
                         break;
@@ -1078,24 +1489,39 @@ fn spawn_otlp_log_route(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn flush_otlp_logs_batch(
     sink: &dyn RemoteSink,
     batch: &mut Vec<(Arc<Definition>, LogRecord)>,
+    permits: &mut Vec<QueueBytePermit>,
     gzip: bool,
     budget: &mut HourByteBudget,
     metrics: &SinkMetrics,
+    cancel: &AtomicBool,
+    abandoned_jobs: &AtomicU64,
 ) {
+    let item_count = batch.len() as u64;
     let raw = encode_logs_protobuf(batch);
-    batch.clear();
     let body = if gzip { gzip_bytes(&raw) } else { raw };
     let payload = OutboundPayload::OtlpBytes {
         content_type: "application/x-protobuf",
         gzip,
         body,
     };
-    deliver_otlp_with_budget(sink, &payload, budget, metrics);
+    deliver_otlp_with_budget(
+        sink,
+        &payload,
+        item_count,
+        budget,
+        metrics,
+        cancel,
+        abandoned_jobs,
+    );
+    batch.clear();
+    permits.clear();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_otlp_metric_route(
     sink: Arc<dyn RemoteSink>,
     allow_metrics: HashSet<String>,
@@ -1104,6 +1530,8 @@ fn spawn_otlp_metric_route(
     max_bytes_per_hour: u64,
     allow_attributes: HashSet<String>,
     queue_capacity: usize,
+    cancel: Arc<AtomicBool>,
+    abandoned_jobs: Arc<AtomicU64>,
 ) -> Result<OtlpMetricRoute, String> {
     let metrics = Arc::new(SinkMetrics::new(sink.name().to_owned(), sink.kind()));
     let (tx, rx) = mpsc::sync_channel::<MetricJob>(queue_capacity.max(1));
@@ -1113,59 +1541,85 @@ fn spawn_otlp_metric_route(
         .spawn(move || {
             let mut budget = HourByteBudget::new(max_bytes_per_hour);
             let mut batch: Vec<OtlpMetricPoint> = Vec::new();
+            let mut permits: Vec<QueueBytePermit> = Vec::new();
             let mut deadline: Option<Instant> = None;
 
             loop {
+                if cancel.load(Ordering::Acquire) {
+                    let dropped = batch.len() as u64 + drain_abandoned(&rx, &worker_metrics);
+                    if dropped > 0 {
+                        worker_metrics
+                            .dropped
+                            .fetch_add(batch.len() as u64, Ordering::Relaxed);
+                        abandoned_jobs.fetch_add(dropped, Ordering::AcqRel);
+                    }
+                    batch.clear();
+                    permits.clear();
+                    break;
+                }
                 let recv_res = if let Some(dl) = deadline {
-                    let wait = dl.saturating_duration_since(Instant::now());
+                    let wait = dl
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(100));
                     rx.recv_timeout(wait)
                 } else {
-                    rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+                    rx.recv_timeout(Duration::from_millis(100))
                 };
 
                 match recv_res {
                     Ok(job) => {
                         worker_metrics.backlog.fetch_sub(1, Ordering::Relaxed);
-                        worker_metrics
-                            .queued_bytes
-                            .fetch_sub(job.est_bytes, Ordering::AcqRel);
                         let sanitized =
                             sanitize_otlp_metric((*job.point).clone(), &allow_attributes);
                         if batch.is_empty() {
                             deadline = Some(Instant::now() + flush_interval);
                         }
                         batch.push(sanitized);
+                        permits.push(job.permit);
                         if batch.len() >= MAX_OTLP_BATCH_ITEMS {
                             flush_otlp_metrics_batch(
                                 sink.as_ref(),
                                 &mut batch,
+                                &mut permits,
                                 gzip,
                                 &mut budget,
                                 &worker_metrics,
+                                &cancel,
+                                &abandoned_jobs,
                             );
                             deadline = None;
                         }
                     }
                     Err(RecvTimeoutError::Timeout) => {
-                        if !batch.is_empty() {
-                            flush_otlp_metrics_batch(
-                                sink.as_ref(),
-                                &mut batch,
-                                gzip,
-                                &mut budget,
-                                &worker_metrics,
-                            );
+                        if let Some(dl) = deadline
+                            && Instant::now() >= dl
+                        {
+                            if !batch.is_empty() {
+                                flush_otlp_metrics_batch(
+                                    sink.as_ref(),
+                                    &mut batch,
+                                    &mut permits,
+                                    gzip,
+                                    &mut budget,
+                                    &worker_metrics,
+                                    &cancel,
+                                    &abandoned_jobs,
+                                );
+                            }
+                            deadline = None;
                         }
-                        deadline = None;
                     }
                     Err(RecvTimeoutError::Disconnected) => {
                         if !batch.is_empty() {
                             flush_otlp_metrics_batch(
                                 sink.as_ref(),
                                 &mut batch,
+                                &mut permits,
                                 gzip,
                                 &mut budget,
                                 &worker_metrics,
+                                &cancel,
+                                &abandoned_jobs,
                             );
                         }
                         break;
@@ -1183,29 +1637,71 @@ fn spawn_otlp_metric_route(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn flush_otlp_metrics_batch(
     sink: &dyn RemoteSink,
     batch: &mut Vec<OtlpMetricPoint>,
+    permits: &mut Vec<QueueBytePermit>,
     gzip: bool,
     budget: &mut HourByteBudget,
     metrics: &SinkMetrics,
+    cancel: &AtomicBool,
+    abandoned_jobs: &AtomicU64,
 ) {
+    let item_count = batch.len() as u64;
     let raw = encode_metrics_protobuf(batch);
-    batch.clear();
     let body = if gzip { gzip_bytes(&raw) } else { raw };
     let payload = OutboundPayload::OtlpBytes {
         content_type: "application/x-protobuf",
         gzip,
         body,
     };
-    deliver_otlp_with_budget(sink, &payload, budget, metrics);
+    deliver_otlp_with_budget(
+        sink,
+        &payload,
+        item_count,
+        budget,
+        metrics,
+        cancel,
+        abandoned_jobs,
+    );
+    batch.clear();
+    permits.clear();
+}
+
+fn drain_abandoned<T>(rx: &mpsc::Receiver<T>, metrics: &SinkMetrics) -> u64 {
+    let mut n = 0_u64;
+    while let Ok(job) = rx.try_recv() {
+        drop(job);
+        metrics.backlog.fetch_sub(1, Ordering::Relaxed);
+        metrics.dropped.fetch_add(1, Ordering::Relaxed);
+        n += 1;
+    }
+    n
+}
+
+fn sleep_cancellable(ms: u64, cancel: &AtomicBool) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(ms);
+    while Instant::now() < deadline {
+        if cancel.load(Ordering::Acquire) {
+            return false;
+        }
+        let step = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(50));
+        std::thread::sleep(step);
+    }
+    !cancel.load(Ordering::Acquire)
 }
 
 fn deliver_otlp_with_budget(
     sink: &dyn RemoteSink,
     payload: &OutboundPayload,
+    item_count: u64,
     budget: &mut HourByteBudget,
     metrics: &SinkMetrics,
+    cancel: &AtomicBool,
+    abandoned_jobs: &AtomicU64,
 ) {
     const MAX_ATTEMPTS: usize = 3;
     let payload_bytes = match payload {
@@ -1215,12 +1711,17 @@ fn deliver_otlp_with_budget(
     };
 
     for attempt in 0..MAX_ATTEMPTS {
+        if cancel.load(Ordering::Acquire) {
+            metrics.dropped.fetch_add(1, Ordering::Relaxed);
+            abandoned_jobs.fetch_add(item_count.max(1), Ordering::AcqRel);
+            return;
+        }
         if !budget.allow_and_debit(now_epoch_ms(), payload_bytes) {
             metrics.dropped.fetch_add(1, Ordering::Relaxed);
             metrics.set_error("hourly byte budget exhausted".into());
             return;
         }
-        match sink.send(payload) {
+        match sink.send_with_cancel(payload, cancel) {
             DeliveryOutcome::Delivered => {
                 metrics.sent.fetch_add(1, Ordering::Relaxed);
                 metrics
@@ -1244,6 +1745,9 @@ fn deliver_otlp_with_budget(
             DeliveryOutcome::Permanent { reason } => {
                 metrics.dropped.fetch_add(1, Ordering::Relaxed);
                 metrics.set_error(reason);
+                if cancel.load(Ordering::Acquire) {
+                    abandoned_jobs.fetch_add(item_count.max(1), Ordering::AcqRel);
+                }
                 return;
             }
             DeliveryOutcome::Retryable {
@@ -1261,7 +1765,11 @@ fn deliver_otlp_with_budget(
                     return;
                 };
                 metrics.retried.fetch_add(1, Ordering::Relaxed);
-                std::thread::sleep(Duration::from_millis(sleep_ms));
+                if !sleep_cancellable(sleep_ms, cancel) {
+                    metrics.dropped.fetch_add(1, Ordering::Relaxed);
+                    abandoned_jobs.fetch_add(item_count.max(1), Ordering::AcqRel);
+                    return;
+                }
             }
         }
     }
@@ -1271,6 +1779,8 @@ fn spawn_webhook_route(
     machine: &str,
     wc: &WebhookRemoteConfig,
     signing_secret: String,
+    cancel: Arc<AtomicBool>,
+    abandoned_jobs: Arc<AtomicU64>,
 ) -> Result<AlertRoute, String> {
     let cooldown_ms = parse_duration_ms(&wc.cooldown)?;
     let sink: Arc<dyn RemoteSink> = Arc::new(WebhookHttpSink::new(wc.name.clone(), wc.url.clone()));
@@ -1287,11 +1797,21 @@ fn spawn_webhook_route(
         .name(format!("clio-webhook-{}", sink.name()))
         .spawn(move || {
             let mut budget = EpisodeBudget::new(cooldown_ms, 3_600_000, max_events_per_hour);
-            while let Ok(job) = rx.recv() {
+            loop {
+                if cancel.load(Ordering::Acquire) {
+                    let n = drain_abandoned(&rx, &worker_metrics);
+                    if n > 0 {
+                        abandoned_jobs.fetch_add(n, Ordering::AcqRel);
+                    }
+                    break;
+                }
+                let job = match rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(j) => j,
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                };
                 worker_metrics.backlog.fetch_sub(1, Ordering::Relaxed);
-                worker_metrics
-                    .queued_bytes
-                    .fetch_sub(job.est_bytes, Ordering::AcqRel);
+                let _permit = job.permit;
                 let delivery_id = match new_delivery_id() {
                     Ok(id) => id,
                     Err(err) => {
@@ -1329,17 +1849,18 @@ fn spawn_webhook_route(
                     continue;
                 };
 
-                let delivered = deliver_alert_with_backoff(&worker_metrics, || {
-                    let ts = (now_epoch_ms() / 1000).to_string();
-                    let sig = sign_webhook(signing_secret.as_bytes(), &ts, &body);
-                    let payload = OutboundPayload::Webhook {
-                        delivery_id: delivery_id.clone(),
-                        timestamp: ts,
-                        signature: sig,
-                        body: body.clone(),
-                    };
-                    sink.send(&payload)
-                });
+                let delivered =
+                    deliver_alert_with_backoff(&worker_metrics, &cancel, &abandoned_jobs, || {
+                        let ts = (now_epoch_ms() / 1000).to_string();
+                        let sig = sign_webhook(signing_secret.as_bytes(), &ts, &body);
+                        let payload = OutboundPayload::Webhook {
+                            delivery_id: delivery_id.clone(),
+                            timestamp: ts,
+                            signature: sig,
+                            body: body.clone(),
+                        };
+                        sink.send_with_cancel(&payload, &cancel)
+                    });
                 if delivered {
                     budget.record(&event.episode_key, now_epoch_ms());
                 }
@@ -1355,7 +1876,12 @@ fn spawn_webhook_route(
     })
 }
 
-fn spawn_command_route(machine: &str, cc: &CommandRemoteConfig) -> Result<AlertRoute, String> {
+fn spawn_command_route(
+    machine: &str,
+    cc: &CommandRemoteConfig,
+    cancel: Arc<AtomicBool>,
+    abandoned_jobs: Arc<AtomicU64>,
+) -> Result<AlertRoute, String> {
     let timeout = Duration::from_millis(parse_duration_ms(&cc.timeout)?);
     let sink: Arc<dyn RemoteSink> =
         Arc::new(CommandSink::new(cc.name.clone(), cc.argv.clone(), timeout));
@@ -1369,11 +1895,21 @@ fn spawn_command_route(machine: &str, cc: &CommandRemoteConfig) -> Result<AlertR
         .name(format!("clio-cmd-{}", sink.name()))
         .spawn(move || {
             let mut budget = EpisodeBudget::new(300_000, 3_600_000, 30);
-            while let Ok(job) = rx.recv() {
+            loop {
+                if cancel.load(Ordering::Acquire) {
+                    let n = drain_abandoned(&rx, &worker_metrics);
+                    if n > 0 {
+                        abandoned_jobs.fetch_add(n, Ordering::AcqRel);
+                    }
+                    break;
+                }
+                let job = match rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(j) => j,
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                };
                 worker_metrics.backlog.fetch_sub(1, Ordering::Relaxed);
-                worker_metrics
-                    .queued_bytes
-                    .fetch_sub(job.est_bytes, Ordering::AcqRel);
+                let _permit = job.permit;
                 let delivery_id = match new_delivery_id() {
                     Ok(id) => id,
                     Err(err) => {
@@ -1409,7 +1945,10 @@ fn spawn_command_route(machine: &str, cc: &CommandRemoteConfig) -> Result<AlertR
                     continue;
                 };
                 let payload = OutboundPayload::CommandJson { body };
-                let delivered = deliver_alert_with_backoff(&worker_metrics, || sink.send(&payload));
+                let delivered =
+                    deliver_alert_with_backoff(&worker_metrics, &cancel, &abandoned_jobs, || {
+                        sink.send_with_cancel(&payload, &cancel)
+                    });
                 if delivered {
                     budget.record(&event.episode_key, now_epoch_ms());
                 }
@@ -1426,19 +1965,27 @@ fn spawn_command_route(machine: &str, cc: &CommandRemoteConfig) -> Result<AlertR
 }
 
 fn compute_retry_sleep_ms(attempt: usize, retry_after_ms: Option<u64>) -> Option<u64> {
-    if let Some(requested) = retry_after_ms {
-        (requested <= MAX_RETRY_WAIT_MS).then_some(requested)
-    } else {
-        Some((500_u64 << attempt).min(5_000))
+    let base = (500_u64 << attempt).min(5_000);
+    match retry_after_ms {
+        Some(requested) if requested > MAX_RETRY_WAIT_MS => None,
+        Some(requested) => Some(requested.max(base)),
+        None => Some(base),
     }
 }
 
 fn deliver_alert_with_backoff(
     metrics: &SinkMetrics,
+    cancel: &AtomicBool,
+    abandoned_jobs: &AtomicU64,
     mut attempt_fn: impl FnMut() -> DeliveryOutcome,
 ) -> bool {
     const MAX_ATTEMPTS: usize = 3;
     for attempt in 0..MAX_ATTEMPTS {
+        if cancel.load(Ordering::Acquire) {
+            metrics.dropped.fetch_add(1, Ordering::Relaxed);
+            abandoned_jobs.fetch_add(1, Ordering::AcqRel);
+            return false;
+        }
         match attempt_fn() {
             DeliveryOutcome::Delivered => {
                 metrics.sent.fetch_add(1, Ordering::Relaxed);
@@ -1460,6 +2007,9 @@ fn deliver_alert_with_backoff(
             DeliveryOutcome::Permanent { reason } => {
                 metrics.dropped.fetch_add(1, Ordering::Relaxed);
                 metrics.set_error(reason);
+                if cancel.load(Ordering::Acquire) {
+                    abandoned_jobs.fetch_add(1, Ordering::AcqRel);
+                }
                 return false;
             }
             DeliveryOutcome::Retryable {
@@ -1477,7 +2027,11 @@ fn deliver_alert_with_backoff(
                     return false;
                 };
                 metrics.retried.fetch_add(1, Ordering::Relaxed);
-                std::thread::sleep(Duration::from_millis(sleep_ms));
+                if !sleep_cancellable(sleep_ms, cancel) {
+                    metrics.dropped.fetch_add(1, Ordering::Relaxed);
+                    abandoned_jobs.fetch_add(1, Ordering::AcqRel);
+                    return false;
+                }
             }
         }
     }
@@ -1529,6 +2083,7 @@ fn sanitize_otlp_metric(
     mut pt: OtlpMetricPoint,
     allow_attributes: &HashSet<String>,
 ) -> OtlpMetricPoint {
+    pt.service = Arc::from(redact_str(&pt.service));
     pt.attributes = pt
         .attributes
         .into_iter()
@@ -1538,6 +2093,29 @@ fn sanitize_otlp_metric(
             (k, rv)
         })
         .collect();
+    let id = &pt.stream_identity;
+    if !id.is_empty() {
+        let mut res_attrs = BTreeMap::new();
+        for (k, v) in &id.resource_attributes {
+            if !is_sensitive_key(k) {
+                res_attrs.insert(k.clone(), redact_json_value(v, Some(k)));
+            }
+        }
+        let mut scope_attrs = BTreeMap::new();
+        for (k, v) in &id.scope_attributes {
+            if !is_sensitive_key(k) {
+                scope_attrs.insert(k.clone(), redact_json_value(v, Some(k)));
+            }
+        }
+        pt.stream_identity = Arc::new(MetricStreamIdentity {
+            resource_attributes: res_attrs,
+            resource_schema_url: redact_str(&id.resource_schema_url),
+            scope_name: redact_str(&id.scope_name),
+            scope_version: redact_str(&id.scope_version),
+            scope_attributes: scope_attrs,
+            scope_schema_url: redact_str(&id.scope_schema_url),
+        });
+    }
     pt
 }
 
@@ -1555,6 +2133,15 @@ fn filter_and_redact_map(
         out.insert(k.clone(), redact_json_value(v, Some(k)));
     }
     out
+}
+
+fn fnv1a64_hex(s: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{h:016x}")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1578,6 +2165,15 @@ fn build_webhook_event(
     let from = format_rfc3339_utc(ts_ms.saturating_sub(300_000));
     let to = format_rfc3339_utc(ts_ms.saturating_add(60_000));
 
+    let scrubbed_machine = redact_str(machine);
+    let scrubbed_service = redact_str(service);
+    let evidence_service = if scrubbed_service == service {
+        scrubbed_service.clone()
+    } else {
+        format!("svc-{}", fnv1a64_hex(service))
+    };
+    let evidence_locator = redact_str(&stream_dir.display().to_string());
+
     let scrubbed_event_name = rec.event_name.as_deref().map(redact_str);
     let episode_key = if is_sensitive_key(episode_key_attr) {
         None
@@ -1593,7 +2189,7 @@ fn build_webhook_event(
             AlertSeverity::Fatal => "fatal",
             AlertSeverity::Error => "error",
         });
-        format!("{machine}:{service}:{tag}")
+        format!("{scrubbed_machine}:{scrubbed_service}:{tag}")
     });
 
     let summary = rec
@@ -1604,7 +2200,7 @@ fn build_webhook_event(
             other => other.to_string(),
         })
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| format!("{service} emitted {severity:?} alert"));
+        .unwrap_or_else(|| format!("{scrubbed_service} emitted {severity:?} alert"));
 
     let mut attributes = BTreeMap::new();
     for (k, v) in &rec.attributes {
@@ -1622,21 +2218,21 @@ fn build_webhook_event(
         state: AlertState::Firing,
         severity,
         occurred_at,
-        machine: machine.to_owned(),
-        service: service.to_owned(),
+        machine: scrubbed_machine.clone(),
+        service: scrubbed_service,
         event_name: scrubbed_event_name,
         episode_key,
         summary,
         attributes,
         evidence_ref: EvidenceRef {
-            machine: machine.to_owned(),
-            service: service.to_owned(),
+            machine: scrubbed_machine,
+            service: evidence_service,
             from,
             to,
             trace_id: rec.trace_id.clone(),
             hints: vec![EvidenceHint {
                 kind: EvidenceHintKind::LogFs,
-                locator: stream_dir.display().to_string(),
+                locator: evidence_locator,
             }],
         },
     };
@@ -1834,6 +2430,91 @@ mod tests {
     use crate::webhook::verify_and_parse_webhook;
     use std::io::Read;
     use std::net::TcpListener;
+
+    #[test]
+    fn diagnostic_redactor_scrubs_spaced_keys_and_suppresses_truncated_json() {
+        let spaced = r#"err: "authorization" : "Bearer supersecret123" api_key = "sk-live-abc""#;
+        let out = redact_diagnostic_text(spaced, false);
+        assert!(!out.contains("supersecret123"), "{out}");
+        assert!(!out.contains("sk-live-abc"), "{out}");
+
+        let trunc = r#"{"error":"failed","token":"secret-xyz-999"#;
+        let out2 = redact_diagnostic_text(trunc, true);
+        assert!(!out2.contains("secret-xyz-999"), "{out2}");
+        assert!(out2.contains("redacted"), "{out2}");
+    }
+
+    #[test]
+    fn retry_after_parses_all_rfc7231_dates_and_obeys_backoff_floor() {
+        let now_ms = 784_111_770_000_u64; // 1994-11-06T08:49:30Z
+        // IMF-fixdate (+7s)
+        assert_eq!(
+            parse_retry_after_ms("Sun, 06 Nov 1994 08:49:37 GMT", now_ms),
+            Some(7_000)
+        );
+        // RFC 850 (+7s)
+        assert_eq!(
+            parse_retry_after_ms("Sunday, 06-Nov-94 08:49:37 GMT", now_ms),
+            Some(7_000)
+        );
+        // ANSI C asctime() (+7s)
+        assert_eq!(
+            parse_retry_after_ms("Sun Nov  6 08:49:37 1994", now_ms),
+            Some(7_000)
+        );
+        // Zero Retry-After still obeys regular exponential backoff floor (500ms at attempt 0)
+        assert_eq!(compute_retry_sleep_ms(0, Some(0)), Some(500));
+        assert_eq!(compute_retry_sleep_ms(1, Some(200)), Some(1_000));
+        assert_eq!(compute_retry_sleep_ms(0, Some(7_000)), Some(7_000));
+        assert_eq!(compute_retry_sleep_ms(0, Some(60_000)), None);
+    }
+
+    #[test]
+    fn alert_metadata_redacts_credential_in_service_and_uses_opaque_evidence_id() {
+        let rec = LogRecord {
+            time_unix_nano: Some(1_796_000_000_000_000_000),
+            observed_time_unix_nano: None,
+            received_unix_nano: 1_796_000_000_000_000_000,
+            res: None,
+            severity_number: Some(21),
+            severity_text: Some("FATAL".into()),
+            body: Some(serde_json::json!("boom")),
+            attributes: serde_json::Map::new(),
+            dropped_attributes_count: 0,
+            flags: 0,
+            trace_id: None,
+            span_id: None,
+            event_name: None,
+        };
+        let ev = build_webhook_event(
+            "01950000-0000-7000-8000-000000000001".into(),
+            "host-a",
+            "svc Bearer tok1234567890",
+            Path::new("/tmp/logs/svc"),
+            "clio.episode_key",
+            &HashSet::new(),
+            &rec,
+            AlertSeverity::Fatal,
+            MAX_WEBHOOK_PAYLOAD_BYTES,
+        )
+        .expect("event");
+        assert!(!ev.service.contains("tok1234567890"), "{:?}", ev.service);
+        assert!(
+            !ev.evidence_ref.service.contains("tok1234567890"),
+            "{:?}",
+            ev.evidence_ref.service
+        );
+        assert!(ev.evidence_ref.service.starts_with("svc-"));
+    }
+
+    #[test]
+    fn partial_success_preserves_zero_rejected_warning_and_rejects_corrupt_body() {
+        let warn_json =
+            br#"{"partialSuccess":{"rejectedLogRecords":0,"errorMessage":"slow downstream"}}"#;
+        let parsed = parse_otlp_partial_success(warn_json, true).expect("valid");
+        assert_eq!(parsed, Some((0, "slow downstream".to_owned())));
+        assert!(parse_otlp_partial_success(b"{not-json", true).is_err());
+    }
 
     #[test]
     fn formats_rfc3339_utc_and_parses_retry_after() {

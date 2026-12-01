@@ -190,6 +190,7 @@ name = "clio-fs"
 version = "0.3.0"
 dependencies = [
  "clio-core",
+ "libc",
  "serde",
  "serde_json",
  "thiserror",
@@ -202,6 +203,7 @@ version = "0.3.0"
 dependencies = [
  "clio-core",
  "prost",
+ "serde",
  "serde_json",
  "thiserror",
 ]

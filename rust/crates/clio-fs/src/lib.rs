@@ -8,6 +8,7 @@
 //! readable.
 //! See `docs/design/storage.md`.
 
+pub mod fs_security;
 mod layout;
 mod metrics;
 mod store;
@@ -17,7 +18,7 @@ pub use layout::{Listing, Source, list as list_dir};
 pub use metrics::{
     Coverage, EmitReport, HistogramSummary, IntervalFile, IntervalState, IntervalStatus, MetricJob,
     MetricsQuery, MetricsReport, OTLP_INGEST_JOB_HASH, SeriesSummary, emit_metrics,
-    ensure_otlp_job_record, is_otlp_emitter_dir, read_metrics,
+    ensure_otlp_job_record, is_otlp_emitter_dir, lock_metrics_emitter, read_metrics,
 };
 pub use store::LogFsStore;
 pub use store::{evict_oldest_segment_locked, oldest_evictable_segment_dir};
@@ -770,15 +771,8 @@ pub(crate) fn dir_health(dir: &Path) -> Result<SinkHealth, FsError> {
 }
 
 pub(crate) fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), FsError> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = std::path::PathBuf::from(tmp);
-    {
-        let mut f = File::create(&tmp)?;
-        std::io::Write::write_all(&mut f, &serde_json::to_vec_pretty(value)?)?;
-        f.sync_all()?;
-    }
-    fs::rename(&tmp, path)?;
+    let bytes = serde_json::to_vec_pretty(value)?;
+    fs_security::atomic_write_private(path, &bytes)?;
     Ok(())
 }
 

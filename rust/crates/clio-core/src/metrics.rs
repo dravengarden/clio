@@ -406,6 +406,10 @@ pub struct DataPoint {
     pub name: String,
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub attributes: Map<String, Value>,
+    /// Reserved stream identity metadata (e.g., service, OTLP stream fingerprint, unit, monotonic)
+    /// stored separately from user point attributes so user attributes are never overwritten.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub stream_meta: Map<String, Value>,
     pub start_time_unix_nano: u64,
     pub time_unix_nano: u64,
     #[serde(flatten)]
@@ -496,6 +500,7 @@ mod tests {
         let json = serde_json::to_string(&DataPoint {
             name: "x".into(),
             attributes: Map::new(),
+            stream_meta: Map::new(),
             start_time_unix_nano: 0,
             time_unix_nano: 1,
             value: PointValue::ExpHistogram(a.clone()),

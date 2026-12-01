@@ -1,0 +1,356 @@
+//! Descriptor-based filesystem privacy, ownership, and atomic-write helpers.
+//!
+//! Shared across `clio-fs` (`StreamCore`, retention, metrics) and `clio-server`
+//! (`StoreManager`, `config check` preflight) so runtime and preflight enforce
+//! the exact same symlink, ownership, and permission invariants.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn temp_nonce() -> u64 {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = u64::from(std::process::id());
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let mut x = seq
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        .xor_fold(pid.wrapping_mul(0xbf58_476d_1ce4_e5b9))
+        .xor_fold(nanos);
+    // SplitMix64 finalizer for unpredictable non-colliding suffixes.
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+trait XorFold {
+    fn xor_fold(self, other: Self) -> Self;
+}
+
+impl XorFold for u64 {
+    fn xor_fold(self, other: Self) -> Self {
+        self ^ other.rotate_left(17)
+    }
+}
+
+/// Read-only validator shared between `clio config check` and runtime startup.
+///
+/// Returns `Ok(true)` if `path` exists as a real (non-symlink) directory owned
+/// by the current effective UID, `Ok(false)` if `path` does not exist yet, and
+/// `Err(...)` if `path` is a symlink (including dangling), not a directory, or
+/// owned by a different UID.
+pub fn validate_dir_read_only(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("refusing to use symlinked directory `{}`", path.display()),
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("path `{}` exists and is not a directory", path.display()),
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let euid = unsafe { libc::geteuid() };
+                if meta.uid() != euid {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "directory `{}` is owned by uid {}, expected {euid}",
+                            path.display(),
+                            meta.uid()
+                        ),
+                    ));
+                }
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// Ensure `path` exists as a real (non-symlink) directory owned by the current
+/// effective UID with mode `0700` on Unix, using descriptor-based `O_NOFOLLOW`
+/// + `O_DIRECTORY` checks to prevent symlink races.
+pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+        // Check existing target without following symlinks first.
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("refusing to use symlinked directory `{}`", path.display()),
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("path `{}` exists and is not a directory", path.display()),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let mut builder = fs::DirBuilder::new();
+                builder.recursive(true).mode(0o700);
+                if let Err(e) = builder.create(path)
+                    && e.kind() != io::ErrorKind::AlreadyExists
+                {
+                    return Err(e);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+        // Descriptor-based verification & permission tightening (no path TOCTOU).
+        let dir_fd = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)?;
+        let meta = dir_fd.metadata()?;
+        if !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("path `{}` is not a directory", path.display()),
+            ));
+        }
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "directory `{}` is owned by uid {}, expected {euid}",
+                    path.display(),
+                    meta.uid()
+                ),
+            ));
+        }
+        if (meta.mode() & 0o777) != 0o700 {
+            dir_fd.set_permissions(fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(path)
+    }
+}
+
+/// Verify an already-opened file descriptor is a regular file owned by the
+/// current effective UID and tighten permissions to `0600` if wider on Unix.
+pub fn verify_private_file_fd(file: &File, path: &Path, enforce_mode: bool) -> io::Result<()> {
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("path `{}` is not a regular file", path.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "file `{}` is owned by uid {}, expected {euid}",
+                    path.display(),
+                    meta.uid()
+                ),
+            ));
+        }
+        if (meta.mode() & 0o077) != 0 {
+            if enforce_mode {
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "file `{}` has overly permissive mode {:o}",
+                        path.display(),
+                        meta.mode() & 0o777
+                    ),
+                ));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = enforce_mode;
+    Ok(())
+}
+
+/// Open (or create) a private `0600` read/write file without following symlinks.
+pub fn open_private_file_rw(path: &Path, create: bool) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(create).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path)?;
+    verify_private_file_fd(&file, path, true)?;
+    Ok(file)
+}
+
+/// Open (or exclusively create) a private `0600` append-only file without following symlinks.
+pub fn open_private_file_append(path: &Path, create_new: bool) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.append(true);
+    if create_new {
+        opts.create_new(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path)?;
+    verify_private_file_fd(&file, path, true)?;
+    Ok(file)
+}
+
+/// Open an existing private file for reading without following symlinks.
+pub fn open_private_file_read(path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("path `{}` is not a regular file", path.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "file `{}` is owned by uid {}, expected {euid}",
+                    path.display(),
+                    meta.uid()
+                ),
+            ));
+        }
+    }
+    Ok(file)
+}
+
+/// Exclusively create a new private `0600` file (`O_CREAT | O_EXCL | O_NOFOLLOW`).
+pub fn create_private_file_excl(path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path)?;
+    verify_private_file_fd(&file, path, true)?;
+    Ok(file)
+}
+
+/// Create an unpredictable, exclusive `0600` temporary file inside `dir`.
+pub fn create_private_temp_file(dir: &Path, prefix: &str) -> io::Result<(PathBuf, File)> {
+    for _ in 0..32 {
+        let candidate = dir.join(format!(".{prefix}.{:016x}.tmp", temp_nonce()));
+        match create_private_file_excl(&candidate) {
+            Ok(file) => return Ok((candidate, file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!("failed to allocate unique temp file in `{}`", dir.display()),
+    ))
+}
+
+/// Durably `fsync` a directory descriptor without following symlinks.
+pub fn sync_dir(dir: &Path) -> io::Result<()> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
+    }
+    let file = opts.open(dir)?;
+    file.sync_all()
+}
+
+/// Atomically write `bytes` to `path` via an unpredictable `0600` temporary file,
+/// `fsync` of the file, `rename`, and `fsync` of the parent directory.
+pub fn atomic_write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("path `{}` has no parent directory", path.display()),
+        )
+    })?;
+    let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("clio");
+    let (tmp_path, mut file) = create_private_temp_file(parent, stem)?;
+    let write_res = (|| -> io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    sync_dir(parent)?;
+    Ok(())
+}
+
+/// Atomically create a new private file at `path` WITHOUT replacing an existing
+/// file (`O_CREAT | O_EXCL | O_NOFOLLOW`), syncing file and parent directory.
+pub fn write_new_private_excl(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("path `{}` has no parent directory", path.display()),
+        )
+    })?;
+    let mut file = create_private_file_excl(path)?;
+    let write_res = (|| -> io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(path);
+        return Err(err);
+    }
+    sync_dir(parent)?;
+    Ok(())
+}

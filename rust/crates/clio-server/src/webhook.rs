@@ -50,7 +50,11 @@ pub fn sign_webhook(secret: &[u8], timestamp: &str, raw_body: &[u8]) -> String {
     out
 }
 
-/// Verify `X-Clio-Timestamp` replay window and `X-Clio-Signature` in constant time.
+/// Verify payload size (`<= 4096` bytes), `X-Clio-Timestamp` replay window, and
+/// `X-Clio-Signature` in constant time before hashing.
+///
+/// Receivers that also want schema validation and `X-Clio-Delivery-Id == event_id`
+/// verification should call [`verify_and_parse_webhook`].
 pub fn verify_webhook(
     secret: &[u8],
     timestamp: &str,
@@ -59,6 +63,9 @@ pub fn verify_webhook(
     now_unix_seconds: u64,
     max_skew_seconds: u64,
 ) -> Result<(), VerifyError> {
+    if raw_body.len() > MAX_WEBHOOK_PAYLOAD_BYTES {
+        return Err(VerifyError::PayloadTooLarge);
+    }
     let ts: u64 = timestamp
         .trim()
         .parse()
@@ -216,4 +223,19 @@ mod tests {
             Err(VerifyError::SignatureMismatch)
         );
     }
+}
+
+#[test]
+fn verify_webhook_rejects_oversized_body_before_hashing() {
+    let big = vec![b'a'; MAX_WEBHOOK_PAYLOAD_BYTES + 1];
+    let err = verify_webhook(
+        b"secret",
+        "1796000000",
+        "sha256=00",
+        &big,
+        1_796_000_000,
+        300,
+    )
+    .unwrap_err();
+    assert!(matches!(err, VerifyError::PayloadTooLarge));
 }

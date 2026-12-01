@@ -607,10 +607,10 @@ fn validate_config_and_load_secrets(
     } else {
         check_writable_dir("storage.data_dir", &cfg.storage.data_dir, report);
         let resolved_data = resolve_against_cwd(&cfg.storage.data_dir);
-        if resolved_data.is_dir() {
+        if clio_fs::fs_security::validate_dir_read_only(&resolved_data).is_ok_and(|exists| exists) {
             for sub in ["logs", "traces", "metrics"] {
                 let sub_path = resolved_data.join(sub);
-                if sub_path.exists() {
+                if std::fs::symlink_metadata(&sub_path).is_ok() {
                     check_writable_dir(&format!("storage.data_dir/{sub}"), &sub_path, report);
                 }
             }
@@ -980,18 +980,21 @@ fn resolve_against_cwd(path: &Path) -> PathBuf {
 fn check_writable_dir(field: &str, path: &Path, report: &mut ConfigCheckReport) {
     let resolved = resolve_against_cwd(path);
     let path = resolved.as_path();
-    if path.exists() {
-        if !path.is_dir() {
+    match clio_fs::fs_security::validate_dir_read_only(path) {
+        Ok(true) => {
+            probe_dir_writable(field, path, report);
+            return;
+        }
+        Err(err) => {
             report.error(
                 field,
-                "not_a_directory",
-                format!("`{}` exists but is not a directory", path.display()),
-                None,
+                "invalid_storage_directory",
+                err.to_string(),
+                Some("storage directories must be real directories owned by the clio daemon user"),
             );
             return;
         }
-        probe_dir_writable(field, path, report);
-        return;
+        Ok(false) => {}
     }
     // Walk up to the nearest existing ancestor and verify it is a writable directory.
     let mut cur = path.parent();
@@ -999,7 +1002,7 @@ fn check_writable_dir(field: &str, path: &Path, report: &mut ConfigCheckReport) 
         if anc.as_os_str().is_empty() {
             break;
         }
-        if anc.exists() {
+        if std::fs::symlink_metadata(anc).is_ok() {
             if anc.is_dir() {
                 probe_dir_writable(field, anc, report);
                 if Some(anc) != path.parent() {

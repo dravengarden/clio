@@ -23,7 +23,14 @@ logging.error("upstream timeout", extra={"http.route": "/v1", "latency_ms": 120}
 ## Verifying Outbound Clio Alert Webhooks (`spec/openapi.yaml`)
 
 ```python
-import hashlib, hmac, json, time
+import hashlib
+import hmac
+import json
+import re
+import time
+
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
+
 
 def verify_and_parse_clio_webhook(
     secret: str,
@@ -35,14 +42,40 @@ def verify_and_parse_clio_webhook(
 ) -> dict | None:
     if len(raw_body) > 4096:
         return None
-    if abs(int(time.time()) - int(timestamp)) > max_skew:
+    if not isinstance(timestamp, str) or not timestamp.isascii() or not timestamp.isdigit():
         return None
-    digest = hmac.new(secret.encode(), timestamp.encode() + b"." + raw_body, hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(f"sha256={digest}", signature):
+    ts = int(timestamp)
+    if abs(int(time.time()) - ts) > max_skew:
         return None
-    event = json.loads(raw_body.decode("utf-8"))
-    if not isinstance(event, dict) or delivery_id_header != event.get("event_id"):
+    if not isinstance(signature, str) or not signature.isascii() or not signature.startswith("sha256="):
+        return None
+    sig_hex = signature[7:]
+    if not _HEX64.match(sig_hex):
+        return None
+    digest = hmac.new(
+        secret.encode("utf-8"),
+        timestamp.encode("ascii") + b"." + raw_body,
+        hashlib.sha256,
+    ).hexdigest()
+    if not hmac.compare_digest(digest, sig_hex):
+        return None
+    try:
+        event = json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(event, dict):
+        return None
+    event_id = event.get("event_id")
+    if not isinstance(event_id, str) or delivery_id_header != event_id:
+        return None
+    if event.get("kind") not in ("alert", "test"):
+        return None
+    if event.get("severity") not in ("error", "fatal"):
+        return None
+    if not isinstance(event.get("episode_key"), str) or not isinstance(event.get("summary"), str):
         return None
     # Deduplicate retries using the authenticated event["event_id"].
     return event
 ```
+
+Verify your implementation against `spec/vectors/webhook-signed.json`.

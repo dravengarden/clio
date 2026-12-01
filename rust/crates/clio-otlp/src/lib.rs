@@ -7,18 +7,23 @@
 //! be stored wrongly: a malformed log record is rejected and counted, and its
 //! valid siblings continue.
 
+pub mod bounded_json;
 pub mod proto;
 pub mod signals;
 
+pub use bounded_json::{MAX_JSON_DEPTH, parse_json_bounded};
 pub use proto::{
-    decode_logs_protobuf, decode_metrics_protobuf, decode_partial_success_protobuf,
-    decode_traces_protobuf, encode_logs_protobuf, encode_metrics_protobuf,
+    decode_logs_protobuf, decode_logs_protobuf_with_budget, decode_metrics_protobuf,
+    decode_metrics_protobuf_with_budget, decode_partial_success_protobuf, decode_traces_protobuf,
+    decode_traces_protobuf_with_budget, encode_logs_protobuf, encode_metrics_protobuf,
     encode_partial_success_protobuf, encode_rpc_status_protobuf,
 };
 pub use signals::{
     AggregationTemporality, DecodedMetrics, DecodedSpans, MAX_DECODED_BYTES, MAX_ITEMS_PER_REQUEST,
-    OtlpMetricData, OtlpMetricPoint, OtlpSpan, SpanEvent, SpanKind, SpanLink, SpanStatusCode,
-    decode_metrics_json, decode_traces_json, service_name_from_def,
+    MetricStreamIdentity, OtlpMetricData, OtlpMetricPoint, OtlpSpan, SpanEvent, SpanKind, SpanLink,
+    SpanStatusCode, decode_metrics_json, decode_metrics_json_with_budget, decode_traces_json,
+    decode_traces_json_with_budget, estimate_map_bytes, estimate_metric_point_bytes,
+    estimate_value_bytes, service_name_from_def,
 };
 
 use clio_core::{Definition, LogRecord};
@@ -60,10 +65,21 @@ pub enum DecodeError {
 
 /// Decode one `ExportLogsServiceRequest` JSON document.
 pub fn decode_request(line: &str, received_unix_nano: u64) -> Result<Decoded, DecodeError> {
+    decode_request_with_budget(line, received_unix_nano, MAX_DECODED_BYTES)
+}
+
+/// Decode one `ExportLogsServiceRequest` JSON document within a caller-supplied
+/// decoded memory budget (bounding JSON tree materialization before conversion).
+pub fn decode_request_with_budget(
+    line: &str,
+    received_unix_nano: u64,
+    max_decoded_bytes: usize,
+) -> Result<Decoded, DecodeError> {
     if line.len() > MAX_LINE_BYTES {
         return Err(DecodeError::TooLarge);
     }
-    let doc: Value = serde_json::from_str(line).map_err(|e| DecodeError::Json(e.to_string()))?;
+    let budget = max_decoded_bytes.min(MAX_DECODED_BYTES);
+    let doc = parse_json_bounded(line, budget, MAX_JSON_DEPTH)?;
     let Value::Object(doc) = doc else {
         return Err(DecodeError::NotLogs);
     };
@@ -96,10 +112,8 @@ pub fn decode_request(line: &str, received_unix_nano: u64) -> Result<Decoded, De
             continue;
         };
         let resource_schema_url = string_field(rl, "schemaUrl", "schema_url");
-        let resource_bytes = resource
-            .as_ref()
-            .map_or(0, |r| Value::Object(r.clone()).to_string().len())
-            + resource_schema_url.len();
+        let resource_bytes =
+            resource.as_ref().map_or(0, signals::estimate_map_bytes) + resource_schema_url.len();
         let scope_logs = match field(rl, "scopeLogs", "scope_logs") {
             None | Some(Value::Null) => continue,
             Some(Value::Array(arr)) => arr,
@@ -127,7 +141,7 @@ pub fn decode_request(line: &str, received_unix_nano: u64) -> Result<Decoded, De
                 continue;
             }
             if definition_bytes.saturating_add(def_cost) > MAX_DEFINITION_BYTES
-                || decoded_bytes.saturating_add(def_cost) > MAX_DECODED_BYTES
+                || decoded_bytes.saturating_add(def_cost) > budget
             {
                 out.rejected += records_arr.len() as u64;
                 continue;
@@ -141,15 +155,14 @@ pub fn decode_request(line: &str, received_unix_nano: u64) -> Result<Decoded, De
                 scope_schema_url,
             });
             for lr in records_arr {
-                if out.records.len() >= MAX_ITEMS_PER_REQUEST || decoded_bytes >= MAX_DECODED_BYTES
-                {
+                if out.records.len() >= MAX_ITEMS_PER_REQUEST || decoded_bytes >= budget {
                     out.rejected += 1;
                     continue;
                 }
                 match decode_record(lr, received_unix_nano, &mut out.unknown_fields) {
                     Some(rec) => {
                         let rec_cost = signals::estimate_log_record_bytes(&rec);
-                        if decoded_bytes.saturating_add(rec_cost) > MAX_DECODED_BYTES {
+                        if decoded_bytes.saturating_add(rec_cost) > budget {
                             out.rejected += 1;
                             continue;
                         }

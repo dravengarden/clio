@@ -59,6 +59,9 @@ export interface ClioWebhookEvent {
   summary: string;
 }
 
+const HEX64 = /^[0-9a-f]{64}$/;
+const DIGITS = /^[0-9]+$/;
+
 export function verifyAndParseClioWebhook(
   secret: string,
   deliveryIdHeader: string,
@@ -68,25 +71,53 @@ export function verifyAndParseClioWebhook(
   maxSkewSeconds = 300,
 ): ClioWebhookEvent | null {
   if (rawBody.length > 4096) return null;
+  if (!DIGITS.test(timestamp)) return null;
   const ts = Number(timestamp);
-  if (!Number.isInteger(ts) || Math.abs(Math.floor(Date.now() / 1000) - ts) > maxSkewSeconds) {
+  if (!Number.isSafeInteger(ts) || Math.abs(Math.floor(Date.now() / 1000) - ts) > maxSkewSeconds) {
     return null;
   }
+  if (!signatureHeader.startsWith("sha256=")) return null;
+  const sigHex = signatureHeader.slice(7);
+  if (!HEX64.test(sigHex)) return null;
+
   const mac = createHmac("sha256", secret);
-  mac.update(timestamp, "utf8");
+  mac.update(timestamp, "ascii");
   mac.update(".");
   mac.update(rawBody);
-  const expected = Buffer.from(`sha256=${mac.digest("hex")}`, "utf8");
-  const actual = Buffer.from(signatureHeader, "utf8");
+  const expected = Buffer.from(mac.digest("hex"), "ascii");
+  const actual = Buffer.from(sigHex, "ascii");
   if (expected.length !== actual.length || !timingSafeEqual(expected, actual)) {
     return null;
   }
-  const event = JSON.parse(rawBody.toString("utf8")) as ClioWebhookEvent;
-  if (typeof event.event_id !== "string" || deliveryIdHeader !== event.event_id) {
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawBody.toString("utf8"));
+  } catch {
     return null;
   }
-  // Deduplicate retries using the authenticated `event.event_id`.
-  return event;
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return null;
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (
+    typeof obj.event_id !== "string" ||
+    deliveryIdHeader !== obj.event_id ||
+    (obj.kind !== "alert" && obj.kind !== "test") ||
+    (obj.severity !== "error" && obj.severity !== "fatal") ||
+    typeof obj.episode_key !== "string" ||
+    typeof obj.summary !== "string"
+  ) {
+    return null;
+  }
+  // Deduplicate retries using the authenticated `event_id`.
+  return {
+    event_id: obj.event_id,
+    kind: obj.kind,
+    severity: obj.severity,
+    episode_key: obj.episode_key,
+    summary: obj.summary,
+  };
 }
 ```
 

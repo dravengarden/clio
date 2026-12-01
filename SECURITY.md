@@ -1,8 +1,11 @@
 # Security policy
 
-Clio reads and writes diagnostic logs, which often contain sensitive data,
-and can send compact events to HTTP endpoints or Unix sockets. Bugs can leak
-log contents, expose credentials in outbound events, or let a crafted input
+Clio runs a local OTLP/HTTP telemetry receiver (`clio serve`) and an offline
+diagnostic CLI (`clio query`, `clio trace`, `clio agg`, `clio metrics`,
+`clio tail`, `clio stats`, `clio config check`, `clio webhook test`). It can
+also forward allowlisted subsets of telemetry and signed compact alerts over
+HTTP (`otlp_http`, `webhook`) or local commands (`command`). Bugs can leak
+log contents, expose credentials in outbound events, or let crafted input
 exhaust memory or disk.
 
 ## Reporting a vulnerability
@@ -13,9 +16,9 @@ File a [private vulnerability
 report](https://github.com/dravengarden/clio/security/advisories/new) through
 GitHub Security Advisories. Include:
 
-- `clio --version` or the commit hash, and the SDK package and version
+- `clio --version` or the commit hash
 - Operating system and architecture
-- A minimal reproduction (command, input file, `sources.json`)
+- A minimal reproduction (command, `clio.toml`, input file, or OTLP request)
 - The impact you observed or expect
 - Whether and how you would like to be credited
 
@@ -26,58 +29,80 @@ coordinated disclosure within 30 days for high-severity issues.
 
 In scope:
 
-- The `clio` CLI and the Rust crates (`clio-core`, `clio-fs`, `clio-otlp`,
-  `clio-sources`, `clio-transport`)
-- Parsing of untrusted input: OTLP/JSON, NDJSON, `--filter` expressions,
-  `sources.json`, store files, and metric interval files
-- Redaction and event sanitization in every SDK
-- The Go, TypeScript, and Python SDKs and their sinks
+- The `clio` CLI binary and Rust workspace crates (`clio-core`, `clio-fs`,
+  `clio-otlp`, `clio-sources`, `clio-server`, `clio-cli`)
+- The `clio serve` OTLP/HTTP and management listener (`/v1/logs`,
+  `/v1/metrics`, `/v1/traces`, `/healthz`, `/stats`), request bounds,
+  compression limits, and Unix socket lifecycle
+- Parsing of untrusted input: OTLP/Protobuf, OTLP/JSON, NDJSON, `--filter`
+  expressions, `clio.toml`, `sources.json`, store files, and metric interval
+  files
+- Outbound redaction, allowlists, HMAC-SHA256 webhook signing/verification,
+  and command-sink supervision
+- The npm (`@dravengarden/clio`) and PyPI (`clio-logs`) CLI wrapper packages
 
 Out of scope:
 
-- Vulnerabilities in upstream dependencies that do not manifest through
-  Clio; report those upstream.
-- Behaviour of remote sources (journald, VictoriaLogs, user-configured
-  commands) themselves.
+- Vulnerabilities in upstream OpenTelemetry SDKs or other dependencies that do
+  not manifest through Clio; report those upstream.
+- Behaviour of remote sources (`journald`, `victoria_logs`, user-configured
+  commands) or downstream webhook/OTLP receivers themselves.
 - Denial of service caused by an operator-chosen configuration, such as a
-  very large `--limit` or retention budget.
+  very large `--limit`, high retention budget, or opting into an unauthenticated
+  non-loopback bind on an untrusted network.
 
 ## Threat model snapshot
 
-- **No network listener.** Clio never opens a listening socket. The CLI and
-  SDKs make outbound connections only when explicitly configured: an event
-  transport URL or socket, or a `victoria_logs` source endpoint.
-- **Local files are private to the owner.** Stream and metrics directories
-  are created with mode `0700`; files inside inherit the process umask, so
-  the directory mode is the access boundary. Run the owner under a dedicated
-  user and keep the store on a local filesystem.
+- **Local ingress listener defaults and authentication boundary.**
+  `clio serve` listens on loopback TCP `127.0.0.1:4318` by default (or a Unix
+  domain socket with mode `0660` when `unix_socket` is configured). The OTLP
+  ingestion endpoints (`/v1/logs`, `/v1/metrics`, `/v1/traces`) and local
+  management endpoints (`/healthz`, `/stats`) are **unauthenticated**: host
+  loopback isolation or Unix socket permissions are the trust boundary.
+  Binding `http_listen` to a non-loopback address requires an explicit opt-in
+  (`allow_non_loopback = true`) and should only be used behind a private
+  overlay network or authenticated reverse proxy.
+- **Local files are private to the owner.** Storage directories (`data_dir`,
+  `logs/`, `traces/`, `metrics/`) are verified as real non-symlink
+  directories owned by the daemon UID with mode `0700`. Files written by the
+  daemon and `clio-fs` (`owner.lock`, active files, segments, `policy.json`,
+  `pruned.json`, `job.json`, metric intervals) are opened with `O_NOFOLLOW`
+  and mode `0600`.
 - **One writer per stream.** Only the process holding `owner.lock` creates,
   renames, or deletes files. Readers take no locks and never modify a store.
-- **Stored logs are not redacted.** Records are written as the application
-  provides them. Keep secrets out of log bodies and attributes, or redact
-  them before logging (the SDKs export `redact_str` / `redactString` /
-  `Redact`).
-- **Outbound events are sanitized.** HTTP and Unix-socket transports send a
-  sanitized copy of `event`: token-like strings (`Bearer ...`, common API
-  key prefixes, `token=`/`password=`/`api_key=`-style pairs) are replaced
-  with `[REDACTED]`, URL userinfo is stripped, and the body is capped at
-  4 KiB. Redaction is pattern based; it is a safety net, not a guarantee.
-- **Bounded parsing.** OTLP and `--file` lines are limited to 16 MiB, value
-  nesting to 32 levels, `--filter` expressions to 4 KiB and 64 predicates,
-  and regexes use a linear-time engine with a compiled-size limit.
-- **Commands are explicit.** A `command` source runs exactly the configured
-  argv; nothing is passed through a shell. Treat `sources.json` as code and
-  keep it writable only by its owner.
-- **Bearer tokens come from the environment.** `clio emit --token-env NAME`
-  reads the token from an environment variable instead of the command line.
+  The `otlp-*` metric emitter namespace is reserved for `clio serve`.
+- **Stored logs are not redacted.** Records are written locally as emitted by
+  the application. Keep secrets out of log bodies and attributes, or redact
+  them at the source before exporting OTLP.
+- **Outbound uploads are opt-in and sanitized.** Remote sinks are disabled by
+  default. When enabled, outbound `otlp_http`, `webhook`, and `command`
+  payloads enforce attribute allowlists, strip sensitive keys and nested OTLP
+  `kvlist` secrets, replace token-like strings (`Bearer ...`, common API key
+  prefixes, `token=`/`password=`/`api_key=` pairs) with `[REDACTED]`, strip
+  URL userinfo, cap webhooks at 4 KiB, and sign webhook deliveries with
+  HMAC-SHA256 (`X-Clio-Timestamp`, `X-Clio-Signature`, `X-Clio-Delivery-Id`).
+  Redaction is a defense-in-depth safety net, not a substitute for keeping
+  secrets out of telemetry.
+- **Bounded ingress and parsing.** HTTP request bodies, gzip expansion,
+  simultaneously live decode memory, JSON tree size/depth, Protobuf nested
+  allocations, `--filter` expressions (4 KiB / 64 predicates), and linear-time
+  regexes are all bounded before allocation.
+- **Commands are explicit.** `remote.command` and `sources.json` `command`
+  entries execute the configured `argv` directly without a shell and run
+  under process-group timeout supervision. Treat `clio.toml` and
+  `sources.json` as code and keep them writable only by their owner.
+- **Secrets stay in files, not CLI arguments.** Remote bearer tokens and
+  webhook signing secrets are read from `0600` files (`bearer_token_file`,
+  `signing_secret_file`) rather than command-line flags or inline TOML.
 
 ## Hardening recommendations
 
-- Keep store directories on local disks owned by the writing service user;
-  do not loosen the `0700` directory mode.
-- Set retention (`--retain`, `--max-bytes`) to the shortest window that still
-  serves diagnosis.
-- Use HTTPS endpoints for event transports and keep the bearer token in an
-  environment variable or credential store.
-- Review `sources.json` `command` entries like any other executable
-  configuration.
+- Keep `server.http_listen` on loopback (`127.0.0.1:4318`) or use
+  `server.unix_socket` with dedicated OS user/group permissions.
+- Keep `storage.data_dir` on a local disk owned by the daemon user (`0700`)
+  and set `storage.global_max_bytes` and per-signal retention caps.
+- Store `bearer_token_file` and `signing_secret_file` with mode `0600` and
+  use HTTPS endpoints for all `remote.otlp` and `remote.webhook` sinks.
+- Verify inbound Clio webhooks using the raw-body `<= 4096` byte check,
+  timestamp replay window, constant-time HMAC-SHA256 check, and
+  `X-Clio-Delivery-Id == event.event_id` validation (`spec/openapi.yaml`).

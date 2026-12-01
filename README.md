@@ -61,23 +61,23 @@ clio --version
 ## Quick Start
 
 ```bash
-# 1. Validate a candidate configuration before starting or rolling-restarting
+# Terminal 1: validate examples/clio.toml (data_dir = "/tmp/clio-example") and run the OTLP receiver
 clio config check --file examples/clio.toml --json
-
-# 2. Run the local OTLP/HTTP blackbox (loopback :4318 and/or Unix socket)
 clio serve --config examples/clio.toml
+```
 
-# 3. Point any official OTel SDK application at local Clio
+```bash
+# Terminal 2: point any official OTel SDK application at local Clio, then query offline
 OTEL_SERVICE_NAME=api OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 ./my-app
 
-# 4. Query, aggregate, and correlate traces offline (no daemon required)
-clio query --dir /var/lib/clio/logs/api --from 30m --level error --json
-clio trace 4bf92f3577b34da6a3ce929d0e0e4736 --data-dir /var/lib/clio --json
-clio agg --dir /var/lib/clio/logs/api --from 1h --group-by service --metric-field latency_ms --json
-clio metrics --dir /var/lib/clio --from 1h --json
+# Query, aggregate, and correlate traces directly from data_dir (works even after clio serve stops)
+clio query --dir /tmp/clio-example/logs/api --from 30m --level error --json
+clio trace 4bf92f3577b34da6a3ce929d0e0e4736 --data-dir /tmp/clio-example --json
+clio agg --dir /tmp/clio-example/logs/api --from 1h --group-by service --metric-field latency_ms --json
+clio metrics --dir /tmp/clio-example --from 1h --json
 
-# 5. Test a configured signed alert webhook end-to-end
-clio webhook test --config /etc/clio/clio.toml --sink critical-alerts
+# Optional: test a signed alert webhook once configured in your clio.toml
+clio webhook test --config examples/clio.toml --sink critical-alerts
 ```
 
 ## Documentation

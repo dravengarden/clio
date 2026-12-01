@@ -148,6 +148,13 @@ pub fn run_trace(
                 let res = chain.query(&spec, ChainMode::Fallback);
                 for attempt in &res.sources_tried {
                     sources_tried.push(format!("{} ({:?})", attempt.name, attempt.status));
+                    if attempt.truncated {
+                        partial = true;
+                        reasons.push(format!(
+                            "{label}: source `{}` hit its scan truncation cap",
+                            attempt.name
+                        ));
+                    }
                 }
                 for reason in &res.reasons {
                     reasons.push(reason.clone());
@@ -227,6 +234,18 @@ pub fn run_trace(
                 .then(|| {
                     canonical_span
                         .and_then(|obj| obj.get("parent_id").and_then(serde_json::Value::as_str))
+                        .or_else(|| {
+                            // Backward-compatibility for pre-0.3.0 trace rows written before
+                            // canonical `otel.span` metadata was introduced (#35).
+                            canonical_span
+                                .is_none()
+                                .then(|| {
+                                    row.fields
+                                        .get("span.parent_id")
+                                        .and_then(serde_json::Value::as_str)
+                                })
+                                .flatten()
+                        })
                         .map(ToOwned::to_owned)
                 })
                 .flatten();
@@ -406,6 +425,76 @@ mod tests {
         assert_eq!(missing.coverage, "unavailable");
         assert!(!missing.reasons.is_empty());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn trace_reads_canonical_otel_span_and_legacy_parent_id_rows() {
+        use clio_core::LocalSink;
+        let dir = std::env::temp_dir().join(format!(
+            "clio-trace-legacy-{}-{}",
+            std::process::id(),
+            clio_fs::now_epoch_ms()
+        ));
+        let trace_dir = dir.join("traces").join("api");
+        let trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+        {
+            let mut store = clio_fs::LogFsStore::open(&trace_dir, None).expect("open");
+            // Canonical 0.3.0 span with `otel.span` (ignores spoofed app `span.parent_id`).
+            let mut attrs = serde_json::Map::new();
+            attrs.insert(
+                "otel.span".into(),
+                serde_json::json!({"parent_id": "aaaa000000000001", "duration_ms": 12.5}),
+            );
+            attrs.insert("span.parent_id".into(), serde_json::json!("spoofed"));
+            let canonical_rec = clio_core::LogRecord {
+                time_unix_nano: Some(1_796_000_001_000_000_000),
+                observed_time_unix_nano: None,
+                received_unix_nano: 1_796_000_001_000_000_000,
+                res: None,
+                severity_number: Some(9),
+                severity_text: Some("INFO".into()),
+                body: Some(serde_json::json!("canonical-span")),
+                attributes: attrs,
+                dropped_attributes_count: 0,
+                flags: 0,
+                trace_id: Some(trace_id.into()),
+                span_id: Some("bbbb000000000002".into()),
+                event_name: Some("otel.span".into()),
+            };
+            store.write(&canonical_rec, None).expect("write canonical");
+
+            // Legacy pre-fix span row with `span.parent_id` and no `otel.span`.
+            let mut legacy_fields = std::collections::BTreeMap::new();
+            legacy_fields.insert("span_id".into(), serde_json::json!("cccc000000000003"));
+            legacy_fields.insert(
+                "span.parent_id".into(),
+                serde_json::json!("bbbb000000000002"),
+            );
+            legacy_fields.insert("duration_ms".into(), serde_json::json!(4.2));
+            let legacy_row = clio_core::Row {
+                ts_ms: 1_796_000_002_000,
+                id: None,
+                level: clio_core::Severity::Info,
+                service: "api".into(),
+                msg: "legacy-span".into(),
+                code: None,
+                trace_id: Some(trace_id.into()),
+                fields: legacy_fields,
+            };
+            store.write_legacy_row(&legacy_row).expect("write legacy");
+            store.flush().expect("flush");
+        }
+
+        let report = run_trace(trace_id, &dir, &[], None, None, None, 100);
+        assert_eq!(report.spans, 2);
+        assert_eq!(
+            report.entries[0].parent_span_id.as_deref(),
+            Some("aaaa000000000001")
+        );
+        assert_eq!(
+            report.entries[1].parent_span_id.as_deref(),
+            Some("bbbb000000000002")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

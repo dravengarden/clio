@@ -177,6 +177,7 @@ fn round_trips_logs_and_metrics_protobuf_preserving_types() {
     let pt = OtlpMetricPoint {
         service: std::sync::Arc::from("payments"),
         stream_fingerprint: std::sync::Arc::from(""),
+        stream_identity: std::sync::Arc::default(),
         name: std::sync::Arc::from("orders.total"),
         unit: std::sync::Arc::from("1"),
         start_time_unix_nano: 1_795_999_940_000_000_000,
@@ -238,4 +239,83 @@ fn decodes_traces_json_preserving_events_links_in_full_mode() {
         full.attributes["otel.span"]["trace_state"],
         serde_json::json!("vendor=1")
     );
+}
+
+#[test]
+fn bounded_json_rejects_amplification_before_tree_build() {
+    // 10_000 small objects in an array exceed a 10 KiB decoded budget even though raw JSON is small.
+    let mut json = String::from("[");
+    for i in 0..1_000 {
+        if i > 0 {
+            json.push(',');
+        }
+        json.push_str(r#"{"k":"v"}"#);
+    }
+    json.push(']');
+    let err = parse_json_bounded(&json, 1024, MAX_JSON_DEPTH).unwrap_err();
+    assert!(matches!(err, DecodeError::TooLarge));
+}
+
+#[test]
+fn json_summary_rejected_and_malformed_datapoints_fail() {
+    let summary_json = r#"{
+        "resourceMetrics": [{
+            "scopeMetrics": [{
+                "metrics": [{
+                    "name": "legacy.summary",
+                    "summary": { "dataPoints": [{}, {}] }
+                }]
+            }]
+        }]
+    }"#;
+    let decoded = decode_metrics_json(summary_json, 100).unwrap();
+    assert_eq!(decoded.points.len(), 0);
+    assert_eq!(decoded.rejected, 2);
+
+    let bad_dp = r#"{
+        "resourceMetrics": [{
+            "scopeMetrics": [{
+                "metrics": [{
+                    "name": "bad.gauge",
+                    "gauge": { "dataPoints": "not-an-array" }
+                }]
+            }]
+        }]
+    }"#;
+    assert!(matches!(
+        decode_metrics_json(bad_dp, 100),
+        Err(DecodeError::Malformed)
+    ));
+}
+
+#[test]
+fn outbound_metrics_protobuf_preserves_resource_and_scope_identity() {
+    let mut res_attrs = std::collections::BTreeMap::new();
+    res_attrs.insert("deployment.environment".into(), serde_json::json!("prod"));
+    let mut scope_attrs = std::collections::BTreeMap::new();
+    scope_attrs.insert("scope.key".into(), serde_json::json!("v1"));
+    let identity = Arc::new(MetricStreamIdentity {
+        resource_attributes: res_attrs,
+        resource_schema_url: "https://example.org/res".into(),
+        scope_name: "my.meter".into(),
+        scope_version: "1.2.3".into(),
+        scope_attributes: scope_attrs,
+        scope_schema_url: "https://example.org/scope".into(),
+    });
+    let pt = OtlpMetricPoint {
+        service: Arc::from("checkout"),
+        stream_fingerprint: Arc::from("fp"),
+        stream_identity: identity.clone(),
+        name: Arc::from("requests.total"),
+        unit: Arc::from("1"),
+        start_time_unix_nano: 10,
+        time_unix_nano: 20,
+        attributes: std::collections::BTreeMap::new(),
+        data: OtlpMetricData::Gauge(clio_core::Number::int(7)),
+    };
+    let wire = encode_metrics_protobuf(&[pt]);
+    let decoded = decode_metrics_protobuf(&wire, 99).unwrap();
+    assert_eq!(decoded.points.len(), 1);
+    assert_eq!(*decoded.points[0].stream_identity, *identity);
+    assert!(!decoded.points[0].stream_fingerprint.is_empty());
 }

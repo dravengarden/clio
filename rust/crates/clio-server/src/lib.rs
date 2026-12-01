@@ -14,10 +14,11 @@ pub use config::{
     parse_duration_ms,
 };
 pub use remote::{
-    CommandSink, DeliveryOutcome, OtlpHttpSink, OutboundPayload, RemotePipeline, RemoteSink,
-    WebhookHttpSink, format_rfc3339_utc, new_delivery_id, send_test_webhook,
+    CommandSink, DeliveryOutcome, OtlpHttpSink, OutboundPayload, RemotePipeline,
+    RemoteShutdownReport, RemoteSink, WebhookHttpSink, format_rfc3339_utc, new_delivery_id,
+    send_test_webhook,
 };
-pub use server::{RunningServer, start_server};
+pub use server::{RunningServer, ServerShutdownReport, start_server};
 pub use store_manager::{
     HealthResponse, IngestObserver, IngestOutcome, IngestStats, RemoteSinkStats, StatsResponse,
     StorageStats, StreamManager, sanitize_service_slug,
