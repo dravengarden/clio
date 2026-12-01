@@ -694,12 +694,13 @@ impl SourceChain {
             // complete it is. When every answer is empty, "nothing found" is
             // only as certain as the weakest source that was asked.
             if let Some(pick) = answers.iter().position(|a| !a.0.is_empty()) {
-                // Any earlier attempted source that returned empty while hitting its backend scan
-                // cap skipped input; downgrade coverage even when the picked fallback is also
-                // paginated by caller `--limit` (#27).
+                // Any earlier attempted source that returned empty while hitting a scan cap OR
+                // reporting explicit Partial coverage (unreadable file / retention gap) means
+                // primary data may be missing; propagate Partial into the fallback result (#24, #27).
                 let earlier_truncated = answers[..pick].iter().any(|a| a.1);
+                let earlier_partial = answers[..pick].iter().any(|a| a.2 == Coverage::Partial);
                 let (recs, pick_trunc, mut pick_cov) = answers.swap_remove(pick);
-                if earlier_truncated {
+                if earlier_truncated || earlier_partial {
                     pick_cov = pick_cov.max(Coverage::Partial);
                 }
                 (recs, pick_trunc || earlier_truncated, pick_cov)

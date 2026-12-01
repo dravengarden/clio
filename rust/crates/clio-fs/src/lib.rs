@@ -22,13 +22,15 @@ pub use metrics::{
     normalize_legacy_otlp_point, read_metrics,
 };
 pub use store::LogFsStore;
-pub use store::{evict_oldest_segment_locked, oldest_evictable_segment_dir};
+pub use store::{
+    evict_oldest_raw_locked, evict_oldest_segment_locked, oldest_evictable_raw_dir,
+    oldest_evictable_segment_dir,
+};
 pub use writer::{AsyncLogWriter, Logger, WriteOutcome, WriterOptions, WriterStats};
 
 use clio_core::{LineDecoder, QuerySpec, Row, Severity, SinkHealth};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader};
 use std::ops::ControlFlow;
 use std::path::Path;
@@ -251,7 +253,7 @@ pub(crate) fn scan_lines(
             counts.pruned += 1;
             continue;
         }
-        let file = match File::open(path) {
+        let file = match fs_security::open_regular_file_read(path) {
             Ok(f) => f,
             // Removed by retention after listing: nothing to read.
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
@@ -314,20 +316,10 @@ pub(crate) fn scan_lines(
     Ok(counts)
 }
 
-/// Decode every record of a byte buffer holding one file.
-fn decode_all(bytes: &[u8]) -> Vec<Row> {
-    let mut decoder = LineDecoder::default();
-    bytes
-        .split(|&b| b == b'\n')
-        .filter_map(|l| std::str::from_utf8(l).ok())
-        .filter_map(|l| decoder.decode(l))
-        .collect()
-}
-
 fn read_segment(path: &Path) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(
-        &mut zstd::stream::read::Decoder::new(File::open(path)?)?,
+        &mut zstd::stream::read::Decoder::new(fs_security::open_regular_file_read(path)?)?,
         &mut bytes,
     )?;
     Ok(bytes)
@@ -337,7 +329,7 @@ pub fn stats_dir(dir: impl AsRef<Path>) -> Result<StoreStats, FsError> {
     let dir = dir.as_ref();
     let policy_path = dir.join(POLICY_FILE);
     let policy = if policy_path.exists() {
-        serde_json::from_slice(&fs::read(&policy_path)?)?
+        serde_json::from_slice(&fs_security::read_regular_file(&policy_path)?)?
     } else {
         Policy::default()
     };
@@ -454,20 +446,26 @@ pub fn query_dir_report(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<Query
                 continue;
             }
         }
-        let Some(bytes) = read_store_file(&file) else {
+        let mut decoder = LineDecoder::default();
+        let compact_threshold = limit.saturating_mul(2).max(64);
+        let ok = stream_store_file_lines(&file, |line| {
+            if let Some(r) = decoder.decode(line)
+                && spec.matches(&r)
+            {
+                newest.push((r, line.len()));
+                if newest.len() >= compact_threshold {
+                    newest.sort_by_key(|(row, _)| row.ts_ms);
+                    if newest.len() > limit {
+                        newest.drain(..newest.len() - limit);
+                        truncated = true;
+                    }
+                }
+            }
+        });
+        if !ok {
             unreadable += 1;
             continue;
-        };
-        let mut decoder = LineDecoder::default();
-        newest.extend(
-            bytes
-                .split(|&b| b == b'\n')
-                .filter_map(|l| {
-                    let l = std::str::from_utf8(l).ok()?;
-                    decoder.decode(l).map(|r| (r, l.len()))
-                })
-                .filter(|(r, _)| spec.matches(r)),
-        );
+        }
         newest.sort_by_key(|(r, _)| r.ts_ms);
         if newest.len() > limit {
             newest.drain(..newest.len() - limit);
@@ -550,31 +548,95 @@ fn newest_first_files(listing: &layout::Listing) -> Vec<StoreFile> {
     files.into_iter().map(|(_, f)| f).collect()
 }
 
-/// Bytes of a store file (complete lines of an active file; a compressed
-/// active file is read from its segment). `None` when unreadable.
-fn read_store_file(file: &StoreFile) -> Option<Vec<u8>> {
-    if file.compressed {
-        return read_segment(&file.path).ok();
-    }
-    match layout::read_complete_lines(&file.path) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            read_segment(&layout::segment_for_active(&file.path)?).ok()
+/// The last `n` records, read newest file first so a small request does not
+/// decompress the whole store.
+fn stream_store_file_lines(file: &StoreFile, mut on_line: impl FnMut(&str)) -> bool {
+    let stream_zstd = |path: &Path, on_line: &mut dyn FnMut(&str)| -> bool {
+        let Ok(f) = fs_security::open_regular_file_read(path) else {
+            return false;
+        };
+        let Ok(zst) = zstd::stream::read::Decoder::new(f) else {
+            return false;
+        };
+        let mut reader = BufReader::new(zst);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => return true,
+                Ok(_) => {
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    if !trimmed.is_empty() {
+                        on_line(trimmed);
+                    }
+                }
+                Err(_) => return false,
+            }
         }
-        other => other.ok(),
+    };
+
+    if file.compressed {
+        return stream_zstd(&file.path, &mut on_line);
+    }
+    match layout::open_active_bounded(&file.path) {
+        Ok(bounded) => {
+            let mut reader = BufReader::new(bounded);
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf) {
+                    Ok(0) => return true,
+                    Ok(_) => {
+                        if buf.last() != Some(&b'\n') {
+                            return true;
+                        }
+                        buf.pop();
+                        if buf.last() == Some(&b'\r') {
+                            buf.pop();
+                        }
+                        if let Ok(line) = std::str::from_utf8(&buf)
+                            && !line.is_empty()
+                        {
+                            on_line(line);
+                        }
+                    }
+                    Err(_) => return false,
+                }
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let Some(seg) = layout::segment_for_active(&file.path) else {
+                return false;
+            };
+            stream_zstd(&seg, &mut on_line)
+        }
+        Err(_) => false,
     }
 }
 
-/// The last `n` records, read newest file first so a small request does not
-/// decompress the whole store.
 pub fn tail_dir(dir: impl AsRef<Path>, n: usize) -> Result<Vec<Row>, FsError> {
     let n = n.max(1);
     let listing = layout::list(dir.as_ref())?;
     let mut out: Vec<Row> = Vec::new();
     for file in newest_first_files(&listing) {
-        let Some(bytes) = read_store_file(&file) else {
+        let need = n.saturating_sub(out.len());
+        if need == 0 {
+            break;
+        }
+        let mut ring: std::collections::VecDeque<Row> =
+            std::collections::VecDeque::with_capacity(need.min(4096));
+        let mut decoder = LineDecoder::default();
+        if !stream_store_file_lines(&file, |line| {
+            if let Some(row) = decoder.decode(line) {
+                if ring.len() == need {
+                    ring.pop_front();
+                }
+                ring.push_back(row);
+            }
+        }) {
             continue;
-        };
-        let mut recs = decode_all(&bytes);
+        }
+        let mut recs: Vec<Row> = ring.into_iter().collect();
         recs.append(&mut out);
         out = recs;
         if out.len() >= n {
@@ -730,6 +792,59 @@ pub fn aggregate_dir(
     })
 }
 
+#[derive(serde::Deserialize)]
+struct TsOnlyLine {
+    #[serde(default)]
+    clio_def: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    ts_ms: Option<u64>,
+    #[serde(default)]
+    time_unix_nano: Option<u64>,
+    #[serde(default)]
+    observed_time_unix_nano: Option<u64>,
+    #[serde(default)]
+    received_unix_nano: Option<u64>,
+}
+
+/// Stream an active NDJSON file line-by-line extracting ONLY effective timestamps
+/// in O(1) memory without expanding or cloning shared definitions (#2).
+fn scan_active_ts_bounds(path: &Path) -> io::Result<(Option<u64>, Option<u64>)> {
+    let bounded = layout::open_active_bounded(path)?;
+    let mut reader = BufReader::new(bounded);
+    let mut buf = Vec::new();
+    let mut oldest: Option<u64> = None;
+    let mut newest: Option<u64> = None;
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf)?;
+        if n == 0 || buf.last() != Some(&b'\n') {
+            break;
+        }
+        let Ok(parsed) = serde_json::from_slice::<TsOnlyLine>(&buf) else {
+            continue;
+        };
+        if parsed.clio_def.is_some() {
+            continue;
+        }
+        let ts = if let Some(ms) = parsed.ts_ms {
+            ms
+        } else {
+            let ns = parsed
+                .time_unix_nano
+                .filter(|&t| t > 0)
+                .or_else(|| parsed.observed_time_unix_nano.filter(|&t| t > 0))
+                .or(parsed.received_unix_nano);
+            let Some(ns) = ns else {
+                continue;
+            };
+            ns / 1_000_000
+        };
+        oldest = Some(oldest.map_or(ts, |o| o.min(ts)));
+        newest = Some(newest.map_or(ts, |hi| hi.max(ts)));
+    }
+    Ok((oldest, newest))
+}
+
 pub(crate) fn dir_health(dir: &Path) -> Result<SinkHealth, FsError> {
     let listing = layout::list(dir)?;
     let hot_bytes: u64 = listing
@@ -746,12 +861,14 @@ pub(crate) fn dir_health(dir: &Path) -> Result<SinkHealth, FsError> {
     let mut oldest = listing.segments.first().map(|(_, m)| m.min_ts_ms);
     let mut newest = listing.segments.iter().map(|(_, m)| m.max_ts_ms).max();
     for path in &listing.actives {
-        let Ok(bytes) = layout::read_complete_lines(path) else {
+        let Ok((a_min, a_max)) = scan_active_ts_bounds(path) else {
             continue;
         };
-        for rec in decode_all(&bytes) {
-            oldest = Some(oldest.map_or(rec.ts_ms, |o| o.min(rec.ts_ms)));
-            newest = Some(newest.map_or(rec.ts_ms, |n| n.max(rec.ts_ms)));
+        if let Some(lo) = a_min {
+            oldest = Some(oldest.map_or(lo, |o| o.min(lo)));
+        }
+        if let Some(hi) = a_max {
+            newest = Some(newest.map_or(hi, |n| n.max(hi)));
         }
     }
     let actual_retention_seconds = match (oldest, newest) {

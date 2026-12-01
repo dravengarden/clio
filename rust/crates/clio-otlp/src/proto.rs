@@ -4,8 +4,9 @@
 
 use crate::signals::{
     AggregationTemporality, DecodedMetrics, DecodedSpans, MAX_DECODED_BYTES, MAX_ITEMS_PER_REQUEST,
-    MetricStreamIdentity, OtlpMetricData, OtlpMetricPoint, OtlpSpan, SpanEvent, SpanKind, SpanLink,
-    SpanStatusCode, estimate_map_bytes, metric_stream_fingerprint, service_name_from_def,
+    MetricStreamIdentity, OtlpMetricData, OtlpMetricPoint, OtlpSpan, ResourceFingerprintSeed,
+    SpanEvent, SpanKind, SpanLink, SpanStatusCode, estimate_map_bytes,
+    finish_metric_stream_fingerprint, hash_resource_fingerprint_seed, service_name_from_def,
 };
 use crate::{DecodeError, Decoded, MAX_DEFINITION_BYTES, MAX_DEPTH, MAX_LINE_BYTES};
 use clio_core::{Buckets, Definition, ExpHistogram, LogRecord, Number};
@@ -235,11 +236,13 @@ fn decode_any_value(
                 let sub = decode_len_delimited(&mut buf)?;
                 let map = decode_kvlist_value(sub, depth + 1, budget)?;
                 out = if map.contains_key("@t") {
-                    budget.charge(64)?;
-                    let pairs = map
-                        .into_iter()
-                        .map(|(k, v)| Value::Array(vec![Value::from(k), v]))
-                        .collect();
+                    let per_pair = std::mem::size_of::<Value>().saturating_mul(3)
+                        + std::mem::size_of::<Vec<Value>>();
+                    budget.charge(64_usize.saturating_add(map.len().saturating_mul(per_pair)))?;
+                    let mut pairs = Vec::with_capacity(map.len());
+                    for (k, v) in map {
+                        pairs.push(Value::Array(vec![Value::from(k), v]));
+                    }
                     serde_json::json!({"@t": "kvlist", "v": Value::Array(pairs)})
                 } else {
                     Value::Object(map)
@@ -266,14 +269,22 @@ fn decode_array_value(
     budget: &mut DecodeBudget,
 ) -> Result<Vec<Value>, ProtoErr> {
     let ctx = DecodeContext::default();
-    budget.charge(24)?;
+    let slot_size = std::mem::size_of::<Value>();
+    budget.charge(std::mem::size_of::<Vec<Value>>())?;
     let mut values = Vec::new();
+    let mut cap = 0_usize;
     while !buf.is_empty() {
         let (tag, wire) = encoding::decode_key(&mut buf)?;
         if tag == 1 && wire == WireType::LengthDelimited {
             let sub = decode_len_delimited(&mut buf)?;
-            // Charge every Value slot in the Vec before allocating/growing (#3).
-            budget.charge(24)?;
+            // Charge exact Vec capacity growth before allocating (#21).
+            if values.len() == cap {
+                let next_cap = if cap == 0 { 4 } else { cap.saturating_mul(2) };
+                let delta = next_cap.saturating_sub(cap);
+                budget.charge(delta.saturating_mul(slot_size))?;
+                values.reserve_exact(delta);
+                cap = next_cap;
+            }
             values.push(decode_any_value(sub, depth + 1, budget)?);
         } else {
             encoding::skip_field(wire, tag, &mut buf, ctx.clone())?;
@@ -1152,6 +1163,7 @@ fn decode_resource_metrics_pb(
     let service: Arc<str> = Arc::from(service_name_from_def(&def));
     let shared_res_attrs = MetricStreamIdentity::resource_attrs_from_map(resource.as_ref());
     let shared_res_schema: Arc<str> = Arc::from(resource_schema_url.as_str());
+    let res_fp_seed = hash_resource_fingerprint_seed(resource.as_ref(), &shared_res_schema);
     let res_cost = resource.as_ref().map_or(0, estimate_map_bytes) + shared_res_schema.len() + 32;
     if decoded_bytes.saturating_add(res_cost) > budget_limit {
         out.record_reject(&service, received_unix_nano);
@@ -1167,7 +1179,7 @@ fn decode_resource_metrics_pb(
             decode_scope_metrics_pb(
                 sm,
                 &service,
-                resource.as_ref(),
+                res_fp_seed,
                 &shared_res_attrs,
                 &shared_res_schema,
                 received_unix_nano,
@@ -1186,7 +1198,7 @@ fn decode_resource_metrics_pb(
 fn decode_scope_metrics_pb(
     buf: &[u8],
     service: &Arc<str>,
-    resource: Option<&Map<String, Value>>,
+    res_fp_seed: ResourceFingerprintSeed,
     shared_res_attrs: &Arc<BTreeMap<String, Value>>,
     shared_res_schema: &Arc<str>,
     received_unix_nano: u64,
@@ -1221,9 +1233,8 @@ fn decode_scope_metrics_pb(
     if !has_metrics {
         return Ok(());
     }
-    let stream_fp: Arc<str> = Arc::from(metric_stream_fingerprint(
-        resource,
-        shared_res_schema,
+    let stream_fp: Arc<str> = Arc::from(finish_metric_stream_fingerprint(
+        res_fp_seed,
         scope.as_ref(),
         &scope_schema_url,
     ));
@@ -1342,14 +1353,10 @@ fn decode_metric_pb(
         )?;
     }
     if let Some(h) = hist_buf {
-        for _ in 0..count_pb_data_points(h).max(1) {
-            out.record_reject(service, received_unix_nano);
-        }
+        reject_pb_container_dps(h, service, received_unix_nano, out);
     }
     if let Some(sum_raw) = summary_buf {
-        for _ in 0..count_pb_data_points(sum_raw).max(1) {
-            out.record_reject(service, received_unix_nano);
-        }
+        reject_pb_container_dps(sum_raw, service, received_unix_nano, out);
     }
     if let Some(eh) = exp_hist_buf {
         decode_exp_hist_container_pb(
@@ -1368,23 +1375,50 @@ fn decode_metric_pb(
     Ok(())
 }
 
-fn count_pb_data_points(mut buf: &[u8]) -> u64 {
+/// Extract `time_unix_nano` (field 3, fixed64 across all OTLP metric `DataPoint` types)
+/// without heap allocation so rejected points mark the affected interval (#20).
+fn extract_pb_dp_time_ns(mut dp: &[u8], fallback_ns: u64) -> u64 {
     let ctx = DecodeContext::default();
-    let mut n = 0_u64;
+    let mut ts = 0_u64;
+    while !dp.is_empty() {
+        let Ok((tag, wire)) = encoding::decode_key(&mut dp) else {
+            break;
+        };
+        if tag == 3 && wire == WireType::SixtyFourBit {
+            let _ = encoding::fixed64::merge(wire, &mut ts, &mut dp, ctx.clone());
+        } else if encoding::skip_field(wire, tag, &mut dp, ctx.clone()).is_err() {
+            break;
+        }
+    }
+    if ts == 0 { fallback_ns } else { ts }
+}
+
+fn reject_pb_container_dps(
+    mut buf: &[u8],
+    service: &Arc<str>,
+    fallback_ns: u64,
+    out: &mut DecodedMetrics,
+) {
+    let ctx = DecodeContext::default();
+    let mut saw_any = false;
     while !buf.is_empty() {
         let Ok((tag, wire)) = encoding::decode_key(&mut buf) else {
             break;
         };
         if tag == 1 && wire == WireType::LengthDelimited {
-            if decode_len_delimited(&mut buf).is_err() {
+            let Ok(dp) = decode_len_delimited(&mut buf) else {
                 break;
-            }
-            n += 1;
+            };
+            saw_any = true;
+            let ts = extract_pb_dp_time_ns(dp, fallback_ns);
+            out.record_reject(service, ts);
         } else if encoding::skip_field(wire, tag, &mut buf, ctx.clone()).is_err() {
             break;
         }
     }
-    n
+    if !saw_any {
+        out.record_reject(service, fallback_ns);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1437,7 +1471,7 @@ fn decode_number_container_pb(
         if tag == 1 && wire == WireType::LengthDelimited {
             let dp = decode_len_delimited(&mut scan)?;
             if out.points.len() >= MAX_ITEMS_PER_REQUEST || *decoded_bytes >= budget_limit {
-                out.record_reject(service, received_unix_nano);
+                out.record_reject(service, extract_pb_dp_time_ns(dp, received_unix_nano));
                 continue;
             }
             let avail = budget_limit.saturating_sub(*decoded_bytes);
@@ -1472,7 +1506,7 @@ fn decode_number_container_pb(
                     });
                 }
                 Ok(None) | Err(ProtoErr::BudgetExceeded) => {
-                    out.record_reject(service, received_unix_nano);
+                    out.record_reject(service, extract_pb_dp_time_ns(dp, received_unix_nano));
                 }
                 Err(e @ ProtoErr::Wire(_)) => return Err(e),
             }
@@ -1573,7 +1607,7 @@ fn decode_exp_hist_container_pb(
         if tag == 1 && wire == WireType::LengthDelimited {
             let dp = decode_len_delimited(&mut scan)?;
             if out.points.len() >= MAX_ITEMS_PER_REQUEST || *decoded_bytes >= budget_limit {
-                out.record_reject(service, received_unix_nano);
+                out.record_reject(service, extract_pb_dp_time_ns(dp, received_unix_nano));
                 continue;
             }
             let avail = budget_limit.saturating_sub(*decoded_bytes);
@@ -1602,7 +1636,7 @@ fn decode_exp_hist_container_pb(
                     });
                 }
                 Ok(None) | Err(ProtoErr::BudgetExceeded) => {
-                    out.record_reject(service, received_unix_nano);
+                    out.record_reject(service, extract_pb_dp_time_ns(dp, received_unix_nano));
                 }
                 Err(e @ ProtoErr::Wire(_)) => return Err(e),
             }
@@ -2145,12 +2179,14 @@ pub fn decode_partial_success_protobuf(
     mut buf: &[u8],
 ) -> Result<Option<(u64, String)>, DecodeError> {
     let ctx = DecodeContext::default();
+    let mut rejected = 0_i64;
+    let mut message = String::new();
+    let mut saw_partial = false;
     while !buf.is_empty() {
         let (tag, wire) = encoding::decode_key(&mut buf)?;
         if tag == 1 && wire == WireType::LengthDelimited {
             let mut ps = decode_len_delimited(&mut buf)?;
-            let mut rejected = 0_i64;
-            let mut message = String::new();
+            saw_partial = true;
             while !ps.is_empty() {
                 let (ptag, pwire) = encoding::decode_key(&mut ps)?;
                 match ptag {
@@ -2159,12 +2195,17 @@ pub fn decode_partial_success_protobuf(
                     _ => encoding::skip_field(pwire, ptag, &mut ps, ctx.clone())?,
                 }
             }
-            let rej = u64::try_from(rejected).map_err(|_| DecodeError::Malformed)?;
-            if rej > 0 || !message.is_empty() {
-                return Ok(Some((rej, message)));
+            if rejected < 0 {
+                return Err(DecodeError::Malformed);
             }
         } else {
             encoding::skip_field(wire, tag, &mut buf, ctx.clone())?;
+        }
+    }
+    if saw_partial {
+        let rej = u64::try_from(rejected).map_err(|_| DecodeError::Malformed)?;
+        if rej > 0 || !message.is_empty() {
+            return Ok(Some((rej, message)));
         }
     }
     Ok(None)

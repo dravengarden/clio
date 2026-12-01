@@ -470,15 +470,19 @@ pub struct OtlpMetricPoint {
 pub struct DecodedMetrics {
     pub points: Vec<OtlpMetricPoint>,
     pub rejected: u64,
-    /// `(service, time_unix_nano)` for attributable decode-time rejections so the
-    /// storage layer marks those intervals `Partial` (#22).
+    /// Deduplicated `(service, time_unix_nano)` per affected minute interval for attributable
+    /// decode-time rejections so the storage layer marks those intervals `Partial` (#20, #22).
     pub rejected_meta: Vec<(Arc<str>, u64)>,
+    rejected_seen: std::collections::HashSet<(Arc<str>, u64)>,
 }
 
 impl DecodedMetrics {
     pub(crate) fn record_reject(&mut self, service: &Arc<str>, ts_ns: u64) {
         self.rejected += 1;
-        if self.rejected_meta.len() < MAX_ITEMS_PER_REQUEST {
+        let bucket_k = ts_ns.saturating_sub(1) / 60_000_000_000;
+        if self.rejected_meta.len() < MAX_ITEMS_PER_REQUEST
+            && self.rejected_seen.insert((Arc::clone(service), bucket_k))
+        {
             self.rejected_meta.push((Arc::clone(service), ts_ns));
         }
     }
@@ -513,15 +517,37 @@ pub fn estimate_value_bytes(v: &Value) -> usize {
     }
 }
 
-pub(crate) fn metric_stream_fingerprint(
+/// Pre-hashed canonical resource identity seed so multi-scope `ResourceMetrics`
+/// never re-serialize or re-hash shared resource attributes per scope (#5).
+#[derive(Clone, Copy)]
+pub(crate) struct ResourceFingerprintSeed {
+    hash: u64,
+    has_any: bool,
+}
+
+fn fnv_feed(h: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *h ^= u64::from(b);
+        *h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+}
+
+fn fnv_end_part(h: &mut u64) {
+    *h ^= 0xff;
+    *h = h.wrapping_mul(0x0100_0000_01b3);
+}
+
+pub(crate) fn hash_resource_fingerprint_seed(
     resource: Option<&Map<String, Value>>,
     resource_schema_url: &str,
-    scope: Option<&Map<String, Value>>,
-    scope_schema_url: &str,
-) -> String {
-    let mut parts = Vec::<String>::new();
+) -> ResourceFingerprintSeed {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut has_any = false;
     if !resource_schema_url.is_empty() {
-        parts.push(format!("rs={resource_schema_url}"));
+        has_any = true;
+        fnv_feed(&mut h, b"rs=");
+        fnv_feed(&mut h, resource_schema_url.as_bytes());
+        fnv_end_part(&mut h);
     }
     if let Some(res) = resource
         && let Some(Value::Object(attrs)) = res.get("attributes")
@@ -532,39 +558,58 @@ pub(crate) fn metric_stream_fingerprint(
             .collect();
         keys.sort();
         for k in keys {
-            parts.push(format!("r.{k}={}", attrs[k]));
+            has_any = true;
+            fnv_feed(&mut h, b"r.");
+            fnv_feed(&mut h, k.as_bytes());
+            fnv_feed(&mut h, b"=");
+            fnv_feed(&mut h, attrs[k].to_string().as_bytes());
+            fnv_end_part(&mut h);
         }
     }
+    ResourceFingerprintSeed { hash: h, has_any }
+}
+
+pub(crate) fn finish_metric_stream_fingerprint(
+    seed: ResourceFingerprintSeed,
+    scope: Option<&Map<String, Value>>,
+    scope_schema_url: &str,
+) -> String {
+    let mut h = seed.hash;
+    let mut has_any = seed.has_any;
     if !scope_schema_url.is_empty() {
-        parts.push(format!("ss={scope_schema_url}"));
+        has_any = true;
+        fnv_feed(&mut h, b"ss=");
+        fnv_feed(&mut h, scope_schema_url.as_bytes());
+        fnv_end_part(&mut h);
     }
     if let Some(sc) = scope {
         for field in ["name", "version"] {
             if let Some(v) = sc.get(field).and_then(Value::as_str)
                 && !v.is_empty()
             {
-                parts.push(format!("s.{field}={v}"));
+                has_any = true;
+                fnv_feed(&mut h, b"s.");
+                fnv_feed(&mut h, field.as_bytes());
+                fnv_feed(&mut h, b"=");
+                fnv_feed(&mut h, v.as_bytes());
+                fnv_end_part(&mut h);
             }
         }
         if let Some(Value::Object(attrs)) = sc.get("attributes") {
             let mut keys: Vec<&String> = attrs.keys().collect();
             keys.sort();
             for k in keys {
-                parts.push(format!("sa.{k}={}", attrs[k]));
+                has_any = true;
+                fnv_feed(&mut h, b"sa.");
+                fnv_feed(&mut h, k.as_bytes());
+                fnv_feed(&mut h, b"=");
+                fnv_feed(&mut h, attrs[k].to_string().as_bytes());
+                fnv_end_part(&mut h);
             }
         }
     }
-    if parts.is_empty() {
+    if !has_any {
         return String::new();
-    }
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for part in parts {
-        for b in part.as_bytes() {
-            h ^= u64::from(*b);
-            h = h.wrapping_mul(0x0100_0000_01b3);
-        }
-        h ^= 0xff;
-        h = h.wrapping_mul(0x0100_0000_01b3);
     }
     format!("{h:016x}")
 }
@@ -730,17 +775,23 @@ pub fn decode_traces_json_with_budget(
             if spans.is_empty() {
                 continue;
             }
-            if def_bytes.saturating_add(res_cost) > MAX_DEFINITION_BYTES {
+            let scope = ss.get("scope").and_then(|s| decode_scope(s).ok());
+            let scope_schema_url = json_str(ss, "schemaUrl", "schema_url");
+            let scope_cost = scope.as_ref().map_or(0, estimate_map_bytes) + scope_schema_url.len();
+            let def_cost = res_cost.saturating_add(scope_cost).saturating_add(128);
+            if def_bytes.saturating_add(def_cost) > MAX_DEFINITION_BYTES
+                || decoded_bytes.saturating_add(def_cost) > budget
+            {
                 out.rejected += spans.len() as u64;
                 continue;
             }
-            def_bytes += res_cost;
-            let scope = ss.get("scope").and_then(|s| decode_scope(s).ok());
+            def_bytes = def_bytes.saturating_add(def_cost);
+            decoded_bytes = decoded_bytes.saturating_add(def_cost);
             let def = Arc::new(Definition {
                 resource: resource.clone(),
                 resource_schema_url: resource_schema_url.clone(),
                 scope,
-                scope_schema_url: json_str(ss, "schemaUrl", "schema_url"),
+                scope_schema_url,
             });
             for raw in spans {
                 if out.spans.len() >= MAX_ITEMS_PER_REQUEST || decoded_bytes >= budget {
@@ -948,6 +999,7 @@ pub fn decode_metrics_json_with_budget(
         let service: Arc<str> = Arc::from(service_name_from_def(&def));
         let shared_res_attrs = MetricStreamIdentity::resource_attrs_from_map(resource.as_ref());
         let shared_res_schema: Arc<str> = Arc::from(resource_schema_url_str);
+        let res_fp_seed = hash_resource_fingerprint_seed(resource.as_ref(), &shared_res_schema);
         let scope_metrics = match json_field(rm, "scopeMetrics", "scope_metrics") {
             None | Some(Value::Null) => continue,
             Some(Value::Array(arr)) => arr,
@@ -968,9 +1020,8 @@ pub fn decode_metrics_json_with_budget(
             }
             decoded_bytes = decoded_bytes.saturating_add(scope_cost);
 
-            let stream_fp: Arc<str> = Arc::from(metric_stream_fingerprint(
-                resource.as_ref(),
-                &shared_res_schema,
+            let stream_fp: Arc<str> = Arc::from(finish_metric_stream_fingerprint(
+                res_fp_seed,
                 scope.as_ref(),
                 &scope_schema_url,
             ));

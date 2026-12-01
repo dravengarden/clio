@@ -1,27 +1,49 @@
 #!/usr/bin/env python3
-"""Verify OpenAPI 3.1 contract, webhook signing vector parity, and schema properties."""
+"""Verify OpenAPI 3.1 contract, webhook signing vector parity, and typed schema conformance."""
 import hashlib
 import hmac
 import json
 import pathlib
 import sys
+from typing import Any
 
 
-def parse_schema_block(spec_text: str, schema_name: str) -> tuple[bool, set[str], set[str]]:
-    """Parse `components.schemas.<schema_name>` by YAML indentation.
+def parse_inline_scalar(raw: str) -> Any:
+    raw = raw.strip()
+    if raw.startswith("[") and raw.endswith("]"):
+        inner = raw[1:-1].strip()
+        if not inner:
+            return []
+        return [parse_inline_scalar(part) for part in inner.split(",")]
+    if (raw.startswith('"') and raw.endswith('"')) or (raw.startswith("'") and raw.endswith("'")):
+        return raw[1:-1]
+    if raw == "true":
+        return True
+    if raw == "false":
+        return False
+    if raw == "null":
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        pass
+    try:
+        return float(raw)
+    except ValueError:
+        return raw
 
-    Returns `(additional_properties_false, required_fields, property_names)`.
-    """
+
+def parse_openapi_schemas(spec_text: str) -> dict[str, dict[str, Any]]:
+    """Parse `components.schemas.*` including type, additionalProperties, required, properties,
+    field types, minimum, enum, items, and $ref."""
+    schemas: dict[str, dict[str, Any]] = {}
     lines = spec_text.splitlines()
     in_components = False
     in_schemas = False
-    schema_indent = None
-    in_target = False
-    section = None
-    section_indent = None
-    additional_false = False
-    required: set[str] = set()
-    properties: set[str] = set()
+    cur_schema: str | None = None
+    cur_section: str | None = None
+    cur_prop: str | None = None
+    in_items = False
 
     for raw in lines:
         stripped = raw.strip()
@@ -32,48 +54,128 @@ def parse_schema_block(spec_text: str, schema_name: str) -> tuple[bool, set[str]
         if indent == 0:
             in_components = stripped == "components:"
             in_schemas = False
-            in_target = False
-            section = None
+            cur_schema = None
+            cur_section = None
+            cur_prop = None
+            in_items = False
             continue
-
         if in_components and indent == 2:
             in_schemas = stripped == "schemas:"
-            in_target = False
-            section = None
+            cur_schema = None
+            cur_section = None
+            cur_prop = None
+            in_items = False
+            continue
+        if not in_schemas:
             continue
 
-        if in_schemas and not in_target:
-            if stripped == f"{schema_name}:":
-                in_target = True
-                schema_indent = indent
-                section = None
+        if indent == 4 and stripped.endswith(":"):
+            cur_schema = stripped[:-1].strip()
+            schemas[cur_schema] = {
+                "type": None,
+                "additionalProperties": True,
+                "required": [],
+                "properties": {},
+            }
+            cur_section = None
+            cur_prop = None
+            in_items = False
+            continue
+        if cur_schema is None:
             continue
 
-        if in_target:
-            assert schema_indent is not None
-            if indent <= schema_indent:
-                break
-            if indent == schema_indent + 2:
-                section = None
-                if stripped == "additionalProperties: false":
-                    additional_false = True
-                elif stripped == "required:":
-                    section = "required"
-                    section_indent = indent
-                elif stripped == "properties:":
-                    section = "properties"
-                    section_indent = indent
-            elif section == "required" and section_indent is not None and indent == section_indent + 2:
-                if stripped.startswith("- "):
-                    required.add(stripped[2:].strip().strip("'\""))
-            elif section == "properties" and section_indent is not None and indent == section_indent + 2:
-                if ":" in stripped:
-                    key = stripped.split(":", 1)[0].strip().strip("'\"")
-                    properties.add(key)
+        sc = schemas[cur_schema]
+        if indent == 6:
+            cur_section = None
+            cur_prop = None
+            in_items = False
+            if stripped == "required:":
+                cur_section = "required"
+            elif stripped == "properties:":
+                cur_section = "properties"
+            elif ":" in stripped:
+                k, v = stripped.split(":", 1)
+                sc[k.strip()] = parse_inline_scalar(v)
+        elif cur_section == "required" and indent == 8 and stripped.startswith("- "):
+            sc["required"].append(parse_inline_scalar(stripped[2:]))
+        elif cur_section == "properties" and indent == 8 and stripped.endswith(":"):
+            cur_prop = stripped[:-1].strip()
+            sc["properties"][cur_prop] = {}
+            in_items = False
+        elif cur_section == "properties" and cur_prop is not None and indent == 10:
+            in_items = False
+            if stripped == "items:":
+                sc["properties"][cur_prop]["items"] = {}
+                in_items = True
+            elif ":" in stripped:
+                k, v = stripped.split(":", 1)
+                sc["properties"][cur_prop][k.strip()] = parse_inline_scalar(v)
+        elif cur_section == "properties" and cur_prop is not None and in_items and indent == 12:
+            if ":" in stripped:
+                k, v = stripped.split(":", 1)
+                sc["properties"][cur_prop]["items"][k.strip()] = parse_inline_scalar(v)
 
-    if not properties:
-        raise AssertionError(f"schema components.schemas.{schema_name} not found in spec/openapi.yaml")
-    return additional_false, required, properties
+    return schemas
+
+
+def validate_value(schemas: dict[str, dict[str, Any]], schema: dict[str, Any], value: Any, path: str) -> None:
+    if "$ref" in schema:
+        ref_name = schema["$ref"].rsplit("/", 1)[-1]
+        assert ref_name in schemas, f"{path}: broken $ref {schema['$ref']}"
+        validate_value(schemas, schemas[ref_name], value, path)
+        return
+
+    expected_type = schema.get("type")
+    allowed_types = expected_type if isinstance(expected_type, list) else [expected_type]
+
+    if value is None:
+        assert "null" in allowed_types, f"{path}: unexpected null (allowed={allowed_types})"
+        return
+
+    if "object" in allowed_types:
+        assert isinstance(value, dict), f"{path}: expected object, got {type(value).__name__}"
+        props = schema.get("properties", {})
+        for req in schema.get("required", []):
+            assert req in value, f"{path}: missing required key `{req}`"
+        if schema.get("additionalProperties") is False:
+            extra = set(value.keys()) - set(props.keys())
+            assert not extra, f"{path}: unexpected keys {sorted(extra)}"
+        for k, v in value.items():
+            if k in props:
+                validate_value(schemas, props[k], v, f"{path}.{k}")
+        return
+
+    if "array" in allowed_types:
+        assert isinstance(value, list), f"{path}: expected array, got {type(value).__name__}"
+        item_schema = schema.get("items")
+        if item_schema:
+            for idx, item in enumerate(value):
+                validate_value(schemas, item_schema, item, f"{path}[{idx}]")
+        return
+
+    if "integer" in allowed_types:
+        assert isinstance(value, int) and not isinstance(value, bool), (
+            f"{path}: expected integer, got {type(value).__name__} ({value!r})"
+        )
+        if "minimum" in schema:
+            assert value >= schema["minimum"], f"{path}: {value} < minimum {schema['minimum']}"
+        return
+
+    if "number" in allowed_types:
+        assert isinstance(value, (int, float)) and not isinstance(value, bool), (
+            f"{path}: expected number, got {type(value).__name__} ({value!r})"
+        )
+        if "minimum" in schema:
+            assert value >= schema["minimum"], f"{path}: {value} < minimum {schema['minimum']}"
+        return
+
+    if "string" in allowed_types:
+        assert isinstance(value, str), f"{path}: expected string, got {type(value).__name__}"
+        if "enum" in schema:
+            assert value in schema["enum"], f"{path}: {value!r} not in enum {schema['enum']}"
+        return
+
+    raise AssertionError(f"{path}: unsupported schema type {expected_type!r}")
 
 
 def main() -> int:
@@ -99,27 +201,45 @@ def main() -> int:
     body = json.loads(v["raw_body"])
     assert body["event_id"] == hdrs["X-Clio-Delivery-Id"], "delivery id mismatch"
 
-    # Structurally validate RemoteSinkStats and StatsResponse definitions in OpenAPI.
-    add_false, req, props = parse_schema_block(spec, "RemoteSinkStats")
-    assert add_false, "RemoteSinkStats must set additionalProperties: false"
-    assert req.issubset(props), f"RemoteSinkStats required keys missing from properties: {req - props}"
-    expected_sink_props = {
-        "name",
-        "kind",
-        "sent",
-        "retried",
-        "dropped",
-        "rejected",
-        "backlog",
-        "last_success_unix_ms",
-        "last_error",
-    }
-    assert props == expected_sink_props, f"RemoteSinkStats properties mismatch: {props} != {expected_sink_props}"
+    schemas = parse_openapi_schemas(spec)
+    for name in ("StatsResponse", "IngestStats", "StorageStats", "RemoteSinkStats"):
+        assert name in schemas, f"missing components.schemas.{name}"
+        assert schemas[name]["additionalProperties"] is False, f"{name} must disallow additionalProperties"
 
-    st_add_false, st_req, st_props = parse_schema_block(spec, "StatsResponse")
-    assert st_add_false, "StatsResponse must set additionalProperties: false"
-    assert st_req == {"uptime_seconds", "ingest", "storage", "remote_sinks"}
-    assert st_props == st_req
+    # Validate representative typed StatsResponse fixture (catches both field-name and type drift).
+    fixture = {
+        "uptime_seconds": 42,
+        "ingest": {
+            "logs_accepted": 10,
+            "logs_dropped": 0,
+            "metrics_accepted": 5,
+            "metrics_dropped": 1,
+            "traces_accepted": 2,
+            "traces_dropped_by_policy": 3,
+            "traces_dropped_overflow": 0,
+        },
+        "storage": {
+            "streams": 2,
+            "total_bytes": 4096,
+            "oldest_record_unix_ms": 1796000000000,
+            "actual_retention_hours": 1.5,
+            "write_errors": 0,
+        },
+        "remote_sinks": [
+            {
+                "name": "otlp-prod",
+                "kind": "otlp_http",
+                "sent": 4,
+                "retried": 1,
+                "dropped": 0,
+                "rejected": 2,
+                "backlog": 0,
+                "last_success_unix_ms": 1796000000000,
+                "last_error": None,
+            }
+        ],
+    }
+    validate_value(schemas, schemas["StatsResponse"], fixture, "StatsResponse")
     return 0
 
 

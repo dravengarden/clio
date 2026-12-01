@@ -234,10 +234,25 @@ impl EvidenceRef {
                 "--dir".into(),
                 hint.locator.clone(),
             ];
-            // When the service identifier was redacted/hashed, `--dir` already resolves the
-            // dedicated opaque stream directory; omitting `--service` avoids filtering out the
-            // stored raw service name while keeping credentials out of the evidence payload (#5).
-            if !self.service.starts_with("redacted-") && !self.service.contains("[REDACTED]") {
+            // Only treat the service as redacted when paired with an opaque `_enc-redacted-<hex>`
+            // stream directory or `_other` shared stream so literal services named `redacted-*`
+            // retain their `--service` filter (#25).
+            let redacted_hex = self
+                .service
+                .strip_prefix("redacted-")
+                .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+            let dir_name = std::path::Path::new(&hint.locator)
+                .file_name()
+                .and_then(|s| s.to_str());
+            if let Some(hex) = redacted_hex
+                && dir_name == Some(format!("_enc-redacted-{hex}").as_str())
+            {
+                // Dedicated per-service opaque directory: `--dir` already isolates the service.
+            } else if redacted_hex.is_some() && dir_name == Some("_other") {
+                // Shared overflow directory: filter by the safe redacted service selector.
+                argv.push("--filter".into());
+                argv.push(format!("clio.service_id == \"{}\"", self.service));
+            } else {
                 argv.push("--service".into());
                 argv.push(self.service.clone());
             }

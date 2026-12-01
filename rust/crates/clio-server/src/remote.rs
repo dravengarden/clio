@@ -450,14 +450,9 @@ impl RemoteSink for CommandSink {
                         retry_after_ms: None,
                     };
                 }
-                if pipe_timed_out {
-                    return DeliveryOutcome::Retryable {
-                        reason: format!(
-                            "command `{program}` child process held stderr open past timeout"
-                        ),
-                        retry_after_ms: None,
-                    };
-                }
+                // Command received full stdin and exited 0: do not retry external side effects
+                // just because a detached descendant inherited stderr (#24).
+                let _ = pipe_timed_out;
                 DeliveryOutcome::Delivered
             }
             Ok(status) => {
@@ -518,7 +513,7 @@ fn redact_diagnostic_text(raw: &str, was_truncated: bool) -> String {
     let trimmed = raw.trim();
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
         return truncate_utf8(
-            &redact_json_value(&val, None).to_string(),
+            &redact_diagnostic_json(&val).to_string(),
             MAX_COMMAND_STDERR_BYTES,
         );
     }
@@ -533,7 +528,7 @@ fn redact_diagnostic_text(raw: &str, was_truncated: bool) -> String {
             continue;
         }
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(t) {
-            out_lines.push(redact_json_value(&val, None).to_string());
+            out_lines.push(redact_diagnostic_json(&val).to_string());
         } else if t.starts_with('{') || t.starts_with('[') || (was_truncated && t.contains("\":")) {
             out_lines.push("[redacted incomplete structured diagnostic]".into());
         } else {
@@ -542,6 +537,30 @@ fn redact_diagnostic_text(raw: &str, was_truncated: bool) -> String {
     }
     let joined = out_lines.join(" | ");
     truncate_utf8(&joined, MAX_COMMAND_STDERR_BYTES)
+}
+
+fn redact_diagnostic_json(val: &serde_json::Value) -> serde_json::Value {
+    fn scrub_strings(v: serde_json::Value) -> serde_json::Value {
+        match v {
+            serde_json::Value::String(s) => {
+                let mut lines = Vec::new();
+                for line in s.lines() {
+                    lines.push(redact_structured_text_line(line));
+                }
+                serde_json::Value::String(lines.join("\n"))
+            }
+            serde_json::Value::Array(arr) => {
+                serde_json::Value::Array(arr.into_iter().map(scrub_strings).collect())
+            }
+            serde_json::Value::Object(map) => serde_json::Value::Object(
+                map.into_iter()
+                    .map(|(k, v)| (k, scrub_strings(v)))
+                    .collect(),
+            ),
+            other => other,
+        }
+    }
+    scrub_strings(redact_json_value(val, None))
 }
 
 fn redact_structured_text_line(line: &str) -> String {
@@ -614,9 +633,7 @@ fn redact_structured_text_line(line: &str) -> String {
                     );
                     if full_header_value {
                         // Consume complete unquoted header value (e.g. `Bearer <jwt>` or multi-value `Cookie: a=1; b=2`) (#7).
-                        while v_end < bytes.len()
-                            && !matches!(bytes[v_end], b'\r' | b'\n' | b'}' | b']')
-                        {
+                        while v_end < bytes.len() && !matches!(bytes[v_end], b'\r' | b'\n') {
                             v_end += 1;
                         }
                     } else {
@@ -750,6 +767,9 @@ fn parse_otlp_partial_success(
     signal: OtlpSignalKind,
 ) -> Result<Option<(u64, String)>, String> {
     if body.is_empty() {
+        if is_json {
+            return Err("empty OTLP JSON response body".into());
+        }
         return Ok(None);
     }
     if is_json {
@@ -770,10 +790,33 @@ fn parse_otlp_partial_success(
         let Some(ps_obj) = ps.as_object() else {
             return Err("partialSuccess is not an object".into());
         };
-        let (camel_field, snake_field) = match signal {
-            OtlpSignalKind::Logs => ("rejectedLogRecords", "rejected_log_records"),
-            OtlpSignalKind::Metrics => ("rejectedDataPoints", "rejected_data_points"),
+        let (camel_field, snake_field, forbidden_fields): (&str, &str, &[&str]) = match signal {
+            OtlpSignalKind::Logs => (
+                "rejectedLogRecords",
+                "rejected_log_records",
+                &[
+                    "rejectedDataPoints",
+                    "rejected_data_points",
+                    "rejectedSpans",
+                    "rejected_spans",
+                ],
+            ),
+            OtlpSignalKind::Metrics => (
+                "rejectedDataPoints",
+                "rejected_data_points",
+                &[
+                    "rejectedLogRecords",
+                    "rejected_log_records",
+                    "rejectedSpans",
+                    "rejected_spans",
+                ],
+            ),
         };
+        for wrong in forbidden_fields {
+            if ps_obj.get(*wrong).is_some_and(|v| !v.is_null()) {
+                return Err(format!("wrong-signal partialSuccess field `{wrong}`"));
+            }
+        }
         let rej = if let Some(val) = ps_obj.get(camel_field).or_else(|| ps_obj.get(snake_field)) {
             if val.is_null() {
                 0
@@ -851,18 +894,18 @@ fn parse_retry_after_ms(raw: &str, now_ms: u64) -> Option<u64> {
         return Some(secs.saturating_mul(1000));
     }
     let now_secs = now_ms / 1000;
-    let now_year = civil_year_from_unix_secs(now_secs);
-    let target_secs = parse_http_date_unix_secs(trimmed, now_year)?;
+    let target_secs = parse_http_date_unix_secs(trimmed, now_secs)?;
     Some(target_secs.saturating_sub(now_secs).saturating_mul(1000))
 }
 
-fn parse_http_date_unix_secs(raw: &str, now_year: i64) -> Option<u64> {
+fn parse_http_date_unix_secs(raw: &str, now_secs: u64) -> Option<u64> {
     parse_imf_fixdate_unix_secs(raw)
-        .or_else(|| parse_rfc850_date_unix_secs(raw, now_year))
+        .or_else(|| parse_rfc850_date_unix_secs(raw, now_secs))
         .or_else(|| parse_asctime_date_unix_secs(raw))
 }
 
-fn civil_year_from_unix_secs(unix_secs: u64) -> i64 {
+fn civil_from_unix_secs(unix_secs: u64) -> (i64, u32, u32, u64) {
+    let tod = unix_secs % 86_400;
     let z = (unix_secs / 86_400).cast_signed() + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;
@@ -870,8 +913,18 @@ fn civil_year_from_unix_secs(unix_secs: u64) -> i64 {
     let y = yoe.cast_signed() + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    y + i64::from(m <= 2)
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    (y + i64::from(m <= 2), m, d, tod)
+}
+
+fn add_calendar_years_utc(unix_secs: u64, delta_years: i64) -> u64 {
+    let (y, m, d, tod) = civil_from_unix_secs(unix_secs);
+    let target_y = y + delta_years;
+    let is_leap = (target_y % 4 == 0 && target_y % 100 != 0) || target_y % 400 == 0;
+    let clamped_d = if m == 2 && d == 29 && !is_leap { 28 } else { d };
+    let days = days_from_civil(target_y, m, clamped_d).max(0) as u64;
+    days.saturating_mul(86_400).saturating_add(tod)
 }
 
 fn parse_month_abbr(m: &str) -> Option<u32> {
@@ -924,7 +977,7 @@ fn parse_imf_fixdate_unix_secs(raw: &str) -> Option<u64> {
     assemble_utc_secs(year, month, day, parts[3])
 }
 
-fn parse_rfc850_date_unix_secs(raw: &str, now_year: i64) -> Option<u64> {
+fn parse_rfc850_date_unix_secs(raw: &str, now_secs: u64) -> Option<u64> {
     let (_, rest) = raw.split_once(',')?;
     let parts: Vec<&str> = rest.split_whitespace().collect();
     if parts.len() != 3 || !parts[2].eq_ignore_ascii_case("GMT") {
@@ -940,15 +993,24 @@ fn parse_rfc850_date_unix_secs(raw: &str, now_year: i64) -> Option<u64> {
     if !(0..=99).contains(&yy) {
         return None;
     }
-    // RFC 9110 §5.6.7 rolling 50-year window relative to current clock year (#29).
+    // RFC 9110 §5.6.7: compare exact candidate timestamp against now + 50 calendar years (#26).
+    let (now_year, _, _, _) = civil_from_unix_secs(now_secs);
     let century = (now_year / 100) * 100;
+    let limit_secs = add_calendar_years_utc(now_secs, 50);
     let mut year = century + yy;
-    if year - now_year > 50 {
-        year -= 100;
-    } else if now_year - year >= 50 {
-        year += 100;
+    if let Some(next_c) = assemble_utc_secs(year + 100, month, day, parts[1])
+        && next_c <= limit_secs
+    {
+        return Some(next_c);
     }
-    assemble_utc_secs(year, month, day, parts[1])
+    if let Some(cur_c) = assemble_utc_secs(year, month, day, parts[1]) {
+        if cur_c > limit_secs {
+            year -= 100;
+            return assemble_utc_secs(year, month, day, parts[1]);
+        }
+        return Some(cur_c);
+    }
+    assemble_utc_secs(year - 100, month, day, parts[1])
 }
 
 fn parse_asctime_date_unix_secs(raw: &str) -> Option<u64> {
@@ -975,6 +1037,14 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
 // ---------------------------------------------------------------------------
 // Per-sink worker state & RemotePipeline
 
+/// Single lock-protected job lifecycle ledger ensuring every admitted job is settled
+/// exactly once and shutdown snapshots are consistent without double-counting or gaps (#19).
+#[derive(Default)]
+struct SettlementTracker {
+    unsettled: u64,
+    abandoned: u64,
+}
+
 struct SinkMetrics {
     name: String,
     kind: &'static str,
@@ -983,15 +1053,14 @@ struct SinkMetrics {
     dropped: AtomicU64,
     rejected: AtomicU64,
     backlog: AtomicU64,
-    /// Unsettled items from enqueue through batching and delivery completion (#16).
-    in_flight: AtomicU64,
+    settlement: Arc<Mutex<SettlementTracker>>,
     queued_bytes: AtomicU64,
     last_success_unix_ms: AtomicU64,
     last_error: Mutex<Option<String>>,
 }
 
 impl SinkMetrics {
-    fn new(name: String, kind: &'static str) -> Self {
+    fn new(name: String, kind: &'static str, settlement: Arc<Mutex<SettlementTracker>>) -> Self {
         Self {
             name,
             kind,
@@ -1000,7 +1069,7 @@ impl SinkMetrics {
             dropped: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
             backlog: AtomicU64::new(0),
-            in_flight: AtomicU64::new(0),
+            settlement,
             queued_bytes: AtomicU64::new(0),
             last_success_unix_ms: AtomicU64::new(0),
             last_error: Mutex::new(None),
@@ -1068,15 +1137,68 @@ impl HourByteBudget {
 struct QueueBytePermit {
     bytes: u64,
     metrics: Arc<SinkMetrics>,
+    settled: bool,
+}
+
+impl QueueBytePermit {
+    fn settle(mut self, abandoned: bool) {
+        if !self.settled {
+            let mut s = self
+                .metrics
+                .settlement
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            s.unsettled = s.unsettled.saturating_sub(1);
+            if abandoned {
+                s.abandoned = s.abandoned.saturating_add(1);
+            }
+            self.settled = true;
+        }
+    }
+
+    fn settle_batch(permits: &mut Vec<Self>, abandoned: bool) {
+        let mut count = 0_u64;
+        let tracker = permits.first().map(|p| Arc::clone(&p.metrics.settlement));
+        for p in permits.iter_mut() {
+            if !p.settled {
+                p.settled = true;
+                count += 1;
+            }
+        }
+        if count > 0
+            && let Some(tr) = tracker
+        {
+            let mut s = tr.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            s.unsettled = s.unsettled.saturating_sub(count);
+            if abandoned {
+                s.abandoned = s.abandoned.saturating_add(count);
+            }
+        }
+        permits.clear();
+    }
 }
 
 impl Drop for QueueBytePermit {
     fn drop(&mut self) {
-        self.metrics.in_flight.fetch_sub(1, Ordering::AcqRel);
+        if !self.settled {
+            // Unsettled drop (channel drain on cancel or worker panic) counts as abandoned once (#19).
+            let mut s = self
+                .metrics
+                .settlement
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            s.unsettled = s.unsettled.saturating_sub(1);
+            s.abandoned = s.abandoned.saturating_add(1);
+            self.settled = true;
+        }
         self.metrics
             .queued_bytes
             .fetch_sub(self.bytes, Ordering::AcqRel);
     }
+}
+
+trait HasPermit {
+    fn settle_not_admitted(self);
 }
 
 struct RawLogJob {
@@ -1096,6 +1218,24 @@ struct RawAlertJob {
 struct MetricJob {
     point: Arc<OtlpMetricPoint>,
     permit: QueueBytePermit,
+}
+
+impl HasPermit for RawLogJob {
+    fn settle_not_admitted(self) {
+        self.permit.settle(false);
+    }
+}
+
+impl HasPermit for RawAlertJob {
+    fn settle_not_admitted(self) {
+        self.permit.settle(false);
+    }
+}
+
+impl HasPermit for MetricJob {
+    fn settle_not_admitted(self) {
+        self.permit.settle(false);
+    }
 }
 
 /// Outcome returned by [`RemotePipeline::shutdown`] reporting whether all queued jobs
@@ -1134,7 +1274,7 @@ pub struct RemotePipeline {
     webhooks: Vec<AlertRoute>,
     commands: Vec<AlertRoute>,
     cancel: Arc<AtomicBool>,
-    abandoned_jobs: Arc<AtomicU64>,
+    settlement: Arc<Mutex<SettlementTracker>>,
 }
 
 impl RemotePipeline {
@@ -1190,7 +1330,7 @@ impl RemotePipeline {
         webhook_secrets: &BTreeMap<String, String>,
     ) -> Result<Self, String> {
         let cancel = Arc::new(AtomicBool::new(false));
-        let abandoned_jobs = Arc::new(AtomicU64::new(0));
+        let settlement = Arc::new(Mutex::new(SettlementTracker::default()));
         let mut otlp_logs = Vec::new();
         let mut otlp_metrics = Vec::new();
         for oc in &cfg.remote.otlp {
@@ -1223,7 +1363,7 @@ impl RemotePipeline {
                         allow_attrs,
                         oc.queue_capacity,
                         Arc::clone(&cancel),
-                        Arc::clone(&abandoned_jobs),
+                        Arc::clone(&settlement),
                     )?);
                 }
                 RemoteSignal::Metrics => {
@@ -1236,7 +1376,7 @@ impl RemotePipeline {
                         allow_attrs,
                         oc.queue_capacity,
                         Arc::clone(&cancel),
-                        Arc::clone(&abandoned_jobs),
+                        Arc::clone(&settlement),
                     )?);
                 }
                 RemoteSignal::Traces => {
@@ -1258,7 +1398,7 @@ impl RemotePipeline {
                 wc,
                 secret,
                 Arc::clone(&cancel),
-                Arc::clone(&abandoned_jobs),
+                Arc::clone(&settlement),
             )?);
         }
 
@@ -1268,7 +1408,7 @@ impl RemotePipeline {
                 &cfg.machine,
                 cc,
                 Arc::clone(&cancel),
-                Arc::clone(&abandoned_jobs),
+                Arc::clone(&settlement),
             )?);
         }
 
@@ -1278,7 +1418,7 @@ impl RemotePipeline {
             webhooks,
             commands,
             cancel,
-            abandoned_jobs,
+            settlement,
         })
     }
 
@@ -1331,12 +1471,15 @@ impl RemotePipeline {
 
         let deadline = Instant::now() + timeout;
         let mut remaining = Vec::new();
+        let mut failed_workers = 0_usize;
         for h in handles {
             while !h.is_finished() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(20));
             }
             if h.is_finished() {
-                let _ = h.join();
+                if h.join().is_err() {
+                    failed_workers += 1;
+                }
             } else {
                 remaining.push(h);
             }
@@ -1351,33 +1494,25 @@ impl RemotePipeline {
                     std::thread::sleep(Duration::from_millis(20));
                 }
                 if h.is_finished() {
-                    let _ = h.join();
+                    if h.join().is_err() {
+                        failed_workers += 1;
+                    }
                 } else {
                     unjoined += 1;
                 }
             }
         }
 
-        let mut remaining_in_flight = 0_u64;
-        for r in &self.otlp_logs {
-            remaining_in_flight += r.metrics.in_flight.load(Ordering::Acquire);
-        }
-        for r in &self.otlp_metrics {
-            remaining_in_flight += r.metrics.in_flight.load(Ordering::Acquire);
-        }
-        for r in &self.webhooks {
-            remaining_in_flight += r.metrics.in_flight.load(Ordering::Acquire);
-        }
-        for r in &self.commands {
-            remaining_in_flight += r.metrics.in_flight.load(Ordering::Acquire);
-        }
-
-        let abandoned = self
-            .abandoned_jobs
-            .load(Ordering::Acquire)
-            .saturating_add(remaining_in_flight);
+        // Consistent single-lock snapshot of abandoned + still-unsettled jobs (#19).
+        let abandoned = {
+            let s = self
+                .settlement
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            s.abandoned.saturating_add(s.unsettled)
+        };
         RemoteShutdownReport {
-            drained_cleanly: abandoned == 0 && unjoined == 0,
+            drained_cleanly: abandoned == 0 && unjoined == 0 && failed_workers == 0,
             abandoned_jobs: abandoned,
         }
     }
@@ -1493,7 +1628,7 @@ fn estimate_log_job_bytes(def: &Definition, rec: &LogRecord) -> u64 {
     def_b.saturating_add(estimate_record_bytes(rec))
 }
 
-fn enqueue_bounded<T>(
+fn enqueue_bounded<T: HasPermit>(
     tx_slot: &Mutex<Option<SyncSender<T>>>,
     metrics: &Arc<SinkMetrics>,
     est_bytes: u64,
@@ -1505,16 +1640,23 @@ fn enqueue_bounded<T>(
         metrics.dropped.fetch_add(1, Ordering::Relaxed);
         return;
     }
-    metrics.in_flight.fetch_add(1, Ordering::AcqRel);
+    {
+        let mut s = metrics
+            .settlement
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        s.unsettled = s.unsettled.saturating_add(1);
+    }
     let permit = QueueBytePermit {
         bytes: est_bytes,
         metrics: Arc::clone(metrics),
+        settled: false,
     };
     let guard = tx_slot
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(tx) = guard.as_ref() else {
-        drop(permit);
+        permit.settle(false);
         metrics.dropped.fetch_add(1, Ordering::Relaxed);
         return;
     };
@@ -1522,7 +1664,7 @@ fn enqueue_bounded<T>(
     match tx.try_send(build_job(permit)) {
         Ok(()) => {}
         Err(TrySendError::Full(job) | TrySendError::Disconnected(job)) => {
-            drop(job);
+            job.settle_not_admitted();
             metrics.backlog.fetch_sub(1, Ordering::Relaxed);
             metrics.dropped.fetch_add(1, Ordering::Relaxed);
         }
@@ -1539,9 +1681,13 @@ fn spawn_otlp_log_route(
     allow_attributes: HashSet<String>,
     queue_capacity: usize,
     cancel: Arc<AtomicBool>,
-    abandoned_jobs: Arc<AtomicU64>,
+    settlement: Arc<Mutex<SettlementTracker>>,
 ) -> Result<OtlpLogRoute, String> {
-    let metrics = Arc::new(SinkMetrics::new(sink.name().to_owned(), sink.kind()));
+    let metrics = Arc::new(SinkMetrics::new(
+        sink.name().to_owned(),
+        sink.kind(),
+        settlement,
+    ));
     let (tx, rx) = mpsc::sync_channel::<RawLogJob>(queue_capacity.max(1));
     let worker_metrics = Arc::clone(&metrics);
     let thread = std::thread::Builder::new()
@@ -1554,15 +1700,14 @@ fn spawn_otlp_log_route(
 
             loop {
                 if cancel.load(Ordering::Acquire) {
-                    let dropped = batch.len() as u64 + drain_abandoned(&rx, &worker_metrics);
-                    if dropped > 0 {
+                    if !batch.is_empty() {
                         worker_metrics
                             .dropped
                             .fetch_add(batch.len() as u64, Ordering::Relaxed);
-                        abandoned_jobs.fetch_add(dropped, Ordering::AcqRel);
                     }
                     batch.clear();
-                    permits.clear();
+                    QueueBytePermit::settle_batch(&mut permits, true);
+                    let _ = drain_abandoned(&rx, &worker_metrics);
                     break;
                 }
                 let recv_res = if let Some(dl) = deadline {
@@ -1596,7 +1741,6 @@ fn spawn_otlp_log_route(
                                 &mut budget,
                                 &worker_metrics,
                                 &cancel,
-                                &abandoned_jobs,
                             );
                             deadline = None;
                         }
@@ -1614,7 +1758,6 @@ fn spawn_otlp_log_route(
                                     &mut budget,
                                     &worker_metrics,
                                     &cancel,
-                                    &abandoned_jobs,
                                 );
                             }
                             deadline = None;
@@ -1630,7 +1773,6 @@ fn spawn_otlp_log_route(
                                 &mut budget,
                                 &worker_metrics,
                                 &cancel,
-                                &abandoned_jobs,
                             );
                         }
                         break;
@@ -1657,9 +1799,7 @@ fn flush_otlp_logs_batch(
     budget: &mut HourByteBudget,
     metrics: &SinkMetrics,
     cancel: &AtomicBool,
-    abandoned_jobs: &AtomicU64,
 ) {
-    let item_count = batch.len() as u64;
     let raw = encode_logs_protobuf(batch);
     let body = if gzip { gzip_bytes(&raw) } else { raw };
     let payload = OutboundPayload::OtlpBytes {
@@ -1668,17 +1808,9 @@ fn flush_otlp_logs_batch(
         gzip,
         body,
     };
-    deliver_otlp_with_budget(
-        sink,
-        &payload,
-        item_count,
-        budget,
-        metrics,
-        cancel,
-        abandoned_jobs,
-    );
+    let was_abandoned = deliver_otlp_with_budget(sink, &payload, budget, metrics, cancel);
     batch.clear();
-    permits.clear();
+    QueueBytePermit::settle_batch(permits, was_abandoned);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1691,9 +1823,13 @@ fn spawn_otlp_metric_route(
     allow_attributes: HashSet<String>,
     queue_capacity: usize,
     cancel: Arc<AtomicBool>,
-    abandoned_jobs: Arc<AtomicU64>,
+    settlement: Arc<Mutex<SettlementTracker>>,
 ) -> Result<OtlpMetricRoute, String> {
-    let metrics = Arc::new(SinkMetrics::new(sink.name().to_owned(), sink.kind()));
+    let metrics = Arc::new(SinkMetrics::new(
+        sink.name().to_owned(),
+        sink.kind(),
+        settlement,
+    ));
     let (tx, rx) = mpsc::sync_channel::<MetricJob>(queue_capacity.max(1));
     let worker_metrics = Arc::clone(&metrics);
     let thread = std::thread::Builder::new()
@@ -1706,15 +1842,14 @@ fn spawn_otlp_metric_route(
 
             loop {
                 if cancel.load(Ordering::Acquire) {
-                    let dropped = batch.len() as u64 + drain_abandoned(&rx, &worker_metrics);
-                    if dropped > 0 {
+                    if !batch.is_empty() {
                         worker_metrics
                             .dropped
                             .fetch_add(batch.len() as u64, Ordering::Relaxed);
-                        abandoned_jobs.fetch_add(dropped, Ordering::AcqRel);
                     }
                     batch.clear();
-                    permits.clear();
+                    QueueBytePermit::settle_batch(&mut permits, true);
+                    let _ = drain_abandoned(&rx, &worker_metrics);
                     break;
                 }
                 let recv_res = if let Some(dl) = deadline {
@@ -1745,7 +1880,6 @@ fn spawn_otlp_metric_route(
                                 &mut budget,
                                 &worker_metrics,
                                 &cancel,
-                                &abandoned_jobs,
                             );
                             deadline = None;
                         }
@@ -1763,7 +1897,6 @@ fn spawn_otlp_metric_route(
                                     &mut budget,
                                     &worker_metrics,
                                     &cancel,
-                                    &abandoned_jobs,
                                 );
                             }
                             deadline = None;
@@ -1779,7 +1912,6 @@ fn spawn_otlp_metric_route(
                                 &mut budget,
                                 &worker_metrics,
                                 &cancel,
-                                &abandoned_jobs,
                             );
                         }
                         break;
@@ -1806,9 +1938,7 @@ fn flush_otlp_metrics_batch(
     budget: &mut HourByteBudget,
     metrics: &SinkMetrics,
     cancel: &AtomicBool,
-    abandoned_jobs: &AtomicU64,
 ) {
-    let item_count = batch.len() as u64;
     let raw = encode_metrics_protobuf(batch);
     let body = if gzip { gzip_bytes(&raw) } else { raw };
     let payload = OutboundPayload::OtlpBytes {
@@ -1817,17 +1947,9 @@ fn flush_otlp_metrics_batch(
         gzip,
         body,
     };
-    deliver_otlp_with_budget(
-        sink,
-        &payload,
-        item_count,
-        budget,
-        metrics,
-        cancel,
-        abandoned_jobs,
-    );
+    let was_abandoned = deliver_otlp_with_budget(sink, &payload, budget, metrics, cancel);
     batch.clear();
-    permits.clear();
+    QueueBytePermit::settle_batch(permits, was_abandoned);
 }
 
 fn drain_abandoned<T>(rx: &mpsc::Receiver<T>, metrics: &SinkMetrics) -> u64 {
@@ -1855,15 +1977,14 @@ fn sleep_cancellable(ms: u64, cancel: &AtomicBool) -> bool {
     !cancel.load(Ordering::Acquire)
 }
 
+/// Deliver an OTLP batch with bounded retry/budget. Returns `true` if cancelled/abandoned (#19).
 fn deliver_otlp_with_budget(
     sink: &dyn RemoteSink,
     payload: &OutboundPayload,
-    item_count: u64,
     budget: &mut HourByteBudget,
     metrics: &SinkMetrics,
     cancel: &AtomicBool,
-    abandoned_jobs: &AtomicU64,
-) {
+) -> bool {
     const MAX_ATTEMPTS: usize = 3;
     let payload_bytes = match payload {
         OutboundPayload::OtlpBytes { body, .. }
@@ -1874,13 +1995,12 @@ fn deliver_otlp_with_budget(
     for attempt in 0..MAX_ATTEMPTS {
         if cancel.load(Ordering::Acquire) {
             metrics.dropped.fetch_add(1, Ordering::Relaxed);
-            abandoned_jobs.fetch_add(item_count.max(1), Ordering::AcqRel);
-            return;
+            return true;
         }
         if !budget.allow_and_debit(now_epoch_ms(), payload_bytes) {
             metrics.dropped.fetch_add(1, Ordering::Relaxed);
             metrics.set_error("hourly byte budget exhausted".into());
-            return;
+            return false;
         }
         match sink.send_with_cancel(payload, cancel) {
             DeliveryOutcome::Delivered => {
@@ -1892,7 +2012,7 @@ fn deliver_otlp_with_budget(
                     .last_error
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-                return;
+                return false;
             }
             DeliveryOutcome::Partial { rejected, reason } => {
                 metrics.sent.fetch_add(1, Ordering::Relaxed);
@@ -1901,20 +2021,16 @@ fn deliver_otlp_with_budget(
                     .last_success_unix_ms
                     .store(now_epoch_ms(), Ordering::Relaxed);
                 metrics.set_error(reason);
-                return;
+                return false;
             }
             DeliveryOutcome::Indeterminate { reason } => {
-                // Do not increment `sent`, advance `last_success_unix_ms`, or retry an indeterminate 2xx (#26).
                 metrics.set_error(reason);
-                return;
+                return false;
             }
             DeliveryOutcome::Permanent { reason } => {
                 metrics.dropped.fetch_add(1, Ordering::Relaxed);
                 metrics.set_error(reason);
-                if cancel.load(Ordering::Acquire) {
-                    abandoned_jobs.fetch_add(item_count.max(1), Ordering::AcqRel);
-                }
-                return;
+                return cancel.load(Ordering::Acquire);
             }
             DeliveryOutcome::Retryable {
                 reason,
@@ -1923,22 +2039,22 @@ fn deliver_otlp_with_budget(
                 metrics.set_error(reason);
                 if attempt + 1 >= MAX_ATTEMPTS {
                     metrics.dropped.fetch_add(1, Ordering::Relaxed);
-                    return;
+                    return false;
                 }
                 let Some(sleep_ms) = compute_retry_sleep_ms(attempt, retry_after_ms) else {
                     metrics.dropped.fetch_add(1, Ordering::Relaxed);
                     metrics.set_error("Retry-After exceeded allowed retry budget".into());
-                    return;
+                    return false;
                 };
                 metrics.retried.fetch_add(1, Ordering::Relaxed);
                 if !sleep_cancellable(sleep_ms, cancel) {
                     metrics.dropped.fetch_add(1, Ordering::Relaxed);
-                    abandoned_jobs.fetch_add(item_count.max(1), Ordering::AcqRel);
-                    return;
+                    return true;
                 }
             }
         }
     }
+    false
 }
 
 fn spawn_webhook_route(
@@ -1946,11 +2062,15 @@ fn spawn_webhook_route(
     wc: &WebhookRemoteConfig,
     signing_secret: String,
     cancel: Arc<AtomicBool>,
-    abandoned_jobs: Arc<AtomicU64>,
+    settlement: Arc<Mutex<SettlementTracker>>,
 ) -> Result<AlertRoute, String> {
     let cooldown_ms = parse_duration_ms(&wc.cooldown)?;
     let sink: Arc<dyn RemoteSink> = Arc::new(WebhookHttpSink::new(wc.name.clone(), wc.url.clone()));
-    let metrics = Arc::new(SinkMetrics::new(sink.name().to_owned(), sink.kind()));
+    let metrics = Arc::new(SinkMetrics::new(
+        sink.name().to_owned(),
+        sink.kind(),
+        settlement,
+    ));
     let (tx, rx) = mpsc::sync_channel::<RawAlertJob>(wc.queue_capacity.max(1));
     let worker_metrics = Arc::clone(&metrics);
     let machine = machine.to_owned();
@@ -1965,10 +2085,7 @@ fn spawn_webhook_route(
             let mut budget = EpisodeBudget::new(cooldown_ms, 3_600_000, max_events_per_hour);
             loop {
                 if cancel.load(Ordering::Acquire) {
-                    let n = drain_abandoned(&rx, &worker_metrics);
-                    if n > 0 {
-                        abandoned_jobs.fetch_add(n, Ordering::AcqRel);
-                    }
+                    let _ = drain_abandoned(&rx, &worker_metrics);
                     break;
                 }
                 let job = match rx.recv_timeout(Duration::from_millis(100)) {
@@ -1977,12 +2094,13 @@ fn spawn_webhook_route(
                     Err(RecvTimeoutError::Disconnected) => break,
                 };
                 worker_metrics.backlog.fetch_sub(1, Ordering::Relaxed);
-                let _permit = job.permit;
+                let permit = job.permit;
                 let delivery_id = match new_delivery_id() {
                     Ok(id) => id,
                     Err(err) => {
                         worker_metrics.dropped.fetch_add(1, Ordering::Relaxed);
                         worker_metrics.set_error(format!("OS randomness failure: {err}"));
+                        permit.settle(false);
                         continue;
                     }
                 };
@@ -2001,22 +2119,25 @@ fn spawn_webhook_route(
                     Err(err) => {
                         worker_metrics.dropped.fetch_add(1, Ordering::Relaxed);
                         worker_metrics.set_error(format!("webhook payload rejected: {err}"));
+                        permit.settle(false);
                         continue;
                     }
                 };
 
                 if budget.check(&event.episode_key, now_epoch_ms()) != BudgetDecision::Allow {
                     worker_metrics.dropped.fetch_add(1, Ordering::Relaxed);
+                    permit.settle(false);
                     continue;
                 }
 
                 let Ok(body) = serde_json::to_vec(&event) else {
                     worker_metrics.dropped.fetch_add(1, Ordering::Relaxed);
+                    permit.settle(false);
                     continue;
                 };
 
-                let delivered =
-                    deliver_alert_with_backoff(&worker_metrics, &cancel, &abandoned_jobs, || {
+                let (delivered, was_abandoned) =
+                    deliver_alert_with_backoff(&worker_metrics, &cancel, || {
                         let ts = (now_epoch_ms() / 1000).to_string();
                         let sig = sign_webhook(signing_secret.as_bytes(), &ts, &body);
                         let payload = OutboundPayload::Webhook {
@@ -2030,6 +2151,7 @@ fn spawn_webhook_route(
                 if delivered {
                     budget.record(&event.episode_key, now_epoch_ms());
                 }
+                permit.settle(was_abandoned);
             }
         })
         .map_err(|e| format!("spawn webhook worker: {e}"))?;
@@ -2046,12 +2168,16 @@ fn spawn_command_route(
     machine: &str,
     cc: &CommandRemoteConfig,
     cancel: Arc<AtomicBool>,
-    abandoned_jobs: Arc<AtomicU64>,
+    settlement: Arc<Mutex<SettlementTracker>>,
 ) -> Result<AlertRoute, String> {
     let timeout = Duration::from_millis(parse_duration_ms(&cc.timeout)?);
     let sink: Arc<dyn RemoteSink> =
         Arc::new(CommandSink::new(cc.name.clone(), cc.argv.clone(), timeout));
-    let metrics = Arc::new(SinkMetrics::new(sink.name().to_owned(), sink.kind()));
+    let metrics = Arc::new(SinkMetrics::new(
+        sink.name().to_owned(),
+        sink.kind(),
+        settlement,
+    ));
     let (tx, rx) = mpsc::sync_channel::<RawAlertJob>(cc.queue_capacity.max(1));
     let worker_metrics = Arc::clone(&metrics);
     let machine = machine.to_owned();
@@ -2063,10 +2189,7 @@ fn spawn_command_route(
             let mut budget = EpisodeBudget::new(300_000, 3_600_000, 30);
             loop {
                 if cancel.load(Ordering::Acquire) {
-                    let n = drain_abandoned(&rx, &worker_metrics);
-                    if n > 0 {
-                        abandoned_jobs.fetch_add(n, Ordering::AcqRel);
-                    }
+                    let _ = drain_abandoned(&rx, &worker_metrics);
                     break;
                 }
                 let job = match rx.recv_timeout(Duration::from_millis(100)) {
@@ -2075,12 +2198,13 @@ fn spawn_command_route(
                     Err(RecvTimeoutError::Disconnected) => break,
                 };
                 worker_metrics.backlog.fetch_sub(1, Ordering::Relaxed);
-                let _permit = job.permit;
+                let permit = job.permit;
                 let delivery_id = match new_delivery_id() {
                     Ok(id) => id,
                     Err(err) => {
                         worker_metrics.dropped.fetch_add(1, Ordering::Relaxed);
                         worker_metrics.set_error(format!("OS randomness failure: {err}"));
+                        permit.settle(false);
                         continue;
                     }
                 };
@@ -2099,25 +2223,29 @@ fn spawn_command_route(
                     Err(err) => {
                         worker_metrics.dropped.fetch_add(1, Ordering::Relaxed);
                         worker_metrics.set_error(format!("command payload rejected: {err}"));
+                        permit.settle(false);
                         continue;
                     }
                 };
                 if budget.check(&event.episode_key, now_epoch_ms()) != BudgetDecision::Allow {
                     worker_metrics.dropped.fetch_add(1, Ordering::Relaxed);
+                    permit.settle(false);
                     continue;
                 }
                 let Ok(body) = serde_json::to_vec(&event) else {
                     worker_metrics.dropped.fetch_add(1, Ordering::Relaxed);
+                    permit.settle(false);
                     continue;
                 };
                 let payload = OutboundPayload::CommandJson { body };
-                let delivered =
-                    deliver_alert_with_backoff(&worker_metrics, &cancel, &abandoned_jobs, || {
+                let (delivered, was_abandoned) =
+                    deliver_alert_with_backoff(&worker_metrics, &cancel, || {
                         sink.send_with_cancel(&payload, &cancel)
                     });
                 if delivered {
                     budget.record(&event.episode_key, now_epoch_ms());
                 }
+                permit.settle(was_abandoned);
             }
         })
         .map_err(|e| format!("spawn command worker: {e}"))?;
@@ -2142,15 +2270,13 @@ fn compute_retry_sleep_ms(attempt: usize, retry_after_ms: Option<u64>) -> Option
 fn deliver_alert_with_backoff(
     metrics: &SinkMetrics,
     cancel: &AtomicBool,
-    abandoned_jobs: &AtomicU64,
     mut attempt_fn: impl FnMut() -> DeliveryOutcome,
-) -> bool {
+) -> (bool, bool) {
     const MAX_ATTEMPTS: usize = 3;
     for attempt in 0..MAX_ATTEMPTS {
         if cancel.load(Ordering::Acquire) {
             metrics.dropped.fetch_add(1, Ordering::Relaxed);
-            abandoned_jobs.fetch_add(1, Ordering::AcqRel);
-            return false;
+            return (false, true);
         }
         match attempt_fn() {
             DeliveryOutcome::Delivered => {
@@ -2162,25 +2288,22 @@ fn deliver_alert_with_backoff(
                     .last_error
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-                return true;
+                return (true, false);
             }
             DeliveryOutcome::Partial { rejected, reason } => {
                 metrics.sent.fetch_add(1, Ordering::Relaxed);
                 metrics.rejected.fetch_add(rejected, Ordering::Relaxed);
                 metrics.set_error(reason);
-                return true;
+                return (true, false);
             }
             DeliveryOutcome::Indeterminate { reason } => {
                 metrics.set_error(reason);
-                return false;
+                return (false, false);
             }
             DeliveryOutcome::Permanent { reason } => {
                 metrics.dropped.fetch_add(1, Ordering::Relaxed);
                 metrics.set_error(reason);
-                if cancel.load(Ordering::Acquire) {
-                    abandoned_jobs.fetch_add(1, Ordering::AcqRel);
-                }
-                return false;
+                return (false, cancel.load(Ordering::Acquire));
             }
             DeliveryOutcome::Retryable {
                 reason,
@@ -2189,23 +2312,22 @@ fn deliver_alert_with_backoff(
                 metrics.set_error(reason);
                 if attempt + 1 >= MAX_ATTEMPTS {
                     metrics.dropped.fetch_add(1, Ordering::Relaxed);
-                    return false;
+                    return (false, false);
                 }
                 let Some(sleep_ms) = compute_retry_sleep_ms(attempt, retry_after_ms) else {
                     metrics.dropped.fetch_add(1, Ordering::Relaxed);
                     metrics.set_error("Retry-After exceeded allowed retry budget".into());
-                    return false;
+                    return (false, false);
                 };
                 metrics.retried.fetch_add(1, Ordering::Relaxed);
                 if !sleep_cancellable(sleep_ms, cancel) {
                     metrics.dropped.fetch_add(1, Ordering::Relaxed);
-                    abandoned_jobs.fetch_add(1, Ordering::AcqRel);
-                    return false;
+                    return (false, true);
                 }
             }
         }
     }
-    false
+    (false, false)
 }
 
 fn alert_severity_of(rec: &LogRecord) -> Option<AlertSeverity> {
@@ -3003,9 +3125,9 @@ mod tests {
             .is_err()
         );
         // Indeterminate delivery must NOT increment `sent` or `last_success_unix_ms`.
-        let metrics = SinkMetrics::new("indet".into(), "otlp_http");
+        let settlement = Arc::new(Mutex::new(SettlementTracker::default()));
+        let metrics = SinkMetrics::new("indet".into(), "otlp_http", settlement);
         let cancel = AtomicBool::new(false);
-        let abandoned = AtomicU64::new(0);
         let mut budget = HourByteBudget::new(1024 * 1024);
         let payload = OutboundPayload::OtlpBytes {
             signal: OtlpSignalKind::Logs,
@@ -3013,15 +3135,13 @@ mod tests {
             gzip: false,
             body: vec![1, 2, 3],
         };
-        deliver_otlp_with_budget(
+        assert!(!deliver_otlp_with_budget(
             &IndeterminateSink,
             &payload,
-            1,
             &mut budget,
             &metrics,
             &cancel,
-            &abandoned,
-        );
+        ));
         let snap = metrics.snapshot();
         assert_eq!(snap.sent, 0);
         assert_eq!(snap.last_success_unix_ms, None);
@@ -3065,8 +3185,41 @@ mod tests {
             "command sink hung waiting on detached stderr descendant: {elapsed:?}"
         );
         assert!(
-            matches!(outcome, DeliveryOutcome::Retryable { .. }),
-            "expected timeout retryable, got {outcome:?}"
+            outcome == DeliveryOutcome::Delivered,
+            "expected Delivered when child exited 0, got {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn diagnostic_redactor_handles_cookie_brackets_and_json_wrapped_headers() {
+        let cookie = "Cookie: a=[1]; b={x}; session=secret_after_bracket; c=3";
+        let scrubbed = redact_diagnostic_text(cookie, false);
+        assert!(!scrubbed.contains("secret_after_bracket"), "{scrubbed}");
+
+        let wrapped = r#"{"msg":"Authorization: Bearer eyJwrappedSecretToken123456","status":401}"#;
+        let scrubbed_json = redact_diagnostic_text(wrapped, false);
+        assert!(
+            !scrubbed_json.contains("eyJwrappedSecretToken123456"),
+            "{scrubbed_json}"
+        );
+    }
+
+    #[test]
+    fn wrong_signal_and_empty_json_otlp_acks_fail_validation() {
+        assert!(parse_otlp_partial_success(b"", true, OtlpSignalKind::Logs).is_err());
+        assert!(
+            parse_otlp_partial_success(
+                br#"{"partialSuccess":{"rejectedDataPoints":2}}"#,
+                true,
+                OtlpSignalKind::Logs
+            )
+            .is_err()
+        );
+        // Exact 50-year RFC 850 boundary: clock in Jan 2026, header in Dec 76 -> 1976 (past), not 2076!
+        let jan_2026 = assemble_utc_secs(2026, 1, 15, "00:00:00").expect("2026 ts");
+        assert_eq!(
+            parse_rfc850_date_unix_secs("Friday, 15-Dec-76 00:00:00 GMT", jan_2026),
+            assemble_utc_secs(1976, 12, 15, "00:00:00")
         );
     }
 }

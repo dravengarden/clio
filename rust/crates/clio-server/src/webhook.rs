@@ -66,8 +66,11 @@ pub fn verify_webhook(
     if raw_body.len() > MAX_WEBHOOK_PAYLOAD_BYTES {
         return Err(VerifyError::PayloadTooLarge);
     }
+    // Match OpenAPI contract (`^[0-9]{10,13}$`): no whitespace, sign, or excessive zeros (#27).
+    if !(10..=13).contains(&timestamp.len()) || !timestamp.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(VerifyError::InvalidTimestamp);
+    }
     let ts: u64 = timestamp
-        .trim()
         .parse()
         .map_err(|_| VerifyError::InvalidTimestamp)?;
     let skew = now_unix_seconds.abs_diff(ts);
@@ -238,4 +241,19 @@ fn verify_webhook_rejects_oversized_body_before_hashing() {
     )
     .unwrap_err();
     assert!(matches!(err, VerifyError::PayloadTooLarge));
+}
+
+#[cfg(test)]
+#[test]
+fn verify_webhook_enforces_exact_10_to_13_ascii_digit_timestamp() {
+    let secret = b"test-secret";
+    let body = b"{}";
+    for bad_ts in ["+1796000000", " 1796000000", "00001796000000", "12345"] {
+        let sig = sign_webhook(secret, bad_ts, body);
+        assert_eq!(
+            verify_webhook(secret, bad_ts, &sig, body, 1_796_000_000, 300),
+            Err(VerifyError::InvalidTimestamp),
+            "expected InvalidTimestamp for `{bad_ts}`"
+        );
+    }
 }

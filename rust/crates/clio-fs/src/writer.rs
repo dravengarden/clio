@@ -652,7 +652,13 @@ impl AsyncLogWriter {
             .retain_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::store::compress(&self.dir, n, zstd_level).unwrap_or(false)
+        if crate::store::compress(&self.dir, n, zstd_level).unwrap_or(false) {
+            return true;
+        }
+        // If compression failed (e.g. ENOSPC or tight global cap), directly evict the
+        // sealed raw file after advancing `pruned.json` so disk pressure can recover (#13).
+        let name = crate::layout::active_name(n);
+        crate::store::evict_raw_if_oldest(&self.dir, &name, true).is_ok_and(|freed| freed > 0)
     }
 
     /// Append everything queued so far (blocks until the writer thread did it).

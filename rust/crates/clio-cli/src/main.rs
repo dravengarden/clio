@@ -653,7 +653,7 @@ fn main() -> Result<()> {
             );
             let observer: Option<std::sync::Arc<dyn clio_server::IngestObserver>> =
                 (!pipeline.is_empty()).then(|| std::sync::Arc::clone(&pipeline) as _);
-            rt.block_on(async move {
+            let serve_res = rt.block_on(async move {
                 let server = start_server(&loaded.config, observer)
                     .await
                     .map_err(anyhow::Error::msg)?;
@@ -694,7 +694,10 @@ fn main() -> Result<()> {
                     anyhow::bail!("clio serve shutdown did not drain cleanly before deadline");
                 }
                 Ok::<(), anyhow::Error>(())
-            })?;
+            });
+            // Bound runtime teardown so any detached stalled blocking task cannot hang process exit (#18).
+            rt.shutdown_timeout(std::time::Duration::from_secs(2));
+            serve_res?;
         }
         Commands::Trace {
             trace_id,

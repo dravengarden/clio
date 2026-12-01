@@ -38,6 +38,8 @@ pub(crate) struct StreamCore {
     next_def_id: u32,
     /// Definitions already written into the current active file.
     file_defs: HashSet<u32>,
+    /// Set true if a failed append could neither truncate nor persist a `.len` boundary (#1).
+    halted: bool,
 }
 
 /// Which resource/scope a pending record belongs to.
@@ -115,7 +117,7 @@ fn load_or_store_policy(dir: &Path, policy: Option<Policy>) -> Result<Policy, Fs
             Ok(p)
         }
         None if path.exists() => {
-            let p: Policy = serde_json::from_slice(&fs::read(&path)?)?;
+            let p: Policy = serde_json::from_slice(&fs_security::read_private_file(&path)?)?;
             p.validate()?;
             Ok(p)
         }
@@ -154,6 +156,7 @@ impl StreamCore {
             service_ids: HashMap::new(),
             next_def_id: 1,
             file_defs: HashSet::new(),
+            halted: false,
         };
         core.recover()?;
         Ok(core)
@@ -425,6 +428,11 @@ impl StreamCore {
     }
 
     fn ensure_active(&mut self, now_ms: u64) -> Result<(), FsError> {
+        if self.halted {
+            return Err(FsError::Io(io::Error::other(
+                "stream halted after unrecoverable write rollback",
+            )));
+        }
         if self.active.is_none() {
             let n = self.next_n;
             self.next_n += 1;
@@ -461,15 +469,24 @@ impl StreamCore {
             if active.file.set_len(start_len).is_ok() {
                 self.file_defs.clone_from(saved_file_defs);
             } else if let Some(torn) = self.active.take() {
+                // Truncation failed: preserve committed prefix [0..start_len] via a durable `.len`
+                // boundary sidecar; halt the stream if that boundary cannot be persisted (#1).
                 self.file_defs.clear();
                 drop(torn.file);
                 let torn_path = self.dir.join(active_name(torn.n));
-                if start_len == 0 {
-                    let _ = fs::remove_file(&torn_path);
+                let safe = if start_len == 0 && fs::remove_file(&torn_path).is_ok() {
+                    true
                 } else {
-                    let mut quarantined = torn_path.as_os_str().to_owned();
-                    quarantined.push("~");
-                    let _ = fs::rename(&torn_path, PathBuf::from(quarantined));
+                    let len_path = layout::committed_len_path(&torn_path);
+                    fs_security::atomic_write_private(&len_path, start_len.to_string().as_bytes())
+                        .is_ok()
+                };
+                if safe {
+                    if start_len > 0 {
+                        self.finished.push(torn.n);
+                    }
+                } else {
+                    self.halted = true;
                 }
             }
             return Err(err.into());
@@ -507,13 +524,27 @@ impl StreamCore {
 /// Compress a finished `active-<n>` into a complete segment. Safe to run from a
 /// background thread of the owner process; only touches generation `n`.
 fn read_private_complete_lines(path: &Path) -> io::Result<Vec<u8>> {
+    let limit = layout::read_committed_len(path, true)?;
     let mut bytes = fs_security::read_private_file(path)?;
+    if let Some(max_len) = limit {
+        let cap = usize::try_from(max_len).unwrap_or(bytes.len());
+        bytes.truncate(cap);
+    }
     if let Some(last_nl) = bytes.iter().rposition(|&b| b == b'\n') {
         bytes.truncate(last_nl + 1);
     } else {
         bytes.clear();
     }
     Ok(bytes)
+}
+
+fn remove_active_and_sidecar(path: &Path) -> io::Result<()> {
+    let _ = fs::remove_file(layout::committed_len_path(path));
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 pub(crate) fn compress(dir: &Path, n: u64, zstd_level: i32) -> Result<bool, FsError> {
@@ -524,7 +555,7 @@ pub(crate) fn compress(dir: &Path, n: u64, zstd_level: i32) -> Result<bool, FsEr
         Err(err) => return Err(err.into()),
     };
     if bytes.is_empty() {
-        let _ = fs::remove_file(&active);
+        let _ = remove_active_and_sidecar(&active);
         sync_dir(dir);
         return Ok(false);
     }
@@ -700,7 +731,12 @@ pub(crate) fn retain(dir: &Path, policy: &Policy, now_ms: u64) -> Result<(usize,
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map_or(now_ms, |d| d.as_millis() as u64);
-        let content_max = read_private_complete_lines(path).map_or(0, |b| summarize(&b).max_ts_ms);
+        let Ok(bytes) = read_private_complete_lines(path) else {
+            // Keep unreadable raw files on disk rather than publishing an under-bounded
+            // watermark that could make missing data appear complete (#17).
+            continue;
+        };
+        let content_max = summarize(&bytes).max_ts_ms;
         let effective_max = content_max.max(mtime_ms);
         pruned_max = Some(pruned_max.map_or(effective_max, |m: u64| m.max(effective_max)));
         to_remove_raw.push(path.clone());
@@ -727,11 +763,8 @@ pub(crate) fn retain(dir: &Path, policy: &Policy, now_ms: u64) -> Result<(usize,
         }
     }
     for path in to_remove_raw {
-        match fs::remove_file(&path) {
-            Ok(()) => by_bytes += 1,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err.into()),
-        }
+        remove_active_and_sidecar(&path)?;
+        by_bytes += 1;
     }
     if by_age + by_bytes > 0 {
         sync_dir_checked(dir)?;
@@ -773,6 +806,77 @@ pub(crate) fn evict_segment_if_oldest(dir: &Path, expected_name: &str) -> Result
 
 /// Acquire `owner.lock` non-blockingly on an unopened stream directory and evict `expected_name`
 /// if it is still the oldest finalized segment (used for startup over-cap recovery).
+/// Return `(effective_max_ts_ms, raw_bytes, filename)` for the oldest reclaimable
+/// raw `active-*.jsonl` file in `dir` (#12, #13).
+pub fn oldest_evictable_raw_dir(
+    dir: &Path,
+    include_newest: bool,
+) -> Result<Option<(u64, u64, String)>, FsError> {
+    let listing = layout::list(dir)?;
+    let mut raws: Vec<&PathBuf> = listing
+        .actives
+        .iter()
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("active-"))
+        })
+        .collect();
+    if !include_newest {
+        raws.pop();
+    }
+    for path in raws {
+        let Ok(bytes) = read_private_complete_lines(path) else {
+            continue;
+        };
+        let len = path.metadata().map_or(0, |m| m.len());
+        let mtime_ms = path
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or_else(crate::now_epoch_ms, |d| d.as_millis() as u64);
+        let eff_max = summarize(&bytes).max_ts_ms.max(mtime_ms);
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            return Ok(Some((eff_max, len, name.to_owned())));
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn evict_raw_if_oldest(
+    dir: &Path,
+    expected_name: &str,
+    include_newest: bool,
+) -> Result<u64, FsError> {
+    let Some((eff_max, len, name)) = oldest_evictable_raw_dir(dir, include_newest)? else {
+        return Ok(0);
+    };
+    if name != expected_name {
+        return Ok(0);
+    }
+    record_pruned(dir, eff_max)?;
+    sync_dir_checked(dir)?;
+    remove_active_and_sidecar(&dir.join(&name))?;
+    sync_dir_checked(dir)?;
+    Ok(len)
+}
+
+/// Acquire `owner.lock` non-blockingly on an unopened stream directory and evict `expected_name`
+/// (a raw `active-*.jsonl` file) after durably advancing `pruned.json` (#12, #13).
+pub fn evict_oldest_raw_locked(dir: &Path, expected_name: &str) -> Result<u64, FsError> {
+    fs_security::validate_dir_read_only(dir)?;
+    let lock = fs_security::open_private_file_rw(&dir.join(LOCK_FILE), true)?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Err(FsError::StreamBusy),
+        Err(fs::TryLockError::Error(err)) => return Err(err.into()),
+    }
+    let res = evict_raw_if_oldest(dir, expected_name, true);
+    drop(lock);
+    res
+}
+
 pub fn evict_oldest_segment_locked(dir: &Path, expected_name: &str) -> Result<u64, FsError> {
     fs_security::validate_dir_read_only(dir)?;
     let lock = fs_security::open_private_file_rw(&dir.join(LOCK_FILE), true)?;
@@ -816,7 +920,7 @@ pub(crate) struct Pruned {
 pub(crate) const PRUNED_FILE: &str = "pruned.json";
 
 pub(crate) fn read_pruned(dir: &Path) -> Option<u64> {
-    let bytes = fs::read(dir.join(PRUNED_FILE)).ok()?;
+    let bytes = fs_security::read_regular_file(&dir.join(PRUNED_FILE)).ok()?;
     serde_json::from_slice::<Pruned>(&bytes)
         .ok()
         .map(|p| p.pruned_effective_max_ms)

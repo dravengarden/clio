@@ -8,6 +8,7 @@
 //! `.meta.json` sidecars. Payload names are always derived from the sidecar's own
 //! file name; the sidecar's `file` field is never trusted.
 
+use crate::fs_security;
 use crate::{FsError, SegmentMeta};
 use std::fs;
 use std::io::{self, Read};
@@ -212,11 +213,59 @@ pub(crate) fn segment_for_active(active: &Path) -> Option<PathBuf> {
         .then(|| dir.join(seg_name(n)))
 }
 
-/// Read an active file up to (and including) its last newline. A trailing partial
-/// line — a write in progress or a crash mid-write — is ignored.
+/// Sidecar recording the committed byte prefix of an active file whose failed append
+/// could not be truncated back in place (#1).
+pub(crate) fn committed_len_path(active_path: &Path) -> PathBuf {
+    let mut os = active_path.as_os_str().to_owned();
+    os.push(".len");
+    PathBuf::from(os)
+}
+
+/// Read the optional committed-length boundary sidecar for `active_path`.
+/// Returns `Ok(None)` when no sidecar exists; returns `Err` if the sidecar exists
+/// but cannot be safely read or parsed (so uncommitted tail bytes are never exposed, #1).
+pub(crate) fn read_committed_len(
+    active_path: &Path,
+    private_only: bool,
+) -> io::Result<Option<u64>> {
+    let len_path = committed_len_path(active_path);
+    let raw = if private_only {
+        fs_security::read_private_file(&len_path)
+    } else {
+        fs_security::read_regular_file(&len_path)
+    };
+    match raw {
+        Ok(b) => {
+            let s = std::str::from_utf8(&b).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid utf8 in .len sidecar")
+            })?;
+            let n = s.trim().parse::<u64>().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid integer in .len sidecar",
+                )
+            })?;
+            Ok(Some(n))
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Open an active file via checked regular-file open and wrap it in a reader bounded
+/// by any persisted `.len` committed boundary (#1, #16).
+pub(crate) fn open_active_bounded(path: &Path) -> io::Result<io::Take<fs::File>> {
+    let limit = read_committed_len(path, false)?;
+    let file = fs_security::open_regular_file_read(path)?;
+    let max_bytes = limit.unwrap_or(u64::MAX);
+    Ok(file.take(max_bytes))
+}
+
+/// Read an active file via checked regular-file open up to its committed boundary and
+/// last newline. Trailing partial lines — or uncommitted bytes beyond `.len` — are ignored (#1, #16).
 pub(crate) fn read_complete_lines(path: &Path) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    fs::File::open(path)?.read_to_end(&mut bytes)?;
+    open_active_bounded(path)?.read_to_end(&mut bytes)?;
     match bytes.iter().rposition(|&b| b == b'\n') {
         Some(pos) => bytes.truncate(pos + 1),
         None => bytes.clear(),

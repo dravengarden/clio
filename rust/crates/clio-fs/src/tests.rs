@@ -2,6 +2,7 @@ use super::*;
 use crate::layout::{active_name, idx_name, seg_name};
 use clio_core::LocalSink;
 use serde_json::json;
+use std::fs::{self, File};
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;

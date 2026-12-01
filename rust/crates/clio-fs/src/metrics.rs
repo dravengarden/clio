@@ -719,8 +719,27 @@ pub fn is_otlp_emitter_dir(emitter_dir: &Path) -> bool {
 /// Migrate legacy v1 OTLP interval `clio.*` stream attributes into `stream_meta`
 /// so series written before `clio-metric-interval-v2` merge cleanly with v2 points
 /// without ever altering ordinary user attributes in v2 files (#25).
+/// Migrate legacy v1 OTLP interval `clio.*` stream attributes into `stream_meta`
+/// ONLY when the point carries unambiguous legacy v1 provenance (a 16-hex `clio.stream`
+/// fingerprint or legacy `clio.monotonic = false` boolean), preserving ambiguous ordinary
+/// user attributes like `clio.unit` untouched (#23, #25).
 pub fn normalize_legacy_otlp_point(schema: &str, dp: &mut DataPoint) {
     if schema == INTERVAL_SCHEMA_V2 || !dp.stream_meta.is_empty() {
+        return;
+    }
+    let has_legacy_stream_fp = dp
+        .attributes
+        .get("clio.stream")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|s| {
+            s.len() == 16 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        });
+    let has_legacy_monotonic = dp
+        .attributes
+        .get("clio.monotonic")
+        .and_then(serde_json::Value::as_bool)
+        == Some(false);
+    if !has_legacy_stream_fp && !has_legacy_monotonic {
         return;
     }
     for (old_key, new_key) in [
@@ -799,9 +818,9 @@ pub fn read_metrics(dir: &Path, q: &MetricsQuery) -> Result<MetricsReport, FsErr
     let mut acc: BTreeMap<SeriesKey, SeriesSlot> = BTreeMap::new();
     for emitter in emitters {
         let edir = root.join(&emitter);
-        let job = File::open(edir.join(JOB_FILE))
+        let job = fs_security::read_regular_file(&edir.join(JOB_FILE))
             .map_err(FsError::from)
-            .and_then(|f| serde_json::from_reader::<_, JobRecord>(f).map_err(FsError::from));
+            .and_then(|b| serde_json::from_slice::<JobRecord>(&b).map_err(FsError::from));
         let job = match job {
             Ok(job) if job.interval_ms >= MIN_INTERVAL_MS && job.emitter == emitter => job,
             _ => {
@@ -847,8 +866,11 @@ pub fn read_metrics(dir: &Path, q: &MetricsQuery) -> Result<MetricsReport, FsErr
                 status => incomplete.push(state(status, file.stale_reason.clone())),
             }
             let emitter_key = (!q.combine_emitters).then(|| emitter.clone());
+            let allow_legacy_norm = job.job_hash == OTLP_INGEST_JOB_HASH
+                && file.schema != INTERVAL_SCHEMA_V2
+                && file.points.iter().all(|p| p.stream_meta.is_empty());
             for mut p in file.points {
-                if job.job_hash == OTLP_INGEST_JOB_HASH {
+                if allow_legacy_norm {
                     normalize_legacy_otlp_point(&file.schema, &mut p);
                 }
                 if !q.names.is_empty() && !q.names.contains(&p.name) {

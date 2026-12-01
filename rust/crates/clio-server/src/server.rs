@@ -13,7 +13,7 @@ use clio_otlp::{
 };
 use flate2::read::MultiGzDecoder;
 use http::{HeaderValue, Method, Request, Response, StatusCode, header};
-use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
+use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
@@ -154,22 +154,33 @@ impl RunningServer {
         )
         .await;
 
-        // Fence observer notifications BEFORE returning so late-finishing blocking ingests
-        // cannot emit into remote queues after callers close the remote pipeline (#15).
-        let mgr_close = Arc::clone(&self.manager);
-        let _ = tokio::task::spawn_blocking(move || mgr_close.close_observer()).await;
-
-        // Bound writer flush so a stalled writer cannot hang shutdown indefinitely (#15).
-        let flush_budget = deadline
+        // Fence observer notifications and flush writers under a bounded shutdown budget,
+        // treating either timeout or blocking-task join failure as an unclean drain (#15, #18).
+        let teardown_budget = deadline
             .saturating_duration_since(tokio::time::Instant::now())
             .max(Duration::from_secs(3));
+        let teardown_deadline = tokio::time::Instant::now() + teardown_budget;
+
+        let mgr_close = Arc::clone(&self.manager);
+        let close_ok = matches!(
+            tokio::time::timeout(
+                teardown_deadline.saturating_duration_since(tokio::time::Instant::now()),
+                tokio::task::spawn_blocking(move || mgr_close.close_observer()),
+            )
+            .await,
+            Ok(Ok(()))
+        );
+
         let mgr_flush = Arc::clone(&self.manager);
-        let flush_timed_out = tokio::time::timeout(
-            flush_budget,
-            tokio::task::spawn_blocking(move || mgr_flush.flush_all()),
-        )
-        .await
-        .is_err();
+        let flush_ok = matches!(
+            tokio::time::timeout(
+                teardown_deadline.saturating_duration_since(tokio::time::Instant::now()),
+                tokio::task::spawn_blocking(move || mgr_flush.flush_all()),
+            )
+            .await,
+            Ok(Ok(()))
+        );
+        let flush_timed_out = !close_ok || !flush_ok;
 
         #[cfg(unix)]
         if let (Some(sock), Some(ident)) = (&self.unix_socket, self.unix_identity) {
@@ -271,7 +282,7 @@ pub async fn start_server(
         .max(16 * 1024 * 1024);
     let total_body_budget = max_request_bytes
         .saturating_mul(16)
-        .clamp(min_budget, 128 * 1024 * 1024_usize.max(min_budget));
+        .clamp(min_budget, (128 * 1024 * 1024_usize).max(min_budget));
     let budget_units = total_body_budget.div_ceil(PERMIT_UNIT_BYTES);
 
     let accepting = Arc::new(AtomicBool::new(true));
@@ -845,19 +856,23 @@ async fn handle_otlp(
         );
     };
 
-    let limited = Limited::new(req.into_body(), state.max_request_bytes);
-    let collected = match tokio::time::timeout(BODY_READ_TIMEOUT, limited.collect()).await {
-        Ok(Ok(c)) => c.to_bytes(),
-        Ok(Err(err)) => {
-            if err.downcast_ref::<LengthLimitError>().is_some() {
-                return otlp_error_response(
-                    is_json,
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    RPC_INVALID_ARGUMENT,
-                    "request body exceeds limit",
-                    false,
-                );
-            }
+    let collected = match tokio::time::timeout(
+        BODY_READ_TIMEOUT,
+        read_body_bounded(req.into_body(), state.max_request_bytes, declared_len),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(BodyReadError::TooLarge)) => {
+            return otlp_error_response(
+                is_json,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                RPC_INVALID_ARGUMENT,
+                "request body exceeds limit",
+                false,
+            );
+        }
+        Ok(Err(BodyReadError::Read)) => {
             return otlp_error_response(
                 is_json,
                 StatusCode::BAD_REQUEST,
@@ -1102,6 +1117,40 @@ fn otlp_error_response(
 enum DecompressError {
     TooLarge,
     Invalid(String),
+}
+
+enum BodyReadError {
+    TooLarge,
+    Read,
+}
+
+/// Read an HTTP request body frame-by-frame into a single capacity-bounded buffer,
+/// dropping each incoming frame immediately so fragmented bodies cannot multiply heap
+/// overhead past the ingress reservation (#3).
+async fn read_body_bounded(
+    mut body: Incoming,
+    max_bytes: usize,
+    declared_len: Option<usize>,
+) -> Result<Bytes, BodyReadError> {
+    let init_cap = declared_len.unwrap_or(0).min(max_bytes).min(64 * 1024);
+    let mut out = Vec::with_capacity(init_cap);
+    while let Some(frame_res) = body.frame().await {
+        let frame = frame_res.map_err(|_| BodyReadError::Read)?;
+        if let Ok(data) = frame.into_data() {
+            let next_len = out.len().saturating_add(data.len());
+            if next_len > max_bytes {
+                return Err(BodyReadError::TooLarge);
+            }
+            if out.capacity() < next_len {
+                let target = next_len
+                    .max(out.capacity().saturating_mul(2))
+                    .min(max_bytes);
+                out.reserve_exact(target.saturating_sub(out.len()));
+            }
+            out.extend_from_slice(&data);
+        }
+    }
+    Ok(Bytes::from(out))
 }
 
 fn decompress_gzip_bounded(input: &[u8], cap: usize) -> Result<Vec<u8>, DecompressError> {
@@ -1387,13 +1436,32 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
         });
     }
+    #[derive(Default)]
+    struct ParsedProp {
+        types: Vec<String>,
+        enum_vals: Vec<String>,
+    }
+
+    fn parse_inline_list(raw: &str) -> Vec<String> {
+        let t = raw.trim();
+        if let Some(inner) = t.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            inner
+                .split(',')
+                .map(|p| p.trim().trim_matches('"').trim_matches('\'').to_owned())
+                .filter(|s| !s.is_empty())
+                .collect()
+        } else {
+            vec![t.trim_matches('"').trim_matches('\'').to_owned()]
+        }
+    }
+
     fn parse_openapi_schema(
         spec: &str,
         schema_name: &str,
     ) -> (
         bool,
         std::collections::BTreeSet<String>,
-        std::collections::BTreeSet<String>,
+        std::collections::BTreeMap<String, ParsedProp>,
     ) {
         let mut in_components = false;
         let mut in_schemas = false;
@@ -1401,9 +1469,11 @@ mod tests {
         let mut schema_indent = 0usize;
         let mut section: Option<&str> = None;
         let mut section_indent = 0usize;
+        let mut cur_prop: Option<String> = None;
         let mut additional_false = false;
         let mut required = std::collections::BTreeSet::new();
-        let mut properties = std::collections::BTreeSet::new();
+        let mut properties: std::collections::BTreeMap<String, ParsedProp> =
+            std::collections::BTreeMap::new();
 
         for raw in spec.lines() {
             let trimmed = raw.trim();
@@ -1416,12 +1486,14 @@ mod tests {
                 in_schemas = false;
                 in_target = false;
                 section = None;
+                cur_prop = None;
                 continue;
             }
             if in_components && indent == 2 {
                 in_schemas = trimmed == "schemas:";
                 in_target = false;
                 section = None;
+                cur_prop = None;
                 continue;
             }
             if in_schemas && !in_target {
@@ -1429,6 +1501,7 @@ mod tests {
                     in_target = true;
                     schema_indent = indent;
                     section = None;
+                    cur_prop = None;
                 }
                 continue;
             }
@@ -1438,6 +1511,7 @@ mod tests {
                 }
                 if indent == schema_indent + 2 {
                     section = None;
+                    cur_prop = None;
                     if trimmed == "additionalProperties: false" {
                         additional_false = true;
                     } else if trimmed == "required:" {
@@ -1451,15 +1525,57 @@ mod tests {
                     if let Some(item) = trimmed.strip_prefix("- ") {
                         required.insert(item.trim().trim_matches('"').to_owned());
                     }
+                } else if section == Some("properties") && indent == section_indent + 2 {
+                    if let Some((k, _)) = trimmed.split_once(':') {
+                        let name = k.trim().trim_matches('"').to_owned();
+                        properties.entry(name.clone()).or_default();
+                        cur_prop = Some(name);
+                    }
                 } else if section == Some("properties")
-                    && indent == section_indent + 2
-                    && let Some((k, _)) = trimmed.split_once(':')
+                    && indent == section_indent + 4
+                    && let Some(ref prop_name) = cur_prop
+                    && let Some(prop) = properties.get_mut(prop_name)
+                    && let Some((k, v)) = trimmed.split_once(':')
                 {
-                    properties.insert(k.trim().trim_matches('"').to_owned());
+                    match k.trim() {
+                        "type" => prop.types = parse_inline_list(v),
+                        "enum" => prop.enum_vals = parse_inline_list(v),
+                        _ => {}
+                    }
                 }
             }
         }
         (additional_false, required, properties)
+    }
+
+    fn assert_json_matches_prop(field: &str, val: &serde_json::Value, prop: &ParsedProp) {
+        if prop.types.is_empty() {
+            return;
+        }
+        let ok = prop.types.iter().any(|ty| match ty.as_str() {
+            "null" => val.is_null(),
+            "integer" => val.is_i64() || val.is_u64(),
+            "number" => val.is_number(),
+            "string" => val.is_string(),
+            "boolean" => val.is_boolean(),
+            "array" => val.is_array(),
+            "object" => val.is_object(),
+            _ => false,
+        });
+        assert!(
+            ok,
+            "field `{field}` value {val:?} did not match OpenAPI types {:?}",
+            prop.types
+        );
+        if !prop.enum_vals.is_empty()
+            && let Some(s) = val.as_str()
+        {
+            assert!(
+                prop.enum_vals.iter().any(|e| e == s),
+                "field `{field}` value `{s}` not in OpenAPI enum {:?}",
+                prop.enum_vals
+            );
+        }
     }
 
     #[test]
@@ -1506,11 +1622,11 @@ mod tests {
                 "missing required StatsResponse key `{req}`"
             );
         }
-        for key in root_obj.keys() {
-            assert!(
-                stats_props.contains(key),
-                "unexpected StatsResponse key `{key}`"
-            );
+        for (key, v) in root_obj {
+            let prop = stats_props
+                .get(key)
+                .unwrap_or_else(|| panic!("unexpected StatsResponse key `{key}`"));
+            assert_json_matches_prop(key, v, prop);
         }
 
         let sink = val["remote_sinks"][0].as_object().expect("sink obj");
@@ -1520,11 +1636,11 @@ mod tests {
                 "missing required RemoteSinkStats key `{req}`"
             );
         }
-        for key in sink.keys() {
-            assert!(
-                sink_props.contains(key),
-                "RemoteSinkStats key `{key}` missing from spec/openapi.yaml"
-            );
+        for (key, v) in sink {
+            let prop = sink_props
+                .get(key)
+                .unwrap_or_else(|| panic!("RemoteSinkStats key `{key}` missing from OpenAPI"));
+            assert_json_matches_prop(key, v, prop);
         }
         assert_eq!(
             sink.get("rejected").and_then(serde_json::Value::as_u64),

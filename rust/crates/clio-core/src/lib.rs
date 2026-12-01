@@ -157,14 +157,29 @@ pub fn truncate_utf8(input: &str, max_bytes: usize) -> String {
 
 /// Remove `user:pass@` credentials from HTTP/HTTPS URLs.
 #[must_use]
+fn find_url_scheme_prefix(s: &str) -> Option<(&str, &str)> {
+    let sep = s.find("://")?;
+    if sep == 0 {
+        return None;
+    }
+    let scheme = &s[..sep];
+    let mut bytes = scheme.bytes();
+    if !bytes.next().is_some_and(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    if !bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) {
+        return None;
+    }
+    Some((&s[..sep + 3], &s[sep + 3..]))
+}
+
+#[must_use]
 pub fn strip_url_userinfo(url: &str) -> String {
-    for scheme in ["https://", "http://"] {
-        if let Some(rest) = url.strip_prefix(scheme) {
-            let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-            let authority = &rest[..authority_end];
-            if let Some(at_pos) = authority.rfind('@') {
-                return format!("{scheme}[REDACTED]@{}", &rest[at_pos + 1..]);
-            }
+    if let Some((prefix, rest)) = find_url_scheme_prefix(url) {
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            return format!("{prefix}[REDACTED]@{}", &rest[at_pos + 1..]);
         }
     }
     url.to_owned()
@@ -211,7 +226,7 @@ pub fn redact_str(input: &str) -> String {
 }
 
 fn redact_token(tok: &str) -> String {
-    if tok.starts_with("http://") || tok.starts_with("https://") {
+    if find_url_scheme_prefix(tok).is_some() {
         return strip_url_userinfo(tok);
     }
     let trimmed = tok.trim_matches(|c| matches!(c, '"' | '\'' | ',' | ';' | ')' | '('));
