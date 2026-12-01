@@ -1,12 +1,13 @@
 //! The single-owner stream: append, rotate, compress, recover, retain.
 //!
-//! Why a single owner: v1 let `clio maintain` rename `active.jsonl` while a
+//! Why a single owner: the legacy (0.1) store let `clio maintain` rename `active.jsonl` while a
 //! writer still held a buffered handle, so later writes went into a file that was
-//! then compressed and deleted. In v2 only the process holding `owner.lock`
+//! then compressed and deleted. Now only the process holding `owner.lock`
 //! creates, renames, or deletes files, and the active file is never renamed.
 
 use crate::layout::{
-    self, LOCK_FILE, V2Name, active_name, idx_name, parse_v2, read_complete_lines, seg_name,
+    self, LOCK_FILE, StoreName, active_name, idx_name, parse_store_name, read_complete_lines,
+    seg_name,
 };
 use crate::{FsError, MaintainReport, POLICY_FILE, Policy, SegmentMeta, now_epoch_ms};
 use clio_core::{Definition, LineDecoder, LocalSink, LogRecord, Row, SinkHealth};
@@ -32,7 +33,7 @@ pub(crate) struct StreamCore {
     def_key_bytes: usize,
     /// Definition ids by `Arc` address; holds the `Arc` so the address stays unique.
     ptr_ids: HashMap<usize, (Arc<Definition>, u32)>,
-    /// Ids of the service-only definitions of the v1-shaped write API.
+    /// Ids of the service-only definitions of the legacy-row write API.
     service_ids: HashMap<String, u32>,
     next_def_id: u32,
     /// Definitions already written into the current active file.
@@ -43,7 +44,7 @@ pub(crate) struct StreamCore {
 #[derive(Debug, Clone)]
 pub(crate) enum DefRef {
     None,
-    /// Only `service.name` (the v1 API); resolved by the owner.
+    /// Only `service.name` (the legacy-row API); resolved by the owner.
     Service(String),
     Def(Arc<Definition>),
 }
@@ -85,13 +86,13 @@ pub(crate) fn sync_dir(dir: &Path) {
     }
 }
 
-/// A directory written by Clio v1 (shared `active.jsonl` or v1 segment sidecars).
-fn is_legacy_v1(dir: &Path) -> Result<bool, FsError> {
+/// A legacy (0.1) directory (shared `active.jsonl` or legacy segment sidecars).
+fn is_legacy_dir(dir: &Path) -> Result<bool, FsError> {
     for entry in fs::read_dir(dir)? {
         let Ok(name) = entry?.file_name().into_string() else {
             continue;
         };
-        if name == layout::V1_ACTIVE || layout::v1_payload_for_meta(&name).is_some() {
+        if name == layout::LEGACY_ACTIVE || layout::legacy_payload_for_meta(&name).is_some() {
             return Ok(true);
         }
     }
@@ -133,7 +134,7 @@ impl StreamCore {
             Err(fs::TryLockError::WouldBlock) => return Err(FsError::StreamBusy),
             Err(fs::TryLockError::Error(err)) => return Err(err.into()),
         }
-        if is_legacy_v1(dir)? {
+        if is_legacy_dir(dir)? {
             return Err(FsError::LegacyLayout);
         }
         let policy = load_or_store_policy(dir, policy)?;
@@ -185,16 +186,16 @@ impl StreamCore {
                 let _ = fs::remove_file(entry.path());
                 continue;
             }
-            match parse_v2(&name) {
-                Some(V2Name::Active(n)) => {
+            match parse_store_name(&name) {
+                Some(StoreName::Active(n)) => {
                     actives.insert(n);
                     max_n = max_n.max(n);
                 }
-                Some(V2Name::Segment(n)) => {
+                Some(StoreName::Segment(n)) => {
                     segments.insert(n);
                     max_n = max_n.max(n);
                 }
-                Some(V2Name::Index(n)) => {
+                Some(StoreName::Index(n)) => {
                     indexes.insert(n);
                     max_n = max_n.max(n);
                 }
@@ -332,7 +333,7 @@ impl StreamCore {
         id
     }
 
-    /// Id of the service-only definition used by the v1-shaped write API.
+    /// Id of the service-only definition used by the legacy-row write API.
     fn service_id(&mut self, name: &str, buf: &mut Vec<u8>) -> u32 {
         if let Some(id) = self.service_ids.get(name).copied() {
             if !self.file_defs.contains(&id) {
@@ -532,7 +533,7 @@ fn summarize(bytes: &[u8]) -> SegmentMeta {
 }
 
 /// Delete the oldest segments past `retain_seconds` or while over `max_bytes`.
-/// Only complete segments (v2 and v1) are removed; active files are left alone.
+/// Only complete segments (store and legacy layouts) are removed; active files are left alone.
 pub(crate) fn retain(dir: &Path, policy: &Policy, now_ms: u64) -> Result<(usize, usize), FsError> {
     let listing = layout::list(dir)?;
     let cutoff = now_ms.saturating_sub(policy.retain_seconds.saturating_mul(1000));
@@ -568,7 +569,7 @@ pub(crate) fn retain(dir: &Path, policy: &Policy, now_ms: u64) -> Result<(usize,
         by_bytes += 1;
     }
     // If compression fell behind, finished raw files are reclaimed too (oldest
-    // first), so a backlog can never fill the disk. The newest v2 active file is
+    // first), so a backlog can never fill the disk. The newest active file is
     // the one being written and is kept.
     let mut raw: Vec<&PathBuf> = listing
         .actives
@@ -608,7 +609,7 @@ pub(crate) fn retain(dir: &Path, policy: &Policy, now_ms: u64) -> Result<(usize,
     Ok((by_age, by_bytes))
 }
 
-/// v2 raw files that are finished (every active file except the newest) and not
+/// Raw store files that are finished (every active file except the newest) and not
 /// yet compressed — including files sealed after a failed append.
 pub(crate) fn pending_raw(dir: &Path) -> Vec<u64> {
     let Ok(listing) = layout::list(dir) else {
@@ -617,9 +618,9 @@ pub(crate) fn pending_raw(dir: &Path) -> Vec<u64> {
     let mut ns: Vec<u64> = listing
         .actives
         .iter()
-        .filter_map(|p| p.file_name()?.to_str().and_then(parse_v2))
+        .filter_map(|p| p.file_name()?.to_str().and_then(parse_store_name))
         .filter_map(|v| match v {
-            V2Name::Active(n) => Some(n),
+            StoreName::Active(n) => Some(n),
             _ => None,
         })
         .collect();
@@ -662,7 +663,7 @@ fn remove_segment(payload: &Path) {
         return;
     };
     // Index first: once it is gone, readers no longer consider the segment.
-    let sidecar = if let Some(V2Name::Segment(n)) = parse_v2(name) {
+    let sidecar = if let Some(StoreName::Segment(n)) = parse_store_name(name) {
         payload.with_file_name(idx_name(n))
     } else if let Some(stem) = name.strip_suffix(".jsonl.zst") {
         payload.with_file_name(format!("{stem}.meta.json"))
@@ -726,11 +727,14 @@ impl LogFsStore {
     pub fn write(
         &mut self,
         record: &LogRecord,
-        def: Option<Arc<Definition>>,
+        def: Option<&Arc<Definition>>,
     ) -> Result<(), FsError> {
         let mut record = record.clone();
         record.res = None;
-        self.push(def.map_or(DefRef::None, DefRef::Def), &record)
+        self.push(
+            def.map_or(DefRef::None, |d| DefRef::Def(Arc::clone(d))),
+            &record,
+        )
     }
 
     fn push(&mut self, def: DefRef, record: &impl serde::Serialize) -> Result<(), FsError> {
@@ -811,7 +815,7 @@ impl LogFsStore {
         self.core.active_bytes()
     }
 
-    /// Records accepted by `write`/`write_v2`, and those of them lost to store
+    /// Records accepted by `write`/`write_legacy_row`, and those of them lost to store
     /// errors.
     #[must_use]
     pub fn counters(&self) -> (u64, u64) {
@@ -830,7 +834,7 @@ impl LocalSink for LogFsStore {
     fn write(
         &mut self,
         record: &LogRecord,
-        definition: Option<Arc<Definition>>,
+        definition: Option<&Arc<Definition>>,
     ) -> Result<(), Self::Error> {
         LogFsStore::write(self, record, definition)
     }

@@ -243,8 +243,8 @@ fn retention_reclaims_a_raw_backlog_but_keeps_the_newest_file() {
 }
 
 #[test]
-fn v1_layout_stays_readable_and_sidecar_file_field_is_not_trusted() {
-    let tmp = TempDir::new("v1");
+fn legacy_layout_stays_readable_and_sidecar_file_field_is_not_trusted() {
+    let tmp = TempDir::new("legacy");
     let dir = &tmp.0;
     fs::create_dir_all(dir).expect("dir");
     let mut lines = Vec::new();
@@ -275,7 +275,7 @@ fn v1_layout_stays_readable_and_sidecar_file_field_is_not_trusted() {
     serde_json::to_writer(&mut active, &rec(5, T0)).expect("ser");
     active.extend_from_slice(b"\n{\"partial");
     fs::write(dir.join("active.jsonl"), active).expect("active");
-    // v1 directories are read-only to v2: readable, never owned or maintained.
+    // Legacy (0.1) directories are read-only: readable, never owned or maintained.
     assert_eq!(all_ids(dir).len(), 6);
     assert!(matches!(
         LogFsStore::open(dir, None),
@@ -483,8 +483,8 @@ fn active_text(dir: &Path, n: u64) -> String {
 }
 
 #[test]
-fn files_hold_definition_lines_and_v2_records() {
-    let tmp = TempDir::new("v2lines");
+fn files_hold_definition_lines_and_records() {
+    let tmp = TempDir::new("lines");
     let dir = &tmp.0;
     let mut store = LogFsStore::open(dir, None).expect("open");
     for i in 0..3 {
@@ -513,7 +513,7 @@ fn files_hold_definition_lines_and_v2_records() {
 
 #[test]
 fn definitions_are_reemitted_per_file_after_rotation_and_reuse() {
-    let tmp = TempDir::new("v2reemit");
+    let tmp = TempDir::new("reemit");
     let dir = &tmp.0;
     {
         let mut store = LogFsStore::open(dir, None).expect("open");
@@ -535,8 +535,8 @@ fn definitions_are_reemitted_per_file_after_rotation_and_reuse() {
 }
 
 #[test]
-fn v1_and_v2_lines_mix_in_one_file() {
-    let tmp = TempDir::new("v2mix");
+fn legacy_rows_and_records_mix_in_one_file() {
+    let tmp = TempDir::new("mix");
     let dir = &tmp.0;
     fs::create_dir_all(dir).expect("mkdir");
     let mut f = File::create(dir.join(active_name(1))).expect("create");
@@ -570,8 +570,8 @@ fn v1_and_v2_lines_mix_in_one_file() {
 }
 
 #[test]
-fn write_v2_keeps_resource_and_scope_definitions() {
-    let tmp = TempDir::new("v2def");
+fn write_keeps_resource_and_scope_definitions() {
+    let tmp = TempDir::new("def");
     let dir = &tmp.0;
     let mut store = LogFsStore::open(dir, None).expect("open");
     let mut def = clio_core::Definition::service("api");
@@ -579,8 +579,8 @@ fn write_v2_keeps_resource_and_scope_definitions() {
     let def = std::sync::Arc::new(def);
     let mut r = clio_core::LogRecord::from_row(&rec(1, T0), 1);
     r.res = Some(99);
-    store.write(&r, Some(def.clone())).expect("write");
-    store.write(&r, Some(def)).expect("write");
+    store.write(&r, Some(&def)).expect("write");
+    store.write(&r, Some(&def)).expect("write");
     store.flush().expect("flush");
     let text = active_text(dir, 1);
     assert_eq!(text.matches(r#""clio_def""#).count(), 1, "{text}");

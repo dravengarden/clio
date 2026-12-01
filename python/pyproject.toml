@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "clio-sdk"
 version = "0.2.0"
-description = "Zero-dependency Clio SDK: record and event contracts, redaction, storm budgets, event transports, and a clio ingest client"
+description = "Zero-dependency Clio SDK: record and event contracts, redaction, storm budgets, event transports, and a typed Logger over a clio ingest Sink"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"

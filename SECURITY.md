@@ -31,7 +31,7 @@ In scope:
 - Parsing of untrusted input: OTLP/JSON, NDJSON, `--filter` expressions,
   `sources.json`, store files, and metric interval files
 - Redaction and event sanitization in every SDK
-- The Go, TypeScript, and Python SDKs and their ingest clients
+- The Go, TypeScript, and Python SDKs and their sinks
 
 Out of scope:
 

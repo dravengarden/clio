@@ -14,8 +14,8 @@ principle in [README.md](README.md#design-principle)).
   [docs/architecture.md](docs/architecture.md) to see which guarantee and
   which component your change touches. The design rationale lives in
   [docs/design/](docs/design/overview.md).
-- Contract changes (`record`, `clio_output`, exit codes, `contracts/`
-  schemas, the ingest batch protocol) must update every SDK, the docs, and the
+- Contract changes (`record`, the `clio query --json` output, exit codes,
+  `contracts/` schemas, the ingest batch protocol, the `Logger` API) must update every SDK, the docs, and the
   bundled [skill](skills/clio/SKILL.md) together.
 
 ## Development environment
@@ -47,7 +47,7 @@ go/        Go module github.com/dravengarden/clio/go (package clio)
 ts/        @dravengarden/clio-core (entry "." and "./node")
 python/    clio-sdk (src/clio_sdk)
 contracts/ JSON Schemas and shared fixtures used by every SDK
-docs/      Product documentation; docs/design/ holds the v2 design records
+docs/      Product documentation; docs/design/ holds the design records
 skills/    Agent skill for the clio CLI
 ```
 

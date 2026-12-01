@@ -12,8 +12,8 @@ between them. Guarantees are stated normatively in
 ```mermaid
 flowchart LR
     subgraph Producers
-      R[Rust app + clio-fs AsyncLogWriter]
-      S[Go / Node / Python IngestClient]
+      R[Rust app + clio-fs AsyncLogWriter / Logger]
+      S[Go / Node / Python Sink / Logger]
       O[OTel Collector file exporter]
       N[Any NDJSON producer]
     end
@@ -34,17 +34,18 @@ flowchart LR
 
 | Crate / package | Role |
 | --- | --- |
-| `clio-core` | `record`, definitions, `event`/`verdict`/`evidence-ref`, redaction, `EpisodeBudget`, D1 rotation SQL, filter language, exponential histograms, `QueryResult` and `Coverage`. Compiles to `wasm32`. |
-| `clio-fs` | The stream owner: lock, writer thread, compression, recovery, retention; read-side scans for query, tail, stats, aggregation; metric interval files. |
+| `clio-core` | `record`, definitions, typed attributes (`Attr`, `AttrValue`), `Resource`, `LogEvent`, `event`/`verdict`/`evidence-ref`, redaction, `EpisodeBudget`, D1 rotation SQL, filter language, exponential histograms, `QueryResult` and `Coverage`. Compiles to `wasm32`. |
+| `clio-fs` | The stream owner: lock, writer thread and `Logger`, compression, recovery, retention; read-side scans for query, tail, stats, aggregation; metric interval files. |
 | `clio-otlp` | Bounded decoder for OTLP/JSON `ExportLogsServiceRequest` documents. |
 | `clio-sources` | `log_fs`, `ndjson_file`, `journald`, `victoria_logs`, and `command` sources plus the fallback / fan-out chain. |
 | `clio-transport` | HTTP (bearer token optional) and Unix-socket `event` transports. |
 | `clio-cli` | The `clio` binary. |
-| Go / TS / Python SDKs | Contracts, redaction, budgets, transports, and the ingest client. |
+| Go / TS / Python SDKs | Contracts, redaction, budgets, transports, and the `Sink` / `Logger` logging API. |
 
 ## Write path
 
-1. **Caller.** Validates bounded fields, serializes one `record` line, and
+1. **Caller.** A `Logger` call (`info`, `error`, `event`, ...) checks the
+   typed attributes, serializes one `record` line, and
    pushes it onto a bounded in-memory queue (32 MiB, records over 1 MiB are
    dropped). It never blocks; a full queue drops and counts the record.
 2. **Writer thread.** About once per second it appends the queued lines to
@@ -62,9 +63,9 @@ flowchart LR
 5. **Shutdown.** Admission closes, everything queued is appended, the
    background job finishes, and only then is `owner.lock` released.
 
-The SDK ingest clients mirror the caller side: `log()` enqueues into a
-bounded queue (8 MiB by default) and a background thread writes framed
-batches to a `clio ingest` child, reads one reply per batch, and restarts the
+The Go, Node, and Python sinks mirror the caller side: a `Logger` call
+enqueues into a bounded queue (8 MiB by default) and a background thread
+writes framed batches to a `clio ingest` child, reads one reply per batch, and restarts the
 child at most three times per minute. `clio ingest` is an ordinary stream
 owner using the same store code.
 
@@ -73,8 +74,8 @@ See [storage.md](storage.md) for the file layout and recovery rules.
 ## Read path
 
 1. **Listing.** A reader lists the directory: complete segments (index
-   present), otherwise raw active files up to their last newline. v1 files in
-   the same directory are recognized and read too.
+   present), otherwise raw active files up to their last newline. Legacy (0.1)
+   files in the same directory are recognized and read too.
 2. **Pruning.** Segment indexes (time range, severity counts, services) let a
    query skip segments without decompressing them. Files are visited newest
    first; once `--limit` matches are held, segments that cannot contain a

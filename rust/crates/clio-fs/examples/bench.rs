@@ -1,10 +1,10 @@
 //! Benchmark gates (design/query.md §7), Linux only:
 //!
-//! - application impact: `LogHandle::log` p99 ≤ 2 µs at 10 000 records/s of
+//! - application impact: `Logger::log` p99 ≤ 2 µs at 10 000 records/s of
 //!   ~200-byte records;
 //! - writer CPU (all threads except the caller) ≤ 2 % of one core;
 //! - bytes written per stored line byte (write amplification) ≤ 1.2; the
-//!   size of `record` lines relative to v1 lines is reported too.
+//!   size of `record` lines relative to legacy rows is reported too.
 //!
 //! `cargo run --release -p clio-fs --example bench [-- <seconds>]`; exits 1
 //! when a gate fails.
@@ -80,10 +80,10 @@ fn main() {
     let log = writer.logger(Resource::service("bench-api"));
 
     let total = RATE * seconds;
-    let v1_bytes: u64 = (0..total)
+    let legacy_bytes: u64 = (0..total)
         .map(|i| serde_json::to_vec(&record(i)).map_or(0, |v| v.len() as u64 + 1))
         .sum();
-    // Stored line size: the v2 line plus `,"res":1` and the newline.
+    // Stored line size: the `record` line plus `,"res":1` and the newline.
     let line_bytes: u64 = (0..total)
         .map(|i| {
             let rec = record(i);
@@ -146,7 +146,7 @@ fn main() {
         "empty_region_p99_us": noise_p99,
         "writer_cpu_pct": writer_cpu_pct,
         "write_amplification": ratio,
-        "v2_line_bytes_per_v1_line_byte": line_bytes as f64 / v1_bytes as f64,
+        "record_line_bytes_per_legacy_line_byte": line_bytes as f64 / legacy_bytes as f64,
         "line_bytes": line_bytes,
         "written_bytes": written,
     });

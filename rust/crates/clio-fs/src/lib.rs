@@ -1,10 +1,11 @@
-//! Clio local log store (`LogFs`), v2 layout.
+//! Clio local log store (`LogFs`).
 //!
 //! Modelled on journald and `VictoriaMetrics`: append-only plain NDJSON files,
 //! immutable zstd segments completed by an index rename, no write-ahead log,
 //! startup removes incomplete work, damaged segments are skipped and reported.
 //! One owner process (holding `owner.lock`) writes a directory; readers take no
-//! locks. v1 directories (`active.jsonl`, `seg-<min>-<max>-<seq>`) stay readable.
+//! locks. Legacy (0.1) directories (`active.jsonl`, `seg-<min>-<max>-<seq>`) stay
+//! readable.
 //! See `docs/design/storage.md`.
 
 mod layout;
@@ -48,7 +49,7 @@ pub enum FsError {
     #[error("emitter `{0}` was created with a different job definition; use a new emitter id")]
     JobChanged(String),
     #[error(
-        "legacy v1 directory: v2 only reads it; stop the v1 writer and write to a new directory"
+        "legacy (0.1) directory: this version only reads it; stop the 0.1 writer and write to a new directory"
     )]
     LegacyLayout,
 }
@@ -228,8 +229,8 @@ pub(crate) struct ScanCounts {
 }
 
 /// Visit every record of a directory once: segments whose index passes `keep`,
-/// then active files. Each file is decoded with its own definitions (v1 and v2
-/// lines). The visitor gets the record and its stored line length. Unreadable
+/// then active files. Each file is decoded with its own definitions (legacy rows
+/// and `record` lines). The visitor gets the record and its stored line length. Unreadable
 /// files are skipped and counted.
 pub(crate) fn scan_lines(
     dir: &Path,
@@ -504,16 +505,16 @@ struct StoreFile {
     meta: Option<SegmentMeta>,
 }
 
-/// Store files newest first: v2 files by generation whether raw or
-/// compressed, then v1 segments by time (v1's `active.jsonl` is newest).
+/// Store files newest first: store files by generation whether raw or
+/// compressed, then legacy segments by time (the legacy `active.jsonl` is newest).
 fn newest_first_files(listing: &layout::Listing) -> Vec<StoreFile> {
     let order = |path: &Path, fallback: u64| -> (u8, u64) {
         match path
             .file_name()
             .and_then(|n| n.to_str())
-            .and_then(layout::parse_v2)
+            .and_then(layout::parse_store_name)
         {
-            Some(layout::V2Name::Active(n) | layout::V2Name::Segment(n)) => (2, n),
+            Some(layout::StoreName::Active(n) | layout::StoreName::Segment(n)) => (2, n),
             _ => (1, fallback),
         }
     };

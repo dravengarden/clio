@@ -21,10 +21,13 @@ adding complexity to prevent rare losses, is not.
 
 ### Writing
 
-1. **No application impact.** An embedded logging call (`LogHandle::log_v2`)
-   and an SDK ingest call (`log`) only serialize and enqueue. They never block
+1. **No application impact.** A `Logger` call (`info`, `error`, `event`, ...
+   on the embedded Rust writer or on a Go, Node, or Python sink) only
+   validates, serializes, and enqueues. They never block
    and never perform I/O. When the bounded queue is full the record is
-   dropped and counted, and the call returns `false`.
+   dropped and counted, and the call returns `false`. Attribute values are a
+   closed set of types; a sink call with a value outside it (for example
+   `null` or an object) is dropped and counted the same way.
 2. **One writer per stream.** A stream directory has exactly one owner, the
    process holding `owner.lock`. A second writer fails with "stream is owned
    by another process". Readers take no locks.
@@ -43,7 +46,7 @@ adding complexity to prevent rare losses, is not.
 ### Reading
 
 1. **Every query result states its coverage.** `clio query --json` returns
-   `"clio_output": 2`, a `coverage` value, `reasons` when coverage is not
+   a `coverage` value, `reasons` when coverage is not
    `complete`, `truncated`, and every source attempted in `sources_tried`.
 
    | Coverage | Meaning | Exit code |
@@ -60,9 +63,9 @@ adding complexity to prevent rare losses, is not.
    empty: they make the result `partial`.
 4. **Truncation is visible.** When `--limit` or `--max-bytes` cuts the
    result, `truncated` is `true` and the newest matching records are kept.
-5. **v1 compatibility.** Directories written by Clio 0.1 remain readable by
-   `query`, `agg`, `tail`, and `stats`. Clio 0.2 never writes to or maintains
-   them.
+5. **Legacy compatibility.** Legacy directories written by Clio 0.1 remain
+   readable by `query`, `agg`, `tail`, and `stats`. Clio 0.2 never writes to
+   or maintains them.
 
 ### Metrics
 
@@ -96,7 +99,7 @@ These are deliberate. Do not build on them.
 
 - **Not durable on power loss.** Records appended to the active file are not
   `fsync`ed until rotation; a power loss can drop the unsynced tail.
-- **No exactly-once or at-least-once delivery.** Ingest clients do not retry.
+- **No exactly-once or at-least-once delivery.** Sinks do not retry.
   A batch without a reply when the child exits is counted as unknown;
   records logged while the child restarts are dropped.
 - **Budgets are approximate.** `max_bytes` and the queue limit are enforced

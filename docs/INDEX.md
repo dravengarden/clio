@@ -1,6 +1,6 @@
 ---
 type: docs_index
-description: Clio OTel-native logs and metrics core — product contract, architecture, storage format, OpenTelemetry mapping, query language, operations, install and release, v2 design records, and the agent skill.
+description: Clio OTel-native logs and metrics core — product contract, architecture, storage format, OpenTelemetry mapping, query language, operations, install and release, design records, and the agent skill.
 ---
 
 # Documentation index
@@ -16,11 +16,11 @@ operations, and design records.
 
 ## Reading order
 
-1. [`README.md`](../README.md) — Overview, design principle, install, quick start, CLI and SDK snippets
+1. [`README.md`](../README.md) — Overview, design and AI-first API principles, install, quick start, CLI and SDK snippets
 2. [`product-contract.md`](product-contract.md) — Normative guarantees and non-guarantees
 3. [`architecture.md`](architecture.md) — Components, write and read paths, source chain, metrics, events, failure behaviour
 4. [`query-language.md`](query-language.md) — Filters, sources, output, coverage, and exit codes
-5. [`runbook.md`](runbook.md) — Operating streams, retention, full disk, owner busy, v1 cutover, metric intervals
+5. [`runbook.md`](runbook.md) — Operating streams, retention, full disk, owner busy, legacy cutover, metric intervals
 
 ## Documents
 
@@ -37,13 +37,13 @@ operations, and design records.
 
 - [`product-contract.md`](product-contract.md) — What writing, reading, metrics, and ingest guarantee, and what they deliberately do not
 - [`architecture.md`](architecture.md) — Crates and SDKs, data flow, fallback and fan-out, L0–L3 event tiers, failure table
-- [`storage.md`](storage.md) — v2 stream layout, `policy.json`, index and retention files, write lifecycle, recovery, metrics directories, v1 compatibility
+- [`storage.md`](storage.md) — Stream layout, `policy.json`, index and retention files, write lifecycle, recovery, metrics directories, legacy (0.1) compatibility
 - [`otel-mapping.md`](otel-mapping.md) — `record` versus OTel `LogRecord`, definitions, values, severity, OTLP import, query projection, legacy rows, metric data points
 - [`query-language.md`](query-language.md) — Input selection, time bounds, filter grammar and semantics, `--file`/`--map`, sources, result document, coverage and exit codes, `agg`, `metrics`, `tail`
 
 ### Operations
 
-- [`runbook.md`](runbook.md) — Inspecting and maintaining streams, retention changes, disk full, owner busy, damaged segments, v1 cutover, metric intervals, ingest, non-zero exits
+- [`runbook.md`](runbook.md) — Inspecting and maintaining streams, retention changes, disk full, owner busy, damaged segments, legacy cutover, metric intervals, ingest, non-zero exits
 - [`install.md`](install.md) — Installing and upgrading the CLI and SDK packages
 - [`releasing.md`](releasing.md) — Release process and artifact verification
 - [`cloudflare-guide.md`](cloudflare-guide.md) — Low-cost edge pattern with Workers and D1
@@ -54,9 +54,9 @@ Design documents explain why Clio works the way it does. Where they differ
 from the documents above, the product contract and reference documents
 describe the shipped 0.2.0 behaviour.
 
-- [`design/overview.md`](design/overview.md) — Principle, goals, and phases of v2
-- [`design/storage.md`](design/storage.md) — Plain-file storage modelled on journald and VictoriaMetrics, single owner, ingest pipe, v1 compatibility
-- [`design/data-model.md`](design/data-model.md) — OTel-native records, values, definitions, idempotent metrics, traces, event projection, v1 mapping
+- [`design/overview.md`](design/overview.md) — Principle, goals, and phases of the OTel-native design
+- [`design/storage.md`](design/storage.md) — Plain-file storage modelled on journald and VictoriaMetrics, single owner, ingest pipe, legacy compatibility
+- [`design/data-model.md`](design/data-model.md) — OTel-native records, values, definitions, idempotent metrics, traces, event projection, legacy row mapping
 - [`design/query.md`](design/query.md) — Filters, performance, aggregation, outcomes, OTLP logs ingest, benchmark gates
 - [`design/release.md`](design/release.md) — Packages, SDK surface, repository standard, website, release pipeline
 

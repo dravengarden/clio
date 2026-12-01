@@ -45,8 +45,8 @@ clio query --sources ./sources.json --mode fallback --level error --from 30m --j
 
 ## Python SDK
 
-The pure-Python SDK (contracts, redaction, event transports, and the ingest
-client that drives this CLI) is a separate package:
+The pure-Python SDK (contracts, redaction, event transports, and the
+`Sink` / `Logger` that drives this CLI) is a separate package:
 [`clio-sdk`](https://pypi.org/project/clio-sdk/).
 
 ```bash

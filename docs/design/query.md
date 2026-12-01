@@ -1,14 +1,14 @@
-# Clio v2 query, aggregation, and ingest
+# Clio query, aggregation, and ingest
 
 Status: **Draft, revision 7** (aligned with the file-based storage,
-revision 10). Part of the [v2 design](overview.md).
+revision 10). Part of the [design](overview.md).
 
 ## 1. Filters
 
-- Existing flags keep their v1 meaning: `--from/--to` (inclusive
+- Existing flags keep their 0.1 meaning: `--from/--to` (inclusive
   milliseconds), `--level`, `--service`, `--code`, `--contains`, and
   repeatable `--where key=value` (equality on the record's attributes, or the
-  v1 field map for legacy rows).
+  legacy row field map for legacy rows).
 - New flags: `--event`, `--trace-id`, `--attr k=v`, `--resource k=v`, and
   `--filter <expr>`:
 
@@ -36,7 +36,7 @@ literal := "string" | number | true | false | null
 - **Byte prefilter:** for `--contains` and string equality on the body or an
   attribute that every match must satisfy (a pure `and` chain), lines that do
   not contain the literal bytes are skipped before JSON parsing, using the
-  same ASCII case folding as the predicate (v1 `--contains` folds case); lines
+  same ASCII case folding as the predicate (the 0.1 `--contains` folds case); lines
   with JSON escapes (`\`) are always parsed, and the full predicate always
   runs on the lines that pass. Service pruning by index uses the same
   equivalence as row matching (`api` matches `api.service`).
@@ -72,25 +72,25 @@ literal := "string" | number | true | false | null
   merged across sources; other records are never deduplicated unless
   `--dedupe` is given.
 - A `composite` source kind (`mode: fanout`, `members`) behaves as one
-  source; the v1→v2 cutover uses a composite of the old directory and the new
-  stream.
+  source; the legacy cutover uses a composite of the old directory and the
+  new stream.
 - Exit codes: `0` complete, `3` partial or unverified, `1` failure, `2` usage.
-- The existing `LogSource` trait is unchanged; a new method takes a v2
-  request. Adapters declare which predicates they can evaluate; the default
-  implementation passes the v1-expressible part down **without** a result
+- The existing `LogSource` trait is unchanged; a new method takes a full
+  query request. Adapters declare which predicates they can evaluate; the default
+  implementation passes the part expressible with the 0.1 flags down **without** a result
   limit, applies every remaining predicate locally, then applies the limit,
   and reports `unverified`. An adapter that caps rows before local filtering
   reports `partial`.
-- JSON output has `"clio_output": 2`; consumers in other repositories are
-  updated in the same release.
+- The JSON output carries no format-version field; Clio is pre-1.0 and
+  consumers are updated in the same release as the output.
 
 ## 5. `log_fs` layout detection
 
-A `log_fs` source reads both layouts in the same directory listing: v2 files
-(`active-<n>.jsonl`, `seg-<n>.jsonl.zst` + `.idx.json`) and v1 files
-(`active.jsonl`, `seg-<min>-<max>-<seq>.jsonl.zst` + v1 sidecars). A plain
+A `log_fs` source reads both layouts in the same directory listing: store
+files (`active-<n>.jsonl`, `seg-<n>.jsonl.zst` + `.idx.json`) and legacy (0.1)
+files (`active.jsonl`, `seg-<min>-<max>-<seq>.jsonl.zst` + legacy sidecars). A plain
 NDJSON file can be queried directly with `clio query --file` (read-only;
-v1/v2 records detected automatically, other JSON lines via `--map`).
+legacy rows and `record` lines detected automatically, other JSON lines via `--map`).
 
 ## 6. OTLP logs ingest
 
@@ -111,10 +111,10 @@ same decoder.
 
 `just bench` on a synthetic corpus (fixed seed):
 
-- **Application impact:** embedded `log` call p99 ≤ 2 µs; writer CPU ≤ 2% of
+- **Application impact:** embedded `Logger` call p99 ≤ 2 µs; writer CPU ≤ 2% of
   one core at 10 000 records/s of 200-byte records; no `fsync` per commit.
-- **Bytes written** to disk per input byte ≤ 1.2 (v1 ≈ 1.1); total disk
-  footprint ≤ v1 + 5%.
-- **Query and agg:** p50/p99 latency and throughput within 10% of v1 on the
+- **Bytes written** to disk per input byte ≤ 1.2 (0.1 ≈ 1.1); total disk
+  footprint ≤ 0.1 + 5%.
+- **Query and agg:** p50/p99 latency and throughput within 10% of 0.1 on the
   same data, with identical counts, sums, min, and max.
 - Quantile estimates within the stated relative error.

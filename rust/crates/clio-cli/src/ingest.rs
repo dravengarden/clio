@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 pub enum IngestFormat {
     /// `ExportLogsServiceRequest` documents, one per line.
     OtlpJson,
-    /// Clio lines: v1 or `record` records, definition lines, and optional
+    /// Clio lines: legacy rows or `record` lines, definition lines, and optional
     /// `{"batch":<seq>,"lines":<n>}` headers (answered on stdout).
     Ndjson,
 }
@@ -200,7 +200,7 @@ fn ingest_otlp(store: &mut LogFsStore, text: &str, counts: &mut Counts) {
             counts.unknown_fields += decoded.unknown_fields;
             for (def, rec) in decoded.records {
                 // Store errors are counted by the store and reported at the end.
-                let _ = store.write(&rec, Some(def));
+                let _ = store.write(&rec, Some(&def));
             }
         }
         Err(err) => {
@@ -260,7 +260,7 @@ fn ingest_ndjson(
                 Some(id) if !defs.contains_key(&id) => false,
                 res => {
                     let def = res.and_then(|id| defs.get(&id)).cloned();
-                    let _ = store.write(&rec, def);
+                    let _ = store.write(&rec, def.as_ref());
                     true
                 }
             }

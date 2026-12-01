@@ -25,9 +25,9 @@ logs stay local; only small aggregates and alerts need to leave the host.
 Website: <https://dravengarden.github.io/clio/>
 
 > [!NOTE]
-> Clio is pre-1.0. The `record` format, the query output (`clio_output: 2`),
-> and the exit codes below are the 0.2.0 contract; read the
-> [changelog](CHANGELOG.md) before upgrading from 0.1.
+> Clio is pre-1.0, so names carry no version suffixes. The `record` format,
+> the `clio query --json` output, and the exit codes below are the 0.2.0
+> contract; read the [changelog](CHANGELOG.md) before upgrading from 0.1.
 
 ## Design principle
 
@@ -46,6 +46,16 @@ prevent rare losses, is not.
   source to another and always says which sources answered and how complete
   the answer is.
 
+## AI-first API
+
+Code that uses Clio is expected to be written mostly by AI, so the API favours
+correctness and efficiency for an AI author over human convenience: one
+explicit, typed way to log in every language, no global logger, and mistakes
+(a wrong attribute type, a misspelled typed event) rejected by the compiler or
+type checker rather than at run time. A process opens a writer or sink, gets a
+`Logger` for a resource (service, resource attributes, optional scope), and
+logs a message with typed attributes or a typed event.
+
 ## What is in 0.2.0
 
 | Area | What you get |
@@ -55,7 +65,7 @@ prevent rare losses, is not.
 | Query | `clio query` over a store, NDJSON files, journald, VictoriaLogs, or a command; boolean `--filter` expressions; fallback and fan-out; explicit coverage and exit codes |
 | Aggregation and metrics | `clio agg` groups and computes count, errors, and p50/p95/p99; `--emit-metrics` writes idempotent OTel delta intervals read back by `clio metrics` |
 | OTLP ingest | `clio ingest --format otlp-json` stores Collector file-exporter output as received |
-| SDKs | Rust embeds the store; Go, TypeScript (Node), and Python send records through a best-effort `clio ingest` child process |
+| SDKs | One explicit typed `Logger` in every language (typed attributes and typed events); Rust embeds the store; Go, TypeScript (Node), and Python send records through a best-effort `clio ingest` child process |
 | Events | `event`, `verdict`, and `evidence-ref` contracts with redaction, storm budgets, HTTP, Unix socket, and Cloudflare Service Binding transports |
 
 See [docs/product-contract.md](docs/product-contract.md) for exactly what is
@@ -79,11 +89,11 @@ SDK packages share the CLI version:
 | Language | Package | Install |
 | --- | --- | --- |
 | Rust | `clio-core`, `clio-fs` (also `clio-otlp`, `clio-sources`, `clio-transport`) | `cargo add clio-core clio-fs` |
-| TypeScript | `@dravengarden/clio-core` (Workers, Node 22+, Bun; ingest client at `@dravengarden/clio-core/node`) | `npm install @dravengarden/clio-core` |
+| TypeScript | `@dravengarden/clio-core` (Workers, Node 22+, Bun; `Sink` at `@dravengarden/clio-core/node`) | `npm install @dravengarden/clio-core` |
 | Python | `clio-sdk` (Python 3.10+, no dependencies) | `pip install clio-sdk` |
 | Go | module `github.com/dravengarden/clio/go`, package `.../go/clio` (stdlib only) | `go get github.com/dravengarden/clio/go@latest` |
 
-The Go, Python, and Node ingest clients need `clio` 0.2.0 or newer on `PATH`.
+The Go, Python, and Node sinks need `clio` 0.2.0 or newer on `PATH`.
 
 ## Quick start
 
@@ -131,61 +141,106 @@ The bundled agent skill lives in [skills/clio/](skills/clio/).
 
 ## SDK snippets
 
-Rust (embedded owner; the call never blocks):
+The same shape in every language: open a writer or sink, get a `Logger` for a
+resource, log a message with typed attributes or a typed event. Every call is
+non-blocking and returns `false` when the record was dropped (and counted).
+
+Rust (embedded owner):
 
 ```rust
-use clio_core::{Definition, LogRecord};
+use clio_core::{Attr, LogEvent, Resource, Severity};
 use clio_fs::{AsyncLogWriter, WriterOptions};
-use std::sync::Arc;
+
+struct UpstreamTimeout { route: &'static str, latency_ms: i64 }
+
+impl LogEvent for UpstreamTimeout {
+    const NAME: &'static str = "http.upstream_timeout";
+    const SEVERITY: Severity = Severity::Error;
+    fn attrs(&self) -> Vec<Attr> {
+        vec![Attr::str("http.route", self.route), Attr::int("latency_ms", self.latency_ms)]
+    }
+}
 
 let writer = AsyncLogWriter::open("/var/lib/myapp/logs", None, &WriterOptions::default())?;
-let log = writer.handle();
-let api = Arc::new(Definition::service("api"));
-let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos() as u64;
-let rec = LogRecord {
-    time_unix_nano: Some(now),
-    received_unix_nano: now,
-    severity_number: Some(17),
-    body: Some("upstream timeout".into()),
-    ..LogRecord::default()
-};
-let accepted = log.log_v2(&rec, Some(&api)); // false: dropped and counted
+let log = writer.logger(Resource::service("api").attr("host.name", "node-1"));
+let accepted = log.error("upstream timeout", &[Attr::str("http.route", "/v1"), Attr::int("latency_ms", 120)]);
+let _ = log.event(&UpstreamTimeout { route: "/v1", latency_ms: 900 });
+let _ = log.scope("http").info("request served", &[]);
 drop(writer); // appends everything queued, then releases ownership
 ```
 
 Go:
 
 ```go
-c, err := clio.StartIngest(clio.IngestOptions{Stream: "/var/lib/myapp/logs"})
-if err != nil { return err }
-api := clio.ServiceDefinition("api", map[string]any{"host.name": "node-1"})
-c.Log(api, clio.NewRecord(clio.SeverityError, "upstream timeout", map[string]any{"http.route": "/v1"}))
-defer c.Close(context.Background())
+type UpstreamTimeout struct {
+	Route     string
+	LatencyMs int64
+}
+
+func (UpstreamTimeout) EventName() string            { return "http.upstream_timeout" }
+func (UpstreamTimeout) EventSeverity() clio.Severity { return clio.SeverityError }
+func (e UpstreamTimeout) EventAttrs() []clio.Attr {
+	return []clio.Attr{clio.String("http.route", e.Route), clio.Int64("latency_ms", e.LatencyMs)}
+}
+
+sink, err := clio.Open(clio.SinkOptions{Stream: "/var/lib/myapp/logs"})
+if err != nil {
+	return err
+}
+defer sink.Close(context.Background())
+log := sink.Logger(clio.Resource{Service: "api", Attributes: []clio.Attr{clio.String("host.name", "node-1")}})
+log.Error("upstream timeout", clio.String("http.route", "/v1"), clio.Int("latency_ms", 120))
+log.Event(UpstreamTimeout{Route: "/v1", LatencyMs: 900})
+log.Scope("http").Info("request served")
 ```
 
 TypeScript (Node):
 
 ```ts
-import { newRecord, serviceDefinition } from "@dravengarden/clio-core";
-import { IngestClient } from "@dravengarden/clio-core/node";
+import { defineEvent } from "@dravengarden/clio-core";
+import { Sink } from "@dravengarden/clio-core/node";
 
-const client = new IngestClient({ stream: "/var/lib/myapp/logs" });
-client.log(serviceDefinition("api"), newRecord("error", "upstream timeout", { "http.route": "/v1" }));
-await client.close();
+const UpstreamTimeout = defineEvent<{ "http.route": string; latency_ms: number }>("http.upstream_timeout", "error");
+
+const sink = new Sink({ stream: "/var/lib/myapp/logs" });
+const log = sink.logger({ service: "api", attributes: { "host.name": "node-1" } });
+log.error("upstream timeout", { "http.route": "/v1", latency_ms: 120 });
+log.event(UpstreamTimeout, { "http.route": "/v1", latency_ms: 900 });
+log.scope("http").info("request served");
+await sink.close();
 ```
 
 Python:
 
 ```python
-from clio_sdk import IngestClient, new_record, service_definition
+from dataclasses import dataclass
+from typing import ClassVar
 
-with IngestClient(stream="/var/lib/myapp/logs") as client:
-    client.log(service_definition("api"), new_record("error", "upstream timeout", {"http.route": "/v1"}))
+from clio_sdk import Attributes, LogEvent, Resource, Sink
+
+
+@dataclass(frozen=True)
+class UpstreamTimeout(LogEvent):
+    name: ClassVar[str] = "http.upstream_timeout"
+    severity: ClassVar[str] = "error"
+    route: str
+    latency_ms: int
+
+    def attributes(self) -> Attributes:
+        return {"http.route": self.route, "latency_ms": self.latency_ms}
+
+
+with Sink("/var/lib/myapp/logs") as sink:
+    log = sink.logger(Resource("api", {"host.name": "node-1"}))
+    log.error("upstream timeout", {"http.route": "/v1", "latency_ms": 120})
+    log.event(UpstreamTimeout(route="/v1", latency_ms=900))
+    log.scope("http").info("request served")
 ```
 
-Ingest clients are best effort: records are dropped and counted when the
-queue is full or the child process is unavailable, and `stats()` reports the
-counters.
+The Go, TypeScript, and Python sinks are best effort: records are dropped and
+counted when the queue is full, an attribute value is invalid, or the
+`clio ingest` child process is unavailable; `stats()` (`Stats()` in Go)
+reports the counters.
 
 ## Documentation
 
@@ -194,7 +249,7 @@ counters.
 | [docs/INDEX.md](docs/INDEX.md) | Index of every Markdown document |
 | [docs/product-contract.md](docs/product-contract.md) | Guarantees and non-guarantees |
 | [docs/architecture.md](docs/architecture.md) | Components, data flow, and failure behaviour |
-| [docs/storage.md](docs/storage.md) | On-disk layout (v2 and read-only v1) |
+| [docs/storage.md](docs/storage.md) | On-disk layout (current and read-only legacy 0.1) |
 | [docs/otel-mapping.md](docs/otel-mapping.md) | `record` and metric points versus OpenTelemetry |
 | [docs/query-language.md](docs/query-language.md) | Filters, sources, coverage, and exit codes |
 | [docs/runbook.md](docs/runbook.md) | Operating a stream |

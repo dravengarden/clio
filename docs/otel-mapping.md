@@ -69,8 +69,8 @@ grouping. A record without a definition, or whose definition has no
 | empty | Omitted (`null` inside arrays and kvlists) |
 
 Readers keep integers exact: Rust uses `serde_json`, Go `UseNumber`, Python
-`int`, and the TypeScript SDK accepts `bigint` for times and writes it
-without passing through `number`.
+`int`, and the TypeScript SDK writes times as `bigint` and accepts `bigint`
+attribute values without passing them through `number`.
 
 ## Severity
 
@@ -89,8 +89,9 @@ OTel severity number ranges map to Clio's six levels, which `--level`,
 When `severity_number` is absent or 0, the level is parsed from
 `severity_text` (`trace`, `debug`, `info`, `warn`/`warning`,
 `err`/`error`, `crit`/`critical`/`fatal`, case-insensitive); otherwise it is
-`info`. The SDK `newRecord` helpers write the canonical number and the upper
-case level name as `severity_text`.
+`info`. The SDK `Logger` calls (`trace`, `debug`, `info`, `warn`, `error`,
+`fatal`) write only the canonical number (1, 5, 9, 13, 17, 21) and omit
+`severity_text`.
 
 OTLP/JSON accepts `severityNumber` as a number or as an enum name such as
 `SEVERITY_NUMBER_ERROR2` (= 18).
@@ -139,17 +140,18 @@ shape Clio 0.1 used), projected from `record`:
 These `fields` keys are also the paths that `--where`, `--filter`, and
 `--group-by` see. See [query-language.md](query-language.md).
 
-## Legacy v1 rows
+## Legacy rows
 
-Rows read from v1 directories keep their v1 shape (`ts_ms`, `level`,
-`service`, `code`, `id`, `trace_id`, `msg`, `fields`) in query output, and
-the v1 filters (`--where`, `--code`, `--service`) behave as in Clio 0.1.
+Legacy rows (the Clio 0.1 shape, `contracts/legacy-row.json`) read from
+legacy directories keep their shape (`ts_ms`, `level`, `service`, `code`,
+`id`, `trace_id`, `msg`, `fields`) in query output, and the 0.1 filters
+(`--where`, `--code`, `--service`) behave as in Clio 0.1.
 
-When a v1-shaped record is written through the v1 write API
-(`LogFsStore::write`, `LogHandle::log`, `clio emit --dir`, or a v1 line sent
-to `clio ingest`), it is stored as `record`:
+When a legacy row is written (`LogFsStore::write_legacy_row`,
+`LogHandle::write_legacy_row`, `clio emit --dir`, or a legacy row sent to
+`clio ingest`), it is stored as `record`:
 
-| v1 field | `record` |
+| Legacy row field | `record` |
 | --- | --- |
 | `ts_ms` | `time_unix_nano` (× 1 000 000) |
 | `level` | `severity_number` (canonical number) |
@@ -161,7 +163,7 @@ to `clio ingest`), it is stored as `record`:
 | `trace_id` | `trace_id` |
 
 The projection above maps `legacy.code` and `legacy.id` back to `code` and
-`id`, so v1 consumers see the same values.
+`id`, so consumers of legacy rows see the same values.
 
 ## Metric data points
 

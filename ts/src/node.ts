@@ -1,6 +1,6 @@
 /**
- * Node.js ingest client: sends records to a `clio ingest` child process
- * (storage §9). `log` never blocks and never performs I/O; batches are
+ * Node.js Sink and Logger: send records to a `clio ingest` child process
+ * (storage §9). A `Logger` call never blocks and never performs I/O; batches are
  * written by a timer, replies are counted. Delivery is best effort.
  */
 import { spawn, execFileSync, type ChildProcessByStdio } from "node:child_process";

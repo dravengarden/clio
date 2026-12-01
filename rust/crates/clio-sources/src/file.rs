@@ -1,6 +1,6 @@
 //! Read-only NDJSON file source (`clio query --file`, sources kind `ndjson_file`).
 //!
-//! Each line may be a Clio line (v1 record, `record`, or a `clio_def`
+//! Each line may be a Clio line (legacy row, `record`, or a `clio_def`
 //! definition, so store files read correctly), an OTLP/JSON logs request (as
 //! written by the Collector file exporter), or any JSON object whose time,
 //! level, message, service, and code fields are found through a [`FieldMap`]
@@ -235,7 +235,7 @@ impl NdjsonFileSource {
         Ok((out.split_off(keep_from), truncated, incomplete))
     }
 
-    /// Records of one line: Clio lines (v1, `record`, definitions) through
+    /// Records of one line: Clio lines (legacy rows, `record`, definitions) through
     /// the file's decoder, an OTLP/JSON logs request, or a foreign JSON object
     /// through the field map. `None` marks a bad line; definitions yield none.
     fn parse_line(
@@ -306,7 +306,7 @@ impl NdjsonFileSource {
         let trace_id = obj
             .remove("trace_id")
             .and_then(|v| v.as_str().map(ToOwned::to_owned));
-        // v2 records keep their attributes in a nested object.
+        // `record` lines keep their attributes in a nested object.
         let mut fields: BTreeMap<String, Value> = BTreeMap::new();
         if let Some(Value::Object(attrs)) = obj.remove("attributes") {
             fields.extend(attrs);
@@ -399,19 +399,19 @@ mod tests {
     use std::io::Write;
 
     #[test]
-    fn reads_v1_v2_and_mapped_lines_and_counts_bad_ones() {
+    fn reads_legacy_record_and_mapped_lines_and_counts_bad_ones() {
         let dir = std::env::temp_dir().join(format!("clio-file-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("dir");
         let path = dir.join("app.jsonl");
         let mut f = File::create(&path).expect("create");
         writeln!(
             f,
-            r#"{{"ts_ms":1000,"level":"error","service":"api","msg":"v1 boom"}}"#
+            r#"{{"ts_ms":1000,"level":"error","service":"api","msg":"legacy boom"}}"#
         )
         .expect("w");
         writeln!(
             f,
-            r#"{{"time_unix_nano":2000000000,"severity_number":13,"body":"v2 warn","attributes":{{"http.route":"/x"}}}}"#
+            r#"{{"time_unix_nano":2000000000,"severity_number":13,"body":"record warn","attributes":{{"http.route":"/x"}}}}"#
         )
         .expect("w");
         writeln!(

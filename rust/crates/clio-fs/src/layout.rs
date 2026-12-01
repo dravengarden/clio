@@ -1,10 +1,10 @@
-//! Directory layout: v2 numbered files plus read-only v1 compatibility.
+//! Directory layout: numbered store files plus the read-only legacy (0.1) layout.
 //!
-//! v2 (written by this crate):
+//! Store layout (written by this crate):
 //! - `active-<n>.jsonl` — appended by the single owner, never renamed
 //! - `seg-<n>.jsonl.zst` + `seg-<n>.idx.json` — the index rename completes a segment
 //!
-//! v1 (read-only): `active.jsonl` and `seg-<min>-<max>-<seq>.jsonl.zst` with
+//! Legacy (0.1, read-only): `active.jsonl` and `seg-<min>-<max>-<seq>.jsonl.zst` with
 //! `.meta.json` sidecars. Payload names are always derived from the sidecar's own
 //! file name; the sidecar's `file` field is never trusted.
 
@@ -13,7 +13,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-pub(crate) const V1_ACTIVE: &str = "active.jsonl";
+pub(crate) const LEGACY_ACTIVE: &str = "active.jsonl";
 pub(crate) const LOCK_FILE: &str = "owner.lock";
 
 #[must_use]
@@ -31,9 +31,9 @@ pub(crate) fn idx_name(n: u64) -> String {
     format!("seg-{n:020}.idx.json")
 }
 
-/// A recognized v2 file name.
+/// A recognized store file name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum V2Name {
+pub enum StoreName {
     Active(u64),
     Segment(u64),
     Index(u64),
@@ -48,25 +48,25 @@ fn parse_number(digits: &str) -> Option<u64> {
 }
 
 #[must_use]
-pub fn parse_v2(name: &str) -> Option<V2Name> {
+pub fn parse_store_name(name: &str) -> Option<StoreName> {
     if let Some(rest) = name.strip_prefix("active-") {
         return rest
             .strip_suffix(".jsonl")
             .and_then(parse_number)
-            .map(V2Name::Active);
+            .map(StoreName::Active);
     }
     let rest = name.strip_prefix("seg-")?;
     if let Some(d) = rest.strip_suffix(".jsonl.zst") {
-        return parse_number(d).map(V2Name::Segment);
+        return parse_number(d).map(StoreName::Segment);
     }
     rest.strip_suffix(".idx.json")
         .and_then(parse_number)
-        .map(V2Name::Index)
+        .map(StoreName::Index)
 }
 
-/// v1 sidecar name `seg-<16 digits>-<16 digits>-<4 digits>.meta.json` → payload name.
+/// Legacy sidecar name `seg-<16 digits>-<16 digits>-<4 digits>.meta.json` → payload name.
 #[must_use]
-pub(crate) fn v1_payload_for_meta(meta_name: &str) -> Option<String> {
+pub(crate) fn legacy_payload_for_meta(meta_name: &str) -> Option<String> {
     let stem = meta_name.strip_suffix(".meta.json")?;
     let rest = stem.strip_prefix("seg-")?;
     let parts: Vec<&str> = rest.split('-').collect();
@@ -81,9 +81,9 @@ pub(crate) fn v1_payload_for_meta(meta_name: &str) -> Option<String> {
 /// One readable input of a store directory.
 #[derive(Debug, Clone)]
 pub enum Source {
-    /// A complete compressed segment (v2 or v1) with its index.
+    /// A complete compressed segment (store or legacy layout) with its index.
     Segment { path: PathBuf, meta: SegmentMeta },
-    /// An uncompressed active file (v2 `active-<n>` or v1 `active.jsonl`); read up to
+    /// An uncompressed active file (`active-<n>` or the legacy `active.jsonl`); read up to
     /// its last newline.
     Active { path: PathBuf },
 }
@@ -93,7 +93,7 @@ pub enum Source {
 pub struct Listing {
     pub segments: Vec<(PathBuf, SegmentMeta)>,
     pub actives: Vec<PathBuf>,
-    /// Highest v2 file number seen in any state.
+    /// Highest store file number seen in any state.
     pub max_n: Option<u64>,
     /// Segments whose index could not be read (their records are not listed).
     pub unreadable: usize,
@@ -124,7 +124,7 @@ fn read_meta(path: &Path) -> Option<SegmentMeta> {
     serde_json::from_slice(&bytes).ok()
 }
 
-/// List a store directory (v2 and v1 layouts). A v2 generation is read from its
+/// List a store directory (store and legacy layouts). A store generation is read from its
 /// segment once the index exists, otherwise from its active file, never both.
 pub fn list(dir: &Path) -> Result<Listing, FsError> {
     let mut listing = Listing::default();
@@ -135,29 +135,29 @@ pub fn list(dir: &Path) -> Result<Listing, FsError> {
     };
     let mut actives = Vec::new();
     let mut indexes = Vec::new();
-    let mut v1_metas = Vec::new();
-    let mut v1_active = None;
+    let mut legacy_metas = Vec::new();
+    let mut legacy_active = None;
     for entry in entries {
         let entry = entry?;
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
-        match parse_v2(&name) {
-            Some(V2Name::Active(n)) => {
+        match parse_store_name(&name) {
+            Some(StoreName::Active(n)) => {
                 actives.push(n);
                 listing.max_n = Some(listing.max_n.map_or(n, |m| m.max(n)));
             }
-            Some(V2Name::Index(n)) => {
+            Some(StoreName::Index(n)) => {
                 indexes.push(n);
                 listing.max_n = Some(listing.max_n.map_or(n, |m| m.max(n)));
             }
-            Some(V2Name::Segment(n)) => {
+            Some(StoreName::Segment(n)) => {
                 listing.max_n = Some(listing.max_n.map_or(n, |m| m.max(n)));
             }
-            None if name == V1_ACTIVE => v1_active = Some(dir.join(&name)),
+            None if name == LEGACY_ACTIVE => legacy_active = Some(dir.join(&name)),
             None => {
-                if let Some(payload) = v1_payload_for_meta(&name) {
-                    v1_metas.push((name, payload));
+                if let Some(payload) = legacy_payload_for_meta(&name) {
+                    legacy_metas.push((name, payload));
                 }
             }
         }
@@ -174,7 +174,7 @@ pub fn list(dir: &Path) -> Result<Listing, FsError> {
             listing.unreadable += 1;
         }
     }
-    for (meta_name, payload) in v1_metas {
+    for (meta_name, payload) in legacy_metas {
         let payload_path = dir.join(&payload);
         if !payload_path.exists() {
             continue;
@@ -188,7 +188,7 @@ pub fn list(dir: &Path) -> Result<Listing, FsError> {
     listing
         .segments
         .sort_by_key(|(_, m)| (m.min_ts_ms, m.max_ts_ms));
-    if let Some(p) = v1_active {
+    if let Some(p) = legacy_active {
         listing.actives.push(p);
     }
     actives.sort_unstable();
@@ -200,10 +200,10 @@ pub fn list(dir: &Path) -> Result<Listing, FsError> {
     Ok(listing)
 }
 
-/// The completed segment that replaced a v2 active file, if any.
+/// The completed segment that replaced a store active file, if any.
 pub(crate) fn segment_for_active(active: &Path) -> Option<PathBuf> {
     let name = active.file_name()?.to_str()?;
-    let Some(V2Name::Active(n)) = parse_v2(name) else {
+    let Some(StoreName::Active(n)) = parse_store_name(name) else {
         return None;
     };
     let dir = active.parent()?;
@@ -229,22 +229,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_v2_names_and_rejects_others() {
-        assert_eq!(parse_v2(&active_name(7)), Some(V2Name::Active(7)));
-        assert_eq!(parse_v2(&seg_name(7)), Some(V2Name::Segment(7)));
-        assert_eq!(parse_v2(&idx_name(7)), Some(V2Name::Index(7)));
-        assert_eq!(parse_v2("active.jsonl"), None);
-        assert_eq!(parse_v2("seg-1.jsonl.zst"), None);
-        assert_eq!(parse_v2("seg-00000000000000000007.jsonl.zst~"), None);
+    fn parses_store_names_and_rejects_others() {
+        assert_eq!(
+            parse_store_name(&active_name(7)),
+            Some(StoreName::Active(7))
+        );
+        assert_eq!(parse_store_name(&seg_name(7)), Some(StoreName::Segment(7)));
+        assert_eq!(parse_store_name(&idx_name(7)), Some(StoreName::Index(7)));
+        assert_eq!(parse_store_name("active.jsonl"), None);
+        assert_eq!(parse_store_name("seg-1.jsonl.zst"), None);
+        assert_eq!(
+            parse_store_name("seg-00000000000000000007.jsonl.zst~"),
+            None
+        );
     }
 
     #[test]
-    fn v1_payload_is_derived_from_the_sidecar_name() {
+    fn legacy_payload_is_derived_from_the_sidecar_name() {
         assert_eq!(
-            v1_payload_for_meta("seg-0000000000000001-0000000000000002-0000.meta.json").as_deref(),
+            legacy_payload_for_meta("seg-0000000000000001-0000000000000002-0000.meta.json")
+                .as_deref(),
             Some("seg-0000000000000001-0000000000000002-0000.jsonl.zst")
         );
-        assert_eq!(v1_payload_for_meta("../evil.meta.json"), None);
-        assert_eq!(v1_payload_for_meta("seg-1-2-3.meta.json"), None);
+        assert_eq!(legacy_payload_for_meta("../evil.meta.json"), None);
+        assert_eq!(legacy_payload_for_meta("seg-1-2-3.meta.json"), None);
     }
 }

@@ -31,17 +31,26 @@ shares one version.
   double-count; `clio metrics` reads them back with per-interval status.
 - **OTLP logs ingest.** `clio ingest --format otlp-json` stores OTel Collector
   file-exporter output as received.
-- **SDKs for four languages.** Rust embeds the store; Go, Node, and Python
-  use a best-effort ingest client that feeds a `clio ingest` child process.
+- **One explicit, typed logging API in four languages.** Clio code is meant
+  to be written mostly by AI, so every SDK has one obvious shape: open a
+  writer or sink, get a `Logger` for a `Resource` (service, resource
+  attributes, optional scope), and log a message with typed attributes or a
+  typed event. There is no global logger. Rust embeds the store; Go, Node,
+  and Python use a best-effort `Sink` that feeds a `clio ingest` child
+  process.
+- **No version suffixes.** Clio is pre-1.0, so names carry no versions: the
+  stored format is `record`, query rows are `Row`, and the 0.1 layout and rows
+  are called legacy.
 
 ### Added
 
-- `clio-fs`: v2 layout (`active-<n>.jsonl`, `seg-<n>.jsonl.zst`,
+- `clio-fs`: the store layout (`active-<n>.jsonl`, `seg-<n>.jsonl.zst`,
   `seg-<n>.idx.json`, `policy.json`, `pruned.json`, `owner.lock`), startup
   recovery that only removes incomplete work, background compression rate
   limited to 32 MiB/s, retention by effective time and total bytes, and the
-  non-blocking `AsyncLogWriter` / `LogHandle` with a bounded 32 MiB queue and
-  drop counters.
+  non-blocking `AsyncLogWriter` with a bounded 32 MiB queue and drop
+  counters. Low-level writes go through `LogHandle::write(&LogRecord, def)`
+  and `LogFsStore::write`; legacy rows through `write_legacy_row`.
 - `record` with per-file resource/scope definition lines
   (`{"clio_def":"res",...}`), effective time (source time, else observed,
   else received), and lossless JSON values (`{"@t":"bytes"|"f64"|"kvlist"}`).
@@ -66,18 +75,35 @@ shares one version.
   per batch on stdout).
 - `clio-otlp` crate: bounded OTLP/JSON logs decoder (16 MiB lines, nesting
   depth 32, all ProtoJSON integer forms).
-- Go `IngestClient` (`StartIngest`), TypeScript `IngestClient`
-  (`@dravengarden/clio-core/node`), and the new Python package `clio-sdk`
-  with contracts, redaction, `EpisodeBudget`, HTTP and Unix-socket
-  transports, and `IngestClient`.
-- `LogRecord`, `Definition`, `serviceDefinition`/`ServiceDefinition`/
-  `service_definition`, `newRecord`/`NewRecord`/`new_record`, and
-  `severityNumber` helpers in every SDK.
+- The `Logger` API in every SDK, with methods `trace`, `debug`, `info`,
+  `warn`, `error`, `fatal`, `log` (explicit severity), `event` (typed event),
+  and `scope` (instrumentation scope); every call returns `false` when the
+  record was dropped and counts it.
+  - Rust: `AsyncLogWriter::logger(Resource::service("api").attr(...))`;
+    attributes are `clio_core::Attr` (`Attr::str`/`int`/`float`/`bool`/
+    `bytes`/`new`) with values from the closed `AttrValue` enum; typed events
+    implement `clio_core::LogEvent` (`NAME`, `SEVERITY`, `attrs()`).
+  - Go: `clio.Open(clio.SinkOptions{...})` returns a `Sink`;
+    `sink.Logger(clio.Resource{...})`; attributes via `clio.String`/`Int`/
+    `Int64`/`Float`/`Bool`/`Bytes`/`Array`; typed events implement
+    `clio.LogEvent` (`EventName`, `EventSeverity`, `EventAttrs`);
+    `sink.Stats()` and `sink.Close(ctx)`.
+  - TypeScript: `Sink` in `@dravengarden/clio-core/node`; attributes are
+    `AttrValue` (`string | number | bigint | boolean | Uint8Array` or arrays
+    of these); typed events are declared with `defineEvent<A>(name,
+    severity)`. The platform-neutral entry point exports `encodeRecord`,
+    `encodeAttributes`, and `encodeResource`.
+  - Python: the new package `clio-sdk` with contracts, redaction,
+    `EpisodeBudget`, HTTP and Unix-socket transports, and `Sink`
+    (a context manager); typed events are frozen dataclasses subclassing
+    `LogEvent`.
+- Invalid attribute values (`null`, objects, functions, an unset Go
+  `AttrValue`) drop the record and count it instead of being stored.
 
 ### Changed
 
-- **Breaking:** `clio query --json` output carries `"clio_output": 2`. The
-  v1 coverage value `fallback` is gone; coverage is now `complete`,
+- **Breaking:** in `clio query --json` output the 0.1 coverage value
+  `fallback` is gone; coverage is now `complete`,
   `unverified`, `partial`, or `unavailable`, and a `reasons` array explains
   anything less than complete.
 - **Breaking:** `clio query` and `clio metrics` exit `3` when the result is
@@ -87,26 +113,31 @@ shares one version.
   `unverified` because they cannot prove completeness. In fallback mode the
   first answer with records wins, in priority order; when every source is
   empty, coverage is the weakest of the sources asked.
-- **Breaking:** writers produce the v2 layout only. Opening a v1 directory
-  (`active.jsonl`, `seg-<min>-<max>-<seq>.jsonl.zst`) for writing or running
-  `clio maintain` on it fails with a legacy-layout error. v1 directories stay
-  readable by `clio query`, `agg`, `tail`, and `stats`.
+- **Breaking:** writers produce the store layout only. Opening a legacy (0.1)
+  directory (`active.jsonl`, `seg-<min>-<max>-<seq>.jsonl.zst`) for writing
+  or running `clio maintain` on it fails with a legacy-layout error. Legacy
+  directories stay readable by `clio query`, `agg`, `tail`, and `stats`.
 - **Breaking:** `clio emit --dir` and `clio ingest` refuse a directory that
   another process owns (`stream is owned by another process`). `clio
   maintain` on an owned stream reports `owner_busy: true` and changes nothing.
-- v1 segments are read using payload names derived from the sidecar file name
+- Legacy segments are read using payload names derived from the sidecar file name
   instead of trusting the sidecar's `file` field.
+- **Breaking:** names lose their version suffixes: contracts are
+  `contracts/{event,verdict,evidence-ref,sources,legacy-row}.json`, the
+  stored format is `record`, the Rust types are `LogRecord` and `Row`, and
+  the metric interval schema is `clio-metric-interval`. Event and verdict
+  JSON keep their `"version": 1` field.
 - The TypeScript Service Binding transport requires an explicit endpoint URL;
   no default endpoint is built in.
 
 ### Removed
 
 - **Breaking:** Go `OpenAppendWriter` / `AppendWriter`, which appended to a
-  shared v1 `active.jsonl` and could lose records when maintenance rotated the
-  file. Upgrade: stop the v1 maintenance timer and the application, switch to
-  `clio.StartIngest` with a new stream directory, and keep the old directory
+  shared legacy `active.jsonl` and could lose records when maintenance rotated
+  the file. Upgrade: stop the legacy maintenance timer and the application,
+  switch to `clio.Open` with a new stream directory, and keep the old directory
   as a read-only query source until its data expires. See
-  [docs/runbook.md](docs/runbook.md#cut-over-from-a-v1-directory).
+  [docs/runbook.md](docs/runbook.md#cut-over-from-a-legacy-directory).
 
 ### Known limitations
 
@@ -117,7 +148,7 @@ shares one version.
 - Metrics are computed by Clio from logs only: delta sums and exponential
   histograms. SDK meters and gauge emission are not yet available.
 - Ingest is best effort: no retries; a batch without a reply when the child
-  exits is counted as unknown and the client restarts the child at most three
+  exits is counted as unknown and the sink restarts the child at most three
   times per minute.
 - `clio agg` reports scan counters (including unreadable segments) but not a
   coverage value or exit code `3`, and keeps one accumulator per group.

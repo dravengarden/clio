@@ -705,7 +705,7 @@ pub trait LocalSink {
     fn write(
         &mut self,
         record: &LogRecord,
-        definition: Option<std::sync::Arc<Definition>>,
+        definition: Option<&std::sync::Arc<Definition>>,
     ) -> Result<(), Self::Error>;
     fn flush(&mut self) -> Result<(), Self::Error>;
     fn maintain(&mut self, now_ms: u64) -> Result<(), Self::Error>;

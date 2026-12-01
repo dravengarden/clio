@@ -1,7 +1,7 @@
-# Clio v2 storage
+# Clio storage
 
 Status: **Draft, revision 11** (plain files, modelled on journald and
-VictoriaMetrics; review round 1 applied; phase 1 implemented). Part of the [v2 design](overview.md).
+VictoriaMetrics; review round 1 applied; phase 1 implemented). Part of the [design](overview.md).
 
 ## 0. Principle and prior art
 
@@ -29,9 +29,9 @@ them rather than a database:
 Revisions 6–9 used SQLite. It worked, but it added a native dependency,
 roughly doubled bytes written (WAL plus checkpoint), made hot data opaque to
 `rg`/`jq`, and bought transactional guarantees logs do not need. Revision 10
-returns to plain files — essentially v1's format with its one real bug fixed.
+returns to plain files — essentially the 0.1 format with its one real bug fixed.
 
-What v2.0 guarantees:
+What 0.2.0 guarantees:
 
 1. **Crash consistency at file granularity.** A completed segment is either
    fully present or absent; a crash never leaves a half-written segment or
@@ -65,8 +65,8 @@ NDJSON (`seg-*`), readable with `rg`, `jq`, and `zstdcat`.
 ## 2. Ownership
 
 - One owner per stream holds `flock(owner.lock)`; another writer gets
-  `stream_busy`. This removes v1's data-loss race, where `clio maintain`
-  renamed `active.jsonl` while a writer still held it: in v2 nobody but the
+  `stream_busy`. This removes the 0.1 data-loss race, where `clio maintain`
+  renamed `active.jsonl` while a writer still held it: now nobody but the
   owner ever touches the active file.
 - Owners: a Rust program embedding `clio-fs`; `clio ingest` (used by the Go,
   Python, and Node SDKs and any NDJSON/OTLP producer); `clio maintain` when no
@@ -174,30 +174,31 @@ stream).
 
 ## 9. `clio ingest` (pipe owner)
 
-- The client checks `clio version --json` and spawns
+- The sink checks `clio --version` (at least 0.2.0) and spawns
   `clio ingest --stream <dir>`; batches are NDJSON with a small header
   (`{"batch":<seq>,"lines":<n>}`) and their own definition lines; a metric
   interval batch carries the complete point set and is written as one
   interval file.
-- **Client side:** the SDK logging call only enqueues into a bounded
+- **Sink side:** a `Logger` call only enqueues into a bounded
   in-memory queue (drops counted); a background thread writes batches to the
   pipe and reads replies, so a slow or stuck child never blocks the caller.
 - **Replies:** `ok` (after the batch was appended) or `error{reason}`. On a
-  clean close the client sends EOF and waits briefly (default 2 s) for the
+  clean close the sink sends EOF and waits briefly (default 2 s) for the
   replies; the child appends everything it received before exiting.
 - Delivery is best effort: no retries; a batch without reply when the child
-  exits is counted as unknown; the client restarts the child (at most 3 times
+  exits is counted as unknown; the sink restarts the child (at most 3 times
   per minute) and drops records meanwhile.
 
-## 10. v1 compatibility
+## 10. Legacy (0.1) compatibility
 
-v2 never owns or maintains a v1 directory: opening one for writing or
+Clio never owns or maintains a legacy directory: opening one for writing or
 `clio maintain` fails with `legacy_layout` and explains the cutover. A
-`log_fs` source reads both layouts: v1's `active.jsonl` (up to the last newline) and
-`seg-<min>-<max>-<seq>.jsonl.zst` with v1 sidecars (payload names derived
-from sidecar file names, fixing the current code that trusts `meta.file`).
-Cutover: stop the v1 writer and its maintenance timer, start the v2 writer on
-a new directory, and query both until the v1 data expires.
+`log_fs` source reads both layouts: the legacy `active.jsonl` (up to the last
+newline) and `seg-<min>-<max>-<seq>.jsonl.zst` with legacy sidecars (payload
+names derived from sidecar file names, fixing the 0.1 code that trusted
+`meta.file`). Cutover: stop the legacy writer and its maintenance timer,
+start the new writer on a new directory, and query both until the legacy
+data expires.
 
 ## 11. Tests
 
@@ -205,7 +206,7 @@ a new directory, and query both until the v1 data expires.
   nothing half-written is visible; at most the last flush interval is lost;
   interrupted retention never brings data back. (Implemented in `clio-fs`
   tests for each compression step, torn lines, interrupted retention, raw
-  backlog reclamation, v1 reading, corrupted segments, and the async writer.)
+  backlog reclamation, legacy reading, corrupted segments, and the async writer.)
 - Disk full during writes and compression; readers during rotation,
   compression, and retention; a corrupted segment is quarantined and skipped.
 - Benchmarks (query doc §7).

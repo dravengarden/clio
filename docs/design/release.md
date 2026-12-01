@@ -1,7 +1,7 @@
-# Clio v2 SDKs, packaging, repository standard, and release
+# Clio SDKs, packaging, repository standard, and release
 
 Status: **Draft, revision 10** (simplified: the heimdall release scheme plus
-a few Clio-specific checks). Part of the [v2 design](overview.md).
+a few Clio-specific checks). Part of the [design](overview.md).
 
 ## 1. Packages
 
@@ -10,13 +10,13 @@ One lockstep version for every package.
 | Ecosystem | SDK | CLI |
 |---|---|---|
 | crates.io | `clio-core`, `clio-otlp`, `clio-fs`, `clio-sources`, `clio-transport` | `clio-cli` (`cargo install clio-cli`) |
-| npm | `@dravengarden/clio-core` (entry `.` for Workers/Node/Bun; entry `./node` with the ingest client) | `@dravengarden/clio` launcher + per-platform packages |
+| npm | `@dravengarden/clio-core` (entry `.` for Workers/Node/Bun; entry `./node` with the `Sink`) | `@dravengarden/clio` launcher + per-platform packages |
 | PyPI | `clio-sdk` (pure Python ≥ 3.10) | `clio-logs` (platform wheels with the binary; `clio-cli` is taken on PyPI) |
 | Go | `github.com/dravengarden/clio/go`, package `…/go/clio` | GitHub Release archives |
 
 - CLI targets: `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`,
   `aarch64-apple-darwin`.
-- `clio-fs` depends only on `zstd` (as v1 does); the other SDKs have no
+- `clio-fs` depends only on `zstd` (as 0.1 does); the other SDKs have no
   runtime dependencies.
 - npm: TypeScript is compiled to `dist/` with `.d.ts`; the launcher finds the
   platform binary or prints how to install it. PyPI CLI wheels are tagged
@@ -24,6 +24,21 @@ One lockstep version for every package.
 
 ## 2. SDK surface
 
+- **Logging (AI-first).** One explicit, typed shape in every language, with
+  no global logger and no alternative styles:
+
+  | | Open | Logger | Attributes | Typed event |
+  |---|---|---|---|---|
+  | Rust | `AsyncLogWriter::open(dir, None, &WriterOptions::default())?` | `writer.logger(Resource::service("api").attr("host.name", "node-1"))` | `&[Attr::str(..), Attr::int(..)]` (`AttrValue` enum) | `impl clio_core::LogEvent` (`NAME`, `SEVERITY`, `attrs()`); `log.event(&e)` |
+  | Go | `clio.Open(clio.SinkOptions{Stream: dir})` | `sink.Logger(clio.Resource{Service: "api", Attributes: ...})` | `clio.String(..)`, `clio.Int(..)`, ... (variadic) | `clio.LogEvent` (`EventName`, `EventSeverity`, `EventAttrs`); `log.Event(e)` |
+  | TypeScript | `new Sink({ stream: dir })` (`./node`) | `sink.logger({ service: "api", attributes: {...} })` | `{ key: AttrValue }` | `defineEvent<A>(name, severity)`; `log.event(Type, attrs)` |
+  | Python | `Sink(dir)` (context manager) | `sink.logger(Resource("api", {...}))` | `{key: value}` | frozen dataclass subclassing `LogEvent`; `log.event(e)` |
+
+  Every `Logger` has `trace`, `debug`, `info`, `warn`, `error`, `fatal`,
+  `log` (explicit severity), `event`, and `scope(name)`; every call is
+  non-blocking and returns `false` when the record was dropped (counted).
+  Rust also keeps the low-level `LogHandle::write(&LogRecord, def)` and
+  `LogFsStore::write`, plus `write_legacy_row` for legacy rows.
 - Types and validators for `record`, `metric`, `span summary`,
   `event`, `verdict`, `evidence-ref`; the value codec of data model
   §3.
@@ -37,8 +52,8 @@ One lockstep version for every package.
   Rust/Go/Python, Service Binding for TS) — every network transport requires
   an explicit endpoint (the current TS default pointing at an internal URL is
   removed).
-- Storage: Rust embeds `clio-fs`; Go, Python, and Node use the ingest client
-  (storage §8), which checks the CLI version before starting.
+- Storage: Rust embeds `clio-fs`; Go, Python, and Node use a `Sink`
+  (storage §9), which checks the CLI version before starting.
 - Best-effort metric instruments and a span helper (`off`/`summary`).
 - Shared fixtures in `contracts/fixtures/` run in every SDK's tests; engine
   fixtures (storage, OTLP decoding, query) run against the Rust crates and
@@ -46,9 +61,9 @@ One lockstep version for every package.
 
 ### 2.1 Go `AppendWriter`
 
-`OpenAppendWriter` (v1 shared `active.jsonl`) is removed in 0.2.0, called out
-in the release notes. Upgrade: stop the v1 maintenance timer, stop the
-application, switch it to the Go ingest client with a new v2 stream, and keep
+`OpenAppendWriter` (legacy shared `active.jsonl`) is removed in 0.2.0, called
+out in the release notes. Upgrade: stop the legacy maintenance timer, stop the
+application, switch it to `clio.Open` and `sink.Logger` with a new stream, and keep
 the old directory as a read-only source until its data expires.
 
 ## 3. Repository standard

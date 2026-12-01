@@ -18,9 +18,10 @@ files), `cold_bytes` (segments), `segment_count`, `oldest_ts_ms`,
 `newest_ts_ms`, and `actual_retention_seconds`, plus compression ratio and
 level/service counts from segment indexes. Its `written_records` and
 `dropped_records` are zero: those counters live in the writing process
-(`WriterStats` in Rust, `stats()` in the ingest clients).
+(`WriterStats` via `Logger::stats()` in Rust, `stats()` / `Stats()` on the
+Go, Node, and Python sinks).
 
-A healthy v2 stream contains `owner.lock`, `policy.json`, one or a few
+A healthy stream contains `owner.lock`, `policy.json`, one or a few
 `active-<n>.jsonl` files, and `seg-<n>.jsonl.zst` / `seg-<n>.idx.json` pairs.
 Lingering `*.tmp` files or a segment without an index are cleaned up by the
 next owner start.
@@ -85,7 +86,7 @@ time are reported `partial` with a retention reason.
 ## Disk full
 
 Symptoms: the writer's drop counters rise (`dropped_write_error` in Rust,
-`dropped` / `batches_failed` in ingest clients), and many `active-*.jsonl`
+`dropped` / `batches_failed` in the sinks), and many `active-*.jsonl`
 files accumulate because compression cannot complete.
 
 1. The owner keeps running: each failed batch is dropped and counted, the
@@ -122,24 +123,24 @@ not repaired. Retention deletes it in time; to remove it earlier, stop the
 owner and delete both `seg-<n>.jsonl.zst` and `seg-<n>.idx.json`, accepting
 the loss.
 
-## Cut over from a v1 directory
+## Cut over from a legacy directory
 
-Clio 0.2 reads v1 directories but never writes or maintains them; opening one
-as owner fails with "legacy v1 directory".
+Clio 0.2 reads legacy (0.1) directories but never writes or maintains them;
+opening one as owner fails with "legacy (0.1) directory".
 
-1. Stop the v1 writer and its maintenance timer (the old
+1. Stop the legacy writer and its maintenance timer (the old
    `clio maintain --dir OLD` would now fail).
-2. Start the v2 writer on a **new** directory. Go applications replace
-   `OpenAppendWriter` with `clio.StartIngest`; other languages use their
-   ingest client or the Rust `AsyncLogWriter`.
+2. Start the new writer on a **new** directory. Go applications replace
+   `OpenAppendWriter` with `clio.Open` and `sink.Logger`; other languages use
+   their `Sink` or the Rust `AsyncLogWriter::logger`.
 3. Query both directories during the transition with a fan-out sources file:
 
    ```json
    {
      "version": 1,
      "sources": [
-       {"name": "v2", "kind": "log_fs", "priority": 0, "path": "/var/lib/myapp/logs-v2"},
-       {"name": "v1", "kind": "log_fs", "priority": 1, "path": "/var/lib/myapp/logs"}
+       {"name": "current", "kind": "log_fs", "priority": 0, "path": "/var/lib/myapp/logs-new"},
+       {"name": "legacy", "kind": "log_fs", "priority": 1, "path": "/var/lib/myapp/logs"}
      ]
    }
    ```
@@ -148,7 +149,7 @@ as owner fails with "legacy v1 directory".
    clio query --sources /etc/myapp/clio-cutover.json --mode fanout --from 24h --json
    ```
 
-4. Nothing prunes the v1 directory any more. Once its newest data is older
+4. Nothing prunes the legacy directory any more. Once its newest data is older
    than your retention window, delete it and drop it from the sources file.
 
 ## Metric intervals

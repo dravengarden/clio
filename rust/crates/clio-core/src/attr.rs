@@ -283,10 +283,6 @@ pub trait LogEvent {
     const NAME: &'static str;
     const SEVERITY: Severity;
     fn attrs(&self) -> Vec<Attr>;
-    /// Optional human-readable body.
-    fn body(&self) -> Option<String> {
-        None
-    }
 }
 
 #[cfg(test)]

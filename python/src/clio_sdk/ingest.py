@@ -1,6 +1,6 @@
 """Sink and Logger: feed typed records to a `clio ingest` child process.
 
-`log` never blocks on I/O: records go to a bounded in-memory queue, and a
+A `Logger` call never blocks on I/O: records go to a bounded in-memory queue, and a
 background thread writes batches (header, batch-local definitions, records)
 and reads replies. Records are dropped and counted when the queue is full or
 the child is unavailable; a child that dies is restarted at most three times

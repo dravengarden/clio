@@ -1,5 +1,5 @@
 {
-  "schema": "clio-release-matrix/v1",
+  "schema": "clio-release-matrix",
   "description": "Every artifact a Clio release publishes. {version} is the lockstep version. Each artifact is accompanied by <file>.sha256. Within a registry, entries are listed in publication order.",
   "targets": [
     {

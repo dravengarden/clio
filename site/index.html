@@ -65,7 +65,7 @@
         <div class="container">
           <div class="section-heading">
             <div><span class="section-kicker">Quick start</span><h2>From install to first query.</h2></div>
-            <p>The CLI and every SDK share one version. SDKs other than Rust send records through <code>clio ingest</code>.</p>
+            <p>The CLI and every SDK share one version. Every SDK has one explicit, typed <code>Logger</code> — built for code that AI writes, with mistakes caught by the compiler or type checker. SDKs other than Rust send records through <code>clio ingest</code>.</p>
           </div>
           <div class="tabs" data-tabs>
             <div class="tab-list" role="tablist" aria-label="Ecosystem">
@@ -90,36 +90,44 @@ clio agg    --dir ./logs/api --group-by service,http.route --metric-field latenc
             </div>
             <div class="code-card" role="tabpanel" id="panel-rust" aria-labelledby="tab-rust" hidden>
               <div class="code-card-head"><span>cargo add clio-core clio-fs</span><button class="copy-button" type="button" data-copy="#code-rust">Copy</button></div>
-              <pre id="code-rust"><code><span class="c">// The process owns the stream; log() never blocks and never does I/O.</span>
+              <pre id="code-rust"><code><span class="c">// The process owns the stream; a log call never blocks and never does I/O.</span>
 let writer = AsyncLogWriter::open("/var/lib/myapp/logs", None, &amp;WriterOptions::default())?;
-let log = writer.handle();
-let api = Arc::new(Definition::service("api"));
-let accepted = log.log_v2(&amp;rec, Some(&amp;api)); <span class="c">// false: dropped and counted</span>
+let log = writer.logger(Resource::service("api").attr("host.name", "node-1"));
+let accepted = log.error("upstream timeout", &amp;[Attr::str("http.route", "/v1"), Attr::int("latency_ms", 120)]);
+<span class="c">// false: dropped and counted; typed events: log.event(&amp;e) with e: impl LogEvent</span>
 drop(writer); <span class="c">// appends everything queued, then releases ownership</span></code></pre>
             </div>
             <div class="code-card" role="tabpanel" id="panel-go" aria-labelledby="tab-go" hidden>
               <div class="code-card-head"><span>go get github.com/dravengarden/clio/go</span><button class="copy-button" type="button" data-copy="#code-go">Copy</button></div>
-              <pre id="code-go"><code>c, err := clio.StartIngest(clio.IngestOptions{Stream: "/var/lib/myapp/logs"})
-if err != nil { return err }
-defer c.Close(context.Background())
-api := clio.ServiceDefinition("api", map[string]any{"host.name": "node-1"})
-c.Log(api, clio.NewRecord(clio.SeverityError, "upstream timeout", map[string]any{"http.route": "/v1"}))</code></pre>
+              <pre id="code-go"><code>sink, err := clio.Open(clio.SinkOptions{Stream: "/var/lib/myapp/logs"})
+if err != nil {
+	return err
+}
+defer sink.Close(context.Background())
+log := sink.Logger(clio.Resource{Service: "api", Attributes: []clio.Attr{clio.String("host.name", "node-1")}})
+log.Error("upstream timeout", clio.String("http.route", "/v1"), clio.Int("latency_ms", 120))
+log.Event(UpstreamTimeout{Route: "/v1", LatencyMs: 900}) <span class="c">// implements clio.LogEvent</span></code></pre>
             </div>
             <div class="code-card" role="tabpanel" id="panel-ts" aria-labelledby="tab-ts" hidden>
               <div class="code-card-head"><span>npm install @dravengarden/clio-core</span><button class="copy-button" type="button" data-copy="#code-ts">Copy</button></div>
-              <pre id="code-ts"><code>import { newRecord, serviceDefinition } from "@dravengarden/clio-core";
-import { IngestClient } from "@dravengarden/clio-core/node";
+              <pre id="code-ts"><code>import { defineEvent } from "@dravengarden/clio-core";
+import { Sink } from "@dravengarden/clio-core/node";
 
-const client = new IngestClient({ stream: "/var/lib/myapp/logs" });
-client.log(serviceDefinition("api"), newRecord("error", "upstream timeout", { "http.route": "/v1" }));
-await client.close();</code></pre>
+const UpstreamTimeout = defineEvent&lt;{ "http.route": string; latency_ms: number }&gt;("http.upstream_timeout", "error");
+const sink = new Sink({ stream: "/var/lib/myapp/logs" });
+const log = sink.logger({ service: "api", attributes: { "host.name": "node-1" } });
+log.error("upstream timeout", { "http.route": "/v1", latency_ms: 120 });
+log.event(UpstreamTimeout, { "http.route": "/v1", latency_ms: 900 });
+await sink.close();</code></pre>
             </div>
             <div class="code-card" role="tabpanel" id="panel-py" aria-labelledby="tab-py" hidden>
               <div class="code-card-head"><span>pip install clio-sdk</span><button class="copy-button" type="button" data-copy="#code-py">Copy</button></div>
-              <pre id="code-py"><code>from clio_sdk import IngestClient, new_record, service_definition
+              <pre id="code-py"><code>from clio_sdk import Resource, Sink
 
-with IngestClient(stream="/var/lib/myapp/logs") as client:
-    client.log(service_definition("api"), new_record("error", "upstream timeout", {"http.route": "/v1"}))</code></pre>
+with Sink("/var/lib/myapp/logs") as sink:
+    log = sink.logger(Resource("api", {"host.name": "node-1"}))
+    log.error("upstream timeout", {"http.route": "/v1", "latency_ms": 120})
+    log.event(UpstreamTimeout(route="/v1", latency_ms=900))  <span class="c"># a LogEvent dataclass</span></code></pre>
             </div>
           </div>
         </div>
@@ -135,7 +143,6 @@ with IngestClient(stream="/var/lib/myapp/logs") as client:
             <div class="code-card dark">
               <div class="code-card-head"><span>clio query --sources sources.json --level error --from 30m --json</span></div>
               <pre><code>{
-  <span class="k">"clio_output"</span>: 2,
   <span class="k">"coverage"</span>: <span class="s">"complete"</span>,
   <span class="k">"reasons"</span>: [<span class="s">"source `victoria` failed: connection refused"</span>],
   <span class="k">"truncated"</span>: false,
@@ -209,7 +216,7 @@ with IngestClient(stream="/var/lib/myapp/logs") as client:
             <table class="matrix">
               <thead><tr><th scope="col">Capability</th><th scope="col">Rust</th><th scope="col">Go</th><th scope="col">TypeScript</th><th scope="col">Python</th><th scope="col">CLI</th></tr></thead>
               <tbody>
-                <tr><th scope="row"><code>record</code> logs</th><td>embedded owner</td><td>ingest client</td><td>ingest client (Node)</td><td>ingest client</td><td><code>ingest</code></td></tr>
+                <tr><th scope="row"><code>record</code> logs</th><td>embedded <code>Logger</code></td><td><code>Sink</code> + <code>Logger</code></td><td><code>Sink</code> + <code>Logger</code> (Node)</td><td><code>Sink</code> + <code>Logger</code></td><td><code>ingest</code></td></tr>
                 <tr><th scope="row">Query &amp; filters</th><td><code>clio-sources</code></td><td>via CLI</td><td>via CLI</td><td>via CLI</td><td>✓</td></tr>
                 <tr><th scope="row">Metric intervals</th><td><code>clio-fs</code></td><td>—</td><td>—</td><td>—</td><td><code>agg --emit-metrics</code>, <code>metrics</code></td></tr>
                 <tr><th scope="row">OTLP/JSON logs import</th><td><code>clio-otlp</code></td><td>—</td><td>—</td><td>—</td><td>✓</td></tr>

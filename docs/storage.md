@@ -1,8 +1,8 @@
 # Storage format
 
 This document describes the on-disk layout of a Clio stream directory as
-written by Clio 0.2 (`clio-fs`), and how the read-only v1 layout of Clio 0.1
-is handled. The design rationale is in
+written by Clio 0.2 (`clio-fs`), and how the read-only legacy layout of Clio
+0.1 is handled. The design rationale is in
 [design/storage.md](design/storage.md).
 
 Everything is plain NDJSON or zstd-compressed NDJSON, readable without Clio:
@@ -135,7 +135,7 @@ directory, never inside a log stream:
 deleted by the emitter. The interval schema is described in
 [otel-mapping.md](otel-mapping.md#metric-data-points).
 
-## v1 compatibility
+## Legacy (0.1) compatibility
 
 Clio 0.1 wrote a different layout:
 
@@ -147,18 +147,18 @@ Clio 0.1 wrote a different layout:
   seg-<min_ts>-<max_ts>-<seq>.meta.json     # sidecar metadata
 ```
 
-with v1 record lines such as
+with legacy rows such as
 `{"ts_ms":1796028773002,"level":"error","service":"api","code":"E_TIMEOUT","msg":"upstream timeout","fields":{...}}`.
 
-- **Read-only.** `clio query`, `agg`, `tail`, and `stats` read v1 files,
-  including `active.jsonl` up to its last newline. Payload names are derived
+- **Read-only.** `clio query`, `agg`, `tail`, and `stats` read legacy
+  files, including `active.jsonl` up to its last newline. Payload names are derived
   from the sidecar file name; the sidecar's `file` field is not trusted.
-- **Never written.** Opening a v1 directory as owner (an embedded writer,
+- **Never written.** Opening a legacy directory as owner (an embedded writer,
   `clio ingest`, `clio emit --dir`) or running `clio maintain` on it fails
-  with "legacy v1 directory: v2 only reads it; stop the v1 writer and write to
-  a new directory".
+  with "legacy (0.1) directory: this version only reads it; stop the 0.1
+  writer and write to a new directory".
 - **No migration.** Keep the old directory as a read-only source until its
-  data expires. See [runbook.md](runbook.md#cut-over-from-a-v1-directory).
+  data expires. See [runbook.md](runbook.md#cut-over-from-a-legacy-directory).
 
-v1 rows are shown as v2 records; see
-[otel-mapping.md](otel-mapping.md#legacy-v1-rows).
+Legacy rows are shown like `record` lines; see
+[otel-mapping.md](otel-mapping.md#legacy-rows).

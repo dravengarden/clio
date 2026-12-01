@@ -1,6 +1,7 @@
 // Package clio provides zero-dependency Go contracts, validation, secret redaction,
-// storm-protection budgets, extensible observability interfaces, and HTTP/Unix-socket
-// event transports.
+// storm-protection budgets, extensible observability interfaces, HTTP/Unix-socket
+// event transports, and the typed logging API: Open a Sink, get a Logger for a
+// Resource, and log messages with typed Attrs or typed LogEvents.
 package clio
 
 import (

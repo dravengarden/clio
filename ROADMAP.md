@@ -20,14 +20,15 @@ application impact, and no complexity for rare losses.
 - Single-owner plain-file store with crash consistency at file granularity,
   background compression, and retention by age and bytes.
 - `record` (OTel `LogRecord`) with per-file resource/scope definitions;
-  read-only compatibility with v1 directories.
+  read-only compatibility with legacy (0.1) directories.
 - `clio query` over stores, NDJSON/OTLP files, journald, VictoriaLogs, and
   commands with fallback and fan-out, `--filter` expressions, explicit
   coverage, and exit codes `0`/`3`/`1`.
 - `clio agg` grouping with p50/p95/p99, and idempotent metric intervals via
   `--emit-metrics` read back by `clio metrics`.
-- OTLP/JSON logs ingest; best-effort ingest clients for Go, Node, and Python;
-  embedded writer for Rust.
+- OTLP/JSON logs ingest; one explicit typed `Logger` API (typed attributes
+  and events) in every SDK: an embedded writer for Rust and a best-effort
+  `Sink` for Go, Node, and Python.
 - `event` / `verdict` / `evidence-ref` contracts, redaction, storm
   budgets, and HTTP, Unix-socket, and Service Binding transports.
 - CLI packages for Linux x86_64/aarch64 and macOS Apple silicon.
@@ -80,8 +81,8 @@ application impact, and no complexity for rare losses.
 - **At-least-once ingest.** The ingest pipe is best effort by design; retries
   and acknowledgements beyond the batch reply are not planned for now.
 - **Multiple writers per stream.**
-- **Migration of v1 stores.** v1 directories remain read-only until their
-  data expires.
+- **Migration of legacy stores.** Legacy (0.1) directories remain read-only
+  until their data expires.
 - **Windows** builds, and Intel macOS CLI builds.
 
 ## Non-goals

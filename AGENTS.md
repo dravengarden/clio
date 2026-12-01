@@ -17,16 +17,45 @@ Operating rules for coding agents and humans working in this repository.
 
   | Directory | Contents |
   | --- | --- |
-  | `rust/crates/clio-core` | Contracts, `record`, filter language, histograms, query result and coverage (WASM-compatible) |
-  | `rust/crates/clio-fs` | Store: owner lock, writer, compression, retention, query/agg scans, metric intervals |
+  | `rust/crates/clio-core` | Contracts, `record`, typed attributes and events, filter language, histograms, query result and coverage (WASM-compatible) |
+  | `rust/crates/clio-fs` | Store: owner lock, writer and `Logger`, compression, retention, query/agg scans, metric intervals |
   | `rust/crates/clio-otlp` | OTLP/JSON logs decoder |
   | `rust/crates/clio-sources` | `log_fs`, `ndjson_file`, journald, VictoriaLogs, command sources; fallback and fan-out |
   | `rust/crates/clio-transport` | HTTP and Unix-socket `event` transports |
   | `rust/crates/clio-cli` | The `clio` binary |
-  | `go/clio` | Go SDK and ingest client |
-  | `ts/src` | `@dravengarden/clio-core` (`index.ts`) and the Node ingest client (`node.ts`) |
-  | `python/src/clio_sdk` | Python SDK and ingest client |
+  | `go/clio` | Go SDK: contracts, `Sink`, `Logger`, typed attributes and events |
+  | `ts/src` | `@dravengarden/clio-core` (`index.ts`) and the Node `Sink`/`Logger` (`node.ts`) |
+  | `python/src/clio_sdk` | Python SDK: contracts, `Sink`, `Logger`, typed attributes and events |
   | `contracts/` | JSON Schemas and fixtures shared by every SDK |
+
+## First principle: AI-first API
+
+Code that uses Clio, and Clio itself, is meant to be written by AI, not by
+humans. Ergonomics for humans matter less than AI correctness and AI
+efficiency. When you add or change an API:
+
+- Offer one obvious, explicit, typed way to do a thing in every language.
+  Do not add aliases, convenience overloads, or a second style "for
+  readability".
+- No globals: no process-wide default logger, sink, or registry. State is
+  passed explicitly (a writer or sink, then a `Logger` for a `Resource`).
+- Make mistakes fail at compile time or in the type checker: closed attribute
+  value types, typed events declared once as a type, no `any`/`interface{}`/
+  `object` payloads. What cannot be checked statically is rejected at run
+  time and counted, never stored silently.
+- Keep the same names and shape across Rust, Go, TypeScript, and Python
+  (`Logger`, `Resource`, `LogEvent`, `trace`..`fatal`, `log`, `event`,
+  `scope`), adjusted only to each language's casing.
+
+## Naming
+
+Clio is pre-1.0: names carry no version suffixes. The stored format is
+`record` (Rust `LogRecord`), query rows are `Row`, contracts are
+`contracts/<name>.json`, and design docs are `docs/design/<topic>.md`. The
+0.1 on-disk layout and rows are **legacy** ("legacy (0.1) directory",
+"legacy rows"); the current layout is just "the store layout". Never
+introduce `v1`/`v2` names, types, files, or fields. Data fields that carry a
+version (the `"version": 1` of event and verdict JSON) stay as they are.
 
 ## Design principle
 
@@ -56,7 +85,8 @@ Logs need very-high-probability reliability, not absolute reliability.
   SDK, the docs, and `skills/clio/` together.
 - **Small dependency surface.** SDKs use only their standard library;
   `clio-fs` adds only `zstd`.
-- **v1 is read-only.** Never write to or maintain a v1 directory.
+- **Legacy is read-only.** Never write to or maintain a legacy (0.1)
+  directory.
 
 ## No private information
 

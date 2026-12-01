@@ -19,7 +19,7 @@ precedence:
 | Default | — | journald (with `--service` as the unit) |
 
 `clio agg`, `clio tail`, and `clio stats` read one stream directory
-(`--dir`, v1 or v2 layout). `clio metrics` reads a metrics directory written
+(`--dir`, store or legacy (0.1) layout). `clio metrics` reads a metrics directory written
 by `clio agg --emit-metrics`.
 
 ## Time bounds
@@ -39,7 +39,7 @@ Bounds compare against each record's effective time
 | --- | --- | --- |
 | `--level L` | query, agg | Minimum level: `trace`, `debug`, `info`, `warning`/`warn`, `error`/`err`, `critical`/`crit`/`fatal` |
 | `--service S` | query, agg | Service equals `S`; a `.service` suffix is ignored on either side (`api` matches `api.service`) |
-| `--code C` | query | `code` equals `C` (v1 code, `legacy.code`, or `event_name`) |
+| `--code C` | query | `code` equals `C` (legacy row `code`, `legacy.code`, or `event_name`) |
 | `--contains T` | query | Case-insensitive (ASCII) substring of the message, code, or any string field |
 | `--where k=v` | query (repeatable) | Field `k` equals `v` (non-string values compare by their JSON text) |
 | `--filter EXPR` | query, agg | Boolean expression, see below |
@@ -138,7 +138,7 @@ reason on stderr.
 
 `clio query --file` reads, line by line:
 
-- Clio lines: v1 records, `record`, and definition lines (so a store's
+- Clio lines: legacy rows, `record`, and definition lines (so a store's
   `active-*.jsonl` or `seg-*.jsonl.zst` can be read directly);
 - OTLP/JSON `ExportLogsServiceRequest` lines (Collector file exporter);
 - any other JSON object, whose core fields are found by `--map` or by
@@ -180,7 +180,7 @@ A sources file selects and orders sources:
 
 | Kind | Required | Coverage it can report |
 | --- | --- | --- |
-| `log_fs` | `path` (v1 or v2 stream) | `complete` or `partial` |
+| `log_fs` | `path` (store or legacy stream) | `complete` or `partial` |
 | `ndjson_file` | `path`; optional `map` | `complete` or `partial` |
 | `victoria_logs` | `endpoint` | `unverified`, or `partial` when its row cap was hit |
 | `journald` | optional `unit` (else `--service`) | `unverified`, or `partial` when its row cap was hit |
@@ -188,7 +188,8 @@ A sources file selects and orders sources:
 
 Sources run in ascending `priority`. Unknown fields are rejected; validate a
 file with `clio validate --kind sources --file sources.json`. A `command`
-source must print v1 record lines (`ts_ms`, `level`, `service`, `msg`, ...).
+source must print legacy rows (`ts_ms`, `level`, `service`, `msg`, ...;
+`contracts/legacy-row.json`).
 
 `--mode fallback` (default) and `--mode fanout` are described in
 [architecture.md](architecture.md#source-chain). Fan-out does not
@@ -198,9 +199,7 @@ deduplicate rows returned by more than one source.
 
 ```json
 {
-  "clio_output": 2,
   "coverage": "complete",
-  "reasons": [],
   "truncated": false,
   "bytes": 251,
   "sources_tried": [

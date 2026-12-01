@@ -1,9 +1,9 @@
 # clio-core
 
 Zero-I/O, WASM-ready core of [Clio](https://github.com/dravengarden/clio):
-versioned contract types and validators (`record`, `metric`,
-`span summary`, `event`, `verdict`, `evidence-ref`), the value
-codec, redaction and `sanitize_event`, the `EpisodeBudget` storm guard, query
+contract types and validators (`record`, `metric`, `span summary`,
+`event`, `verdict`, `evidence-ref`), the typed logging vocabulary (`Attr`,
+`AttrValue`, `Resource`, `LogEvent`), the value codec, redaction and `sanitize_event`, the `EpisodeBudget` storm guard, query
 filters, and the extension traits implemented by the other Clio crates.
 
 ```toml

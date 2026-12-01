@@ -266,8 +266,7 @@ impl Logger {
         if !self.handle.admit() {
             return false;
         }
-        let body = event.body();
-        self.emit(E::SEVERITY, body.as_deref(), &event.attrs(), Some(E::NAME))
+        self.emit(E::SEVERITY, None, &event.attrs(), Some(E::NAME))
     }
 
     /// A logger for the same resource with an instrumentation scope (for

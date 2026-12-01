@@ -31,7 +31,7 @@ remain a last resort, but they report no coverage.
 
 Pick exactly one, most specific first:
 
-1. `--dir DIR` — one Clio stream directory (v1 or v2 layout).
+1. `--dir DIR` — one Clio stream directory (store or legacy 0.1 layout).
 2. `--file FILE` (repeatable) — NDJSON, `.zst`, or OTel Collector file
    exporter output; add `--map time=...,level=...,msg=...,service=...` for
    foreign JSON.
@@ -91,8 +91,11 @@ Rules:
 - Never report "no errors found" from an exit `3` or `1` result without the
   coverage caveat. An empty `complete` result is the only evidence of
   absence.
-- In fallback mode, failures listed in `reasons` before a `complete` answer
-  do not weaken it; say which source answered (`sources_tried[].status == "ok"`).
+- In fallback mode the answer comes from the first source, in priority
+  order, that returned records: the first `sources_tried` entry with
+  `status == "ok"` and `records > 0`. Name it. Failures listed in `reasons`
+  before it do not weaken its coverage. When every source was empty, there is
+  no answering source and coverage is the weakest of the sources asked.
 - If `truncated` is true, narrow the window or filter instead of raising
   `--limit` blindly.
 - If `partial` cites retention, move `--from` inside the retention window
@@ -147,7 +150,7 @@ coverage.
   nothing.
 - Never delete store files to "fix" a query; damaged segments are already
   skipped and reported.
-- Never write to a v1 directory; Clio refuses it.
+- Never write to a legacy (0.1) directory; Clio refuses it.
 - Log records can contain personal data and secrets. Quote only the records
   needed to answer, and do not upload them anywhere.
 

@@ -54,7 +54,7 @@ clio query --sources ./sources.json --mode fallback --level error --from 30m --j
 ## Library
 
 The TypeScript SDK (contracts, redaction, event transports, and the Node
-ingest client that drives this CLI) is a separate package:
+`Sink` / `Logger` that drives this CLI) is a separate package:
 [`@dravengarden/clio-core`](https://www.npmjs.com/package/@dravengarden/clio-core).
 
 ## Links

@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-// SinkOptions configures an Sink.
+// SinkOptions configures a Sink.
 type SinkOptions struct {
 	// Stream is the directory `clio ingest` owns (required).
 	Stream string
@@ -48,7 +48,7 @@ type queued struct {
 }
 
 // Sink sends records to a `clio ingest` child process (storage §9).
-// Log never blocks and never performs I/O; a background goroutine writes
+// Logger calls never block or perform I/O; a background goroutine writes
 // batches and reads replies. Delivery is best effort: records are dropped
 // and counted when the queue is full or the child is unavailable.
 type Sink struct {

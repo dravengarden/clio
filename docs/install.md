@@ -98,7 +98,7 @@ library). The crate installs a single executable, `clio`.
 cargo add clio-core clio-fs          # plus clio-otlp, clio-sources, clio-transport as needed
 
 # TypeScript / JavaScript (Cloudflare Workers, Node 22+, Bun)
-npm install @dravengarden/clio-core  # entry "." everywhere, "./node" for the ingest client
+npm install @dravengarden/clio-core  # entry "." everywhere, "./node" for the Sink
 
 # Python 3.10+
 python -m pip install clio-sdk
@@ -110,9 +110,9 @@ go get github.com/dravengarden/clio/go@v0.2.0   # import "github.com/dravengarde
 The Go module lives in the `go/` subdirectory, so its versions are tagged
 `go/vX.Y.Z` on the same commit as the repository tag `vX.Y.Z`.
 
-The Go, Python, and Node ingest clients drive a local `clio` executable;
-install the CLI through any channel above and keep its version equal to the
-SDK version (the clients check it before starting).
+The Go, Python, and Node sinks drive a local `clio ingest` process; install
+the CLI through any channel above and keep its version equal to the SDK
+version (a sink refuses to open when the CLI is older than 0.2.0).
 
 ## Upgrade and uninstall
 

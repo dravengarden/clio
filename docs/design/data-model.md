@@ -1,7 +1,7 @@
-# Clio v2 data model
+# Clio data model
 
 Status: **Draft, revision 7** (aligned with the file-based storage,
-revision 10). Part of the [v2 design](overview.md).
+revision 10). Part of the [design](overview.md).
 
 ## 1. Upstream baseline
 
@@ -44,6 +44,17 @@ A kvlist that itself contains the key `@t` is written as
 `serde_json`, Go `UseNumber`, Python `int`); the TS SDK parses large
 integers as `bigint` and writes them without going through `number`.
 
+The logging APIs accept only these value types, so a log call cannot carry
+an arbitrary object: Rust `clio_core::AttrValue` (`Str`, `Int`, `Float`,
+`Bool`, `Bytes`, `Array`), Go `clio.AttrValue` built with `StringValue`,
+`IntValue`, `FloatValue`, `BoolValue`, `BytesValue`, `ArrayValue`,
+TypeScript `AttrValue` (`string | number | bigint | boolean | Uint8Array` or
+an array of these; integral numbers are written as integers), and Python
+`str`, `int`, `float`, `bool`, `bytes`, or lists and tuples of these. A `Resource`
+becomes a definition (§5) with `service.name` plus its attributes and an
+optional scope name; a typed event (`LogEvent`, or `defineEvent` in
+TypeScript) sets `event_name`, the severity, and the attributes.
+
 ## 4. `record`
 
 ```json
@@ -82,7 +93,7 @@ dictionary with query-local keys.
 
 ## 6. Metrics
 
-v2.0 stores metrics that Clio computes: delta `sum`, `gauge`, and delta
+0.2.0 stores metrics that Clio computes: delta `sum`, `gauge`, and delta
 `exp_histogram`, following the OTel data-point fields. OTLP metric import is
 deferred.
 
@@ -113,7 +124,7 @@ delta semantics; points carry `start_time_unix_nano = k·I` and
   interval's (for example because retention removed some input) keeps the
   stored points and marks the interval `stale` with the reason; only an equal
   or better scan replaces it.
-- Inputs are v2 log streams, scanned completely for the interval.
+- Inputs are log streams, scanned completely for the interval.
 - SDK meters (best effort) aggregate in memory and write each closed interval
   the same way (Rust directly, Go/Python/Node as an ingest
   `metric_interval` batch of ≤ 9 000 points); the emitter id includes the
@@ -142,7 +153,7 @@ delta semantics; points carry `start_time_unix_nano = k·I` and
   requested rank (relative error ≤ `(base−1)/(base+1)`,
   `base = 2^(2^−scale)`), clamped to `[min, max]`.
 
-## 7. Traces in v2.0
+## 7. Traces in 0.2.0
 
 - Logs keep `trace_id`/`span_id` always; evidence references may carry a
   trace hint `{"kind":"trace","query":"<trace id>"}`.
@@ -165,10 +176,11 @@ fields → attributes under `clio.event.*`. Every transport checks the
 then `attrs`, `labels`, evidence hint `query`/`locator` values, `actions` —
 and returns `payload_too_large` if the required fields alone exceed it.
 
-## 9. Legacy v1 rows
+## 9. Legacy rows
 
-Rows read from v1 directories are shown as v2 records: `ts_ms` → time,
+Legacy rows (Clio 0.1, `contracts/legacy-row.json`) read from legacy
+directories are shown like `record` lines: `ts_ms` → time,
 `level` → severity, `service` → `service.name`, `msg` → body, `fields` →
 attributes, and `id`, `code`, `trace_id` → `legacy.id`, `legacy.code`,
 `legacy.trace_id` (a valid hex `trace_id` is also set as `trace_id`). Legacy
-filters (`--where`, `--code`, `--service`) behave as in v1.
+filters (`--where`, `--code`, `--service`) behave as in 0.1.

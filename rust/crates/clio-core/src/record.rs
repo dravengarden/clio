@@ -3,7 +3,7 @@
 //! Records reference their resource and scope by a small id (`res`) declared by a
 //! definition line earlier in the same file (`{"clio_def":"res","id":1,...}`), so
 //! `service.name` and friends are not repeated on every line. Query code works on
-//! the v1 [`Row`] shape; [`LogRecord::to_row`] maps a v2 record into it.
+//! the [`Row`] shape; [`LogRecord::to_row`] maps a `record` line into it.
 
 use crate::{Row, Severity};
 use serde::{Deserialize, Serialize};
@@ -47,9 +47,9 @@ fn is_zero(v: &u32) -> bool {
     *v == 0
 }
 
-/// Attribute holding a v1 record id after conversion to `record`.
+/// Attribute holding a legacy row id after conversion to `record`.
 pub const LEGACY_ID_KEY: &str = "legacy.id";
-/// Attribute holding a v1 record code after conversion to `record`.
+/// Attribute holding a legacy row code after conversion to `record`.
 pub const LEGACY_CODE_KEY: &str = "legacy.code";
 
 /// Resource and instrumentation scope shared by many records.
@@ -111,8 +111,8 @@ pub enum Line {
     Record(LogRecord),
 }
 
-/// Classify a line: a definition (`clio_def` + `id`), a v1 record
-/// (`ts_ms`/`level`/`service`/`msg`), or a v2 record (`received_unix_nano`).
+/// Classify a line: a definition (`clio_def` + `id`), a legacy row
+/// (`ts_ms`/`level`/`service`/`msg`), or a `record` line (`received_unix_nano`).
 #[must_use]
 pub fn classify(line: &str) -> Option<Line> {
     if line.contains("\"clio_def\"")
@@ -127,9 +127,9 @@ pub fn classify(line: &str) -> Option<Line> {
         let def: Definition = serde_json::from_value(Value::Object(v)).ok()?;
         return Some(Line::Definition(id, def));
     }
-    // A v2 record has a top-level `received_unix_nano`; a v1 row that merely
-    // mentions the name (for example in `fields`) fails v2 parsing and is read
-    // as v1.
+    // A `record` line has a top-level `received_unix_nano`; a legacy row that
+    // merely mentions the name (for example in `fields`) fails `record` parsing
+    // and is read as a legacy row.
     if line.contains("\"received_unix_nano\"")
         && let Ok(rec) = serde_json::from_str::<LogRecord>(line)
     {
@@ -174,7 +174,7 @@ impl LogRecord {
             .unwrap_or(self.received_unix_nano)
     }
 
-    /// Project into the v1 shape used by query and aggregation.
+    /// Project into the [`Row`] shape used by query and aggregation.
     #[must_use]
     pub fn to_row(&self, def: Option<&Definition>) -> Row {
         let level = self
@@ -197,7 +197,7 @@ impl LogRecord {
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        // Fields that came from the v1 shape go back to their v1 slots.
+        // Fields that came from a legacy row go back to their row slots.
         let id = match fields.remove(LEGACY_ID_KEY) {
             Some(Value::String(s)) => Some(s),
             Some(other) => {
@@ -259,7 +259,7 @@ impl LogRecord {
         }
     }
 
-    /// Build a v2 record from a v1 record (used by v2 writers that take the v1 API).
+    /// Build a `record` from a legacy row (used by `write_legacy_row`).
     #[must_use]
     pub fn from_row(rec: &Row, received_unix_nano: u64) -> Self {
         let mut attributes: Map<String, Value> = rec
@@ -285,16 +285,16 @@ impl LogRecord {
     }
 }
 
-/// A v1 record serialized as `record` without copying it: the same JSON
+/// A legacy row serialized as `record` without copying it: the same JSON
 /// as `LogRecord::from_row(rec, received_unix_nano)`.
 pub struct LegacyRowView<'a> {
     pub record: &'a Row,
     pub received_unix_nano: u64,
 }
 
-struct V1Attributes<'a>(&'a Row);
+struct LegacyAttributes<'a>(&'a Row);
 
-impl Serialize for V1Attributes<'_> {
+impl Serialize for LegacyAttributes<'_> {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
         let rec = self.0;
@@ -326,7 +326,7 @@ impl Serialize for LegacyRowView<'_> {
         map.serialize_entry("severity_number", &severity_number(rec.level))?;
         map.serialize_entry("body", &rec.msg)?;
         if !rec.fields.is_empty() || rec.code.is_some() || rec.id.is_some() {
-            map.serialize_entry("attributes", &V1Attributes(rec))?;
+            map.serialize_entry("attributes", &LegacyAttributes(rec))?;
         }
         if let Some(trace) = &rec.trace_id {
             map.serialize_entry("trace_id", trace)?;
@@ -339,7 +339,7 @@ impl Serialize for LegacyRowView<'_> {
 pub const MAX_FILE_DEFS: usize = 4096;
 
 /// Per-file decoder: remembers definitions and turns every record line into
-/// the v1 query shape.
+/// the [`Row`] query shape.
 #[derive(Debug, Default)]
 pub struct LineDecoder {
     defs: BTreeMap<u32, Definition>,
@@ -385,7 +385,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decodes_definitions_and_v2_records_into_query_records() {
+    fn decodes_definitions_and_records_into_query_rows() {
         let def = Definition::service("api");
         let def_line = def.to_line(1);
         assert!(def_line.starts_with("{\"clio_def\":\"res\",\"id\":1,"));
@@ -411,10 +411,10 @@ mod tests {
     }
 
     #[test]
-    fn v1_round_trip_keeps_fields_and_code() {
+    fn legacy_row_round_trip_keeps_fields_and_code() {
         let mut fields = BTreeMap::new();
         fields.insert("k".into(), Value::from(1));
-        let v1 = Row {
+        let legacy = Row {
             ts_ms: 5,
             id: Some("x".into()),
             level: Severity::Warning,
@@ -424,8 +424,8 @@ mod tests {
             msg: "m".into(),
             fields,
         };
-        let v2 = LogRecord::from_row(&v1, 9);
-        let back = v2.to_row(Some(&Definition::service("svc")));
+        let record = LogRecord::from_row(&legacy, 9);
+        let back = record.to_row(Some(&Definition::service("svc")));
         assert_eq!(back.ts_ms, 5);
         assert_eq!(back.level, Severity::Warning);
         assert_eq!(back.code.as_deref(), Some("E"));
@@ -438,9 +438,9 @@ mod classify_tests {
     use super::*;
 
     #[test]
-    fn v1_rows_mentioning_v2_names_stay_v1_and_unknown_defs_are_ignored() {
-        let v1 = r#"{"ts_ms":1,"level":"info","service":"a","msg":"m","fields":{"received_unix_nano":5}}"#;
-        assert!(matches!(classify(v1), Some(Line::Legacy(_))));
+    fn legacy_rows_mentioning_record_names_stay_legacy_and_unknown_defs_are_ignored() {
+        let legacy = r#"{"ts_ms":1,"level":"info","service":"a","msg":"m","fields":{"received_unix_nano":5}}"#;
+        assert!(matches!(classify(legacy), Some(Line::Legacy(_))));
         assert!(classify(r#"{"clio_def":"scope","id":1}"#).is_none());
         let rec = Row {
             ts_ms: 1,
@@ -464,7 +464,7 @@ mod view_tests {
     use super::*;
 
     #[test]
-    fn v1_view_serializes_like_from_record() {
+    fn legacy_view_serializes_like_from_row() {
         let mut fields = BTreeMap::new();
         fields.insert("legacy.code".to_owned(), Value::from("shadowed"));
         fields.insert("k".to_owned(), Value::from(1));

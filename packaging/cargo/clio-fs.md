@@ -1,13 +1,27 @@
 # clio-fs
 
-The [Clio](https://github.com/dravengarden/clio) segmented local log store:
-append-only hot NDJSON segments, zstd-compressed cold segments with metadata
-sidecars, O(1) rotation and age/byte pruning, and single-pass streaming
-aggregation. Its only non-Clio runtime dependency is `zstd`.
+The [Clio](https://github.com/dravengarden/clio) local log store: one owner
+per stream directory, append-only NDJSON active files, immutable
+zstd-compressed segments with indexes, rotation, background compression,
+retention by age and bytes, streaming aggregation, and the non-blocking
+`AsyncLogWriter` with its typed `Logger`. Its only non-Clio runtime
+dependency is `zstd`.
 
 ```toml
 [dependencies]
+clio-core = "0.2"
 clio-fs = "0.2"
+```
+
+```rust
+use clio_core::{Attr, Resource};
+use clio_fs::{AsyncLogWriter, WriterOptions};
+
+let writer = AsyncLogWriter::open("/var/lib/myapp/logs", None, &WriterOptions::default())?;
+let log = writer.logger(Resource::service("api").attr("host.name", "node-1"));
+let accepted = log.error("upstream timeout", &[Attr::str("http.route", "/v1"), Attr::int("latency_ms", 120)]);
+// `false`: the record was dropped and counted in `log.stats()`.
+drop(writer); // appends everything queued, then releases ownership
 ```
 
 Building requires a C compiler for the bundled zstd library.
