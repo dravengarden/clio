@@ -46,7 +46,7 @@ operations, and design records.
 - [`runbook.md`](runbook.md) — Inspecting and maintaining streams, retention changes, disk full, owner busy, damaged segments, legacy cutover, metric intervals, ingest, non-zero exits
 - [`install.md`](install.md) — Installing and upgrading the CLI and SDK packages
 - [`releasing.md`](releasing.md) — Release process and artifact verification
-- [`cloudflare-guide.md`](cloudflare-guide.md) — Low-cost edge pattern with Workers and D1
+- [`integration.md`](integration.md) — Integrating applications via official OTel SDKs and OpenAPI 3.1 webhooks
 
 ### Design records
 
@@ -54,7 +54,8 @@ Design documents explain why Clio works the way it does. Where they differ
 from the documents above, the product contract and reference documents
 describe the shipped 0.2.0 behaviour.
 
-- [`design/overview.md`](design/overview.md) — Principle, goals, and phases of the OTel-native design
+- [`design/otel-blackbox.md`](design/otel-blackbox.md) — Local OTel blackbox redesign, `RemoteSink`, and OpenAPI 3.1 contract
+- [`design/overview.md`](design/overview.md) — Historical 0.2 design overview
 - [`design/storage.md`](design/storage.md) — Plain-file storage modelled on journald and VictoriaMetrics, single owner, ingest pipe, legacy compatibility
 - [`design/data-model.md`](design/data-model.md) — OTel-native records, values, definitions, idempotent metrics, traces, event projection, legacy row mapping
 - [`design/query.md`](design/query.md) — Filters, performance, aggregation, outcomes, OTLP logs ingest, benchmark gates
@@ -62,9 +63,10 @@ describe the shipped 0.2.0 behaviour.
 
 ### Package READMEs, SDK, and skill
 
-- [`../python/README.md`](../python/README.md) — Python `clio-sdk` package
+- [`../spec/openapi.yaml`](../spec/openapi.yaml) — OpenAPI 3.1 contract (`/healthz`, `/stats`, `clioAlert` webhook)
+- [`../examples/clio.toml`](../examples/clio.toml) and [`../examples/`](../examples/rust/README.md) — Reference config and official OTel SDK recipes
 - [`../packaging/npm/clio/README.md`](../packaging/npm/clio/README.md) — npm `@dravengarden/clio` CLI launcher
 - [`../packaging/pypi/clio-logs/README.md`](../packaging/pypi/clio-logs/README.md) — PyPI `clio-logs` wheels
-- [`../packaging/cargo/clio-cli.md`](../packaging/cargo/clio-cli.md), [`clio-core.md`](../packaging/cargo/clio-core.md), [`clio-fs.md`](../packaging/cargo/clio-fs.md), [`clio-otlp.md`](../packaging/cargo/clio-otlp.md), [`clio-sources.md`](../packaging/cargo/clio-sources.md), [`clio-transport.md`](../packaging/cargo/clio-transport.md) — crates.io READMEs
+- [`../packaging/cargo/clio-cli.md`](../packaging/cargo/clio-cli.md), [`clio-core.md`](../packaging/cargo/clio-core.md), [`clio-fs.md`](../packaging/cargo/clio-fs.md), [`clio-otlp.md`](../packaging/cargo/clio-otlp.md), [`clio-sources.md`](../packaging/cargo/clio-sources.md), [`clio-server.md`](../packaging/cargo/clio-server.md) — crates.io READMEs
 - [`../skills/clio/SKILL.md`](../skills/clio/SKILL.md) — Agent skill for querying, aggregating, and reading metrics with the `clio` CLI
 - [`../skills/clio/references/output.md`](../skills/clio/references/output.md) — JSON output shapes for the skill

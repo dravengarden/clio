@@ -3,79 +3,53 @@
 <h1 align="center">Clio</h1>
 
 <p align="center">
-  A low-cost, OpenTelemetry-native logs and metrics core: an embedded
-  plain-file store, zero-SPOF multi-source queries, and SDKs for Rust, Go,
-  TypeScript, and Python.
+  A single-binary, ultra-low-cost, 100% OpenTelemetry-compatible local
+  telemetry blackbox and zero-SPOF diagnostic CLI.
 </p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-132A62.svg" alt="MIT license"></a>
   <img src="https://img.shields.io/badge/engine-Rust-132A62.svg" alt="Rust engine">
-  <img src="https://img.shields.io/badge/data_model-OpenTelemetry-3476E8.svg" alt="OpenTelemetry data model">
-  <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS-20B779.svg" alt="Linux and macOS">
-  <a href="ROADMAP.md"><img src="https://img.shields.io/badge/status-0.2.0-E6B52A.svg" alt="Version 0.2.0 and roadmap"></a>
+  <img src="https://img.shields.io/badge/protocol-OTLP%2FHTTP-3476E8.svg" alt="OTLP/HTTP">
+  <img src="https://img.shields.io/badge/contract-OpenAPI%203.1-20B779.svg" alt="OpenAPI 3.1">
 </p>
 
-Clio keeps diagnostic logs on the machine that produced them, in plain NDJSON
-and zstd files you can read with `rg`, `jq`, and `zstdcat`. One `clio` binary
-queries those files, journald, VictoriaLogs, or any command that prints
-records, aggregates them into metrics, and ingests OpenTelemetry logs. Raw
-logs stay local; only small aggregates and alerts need to leave the host.
+Clio keeps raw logs, metrics, and optional traces on the machine that produced
+them, in plain NDJSON and zstd files you can read with `rg`, `jq`, and
+`zstdcat`. Applications use **official OpenTelemetry SDKs** with zero Clio
+lock-in; one static `clio` binary receives standard OTLP/HTTP (`clio serve`),
+queries local files, journald, VictoriaLogs, or commands without requiring a
+running daemon (`clio query`, `clio trace`, `clio agg`, `clio metrics`), and
+forwards only explicitly allowlisted metrics or signed critical alert webhooks
+(`spec/openapi.yaml`).
 
 Website: <https://dravengarden.github.io/clio/>
 
-> [!NOTE]
-> Clio is pre-1.0, so names carry no version suffixes. The `record` format,
-> the `clio query --json` output, and the exit codes below are the 0.2.0
-> contract; read the [changelog](CHANGELOG.md) before upgrading from 0.1.
+## Design Principles
 
-## Design principle
-
-Logs need **very-high-probability** reliability, not absolute reliability.
-Losing the last second of records on a crash, or a damaged file on bad
-hardware, is acceptable. Slowing the application, or adding machinery to
-prevent rare losses, is not.
-
-- **Minimal application impact.** A logging call validates, serializes, and
-  enqueues. It never blocks and never does I/O; a background thread appends
-  about once per second and calls `fsync` only when a file is rotated.
-- **Simple guarantees.** A finished segment is either fully present or absent;
-  a recomputed metric interval atomically replaces the old one. There is no
-  write-ahead log, no exactly-once delivery, and no repair tool.
-- **No single point of failure for diagnosis.** A query can fall back from one
-  source to another and always says which sources answered and how complete
-  the answer is.
-
-## AI-first API
-
-Code that uses Clio is expected to be written mostly by AI, so the API favours
-correctness and efficiency for an AI author over human convenience: one
-explicit, typed way to log in every language, no global logger, and mistakes
-(a wrong attribute type, a misspelled typed event) rejected by the compiler or
-type checker rather than at run time. A process opens a writer or sink, gets a
-`Logger` for a resource (service, resource attributes, optional scope), and
-logs a message with typed attributes or a typed event.
-
-## What is in 0.2.0
-
-| Area | What you get |
-| --- | --- |
-| Embedded store (`clio-fs`) | One owner per stream directory, append-only `active-<n>.jsonl`, immutable `seg-<n>.jsonl.zst` + index, rotation, background compression, retention by age and size |
-| Data model | `record`: a flattened OTel `LogRecord` with resource and scope written once per file |
-| Query | `clio query` over a store, NDJSON files, journald, VictoriaLogs, or a command; boolean `--filter` expressions; fallback and fan-out; explicit coverage and exit codes |
-| Aggregation and metrics | `clio agg` groups and computes count, errors, and p50/p95/p99; `--emit-metrics` writes idempotent OTel delta intervals read back by `clio metrics` |
-| OTLP ingest | `clio ingest --format otlp-json` stores Collector file-exporter output as received |
-| SDKs | One explicit typed `Logger` in every language (typed attributes and typed events); Rust embeds the store; Go, TypeScript (Node), and Python send records through a best-effort `clio ingest` child process |
-| Events | `event`, `verdict`, and `evidence-ref` contracts with redaction, storm budgets, HTTP, Unix socket, and Cloudflare Service Binding transports |
-
-See [docs/product-contract.md](docs/product-contract.md) for exactly what is
-and is not guaranteed, and [ROADMAP.md](ROADMAP.md) for deferred work.
+- **100% standard OpenTelemetry ingress, zero proprietary SDKs.** Point any
+  Rust (`tracing`), Go (`slog`), Python (`logging`), Node.js, or edge app at
+  `OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318`. Switch backends anytime
+  by changing one environment variable.
+- **Zero default cloud cost.** Raw telemetry (`L0`) stays local under strict
+  age and byte budgets (zstd cold segments, 6x-15x compression). Remote sinks
+  are off by default and enforce explicit metric allowlists or critical-only
+  alert policies with storm budgets (`<= 4 KiB` redacted payloads).
+- **Minimal machine impact.** Very-high-probability reliability without WAL or
+  per-record `fsync`: losing ~1 s on crash is acceptable; slowing applications
+  or running a heavy database is not.
+- **Zero-SPOF diagnosis for humans and AI.** `clio query`, `clio trace`,
+  `clio agg`, and `clio metrics` read disk directly even when `clio serve` is
+  stopped, fall back across multiple sources, and always report `coverage`,
+  `reasons`, and `sources_tried`.
+- **OpenAPI 3.1 + Skills instead of SDK maintenance.** Clio ships
+  [`spec/openapi.yaml`](spec/openapi.yaml), deterministic signing vectors in
+  [`spec/vectors/`](spec/vectors/), 20-line official SDK recipes in
+  [`examples/`](examples/), and an agent skill in [`skills/clio/`](skills/clio/).
 
 ## Install
 
-The CLI is one static binary for Linux (x86_64, aarch64) and macOS (Apple
-silicon). See [docs/install.md](docs/install.md) for archives, checksums, and
-upgrades.
+One static CLI binary for Linux (`x86_64`, `aarch64`) and macOS (Apple silicon):
 
 ```bash
 cargo install clio-cli --locked        # crates.io
@@ -84,191 +58,49 @@ uv tool install clio-logs              # or: pip install clio-logs
 clio --version
 ```
 
-SDK packages share the CLI version:
-
-| Language | Package | Install |
-| --- | --- | --- |
-| Rust | `clio-core`, `clio-fs` (also `clio-otlp`, `clio-sources`, `clio-transport`) | `cargo add clio-core clio-fs` |
-| TypeScript | `@dravengarden/clio-core` (Workers, Node 22+, Bun; `Sink` at `@dravengarden/clio-core/node`) | `npm install @dravengarden/clio-core` |
-| Python | `clio-sdk` (Python 3.10+, no dependencies) | `pip install clio-sdk` |
-| Go | module `github.com/dravengarden/clio/go`, package `.../go/clio` (stdlib only) | `go get github.com/dravengarden/clio/go@latest` |
-
-The Go, Python, and Node sinks need `clio` 0.2.0 or newer on `PATH`.
-
-## Quick start
-
-Write a few OTel-shaped records into a stream, then query and aggregate them:
+## Quick Start
 
 ```bash
-NOW=$(date +%s%N)
-cat <<EOF | clio ingest --stream ./logs/api
-{"clio_def":"res","id":1,"resource":{"attributes":{"service.name":"api","deployment.environment.name":"prod"}},"scope":{"name":"api.http"}}
-{"time_unix_nano":$NOW,"received_unix_nano":$NOW,"severity_number":17,"body":"upstream timeout","attributes":{"http.route":"/v1/items","latency_ms":120},"res":1}
-EOF
+# 1. Validate a candidate configuration before starting or rolling-restarting
+clio config check --file examples/clio.toml --json
 
-clio query --dir ./logs/api --from 1h --level warning
-clio query --dir ./logs/api --filter 'resource.deployment.environment.name = prod and attributes.latency_ms > 100' --json
-clio agg --dir ./logs/api --group-by service,http.route --metric-field latency_ms --from 1h
+# 2. Run the local OTLP/HTTP blackbox (loopback :4318 and/or Unix socket)
+clio serve --config examples/clio.toml
+
+# 3. Point any official OTel SDK application at local Clio
+OTEL_SERVICE_NAME=api OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 ./my-app
+
+# 4. Query, aggregate, and correlate traces offline (no daemon required)
+clio query --dir /var/lib/clio/logs/api --from 30m --level error --json
+clio trace 4bf92f3577b34da6a3ce929d0e0e4736 --data-dir /var/lib/clio --json
+clio agg --dir /var/lib/clio/logs/api --from 1h --group-by service --metric-field latency_ms --json
+clio metrics --dir /var/lib/clio --from 1h --json
+
+# 5. Test a configured signed alert webhook end-to-end
+clio webhook test --config /etc/clio/clio.toml --sink critical-alerts
 ```
-
-`clio ingest` prints a JSON summary on stderr
-(`{"committed":1,"failed":0,"rejected":0,...}`).
-
-Query several sources with fallback:
-
-```bash
-clio query --sources ./sources.json --mode fallback --level error --from 30m --json
-echo "exit=$?"   # 0 complete, 3 partial or unverified, 1 no source answered
-```
-
-## Command overview
-
-```text
-clio query     --dir DIR | --file FILE... | --sources FILE   filters, --filter EXPR, --json
-clio agg       --dir DIR [--group-by ...] [--bucket 5m] [--metric-field F] [--emit-metrics --out DIR --emitter ID]
-clio metrics   --dir METRICS_DIR [--emitter ID] [--name NAME] [--from 1h] [--combine-emitters]
-clio tail      --dir DIR [-n 50]
-clio stats     --dir DIR
-clio maintain  --dir DIR [--retain 72h] [--rotate 1h] [--segment-bytes N] [--max-bytes N] [--force-rotate]
-clio ingest    --stream DIR [--format ndjson|otlp-json] [FILE...]
-clio emit      [--dir DIR] [--http-url URL | --unix-socket PATH] [--file EVENT.json] [--msg TEXT]
-clio validate  --kind event|verdict|legacy-row|sources [--file FILE]
-```
-
-Every command accepts `--help`. The filter language, flags, coverage, and exit
-codes are specified in [docs/query-language.md](docs/query-language.md).
-The bundled agent skill lives in [skills/clio/](skills/clio/).
-
-## SDK snippets
-
-The same shape in every language: open a writer or sink, get a `Logger` for a
-resource, log a message with typed attributes or a typed event. Every call is
-non-blocking and returns `false` when the record was dropped (and counted).
-
-Rust (embedded owner):
-
-```rust
-use clio_core::{Attr, LogEvent, Resource, Severity};
-use clio_fs::{AsyncLogWriter, WriterOptions};
-
-struct UpstreamTimeout { route: &'static str, latency_ms: i64 }
-
-impl LogEvent for UpstreamTimeout {
-    const NAME: &'static str = "http.upstream_timeout";
-    const SEVERITY: Severity = Severity::Error;
-    fn attrs(&self) -> Vec<Attr> {
-        vec![Attr::str("http.route", self.route), Attr::int("latency_ms", self.latency_ms)]
-    }
-}
-
-let writer = AsyncLogWriter::open("/var/lib/myapp/logs", None, &WriterOptions::default())?;
-let log = writer.logger(Resource::service("api").attr("host.name", "node-1"));
-let accepted = log.error("upstream timeout", &[Attr::str("http.route", "/v1"), Attr::int("latency_ms", 120)]);
-let _ = log.event(&UpstreamTimeout { route: "/v1", latency_ms: 900 });
-let _ = log.scope("http").info("request served", &[]);
-drop(writer); // appends everything queued, then releases ownership
-```
-
-Go:
-
-```go
-type UpstreamTimeout struct {
-	Route     string
-	LatencyMs int64
-}
-
-func (UpstreamTimeout) EventName() string            { return "http.upstream_timeout" }
-func (UpstreamTimeout) EventSeverity() clio.Severity { return clio.SeverityError }
-func (e UpstreamTimeout) EventAttrs() []clio.Attr {
-	return []clio.Attr{clio.String("http.route", e.Route), clio.Int64("latency_ms", e.LatencyMs)}
-}
-
-sink, err := clio.Open(clio.SinkOptions{Stream: "/var/lib/myapp/logs"})
-if err != nil {
-	return err
-}
-defer sink.Close(context.Background())
-log := sink.Logger(clio.Resource{Service: "api", Attributes: []clio.Attr{clio.String("host.name", "node-1")}})
-log.Error("upstream timeout", clio.String("http.route", "/v1"), clio.Int("latency_ms", 120))
-log.Event(UpstreamTimeout{Route: "/v1", LatencyMs: 900})
-log.Scope("http").Info("request served")
-```
-
-TypeScript (Node):
-
-```ts
-import { defineEvent } from "@dravengarden/clio-core";
-import { Sink } from "@dravengarden/clio-core/node";
-
-const UpstreamTimeout = defineEvent<{ "http.route": string; latency_ms: number }>("http.upstream_timeout", "error");
-
-const sink = new Sink({ stream: "/var/lib/myapp/logs" });
-const log = sink.logger({ service: "api", attributes: { "host.name": "node-1" } });
-log.error("upstream timeout", { "http.route": "/v1", latency_ms: 120 });
-log.event(UpstreamTimeout, { "http.route": "/v1", latency_ms: 900 });
-log.scope("http").info("request served");
-await sink.close();
-```
-
-Python:
-
-```python
-from dataclasses import dataclass
-from typing import ClassVar
-
-from clio_sdk import Attributes, LogEvent, Resource, Severity, Sink
-
-
-@dataclass(frozen=True)
-class UpstreamTimeout(LogEvent):
-    name: ClassVar[str] = "http.upstream_timeout"
-    severity: ClassVar[Severity] = "error"
-    route: str
-    latency_ms: int
-
-    def attributes(self) -> Attributes:
-        return {"http.route": self.route, "latency_ms": self.latency_ms}
-
-
-with Sink("/var/lib/myapp/logs") as sink:
-    log = sink.logger(Resource("api", {"host.name": "node-1"}))
-    log.error("upstream timeout", {"http.route": "/v1", "latency_ms": 120})
-    log.event(UpstreamTimeout(route="/v1", latency_ms=900))
-    log.scope("http").info("request served")
-```
-
-The Go, TypeScript, and Python sinks are best effort: records are dropped and
-counted when the queue is full, an attribute value is invalid, or the
-`clio ingest` child process is unavailable; `stats()` (`Stats()` in Go)
-reports the counters.
 
 ## Documentation
 
 | Document | Purpose |
 | --- | --- |
-| [docs/INDEX.md](docs/INDEX.md) | Index of every Markdown document |
-| [docs/product-contract.md](docs/product-contract.md) | Guarantees and non-guarantees |
-| [docs/architecture.md](docs/architecture.md) | Components, data flow, and failure behaviour |
-| [docs/storage.md](docs/storage.md) | On-disk layout (current and read-only legacy 0.1) |
-| [docs/otel-mapping.md](docs/otel-mapping.md) | `record` and metric points versus OpenTelemetry |
+| [docs/integration.md](docs/integration.md) | Official OTel SDK recipes (Rust, Go, TS, Python) & webhook verification |
+| [spec/openapi.yaml](spec/openapi.yaml) | OpenAPI 3.1 contract (`/healthz`, `/stats`, signed `clioAlert` webhook) |
+| [docs/design/otel-blackbox.md](docs/design/otel-blackbox.md) | Complete local OTel blackbox redesign & architecture rationale |
+| [docs/architecture.md](docs/architecture.md) | Components, OTLP ingress, local store, `RemoteSink`, failure behaviour |
+| [docs/product-contract.md](docs/product-contract.md) | Normative guarantees and non-guarantees |
 | [docs/query-language.md](docs/query-language.md) | Filters, sources, coverage, and exit codes |
-| [docs/runbook.md](docs/runbook.md) | Operating a stream |
-| [docs/install.md](docs/install.md) | Installation and upgrades |
-| [docs/releasing.md](docs/releasing.md) | Release process |
-| [docs/cloudflare-guide.md](docs/cloudflare-guide.md) | Low-cost edge pattern |
+| [docs/storage.md](docs/storage.md) | On-disk layout (current and read-only legacy 0.1) |
+| [docs/install.md](docs/install.md) | Installation, checksums, and upgrades |
+| [skills/clio/SKILL.md](skills/clio/SKILL.md) | AI agent skill for integrating with and diagnosing via Clio |
+| [docs/INDEX.md](docs/INDEX.md) | Index of every Markdown document |
 
 ## Development
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md). The pinned toolchain comes from Nix:
-
 ```bash
 nix develop -c just check
+nix develop -c just release-tooling-check
 ```
-
-## Security
-
-Read [SECURITY.md](SECURITY.md) for the threat model and how to report a
-vulnerability.
 
 ## License
 
