@@ -5,7 +5,9 @@ use clio_fs::{
     AggregateSpec, MetricJob, MetricsQuery, Policy, aggregate_dir, maintain_dir, now_epoch_ms,
     read_metrics, stats_dir, tail_dir,
 };
-use clio_server::{ClioConfig, check_config_file, start_server};
+use clio_server::{
+    ClioConfig, DeliveryOutcome, RemotePipeline, check_config_file, send_test_webhook, start_server,
+};
 use clio_sources::{
     AnySource, ChainMode, FieldMap, JournaldSource, LogFsSource, NdjsonFileSource, SourceChain,
     SourcesConfig,
@@ -41,6 +43,19 @@ enum ValidateKind {
     /// A legacy (0.1) row.
     LegacyRow,
     Sources,
+}
+
+#[derive(Subcommand)]
+enum WebhookCommand {
+    /// Send a signed synthetic `kind: "test"` event to a configured `[[remote.webhook]]` sink.
+    Test {
+        /// Path to `clio.toml`.
+        #[arg(long, env = "CLIO_CONFIG")]
+        config: PathBuf,
+        /// Name of the `[[remote.webhook]]` sink to test.
+        #[arg(long)]
+        sink: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -215,6 +230,11 @@ enum Commands {
         limit: usize,
         #[arg(long)]
         json: bool,
+    },
+    /// Test outbound signed webhook sinks.
+    Webhook {
+        #[command(subcommand)]
+        command: WebhookCommand,
     },
     /// Validate and inspect `clio.toml` configuration files.
     Config {
@@ -619,8 +639,14 @@ fn main() -> Result<()> {
                 .enable_all()
                 .build()
                 .context("build tokio runtime")?;
+            let pipeline =
+                std::sync::Arc::new(RemotePipeline::from_config(&cfg).map_err(anyhow::Error::msg)?);
+            let observer: Option<std::sync::Arc<dyn clio_server::IngestObserver>> =
+                (!pipeline.is_empty()).then_some(pipeline);
             rt.block_on(async move {
-                let server = start_server(&cfg, None).await.map_err(anyhow::Error::msg)?;
+                let server = start_server(&cfg, observer)
+                    .await
+                    .map_err(anyhow::Error::msg)?;
                 if let Some(addr) = server.http_addr {
                     eprintln!("clio serve listening on http://{addr}");
                 }
@@ -673,6 +699,36 @@ fn main() -> Result<()> {
                 _ => std::process::exit(3),
             }
         }
+        Commands::Webhook { command } => match command {
+            WebhookCommand::Test { config, sink } => {
+                let report = check_config_file(&config);
+                if !report.ok {
+                    for diag in &report.diagnostics {
+                        eprintln!(
+                            "[{:?}] {} ({}): {}",
+                            diag.severity, diag.field, diag.code, diag.message
+                        );
+                    }
+                    bail!("configuration check failed for {}", config.display());
+                }
+                let raw = std::fs::read_to_string(&config)
+                    .with_context(|| format!("read {}", config.display()))?;
+                let cfg: ClioConfig = toml::from_str(&raw).context("parse clio.toml")?;
+                let (outcome, elapsed_ms) =
+                    send_test_webhook(&cfg, &sink).map_err(anyhow::Error::msg)?;
+                match outcome {
+                    DeliveryOutcome::Delivered => {
+                        println!("webhook `{sink}` delivered in {elapsed_ms}ms");
+                    }
+                    DeliveryOutcome::Retryable { reason, .. } => {
+                        bail!("webhook `{sink}` retryable failure ({elapsed_ms}ms): {reason}");
+                    }
+                    DeliveryOutcome::Permanent { reason } => {
+                        bail!("webhook `{sink}` permanent rejection ({elapsed_ms}ms): {reason}");
+                    }
+                }
+            }
+        },
         Commands::Config { command } => match command {
             ConfigCommand::Check { file, json } => {
                 let report = check_config_file(&file);
