@@ -157,61 +157,147 @@ pub fn truncate_utf8(input: &str, max_bytes: usize) -> String {
 
 /// Remove `user:pass@` credentials from HTTP/HTTPS URLs.
 #[must_use]
-fn find_url_scheme_prefix(s: &str) -> Option<(&str, &str)> {
-    let sep = s.find("://")?;
-    if sep == 0 {
-        return None;
-    }
-    let scheme = &s[..sep];
-    let mut bytes = scheme.bytes();
-    if !bytes.next().is_some_and(|b| b.is_ascii_alphabetic()) {
-        return None;
-    }
-    if !bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) {
-        return None;
-    }
-    Some((&s[..sep + 3], &s[sep + 3..]))
+fn is_scheme_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')
 }
 
+/// Strip `userinfo@` from any RFC 3986 URL (`scheme://user:pass@host`) even when embedded
+/// after delimiters such as quotes or `endpoint=...` (#6).
 #[must_use]
-pub fn strip_url_userinfo(url: &str) -> String {
-    if let Some((prefix, rest)) = find_url_scheme_prefix(url) {
-        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+pub fn strip_url_userinfo(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0;
+    let bytes = input.as_bytes();
+    while let Some(rel) = input[cursor..].find("://") {
+        let sep = cursor + rel;
+        let mut scheme_start = sep;
+        while scheme_start > cursor && is_scheme_byte(bytes[scheme_start - 1]) {
+            scheme_start -= 1;
+        }
+        let valid_scheme = scheme_start < sep && bytes[scheme_start].is_ascii_alphabetic();
+        if !valid_scheme {
+            out.push_str(&input[cursor..sep + 3]);
+            cursor = sep + 3;
+            continue;
+        }
+        let rest_start = sep + 3;
+        let rest = &input[rest_start..];
+        let authority_end = rest
+            .find(|c: char| {
+                c.is_ascii_whitespace()
+                    || matches!(
+                        c,
+                        '/' | '?' | '#' | '"' | '\'' | ')' | ']' | '}' | ',' | ';'
+                    )
+            })
+            .unwrap_or(rest.len());
         let authority = &rest[..authority_end];
         if let Some(at_pos) = authority.rfind('@') {
-            return format!("{prefix}[REDACTED]@{}", &rest[at_pos + 1..]);
+            out.push_str(&input[cursor..rest_start]);
+            out.push_str("[REDACTED]@");
+            cursor = rest_start + at_pos + 1;
+        } else {
+            out.push_str(&input[cursor..rest_start]);
+            cursor = rest_start;
         }
     }
-    url.to_owned()
+    out.push_str(&input[cursor..]);
+    out
+}
+
+const FULL_LINE_CREDENTIAL_HEADERS: &[&str] = &[
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "set-cookie",
+    "x-api-key",
+    "x-auth-token",
+];
+
+fn scrub_credential_headers_line(line: &str) -> String {
+    let lower = line.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut earliest: Option<usize> = None;
+    for hdr in FULL_LINE_CREDENTIAL_HEADERS {
+        let mut pos = 0;
+        while let Some(rel) = lower[pos..].find(hdr) {
+            let idx = pos + rel;
+            let left_ok = idx == 0
+                || !(bytes[idx - 1].is_ascii_alphanumeric()
+                    || matches!(bytes[idx - 1], b'_' | b'-' | b'.'));
+            let after = idx + hdr.len();
+            let mut colon = after;
+            while colon < bytes.len() && bytes[colon] == b' ' {
+                colon += 1;
+            }
+            if left_ok && colon < bytes.len() && matches!(bytes[colon], b':' | b'=') {
+                let mut v_start = colon + 1;
+                while v_start < bytes.len() && bytes[v_start] == b' ' {
+                    v_start += 1;
+                }
+                earliest = Some(earliest.map_or(v_start, |cur| cur.min(v_start)));
+                break;
+            }
+            pos = after;
+        }
+    }
+    if let Some(v_start) = earliest {
+        let mut out = String::with_capacity(v_start + 10);
+        out.push_str(&line[..v_start]);
+        out.push_str("[REDACTED]");
+        out
+    } else {
+        line.to_owned()
+    }
 }
 
 /// Fast, allocation-light, regex-free secret redactor suitable for hot paths and WASM.
 #[must_use]
 pub fn redact_str(input: &str) -> String {
+    // First scrub line-scoped credential headers (`Authorization:`, `Cookie:`, `X-Api-Key:`, etc.) (#7).
+    let header_scrubbed = if input.contains(':') || input.contains('=') {
+        let mut out = String::with_capacity(input.len());
+        for (idx, seg) in input.split_inclusive('\n').enumerate() {
+            let _ = idx;
+            let (body, nl) = if let Some(b) = seg.strip_suffix("\r\n") {
+                (b, "\r\n")
+            } else if let Some(b) = seg.strip_suffix('\n') {
+                (b, "\n")
+            } else {
+                (seg, "")
+            };
+            out.push_str(&scrub_credential_headers_line(body));
+            out.push_str(nl);
+        }
+        out
+    } else {
+        input.to_owned()
+    };
+
     let mut tokens = Vec::new();
     let mut idx = 0;
-    let bytes = input.as_bytes();
+    let bytes = header_scrubbed.as_bytes();
     while idx < bytes.len() {
         let ws_start = idx;
         while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
             idx += 1;
         }
         if idx > ws_start {
-            tokens.push(input[ws_start..idx].to_owned());
+            tokens.push(header_scrubbed[ws_start..idx].to_owned());
         }
         let tok_start = idx;
         while idx < bytes.len() && !bytes[idx].is_ascii_whitespace() {
             idx += 1;
         }
         if idx > tok_start {
-            tokens.push(redact_token(&input[tok_start..idx]));
+            tokens.push(redact_token(&header_scrubbed[tok_start..idx]));
         }
     }
 
-    // Handle `Bearer <token>` pairs.
+    // Handle `Bearer <token>` / `Basic <token>` pairs.
     let mut i = 0;
     while i + 2 < tokens.len() {
-        if tokens[i].eq_ignore_ascii_case("bearer")
+        if (tokens[i].eq_ignore_ascii_case("bearer") || tokens[i].eq_ignore_ascii_case("basic"))
             && tokens[i + 1].bytes().all(|b| b.is_ascii_whitespace())
             && tokens[i + 2].len() >= 10
         {
@@ -226,8 +312,11 @@ pub fn redact_str(input: &str) -> String {
 }
 
 fn redact_token(tok: &str) -> String {
-    if find_url_scheme_prefix(tok).is_some() {
-        return strip_url_userinfo(tok);
+    if tok.contains("://") {
+        let stripped = strip_url_userinfo(tok);
+        if stripped != tok {
+            return stripped;
+        }
     }
     let trimmed = tok.trim_matches(|c| matches!(c, '"' | '\'' | ',' | ';' | ')' | '('));
     for prefix in [
@@ -682,5 +771,21 @@ mod tests {
         assert!(service_matches("billing-worker", "billing-worker.service"));
         assert!(service_matches("gateway.service", "gateway.service"));
         assert!(!service_matches("gateway.service", "billing-worker"));
+    }
+
+    #[test]
+    fn redact_str_handles_delimited_urls_and_credential_headers() {
+        let u = redact_str(r#"connect endpoint="HTTPS://alice:s3cr3t@db.example:5432/app" failed"#);
+        assert!(!u.contains("s3cr3t"), "{u}");
+        assert!(u.contains("HTTPS://[REDACTED]@db.example:5432/app"), "{u}");
+
+        let hdr = redact_str("Cookie: session=abc123; csrf=xyz\nX-Api-Key: live_secret_999\nOK");
+        assert!(!hdr.contains("abc123"), "{hdr}");
+        assert!(!hdr.contains("live_secret_999"), "{hdr}");
+        assert!(hdr.contains("OK"), "{hdr}");
+
+        assert!(is_sensitive_key("X-Api-Key"));
+        assert!(is_sensitive_key("Proxy-Authorization"));
+        assert!(is_sensitive_key("set-cookie"));
     }
 }

@@ -109,8 +109,8 @@ const SENSITIVE_KEY_NEEDLES: &[&str] = &[
 
 #[must_use]
 pub fn is_sensitive_key(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    SENSITIVE_KEY_NEEDLES.iter().any(|n| lower.contains(n))
+    let normalized = key.to_ascii_lowercase().replace('-', "_");
+    SENSITIVE_KEY_NEEDLES.iter().any(|n| normalized.contains(n))
 }
 
 /// Recursively scrub sensitive keys and secret patterns in any JSON value.
@@ -251,7 +251,10 @@ impl EvidenceRef {
             } else if redacted_hex.is_some() && dir_name == Some("_other") {
                 // Shared overflow directory: filter by the safe redacted service selector.
                 argv.push("--filter".into());
-                argv.push(format!("clio.service_id == \"{}\"", self.service));
+                argv.push(format!(
+                    "fields[\"clio.service_id\"] == \"{}\"",
+                    self.service
+                ));
             } else {
                 argv.push("--service".into());
                 argv.push(self.service.clone());
@@ -484,5 +487,31 @@ mod tests {
             vec.event.sanitized(128),
             Err(ValidationError::PayloadTooLarge(_, 128))
         ));
+    }
+
+    #[test]
+    fn evidence_ref_redacted_service_id_filter_is_valid_query_syntax() {
+        let ev = EvidenceRef {
+            machine: "box-1".into(),
+            service: "redacted-a1b2c3d4e5f60718".into(),
+            from: "2026-11-28T00:00:00Z".into(),
+            to: "2026-11-28T00:05:00Z".into(),
+            trace_id: None,
+            hints: vec![EvidenceHint {
+                kind: EvidenceHintKind::LogFs,
+                locator: "/var/lib/clio/logs/_other".into(),
+            }],
+        };
+        let argv = ev.to_query_argv();
+        let idx = argv
+            .iter()
+            .position(|a| a == "--filter")
+            .expect("--filter flag present");
+        let filter_expr = &argv[idx + 1];
+        assert_eq!(
+            filter_expr,
+            r#"fields["clio.service_id"] == "redacted-a1b2c3d4e5f60718""#
+        );
+        crate::Filter::parse(filter_expr).expect("evidence filter must parse cleanly");
     }
 }

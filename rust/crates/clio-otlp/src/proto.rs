@@ -243,7 +243,10 @@ fn decode_any_value(
                     for (k, v) in map {
                         pairs.push(Value::Array(vec![Value::from(k), v]));
                     }
-                    serde_json::json!({"@t": "kvlist", "v": Value::Array(pairs)})
+                    let mut wrapper = Map::with_capacity(2);
+                    wrapper.insert("@t".into(), Value::String("kvlist".into()));
+                    wrapper.insert("v".into(), Value::Array(pairs));
+                    Value::Object(wrapper)
                 } else {
                     Value::Object(map)
                 };
@@ -1246,7 +1249,7 @@ fn decode_scope_metrics_pb(
     ));
     let id_cost = stream_id.estimate_scope_bytes();
     if decoded_bytes.saturating_add(id_cost) > budget_limit {
-        out.record_reject(service, received_unix_nano);
+        reject_pb_scope_metrics_dps(buf, service, received_unix_nano, out);
         return Ok(());
     }
     *decoded_bytes = decoded_bytes.saturating_add(id_cost);
@@ -1317,7 +1320,17 @@ fn decode_metric_pb(
         }
     }
     if name.is_empty() {
-        out.rejected += 1;
+        let mut saw_container = false;
+        for container in [gauge_buf, sum_buf, hist_buf, exp_hist_buf, summary_buf]
+            .into_iter()
+            .flatten()
+        {
+            saw_container = true;
+            reject_pb_container_dps(container, service, received_unix_nano, out);
+        }
+        if !saw_container {
+            out.record_reject(service, received_unix_nano);
+        }
         return Ok(());
     }
     let name: Arc<str> = Arc::from(name);
@@ -1391,6 +1404,45 @@ fn extract_pb_dp_time_ns(mut dp: &[u8], fallback_ns: u64) -> u64 {
         }
     }
     if ts == 0 { fallback_ns } else { ts }
+}
+
+fn reject_pb_scope_metrics_dps(
+    mut scope_buf: &[u8],
+    service: &Arc<str>,
+    fallback_ns: u64,
+    out: &mut DecodedMetrics,
+) {
+    let ctx = DecodeContext::default();
+    let mut saw_any = false;
+    while !scope_buf.is_empty() {
+        let Ok((tag, wire)) = encoding::decode_key(&mut scope_buf) else {
+            break;
+        };
+        if tag == 2 && wire == WireType::LengthDelimited {
+            let Ok(mut mbuf) = decode_len_delimited(&mut scope_buf) else {
+                break;
+            };
+            while !mbuf.is_empty() {
+                let Ok((mtag, mwire)) = encoding::decode_key(&mut mbuf) else {
+                    break;
+                };
+                if matches!(mtag, 5 | 7 | 9 | 10 | 11) && mwire == WireType::LengthDelimited {
+                    let Ok(cbuf) = decode_len_delimited(&mut mbuf) else {
+                        break;
+                    };
+                    saw_any = true;
+                    reject_pb_container_dps(cbuf, service, fallback_ns, out);
+                } else if encoding::skip_field(mwire, mtag, &mut mbuf, ctx.clone()).is_err() {
+                    break;
+                }
+            }
+        } else if encoding::skip_field(wire, tag, &mut scope_buf, ctx.clone()).is_err() {
+            break;
+        }
+    }
+    if !saw_any {
+        out.record_reject(service, fallback_ns);
+    }
 }
 
 fn reject_pb_container_dps(
@@ -2184,14 +2236,27 @@ pub fn decode_partial_success_protobuf(
     let mut saw_partial = false;
     while !buf.is_empty() {
         let (tag, wire) = encoding::decode_key(&mut buf)?;
-        if tag == 1 && wire == WireType::LengthDelimited {
+        if tag == 1 {
+            if wire != WireType::LengthDelimited {
+                return Err(DecodeError::Malformed);
+            }
             let mut ps = decode_len_delimited(&mut buf)?;
             saw_partial = true;
             while !ps.is_empty() {
                 let (ptag, pwire) = encoding::decode_key(&mut ps)?;
                 match ptag {
-                    1 => encoding::int64::merge(pwire, &mut rejected, &mut ps, ctx.clone())?,
-                    2 => encoding::string::merge(pwire, &mut message, &mut ps, ctx.clone())?,
+                    1 => {
+                        if pwire != WireType::Varint {
+                            return Err(DecodeError::Malformed);
+                        }
+                        encoding::int64::merge(pwire, &mut rejected, &mut ps, ctx.clone())?;
+                    }
+                    2 => {
+                        if pwire != WireType::LengthDelimited {
+                            return Err(DecodeError::Malformed);
+                        }
+                        encoding::string::merge(pwire, &mut message, &mut ps, ctx.clone())?;
+                    }
                     _ => encoding::skip_field(pwire, ptag, &mut ps, ctx.clone())?,
                 }
             }

@@ -778,6 +778,9 @@ fn parse_otlp_partial_success(
         let Some(root) = v.as_object() else {
             return Err("OTLP JSON response root is not an object".into());
         };
+        if root.contains_key("partialSuccess") && root.contains_key("partial_success") {
+            return Err("conflicting `partialSuccess` and `partial_success` keys".into());
+        }
         let Some(ps) = root
             .get("partialSuccess")
             .or_else(|| root.get("partial_success"))
@@ -813,9 +816,19 @@ fn parse_otlp_partial_success(
             ),
         };
         for wrong in forbidden_fields {
-            if ps_obj.get(*wrong).is_some_and(|v| !v.is_null()) {
+            if ps_obj.contains_key(*wrong) {
                 return Err(format!("wrong-signal partialSuccess field `{wrong}`"));
             }
+        }
+        if ps_obj.contains_key(camel_field) && ps_obj.contains_key(snake_field) {
+            return Err(format!(
+                "conflicting `{camel_field}` and `{snake_field}` keys in partialSuccess"
+            ));
+        }
+        if ps_obj.contains_key("errorMessage") && ps_obj.contains_key("error_message") {
+            return Err(
+                "conflicting `errorMessage` and `error_message` keys in partialSuccess".into(),
+            );
         }
         let rej = if let Some(val) = ps_obj.get(camel_field).or_else(|| ps_obj.get(snake_field)) {
             if val.is_null() {
@@ -945,6 +958,21 @@ fn parse_month_abbr(m: &str) -> Option<u32> {
     }
 }
 
+const fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
 fn assemble_utc_secs(year: i64, month: u32, day: u32, hms: &str) -> Option<u64> {
     let time_parts: Vec<&str> = hms.split(':').collect();
     if time_parts.len() != 3 {
@@ -953,7 +981,8 @@ fn assemble_utc_secs(year: i64, month: u32, day: u32, hms: &str) -> Option<u64> 
     let hour: u64 = time_parts[0].parse().ok()?;
     let min: u64 = time_parts[1].parse().ok()?;
     let sec: u64 = time_parts[2].parse().ok()?;
-    if !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+    let max_day = days_in_month(year, month);
+    if max_day == 0 || day == 0 || day > max_day || hour > 23 || min > 59 || sec > 60 {
         return None;
     }
     let days = days_from_civil(year, month, day);
@@ -1634,6 +1663,16 @@ fn enqueue_bounded<T: HasPermit>(
     est_bytes: u64,
     build_job: impl FnOnce(QueueBytePermit) -> T,
 ) {
+    // Acquire `tx_slot` BEFORE incrementing `settlement.unsettled` so `shutdown`
+    // (which closes `tx_slot` before reading `settlement`) can never observe a
+    // pre-admission or rejected job as abandoned (#24).
+    let guard = tx_slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(tx) = guard.as_ref() else {
+        metrics.dropped.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
     let prev = metrics.queued_bytes.fetch_add(est_bytes, Ordering::AcqRel);
     if prev.saturating_add(est_bytes) > MAX_SINK_QUEUED_BYTES {
         metrics.queued_bytes.fetch_sub(est_bytes, Ordering::AcqRel);
@@ -1651,14 +1690,6 @@ fn enqueue_bounded<T: HasPermit>(
         bytes: est_bytes,
         metrics: Arc::clone(metrics),
         settled: false,
-    };
-    let guard = tx_slot
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(tx) = guard.as_ref() else {
-        permit.settle(false);
-        metrics.dropped.fetch_add(1, Ordering::Relaxed);
-        return;
     };
     metrics.backlog.fetch_add(1, Ordering::Relaxed);
     match tx.try_send(build_job(permit)) {
@@ -2360,10 +2391,22 @@ fn sanitize_otlp_log(
     {
         *attrs = filter_and_redact_map(attrs, allow_attributes, true);
     }
-    if let Some(scope) = def.scope.as_mut()
-        && let Some(serde_json::Value::Object(attrs)) = scope.get_mut("attributes")
-    {
-        *attrs = filter_and_redact_map(attrs, allow_attributes, false);
+    if !def.resource_schema_url.is_empty() {
+        def.resource_schema_url = redact_str(&def.resource_schema_url);
+    }
+    if let Some(scope) = def.scope.as_mut() {
+        if let Some(serde_json::Value::Object(attrs)) = scope.get_mut("attributes") {
+            *attrs = filter_and_redact_map(attrs, allow_attributes, false);
+        }
+        if let Some(serde_json::Value::String(name)) = scope.get_mut("name") {
+            *name = redact_str(name);
+        }
+        if let Some(serde_json::Value::String(version)) = scope.get_mut("version") {
+            *version = redact_str(version);
+        }
+    }
+    if !def.scope_schema_url.is_empty() {
+        def.scope_schema_url = redact_str(&def.scope_schema_url);
     }
     rec.attributes = filter_and_redact_map(&rec.attributes, allow_attributes, false);
     rec.body = rec.body.as_ref().map(|v| redact_json_value(v, None));
@@ -3221,5 +3264,55 @@ mod tests {
             parse_rfc850_date_unix_secs("Friday, 15-Dec-76 00:00:00 GMT", jan_2026),
             assemble_utc_secs(1976, 12, 15, "00:00:00")
         );
+    }
+
+    #[test]
+    fn partial_success_rejects_conflicting_aliases_and_null_wrong_signal_and_impossible_dates() {
+        assert!(
+            parse_otlp_partial_success(
+                br#"{"partialSuccess":{},"partial_success":{}}"#,
+                true,
+                OtlpSignalKind::Logs
+            )
+            .is_err()
+        );
+        assert!(
+            parse_otlp_partial_success(
+                br#"{"partialSuccess":{"rejectedLogRecords":1,"rejected_log_records":1}}"#,
+                true,
+                OtlpSignalKind::Logs
+            )
+            .is_err()
+        );
+        assert!(
+            parse_otlp_partial_success(
+                br#"{"partialSuccess":{"errorMessage":"a","error_message":"b"}}"#,
+                true,
+                OtlpSignalKind::Logs
+            )
+            .is_err()
+        );
+        assert!(
+            parse_otlp_partial_success(
+                br#"{"partialSuccess":{"rejectedDataPoints":null}}"#,
+                true,
+                OtlpSignalKind::Logs
+            )
+            .is_err()
+        );
+        // Impossible calendar dates must be rejected instead of normalizing into March.
+        assert_eq!(assemble_utc_secs(2026, 2, 29, "00:00:00"), None);
+        assert_eq!(assemble_utc_secs(2026, 2, 31, "00:00:00"), None);
+        assert!(assemble_utc_secs(2024, 2, 29, "00:00:00").is_some());
+        assert_eq!(assemble_utc_secs(2026, 4, 31, "00:00:00"), None);
+
+        // sanitize_otlp_log scrubs schema URLs with embedded credentials (#6).
+        let mut def = Definition::service("billing");
+        def.resource_schema_url = "https://user:topsecret@schemas.example/v1".into();
+        def.scope_schema_url = "https://u:tok2@schemas.example/scope".into();
+        let rec = LogRecord::default();
+        let (clean_def, _) = sanitize_otlp_log(def, rec, &HashSet::new());
+        assert!(!clean_def.resource_schema_url.contains("topsecret"));
+        assert!(!clean_def.scope_schema_url.contains("tok2"));
     }
 }

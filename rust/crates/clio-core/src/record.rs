@@ -353,6 +353,11 @@ impl LineDecoder {
 
     /// Records seen whose `res` named no known definition.
     #[must_use]
+    pub fn def_count(&self) -> usize {
+        self.defs.len()
+    }
+
+    #[must_use]
     pub fn unresolved(&self) -> usize {
         self.unresolved
     }

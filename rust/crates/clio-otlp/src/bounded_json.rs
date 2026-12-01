@@ -168,13 +168,22 @@ impl<'de> Visitor<'de> for BoundedValueVisitor<'_> {
         if self.depth >= self.max_depth {
             return Err(de::Error::custom("JSON nesting depth exceeded"));
         }
-        charge(self.remaining, 24)?;
+        let slot_size = std::mem::size_of::<Value>();
+        charge(self.remaining, std::mem::size_of::<Vec<Value>>())?;
         let mut vec = Vec::new();
+        let mut cap = 0_usize;
         while let Some(elem) = seq.next_element_seed(BoundedValueSeed {
             remaining: self.remaining,
             depth: self.depth + 1,
             max_depth: self.max_depth,
         })? {
+            if vec.len() == cap {
+                let next_cap = if cap == 0 { 4 } else { cap.saturating_mul(2) };
+                let delta = next_cap.saturating_sub(cap);
+                charge(self.remaining, delta.saturating_mul(slot_size))?;
+                vec.reserve_exact(delta);
+                cap = next_cap;
+            }
             vec.push(elem);
         }
         Ok(Value::Array(vec))
@@ -184,11 +193,13 @@ impl<'de> Visitor<'de> for BoundedValueVisitor<'_> {
         if self.depth >= self.max_depth {
             return Err(de::Error::custom("JSON nesting depth exceeded"));
         }
-        charge(self.remaining, 32)?;
+        charge(self.remaining, 48)?;
+        let entry_overhead = std::mem::size_of::<(String, Value)>().saturating_add(48);
         let mut obj = Map::new();
         while let Some(key) = map.next_key_seed(BoundedKeySeed {
             remaining: self.remaining,
         })? {
+            charge(self.remaining, entry_overhead)?;
             let val = map.next_value_seed(BoundedValueSeed {
                 remaining: self.remaining,
                 depth: self.depth + 1,

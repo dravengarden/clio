@@ -118,11 +118,21 @@ def parse_openapi_schemas(spec_text: str) -> dict[str, dict[str, Any]]:
     return schemas
 
 
+def resolve_schema_ref(schemas: dict[str, dict[str, Any]], ref: str, path: str) -> dict[str, Any]:
+    prefix = "#/components/schemas/"
+    assert isinstance(ref, str) and ref.startswith(prefix), (
+        f"{path}: $ref must be a local components.schemas JSON Pointer, got {ref!r}"
+    )
+    ref_name = ref[len(prefix):]
+    assert ref_name and "/" not in ref_name, f"{path}: invalid schema $ref {ref!r}"
+    assert ref_name in schemas, f"{path}: unresolved $ref {ref!r}"
+    return schemas[ref_name]
+
+
 def validate_value(schemas: dict[str, dict[str, Any]], schema: dict[str, Any], value: Any, path: str) -> None:
     if "$ref" in schema:
-        ref_name = schema["$ref"].rsplit("/", 1)[-1]
-        assert ref_name in schemas, f"{path}: broken $ref {schema['$ref']}"
-        validate_value(schemas, schemas[ref_name], value, path)
+        target = resolve_schema_ref(schemas, schema["$ref"], path)
+        validate_value(schemas, target, value, path)
         return
 
     expected_type = schema.get("type")

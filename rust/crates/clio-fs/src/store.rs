@@ -206,7 +206,13 @@ impl StreamCore {
                     indexes.insert(n);
                     max_n = max_n.max(n);
                 }
-                None => {}
+                None => {
+                    if let Some(stem) = name.strip_suffix(".len")
+                        && let Some(StoreName::Active(n)) = parse_store_name(stem)
+                    {
+                        max_n = max_n.max(n);
+                    }
+                }
             }
         }
         for &n in &segments {
@@ -222,7 +228,7 @@ impl StreamCore {
         for &n in &actives {
             if indexes.contains(&n) && self.dir.join(seg_name(n)).exists() {
                 // The segment completed; only the final unlink was interrupted.
-                let _ = fs::remove_file(self.dir.join(active_name(n)));
+                let _ = remove_active_and_sidecar(&self.dir.join(active_name(n)));
             } else {
                 open_raw.push(n);
             }
@@ -244,6 +250,10 @@ impl StreamCore {
 
     fn reopen(&self, n: u64) -> Option<Active> {
         let path = self.dir.join(active_name(n));
+        // Any active file with a `.len` committed boundary is sealed and must not be reopened (#2).
+        if fs::symlink_metadata(layout::committed_len_path(&path)).is_ok() {
+            return None;
+        }
         let meta = fs::symlink_metadata(&path).ok()?;
         if meta.file_type().is_symlink() || !meta.is_file() {
             return None;
@@ -486,6 +496,11 @@ impl StreamCore {
                         self.finished.push(torn.n);
                     }
                 } else {
+                    // Neither truncation nor `.len` publication succeeded: move the torn file
+                    // out of the `active-*` namespace if possible so readers/recovery cannot
+                    // expose uncommitted lines, then permanently halt this writer (#1).
+                    let quarantine = self.dir.join(format!("torn-{:020}.quarantine", torn.n));
+                    let _ = fs::rename(&torn_path, &quarantine);
                     self.halted = true;
                 }
             }
@@ -538,13 +553,20 @@ fn read_private_complete_lines(path: &Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Unlink raw active file FIRST, sync directory, and only then retire its `.len`
+/// boundary sidecar so concurrent readers or crashes can never observe the raw file
+/// without its committed-length bound (#3).
 fn remove_active_and_sidecar(path: &Path) -> io::Result<()> {
-    let _ = fs::remove_file(layout::committed_len_path(path));
     match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err),
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
     }
+    if let Some(parent) = path.parent() {
+        sync_dir(parent);
+    }
+    let _ = fs::remove_file(layout::committed_len_path(path));
+    Ok(())
 }
 
 pub(crate) fn compress(dir: &Path, n: u64, zstd_level: i32) -> Result<bool, FsError> {
@@ -592,7 +614,7 @@ pub(crate) fn compress(dir: &Path, n: u64, zstd_level: i32) -> Result<bool, FsEr
         let _ = fs::remove_file(&seg);
         return Err(err);
     }
-    fs::remove_file(&active)?;
+    remove_active_and_sidecar(&active)?;
     sync_dir(dir);
     Ok(true)
 }
@@ -633,6 +655,52 @@ fn summarize(bytes: &[u8]) -> SegmentMeta {
     meta
 }
 
+/// Summarize complete lines of a raw file, returning `Err(())` if any non-empty complete
+/// line is invalid UTF-8 or malformed JSON/record so retention never deletes corrupt files
+/// under an incomplete watermark (#23).
+fn summarize_checked(bytes: &[u8]) -> Result<SegmentMeta, ()> {
+    let mut meta = SegmentMeta {
+        version: 2,
+        file: String::new(),
+        min_ts_ms: u64::MAX,
+        max_ts_ms: 0,
+        record_count: 0,
+        raw_bytes: bytes.len() as u64,
+        compressed_bytes: 0,
+        level_counts: BTreeMap::new(),
+        services: Vec::new(),
+    };
+    let mut services = BTreeSet::new();
+    let mut decoder = LineDecoder::default();
+    for raw_line in bytes.split(|&b| b == b'\n') {
+        if raw_line.is_empty() {
+            continue;
+        }
+        let line = std::str::from_utf8(raw_line).map_err(|_| ())?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let before_defs = decoder.def_count();
+        if let Some(rec) = decoder.decode(line) {
+            meta.min_ts_ms = meta.min_ts_ms.min(rec.ts_ms);
+            meta.max_ts_ms = meta.max_ts_ms.max(rec.ts_ms);
+            meta.record_count += 1;
+            *meta
+                .level_counts
+                .entry(rec.level.as_str().to_owned())
+                .or_insert(0) += 1;
+            services.insert(rec.service);
+        } else if decoder.def_count() == before_defs && !line.contains("\"clio_def\"") {
+            return Err(());
+        }
+    }
+    if meta.record_count == 0 {
+        meta.min_ts_ms = 0;
+    }
+    meta.services = services.into_iter().collect();
+    Ok(meta)
+}
+
 /// Retire any duplicate raw `active-<n>.jsonl` for generation `n`, unlink the finalized
 /// segment payload first, then its sidecar index, propagating non-`NotFound` errors.
 /// Returns total reclaimed bytes on disk.
@@ -645,9 +713,8 @@ fn remove_segment_checked(dir: &Path, payload: &Path) -> Result<u64, FsError> {
     if let Some(StoreName::Segment(n)) = parse_store_name(name) {
         let dup_raw = dir.join(active_name(n));
         let raw_len = dup_raw.metadata().map_or(0, |m| m.len());
-        match fs::remove_file(&dup_raw) {
+        match remove_active_and_sidecar(&dup_raw) {
             Ok(()) => freed = freed.saturating_add(raw_len),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(err.into()),
         }
     }
@@ -732,11 +799,13 @@ pub(crate) fn retain(dir: &Path, policy: &Policy, now_ms: u64) -> Result<(usize,
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map_or(now_ms, |d| d.as_millis() as u64);
         let Ok(bytes) = read_private_complete_lines(path) else {
-            // Keep unreadable raw files on disk rather than publishing an under-bounded
-            // watermark that could make missing data appear complete (#17).
             continue;
         };
-        let content_max = summarize(&bytes).max_ts_ms;
+        let Ok(checked_meta) = summarize_checked(&bytes) else {
+            // Corrupt complete line in raw file: keep file so readers report unreadable (#23).
+            continue;
+        };
+        let content_max = checked_meta.max_ts_ms;
         let effective_max = content_max.max(mtime_ms);
         pruned_max = Some(pruned_max.map_or(effective_max, |m: u64| m.max(effective_max)));
         to_remove_raw.push(path.clone());
@@ -829,6 +898,9 @@ pub fn oldest_evictable_raw_dir(
         let Ok(bytes) = read_private_complete_lines(path) else {
             continue;
         };
+        let Ok(checked_meta) = summarize_checked(&bytes) else {
+            continue;
+        };
         let len = path.metadata().map_or(0, |m| m.len());
         let mtime_ms = path
             .metadata()
@@ -836,7 +908,7 @@ pub fn oldest_evictable_raw_dir(
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map_or_else(crate::now_epoch_ms, |d| d.as_millis() as u64);
-        let eff_max = summarize(&bytes).max_ts_ms.max(mtime_ms);
+        let eff_max = checked_meta.max_ts_ms.max(mtime_ms);
         if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
             return Ok(Some((eff_max, len, name.to_owned())));
         }
@@ -864,6 +936,17 @@ pub(crate) fn evict_raw_if_oldest(
 
 /// Acquire `owner.lock` non-blockingly on an unopened stream directory and evict `expected_name`
 /// (a raw `active-*.jsonl` file) after durably advancing `pruned.json` (#12, #13).
+pub(crate) fn evict_oldest_sealed_raw(dir: &Path) -> Result<u64, FsError> {
+    let Some((eff_max, len, name)) = oldest_evictable_raw_dir(dir, true)? else {
+        return Ok(0);
+    };
+    record_pruned(dir, eff_max)?;
+    sync_dir_checked(dir)?;
+    remove_active_and_sidecar(&dir.join(&name))?;
+    sync_dir_checked(dir)?;
+    Ok(len)
+}
+
 pub fn evict_oldest_raw_locked(dir: &Path, expected_name: &str) -> Result<u64, FsError> {
     fs_security::validate_dir_read_only(dir)?;
     let lock = fs_security::open_private_file_rw(&dir.join(LOCK_FILE), true)?;

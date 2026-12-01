@@ -656,9 +656,21 @@ impl AsyncLogWriter {
             return true;
         }
         // If compression failed (e.g. ENOSPC or tight global cap), directly evict the
-        // sealed raw file after advancing `pruned.json` so disk pressure can recover (#13).
-        let name = crate::layout::active_name(n);
-        crate::store::evict_raw_if_oldest(&self.dir, &name, true).is_ok_and(|freed| freed > 0)
+        // oldest sealed raw file in this stream after advancing `pruned.json` (#13).
+        crate::store::evict_oldest_sealed_raw(&self.dir).is_ok_and(|freed| freed > 0)
+    }
+
+    /// Directly evict the oldest sealed raw file in this open stream without creating
+    /// temporary compression workspace (#13).
+    pub fn evict_oldest_sealed_raw(&self) -> Result<u64, FsError> {
+        if self.handle.stats.closed.load(Ordering::Acquire) {
+            return Ok(0);
+        }
+        let _guard = self
+            .retain_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::store::evict_oldest_sealed_raw(&self.dir)
     }
 
     /// Append everything queued so far (blocks until the writer thread did it).

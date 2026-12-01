@@ -668,6 +668,16 @@ pub fn ensure_otlp_job_record(
     emitter: &str,
     interval_ms: u64,
 ) -> Result<(), FsError> {
+    let _lock = lock_metrics_emitter(emitter_dir)?;
+    ensure_otlp_job_record_locked(emitter_dir, emitter, interval_ms)
+}
+
+/// Same as [`ensure_otlp_job_record`] when the caller already holds [`lock_metrics_emitter`].
+pub fn ensure_otlp_job_record_locked(
+    emitter_dir: &Path,
+    emitter: &str,
+    interval_ms: u64,
+) -> Result<(), FsError> {
     if !emitter.starts_with("otlp-") {
         return Err(FsError::InvalidJob(format!(
             "OTLP metric emitter `{emitter}` must start with `otlp-`"
@@ -676,7 +686,6 @@ pub fn ensure_otlp_job_record(
     if interval_ms < MIN_INTERVAL_MS {
         return Err(FsError::InvalidJob("interval must be at least 10s".into()));
     }
-    let _lock = lock_metrics_emitter(emitter_dir)?;
     let path = emitter_dir.join(JOB_FILE);
     let record = JobRecord {
         emitter: emitter.to_owned(),
@@ -707,6 +716,34 @@ pub fn ensure_otlp_job_record(
 
 /// Return `true` only when `emitter_dir/job.json` exists and belongs to the daemon's
 /// OTLP ingestion namespace (`job_hash == OTLP_INGEST_JOB_HASH`).
+/// Validate an existing OTLP `job.json` read-only using the exact typed checks enforced by
+/// `ensure_otlp_job_record` and `read_metrics` (#16).
+/// Returns `Ok(true)` if valid, `Ok(false)` if not found, or `Err` if unreadable/conflicting.
+pub fn validate_otlp_job_record(
+    emitter_dir: &Path,
+    emitter: &str,
+    interval_ms: u64,
+) -> Result<bool, FsError> {
+    let path = emitter_dir.join(JOB_FILE);
+    let bytes = match fs_security::read_private_file(&path) {
+        Ok(b) => b,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err.into()),
+    };
+    let existing: JobRecord = serde_json::from_slice(&bytes)?;
+    if existing.emitter == emitter
+        && existing.job_hash == OTLP_INGEST_JOB_HASH
+        && existing.interval_ms == interval_ms
+    {
+        Ok(true)
+    } else {
+        Err(FsError::InvalidJob(format!(
+            "emitter `{emitter}` has conflicting job.json (emitter={}, job_hash={}, interval_ms={})",
+            existing.emitter, existing.job_hash, existing.interval_ms
+        )))
+    }
+}
+
 #[must_use]
 pub fn is_otlp_emitter_dir(emitter_dir: &Path) -> bool {
     let Ok(bytes) = fs_security::read_regular_file(&emitter_dir.join(JOB_FILE)) else {
@@ -717,14 +754,13 @@ pub fn is_otlp_emitter_dir(emitter_dir: &Path) -> bool {
 }
 
 /// Migrate legacy v1 OTLP interval `clio.*` stream attributes into `stream_meta`
-/// so series written before `clio-metric-interval-v2` merge cleanly with v2 points
-/// without ever altering ordinary user attributes in v2 files (#25).
-/// Migrate legacy v1 OTLP interval `clio.*` stream attributes into `stream_meta`
-/// ONLY when the point carries unambiguous legacy v1 provenance (a 16-hex `clio.stream`
-/// fingerprint or legacy `clio.monotonic = false` boolean), preserving ambiguous ordinary
-/// user attributes like `clio.unit` untouched (#23, #25).
-pub fn normalize_legacy_otlp_point(schema: &str, dp: &mut DataPoint) {
-    if schema == INTERVAL_SCHEMA_V2 || !dp.stream_meta.is_empty() {
+/// strictly for recognized legacy schemas (`clio-metric-interval` / `clio-metric-interval-v1`),
+/// validating per-key provenance by point kind and emitter context so ordinary user attributes
+/// (such as `clio.monotonic=false` on a Gauge or standalone `clio.unit`) are preserved (#19).
+pub fn normalize_legacy_otlp_point(schema: &str, emitter: &str, dp: &mut DataPoint) {
+    if !matches!(schema, "clio-metric-interval" | "clio-metric-interval-v1")
+        || !dp.stream_meta.is_empty()
+    {
         return;
     }
     let has_legacy_stream_fp = dp
@@ -734,23 +770,37 @@ pub fn normalize_legacy_otlp_point(schema: &str, dp: &mut DataPoint) {
         .is_some_and(|s| {
             s.len() == 16 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         });
-    let has_legacy_monotonic = dp
-        .attributes
-        .get("clio.monotonic")
-        .and_then(serde_json::Value::as_bool)
-        == Some(false);
-    if !has_legacy_stream_fp && !has_legacy_monotonic {
+    let has_legacy_sum_monotonic = matches!(dp.value, PointValue::Sum(_))
+        && dp
+            .attributes
+            .get("clio.monotonic")
+            .and_then(serde_json::Value::as_bool)
+            == Some(false);
+    if !has_legacy_stream_fp && !has_legacy_sum_monotonic {
         return;
     }
-    for (old_key, new_key) in [
-        ("clio.service", "service"),
-        ("clio.stream", "stream"),
-        ("clio.unit", "unit"),
-        ("clio.monotonic", "monotonic"),
-    ] {
-        if let Some(v) = dp.attributes.remove(old_key) {
-            dp.stream_meta.insert(new_key.to_owned(), v);
-        }
+    if has_legacy_stream_fp && let Some(v) = dp.attributes.remove("clio.stream") {
+        dp.stream_meta.insert("stream".into(), v);
+    }
+    if has_legacy_sum_monotonic && let Some(v) = dp.attributes.remove("clio.monotonic") {
+        dp.stream_meta.insert("monotonic".into(), v);
+    }
+    if emitter == "otlp-_other"
+        && dp
+            .attributes
+            .get("clio.service")
+            .is_some_and(serde_json::Value::is_string)
+        && let Some(v) = dp.attributes.remove("clio.service")
+    {
+        dp.stream_meta.insert("service".into(), v);
+    }
+    if dp
+        .attributes
+        .get("clio.unit")
+        .is_some_and(serde_json::Value::is_string)
+        && let Some(v) = dp.attributes.remove("clio.unit")
+    {
+        dp.stream_meta.insert("unit".into(), v);
     }
 }
 
@@ -871,7 +921,7 @@ pub fn read_metrics(dir: &Path, q: &MetricsQuery) -> Result<MetricsReport, FsErr
                 && file.points.iter().all(|p| p.stream_meta.is_empty());
             for mut p in file.points {
                 if allow_legacy_norm {
-                    normalize_legacy_otlp_point(&file.schema, &mut p);
+                    normalize_legacy_otlp_point(&file.schema, &emitter, &mut p);
                 }
                 if !q.names.is_empty() && !q.names.contains(&p.name) {
                     continue;

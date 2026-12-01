@@ -473,17 +473,24 @@ pub struct DecodedMetrics {
     /// Deduplicated `(service, time_unix_nano)` per affected minute interval for attributable
     /// decode-time rejections so the storage layer marks those intervals `Partial` (#20, #22).
     pub rejected_meta: Vec<(Arc<str>, u64)>,
-    rejected_seen: std::collections::HashSet<(Arc<str>, u64)>,
+    /// True if attributable decode rejections exceeded the bounded `rejected_meta` table (#17).
+    pub rejected_meta_overflow: bool,
+    rejected_seen: std::collections::HashSet<(usize, u64)>,
 }
 
 impl DecodedMetrics {
     pub(crate) fn record_reject(&mut self, service: &Arc<str>, ts_ns: u64) {
         self.rejected += 1;
+        // Deduplicate by shared `Arc<str>` pointer address + minute bucket in O(1) without
+        // re-hashing long service strings per rejected point (#8).
+        let svc_id = Arc::as_ptr(service).cast::<u8>() as usize;
         let bucket_k = ts_ns.saturating_sub(1) / 60_000_000_000;
-        if self.rejected_meta.len() < MAX_ITEMS_PER_REQUEST
-            && self.rejected_seen.insert((Arc::clone(service), bucket_k))
-        {
-            self.rejected_meta.push((Arc::clone(service), ts_ns));
+        if self.rejected_seen.insert((svc_id, bucket_k)) {
+            if self.rejected_meta.len() < MAX_ITEMS_PER_REQUEST {
+                self.rejected_meta.push((Arc::clone(service), ts_ns));
+            } else {
+                self.rejected_meta_overflow = true;
+            }
         }
     }
 }

@@ -1097,3 +1097,105 @@ fn offline_metric_aggregation_marks_precision_loss_as_partial() {
     assert_eq!(report.coverage, "partial");
     assert!(!report.reasons.is_empty());
 }
+
+#[test]
+fn len_sidecar_bounds_committed_prefix_and_prevents_reopen() {
+    let dir = TempDir::new("len-sidecar");
+    let def = std::sync::Arc::new(clio_core::Definition::service("sidecar-svc"));
+    let base_ns = now_epoch_ms().saturating_sub(10_000) * 1_000_000;
+    let rec1 = clio_core::LogRecord {
+        time_unix_nano: Some(base_ns + 1_000_000_000),
+        observed_time_unix_nano: Some(base_ns + 1_000_000_000),
+        severity_number: Some(9),
+        severity_text: Some("INFO".into()),
+        body: Some(json!("committed-line")),
+        ..clio_core::LogRecord::default()
+    };
+    let rec2 = clio_core::LogRecord {
+        time_unix_nano: Some(base_ns + 2_000_000_000),
+        observed_time_unix_nano: Some(base_ns + 2_000_000_000),
+        severity_number: Some(9),
+        severity_text: Some("INFO".into()),
+        body: Some(json!("uncommitted-tail")),
+        ..clio_core::LogRecord::default()
+    };
+    let rec3 = clio_core::LogRecord {
+        time_unix_nano: Some(base_ns + 3_000_000_000),
+        observed_time_unix_nano: Some(base_ns + 3_000_000_000),
+        severity_number: Some(9),
+        severity_text: Some("INFO".into()),
+        body: Some(json!("after-reopen")),
+        ..clio_core::LogRecord::default()
+    };
+
+    // Write rec1 via real writer so active-000001.jsonl has a valid def + rec1 prefix.
+    {
+        let writer = AsyncLogWriter::open(&dir.0, None, &WriterOptions::default()).unwrap();
+        let (outs, _) = writer.write_batch_sync(&[(std::sync::Arc::clone(&def), rec1)]);
+        assert_eq!(outs, vec![WriteOutcome::Accepted]);
+        writer.flush();
+    }
+    let active_path = dir.0.join(active_name(1));
+    let committed_bytes = fs::read(&active_path).unwrap();
+    let committed_len = committed_bytes.len() as u64;
+
+    // Simulate a torn uncommitted tail written after `committed_len` and bounded by `.len` sidecar.
+    {
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(&active_path)
+            .unwrap();
+        let tail_line = serde_json::to_string(&rec2).unwrap();
+        writeln!(f, "{tail_line}").unwrap();
+    }
+    fs::write(
+        dir.0.join(format!("{}.len", active_name(1))),
+        committed_len.to_string(),
+    )
+    .unwrap();
+
+    // Querying must only see the committed prefix, never the uncommitted tail.
+    let rep = query_dir_report(&dir.0, &QuerySpec::default()).unwrap();
+    assert_eq!(rep.records.len(), 1);
+    assert_eq!(rep.records[0].msg, "committed-line");
+    assert_eq!(rep.unreadable, 0);
+
+    // Reopening the store must NOT append to the `.len`-bounded active file; it rotates to gen 2.
+    {
+        let writer = AsyncLogWriter::open(&dir.0, None, &WriterOptions::default()).unwrap();
+        let (outs, _) = writer.write_batch_sync(&[(std::sync::Arc::clone(&def), rec3)]);
+        assert_eq!(outs, vec![WriteOutcome::Accepted]);
+        writer.flush();
+    }
+    assert!(dir.0.join(active_name(2)).exists());
+
+    let (after, _) = query_dir(&dir.0, &QuerySpec::default()).unwrap();
+    let msgs: Vec<&str> = after.iter().map(|r| r.msg.as_str()).collect();
+    assert!(msgs.contains(&"committed-line"), "{msgs:?}");
+    assert!(msgs.contains(&"after-reopen"), "{msgs:?}");
+    assert!(!msgs.contains(&"uncommitted-tail"), "{msgs:?}");
+}
+
+#[test]
+fn normalize_legacy_otlp_point_requires_legacy_provenance() {
+    let mut gauge = clio_core::DataPoint {
+        name: "cpu.load".into(),
+        attributes: {
+            let mut m = serde_json::Map::new();
+            m.insert("clio.monotonic".into(), json!(false));
+            m.insert("clio.unit".into(), json!("1"));
+            m.insert("clio.service".into(), json!("user-tag"));
+            m
+        },
+        stream_meta: serde_json::Map::new(),
+        start_time_unix_nano: 0,
+        time_unix_nano: 1_000_000_000,
+        value: clio_core::PointValue::Gauge(clio_core::Number::int(5)),
+    };
+    // Gauge on regular emitter has no legacy provenance -> user `clio.*` attributes remain intact!
+    normalize_legacy_otlp_point("clio-metric-interval-v1", "otlp-payments", &mut gauge);
+    assert!(gauge.stream_meta.is_empty());
+    assert!(gauge.attributes.contains_key("clio.monotonic"));
+    assert!(gauge.attributes.contains_key("clio.unit"));
+    assert!(gauge.attributes.contains_key("clio.service"));
+}

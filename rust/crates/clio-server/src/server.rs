@@ -175,7 +175,10 @@ impl RunningServer {
         let flush_ok = matches!(
             tokio::time::timeout(
                 teardown_deadline.saturating_duration_since(tokio::time::Instant::now()),
-                tokio::task::spawn_blocking(move || mgr_flush.flush_all()),
+                tokio::task::spawn_blocking(move || {
+                    mgr_flush.flush_all();
+                    mgr_flush.close_writers();
+                }),
             )
             .await,
             Ok(Ok(()))
@@ -970,7 +973,11 @@ async fn handle_otlp(
                 drop(payload);
                 Ok((
                     decoded.rejected,
-                    mgr.ingest_metrics_with_rejects(decoded.points, decoded.rejected_meta),
+                    mgr.ingest_metrics_with_rejects_full(
+                        decoded.points,
+                        decoded.rejected_meta,
+                        decoded.rejected_meta_overflow,
+                    ),
                 ))
             }
             SignalPath::Traces => {
@@ -1436,10 +1443,20 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
         });
     }
-    #[derive(Default)]
+    #[derive(Default, Debug)]
     struct ParsedProp {
         types: Vec<String>,
         enum_vals: Vec<String>,
+        ref_target: Option<String>,
+        items_ref: Option<String>,
+        items_types: Vec<String>,
+    }
+
+    #[derive(Default, Debug)]
+    struct ParsedSchema {
+        additional_false: bool,
+        required: std::collections::BTreeSet<String>,
+        properties: std::collections::BTreeMap<String, ParsedProp>,
     }
 
     fn parse_inline_list(raw: &str) -> Vec<String> {
@@ -1455,25 +1472,15 @@ mod tests {
         }
     }
 
-    fn parse_openapi_schema(
-        spec: &str,
-        schema_name: &str,
-    ) -> (
-        bool,
-        std::collections::BTreeSet<String>,
-        std::collections::BTreeMap<String, ParsedProp>,
-    ) {
+    fn parse_openapi_schemas(spec: &str) -> std::collections::BTreeMap<String, ParsedSchema> {
+        let mut schemas: std::collections::BTreeMap<String, ParsedSchema> =
+            std::collections::BTreeMap::new();
         let mut in_components = false;
         let mut in_schemas = false;
-        let mut in_target = false;
-        let mut schema_indent = 0usize;
-        let mut section: Option<&str> = None;
-        let mut section_indent = 0usize;
+        let mut cur_schema: Option<String> = None;
+        let mut cur_section: Option<&str> = None;
         let mut cur_prop: Option<String> = None;
-        let mut additional_false = false;
-        let mut required = std::collections::BTreeSet::new();
-        let mut properties: std::collections::BTreeMap<String, ParsedProp> =
-            std::collections::BTreeMap::new();
+        let mut in_items = false;
 
         for raw in spec.lines() {
             let trimmed = raw.trim();
@@ -1484,74 +1491,155 @@ mod tests {
             if indent == 0 {
                 in_components = trimmed == "components:";
                 in_schemas = false;
-                in_target = false;
-                section = None;
+                cur_schema = None;
+                cur_section = None;
                 cur_prop = None;
+                in_items = false;
                 continue;
             }
             if in_components && indent == 2 {
                 in_schemas = trimmed == "schemas:";
-                in_target = false;
-                section = None;
+                cur_schema = None;
+                cur_section = None;
                 cur_prop = None;
+                in_items = false;
                 continue;
             }
-            if in_schemas && !in_target {
-                if trimmed == format!("{schema_name}:") {
-                    in_target = true;
-                    schema_indent = indent;
-                    section = None;
-                    cur_prop = None;
-                }
+            if !in_schemas {
                 continue;
             }
-            if in_target {
-                if indent <= schema_indent {
-                    break;
+            if indent == 4
+                && let Some(name) = trimmed.strip_suffix(':')
+            {
+                let name = name.trim().to_owned();
+                schemas.entry(name.clone()).or_default();
+                cur_schema = Some(name);
+                cur_section = None;
+                cur_prop = None;
+                in_items = false;
+                continue;
+            }
+            let Some(sc_name) = cur_schema.as_deref() else {
+                continue;
+            };
+            let sc = schemas.get_mut(sc_name).expect("schema entry");
+            if indent == 6 {
+                cur_section = None;
+                cur_prop = None;
+                in_items = false;
+                if trimmed == "additionalProperties: false" {
+                    sc.additional_false = true;
+                } else if trimmed == "required:" {
+                    cur_section = Some("required");
+                } else if trimmed == "properties:" {
+                    cur_section = Some("properties");
                 }
-                if indent == schema_indent + 2 {
-                    section = None;
-                    cur_prop = None;
-                    if trimmed == "additionalProperties: false" {
-                        additional_false = true;
-                    } else if trimmed == "required:" {
-                        section = Some("required");
-                        section_indent = indent;
-                    } else if trimmed == "properties:" {
-                        section = Some("properties");
-                        section_indent = indent;
-                    }
-                } else if section == Some("required") && indent == section_indent + 2 {
-                    if let Some(item) = trimmed.strip_prefix("- ") {
-                        required.insert(item.trim().trim_matches('"').to_owned());
-                    }
-                } else if section == Some("properties") && indent == section_indent + 2 {
-                    if let Some((k, _)) = trimmed.split_once(':') {
-                        let name = k.trim().trim_matches('"').to_owned();
-                        properties.entry(name.clone()).or_default();
-                        cur_prop = Some(name);
-                    }
-                } else if section == Some("properties")
-                    && indent == section_indent + 4
-                    && let Some(ref prop_name) = cur_prop
-                    && let Some(prop) = properties.get_mut(prop_name)
-                    && let Some((k, v)) = trimmed.split_once(':')
+            } else if cur_section == Some("required") && indent == 8 {
+                if let Some(req) = trimmed.strip_prefix("- ") {
+                    sc.required
+                        .insert(req.trim().trim_matches('"').trim_matches('\'').to_owned());
+                }
+            } else if cur_section == Some("properties") && indent == 8 {
+                if let Some(prop_name) = trimmed.strip_suffix(':') {
+                    let pname = prop_name.trim().to_owned();
+                    sc.properties.entry(pname.clone()).or_default();
+                    cur_prop = Some(pname);
+                    in_items = false;
+                }
+            } else if cur_section == Some("properties") && indent == 10 {
+                in_items = false;
+                if let Some(pname) = cur_prop.as_deref()
+                    && let Some(prop) = sc.properties.get_mut(pname)
                 {
-                    match k.trim() {
-                        "type" => prop.types = parse_inline_list(v),
-                        "enum" => prop.enum_vals = parse_inline_list(v),
-                        _ => {}
+                    if trimmed == "items:" {
+                        in_items = true;
+                    } else if let Some((k, v)) = trimmed.split_once(':') {
+                        let v_unquoted = v.trim().trim_matches('"').trim_matches('\'').to_owned();
+                        match k.trim() {
+                            "type" => prop.types = parse_inline_list(v),
+                            "enum" => prop.enum_vals = parse_inline_list(v),
+                            "$ref" => prop.ref_target = Some(v_unquoted),
+                            _ => {}
+                        }
                     }
+                }
+            } else if cur_section == Some("properties")
+                && in_items
+                && indent == 12
+                && let Some(pname) = cur_prop.as_deref()
+                && let Some(prop) = sc.properties.get_mut(pname)
+                && let Some((k, v)) = trimmed.split_once(':')
+            {
+                let v_unquoted = v.trim().trim_matches('"').trim_matches('\'').to_owned();
+                match k.trim() {
+                    "type" => prop.items_types = parse_inline_list(v),
+                    "$ref" => prop.items_ref = Some(v_unquoted),
+                    _ => {}
                 }
             }
         }
-        (additional_false, required, properties)
+        schemas
     }
 
-    fn assert_json_matches_prop(field: &str, val: &serde_json::Value, prop: &ParsedProp) {
-        if prop.types.is_empty() {
+    fn resolve_schema_ref<'a>(
+        schemas: &'a std::collections::BTreeMap<String, ParsedSchema>,
+        ref_str: &str,
+        path: &str,
+    ) -> &'a ParsedSchema {
+        let name = ref_str
+            .strip_prefix("#/components/schemas/")
+            .filter(|n| !n.is_empty() && !n.contains('/'))
+            .unwrap_or_else(|| panic!("{path}: invalid $ref pointer `{ref_str}`"));
+        schemas
+            .get(name)
+            .unwrap_or_else(|| panic!("{path}: unresolved $ref `{ref_str}`"))
+    }
+
+    fn assert_json_matches_schema(
+        schemas: &std::collections::BTreeMap<String, ParsedSchema>,
+        schema: &ParsedSchema,
+        val: &serde_json::Value,
+        path: &str,
+    ) {
+        let obj = val
+            .as_object()
+            .unwrap_or_else(|| panic!("{path}: expected JSON object, got {val:?}"));
+        for req in &schema.required {
+            assert!(
+                obj.contains_key(req),
+                "{path}: missing required key `{req}`"
+            );
+        }
+        if schema.additional_false {
+            for key in obj.keys() {
+                assert!(
+                    schema.properties.contains_key(key),
+                    "{path}: unexpected extra key `{key}`"
+                );
+            }
+        }
+        for (key, v) in obj {
+            if let Some(prop) = schema.properties.get(key) {
+                assert_json_matches_prop(schemas, &format!("{path}.{key}"), v, prop);
+            }
+        }
+    }
+
+    fn assert_json_matches_prop(
+        schemas: &std::collections::BTreeMap<String, ParsedSchema>,
+        field: &str,
+        val: &serde_json::Value,
+        prop: &ParsedProp,
+    ) {
+        if let Some(ref_str) = prop.ref_target.as_deref() {
+            let target = resolve_schema_ref(schemas, ref_str, field);
+            assert_json_matches_schema(schemas, target, val, field);
             return;
         }
+        assert!(
+            !prop.types.is_empty(),
+            "field `{field}` has neither `$ref` nor `type` in OpenAPI schema"
+        );
         let ok = prop.types.iter().any(|ty| match ty.as_str() {
             "null" => val.is_null(),
             "integer" => val.is_i64() || val.is_u64(),
@@ -1576,6 +1664,22 @@ mod tests {
                 prop.enum_vals
             );
         }
+        if let Some(arr) = val.as_array() {
+            if let Some(item_ref) = prop.items_ref.as_deref() {
+                let target = resolve_schema_ref(schemas, item_ref, &format!("{field}[]"));
+                for (idx, elem) in arr.iter().enumerate() {
+                    assert_json_matches_schema(schemas, target, elem, &format!("{field}[{idx}]"));
+                }
+            } else if !prop.items_types.is_empty() {
+                let item_prop = ParsedProp {
+                    types: prop.items_types.clone(),
+                    ..ParsedProp::default()
+                };
+                for (idx, elem) in arr.iter().enumerate() {
+                    assert_json_matches_prop(schemas, &format!("{field}[{idx}]"), elem, &item_prop);
+                }
+            }
+        }
     }
 
     #[test]
@@ -1583,68 +1687,69 @@ mod tests {
         let spec_path =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../spec/openapi.yaml");
         let spec = std::fs::read_to_string(&spec_path).expect("read spec/openapi.yaml");
-        let (sink_strict, sink_required, sink_props) =
-            parse_openapi_schema(&spec, "RemoteSinkStats");
-        assert!(
-            sink_strict,
-            "RemoteSinkStats must set additionalProperties: false"
-        );
-        assert!(!sink_props.is_empty(), "RemoteSinkStats schema not parsed");
-
-        let (stats_strict, stats_required, stats_props) =
-            parse_openapi_schema(&spec, "StatsResponse");
-        assert!(
-            stats_strict,
-            "StatsResponse must set additionalProperties: false"
-        );
+        let schemas = parse_openapi_schemas(&spec);
+        for name in [
+            "StatsResponse",
+            "IngestStats",
+            "StorageStats",
+            "RemoteSinkStats",
+        ] {
+            let sc = schemas
+                .get(name)
+                .unwrap_or_else(|| panic!("missing OpenAPI schema `{name}`"));
+            assert!(
+                sc.additional_false,
+                "{name} must set additionalProperties: false"
+            );
+            assert!(!sc.properties.is_empty(), "{name} properties not parsed");
+        }
 
         let stats = StatsResponse {
             uptime_seconds: 12,
-            ingest: crate::store_manager::IngestStats::default(),
-            storage: crate::store_manager::StorageStats::default(),
-            remote_sinks: vec![crate::store_manager::RemoteSinkStats {
-                name: "otlp-prod".into(),
-                kind: "otlp_http".into(),
-                sent: 4,
-                retried: 1,
-                dropped: 0,
-                rejected: 2,
-                backlog: 0,
-                last_success_unix_ms: Some(1_796_000_000_000),
-                last_error: None,
-            }],
+            ingest: crate::store_manager::IngestStats {
+                logs_accepted: 10,
+                logs_dropped: 1,
+                metrics_accepted: 5,
+                metrics_dropped: 2,
+                traces_accepted: 3,
+                traces_dropped_by_policy: 4,
+                traces_dropped_overflow: 0,
+            },
+            storage: crate::store_manager::StorageStats {
+                streams: 2,
+                total_bytes: 4096,
+                oldest_record_unix_ms: Some(1_796_000_000_000),
+                actual_retention_hours: Some(1.5),
+                write_errors: 0,
+            },
+            remote_sinks: vec![
+                crate::store_manager::RemoteSinkStats {
+                    name: "otlp-prod".into(),
+                    kind: "otlp_http".into(),
+                    sent: 4,
+                    retried: 1,
+                    dropped: 0,
+                    rejected: 2,
+                    backlog: 0,
+                    last_success_unix_ms: Some(1_796_000_000_000),
+                    last_error: None,
+                },
+                crate::store_manager::RemoteSinkStats {
+                    name: "hook-1".into(),
+                    kind: "webhook".into(),
+                    sent: 0,
+                    retried: 0,
+                    dropped: 1,
+                    rejected: 0,
+                    backlog: 0,
+                    last_success_unix_ms: None,
+                    last_error: Some("delivery failed".into()),
+                },
+            ],
         };
         let val = serde_json::to_value(&stats).expect("serialize stats");
-        let root_obj = val.as_object().expect("stats root");
-        for req in &stats_required {
-            assert!(
-                root_obj.contains_key(req),
-                "missing required StatsResponse key `{req}`"
-            );
-        }
-        for (key, v) in root_obj {
-            let prop = stats_props
-                .get(key)
-                .unwrap_or_else(|| panic!("unexpected StatsResponse key `{key}`"));
-            assert_json_matches_prop(key, v, prop);
-        }
-
-        let sink = val["remote_sinks"][0].as_object().expect("sink obj");
-        for req in &sink_required {
-            assert!(
-                sink.contains_key(req),
-                "missing required RemoteSinkStats key `{req}`"
-            );
-        }
-        for (key, v) in sink {
-            let prop = sink_props
-                .get(key)
-                .unwrap_or_else(|| panic!("RemoteSinkStats key `{key}` missing from OpenAPI"));
-            assert_json_matches_prop(key, v, prop);
-        }
-        assert_eq!(
-            sink.get("rejected").and_then(serde_json::Value::as_u64),
-            Some(2)
-        );
+        let root_schema = schemas.get("StatsResponse").expect("StatsResponse");
+        assert_json_matches_schema(&schemas, root_schema, &val, "StatsResponse");
+        assert_eq!(val["remote_sinks"][0]["rejected"].as_u64(), Some(2));
     }
 }

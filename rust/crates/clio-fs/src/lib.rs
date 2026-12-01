@@ -18,8 +18,8 @@ pub use layout::{Listing, Source, list as list_dir};
 pub use metrics::{
     Coverage, EmitReport, HistogramSummary, INTERVAL_SCHEMA_V2, IntervalFile, IntervalState,
     IntervalStatus, MetricJob, MetricsQuery, MetricsReport, OTLP_INGEST_JOB_HASH, SeriesSummary,
-    emit_metrics, ensure_otlp_job_record, is_otlp_emitter_dir, lock_metrics_emitter,
-    normalize_legacy_otlp_point, read_metrics,
+    emit_metrics, ensure_otlp_job_record, ensure_otlp_job_record_locked, is_otlp_emitter_dir,
+    lock_metrics_emitter, normalize_legacy_otlp_point, read_metrics, validate_otlp_job_record,
 };
 pub use store::LogFsStore;
 pub use store::{
@@ -420,6 +420,30 @@ pub fn query_dir(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<(Vec<Row>, b
     Ok((report.records, report.truncated))
 }
 
+/// Estimate projected `Row` memory + JSON output size including expanded resource/scope fields (#9).
+fn estimate_projected_row_bytes(row: &Row, raw_line_len: usize) -> usize {
+    let field_bytes: usize = row
+        .fields
+        .iter()
+        .map(|(k, v)| k.len() + estimate_json_val_bytes(v) + 16)
+        .sum();
+    raw_line_len.max(64 + row.service.len() + row.msg.len() + field_bytes)
+}
+
+fn estimate_json_val_bytes(v: &serde_json::Value) -> usize {
+    match v {
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => 16,
+        serde_json::Value::String(s) => 24 + s.len(),
+        serde_json::Value::Array(a) => 24 + a.iter().map(estimate_json_val_bytes).sum::<usize>(),
+        serde_json::Value::Object(m) => {
+            32 + m
+                .iter()
+                .map(|(k, val)| 24 + k.len() + estimate_json_val_bytes(val))
+                .sum::<usize>()
+        }
+    }
+}
+
 pub fn query_dir_report(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<QueryReport, FsError> {
     let dir = dir.as_ref();
     let limit = if spec.limit == 0 { 200 } else { spec.limit };
@@ -447,21 +471,48 @@ pub fn query_dir_report(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<Query
             }
         }
         let mut decoder = LineDecoder::default();
+        let mut file_corrupt = false;
         let compact_threshold = limit.saturating_mul(2).max(64);
+        let mut held_projected_bytes: usize = newest.iter().map(|(_, b)| *b).sum();
+        let byte_compact_cap = max_bytes.saturating_mul(2).max(64 * 1024);
         let ok = stream_store_file_lines(&file, |line| {
-            if let Some(r) = decoder.decode(line)
-                && spec.matches(&r)
-            {
-                newest.push((r, line.len()));
-                if newest.len() >= compact_threshold {
-                    newest.sort_by_key(|(row, _)| row.ts_ms);
-                    if newest.len() > limit {
-                        newest.drain(..newest.len() - limit);
-                        truncated = true;
+            let before_defs = decoder.def_count();
+            if let Some(r) = decoder.decode(line) {
+                if spec.matches(&r) {
+                    let row_bytes = estimate_projected_row_bytes(&r, line.len());
+                    held_projected_bytes = held_projected_bytes.saturating_add(row_bytes);
+                    newest.push((r, row_bytes));
+                    if newest.len() >= compact_threshold || held_projected_bytes > byte_compact_cap
+                    {
+                        newest.sort_by_key(|(row, _)| row.ts_ms);
+                        if newest.len() > limit {
+                            newest.drain(..newest.len() - limit);
+                            truncated = true;
+                        }
+                        let mut sum = 0_usize;
+                        let mut keep_from = newest.len();
+                        while keep_from > 0 {
+                            let sz = newest[keep_from - 1].1 + 2;
+                            if sum + sz > max_bytes && keep_from < newest.len() {
+                                truncated = true;
+                                break;
+                            }
+                            sum += sz;
+                            keep_from -= 1;
+                        }
+                        if keep_from > 0 {
+                            newest.drain(..keep_from);
+                        }
+                        held_projected_bytes = newest.iter().map(|(_, b)| *b).sum();
                     }
                 }
+            } else if decoder.def_count() == before_defs && !line.contains("\"clio_def\"") {
+                file_corrupt = true;
             }
         });
+        if file_corrupt {
+            unreadable += 1;
+        }
         if !ok {
             unreadable += 1;
             continue;
