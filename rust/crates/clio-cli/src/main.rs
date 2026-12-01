@@ -6,7 +6,8 @@ use clio_fs::{
     read_metrics, stats_dir, tail_dir,
 };
 use clio_server::{
-    ClioConfig, DeliveryOutcome, RemotePipeline, check_config_file, send_test_webhook, start_server,
+    DeliveryOutcome, RemotePipeline, check_config_file, load_and_check_config_file,
+    send_test_webhook, start_server,
 };
 use clio_sources::{
     AnySource, ChainMode, FieldMap, JournaldSource, LogFsSource, NdjsonFileSource, SourceChain,
@@ -222,6 +223,9 @@ enum Commands {
         /// Additional stream directories to scan. Repeatable.
         #[arg(long = "dir")]
         dirs: Vec<PathBuf>,
+        /// Optional `sources.json` file to include alongside local stream directories.
+        #[arg(long)]
+        sources: Option<PathBuf>,
         #[arg(long)]
         from: Option<String>,
         #[arg(long)]
@@ -622,29 +626,29 @@ fn main() -> Result<()> {
             }
         }
         Commands::Serve { config } => {
-            let report = check_config_file(&config);
-            if !report.ok {
-                for diag in &report.diagnostics {
-                    eprintln!(
-                        "[{:?}] {} ({}): {}",
-                        diag.severity, diag.field, diag.code, diag.message
-                    );
+            let (loaded, _report) = match load_and_check_config_file(&config) {
+                Ok(pair) => pair,
+                Err(report) => {
+                    for diag in &report.diagnostics {
+                        eprintln!(
+                            "[{:?}] {} ({}): {}",
+                            diag.severity, diag.field, diag.code, diag.message
+                        );
+                    }
+                    bail!("configuration check failed for {}", config.display());
                 }
-                bail!("configuration check failed for {}", config.display());
-            }
-            let raw = std::fs::read_to_string(&config)
-                .with_context(|| format!("read {}", config.display()))?;
-            let cfg: ClioConfig = toml::from_str(&raw).context("parse clio.toml")?;
+            };
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
                 .context("build tokio runtime")?;
-            let pipeline =
-                std::sync::Arc::new(RemotePipeline::from_config(&cfg).map_err(anyhow::Error::msg)?);
+            let pipeline = std::sync::Arc::new(
+                RemotePipeline::from_loaded_config(&loaded).map_err(anyhow::Error::msg)?,
+            );
             let observer: Option<std::sync::Arc<dyn clio_server::IngestObserver>> =
                 (!pipeline.is_empty()).then_some(pipeline);
             rt.block_on(async move {
-                let server = start_server(&cfg, observer)
+                let server = start_server(&loaded.config, observer)
                     .await
                     .map_err(anyhow::Error::msg)?;
                 if let Some(addr) = server.http_addr {
@@ -663,6 +667,7 @@ fn main() -> Result<()> {
             trace_id,
             data_dir,
             dirs,
+            sources,
             from,
             to,
             limit,
@@ -670,7 +675,15 @@ fn main() -> Result<()> {
         } => {
             let from_ms = parse_ts_bound(from.as_deref(), now_ms)?;
             let to_ms = parse_ts_bound(to.as_deref(), now_ms)?;
-            let report = trace::run_trace(&trace_id, &data_dir, &dirs, from_ms, to_ms, limit);
+            let report = trace::run_trace(
+                &trace_id,
+                &data_dir,
+                &dirs,
+                sources.as_deref(),
+                from_ms,
+                to_ms,
+                limit,
+            );
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -701,21 +714,21 @@ fn main() -> Result<()> {
         }
         Commands::Webhook { command } => match command {
             WebhookCommand::Test { config, sink } => {
-                let report = check_config_file(&config);
-                if !report.ok {
-                    for diag in &report.diagnostics {
-                        eprintln!(
-                            "[{:?}] {} ({}): {}",
-                            diag.severity, diag.field, diag.code, diag.message
-                        );
+                let (loaded, _report) = match load_and_check_config_file(&config) {
+                    Ok(pair) => pair,
+                    Err(report) => {
+                        for diag in &report.diagnostics {
+                            eprintln!(
+                                "[{:?}] {} ({}): {}",
+                                diag.severity, diag.field, diag.code, diag.message
+                            );
+                        }
+                        bail!("configuration check failed for {}", config.display());
                     }
-                    bail!("configuration check failed for {}", config.display());
-                }
-                let raw = std::fs::read_to_string(&config)
-                    .with_context(|| format!("read {}", config.display()))?;
-                let cfg: ClioConfig = toml::from_str(&raw).context("parse clio.toml")?;
-                let (outcome, elapsed_ms) =
-                    send_test_webhook(&cfg, &sink).map_err(anyhow::Error::msg)?;
+                };
+                let started = std::time::Instant::now();
+                let outcome = send_test_webhook(&loaded, &sink).map_err(anyhow::Error::msg)?;
+                let elapsed_ms = started.elapsed().as_millis();
                 match outcome {
                     DeliveryOutcome::Delivered => {
                         println!("webhook `{sink}` delivered in {elapsed_ms}ms");

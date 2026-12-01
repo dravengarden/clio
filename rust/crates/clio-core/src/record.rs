@@ -240,9 +240,8 @@ impl LogRecord {
             }
         }
         if let Some(span) = &self.span_id {
-            fields
-                .entry("span_id".into())
-                .or_insert_with(|| Value::from(span.as_str()));
+            // Canonical OTLP span_id is authoritative over any app attribute of the same name.
+            fields.insert("span_id".into(), Value::from(span.as_str()));
         }
         Row {
             ts_ms: self.effective_unix_nano() / 1_000_000,

@@ -1,11 +1,18 @@
-//! Decoded OTLP metrics and trace spans plus JSON decoding and conversion to
-//! Clio storage records.
+//! Decoded OTLP metrics and trace spans plus JSON decoding, per-request memory
+//! budgets, and projection to Clio storage records.
 
-use crate::{DecodeError, MAX_DEPTH, MAX_LINE_BYTES, decode_kvs, decode_resource, decode_scope};
-use clio_core::{Definition, LogRecord};
+use crate::{
+    DecodeError, MAX_DEFINITION_BYTES, MAX_LINE_BYTES, decode_kvs, decode_resource, decode_scope,
+};
+use clio_core::{Buckets, Definition, ExpHistogram, LogRecord, Number};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+
+/// Maximum log records, metric data points, or spans accepted from one request.
+pub const MAX_ITEMS_PER_REQUEST: usize = 10_000;
+/// Approximate decoded heap budget enforced per request across all signals.
+pub const MAX_DECODED_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpanStatusCode {
@@ -97,12 +104,30 @@ impl SpanKind {
     }
 }
 
-/// One decoded OTLP span.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpanEvent {
+    pub time_unix_nano: u64,
+    pub name: String,
+    pub attributes: Map<String, Value>,
+    pub dropped_attributes_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpanLink {
+    pub trace_id: String,
+    pub span_id: String,
+    pub trace_state: Option<String>,
+    pub attributes: Map<String, Value>,
+    pub dropped_attributes_count: u32,
+}
+
+/// One decoded OTLP span (carrying full `events`/`links`/`trace_state` for `full` mode).
 #[derive(Debug, Clone)]
 pub struct OtlpSpan {
     pub trace_id: String,
     pub span_id: String,
     pub parent_span_id: Option<String>,
+    pub trace_state: Option<String>,
     pub name: String,
     pub kind: SpanKind,
     pub start_time_unix_nano: u64,
@@ -112,6 +137,10 @@ pub struct OtlpSpan {
     pub status_message: Option<String>,
     pub attributes: Map<String, Value>,
     pub dropped_attributes_count: u32,
+    pub events: Vec<SpanEvent>,
+    pub dropped_events_count: u32,
+    pub links: Vec<SpanLink>,
+    pub dropped_links_count: u32,
 }
 
 impl OtlpSpan {
@@ -124,8 +153,10 @@ impl OtlpSpan {
         nanos as f64 / 1_000_000.0
     }
 
-    /// Project this span into a Clio `LogRecord` (`event_name = "otel.span"`)
-    /// so traces reuse the `clio-fs` segmented zstd store and query/agg engine.
+    /// Project this span into a Clio `LogRecord` (`event_name = "otel.span"`).
+    /// When `summary_only` is true, events/links are omitted and attributes are
+    /// bounded; when false (`full` mode), events, links, `trace_state`, and drop
+    /// counts are preserved.
     #[must_use]
     pub fn to_log_record(&self, summary_only: bool) -> LogRecord {
         let mut attrs = if summary_only {
@@ -158,9 +189,59 @@ impl OtlpSpan {
         {
             attrs.insert("span.status_message".into(), Value::from(msg.as_str()));
         }
+        if !summary_only {
+            if let Some(ts) = &self.trace_state
+                && !ts.is_empty()
+            {
+                attrs.insert("span.trace_state".into(), Value::from(ts.as_str()));
+            }
+            if !self.events.is_empty() {
+                let evs: Vec<Value> = self
+                    .events
+                    .iter()
+                    .map(|e| {
+                        serde_json::json!({
+                            "time_unix_nano": e.time_unix_nano.to_string(),
+                            "name": e.name,
+                            "attributes": e.attributes,
+                            "dropped_attributes_count": e.dropped_attributes_count,
+                        })
+                    })
+                    .collect();
+                attrs.insert("span.events".into(), Value::Array(evs));
+            }
+            if self.dropped_events_count > 0 {
+                attrs.insert(
+                    "span.dropped_events_count".into(),
+                    Value::from(self.dropped_events_count),
+                );
+            }
+            if !self.links.is_empty() {
+                let lks: Vec<Value> = self
+                    .links
+                    .iter()
+                    .map(|l| {
+                        serde_json::json!({
+                            "trace_id": l.trace_id,
+                            "span_id": l.span_id,
+                            "trace_state": l.trace_state,
+                            "attributes": l.attributes,
+                            "dropped_attributes_count": l.dropped_attributes_count,
+                        })
+                    })
+                    .collect();
+                attrs.insert("span.links".into(), Value::Array(lks));
+            }
+            if self.dropped_links_count > 0 {
+                attrs.insert(
+                    "span.dropped_links_count".into(),
+                    Value::from(self.dropped_links_count),
+                );
+            }
+        }
         let sev = match self.status_code {
-            SpanStatusCode::Error => 17,                     // ERROR
-            SpanStatusCode::Unset | SpanStatusCode::Ok => 9, // INFO
+            SpanStatusCode::Error => 17,
+            SpanStatusCode::Unset | SpanStatusCode::Ok => 9,
         };
         LogRecord {
             time_unix_nano: (self.start_time_unix_nano > 0).then_some(self.start_time_unix_nano),
@@ -195,25 +276,68 @@ pub struct DecodedSpans {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OtlpMetricKind {
-    Gauge,
-    Sum,
-    Histogram,
+pub enum AggregationTemporality {
+    Unspecified,
+    Delta,
+    Cumulative,
 }
 
+impl AggregationTemporality {
+    #[must_use]
+    pub fn from_proto(v: i32) -> Self {
+        match v {
+            1 => Self::Delta,
+            2 => Self::Cumulative,
+            _ => Self::Unspecified,
+        }
+    }
+
+    #[must_use]
+    pub fn to_proto(self) -> i32 {
+        match self {
+            Self::Unspecified => 0,
+            Self::Delta => 1,
+            Self::Cumulative => 2,
+        }
+    }
+
+    #[must_use]
+    pub fn from_json(v: &Value) -> Self {
+        if let Some(n) = v.as_i64() {
+            return Self::from_proto(n as i32);
+        }
+        match v.as_str().unwrap_or_default() {
+            "AGGREGATION_TEMPORALITY_DELTA" | "DELTA" => Self::Delta,
+            "AGGREGATION_TEMPORALITY_CUMULATIVE" | "CUMULATIVE" => Self::Cumulative,
+            _ => Self::Unspecified,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum OtlpMetricData {
+    Gauge(Number),
+    Sum {
+        value: Number,
+        temporality: AggregationTemporality,
+        is_monotonic: bool,
+    },
+    ExpHistogram {
+        histogram: ExpHistogram,
+        temporality: AggregationTemporality,
+    },
+}
+
+/// Typed OTLP metric point using shared `Arc<str>` metadata to prevent per-point amplification.
 #[derive(Debug, Clone)]
 pub struct OtlpMetricPoint {
-    pub service: String,
-    pub name: String,
-    pub unit: String,
-    pub kind: OtlpMetricKind,
+    pub service: Arc<str>,
+    pub name: Arc<str>,
+    pub unit: Arc<str>,
     pub start_time_unix_nano: u64,
     pub time_unix_nano: u64,
     pub attributes: BTreeMap<String, Value>,
-    pub value: f64,
-    pub count: Option<u64>,
-    pub min: Option<f64>,
-    pub max: Option<f64>,
+    pub data: OtlpMetricData,
 }
 
 #[derive(Debug, Default)]
@@ -237,12 +361,43 @@ pub fn service_name_from_def(def: &Definition) -> String {
         .to_owned()
 }
 
+pub(crate) fn estimate_value_bytes(v: &Value) -> usize {
+    match v {
+        Value::Null | Value::Bool(_) | Value::Number(_) => 16,
+        Value::String(s) => 24 + s.len(),
+        Value::Array(a) => 24 + a.iter().map(estimate_value_bytes).sum::<usize>(),
+        Value::Object(m) => {
+            32 + m
+                .iter()
+                .map(|(k, val)| 24 + k.len() + estimate_value_bytes(val))
+                .sum::<usize>()
+        }
+    }
+}
+
+pub(crate) fn estimate_map_bytes(m: &Map<String, Value>) -> usize {
+    32 + m
+        .iter()
+        .map(|(k, v)| 24 + k.len() + estimate_value_bytes(v))
+        .sum::<usize>()
+}
+
 fn json_u64(v: &Value) -> Option<u64> {
     if let Some(u) = v.as_u64() {
         return Some(u);
     }
     if let Some(s) = v.as_str() {
         return s.parse::<u64>().ok();
+    }
+    None
+}
+
+fn json_i64(v: &Value) -> Option<i64> {
+    if let Some(i) = v.as_i64() {
+        return Some(i);
+    }
+    if let Some(s) = v.as_str() {
+        return s.parse::<i64>().ok();
     }
     None
 }
@@ -268,7 +423,7 @@ fn json_str(obj: &Map<String, Value>, camel: &str, snake: &str) -> String {
         .to_owned()
 }
 
-/// Decode an OTLP/JSON `ExportTraceServiceRequest` document.
+/// Decode an OTLP/JSON `ExportTraceServiceRequest` document with per-request budgets.
 pub fn decode_traces_json(
     line: &str,
     received_unix_nano: u64,
@@ -285,6 +440,8 @@ pub fn decode_traces_json(
         return Ok(DecodedSpans::default());
     };
     let mut out = DecodedSpans::default();
+    let mut def_bytes = 0_usize;
+    let mut decoded_bytes = 0_usize;
     for rs in resource_spans {
         let Value::Object(rs) = rs else {
             out.rejected += 1;
@@ -292,6 +449,7 @@ pub fn decode_traces_json(
         };
         let resource = rs.get("resource").and_then(|r| decode_resource(r).ok());
         let resource_schema_url = json_str(rs, "schemaUrl", "schema_url");
+        let res_cost = resource.as_ref().map_or(0, estimate_map_bytes) + resource_schema_url.len();
         let Some(Value::Array(scope_spans)) = json_field(rs, "scopeSpans", "scope_spans") else {
             continue;
         };
@@ -300,6 +458,17 @@ pub fn decode_traces_json(
                 out.rejected += 1;
                 continue;
             };
+            let Some(Value::Array(spans)) = ss.get("spans") else {
+                continue;
+            };
+            if spans.is_empty() {
+                continue;
+            }
+            if def_bytes.saturating_add(res_cost) > MAX_DEFINITION_BYTES {
+                out.rejected += spans.len() as u64;
+                continue;
+            }
+            def_bytes += res_cost;
             let scope = ss.get("scope").and_then(|s| decode_scope(s).ok());
             let def = Arc::new(Definition {
                 resource: resource.clone(),
@@ -307,80 +476,159 @@ pub fn decode_traces_json(
                 scope,
                 scope_schema_url: json_str(ss, "schemaUrl", "schema_url"),
             });
-            let Some(Value::Array(spans)) = ss.get("spans") else {
-                continue;
-            };
             for raw in spans {
+                if out.spans.len() >= MAX_ITEMS_PER_REQUEST || decoded_bytes >= MAX_DECODED_BYTES {
+                    out.rejected += 1;
+                    continue;
+                }
                 let Value::Object(sp) = raw else {
                     out.rejected += 1;
                     continue;
                 };
-                let trace_id = json_str(sp, "traceId", "trace_id").to_ascii_lowercase();
-                let span_id = json_str(sp, "spanId", "span_id").to_ascii_lowercase();
-                let parent_span_id = {
-                    let s = json_str(sp, "parentSpanId", "parent_span_id").to_ascii_lowercase();
-                    (!s.is_empty()).then_some(s)
-                };
-                let name = json_str(sp, "name", "name");
-                let kind = sp
-                    .get("kind")
-                    .map_or(SpanKind::Unspecified, SpanKind::from_json);
-                let start_time_unix_nano =
-                    json_field(sp, "startTimeUnixNano", "start_time_unix_nano")
-                        .and_then(json_u64)
-                        .unwrap_or(0);
-                let end_time_unix_nano = json_field(sp, "endTimeUnixNano", "end_time_unix_nano")
-                    .and_then(json_u64)
-                    .unwrap_or(0);
-                let (status_code, status_message) =
-                    if let Some(Value::Object(st)) = sp.get("status") {
-                        let code = st
-                            .get("code")
-                            .map_or(SpanStatusCode::Unset, SpanStatusCode::from_json);
-                        let msg = st
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .map(ToOwned::to_owned);
-                        (code, msg)
-                    } else {
-                        (SpanStatusCode::Unset, None)
-                    };
-                let attributes = sp
-                    .get("attributes")
-                    .map(|a| decode_kvs(a, 0))
-                    .transpose()
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default();
-                let dropped_attributes_count =
-                    json_field(sp, "droppedAttributesCount", "dropped_attributes_count")
-                        .and_then(json_u64)
-                        .unwrap_or(0) as u32;
-                out.spans.push((
-                    Arc::clone(&def),
-                    OtlpSpan {
-                        trace_id,
-                        span_id,
-                        parent_span_id,
-                        name,
-                        kind,
-                        start_time_unix_nano,
-                        end_time_unix_nano,
-                        received_unix_nano,
-                        status_code,
-                        status_message,
-                        attributes,
-                        dropped_attributes_count,
-                    },
-                ));
+                let span = decode_json_span(sp, received_unix_nano);
+                decoded_bytes += 128
+                    + span.name.len()
+                    + estimate_map_bytes(&span.attributes)
+                    + span.events.len() * 64
+                    + span.links.len() * 64;
+                if decoded_bytes > MAX_DECODED_BYTES {
+                    out.rejected += 1;
+                    continue;
+                }
+                out.spans.push((Arc::clone(&def), span));
             }
         }
     }
     Ok(out)
 }
 
-/// Decode an OTLP/JSON `ExportMetricsServiceRequest` document.
+fn decode_json_span(sp: &Map<String, Value>, received_unix_nano: u64) -> OtlpSpan {
+    let trace_id = json_str(sp, "traceId", "trace_id").to_ascii_lowercase();
+    let span_id = json_str(sp, "spanId", "span_id").to_ascii_lowercase();
+    let parent_span_id = {
+        let s = json_str(sp, "parentSpanId", "parent_span_id").to_ascii_lowercase();
+        (!s.is_empty()).then_some(s)
+    };
+    let trace_state = {
+        let s = json_str(sp, "traceState", "trace_state");
+        (!s.is_empty()).then_some(s)
+    };
+    let name = json_str(sp, "name", "name");
+    let kind = sp
+        .get("kind")
+        .map_or(SpanKind::Unspecified, SpanKind::from_json);
+    let start_time_unix_nano = json_field(sp, "startTimeUnixNano", "start_time_unix_nano")
+        .and_then(json_u64)
+        .unwrap_or(0);
+    let end_time_unix_nano = json_field(sp, "endTimeUnixNano", "end_time_unix_nano")
+        .and_then(json_u64)
+        .unwrap_or(0);
+    let (status_code, status_message) = if let Some(Value::Object(st)) = sp.get("status") {
+        let code = st
+            .get("code")
+            .map_or(SpanStatusCode::Unset, SpanStatusCode::from_json);
+        let msg = st
+            .get("message")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        (code, msg)
+    } else {
+        (SpanStatusCode::Unset, None)
+    };
+    let attributes = sp
+        .get("attributes")
+        .map(|a| decode_kvs(a, 0))
+        .transpose()
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let dropped_attributes_count =
+        json_field(sp, "droppedAttributesCount", "dropped_attributes_count")
+            .and_then(json_u64)
+            .unwrap_or(0) as u32;
+    let events = sp
+        .get("events")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_object)
+                .map(|ev| SpanEvent {
+                    time_unix_nano: json_field(ev, "timeUnixNano", "time_unix_nano")
+                        .and_then(json_u64)
+                        .unwrap_or(0),
+                    name: json_str(ev, "name", "name"),
+                    attributes: ev
+                        .get("attributes")
+                        .and_then(|a| decode_kvs(a, 0).ok())
+                        .unwrap_or_default(),
+                    dropped_attributes_count: json_field(
+                        ev,
+                        "droppedAttributesCount",
+                        "dropped_attributes_count",
+                    )
+                    .and_then(json_u64)
+                    .unwrap_or(0) as u32,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let dropped_events_count = json_field(sp, "droppedEventsCount", "dropped_events_count")
+        .and_then(json_u64)
+        .unwrap_or(0) as u32;
+    let links = sp
+        .get("links")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_object)
+                .map(|lk| {
+                    let ts = json_str(lk, "traceState", "trace_state");
+                    SpanLink {
+                        trace_id: json_str(lk, "traceId", "trace_id").to_ascii_lowercase(),
+                        span_id: json_str(lk, "spanId", "span_id").to_ascii_lowercase(),
+                        trace_state: (!ts.is_empty()).then_some(ts),
+                        attributes: lk
+                            .get("attributes")
+                            .and_then(|a| decode_kvs(a, 0).ok())
+                            .unwrap_or_default(),
+                        dropped_attributes_count: json_field(
+                            lk,
+                            "droppedAttributesCount",
+                            "dropped_attributes_count",
+                        )
+                        .and_then(json_u64)
+                        .unwrap_or(0) as u32,
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let dropped_links_count = json_field(sp, "droppedLinksCount", "dropped_links_count")
+        .and_then(json_u64)
+        .unwrap_or(0) as u32;
+    OtlpSpan {
+        trace_id,
+        span_id,
+        parent_span_id,
+        trace_state,
+        name,
+        kind,
+        start_time_unix_nano,
+        end_time_unix_nano,
+        received_unix_nano,
+        status_code,
+        status_message,
+        attributes,
+        dropped_attributes_count,
+        events,
+        dropped_events_count,
+        links,
+        dropped_links_count,
+    }
+}
+
+/// Decode an OTLP/JSON `ExportMetricsServiceRequest` document with per-request budgets.
 pub fn decode_metrics_json(
     line: &str,
     received_unix_nano: u64,
@@ -398,6 +646,7 @@ pub fn decode_metrics_json(
         return Ok(DecodedMetrics::default());
     };
     let mut out = DecodedMetrics::default();
+    let mut decoded_bytes = 0_usize;
     for rm in resource_metrics {
         let Value::Object(rm) = rm else {
             out.rejected += 1;
@@ -410,7 +659,7 @@ pub fn decode_metrics_json(
             scope: None,
             scope_schema_url: String::new(),
         };
-        let service = service_name_from_def(&def);
+        let service: Arc<str> = Arc::from(service_name_from_def(&def));
         let Some(Value::Array(scope_metrics)) = json_field(rm, "scopeMetrics", "scope_metrics")
         else {
             continue;
@@ -433,140 +682,225 @@ pub fn decode_metrics_json(
                     out.rejected += 1;
                     continue;
                 }
-                let unit = json_str(m, "unit", "unit");
+                let name: Arc<str> = Arc::from(name);
+                let unit: Arc<str> = Arc::from(json_str(m, "unit", "unit"));
                 if let Some(Value::Object(gauge)) = m.get("gauge") {
                     decode_json_number_points(
                         &service,
                         &name,
                         &unit,
-                        OtlpMetricKind::Gauge,
+                        None,
+                        false,
                         gauge,
                         received_unix_nano,
+                        &mut decoded_bytes,
                         &mut out,
                     );
                 } else if let Some(Value::Object(sum)) = m.get("sum") {
+                    let temp = json_field(sum, "aggregationTemporality", "aggregation_temporality")
+                        .map_or(
+                            AggregationTemporality::Unspecified,
+                            AggregationTemporality::from_json,
+                        );
+                    let mono = json_field(sum, "isMonotonic", "is_monotonic")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
                     decode_json_number_points(
                         &service,
                         &name,
                         &unit,
-                        OtlpMetricKind::Sum,
+                        Some(temp),
+                        mono,
                         sum,
                         received_unix_nano,
+                        &mut decoded_bytes,
                         &mut out,
                     );
-                } else if let Some(Value::Object(hist)) = m
-                    .get("histogram")
-                    .or_else(|| m.get("exponentialHistogram"))
-                    .or_else(|| m.get("exponential_histogram"))
+                } else if let Some(Value::Object(eh)) =
+                    json_field(m, "exponentialHistogram", "exponential_histogram")
                 {
-                    decode_json_histogram_points(
+                    decode_json_exp_hist_points(
                         &service,
                         &name,
                         &unit,
-                        hist,
+                        eh,
                         received_unix_nano,
+                        &mut decoded_bytes,
                         &mut out,
                     );
+                } else if let Some(Value::Object(h)) = m.get("histogram") {
+                    // Explicit-bucket histograms are not collapsed into scalar sums.
+                    let count = json_field(h, "dataPoints", "data_points")
+                        .and_then(Value::as_array)
+                        .map_or(1, |a| a.len().max(1) as u64);
+                    out.rejected += count;
                 }
             }
         }
     }
-    let _ = MAX_DEPTH;
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_json_number_points(
-    service: &str,
-    name: &str,
-    unit: &str,
-    kind: OtlpMetricKind,
+    service: &Arc<str>,
+    name: &Arc<str>,
+    unit: &Arc<str>,
+    sum_temporality: Option<AggregationTemporality>,
+    is_monotonic: bool,
     container: &Map<String, Value>,
     received_unix_nano: u64,
+    decoded_bytes: &mut usize,
     out: &mut DecodedMetrics,
 ) {
     let Some(Value::Array(dps)) = json_field(container, "dataPoints", "data_points") else {
         return;
     };
     for dp in dps {
+        if out.points.len() >= MAX_ITEMS_PER_REQUEST || *decoded_bytes >= MAX_DECODED_BYTES {
+            out.rejected += 1;
+            continue;
+        }
         let Value::Object(dp) = dp else {
             out.rejected += 1;
             continue;
         };
-        let value = json_field(dp, "asDouble", "as_double")
-            .and_then(json_f64)
-            .or_else(|| json_field(dp, "asInt", "as_int").and_then(json_f64));
-        let Some(value) = value else {
+        let num = if let Some(i) = json_field(dp, "asInt", "as_int").and_then(json_i64) {
+            Number::int(i)
+        } else if let Some(f) = json_field(dp, "asDouble", "as_double").and_then(json_f64) {
+            Number::double(f)
+        } else {
             out.rejected += 1;
             continue;
         };
-        let attrs = dp
+        let attrs_map = dp
             .get("attributes")
             .and_then(|a| decode_kvs(a, 0).ok())
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
+            .unwrap_or_default();
+        *decoded_bytes += 96 + estimate_map_bytes(&attrs_map);
+        if *decoded_bytes > MAX_DECODED_BYTES {
+            out.rejected += 1;
+            continue;
+        }
+        let data = match sum_temporality {
+            None => OtlpMetricData::Gauge(num),
+            Some(temporality) => OtlpMetricData::Sum {
+                value: num,
+                temporality,
+                is_monotonic,
+            },
+        };
         out.points.push(OtlpMetricPoint {
-            service: service.to_owned(),
-            name: name.to_owned(),
-            unit: unit.to_owned(),
-            kind,
+            service: Arc::clone(service),
+            name: Arc::clone(name),
+            unit: Arc::clone(unit),
             start_time_unix_nano: json_field(dp, "startTimeUnixNano", "start_time_unix_nano")
                 .and_then(json_u64)
                 .unwrap_or(0),
             time_unix_nano: json_field(dp, "timeUnixNano", "time_unix_nano")
                 .and_then(json_u64)
                 .unwrap_or(received_unix_nano),
-            attributes: attrs,
-            value,
-            count: None,
-            min: None,
-            max: None,
+            attributes: attrs_map.into_iter().collect(),
+            data,
         });
     }
 }
 
-fn decode_json_histogram_points(
-    service: &str,
-    name: &str,
-    unit: &str,
+fn decode_json_exp_hist_points(
+    service: &Arc<str>,
+    name: &Arc<str>,
+    unit: &Arc<str>,
     container: &Map<String, Value>,
     received_unix_nano: u64,
+    decoded_bytes: &mut usize,
     out: &mut DecodedMetrics,
 ) {
+    let temporality = json_field(
+        container,
+        "aggregationTemporality",
+        "aggregation_temporality",
+    )
+    .map_or(
+        AggregationTemporality::Unspecified,
+        AggregationTemporality::from_json,
+    );
     let Some(Value::Array(dps)) = json_field(container, "dataPoints", "data_points") else {
         return;
     };
     for dp in dps {
+        if out.points.len() >= MAX_ITEMS_PER_REQUEST || *decoded_bytes >= MAX_DECODED_BYTES {
+            out.rejected += 1;
+            continue;
+        }
         let Value::Object(dp) = dp else {
             out.rejected += 1;
             continue;
         };
         let count = dp.get("count").and_then(json_u64).unwrap_or(0);
-        let sum = dp.get("sum").and_then(json_f64).unwrap_or(0.0);
+        let sum = dp.get("sum").and_then(json_f64);
+        let scale = dp.get("scale").and_then(json_i64).unwrap_or(0) as i32;
+        let zero_count = json_field(dp, "zeroCount", "zero_count")
+            .and_then(json_u64)
+            .unwrap_or(0);
+        let zero_threshold = json_field(dp, "zeroThreshold", "zero_threshold")
+            .and_then(json_f64)
+            .unwrap_or(0.0);
+        let positive = decode_json_buckets(dp.get("positive"));
+        let negative = decode_json_buckets(dp.get("negative"));
         let min = dp.get("min").and_then(json_f64);
         let max = dp.get("max").and_then(json_f64);
-        let attrs = dp
+        let hist = ExpHistogram {
+            count,
+            sum: sum.unwrap_or(0.0),
+            min: min.unwrap_or(0.0),
+            max: max.unwrap_or(0.0),
+            scale,
+            zero_count,
+            zero_threshold,
+            positive,
+            negative,
+        };
+        let attrs_map = dp
             .get("attributes")
             .and_then(|a| decode_kvs(a, 0).ok())
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
+            .unwrap_or_default();
+        *decoded_bytes += 128
+            + estimate_map_bytes(&attrs_map)
+            + (hist.positive.bucket_counts.len() + hist.negative.bucket_counts.len()) * 8;
+        if *decoded_bytes > MAX_DECODED_BYTES {
+            out.rejected += 1;
+            continue;
+        }
         out.points.push(OtlpMetricPoint {
-            service: service.to_owned(),
-            name: name.to_owned(),
-            unit: unit.to_owned(),
-            kind: OtlpMetricKind::Histogram,
+            service: Arc::clone(service),
+            name: Arc::clone(name),
+            unit: Arc::clone(unit),
             start_time_unix_nano: json_field(dp, "startTimeUnixNano", "start_time_unix_nano")
                 .and_then(json_u64)
                 .unwrap_or(0),
             time_unix_nano: json_field(dp, "timeUnixNano", "time_unix_nano")
                 .and_then(json_u64)
                 .unwrap_or(received_unix_nano),
-            attributes: attrs,
-            value: sum,
-            count: Some(count),
-            min,
-            max,
+            attributes: attrs_map.into_iter().collect(),
+            data: OtlpMetricData::ExpHistogram {
+                histogram: hist,
+                temporality,
+            },
         });
+    }
+}
+
+fn decode_json_buckets(v: Option<&Value>) -> Buckets {
+    let Some(Value::Object(obj)) = v else {
+        return Buckets::default();
+    };
+    let offset = obj.get("offset").and_then(json_i64).unwrap_or(0) as i32;
+    let bucket_counts = json_field(obj, "bucketCounts", "bucket_counts")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(json_u64).collect())
+        .unwrap_or_default();
+    Buckets {
+        offset,
+        bucket_counts,
     }
 }

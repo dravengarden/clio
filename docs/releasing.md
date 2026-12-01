@@ -11,9 +11,9 @@ Normative design: [design/release.md](design/release.md) §1, §3, §5.
 ## Version and artifacts
 
 - One lockstep version. `rust/Cargo.toml` `[workspace.package].version` is
-  authoritative; `ts/package.json`, `python/pyproject.toml`, and every
-  internal crate dependency (`version = "=X.Y.Z"` next to `path`) must match.
-  `scripts/release-version` prints the version and fails on any drift.
+  authoritative; every internal crate dependency (`version = "=X.Y.Z"` next to
+  `path`) must match. `scripts/release-version` prints the version and fails on
+  any drift.
 - [`packaging/release-matrix.json`](../packaging/release-matrix.json) lists
   every artifact of a release, in publication order per registry. Each
   artifact has a `<file>.sha256`. `scripts/release-matrix check VERSION DIR`
@@ -23,10 +23,9 @@ Normative design: [design/release.md](design/release.md) §1, §3, §5.
 | Registry | Artifacts (publication order) |
 |---|---|
 | GitHub Release | `clio-VERSION-{x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,aarch64-apple-darwin}.tar.gz` |
-| crates.io | `clio-core`, `clio-otlp`, `clio-fs`, `clio-transport`, `clio-sources`, `clio-cli` (dependency order) |
-| npm | `@dravengarden/clio-core`, the three `@dravengarden/clio-<platform>` packages, then the `@dravengarden/clio` launcher |
-| PyPI | `clio-sdk` wheel + sdist, three `clio-logs` platform wheels |
-| Go | tag `go/vVERSION` on the release commit |
+| crates.io | `clio-core`, `clio-otlp`, `clio-fs`, `clio-sources`, `clio-server`, `clio-cli` (dependency order) |
+| npm | the three `@dravengarden/clio-<platform>` packages, then the `@dravengarden/clio` launcher |
+| PyPI | three `clio-logs` platform wheels |
 
 ## Build hosts
 
@@ -134,7 +133,7 @@ nix develop -c just release-github
 and `just release-tooling-check`, builds the full artifact set
 (`scripts/build-release-assets`), runs `just release-verify` on it, enforces
 the release matrix with no exclusions, then creates and pushes the annotated
-tags `vVERSION` and `go/vVERSION` on `HEAD`, and creates the GitHub Release
+tag `vVERSION` on `HEAD`, and creates the GitHub Release
 with every artifact and checksum. An existing Release or a tag pointing
 elsewhere is a hard failure. Never move a published tag; repair a bad release
 with a new version.
@@ -152,7 +151,7 @@ checked-in script:
   then publishes in dependency order with a short-lived token from
   `rust-lang/crates-io-auth-action`, waiting for each crate to reach the
   sparse index before its dependents.
-- `scripts/publish-npm` publishes the SDK, the platform packages, and the
+- `scripts/publish-npm` publishes the three platform packages and the
   launcher last, through npm trusted publishing (provenance is automatic).
 - `scripts/publish-pypi` uploads with `uv publish --trusted-publishing always`.
 
@@ -163,9 +162,8 @@ job can therefore simply be re-run.
 
 `post-publish-smoke.yml` runs after each publish workflow (and on demand) on
 Linux x86_64, Linux arm64, and macOS arm64: `tests/smoke/post-publish.sh
-VERSION [github|npm|pypi|cargo|go|all]` installs each package by exact
-version in a clean environment and runs `clio --version`, imports the SDKs,
-builds a clean Go module against `go/vVERSION`, and compares the GitHub
+VERSION [github|npm|pypi|cargo|all]` installs each CLI package by exact
+version in a clean environment, runs `clio --version`, and compares the GitHub
 Release asset list with the release matrix. Run it locally with
 `just release-smoke VERSION all`.
 
@@ -180,7 +178,7 @@ Do this once, before the first release, with the owner's accounts.
    publishing can only be configured for an existing package, so publish the
    first release's tarballs manually from the verified release directory
    (`npm login`, then `scripts/publish-npm DIST VERSION`; the script skips
-   anything already identical). Then, for each of the five packages, add a
+   anything already identical). Then, for each of the four packages, add a
    trusted publisher: owner `dravengarden`, repository `clio`, workflow
    `publish-npm.yml`, environment `release`.
 3. **crates.io**: a new crate must be published once with an API token before
@@ -191,12 +189,9 @@ Do this once, before the first release, with the owner's accounts.
    crates (owner `dravengarden`, repository `clio`, workflow
    `publish-cargo.yml`, environment `release`) and set
    `CARGO_TRUSTED_PUBLISHING_ENABLED=true`.
-4. **PyPI**: register a pending publisher for each project (`clio-sdk` and
-   the CLI wheel project) with owner `dravengarden`, repository `clio`,
-   workflow `publish-pypi.yml`, environment `release`. The first OIDC upload
-   creates the project.
-5. **Go**: nothing to claim; the module proxy fetches `go/vVERSION` on first
-   use.
+4. **PyPI**: register a pending publisher for `clio-logs` with owner
+   `dravengarden`, repository `clio`, workflow `publish-pypi.yml`, environment
+   `release`. The first OIDC upload creates the project.
 
 ## After publication
 

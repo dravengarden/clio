@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/dravengarden/clio"
@@ -38,11 +38,11 @@ sha2 = "0.10"
 toml = "0.8"
 ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
 zstd = { version = "0.13", default-features = false }
-clio-core = { path = "crates/clio-core", version = "=0.2.0" }
-clio-fs = { path = "crates/clio-fs", version = "=0.2.0" }
-clio-otlp = { path = "crates/clio-otlp", version = "=0.2.0" }
-clio-sources = { path = "crates/clio-sources", version = "=0.2.0" }
-clio-server = { path = "crates/clio-server", version = "=0.2.0" }
+clio-core = { path = "crates/clio-core", version = "=0.3.0" }
+clio-fs = { path = "crates/clio-fs", version = "=0.3.0" }
+clio-otlp = { path = "crates/clio-otlp", version = "=0.3.0" }
+clio-sources = { path = "crates/clio-sources", version = "=0.3.0" }
+clio-server = { path = "crates/clio-server", version = "=0.3.0" }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

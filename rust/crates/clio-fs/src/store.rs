@@ -609,6 +609,28 @@ pub(crate) fn retain(dir: &Path, policy: &Policy, now_ms: u64) -> Result<(usize,
     Ok((by_age, by_bytes))
 }
 
+/// Return `(max_ts_ms, compressed_bytes)` for the oldest finalized segment in `dir`.
+pub(crate) fn oldest_evictable_segment(dir: &Path) -> Result<Option<(u64, u64)>, FsError> {
+    let listing = layout::list(dir)?;
+    Ok(listing
+        .segments
+        .first()
+        .map(|(_, m)| (m.max_ts_ms, m.compressed_bytes)))
+}
+
+/// Evict the oldest finalized segment in `dir`, updating `pruned.json` before unlinking
+/// so readers always see a conservative retention watermark even across crashes.
+pub(crate) fn evict_oldest_segment(dir: &Path) -> Result<Option<u64>, FsError> {
+    let listing = layout::list(dir)?;
+    let Some((path, meta)) = listing.segments.into_iter().next() else {
+        return Ok(None);
+    };
+    record_pruned(dir, meta.max_ts_ms)?;
+    remove_segment(&path);
+    sync_dir(dir);
+    Ok(Some(meta.compressed_bytes))
+}
+
 /// Raw store files that are finished (every active file except the newest) and not
 /// yet compressed — including files sealed after a failed append.
 pub(crate) fn pending_raw(dir: &Path) -> Vec<u64> {

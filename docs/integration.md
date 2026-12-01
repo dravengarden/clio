@@ -108,7 +108,9 @@ Every outbound webhook follows `webhooks.clioAlert` in
 2. Reject if `|now_unix_seconds - int(X-Clio-Timestamp)| > 300`.
 3. Compute `expected = "sha256=" + hex(HMAC-SHA256(secret, f"{timestamp}.{raw_body}"))`
    and compare against `X-Clio-Signature` in constant time.
-4. Deduplicate retries using `X-Clio-Delivery-Id`.
+4. Parse the authenticated JSON body, assert that `X-Clio-Delivery-Id` equals
+   the signed `event.event_id` field (rejecting any mismatch), and deduplicate
+   retries using the authenticated `event.event_id`.
 5. Validate your receiver against [`spec/vectors/webhook-signed.json`](../spec/vectors/webhook-signed.json)
    and test live delivery with:
 

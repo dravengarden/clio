@@ -19,7 +19,8 @@ pub use record::{
 };
 pub use webhook::{
     AlertSeverity, AlertState, EvidenceHint, EvidenceHintKind, EvidenceRef,
-    MAX_WEBHOOK_PAYLOAD_BYTES, ScalarAttr, WebhookEvent, WebhookKind,
+    MAX_WEBHOOK_PAYLOAD_BYTES, ScalarAttr, WebhookEvent, WebhookKind, is_sensitive_key,
+    redact_json_value,
 };
 
 use serde::{Deserialize, Serialize};
@@ -287,7 +288,8 @@ impl EpisodeBudget {
         }
     }
 
-    pub fn admit(&mut self, episode_key: &str, now_ms: u64) -> BudgetDecision {
+    /// Check whether `episode_key` is eligible at `now_ms` without consuming budget.
+    pub fn check(&mut self, episode_key: &str, now_ms: u64) -> BudgetDecision {
         if now_ms.saturating_sub(self.window_start_ms) >= self.window_ms {
             self.window_start_ms = now_ms;
             self.window_writes = 0;
@@ -302,9 +304,27 @@ impl EpisodeBudget {
         if self.window_writes >= self.max_writes_per_window {
             return BudgetDecision::QuotaExceeded;
         }
+        BudgetDecision::Allow
+    }
+
+    /// Commit a delivered alert for `episode_key` at `now_ms`.
+    pub fn record(&mut self, episode_key: &str, now_ms: u64) {
+        if now_ms.saturating_sub(self.window_start_ms) >= self.window_ms {
+            self.window_start_ms = now_ms;
+            self.window_writes = 0;
+            self.last_sent_ms
+                .retain(|_, ts| now_ms.saturating_sub(*ts) < self.cooldown_ms);
+        }
         self.window_writes += 1;
         self.last_sent_ms.insert(episode_key.to_owned(), now_ms);
-        BudgetDecision::Allow
+    }
+
+    pub fn admit(&mut self, episode_key: &str, now_ms: u64) -> BudgetDecision {
+        let decision = self.check(episode_key, now_ms);
+        if decision == BudgetDecision::Allow {
+            self.record(episode_key, now_ms);
+        }
+        decision
     }
 
     #[must_use]

@@ -106,20 +106,34 @@ fn decimal_integers_are_exact() {
 }
 
 #[test]
-fn round_trips_logs_and_metrics_protobuf() {
+fn round_trips_logs_and_metrics_protobuf_preserving_types() {
     let mut res_attrs = serde_json::Map::new();
     res_attrs.insert("service.name".into(), serde_json::json!("payments"));
     let mut res = serde_json::Map::new();
     res.insert("attributes".into(), serde_json::Value::Object(res_attrs));
+    let mut scope_attrs = serde_json::Map::new();
+    scope_attrs.insert("lib.tier".into(), serde_json::json!("core"));
+    let mut scope = serde_json::Map::new();
+    scope.insert("name".into(), serde_json::json!("payments.http"));
+    scope.insert("version".into(), serde_json::json!("1.2.0"));
+    scope.insert("attributes".into(), serde_json::Value::Object(scope_attrs));
     let def = std::sync::Arc::new(clio_core::Definition {
         resource: Some(res),
-        resource_schema_url: String::new(),
-        scope: None,
-        scope_schema_url: String::new(),
+        resource_schema_url: "https://opentelemetry.io/schemas/1.26.0".into(),
+        scope: Some(scope),
+        scope_schema_url: "https://opentelemetry.io/schemas/1.26.0".into(),
     });
     let mut attrs = serde_json::Map::new();
     attrs.insert("http.route".into(), serde_json::json!("/charge"));
     attrs.insert("latency_ms".into(), serde_json::json!(42));
+    attrs.insert(
+        "raw_payload".into(),
+        serde_json::json!({"@t": "bytes", "v": "aGVsbG8="}),
+    );
+    attrs.insert(
+        "bad_float".into(),
+        serde_json::json!({"@t": "f64", "v": "NaN"}),
+    );
     let rec = clio_core::LogRecord {
         time_unix_nano: Some(1_796_000_000_000_000_000),
         observed_time_unix_nano: None,
@@ -129,8 +143,8 @@ fn round_trips_logs_and_metrics_protobuf() {
         severity_text: Some("ERROR".into()),
         body: Some(serde_json::json!("upstream timeout")),
         attributes: attrs,
-        dropped_attributes_count: 0,
-        flags: 0,
+        dropped_attributes_count: 3,
+        flags: 1,
         trace_id: Some("4bf92f3577b34da6a3ce929d0e0e4736".into()),
         span_id: Some("00f067aa0ba902b7".into()),
         event_name: Some("http.timeout".into()),
@@ -140,39 +154,56 @@ fn round_trips_logs_and_metrics_protobuf() {
     assert_eq!(decoded.records.len(), 1);
     let (d2, r2) = &decoded.records[0];
     assert_eq!(service_name_from_def(d2), "payments");
-    assert_eq!(r2.severity_number, Some(17));
     assert_eq!(
-        r2.trace_id.as_deref(),
-        Some("4bf92f3577b34da6a3ce929d0e0e4736")
+        d2.resource_schema_url,
+        "https://opentelemetry.io/schemas/1.26.0"
     );
-    assert_eq!(r2.event_name.as_deref(), Some("http.timeout"));
-    assert_eq!(r2.attributes["latency_ms"], serde_json::json!(42));
+    assert_eq!(
+        d2.scope_schema_url,
+        "https://opentelemetry.io/schemas/1.26.0"
+    );
+    assert_eq!(r2.flags, 1);
+    assert_eq!(r2.dropped_attributes_count, 3);
+    assert_eq!(
+        r2.attributes["raw_payload"],
+        serde_json::json!({"@t": "bytes", "v": "aGVsbG8="})
+    );
+    assert_eq!(
+        r2.attributes["bad_float"],
+        serde_json::json!({"@t": "f64", "v": "NaN"})
+    );
 
+    let exact_big: i64 = 9_007_199_254_740_993; // 2^53 + 1 (not exactly representable in f64)
     let pt = OtlpMetricPoint {
-        service: "payments".into(),
-        name: "http.server.request.duration".into(),
-        unit: "ms".into(),
-        kind: OtlpMetricKind::Gauge,
-        start_time_unix_nano: 0,
+        service: std::sync::Arc::from("payments"),
+        name: std::sync::Arc::from("orders.total"),
+        unit: std::sync::Arc::from("1"),
+        start_time_unix_nano: 1_795_999_940_000_000_000,
         time_unix_nano: 1_796_000_000_000_000_000,
         attributes: [("route".into(), serde_json::json!("/charge"))]
             .into_iter()
             .collect(),
-        value: 12.5,
-        count: None,
-        min: None,
-        max: None,
+        data: OtlpMetricData::Sum {
+            value: clio_core::Number::int(exact_big),
+            temporality: AggregationTemporality::Delta,
+            is_monotonic: true,
+        },
     };
     let mwire = encode_metrics_protobuf(&[pt]);
     let mdec = decode_metrics_protobuf(&mwire, 1_796_000_001_000_000_000).unwrap();
     assert_eq!(mdec.points.len(), 1);
-    assert_eq!(mdec.points[0].service, "payments");
-    assert_eq!(mdec.points[0].name, "http.server.request.duration");
-    assert!((mdec.points[0].value - 12.5).abs() < 1e-9);
+    assert_eq!(
+        mdec.points[0].data,
+        OtlpMetricData::Sum {
+            value: clio_core::Number::int(exact_big),
+            temporality: AggregationTemporality::Delta,
+            is_monotonic: true,
+        }
+    );
 }
 
 #[test]
-fn decodes_traces_json_and_projects_to_log_record() {
+fn decodes_traces_json_preserving_events_links_in_full_mode() {
     let raw = r#"{
         "resourceSpans": [{
             "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "gateway"}}]},
@@ -180,27 +211,30 @@ fn decodes_traces_json_and_projects_to_log_record() {
                 "spans": [{
                     "traceId": "4bf92f3577b34da6a3ce929d0e0e4736",
                     "spanId": "00f067aa0ba902b7",
+                    "traceState": "vendor=1",
                     "name": "GET /v1/items",
                     "kind": "SPAN_KIND_SERVER",
                     "startTimeUnixNano": "1796000000000000000",
                     "endTimeUnixNano": "1796000001500000000",
                     "status": {"code": "STATUS_CODE_ERROR", "message": "timeout"},
-                    "attributes": [{"key": "http.route", "value": {"stringValue": "/v1/items"}}]
+                    "events": [{"timeUnixNano": "1796000000500000000", "name": "exception"}],
+                    "links": [{"traceId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "spanId": "bbbbbbbbbbbbbbbb"}]
                 }]
             }]
         }]
     }"#;
     let dec = decode_traces_json(raw, 1_796_000_002_000_000_000).unwrap();
     assert_eq!(dec.spans.len(), 1);
-    let (def, span) = &dec.spans[0];
-    assert_eq!(service_name_from_def(def), "gateway");
-    assert_eq!(span.status_code, SpanStatusCode::Error);
-    assert!((span.duration_ms() - 1500.0).abs() < 1e-6);
-    let lr = span.to_log_record(true);
-    assert_eq!(lr.event_name.as_deref(), Some("otel.span"));
-    assert_eq!(lr.severity_number, Some(17));
+    let (_, span) = &dec.spans[0];
+    assert_eq!(span.events.len(), 1);
+    assert_eq!(span.links.len(), 1);
+    let summary = span.to_log_record(true);
+    assert!(!summary.attributes.contains_key("span.events"));
+    let full = span.to_log_record(false);
+    assert!(full.attributes.contains_key("span.events"));
+    assert!(full.attributes.contains_key("span.links"));
     assert_eq!(
-        lr.trace_id.as_deref(),
-        Some("4bf92f3577b34da6a3ce929d0e0e4736")
+        full.attributes["span.trace_state"],
+        serde_json::json!("vendor=1")
     );
 }

@@ -1,10 +1,68 @@
 # Changelog
 
 All notable changes to Clio are documented here. Clio is pre-1.0; this file
-records release-level changes. Every package (crates, npm, PyPI, Go module)
-shares one version.
+records release-level changes. Every CLI distribution channel (GitHub Release archives, crates.io, npm, PyPI)
+shares one lockstep version.
 
 ## [Unreleased]
+
+## [0.3.0] - 2026-12-01
+
+### Highlights
+
+- **Single-binary OpenTelemetry local telemetry blackbox (`clio serve`).**
+  Accepts standard OTLP/HTTP (`application/x-protobuf` and `application/json`,
+  including multi-member `Content-Encoding: gzip`) on loopback TCP
+  (`127.0.0.1:4318`) and/or a local Unix domain socket (`0660`), storing logs,
+  delta/gauge metrics, and policy-filtered traces directly into local plain
+  files with zero proprietary language SDKs.
+- **Zero-SPOF offline correlation (`clio trace <trace_id>`).** Correlates
+  spans and logs across local `traces/` and `logs/` stream directories (plus
+  optional `--dir` and `--sources` inputs) into a single chronological timeline
+  with explicit `coverage` (`complete`, `partial`, `unavailable`).
+- **Decoupled HTTP-only remote sinks (`[[remote.otlp]]`, `[[remote.webhook]]`,
+  `[[remote.command]]`).** Disabled by default; each sink runs on a bounded
+  queue and dedicated worker with explicit attribute allowlisting, recursive
+  key-aware secret redaction, `<= 4 KiB` webhook capping, delivery-settled
+  `EpisodeBudget` storm protection, `flush_interval` OTLP batching,
+  send-boundary hourly byte budgets, and per-attempt HMAC-SHA256 signing.
+- **OpenAPI 3.1 contract & preflight tooling.** Added `spec/openapi.yaml`,
+  deterministic webhook signing vector `spec/vectors/webhook-signed.json`,
+  `clio config check` (validating TOML, runtime `Policy` invariants, secret
+  files, and directory writability in one pass), and `clio webhook test`.
+
+### Breaking changes
+
+- **Removed proprietary Go, TypeScript, and Python SDK packages** (`go/`,
+  `ts/`, `python/`, `@dravengarden/clio-core`, `clio-sdk`, `go/vX.Y.Z`) and
+  `clio-transport`. Applications now instrument with official OpenTelemetry
+  SDKs (or native `tracing` / `slog` / `logging` bridges) over standard
+  OTLP/HTTP. See [`docs/integration.md`](docs/integration.md).
+- CLI distribution channels remain unchanged: GitHub Release static archives,
+  `crates.io` (`clio-cli` + workspace crates including `clio-server`), npm
+  (`@dravengarden/clio` + 3 platform packages), and PyPI (`clio-logs` 3
+  platform wheels).
+
+### Security
+
+- Private-by-default local storage (`0700` directories, `0600` metric files,
+  exclusive `owner.lock` on `<data_dir>/metrics/`).
+- Webhook receivers bind `X-Clio-Delivery-Id == event.event_id` after verifying
+  the HMAC-SHA256 signature and timestamp window, preventing header-spoofed
+  deduplication attacks.
+- Outbound remote sinks drop dynamic attributes by default unless explicitly
+  listed in `allow_attributes`, and recursively redact secret keys/values in
+  structured bodies and attributes.
+
+### Known limitations
+
+- Remote OTLP export currently supports `encoding = "protobuf"` for `logs` and
+  `metrics`; remote OTLP `json` encoding and `traces` forwarding are rejected
+  explicitly by `clio config check` until implemented.
+- Local OTLP metric interval storage supports `Gauge` and `Delta`-temporality
+  `Sum` / `ExponentialHistogram` points; cumulative sums and explicit-bucket
+  histograms are reported via OTLP `partialSuccess`.
+
 
 ## [0.2.0] - 2026-11-30
 

@@ -1,13 +1,15 @@
 # Install
 
-Clio ships one command-line executable, `clio`, and SDKs for Rust,
-TypeScript, Go, and Python. Every package of a release carries the same
-version.
+Clio ships one static command-line executable (`clio`), which runs both the
+local OTLP/HTTP telemetry blackbox (`clio serve`) and the offline diagnostic
+CLI (`clio query`, `clio trace`, `clio agg`, `clio metrics`, `clio stats`,
+`clio config check`, `clio webhook test`). Every distribution channel carries
+the same lockstep version.
 
-| What | crates.io | npm | PyPI | Go | GitHub Release |
-|---|---|---|---|---|---|
-| CLI | `clio-cli` (source build) | `@dravengarden/clio` | `clio-logs` | — | `clio-VERSION-TRIPLE.tar.gz` |
-| SDK | `clio-core`, `clio-otlp`, `clio-fs`, `clio-sources`, `clio-transport` | `@dravengarden/clio-core` | `clio-sdk` | `github.com/dravengarden/clio/go` | — |
+| What | crates.io | npm | PyPI | GitHub Release |
+|---|---|---|---|---|
+| CLI | `clio-cli` (source build) | `@dravengarden/clio` | `clio-logs` | `clio-VERSION-TRIPLE.tar.gz` |
+| Rust workspace crates | `clio-core`, `clio-otlp`, `clio-fs`, `clio-sources`, `clio-server` | — | — | — |
 
 ## Supported CLI platforms
 
@@ -64,7 +66,7 @@ Download the archive for your target and its `.sha256` file from
 <https://github.com/dravengarden/clio/releases>, then verify and install:
 
 ```bash
-version=0.2.0
+version=0.3.0
 target=x86_64-unknown-linux-musl   # or aarch64-unknown-linux-musl, aarch64-apple-darwin
 sha256sum -c "clio-$version-$target.tar.gz.sha256"   # macOS: shasum -a 256 -c
 tar -xzf "clio-$version-$target.tar.gz"
@@ -91,33 +93,25 @@ clio --version
 Building requires Rust 1.97 or newer and a C compiler (for the bundled zstd
 library). The crate installs a single executable, `clio`.
 
-## SDKs
+## Application integration
+
+Clio ships **no proprietary language SDKs**. Applications use official
+OpenTelemetry SDKs (or native `tracing` / `slog` / `logging` bridges) exporting
+standard OTLP/HTTP to a local `clio serve` process (`http://127.0.0.1:4318`).
+Rust applications that wish to embed Clio's local storage or OTLP codec
+directly can add the workspace crates:
 
 ```bash
-# Rust
-cargo add clio-core clio-fs          # plus clio-otlp, clio-sources, clio-transport as needed
-
-# TypeScript / JavaScript (Cloudflare Workers, Node 22+, Bun)
-npm install @dravengarden/clio-core  # entry "." everywhere, "./node" for the Sink
-
-# Python 3.10+
-python -m pip install clio-sdk
-
-# Go
-go get github.com/dravengarden/clio/go@v0.2.0   # import "github.com/dravengarden/clio/go/clio"
+cargo add clio-core clio-fs   # plus clio-otlp, clio-sources, clio-server as needed
 ```
 
-The Go module lives in the `go/` subdirectory, so its versions are tagged
-`go/vX.Y.Z` on the same commit as the repository tag `vX.Y.Z`.
-
-The Go, Python, and Node sinks drive a local `clio ingest` process; install
-the CLI through any channel above and keep its version equal to the SDK
-version (a sink refuses to open when the CLI is older than 0.2.0).
+See [docs/integration.md](integration.md) for Rust, Go, TypeScript, Python,
+and signed webhook receiver examples.
 
 ## Upgrade and uninstall
 
 Install the new version through the same channel; every channel replaces the
-previous `clio` in place. Keep the CLI and SDK versions in lockstep.
+previous `clio` in place. All channels install the same `clio` binary.
 
 | Channel | Uninstall |
 |---|---|

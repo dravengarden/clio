@@ -16,7 +16,8 @@ mod writer;
 pub use layout::{Listing, Source, list as list_dir};
 pub use metrics::{
     Coverage, EmitReport, HistogramSummary, IntervalFile, IntervalState, IntervalStatus, MetricJob,
-    MetricsQuery, MetricsReport, SeriesSummary, emit_metrics, read_metrics,
+    MetricsQuery, MetricsReport, OTLP_INGEST_JOB_HASH, SeriesSummary, emit_metrics,
+    ensure_otlp_job_record, read_metrics,
 };
 pub use store::LogFsStore;
 pub use writer::{AsyncLogWriter, Logger, WriterOptions, WriterStats};

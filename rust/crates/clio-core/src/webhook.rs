@@ -86,11 +86,85 @@ pub struct WebhookEvent {
     pub evidence_ref: EvidenceRef,
 }
 
+/// Return true when a structured attribute key likely holds credentials or sensitive material.
+const SENSITIVE_KEY_NEEDLES: &[&str] = &[
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "api_key",
+    "apikey",
+    "authorization",
+    "cookie",
+    "private_key",
+    "credential",
+    "bearer",
+    "session_id",
+    "sessionid",
+    "auth",
+    "access_key",
+    "refresh_key",
+    "client_secret",
+];
+
+#[must_use]
+pub fn is_sensitive_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    SENSITIVE_KEY_NEEDLES.iter().any(|n| lower.contains(n))
+}
+
+/// Recursively scrub sensitive keys and secret patterns in any JSON value.
+#[must_use]
+pub fn redact_json_value(value: &serde_json::Value, key_hint: Option<&str>) -> serde_json::Value {
+    if key_hint.is_some_and(is_sensitive_key) {
+        return serde_json::Value::String("[REDACTED]".into());
+    }
+    match value {
+        serde_json::Value::String(s) => serde_json::Value::String(redact_str(s)),
+        serde_json::Value::Array(items) => serde_json::Value::Array(
+            items
+                .iter()
+                .map(|item| redact_json_value(item, None))
+                .collect(),
+        ),
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                out.insert(k.clone(), redact_json_value(v, Some(k)));
+            }
+            serde_json::Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
 fn is_valid_trace_id(value: &str) -> bool {
     value.len() == 32
         && value
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// POSIX single-quote escaping when an argument contains shell-special characters.
+fn shell_quote(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b':' | b'@')
+        })
+    {
+        return arg.to_owned();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('\'');
+    for ch in arg.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
 }
 
 impl EvidenceRef {
@@ -121,34 +195,68 @@ impl EvidenceRef {
         Ok(())
     }
 
-    /// Format a copy-pasteable `clio query` command from the primary evidence hint.
+    /// Structured argv for safe execution without a shell.
     #[must_use]
-    pub fn to_query_command(&self) -> String {
+    pub fn to_query_argv(&self) -> Vec<String> {
         if let Some(hint) = self
             .hints
             .iter()
             .find(|h| h.kind == EvidenceHintKind::LogFs)
         {
-            return format!(
-                "clio query --dir {} --service {} --from {} --to {}",
-                hint.locator, self.service, self.from, self.to
-            );
+            return vec![
+                "clio".into(),
+                "query".into(),
+                "--dir".into(),
+                hint.locator.clone(),
+                "--service".into(),
+                self.service.clone(),
+                "--from".into(),
+                self.from.clone(),
+                "--to".into(),
+                self.to.clone(),
+            ];
         }
         if let Some(trace_id) = &self.trace_id {
-            return format!(
-                "clio trace {} --from {} --to {}",
-                trace_id, self.from, self.to
-            );
+            return vec![
+                "clio".into(),
+                "trace".into(),
+                trace_id.clone(),
+                "--from".into(),
+                self.from.clone(),
+                "--to".into(),
+                self.to.clone(),
+            ];
         }
-        format!(
-            "clio query --service {} --from {} --to {}",
-            self.service, self.from, self.to
-        )
+        vec![
+            "clio".into(),
+            "query".into(),
+            "--service".into(),
+            self.service.clone(),
+            "--from".into(),
+            self.from.clone(),
+            "--to".into(),
+            self.to.clone(),
+        ]
+    }
+
+    /// Format a safely shell-quoted `clio` diagnostic command for human display.
+    #[must_use]
+    pub fn to_query_command(&self) -> String {
+        self.to_query_argv()
+            .iter()
+            .map(|a| shell_quote(a))
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 }
 
 impl WebhookEvent {
     pub fn validate(&self) -> Result<(), ValidationError> {
+        self.validate_with_cap(MAX_WEBHOOK_PAYLOAD_BYTES)
+    }
+
+    pub fn validate_with_cap(&self, max_bytes: usize) -> Result<(), ValidationError> {
+        let cap = max_bytes.min(MAX_WEBHOOK_PAYLOAD_BYTES);
         check_non_empty("event_id", &self.event_id, 128)?;
         if self.event_id.len() < 8 {
             return Err(ValidationError::InvalidFormat("event_id"));
@@ -174,38 +282,74 @@ impl WebhookEvent {
         self.evidence_ref.validate()?;
         let serialized = serde_json::to_vec(self)
             .map_err(|_| ValidationError::InvalidFormat("webhook_event"))?;
-        if serialized.len() > MAX_WEBHOOK_PAYLOAD_BYTES {
-            return Err(ValidationError::PayloadTooLarge(
-                serialized.len(),
-                MAX_WEBHOOK_PAYLOAD_BYTES,
-            ));
+        if serialized.len() > cap {
+            return Err(ValidationError::PayloadTooLarge(serialized.len(), cap));
         }
         Ok(())
     }
 
-    /// Return a redacted copy bounded to `max_bytes` (capped at `MAX_WEBHOOK_PAYLOAD_BYTES`).
-    #[must_use]
-    pub fn sanitized(&self, max_bytes: usize) -> Self {
-        let cap = max_bytes.clamp(512, MAX_WEBHOOK_PAYLOAD_BYTES);
+    /// Return a redacted, validated copy strictly fitting within `max_bytes`
+    /// (capped at `MAX_WEBHOOK_PAYLOAD_BYTES`), or `Err` if the required
+    /// envelope itself cannot fit. Uses a single-pass attribute budget.
+    pub fn sanitized(&self, max_bytes: usize) -> Result<Self, ValidationError> {
+        let cap = max_bytes.min(MAX_WEBHOOK_PAYLOAD_BYTES);
+        if cap == 0 {
+            return Err(ValidationError::PayloadTooLarge(1, 0));
+        }
         let mut copy = self.clone();
         copy.summary = truncate_utf8(&redact_str(&copy.summary), 512);
-        for value in copy.attributes.values_mut() {
-            if let ScalarAttr::String(s) = value {
-                *s = truncate_utf8(&redact_str(s), 256);
+        copy.episode_key = truncate_utf8(&redact_str(&copy.episode_key), 256);
+        if let Some(name) = &copy.event_name {
+            copy.event_name = Some(truncate_utf8(&redact_str(name), 256));
+        }
+
+        let raw_attrs = std::mem::take(&mut copy.attributes);
+        let mut env_bytes = serde_json::to_vec(&copy)
+            .map_err(|_| ValidationError::InvalidFormat("webhook_event"))?
+            .len();
+
+        if env_bytes > cap && copy.summary.len() > 16 {
+            let excess = env_bytes - cap;
+            let target = copy.summary.len().saturating_sub(excess + 4).max(16);
+            copy.summary = truncate_utf8(&copy.summary, target);
+            env_bytes = serde_json::to_vec(&copy)
+                .map_err(|_| ValidationError::InvalidFormat("webhook_event"))?
+                .len();
+        }
+        if env_bytes > cap {
+            return Err(ValidationError::PayloadTooLarge(env_bytes, cap));
+        }
+
+        let mut remaining = cap.saturating_sub(env_bytes + 16);
+        for (k, v) in raw_attrs {
+            let clean_val = if is_sensitive_key(&k) {
+                ScalarAttr::String("[REDACTED]".into())
+            } else {
+                match v {
+                    ScalarAttr::String(s) => {
+                        ScalarAttr::String(truncate_utf8(&redact_str(&s), 256))
+                    }
+                    other => other,
+                }
+            };
+            let entry_len = k.len() + 6 + serde_json::to_vec(&clean_val).map_or(cap, |b| b.len());
+            if entry_len <= remaining {
+                remaining = remaining.saturating_sub(entry_len);
+                copy.attributes.insert(k, clean_val);
             }
         }
-        // Drop attributes one by one if the serialized payload still exceeds the cap.
-        while serde_json::to_vec(&copy).map_or(true, |b| b.len() > cap) {
-            if copy.attributes.pop_last().is_some() {
-                continue;
+
+        while serde_json::to_vec(&copy)
+            .map_err(|_| ValidationError::InvalidFormat("webhook_event"))?
+            .len()
+            > cap
+        {
+            if copy.attributes.pop_last().is_none() {
+                break;
             }
-            if copy.summary.len() > 64 {
-                copy.summary = truncate_utf8(&copy.summary, copy.summary.len() / 2);
-                continue;
-            }
-            break;
         }
-        copy
+        copy.validate_with_cap(cap)?;
+        Ok(copy)
     }
 }
 
@@ -222,8 +366,7 @@ mod tests {
     #[test]
     fn validates_openapi_webhook_vector() {
         let vec: VectorFile =
-            serde_json::from_str(include_str!("../../../../spec/vectors/webhook-signed.json"))
-                .expect("parse webhook vector");
+            serde_json::from_str(include_str!("webhook_vector.json")).expect("parse vector");
         assert_eq!(vec.event.validate(), Ok(()));
         assert_eq!(
             vec.event.evidence_ref.to_query_command(),
@@ -232,19 +375,49 @@ mod tests {
     }
 
     #[test]
-    fn sanitized_enforces_redaction_and_size_cap() {
+    fn shell_quotes_untrusted_service_and_paths() {
+        let ev = EvidenceRef {
+            machine: "node-1".into(),
+            service: "api;rm -rf /".into(),
+            from: "2026-11-30T08:48:20Z".into(),
+            to: "2026-11-30T08:54:20Z".into(),
+            trace_id: None,
+            hints: vec![EvidenceHint {
+                kind: EvidenceHintKind::LogFs,
+                locator: "/var/lib/my app/logs".into(),
+            }],
+        };
+        let cmd = ev.to_query_command();
+        assert!(cmd.contains("'/var/lib/my app/logs'"));
+        assert!(cmd.contains("'api;rm -rf /'"));
+        assert_eq!(ev.to_query_argv()[3], "/var/lib/my app/logs");
+        assert_eq!(ev.to_query_argv()[5], "api;rm -rf /");
+    }
+
+    #[test]
+    fn sanitized_enforces_redaction_and_strict_size_cap() {
         let mut vec: VectorFile =
-            serde_json::from_str(include_str!("../../../../spec/vectors/webhook-signed.json"))
-                .expect("parse webhook vector");
+            serde_json::from_str(include_str!("webhook_vector.json")).expect("parse vector");
         vec.event.summary = "failed Bearer eyJhbGciOiJIUzI1NiJ9.secret token".into();
+        vec.event
+            .attributes
+            .insert("db.password".into(), ScalarAttr::String("hunter2".into()));
         for i in 0..80 {
             vec.event
                 .attributes
                 .insert(format!("k{i:02}"), ScalarAttr::String("x".repeat(120)));
         }
-        let clean = vec.event.sanitized(MAX_WEBHOOK_PAYLOAD_BYTES);
+        let clean = vec.event.sanitized(MAX_WEBHOOK_PAYLOAD_BYTES).unwrap();
         assert!(!clean.summary.contains("eyJhbGciOiJIUzI1NiJ9"));
-        assert_eq!(clean.validate(), Ok(()));
+        assert_eq!(
+            clean.attributes.get("db.password"),
+            Some(&ScalarAttr::String("[REDACTED]".into()))
+        );
         assert!(serde_json::to_vec(&clean).unwrap().len() <= MAX_WEBHOOK_PAYLOAD_BYTES);
+
+        assert!(matches!(
+            vec.event.sanitized(128),
+            Err(ValidationError::PayloadTooLarge(_, 128))
+        ));
     }
 }

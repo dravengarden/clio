@@ -1,9 +1,15 @@
 //! Strict `clio.toml` configuration model and `clio config check` preflight validator.
 
 use clio_core::{AlertSeverity, MAX_WEBHOOK_PAYLOAD_BYTES};
+use clio_fs::Policy;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const DEFAULT_HTTP_LISTEN: &str = "127.0.0.1:4318";
+static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -19,10 +25,61 @@ pub struct ClioConfig {
     pub remote: RemoteConfig,
 }
 
+impl ClioConfig {
+    /// Build and validate the runtime `clio_fs::Policy` for log streams.
+    pub fn logs_policy(&self) -> Result<Policy, String> {
+        let retain_ms = parse_duration_ms(&self.signals.logs.max_age)?;
+        let rotate_ms = parse_duration_ms(&self.signals.logs.rotate_interval)?;
+        let max_bytes = parse_byte_size(&self.signals.logs.max_bytes_per_stream)?;
+        let segment_bytes = parse_byte_size(&self.signals.logs.segment_bytes)?;
+        let policy = Policy {
+            retain_seconds: retain_ms / 1000,
+            max_bytes,
+            segment_bytes,
+            rotate_seconds: rotate_ms / 1000,
+            ..Policy::default()
+        };
+        policy.validate().map_err(|e| e.to_string())?;
+        Ok(policy)
+    }
+
+    /// Build and validate the runtime `clio_fs::Policy` for trace streams.
+    pub fn traces_policy(&self) -> Result<Policy, String> {
+        let retain_ms = parse_duration_ms(&self.signals.traces.max_age)?;
+        let max_bytes = parse_byte_size(&self.signals.traces.max_bytes_per_stream)?;
+        let retain_seconds = retain_ms / 1000;
+        let segment_bytes = (max_bytes / 4)
+            .clamp(64 * 1024, 8 * 1024 * 1024)
+            .min(max_bytes / 2);
+        let rotate_seconds = 3600_u64.min(retain_seconds).max(1);
+        let policy = Policy {
+            retain_seconds,
+            max_bytes,
+            segment_bytes,
+            rotate_seconds,
+            ..Policy::default()
+        };
+        policy.validate().map_err(|e| e.to_string())?;
+        Ok(policy)
+    }
+}
+
+/// A validated `ClioConfig` paired with secret file contents read during the same load.
+///
+/// Passing `LoadedConfig` directly to runtime avoids TOCTOU drift between preflight
+/// validation and daemon startup.
+#[derive(Debug, Clone)]
+pub struct LoadedConfig {
+    pub config: ClioConfig,
+    pub otlp_bearer_tokens: BTreeMap<String, String>,
+    pub webhook_secrets: BTreeMap<String, String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
-    #[serde(default = "default_http_listen")]
+    /// TCP listen address. Omit when using `unix_socket` alone; set `""` to explicitly disable TCP.
+    #[serde(default)]
     pub http_listen: Option<String>,
     #[serde(default)]
     pub unix_socket: Option<PathBuf>,
@@ -33,9 +90,33 @@ pub struct ServerConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
-            http_listen: default_http_listen(),
+            http_listen: None,
             unix_socket: None,
             max_request_bytes: default_max_request_bytes(),
+        }
+    }
+}
+
+impl ServerConfig {
+    /// Resolve the effective HTTP TCP listen address.
+    ///
+    /// - Explicit `http_listen = ""` disables TCP even if `unix_socket` is omitted.
+    /// - Omitting `http_listen` while setting `unix_socket` runs Unix-socket-only.
+    /// - Omitting both defaults to `127.0.0.1:4318`.
+    #[must_use]
+    pub fn effective_http_listen(&self) -> Option<&str> {
+        match self.http_listen.as_deref() {
+            Some(s) => {
+                let trimmed = s.trim();
+                (!trimmed.is_empty()).then_some(trimmed)
+            }
+            None => {
+                if self.unix_socket.is_some() {
+                    None
+                } else {
+                    Some(DEFAULT_HTTP_LISTEN)
+                }
+            }
         }
     }
 }
@@ -203,6 +284,9 @@ pub struct OtlpRemoteConfig {
     pub bearer_token_file: Option<PathBuf>,
     #[serde(default)]
     pub allow_metrics: Vec<String>,
+    /// Explicit outbound attribute key allowlist. Empty drops dynamic attributes by default.
+    #[serde(default)]
+    pub allow_attributes: Vec<String>,
     #[serde(default)]
     pub min_severity: Option<AlertSeverity>,
     #[serde(default = "default_flush_interval")]
@@ -223,6 +307,9 @@ pub struct WebhookRemoteConfig {
     pub min_severity: AlertSeverity,
     #[serde(default = "default_episode_key_attr")]
     pub episode_key_attr: String,
+    /// Explicit outbound attribute key allowlist. Empty drops dynamic attributes by default.
+    #[serde(default)]
+    pub allow_attributes: Vec<String>,
     #[serde(default = "default_webhook_payload_bytes")]
     pub max_payload_bytes: usize,
     #[serde(default = "default_max_events_per_hour")]
@@ -240,6 +327,9 @@ pub struct CommandRemoteConfig {
     pub argv: Vec<String>,
     #[serde(default = "default_webhook_severity")]
     pub min_severity: AlertSeverity,
+    /// Explicit outbound attribute key allowlist. Empty drops dynamic attributes by default.
+    #[serde(default)]
+    pub allow_attributes: Vec<String>,
     #[serde(default = "default_command_timeout")]
     pub timeout: String,
     #[serde(default = "default_webhook_queue")]
@@ -373,9 +463,11 @@ pub fn parse_duration_ms(raw: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("duration `{raw}` overflows u64"))
 }
 
-/// Read, parse, and strictly validate a candidate `clio.toml` file.
-#[must_use]
-pub fn check_config_file(path: &Path) -> ConfigCheckReport {
+/// Read, parse, and strictly validate a `clio.toml` file in one pass, returning the
+/// validated `LoadedConfig` (including secret contents) on success or the full diagnostic report.
+pub fn load_and_check_config_file(
+    path: &Path,
+) -> Result<(LoadedConfig, ConfigCheckReport), ConfigCheckReport> {
     let mut report = ConfigCheckReport {
         ok: true,
         path: path.display().to_string(),
@@ -390,7 +482,7 @@ pub fn check_config_file(path: &Path) -> ConfigCheckReport {
                 format!("cannot read config file: {err}"),
                 Some("verify the path exists and is readable by the clio service user"),
             );
-            return report;
+            return Err(report);
         }
     };
     let cfg: ClioConfig = match toml::from_str(&raw) {
@@ -402,15 +494,45 @@ pub fn check_config_file(path: &Path) -> ConfigCheckReport {
                 err.to_string(),
                 Some("check TOML syntax and ensure there are no unknown or misspelled keys"),
             );
-            return report;
+            return Err(report);
         }
     };
-    validate_config(&cfg, &mut report);
-    report
+    let (otlp_bearer_tokens, webhook_secrets) = validate_config_and_load_secrets(&cfg, &mut report);
+    if report.ok {
+        Ok((
+            LoadedConfig {
+                config: cfg,
+                otlp_bearer_tokens,
+                webhook_secrets,
+            },
+            report,
+        ))
+    } else {
+        Err(report)
+    }
+}
+
+/// Read, parse, and strictly validate a candidate `clio.toml` file.
+#[must_use]
+pub fn check_config_file(path: &Path) -> ConfigCheckReport {
+    match load_and_check_config_file(path) {
+        Ok((_, report)) | Err(report) => report,
+    }
 }
 
 /// Validate a parsed `ClioConfig`, appending errors and warnings to `report`.
 pub fn validate_config(cfg: &ClioConfig, report: &mut ConfigCheckReport) {
+    let _ = validate_config_and_load_secrets(cfg, report);
+}
+
+#[allow(clippy::too_many_lines)]
+fn validate_config_and_load_secrets(
+    cfg: &ClioConfig,
+    report: &mut ConfigCheckReport,
+) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+    let mut otlp_tokens = BTreeMap::new();
+    let mut webhook_secrets = BTreeMap::new();
+
     if cfg.machine.trim().is_empty() || cfg.machine.len() > 128 {
         report.error(
             "machine",
@@ -421,7 +543,8 @@ pub fn validate_config(cfg: &ClioConfig, report: &mut ConfigCheckReport) {
     }
 
     // Server listener checks.
-    if cfg.server.http_listen.is_none() && cfg.server.unix_socket.is_none() {
+    let effective_http = cfg.server.effective_http_listen();
+    if effective_http.is_none() && cfg.server.unix_socket.is_none() {
         report.error(
             "server",
             "no_listener",
@@ -431,7 +554,7 @@ pub fn validate_config(cfg: &ClioConfig, report: &mut ConfigCheckReport) {
             ),
         );
     }
-    if let Some(listen) = &cfg.server.http_listen {
+    if let Some(listen) = effective_http {
         match listen.parse::<std::net::SocketAddr>() {
             Ok(addr) => {
                 if !addr.ip().is_loopback() {
@@ -451,6 +574,18 @@ pub fn validate_config(cfg: &ClioConfig, report: &mut ConfigCheckReport) {
                     Some("use a literal IP and port such as `127.0.0.1:4318`"),
                 );
             }
+        }
+    }
+    if let Some(sock) = &cfg.server.unix_socket {
+        if sock.as_os_str().is_empty() {
+            report.error(
+                "server.unix_socket",
+                "empty_unix_socket",
+                "server.unix_socket must not be empty",
+                Some("set `unix_socket = \"/run/clio/otlp.sock\"` or omit it"),
+            );
+        } else {
+            check_unix_socket_path("server.unix_socket", sock, report);
         }
     }
     check_size_field(
@@ -489,12 +624,13 @@ pub fn validate_config(cfg: &ClioConfig, report: &mut ConfigCheckReport) {
     }
 
     // Signal checks.
-    check_duration_field(
+    let logs_age_ok = check_duration_field(
         "signals.logs.max_age",
         &cfg.signals.logs.max_age,
         60_000,
         report,
-    );
+    )
+    .is_some();
     let logs_max = check_size_field(
         "signals.logs.max_bytes_per_stream",
         &cfg.signals.logs.max_bytes_per_stream,
@@ -509,14 +645,24 @@ pub fn validate_config(cfg: &ClioConfig, report: &mut ConfigCheckReport) {
         256 * 1024 * 1024,
         report,
     );
-    if let (Some(seg), Some(max)) = (seg_bytes, logs_max)
-        && seg > max
+    let logs_rot_ok = check_duration_field(
+        "signals.logs.rotate_interval",
+        &cfg.signals.logs.rotate_interval,
+        60_000,
+        report,
+    )
+    .is_some();
+    if logs_age_ok
+        && logs_rot_ok
+        && logs_max.is_some()
+        && seg_bytes.is_some()
+        && let Err(err) = cfg.logs_policy()
     {
         report.error(
-            "signals.logs.segment_bytes",
-            "segment_exceeds_stream_cap",
-            "segment_bytes exceeds max_bytes_per_stream",
-            Some("set segment_bytes <= max_bytes_per_stream"),
+            "signals.logs",
+            "invalid_log_policy",
+            format!("invalid log retention policy: {err}"),
+            Some("ensure max_bytes_per_stream >= 2 * segment_bytes and rotate_interval <= max_age"),
         );
     }
     if let (Some(g), Some(l)) = (global_max, logs_max)
@@ -529,12 +675,7 @@ pub fn validate_config(cfg: &ClioConfig, report: &mut ConfigCheckReport) {
             None,
         );
     }
-    check_duration_field(
-        "signals.logs.rotate_interval",
-        &cfg.signals.logs.rotate_interval,
-        60_000,
-        report,
-    );
+
     check_duration_field(
         "signals.metrics.max_age",
         &cfg.signals.metrics.max_age,
@@ -548,19 +689,32 @@ pub fn validate_config(cfg: &ClioConfig, report: &mut ConfigCheckReport) {
         u64::MAX,
         report,
     );
-    check_duration_field(
+    let traces_age_ok = check_duration_field(
         "signals.traces.max_age",
         &cfg.signals.traces.max_age,
         60_000,
         report,
-    );
-    check_size_field(
+    )
+    .is_some();
+    let traces_max_ok = check_size_field(
         "signals.traces.max_bytes_per_stream",
         &cfg.signals.traces.max_bytes_per_stream,
         1024 * 1024,
         u64::MAX,
         report,
-    );
+    )
+    .is_some();
+    if traces_age_ok
+        && traces_max_ok
+        && let Err(err) = cfg.traces_policy()
+    {
+        report.error(
+            "signals.traces",
+            "invalid_trace_policy",
+            format!("invalid trace retention policy: {err}"),
+            Some("ensure traces.max_age >= 60s and traces.max_bytes_per_stream >= 1 MiB"),
+        );
+    }
 
     // Remote sink checks.
     let mut names = HashSet::new();
@@ -568,6 +722,14 @@ pub fn validate_config(cfg: &ClioConfig, report: &mut ConfigCheckReport) {
         let prefix = format!("remote.otlp[{idx}]");
         check_sink_name(&prefix, &sink.name, &mut names, report);
         check_http_endpoint(&format!("{prefix}.endpoint"), &sink.endpoint, report);
+        if sink.encoding == OtlpEncoding::Json {
+            report.error(
+                format!("{prefix}.encoding"),
+                "unsupported_otlp_encoding",
+                "remote OTLP JSON encoding is not implemented yet; only protobuf is supported",
+                Some("set `encoding = \"protobuf\"`"),
+            );
+        }
         match sink.signal {
             RemoteSignal::Metrics if sink.allow_metrics.is_empty() => {
                 report.error(
@@ -585,10 +747,21 @@ pub fn validate_config(cfg: &ClioConfig, report: &mut ConfigCheckReport) {
                     Some("never ship raw info/debug L0 logs remotely; set `min_severity = \"fatal\"` or `\"error\"`"),
                 );
             }
+            RemoteSignal::Traces => {
+                report.error(
+                    format!("{prefix}.signal"),
+                    "unsupported_remote_signal",
+                    "remote OTLP trace export is not implemented yet; only logs and metrics are supported",
+                    Some("keep traces local in `signals.traces` or remove this remote OTLP trace sink"),
+                );
+            }
             _ => {}
         }
-        if let Some(secret) = &sink.bearer_token_file {
-            check_secret_file(&format!("{prefix}.bearer_token_file"), secret, report);
+        if let Some(secret) = &sink.bearer_token_file
+            && let Some(val) =
+                check_secret_file(&format!("{prefix}.bearer_token_file"), secret, report)
+        {
+            otlp_tokens.insert(sink.name.clone(), val);
         }
         check_duration_field(
             &format!("{prefix}.flush_interval"),
@@ -617,11 +790,13 @@ pub fn validate_config(cfg: &ClioConfig, report: &mut ConfigCheckReport) {
         let prefix = format!("remote.webhook[{idx}]");
         check_sink_name(&prefix, &sink.name, &mut names, report);
         check_http_endpoint(&format!("{prefix}.url"), &sink.url, report);
-        check_secret_file(
+        if let Some(val) = check_secret_file(
             &format!("{prefix}.signing_secret_file"),
             &sink.signing_secret_file,
             report,
-        );
+        ) {
+            webhook_secrets.insert(sink.name.clone(), val);
+        }
         if sink.max_payload_bytes == 0 || sink.max_payload_bytes > MAX_WEBHOOK_PAYLOAD_BYTES {
             report.error(
                 format!("{prefix}.max_payload_bytes"),
@@ -663,7 +838,17 @@ pub fn validate_config(cfg: &ClioConfig, report: &mut ConfigCheckReport) {
             );
         }
         check_duration_field(&format!("{prefix}.timeout"), &sink.timeout, 100, report);
+        if sink.queue_capacity == 0 {
+            report.error(
+                format!("{prefix}.queue_capacity"),
+                "invalid_queue_capacity",
+                "queue_capacity must be >= 1",
+                None,
+            );
+        }
     }
+
+    (otlp_tokens, webhook_secrets)
 }
 
 fn check_sink_name(
@@ -690,17 +875,35 @@ fn check_sink_name(
 }
 
 fn check_http_endpoint(field: &str, url: &str, report: &mut ConfigCheckReport) {
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
+    let Ok(uri) = url.parse::<http::Uri>() else {
         report.error(
             field,
             "invalid_url",
-            format!("endpoint `{url}` must start with https:// or http://"),
+            format!("endpoint `{url}` is not a valid HTTP(S) URI"),
+            Some("use https://host/path or http://127.0.0.1:port/path for local testing"),
+        );
+        return;
+    };
+    let scheme = uri.scheme_str().unwrap_or_default();
+    if scheme != "https" && scheme != "http" {
+        report.error(
+            field,
+            "invalid_url",
+            format!("endpoint `{url}` must use http:// or https://"),
             Some("use https:// for remote endpoints or http://127.0.0.1:... for local testing"),
         );
-    } else if url.starts_with("http://")
-        && !url.starts_with("http://127.0.0.1")
-        && !url.starts_with("http://[::1]")
-    {
+        return;
+    }
+    let Some(host) = uri.host().filter(|h| !h.is_empty()) else {
+        report.error(
+            field,
+            "invalid_url",
+            format!("endpoint `{url}` is missing a host authority"),
+            Some("specify a valid hostname or IP address"),
+        );
+        return;
+    };
+    if scheme == "http" && !is_loopback_host(host) {
         report.warning(
             field,
             "plaintext_remote_url",
@@ -710,16 +913,26 @@ fn check_http_endpoint(field: &str, url: &str, report: &mut ConfigCheckReport) {
     }
 }
 
-fn check_secret_file(field: &str, path: &Path, report: &mut ConfigCheckReport) {
+fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let stripped = host.trim_start_matches('[').trim_end_matches(']');
+    stripped.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn check_secret_file(field: &str, path: &Path, report: &mut ConfigCheckReport) -> Option<String> {
     match std::fs::read_to_string(path) {
         Ok(content) => {
-            if content.trim().is_empty() {
+            let trimmed = content.trim();
+            if trimmed.is_empty() {
                 report.error(
                     field,
                     "empty_secret_file",
                     format!("secret file `{}` is empty", path.display()),
                     Some("write a non-empty token or signing secret into the file"),
                 );
+                return None;
             }
             #[cfg(unix)]
             if let Ok(meta) = std::fs::metadata(path) {
@@ -733,6 +946,7 @@ fn check_secret_file(field: &str, path: &Path, report: &mut ConfigCheckReport) {
                     );
                 }
             }
+            Some(trimmed.to_owned())
         }
         Err(err) => {
             report.error(
@@ -741,6 +955,7 @@ fn check_secret_file(field: &str, path: &Path, report: &mut ConfigCheckReport) {
                 format!("cannot read secret file `{}`: {err}", path.display()),
                 Some("ensure the secret file exists and is readable before starting clio serve"),
             );
+            None
         }
     }
 }
@@ -754,23 +969,101 @@ fn check_writable_dir(field: &str, path: &Path, report: &mut ConfigCheckReport) 
                 format!("`{}` exists but is not a directory", path.display()),
                 None,
             );
+            return;
         }
+        probe_dir_writable(field, path, report);
         return;
     }
-    if let Some(parent) = path.parent()
+    // Walk up to the nearest existing ancestor and verify it is a writable directory.
+    let mut cur = path.parent();
+    while let Some(anc) = cur {
+        if anc.as_os_str().is_empty() {
+            break;
+        }
+        if anc.exists() {
+            if anc.is_dir() {
+                probe_dir_writable(field, anc, report);
+                if Some(anc) != path.parent() {
+                    report.warning(
+                        field,
+                        "parent_dir_missing",
+                        format!(
+                            "`{}` and its immediate parent do not exist yet",
+                            path.display()
+                        ),
+                        Some(
+                            "ensure the service has permission to create the directory on startup",
+                        ),
+                    );
+                }
+            } else {
+                report.error(
+                    field,
+                    "ancestor_not_a_directory",
+                    format!(
+                        "ancestor `{}` of `{}` exists but is not a directory",
+                        anc.display(),
+                        path.display()
+                    ),
+                    None,
+                );
+            }
+            return;
+        }
+        cur = anc.parent();
+    }
+}
+
+fn check_unix_socket_path(field: &str, sock: &Path, report: &mut ConfigCheckReport) {
+    if let Ok(meta) = std::fs::symlink_metadata(sock) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileTypeExt;
+            if !meta.file_type().is_socket() {
+                report.error(
+                    field,
+                    "unix_socket_not_a_socket",
+                    format!(
+                        "`{}` already exists and is not a Unix domain socket",
+                        sock.display()
+                    ),
+                    Some("choose a dedicated socket path such as `/run/clio/otlp.sock`"),
+                );
+                return;
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = meta;
+    }
+    if let Some(parent) = sock.parent()
         && !parent.as_os_str().is_empty()
-        && !parent.exists()
     {
-        report.warning(
-            field,
-            "parent_dir_missing",
-            format!(
-                "data_dir `{}` and its parent `{}` do not exist yet",
-                path.display(),
-                parent.display()
-            ),
-            Some("ensure the service has permission to create the directory on startup"),
-        );
+        check_writable_dir(field, parent, report);
+    }
+}
+
+fn probe_dir_writable(field: &str, dir: &Path, report: &mut ConfigCheckReport) {
+    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let probe = dir.join(format!(
+        ".clio-preflight-probe-{}-{seq}.tmp",
+        std::process::id()
+    ));
+    match std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+        }
+        Err(err) => {
+            report.error(
+                field,
+                "dir_not_writable",
+                format!("directory `{}` is not writable: {err}", dir.display()),
+                Some("grant write permission on the target directory to the clio service user"),
+            );
+        }
     }
 }
 
@@ -799,7 +1092,12 @@ fn check_size_field(
     }
 }
 
-fn check_duration_field(field: &str, raw: &str, min_ms: u64, report: &mut ConfigCheckReport) {
+fn check_duration_field(
+    field: &str,
+    raw: &str,
+    min_ms: u64,
+    report: &mut ConfigCheckReport,
+) -> Option<u64> {
     match parse_duration_ms(raw) {
         Ok(ms) if ms < min_ms => {
             report.error(
@@ -808,18 +1106,16 @@ fn check_duration_field(field: &str, raw: &str, min_ms: u64, report: &mut Config
                 format!("duration `{raw}` ({ms} ms) must be >= {min_ms} ms"),
                 None,
             );
+            None
         }
-        Ok(_) => {}
+        Ok(ms) => Some(ms),
         Err(err) => {
             report.error(field, "invalid_duration", err, None);
+            None
         }
     }
 }
 
-#[allow(clippy::unnecessary_wraps)]
-fn default_http_listen() -> Option<String> {
-    Some("127.0.0.1:4318".into())
-}
 fn default_max_request_bytes() -> String {
     "4 MiB".into()
 }
@@ -941,8 +1237,99 @@ min_severity = "fatal"
         )
         .unwrap();
 
-        let report = check_config_file(&cfg_path);
+        let (loaded, report) = load_and_check_config_file(&cfg_path).expect("valid config");
         assert!(report.ok, "unexpected errors: {:?}", report.diagnostics);
+        assert_eq!(
+            loaded.config.server.effective_http_listen(),
+            Some("127.0.0.1:4318")
+        );
+        assert_eq!(
+            loaded.webhook_secrets.get("alerts").map(String::as_str),
+            Some("super-secret-value")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unix_socket_only_disables_default_tcp_listener() {
+        let dir = std::env::temp_dir().join(format!("clio-cfg-unix-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("otlp.sock");
+        let cfg_path = dir.join("clio.toml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                r#"
+machine = "node-1"
+
+[server]
+unix_socket = "{}"
+
+[storage]
+data_dir = "{}"
+"#,
+                sock.display(),
+                dir.display()
+            ),
+        )
+        .unwrap();
+
+        let (loaded, report) = load_and_check_config_file(&cfg_path).expect("unix-only valid");
+        assert!(report.ok, "unexpected errors: {:?}", report.diagnostics);
+        assert_eq!(loaded.config.server.effective_http_listen(), None);
+        assert_eq!(
+            loaded.config.server.unix_socket.as_deref(),
+            Some(sock.as_path())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_invalid_log_policy_and_unsupported_remote_options() {
+        let dir = std::env::temp_dir().join(format!("clio-cfg-pol-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("bad.toml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                r#"
+machine = "node-1"
+
+[storage]
+data_dir = "{}"
+
+[signals.logs]
+max_bytes_per_stream = "10 MiB"
+segment_bytes = "8 MiB"
+max_age = "30m"
+rotate_interval = "1h"
+
+[[remote.otlp]]
+name = "traces-remote"
+endpoint = "http://127.0.0.1.evil.com/v1/traces"
+signal = "traces"
+encoding = "json"
+"#,
+                dir.display()
+            ),
+        )
+        .unwrap();
+
+        let report = check_config_file(&cfg_path);
+        assert!(!report.ok);
+        let codes: HashSet<&str> = report.diagnostics.iter().map(|d| d.code.as_str()).collect();
+        assert!(codes.contains("invalid_log_policy"), "codes: {codes:?}");
+        assert!(
+            codes.contains("unsupported_remote_signal"),
+            "codes: {codes:?}"
+        );
+        assert!(
+            codes.contains("unsupported_otlp_encoding"),
+            "codes: {codes:?}"
+        );
+        assert!(codes.contains("plaintext_remote_url"), "codes: {codes:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

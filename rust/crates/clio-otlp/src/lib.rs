@@ -12,11 +12,12 @@ pub mod signals;
 
 pub use proto::{
     decode_logs_protobuf, decode_metrics_protobuf, decode_traces_protobuf, encode_logs_protobuf,
-    encode_metrics_protobuf,
+    encode_metrics_protobuf, encode_partial_success_protobuf,
 };
 pub use signals::{
-    DecodedMetrics, DecodedSpans, OtlpMetricKind, OtlpMetricPoint, OtlpSpan, SpanKind,
-    SpanStatusCode, decode_metrics_json, decode_traces_json, service_name_from_def,
+    AggregationTemporality, DecodedMetrics, DecodedSpans, MAX_DECODED_BYTES, MAX_ITEMS_PER_REQUEST,
+    OtlpMetricData, OtlpMetricPoint, OtlpSpan, SpanEvent, SpanKind, SpanLink, SpanStatusCode,
+    decode_metrics_json, decode_traces_json, service_name_from_def,
 };
 
 use clio_core::{Definition, LogRecord};

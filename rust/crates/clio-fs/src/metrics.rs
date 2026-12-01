@@ -12,6 +12,7 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 const SCHEMA: &str = "clio-metric-interval";
+pub const OTLP_INGEST_JOB_HASH: &str = "otlp-ingest";
 const JOB_FILE: &str = "job.json";
 const LOCK_FILE: &str = "owner.lock";
 const MIN_INTERVAL_MS: u64 = 10_000;
@@ -629,8 +630,46 @@ fn kind_of(v: &PointValue) -> &'static str {
     }
 }
 
+/// Ensure `job.json` exists for an OTLP-ingested metric emitter directory so `read_metrics`
+/// recognizes and validates its interval files.
+pub fn ensure_otlp_job_record(
+    emitter_dir: &Path,
+    emitter: &str,
+    interval_ms: u64,
+) -> Result<(), FsError> {
+    if interval_ms < MIN_INTERVAL_MS {
+        return Err(FsError::InvalidJob("interval must be at least 10s".into()));
+    }
+    let path = emitter_dir.join(JOB_FILE);
+    if path.exists() {
+        let existing: JobRecord = serde_json::from_slice(&fs::read(&path)?)?;
+        if existing.emitter == emitter
+            && existing.job_hash == OTLP_INGEST_JOB_HASH
+            && existing.interval_ms == interval_ms
+        {
+            return Ok(());
+        }
+    }
+    let record = JobRecord {
+        emitter: emitter.to_owned(),
+        job_hash: OTLP_INGEST_JOB_HASH.to_owned(),
+        interval_ms,
+    };
+    atomic_write_json(&path, &record)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
 /// An interval file that belongs where it was found and is internally valid.
 fn valid_interval(file: &IntervalFile, job: &JobRecord, k: u64) -> bool {
+    let start_ns = k.saturating_mul(job.interval_ms).saturating_mul(1_000_000);
+    let end_ns = (k + 1)
+        .saturating_mul(job.interval_ms)
+        .saturating_mul(1_000_000);
     // Files written before the rename say `clio-metric-interval-v1`.
     (file.schema == SCHEMA || file.schema == "clio-metric-interval-v1")
         && file.k == k
@@ -638,11 +677,14 @@ fn valid_interval(file: &IntervalFile, job: &JobRecord, k: u64) -> bool {
         && file.job_hash == job.job_hash
         && file.interval_ms == job.interval_ms
         && file.points.iter().all(|p| {
-            p.start_time_unix_nano == k.saturating_mul(job.interval_ms).saturating_mul(1_000_000)
-                && p.time_unix_nano
-                    == (k + 1)
-                        .saturating_mul(job.interval_ms)
-                        .saturating_mul(1_000_000)
+            let bounds_ok = if job.job_hash == OTLP_INGEST_JOB_HASH {
+                p.start_time_unix_nano == start_ns
+                    && p.time_unix_nano > start_ns
+                    && p.time_unix_nano <= end_ns
+            } else {
+                p.start_time_unix_nano == start_ns && p.time_unix_nano == end_ns
+            };
+            bounds_ok
                 && match &p.value {
                     PointValue::ExpHistogram(h) => h.is_valid(),
                     _ => true,
@@ -656,6 +698,7 @@ pub fn read_metrics(dir: &Path, q: &MetricsQuery) -> Result<MetricsReport, FsErr
     let mut emitters: Vec<String> = match fs::read_dir(&root) {
         Ok(entries) => entries
             .flatten()
+            .filter(|e| e.file_type().ok().is_some_and(|ft| ft.is_dir()))
             .filter_map(|e| e.file_name().to_str().map(ToOwned::to_owned))
             .collect(),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),

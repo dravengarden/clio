@@ -43,15 +43,13 @@ clio agg --dir /var/lib/myapp/logs --group-by service,level --from 6h
 clio query --sources ./sources.json --mode fallback --level error --from 30m --json
 ```
 
-## Python SDK
+## Application integration
 
-The pure-Python SDK (contracts, redaction, event transports, and the
-`Sink` / `Logger` that drives this CLI) is a separate package:
-[`clio-sdk`](https://pypi.org/project/clio-sdk/).
-
-```bash
-python -m pip install clio-sdk clio-logs
-```
+Clio ships no proprietary Python SDK. Instrument Python services with the
+official OpenTelemetry SDK (`opentelemetry-distro` +
+`opentelemetry-exporter-otlp`) pointed at `http://127.0.0.1:4318` served by
+`clio serve`. See
+[`docs/integration.md`](https://github.com/dravengarden/clio/blob/main/docs/integration.md).
 
 ## Links
 

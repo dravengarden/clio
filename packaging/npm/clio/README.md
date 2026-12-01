@@ -51,11 +51,12 @@ clio agg --dir /var/lib/myapp/logs --group-by service,level --from 6h
 clio query --sources ./sources.json --mode fallback --level error --from 30m --json
 ```
 
-## Library
+## Application integration
 
-The TypeScript SDK (contracts, redaction, event transports, and the Node
-`Sink` / `Logger` that drives this CLI) is a separate package:
-[`@dravengarden/clio-core`](https://www.npmjs.com/package/@dravengarden/clio-core).
+Clio ships no proprietary client SDK. Instrument Node.js, TypeScript, Go,
+Python, or Rust applications with official OpenTelemetry SDKs exporting
+OTLP/HTTP to a local `clio serve` instance (`http://127.0.0.1:4318`). See
+[`docs/integration.md`](https://github.com/dravengarden/clio/blob/main/docs/integration.md).
 
 ## Links
 

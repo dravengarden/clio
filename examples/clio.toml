@@ -4,7 +4,7 @@ machine = "node-1"
 [server]
 # Local loopback OTLP/HTTP endpoint (standard port 4318).
 http_listen = "127.0.0.1:4318"
-# Optional local Unix domain socket (mode 0660).
+# Optional local Unix domain socket (mode 0660). Omit http_listen (or set "") to run Unix-socket-only.
 # unix_socket = "/run/clio/otlp.sock"
 max_request_bytes = "4 MiB"
 
@@ -42,6 +42,7 @@ max_bytes_per_stream = "128 MiB"
 # compression = "gzip"
 # bearer_token_file = "/run/secrets/clio-metrics-token"
 # allow_metrics = ["http.server.request.duration", "process.runtime.memory"]
+# allow_attributes = []  # default empty: drop dynamic attributes unless explicitly allowlisted
 # flush_interval = "60s"
 # queue_capacity = 256
 # max_bytes_per_hour = "10 MiB"
@@ -52,6 +53,7 @@ max_bytes_per_stream = "128 MiB"
 # signing_secret_file = "/run/secrets/clio-webhook-secret"
 # min_severity = "fatal"
 # episode_key_attr = "clio.episode_key"
+# allow_attributes = []  # default empty: drop dynamic attributes unless explicitly allowlisted
 # max_payload_bytes = 4096
 # max_events_per_hour = 30
 # cooldown = "5m"

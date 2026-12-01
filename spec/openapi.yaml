@@ -54,11 +54,13 @@ webhooks:
         `[[remote.webhook]]` sink (after allowlist filtering, redaction,
         payload size capping to <= 4096 bytes, and `EpisodeBudget` deduplication).
 
-        ### Signature verification
-        Compute `HMAC-SHA256(signing_secret, "{X-Clio-Timestamp}.{raw_request_body}")`
-        and compare in constant time against the lowercase hex digest after
-        `sha256=` in `X-Clio-Signature`. Reject timestamps outside an acceptable
-        replay window (recommended: +/- 300 seconds).
+        ### Signature & delivery ID verification
+        1. Reject timestamps outside an acceptable replay window (recommended: +/- 300 seconds).
+        2. Compute `HMAC-SHA256(signing_secret, "{X-Clio-Timestamp}.{raw_request_body}")`
+           and compare in constant time against the lowercase hex digest after
+           `sha256=` in `X-Clio-Signature`.
+        3. Parse the authenticated JSON body, require `X-Clio-Delivery-Id == event_id`,
+           and deduplicate retries using the authenticated body `event_id`.
 
         ### Delivery semantics
         - `2xx`: Delivery acknowledged; `EpisodeBudget` settles as delivered.
@@ -301,11 +303,7 @@ components:
           type: object
           description: Redacted allowlisted scalar attributes from the triggering record.
           additionalProperties:
-            oneOf:
-              - type: string
-              - type: integer
-              - type: number
-              - type: boolean
+            type: [string, number, boolean]
         evidence_ref:
           $ref: "#/components/schemas/EvidenceRef"
 

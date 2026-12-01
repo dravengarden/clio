@@ -9,19 +9,20 @@ pub mod webhook;
 
 pub use config::{
     CheckDiagnostic, CheckSeverity, ClioConfig, CommandRemoteConfig, CompressionKind,
-    ConfigCheckReport, OtlpEncoding, OtlpRemoteConfig, RemoteSignal, TraceMode,
-    WebhookRemoteConfig, check_config_file, parse_byte_size, parse_duration_ms,
+    ConfigCheckReport, LoadedConfig, OtlpEncoding, OtlpRemoteConfig, RemoteSignal, TraceMode,
+    WebhookRemoteConfig, check_config_file, load_and_check_config_file, parse_byte_size,
+    parse_duration_ms,
 };
 pub use remote::{
     CommandSink, DeliveryOutcome, OtlpHttpSink, OutboundPayload, RemotePipeline, RemoteSink,
-    WebhookHttpSink, format_rfc3339_utc, send_test_webhook,
+    WebhookHttpSink, format_rfc3339_utc, new_delivery_id, send_test_webhook,
 };
 pub use server::{RunningServer, start_server};
 pub use store_manager::{
-    HealthResponse, IngestObserver, IngestStats, RemoteSinkStats, StatsResponse, StorageStats,
-    StreamManager, sanitize_service_slug,
+    HealthResponse, IngestObserver, IngestOutcome, IngestStats, RemoteSinkStats, StatsResponse,
+    StorageStats, StreamManager, sanitize_service_slug,
 };
 pub use webhook::{
     HEADER_DELIVERY_ID, HEADER_SIGNATURE, HEADER_TIMESTAMP, VerifyError, sign_webhook,
-    verify_webhook,
+    verify_and_parse_webhook, verify_webhook,
 };

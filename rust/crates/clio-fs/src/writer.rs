@@ -5,15 +5,18 @@
 //! applies retention at low impact. If the queue is full, records are dropped and
 //! counted — logging never slows the application.
 
-use crate::store::{DefRef, Pending, StreamCore, compress, pending_raw, retain};
+use crate::store::{
+    DefRef, Pending, StreamCore, compress, evict_oldest_segment, oldest_evictable_segment,
+    pending_raw, retain,
+};
 use crate::{FsError, Policy, now_epoch_ms};
 use clio_core::{Attr, AttrMap, Definition, LogEvent, Resource, Severity, severity_number};
 #[cfg(test)]
 use clio_core::{LegacyRowView, Row};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -322,7 +325,9 @@ impl Logger {
 
 /// Owns a stream directory and its writer and background threads.
 pub struct AsyncLogWriter {
+    dir: PathBuf,
     handle: LogHandle,
+    retain_lock: Arc<Mutex<()>>,
     writer: Option<JoinHandle<StreamCore>>,
     background: Option<JoinHandle<()>>,
     stop_background: Arc<AtomicBool>,
@@ -349,25 +354,29 @@ impl AsyncLogWriter {
             .name("clio-writer".into())
             .spawn(move || writer_loop(core, &rx, &bg_tx, &w_stats, flush_interval))?;
         let stop_background = Arc::new(AtomicBool::new(false));
+        let retain_lock = Arc::new(Mutex::new(()));
         let bg = Background {
-            dir,
+            dir: dir.clone(),
             policy,
             interval: options.maintain_interval,
             rate: options.compress_bytes_per_sec.max(1),
             queue_limit: options.max_queued_bytes,
             stats: Arc::clone(&stats),
             stop: Arc::clone(&stop_background),
+            retain_lock: Arc::clone(&retain_lock),
         };
         let background = std::thread::Builder::new()
             .name("clio-background".into())
             .spawn(move || bg.run(&bg_rx))?;
         Ok(Self {
+            dir,
             handle: LogHandle {
                 tx,
                 stats,
                 max_queued_bytes: options.max_queued_bytes,
                 max_record_bytes: options.max_record_bytes,
             },
+            retain_lock,
             writer: Some(writer),
             background: Some(background),
             stop_background,
@@ -399,6 +408,38 @@ impl AsyncLogWriter {
     #[must_use]
     pub fn stats(&self) -> &WriterStats {
         self.handle.stats()
+    }
+
+    /// Stream directory owned by this writer.
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Return `(max_ts_ms, compressed_bytes)` for the oldest finalized segment in this stream.
+    #[must_use]
+    pub fn oldest_evictable_segment(&self) -> Option<(u64, u64)> {
+        if self.handle.stats.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        let _guard = self
+            .retain_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        oldest_evictable_segment(&self.dir).ok().flatten()
+    }
+
+    /// Evict the oldest finalized segment in this stream under owner coordination,
+    /// updating `pruned.json` before unlinking files.
+    pub fn evict_oldest_segment(&self) -> Result<Option<u64>, FsError> {
+        if self.handle.stats.closed.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let _guard = self
+            .retain_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        evict_oldest_segment(&self.dir)
     }
 
     /// Append everything queued so far (blocks until the writer thread did it).
@@ -521,6 +562,7 @@ struct Background {
     queue_limit: u64,
     stats: Arc<WriterStats>,
     stop: Arc<AtomicBool>,
+    retain_lock: Arc<Mutex<()>>,
 }
 
 impl Background {
@@ -537,6 +579,10 @@ impl Background {
         {
             // Compression waits, but space reclamation must not.
             if Instant::now() >= next_retain {
+                let _guard = self
+                    .retain_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let _ = retain(&self.dir, &self.policy, now_epoch_ms());
                 next_retain = Instant::now() + Duration::from_secs(5);
             }
@@ -547,8 +593,14 @@ impl Background {
             .join(crate::layout::active_name(n))
             .metadata()
             .map_or(0, |m| m.len());
-        let _ = compress(&self.dir, n, self.policy.zstd_level);
-        let _ = retain(&self.dir, &self.policy, now_epoch_ms());
+        {
+            let _guard = self
+                .retain_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = compress(&self.dir, n, self.policy.zstd_level);
+            let _ = retain(&self.dir, &self.policy, now_epoch_ms());
+        }
         let pause = Duration::from_secs_f64(raw as f64 / self.rate as f64);
         let until = Instant::now() + pause;
         while Instant::now() < until && !self.stopping() {
@@ -574,7 +626,13 @@ impl Background {
                     }
                     self.compress_throttled(n);
                 }
-                let _ = retain(&self.dir, &self.policy, now_epoch_ms());
+                {
+                    let _guard = self
+                        .retain_lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let _ = retain(&self.dir, &self.policy, now_epoch_ms());
+                }
                 next_sweep = Instant::now() + self.interval;
             }
         }
