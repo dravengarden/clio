@@ -1,4 +1,4 @@
-"""Best-effort ingest client: feeds records to a `clio ingest` child process.
+"""Sink and Logger: feed typed records to a `clio ingest` child process.
 
 `log` never blocks on I/O: records go to a bounded in-memory queue, and a
 background thread writes batches (header, batch-local definitions, records)
@@ -9,19 +9,22 @@ per minute.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import subprocess
 import threading
 import time
 from collections import deque
 from dataclasses import asdict, dataclass
-from typing import Any, Optional
+from typing import Optional
+
+from .records import Attributes, LogEvent, Resource, encode_record
 
 MIN_CLI_VERSION = "0.2.0"
 
 
 @dataclass
-class IngestStats:
+class SinkStats:
     enqueued: int = 0
     dropped: int = 0
     batches_ok: int = 0
@@ -47,7 +50,7 @@ def version_less(a: str, b: str) -> bool:
 
 
 class _Child:
-    def __init__(self, client: "IngestClient") -> None:
+    def __init__(self, client: "Sink") -> None:
         self.proc = subprocess.Popen(
             [client.binary, "ingest", "--stream", client.stream, "--format", "ndjson"],
             stdin=subprocess.PIPE,
@@ -59,7 +62,7 @@ class _Child:
         self.reader = threading.Thread(target=self._read, args=(client,), daemon=True)
         self.reader.start()
 
-    def _read(self, client: "IngestClient") -> None:
+    def _read(self, client: "Sink") -> None:
         assert self.proc.stdout is not None
         for raw in self.proc.stdout:
             try:
@@ -88,7 +91,7 @@ class _Child:
         return self.proc.poll() is None
 
 
-class IngestClient:
+class Sink:
     def __init__(
         self,
         stream: str,
@@ -112,8 +115,8 @@ class IngestClient:
         if not out or version_less(out[-1], MIN_CLI_VERSION):
             raise RuntimeError(f"clio CLI {out[-1] if out else '?'} is older than {MIN_CLI_VERSION}")
         self._lock = threading.Lock()
-        self._stats = IngestStats()
-        self._queue: deque[tuple[Optional[dict[str, Any]], str]] = deque()
+        self._stats = SinkStats()
+        self._queue: deque[tuple[str, str]] = deque()
         self._queued_bytes = 0
         self._closed = False
         self._wake = threading.Event()
@@ -124,25 +127,20 @@ class IngestClient:
         self._thread = threading.Thread(target=self._run, name="clio-ingest", daemon=True)
         self._thread.start()
 
-    def log(self, definition: Optional[dict[str, Any]], record: dict[str, Any]) -> bool:
-        """Enqueue a record with its definition (shared dict; None for none).
+    def logger(self, resource: Resource) -> "Logger":
+        """Register a resource once and get a logger for it."""
+        return Logger(self, resource)
 
-        Returns False when the record was dropped.
-        """
-        if self._closed or self._queued_bytes >= self.max_queued_bytes:
-            return self._drop(1)
-        # `res` is assigned per batch; never forward a caller's (stale) id.
-        if "res" in record or not record.get("received_unix_nano"):
-            record = {k: v for k, v in record.items() if k != "res"}
-            if not record.get("received_unix_nano"):
-                record["received_unix_nano"] = time.time_ns()
-        try:
-            line = json.dumps(record, separators=(",", ":"), allow_nan=False)
-        except (TypeError, ValueError):
+    def _accepting(self) -> bool:
+        return not self._closed and self._queued_bytes < self.max_queued_bytes
+
+    def _enqueue(self, definition: Optional[str], line: Optional[str]) -> bool:
+        """Queue one encoded record line; False when it was dropped."""
+        if definition is None or line is None:
             return self._drop(1)
         n = len(line)
         with self._lock:
-            # Checked again here: close() may have drained meanwhile.
+            # Checked here, at the final step: close() may have drained.
             if self._closed or n > self.max_record_bytes or self._queued_bytes + n > self.max_queued_bytes:
                 self._stats.dropped += 1
                 return False
@@ -154,9 +152,9 @@ class IngestClient:
             self._wake.set()
         return True
 
-    def stats(self) -> IngestStats:
+    def stats(self) -> SinkStats:
         with self._lock:
-            return IngestStats(**self._stats.as_dict())
+            return SinkStats(**self._stats.as_dict())
 
     def close(self) -> None:
         """Stop accepting records, send what is queued, and wait for replies."""
@@ -174,7 +172,7 @@ class IngestClient:
                 child.proc.kill()
             self._thread.join(self.close_timeout_s)
 
-    def __enter__(self) -> "IngestClient":
+    def __enter__(self) -> "Sink":
         return self
 
     def __exit__(self, *exc: object) -> None:
@@ -218,35 +216,25 @@ class IngestClient:
             n = min(len(queue), self.max_batch_lines, 4000)
             self._send_batch([queue.popleft() for _ in range(n)])
 
-    def _send_batch(self, records: list[tuple[Optional[dict[str, Any]], str]]) -> None:
+    def _send_batch(self, records: list[tuple[str, str]]) -> None:
         child = self._ensure_child()
         if child is None:
             self._drop(len(records))
             return
-        # A definition that cannot be encoded drops its records (counted).
-        ids: dict[int, int] = {}
-        bad: set[int] = set()
+        # Batch-local definition ids (definitions are encoded once per logger).
+        ids: dict[str, int] = {}
         bodies: list[str] = []
         for d, _ in records:
-            if d is not None and id(d) not in ids and id(d) not in bad:
-                try:
-                    bodies.append(json.dumps(d, separators=(",", ":"), allow_nan=False))
-                    ids[id(d)] = len(bodies)
-                except (TypeError, ValueError):
-                    bad.add(id(d))
-        kept = [(d, line) for d, line in records if d is None or id(d) not in bad]
-        if len(kept) < len(records):
-            self._drop(len(records) - len(kept))
-        if not kept:
-            return
-        records = kept
+            if d not in ids:
+                bodies.append(d)
+                ids[d] = len(bodies)
         self._seq += 1
         seq = self._seq
         out = [json.dumps({"batch": seq, "lines": len(bodies) + len(records)})]
         for i, body in enumerate(bodies, 1):
             out.append('{"clio_def":"res","id":%d%s}' % (i, "," + body[1:-1] if len(body) > 2 else ""))
         for d, line in records:
-            out.append(line if d is None else '%s,"res":%d}' % (line[:-1], ids[id(d)]))
+            out.append('%s,"res":%d}' % (line[:-1], ids[d]))
         with child.lock:
             child.pending.add(seq)
         try:
@@ -280,3 +268,49 @@ class IngestClient:
         except subprocess.TimeoutExpired:
             child.proc.kill()
         child.reader.join(self.close_timeout_s)
+
+
+class Logger:
+    """Logs on behalf of one registered resource. Create it with
+    ``sink.logger(Resource(...))``. Every call is non-blocking and returns
+    False when the record was dropped (an invalid attribute value, a full
+    queue, or a closed sink; counted in ``sink.stats()``)."""
+
+    def __init__(self, sink: Sink, resource: Resource) -> None:
+        self._sink = sink
+        self._resource = resource
+        self._definition = resource.encode()
+
+    def scope(self, name: str) -> "Logger":
+        """A logger for the same resource with an instrumentation scope."""
+        return Logger(self._sink, dataclasses.replace(self._resource, scope=name))
+
+    def log(self, severity: str, body: str, attributes: Optional[Attributes] = None) -> bool:
+        if not self._sink._accepting():
+            return self._sink._drop(1)
+        return self._sink._enqueue(self._definition, encode_record(severity, body, attributes))
+
+    def trace(self, body: str, attributes: Optional[Attributes] = None) -> bool:
+        return self.log("trace", body, attributes)
+
+    def debug(self, body: str, attributes: Optional[Attributes] = None) -> bool:
+        return self.log("debug", body, attributes)
+
+    def info(self, body: str, attributes: Optional[Attributes] = None) -> bool:
+        return self.log("info", body, attributes)
+
+    def warn(self, body: str, attributes: Optional[Attributes] = None) -> bool:
+        return self.log("warning", body, attributes)
+
+    def error(self, body: str, attributes: Optional[Attributes] = None) -> bool:
+        return self.log("error", body, attributes)
+
+    def fatal(self, body: str, attributes: Optional[Attributes] = None) -> bool:
+        return self.log("critical", body, attributes)
+
+    def event(self, event: LogEvent) -> bool:
+        """Log a typed event (a ``LogEvent`` dataclass)."""
+        if not self._sink._accepting():
+            return self._sink._drop(1)
+        line = encode_record(type(event).severity, None, event.attributes(), type(event).name)
+        return self._sink._enqueue(self._definition, line)

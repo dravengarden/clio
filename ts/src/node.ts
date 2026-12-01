@@ -8,11 +8,18 @@ import type { Readable, Writable } from "node:stream";
 
 type Child = ChildProcessByStdio<Writable, Readable, null>;
 import { createInterface } from "node:readline";
-import { type Definition, type RecordV2, nowUnixNano, toJson } from "./index.ts";
+import {
+  type Attributes,
+  type EventType,
+  type Resource,
+  type Severity,
+  encodeRecord,
+  encodeResource,
+} from "./index.ts";
 
 export const MIN_CLI_VERSION = "0.2.0";
 
-export interface IngestOptions {
+export interface SinkOptions {
   /** Directory `clio ingest` owns (required). */
   stream: string;
   /** The clio CLI (default `clio` on PATH). */
@@ -29,7 +36,7 @@ export interface IngestOptions {
   closeTimeoutMs?: number;
 }
 
-export interface IngestStats {
+export interface SinkStats {
   enqueued: number;
   dropped: number;
   batches_ok: number;
@@ -39,7 +46,8 @@ export interface IngestStats {
 }
 
 interface Queued {
-  def?: Definition;
+  /** Encoded resource definition (shared per logger). */
+  def: string;
   line: string;
 }
 
@@ -54,8 +62,8 @@ export function versionLess(a: string, b: string): boolean {
   return false;
 }
 
-export class IngestClient {
-  private readonly opts: Required<IngestOptions>;
+export class Sink {
+  private readonly opts: Required<SinkOptions>;
   private queue: Queued[] = [];
   private queuedBytes = 0;
   private closed = false;
@@ -66,7 +74,7 @@ export class IngestClient {
   private pending = new Set<number>();
   private starts: number[] = [];
   private readonly timer: ReturnType<typeof setInterval>;
-  private readonly counts: IngestStats = {
+  private readonly counts: SinkStats = {
     enqueued: 0,
     dropped: 0,
     batches_ok: 0,
@@ -76,8 +84,8 @@ export class IngestClient {
   };
 
   /** Checks the CLI version; throws when it is missing or too old. */
-  constructor(options: IngestOptions) {
-    if (!options.stream) throw new Error("IngestOptions.stream is required");
+  constructor(options: SinkOptions) {
+    if (!options.stream) throw new Error("SinkOptions.stream is required");
     this.opts = {
       binary: "clio",
       maxQueuedBytes: 8 << 20,
@@ -104,25 +112,22 @@ export class IngestClient {
     this.timer.unref?.();
   }
 
-  /** Enqueue a record with its definition; `false` when it was dropped. */
-  log(def: Definition | undefined, record: RecordV2): boolean {
+  /** Register a resource once and get a logger for it. */
+  logger(resource: Resource): Logger {
+    return new Logger(this, resource);
+  }
+
+  /** @internal Queue one encoded record line; `false` when dropped. */
+  enqueue(def: string | undefined, line: string | undefined): boolean {
+    if (def === undefined || line === undefined) return this.drop(1);
     if (this.closed || this.queuedBytes >= this.opts.maxQueuedBytes) return this.drop(1);
-    // `res` is assigned per batch; never forward a caller's (stale) id.
-    const { res: _res, ...rest } = record as RecordV2 & { res?: unknown };
-    const rec = rest.received_unix_nano ? rest : { ...rest, received_unix_nano: nowUnixNano() };
-    let line: string;
-    try {
-      line = toJson(rec);
-    } catch {
-      return this.drop(1);
-    }
     if (line.length > this.opts.maxRecordBytes || this.queuedBytes + line.length > this.opts.maxQueuedBytes) {
       return this.drop(1);
     }
     this.queue.push({ def, line });
     this.queuedBytes += line.length;
     this.counts.enqueued++;
-    // Never do subprocess I/O inside log(): send on the next tick.
+    // Never do subprocess I/O inside a log call: send on the next tick.
     if (this.queue.length >= this.opts.maxBatchLines && !this.flushScheduled) {
       this.flushScheduled = true;
       setImmediate(() => {
@@ -133,7 +138,12 @@ export class IngestClient {
     return true;
   }
 
-  stats(): IngestStats {
+  /** @internal Cheap rejection before encoding. */
+  accepting(): boolean {
+    return !this.closed && this.queuedBytes < this.opts.maxQueuedBytes;
+  }
+
+  stats(): SinkStats {
     return { ...this.counts };
   }
 
@@ -218,26 +228,18 @@ export class IngestClient {
       this.drop(records.length);
       return;
     }
-    // Batch-local definition ids. A definition that cannot be encoded drops
-    // its records (counted) instead of throwing out of the timer.
-    const ids = new Map<Definition, number>();
-    const bad = new Set<Definition>();
+    // Batch-local definition ids (definitions are encoded once per logger).
+    const ids = new Map<string, number>();
     const defs: string[] = [];
     for (const r of records) {
-      if (r.def && !ids.has(r.def) && !bad.has(r.def)) {
-        try {
-          defs.push(toJson(r.def));
-          ids.set(r.def, defs.length);
-        } catch {
-          bad.add(r.def);
-        }
+      if (!ids.has(r.def)) {
+        defs.push(r.def);
+        ids.set(r.def, defs.length);
       }
     }
-    const kept = records.filter((r) => !(r.def && bad.has(r.def)));
-    this.drop(records.length - kept.length);
-    if (kept.length === 0) return;
+    const kept = records;
     const seq = ++this.seq;
-    const out: string[] = [toJson({ batch: seq, lines: defs.length + kept.length })];
+    const out: string[] = [`{"batch":${seq},"lines":${defs.length + kept.length}}`];
     defs.forEach((body, i) => {
       out.push(`{"clio_def":"res","id":${i + 1}${body.length > 2 ? "," + body.slice(1, -1) : ""}}`);
     });
@@ -247,5 +249,57 @@ export class IngestClient {
     }
     this.pending.add(seq);
     child.stdin.write(out.join("\n") + "\n");
+  }
+}
+
+/**
+ * Logs on behalf of one registered resource. Create it with `sink.logger()`.
+ * Every call is non-blocking and returns `false` when the record was dropped
+ * (an invalid attribute value, a full queue, or a closed sink; counted in
+ * `sink.stats()`).
+ */
+export class Logger {
+  private readonly def: string | undefined;
+  private readonly sink: Sink;
+  private readonly resource: Resource;
+
+  constructor(sink: Sink, resource: Resource) {
+    this.sink = sink;
+    this.resource = resource;
+    this.def = encodeResource(resource);
+  }
+
+  /** A logger for the same resource with an instrumentation scope. */
+  scope(name: string): Logger {
+    return new Logger(this.sink, { ...this.resource, scope: name });
+  }
+
+  log(severity: Severity, body: string, attributes?: Attributes): boolean {
+    if (!this.sink.accepting()) return this.sink.enqueue(undefined, undefined);
+    return this.sink.enqueue(this.def, encodeRecord(severity, body, attributes));
+  }
+  trace(body: string, attributes?: Attributes): boolean {
+    return this.log("trace", body, attributes);
+  }
+  debug(body: string, attributes?: Attributes): boolean {
+    return this.log("debug", body, attributes);
+  }
+  info(body: string, attributes?: Attributes): boolean {
+    return this.log("info", body, attributes);
+  }
+  warn(body: string, attributes?: Attributes): boolean {
+    return this.log("warning", body, attributes);
+  }
+  error(body: string, attributes?: Attributes): boolean {
+    return this.log("error", body, attributes);
+  }
+  fatal(body: string, attributes?: Attributes): boolean {
+    return this.log("critical", body, attributes);
+  }
+
+  /** Log a typed event declared with `defineEvent`. */
+  event<A extends Attributes>(type: EventType<A>, attributes: A): boolean {
+    if (!this.sink.accepting()) return this.sink.enqueue(undefined, undefined);
+    return this.sink.enqueue(this.def, encodeRecord(type.severity, undefined, attributes, type.name));
   }
 }

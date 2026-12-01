@@ -5,16 +5,21 @@ import subprocess
 import tempfile
 import unittest
 
+from dataclasses import dataclass
+from typing import ClassVar
+
 from clio_sdk import (
+    Attributes,
     EpisodeBudget,
-    IngestClient,
-    new_record,
+    LogEvent,
+    Resource,
+    Sink,
     redact_str,
     sanitize_event,
-    service_definition,
     validate_event,
     validate_verdict,
 )
+from clio_sdk.records import encode_attributes
 from clio_sdk.ingest import version_less
 
 FIXTURES = pathlib.Path(__file__).resolve().parents[2] / "contracts" / "fixtures"
@@ -46,23 +51,42 @@ class SharedFixtures(unittest.TestCase):
         self.assertFalse(version_less("0.2.0", "0.2.0"))
 
 
+@dataclass(frozen=True)
+class UpstreamTimeout(LogEvent):
+    name: ClassVar[str] = "http.upstream_timeout"
+    severity: ClassVar[str] = "error"
+    route: str
+    latency_ms: int
+
+    def attributes(self) -> Attributes:
+        return {"http.route": self.route, "latency_ms": self.latency_ms}
+
+
+class Encoding(unittest.TestCase):
+    def test_values(self):
+        self.assertEqual(
+            encode_attributes({"s": "x", "i": 7, "f": 1.0, "nan": float("nan"), "b": True, "raw": b"\x00\x01\x02\x03", "list": [1, 2]}),
+            '{"s":"x","i":7,"f":1.0,"nan":{"@t":"f64","v":"NaN"},"b":true,"raw":{"@t":"bytes","v":"AAECAw=="},"list":[1,2]}',
+        )
+        self.assertIsNone(encode_attributes({"bad": None}))
+        self.assertIsNone(encode_attributes({"bad": {"nested": 1}}))
+
+
 @unittest.skipUnless(os.environ.get("CLIO_BIN"), "CLIO_BIN not set")
 class Ingest(unittest.TestCase):
     def test_round_trip(self):
         binary = os.environ["CLIO_BIN"]
         stream = os.path.join(tempfile.mkdtemp(prefix="clio-py-"), "stream")
-        api = service_definition("api", {"host.name": "node-1"})
-        with IngestClient(stream, binary=binary, flush_interval_s=0.05) as client:
+        with Sink(stream, binary=binary, flush_interval_s=0.05) as sink:
+            api = sink.logger(Resource("api", {"host.name": "node-1"}))
             for i in range(10):
-                self.assertTrue(client.log(api, new_record("error", "upstream timeout", {"i": i})))
-            self.assertFalse(client.log(api, new_record("info", float("nan"))))
-            # A definition that cannot be encoded drops only its records.
-            self.assertTrue(client.log({"resource": {"attributes": {"bad": object()}}}, new_record("info", "x")))
-            # A stale caller `res` is ignored.
-            self.assertTrue(client.log(api, {**new_record("error", "again"), "res": 77}))
-        st = client.stats()
+                self.assertTrue(api.error("upstream timeout", {"i": i}))
+            self.assertTrue(api.event(UpstreamTimeout(route="/v1", latency_ms=900)))
+            self.assertTrue(api.scope("http").info("scoped"))
+            self.assertFalse(api.info("bad", {"x": object()}))
+        st = sink.stats()
         self.assertEqual(st.enqueued, 12)
-        self.assertEqual(st.dropped, 2)
+        self.assertEqual(st.dropped, 1)
         self.assertGreaterEqual(st.batches_ok, 1, st)
         self.assertEqual(st.batches_failed + st.batches_unknown, 0)
         out = subprocess.run(
@@ -73,7 +97,9 @@ class Ingest(unittest.TestCase):
         ).stdout
         res = json.loads(out)
         self.assertEqual(res["coverage"], "complete")
-        self.assertEqual(len(res["records"]), 11)
+        self.assertEqual(len(res["records"]), 12)
+        self.assertEqual(res["records"][10]["code"], "http.upstream_timeout")
+        self.assertEqual(res["records"][11]["fields"]["scope.name"], "http")
 
 
 if __name__ == "__main__":

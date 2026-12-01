@@ -290,32 +290,45 @@ export async function d1Rotate(db: D1DatabaseLike, plan: D1RotatePlan): Promise<
   };
 }
 
-/** Resource/scope definition shared by many records (data model §5). */
-export interface Definition {
-  resource?: { attributes?: Record<string, unknown>; dropped_attributes_count?: number };
-  resource_schema_url?: string;
-  scope?: { name?: string; version?: string; attributes?: Record<string, unknown> };
-  scope_schema_url?: string;
+/**
+ * A typed attribute value: string, number, bigint, boolean, bytes, or an
+ * array of these. `null`, `undefined`, objects, and functions are rejected.
+ * Integers are written as integers; non-integer and non-finite numbers as
+ * floats (`NaN`/`±Infinity` with the `{"@t":"f64"}` wrapper).
+ */
+export type AttrValue = string | number | bigint | boolean | Uint8Array | readonly AttrValue[];
+
+/** Attributes of one record or resource. */
+export type Attributes = Readonly<Record<string, AttrValue>>;
+
+/**
+ * Who is logging: the service (OTel `service.name`), other resource
+ * attributes, and an optional instrumentation scope. Registered once per
+ * logger and written once per file, not per record.
+ */
+export interface Resource {
+  readonly service: string;
+  readonly attributes?: Attributes;
+  readonly scope?: string;
 }
 
-/** A definition with `service.name` and optional extra resource attributes. */
-export function serviceDefinition(service: string, attributes: Record<string, unknown> = {}): Definition {
-  return { resource: { attributes: { "service.name": service, ...attributes } } };
+/** A typed event: name, severity, and attribute shape fixed by its definition. */
+export interface EventType<A extends Attributes> {
+  readonly name: string;
+  readonly severity: Severity;
+  /** Phantom field carrying the attribute type; never set at runtime. */
+  readonly __attributes?: A;
 }
 
-/** One log record in the OTel log data model (data model §4). */
-export interface RecordV2 {
-  time_unix_nano?: number | bigint;
-  observed_time_unix_nano?: number | bigint;
-  received_unix_nano?: number | bigint;
-  severity_number?: number;
-  severity_text?: string;
-  body?: unknown;
-  attributes?: Record<string, unknown>;
-  trace_id?: string;
-  span_id?: string;
-  flags?: number;
-  event_name?: string;
+/**
+ * Declare a typed event once; `logger.event(UpstreamTimeout, {...})` is then
+ * type-checked everywhere.
+ *
+ *     const UpstreamTimeout = defineEvent<{ "http.route": string; latency_ms: number }>(
+ *       "http.upstream_timeout", "error");
+ */
+export function defineEvent<A extends Attributes>(name: string, severity: Severity): EventType<A> {
+  return { name, severity };
 }
 
 const SEVERITY_NUMBERS: Record<Severity, number> = {
@@ -337,26 +350,75 @@ export function nowUnixNano(): bigint {
   return BigInt(Date.now()) * 1_000_000n;
 }
 
-/** A record with the current time, a severity, a body, and attributes. */
-export function newRecord(severity: Severity, body: string, attributes?: Record<string, unknown>): RecordV2 {
-  return {
-    time_unix_nano: nowUnixNano(),
-    severity_number: severityNumber(severity),
-    severity_text: severity.toUpperCase(),
-    body,
-    ...(attributes ? { attributes } : {}),
-  };
+function base64(bytes: Uint8Array): string {
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin);
 }
 
-/** JSON text of a value; `bigint`s are written as exact integers. */
-export function toJson(value: unknown): string {
-  const marks: string[] = [];
-  const text = JSON.stringify(value, (_k, v) => {
-    if (typeof v === "bigint") {
-      marks.push(v.toString());
-      return `\u0000bigint${marks.length - 1}\u0000`;
-    }
-    return v;
-  });
-  return text.replace(/"\\u0000bigint(\d+)\\u0000"/g, (_m, i: string) => marks[Number(i)]);
+/** JSON of one attribute value per data model §3, or `undefined` if invalid. */
+export function encodeAttrValue(v: unknown): string | undefined {
+  switch (typeof v) {
+    case "string":
+    case "boolean":
+      return JSON.stringify(v);
+    case "bigint":
+      return v.toString();
+    case "number":
+      if (Number.isNaN(v)) return '{"@t":"f64","v":"NaN"}';
+      if (!Number.isFinite(v)) return `{"@t":"f64","v":"${v > 0 ? "Infinity" : "-Infinity"}"}`;
+      return Number.isInteger(v) ? String(v) : JSON.stringify(v);
+    case "object":
+      if (v instanceof Uint8Array) return `{"@t":"bytes","v":"${base64(v)}"}`;
+      if (Array.isArray(v)) {
+        const parts: string[] = [];
+        for (const e of v) {
+          const enc = encodeAttrValue(e);
+          if (enc === undefined) return undefined;
+          parts.push(enc);
+        }
+        return `[${parts.join(",")}]`;
+      }
+      return undefined;
+    default:
+      return undefined;
+  }
+}
+
+/** JSON object of attributes, or `undefined` if any value is invalid. */
+export function encodeAttributes(attrs: Attributes): string | undefined {
+  const parts: string[] = [];
+  for (const [k, v] of Object.entries(attrs)) {
+    const enc = encodeAttrValue(v);
+    if (enc === undefined) return undefined;
+    parts.push(`${JSON.stringify(k)}:${enc}`);
+  }
+  return `{${parts.join(",")}}`;
+}
+
+/** The stored definition body of a resource, or `undefined` if invalid. */
+export function encodeResource(r: Resource): string | undefined {
+  const attrs = encodeAttributes({ "service.name": r.service, ...(r.attributes ?? {}) });
+  if (attrs === undefined || typeof r.service !== "string" || r.service === "") return undefined;
+  const scope = r.scope ? `,"scope":{"name":${JSON.stringify(r.scope)}}` : "";
+  return `{"resource":{"attributes":${attrs}}${scope}}`;
+}
+
+/** One record line (without `res`), or `undefined` if an attribute is invalid. */
+export function encodeRecord(
+  severity: Severity,
+  body: string | undefined,
+  attrs: Attributes | undefined,
+  eventName?: string,
+): string | undefined {
+  const now = nowUnixNano().toString();
+  let line = `{"time_unix_nano":${now},"received_unix_nano":${now},"severity_number":${severityNumber(severity)}`;
+  if (body !== undefined && body !== "") line += `,"body":${JSON.stringify(body)}`;
+  if (attrs && Object.keys(attrs).length > 0) {
+    const enc = encodeAttributes(attrs);
+    if (enc === undefined) return undefined;
+    line += `,"attributes":${enc}`;
+  }
+  if (eventName) line += `,"event_name":${JSON.stringify(eventName)}`;
+  return `${line}}`;
 }

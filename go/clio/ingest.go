@@ -14,74 +14,8 @@ import (
 	"time"
 )
 
-// Definition is a resource/scope definition shared by many records (data
-// model §5). Share one *Definition per resource; the client writes it once
-// per batch.
-type Definition struct {
-	Resource          map[string]any `json:"resource,omitempty"`
-	ResourceSchemaURL string         `json:"resource_schema_url,omitempty"`
-	Scope             map[string]any `json:"scope,omitempty"`
-	ScopeSchemaURL    string         `json:"scope_schema_url,omitempty"`
-}
-
-// ServiceDefinition returns a definition with `service.name` and optional
-// extra resource attributes.
-func ServiceDefinition(service string, attrs map[string]any) *Definition {
-	all := map[string]any{"service.name": service}
-	for k, v := range attrs {
-		all[k] = v
-	}
-	return &Definition{Resource: map[string]any{"attributes": all}}
-}
-
-// RecordV2 is one log record in the OTel log data model (data model §4).
-// Zero values are omitted; ReceivedUnixNano is filled by the client.
-type RecordV2 struct {
-	TimeUnixNano         uint64         `json:"time_unix_nano,omitempty"`
-	ObservedTimeUnixNano uint64         `json:"observed_time_unix_nano,omitempty"`
-	ReceivedUnixNano     uint64         `json:"received_unix_nano"`
-	SeverityNumber       uint8          `json:"severity_number,omitempty"`
-	SeverityText         string         `json:"severity_text,omitempty"`
-	Body                 any            `json:"body,omitempty"`
-	Attributes           map[string]any `json:"attributes,omitempty"`
-	TraceID              string         `json:"trace_id,omitempty"`
-	SpanID               string         `json:"span_id,omitempty"`
-	Flags                uint32         `json:"flags,omitempty"`
-	EventName            string         `json:"event_name,omitempty"`
-}
-
-// SeverityNumber maps a Clio severity to the canonical OTel severity number.
-func SeverityNumber(s Severity) uint8 {
-	switch s {
-	case SeverityTrace:
-		return 1
-	case SeverityDebug:
-		return 5
-	case SeverityWarning:
-		return 13
-	case SeverityError:
-		return 17
-	case SeverityCritical:
-		return 21
-	default:
-		return 9
-	}
-}
-
-// NewRecord builds a record with the current time, a severity, a body, and
-// attributes.
-func NewRecord(sev Severity, body string, attrs map[string]any) RecordV2 {
-	return RecordV2{
-		TimeUnixNano:   uint64(time.Now().UnixNano()),
-		SeverityNumber: SeverityNumber(sev),
-		SeverityText:   strings.ToUpper(string(sev)),
-		Body:           body,
-		Attributes:     attrs,
-	}
-}
-
-// IngestOptions configures an IngestClient.
-type IngestOptions struct {
+// SinkOptions configures an Sink.
+type SinkOptions struct {
 	// Stream is the directory `clio ingest` owns (required).
 	Stream string
 	// Binary is the clio CLI (default "clio" on PATH).
@@ -98,8 +32,8 @@ type IngestOptions struct {
 	CloseTimeout time.Duration
 }
 
-// IngestStats are best-effort delivery counters.
-type IngestStats struct {
+// SinkStats are best-effort delivery counters.
+type SinkStats struct {
 	Enqueued       uint64 `json:"enqueued"`
 	Dropped        uint64 `json:"dropped"`
 	BatchesOK      uint64 `json:"batches_ok"`
@@ -109,16 +43,16 @@ type IngestStats struct {
 }
 
 type queued struct {
-	def  *Definition
+	def  *definition
 	line []byte
 }
 
-// IngestClient sends records to a `clio ingest` child process (storage §9).
+// Sink sends records to a `clio ingest` child process (storage §9).
 // Log never blocks and never performs I/O; a background goroutine writes
 // batches and reads replies. Delivery is best effort: records are dropped
 // and counted when the queue is full or the child is unavailable.
-type IngestClient struct {
-	opts   IngestOptions
+type Sink struct {
+	opts   SinkOptions
 	queue  chan queued
 	bytes  atomic.Int64
 	closed atomic.Bool
@@ -136,10 +70,10 @@ type IngestClient struct {
 // MinCLIVersion is the oldest clio CLI with the ingest batch protocol.
 const MinCLIVersion = "0.2.0"
 
-// StartIngest checks the CLI version and starts the background sender.
-func StartIngest(opts IngestOptions) (*IngestClient, error) {
+// Open checks the CLI version and starts the background sender.
+func Open(opts SinkOptions) (*Sink, error) {
 	if opts.Stream == "" {
-		return nil, errors.New("clio: IngestOptions.Stream is required")
+		return nil, errors.New("clio: SinkOptions.Stream is required")
 	}
 	if opts.Binary == "" {
 		opts.Binary = "clio"
@@ -166,7 +100,7 @@ func StartIngest(opts IngestOptions) (*IngestClient, error) {
 	if err := checkCLIVersion(opts.Binary); err != nil {
 		return nil, err
 	}
-	c := &IngestClient{
+	c := &Sink{
 		opts:  opts,
 		queue: make(chan queued, 65536),
 		stop:  make(chan struct{}),
@@ -209,18 +143,14 @@ func versionLess(a, b string) bool {
 	return false
 }
 
-// Log enqueues a record with its definition (nil for none). It returns false
-// when the record was dropped.
-func (c *IngestClient) Log(def *Definition, rec RecordV2) bool {
-	if c.closed.Load() || c.bytes.Load() >= c.opts.MaxQueuedBytes {
-		c.dropped.Add(1)
-		return false
-	}
-	if rec.ReceivedUnixNano == 0 {
-		rec.ReceivedUnixNano = uint64(time.Now().UnixNano())
-	}
-	line, err := json.Marshal(rec)
-	if err != nil || len(line) > c.opts.MaxRecordBytes {
+// admit is the cheap rejection when closed or already full.
+func (c *Sink) admit() bool {
+	return !c.closed.Load() && c.bytes.Load() < c.opts.MaxQueuedBytes
+}
+
+// enqueue queues one encoded record line for def. It never blocks.
+func (c *Sink) enqueue(def *definition, line []byte) bool {
+	if len(line) > c.opts.MaxRecordBytes {
 		c.dropped.Add(1)
 		return false
 	}
@@ -242,8 +172,8 @@ func (c *IngestClient) Log(def *Definition, rec RecordV2) bool {
 }
 
 // Stats returns a snapshot of the delivery counters.
-func (c *IngestClient) Stats() IngestStats {
-	return IngestStats{
+func (c *Sink) Stats() SinkStats {
+	return SinkStats{
 		Enqueued:       c.enqueued.Load(),
 		Dropped:        c.dropped.Load(),
 		BatchesOK:      c.ok.Load(),
@@ -257,7 +187,7 @@ func (c *IngestClient) Stats() IngestStats {
 // CloseTimeout (or ctx) for the child to answer and exit. A child that stops
 // reading is killed when CloseTimeout expires; its pending batches count as
 // unknown.
-func (c *IngestClient) Close(ctx context.Context) error {
+func (c *Sink) Close(ctx context.Context) error {
 	if c.closed.Swap(true) {
 		return nil
 	}
@@ -293,7 +223,7 @@ type child struct {
 	exited  chan struct{}
 }
 
-func (c *IngestClient) spawn() (*child, error) {
+func (c *Sink) spawn() (*child, error) {
 	cmd := exec.Command(c.opts.Binary, "ingest", "--stream", c.opts.Stream, "--format", "ndjson")
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -356,7 +286,7 @@ func (ch *child) alive() bool {
 	}
 }
 
-func (c *IngestClient) run() {
+func (c *Sink) run() {
 	defer close(c.done)
 	var (
 		ch       *child
@@ -418,33 +348,16 @@ func (c *IngestClient) run() {
 			c.dropped.Add(uint64(len(records)))
 			return
 		}
-		// Batch-local definition ids, by identity. A definition that cannot
-		// be encoded drops its records (counted) instead of losing metadata.
-		ids := map[*Definition]int{}
-		bad := map[*Definition]bool{}
+		// Batch-local definition ids, by identity (encoded once per Logger).
+		ids := map[*definition]int{}
 		var defs [][]byte
-		kept := records[:0:0]
 		for _, q := range records {
-			if q.def != nil && !bad[q.def] {
+			if q.def != nil {
 				if _, ok := ids[q.def]; !ok {
-					body, err := json.Marshal(q.def)
-					if err != nil {
-						bad[q.def] = true
-					} else {
-						defs = append(defs, body)
-						ids[q.def] = len(defs)
-					}
+					defs = append(defs, q.def.body)
+					ids[q.def] = len(defs)
 				}
 			}
-			if q.def != nil && bad[q.def] {
-				c.dropped.Add(1)
-				continue
-			}
-			kept = append(kept, q)
-		}
-		records = kept
-		if len(records) == 0 {
-			return
 		}
 		seq++
 		ch.mu.Lock()
