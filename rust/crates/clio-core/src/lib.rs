@@ -4,15 +4,17 @@
 //! This crate intentionally performs no filesystem or network I/O and compiles
 //! cleanly to `wasm32-unknown-unknown` for edge runtimes such as Cloudflare Workers.
 
+mod attr;
 mod filter;
 mod metrics;
-mod record_v2;
+mod record;
 
+pub use attr::{Attr, AttrMap, AttrValue, LogEvent, Resource};
 pub use filter::{Filter, FilterError};
 pub use metrics::{Buckets, DataPoint, ExpHistogram, Number, PointValue};
-pub use record_v2::{
-    Definition, Line, LineDecoder, MAX_FILE_DEFS, RecordV2, V1AsV2, classify, severity_from_number,
-    severity_number,
+pub use record::{
+    Definition, LegacyRowView, Line, LineDecoder, LogRecord, MAX_FILE_DEFS, classify,
+    severity_from_number, severity_number,
 };
 
 use serde::{Deserialize, Serialize};
@@ -188,7 +190,7 @@ pub struct Verdict {
 
 /// Compact local log line stored in Clio segmented NDJSON/zstd files.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Record {
+pub struct Row {
     pub ts_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
@@ -338,7 +340,7 @@ impl Verdict {
     }
 }
 
-impl Record {
+impl Row {
     pub fn validate(&self) -> Result<(), ValidationError> {
         check_non_empty("service", &self.service, 128)?;
         Ok(())
@@ -559,7 +561,7 @@ const fn default_max_bytes() -> usize {
 
 impl QuerySpec {
     #[must_use]
-    pub fn matches(&self, rec: &Record) -> bool {
+    pub fn matches(&self, rec: &Row) -> bool {
         if let Some(from) = self.from_ms
             && rec.ts_ms < from
         {
@@ -669,17 +671,8 @@ impl Coverage {
     }
 }
 
-/// Version marker of the query JSON output.
-pub const QUERY_OUTPUT_VERSION: u8 = 2;
-
-const fn query_output_version() -> u8 {
-    QUERY_OUTPUT_VERSION
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueryResult {
-    #[serde(default = "query_output_version")]
-    pub clio_output: u8,
     pub coverage: Coverage,
     /// Why coverage is not complete, or which sources failed before a
     /// fallback answered.
@@ -688,7 +681,7 @@ pub struct QueryResult {
     pub truncated: bool,
     pub bytes: usize,
     pub sources_tried: Vec<SourceAttempt>,
-    pub records: Vec<Record>,
+    pub records: Vec<Row>,
 }
 
 /// Self-observability health metrics reported by any `LocalSink`.
@@ -708,7 +701,12 @@ pub struct SinkHealth {
 /// Extensible local storage port.
 pub trait LocalSink {
     type Error;
-    fn write_record(&mut self, record: &Record) -> Result<(), Self::Error>;
+    /// Write one record with its resource/scope definition.
+    fn write(
+        &mut self,
+        record: &LogRecord,
+        definition: Option<std::sync::Arc<Definition>>,
+    ) -> Result<(), Self::Error>;
     fn flush(&mut self) -> Result<(), Self::Error>;
     fn maintain(&mut self, now_ms: u64) -> Result<(), Self::Error>;
     fn health(&self) -> Result<SinkHealth, Self::Error>;
@@ -719,7 +717,7 @@ pub trait LogSource {
     type Error;
     fn name(&self) -> &str;
     fn kind(&self) -> &'static str;
-    fn query(&self, spec: &QuerySpec) -> Result<(Vec<Record>, bool), Self::Error>;
+    fn query(&self, spec: &QuerySpec) -> Result<(Vec<Row>, bool), Self::Error>;
 }
 
 /// Extensible outbound event transport port (HTTP webhook, Service Binding, Unix socket, ...).

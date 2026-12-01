@@ -18,9 +18,9 @@ pub use metrics::{
     MetricsQuery, MetricsReport, SeriesSummary, emit_metrics, read_metrics,
 };
 pub use store::LogFsStore;
-pub use writer::{AsyncLogWriter, LogHandle, WriterOptions, WriterStats};
+pub use writer::{AsyncLogWriter, LogHandle, Logger, WriterOptions, WriterStats};
 
-use clio_core::{LineDecoder, QuerySpec, Record, Severity, SinkHealth};
+use clio_core::{LineDecoder, QuerySpec, Row, Severity, SinkHealth};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -234,7 +234,7 @@ pub(crate) struct ScanCounts {
 pub(crate) fn scan_lines(
     dir: &Path,
     keep: impl Fn(&SegmentMeta) -> bool,
-    mut visit: impl FnMut(&Record, usize) -> ControlFlow<()>,
+    mut visit: impl FnMut(&Row, usize) -> ControlFlow<()>,
 ) -> Result<ScanCounts, FsError> {
     let listing = layout::list(dir)?;
     let mut counts = ScanCounts {
@@ -310,7 +310,7 @@ pub(crate) fn scan_lines(
 }
 
 /// Decode every record of a byte buffer holding one file.
-fn decode_all(bytes: &[u8]) -> Vec<Record> {
+fn decode_all(bytes: &[u8]) -> Vec<Row> {
     let mut decoder = LineDecoder::default();
     bytes
         .split(|&b| b == b'\n')
@@ -396,7 +396,7 @@ pub fn maintain_dir(
 /// Records plus what the scan could not read.
 #[derive(Debug, Clone, Default)]
 pub struct QueryReport {
-    pub records: Vec<Record>,
+    pub records: Vec<Row>,
     pub truncated: bool,
     /// Files that exist but could not be read or decompressed.
     pub unreadable: usize,
@@ -418,7 +418,7 @@ pub fn pruned_watermark(dir: impl AsRef<Path>) -> Option<u64> {
     store::read_pruned(dir.as_ref())
 }
 
-pub fn query_dir(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<(Vec<Record>, bool), FsError> {
+pub fn query_dir(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<(Vec<Row>, bool), FsError> {
     let report = query_dir_report(dir, spec)?;
     Ok((report.records, report.truncated))
 }
@@ -435,7 +435,7 @@ pub fn query_dir_report(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<Query
     // early; records are returned oldest first.
     let listing = layout::list(dir)?;
     let mut unreadable = listing.unreadable;
-    let mut newest: Vec<(Record, usize)> = Vec::new();
+    let mut newest: Vec<(Row, usize)> = Vec::new();
     let mut truncated = false;
     for file in newest_first_files(&listing) {
         if let Some(meta) = &file.meta {
@@ -561,10 +561,10 @@ fn read_store_file(file: &StoreFile) -> Option<Vec<u8>> {
 
 /// The last `n` records, read newest file first so a small request does not
 /// decompress the whole store.
-pub fn tail_dir(dir: impl AsRef<Path>, n: usize) -> Result<Vec<Record>, FsError> {
+pub fn tail_dir(dir: impl AsRef<Path>, n: usize) -> Result<Vec<Row>, FsError> {
     let n = n.max(1);
     let listing = layout::list(dir.as_ref())?;
-    let mut out: Vec<Record> = Vec::new();
+    let mut out: Vec<Row> = Vec::new();
     for file in newest_first_files(&listing) {
         let Some(bytes) = read_store_file(&file) else {
             continue;
@@ -592,7 +592,7 @@ struct GroupAcc {
 }
 
 impl GroupAcc {
-    fn observe(&mut self, rec: &Record, metric_field: Option<&str>) {
+    fn observe(&mut self, rec: &Row, metric_field: Option<&str>) {
         self.count += 1;
         if rec.level >= Severity::Error {
             self.error_count += 1;
@@ -652,7 +652,7 @@ impl GroupAcc {
 
 /// Grouping key of a record: `level`, `service`, `code`, or a field
 /// (`field:<name>` or a bare name); missing values are `-`.
-pub(crate) fn group_key(rec: &Record, dims: &[String]) -> BTreeMap<String, String> {
+pub(crate) fn group_key(rec: &Row, dims: &[String]) -> BTreeMap<String, String> {
     let mut key = BTreeMap::new();
     for dim in dims {
         let val = match dim.as_str() {

@@ -200,7 +200,7 @@ fn ingest_otlp(store: &mut LogFsStore, text: &str, counts: &mut Counts) {
             counts.unknown_fields += decoded.unknown_fields;
             for (def, rec) in decoded.records {
                 // Store errors are counted by the store and reported at the end.
-                let _ = store.write_v2(&rec, Some(def));
+                let _ = store.write(&rec, Some(def));
             }
         }
         Err(err) => {
@@ -251,7 +251,7 @@ fn ingest_ndjson(
                 false
             }
         }
-        Some(Line::V2(mut rec)) => {
+        Some(Line::Record(mut rec)) => {
             if rec.received_unix_nano == 0 {
                 rec.received_unix_nano = now_epoch_ms().saturating_mul(1_000_000);
             }
@@ -260,13 +260,13 @@ fn ingest_ndjson(
                 Some(id) if !defs.contains_key(&id) => false,
                 res => {
                     let def = res.and_then(|id| defs.get(&id)).cloned();
-                    let _ = store.write_v2(&rec, def);
+                    let _ = store.write(&rec, def);
                     true
                 }
             }
         }
-        Some(Line::V1(rec)) => {
-            let _ = store.write_record(&rec);
+        Some(Line::Legacy(rec)) => {
+            let _ = store.write_legacy_row(&rec);
             true
         }
         None => false,

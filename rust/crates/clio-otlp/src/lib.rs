@@ -7,7 +7,7 @@
 //! be stored wrongly: a malformed log record is rejected and counted, and its
 //! valid siblings continue.
 
-use clio_core::{Definition, RecordV2};
+use clio_core::{Definition, LogRecord};
 use serde_json::{Map, Value};
 use std::sync::Arc;
 
@@ -23,7 +23,7 @@ pub const MAX_DEFINITION_BYTES: usize = 64 * 1024 * 1024;
 #[derive(Debug, Default)]
 pub struct Decoded {
     /// Records with the definition they belong to.
-    pub records: Vec<(Arc<Definition>, RecordV2)>,
+    pub records: Vec<(Arc<Definition>, LogRecord)>,
     /// Malformed log records that were skipped.
     pub rejected: u64,
     /// Unknown fields that were ignored.
@@ -215,7 +215,7 @@ const RECORD_FIELDS: &[&str] = &[
     "event_name",
 ];
 
-fn decode_record(v: &Value, received: u64, unknown: &mut u64) -> Option<RecordV2> {
+fn decode_record(v: &Value, received: u64, unknown: &mut u64) -> Option<LogRecord> {
     let obj = v.as_object()?;
     *unknown += obj
         .keys()
@@ -262,7 +262,7 @@ fn decode_record(v: &Value, received: u64, unknown: &mut u64) -> Option<RecordV2
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
-    Some(RecordV2 {
+    Some(LogRecord {
         time_unix_nano,
         observed_time_unix_nano,
         received_unix_nano: received,

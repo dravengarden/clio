@@ -9,7 +9,7 @@
 //! reported. Nothing is written.
 
 use crate::SourceError;
-use clio_core::{LineDecoder, QuerySpec, Record, Severity, classify, parse_rfc3339_ms};
+use clio_core::{LineDecoder, QuerySpec, Row, Severity, classify, parse_rfc3339_ms};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -135,7 +135,7 @@ impl NdjsonFileSource {
     }
 
     /// Records, truncation, and whether some lines could not be parsed.
-    pub fn query_ex(&self, spec: &QuerySpec) -> Result<(Vec<Record>, bool, bool), SourceError> {
+    pub fn query_ex(&self, spec: &QuerySpec) -> Result<(Vec<Row>, bool, bool), SourceError> {
         let limit = if spec.limit == 0 { 200 } else { spec.limit };
         let max_bytes = if spec.max_bytes == 0 {
             256 * 1024
@@ -144,7 +144,7 @@ impl NdjsonFileSource {
         };
         // Keep the newest `limit` matches (by time; later lines win ties),
         // trimming as we go so memory stays bounded.
-        let mut out: Vec<Record> = Vec::new();
+        let mut out: Vec<Row> = Vec::new();
         let mut truncated = false;
         let mut bad_lines = 0_usize;
         let mut failed_paths: Vec<String> = Vec::new();
@@ -243,7 +243,7 @@ impl NdjsonFileSource {
         line: &str,
         decoder: &mut LineDecoder,
         rejected: &mut usize,
-    ) -> Option<Vec<Record>> {
+    ) -> Option<Vec<Row>> {
         let line = line.trim_start();
         if line.contains("\"resourceLogs\"") || line.contains("\"resource_logs\"") {
             match clio_otlp::decode_request(line, 0) {
@@ -254,7 +254,7 @@ impl NdjsonFileSource {
                         request
                             .records
                             .iter()
-                            .map(|(def, rec)| rec.to_record(Some(def)))
+                            .map(|(def, rec)| rec.to_row(Some(def)))
                             .collect(),
                     );
                 }
@@ -269,7 +269,7 @@ impl NdjsonFileSource {
         self.parse_foreign(line).map(|r| vec![r])
     }
 
-    fn parse_foreign(&self, line: &str) -> Option<Record> {
+    fn parse_foreign(&self, line: &str) -> Option<Row> {
         let Value::Object(mut obj) = serde_json::from_str::<Value>(line).ok()? else {
             return None;
         };
@@ -312,7 +312,7 @@ impl NdjsonFileSource {
             fields.extend(attrs);
         }
         fields.extend(obj);
-        Some(Record {
+        Some(Row {
             ts_ms,
             id: None,
             level,

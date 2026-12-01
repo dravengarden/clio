@@ -9,7 +9,7 @@
 //! `cargo run --release -p clio-fs --example bench [-- <seconds>]`; exits 1
 //! when a gate fails.
 
-use clio_core::{Record, Severity, V1AsV2};
+use clio_core::{Attr, LegacyRowView, Resource, Row, Severity};
 use clio_fs::{AsyncLogWriter, Policy, WriterOptions};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -36,7 +36,7 @@ fn written_bytes() -> u64 {
         .unwrap_or(0)
 }
 
-fn record(i: u64) -> Record {
+fn record(i: u64) -> Row {
     let mut fields = BTreeMap::new();
     fields.insert(
         "http.route".to_owned(),
@@ -46,7 +46,7 @@ fn record(i: u64) -> Record {
         "latency_ms".to_owned(),
         serde_json::json!((i % 97) as f64 * 1.5),
     );
-    Record {
+    Row {
         ts_ms: 1_796_000_000_000 + i,
         id: None,
         level: if i.is_multiple_of(50) {
@@ -77,7 +77,7 @@ fn main() {
         ..Policy::default()
     };
     let writer = AsyncLogWriter::open(&dir, Some(policy), &WriterOptions::default()).expect("open");
-    let handle = writer.handle();
+    let log = writer.logger(Resource::service("bench-api"));
 
     let total = RATE * seconds;
     let v1_bytes: u64 = (0..total)
@@ -87,14 +87,14 @@ fn main() {
     let line_bytes: u64 = (0..total)
         .map(|i| {
             let rec = record(i);
-            let view = V1AsV2 {
+            let view = LegacyRowView {
                 record: &rec,
                 received_unix_nano: 1_796_000_000_000_000_000,
             };
             serde_json::to_vec(&view).map_or(0, |v| v.len() as u64 + 9)
         })
         .sum();
-    let records: Vec<Record> = (0..total.min(100_000)).map(record).collect();
+    let records: Vec<Row> = (0..total.min(100_000)).map(record).collect();
     let main_cpu0 = cpu_secs("/proc/thread-self/stat");
     let proc_cpu0 = cpu_secs("/proc/self/stat");
     let written0 = written_bytes();
@@ -116,13 +116,20 @@ fn main() {
         std::hint::black_box(rec);
         noise.push(t.elapsed().as_nanos() as u64);
         let t = Instant::now();
-        let ok = handle.log(rec);
+        let ok = log.log(
+            rec.level,
+            &rec.msg,
+            &[
+                Attr::new("http.route", "/v1/orders/{id}"),
+                Attr::float("latency_ms", (i % 97) as f64 * 1.5),
+            ],
+        );
         lat.push(t.elapsed().as_nanos() as u64);
         assert!(ok, "record dropped");
     }
     let elapsed = start.elapsed().as_secs_f64();
     let main_cpu = cpu_secs("/proc/thread-self/stat") - main_cpu0;
-    drop(handle);
+    drop(log);
     drop(writer); // drains, compresses in the background thread, and stops
     let proc_cpu = cpu_secs("/proc/self/stat") - proc_cpu0;
     let written = written_bytes() - written0;

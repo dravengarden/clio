@@ -176,7 +176,7 @@ fn lower_bound(idx: i64, scale: i32) -> f64 {
 }
 
 impl ExpHistogram {
-    /// Record one finite value (non-finite values are ignored).
+    /// Row one finite value (non-finite values are ignored).
     pub fn record(&mut self, v: f64) {
         if !v.is_finite() {
             return;

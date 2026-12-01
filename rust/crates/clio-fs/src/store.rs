@@ -9,7 +9,7 @@ use crate::layout::{
     self, LOCK_FILE, V2Name, active_name, idx_name, parse_v2, read_complete_lines, seg_name,
 };
 use crate::{FsError, MaintainReport, POLICY_FILE, Policy, SegmentMeta, now_epoch_ms};
-use clio_core::{Definition, LineDecoder, LocalSink, Record, RecordV2, SinkHealth};
+use clio_core::{Definition, LineDecoder, LocalSink, LogRecord, Row, SinkHealth};
 use std::collections::{BTreeMap, BTreeSet};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -712,20 +712,20 @@ impl LogFsStore {
         self.core.policy()
     }
 
-    /// Write a record given in the v1 shape; it is stored as `record-v2`.
-    pub fn write(&mut self, record: &Record) -> Result<(), FsError> {
-        let view = clio_core::V1AsV2 {
+    /// Write a legacy (0.1) row; it is stored as a record.
+    pub fn write_legacy_row(&mut self, record: &Row) -> Result<(), FsError> {
+        let view = clio_core::LegacyRowView {
             record,
             received_unix_nano: now_epoch_ms().saturating_mul(1_000_000),
         };
         self.push(DefRef::Service(record.service.clone()), &view)
     }
 
-    /// Write a `record-v2` with its resource/scope definition (`res` is ignored
+    /// Write a record with its resource/scope definition (`res` is ignored
     /// and assigned by the store).
-    pub fn write_v2(
+    pub fn write(
         &mut self,
-        record: &RecordV2,
+        record: &LogRecord,
         def: Option<Arc<Definition>>,
     ) -> Result<(), FsError> {
         let mut record = record.clone();
@@ -827,8 +827,12 @@ impl Drop for LogFsStore {
 
 impl LocalSink for LogFsStore {
     type Error = FsError;
-    fn write_record(&mut self, record: &Record) -> Result<(), Self::Error> {
-        self.write(record)
+    fn write(
+        &mut self,
+        record: &LogRecord,
+        definition: Option<Arc<Definition>>,
+    ) -> Result<(), Self::Error> {
+        LogFsStore::write(self, record, definition)
     }
     fn flush(&mut self) -> Result<(), Self::Error> {
         self.flush_buffer(now_epoch_ms())

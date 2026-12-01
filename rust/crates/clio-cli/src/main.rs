@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
-use clio_core::{Event, EventTransport, Filter, LocalSink, QuerySpec, Record, Severity, Verdict};
+use clio_core::{Event, EventTransport, Filter, LocalSink, QuerySpec, Row, Severity, Verdict};
 use clio_fs::{
     AggregateSpec, LogFsStore, MetricJob, MetricsQuery, Policy, aggregate_dir, maintain_dir,
     now_epoch_ms, read_metrics, stats_dir, tail_dir,
@@ -37,7 +37,7 @@ enum ModeArg {
 enum ValidateKind {
     Event,
     Verdict,
-    Record,
+    Row,
     Sources,
 }
 
@@ -590,7 +590,7 @@ fn main() -> Result<()> {
                 && let Some(m) = msg
             {
                 let mut store = LogFsStore::open(d, None)?;
-                store.write_record(&Record {
+                store.write_legacy_row(&Row {
                     ts_ms: now_ms,
                     id: None,
                     level: Severity::parse(&level)
@@ -611,7 +611,7 @@ fn main() -> Result<()> {
                 let mut store = LogFsStore::open(&d, None)?;
                 let mut fields = BTreeMap::new();
                 fields.insert("event_id".into(), serde_json::json!(event.id));
-                store.write_record(&Record {
+                store.write_legacy_row(&Row {
                     ts_ms: now_ms,
                     id: Some(event.id.clone()),
                     level: event.severity,
@@ -706,7 +706,7 @@ fn main() -> Result<()> {
             match kind {
                 ValidateKind::Event => serde_json::from_str::<Event>(&raw)?.validate()?,
                 ValidateKind::Verdict => serde_json::from_str::<Verdict>(&raw)?.validate()?,
-                ValidateKind::Record => serde_json::from_str::<Record>(&raw)?.validate()?,
+                ValidateKind::Row => serde_json::from_str::<Row>(&raw)?.validate()?,
                 ValidateKind::Sources => {
                     let _ = serde_json::from_str::<SourcesConfig>(&raw)?.build_chain()?;
                 }

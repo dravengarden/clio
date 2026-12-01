@@ -11,7 +11,7 @@ use std::fs::{self, File, OpenOptions};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
-const SCHEMA: &str = "clio-metric-interval-v1";
+const SCHEMA: &str = "clio-metric-interval";
 const JOB_FILE: &str = "job.json";
 const LOCK_FILE: &str = "owner.lock";
 const MIN_INTERVAL_MS: u64 = 10_000;
@@ -27,7 +27,7 @@ pub struct MetricJob {
     pub name_prefix: String,
     /// Interval width (≥ 10 s).
     pub interval_ms: u64,
-    /// Record selection; its time bounds are ignored.
+    /// Row selection; its time bounds are ignored.
     pub filter: QuerySpec,
     /// Grouping dimensions, which become the point attributes.
     pub group_by: Vec<String>,

@@ -13,7 +13,7 @@
 //! strings with strings; `level`/`severity` compare by severity order
 //! (`level >= warning`). Regexes use the linear-time `regex` crate.
 
-use crate::{Record, Severity};
+use crate::{Row, Severity};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use std::fmt;
@@ -409,7 +409,7 @@ impl Filter {
     }
 
     #[must_use]
-    pub fn matches(&self, rec: &Record) -> bool {
+    pub fn matches(&self, rec: &Row) -> bool {
         eval(&self.root, rec)
     }
 }
@@ -423,7 +423,7 @@ enum Val<'a> {
     Level(Severity),
 }
 
-fn get<'a>(rec: &'a Record, path: &Path) -> Option<Val<'a>> {
+fn get<'a>(rec: &'a Row, path: &Path) -> Option<Val<'a>> {
     Some(match path {
         Path::Msg => Val::Str(rec.msg.as_str().into()),
         Path::Level => Val::Level(rec.level),
@@ -462,7 +462,7 @@ fn cmp_ord(op: Op, ord: std::cmp::Ordering) -> bool {
     }
 }
 
-fn eval(node: &Node, rec: &Record) -> bool {
+fn eval(node: &Node, rec: &Row) -> bool {
     match node {
         Node::And(a, b) => eval(a, rec) && eval(b, rec),
         Node::Or(a, b) => eval(a, rec) || eval(b, rec),
@@ -511,12 +511,12 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
-    fn rec() -> Record {
+    fn rec() -> Row {
         let mut fields = BTreeMap::new();
         fields.insert("http.route".into(), Value::from("/v1/items"));
         fields.insert("latency_ms".into(), Value::from(120));
         fields.insert("ok".into(), Value::from(false));
-        Record {
+        Row {
             ts_ms: 1_000,
             id: None,
             level: Severity::Error,

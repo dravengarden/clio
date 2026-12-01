@@ -5,7 +5,7 @@ mod file;
 pub use file::{FieldMap, NdjsonFileSource};
 
 use clio_core::{
-    Coverage, LogSource, QueryResult, QuerySpec, Record, Severity, SourceAttempt, SourceStatus,
+    Coverage, LogSource, QueryResult, QuerySpec, Row, Severity, SourceAttempt, SourceStatus,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -52,7 +52,7 @@ impl LogFsSource {
 impl LogFsSource {
     /// Records, output truncation, and whether input was incomplete (unreadable
     /// files or a window reaching into data already removed by retention).
-    pub fn query_ex(&self, spec: &QuerySpec) -> Result<(Vec<Record>, bool, bool), SourceError> {
+    pub fn query_ex(&self, spec: &QuerySpec) -> Result<(Vec<Row>, bool, bool), SourceError> {
         if !self.dir.exists() {
             return Err(SourceError::Unavailable(format!(
                 "directory not found: {}",
@@ -73,7 +73,7 @@ impl LogSource for LogFsSource {
     fn kind(&self) -> &'static str {
         "log_fs"
     }
-    fn query(&self, spec: &QuerySpec) -> Result<(Vec<Record>, bool), Self::Error> {
+    fn query(&self, spec: &QuerySpec) -> Result<(Vec<Row>, bool), Self::Error> {
         if !self.dir.exists() {
             return Err(SourceError::Unavailable(format!(
                 "directory not found: {}",
@@ -108,7 +108,7 @@ impl LogSource for VictoriaLogsSource {
     fn kind(&self) -> &'static str {
         "victoria_logs"
     }
-    fn query(&self, spec: &QuerySpec) -> Result<(Vec<Record>, bool), Self::Error> {
+    fn query(&self, spec: &QuerySpec) -> Result<(Vec<Row>, bool), Self::Error> {
         let mut parts = Vec::new();
         if let Some(svc) = &spec.service {
             let base = svc.strip_suffix(".service").unwrap_or(svc);
@@ -181,7 +181,7 @@ fn severity_from_syslog_priority(prio: u8) -> Severity {
     }
 }
 
-fn parse_victoria_record(v: &serde_json::Value, raw_line: &str) -> Record {
+fn parse_victoria_record(v: &serde_json::Value, raw_line: &str) -> Row {
     let ts_ms = v
         .get("ts_ms")
         .and_then(serde_json::Value::as_u64)
@@ -216,7 +216,7 @@ fn parse_victoria_record(v: &serde_json::Value, raw_line: &str) -> Record {
         .and_then(|x| x.as_str())
         .unwrap_or("victoria")
         .to_owned();
-    Record {
+    Row {
         ts_ms,
         id: v
             .get("__SEQNUM")
@@ -262,7 +262,7 @@ impl LogSource for JournaldSource {
     fn kind(&self) -> &'static str {
         "journald"
     }
-    fn query(&self, spec: &QuerySpec) -> Result<(Vec<Record>, bool), Self::Error> {
+    fn query(&self, spec: &QuerySpec) -> Result<(Vec<Row>, bool), Self::Error> {
         let mut cmd = Command::new("journalctl");
         cmd.args(["--no-pager", "-o", "json"]);
         if let Some(unit) = self.unit.as_deref().or(spec.service.as_deref()) {
@@ -308,7 +308,7 @@ impl LogSource for JournaldSource {
                 5..=6 => Severity::Info,
                 _ => Severity::Debug,
             };
-            let rec = Record {
+            let rec = Row {
                 ts_ms: v
                     .get("__REALTIME_TIMESTAMP")
                     .and_then(|x| x.as_str())
@@ -376,7 +376,7 @@ impl LogSource for CommandSource {
     fn kind(&self) -> &'static str {
         "command"
     }
-    fn query(&self, spec: &QuerySpec) -> Result<(Vec<Record>, bool), Self::Error> {
+    fn query(&self, spec: &QuerySpec) -> Result<(Vec<Row>, bool), Self::Error> {
         let Some((program, args)) = self.argv.split_first() else {
             return Err(SourceError::Unavailable("empty command".into()));
         };
@@ -393,9 +393,9 @@ impl LogSource for CommandSource {
             });
         }
         let limit = if spec.limit == 0 { 200 } else { spec.limit };
-        let mut out: Vec<Record> = String::from_utf8_lossy(&output.stdout)
+        let mut out: Vec<Row> = String::from_utf8_lossy(&output.stdout)
             .lines()
-            .filter_map(|line| serde_json::from_str::<Record>(line).ok())
+            .filter_map(|line| serde_json::from_str::<Row>(line).ok())
             .filter(|rec| spec.matches(rec))
             .collect();
         // Keep the newest matches, whatever order the command printed them in.
@@ -423,7 +423,7 @@ impl AnySource {
     }
 
     /// Like `query`, plus whether the source's input was incomplete.
-    pub fn query_ex(&self, spec: &QuerySpec) -> Result<(Vec<Record>, bool, bool), SourceError> {
+    pub fn query_ex(&self, spec: &QuerySpec) -> Result<(Vec<Row>, bool, bool), SourceError> {
         match self {
             Self::LogFs(s) => s.query_ex(spec),
             Self::NdjsonFile(s) => s.query_ex(spec),
@@ -466,7 +466,7 @@ impl LogSource for AnySource {
             Self::Command(s) => s.kind(),
         }
     }
-    fn query(&self, spec: &QuerySpec) -> Result<(Vec<Record>, bool), Self::Error> {
+    fn query(&self, spec: &QuerySpec) -> Result<(Vec<Row>, bool), Self::Error> {
         match self {
             Self::LogFs(s) => s.query(spec),
             Self::NdjsonFile(s) => s.query_ex(spec).map(|(r, t, _)| (r, t)),
@@ -580,7 +580,7 @@ impl SourceChain {
         let mut attempts = Vec::new();
         let mut reasons = Vec::new();
         // (records, truncated, coverage) of each successful source, in order.
-        let mut answers: Vec<(Vec<Record>, bool, Coverage)> = Vec::new();
+        let mut answers: Vec<(Vec<Row>, bool, Coverage)> = Vec::new();
         let mut failed = false;
         for src in &self.sources {
             match src.query_ex(spec) {
@@ -693,7 +693,6 @@ impl SourceChain {
         }
         let bytes = serde_json::to_vec(&records).map_or(0, |b| b.len());
         QueryResult {
-            clio_output: clio_core::QUERY_OUTPUT_VERSION,
             coverage,
             reasons,
             truncated,
@@ -721,7 +720,7 @@ mod tests {
         drop(LogFsStore::open(&empty, None).expect("open empty"));
         let mut store = LogFsStore::open(&full, None).expect("open full");
         store
-            .write(&Record {
+            .write_legacy_row(&Row {
                 ts_ms: 1_795_800_001_000,
                 id: None,
                 level: Severity::Error,
@@ -759,7 +758,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let mut store = LogFsStore::open(&dir, Some(Policy::default())).expect("open");
         store
-            .write(&Record {
+            .write_legacy_row(&Row {
                 ts_ms: 1_795_800_001_000,
                 id: Some("e1".into()),
                 level: Severity::Error,

@@ -7,7 +7,10 @@
 
 use crate::store::{DefRef, Pending, StreamCore, compress, pending_raw, retain};
 use crate::{FsError, Policy, now_epoch_ms};
-use clio_core::{Definition, Record, RecordV2, V1AsV2};
+use clio_core::{
+    Attr, AttrMap, Definition, LegacyRowView, LogEvent, LogRecord, Resource, Row, Severity,
+    severity_number,
+};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -70,25 +73,27 @@ pub struct LogHandle {
 }
 
 impl LogHandle {
-    /// Enqueue one record. Never blocks and never performs I/O; returns `false`
-    /// if the record was dropped (queue full, record too large, writer closed).
+    /// Enqueue a legacy (0.1) row, stored as a record with a service-only
+    /// definition. Prefer [`Logger`] for new code.
     #[must_use = "a `false` result means the record was dropped"]
-    pub fn log(&self, record: &Record) -> bool {
+    pub fn write_legacy_row(&self, row: &Row) -> bool {
         // Check admission before converting, so dropped records cost no copy.
         if !self.admit() {
             return false;
         }
-        let view = V1AsV2 {
-            record,
+        let view = LegacyRowView {
+            record: row,
             received_unix_nano: now_epoch_ms().saturating_mul(1_000_000),
         };
-        self.enqueue(DefRef::Service(record.service.clone()), &view)
+        self.enqueue(DefRef::Service(row.service.clone()), &view)
     }
 
-    /// Enqueue a `record-v2` with its resource/scope definition (share one `Arc`
-    /// per resource; `res` is assigned by the writer).
+    /// Enqueue a record with its resource/scope definition (share one `Arc`
+    /// per resource; `res` is assigned by the writer). Never blocks and never
+    /// performs I/O; returns `false` if the record was dropped (queue full,
+    /// record too large, writer closed). Prefer [`Logger`].
     #[must_use = "a `false` result means the record was dropped"]
-    pub fn log_v2(&self, record: &RecordV2, def: Option<&Arc<Definition>>) -> bool {
+    pub fn write(&self, record: &LogRecord, def: Option<&Arc<Definition>>) -> bool {
         if !self.admit() {
             return false;
         }
@@ -179,6 +184,132 @@ impl std::io::Write for Bounded {
     }
 }
 
+/// Logs on behalf of one registered resource (service, resource attributes,
+/// optional scope). Cheap to clone; every call is non-blocking and returns
+/// `false` when the record was dropped (counted in [`WriterStats`]).
+#[derive(Clone)]
+pub struct Logger {
+    handle: LogHandle,
+    resource: Arc<Resource>,
+    def: Arc<Definition>,
+}
+
+/// One log call serialized directly as a stored record (no intermediate copy).
+struct Call<'a> {
+    time_unix_nano: u64,
+    severity: Severity,
+    body: Option<&'a str>,
+    attrs: &'a [Attr],
+    event_name: Option<&'a str>,
+}
+
+impl serde::Serialize for Call<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut m = s.serialize_map(None)?;
+        m.serialize_entry("time_unix_nano", &self.time_unix_nano)?;
+        m.serialize_entry("received_unix_nano", &self.time_unix_nano)?;
+        m.serialize_entry("severity_number", &severity_number(self.severity))?;
+        if let Some(body) = self.body {
+            m.serialize_entry("body", body)?;
+        }
+        if !self.attrs.is_empty() {
+            m.serialize_entry("attributes", &AttrMap(self.attrs))?;
+        }
+        if let Some(name) = self.event_name {
+            m.serialize_entry("event_name", name)?;
+        }
+        m.end()
+    }
+}
+
+fn now_unix_nano() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+}
+
+impl Logger {
+    /// Log with an explicit severity.
+    #[must_use = "a `false` result means the record was dropped"]
+    pub fn log(&self, severity: Severity, body: &str, attrs: &[Attr]) -> bool {
+        self.emit(severity, Some(body), attrs, None)
+    }
+    #[must_use = "a `false` result means the record was dropped"]
+    pub fn trace(&self, body: &str, attrs: &[Attr]) -> bool {
+        self.log(Severity::Trace, body, attrs)
+    }
+    #[must_use = "a `false` result means the record was dropped"]
+    pub fn debug(&self, body: &str, attrs: &[Attr]) -> bool {
+        self.log(Severity::Debug, body, attrs)
+    }
+    #[must_use = "a `false` result means the record was dropped"]
+    pub fn info(&self, body: &str, attrs: &[Attr]) -> bool {
+        self.log(Severity::Info, body, attrs)
+    }
+    #[must_use = "a `false` result means the record was dropped"]
+    pub fn warn(&self, body: &str, attrs: &[Attr]) -> bool {
+        self.log(Severity::Warning, body, attrs)
+    }
+    #[must_use = "a `false` result means the record was dropped"]
+    pub fn error(&self, body: &str, attrs: &[Attr]) -> bool {
+        self.log(Severity::Error, body, attrs)
+    }
+    #[must_use = "a `false` result means the record was dropped"]
+    pub fn fatal(&self, body: &str, attrs: &[Attr]) -> bool {
+        self.log(Severity::Critical, body, attrs)
+    }
+
+    /// Log a typed event (its name, severity, and attributes come from `E`).
+    #[must_use = "a `false` result means the record was dropped"]
+    pub fn event<E: LogEvent>(&self, event: &E) -> bool {
+        if !self.handle.admit() {
+            return false;
+        }
+        let body = event.body();
+        self.emit(E::SEVERITY, body.as_deref(), &event.attrs(), Some(E::NAME))
+    }
+
+    /// A logger for the same resource with an instrumentation scope (for
+    /// example a module or library name).
+    #[must_use]
+    pub fn scope(&self, name: &str) -> Logger {
+        let resource = (*self.resource).clone().scope(name);
+        Logger {
+            handle: self.handle.clone(),
+            def: Arc::new(resource.definition()),
+            resource: Arc::new(resource),
+        }
+    }
+
+    /// Delivery counters of the underlying writer.
+    #[must_use]
+    pub fn stats(&self) -> &WriterStats {
+        self.handle.stats()
+    }
+
+    fn emit(
+        &self,
+        severity: Severity,
+        body: Option<&str>,
+        attrs: &[Attr],
+        event: Option<&str>,
+    ) -> bool {
+        if !self.handle.admit() {
+            return false;
+        }
+        let call = Call {
+            time_unix_nano: now_unix_nano(),
+            severity,
+            body,
+            attrs,
+            event_name: event,
+        };
+        self.handle
+            .enqueue(DefRef::Def(Arc::clone(&self.def)), &call)
+    }
+}
+
 /// Owns a stream directory and its writer and background threads.
 pub struct AsyncLogWriter {
     handle: LogHandle,
@@ -236,6 +367,16 @@ impl AsyncLogWriter {
     #[must_use]
     pub fn handle(&self) -> LogHandle {
         self.handle.clone()
+    }
+
+    /// Register a resource once and get a logger for it.
+    #[must_use]
+    pub fn logger(&self, resource: Resource) -> Logger {
+        Logger {
+            handle: self.handle.clone(),
+            def: Arc::new(resource.definition()),
+            resource: Arc::new(resource),
+        }
     }
 
     /// Append everything queued so far (blocks until the writer thread did it).

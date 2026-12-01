@@ -36,10 +36,10 @@ fn small_policy() -> Policy {
     }
 }
 
-fn rec(i: u64, t0: u64) -> Record {
+fn rec(i: u64, t0: u64) -> Row {
     let mut fields = BTreeMap::new();
     fields.insert("latency_ms".into(), json!(10.0 + (i % 25) as f64));
-    Record {
+    Row {
         ts_ms: t0 + i * 1000,
         id: Some(format!("rec-{i}")),
         level: if i.is_multiple_of(10) {
@@ -88,7 +88,7 @@ fn rotates_compresses_prunes_and_aggregates_with_segment_skipping() {
     let dir = &tmp.0;
     let mut store = LogFsStore::open(dir, Some(small_policy())).expect("open");
     for i in 0..80_u64 {
-        store.write(&rec(i, T0)).expect("write");
+        store.write_legacy_row(&rec(i, T0)).expect("write");
         // Batches reach the active file at flush time; rotation is checked per batch.
         if i % 10 == 9 {
             store.flush().expect("flush");
@@ -141,7 +141,7 @@ fn records_are_readable_before_and_after_compression_exactly_once() {
     let dir = &tmp.0;
     let mut store = LogFsStore::open(dir, None).expect("open");
     for i in 0..10 {
-        store.write(&rec(i, T0)).expect("write");
+        store.write_legacy_row(&rec(i, T0)).expect("write");
     }
     store.flush().expect("flush");
     assert_eq!(all_ids(dir).len(), 10);
@@ -161,7 +161,7 @@ fn recovery_handles_every_interrupted_compression_step() {
         {
             let mut store = LogFsStore::open(dir, None).expect("open");
             for i in 0..20 {
-                store.write(&rec(i, T0)).expect("write");
+                store.write_legacy_row(&rec(i, T0)).expect("write");
             }
             store.flush().expect("flush");
         }
@@ -208,7 +208,7 @@ fn interrupted_retention_does_not_resurrect_expired_data() {
     let dir = &tmp.0;
     let mut store = LogFsStore::open(dir, None).expect("open");
     for i in 0..5 {
-        store.write(&rec(i, T0)).expect("write");
+        store.write_legacy_row(&rec(i, T0)).expect("write");
     }
     store.rotate_now(T0).expect("rotate");
     drop(store);
@@ -294,7 +294,9 @@ fn short_lived_owners_reuse_the_newest_raw_file() {
     let dir = &tmp.0;
     for i in 0..5 {
         let mut store = LogFsStore::open(dir, None).expect("open");
-        store.write(&rec(i, now_epoch_ms())).expect("write");
+        store
+            .write_legacy_row(&rec(i, now_epoch_ms()))
+            .expect("write");
     }
     let raw: Vec<_> = fs::read_dir(dir)
         .expect("dir")
@@ -312,7 +314,7 @@ fn service_filter_matches_the_same_records_before_and_after_compression() {
     let mut store = LogFsStore::open(dir, None).expect("open");
     let mut r = rec(1, T0);
     r.service = "api.service".into();
-    store.write(&r).expect("write");
+    store.write_legacy_row(&r).expect("write");
     store.flush().expect("flush");
     let spec = QuerySpec {
         service: Some("api".into()),
@@ -329,7 +331,7 @@ fn tail_returns_the_newest_records_in_order() {
     let dir = &tmp.0;
     let mut store = LogFsStore::open(dir, None).expect("open");
     for i in 0..30 {
-        store.write(&rec(i, T0)).expect("write");
+        store.write_legacy_row(&rec(i, T0)).expect("write");
         if i == 19 {
             store.rotate_now(T0).expect("rotate");
         }
@@ -350,11 +352,11 @@ fn corrupted_segment_is_skipped_and_reported() {
     let dir = &tmp.0;
     let mut store = LogFsStore::open(dir, None).expect("open");
     for i in 0..10 {
-        store.write(&rec(i, T0)).expect("write");
+        store.write_legacy_row(&rec(i, T0)).expect("write");
     }
     store.rotate_now(T0).expect("rotate");
     for i in 10..15 {
-        store.write(&rec(i, T0)).expect("write");
+        store.write_legacy_row(&rec(i, T0)).expect("write");
     }
     store.flush().expect("flush");
     fs::write(dir.join(seg_name(1)), b"not zstd").expect("corrupt");
@@ -380,13 +382,13 @@ fn async_writer_never_blocks_and_flushes_on_drop() {
         let handle = writer.handle();
         let clone = handle.clone();
         for i in 0..500 {
-            assert!(handle.log(&rec(i, T0)));
+            assert!(handle.write_legacy_row(&rec(i, T0)));
         }
         writer.flush();
         assert_eq!(all_ids(dir).len(), 500);
         drop(writer);
         // Logging after close is refused and counted, never silently lost.
-        assert!(!clone.log(&rec(999, T0)));
+        assert!(!clone.write_legacy_row(&rec(999, T0)));
     }
     assert_eq!(all_ids(dir).len(), 500);
     // The next owner continues the file and compresses it on rotation.
@@ -412,7 +414,9 @@ fn async_writer_drops_and_counts_when_the_queue_is_full() {
     )
     .expect("open");
     let handle = writer.handle();
-    let accepted = (0..100).filter(|&i| handle.log(&rec(i, T0))).count();
+    let accepted = (0..100)
+        .filter(|&i| handle.write_legacy_row(&rec(i, T0)))
+        .count();
     assert!(accepted < 100);
     assert_eq!(
         handle
@@ -438,7 +442,7 @@ fn oversized_records_are_rejected_before_full_serialization() {
     let handle = writer.handle();
     let mut big = rec(1, T0);
     big.msg = "x".repeat(10_000);
-    assert!(!handle.log(&big));
+    assert!(!handle.write_legacy_row(&big));
     assert_eq!(
         handle
             .stats()
@@ -446,7 +450,7 @@ fn oversized_records_are_rejected_before_full_serialization() {
             .load(std::sync::atomic::Ordering::Relaxed),
         1
     );
-    assert!(handle.log(&rec(2, T0)));
+    assert!(handle.write_legacy_row(&rec(2, T0)));
 }
 
 #[test]
@@ -455,7 +459,7 @@ fn query_reports_unreadable_and_retention_gaps_as_incomplete() {
     let dir = &tmp.0;
     let mut store = LogFsStore::open(dir, Some(small_policy())).expect("open");
     for i in 0..10 {
-        store.write(&rec(i, T0)).expect("write");
+        store.write_legacy_row(&rec(i, T0)).expect("write");
     }
     store.rotate_now(T0).expect("rotate");
     let all = QuerySpec::default();
@@ -484,9 +488,9 @@ fn files_hold_definition_lines_and_v2_records() {
     let dir = &tmp.0;
     let mut store = LogFsStore::open(dir, None).expect("open");
     for i in 0..3 {
-        store.write(&rec(i, T0)).expect("write");
+        store.write_legacy_row(&rec(i, T0)).expect("write");
     }
-    store.write(&rec(45, T0)).expect("write");
+    store.write_legacy_row(&rec(45, T0)).expect("write");
     store.flush().expect("flush");
     let text = active_text(dir, 1);
     let lines: Vec<&str> = text.lines().collect();
@@ -513,15 +517,15 @@ fn definitions_are_reemitted_per_file_after_rotation_and_reuse() {
     let dir = &tmp.0;
     {
         let mut store = LogFsStore::open(dir, None).expect("open");
-        store.write(&rec(0, T0)).expect("write");
+        store.write_legacy_row(&rec(0, T0)).expect("write");
         store.rotate_now(T0).expect("rotate");
-        store.write(&rec(1, T0)).expect("write");
+        store.write_legacy_row(&rec(1, T0)).expect("write");
         store.flush().expect("flush");
         assert!(active_text(dir, 2).starts_with(r#"{"clio_def""#));
     }
     // A new owner reuses active-2 and must not rely on the old owner's ids.
     let mut store = LogFsStore::open(dir, None).expect("reopen");
-    store.write(&rec(2, T0)).expect("write");
+    store.write_legacy_row(&rec(2, T0)).expect("write");
     store.flush().expect("flush");
     let text = active_text(dir, 2);
     assert_eq!(text.matches(r#""clio_def""#).count(), 2, "{text}");
@@ -573,10 +577,10 @@ fn write_v2_keeps_resource_and_scope_definitions() {
     let mut def = clio_core::Definition::service("api");
     def.scope = Some(serde_json::from_value(json!({"name": "http"})).expect("scope"));
     let def = std::sync::Arc::new(def);
-    let mut r = clio_core::RecordV2::from_record(&rec(1, T0), 1);
+    let mut r = clio_core::LogRecord::from_row(&rec(1, T0), 1);
     r.res = Some(99);
-    store.write_v2(&r, Some(def.clone())).expect("write");
-    store.write_v2(&r, Some(def)).expect("write");
+    store.write(&r, Some(def.clone())).expect("write");
+    store.write(&r, Some(def)).expect("write");
     store.flush().expect("flush");
     let text = active_text(dir, 1);
     assert_eq!(text.matches(r#""clio_def""#).count(), 1, "{text}");
@@ -607,7 +611,7 @@ fn sum_of(report: &MetricsReport, name: &str, service: &str) -> i64 {
 fn write_logs(dir: &Path, n: u64) {
     let mut store = LogFsStore::open(dir, None).expect("open");
     for i in 0..n {
-        store.write(&rec(i, T0)).expect("write");
+        store.write_legacy_row(&rec(i, T0)).expect("write");
     }
     store.flush().expect("flush");
 }
@@ -781,7 +785,7 @@ fn query_limit_returns_the_newest_matches() {
     let dir = &tmp.0;
     let mut store = LogFsStore::open(dir, Some(small_policy())).expect("open");
     for i in 0..30 {
-        store.write(&rec(i, T0)).expect("write");
+        store.write_legacy_row(&rec(i, T0)).expect("write");
         if i % 10 == 9 {
             store.rotate_now(T0).expect("rotate");
         }
@@ -866,10 +870,10 @@ fn a_late_old_record_in_the_active_file_does_not_hide_newer_segments() {
     let tmp = TempDir::new("late");
     let dir = &tmp.0;
     let mut store = LogFsStore::open(dir, Some(small_policy())).expect("open");
-    store.write(&rec(50, T0)).expect("write");
+    store.write_legacy_row(&rec(50, T0)).expect("write");
     store.rotate_now(T0).expect("rotate");
     // Arrives later but carries an older source time.
-    store.write(&rec(1, T0)).expect("write");
+    store.write_legacy_row(&rec(1, T0)).expect("write");
     store.flush().expect("flush");
     let report = query_dir_report(
         dir,
@@ -894,7 +898,7 @@ fn many_definitions_roll_files_instead_of_exceeding_the_reader_cap() {
     for i in 0..5000_u64 {
         let mut r = rec(i, T0);
         r.service = format!("svc-{i}");
-        store.write(&r).expect("write");
+        store.write_legacy_row(&r).expect("write");
     }
     store.flush().expect("flush");
     let (recs, _) = query_dir(
@@ -908,4 +912,63 @@ fn many_definitions_roll_files_instead_of_exceeding_the_reader_cap() {
     .expect("query");
     assert_eq!(recs.len(), 5000);
     assert!(recs.iter().all(|r| r.service.starts_with("svc-")));
+}
+
+struct UpstreamTimeout {
+    route: &'static str,
+    latency_ms: i64,
+}
+
+impl clio_core::LogEvent for UpstreamTimeout {
+    const NAME: &'static str = "http.upstream_timeout";
+    const SEVERITY: Severity = Severity::Error;
+    fn attrs(&self) -> Vec<clio_core::Attr> {
+        vec![
+            clio_core::Attr::str("http.route", self.route),
+            clio_core::Attr::int("latency_ms", self.latency_ms),
+        ]
+    }
+}
+
+#[test]
+fn logger_writes_typed_records_under_its_registered_resource() {
+    use clio_core::{Attr, Resource};
+    let tmp = TempDir::new("logger");
+    let dir = &tmp.0;
+    {
+        let writer = AsyncLogWriter::open(dir, None, &WriterOptions::default()).expect("open");
+        let log = writer.logger(Resource::service("api").attr("host.name", "node-1"));
+        assert!(log.error(
+            "upstream timeout",
+            &[Attr::str("http.route", "/v1"), Attr::int("latency_ms", 120)]
+        ));
+        assert!(log.event(&UpstreamTimeout {
+            route: "/v2",
+            latency_ms: 900
+        }));
+        let http = log.scope("http");
+        assert!(http.info("ok", &[]));
+    }
+    let report = query_dir_report(
+        dir,
+        &QuerySpec {
+            filter: Some(
+                clio_core::Filter::parse("service = api and resource.host.name = 'node-1'")
+                    .expect("filter"),
+            ),
+            ..QuerySpec::default()
+        },
+    )
+    .expect("query");
+    assert_eq!(report.records.len(), 3);
+    let timeout = &report.records[1];
+    assert_eq!(timeout.level, Severity::Error);
+    assert_eq!(timeout.code.as_deref(), Some("http.upstream_timeout"));
+    assert_eq!(timeout.fields["latency_ms"], json!(900));
+    assert_eq!(report.records[2].fields["scope.name"], json!("http"));
+    let text = fs::read_to_string(dir.join(active_name(1))).expect("read");
+    assert!(
+        text.contains(r#""event_name":"http.upstream_timeout""#),
+        "{text}"
+    );
 }
