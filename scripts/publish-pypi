@@ -18,7 +18,6 @@ done
 
 package_of() {
   case "$1" in
-    clio_sdk-*) echo clio-sdk ;;
     clio_logs-*) echo clio-logs ;;
     *) printf 'unknown PyPI file: %s\n' "$1" >&2; return 1 ;;
   esac

@@ -1,0 +1,360 @@
+openapi: 3.1.0
+info:
+  title: Clio HTTP & Webhook Contract
+  version: 0.3.0-draft
+  summary: Local loopback management endpoints and outbound signed alert webhooks for Clio.
+  description: |
+    Clio ingests telemetry using the standard OpenTelemetry OTLP/HTTP protocol
+    (`POST /v1/logs`, `POST /v1/metrics`, `POST /v1/traces`) defined by the
+    OpenTelemetry specification and not duplicated here.
+
+    This OpenAPI document specifies:
+    1. Clio's local loopback / Unix-socket health and self-observability endpoints.
+    2. Clio's outbound signed HTTP webhook contract for critical alerts (`L3`).
+  license:
+    name: MIT
+    identifier: MIT
+
+servers:
+  - url: http://127.0.0.1:4318
+    description: Local loopback listener (default)
+
+paths:
+  /healthz:
+    get:
+      operationId: getHealthz
+      summary: Liveness check for clio serve
+      responses:
+        "200":
+          description: Service is running and accepting local requests.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+
+  /stats:
+    get:
+      operationId: getStats
+      summary: Self-observability counters for ingest, storage, and remote sinks
+      responses:
+        "200":
+          description: Current in-process counters and storage state.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StatsResponse"
+
+webhooks:
+  clioAlert:
+    post:
+      operationId: deliverClioAlert
+      summary: Outbound critical alert or recovery webhook delivered by Clio
+      description: |
+        Sent by `clio serve` when a log or metric matches a configured
+        `[[remote.webhook]]` sink (after allowlist filtering, redaction,
+        payload size capping to <= 4096 bytes, and `EpisodeBudget` deduplication).
+
+        ### Signature verification
+        Compute `HMAC-SHA256(signing_secret, "{X-Clio-Timestamp}.{raw_request_body}")`
+        and compare in constant time against the lowercase hex digest after
+        `sha256=` in `X-Clio-Signature`. Reject timestamps outside an acceptable
+        replay window (recommended: +/- 300 seconds).
+
+        ### Delivery semantics
+        - `2xx`: Delivery acknowledged; `EpisodeBudget` settles as delivered.
+        - `429` or `5xx`: Retryable with capped exponential backoff; the same
+          `X-Clio-Delivery-Id` is reused across retries for receiver idempotency.
+        - Other `4xx`: Permanent rejection; dropped and counted in `/stats`.
+      parameters:
+        - name: X-Clio-Delivery-Id
+          in: header
+          required: true
+          description: Unique idempotency key for this event; stable across retries.
+          schema:
+            type: string
+            minLength: 8
+            maxLength: 128
+        - name: X-Clio-Timestamp
+          in: header
+          required: true
+          description: Unix epoch timestamp in seconds when the request was signed.
+          schema:
+            type: string
+            pattern: "^[0-9]{10,13}$"
+        - name: X-Clio-Signature
+          in: header
+          required: true
+          description: "HMAC-SHA256 signature formatted as `sha256=<64-lowercase-hex>`."
+          schema:
+            type: string
+            pattern: "^sha256=[0-9a-f]{64}$"
+      requestBody:
+        required: true
+        description: Redacted UTF-8 JSON event payload, strictly capped at 4096 bytes.
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WebhookEvent"
+      responses:
+        "200":
+          description: Alert accepted.
+        "202":
+          description: Alert accepted asynchronously.
+        "204":
+          description: Alert accepted with no response body.
+        "429":
+          description: Rate limited; Clio retries with backoff (honors Retry-After if present).
+        "500":
+          description: Receiver failure; Clio retries with capped backoff.
+
+components:
+  schemas:
+    HealthResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - status
+        - version
+        - uptime_seconds
+      properties:
+        status:
+          type: string
+          enum: [ok, degraded]
+        version:
+          type: string
+        uptime_seconds:
+          type: integer
+          minimum: 0
+
+    StatsResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - uptime_seconds
+        - ingest
+        - storage
+        - remote_sinks
+      properties:
+        uptime_seconds:
+          type: integer
+          minimum: 0
+        ingest:
+          $ref: "#/components/schemas/IngestStats"
+        storage:
+          $ref: "#/components/schemas/StorageStats"
+        remote_sinks:
+          type: array
+          items:
+            $ref: "#/components/schemas/RemoteSinkStats"
+
+    IngestStats:
+      type: object
+      additionalProperties: false
+      required:
+        - logs_accepted
+        - logs_dropped
+        - metrics_accepted
+        - metrics_dropped
+        - traces_accepted
+        - traces_dropped_by_policy
+        - traces_dropped_overflow
+      properties:
+        logs_accepted:
+          type: integer
+          minimum: 0
+        logs_dropped:
+          type: integer
+          minimum: 0
+        metrics_accepted:
+          type: integer
+          minimum: 0
+        metrics_dropped:
+          type: integer
+          minimum: 0
+        traces_accepted:
+          type: integer
+          minimum: 0
+        traces_dropped_by_policy:
+          type: integer
+          minimum: 0
+        traces_dropped_overflow:
+          type: integer
+          minimum: 0
+
+    StorageStats:
+      type: object
+      additionalProperties: false
+      required:
+        - streams
+        - total_bytes
+        - oldest_record_unix_ms
+        - actual_retention_hours
+        - write_errors
+      properties:
+        streams:
+          type: integer
+          minimum: 0
+        total_bytes:
+          type: integer
+          minimum: 0
+        oldest_record_unix_ms:
+          type: [integer, "null"]
+          minimum: 0
+        actual_retention_hours:
+          type: [number, "null"]
+          minimum: 0
+        write_errors:
+          type: integer
+          minimum: 0
+
+    RemoteSinkStats:
+      type: object
+      additionalProperties: false
+      required:
+        - name
+        - kind
+        - sent
+        - retried
+        - dropped
+        - backlog
+      properties:
+        name:
+          type: string
+        kind:
+          type: string
+          enum: [otlp_http, webhook, command]
+        sent:
+          type: integer
+          minimum: 0
+        retried:
+          type: integer
+          minimum: 0
+        dropped:
+          type: integer
+          minimum: 0
+        backlog:
+          type: integer
+          minimum: 0
+        last_success_unix_ms:
+          type: [integer, "null"]
+          minimum: 0
+        last_error:
+          type: [string, "null"]
+
+    WebhookEvent:
+      type: object
+      additionalProperties: false
+      required:
+        - event_id
+        - kind
+        - state
+        - severity
+        - occurred_at
+        - machine
+        - service
+        - episode_key
+        - summary
+        - evidence_ref
+      properties:
+        event_id:
+          type: string
+          description: Unique event identifier matching X-Clio-Delivery-Id.
+          minLength: 8
+          maxLength: 128
+        kind:
+          type: string
+          enum: [alert, test]
+          description: "`test` is emitted only by `clio webhook test`."
+        state:
+          type: string
+          enum: [firing, resolved]
+        severity:
+          type: string
+          enum: [error, fatal]
+        occurred_at:
+          type: string
+          format: date-time
+          description: RFC 3339 UTC timestamp of the triggering record.
+        machine:
+          type: string
+          minLength: 1
+          maxLength: 128
+        service:
+          type: string
+          minLength: 1
+          maxLength: 128
+        event_name:
+          type: string
+          description: Optional OTel LogRecord event_name.
+          maxLength: 256
+        episode_key:
+          type: string
+          description: Stable deduplication key used for storm budgeting and recovery matching.
+          minLength: 1
+          maxLength: 256
+        summary:
+          type: string
+          description: Redacted, bounded human- and AI-readable fault summary.
+          minLength: 1
+          maxLength: 512
+        attributes:
+          type: object
+          description: Redacted allowlisted scalar attributes from the triggering record.
+          additionalProperties:
+            oneOf:
+              - type: string
+              - type: integer
+              - type: number
+              - type: boolean
+        evidence_ref:
+          $ref: "#/components/schemas/EvidenceRef"
+
+    EvidenceRef:
+      type: object
+      additionalProperties: false
+      required:
+        - machine
+        - service
+        - from
+        - to
+        - hints
+      properties:
+        machine:
+          type: string
+          minLength: 1
+          maxLength: 128
+        service:
+          type: string
+          minLength: 1
+          maxLength: 128
+        from:
+          type: string
+          format: date-time
+        to:
+          type: string
+          format: date-time
+        trace_id:
+          type: string
+          pattern: "^[0-9a-f]{32}$"
+        hints:
+          type: array
+          minItems: 1
+          maxItems: 8
+          items:
+            $ref: "#/components/schemas/EvidenceHint"
+
+    EvidenceHint:
+      type: object
+      additionalProperties: false
+      required:
+        - kind
+        - locator
+      properties:
+        kind:
+          type: string
+          enum: [log_fs, journald, victoria_logs, trace]
+        locator:
+          type: string
+          description: Stream path, systemd unit, or source name for on-demand `clio query` / `clio trace`.
+          minLength: 1
+          maxLength: 512

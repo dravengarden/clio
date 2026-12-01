@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Post-publish smoke tests: install every package by exact version from the
 # public registries into clean, throwaway environments and run it.
-#   post-publish.sh VERSION [github|npm|pypi|cargo|go|all]...
+#   post-publish.sh VERSION [github|npm|pypi|cargo|all]...
 # Needs network access and no credentials. GitHub assets need `gh`.
 set -euo pipefail
 export LC_ALL=C
 
-version=${1:?usage: post-publish.sh VERSION [github|npm|pypi|cargo|go|all]...}
+version=${1:?usage: post-publish.sh VERSION [github|npm|pypi|cargo|all]...}
 shift
 # Bash 3.2 (macOS) safe: never expand an empty array under set -u.
 if [[ $# -eq 0 ]]; then
@@ -15,7 +15,7 @@ else
   ecosystems=("$@")
 fi
 if [[ " ${ecosystems[*]} " == *" all "* ]]; then
-  ecosystems=(github npm pypi cargo go)
+  ecosystems=(github npm pypi cargo)
 fi
 repository=${CLIO_REPOSITORY:-dravengarden/clio}
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
@@ -71,13 +71,8 @@ smoke_npm() {
   (
     cd "$dir/project"
     npm init -y >/dev/null
-    npm install --no-package-lock "@dravengarden/clio@$version" "@dravengarden/clio-core@$version" >/dev/null
+    npm install --no-package-lock "@dravengarden/clio@$version" >/dev/null
     expect_version node_modules/.bin/clio --version
-    node --input-type=module -e '
-      const core = await import("@dravengarden/clio-core");
-      await import("@dravengarden/clio-core/node");
-      if (Object.keys(core).length === 0) process.exit(1);
-    '
   )
   echo "npm smoke OK"
 }
@@ -88,12 +83,8 @@ smoke_pypi() {
   export UV_CACHE_DIR=$dir/cache UV_NO_CONFIG=1
   uvx --from "clio-logs==$version" clio --version | grep -Fxq "clio $version"
   uv venv --quiet "$dir/venv"
-  uv pip install --quiet --python "$dir/venv/bin/python" "clio-logs==$version" "clio-sdk==$version"
+  uv pip install --quiet --python "$dir/venv/bin/python" "clio-logs==$version"
   expect_version "$dir/venv/bin/clio" --version
-  "$dir/venv/bin/python" -c '
-import sys, clio_sdk
-assert clio_sdk.__version__ == sys.argv[1], clio_sdk.__version__
-' "$version"
   echo "pypi smoke OK"
 }
 
@@ -116,42 +107,16 @@ clio-core = "=$version"
 clio-fs = "=$version"
 clio-otlp = "=$version"
 clio-sources = "=$version"
-clio-transport = "=$version"
+clio-server = "=$version"
 EOF
   printf 'fn main() {}\n' >"$dir/consumer/src/main.rs"
   (cd "$dir/consumer" && CARGO_HOME=$dir/home CARGO_TARGET_DIR=$dir/target cargo build --quiet)
   echo "cargo smoke OK"
 }
 
-smoke_go() {
-  local dir=$work_dir/go
-  mkdir -p "$dir/consumer"
-  cat >"$dir/consumer/main.go" <<'EOF'
-package main
-
-import (
-	"fmt"
-
-	"github.com/dravengarden/clio/go/clio"
-)
-
-func main() {
-	fmt.Println(clio.Redact("password=hunter2") != "password=hunter2")
-}
-EOF
-  (
-    cd "$dir/consumer"
-    export GOPATH=$dir/gopath GOMODCACHE=$dir/gopath/mod GOFLAGS=-mod=mod GOWORK=off
-    go mod init example.com/clio-smoke >/dev/null 2>&1
-    go get "github.com/dravengarden/clio/go@v$version"
-    [[ $(go run .) == true ]]
-  )
-  echo "go smoke OK"
-}
-
 for ecosystem in "${ecosystems[@]}"; do
   case "$ecosystem" in
-    github|npm|pypi|cargo|go) "smoke_$ecosystem" ;;
+    github|npm|pypi|cargo) "smoke_$ecosystem" ;;
     *) printf 'unknown ecosystem: %s\n' "$ecosystem" >&2; exit 2 ;;
   esac
 done

@@ -11,12 +11,12 @@ version=$(scripts/release-version)
 expected_crates="clio-core-$version.crate
 clio-otlp-$version.crate
 clio-fs-$version.crate
-clio-transport-$version.crate
 clio-sources-$version.crate
+clio-server-$version.crate
 clio-cli-$version.crate"
 [[ $(scripts/release-matrix list "$version" --kind crate) == "$expected_crates" ]]
 [[ $(scripts/release-matrix list "$version" --registry npm | tail -n 1) == "dravengarden-clio-$version.tgz" ]]
-[[ $(scripts/release-matrix list "$version" --registry npm | head -n 1) == "dravengarden-clio-core-$version.tgz" ]]
+[[ $(scripts/release-matrix list "$version" --registry npm | wc -l) -eq 4 ]]
 [[ $(scripts/release-matrix list "$version" --registry github | wc -l) -eq 3 ]]
 
 # Every workspace crate is in the matrix, and nothing else.

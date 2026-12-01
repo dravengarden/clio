@@ -1,0 +1,170 @@
+//! Deterministic HMAC-SHA256 signing and constant-time verification for
+//! outbound Clio webhooks (`spec/openapi.yaml`).
+
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+use thiserror::Error;
+
+type HmacSha256 = Hmac<Sha256>;
+
+pub const HEADER_DELIVERY_ID: &str = "X-Clio-Delivery-Id";
+pub const HEADER_TIMESTAMP: &str = "X-Clio-Timestamp";
+pub const HEADER_SIGNATURE: &str = "X-Clio-Signature";
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum VerifyError {
+    #[error("invalid timestamp header")]
+    InvalidTimestamp,
+    #[error("timestamp outside allowed replay window ({skew_seconds}s > {max_skew_seconds}s)")]
+    TimestampSkew {
+        skew_seconds: u64,
+        max_skew_seconds: u64,
+    },
+    #[error("invalid signature format (expected sha256=<64-lowercase-hex>)")]
+    InvalidSignatureFormat,
+    #[error("signature mismatch")]
+    SignatureMismatch,
+}
+
+/// Compute `X-Clio-Signature` (`sha256=<64-lowercase-hex>`) for `"{timestamp}.{raw_body}"`.
+#[must_use]
+pub fn sign_webhook(secret: &[u8], timestamp: &str, raw_body: &[u8]) -> String {
+    let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC accepts any key length");
+    mac.update(timestamp.as_bytes());
+    mac.update(b".");
+    mac.update(raw_body);
+    let digest = mac.finalize().into_bytes();
+    let mut out = String::with_capacity(7 + 64);
+    out.push_str("sha256=");
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Verify `X-Clio-Timestamp` replay window and `X-Clio-Signature` in constant time.
+pub fn verify_webhook(
+    secret: &[u8],
+    timestamp: &str,
+    signature_header: &str,
+    raw_body: &[u8],
+    now_unix_seconds: u64,
+    max_skew_seconds: u64,
+) -> Result<(), VerifyError> {
+    let ts: u64 = timestamp
+        .trim()
+        .parse()
+        .map_err(|_| VerifyError::InvalidTimestamp)?;
+    let skew = now_unix_seconds.abs_diff(ts);
+    if skew > max_skew_seconds {
+        return Err(VerifyError::TimestampSkew {
+            skew_seconds: skew,
+            max_skew_seconds,
+        });
+    }
+    let hex_part = signature_header
+        .strip_prefix("sha256=")
+        .ok_or(VerifyError::InvalidSignatureFormat)?;
+    if hex_part.len() != 64 {
+        return Err(VerifyError::InvalidSignatureFormat);
+    }
+    let provided = decode_lower_hex(hex_part).ok_or(VerifyError::InvalidSignatureFormat)?;
+    let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC accepts any key length");
+    mac.update(timestamp.as_bytes());
+    mac.update(b".");
+    mac.update(raw_body);
+    mac.verify_slice(&provided)
+        .map_err(|_| VerifyError::SignatureMismatch)
+}
+
+fn decode_lower_hex(hex: &str) -> Option<Vec<u8>> {
+    let bytes = hex.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = hex_nibble(pair[0])?;
+        let lo = hex_nibble(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clio_core::WebhookEvent;
+    use serde::Deserialize;
+    use std::collections::BTreeMap;
+
+    #[derive(Deserialize)]
+    struct SignedVector {
+        secret: String,
+        headers: BTreeMap<String, String>,
+        raw_body: String,
+        event: WebhookEvent,
+    }
+
+    #[test]
+    fn matches_deterministic_openapi_signing_vector() {
+        let vec: SignedVector =
+            serde_json::from_str(include_str!("../../../../spec/vectors/webhook-signed.json"))
+                .expect("parse signed webhook vector");
+
+        let ts = &vec.headers[HEADER_TIMESTAMP];
+        let expected_sig = &vec.headers[HEADER_SIGNATURE];
+        let computed = sign_webhook(vec.secret.as_bytes(), ts, vec.raw_body.as_bytes());
+        assert_eq!(&computed, expected_sig);
+
+        let ts_num: u64 = ts.parse().unwrap();
+        assert_eq!(
+            verify_webhook(
+                vec.secret.as_bytes(),
+                ts,
+                expected_sig,
+                vec.raw_body.as_bytes(),
+                ts_num + 10,
+                300,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            verify_webhook(
+                vec.secret.as_bytes(),
+                ts,
+                expected_sig,
+                vec.raw_body.as_bytes(),
+                ts_num + 301,
+                300,
+            ),
+            Err(VerifyError::TimestampSkew {
+                skew_seconds: 301,
+                max_skew_seconds: 300,
+            })
+        );
+        assert_eq!(
+            verify_webhook(
+                b"wrong-secret",
+                ts,
+                expected_sig,
+                vec.raw_body.as_bytes(),
+                ts_num,
+                300,
+            ),
+            Err(VerifyError::SignatureMismatch)
+        );
+        let parsed: WebhookEvent = serde_json::from_str(&vec.raw_body).unwrap();
+        assert_eq!(parsed, vec.event);
+        assert_eq!(parsed.validate(), Ok(()));
+    }
+}

@@ -62,9 +62,9 @@ uv tool install clio-logs                  # CLI via PyPI
 cargo install clio-cli --locked           # CLI from source
 \`\`\`
 
-SDKs: \`clio-core\` and friends on crates.io, \`@dravengarden/clio-core\` on npm,
-\`clio-sdk\` on PyPI, and \`go get github.com/dravengarden/clio/go@${tag}\`.
-Every package carries version ${version}. The
+Applications integrate through official OpenTelemetry SDKs over OTLP/HTTP
+and Clio's OpenAPI 3.1 contract (\`spec/openapi.yaml\`). Every CLI package
+carries version ${version}. The
 [versioned installation guide](${repository_url}/blob/${tag}/docs/install.md)
 covers archive checksum verification, upgrade, and uninstall.
 
@@ -87,8 +87,6 @@ $(artifact_list npm)
 PyPI:
 
 $(artifact_list pypi)
-
-The Go module is tagged \`go/${tag}\` on the same commit as \`${tag}\`.
 
 ## Verification
 

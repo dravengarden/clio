@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # Acceptance for the PyPI release files in DIST (built by
 # scripts/build-pypi-release-assets): twine metadata check, wheel inventories
-# and tags, offline installs of clio-sdk and the host clio-logs wheel into a
-# clean virtual environment, `clio --version`, and binary hygiene for every
-# platform wheel.
+# and tags, offline install of the host clio-logs wheel into a clean virtual
+# environment, `clio --version`, and binary hygiene for every platform wheel.
 set -euo pipefail
 export LC_ALL=C
 
@@ -29,20 +28,6 @@ for file in "${files[@]}"; do
   (cd "$dist" && sha256sum -c "$file.sha256" >/dev/null)
 done
 python3 -m twine check --strict "${files[@]/#/$dist/}"
-
-# clio-sdk: pure wheel and sdist.
-sdk_wheel=clio_sdk-$version-py3-none-any.whl
-sdk_files=$(unzip -Z1 "$dist/$sdk_wheel" | sort)
-grep -Eq '^clio_sdk/__init__\.py$' <<<"$sdk_files"
-grep -Eq "^clio_sdk-$version\.dist-info/licenses/LICENSE$" <<<"$sdk_files" || {
-  echo 'clio-sdk wheel does not carry the LICENSE' >&2
-  exit 1
-}
-if grep -Ev "^(clio_sdk/.*|clio_sdk-$version\.dist-info/.*)$" <<<"$sdk_files"; then
-  echo 'clio-sdk wheel contains files outside its package' >&2
-  exit 1
-fi
-tar -tzf "$dist/clio_sdk-$version.tar.gz" | grep -Fxq "clio_sdk-$version/pyproject.toml"
 
 # clio-logs platform wheels.
 for triple in x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple-darwin; do
@@ -90,23 +75,12 @@ done
 host_wheel=clio_logs-$version-py3-none-$(scripts/release-matrix target x86_64-unknown-linux-musl wheel_platform).whl
 uv venv --quiet --python python3 "$work_dir/venv"
 uv pip install --quiet --offline --no-index --python "$work_dir/venv/bin/python" \
-  "$dist/$host_wheel" "$dist/$sdk_wheel"
+  "$dist/$host_wheel"
 [[ $("$work_dir/venv/bin/clio" --version) == "clio $version" ]]
 [[ $("$work_dir/venv/bin/python" -m clio_logs --version) == "clio $version" ]]
 native=$(CLIO_PYPI_PRINT_NATIVE_PATH=1 "$work_dir/venv/bin/clio")
 [[ $native == "$work_dir/venv/lib/python"*/site-packages/clio_logs/native/clio ]]
 [[ -x $native && ! -L $native ]]
-"$work_dir/venv/bin/python" -c 'import clio_sdk'
-
-# The sdist must rebuild offline into an installable wheel as well.
-mkdir -p "$work_dir/sdist"
-tar -xzf "$dist/clio_sdk-$version.tar.gz" -C "$work_dir/sdist"
-python3 -m build --no-isolation --wheel --outdir "$work_dir/sdist-wheel" \
-  "$work_dir/sdist/clio_sdk-$version" >/dev/null
-uv venv --quiet --python python3 "$work_dir/venv-sdist"
-uv pip install --quiet --offline --no-index \
-  --python "$work_dir/venv-sdist/bin/python" "$work_dir/sdist-wheel/$sdk_wheel"
-"$work_dir/venv-sdist/bin/python" -c 'import clio_sdk'
 
 python3 tests/package/scan-private-strings.py "${files[@]/#/$dist/}"
 printf 'PyPI package acceptance OK (%s files)\n' "${#files[@]}"

@@ -22,7 +22,6 @@ while IFS= read -r artifact; do
     exit 1
   }
 done < <(scripts/release-matrix list 0.2.0)
-grep -Fq 'go/v0.2.0' <<<"$notes"
 grep -Fq 'https://github.com/example/clio/compare/v0.1.0...v0.2.0' <<<"$notes"
 grep -Fq 'https://github.com/example/clio/blob/v0.2.0/docs/install.md' <<<"$notes"
 

@@ -38,18 +38,15 @@
     { "file": "clio-core-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "clio-core" },
     { "file": "clio-otlp-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "clio-otlp" },
     { "file": "clio-fs-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "clio-fs" },
-    { "file": "clio-transport-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "clio-transport" },
     { "file": "clio-sources-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "clio-sources" },
+    { "file": "clio-server-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "clio-server" },
     { "file": "clio-cli-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "clio-cli" },
 
-    { "file": "dravengarden-clio-core-{version}.tgz", "kind": "npm", "registry": "npm", "package": "@dravengarden/clio-core" },
     { "file": "dravengarden-clio-linux-x64-musl-{version}.tgz", "kind": "npm", "registry": "npm", "package": "@dravengarden/clio-linux-x64-musl", "target": "x86_64-unknown-linux-musl" },
     { "file": "dravengarden-clio-linux-arm64-musl-{version}.tgz", "kind": "npm", "registry": "npm", "package": "@dravengarden/clio-linux-arm64-musl", "target": "aarch64-unknown-linux-musl" },
     { "file": "dravengarden-clio-darwin-arm64-{version}.tgz", "kind": "npm", "registry": "npm", "package": "@dravengarden/clio-darwin-arm64", "target": "aarch64-apple-darwin" },
     { "file": "dravengarden-clio-{version}.tgz", "kind": "npm", "registry": "npm", "package": "@dravengarden/clio" },
 
-    { "file": "clio_sdk-{version}-py3-none-any.whl", "kind": "wheel", "registry": "pypi", "package": "clio-sdk" },
-    { "file": "clio_sdk-{version}.tar.gz", "kind": "sdist", "registry": "pypi", "package": "clio-sdk" },
     { "file": "clio_logs-{version}-py3-none-manylinux_2_17_x86_64.musllinux_1_2_x86_64.whl", "kind": "wheel", "registry": "pypi", "package": "clio-logs", "target": "x86_64-unknown-linux-musl" },
     { "file": "clio_logs-{version}-py3-none-manylinux_2_17_aarch64.musllinux_1_2_aarch64.whl", "kind": "wheel", "registry": "pypi", "package": "clio-logs", "target": "aarch64-unknown-linux-musl" },
     { "file": "clio_logs-{version}-py3-none-macosx_11_0_arm64.whl", "kind": "wheel", "registry": "pypi", "package": "clio-logs", "target": "aarch64-apple-darwin" }

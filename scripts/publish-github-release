@@ -6,7 +6,7 @@
 #   3. build the complete artifact set (Linux in Nix, macOS on the release Mac);
 #   4. run every acceptance test against those exact files and require the
 #      set to equal packaging/release-matrix.json;
-#   5. tag vX.Y.Z and go/vX.Y.Z on HEAD, push both tags, and create the GitHub
+#   5. tag vX.Y.Z on HEAD, push the tag, and create the GitHub
 #      Release with every artifact and checksum. Publishing the Release
 #      triggers the crates.io, npm, and PyPI workflows.
 set -euo pipefail
@@ -15,7 +15,6 @@ repo_root=$(git rev-parse --show-toplevel)
 cd "$repo_root"
 version=$(scripts/release-version)
 tag="v${version}"
-go_tag="go/v${version}"
 head=$(git rev-parse HEAD)
 
 git diff --quiet
@@ -49,25 +48,23 @@ scripts/build-release-assets "$stage/dist"
 just release-verify "$stage/dist"
 scripts/release-matrix check "$version" "$stage/dist"
 
-for name in "$tag" "$go_tag"; do
-  if git rev-parse -q --verify "refs/tags/$name" >/dev/null; then
-    test "$(git rev-list -n 1 "$name")" = "$head" || {
-      echo "$name does not point to HEAD" >&2
-      exit 1
-    }
-  else
-    git tag -a "$name" -m "Clio $name" "$head"
-  fi
-  remote_tag=$(git ls-remote origin "refs/tags/$name^{}" | cut -f1)
-  if [[ -n $remote_tag ]]; then
-    test "$remote_tag" = "$head" || {
-      echo "origin/$name does not point to HEAD" >&2
-      exit 1
-    }
-  else
-    git push origin "refs/tags/$name"
-  fi
-done
+if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+  test "$(git rev-list -n 1 "$tag")" = "$head" || {
+    echo "$tag does not point to HEAD" >&2
+    exit 1
+  }
+else
+  git tag -a "$tag" -m "Clio $tag" "$head"
+fi
+remote_tag=$(git ls-remote origin "refs/tags/$tag^{}" | cut -f1)
+if [[ -n $remote_tag ]]; then
+  test "$remote_tag" = "$head" || {
+    echo "origin/$tag does not point to HEAD" >&2
+    exit 1
+  }
+else
+  git push origin "refs/tags/$tag"
+fi
 
 gh release create "$tag" "$stage/dist"/* \
   --verify-tag \

@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Build every npm release tarball into DIST:
-#   - @dravengarden/clio-core from ts/ (compiled dist/ with .d.ts),
+# Build every npm CLI release tarball into DIST:
 #   - one @dravengarden/clio-<platform> package per CLI archive in DIST,
 #   - the @dravengarden/clio launcher (optionalDependencies on the above).
 # CLI archives must already be in DIST (scripts/build-release-assets puts them
@@ -47,31 +46,7 @@ is_excluded() {
   return 1
 }
 
-# 1. SDK: @dravengarden/clio-core.
-(
-  cd ts
-  test -d node_modules || npm ci --no-audit --no-fund --ignore-scripts
-  rm -rf dist
-  npm run build
-)
-core=$work_dir/clio-core
-mkdir -p "$core"
-cp -R ts/dist "$core/dist"
-install -m 0644 ts/package.json "$core/package.json"
-install -m 0644 LICENSE "$core/LICENSE"
-if [[ -f ts/README.md ]]; then
-  install -m 0644 ts/README.md "$core/README.md"
-else
-  echo 'warning: ts/README.md is missing; @dravengarden/clio-core has no README' >&2
-fi
-# npm always includes LICENSE and README.md from the package root.
-node -e '
-  const pkg = require(process.argv[1]);
-  if (pkg.name !== "@dravengarden/clio-core" || pkg.version !== process.argv[2]) process.exit(1);
-' "$core/package.json" "$version"
-pack "$core" "dravengarden-clio-core-$version.tgz"
-
-# 2. Platform packages, each carrying the binary from its release archive.
+# 1. Platform packages, each carrying the binary from its release archive.
 for triple in x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple-darwin; do
   archive=clio-$version-$triple.tar.gz
   if [[ ! -f $dist/$archive ]]; then
@@ -103,7 +78,7 @@ for triple in x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple
   pack "$stage" "dravengarden-${package#@dravengarden/}-$version.tgz"
 done
 
-# 3. Launcher: @dravengarden/clio.
+# 2. Launcher: @dravengarden/clio.
 launcher=$work_dir/clio
 mkdir -p "$launcher/bin"
 install -m 0755 packaging/npm/clio/bin/clio.js "$launcher/bin/clio.js"

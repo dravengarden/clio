@@ -75,9 +75,7 @@ grep -Fq 'just release-tooling-check' .github/workflows/ci.yml ||
   fail 'ci.yml must run the release tooling gate'
 grep -Fq 'site/' .github/workflows/docs-pages.yml || fail 'docs-pages.yml must deploy site/'
 
-# The release transaction tags both the module and the Go submodule.
-grep -Fq 'go_tag="go/v${version}"' scripts/publish-github-release ||
-  fail 'scripts/publish-github-release must tag go/vX.Y.Z'
+# The release transaction enforces the full release matrix.
 grep -Fq 'scripts/release-matrix check "$version" "$stage/dist"' scripts/publish-github-release ||
   fail 'scripts/publish-github-release must enforce the full release matrix'
 if grep -F 'release-matrix check' scripts/publish-github-release | grep -Fq -- '--exclude-target'; then

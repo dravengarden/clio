@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Build every PyPI release file into DIST:
-#   - clio-sdk wheel and sdist from python/ (pure Python, hatchling),
+# Build every PyPI CLI release wheel into DIST:
 #   - one clio-logs platform wheel per CLI archive in DIST.
 # Builds run offline with the pinned dev-shell build backends
 # (python -m build --no-isolation). CLIO_RELEASE_EXCLUDE_TARGETS="triple ..."
@@ -32,26 +31,7 @@ is_excluded() {
   return 1
 }
 
-# 1. clio-sdk: stage python/ with the repository LICENSE so both the wheel and
-#    the sdist carry it (hatchling picks up LICENSE* automatically).
-sdk=$work_dir/clio-sdk
-mkdir -p "$sdk"
-cp -R python/src "$sdk/src"
-find "$sdk/src" -name '__pycache__' -type d -prune -exec rm -rf {} +
-install -m 0644 python/pyproject.toml "$sdk/pyproject.toml"
-install -m 0644 python/README.md "$sdk/README.md"
-install -m 0644 LICENSE "$sdk/LICENSE"
-python3 -m build --no-isolation --wheel --sdist --outdir "$work_dir/sdk-dist" "$sdk"
-for name in "clio_sdk-$version-py3-none-any.whl" "clio_sdk-$version.tar.gz"; do
-  install -m 0644 "$work_dir/sdk-dist/$name" "$dist/$name"
-  checksum "$name"
-done
-[[ $(find "$work_dir/sdk-dist" -type f | wc -l) -eq 2 ]] || {
-  echo 'clio-sdk build produced unexpected files' >&2
-  exit 1
-}
-
-# 2. clio-logs platform wheels.
+# 1. clio-logs platform wheels.
 for triple in x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple-darwin; do
   archive=clio-$version-$triple.tar.gz
   if [[ ! -f $dist/$archive ]]; then

@@ -4,8 +4,8 @@
 # Acceptance for the npm release tarballs in DIST (built by
 # scripts/build-npm-release-assets). Checks inventories and metadata, installs
 # the launcher with the host platform package into a clean project offline,
-# runs `clio --version`, proves the missing-platform help path, imports
-# @dravengarden/clio-core, and checks every bundled binary.
+# runs `clio --version`, proves the missing-platform help path, and checks
+# every bundled binary.
 set -euo pipefail
 export LC_ALL=C
 
@@ -49,22 +49,6 @@ no_install_scripts() {
     if (pkg.license !== "MIT") { console.error(`${pkg.name} license ${pkg.license}`); process.exit(1); }
   ' "$(manifest "$1")" "$version"
 }
-
-# SDK package.
-core=dravengarden-clio-core-$version.tgz
-no_install_scripts "$core"
-core_files=$(inventory "$core")
-for required in LICENSE package.json dist/index.js dist/index.d.ts dist/node.js dist/node.d.ts; do
-  grep -Fxq "$required" <<<"$core_files" || {
-    printf '%s is missing %s\n' "$core" "$required" >&2
-    exit 1
-  }
-done
-if grep -Ev '^(LICENSE|README\.md|package\.json|dist/.*)$' <<<"$core_files"; then
-  printf '%s contains files outside dist/\n' "$core" >&2
-  exit 1
-fi
-grep -Fxq README.md <<<"$core_files" || echo "warning: $core has no README.md" >&2
 
 # Launcher package.
 launcher=dravengarden-clio-$version.tgz
@@ -153,7 +137,6 @@ node -e '
     private: true,
     dependencies: {
       "@dravengarden/clio": `file:${dist}/dravengarden-clio-${version}.tgz`,
-      "@dravengarden/clio-core": `file:${dist}/dravengarden-clio-core-${version}.tgz`,
     },
     overrides,
   };
@@ -177,12 +160,6 @@ for other in @dravengarden/clio-linux-arm64-musl @dravengarden/clio-darwin-arm64
     exit 1
   }
 done
-
-(cd "$project" && node --input-type=module -e '
-  const core = await import("@dravengarden/clio-core");
-  const node = await import("@dravengarden/clio-core/node");
-  if (Object.keys(core).length === 0 || Object.keys(node).length === 0) process.exit(1);
-')
 
 # Missing platform package: the launcher must print install help, not crash.
 rm -rf "$project/node_modules/$host_package"

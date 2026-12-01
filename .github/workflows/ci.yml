@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   check:
-    name: Language gates (Rust, TypeScript, Go, Python)
+    name: Rust and OpenAPI spec gates
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:

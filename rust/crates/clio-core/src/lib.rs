@@ -1,13 +1,14 @@
-//! Clio core contracts, validation, secret redaction, storm budgets, D1 chunked
-//! rotation helpers, and backend-neutral observability ports.
+//! Clio core data model, filters, metrics, secret redaction, storm budgets,
+//! outbound webhook contract, and backend-neutral observability ports.
 //!
 //! This crate intentionally performs no filesystem or network I/O and compiles
-//! cleanly to `wasm32-unknown-unknown` for edge runtimes such as Cloudflare Workers.
+//! cleanly to `wasm32-unknown-unknown`.
 
 mod attr;
 mod filter;
 mod metrics;
 mod record;
+mod webhook;
 
 pub use attr::{Attr, AttrMap, AttrValue, LogEvent, MAX_ATTR_DEPTH, Resource};
 pub use filter::{Filter, FilterError};
@@ -16,37 +17,17 @@ pub use record::{
     Definition, LegacyRowView, Line, LineDecoder, LogRecord, MAX_FILE_DEFS, classify,
     severity_from_number, severity_number,
 };
+pub use webhook::{
+    AlertSeverity, AlertState, EvidenceHint, EvidenceHintKind, EvidenceRef,
+    MAX_WEBHOOK_PAYLOAD_BYTES, ScalarAttr, WebhookEvent, WebhookKind,
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use thiserror::Error;
 
-pub const CONTRACT_VERSION: u8 = 1;
-pub const DEFAULT_MAX_EVENT_BYTES: usize = 4096;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum Tier {
-    /// Local-only full logs and process traces (zero cloud egress).
-    L0,
-    /// Low-cardinality aggregated metrics (pre-computed at edge/client).
-    L1,
-    /// Important state transitions and audit summaries (quiet in edge/cloud).
-    L2,
-    /// Critical faults requiring AI triage or immediate human escalation.
-    L3,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Kind {
-    Alert,
-    Incident,
-    Change,
-    Deployment,
-    Digest,
-    Health,
-}
+pub const DEFAULT_MAX_EVENT_BYTES: usize = MAX_WEBHOOK_PAYLOAD_BYTES;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -86,108 +67,6 @@ impl Severity {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TriagePolicy {
-    #[default]
-    None,
-    AiFirst,
-    HumanDirect,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Action {
-    pub label: String,
-    pub url: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct EvidenceHint {
-    pub kind: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub locator: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub query: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct EvidenceRef {
-    pub machine: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub service: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unit: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub evidence_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scope: Option<String>,
-    pub window_ms: [u64; 2],
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub hints: Vec<EvidenceHint>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Event {
-    pub version: u8,
-    pub id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub episode_key: Option<String>,
-    pub source: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub machine: Option<String>,
-    pub tier: Tier,
-    pub kind: Kind,
-    pub severity: Severity,
-    #[serde(default)]
-    pub triage_policy: TriagePolicy,
-    pub title: String,
-    pub body: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_url: Option<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub labels: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub actions: Vec<Action>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub evidence_ref: Option<EvidenceRef>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub attrs: BTreeMap<String, Value>,
-    pub created_at: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VerdictKind {
-    ResolvedByAi,
-    SuppressNoise,
-    EscalateHuman,
-    NeedsApproval,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Verdict {
-    pub version: u8,
-    pub episode_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dispatch_id: Option<String>,
-    pub verdict: VerdictKind,
-    pub summary: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub actions_taken: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recommended_next_step: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub sources_checked: Vec<String>,
-    pub created_at: String,
-}
-
 /// Compact local log line stored in Clio segmented NDJSON/zstd files.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Row {
@@ -217,21 +96,27 @@ pub struct MetricPoint {
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ValidationError {
-    #[error("unsupported contract version: expected {CONTRACT_VERSION}, got {0}")]
-    UnsupportedVersion(u8),
     #[error("field `{0}` must be non-empty")]
     EmptyField(&'static str),
     #[error("field `{0}` exceeds max length {1}")]
     FieldTooLong(&'static str, usize),
-    #[error("evidence_ref window_ms start ({0}) must be <= end ({1})")]
+    #[error("evidence_ref window start ({0}) must be <= end ({1})")]
     InvalidWindow(u64, u64),
-    #[error("url field `{0}` must use http:// or https://")]
-    InvalidUrl(&'static str),
+    #[error("field `{0}` is not a valid RFC 3339 timestamp")]
+    InvalidTimestamp(&'static str),
+    #[error("field `{0}` has an invalid format")]
+    InvalidFormat(&'static str),
     #[error("too many items in `{0}` (max {1})")]
     TooManyItems(&'static str, usize),
+    #[error("payload size {0} exceeds max {1} bytes")]
+    PayloadTooLarge(usize, usize),
 }
 
-fn check_non_empty(name: &'static str, value: &str, max_len: usize) -> Result<(), ValidationError> {
+pub(crate) fn check_non_empty(
+    name: &'static str,
+    value: &str,
+    max_len: usize,
+) -> Result<(), ValidationError> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return Err(ValidationError::EmptyField(name));
@@ -240,104 +125,6 @@ fn check_non_empty(name: &'static str, value: &str, max_len: usize) -> Result<()
         return Err(ValidationError::FieldTooLong(name, max_len));
     }
     Ok(())
-}
-
-fn check_http_url(name: &'static str, url: &str) -> Result<(), ValidationError> {
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
-        return Err(ValidationError::InvalidUrl(name));
-    }
-    if url.len() > 1024 {
-        return Err(ValidationError::FieldTooLong(name, 1024));
-    }
-    Ok(())
-}
-
-impl EvidenceRef {
-    pub fn validate(&self) -> Result<(), ValidationError> {
-        check_non_empty("evidence_ref.machine", &self.machine, 128)?;
-        if self.window_ms[0] > self.window_ms[1] {
-            return Err(ValidationError::InvalidWindow(
-                self.window_ms[0],
-                self.window_ms[1],
-            ));
-        }
-        if self.hints.len() > 16 {
-            return Err(ValidationError::TooManyItems("evidence_ref.hints", 16));
-        }
-        for hint in &self.hints {
-            check_non_empty("evidence_ref.hints[].kind", &hint.kind, 64)?;
-        }
-        Ok(())
-    }
-}
-
-impl Event {
-    pub fn validate(&self) -> Result<(), ValidationError> {
-        if self.version != CONTRACT_VERSION {
-            return Err(ValidationError::UnsupportedVersion(self.version));
-        }
-        check_non_empty("id", &self.id, 128)?;
-        if self.id.len() < 8 {
-            return Err(ValidationError::EmptyField("id"));
-        }
-        check_non_empty("source", &self.source, 128)?;
-        check_non_empty("title", &self.title, 256)?;
-        check_non_empty("body", &self.body, 4096)?;
-        check_non_empty("created_at", &self.created_at, 64)?;
-        if let Some(ep) = &self.episode_key
-            && ep.len() > 256
-        {
-            return Err(ValidationError::FieldTooLong("episode_key", 256));
-        }
-        if let Some(url) = &self.target_url {
-            check_http_url("target_url", url)?;
-        }
-        if self.actions.len() > 8 {
-            return Err(ValidationError::TooManyItems("actions", 8));
-        }
-        for action in &self.actions {
-            check_non_empty("actions[].label", &action.label, 64)?;
-            check_http_url("actions[].url", &action.url)?;
-        }
-        if let Some(ev) = &self.evidence_ref {
-            ev.validate()?;
-        }
-        Ok(())
-    }
-
-    /// Return a sanitized copy with common credentials/tokens redacted and body
-    /// bounded to `max_body_bytes`.
-    #[must_use]
-    pub fn sanitized(&self, max_body_bytes: usize) -> Self {
-        let mut copy = self.clone();
-        copy.title = truncate_utf8(&redact_str(&copy.title), 256);
-        copy.body = truncate_utf8(&redact_str(&copy.body), max_body_bytes.min(4096));
-        if let Some(url) = &copy.target_url {
-            copy.target_url = Some(strip_url_userinfo(url));
-        }
-        for action in &mut copy.actions {
-            action.url = strip_url_userinfo(&action.url);
-        }
-        for value in copy.labels.values_mut() {
-            *value = truncate_utf8(&redact_str(value), 256);
-        }
-        copy
-    }
-}
-
-impl Verdict {
-    pub fn validate(&self) -> Result<(), ValidationError> {
-        if self.version != CONTRACT_VERSION {
-            return Err(ValidationError::UnsupportedVersion(self.version));
-        }
-        check_non_empty("episode_id", &self.episode_id, 128)?;
-        check_non_empty("summary", &self.summary, 2048)?;
-        check_non_empty("created_at", &self.created_at, 64)?;
-        if let Some(url) = &self.session_url {
-            check_http_url("session_url", url)?;
-        }
-        Ok(())
-    }
 }
 
 impl Row {
@@ -720,53 +507,6 @@ pub trait LogSource {
     fn query(&self, spec: &QuerySpec) -> Result<(Vec<Row>, bool), Self::Error>;
 }
 
-/// Extensible outbound event transport port (HTTP webhook, Service Binding, Unix socket, ...).
-pub trait EventTransport {
-    type Error;
-    fn send_event(&self, event: &Event) -> Result<(), Self::Error>;
-}
-
-/// Stateless plan for bounded Cloudflare D1 (or `SQLite`) chunked retention cleanup.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct D1RotatePlan {
-    pub table: String,
-    pub ts_column: String,
-    pub cutoff_ms: u64,
-    pub batch_size: u64,
-    pub max_batches: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct D1RotateReport {
-    pub table: String,
-    pub deleted_rows: u64,
-    pub batches_run: u32,
-    pub has_more: bool,
-}
-
-impl D1RotatePlan {
-    /// Validate identifiers and return the safe parameterized SQLite/D1 chunked delete SQL.
-    /// Bind `?1 = cutoff_ms`, `?2 = batch_size`.
-    pub fn chunk_delete_sql(&self) -> Result<String, ValidationError> {
-        let valid_ident = |s: &str| {
-            !s.is_empty()
-                && s.len() <= 64
-                && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                && !s.as_bytes()[0].is_ascii_digit()
-        };
-        if !valid_ident(&self.table) {
-            return Err(ValidationError::EmptyField("table"));
-        }
-        if !valid_ident(&self.ts_column) {
-            return Err(ValidationError::EmptyField("ts_column"));
-        }
-        Ok(format!(
-            "DELETE FROM {} WHERE rowid IN (SELECT rowid FROM {} WHERE {} < ?1 ORDER BY {} ASC LIMIT ?2)",
-            self.table, self.table, self.ts_column, self.ts_column
-        ))
-    }
-}
-
 /// Match service names treating an optional `.service` systemd unit suffix as equivalent.
 #[must_use]
 pub fn service_matches(record_service: &str, wanted: &str) -> bool {
@@ -870,33 +610,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn validates_shared_fixtures() {
-        let valid_event: Event = serde_json::from_str(include_str!(
-            "../../../../contracts/fixtures/valid-event-critical.json"
-        ))
-        .expect("parse valid event");
-        assert_eq!(valid_event.validate(), Ok(()));
-        assert_eq!(valid_event.tier, Tier::L3);
-        assert_eq!(valid_event.triage_policy, TriagePolicy::AiFirst);
-
-        let invalid_event: Event = serde_json::from_str(include_str!(
-            "../../../../contracts/fixtures/invalid-event-empty-title.json"
-        ))
-        .expect("parse invalid event");
-        assert_eq!(
-            invalid_event.validate(),
-            Err(ValidationError::EmptyField("title"))
-        );
-
-        let valid_verdict: Verdict = serde_json::from_str(include_str!(
-            "../../../../contracts/fixtures/valid-verdict.json"
-        ))
-        .expect("parse verdict");
-        assert_eq!(valid_verdict.validate(), Ok(()));
-        assert_eq!(valid_verdict.verdict, VerdictKind::EscalateHuman);
-    }
-
-    #[test]
     fn redacts_secrets_and_url_userinfo() {
         let raw = "auth failed Bearer eyJhbGciOiJIUzI1NiJ9.abc api_key=sk-1234567890abcdef https://alice:s3cr3t@example.com/path";
         let clean = redact_str(raw);
@@ -914,26 +627,6 @@ mod tests {
         assert_eq!(budget.admit("ep-2", 15_000), BudgetDecision::Allow);
         assert_eq!(budget.admit("ep-3", 20_000), BudgetDecision::QuotaExceeded);
         assert_eq!(budget.admit("ep-1", 4_000_000), BudgetDecision::Allow);
-    }
-
-    #[test]
-    fn d1_rotate_sql_rejects_injection() {
-        let ok = D1RotatePlan {
-            table: "provider_calls".into(),
-            ts_column: "created_at_ms".into(),
-            cutoff_ms: 100,
-            batch_size: 500,
-            max_batches: 10,
-        };
-        assert!(ok.chunk_delete_sql().is_ok());
-        let bad = D1RotatePlan {
-            table: "events; DROP TABLE users".into(),
-            ts_column: "ts".into(),
-            cutoff_ms: 100,
-            batch_size: 500,
-            max_batches: 10,
-        };
-        assert!(bad.chunk_delete_sql().is_err());
     }
 
     #[test]

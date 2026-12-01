@@ -15,7 +15,7 @@ on:
         required: true
         type: string
       ecosystems:
-        description: Space-separated subset of github npm pypi cargo go, or all
+        description: Space-separated subset of github npm pypi cargo, or all
         required: false
         default: all
         type: string

@@ -1,5 +1,5 @@
 [package]
-name = "clio-transport"
+name = "clio-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -7,15 +7,21 @@ repository.workspace = true
 homepage.workspace = true
 rust-version.workspace = true
 authors.workspace = true
-readme = "../../../packaging/cargo/clio-transport.md"
-keywords = ["observability", "events", "http", "unix-socket", "telemetry"]
+readme = "../../../packaging/cargo/clio-server.md"
+keywords = ["opentelemetry", "otlp", "logging", "observability", "webhook"]
 categories = ["development-tools::debugging", "network-programming"]
-description = "Pluggable HTTP and Unix domain socket event transports for Clio"
+description = "Clio local OTLP/HTTP server, TOML configuration validation, and signed remote sinks"
 
 [dependencies]
 clio-core.workspace = true
+clio-fs.workspace = true
+clio-otlp.workspace = true
+hmac.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
+toml.workspace = true
 ureq.workspace = true
 
 [lints]

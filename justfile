@@ -2,24 +2,14 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 
 default: check
 
-check: check-rust check-ts check-go check-python
+check: check-rust check-spec
 
 check-rust:
     cd rust && cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
     cd rust && cargo check -p clio-core --target wasm32-unknown-unknown
 
-check-ts: build-cli-debug
-    cd ts && (test -d node_modules || npm ci --no-audit --no-fund) && npm run typecheck && CLIO_BIN="$(just cli-path)" npm test && npm run build
-
-check-go: build-cli-debug
-    cd go && go vet ./... && CLIO_BIN="$(just cli-path)" go test -race ./...
-
-check-python: build-cli-debug
-    cd python && PYTHONPATH=src CLIO_BIN="$(just cli-path)" python3 -m unittest discover -s tests -v
-
-# Debug CLI used by the SDK ingest tests.
-build-cli-debug:
-    cd rust && cargo build -q -p clio-cli
+check-spec:
+    python3 -c 'import json, pathlib; p = pathlib.Path("spec/openapi.yaml").read_text(encoding="utf-8"); assert "openapi: 3.1.0" in p and "webhooks:" in p; v = json.loads(pathlib.Path("spec/vectors/webhook-signed.json").read_text(encoding="utf-8")); assert v["headers"]["X-Clio-Signature"].startswith("sha256=")'
 
 cli-path:
     @echo "$(cd rust && cargo metadata --format-version 1 --no-deps | jq -r .target_directory)/debug/clio"
@@ -86,8 +76,7 @@ release-verify dist:
     fi
     tests/npm/run-acceptance.sh "{{dist}}"
     tests/pypi/run-acceptance.sh "{{dist}}"
-    tests/cargo/run-acceptance.sh "{{dist}}"
-    tests/go/run-acceptance.sh
+    tests/cargo/run-acceptance.sh "{{dist}}" 
     echo "release verification OK: {{dist}}"
 
 # Local Linux end-to-end: partial build plus every Linux acceptance test.
@@ -98,8 +87,8 @@ release-check-linux:
     scripts/build-release-assets --skip-macos "$dist"
     CLIO_RELEASE_EXCLUDE_TARGETS=aarch64-apple-darwin just release-verify "$dist"
 
-# The release transaction: gates, full build, verification, tags vX.Y.Z and
-# go/vX.Y.Z, and the GitHub Release. Run from a clean main == origin/main.
+# The release transaction: gates, full build, verification, tag vX.Y.Z,
+# and the GitHub Release. Run from a clean main == origin/main.
 release-github:
     scripts/publish-github-release
 

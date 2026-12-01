@@ -1,15 +1,15 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
-use clio_core::{Event, EventTransport, Filter, LocalSink, QuerySpec, Row, Severity, Verdict};
+use clio_core::{Filter, QuerySpec, Row, Severity, WebhookEvent};
 use clio_fs::{
-    AggregateSpec, LogFsStore, MetricJob, MetricsQuery, Policy, aggregate_dir, maintain_dir,
-    now_epoch_ms, read_metrics, stats_dir, tail_dir,
+    AggregateSpec, MetricJob, MetricsQuery, Policy, aggregate_dir, maintain_dir, now_epoch_ms,
+    read_metrics, stats_dir, tail_dir,
 };
+use clio_server::check_config_file;
 use clio_sources::{
     AnySource, ChainMode, FieldMap, JournaldSource, LogFsSource, NdjsonFileSource, SourceChain,
     SourcesConfig,
 };
-use clio_transport::HttpEventTransport;
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::PathBuf;
@@ -35,11 +35,24 @@ enum ModeArg {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum ValidateKind {
-    Event,
-    Verdict,
+    /// An outbound signed webhook event (`spec/openapi.yaml`).
+    WebhookEvent,
     /// A legacy (0.1) row.
     LegacyRow,
     Sources,
+}
+
+#[derive(Subcommand)]
+enum ConfigCommand {
+    /// Validate a candidate `clio.toml` file before starting or replacing `clio serve`.
+    Check {
+        /// Path to the candidate TOML configuration file.
+        #[arg(long)]
+        file: PathBuf,
+        /// Emit structured JSON diagnostics.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -176,25 +189,10 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    Emit {
-        #[arg(long)]
-        dir: Option<PathBuf>,
-        #[arg(long)]
-        http_url: Option<String>,
-        #[arg(long)]
-        unix_socket: Option<PathBuf>,
-        #[arg(long)]
-        token_env: Option<String>,
-        #[arg(long)]
-        file: Option<PathBuf>,
-        #[arg(long)]
-        service: Option<String>,
-        #[arg(long, default_value = "info")]
-        level: String,
-        #[arg(long)]
-        code: Option<String>,
-        #[arg(long)]
-        msg: Option<String>,
+    /// Validate and inspect `clio.toml` configuration files.
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommand,
     },
     /// Own a stream directory and append records read from files or stdin
     /// (best effort; prints a JSON summary on stderr).
@@ -576,67 +574,33 @@ fn main() -> Result<()> {
                 );
             }
         }
-        Commands::Emit {
-            dir,
-            http_url,
-            unix_socket,
-            token_env,
-            file,
-            service,
-            level,
-            code,
-            msg,
-        } => {
-            if let Some(ref d) = dir
-                && let Some(m) = msg
-            {
-                let mut store = LogFsStore::open(d, None)?;
-                store.write_legacy_row(&Row {
-                    ts_ms: now_ms,
-                    id: None,
-                    level: Severity::parse(&level)
-                        .with_context(|| format!("unknown severity `{level}`"))?,
-                    service: service.unwrap_or_else(|| "clio".to_owned()),
-                    code,
-                    trace_id: None,
-                    msg: m,
-                    fields: BTreeMap::new(),
-                })?;
-                store.flush()?;
-                return Ok(());
+        Commands::Config { command } => match command {
+            ConfigCommand::Check { file, json } => {
+                let report = check_config_file(&file);
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else if report.ok && report.diagnostics.is_empty() {
+                    println!("config OK: {}", report.path);
+                } else {
+                    for diag in &report.diagnostics {
+                        let level = match diag.severity {
+                            clio_server::CheckSeverity::Error => "error",
+                            clio_server::CheckSeverity::Warning => "warning",
+                        };
+                        eprintln!("[{level}] {} ({}): {}", diag.field, diag.code, diag.message);
+                        if let Some(hint) = &diag.hint {
+                            eprintln!("  hint: {hint}");
+                        }
+                    }
+                    if report.ok {
+                        println!("config OK (with warnings): {}", report.path);
+                    }
+                }
+                if !report.ok {
+                    std::process::exit(1);
+                }
             }
-            let event: Event =
-                serde_json::from_str(&read_input(file.as_ref())?).context("parse event JSON")?;
-            event.validate()?;
-            if let Some(d) = dir {
-                let mut store = LogFsStore::open(&d, None)?;
-                let mut fields = BTreeMap::new();
-                fields.insert("event_id".into(), serde_json::json!(event.id));
-                store.write_legacy_row(&Row {
-                    ts_ms: now_ms,
-                    id: Some(event.id.clone()),
-                    level: event.severity,
-                    service: event.source.clone(),
-                    code: event.episode_key.clone(),
-                    trace_id: None,
-                    msg: format!("{}: {}", event.title, event.body),
-                    fields,
-                })?;
-                store.flush()?;
-            }
-            if let Some(url) = http_url {
-                let token = token_env
-                    .map(|v| std::env::var(&v).with_context(|| format!("missing env `{v}`")))
-                    .transpose()?;
-                HttpEventTransport::new(url, token).send_event(&event)?;
-            }
-            #[cfg(unix)]
-            if let Some(sock) = unix_socket {
-                clio_transport::UnixSocketEventTransport::new(sock).send_event(&event)?;
-            }
-            #[cfg(not(unix))]
-            let _ = unix_socket;
-        }
+        },
         Commands::Metrics {
             dir,
             emitter,
@@ -705,8 +669,9 @@ fn main() -> Result<()> {
             };
             let raw = read_input(p.as_ref())?;
             match kind {
-                ValidateKind::Event => serde_json::from_str::<Event>(&raw)?.validate()?,
-                ValidateKind::Verdict => serde_json::from_str::<Verdict>(&raw)?.validate()?,
+                ValidateKind::WebhookEvent => {
+                    serde_json::from_str::<WebhookEvent>(&raw)?.validate()?;
+                }
                 ValidateKind::LegacyRow => serde_json::from_str::<Row>(&raw)?.validate()?,
                 ValidateKind::Sources => {
                     let _ = serde_json::from_str::<SourcesConfig>(&raw)?.build_chain()?;
