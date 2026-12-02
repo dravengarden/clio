@@ -3,6 +3,7 @@
 import hashlib
 import hmac
 import json
+import math
 import pathlib
 import re
 import sys
@@ -309,6 +310,12 @@ def parse_inline_scalar(raw: str) -> Any:
         return int(raw[2:], 16)
     if re.fullmatch(r"[+-]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][+-]?[0-9]+)?", raw):
         return float(raw)
+    # YAML 1.2 Core Schema special floats (R15#44): resolve as float so non-finite scalars
+    # cannot slip through as string parameter names or JSON-only numbers.
+    if re.fullmatch(r"[+-]?(?:\.inf|\.Inf|\.INF)", raw):
+        return float("-" + "inf") if raw.startswith("-") else float("inf")
+    if re.fullmatch(r"(?:\.nan|\.NaN|\.NAN)", raw):
+        return float("nan")
     return raw
 
 
@@ -634,24 +641,60 @@ def validate_spec_contract(spec: str, vec_bytes: bytes) -> None:
     assert isinstance(webhook_desc, str) and "X-Clio-Delivery-Id == event_id" in webhook_desc, (
         "delivery-id invariant missing from parsed webhooks.clioAlert.post.description"
     )
-    webhook_params = get_nested(doc, ["webhooks", "clioAlert", "post", "parameters"])
-    assert isinstance(webhook_params, list), "webhooks.clioAlert.post.parameters must be a list"
-    header_params: dict[str, dict[str, Any]] = {}
-    seen_lower: set[str] = set()
-    for param in webhook_params:
-        assert isinstance(param, dict), f"invalid webhook parameter entry: {param!r}"
-        pname = param.get("name")
-        assert isinstance(pname, str) and pname, f"invalid webhook parameter name: {param!r}"
-        low = pname.lower()
-        assert low not in seen_lower, f"duplicate webhook header parameter {pname!r}"
-        seen_lower.add(low)
-        header_params[pname] = param
+    # Merge Path Item (`webhooks.clioAlert.parameters`) and Operation (`post.parameters`) per
+    # OpenAPI 3.1.0 Section 4.7.9, resolving `$ref` parameters and applying operation overrides
+    # by `(in, name)` (case-insensitive for headers) before validating required parameters (R15#43).
+    path_item = get_nested(doc, ["webhooks", "clioAlert"])
+    assert isinstance(path_item, dict), "webhooks.clioAlert must be a mapping"
+    raw_path_params = path_item.get("parameters", [])
+    assert isinstance(raw_path_params, list), "webhooks.clioAlert.parameters must be a list"
+    raw_op_params = get_nested(doc, ["webhooks", "clioAlert", "post", "parameters"])
+    assert isinstance(raw_op_params, list), "webhooks.clioAlert.post.parameters must be a list"
+
+    def _resolve_param(entry: Any) -> dict[str, Any]:
+        assert isinstance(entry, dict), f"invalid webhook parameter entry: {entry!r}"
+        if "$ref" in entry:
+            ref = entry["$ref"]
+            assert isinstance(ref, str) and ref.startswith("#/"), f"unsupported parameter $ref: {ref!r}"
+            target: Any = doc
+            for seg in ref[2:].split("/"):
+                seg = seg.replace("~1", "/").replace("~0", "~")
+                assert isinstance(target, dict) and seg in target, f"unresolvable parameter $ref: {ref!r}"
+                target = target[seg]
+            assert isinstance(target, dict), f"parameter $ref target is not an object: {ref!r}"
+            return target
+        return entry
+
+    def _param_key(p: dict[str, Any]) -> tuple[str, str]:
+        pname = p.get("name")
+        pin = p.get("in")
+        assert isinstance(pname, str) and pname, f"invalid webhook parameter name: {p!r}"
+        assert isinstance(pin, str) and pin in ("header", "query", "path", "cookie"), (
+            f"invalid webhook parameter location: {p!r}"
+        )
+        return (pin, pname.lower() if pin == "header" else pname)
+
+    merged_params: dict[tuple[str, str], dict[str, Any]] = {}
+    for scope_name, raw_list in (("path_item", raw_path_params), ("operation", raw_op_params)):
+        seen_in_scope: set[tuple[str, str]] = set()
+        for entry in raw_list:
+            param = _resolve_param(entry)
+            key = _param_key(param)
+            assert key not in seen_in_scope, f"duplicate webhook {scope_name} parameter {key!r}"
+            seen_in_scope.add(key)
+            merged_params[key] = param
+
+    webhook_params = list(merged_params.values())
+    header_params: dict[str, dict[str, Any]] = {
+        p["name"]: p for p in webhook_params if p.get("in") == "header"
+    }
     expected_header_schemas = {
         "X-Clio-Delivery-Id": {"type": "string", "minLength": 8, "maxLength": 128},
         "X-Clio-Timestamp": {"type": "string", "pattern": "^[0-9]{10,13}$"},
         "X-Clio-Signature": {"type": "string", "pattern": "^sha256=[0-9a-f]{64}$"},
     }
-    # Reject any unexpected required webhook parameter (in any location) not sent by Clio (R14#53).
+    # Reject any unexpected required webhook parameter (in any location, including inherited
+    # Path Item parameters) not sent by Clio (R14#53, R15#43).
     required_params = {
         (p.get("name"), p.get("in"))
         for p in webhook_params

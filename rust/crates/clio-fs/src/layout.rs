@@ -136,8 +136,11 @@ impl Listing {
     }
 }
 
-fn read_meta(path: &Path) -> Option<SegmentMeta> {
-    let bytes = crate::fs_security::read_regular_file(path).ok()?;
+/// Maximum sidecar index file size loaded into memory (R15#23).
+const MAX_INDEX_FILE_BYTES: usize = 4 * 1024 * 1024;
+
+pub(crate) fn read_meta(path: &Path) -> Option<SegmentMeta> {
+    let bytes = crate::fs_security::read_regular_file_bounded(path, MAX_INDEX_FILE_BYTES).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 
@@ -312,10 +315,11 @@ pub(crate) fn read_committed_len(
     private_only: bool,
 ) -> io::Result<Option<u64>> {
     let len_path = committed_len_path(active_path);
+    // Bound `.len` read to the exact 82-byte dual-slot format before allocating (R15#23).
     let raw = if private_only {
-        fs_security::read_private_file(&len_path)
+        fs_security::read_private_file_bounded(&len_path, LEN_FILE_BYTES)
     } else {
-        fs_security::read_regular_file(&len_path)
+        fs_security::read_regular_file_bounded(&len_path, LEN_FILE_BYTES)
     };
     match raw {
         Ok(b) => {
@@ -375,6 +379,16 @@ pub(crate) fn read_committed_len(
                         "invalid integer in .len sidecar",
                     )
                 })?;
+                // A legacy checksummed slot truncated to its first byte is commonly `0`.
+                // Never accept bare legacy `"0"` when the active payload is nonempty (R15#4).
+                if n == 0
+                    && fs::symlink_metadata(active_path).is_ok_and(|m| m.is_file() && m.len() > 0)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "ambiguous bare zero legacy .len sidecar for nonempty active file",
+                    ));
+                }
                 return Ok(Some(n));
             }
             Err(io::Error::new(

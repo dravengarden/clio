@@ -12,7 +12,10 @@ mod webhook;
 
 pub use attr::{Attr, AttrMap, AttrValue, LogEvent, MAX_ATTR_DEPTH, Resource};
 pub use filter::{Filter, FilterError, IndexHints};
-pub use metrics::{Buckets, DataPoint, ExpHistogram, Number, PointValue};
+pub use metrics::{
+    Buckets, DataPoint, ExpHistogram, ExplicitHistogram, MAX_EXPLICIT_HISTOGRAM_BOUNDS, Number,
+    PointValue,
+};
 pub use record::{
     DecodedLine, Definition, LegacyRowView, Line, LineDecoder, LogRecord, MAX_FILE_DEFS, classify,
     severity_from_number, severity_number,

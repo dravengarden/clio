@@ -135,36 +135,50 @@ fn decode_logs_json_inner(
             out.rejected += 1;
             continue;
         };
-        let Ok(resource) = rl.get("resource").map(decode_resource).transpose() else {
-            out.rejected += count_records(rl);
-            continue;
-        };
-        let resource_schema_url = string_field(rl, "schemaUrl", "schema_url");
-        let resource_bytes =
-            resource.as_ref().map_or(0, signals::estimate_map_bytes) + resource_schema_url.len();
-        let scope_logs = match field(rl, "scopeLogs", "scope_logs") {
+        let scope_logs = match strict_field(rl, "scopeLogs", "scope_logs")? {
             None | Some(Value::Null) => continue,
             Some(Value::Array(arr)) => arr,
             Some(_) => return Err(DecodeError::Malformed),
         };
+        let resource = match rl.get("resource") {
+            None | Some(Value::Null) => None,
+            Some(r) => {
+                if let Ok(map) = decode_resource(r) {
+                    Some(map)
+                } else {
+                    out.rejected += count_records_strict(scope_logs)?;
+                    continue;
+                }
+            }
+        };
+        let resource_schema_url = strict_string_field(rl, "schemaUrl", "schema_url")?;
+        let resource_bytes =
+            resource.as_ref().map_or(0, signals::estimate_map_bytes) + resource_schema_url.len();
         for sl in scope_logs {
             let Value::Object(sl) = sl else {
                 out.rejected += 1;
                 continue;
             };
-            let Ok(scope) = sl.get("scope").map(decode_scope).transpose() else {
-                out.rejected += count_scope_records(sl);
-                continue;
-            };
-            let scope_schema_url = string_field(sl, "schemaUrl", "schema_url");
-            let scope_cost =
-                scope.as_ref().map_or(0, signals::estimate_map_bytes) + scope_schema_url.len();
-            let def_cost = resource_bytes.saturating_add(scope_cost);
-            let records_arr = match field(sl, "logRecords", "log_records") {
+            let records_arr = match strict_field(sl, "logRecords", "log_records")? {
                 None | Some(Value::Null) => continue,
                 Some(Value::Array(arr)) => arr,
                 Some(_) => return Err(DecodeError::Malformed),
             };
+            let scope = match sl.get("scope") {
+                None | Some(Value::Null) => None,
+                Some(s) => {
+                    if let Ok(map) = decode_scope(s) {
+                        Some(map)
+                    } else {
+                        out.rejected += records_arr.len() as u64;
+                        continue;
+                    }
+                }
+            };
+            let scope_schema_url = strict_string_field(sl, "schemaUrl", "schema_url")?;
+            let scope_cost =
+                scope.as_ref().map_or(0, signals::estimate_map_bytes) + scope_schema_url.len();
+            let def_cost = resource_bytes.saturating_add(scope_cost);
             if records_arr.is_empty() {
                 continue;
             }
@@ -209,32 +223,47 @@ fn is_empty(v: &Value) -> bool {
     matches!(v, Value::Null) || v.as_array().is_some_and(Vec::is_empty)
 }
 
+fn strict_field<'a>(
+    obj: &'a Map<String, Value>,
+    camel: &str,
+    snake: &str,
+) -> Result<Option<&'a Value>, DecodeError> {
+    if camel != snake && obj.contains_key(camel) && obj.contains_key(snake) {
+        return Err(DecodeError::Malformed);
+    }
+    Ok(obj.get(camel).or_else(|| obj.get(snake)))
+}
+
+fn strict_string_field(
+    obj: &Map<String, Value>,
+    camel: &str,
+    snake: &str,
+) -> Result<String, DecodeError> {
+    match strict_field(obj, camel, snake)? {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::String(s)) => Ok(s.clone()),
+        Some(_) => Err(DecodeError::Malformed),
+    }
+}
+
+fn count_records_strict(scope_logs: &[Value]) -> Result<u64, DecodeError> {
+    let mut total = 0_u64;
+    for sl in scope_logs {
+        let Value::Object(sl) = sl else {
+            total += 1;
+            continue;
+        };
+        match strict_field(sl, "logRecords", "log_records")? {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(arr)) => total += arr.len() as u64,
+            Some(_) => return Err(DecodeError::Malformed),
+        }
+    }
+    Ok(total)
+}
+
 fn field<'a>(obj: &'a Map<String, Value>, camel: &str, snake: &str) -> Option<&'a Value> {
     obj.get(camel).or_else(|| obj.get(snake))
-}
-
-fn string_field(obj: &Map<String, Value>, camel: &str, snake: &str) -> String {
-    field(obj, camel, snake)
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned()
-}
-
-fn count_scope_records(sl: &Map<String, Value>) -> u64 {
-    field(sl, "logRecords", "log_records")
-        .and_then(Value::as_array)
-        .map_or(0, |a| a.len() as u64)
-}
-
-fn count_records(rl: &Map<String, Value>) -> u64 {
-    field(rl, "scopeLogs", "scope_logs")
-        .and_then(Value::as_array)
-        .map_or(0, |a| {
-            a.iter()
-                .filter_map(Value::as_object)
-                .map(count_scope_records)
-                .sum()
-        })
 }
 
 /// Bad input marker; the caller decides what is rejected.

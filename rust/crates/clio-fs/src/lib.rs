@@ -173,7 +173,7 @@ pub struct SegmentMeta {
 /// Compute `(file_len, 32-hex-char tag)` binding a segment sidecar to its exact compressed
 /// payload (full payload for files <= 8 KiB, or length + first 4 KiB + last 4 KiB in O(1)) (R14#10).
 pub(crate) fn compute_payload_tag(path: &Path) -> io::Result<(u64, String)> {
-    use std::io::{Read as _, Seek as _, SeekFrom};
+    use std::io::Read as _;
     let mut f = fs_security::open_regular_file_read(path)?;
     let len = f.metadata()?.len();
     let mut h1: u64 = 0xcbf2_9ce4_8422_2325 ^ 0x7061_796c_6f61_6431;
@@ -186,42 +186,24 @@ pub(crate) fn compute_payload_tag(path: &Path) -> io::Result<(u64, String)> {
             *h2 = h2.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         }
     };
+    // Stream-hash the entire compressed segment payload so interior corruption is always
+    // detected before trusting index metadata for pruning or destructive retention (R15#9).
     mix(&mut h1, &mut h2, &len.to_le_bytes());
-    let mut buf = [0_u8; 4096];
-    if len <= 8192 {
-        loop {
-            let n = f.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            mix(&mut h1, &mut h2, &buf[..n]);
+    let mut buf = [0_u8; 8192];
+    let mut total_read = 0_u64;
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
         }
-    } else {
-        let mut head_rem = 4096_usize;
-        while head_rem > 0 {
-            let n = f.read(&mut buf[..head_rem])?;
-            if n == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "segment truncated while reading head tag",
-                ));
-            }
-            mix(&mut h1, &mut h2, &buf[..n]);
-            head_rem -= n;
-        }
-        f.seek(SeekFrom::Start(len - 4096))?;
-        let mut tail_rem = 4096_usize;
-        while tail_rem > 0 {
-            let n = f.read(&mut buf[..tail_rem])?;
-            if n == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "segment truncated while reading tail tag",
-                ));
-            }
-            mix(&mut h1, &mut h2, &buf[..n]);
-            tail_rem -= n;
-        }
+        total_read = total_read.saturating_add(n as u64);
+        mix(&mut h1, &mut h2, &buf[..n]);
+    }
+    if total_read != len {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "segment size changed while computing payload tag",
+        ));
     }
     Ok((len, format!("{h1:016x}{h2:016x}")))
 }
@@ -861,15 +843,33 @@ pub fn stats_dir(dir: impl AsRef<Path>) -> Result<StoreStats, FsError> {
     let mut total_comp = 0_u64;
     let mut level_counts_in_cold = BTreeMap::new();
     let mut services = BTreeSet::new();
-    for (_, meta) in &listing.segments {
-        total_records_in_cold += meta.record_count;
-        total_raw_bytes_in_cold += meta.raw_bytes;
-        total_comp += meta.compressed_bytes;
-        for (k, &v) in &meta.level_counts {
-            *level_counts_in_cold.entry(k.clone()).or_insert(0) += v;
-        }
-        for s in &meta.services {
-            services.insert(s.clone());
+    let mut health = health;
+    for (path, meta) in &listing.segments {
+        let actual_comp = std::fs::symlink_metadata(path)
+            .ok()
+            .filter(std::fs::Metadata::is_file)
+            .map_or(0, |m| m.len());
+        total_comp += actual_comp;
+        if meta.is_trusted_for(path) {
+            total_records_in_cold += meta.record_count;
+            total_raw_bytes_in_cold += meta.raw_bytes;
+            for (k, &v) in &meta.level_counts {
+                *level_counts_in_cold.entry(k.clone()).or_insert(0) += v;
+            }
+            for s in &meta.services {
+                services.insert(s.clone());
+            }
+        } else if let Some(scanned) = scan_untrusted_segment_stats(path) {
+            total_records_in_cold += scanned.record_count;
+            total_raw_bytes_in_cold += scanned.raw_bytes;
+            for (k, v) in scanned.level_counts {
+                *level_counts_in_cold.entry(k).or_insert(0) += v;
+            }
+            for s in scanned.services {
+                services.insert(s);
+            }
+        } else {
+            health.store_errors = health.store_errors.saturating_add(1);
         }
     }
     let compression_ratio = if total_comp > 0 {
@@ -930,6 +930,11 @@ impl QueryReport {
     pub fn incomplete(&self) -> bool {
         self.unreadable > 0 || self.retention_gap
     }
+}
+
+/// Newest effective time (ms) ever removed by retention, distinguishing absence from corruption (R15#13).
+pub fn pruned_watermark_checked(dir: impl AsRef<Path>) -> Result<Option<u64>, FsError> {
+    store::read_pruned_checked(dir.as_ref())
 }
 
 /// Newest effective time (ms) ever removed by retention, if any.
@@ -1106,8 +1111,15 @@ pub fn query_dir_report(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<Query
         );
     }
     let records = newest.into_iter().map(|(_, r, _)| r).collect();
-    let retention_gap =
-        pruned_watermark(dir).is_some_and(|pruned| spec.from_ms.is_none_or(|from| from <= pruned));
+    let retention_gap = match pruned_watermark_checked(dir) {
+        Ok(Some(pruned)) => spec.from_ms.is_none_or(|from| from <= pruned),
+        Ok(None) => false,
+        Err(_) => {
+            // Corrupt/unreadable `pruned.json` must never report complete coverage (R15#13).
+            unreadable += 1;
+            false
+        }
+    };
     Ok(QueryReport {
         records,
         truncated,
@@ -1470,23 +1482,119 @@ fn scan_active_ts_bounds(path: &Path) -> io::Result<(Option<u64>, Option<u64>)> 
     Ok((oldest, newest))
 }
 
+struct ScannedSegmentStats {
+    record_count: u64,
+    raw_bytes: u64,
+    min_ts_ms: Option<u64>,
+    max_ts_ms: Option<u64>,
+    level_counts: BTreeMap<String, u64>,
+    services: BTreeSet<String>,
+}
+
+/// Bounded streaming fallback stat scan for untrusted or legacy segments (R15#42).
+fn scan_untrusted_segment_stats(path: &Path) -> Option<ScannedSegmentStats> {
+    const MAX_STAT_BYTES: usize = 32 * 1024 * 1024;
+    const MAX_STAT_LINE: usize = 2 * 1024 * 1024;
+    let f = fs_security::open_regular_file_read(path).ok()?;
+    let dec = zstd::stream::read::Decoder::new(f).ok()?;
+    let mut reader = BufReader::new(dec);
+    let mut decoder = LineDecoder::default();
+    let mut buf = Vec::with_capacity(4096);
+    let mut scanned = 0_usize;
+    let mut out = ScannedSegmentStats {
+        record_count: 0,
+        raw_bytes: 0,
+        min_ts_ms: None,
+        max_ts_ms: None,
+        level_counts: BTreeMap::new(),
+        services: BTreeSet::new(),
+    };
+    loop {
+        buf.clear();
+        let rem = MAX_STAT_BYTES.saturating_sub(scanned);
+        let cap = (MAX_STAT_LINE + 1).min(rem + 1) as u64;
+        let n = std::io::Read::take(&mut reader, cap)
+            .read_until(b'\n', &mut buf)
+            .ok()?;
+        if n == 0 {
+            break;
+        }
+        scanned = scanned.saturating_add(n);
+        if scanned > MAX_STAT_BYTES || (buf.len() > MAX_STAT_LINE && !buf.ends_with(b"\n")) {
+            return None;
+        }
+        out.raw_bytes = out.raw_bytes.saturating_add(n as u64);
+        let Ok(s) = std::str::from_utf8(&buf) else {
+            return None;
+        };
+        let line = s.trim_end_matches(['\r', '\n']);
+        if line.is_empty() {
+            continue;
+        }
+        match decoder.decode_classified(line) {
+            DecodedLine::Empty | DecodedLine::Definition => {}
+            DecodedLine::Row(rec) => {
+                out.record_count += 1;
+                out.min_ts_ms = Some(out.min_ts_ms.map_or(rec.ts_ms, |m| m.min(rec.ts_ms)));
+                out.max_ts_ms = Some(out.max_ts_ms.map_or(rec.ts_ms, |m| m.max(rec.ts_ms)));
+                *out.level_counts
+                    .entry(rec.level.as_str().to_owned())
+                    .or_insert(0) += 1;
+                if !rec.service.is_empty() {
+                    out.services.insert(rec.service);
+                }
+            }
+            DecodedLine::UnresolvedRow(_) | DecodedLine::Corrupt => return None,
+        }
+    }
+    Some(out)
+}
+
 pub(crate) fn dir_health(dir: &Path) -> Result<SinkHealth, FsError> {
     let listing = layout::list(dir)?;
+    let mut store_errors = listing.unreadable as u64;
     let hot_bytes: u64 = listing
         .actives
         .iter()
-        .filter_map(|p| p.metadata().ok())
+        .filter_map(|p| {
+            std::fs::symlink_metadata(p)
+                .ok()
+                .filter(std::fs::Metadata::is_file)
+        })
         .map(|m| m.len())
         .sum();
     let cold_bytes: u64 = listing
         .segments
         .iter()
-        .map(|(_, m)| m.compressed_bytes)
+        .filter_map(|(p, _)| {
+            std::fs::symlink_metadata(p)
+                .ok()
+                .filter(std::fs::Metadata::is_file)
+        })
+        .map(|m| m.len())
         .sum();
-    let mut oldest = listing.segments.first().map(|(_, m)| m.min_ts_ms);
-    let mut newest = listing.segments.iter().map(|(_, m)| m.max_ts_ms).max();
+    let mut oldest: Option<u64> = None;
+    let mut newest: Option<u64> = None;
+    for (path, meta) in &listing.segments {
+        if meta.is_trusted_for(path) {
+            if meta.record_count > 0 {
+                oldest = Some(oldest.map_or(meta.min_ts_ms, |o| o.min(meta.min_ts_ms)));
+                newest = Some(newest.map_or(meta.max_ts_ms, |n| n.max(meta.max_ts_ms)));
+            }
+        } else if let Some(scanned) = scan_untrusted_segment_stats(path) {
+            if let Some(lo) = scanned.min_ts_ms {
+                oldest = Some(oldest.map_or(lo, |o| o.min(lo)));
+            }
+            if let Some(hi) = scanned.max_ts_ms {
+                newest = Some(newest.map_or(hi, |n| n.max(hi)));
+            }
+        } else {
+            store_errors = store_errors.saturating_add(1);
+        }
+    }
     for path in &listing.actives {
         let Ok((a_min, a_max)) = scan_active_ts_bounds(path) else {
+            store_errors = store_errors.saturating_add(1);
             continue;
         };
         if let Some(lo) = a_min {
@@ -1503,7 +1611,7 @@ pub(crate) fn dir_health(dir: &Path) -> Result<SinkHealth, FsError> {
     Ok(SinkHealth {
         written_records: 0,
         dropped_records: 0,
-        store_errors: 0,
+        store_errors,
         hot_bytes,
         cold_bytes,
         segment_count: listing.segments.len() + listing.actives.len(),
@@ -1536,6 +1644,9 @@ pub struct SpanProbeResult {
 /// Existence-only, single-pass probe for whether any of `candidates` (`span_id`, lowercased 16-hex)
 /// exist for `trace_id` (lowercased 32-hex) in `dir`, without buffering full row JSON or tripping
 /// output-byte caps (R14#39). Decrements `max_lines_budget` as lines are inspected.
+const MAX_PROBE_LINE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_PROBE_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+
 pub fn probe_matching_span_ids(
     dir: impl AsRef<Path>,
     trace_id: &str,
@@ -1574,12 +1685,14 @@ pub fn probe_matching_span_ids(
     let prefilter = LinePrefilter::from_query(&probe_spec);
 
     let mut remaining: BTreeSet<String> = candidates.clone();
-    let mut line_buf = String::with_capacity(4096);
+    let mut line_bytes = Vec::with_capacity(4096);
+    let mut scanned_bytes = 0_usize;
+    let mut scanned_paths: BTreeSet<std::path::PathBuf> = BTreeSet::new();
     for file in newest_first_files(&listing) {
         if remaining.is_empty() {
             break;
         }
-        if *max_lines_budget == 0 {
+        if *max_lines_budget == 0 || scanned_bytes >= MAX_PROBE_TOTAL_BYTES {
             res.incomplete = true;
             break;
         }
@@ -1593,9 +1706,10 @@ pub fn probe_matching_span_ids(
         {
             continue;
         }
-        let use_prefilter = file.compressed && trusted && prefilter.is_active();
+        let mut use_prefilter = file.compressed && trusted && prefilter.is_active();
         let mut decoder = LineDecoder::default();
         let mut reader: Box<dyn BufRead> = if file.compressed {
+            scanned_paths.insert(file.path.clone());
             let Ok(f) = fs_security::open_regular_file_read(&file.path) else {
                 res.incomplete = true;
                 continue;
@@ -1608,7 +1722,34 @@ pub fn probe_matching_span_ids(
         } else {
             match layout::open_active_bounded(&file.path) {
                 Ok((bounded, _)) => Box::new(BufReader::new(bounded)),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    // Concurrent rotation/compression may have replaced `active-<n>` with
+                    // `seg-<n>.jsonl.zst`: reopen the replacement segment if not yet scanned,
+                    // otherwise mark the probe incomplete so a missed generation is never silent (R15#33).
+                    let replacement = file
+                        .path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .and_then(layout::parse_store_name)
+                        .and_then(|sn| match sn {
+                            layout::StoreName::Active(gen_n) => {
+                                Some(file.path.with_file_name(layout::seg_name(gen_n)))
+                            }
+                            _ => None,
+                        });
+                    if let Some(seg_path) = replacement
+                        && !scanned_paths.contains(&seg_path)
+                        && let Ok(f) = fs_security::open_regular_file_read(&seg_path)
+                        && let Ok(zst) = zstd::stream::read::Decoder::new(f)
+                    {
+                        scanned_paths.insert(seg_path);
+                        use_prefilter = false;
+                        Box::new(BufReader::new(zst))
+                    } else {
+                        res.incomplete = true;
+                        continue;
+                    }
+                }
                 Err(_) => {
                     res.incomplete = true;
                     continue;
@@ -1616,21 +1757,33 @@ pub fn probe_matching_span_ids(
             }
         };
         loop {
-            if *max_lines_budget == 0 {
+            if *max_lines_budget == 0 || scanned_bytes >= MAX_PROBE_TOTAL_BYTES {
                 res.incomplete = true;
                 break;
             }
-            line_buf.clear();
-            match reader.read_line(&mut line_buf) {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(_) => {
-                    res.incomplete = true;
-                    break;
-                }
+            line_bytes.clear();
+            let rem_total = MAX_PROBE_TOTAL_BYTES.saturating_sub(scanned_bytes);
+            let cap = (MAX_PROBE_LINE_BYTES + 1).min(rem_total + 1) as u64;
+            let Ok(n) = std::io::Read::take(&mut reader, cap).read_until(b'\n', &mut line_bytes)
+            else {
+                res.incomplete = true;
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            scanned_bytes = scanned_bytes.saturating_add(n);
+            if scanned_bytes > MAX_PROBE_TOTAL_BYTES
+                || (line_bytes.len() > MAX_PROBE_LINE_BYTES && !line_bytes.ends_with(b"\n"))
+            {
+                res.incomplete = true;
+                break;
             }
             *max_lines_budget = max_lines_budget.saturating_sub(1);
-            let line = line_buf.trim_end_matches(['\r', '\n']);
+            let Ok(line_str) = std::str::from_utf8(&line_bytes) else {
+                continue;
+            };
+            let line = line_str.trim_end_matches(['\r', '\n']);
             if line.is_empty() {
                 continue;
             }

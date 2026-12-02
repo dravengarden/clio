@@ -105,12 +105,35 @@ pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                let mut builder = fs::DirBuilder::new();
-                builder.recursive(true).mode(0o700);
-                if let Err(e) = builder.create(path)
-                    && e.kind() != io::ErrorKind::AlreadyExists
-                {
-                    return Err(e);
+                // Create missing components one by one under verified parents and sync each parent
+                // directory so newly created stream/emitter directories cannot vanish on power loss
+                // after their contents are synced (R15#7).
+                let mut missing = Vec::new();
+                let mut cur = path;
+                while fs::symlink_metadata(cur).is_err() {
+                    missing.push(cur.to_path_buf());
+                    let Some(parent) = cur.parent() else {
+                        break;
+                    };
+                    if parent.as_os_str().is_empty() {
+                        break;
+                    }
+                    cur = parent;
+                }
+                for dir_part in missing.into_iter().rev() {
+                    let mut builder = fs::DirBuilder::new();
+                    builder.mode(0o700);
+                    match builder.create(&dir_part) {
+                        Ok(()) => {
+                            if let Some(parent) = dir_part.parent()
+                                && !parent.as_os_str().is_empty()
+                            {
+                                sync_dir(parent)?;
+                            }
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                        Err(e) => return Err(e),
+                    }
                 }
             }
             Err(err) => return Err(err),
@@ -246,6 +269,38 @@ pub fn open_regular_file_read(path: &Path) -> io::Result<File> {
 }
 
 /// Read an existing regular file into memory using `open_regular_file_read` (#13).
+/// Read a regular non-symlink file with a hard upper byte bound before allocating (R15#23).
+pub fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let f = open_regular_file_read(path)?;
+    let mut out = Vec::new();
+    f.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut out)?;
+    if out.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file `{}` exceeds {} byte limit", path.display(), max_bytes),
+        ));
+    }
+    Ok(out)
+}
+
+/// Read an owner-private non-symlink file with a hard upper byte bound before allocating (R15#23).
+pub fn read_private_file_bounded(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let f = open_private_file_read(path)?;
+    let mut out = Vec::new();
+    f.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut out)?;
+    if out.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file `{}` exceeds {} byte limit", path.display(), max_bytes),
+        ));
+    }
+    Ok(out)
+}
+
 pub fn read_regular_file(path: &Path) -> io::Result<Vec<u8>> {
     use std::io::Read;
     let mut file = open_regular_file_read(path)?;

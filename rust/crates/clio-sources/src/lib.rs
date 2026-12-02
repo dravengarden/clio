@@ -268,20 +268,17 @@ impl JournaldSource {
         }
     }
 }
-impl LogSource for JournaldSource {
-    type Error = SourceError;
-    fn name(&self) -> &str {
-        &self.name
-    }
-    fn kind(&self) -> &'static str {
-        "journald"
-    }
-    fn query(&self, spec: &QuerySpec) -> Result<(Vec<Row>, bool), Self::Error> {
-        use std::io::BufRead as _;
+impl JournaldSource {
+    /// Query journald with a real wall-time deadline across stdout, stderr, and child exit,
+    /// distinguishing ordinary `--limit` truncation from input loss (timeout, byte cap, or
+    /// oversized skipped line) (R14#52, R15#34, R15#35).
+    pub fn query_ex(&self, spec: &QuerySpec) -> Result<(Vec<Row>, bool, bool), SourceError> {
+        use std::io::{BufRead as _, Read as _};
         const MAX_JOURNALD_STDOUT_BYTES: usize = 16 * 1024 * 1024;
         const MAX_JOURNALD_LINE_BYTES: usize = 512 * 1024;
         const MAX_JOURNALD_STDERR_BYTES: usize = 64 * 1024;
         const MAX_JOURNALD_WALL: std::time::Duration = std::time::Duration::from_secs(10);
+
         let mut cmd = Command::new("journalctl");
         cmd.args(["--no-pager", "-o", "json"]);
         if let Some(unit) = self.unit.as_deref().or(spec.service.as_deref()) {
@@ -299,14 +296,11 @@ impl LogSource for JournaldSource {
             || spec.code.is_some()
             || spec.contains.is_some()
             || !spec.field_equals.is_empty();
-        // When filtering client-side (e.g. trace_id correlation), scan a larger window before
-        // applying `limit` so matching records are not clipped by unrelated entries (#30).
         let scan_cap = if has_client_filter {
             limit.saturating_mul(20).max(10_000)
         } else {
             limit
         };
-
         cmd.args(["-n", &scan_cap.to_string()]);
         cmd.stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
@@ -317,16 +311,6 @@ impl LogSource for JournaldSource {
                 SourceError::Io(e)
             }
         })?;
-        let stderr_handle = child.stderr.take().map(|err_pipe| {
-            std::thread::spawn(move || {
-                use std::io::Read as _;
-                let mut buf = Vec::new();
-                let _ = err_pipe
-                    .take(MAX_JOURNALD_STDERR_BYTES as u64)
-                    .read_to_end(&mut buf);
-                String::from_utf8_lossy(&buf).trim().to_owned()
-            })
-        });
         let Some(stdout_pipe) = child.stdout.take() else {
             let _ = child.kill();
             let _ = child.wait();
@@ -334,152 +318,270 @@ impl LogSource for JournaldSource {
                 "journalctl stdout unavailable",
             )));
         };
+        let (err_tx, err_rx) = std::sync::mpsc::sync_channel::<String>(1);
+        if let Some(err_pipe) = child.stderr.take() {
+            let _ = std::thread::Builder::new()
+                .name("clio-journald-stderr".into())
+                .spawn(move || {
+                    let mut buf = Vec::new();
+                    let _ = err_pipe
+                        .take(MAX_JOURNALD_STDERR_BYTES as u64)
+                        .read_to_end(&mut buf);
+                    let _ = err_tx.try_send(String::from_utf8_lossy(&buf).trim().to_owned());
+                });
+        }
 
-        // Stream journalctl output with bounded line, total-byte, and wall-time budgets so a
-        // filtered query cannot buffer unbounded memory (R14#52).
+        // Stream stdout in a dedicated reader thread so the caller enforces a hard wall-time
+        // deadline even if `journalctl` stalls mid-line or never closes its pipe (R15#34).
+        let spec_cloned = spec.clone();
         let deadline = std::time::Instant::now() + MAX_JOURNALD_WALL;
-        let mut reader = std::io::BufReader::new(stdout_pipe);
-        let mut out = std::collections::VecDeque::with_capacity(limit.min(4096));
-        let mut raw_rows = 0_usize;
-        let mut total_bytes = 0_usize;
-        let mut truncated = false;
-        let mut stopped_early = false;
-        let mut line_buf = Vec::new();
-        loop {
-            if std::time::Instant::now() >= deadline {
-                truncated = true;
-                stopped_early = true;
-                break;
-            }
-            if raw_rows >= scan_cap || total_bytes >= MAX_JOURNALD_STDOUT_BYTES {
-                truncated = true;
-                stopped_early = true;
-                break;
-            }
-            line_buf.clear();
-            let remaining_total = MAX_JOURNALD_STDOUT_BYTES.saturating_sub(total_bytes);
-            let read_cap = (MAX_JOURNALD_LINE_BYTES + 1).min(remaining_total + 1) as u64;
-            let n = {
-                use std::io::{BufRead as _, Read as _};
-                (&mut reader)
-                    .take(read_cap)
-                    .read_until(b'\n', &mut line_buf)
-                    .map_err(SourceError::Io)?
-            };
-            if n == 0 {
-                break;
-            }
-            total_bytes = total_bytes.saturating_add(n);
-            if total_bytes > MAX_JOURNALD_STDOUT_BYTES {
-                truncated = true;
-                stopped_early = true;
-                break;
-            }
-            if line_buf.len() > MAX_JOURNALD_LINE_BYTES && !line_buf.ends_with(b"\n") {
-                // Oversized line exceeds per-line memory budget; skip remaining bytes of this
-                // line up to total budget and mark coverage partial.
-                truncated = true;
-                let mut discard = [0u8; 4096];
+        let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_reader = std::sync::Arc::clone(&stop_flag);
+        let (out_tx, out_rx) = std::sync::mpsc::sync_channel::<
+            Result<(Vec<Row>, bool, bool, bool), std::io::Error>,
+        >(1);
+        let reader_spawn = std::thread::Builder::new()
+            .name("clio-journald-stdout".into())
+            .spawn(move || {
+                let mut reader = std::io::BufReader::new(stdout_pipe);
+                let mut out = std::collections::VecDeque::with_capacity(limit.min(4096));
+                let mut raw_rows = 0_usize;
+                let mut total_bytes = 0_usize;
+                let mut truncated = false;
+                let mut input_lost = false;
+                let mut stopped_early = false;
+                let mut line_buf = Vec::new();
                 loop {
-                    if std::time::Instant::now() >= deadline
-                        || total_bytes >= MAX_JOURNALD_STDOUT_BYTES
+                    if stop_reader.load(std::sync::atomic::Ordering::Acquire)
+                        || std::time::Instant::now() >= deadline
                     {
+                        input_lost = true;
                         stopped_early = true;
                         break;
                     }
-                    let avail = reader.fill_buf().map_err(SourceError::Io)?;
-                    if avail.is_empty() {
+                    if raw_rows >= scan_cap {
+                        truncated = true;
+                        stopped_early = true;
                         break;
                     }
-                    if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
-                        let take_n = pos + 1;
-                        reader.consume(take_n);
-                        total_bytes = total_bytes.saturating_add(take_n);
+                    if total_bytes >= MAX_JOURNALD_STDOUT_BYTES {
+                        input_lost = true;
+                        stopped_early = true;
                         break;
                     }
-                    let take_n = avail.len().min(discard.len());
-                    discard[..take_n].copy_from_slice(&avail[..take_n]);
-                    reader.consume(take_n);
-                    total_bytes = total_bytes.saturating_add(take_n);
+                    line_buf.clear();
+                    let remaining_total = MAX_JOURNALD_STDOUT_BYTES.saturating_sub(total_bytes);
+                    let read_cap = (MAX_JOURNALD_LINE_BYTES + 1).min(remaining_total + 1) as u64;
+                    let n = match (&mut reader)
+                        .take(read_cap)
+                        .read_until(b'\n', &mut line_buf)
+                    {
+                        Ok(n) => n,
+                        Err(e) => {
+                            let _ = out_tx.try_send(Err(e));
+                            return;
+                        }
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    total_bytes = total_bytes.saturating_add(n);
+                    if total_bytes > MAX_JOURNALD_STDOUT_BYTES {
+                        input_lost = true;
+                        stopped_early = true;
+                        break;
+                    }
+                    if line_buf.len() > MAX_JOURNALD_LINE_BYTES && !line_buf.ends_with(b"\n") {
+                        input_lost = true;
+                        let mut discard = [0u8; 4096];
+                        loop {
+                            if stop_reader.load(std::sync::atomic::Ordering::Acquire)
+                                || std::time::Instant::now() >= deadline
+                                || total_bytes >= MAX_JOURNALD_STDOUT_BYTES
+                            {
+                                stopped_early = true;
+                                break;
+                            }
+                            let avail = match reader.fill_buf() {
+                                Ok(a) => a,
+                                Err(e) => {
+                                    let _ = out_tx.try_send(Err(e));
+                                    return;
+                                }
+                            };
+                            if avail.is_empty() {
+                                break;
+                            }
+                            if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+                                let take_n = pos + 1;
+                                reader.consume(take_n);
+                                total_bytes = total_bytes.saturating_add(take_n);
+                                break;
+                            }
+                            let take_n = avail.len().min(discard.len());
+                            discard[..take_n].copy_from_slice(&avail[..take_n]);
+                            reader.consume(take_n);
+                            total_bytes = total_bytes.saturating_add(take_n);
+                        }
+                        if stopped_early {
+                            break;
+                        }
+                        continue;
+                    }
+                    raw_rows += 1;
+                    let line = String::from_utf8_lossy(&line_buf);
+                    let line = line.trim_end_matches(['\r', '\n']);
+                    let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                        continue;
+                    };
+                    let prio = v
+                        .get("PRIORITY")
+                        .and_then(|x| x.as_str())
+                        .and_then(|s| s.parse::<u8>().ok())
+                        .unwrap_or(6);
+                    let level = match prio {
+                        0..=2 => Severity::Critical,
+                        3 => Severity::Error,
+                        4 => Severity::Warning,
+                        5..=6 => Severity::Info,
+                        _ => Severity::Debug,
+                    };
+                    let msg = journald_message(&v);
+                    let (trace_id, span_id) = journald_correlation_ids(&v, &msg);
+                    let mut fields = BTreeMap::new();
+                    if let Some(sid) = span_id {
+                        fields.insert("span_id".into(), serde_json::Value::String(sid));
+                    }
+                    let rec = Row {
+                        ts_ms: v
+                            .get("__REALTIME_TIMESTAMP")
+                            .and_then(|x| x.as_str())
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .map_or(0, |us| us / 1000),
+                        id: v
+                            .get("__CURSOR")
+                            .and_then(|x| x.as_str())
+                            .map(ToOwned::to_owned),
+                        level,
+                        service: v
+                            .get("_SYSTEMD_UNIT")
+                            .or_else(|| v.get("SYSLOG_IDENTIFIER"))
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("journald")
+                            .to_owned(),
+                        code: None,
+                        trace_id,
+                        msg,
+                        clio_service_id: None,
+                        fields,
+                    };
+                    if spec_cloned.matches(&rec) {
+                        if out.len() == limit {
+                            out.pop_front();
+                            truncated = true;
+                        }
+                        out.push_back(rec);
+                    }
                 }
-                if stopped_early {
-                    break;
-                }
-                continue;
-            }
-            raw_rows += 1;
-            let line = String::from_utf8_lossy(&line_buf);
-            let line = line.trim_end_matches(['\r', '\n']);
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-                continue;
-            };
-            let prio = v
-                .get("PRIORITY")
-                .and_then(|x| x.as_str())
-                .and_then(|s| s.parse::<u8>().ok())
-                .unwrap_or(6);
-            let level = match prio {
-                0..=2 => Severity::Critical,
-                3 => Severity::Error,
-                4 => Severity::Warning,
-                5..=6 => Severity::Info,
-                _ => Severity::Debug,
-            };
-            let msg = journald_message(&v);
-            let (trace_id, span_id) = journald_correlation_ids(&v, &msg);
-            let mut fields = BTreeMap::new();
-            if let Some(sid) = span_id {
-                fields.insert("span_id".into(), serde_json::Value::String(sid));
-            }
-            let rec = Row {
-                ts_ms: v
-                    .get("__REALTIME_TIMESTAMP")
-                    .and_then(|x| x.as_str())
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .map_or(0, |us| us / 1000),
-                id: v
-                    .get("__CURSOR")
-                    .and_then(|x| x.as_str())
-                    .map(ToOwned::to_owned),
-                level,
-                service: v
-                    .get("_SYSTEMD_UNIT")
-                    .or_else(|| v.get("SYSLOG_IDENTIFIER"))
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("journald")
-                    .to_owned(),
-                code: None,
-                trace_id,
-                msg,
-                clio_service_id: None,
-                fields,
-            };
-            if spec.matches(&rec) {
-                if out.len() == limit {
-                    out.pop_front();
+                if raw_rows >= scan_cap {
                     truncated = true;
                 }
-                out.push_back(rec);
-            }
+                let _ = out_tx.try_send(Ok((
+                    out.into_iter().collect(),
+                    truncated,
+                    input_lost,
+                    stopped_early,
+                )));
+            });
+        if let Err(e) = reader_spawn {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(SourceError::Io(e));
         }
-        drop(reader);
-        if stopped_early {
+
+        let wait_for = deadline.saturating_duration_since(std::time::Instant::now());
+        let reader_res = if let Ok(res) = out_rx.recv_timeout(wait_for) {
+            Some(res)
+        } else {
+            stop_flag.store(true, std::sync::atomic::Ordering::Release);
+            let _ = child.kill();
+            let _ = child.wait();
+            out_rx
+                .recv_timeout(std::time::Duration::from_millis(200))
+                .ok()
+        };
+
+        let (rows, truncated, mut input_lost, stopped_early) = match reader_res {
+            Some(Ok(tuple)) => tuple,
+            Some(Err(e)) => {
+                stop_flag.store(true, std::sync::atomic::Ordering::Release);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(SourceError::Io(e));
+            }
+            None => {
+                return Err(SourceError::Unavailable(
+                    "journalctl timed out before producing output".into(),
+                ));
+            }
+        };
+
+        if stopped_early || input_lost {
             let _ = child.kill();
         }
-        let status = child.wait().map_err(SourceError::Io)?;
-        let stderr_text = stderr_handle
-            .and_then(|h| h.join().ok())
+        // Bounded reap of child process so a stuck child can never block past the deadline (R15#34).
+        let exit_status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        input_lost = true;
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(SourceError::Io(e));
+                }
+            }
+        };
+        let stderr_text = err_rx
+            .recv_timeout(std::time::Duration::from_millis(200))
             .unwrap_or_default();
-        if !stopped_early && !status.success() {
+        if !stopped_early
+            && !input_lost
+            && let Some(status) = exit_status
+            && !status.success()
+        {
             return Err(SourceError::CommandFailed {
                 status: status.code().unwrap_or(-1),
                 stderr: stderr_text,
             });
         }
-        if raw_rows >= scan_cap {
-            truncated = true;
-        }
-        Ok((out.into_iter().collect(), truncated))
+        let local_only = spec.min_level.is_some()
+            || spec.code.is_some()
+            || !spec.field_equals.is_empty()
+            || spec.filter.is_some()
+            || spec.contains.is_some();
+        let incomplete = input_lost || (truncated && local_only);
+        Ok((rows, truncated || input_lost, incomplete))
+    }
+}
+
+impl LogSource for JournaldSource {
+    type Error = SourceError;
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn kind(&self) -> &'static str {
+        "journald"
+    }
+    fn query(&self, spec: &QuerySpec) -> Result<(Vec<Row>, bool), Self::Error> {
+        self.query_ex(spec).map(|(rows, trunc, _)| (rows, trunc))
     }
 }
 
@@ -601,13 +703,12 @@ impl AnySource {
             // run. A capped result is only missing matches when some predicate
             // was applied after the cap; otherwise the cap is plain `--limit`
             // truncation and the newest rows are all there.
-            Self::VictoriaLogs(_) | Self::Journald(_) => {
-                let pushed_contains = matches!(self, Self::VictoriaLogs(_));
+            Self::Journald(s) => s.query_ex(spec),
+            Self::VictoriaLogs(_) => {
                 let local_only = spec.min_level.is_some()
                     || spec.code.is_some()
                     || !spec.field_equals.is_empty()
-                    || spec.filter.is_some()
-                    || (spec.contains.is_some() && !pushed_contains);
+                    || spec.filter.is_some();
                 self.query(spec).map(|(r, t)| (r, t, t && local_only))
             }
             // A command's whole output is read, so its limit only truncates.

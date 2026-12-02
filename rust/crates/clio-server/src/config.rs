@@ -492,10 +492,24 @@ pub fn load_and_check_config_file(
     let cfg: ClioConfig = match toml::from_str(&raw) {
         Ok(parsed) => parsed,
         Err(err) => {
+            // Format only the error message and line/column location — NEVER `err.to_string()`,
+            // which embeds the offending raw TOML line and can leak endpoint credentials (R15#18).
+            let loc = err
+                .span()
+                .map(|span| {
+                    let prefix = raw.get(..span.start).unwrap_or("");
+                    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+                    let col = prefix
+                        .rsplit('\n')
+                        .next()
+                        .map_or(1, |l| l.chars().count() + 1);
+                    format!(" at line {line}, column {col}")
+                })
+                .unwrap_or_default();
             report.error(
                 "<toml>",
                 "invalid_toml",
-                err.to_string(),
+                format!("invalid TOML{loc}: {}", err.message()),
                 Some("check TOML syntax and ensure there are no unknown or misspelled keys"),
             );
             return Err(report);
@@ -1498,6 +1512,33 @@ logs = {{ allow_attributes = ["code"] }}
         assert!(
             !rendered.contains("qssecret88"),
             "leaked query token: {rendered}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn round15_toml_syntax_error_omits_endpoint_credentials() {
+        let dir = std::env::temp_dir().join(format!(
+            "clio-cfg-r15-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("bad.toml");
+        std::fs::write(
+            &cfg,
+            "machine = \"node-1\"\n[remote.otlp]\nendpoint = \"https://u:toml_pw_secret@otlp.example/v1/logs\" broken\n",
+        )
+        .unwrap();
+        let rep = check_config_file(&cfg);
+        assert!(!rep.ok);
+        let rendered = format!("{:?}", rep.diagnostics);
+        assert!(
+            !rendered.contains("toml_pw_secret"),
+            "TOML parse error leaked source credentials: {rendered}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

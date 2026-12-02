@@ -494,58 +494,207 @@ async fn serve_connection_bounded<I>(
     .await;
 }
 
+/// Walk and verify the entire directory hierarchy from `/` to `parent_dir` using descriptor-based
+/// `openat(O_DIRECTORY | O_NOFOLLOW)` so no ancestor symlink or world-writable directory can
+/// redirect pathname operations, returning a pinned descriptor for `parent_dir` (R15#19).
+#[cfg(unix)]
+fn pin_trusted_socket_parent(
+    parent_dir: &Path,
+    create_missing: bool,
+) -> Result<std::fs::File, String> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    use std::path::Component;
+
+    let abs = if parent_dir.is_absolute() {
+        parent_dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("resolve cwd for unix socket: {e}"))?
+            .join(parent_dir)
+    };
+    // SAFETY: `geteuid` has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    let root_c = CString::new("/").expect("static root");
+    // SAFETY: valid C string with standard flags.
+    let root_fd = unsafe {
+        libc::open(
+            root_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root_fd < 0 {
+        return Err(format!(
+            "open root dir for unix socket verification: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: `root_fd` is a valid owned file descriptor.
+    let mut cur = unsafe { std::fs::File::from_raw_fd(root_fd) };
+    let mut parts: Vec<&std::ffi::OsStr> = Vec::new();
+    for comp in abs.components() {
+        match comp {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(name) => parts.push(name),
+            Component::ParentDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "unix socket parent `{}` must not contain `..` components",
+                    parent_dir.display()
+                ));
+            }
+        }
+    }
+    for (idx, name) in parts.iter().enumerate() {
+        let is_leaf = idx + 1 == parts.len();
+        let cname = CString::new(name.as_bytes())
+            .map_err(|_| "unix socket path contains interior NUL byte".to_owned())?;
+        // SAFETY: `cur.as_raw_fd()` and `cname` are valid.
+        let mut next_fd = unsafe {
+            libc::openat(
+                cur.as_raw_fd(),
+                cname.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if next_fd < 0 && create_missing {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::NotFound {
+                // SAFETY: `cur` is a verified parent directory descriptor.
+                let mk = unsafe { libc::mkdirat(cur.as_raw_fd(), cname.as_ptr(), 0o700) };
+                if mk < 0 {
+                    let me = std::io::Error::last_os_error();
+                    if me.kind() != std::io::ErrorKind::AlreadyExists {
+                        return Err(format!(
+                            "create unix socket directory `{}`: {me}",
+                            parent_dir.display()
+                        ));
+                    }
+                }
+                next_fd = unsafe {
+                    libc::openat(
+                        cur.as_raw_fd(),
+                        cname.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+            }
+        }
+        if next_fd < 0 {
+            return Err(format!(
+                "verify unix socket directory component `{}` under `{}`: {}",
+                Path::new(name).display(),
+                parent_dir.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: `next_fd` is a newly opened owned directory fd.
+        let next = unsafe { std::fs::File::from_raw_fd(next_fd) };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(next.as_raw_fd(), &raw mut st) } != 0 {
+            return Err(format!(
+                "fstat unix socket ancestor `{}`: {}",
+                Path::new(name).display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        let mode = st.st_mode & 0o7777;
+        let is_dir = (st.st_mode & libc::S_IFMT) == libc::S_IFDIR;
+        if !is_dir {
+            return Err(format!(
+                "unix socket ancestor `{}` is not a directory",
+                Path::new(name).display()
+            ));
+        }
+        if is_leaf {
+            if st.st_uid != euid || (mode & 0o022) != 0 {
+                return Err(format!(
+                    "unix socket parent `{}` must be owned by uid {euid} and not group/world writable (mode {:04o})",
+                    parent_dir.display(),
+                    mode
+                ));
+            }
+        } else {
+            let safe_owner = st.st_uid == 0 || st.st_uid == euid;
+            let safe_mode = (mode & 0o022) == 0 || (st.st_uid == 0 && (mode & 0o1000) != 0);
+            if !safe_owner || !safe_mode {
+                return Err(format!(
+                    "unix socket ancestor `{}` is untrusted (uid {}, mode {:04o})",
+                    Path::new(name).display(),
+                    st.st_uid,
+                    mode
+                ));
+            }
+        }
+        cur = next;
+    }
+    Ok(cur)
+}
+
+#[cfg(unix)]
+fn fstatat_nofollow(
+    parent_fd: std::os::unix::io::RawFd,
+    name: &std::ffi::CStr,
+) -> std::io::Result<libc::stat> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: valid fd, C string, and stat buffer.
+    if unsafe {
+        libc::fstatat(
+            parent_fd,
+            name.as_ptr(),
+            &raw mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(st)
+}
+
 #[cfg(unix)]
 async fn bind_unix_socket_safely(
     sock: &Path,
 ) -> Result<(tokio::net::UnixListener, PathBuf, UnixSocketIdentity), String> {
-    use std::os::unix::fs::{
-        DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt,
-    };
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
 
     let parent_dir = match sock.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
-    {
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true).mode(0o700);
-        builder
-            .create(parent_dir)
-            .map_err(|e| format!("create unix socket parent `{}`: {e}", parent_dir.display()))?;
-        let pmeta = std::fs::symlink_metadata(parent_dir)
-            .map_err(|e| format!("stat unix socket parent `{}`: {e}", parent_dir.display()))?;
-        if !pmeta.file_type().is_dir() {
-            return Err(format!(
-                "unix socket parent `{}` must be a real directory, not a symlink",
-                parent_dir.display()
-            ));
-        }
-        // SAFETY: `geteuid` has no preconditions and returns the process effective UID.
-        let euid = unsafe { libc::geteuid() };
-        if pmeta.uid() != euid || (pmeta.mode() & 0o022) != 0 {
-            return Err(format!(
-                "unix socket parent `{}` must be owned by uid {euid} and not group/world writable (mode {:04o})",
-                parent_dir.display(),
-                pmeta.mode() & 0o7777
-            ));
-        }
-    }
-
-    // Serialize probe -> unlink -> bind across concurrent starts using an adjacent lock file (#16).
-    let mut lock_os = sock.as_os_str().to_owned();
+    let sock_name = sock
+        .file_name()
+        .ok_or_else(|| format!("unix socket `{}` has no filename", sock.display()))?;
+    let sock_c = CString::new(sock_name.as_bytes())
+        .map_err(|_| "unix socket filename contains NUL byte".to_owned())?;
+    let mut lock_os = sock_name.to_os_string();
     lock_os.push(".lock");
-    let lock_path = PathBuf::from(lock_os);
-    let mut lock_opts = std::fs::OpenOptions::new();
-    lock_opts
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW);
-    let lock_file = lock_opts
-        .open(&lock_path)
-        .map_err(|e| format!("open unix socket lock `{}`: {e}", lock_path.display()))?;
+    let lock_c = CString::new(lock_os.as_bytes())
+        .map_err(|_| "unix socket lock filename contains NUL byte".to_owned())?;
+
+    let parent_fd = pin_trusted_socket_parent(parent_dir, true)?;
+    // SAFETY: `geteuid` has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+
+    let lock_raw_fd = unsafe {
+        libc::openat(
+            parent_fd.as_raw_fd(),
+            lock_c.as_ptr(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if lock_raw_fd < 0 {
+        return Err(format!(
+            "open unix socket lock for `{}`: {}",
+            sock.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: `lock_raw_fd` is a newly opened owned descriptor.
+    let lock_file = unsafe { std::fs::File::from_raw_fd(lock_raw_fd) };
     match lock_file.try_lock() {
         Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => {
@@ -555,23 +704,30 @@ async fn bind_unix_socket_safely(
             ));
         }
         Err(std::fs::TryLockError::Error(err)) => {
-            return Err(format!("lock `{}`: {err}", lock_path.display()));
+            return Err(format!("lock unix socket `{}`: {err}", sock.display()));
         }
     }
 
-    match std::fs::symlink_metadata(sock) {
-        Ok(meta) => {
-            if !meta.file_type().is_socket() {
+    match fstatat_nofollow(parent_fd.as_raw_fd(), &sock_c) {
+        Ok(st) => {
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFSOCK {
                 return Err(format!(
                     "refusing to replace non-socket path `{}`",
                     sock.display()
                 ));
             }
+            if st.st_uid != euid {
+                return Err(format!(
+                    "refusing to touch existing unix socket `{}` owned by uid {}, expected {euid}",
+                    sock.display(),
+                    st.st_uid
+                ));
+            }
+            #[allow(clippy::unnecessary_cast)]
             let probed_ident = UnixSocketIdentity {
-                dev: meta.dev(),
-                ino: meta.ino(),
+                dev: st.st_dev as u64,
+                ino: st.st_ino as u64,
             };
-            // Bounded async connect probe so a saturated listener cannot hang startup.
             match tokio::time::timeout(UNIX_PROBE_TIMEOUT, tokio::net::UnixStream::connect(sock))
                 .await
             {
@@ -588,21 +744,25 @@ async fn bind_unix_socket_safely(
                     ));
                 }
                 Ok(Err(err)) if err.kind() == std::io::ErrorKind::ConnectionRefused => {
-                    // Re-verify the inode matches what we probed before unlinking.
-                    let current = std::fs::symlink_metadata(sock)
+                    let cur = fstatat_nofollow(parent_fd.as_raw_fd(), &sock_c)
                         .map_err(|e| format!("re-stat stale socket `{}`: {e}", sock.display()))?;
-                    if !current.file_type().is_socket()
-                        || current.dev() != probed_ident.dev
-                        || current.ino() != probed_ident.ino
+                    if (cur.st_mode & libc::S_IFMT) != libc::S_IFSOCK
+                        || cur.st_uid != euid
+                        || (cur.st_dev as u64) != probed_ident.dev
+                        || (cur.st_ino as u64) != probed_ident.ino
                     {
                         return Err(format!(
                             "unix socket `{}` changed concurrently; refusing unlink",
                             sock.display()
                         ));
                     }
-                    std::fs::remove_file(sock).map_err(|e| {
-                        format!("remove stale unix socket `{}`: {e}", sock.display())
-                    })?;
+                    if unsafe { libc::unlinkat(parent_fd.as_raw_fd(), sock_c.as_ptr(), 0) } != 0 {
+                        return Err(format!(
+                            "remove stale unix socket `{}`: {}",
+                            sock.display(),
+                            std::io::Error::last_os_error()
+                        ));
+                    }
                 }
                 Ok(Err(err)) => {
                     return Err(format!(
@@ -621,24 +781,23 @@ async fn bind_unix_socket_safely(
     let listener = tokio::net::UnixListener::bind(sock)
         .map_err(|e| format!("bind unix socket `{}`: {e}", sock.display()))?;
 
-    let pre_meta = std::fs::symlink_metadata(sock).map_err(|e| {
-        let _ = std::fs::remove_file(sock);
+    let pre = fstatat_nofollow(parent_fd.as_raw_fd(), &sock_c).map_err(|e| {
+        let _ = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), sock_c.as_ptr(), 0) };
         format!("stat bound unix socket `{}`: {e}", sock.display())
     })?;
-    // SAFETY: `geteuid` has no preconditions.
-    let euid = unsafe { libc::geteuid() };
-    if !pre_meta.file_type().is_socket() || pre_meta.uid() != euid {
+    if (pre.st_mode & libc::S_IFMT) != libc::S_IFSOCK || pre.st_uid != euid {
         return Err(format!(
             "bound unix socket `{}` failed ownership/type verification before chmod",
             sock.display()
         ));
     }
     let ident = UnixSocketIdentity {
-        dev: pre_meta.dev(),
-        ino: pre_meta.ino(),
+        dev: pre.st_dev as u64,
+        ino: pre.st_ino as u64,
     };
 
-    if let Err(err) = std::fs::set_permissions(sock, std::fs::Permissions::from_mode(0o660)) {
+    if unsafe { libc::fchmodat(parent_fd.as_raw_fd(), sock_c.as_ptr(), 0o660, 0) } != 0 {
+        let err = std::io::Error::last_os_error();
         remove_unix_socket_if_owned(sock, ident);
         return Err(format!(
             "set permissions 0660 on unix socket `{}`: {err}",
@@ -646,13 +805,14 @@ async fn bind_unix_socket_safely(
         ));
     }
 
-    let post_meta = std::fs::symlink_metadata(sock).map_err(|e| {
+    let post = fstatat_nofollow(parent_fd.as_raw_fd(), &sock_c).map_err(|e| {
         remove_unix_socket_if_owned(sock, ident);
         format!("re-stat bound unix socket `{}`: {e}", sock.display())
     })?;
-    if !post_meta.file_type().is_socket()
-        || post_meta.dev() != ident.dev
-        || post_meta.ino() != ident.ino
+    if (post.st_mode & libc::S_IFMT) != libc::S_IFSOCK
+        || post.st_uid != euid
+        || (post.st_dev as u64) != ident.dev
+        || (post.st_ino as u64) != ident.ino
     {
         return Err(format!(
             "unix socket `{}` changed identity during permission setup",
@@ -664,36 +824,53 @@ async fn bind_unix_socket_safely(
 }
 
 #[cfg(unix)]
-fn unix_socket_lock_path(sock: &Path) -> PathBuf {
-    let mut lock_os = sock.as_os_str().to_owned();
-    lock_os.push(".lock");
-    PathBuf::from(lock_os)
-}
-
-#[cfg(unix)]
 fn remove_unix_socket_if_owned(sock: &Path, expected: UnixSocketIdentity) {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
-    let lock_path = unix_socket_lock_path(sock);
-    let mut lock_opts = std::fs::OpenOptions::new();
-    lock_opts
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    let Ok(lock_file) = lock_opts.open(&lock_path) else {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    let parent_dir = match sock.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let Some(sock_name) = sock.file_name() else {
         return;
     };
+    let Ok(sock_c) = CString::new(sock_name.as_bytes()) else {
+        return;
+    };
+    let mut lock_os = sock_name.to_os_string();
+    lock_os.push(".lock");
+    let Ok(lock_c) = CString::new(lock_os.as_bytes()) else {
+        return;
+    };
+    let Ok(parent_fd) = pin_trusted_socket_parent(parent_dir, false) else {
+        return;
+    };
+    let euid = unsafe { libc::geteuid() };
+    let lock_raw_fd = unsafe {
+        libc::openat(
+            parent_fd.as_raw_fd(),
+            lock_c.as_ptr(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if lock_raw_fd < 0 {
+        return;
+    }
+    let lock_file = unsafe { std::fs::File::from_raw_fd(lock_raw_fd) };
     if lock_file.try_lock().is_err() {
         return;
     }
-    if let Ok(meta) = std::fs::symlink_metadata(sock)
-        && meta.file_type().is_socket()
-        && meta.dev() == expected.dev
-        && meta.ino() == expected.ino
+    #[allow(clippy::unnecessary_cast)]
+    if let Ok(st) = fstatat_nofollow(parent_fd.as_raw_fd(), &sock_c)
+        && (st.st_mode & libc::S_IFMT) == libc::S_IFSOCK
+        && st.st_uid == euid
+        && (st.st_dev as u64) == expected.dev
+        && (st.st_ino as u64) == expected.ino
     {
-        let _ = std::fs::remove_file(sock);
+        let _ = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), sock_c.as_ptr(), 0) };
     }
     drop(lock_file);
 }

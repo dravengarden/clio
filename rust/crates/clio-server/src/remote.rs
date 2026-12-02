@@ -582,10 +582,22 @@ fn is_malformed_structured_diagnostic(trimmed: &str, was_truncated: bool) -> boo
     was_truncated && trimmed.contains("\":")
 }
 
+/// Hard upper bound on diagnostic text inspected by the redactor to bound CPU work (R15#41).
+const MAX_DIAGNOSTIC_SCAN_BYTES: usize = 16 * 1024;
+
 fn redact_diagnostic_text(raw: &str, was_truncated: bool) -> String {
     if raw.is_empty() {
         return String::new();
     }
+    let (raw, was_truncated) = if raw.len() > MAX_DIAGNOSTIC_SCAN_BYTES {
+        let mut end = MAX_DIAGNOSTIC_SCAN_BYTES;
+        while end > 0 && !raw.is_char_boundary(end) {
+            end -= 1;
+        }
+        (&raw[..end], true)
+    } else {
+        (raw, was_truncated)
+    };
     let trimmed = raw.trim();
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
         return truncate_utf8(
@@ -608,11 +620,23 @@ fn redact_diagnostic_text(raw: &str, was_truncated: bool) -> String {
         // header continuations in stderr are scrubbed (R8#8).
         let scrubbed = redact_str(&block.join("\n"));
         block.clear();
+        // Carry sensitive-key continuation state across lines so `client_secret:\n  my_secret`
+        // redacts the indented/continuation value line too (R15#17).
+        let mut pending_sensitive_continuation = false;
         for sline in scrubbed.lines() {
+            let indented = sline.starts_with([' ', '\t']);
             let t = sline.trim();
-            if !t.is_empty() {
-                out.push(redact_structured_text_line(t));
+            if t.is_empty() {
+                continue;
             }
+            if pending_sensitive_continuation && (indented || !line_starts_new_key_value(t)) {
+                out.push("[REDACTED]".into());
+                pending_sensitive_continuation = indented;
+                continue;
+            }
+            let (clean_line, open_sensitive) = redact_structured_text_line(t);
+            out.push(clean_line);
+            pending_sensitive_continuation = open_sensitive;
         }
     };
     let mut in_credential_header = false;
@@ -669,8 +693,18 @@ fn redact_diagnostic_json(val: &serde_json::Value) -> serde_json::Value {
         match v {
             serde_json::Value::String(s) => {
                 let mut lines = Vec::new();
+                let mut pending_cont = false;
                 for line in s.lines() {
-                    lines.push(redact_structured_text_line(line));
+                    let indented = line.starts_with([' ', '\t']);
+                    let trimmed = line.trim();
+                    if pending_cont && (indented || !line_starts_new_key_value(trimmed)) {
+                        lines.push("[REDACTED]".to_owned());
+                        pending_cont = indented;
+                        continue;
+                    }
+                    let (clean, open_sens) = redact_structured_text_line(line);
+                    lines.push(clean);
+                    pending_cont = open_sens;
                 }
                 serde_json::Value::String(lines.join("\n"))
             }
@@ -688,9 +722,40 @@ fn redact_diagnostic_json(val: &serde_json::Value) -> serde_json::Value {
     scrub_strings(redact_json_value(val, None))
 }
 
-fn redact_structured_text_line(line: &str) -> String {
+fn line_starts_new_key_value(trimmed: &str) -> bool {
+    let bytes = trimmed.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut j = 0;
+    if bytes[0] == b'"' {
+        j = 1;
+        while j < bytes.len() && bytes[j] != b'"' {
+            j += 1;
+        }
+        if j >= bytes.len() {
+            return false;
+        }
+        j += 1;
+    } else if bytes[0].is_ascii_alphabetic() || bytes[0] == b'_' {
+        while j < bytes.len()
+            && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'_' | b'-' | b'.'))
+        {
+            j += 1;
+        }
+    } else {
+        return false;
+    }
+    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    j < bytes.len() && matches!(bytes[j], b':' | b'=')
+}
+
+fn redact_structured_text_line(line: &str) -> (String, bool) {
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
+    let mut pending_multiline = false;
     let mut i = 0;
     while i < bytes.len() {
         let ch = line[i..].chars().next().unwrap_or(' ');
@@ -732,18 +797,24 @@ fn redact_structured_text_line(line: &str) -> String {
                     v_start += 1;
                 }
                 let mut v_end = v_start;
+                let mut unclosed_quote = false;
                 if v_end < bytes.len() && matches!(bytes[v_end], b'"' | b'\'') {
                     let q = bytes[v_end];
                     v_end += 1;
+                    let mut closed = false;
                     while v_end < bytes.len() {
                         if bytes[v_end] == b'\\' && v_end + 1 < bytes.len() {
                             v_end += 2;
                         } else if bytes[v_end] == q {
                             v_end += 1;
+                            closed = true;
                             break;
                         } else {
                             v_end += 1;
                         }
+                    }
+                    if !closed {
+                        unclosed_quote = true;
                     }
                 } else {
                     let key_lower = key.to_ascii_lowercase();
@@ -799,14 +870,23 @@ fn redact_structured_text_line(line: &str) -> String {
                 }
                 out.push_str(&line[start..v_start]);
                 out.push_str("[REDACTED]");
+                if v_start >= bytes.len() || unclosed_quote {
+                    pending_multiline = true;
+                }
                 i = v_end;
+                continue;
+            }
+            // Single-pass O(N) advance over non-sensitive identifiers (R15#41).
+            if !quoted && j > start {
+                out.push_str(&line[start..j]);
+                i = j;
                 continue;
             }
         }
         out.push(ch);
         i += ch.len_utf8();
     }
-    redact_str(&out)
+    (redact_str(&out), pending_multiline)
 }
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> String {
@@ -892,6 +972,41 @@ fn map_otlp_response(
     }
 }
 
+/// Parse a `ProtoJSON` nonnegative `int64` (`0..=i64::MAX`), accepting integral numbers such as
+/// `1.0` and scientific integer strings such as `"1e0"`, and rejecting values above `i64::MAX` (R15#40).
+fn parse_protojson_nonneg_i64(val: &serde_json::Value) -> Option<u64> {
+    if let Some(i) = val.as_i64() {
+        return u64::try_from(i).ok();
+    }
+    if let Some(u) = val.as_u64() {
+        return i64::try_from(u).ok().map(|_| u);
+    }
+    if let Some(f) = val.as_f64() {
+        if f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f < 9_223_372_036_854_775_808.0 {
+            return Some(f as u64);
+        }
+        return None;
+    }
+    let s = val.as_str()?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(i) = s.parse::<i64>() {
+        return u64::try_from(i).ok();
+    }
+    if !s
+        .bytes()
+        .all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.' | b'e' | b'E'))
+    {
+        return None;
+    }
+    let f: f64 = s.parse().ok()?;
+    if f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f <= (1_u64 << 53) as f64 {
+        return Some(f as u64);
+    }
+    None
+}
+
 fn parse_otlp_partial_success(
     body: &[u8],
     is_json: bool,
@@ -964,13 +1079,9 @@ fn parse_otlp_partial_success(
         let rej = if let Some(val) = ps_obj.get(camel_field).or_else(|| ps_obj.get(snake_field)) {
             if val.is_null() {
                 0
-            } else if let Some(u) = val.as_u64() {
-                u
-            } else if let Some(s) = val.as_str() {
-                s.parse::<u64>()
-                    .map_err(|_| format!("invalid `{camel_field}` integer string"))?
             } else {
-                return Err(format!("invalid `{camel_field}` value"));
+                parse_protojson_nonneg_i64(val)
+                    .ok_or_else(|| format!("invalid `{camel_field}` int64 value"))?
             }
         } else {
             0
@@ -3599,5 +3710,46 @@ mod tests {
         let (_, raw_msg) = ps.expect("partialSuccess tuple");
         let msg = redact_diagnostic_text(&raw_msg, false);
         assert!(!msg.contains("downstream_secret_92"), "{msg}");
+    }
+
+    #[test]
+    fn round15_multiline_secret_linear_redaction_and_protojson_partial_success() {
+        // R15#17: multiline secret value on next line is redacted.
+        let multiline = "client_secret:\n  very_secret_nextline_token_42\nstatus: ok";
+        let scrubbed = redact_diagnostic_text(multiline, false);
+        assert!(
+            !scrubbed.contains("very_secret_nextline_token_42"),
+            "multiline secret leaked: {scrubbed}"
+        );
+
+        // R15#41: long benign token redacts in bounded linear time without quadratic slowdown.
+        let long_benign = format!("detail: {}", "a".repeat(12 * 1024));
+        let t0 = std::time::Instant::now();
+        let out = redact_diagnostic_text(&long_benign, false);
+        assert!(!out.is_empty());
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(1),
+            "long identifier redaction took too long: {:?}",
+            t0.elapsed()
+        );
+
+        // R15#40: ProtoJSON partialSuccess accepts integer-valued floats/exponents and rejects > i64::MAX.
+        let float_ack = br#"{"partialSuccess":{"rejectedLogRecords":1.0}}"#;
+        let (cnt, _) = parse_otlp_partial_success(float_ack, true, OtlpSignalKind::Logs)
+            .expect("1.0 valid")
+            .expect("present");
+        assert_eq!(cnt, 1);
+
+        let exp_ack = br#"{"partialSuccess":{"rejectedLogRecords":"2e0"}}"#;
+        let (cnt2, _) = parse_otlp_partial_success(exp_ack, true, OtlpSignalKind::Logs)
+            .expect("2e0 valid")
+            .expect("present");
+        assert_eq!(cnt2, 2);
+
+        let over_i64 = br#"{"partialSuccess":{"rejectedLogRecords":"9223372036854775808"}}"#;
+        assert!(
+            parse_otlp_partial_success(over_i64, true, OtlpSignalKind::Logs).is_err(),
+            "value > i64::MAX must be rejected"
+        );
     }
 }

@@ -101,6 +101,7 @@ pub struct WriterStats {
     pub dropped_invalid: AtomicU64,
     pub queued_bytes: AtomicU64,
     closed: AtomicBool,
+    halted: AtomicBool,
 }
 
 /// Per-record admission and append outcome for synchronous OTLP batch ingestion.
@@ -445,6 +446,9 @@ impl AsyncLogWriter {
         let core = StreamCore::open(dir.as_ref(), policy)?;
         let open_added_bytes = core.open_added_bytes;
         let stats = Arc::new(WriterStats::default());
+        if core.is_halted() {
+            stats.halted.store(true, Ordering::Release);
+        }
         // Why a count bound as well: it caps per-message overhead for tiny records.
         let (tx, rx) = mpsc::sync_channel::<Msg>(options.channel_capacity.max(1));
         let (bg_tx, bg_rx) = mpsc::channel::<u64>();
@@ -525,6 +529,14 @@ impl AsyncLogWriter {
     #[must_use]
     pub fn open_added_bytes(&self) -> u64 {
         self.open_added_bytes
+    }
+
+    /// True when the writer is neither closed nor halted due to an unrecoverable append error (R15#2).
+    #[must_use]
+    pub fn is_healthy(&self) -> bool {
+        !self.handle.stats.closed.load(Ordering::Acquire)
+            && !self.handle.stats.halted.load(Ordering::Acquire)
+            && !self.dir.join(crate::layout::HALTED_FILE).exists()
     }
 
     /// Synchronously validate, enqueue, and append a batch of OTLP records, returning per-item
@@ -842,6 +854,9 @@ fn writer_loop(
                     .dropped_write_error
                     .fetch_add(buf.len() as u64, Ordering::Relaxed);
             }
+            if core.is_halted() {
+                stats.halted.store(true, Ordering::Release);
+            }
             stats
                 .queued_bytes
                 .fetch_sub(*buf_bytes as u64, Ordering::AcqRel);
@@ -852,6 +867,9 @@ fn writer_loop(
             && let Ok(Some(n)) = core.rotate()
         {
             let _ = bg_tx.send(n);
+        }
+        if core.is_halted() {
+            stats.halted.store(true, Ordering::Release);
         }
     };
     // Why poll instead of blocking on the channel: a receiver blocked in
@@ -879,6 +897,9 @@ fn writer_loop(
                     let total_batch = batch.len();
                     let (committed, written_bytes, _res) =
                         core.append_records_counted(&batch, now_ms);
+                    if core.is_halted() {
+                        stats.halted.store(true, Ordering::Release);
+                    }
                     let failed = total_batch.saturating_sub(committed);
                     if failed > 0 {
                         stats

@@ -293,13 +293,13 @@ pub fn run_trace(
             TraceTimelineEntry {
                 kind: if is_span { "span" } else { "log" },
                 ts_ms: row.ts_ms,
-                service: row.service,
+                service: scrub_peer_or_url_value(&row.service),
                 level: row.level.as_str().to_owned(),
                 span_id,
                 parent_span_id,
                 duration_ms,
-                code: row.code,
-                msg: row.msg,
+                code: row.code.as_deref().map(clio_core::redact_str),
+                msg: scrub_text_with_urls(&row.msg),
                 fields: scrub_report_peer_fields(row.fields),
             }
         })
@@ -472,6 +472,14 @@ fn scrub_peer_or_url_value(val: &str) -> String {
             None => auth.to_owned(),
         };
         clio_core::redact_str(&format!("{prefix}{safe_auth}{suffix}"))
+    } else if let Some(rest) = trimmed.strip_prefix("//") {
+        // Protocol-relative URL `//user:pass@host/path` (R15#16).
+        let (auth, suffix) = split_leading_authority(rest);
+        let safe_auth = match auth.rsplit_once('@') {
+            Some((_, host)) => format!("[REDACTED]@{host}"),
+            None => auth.to_owned(),
+        };
+        clio_core::redact_str(&format!("//{safe_auth}{suffix}"))
     } else {
         let (auth, suffix) = split_leading_authority(trimmed);
         if let Some((_, host)) = auth.rsplit_once('@') {
@@ -482,6 +490,49 @@ fn scrub_peer_or_url_value(val: &str) -> String {
     }
 }
 
+/// Scrub free-form text (messages/errors) for secrets AND protocol-relative `//user:pass@host`
+/// tokens in addition to standard URLs handled by `clio_core::redact_str` (R15#16).
+fn scrub_text_with_urls(val: &str) -> String {
+    let base = clio_core::redact_str(val);
+    if !base.contains("//") || !base.contains('@') {
+        return base;
+    }
+    let mut out = String::with_capacity(base.len());
+    let mut rest = base.as_str();
+    while let Some(pos) = rest.find("//") {
+        let before = &rest[..pos];
+        let at_token_boundary = before.is_empty()
+            || before.ends_with(|c: char| {
+                c.is_ascii_whitespace() || matches!(c, '(' | '[' | '"' | '\'' | '=' | ',' | ';')
+            });
+        out.push_str(before);
+        let after = &rest[pos + 2..];
+        if at_token_boundary {
+            let end = after
+                .find(|c: char| {
+                    c.is_ascii_whitespace() || matches!(c, ')' | ']' | '"' | '\'' | ',' | ';')
+                })
+                .unwrap_or(after.len());
+            let token = &after[..end];
+            let (auth, suffix) = split_leading_authority(token);
+            if let Some((_, host)) = auth.rsplit_once('@') {
+                out.push_str("//[REDACTED]@");
+                out.push_str(host);
+                out.push_str(suffix);
+            } else {
+                out.push_str("//");
+                out.push_str(token);
+            }
+            rest = &after[end..];
+        } else {
+            out.push_str("//");
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Extract a validated service or host[:port] token from a peer attribute using the same leading
 /// authority parser as report scrubbing, rejecting/stripping credentials (R11#17, R14#14).
 fn sanitize_peer_hint(raw: &str) -> Option<String> {
@@ -490,6 +541,8 @@ fn sanitize_peer_hint(raw: &str) -> Option<String> {
         return None;
     }
     let authority = if let Some((_, rest)) = split_leading_scheme(trimmed) {
+        split_leading_authority(rest).0
+    } else if let Some(rest) = trimmed.strip_prefix("//") {
         split_leading_authority(rest).0
     } else {
         split_leading_authority(trimmed).0
@@ -547,22 +600,30 @@ fn is_peer_or_url_key(key: &str) -> bool {
 }
 
 fn scrub_report_value(key_hint: Option<&str>, val: &mut serde_json::Value) {
+    // First apply key-aware structured redaction from `clio_core` so sensitive key names
+    // (including `resource.password`, nested `events`/`links`, and OTLP kvlists) are always
+    // redacted, then run authority/URL scrubbing on remaining strings (R15#16).
+    *val = clio_core::redact_json_value(val, key_hint);
+    scrub_report_urls_only(key_hint, val);
+}
+
+fn scrub_report_urls_only(key_hint: Option<&str>, val: &mut serde_json::Value) {
     match val {
         serde_json::Value::String(s) => {
             if key_hint.is_some_and(is_peer_or_url_key) {
                 *s = scrub_peer_or_url_value(s);
             } else {
-                *s = clio_core::redact_str(s);
+                *s = scrub_text_with_urls(s);
             }
         }
         serde_json::Value::Array(items) => {
             for item in items {
-                scrub_report_value(key_hint, item);
+                scrub_report_urls_only(key_hint, item);
             }
         }
         serde_json::Value::Object(map) => {
             for (k, v) in map.iter_mut() {
-                scrub_report_value(Some(k.as_str()), v);
+                scrub_report_urls_only(Some(k.as_str()), v);
             }
         }
         _ => {}
@@ -1074,6 +1135,59 @@ mod tests {
             "u2:p2",
             "u:p",
         ] {
+            assert!(
+                !rendered.contains(leaked),
+                "trace report leaked `{leaked}`: {rendered}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn round15_trace_report_scrubs_protocol_relative_urls_and_resource_secrets() {
+        let dir = std::env::temp_dir().join(format!(
+            "clio-trace-r15-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let trace_dir = dir.join("traces/gateway");
+        std::fs::create_dir_all(&trace_dir).unwrap();
+        let tid = "11223344556677889900aabbccddeeff";
+        let mut attrs = serde_json::Map::new();
+        attrs.insert(
+            "http.url".into(),
+            serde_json::json!("//alice:proto_rel_secret@api.example/v1"),
+        );
+        attrs.insert("resource.password".into(), serde_json::json!("res_pw_99"));
+        let rec = clio_core::LogRecord {
+            time_unix_nano: Some(1_700_000_000_000_000_000),
+            received_unix_nano: 1_700_000_000_000_000_000,
+            severity_number: Some(17),
+            body: Some(serde_json::json!(
+                "call //bob:body_rel_secret@db.example failed"
+            )),
+            attributes: attrs,
+            trace_id: Some(tid.into()),
+            span_id: Some("1122334455667788".into()),
+            ..clio_core::LogRecord::default()
+        };
+        let def = std::sync::Arc::new(clio_core::Definition::service("gateway"));
+        let w = clio_fs::AsyncLogWriter::open(
+            &trace_dir,
+            Some(clio_fs::Policy::default()),
+            &clio_fs::WriterOptions::default(),
+        )
+        .unwrap();
+        assert!(w.write_record(def, &rec));
+        w.flush();
+        drop(w);
+
+        let rep = run_trace(tid, &dir, &[], None, None, None, 10);
+        let rendered = serde_json::to_string(&rep).unwrap();
+        for leaked in ["proto_rel_secret", "body_rel_secret", "res_pw_99"] {
             assert!(
                 !rendered.contains(leaked),
                 "trace report leaked `{leaked}`: {rendered}"

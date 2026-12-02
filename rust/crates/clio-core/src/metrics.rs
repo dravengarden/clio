@@ -406,6 +406,195 @@ impl Number {
 }
 
 /// The value of one metric point.
+/// Maximum number of explicit bucket boundaries accepted per OTLP `Histogram` (R15#39).
+pub const MAX_EXPLICIT_HISTOGRAM_BOUNDS: usize = 256;
+
+/// Bounded OTLP explicit-bucket histogram (R15#39).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ExplicitHistogram {
+    pub count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sum: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
+    #[serde(default)]
+    pub bounds: Vec<f64>,
+    #[serde(default)]
+    pub bucket_counts: Vec<u64>,
+}
+
+impl ExplicitHistogram {
+    /// Validate invariants: bounded strictly ascending finite bounds, exact `bounds.len() + 1`
+    /// bucket counts summing to `count`, and finite optional `sum`/`min`/`max`.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        if self.bounds.len() > MAX_EXPLICIT_HISTOGRAM_BOUNDS {
+            return false;
+        }
+        if self.bucket_counts.len() != self.bounds.len() + 1 {
+            return false;
+        }
+        let mut prev: Option<f64> = None;
+        for &b in &self.bounds {
+            if !b.is_finite() {
+                return false;
+            }
+            if let Some(p) = prev
+                && b <= p
+            {
+                return false;
+            }
+            prev = Some(b);
+        }
+        if self.sum.is_some_and(|v| !v.is_finite())
+            || self.min.is_some_and(|v| !v.is_finite())
+            || self.max.is_some_and(|v| !v.is_finite())
+        {
+            return false;
+        }
+        if let (Some(lo), Some(hi)) = (self.min, self.max)
+            && lo > hi
+        {
+            return false;
+        }
+        let sum_counts = self
+            .bucket_counts
+            .iter()
+            .try_fold(0_u64, |acc, &c| acc.checked_add(c));
+        sum_counts == Some(self.count)
+    }
+
+    /// Stable hash of bucket boundaries used to partition incompatible explicit-bucket schemas.
+    #[must_use]
+    pub fn bounds_hash(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in (self.bounds.len() as u64).to_le_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        for &bound in &self.bounds {
+            // Canonicalize -0.0 to +0.0.
+            let bits = if bound == 0.0 {
+                0.0_f64.to_bits()
+            } else {
+                bound.to_bits()
+            };
+            for b in bits.to_le_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        h
+    }
+
+    /// Merge `other` into `self` when both are valid and share identical bucket boundaries.
+    /// Returns `false` (leaving `self` untouched) on boundary mismatch or overflow.
+    pub fn merge(&mut self, other: &Self) -> bool {
+        if !self.is_valid() || !other.is_valid() {
+            return false;
+        }
+        if self.bounds.len() != other.bounds.len()
+            || !self.bounds.iter().zip(&other.bounds).all(|(a, b)| {
+                let ab = if *a == 0.0 {
+                    0.0_f64.to_bits()
+                } else {
+                    a.to_bits()
+                };
+                let bb = if *b == 0.0 {
+                    0.0_f64.to_bits()
+                } else {
+                    b.to_bits()
+                };
+                ab == bb
+            })
+        {
+            return false;
+        }
+        let Some(new_count) = self.count.checked_add(other.count) else {
+            return false;
+        };
+        let mut merged_counts = Vec::with_capacity(self.bucket_counts.len());
+        for (&a, &b) in self.bucket_counts.iter().zip(&other.bucket_counts) {
+            let Some(c) = a.checked_add(b) else {
+                return false;
+            };
+            merged_counts.push(c);
+        }
+        let merged_sum = match (self.sum, other.sum) {
+            (Some(a), Some(b)) if (a + b).is_finite() => Some(a + b),
+            (Some(a), None) if other.count == 0 => Some(a),
+            (None, Some(b)) if self.count == 0 => Some(b),
+            _ => None,
+        };
+        let merged_min = match (self.min, other.min) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) if other.count == 0 => Some(a),
+            (None, Some(b)) if self.count == 0 => Some(b),
+            _ => None,
+        };
+        let merged_max = match (self.max, other.max) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) if other.count == 0 => Some(a),
+            (None, Some(b)) if self.count == 0 => Some(b),
+            _ => None,
+        };
+        self.count = new_count;
+        self.bucket_counts = merged_counts;
+        self.sum = merged_sum;
+        self.min = merged_min;
+        self.max = merged_max;
+        true
+    }
+
+    /// Estimate quantile `q` in `[0.0, 1.0]` via linear interpolation across explicit buckets.
+    #[must_use]
+    pub fn quantile(&self, q: f64) -> Option<f64> {
+        if !self.is_valid() || self.count == 0 || !q.is_finite() {
+            return None;
+        }
+        let q = q.clamp(0.0, 1.0);
+        let rank = q * (self.count as f64);
+        let mut cum = 0_u64;
+        for (i, &c) in self.bucket_counts.iter().enumerate() {
+            if c == 0 {
+                continue;
+            }
+            let prev_cum = cum;
+            cum = cum.saturating_add(c);
+            if (cum as f64) >= rank {
+                let frac = if c == 0 {
+                    0.5
+                } else {
+                    ((rank - prev_cum as f64) / (c as f64)).clamp(0.0, 1.0)
+                };
+                let est = if self.bounds.is_empty() {
+                    match (self.min, self.max) {
+                        (Some(lo), Some(hi)) => lo + frac * (hi - lo),
+                        (Some(v), None) | (None, Some(v)) => v,
+                        (None, None) => self.sum.map_or(0.0, |s| s / self.count as f64),
+                    }
+                } else if i == 0 {
+                    let upper = self.bounds[0];
+                    let lower = self.min.map_or_else(|| upper.min(0.0), |lo| lo.min(upper));
+                    lower + frac * (upper - lower)
+                } else if i == self.bounds.len() {
+                    let lower = self.bounds[i - 1];
+                    let upper = self.max.map_or(lower, |hi| hi.max(lower));
+                    lower + frac * (upper - lower)
+                } else {
+                    let lower = self.bounds[i - 1];
+                    let upper = self.bounds[i];
+                    lower + frac * (upper - lower)
+                };
+                return Some(est);
+            }
+        }
+        self.max.or_else(|| self.bounds.last().copied())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PointValue {
@@ -413,6 +602,7 @@ pub enum PointValue {
     Sum(Number),
     Gauge(Number),
     ExpHistogram(ExpHistogram),
+    Histogram(ExplicitHistogram),
 }
 
 /// One data point of one series in one interval.

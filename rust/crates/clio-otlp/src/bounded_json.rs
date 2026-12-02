@@ -205,7 +205,9 @@ impl<'de> Visitor<'de> for BoundedValueVisitor<'_> {
                 depth: self.depth + 1,
                 max_depth: self.max_depth,
             })?;
-            obj.insert(key, val);
+            if obj.insert(key, val).is_some() {
+                return Err(de::Error::custom("duplicate JSON object key"));
+            }
         }
         Ok(Value::Object(obj))
     }

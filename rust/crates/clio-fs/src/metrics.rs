@@ -2,8 +2,12 @@
 //! streams, one file per emitter and interval, replaced atomically so an
 //! interval can never be counted twice.
 
-use crate::{FsError, atomic_write_json, fs_security, group_key, pruned_watermark, scan_lines};
-use clio_core::{DataPoint, ExpHistogram, Number, PointValue, QuerySpec, Severity};
+use crate::{
+    FsError, atomic_write_json, fs_security, group_key, pruned_watermark_checked, scan_lines,
+};
+use clio_core::{
+    DataPoint, ExpHistogram, ExplicitHistogram, Number, PointValue, QuerySpec, Severity,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -463,8 +467,15 @@ fn emit_chunk(
             },
         )?;
         unreadable += counts.unreadable;
-        if let Some(p) = pruned_watermark(input) {
-            pruned_until = Some(pruned_until.map_or(p, |q: u64| q.max(p)));
+        match pruned_watermark_checked(input) {
+            Ok(Some(p)) => {
+                pruned_until = Some(pruned_until.map_or(p, |q: u64| q.max(p)));
+            }
+            Ok(None) => {}
+            Err(_) => {
+                // Corrupt/unreadable `pruned.json` must mark derived metrics incomplete (R15#13).
+                unreadable += 1;
+            }
         }
     }
 
@@ -641,6 +652,7 @@ enum Acc {
     /// Newest gauge value and its interval end.
     Gauge(Number, u64),
     Hist(ExpHistogram, u64),
+    ExplicitHist(Option<ExplicitHistogram>, u64),
 }
 
 fn number_value(n: Number) -> Value {
@@ -656,6 +668,7 @@ fn kind_of(v: &PointValue) -> &'static str {
         PointValue::Sum(_) => "sum",
         PointValue::Gauge(_) => "gauge",
         PointValue::ExpHistogram(_) => "exp_histogram",
+        PointValue::Histogram(_) => "histogram",
     }
 }
 
@@ -839,6 +852,7 @@ const MAX_LOSS_BUCKETS: usize = 1024;
 const MAX_LOSS_RANGES: usize = 64;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MetricLossLedger {
     /// Merged inclusive `[from_ms, to_ms]` ranges affected by unattributed/overflowed loss.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -988,7 +1002,14 @@ pub fn read_metric_loss_ledger(metrics_root: &Path) -> Result<Option<MetricLossL
             "metrics loss ledger exceeds size limit",
         )));
     }
-    let ledger: MetricLossLedger = serde_json::from_slice(&bytes)?;
+    let val: serde_json::Value = serde_json::from_slice(&bytes)?;
+    if !val.is_object() {
+        return Err(FsError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "metrics loss ledger top-level must be a JSON object",
+        )));
+    }
+    let ledger: MetricLossLedger = serde_json::from_value(val)?;
     if !ledger.is_valid() {
         return Err(FsError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -1040,6 +1061,7 @@ pub fn valid_interval(file: &IntervalFile, job: &JobRecord, k: u64) -> bool {
                         _ => false,
                     },
                     PointValue::ExpHistogram(h) => h.is_valid(),
+                    PointValue::Histogram(h) => h.is_valid(),
                 }
         })
 }
@@ -1241,6 +1263,7 @@ pub fn read_metrics(dir: &Path, q: &MetricsQuery) -> Result<MetricsReport, FsErr
                 }
                 let threshold = match &p.value {
                     PointValue::ExpHistogram(h) => h.zero_threshold.to_bits(),
+                    PointValue::Histogram(h) => h.bounds_hash(),
                     _ => 0,
                 };
                 let key = (
@@ -1256,6 +1279,7 @@ pub fn read_metrics(dir: &Path, q: &MetricsQuery) -> Result<MetricsReport, FsErr
                         PointValue::Sum(_) => Acc::Sum(0, 0.0, false, false),
                         PointValue::Gauge(n) => Acc::Gauge(*n, 0),
                         PointValue::ExpHistogram(_) => Acc::Hist(ExpHistogram::default(), 0),
+                        PointValue::Histogram(_) => Acc::ExplicitHist(None, 0),
                     };
                     (p.attributes.clone(), p.stream_meta.clone(), init)
                 });
@@ -1286,6 +1310,16 @@ pub fn read_metrics(dir: &Path, q: &MetricsQuery) -> Result<MetricsReport, FsErr
                     (Acc::Hist(h, unmerged), PointValue::ExpHistogram(other)) => {
                         if !h.merge(&other) {
                             *unmerged = unmerged.saturating_add(other.count.max(1));
+                        }
+                    }
+                    (Acc::ExplicitHist(slot_h, unmerged), PointValue::Histogram(other)) => {
+                        match slot_h {
+                            None => *slot_h = Some(other),
+                            Some(cur) => {
+                                if !cur.merge(&other) {
+                                    *unmerged = unmerged.saturating_add(other.count.max(1));
+                                }
+                            }
                         }
                     }
                     _ => {}
@@ -1346,6 +1380,28 @@ pub fn read_metrics(dir: &Path, q: &MetricsQuery) -> Result<MetricsReport, FsErr
                             unmerged,
                         }),
                     )
+                }
+                Acc::ExplicitHist(opt_h, unmerged) => {
+                    if unmerged > 0 {
+                        reasons.push(format!(
+                            "metric `{name}` left {unmerged} explicit histogram observations unmerged across intervals"
+                        ));
+                    }
+                    let summary = opt_h.and_then(|h| {
+                        (h.count > 0).then(|| HistogramSummary {
+                            count: h.count,
+                            sum: h.sum.unwrap_or(0.0),
+                            min: h.min.unwrap_or(0.0),
+                            max: h.max.unwrap_or(0.0),
+                            p50: h.quantile(0.5).unwrap_or(0.0),
+                            p95: h.quantile(0.95).unwrap_or(0.0),
+                            p99: h.quantile(0.99).unwrap_or(0.0),
+                            relative_error: 0.0,
+                            zero_threshold: 0.0,
+                            unmerged,
+                        })
+                    });
+                    ("histogram", None, summary)
                 }
             };
             SeriesSummary {

@@ -836,3 +836,61 @@ fn round14_json_strictness_proto_wire_validation_and_base64() {
     assert!(empty_dec.records.is_empty());
     assert_eq!(empty_dec.rejected, 0);
 }
+
+#[test]
+fn round15_duplicate_keys_malformed_resource_ids_histogram_and_proto_wire() {
+    let recv = 1_700_000_000_000_000_000_u64;
+
+    // R15#20: exact duplicate JSON keys rejected.
+    let dup = r#"{"resourceLogs":[],"resourceLogs":[]}"#;
+    assert!(
+        decode_logs_json_request_with_budget(dup, recv, 1024 * 1024).is_err(),
+        "duplicate JSON keys must be rejected"
+    );
+
+    // R15#21: null resource is valid, malformed supplied resource rejects its child spans.
+    let null_res = r#"{"resourceSpans":[{"resource":null,"scopeSpans":[{"scope":null,"spans":[{"traceId":"0102030405060708090a0b0c0d0e0f10","spanId":"0102030405060708","parentSpanId":"0000000000000000","name":"ok-span","startTimeUnixNano":"1000","endTimeUnixNano":"2000"}]}]}]}"#;
+    let ok_sp = decode_traces_json_with_budget(null_res, recv, 1024 * 1024).unwrap();
+    assert_eq!(ok_sp.spans.len(), 1);
+    assert_eq!(ok_sp.rejected, 0);
+    // R15#38: all-zero parentSpanId becomes None.
+    assert_eq!(ok_sp.spans[0].1.parent_span_id, None);
+
+    let bad_res = r#"{"resourceSpans":[{"resource":{"attributes":"not-array"},"scopeSpans":[{"spans":[{"traceId":"0102030405060708090a0b0c0d0e0f10","spanId":"0102030405060708","name":"drop-me","startTimeUnixNano":"1000","endTimeUnixNano":"2000"}]}]}]}"#;
+    let bad_sp = decode_traces_json_with_budget(bad_res, recv, 1024 * 1024).unwrap();
+    assert!(bad_sp.spans.is_empty());
+    assert_eq!(bad_sp.rejected, 1);
+
+    // R15#38: invalid hex traceId rejected.
+    let bad_tid = r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz","spanId":"0102030405060708","name":"bad-tid","startTimeUnixNano":"1000","endTimeUnixNano":"2000"}]}]}]}"#;
+    let tid_res = decode_traces_json_with_budget(bad_tid, recv, 1024 * 1024).unwrap();
+    assert!(tid_res.spans.is_empty());
+    assert_eq!(tid_res.rejected, 1);
+
+    // R15#39: explicit-bucket Histogram JSON decode & Protobuf round-trip.
+    let hist_json = r#"{"resourceMetrics":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"hist-svc"}}]},"scopeMetrics":[{"metrics":[{"name":"req_latency_ms","unit":"ms","histogram":{"aggregationTemporality":1,"dataPoints":[{"startTimeUnixNano":"1000","timeUnixNano":"2000","count":"3","sum":45.0,"bucketCounts":["1","1","1"],"explicitBounds":[10.0,50.0],"min":5.0,"max":30.0}]}}]}]}]}"#;
+    let hdec = decode_metrics_json_with_budget(hist_json, recv, 1024 * 1024).unwrap();
+    assert_eq!(hdec.rejected, 0);
+    assert_eq!(hdec.points.len(), 1);
+    match &hdec.points[0].data {
+        OtlpMetricData::Histogram { histogram, .. } => {
+            assert_eq!(histogram.count, 3);
+            assert_eq!(histogram.bounds, vec![10.0, 50.0]);
+            assert_eq!(histogram.bucket_counts, vec![1, 1, 1]);
+            assert_eq!(histogram.sum, Some(45.0));
+        }
+        other => panic!("expected Histogram, got {other:?}"),
+    }
+    let pb = encode_metrics_protobuf(&hdec.points);
+    let hpb = decode_metrics_protobuf_with_budget(&pb, recv, 1024 * 1024).unwrap();
+    assert_eq!(hpb.rejected, 0);
+    assert_eq!(hpb.points.len(), 1);
+    assert_eq!(hpb.points[0].data, hdec.points[0].data);
+
+    // R15#37: wrong wire type on known protobuf tag 1 (varint instead of length-delimited) rejected.
+    let bad_wire = [0x08_u8, 0x01]; // tag 1, wire type 0 (Varint) on ExportLogsServiceRequest
+    assert!(
+        decode_logs_protobuf_with_budget(&bad_wire, recv, 1024 * 1024).is_err(),
+        "wrong wire type on known protobuf tag must fail"
+    );
+}

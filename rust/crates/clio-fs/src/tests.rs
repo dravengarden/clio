@@ -1973,3 +1973,136 @@ fn round14_len_discriminator_meta_seal_corrupt_watermark_and_loss_ledger() {
         "unsorted/invalid MetricLossLedger must fail closed"
     );
 }
+
+#[test]
+fn round15_full_digest_len_zero_recovery_corrupt_pruned_reopen_and_stats() {
+    use std::sync::Arc;
+    let tmp = TempDir::new("r15-fs");
+    let stream = tmp.0.join("stream");
+    let policy = Policy {
+        segment_bytes: 16 * 1024,
+        ..Policy::default()
+    };
+
+    // R15#22: reopening an active file restores existing definitions without colliding def ID 1.
+    {
+        let w =
+            AsyncLogWriter::open(&stream, Some(policy.clone()), &WriterOptions::default()).unwrap();
+        let def1 = Arc::new(clio_core::Definition::service("svc-a"));
+        let r1 = clio_core::LogRecord {
+            time_unix_nano: Some(1_000_000),
+            received_unix_nano: 1_000_000,
+            body: Some(json!("first")),
+            ..clio_core::LogRecord::default()
+        };
+        assert!(w.write_record(def1, &r1));
+        w.flush();
+    }
+    {
+        let w =
+            AsyncLogWriter::open(&stream, Some(policy.clone()), &WriterOptions::default()).unwrap();
+        let def2 = Arc::new(clio_core::Definition::service("svc-b"));
+        let r2 = clio_core::LogRecord {
+            time_unix_nano: Some(2_000_000),
+            received_unix_nano: 2_000_000,
+            body: Some(json!("second")),
+            ..clio_core::LogRecord::default()
+        };
+        assert!(w.write_record(def2, &r2));
+        w.flush();
+    }
+    let (rows, _) = query_dir(&stream, &QuerySpec::default()).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].service, "svc-a");
+    assert_eq!(rows[1].service, "svc-b");
+
+    // R15#4: bare legacy "0" `.len` sidecar on a nonempty active file must report unreadable.
+    let len_path = stream.join("active-00000000000000000001.jsonl.len");
+    let saved_len = fs::read(&len_path).unwrap();
+    fs::write(&len_path, b"0\n").unwrap();
+    let rep_bad_len = query_dir_report(&stream, &QuerySpec::default()).unwrap();
+    assert!(
+        rep_bad_len.unreadable > 0,
+        "ambiguous bare 0 len on nonempty active file must report unreadable"
+    );
+    fs::write(&len_path, &saved_len).unwrap();
+
+    // Rotate & compress active-1 into seg-1, then verify R15#9 interior byte flip invalidates seal
+    // and R15#42 dir_health reports store_errors instead of trusting forged index metadata.
+    maintain_dir(&stream, Some(policy.clone()), 100, true).unwrap();
+    let seg_path = stream.join(seg_name(1));
+    let idx_path = stream.join(idx_name(1));
+    assert!(seg_path.exists() && idx_path.exists());
+    let mut seg_bytes = fs::read(&seg_path).unwrap();
+    let mid = seg_bytes.len() / 2;
+    seg_bytes[mid] ^= 0xff;
+    fs::write(&seg_path, &seg_bytes).unwrap();
+
+    let meta = crate::layout::read_meta(&idx_path).unwrap();
+    assert!(
+        !meta.is_trusted_for(&seg_path),
+        "interior byte flip must invalidate full digest seal"
+    );
+    let health = dir_health(&stream).unwrap();
+    assert!(
+        health.store_errors > 0,
+        "tampered segment must report store_errors in dir_health"
+    );
+
+    // R15#3: startup recovery keeps committed active file when duplicate seg-<n> is damaged.
+    let rec_dir = tmp.0.join("recovery");
+    {
+        let w = AsyncLogWriter::open(&rec_dir, Some(policy.clone()), &WriterOptions::default())
+            .unwrap();
+        let def = Arc::new(clio_core::Definition::service("svc-rec"));
+        let r = clio_core::LogRecord {
+            time_unix_nano: Some(5_000_000),
+            received_unix_nano: 5_000_000,
+            body: Some(json!("keep-me")),
+            ..clio_core::LogRecord::default()
+        };
+        assert!(w.write_record(def, &r));
+        w.flush();
+    }
+    {
+        let mut core = crate::store::StreamCore::open(&rec_dir, Some(policy.clone())).unwrap();
+        core.rotate().unwrap();
+    }
+    fs::write(rec_dir.join(seg_name(1)), b"corrupt-zstd-payload").unwrap();
+    fs::write(
+        rec_dir.join(idx_name(1)),
+        serde_json::to_vec(&meta).unwrap(),
+    )
+    .unwrap();
+    {
+        let _core = crate::store::StreamCore::open(&rec_dir, Some(policy.clone())).unwrap();
+    }
+    assert!(
+        rec_dir.join(active_name(1)).exists(),
+        "recovery must retain committed active file when compressed copy is damaged"
+    );
+    let (rec_rows, _) = query_dir(&rec_dir, &QuerySpec::default()).unwrap();
+    assert_eq!(rec_rows.len(), 1);
+    assert_eq!(rec_rows[0].msg, "keep-me");
+
+    // R15#13: corrupt pruned.json makes query_dir_report incomplete.
+    fs::write(rec_dir.join("pruned.json"), b"{corrupt").unwrap();
+    let rep_pruned = query_dir_report(&rec_dir, &QuerySpec::default()).unwrap();
+    assert!(
+        rep_pruned.unreadable > 0,
+        "corrupt pruned.json must mark coverage incomplete"
+    );
+
+    // R15#14: unknown field in metrics_loss.json rejected fail-closed.
+    let mdir = tmp.0.join("metrics-r15");
+    fs::create_dir_all(&mdir).unwrap();
+    fs::write(
+        mdir.join(METRICS_LOSS_FILE),
+        br#"{"global_ranges":[],"buckets":{},"rogue":true}"#,
+    )
+    .unwrap();
+    assert!(
+        read_metric_loss_ledger(&mdir).is_err(),
+        "unknown field in metrics_loss.json must fail closed"
+    );
+}
