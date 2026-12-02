@@ -271,6 +271,12 @@ fn legacy_layout_stays_readable_and_sidecar_file_field_is_not_trusted() {
         compressed_bytes: 10,
         level_counts: BTreeMap::new(),
         services: vec!["alpha".into()],
+        has_traces: false,
+        has_spans: false,
+        has_codes: false,
+        trace_bloom: None,
+        span_bloom: None,
+        code_bloom: None,
     };
     atomic_write_json(&dir.join(format!("{base}.meta.json")), &meta).expect("meta");
     let mut active = Vec::new();
@@ -1628,6 +1634,56 @@ fn round9_short_active_prefix_equal_ms_ties_and_legacy_clio_unit() {
     assert!(
         !mrep.intervals_incomplete.is_empty(),
         "legacy v1 interval with ambiguous clio.unit must downgrade to Partial"
+    );
+
+    // v4 Bloom index & raw-byte prefilter: trace_id query prunes non-matching cold segments and
+    // returns exact matches via both `==` and `in (...)`.
+    let bdir = dir.join("bloom-trace");
+    let bw = AsyncLogWriter::open(&bdir, Some(Policy::default()), &WriterOptions::default())
+        .expect("open bloom");
+    let target_tid = "abcdef0123456789abcdef0123456789";
+    let _ = bw.write_batch_sync(&[(
+        Arc::clone(&def),
+        LogRecord {
+            received_unix_nano: now_ns,
+            trace_id: Some("11111111111111111111111111111111".into()),
+            body: Some(serde_json::Value::String("seg-a".into())),
+            ..LogRecord::default()
+        },
+    )]);
+    assert!(bw.force_rotate_and_compress());
+    let _ = bw.write_batch_sync(&[(
+        Arc::clone(&def),
+        LogRecord {
+            received_unix_nano: now_ns + 1_000_000,
+            trace_id: Some(target_tid.into()),
+            body: Some(serde_json::Value::String("seg-b-hit".into())),
+            ..LogRecord::default()
+        },
+    )]);
+    assert!(bw.force_rotate_and_compress());
+    drop(bw);
+
+    let agg_bloom = aggregate_dir(
+        &bdir,
+        &AggregateSpec {
+            filter: QuerySpec {
+                filter: Some(
+                    clio_core::Filter::parse(&format!(
+                        r#"trace_id in ("{target_tid}", "deadbeef")"#
+                    ))
+                    .unwrap(),
+                ),
+                ..QuerySpec::default()
+            },
+            ..AggregateSpec::default()
+        },
+    )
+    .expect("agg bloom");
+    assert_eq!(agg_bloom.matched_records, 1);
+    assert_eq!(
+        agg_bloom.segments_pruned, 1,
+        "non-matching cold segment must be pruned by v4 trace_bloom"
     );
 
     let _ = fs::remove_dir_all(&dir);

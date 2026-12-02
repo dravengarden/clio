@@ -9,13 +9,13 @@ use crate::config::{ClioConfig, TraceMode, parse_byte_size, parse_duration_ms};
 use clio_core::{DataPoint, Definition, LogRecord, Number, PointValue};
 use clio_fs::fs_security;
 use clio_fs::{
-    AsyncLogWriter, Coverage, FsError, INTERVAL_SCHEMA_V2, IntervalFile, IntervalStatus, JobRecord,
-    METRICS_LOSS_FILE, OTLP_INGEST_JOB_HASH, Policy, WriteOutcome, WriterOptions,
-    ensure_otlp_job_record_locked, evict_oldest_raw_locked, evict_oldest_raw_with_lock,
-    evict_oldest_segment_locked, evict_oldest_segment_with_lock, is_otlp_emitter_dir,
-    lock_metrics_emitter, normalize_legacy_otlp_point, now_epoch_ms, oldest_evictable_raw_dir,
-    oldest_evictable_segment_dir, read_metric_loss_ledger, reclaimable_stream_bytes,
-    try_lock_stream_dir, valid_interval, validate_otlp_job_record,
+    AsyncLogWriter, Coverage, DiskBudgetGuard, DiskBudgetHook, FsError, INTERVAL_SCHEMA_V2,
+    IntervalFile, IntervalStatus, JobRecord, METRICS_LOSS_FILE, OTLP_INGEST_JOB_HASH, Policy,
+    WriteOutcome, WriterOptions, ensure_otlp_job_record_locked, evict_oldest_raw_locked,
+    evict_oldest_raw_with_lock, evict_oldest_segment_locked, evict_oldest_segment_with_lock,
+    is_otlp_emitter_dir, lock_metrics_emitter, normalize_legacy_otlp_point, now_epoch_ms,
+    oldest_evictable_raw_dir, oldest_evictable_segment_dir, read_metric_loss_ledger,
+    reclaimable_stream_bytes, try_lock_stream_dir, valid_interval, validate_otlp_job_record,
 };
 use clio_otlp::{
     AggregationTemporality, OtlpMetricData, OtlpMetricPoint, OtlpSpan, SpanStatusCode,
@@ -28,7 +28,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 const METRIC_INTERVAL_MS: u64 = 60_000;
@@ -186,48 +186,65 @@ pub fn sanitize_service_slug(raw: &str) -> String {
 
 struct StreamPool {
     open: BTreeMap<String, AsyncLogWriter>,
-    /// Persisted + opened dedicated stream slugs (excluding `_other`), seeded on startup
-    /// so `storage.max_streams` does not reset across restarts.
+    /// Committed + in-flight provisional dedicated stream slugs (excluding `_other`), seeded
+    /// on startup only from directories with actual committed stream data (R10#16).
     known: BTreeSet<String>,
+    /// Reference-counted in-flight claims for slugs not yet promoted by a successful write (R10#15).
+    provisional_refs: HashMap<String, usize>,
     /// Set by `close_writers` during shutdown so late in-flight requests cannot reopen writers (R7#21).
     closed: bool,
 }
 
-struct DiskReservation<'a> {
-    mgr: &'a StreamManager,
+struct DiskReservation {
+    acct: Arc<Mutex<DiskAccounting>>,
     bytes: u64,
 }
 
-impl DiskReservation<'_> {
-    /// Release `delta` committed bytes from this reservation so they are never double-counted
-    /// alongside `disk_acct.total_bytes` (R9#9).
+impl DiskReservation {
     fn release(&mut self, delta: u64) {
         let take = delta.min(self.bytes);
         if take > 0 {
             self.bytes -= take;
-            self.mgr.reserved_bytes.fetch_sub(take, Ordering::AcqRel);
+            let mut g = self
+                .acct
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.reserved_bytes = g.reserved_bytes.saturating_sub(take);
+        }
+    }
+
+    /// Release `delta` while the caller ALREADY holds `disk_acct` (R10#9).
+    fn release_locked(&mut self, g: &mut DiskAccounting, delta: u64) {
+        let take = delta.min(self.bytes);
+        if take > 0 {
+            self.bytes -= take;
+            g.reserved_bytes = g.reserved_bytes.saturating_sub(take);
         }
     }
 }
 
-impl Drop for DiskReservation<'_> {
+impl Drop for DiskReservation {
     fn drop(&mut self) {
         if self.bytes > 0 {
-            self.mgr
-                .reserved_bytes
-                .fetch_sub(self.bytes, Ordering::AcqRel);
+            let mut g = self
+                .acct
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.reserved_bytes = g.reserved_bytes.saturating_sub(self.bytes);
+            self.bytes = 0;
         }
     }
 }
 
-/// Leaf-level atomic disk accounting preventing eviction scans from overwriting
-/// concurrent committed growth or in-progress filesystem writes (#7).
+/// Leaf-level atomic disk accounting holding BOTH committed `total_bytes` and `reserved_bytes`
+/// under one lock so admission never mixes snapshots across concurrent transfers (R10#9).
 struct DiskAccounting {
     total_bytes: u64,
+    reserved_bytes: u64,
     write_gen: u64,
     in_flight_commits: u64,
-    /// Set when a reconciliation scan overlapped an in-flight commit so the next quiescent
-    /// admission schedules a fresh directory reconciliation without double-counting (R7#11).
+    /// Set when a reconciliation scan overlapped an in-flight commit or a failed writer open
+    /// left untracked metadata so the next admission reconciles cleanly (R7#11, R10#18).
     needs_reconcile: bool,
 }
 
@@ -261,12 +278,12 @@ impl<'a> CommitGuard<'a> {
     }
 
     /// Atomically add `written_bytes` to `total_bytes` and release `release_reserved` from `res`
-    /// under `disk_acct` so committed bytes are never double-counted (R9#9).
+    /// under `disk_acct` (R9#9, R10#9).
     fn commit_add_releasing(
         mut self,
         written_bytes: u64,
         release_reserved: u64,
-        res: &mut DiskReservation<'_>,
+        res: &mut DiskReservation,
     ) {
         let mut g = self
             .acct
@@ -276,7 +293,7 @@ impl<'a> CommitGuard<'a> {
             g.total_bytes = g.total_bytes.saturating_add(written_bytes);
             g.write_gen = g.write_gen.wrapping_add(1);
         }
-        res.release(release_reserved);
+        res.release_locked(&mut g, release_reserved);
         g.in_flight_commits = g.in_flight_commits.saturating_sub(1);
         self.finished = true;
     }
@@ -286,7 +303,7 @@ impl<'a> CommitGuard<'a> {
         new_len: u64,
         old_len: u64,
         extra_meta_bytes: u64,
-        res: Option<&mut DiskReservation<'_>>,
+        res: Option<&mut DiskReservation>,
     ) {
         let mut g = self
             .acct
@@ -305,7 +322,7 @@ impl<'a> CommitGuard<'a> {
         }
         if let Some(r) = res {
             let all = r.bytes;
-            r.release(all);
+            r.release_locked(&mut g, all);
         }
         g.write_gen = g.write_gen.wrapping_add(1);
         g.in_flight_commits = g.in_flight_commits.saturating_sub(1);
@@ -322,6 +339,76 @@ impl Drop for CommitGuard<'_> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             g.in_flight_commits = g.in_flight_commits.saturating_sub(1);
         }
+    }
+}
+
+struct BgBudgetGuard {
+    acct: Arc<Mutex<DiskAccounting>>,
+    bytes: u64,
+}
+
+impl DiskBudgetGuard for BgBudgetGuard {}
+
+impl Drop for BgBudgetGuard {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            let mut g = self
+                .acct
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.reserved_bytes = g.reserved_bytes.saturating_sub(self.bytes);
+            g.in_flight_commits = g.in_flight_commits.saturating_sub(1);
+            self.bytes = 0;
+        }
+    }
+}
+
+/// Coordinates `AsyncLogWriter` background compression & retention with `StreamManager`'s
+/// global disk cap and accounting generation (R10#19).
+struct ManagerDiskHook {
+    acct: Arc<Mutex<DiskAccounting>>,
+    global_max_bytes: u64,
+    global_cap_exceeded: Arc<AtomicBool>,
+    writers_closed: Arc<AtomicBool>,
+}
+
+impl DiskBudgetHook for ManagerDiskHook {
+    fn try_reserve(&self, bytes: u64) -> Option<Box<dyn DiskBudgetGuard>> {
+        if bytes > self.global_max_bytes || self.writers_closed.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut g = self
+            .acct
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.needs_reconcile
+            || self.global_cap_exceeded.load(Ordering::Acquire)
+            || self.writers_closed.load(Ordering::Acquire)
+            || g.total_bytes
+                .saturating_add(g.reserved_bytes)
+                .saturating_add(bytes)
+                > self.global_max_bytes
+        {
+            return None;
+        }
+        g.reserved_bytes = g.reserved_bytes.saturating_add(bytes);
+        g.in_flight_commits += 1;
+        Some(Box::new(BgBudgetGuard {
+            acct: Arc::clone(&self.acct),
+            bytes,
+        }))
+    }
+
+    fn record_delta(&self, added: u64, removed: u64, guard: Option<Box<dyn DiskBudgetGuard>>) {
+        {
+            let mut g = self
+                .acct
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.total_bytes = g.total_bytes.saturating_add(added).saturating_sub(removed);
+            g.write_gen = g.write_gen.wrapping_add(1);
+        }
+        drop(guard);
     }
 }
 
@@ -342,18 +429,19 @@ pub struct StreamManager {
     /// (`log_streams`, `trace_streams`, `metrics_state`). Never hold two Level 2 locks at once (#1).
     /// In-process per-emitter serialization for OTLP metric ingestion so concurrent requests
     /// to the same emitter wait cleanly while external `owner.lock` holders fail fast (R7#6).
-    metric_emitter_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    metric_emitter_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
     evict_lock: Mutex<()>,
     log_streams: Mutex<StreamPool>,
     trace_streams: Mutex<StreamPool>,
     metrics_state: Mutex<MetricsState>,
     _metrics_file_lock: File,
-    global_cap_exceeded: AtomicBool,
-    disk_acct: Mutex<DiskAccounting>,
-    reserved_bytes: AtomicU64,
+    /// Serializes durable `pruned_metrics.json` read-max-write-sync across all callers (R10#6).
+    watermark_lock: Mutex<()>,
+    global_cap_exceeded: Arc<AtomicBool>,
+    disk_acct: Arc<Mutex<DiskAccounting>>,
     estimated_metrics_bytes: AtomicU64,
     last_cap_check_ms: AtomicU64,
-    writers_closed: AtomicBool,
+    writers_closed: Arc<AtomicBool>,
     synced_metrics_pruned_wm: AtomicU64,
     observer: Option<Arc<dyn IngestObserver>>,
     observer_closed: AtomicBool,
@@ -414,6 +502,7 @@ impl StreamManager {
         let seed_stream_names = |root: &Path| -> BTreeSet<String> {
             list_subdir_paths(root)
                 .into_iter()
+                .filter(|p| dir_has_committed_stream_data(p))
                 .filter_map(|p| p.file_name()?.to_str().map(ToOwned::to_owned))
                 .filter(|name| name != "_other")
                 .collect()
@@ -468,11 +557,13 @@ impl StreamManager {
             log_streams: Mutex::new(StreamPool {
                 open: BTreeMap::new(),
                 known: known_logs,
+                provisional_refs: HashMap::new(),
                 closed: false,
             }),
             trace_streams: Mutex::new(StreamPool {
                 open: BTreeMap::new(),
                 known: known_traces,
+                provisional_refs: HashMap::new(),
                 closed: false,
             }),
             metrics_state: Mutex::new(MetricsState {
@@ -481,17 +572,18 @@ impl StreamManager {
             }),
             evict_lock: Mutex::new(()),
             _metrics_file_lock: lock_file,
-            global_cap_exceeded: AtomicBool::new(false),
-            disk_acct: Mutex::new(DiskAccounting {
+            watermark_lock: Mutex::new(()),
+            global_cap_exceeded: Arc::new(AtomicBool::new(false)),
+            disk_acct: Arc::new(Mutex::new(DiskAccounting {
                 total_bytes: init_total,
+                reserved_bytes: 0,
                 write_gen: 0,
                 in_flight_commits: 0,
                 needs_reconcile: false,
-            }),
-            reserved_bytes: AtomicU64::new(0),
+            })),
             estimated_metrics_bytes: AtomicU64::new(init_metrics),
             last_cap_check_ms: AtomicU64::new(0),
-            writers_closed: AtomicBool::new(false),
+            writers_closed: Arc::new(AtomicBool::new(false)),
             synced_metrics_pruned_wm: AtomicU64::new(0),
             observer,
             observer_closed: AtomicBool::new(false),
@@ -563,13 +655,6 @@ impl StreamManager {
         drop(trace_writers);
     }
 
-    fn current_total_bytes(&self) -> u64 {
-        self.disk_acct
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .total_bytes
-    }
-
     fn subtract_total_bytes(&self, bytes: u64) {
         let mut g = self
             .disk_acct
@@ -578,81 +663,66 @@ impl StreamManager {
         g.total_bytes = g.total_bytes.saturating_sub(bytes);
     }
 
-    /// Fast-path reservation when headroom is already available without eviction (#1).
-    fn try_reserve_disk_fast(&self, incoming_bytes: u64) -> Option<DiskReservation<'_>> {
+    /// Fast-path reservation checking and updating `total_bytes + reserved_bytes` atomically
+    /// under `disk_acct` (R10#9).
+    fn try_reserve_disk_fast(&self, incoming_bytes: u64) -> Option<DiskReservation> {
         if incoming_bytes > self.global_max_bytes || self.writers_closed.load(Ordering::Acquire) {
             return None;
         }
-        let prev_res = self
-            .reserved_bytes
-            .fetch_add(incoming_bytes, Ordering::AcqRel);
-        let guard = DiskReservation {
-            mgr: self,
-            bytes: incoming_bytes,
-        };
-        let (cur_total, needs_reconcile) = {
-            let g = self
-                .disk_acct
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (g.total_bytes, g.needs_reconcile)
-        };
-        if !needs_reconcile
+        let mut g = self
+            .disk_acct
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !g.needs_reconcile
             && !self.global_cap_exceeded.load(Ordering::Acquire)
-            && cur_total
-                .saturating_add(prev_res)
+            && !self.writers_closed.load(Ordering::Acquire)
+            && g.total_bytes
+                .saturating_add(g.reserved_bytes)
                 .saturating_add(incoming_bytes)
                 <= self.global_max_bytes
         {
-            Some(guard)
+            g.reserved_bytes = g.reserved_bytes.saturating_add(incoming_bytes);
+            Some(DiskReservation {
+                acct: Arc::clone(&self.disk_acct),
+                bytes: incoming_bytes,
+            })
         } else {
             None
         }
     }
 
-    /// Reserve `incoming_bytes` after evicting under `evict_lock` (Level 1).
-    /// Callers MUST NOT hold `metrics_state`, `log_streams`, or `trace_streams` (#1).
-    /// When `max_metric_evict_end_ms` is `Some(end_ms)`, only metric intervals strictly
-    /// older than `end_ms` may be evicted so metric backfills never evict newer data (#11).
+    /// Reserve `incoming_bytes` after evicting under `evict_lock` (Level 1), reading and
+    /// updating `total_bytes` + `reserved_bytes` atomically under `disk_acct` (R10#9).
     fn try_reserve_disk_evict(
         &self,
         incoming_bytes: u64,
         protected_metric: Option<&Path>,
         max_metric_evict_end_ms: Option<u64>,
         locked_dest_dir: Option<&Path>,
-    ) -> Option<DiskReservation<'_>> {
-        if incoming_bytes > self.global_max_bytes {
+    ) -> Option<DiskReservation> {
+        if incoming_bytes > self.global_max_bytes || self.writers_closed.load(Ordering::Acquire) {
             return None;
         }
-        if self.writers_closed.load(Ordering::Acquire) {
-            return None;
-        }
-        let prev_res = self
-            .reserved_bytes
-            .fetch_add(incoming_bytes, Ordering::AcqRel);
-        let guard = DiskReservation {
-            mgr: self,
-            bytes: incoming_bytes,
-        };
-        let (cur_total, needs_reconcile) = {
-            let g = self
+        let guard = {
+            let mut g = self
                 .disk_acct
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (g.total_bytes, g.needs_reconcile)
+            g.reserved_bytes = g.reserved_bytes.saturating_add(incoming_bytes);
+            let res = DiskReservation {
+                acct: Arc::clone(&self.disk_acct),
+                bytes: incoming_bytes,
+            };
+            if !g.needs_reconcile
+                && !self.global_cap_exceeded.load(Ordering::Acquire)
+                && !self.writers_closed.load(Ordering::Acquire)
+                && g.total_bytes.saturating_add(g.reserved_bytes) <= self.global_max_bytes
+            {
+                return Some(res);
+            }
+            res
         };
-        if !needs_reconcile
-            && !self.global_cap_exceeded.load(Ordering::Acquire)
-            && !self.writers_closed.load(Ordering::Acquire)
-            && cur_total
-                .saturating_add(prev_res)
-                .saturating_add(incoming_bytes)
-                <= self.global_max_bytes
-        {
-            return Some(guard);
-        }
 
-        // Evict down to `global_max_bytes - total_reserved` before deciding admission.
         let _evict_guard = self
             .evict_lock
             .lock()
@@ -660,7 +730,11 @@ impl StreamManager {
         if self.writers_closed.load(Ordering::Acquire) {
             return None;
         }
-        let total_reserved = self.reserved_bytes.load(Ordering::Acquire);
+        let total_reserved = self
+            .disk_acct
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .reserved_bytes;
         if total_reserved > self.global_max_bytes {
             return None;
         }
@@ -674,20 +748,23 @@ impl StreamManager {
         if self.writers_closed.load(Ordering::Acquire) {
             return None;
         }
-        let final_total = self.current_total_bytes();
-        if final_total.saturating_add(self.reserved_bytes.load(Ordering::Acquire))
-            <= self.global_max_bytes
-        {
-            Some(guard)
-        } else {
-            None
-        }
+        let fits = {
+            let g = self
+                .disk_acct
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            !g.needs_reconcile
+                && g.total_bytes.saturating_add(g.reserved_bytes) <= self.global_max_bytes
+        };
+        fits.then_some(guard)
     }
 
-    fn try_reserve_disk_for_writers(&self, incoming_bytes: u64) -> Option<DiskReservation<'_>> {
+    fn try_reserve_disk_for_writers(&self, incoming_bytes: u64) -> Option<DiskReservation> {
         self.try_reserve_disk_evict(incoming_bytes, None, None, None)
     }
 
+    /// Release reference-counted provisional stream claims and remove empty dirs when no
+    /// committed data or concurrent claim remains (R10#15, R10#16).
     fn release_provisional_stream_slots(
         &self,
         pool_mutex: &Mutex<StreamPool>,
@@ -701,8 +778,18 @@ impl StreamManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for slug in slugs {
-            if !pool.open.contains_key(slug) && !self.stream_dir_for(kind, slug).exists() {
-                pool.known.remove(slug);
+            if let Some(cnt) = pool.provisional_refs.get_mut(slug) {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    pool.provisional_refs.remove(slug);
+                    if !pool.open.contains_key(slug) {
+                        let dir = self.stream_dir_for(kind, slug);
+                        if !dir_has_committed_stream_data(&dir) {
+                            let _ = fs::remove_dir(&dir);
+                            pool.known.remove(slug);
+                        }
+                    }
+                }
             }
         }
     }
@@ -765,10 +852,16 @@ impl StreamManager {
             if pool.closed {
                 return Err(RecordPrepError::Closed);
             }
-            if pool.known.contains(slug.as_ref()) || pool.known.len() < self.max_streams {
-                if pool.known.insert(slug.to_string()) {
+            if pool.known.contains(slug.as_ref()) {
+                if pool.provisional_refs.contains_key(slug.as_ref()) {
+                    *pool.provisional_refs.entry(slug.to_string()).or_insert(0) += 1;
                     provisional_slugs.push(slug.to_string());
                 }
+                Arc::clone(slug)
+            } else if pool.known.len() < self.max_streams {
+                pool.known.insert(slug.to_string());
+                *pool.provisional_refs.entry(slug.to_string()).or_insert(0) += 1;
+                provisional_slugs.push(slug.to_string());
                 Arc::clone(slug)
             } else {
                 Arc::from("_other")
@@ -1374,46 +1467,56 @@ impl StreamManager {
         let mut grouped: BTreeMap<(String, u64), Vec<OtlpMetricPoint>> = BTreeMap::new();
         let mut pre_rejections: BTreeMap<(String, u64), String> = BTreeMap::new();
         let mut provisional_emitters: HashSet<String> = HashSet::new();
+        let mut tentative_overflow_buckets: HashSet<(String, u64)> = HashSet::new();
         let mut uncommitted_loss_ranges: Vec<(u64, u64)> = Vec::new();
         {
             let mut state = self
                 .metrics_state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut slug_to_emitter: HashMap<String, String> = HashMap::new();
+            let mut slug_to_emitter: HashMap<String, (String, bool)> = HashMap::new();
             for (slug, k, pt) in pending_points {
-                let emitter = if let Some(em) = slug_to_emitter.get(&slug) {
-                    em.clone()
-                } else {
-                    let candidate = format!("otlp-{slug}");
-                    let em = if state.emitters.contains(&candidate) {
-                        if state.provisional_refs.contains_key(&candidate)
-                            && provisional_emitters.insert(candidate.clone())
-                        {
-                            *state.provisional_refs.entry(candidate.clone()).or_insert(0) += 1;
-                        }
-                        candidate
-                    } else if state.emitters.len() < self.max_streams {
-                        state.emitters.insert(candidate.clone());
-                        if provisional_emitters.insert(candidate.clone()) {
-                            *state.provisional_refs.entry(candidate.clone()).or_insert(0) += 1;
-                        }
-                        candidate
+                let (emitter, is_tentative_overflow) =
+                    if let Some(entry) = slug_to_emitter.get(&slug) {
+                        entry.clone()
                     } else {
-                        "otlp-_other".to_owned()
+                        let candidate = format!("otlp-{slug}");
+                        let entry = if state.emitters.contains(&candidate) {
+                            if state.provisional_refs.contains_key(&candidate)
+                                && provisional_emitters.insert(candidate.clone())
+                            {
+                                *state.provisional_refs.entry(candidate.clone()).or_insert(0) += 1;
+                            }
+                            (candidate, false)
+                        } else if state.emitters.len() < self.max_streams {
+                            state.emitters.insert(candidate.clone());
+                            if provisional_emitters.insert(candidate.clone()) {
+                                *state.provisional_refs.entry(candidate.clone()).or_insert(0) += 1;
+                            }
+                            (candidate, false)
+                        } else {
+                            // Overflow while provisional slots are in-flight is tentative: a failed
+                            // provisional claim can later free a dedicated slot for this service (R10#13).
+                            ("otlp-_other".to_owned(), !state.provisional_refs.is_empty())
+                        };
+                        slug_to_emitter.insert(slug, entry.clone());
+                        entry
                     };
-                    slug_to_emitter.insert(slug, em.clone());
-                    em
-                };
+                if is_tentative_overflow {
+                    tentative_overflow_buckets.insert((emitter.clone(), k));
+                }
                 grouped.entry((emitter, k)).or_default().push(pt);
             }
             for (slug, k) in pending_rejects {
                 let candidate = format!("otlp-{slug}");
-                let resolved = slug_to_emitter.get(&slug).cloned().or_else(|| {
-                    (state.emitters.contains(&candidate)
-                        && !state.provisional_refs.contains_key(&candidate))
-                    .then_some(candidate)
-                });
+                let resolved = slug_to_emitter
+                    .get(&slug)
+                    .and_then(|(em, tent)| (!*tent).then(|| em.clone()))
+                    .or_else(|| {
+                        (state.emitters.contains(&candidate)
+                            && !state.provisional_refs.contains_key(&candidate))
+                        .then_some(candidate)
+                    });
                 if let Some(emitter) = resolved {
                     pre_rejections.entry((emitter, k)).or_insert_with(|| {
                         "one or more metric points in interval were rejected during OTLP decode"
@@ -1428,11 +1531,14 @@ impl StreamManager {
             }
             for (slug, k, reason) in pending_point_rejects {
                 let candidate = format!("otlp-{slug}");
-                let resolved = slug_to_emitter.get(&slug).cloned().or_else(|| {
-                    (state.emitters.contains(&candidate)
-                        && !state.provisional_refs.contains_key(&candidate))
-                    .then_some(candidate)
-                });
+                let resolved = slug_to_emitter
+                    .get(&slug)
+                    .and_then(|(em, tent)| (!*tent).then(|| em.clone()))
+                    .or_else(|| {
+                        (state.emitters.contains(&candidate)
+                            && !state.provisional_refs.contains_key(&candidate))
+                        .then_some(candidate)
+                    });
                 if let Some(emitter) = resolved {
                     pre_rejections
                         .entry((emitter, k))
@@ -1485,12 +1591,13 @@ impl StreamManager {
         let mut pre_loss_buckets: Vec<(String, u64)> = Vec::new();
         let mut pre_loss_ranges: Vec<(u64, u64)> = uncommitted_loss_ranges;
         for (em, bk) in &dropped_loss_buckets {
-            if self
-                .data_dir
-                .join("metrics")
-                .join(em)
-                .join("job.json")
-                .exists()
+            if !tentative_overflow_buckets.contains(&(em.clone(), *bk))
+                && self
+                    .data_dir
+                    .join("metrics")
+                    .join(em)
+                    .join("job.json")
+                    .exists()
             {
                 pre_loss_buckets.push((em.clone(), *bk));
             } else {
@@ -1509,9 +1616,38 @@ impl StreamManager {
             }
             pre_loss_ranges.push((lo, hi));
         }
+        // Pre-validate `metrics_loss.json` readability and pre-reserve bounded loss-ledger headroom
+        // BEFORE committing any bucket so a later bucket cannot fail loss recording on cap exhaustion
+        // after an earlier bucket already committed deltas (R10#5).
+        let metrics_root = self.data_dir.join("metrics");
+        if let Err(err) = read_metric_loss_ledger(&metrics_root) {
+            self.release_provisional_metric_emitters(&provisional_emitters);
+            let remaining: u64 = grouped.values().map(|v| v.len() as u64).sum();
+            self.write_errors.fetch_add(1, Ordering::Relaxed);
+            self.metrics_dropped.fetch_add(remaining, Ordering::Relaxed);
+            outcome.storage_failed += remaining.max(1);
+            outcome.retryable_storage_failure = true;
+            outcome.set_error(format!("read metric loss ledger: {err}"));
+            return outcome;
+        }
+        let loss_headroom_bytes = fs::symlink_metadata(metrics_root.join(METRICS_LOSS_FILE))
+            .map_or(0, |m| m.len())
+            .saturating_add(2048)
+            .saturating_add((all_buckets_vec.len() as u64).saturating_mul(128))
+            .min(self.global_max_bytes / 4);
+        let mut pre_loss_reservation: Option<DiskReservation> = if loss_headroom_bytes > 0 {
+            self.try_reserve_disk_fast(loss_headroom_bytes)
+        } else {
+            None
+        };
         if (!pre_loss_buckets.is_empty() || !pre_loss_ranges.is_empty())
-            && let Err(err) = self.record_metric_loss(&pre_loss_buckets, &pre_loss_ranges)
+            && let Err(err) = self.record_metric_loss(
+                &pre_loss_buckets,
+                &pre_loss_ranges,
+                Some(&mut pre_loss_reservation),
+            )
         {
+            drop(pre_loss_reservation);
             self.release_provisional_metric_emitters(&provisional_emitters);
             let remaining: u64 = grouped.values().map(|v| v.len() as u64).sum();
             self.metrics_dropped.fetch_add(remaining, Ordering::Relaxed);
@@ -1598,7 +1734,7 @@ impl StreamManager {
                     None
                 };
 
-                let mut pre_reservation: Option<DiskReservation<'_>> = None;
+                let mut pre_reservation: Option<DiskReservation> = None;
                 let mut retries = 0_u8;
 
                 loop {
@@ -1982,7 +2118,7 @@ impl StreamManager {
                         }
                     }
 
-                    if bucket_accepted.is_empty() && !lost_in_interval {
+                    if bucket_accepted.is_empty() && (!lost_in_interval || !job_exists) {
                         if local_rejected > 0 {
                             self.metrics_dropped
                                 .fetch_add(local_rejected, Ordering::Relaxed);
@@ -1991,6 +2127,9 @@ impl StreamManager {
                                 outcome.set_error(e);
                             }
                         }
+                        // Uncommitted emitter with zero admitted points must not create `job.json`
+                        // or claim a permanent `max_streams` slot; fall through to conservative
+                        // time-range loss marker (R10#14).
                         break;
                     }
 
@@ -2094,7 +2233,11 @@ impl StreamManager {
                     }
 
                     if emitter_lock.is_none() {
-                        if let Err(err) = ensure_private_dir(&dir) {
+                        if let Err(err) = ensure_private_dir(&dir).and_then(|()| {
+                            fs_security::sync_dir(&self.data_dir.join("metrics")).map_err(|e| {
+                                format!("sync metrics root after creating emitter `{emitter}`: {e}")
+                            })
+                        }) {
                             drop(plan_victim_locks);
                             let n = bucket_accepted.len() as u64;
                             self.write_errors.fetch_add(1, Ordering::Relaxed);
@@ -2234,11 +2377,12 @@ impl StreamManager {
                             outcome.accepted += n;
                             succeeded_for_observer.extend(bucket_accepted);
                         }
-                        Ok(fs_security::AtomicWriteOutcome::PublishedUnsynced(_sync_err)) => {
-                            // File was renamed into place (account bytes + do not double-count),
-                            // but directory fsync failed so `bucket_synced` remains false; any
-                            // loss marker falls through to `metrics_loss.json` (R9#5).
+                        Ok(fs_security::AtomicWriteOutcome::PublishedUnsynced(sync_err)) => {
+                            // Directory sync failed after rename: account visible disk bytes,
+                            // do NOT acknowledge or forward points, and record durable loss so
+                            // crash-lost updates can never appear Complete (R10#3).
                             bucket_wrote = true;
+                            bucket_needs_loss = true;
                             if new_len >= existing_file_len {
                                 self.estimated_metrics_bytes
                                     .fetch_add(new_len - existing_file_len, Ordering::AcqRel);
@@ -2258,11 +2402,14 @@ impl StreamManager {
                                 state.provisional_refs.remove(&emitter);
                                 state.emitters.insert(emitter.clone());
                             }
-                            self.write_errors.fetch_add(1, Ordering::Relaxed);
                             let n = bucket_accepted.len() as u64;
-                            self.metrics_accepted.fetch_add(n, Ordering::Relaxed);
-                            outcome.accepted += n;
-                            succeeded_for_observer.extend(bucket_accepted);
+                            self.write_errors.fetch_add(1, Ordering::Relaxed);
+                            self.metrics_dropped.fetch_add(n, Ordering::Relaxed);
+                            outcome.storage_failed += n.max(1);
+                            outcome.set_error(format!(
+                                "sync metric interval directory `{}`: {sync_err}",
+                                dir.display()
+                            ));
                         }
                         Err(err) => {
                             if !job_exists && extra_job_bytes > 0 {
@@ -2295,8 +2442,13 @@ impl StreamManager {
                 bucket_needs_loss = true;
             }
             if bucket_needs_loss && !bucket_synced {
-                let loss_res = if job_path.exists() {
-                    self.record_metric_loss(&[(emitter.clone(), k)], &[])
+                let is_tentative = tentative_overflow_buckets.contains(&(emitter.clone(), k));
+                let loss_res = if !is_tentative && job_path.exists() {
+                    self.record_metric_loss(
+                        &[(emitter.clone(), k)],
+                        &[],
+                        Some(&mut pre_loss_reservation),
+                    )
                 } else {
                     self.record_metric_loss(
                         &[],
@@ -2304,6 +2456,7 @@ impl StreamManager {
                             k.saturating_mul(METRIC_INTERVAL_MS),
                             k.saturating_add(1).saturating_mul(METRIC_INTERVAL_MS),
                         )],
+                        Some(&mut pre_loss_reservation),
                     )
                 };
                 if let Err(loss_err) = loss_res {
@@ -2315,9 +2468,12 @@ impl StreamManager {
                 }
             }
         }
+        drop(pre_loss_reservation);
         self.release_provisional_metric_emitters(&provisional_emitters);
 
-        if let Some(obs) = &self.observer
+        // Never forward points to remote observers when returning a retryable 503 failure (R10#5).
+        if !outcome.retryable_storage_failure
+            && let Some(obs) = &self.observer
             && !self.observer_closed.load(Ordering::Acquire)
         {
             let _gate = self
@@ -2337,15 +2493,22 @@ impl StreamManager {
     /// strictly older (`end_ms < incoming_end_ms`) intervals would free enough room for
     /// `workspace_bytes`. Returns `None` without unlinking any non-expired interval if
     /// eligible victims cannot cover the shortfall (#15, #21).
+    /// Weak-referenced per-emitter in-process lock cache so failed admissions cannot grow
+    /// heap memory independently of `max_streams` (R10#10).
     fn emitter_inproc_lock(&self, emitter: &str) -> Arc<Mutex<()>> {
         let mut map = self
             .metric_emitter_locks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Arc::clone(
-            map.entry(emitter.to_owned())
-                .or_insert_with(|| Arc::new(Mutex::new(()))),
-        )
+        if let Some(existing) = map.get(emitter).and_then(Weak::upgrade) {
+            return existing;
+        }
+        if map.len() > self.max_streams.saturating_mul(2).max(16) {
+            map.retain(|_, w| w.strong_count() > 0);
+        }
+        let lock = Arc::new(Mutex::new(()));
+        map.insert(emitter.to_owned(), Arc::downgrade(&lock));
+        lock
     }
 
     /// Read the durable metrics pruned watermark. Returns `Ok(None)` only when absent;
@@ -2369,19 +2532,26 @@ impl StreamManager {
         }
     }
 
+    /// Serialize durable `pruned_metrics.json` validation + monotonic publication across
+    /// every caller so concurrent evictions never regress the watermark and cached values
+    /// never bypass on-disk durability validation (R10#6, R10#7).
     fn record_metrics_pruned_watermark(&self, evicted_end_ms: u64) -> Result<(), String> {
         if evicted_end_ms == 0 {
             return Ok(());
         }
-        let cached = self.synced_metrics_pruned_wm.load(Ordering::Acquire);
-        if cached >= evicted_end_ms {
-            return Ok(());
-        }
+        let _wm_guard = self
+            .watermark_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let metrics_root = self.data_dir.join("metrics");
         ensure_private_dir(&metrics_root)?;
         let wm_path = metrics_root.join(METRICS_PRUNED_FILE);
-        let current = self.read_metrics_pruned_watermark()?.unwrap_or(0);
-        if current >= evicted_end_ms && current >= cached {
+        let cached = self.synced_metrics_pruned_wm.load(Ordering::Acquire);
+        let on_disk = self.read_metrics_pruned_watermark()?;
+        if let Some(current) = on_disk
+            && current >= evicted_end_ms
+            && current >= cached
+        {
             let file = fs_security::open_private_file_read(&wm_path)
                 .map_err(|e| format!("open metrics pruned watermark for sync: {e}"))?;
             file.sync_all()
@@ -2392,24 +2562,40 @@ impl StreamManager {
                 .fetch_max(current, Ordering::AcqRel);
             return Ok(());
         }
+        let current = on_disk.unwrap_or(0);
         let next = evicted_end_ms.max(current).max(cached);
+        let old_len = fs::symlink_metadata(&wm_path).map_or(0, |m| m.len());
         let bytes = serde_json::to_vec(&serde_json::json!({
             "pruned_until_ms": next,
         }))
         .map_err(|e| format!("serialize metrics pruned watermark: {e}"))?;
-        fs_security::atomic_write_private(&wm_path, &bytes)
-            .map_err(|e| format!("write metrics pruned watermark: {e}"))?;
-        self.synced_metrics_pruned_wm
-            .fetch_max(next, Ordering::AcqRel);
-        Ok(())
+        let new_len = bytes.len() as u64;
+        let commit = CommitGuard::enter(&self.disk_acct);
+        match fs_security::atomic_write_private_checked(&wm_path, &bytes) {
+            Ok(fs_security::AtomicWriteOutcome::Synced) => {
+                commit.commit_replace_releasing(new_len, old_len, 0, None);
+                self.synced_metrics_pruned_wm
+                    .fetch_max(next, Ordering::AcqRel);
+                Ok(())
+            }
+            Ok(fs_security::AtomicWriteOutcome::PublishedUnsynced(sync_err)) => {
+                commit.commit_replace_releasing(new_len, old_len, 0, None);
+                Err(format!("sync metrics pruned watermark dir: {sync_err}"))
+            }
+            Err(err) => {
+                drop(commit);
+                Err(format!("write metrics pruned watermark: {err}"))
+            }
+        }
     }
 
-    /// Persist `metrics_loss.json` with bounded disk reservation and accounting without
-    /// evicting unrelated history (R9#15).
+    /// Persist `metrics_loss.json` with bounded disk reservation and checked publication
+    /// accounting (visible bytes are always charged even when dir sync fails, R9#15, R10#17).
     fn record_metric_loss(
         &self,
         dropped_buckets: &[(String, u64)],
         overflow_ranges: &[(u64, u64)],
+        pre_res: Option<&mut Option<DiskReservation>>,
     ) -> Result<(), String> {
         let _guard = self
             .metrics_state
@@ -2440,20 +2626,59 @@ impl StreamManager {
         let loss_path = metrics_root.join(METRICS_LOSS_FILE);
         let old_len = fs::symlink_metadata(&loss_path).map_or(0, |m| m.len());
         let new_len = encoded.len() as u64;
-        let Some(mut loss_res) = self.try_reserve_disk_fast(new_len) else {
-            self.write_errors.fetch_add(1, Ordering::Relaxed);
-            return Err(
-                "local storage global_max_bytes cap exceeded for metrics loss ledger".into(),
-            );
-        };
+        let mut local_res: Option<DiskReservation> = None;
+        let use_pre = pre_res
+            .as_ref()
+            .and_then(|opt| opt.as_ref())
+            .is_some_and(|r| r.bytes >= new_len);
+        if !use_pre {
+            let Some(res) = self.try_reserve_disk_fast(new_len) else {
+                self.write_errors.fetch_add(1, Ordering::Relaxed);
+                return Err(
+                    "local storage global_max_bytes cap exceeded for metrics loss ledger".into(),
+                );
+            };
+            local_res = Some(res);
+        }
         ensure_private_dir(&metrics_root).inspect_err(|_| {
             self.write_errors.fetch_add(1, Ordering::Relaxed);
         })?;
         let commit = CommitGuard::enter(&self.disk_acct);
-        match fs_security::atomic_write_private(&loss_path, &encoded) {
-            Ok(()) => {
-                commit.commit_replace_releasing(new_len, old_len, 0, Some(&mut loss_res));
+        let release_res = |commit: CommitGuard<'_>,
+                           pre: Option<&mut Option<DiskReservation>>,
+                           mut local: Option<DiskReservation>| {
+            if use_pre && let Some(Some(r)) = pre {
+                // Only release the net growth from the shared pre-reservation so remaining
+                // buckets in the same request keep their reserved headroom.
+                let mut g = commit
+                    .acct
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if new_len >= old_len {
+                    let growth = new_len - old_len;
+                    g.total_bytes = g.total_bytes.saturating_add(growth);
+                    r.release_locked(&mut g, growth);
+                } else {
+                    g.total_bytes = g.total_bytes.saturating_sub(old_len - new_len);
+                }
+                g.write_gen = g.write_gen.wrapping_add(1);
+                g.in_flight_commits = g.in_flight_commits.saturating_sub(1);
+                let mut c = commit;
+                c.finished = true;
+                return;
+            }
+            commit.commit_replace_releasing(new_len, old_len, 0, local.as_mut());
+        };
+        match fs_security::atomic_write_private_checked(&loss_path, &encoded) {
+            Ok(fs_security::AtomicWriteOutcome::Synced) => {
+                release_res(commit, pre_res, local_res);
                 Ok(())
+            }
+            Ok(fs_security::AtomicWriteOutcome::PublishedUnsynced(sync_err)) => {
+                // Account visible bytes even though durability failed (R10#17).
+                release_res(commit, pre_res, local_res);
+                self.write_errors.fetch_add(1, Ordering::Relaxed);
+                Err(format!("sync metric loss ledger dir: {sync_err}"))
             }
             Err(err) => {
                 drop(commit);
@@ -2654,7 +2879,11 @@ impl StreamManager {
             .evict_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let reserved = self.reserved_bytes.load(Ordering::Acquire);
+        let reserved = self
+            .disk_acct
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .reserved_bytes;
         let target = self.global_max_bytes.saturating_sub(reserved);
         self.enforce_global_cap_locked(target, None, None, None)
     }
@@ -2692,44 +2921,52 @@ impl StreamManager {
             excluded.insert(p.to_path_buf());
         }
 
+        let wm_growth_headroom: u64 = 128;
         let mut preflight_stream_reclaimable = 0_u64;
+        let mut planned_backfill_metrics: Vec<(u64, PathBuf, u64)> = Vec::new();
         let mut skip_eviction = if max_metric_evict_end_ms.is_some() && total > target_bytes {
+            let shortfall = total.saturating_sub(target_bytes);
             let (stream_reclaimable, metric_victims) = self.preflight_reclaimable_and_lock(
                 protected_metric,
                 max_metric_evict_end_ms,
                 locked_dest_dir,
                 metrics_evict_blocked,
+                shortfall,
+                wm_growth_headroom,
                 &mut held_emitter_locks,
                 &mut held_stream_locks,
             );
             preflight_stream_reclaimable = stream_reclaimable;
             let metric_reclaimable: u64 = metric_victims.iter().map(|(_, _, l)| *l).sum();
+            let wm_cost = if metric_victims.is_empty() {
+                0
+            } else {
+                wm_growth_headroom
+            };
+            // Account for durable watermark file growth in feasibility check (R10#8).
             let mut abort = total
+                .saturating_add(wm_cost)
                 .saturating_sub(stream_reclaimable.saturating_add(metric_reclaimable))
                 > target_bytes;
-            // When the backfill plan requires metric eviction, publish the durable pruned
-            // watermark BEFORE unlinking any non-expired log, trace, or metric file (R9#7).
-            if !abort && total.saturating_sub(stream_reclaimable) > target_bytes {
-                let need_metric_bytes = total
-                    .saturating_sub(target_bytes)
-                    .saturating_sub(stream_reclaimable);
-                let mut covered = 0_u64;
-                let mut needed_wm_end_ms = 0_u64;
-                for (end_ms, _, len) in &metric_victims {
-                    covered = covered.saturating_add(*len);
-                    needed_wm_end_ms = needed_wm_end_ms.max(*end_ms);
-                    if covered >= need_metric_bytes {
-                        break;
-                    }
-                }
-                if needed_wm_end_ms > 0
-                    && self
-                        .record_metrics_pruned_watermark(needed_wm_end_ms)
-                        .is_err()
-                {
+            // Publish the full watermark for the locked executable metric plan BEFORE unlinking
+            // any non-expired log, trace, or metric file (R9#7, R10#8).
+            if !abort
+                && !metric_victims.is_empty()
+                && let Some(max_end_ms) = metric_victims.iter().map(|(e, _, _)| *e).max()
+            {
+                if self.record_metrics_pruned_watermark(max_end_ms).is_err() {
                     self.write_errors.fetch_add(1, Ordering::Relaxed);
                     metrics_evict_blocked = true;
                     abort = true;
+                } else {
+                    total = dir_bytes(&self.data_dir);
+                    if total.saturating_sub(stream_reclaimable.saturating_add(metric_reclaimable))
+                        > target_bytes
+                    {
+                        abort = true;
+                    } else {
+                        planned_backfill_metrics = metric_victims;
+                    }
                 }
             }
             if abort {
@@ -2740,6 +2977,26 @@ impl StreamManager {
         } else {
             false
         };
+
+        // Execute the exact pre-validated, watermark-published backfill metric victims first (R10#8).
+        if !skip_eviction && !planned_backfill_metrics.is_empty() {
+            let _guard = self
+                .metrics_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (reclaimed, wm_ok) = self.apply_metric_victims_locked(
+                &planned_backfill_metrics,
+                locked_dest_dir,
+                &held_emitter_locks,
+            );
+            total = total.saturating_sub(reclaimed);
+            if !wm_ok {
+                metrics_evict_blocked = true;
+                if total.saturating_sub(preflight_stream_reclaimable) > target_bytes {
+                    skip_eviction = true;
+                }
+            }
+        }
 
         if !skip_eviction && !metrics_evict_blocked {
             let (freed_m, wm_ok) = self.prune_metrics_size_cap(
@@ -2972,12 +3229,15 @@ impl StreamManager {
             .collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn preflight_reclaimable_and_lock(
         &self,
         protected_metric: Option<&Path>,
         max_metric_evict_end_ms: Option<u64>,
         locked_dest_dir: Option<&Path>,
         metrics_evict_blocked: bool,
+        shortfall: u64,
+        wm_growth_headroom: u64,
         held_emitter_locks: &mut HashMap<PathBuf, File>,
         held_stream_locks: &mut HashMap<PathBuf, File>,
     ) -> (u64, Vec<(u64, PathBuf, u64)>) {
@@ -3021,9 +3281,18 @@ impl StreamManager {
         }
 
         let mut metric_victims: Vec<(u64, PathBuf, u64)> = Vec::new();
-        if metrics_evict_blocked {
+        // If reclaimable log/trace bytes already cover the shortfall, skip ALL metric
+        // candidate validation and emitter locking (R10#20).
+        if metrics_evict_blocked || stream_reclaimable >= shortfall {
             return (stream_reclaimable, metric_victims);
         }
+
+        let max_preflight_metric_validations: usize = 64;
+        let needed_metric_bytes = shortfall
+            .saturating_sub(stream_reclaimable)
+            .saturating_add(wm_growth_headroom);
+        let mut metric_covered = 0_u64;
+        let mut validated_count = 0_usize;
 
         let _guard = self
             .metrics_state
@@ -3033,6 +3302,11 @@ impl StreamManager {
         let mut candidates = list_otlp_metric_interval_files(&self.data_dir.join("metrics"));
         candidates.sort_by_key(|e| e.end_ms);
         for entry in candidates {
+            if metric_covered >= needed_metric_bytes
+                || validated_count >= max_preflight_metric_validations
+            {
+                break;
+            }
             if !entry.evictable {
                 continue;
             }
@@ -3059,9 +3333,11 @@ impl StreamManager {
                     continue;
                 }
             }
+            validated_count += 1;
             if let Some(actual_len) =
                 validate_otlp_interval_file_for_eviction(edir, emitter, &entry.path, entry.k)
             {
+                metric_covered = metric_covered.saturating_add(actual_len);
                 metric_victims.push((entry.end_ms, entry.path, actual_len));
             }
         }
@@ -3358,12 +3634,24 @@ impl StreamManager {
             let opts = WriterOptions {
                 flush_interval: Duration::from_secs(1),
                 maintain_interval: Duration::from_mins(1),
+                disk_budget: Some(Arc::new(ManagerDiskHook {
+                    acct: Arc::clone(&self.disk_acct),
+                    global_max_bytes: self.global_max_bytes,
+                    global_cap_exceeded: Arc::clone(&self.global_cap_exceeded),
+                    writers_closed: Arc::clone(&self.writers_closed),
+                })),
                 ..WriterOptions::default()
             };
             if let Ok(w) = open_writer(&dir, policy, &opts) {
                 open_added = w.open_added_bytes();
                 pool.open.insert(dest_key.to_owned(), w);
             } else {
+                // Failed open may have created `policy.json` or migrated `.len`; invalidate cached
+                // total so the next admission reconciles filesystem bytes (R10#18).
+                self.disk_acct
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .needs_reconcile = true;
                 self.write_errors.fetch_add(1, Ordering::Relaxed);
                 return Err(());
             }
@@ -3373,6 +3661,9 @@ impl StreamManager {
         };
         let stream_dir = writer.dir().to_path_buf();
         let (outcomes, written_bytes) = writer.write_batch_sync(items);
+        if outcomes.iter().any(|o| matches!(o, WriteOutcome::Accepted)) {
+            pool.provisional_refs.remove(dest_key);
+        }
         Ok((
             stream_dir,
             outcomes,
@@ -3592,6 +3883,22 @@ fn open_writer(
 fn ensure_private_dir(path: &Path) -> Result<(), String> {
     fs_security::ensure_private_dir(path)
         .map_err(|e| format!("prepare storage directory `{}`: {e}", path.display()))
+}
+
+fn dir_has_committed_stream_data(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        e.file_name().to_str().is_some_and(|name| {
+            name == "policy.json"
+                || (name.starts_with("active-")
+                    && Path::new(name)
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl")))
+                || (name.starts_with("seg-") && name.ends_with(".jsonl.zst"))
+        })
+    })
 }
 
 fn list_subdir_paths(root: &Path) -> Vec<PathBuf> {
@@ -4471,6 +4778,103 @@ max_bytes = "256KiB"
         }]);
         assert_eq!(closed_out.accepted, 0);
         assert!(closed_out.retryable_storage_failure);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn round10_watermark_republish_empty_stream_and_uncommitted_emitter() {
+        let dir = std::env::temp_dir().join(format!("clio-r10-store-mgr-{}", now_epoch_ms()));
+        let _ = fs::remove_dir_all(&dir);
+
+        // R10#16: pre-existing empty stream directory on disk must NOT consume a max_streams slot
+        // at startup.
+        fs::create_dir_all(dir.join("logs").join("stale-empty")).expect("empty stream dir");
+        let mut cfg = test_cfg(&dir);
+        cfg.storage.max_streams = 1;
+        cfg.storage.global_max_bytes = "32MiB".into();
+        let mgr = StreamManager::open(&cfg, None).expect("manager");
+
+        let now_ms = now_epoch_ms();
+        let ts_ns = now_ms * 1_000_000;
+        let def_real = Arc::new(Definition::service("real-svc"));
+        let log_out = mgr.ingest_logs(vec![(
+            def_real,
+            LogRecord {
+                received_unix_nano: ts_ns,
+                body: Some(Value::String("hello".into())),
+                ..LogRecord::default()
+            },
+        )]);
+        assert_eq!(log_out.accepted, 1);
+        assert!(
+            dir.join("logs").join("real-svc").exists(),
+            "empty stream dir must not steal dedicated max_streams slot"
+        );
+
+        // R10#7: deleting or regressing pruned_metrics.json must NOT be short-circuited by
+        // cached metrics_pruned_floor_ms; the watermark must be republished on disk.
+        let wm_path = dir.join("metrics").join(METRICS_PRUNED_FILE);
+        mgr.record_metrics_pruned_watermark(1_000_000)
+            .expect("initial watermark");
+        assert_eq!(
+            mgr.read_metrics_pruned_watermark().unwrap(),
+            Some(1_000_000)
+        );
+        fs::remove_file(&wm_path).expect("delete watermark");
+        mgr.record_metrics_pruned_watermark(500_000)
+            .expect("republish after deletion");
+        assert_eq!(
+            mgr.read_metrics_pruned_watermark().unwrap(),
+            Some(1_000_000),
+            "republished watermark must preserve cached floor"
+        );
+
+        // R10#14: an uncommitted metric emitter whose points are all rejected (e.g. exceeding
+        // MAX_INTERVAL_FILE_BYTES) must NOT create job.json or claim a permanent slot.
+        let mut huge_attrs = BTreeMap::new();
+        huge_attrs.insert(
+            "blob".to_string(),
+            Value::String("x".repeat(MAX_INTERVAL_FILE_BYTES + 1024)),
+        );
+        let bad_out = mgr.ingest_metrics(vec![OtlpMetricPoint {
+            service: Arc::from("ghost-svc"),
+            stream_fingerprint: Arc::from(""),
+            stream_identity: Arc::default(),
+            name: Arc::from("bad_gauge"),
+            unit: Arc::from(""),
+            attributes: huge_attrs,
+            start_time_unix_nano: 0,
+            time_unix_nano: ts_ns,
+            data: OtlpMetricData::Gauge(Number::int(1)),
+        }]);
+        assert_eq!(bad_out.accepted, 0);
+        assert!(
+            !dir.join("metrics")
+                .join("otlp-ghost-svc")
+                .join("job.json")
+                .exists(),
+            "zero-accepted uncommitted emitter must not write job.json"
+        );
+        let good_out = mgr.ingest_metrics(vec![OtlpMetricPoint {
+            service: Arc::from("real-metric-svc"),
+            stream_fingerprint: Arc::from(""),
+            stream_identity: Arc::default(),
+            name: Arc::from("ok_gauge"),
+            unit: Arc::from(""),
+            attributes: BTreeMap::new(),
+            start_time_unix_nano: 0,
+            time_unix_nano: ts_ns,
+            data: OtlpMetricData::Gauge(Number::int(42)),
+        }]);
+        assert_eq!(good_out.accepted, 1);
+        assert!(
+            dir.join("metrics")
+                .join("otlp-real-metric-svc")
+                .join("job.json")
+                .exists(),
+            "real-metric-svc must claim the dedicated metric emitter slot"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

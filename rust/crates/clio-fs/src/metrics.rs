@@ -964,15 +964,41 @@ pub fn valid_interval(file: &IntervalFile, job: &JobRecord, k: u64) -> bool {
 /// Read interval files in `[from_ms, to_ms)` and add them up per series.
 pub fn read_metrics(dir: &Path, q: &MetricsQuery) -> Result<MetricsReport, FsError> {
     let root = dir.join("metrics");
-    let mut emitters: Vec<String> = match fs::read_dir(&root) {
-        Ok(entries) => entries
-            .flatten()
-            .filter(|e| e.file_type().ok().is_some_and(|ft| ft.is_dir()))
-            .filter_map(|e| e.file_name().to_str().map(ToOwned::to_owned))
-            .collect(),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+    let mut enum_errors: Vec<(String, String)> = Vec::new();
+    let mut emitters: Vec<String> = Vec::new();
+    match fs::read_dir(&root) {
+        Ok(entries) => {
+            for entry in entries {
+                match entry {
+                    Ok(e) => match e.file_type() {
+                        Ok(ft) if ft.is_dir() => {
+                            if let Some(name) = e.file_name().to_str() {
+                                emitters.push(name.to_owned());
+                            } else {
+                                enum_errors.push((
+                                    e.file_name().to_string_lossy().into_owned(),
+                                    "non-UTF-8 emitter directory name".to_owned(),
+                                ));
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            enum_errors.push((
+                                e.file_name().to_string_lossy().into_owned(),
+                                format!("inspect metrics entry: {err}"),
+                            ));
+                        }
+                    },
+                    Err(err) => {
+                        enum_errors
+                            .push(("*".to_owned(), format!("enumerate metrics root: {err}")));
+                    }
+                }
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => return Err(err.into()),
-    };
+    }
     // Ignore lock-only phantom emitter directories that have neither `job.json` nor any
     // interval `*.json` files (e.g. after a first OTLP write failed storage admission),
     // while retaining missing-job errors for directories with actual orphaned intervals (R8#15).
@@ -1014,12 +1040,20 @@ pub fn read_metrics(dir: &Path, q: &MetricsQuery) -> Result<MetricsReport, FsErr
         status,
         reason: Some(reason.to_owned()),
     };
+    for (em, reason) in enum_errors {
+        if q.emitter
+            .as_deref()
+            .is_none_or(|only| only == em || em == "*")
+        {
+            incomplete.push(whole(&em, IntervalStatus::Partial, &reason));
+        }
+    }
     if let Some(only) = &q.emitter {
         if !emitters.contains(only) {
             incomplete.push(whole(only, IntervalStatus::Missing, "no such emitter"));
         }
         emitters.retain(|e| e == only);
-    } else if emitters.is_empty() {
+    } else if emitters.is_empty() && incomplete.is_empty() {
         incomplete.push(whole("*", IntervalStatus::Missing, "no emitters"));
     }
     let loss_ledger_state = read_metric_loss_ledger(&root);

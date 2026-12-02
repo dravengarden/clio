@@ -140,6 +140,9 @@ fn main() {
     let noise_p99 = noise[((noise.len() - 1) as f64 * 0.99) as usize] as f64 / 1000.0;
     let pct = |p: f64| lat[((lat.len() - 1) as f64 * p) as usize] as f64 / 1000.0;
     let ratio = written as f64 / line_bytes as f64;
+    // Measure cold-segment v4 Bloom-pruned trace_id lookup latency + zstd compression ratio.
+    let trace_bench = bench_cold_trace_lookup();
+
     let report = serde_json::json!({
         "records": total,
         "seconds": elapsed,
@@ -150,6 +153,7 @@ fn main() {
         "record_line_bytes_per_legacy_line_byte": line_bytes as f64 / legacy_bytes as f64,
         "line_bytes": line_bytes,
         "written_bytes": written,
+        "cold_trace_lookup": trace_bench,
     });
     println!("{}", serde_json::to_string_pretty(&report).expect("json"));
     let _ = std::fs::remove_dir_all(&dir);
@@ -167,4 +171,67 @@ fn main() {
         eprintln!("bench gates failed: {}", failed.join(", "));
         std::process::exit(1);
     }
+}
+
+fn bench_cold_trace_lookup() -> serde_json::Value {
+    use clio_core::{Definition, Filter, LogRecord, QuerySpec};
+    use std::sync::Arc;
+
+    let tdir = std::env::temp_dir().join(format!("clio-trace-bench-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tdir);
+    let policy = Policy {
+        segment_bytes: 256 * 1024,
+        max_bytes: 64 * 1024 * 1024,
+        ..Policy::default()
+    };
+    let w = AsyncLogWriter::open(&tdir, Some(policy), &WriterOptions::default()).expect("open");
+    let def = Arc::new(Definition::service("trace-bench-api"));
+    let now_ns = clio_fs::now_epoch_ms().saturating_mul(1_000_000);
+    let target_tid = "0123456789abcdef0123456789abcdef";
+    let mut batch = Vec::with_capacity(200);
+    // Write 8 compressed segments (~2 MiB total), with the target trace_id in only 1 segment.
+    for seg in 0..8_u64 {
+        batch.clear();
+        for i in 0..200_u64 {
+            let tid = if seg == 3 && i == 100 {
+                Some(target_tid.to_owned())
+            } else {
+                Some(format!("{seg:016x}{i:016x}"))
+            };
+            batch.push((
+                Arc::clone(&def),
+                LogRecord {
+                    received_unix_nano: now_ns + seg * 10_000_000 + i * 1_000,
+                    trace_id: tid,
+                    body: Some(serde_json::Value::String(format!(
+                        "handled request seg={seg} idx={i} with payload padding for compression benchmark"
+                    ))),
+                    ..LogRecord::default()
+                },
+            ));
+        }
+        let _ = w.write_batch_sync(&batch);
+        let _ = w.force_rotate_and_compress();
+    }
+    drop(w);
+
+    let spec = QuerySpec {
+        filter: Some(Filter::parse(&format!(r#"trace_id == "{target_tid}""#)).expect("filter")),
+        limit: 50,
+        ..QuerySpec::default()
+    };
+    let t0 = Instant::now();
+    let rep = clio_fs::query_dir_report(&tdir, &spec).expect("query");
+    let lookup_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+    let stats = clio_fs::stats_dir(&tdir).expect("stats");
+    let _ = std::fs::remove_dir_all(&tdir);
+    assert_eq!(rep.records.len(), 1, "expected exact 1 matching trace row");
+
+    serde_json::json!({
+        "segments": 8,
+        "matched": rep.records.len(),
+        "lookup_us": lookup_us,
+        "compression_ratio": stats.compression_ratio,
+        "raw_bytes_in_cold": stats.total_raw_bytes_in_cold,
+    })
 }

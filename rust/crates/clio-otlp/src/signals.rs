@@ -618,6 +618,23 @@ fn fnv_end_part(h: &mut u64) {
     *h = h.wrapping_mul(0x0100_0000_01b3);
 }
 
+struct FnvWriter<'a>(&'a mut u64);
+
+impl std::io::Write for FnvWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        fnv_feed(self.0, buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Stream canonical JSON bytes directly into FNV-1a without allocating temporary strings (R10#21).
+fn fnv_feed_json_value(h: &mut u64, val: &Value) {
+    let _ = serde_json::to_writer(FnvWriter(h), val);
+}
+
 pub(crate) fn hash_resource_fingerprint_seed(
     resource: Option<&Map<String, Value>>,
     resource_schema_url: &str,
@@ -633,17 +650,15 @@ pub(crate) fn hash_resource_fingerprint_seed(
     if let Some(res) = resource
         && let Some(Value::Object(attrs)) = res.get("attributes")
     {
-        let mut keys: Vec<&String> = attrs
-            .keys()
-            .filter(|k| k.as_str() != "service.name")
-            .collect();
-        keys.sort();
-        for k in keys {
+        for (k, v) in attrs {
+            if k.as_str() == "service.name" {
+                continue;
+            }
             has_any = true;
             fnv_feed(&mut h, b"r.");
             fnv_feed(&mut h, k.as_bytes());
             fnv_feed(&mut h, b"=");
-            fnv_feed(&mut h, attrs[k].to_string().as_bytes());
+            fnv_feed_json_value(&mut h, v);
             fnv_end_part(&mut h);
         }
     }
@@ -677,14 +692,12 @@ pub(crate) fn finish_metric_stream_fingerprint(
             }
         }
         if let Some(Value::Object(attrs)) = sc.get("attributes") {
-            let mut keys: Vec<&String> = attrs.keys().collect();
-            keys.sort();
-            for k in keys {
+            for (k, v) in attrs {
                 has_any = true;
                 fnv_feed(&mut h, b"sa.");
                 fnv_feed(&mut h, k.as_bytes());
                 fnv_feed(&mut h, b"=");
-                fnv_feed(&mut h, attrs[k].to_string().as_bytes());
+                fnv_feed_json_value(&mut h, v);
                 fnv_end_part(&mut h);
             }
         }

@@ -485,3 +485,85 @@ fn round9_pb_metrics_merges_repeated_same_oneof_arm_and_validates_skipped_dp_wir
         "malformed skipped datapoint wire must fail decoding"
     );
 }
+
+#[test]
+fn round10_pb_merges_repeated_resource_validates_nested_kv_and_ignores_overwritten_arm_rejects() {
+    fn encode_ld(field_num: u32, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let tag = (field_num << 3) | 2;
+        prost::encoding::encode_varint(u64::from(tag), &mut out);
+        prost::encoding::encode_varint(payload.len() as u64, &mut out);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    let recv = 1_796_000_000_000_000_000_u64;
+    let make_kv = |k: &str, v: &str| -> Vec<u8> {
+        let mut kv = Vec::new();
+        kv.extend(encode_ld(1, k.as_bytes()));
+        kv.extend(encode_ld(2, &encode_ld(1, v.as_bytes())));
+        kv
+    };
+    let make_dp = |ts: u64, val: i64| -> Vec<u8> {
+        let mut dp = Vec::new();
+        prost::encoding::encode_varint((3 << 3) | 1, &mut dp);
+        dp.extend_from_slice(&ts.to_le_bytes());
+        prost::encoding::encode_varint((6 << 3) | 1, &mut dp);
+        dp.extend_from_slice(&val.to_le_bytes());
+        dp
+    };
+
+    // R10#24: two Resource fragments; first carries `service.name`, second carries `env` — both must merge.
+    let res1 = encode_ld(1, &make_kv("service.name", "merged-svc"));
+    let res2 = encode_ld(1, &make_kv("deployment.environment", "prod"));
+    let mut metric = Vec::new();
+    metric.extend(encode_ld(1, b"req.count"));
+    metric.extend(encode_ld(5, &encode_ld(1, &make_dp(recv, 42))));
+    let sm = encode_ld(2, &metric);
+    let mut rm = Vec::new();
+    rm.extend(encode_ld(1, &res1));
+    rm.extend(encode_ld(1, &res2));
+    rm.extend(encode_ld(2, &sm));
+    let req = encode_ld(1, &rm);
+    let dec = decode_metrics_protobuf(&req, recv).expect("merge repeated resource");
+    assert_eq!(dec.points.len(), 1);
+    assert_eq!(dec.points[0].service.as_ref(), "merged-svc");
+    assert_eq!(
+        dec.points[0]
+            .stream_identity
+            .resource_attributes
+            .get("deployment.environment"),
+        Some(&serde_json::Value::String("prod".into()))
+    );
+
+    // R10#22: malformed nested KeyValue inside a budget-skipped datapoint must fail decoding.
+    let mut bad_kv = Vec::new();
+    bad_kv.extend(encode_ld(1, &[0xff, 0xfe])); // invalid UTF-8 key
+    let mut bad_dp = make_dp(recv, 1);
+    bad_dp.extend(encode_ld(7, &bad_kv));
+    let mut bad_metric = Vec::new();
+    bad_metric.extend(encode_ld(1, b"m"));
+    bad_metric.extend(encode_ld(5, &encode_ld(1, &bad_dp)));
+    let bad_req = encode_ld(1, &encode_ld(2, &encode_ld(2, &bad_metric)));
+    assert!(
+        decode_metrics_protobuf_with_budget(&bad_req, recv, 1).is_err(),
+        "malformed nested KeyValue in skipped datapoint must fail"
+    );
+
+    // R10#23: overwritten Gauge arm before surviving Sum arm must not inflate budget rejection count.
+    let mut over_metric = Vec::new();
+    over_metric.extend(encode_ld(1, b"switched"));
+    // Overwritten Gauge with 2 datapoints:
+    let mut g_cont = Vec::new();
+    g_cont.extend(encode_ld(1, &make_dp(recv - 60_000_000_000, 1)));
+    g_cont.extend(encode_ld(1, &make_dp(recv - 60_000_000_000, 2)));
+    over_metric.extend(encode_ld(5, &g_cont));
+    // Surviving Sum with 1 datapoint:
+    over_metric.extend(encode_ld(7, &encode_ld(1, &make_dp(recv, 3))));
+    let over_req = encode_ld(1, &encode_ld(2, &encode_ld(2, &over_metric)));
+    let over_dec = decode_metrics_protobuf_with_budget(&over_req, recv, 1).expect("budget reject");
+    assert_eq!(
+        over_dec.rejected, 1,
+        "only surviving Sum datapoint should be counted as rejected"
+    );
+}

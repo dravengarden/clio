@@ -8,12 +8,14 @@
 //! readable.
 //! See `docs/design/storage.md`.
 
+pub mod bloom;
 pub mod fs_security;
 mod layout;
 mod metrics;
 mod store;
 mod writer;
 
+pub use bloom::BloomIndex;
 pub use layout::{Listing, Source, list as list_dir};
 pub use metrics::{
     Coverage, EmitReport, HistogramSummary, INTERVAL_SCHEMA_V2, IntervalFile, IntervalState,
@@ -29,7 +31,10 @@ pub use store::{
     evict_oldest_segment_with_lock, oldest_evictable_raw_dir, oldest_evictable_segment_dir,
     reclaimable_stream_bytes, try_lock_stream_dir,
 };
-pub use writer::{AsyncLogWriter, Logger, WriteOutcome, WriterOptions, WriterStats};
+pub use writer::{
+    AsyncLogWriter, DiskBudgetGuard, DiskBudgetHook, Logger, WriteOutcome, WriterOptions,
+    WriterStats,
+};
 
 use clio_core::{DecodedLine, LineDecoder, QuerySpec, Row, Severity, SinkHealth};
 use serde::{Deserialize, Serialize};
@@ -109,8 +114,8 @@ impl Policy {
     }
 }
 
-/// Segment index version written by the strict unresolved-definition validator (R9#19).
-pub(crate) const CURRENT_INDEX_VERSION: u8 = 3;
+/// Segment index version with strict unresolved-definition validation + Bloom indexes (R9#19, R10#25).
+pub(crate) const CURRENT_INDEX_VERSION: u8 = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SegmentMeta {
@@ -123,10 +128,32 @@ pub struct SegmentMeta {
     pub compressed_bytes: u64,
     pub level_counts: BTreeMap<String, u64>,
     pub services: Vec<String>,
+    /// True if at least one record in this segment carries a non-empty `trace_id`.
+    #[serde(default)]
+    pub has_traces: bool,
+    /// True if at least one record in this segment carries a non-empty `span_id`.
+    #[serde(default)]
+    pub has_spans: bool,
+    /// True if at least one record in this segment carries a `code` or `event_name`.
+    #[serde(default)]
+    pub has_codes: bool,
+    /// Compact Bloom filter over lowercased `trace_id` values present in this segment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_bloom: Option<BloomIndex>,
+    /// Compact Bloom filter over lowercased `span_id` values present in this segment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span_bloom: Option<BloomIndex>,
+    /// Compact Bloom filter over `code` and `event_name` values present in this segment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_bloom: Option<BloomIndex>,
 }
 
 impl SegmentMeta {
     fn matches_query(&self, spec: &QuerySpec) -> bool {
+        // Never prune pre-v4 segments whose index predates current projection/Bloom invariants (R9#19, R10#25).
+        if self.version < CURRENT_INDEX_VERSION {
+            return true;
+        }
         if let Some(from) = spec.from_ms
             && self.max_ts_ms < from
         {
@@ -152,6 +179,65 @@ impl SegmentMeta {
                 .any(|(name, &cnt)| cnt > 0 && Severity::parse(name).is_some_and(|s| s >= min_lvl));
             if !has_level {
                 return false;
+            }
+        }
+        if let Some(code) = &spec.code {
+            if !self.has_codes {
+                return false;
+            }
+            if let Some(bloom) = &self.code_bloom
+                && !bloom.might_contain(code.as_bytes())
+            {
+                return false;
+            }
+        }
+        if let Some(filter) = &spec.filter {
+            let hints = filter.index_hints();
+            if let Some(svcs) = &hints.services
+                && (svcs.is_empty()
+                    || !svcs
+                        .iter()
+                        .any(|want| self.services.iter().any(|have| have == want)))
+            {
+                return false;
+            }
+            if let Some(min_lvl) = hints.min_level {
+                let has_level = self.level_counts.iter().any(|(name, &cnt)| {
+                    cnt > 0 && Severity::parse(name).is_some_and(|s| s >= min_lvl)
+                });
+                if !has_level {
+                    return false;
+                }
+            }
+            if let Some(tids) = &hints.trace_ids {
+                if tids.is_empty() || !self.has_traces {
+                    return false;
+                }
+                if let Some(bloom) = &self.trace_bloom
+                    && !tids.iter().any(|t| bloom.might_contain(t.as_bytes()))
+                {
+                    return false;
+                }
+            }
+            if let Some(sids) = &hints.span_ids {
+                if sids.is_empty() || !self.has_spans {
+                    return false;
+                }
+                if let Some(bloom) = &self.span_bloom
+                    && !sids.iter().any(|s| bloom.might_contain(s.as_bytes()))
+                {
+                    return false;
+                }
+            }
+            if let Some(codes) = &hints.codes {
+                if codes.is_empty() || !self.has_codes {
+                    return false;
+                }
+                if let Some(bloom) = &self.code_bloom
+                    && !codes.iter().any(|c| bloom.might_contain(c.as_bytes()))
+                {
+                    return false;
+                }
             }
         }
         true
@@ -244,9 +330,153 @@ pub(crate) struct ScanCounts {
 /// then active files. Each file is decoded with its own definitions (legacy rows
 /// and `record` lines). The visitor gets the record and its stored line length. Unreadable
 /// files are skipped and counted.
+/// Zero-allocation raw-line byte prefilter for validated v4 compressed segments.
+///
+/// Only needles guaranteed to appear verbatim in JSON (printable ASCII without `"` or `\`)
+/// are included so skipping non-matching lines BEFORE `serde_json` never produces false negatives.
+struct LinePrefilter {
+    /// Conjunctive list of disjunctive needle groups (each group has `(needle_bytes, case_insensitive)`).
+    groups: Vec<Vec<(Vec<u8>, bool)>>,
+}
+
+impl LinePrefilter {
+    fn from_query(spec: &QuerySpec) -> Self {
+        let mut groups: Vec<Vec<(Vec<u8>, bool)>> = Vec::new();
+        let is_safe_json_literal = |s: &str| -> bool {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| (0x20..=0x7e).contains(&b) && b != b'"' && b != b'\\')
+        };
+        if let Some(code) = &spec.code
+            && is_safe_json_literal(code)
+        {
+            groups.push(vec![(code.as_bytes().to_vec(), false)]);
+        }
+        if let Some(sub) = &spec.contains
+            && is_safe_json_literal(sub)
+        {
+            groups.push(vec![(sub.to_ascii_lowercase().into_bytes(), true)]);
+        }
+        let mut push_group = |vals: &[String], ci: bool| {
+            if !vals.is_empty() && vals.iter().all(|v| is_safe_json_literal(v)) {
+                groups.push(
+                    vals.iter()
+                        .map(|v| {
+                            (
+                                if ci {
+                                    v.to_ascii_lowercase().into_bytes()
+                                } else {
+                                    v.as_bytes().to_vec()
+                                },
+                                ci,
+                            )
+                        })
+                        .collect(),
+                );
+            }
+        };
+        if let Some(filter) = &spec.filter {
+            let hints = filter.index_hints();
+            if let Some(tids) = &hints.trace_ids {
+                push_group(tids, true);
+            }
+            if let Some(sids) = &hints.span_ids {
+                push_group(sids, true);
+            }
+            if let Some(codes) = &hints.codes {
+                push_group(codes, false);
+            }
+        }
+        Self { groups }
+    }
+
+    #[inline]
+    fn is_active(&self) -> bool {
+        !self.groups.is_empty()
+    }
+
+    #[inline]
+    fn line_might_match(&self, line: &str) -> bool {
+        let hay = line.as_bytes();
+        // Always decode per-file definition lines so resource/scope context stays exact.
+        if bytes_contains(hay, b"\"clio_def\"") || bytes_contains(hay, b"\"def\"") {
+            return true;
+        }
+        self.groups.iter().all(|group| {
+            group.iter().any(|(needle, ci)| {
+                if *ci {
+                    bytes_contains_ascii_ci(hay, needle)
+                } else {
+                    bytes_contains(hay, needle)
+                }
+            })
+        })
+    }
+}
+
+#[inline]
+fn bytes_contains(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.len() > hay.len() {
+        return false;
+    }
+    let first = needle[0];
+    let last = needle[needle.len() - 1];
+    let end = hay.len() - needle.len() + 1;
+    let mut i = 0;
+    while i < end {
+        if hay[i] == first
+            && hay[i + needle.len() - 1] == last
+            && &hay[i..i + needle.len()] == needle
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[inline]
+fn bytes_contains_ascii_ci(hay: &[u8], lower_needle: &[u8]) -> bool {
+    if lower_needle.is_empty() {
+        return true;
+    }
+    if lower_needle.len() > hay.len() {
+        return false;
+    }
+    let first = lower_needle[0];
+    let last = lower_needle[lower_needle.len() - 1];
+    let end = hay.len() - lower_needle.len() + 1;
+    let mut i = 0;
+    while i < end {
+        if hay[i].to_ascii_lowercase() == first
+            && hay[i + lower_needle.len() - 1].to_ascii_lowercase() == last
+            && hay[i..i + lower_needle.len()]
+                .iter()
+                .zip(lower_needle.iter())
+                .all(|(a, b)| a.to_ascii_lowercase() == *b)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 pub(crate) fn scan_lines(
     dir: &Path,
     keep: impl Fn(&SegmentMeta) -> bool,
+    visit: impl FnMut(&Row, usize) -> ControlFlow<()>,
+) -> Result<ScanCounts, FsError> {
+    scan_lines_with_prefilter(dir, keep, None, visit)
+}
+
+fn scan_lines_with_prefilter(
+    dir: &Path,
+    keep: impl Fn(&SegmentMeta) -> bool,
+    prefilter: Option<&LinePrefilter>,
     mut visit: impl FnMut(&Row, usize) -> ControlFlow<()>,
 ) -> Result<ScanCounts, FsError> {
     let listing = layout::list(dir)?;
@@ -254,8 +484,10 @@ pub(crate) fn scan_lines(
         unreadable: listing.unreadable,
         ..ScanCounts::default()
     };
+    let mut line_buf = String::with_capacity(4096);
     for (path, meta) in &listing.segments {
-        if !keep(meta) {
+        // Never prune pre-v4 segments in shared scanner (R10#25).
+        if meta.version >= CURRENT_INDEX_VERSION && !keep(meta) {
             counts.pruned += 1;
             continue;
         }
@@ -273,14 +505,32 @@ pub(crate) fn scan_lines(
             counts.unreadable += 1;
             continue;
         };
+        let use_prefilter = meta.version >= CURRENT_INDEX_VERSION
+            && prefilter.is_some_and(LinePrefilter::is_active);
+        let mut reader = BufReader::new(zst);
         let mut decoder = LineDecoder::default();
         let mut file_corrupt = false;
-        for line in BufReader::new(zst).lines() {
-            let Ok(line) = line else {
-                file_corrupt = true;
-                break;
-            };
-            match decoder.decode_classified(&line) {
+        loop {
+            line_buf.clear();
+            match reader.read_line(&mut line_buf) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(_) => {
+                    file_corrupt = true;
+                    break;
+                }
+            }
+            let line = line_buf.trim_end_matches(['\r', '\n']);
+            if line.is_empty() {
+                continue;
+            }
+            if use_prefilter
+                && let Some(pf) = prefilter
+                && !pf.line_might_match(line)
+            {
+                continue;
+            }
+            match decoder.decode_classified(line) {
                 DecodedLine::Empty | DecodedLine::Definition => {}
                 DecodedLine::Row(rec) => {
                     if visit(&rec, line.len()).is_break() {
@@ -548,10 +798,15 @@ pub fn query_dir_report(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<Query
     let mut unreadable = listing.unreadable;
     let mut newest: Vec<(RowRank, Row, usize)> = Vec::new();
     let mut truncated = false;
+    let prefilter = LinePrefilter::from_query(spec);
     let mut discarded_max_rank: Option<RowRank> = None;
     for file in newest_first_files(&listing) {
+        let validated_v4 = file
+            .meta
+            .as_ref()
+            .is_some_and(|m| m.version >= CURRENT_INDEX_VERSION);
         if let Some(meta) = &file.meta
-            && meta.version >= CURRENT_INDEX_VERSION
+            && validated_v4
         {
             if !meta.matches_query(spec) {
                 continue;
@@ -563,6 +818,7 @@ pub fn query_dir_report(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<Query
                 continue;
             }
         }
+        let use_prefilter = file.compressed && validated_v4 && prefilter.is_active();
         let mut decoder = LineDecoder::default();
         let mut file_corrupt = false;
         let compact_threshold = limit.saturating_mul(2).max(64);
@@ -573,6 +829,9 @@ pub fn query_dir_report(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<Query
         let ok = stream_store_file_lines(&file, |line| {
             let cur_line = line_idx;
             line_idx = line_idx.saturating_add(1);
+            if use_prefilter && !prefilter.line_might_match(line) {
+                return;
+            }
             match decoder.decode_classified(line) {
                 DecodedLine::Empty | DecodedLine::Definition => {}
                 DecodedLine::Row(r) | DecodedLine::UnresolvedRow(r) => {
@@ -892,9 +1151,11 @@ pub fn aggregate_dir(
     let mut groups: BTreeMap<(Option<u64>, BTreeMap<String, String>), GroupAcc> = BTreeMap::new();
     let mut scanned_records = 0_u64;
     let mut matched_records = 0_u64;
-    let counts = scan_lines(
+    let prefilter = LinePrefilter::from_query(&spec.filter);
+    let counts = scan_lines_with_prefilter(
         dir.as_ref(),
         |meta| meta.matches_query(&spec.filter),
+        Some(&prefilter),
         |rec, _| {
             scanned_records += 1;
             if !spec.filter.matches(rec) {

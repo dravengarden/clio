@@ -96,7 +96,10 @@ pub(crate) fn legacy_payload_for_meta(meta_name: &str) -> Option<String> {
 #[derive(Debug, Clone)]
 pub enum Source {
     /// A complete compressed segment (store or legacy layout) with its index.
-    Segment { path: PathBuf, meta: SegmentMeta },
+    Segment {
+        path: PathBuf,
+        meta: Box<SegmentMeta>,
+    },
     /// An uncompressed active file (`active-<n>` or the legacy `active.jsonl`); read up to
     /// its last newline.
     Active { path: PathBuf },
@@ -121,7 +124,7 @@ impl Listing {
             .iter()
             .map(|(path, meta)| Source::Segment {
                 path: path.clone(),
-                meta: meta.clone(),
+                meta: Box::new(meta.clone()),
             })
             .collect();
         out.extend(

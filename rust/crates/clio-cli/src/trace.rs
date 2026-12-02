@@ -35,6 +35,17 @@ pub struct TraceReport {
     pub sources_tried: Vec<String>,
     pub spans: usize,
     pub logs: usize,
+    /// `parent_span_id` values referenced locally that have no matching `span_id` on this host,
+    /// indicating an upstream caller on another machine.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_parent_span_ids: Vec<String>,
+    /// Redacted remote peer services/hosts observed in matched span/log attributes to guide
+    /// cross-machine `clio trace` fan-out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remote_peers: Vec<String>,
+    /// Distinct sibling/async `trace_id` values referenced by span links.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_trace_ids: Vec<String>,
     pub entries: Vec<TraceTimelineEntry>,
 }
 
@@ -210,7 +221,7 @@ pub fn run_trace(
 
     let mut spans = 0_usize;
     let mut logs = 0_usize;
-    let entries = matched
+    let entries: Vec<TraceTimelineEntry> = matched
         .into_iter()
         .map(|(is_span, row)| {
             if is_span {
@@ -283,6 +294,28 @@ pub fn run_trace(
         "complete"
     };
 
+    let local_span_ids: std::collections::BTreeSet<&str> = entries
+        .iter()
+        .filter_map(|e| e.span_id.as_deref())
+        .collect();
+    let mut missing_parents = std::collections::BTreeSet::new();
+    let mut remote_peers = std::collections::BTreeSet::new();
+    let mut linked_traces = std::collections::BTreeSet::new();
+    for entry in &entries {
+        if let Some(pid) = entry.parent_span_id.as_deref()
+            && !pid.is_empty()
+            && !local_span_ids.contains(pid)
+        {
+            missing_parents.insert(pid.to_owned());
+        }
+        collect_cross_machine_hints(
+            &entry.fields,
+            &target,
+            &mut remote_peers,
+            &mut linked_traces,
+        );
+    }
+
     TraceReport {
         trace_id: target,
         coverage,
@@ -290,7 +323,72 @@ pub fn run_trace(
         sources_tried,
         spans,
         logs,
+        missing_parent_span_ids: missing_parents.into_iter().collect(),
+        remote_peers: remote_peers.into_iter().collect(),
+        linked_trace_ids: linked_traces.into_iter().collect(),
         entries,
+    }
+}
+
+fn collect_cross_machine_hints(
+    fields: &std::collections::BTreeMap<String, serde_json::Value>,
+    self_trace_id: &str,
+    remote_peers: &mut std::collections::BTreeSet<String>,
+    linked_traces: &mut std::collections::BTreeSet<String>,
+) {
+    let mut record_peer = |raw: &str| {
+        let cleaned = clio_core::redact_str(raw.trim());
+        let trimmed = cleaned.trim();
+        if !trimmed.is_empty() && trimmed.len() <= 256 && remote_peers.len() < 32 {
+            remote_peers.insert(trimmed.to_owned());
+        }
+    };
+    for key in ["peer.service", "rpc.service", "net.peer.name", "url.host"] {
+        if let Some(s) = fields.get(key).and_then(serde_json::Value::as_str) {
+            record_peer(s);
+        }
+    }
+    if let Some(addr) = fields
+        .get("server.address")
+        .and_then(serde_json::Value::as_str)
+    {
+        if let Some(port) = fields
+            .get("server.port")
+            .and_then(serde_json::Value::as_u64)
+        {
+            record_peer(&format!("{addr}:{port}"));
+        } else {
+            record_peer(addr);
+        }
+    }
+    for url_key in ["url.full", "http.url"] {
+        if let Some(raw) = fields.get(url_key).and_then(serde_json::Value::as_str) {
+            let safe = clio_core::strip_url_userinfo(raw);
+            if let Some((_, after_scheme)) = safe.split_once("://") {
+                let host = after_scheme
+                    .split(['/', '?', '#'])
+                    .next()
+                    .unwrap_or_default()
+                    .rsplit('@')
+                    .next()
+                    .unwrap_or_default();
+                record_peer(host);
+            }
+        }
+    }
+    if let Some(links) = fields
+        .get("otel.span")
+        .and_then(|v| v.get("links"))
+        .and_then(serde_json::Value::as_array)
+    {
+        for link in links {
+            if let Some(tid) = link.get("trace_id").and_then(serde_json::Value::as_str) {
+                let low = tid.trim().to_ascii_lowercase();
+                if !low.is_empty() && low != self_trace_id && linked_traces.len() < 32 {
+                    linked_traces.insert(low);
+                }
+            }
+        }
     }
 }
 
@@ -499,6 +597,82 @@ mod tests {
             report.entries[1].parent_span_id.as_deref(),
             Some("bbbb000000000002")
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trace_extracts_cross_machine_missing_parents_peers_and_linked_traces() {
+        let dir = std::env::temp_dir().join(format!(
+            "clio-trace-hints-{}-{}",
+            std::process::id(),
+            clio_fs::now_epoch_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tdir = dir.join("traces").join("payments");
+        let w = clio_fs::AsyncLogWriter::open(
+            &tdir,
+            Some(clio_fs::Policy::default()),
+            &clio_fs::WriterOptions::default(),
+        )
+        .expect("open");
+        let def = std::sync::Arc::new(clio_core::Definition::service("payments"));
+        let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let mut attrs = serde_json::Map::new();
+        attrs.insert("span_id".into(), serde_json::json!("00f067aa0ba902b7"));
+        attrs.insert("peer.service".into(), serde_json::json!("ledger-db"));
+        attrs.insert(
+            "server.address".into(),
+            serde_json::json!("ledger.example.test"),
+        );
+        attrs.insert("server.port".into(), serde_json::json!(5432));
+        attrs.insert(
+            "url.full".into(),
+            serde_json::json!("https://alice:topsecret@billing.example.test:8443/charge"),
+        );
+        attrs.insert(
+            "otel.span".into(),
+            serde_json::json!({
+                "parent_id": "1111222233334444",
+                "duration_ms": 42.5,
+                "links": [{"trace_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "span_id": "bbbbbbbbbbbbbbbb"}]
+            }),
+        );
+        let _ = w.write_batch_sync(&[(
+            def,
+            clio_core::LogRecord {
+                received_unix_nano: clio_fs::now_epoch_ms().saturating_mul(1_000_000),
+                trace_id: Some(tid.into()),
+                attributes: attrs,
+                body: Some(serde_json::Value::String("POST /charge".into())),
+                ..clio_core::LogRecord::default()
+            },
+        )]);
+        drop(w);
+
+        let report = run_trace(tid, &dir, &[], None, None, None, 50);
+        assert_eq!(report.spans, 1);
+        assert_eq!(report.missing_parent_span_ids, vec!["1111222233334444"]);
+        assert!(report.remote_peers.contains(&"ledger-db".to_owned()));
+        assert!(
+            report
+                .remote_peers
+                .contains(&"ledger.example.test:5432".to_owned())
+        );
+        assert!(
+            report
+                .remote_peers
+                .contains(&"billing.example.test:8443".to_owned())
+        );
+        assert!(
+            !report.remote_peers.iter().any(|p| p.contains("topsecret")),
+            "URL credentials must never leak into remote_peers: {:?}",
+            report.remote_peers
+        );
+        assert_eq!(
+            report.linked_trace_ids,
+            vec!["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -20,7 +20,23 @@ use std::fmt;
 
 const MAX_EXPR_BYTES: usize = 4096;
 const MAX_PREDICATES: usize = 64;
+const MAX_IN_ITEMS: usize = 64;
 const MAX_REGEX_BYTES: usize = 1 << 20;
+
+/// Sound necessary index-pruning constraints extracted from a compiled [`Filter`] AST.
+///
+/// Every populated field is guaranteed to be a *necessary* condition for any matching row
+/// (zero false negatives):
+/// - `Some(vec)` on a set field means a matching row's value MUST belong to `vec`.
+/// - `Some(sev)` on `min_level` means a matching row's severity MUST be `>= sev`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IndexHints {
+    pub trace_ids: Option<Vec<String>>,
+    pub span_ids: Option<Vec<String>>,
+    pub codes: Option<Vec<String>>,
+    pub services: Option<Vec<String>>,
+    pub min_level: Option<Severity>,
+}
 
 /// A compiled filter. Serializes as its source text.
 #[derive(Clone)]
@@ -66,6 +82,7 @@ enum Node {
     Not(Box<Node>),
     Exists(Path),
     Cmp(Path, Op, Lit),
+    In(Path, bool, Vec<Lit>),
     Re(Path, bool, regex::Regex),
 }
 
@@ -110,6 +127,7 @@ enum Tok {
     RParen,
     LBracket,
     RBracket,
+    Comma,
     Dot,
 }
 
@@ -132,6 +150,7 @@ fn lex(src: &str) -> Result<Vec<Tok>, FilterError> {
             ')' => out.push(Tok::RParen),
             '[' => out.push(Tok::LBracket),
             ']' => out.push(Tok::RBracket),
+            ',' => out.push(Tok::Comma),
             '.' if !chars.get(i + 1).is_some_and(char::is_ascii_digit) => out.push(Tok::Dot),
             '"' | '\'' => {
                 let quote = c;
@@ -316,40 +335,52 @@ impl Parser {
             return Ok(Node::Exists(self.path()?));
         }
         let path = self.path()?;
+        // Support `path in (a, b)` / `path not in [a, b]` list predicates.
+        let not_in = if self.keyword("not") {
+            let saved = self.pos;
+            self.pos += 1;
+            if self.keyword("in") {
+                true
+            } else {
+                self.pos = saved;
+                false
+            }
+        } else {
+            false
+        };
+        if not_in || self.keyword("in") {
+            self.pos += 1;
+            let close = match self.next() {
+                Some(Tok::LParen) => Tok::RParen,
+                Some(Tok::LBracket) => Tok::RBracket,
+                _ => return Err(err("expected `(` or `[` after `in`")),
+            };
+            let mut items = Vec::new();
+            if self.peek() != Some(&close) {
+                loop {
+                    if items.len() >= MAX_IN_ITEMS {
+                        return Err(err("too many values in `in` list"));
+                    }
+                    items.push(self.literal()?);
+                    if self.peek() == Some(&Tok::Comma) {
+                        self.pos += 1;
+                        if self.peek() == Some(&close) {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if self.next() != Some(close) {
+                return Err(err("expected closing `)` or `]` for `in` list"));
+            }
+            return Ok(Node::In(path, not_in, items));
+        }
         let Some(Tok::Op(op)) = self.next() else {
             return Err(err("expected an operator after the path"));
         };
-        let lit = match self.next() {
-            // Quoted text is always a string; bare words may be keywords.
-            Some(Tok::Str(s)) => Lit::Str(s),
-            Some(Tok::Ident(s)) => {
-                // Read the whole bare word first (`db.timeout`, `true.x`), so a
-                // keyword prefix does not end it.
-                let mut word = s;
-                while self.peek() == Some(&Tok::Dot) {
-                    self.pos += 1;
-                    match self.next() {
-                        Some(Tok::Ident(part)) => {
-                            word.push('.');
-                            word.push_str(&part);
-                        }
-                        Some(Tok::Num(n)) => {
-                            word.push('.');
-                            word.push_str(&n.to_string());
-                        }
-                        _ => return Err(err("expected a word after `.`")),
-                    }
-                }
-                match word.as_str() {
-                    "true" => Lit::Bool(true),
-                    "false" => Lit::Bool(false),
-                    "null" => Lit::Null,
-                    _ => Lit::Str(word),
-                }
-            }
-            Some(Tok::Num(n)) => Lit::Num(n),
-            _ => return Err(err("expected a value")),
-        };
+        let lit = self.literal()?;
         match op {
             "=~" | "!~" => {
                 let Lit::Str(pattern) = lit else {
@@ -372,6 +403,37 @@ impl Parser {
                 };
                 Ok(Node::Cmp(path, op, lit))
             }
+        }
+    }
+
+    fn literal(&mut self) -> Result<Lit, FilterError> {
+        match self.next() {
+            Some(Tok::Str(s)) => Ok(Lit::Str(s)),
+            Some(Tok::Ident(s)) => {
+                let mut word = s;
+                while self.peek() == Some(&Tok::Dot) {
+                    self.pos += 1;
+                    match self.next() {
+                        Some(Tok::Ident(part)) => {
+                            word.push('.');
+                            word.push_str(&part);
+                        }
+                        Some(Tok::Num(n)) => {
+                            word.push('.');
+                            word.push_str(&n.to_string());
+                        }
+                        _ => return Err(err("expected a word after `.`")),
+                    }
+                }
+                Ok(match word.as_str() {
+                    "true" => Lit::Bool(true),
+                    "false" => Lit::Bool(false),
+                    "null" => Lit::Null,
+                    _ => Lit::Str(word),
+                })
+            }
+            Some(Tok::Num(n)) => Ok(Lit::Num(n)),
+            _ => Err(err("expected a value")),
         }
     }
 
@@ -457,6 +519,127 @@ impl Filter {
     pub fn matches(&self, rec: &Row) -> bool {
         eval(&self.root, rec)
     }
+
+    /// Extract sound necessary index-pruning hints from this filter expression.
+    #[must_use]
+    pub fn index_hints(&self) -> IndexHints {
+        extract_hints(&self.root)
+    }
+}
+
+fn intersect_sets(a: Option<Vec<String>>, b: Option<Vec<String>>) -> Option<Vec<String>> {
+    match (a, b) {
+        (None, x) | (x, None) => x,
+        (Some(sa), Some(sb)) => Some(sa.into_iter().filter(|x| sb.contains(x)).collect()),
+    }
+}
+
+fn union_sets(a: Option<Vec<String>>, b: Option<Vec<String>>) -> Option<Vec<String>> {
+    let (mut sa, sb) = (a?, b?);
+    for item in sb {
+        if !sa.contains(&item) {
+            sa.push(item);
+        }
+    }
+    (sa.len() <= MAX_IN_ITEMS).then_some(sa)
+}
+
+fn next_severity(s: Severity) -> Option<Severity> {
+    match s {
+        Severity::Trace => Some(Severity::Debug),
+        Severity::Debug => Some(Severity::Info),
+        Severity::Info => Some(Severity::Warning),
+        Severity::Warning => Some(Severity::Error),
+        Severity::Error => Some(Severity::Critical),
+        Severity::Critical => None,
+    }
+}
+
+fn hint_from_equality(path: &Path, lits: &[Lit]) -> IndexHints {
+    let mut out = IndexHints::default();
+    let collect_strings = |lowercase: bool| -> Option<Vec<String>> {
+        let mut vals = Vec::new();
+        for lit in lits {
+            if let Lit::Str(s) = lit {
+                let v = if lowercase {
+                    s.to_ascii_lowercase()
+                } else {
+                    s.clone()
+                };
+                if !vals.contains(&v) {
+                    vals.push(v);
+                }
+            }
+        }
+        Some(vals)
+    };
+    match path {
+        Path::TraceId => out.trace_ids = collect_strings(true),
+        Path::Field(f) if f == "span_id" => out.span_ids = collect_strings(true),
+        Path::Code => out.codes = collect_strings(false),
+        Path::Field(f) if f == "event_name" => out.codes = collect_strings(false),
+        Path::Service => out.services = collect_strings(false),
+        Path::Level => {
+            let mut min_lvl: Option<Severity> = None;
+            for lit in lits {
+                if let Lit::Str(name) = lit
+                    && let Some(sev) = severity_rank(name)
+                {
+                    min_lvl = Some(min_lvl.map_or(sev, |cur| cur.min(sev)));
+                }
+            }
+            out.min_level = min_lvl;
+        }
+        _ => {}
+    }
+    out
+}
+
+fn extract_hints(node: &Node) -> IndexHints {
+    match node {
+        Node::And(a, b) => {
+            let ha = extract_hints(a);
+            let hb = extract_hints(b);
+            IndexHints {
+                trace_ids: intersect_sets(ha.trace_ids, hb.trace_ids),
+                span_ids: intersect_sets(ha.span_ids, hb.span_ids),
+                codes: intersect_sets(ha.codes, hb.codes),
+                services: intersect_sets(ha.services, hb.services),
+                min_level: match (ha.min_level, hb.min_level) {
+                    (Some(x), Some(y)) => Some(x.max(y)),
+                    (Some(x), None) | (None, Some(x)) => Some(x),
+                    (None, None) => None,
+                },
+            }
+        }
+        Node::Or(a, b) => {
+            let ha = extract_hints(a);
+            let hb = extract_hints(b);
+            IndexHints {
+                trace_ids: union_sets(ha.trace_ids, hb.trace_ids),
+                span_ids: union_sets(ha.span_ids, hb.span_ids),
+                codes: union_sets(ha.codes, hb.codes),
+                services: union_sets(ha.services, hb.services),
+                min_level: match (ha.min_level, hb.min_level) {
+                    (Some(x), Some(y)) => Some(x.min(y)),
+                    _ => None,
+                },
+            }
+        }
+        Node::Cmp(path, Op::Eq, lit) => hint_from_equality(path, std::slice::from_ref(lit)),
+        Node::Cmp(Path::Level, Op::Ge, Lit::Str(name)) => IndexHints {
+            min_level: severity_rank(name),
+            ..IndexHints::default()
+        },
+        Node::Cmp(Path::Level, Op::Gt, Lit::Str(name)) => IndexHints {
+            min_level: severity_rank(name).and_then(next_severity),
+            ..IndexHints::default()
+        },
+        Node::In(path, false, lits) => hint_from_equality(path, lits),
+        Node::Not(_) | Node::Exists(_) | Node::Re(..) | Node::Cmp(..) | Node::In(_, true, _) => {
+            IndexHints::default()
+        }
+    }
 }
 
 enum Val<'a> {
@@ -518,6 +701,27 @@ fn cmp_ord(op: Op, ord: std::cmp::Ordering) -> bool {
     }
 }
 
+fn cmp_value(path: &Path, value: &Val<'_>, lit: &Lit) -> Option<std::cmp::Ordering> {
+    match (value, lit) {
+        (Val::Level(level), Lit::Str(name)) => severity_rank(name).map(|want| level.cmp(&want)),
+        (Val::Str(have), Lit::Str(want)) => {
+            if matches!(path, Path::TraceId) || matches!(path, Path::Field(f) if f == "span_id") {
+                Some(
+                    have.as_ref()
+                        .to_ascii_lowercase()
+                        .cmp(&want.to_ascii_lowercase()),
+                )
+            } else {
+                Some(have.as_ref().cmp(want.as_str()))
+            }
+        }
+        (Val::Num(have), Lit::Num(want)) => have.partial_cmp(want),
+        (Val::Bool(have), Lit::Bool(want)) => Some(have.cmp(want)),
+        (Val::Null, Lit::Null) => Some(std::cmp::Ordering::Equal),
+        _ => None,
+    }
+}
+
 fn eval(node: &Node, rec: &Row) -> bool {
     match node {
         Node::And(a, b) => eval(a, rec) && eval(b, rec),
@@ -538,34 +742,29 @@ fn eval(node: &Node, rec: &Row) -> bool {
             };
             re.is_match(&text) != *negate
         }
+        Node::In(path, negate, lits) => {
+            let Some(value) = get(rec, path) else {
+                return false;
+            };
+            let matched = lits
+                .iter()
+                .any(|lit| cmp_value(path, &value, lit) == Some(std::cmp::Ordering::Equal));
+            matched != *negate
+        }
         Node::Cmp(path, op, lit) => {
             let Some(value) = get(rec, path) else {
                 return false;
             };
-            let ord = match (&value, lit) {
-                (Val::Level(level), Lit::Str(name)) => match severity_rank(name) {
-                    Some(want) => level.cmp(&want),
-                    None => return false,
-                },
-                (Val::Str(have), Lit::Str(want)) => {
-                    if matches!(path, Path::TraceId) {
-                        have.as_ref()
-                            .to_ascii_lowercase()
-                            .cmp(&want.to_ascii_lowercase())
+            match cmp_value(path, &value, lit) {
+                Some(ord) => cmp_ord(*op, ord),
+                None => {
+                    if matches!((&value, lit), (Val::Level(_), Lit::Str(_))) {
+                        false
                     } else {
-                        have.as_ref().cmp(want.as_str())
+                        matches!(op, Op::Ne)
                     }
                 }
-                (Val::Num(have), Lit::Num(want)) => match have.partial_cmp(want) {
-                    Some(o) => o,
-                    None => return false,
-                },
-                (Val::Bool(have), Lit::Bool(want)) => have.cmp(want),
-                (Val::Null, Lit::Null) => std::cmp::Ordering::Equal,
-                // Mismatched kinds are unequal and unordered.
-                _ => return matches!(op, Op::Ne),
-            };
-            cmp_ord(*op, ord)
+            }
         }
     }
 }
@@ -697,5 +896,38 @@ mod tests {
         let f_surr =
             Filter::parse(r#"service == "svc\r\n\u000b\uD83D\uDE80""#).expect("parse surrogate");
         assert!(f_surr.matches(&r), "surrogate pair must decode to U+1F680");
+    }
+
+    #[test]
+    fn in_operator_and_index_hints_work() {
+        let mut r = rec();
+        r.service = "api".into();
+        r.trace_id = Some("0123456789abcdef0123456789abcdef".into());
+        r.code = Some("db.timeout".into());
+        r.level = Severity::Error;
+
+        let f = Filter::parse(
+            r#"service in ("api", "web") and trace_id in ["0123456789ABCDEF0123456789ABCDEF", "ffff"] and code not in ("ok")"#,
+        )
+        .expect("parse in");
+        assert!(f.matches(&r));
+
+        let hints = f.index_hints();
+        assert_eq!(hints.services, Some(vec!["api".into(), "web".into()]));
+        assert_eq!(
+            hints.trace_ids,
+            Some(vec![
+                "0123456789abcdef0123456789abcdef".into(),
+                "ffff".into()
+            ])
+        );
+        assert_eq!(hints.codes, None, "`not in` must stay conservative");
+
+        let f_or =
+            Filter::parse(r#"(trace_id == "aaa" or trace_id == "bbb") and level >= warning"#)
+                .expect("parse or");
+        let h_or = f_or.index_hints();
+        assert_eq!(h_or.trace_ids, Some(vec!["aaa".into(), "bbb".into()]));
+        assert_eq!(h_or.min_level, Some(Severity::Warning));
     }
 }

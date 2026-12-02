@@ -748,17 +748,21 @@ fn remove_active_and_sidecar(path: &Path) -> io::Result<u64> {
     Ok(freed)
 }
 
-pub(crate) fn compress(dir: &Path, n: u64, zstd_level: i32) -> Result<bool, FsError> {
+pub(crate) fn compress_with_delta(
+    dir: &Path,
+    n: u64,
+    zstd_level: i32,
+) -> Result<(bool, u64, u64), FsError> {
     let active = dir.join(active_name(n));
     let bytes = match read_private_complete_lines(&active) {
         Ok(b) => b,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok((false, 0, 0)),
         Err(err) => return Err(err.into()),
     };
     if bytes.is_empty() {
-        remove_active_and_sidecar(&active)?;
+        let removed = remove_active_and_sidecar(&active)?;
         sync_dir_checked(dir)?;
-        return Ok(false);
+        return Ok((false, 0, removed));
     }
     // Use the strict typed line classifier so corrupt raw files are never published as
     // evictable segments with misleading timestamp bounds derived only from surviving rows (R7#8).
@@ -792,23 +796,27 @@ pub(crate) fn compress(dir: &Path, n: u64, zstd_level: i32) -> Result<bool, FsEr
     fs::rename(&tmp, &seg)?;
     meta.file = seg_name(n);
     meta.compressed_bytes = seg.metadata()?.len();
-    // The index rename completes the segment. If that fails (disk full), remove
-    // the unpublished payload and index temp so a retry starts clean; the raw
-    // file stays authoritative.
     let idx = dir.join(idx_name(n));
     if let Err(err) = crate::atomic_write_json(&idx, &meta) {
         let _ = fs::remove_file(&seg);
         return Err(err);
     }
-    remove_active_and_sidecar(&active)?;
+    let idx_len = idx.metadata().map_or(0, |m| m.len());
+    let removed_raw = remove_active_and_sidecar(&active)?;
     sync_dir(dir);
-    Ok(true)
+    Ok((
+        true,
+        meta.compressed_bytes.saturating_add(idx_len),
+        removed_raw,
+    ))
+}
+
+pub(crate) fn compress(dir: &Path, n: u64, zstd_level: i32) -> Result<bool, FsError> {
+    compress_with_delta(dir, n, zstd_level).map(|(did, _, _)| did)
 }
 
 /// Summarize complete lines of a raw file using the unified typed `DecodedLine` classifier,
-/// returning `Err(())` if any non-empty complete line is invalid UTF-8 or malformed JSON/record
-/// (including malformed `clio_def` lines) so neither compression nor eviction can proceed under
-/// incomplete bounds (#23, R7#8).
+/// populating v4 Bloom indexes for O(1) cold-segment pruning on `trace_id`, `span_id`, and `code`.
 fn summarize_checked(bytes: &[u8]) -> Result<SegmentMeta, ()> {
     let mut meta = SegmentMeta {
         version: crate::CURRENT_INDEX_VERSION,
@@ -820,8 +828,21 @@ fn summarize_checked(bytes: &[u8]) -> Result<SegmentMeta, ()> {
         compressed_bytes: 0,
         level_counts: BTreeMap::new(),
         services: Vec::new(),
+        has_traces: false,
+        has_spans: false,
+        has_codes: false,
+        trace_bloom: None,
+        span_bloom: None,
+        code_bloom: None,
     };
     let mut services = BTreeSet::new();
+    let mut trace_ids = BTreeSet::new();
+    let mut span_ids = BTreeSet::new();
+    let mut codes = BTreeSet::new();
+    let mut trace_overflow = false;
+    let mut span_overflow = false;
+    let mut code_overflow = false;
+    let max_keys = crate::bloom::MAX_BLOOM_KEYS;
     let mut decoder = LineDecoder::default();
     for raw_line in bytes.split(|&b| b == b'\n') {
         if raw_line.is_empty() {
@@ -839,6 +860,54 @@ fn summarize_checked(bytes: &[u8]) -> Result<SegmentMeta, ()> {
                     .entry(rec.level.as_str().to_owned())
                     .or_insert(0) += 1;
                 services.insert(rec.service);
+                if let Some(tid) = rec.trace_id.as_deref()
+                    && !tid.is_empty()
+                {
+                    meta.has_traces = true;
+                    if !trace_overflow {
+                        trace_ids.insert(tid.to_ascii_lowercase());
+                        if trace_ids.len() > max_keys {
+                            trace_overflow = true;
+                            trace_ids.clear();
+                        }
+                    }
+                }
+                if let Some(sid) = rec.fields.get("span_id").and_then(|v| v.as_str())
+                    && !sid.is_empty()
+                {
+                    meta.has_spans = true;
+                    if !span_overflow {
+                        span_ids.insert(sid.to_ascii_lowercase());
+                        if span_ids.len() > max_keys {
+                            span_overflow = true;
+                            span_ids.clear();
+                        }
+                    }
+                }
+                if let Some(code) = rec.code.as_deref()
+                    && !code.is_empty()
+                {
+                    meta.has_codes = true;
+                    if !code_overflow {
+                        codes.insert(code.to_owned());
+                        if codes.len() > max_keys {
+                            code_overflow = true;
+                            codes.clear();
+                        }
+                    }
+                }
+                if let Some(ev) = rec.fields.get("event_name").and_then(|v| v.as_str())
+                    && !ev.is_empty()
+                {
+                    meta.has_codes = true;
+                    if !code_overflow {
+                        codes.insert(ev.to_owned());
+                        if codes.len() > max_keys {
+                            code_overflow = true;
+                            codes.clear();
+                        }
+                    }
+                }
             }
             DecodedLine::UnresolvedRow(_) | DecodedLine::Corrupt => return Err(()),
         }
@@ -847,6 +916,18 @@ fn summarize_checked(bytes: &[u8]) -> Result<SegmentMeta, ()> {
         meta.min_ts_ms = 0;
     }
     meta.services = services.into_iter().collect();
+    if !trace_overflow {
+        meta.trace_bloom =
+            crate::BloomIndex::from_keys(trace_ids.iter().map(String::as_str), trace_ids.len());
+    }
+    if !span_overflow {
+        meta.span_bloom =
+            crate::BloomIndex::from_keys(span_ids.iter().map(String::as_str), span_ids.len());
+    }
+    if !code_overflow {
+        meta.code_bloom =
+            crate::BloomIndex::from_keys(codes.iter().map(String::as_str), codes.len());
+    }
     Ok(meta)
 }
 
@@ -892,6 +973,14 @@ fn remove_segment_checked(dir: &Path, payload: &Path) -> Result<u64, FsError> {
 /// Durably publishes and syncs `pruned.json` before removing any segment or raw file,
 /// and propagates directory sync and unlink failures.
 pub(crate) fn retain(dir: &Path, policy: &Policy, now_ms: u64) -> Result<(usize, usize), FsError> {
+    retain_with_delta(dir, policy, now_ms).map(|(age, bytes, _)| (age, bytes))
+}
+
+pub(crate) fn retain_with_delta(
+    dir: &Path,
+    policy: &Policy,
+    now_ms: u64,
+) -> Result<(usize, usize, u64), FsError> {
     let listing = layout::list(dir)?;
     let cutoff = now_ms.saturating_sub(policy.retain_seconds.saturating_mul(1000));
     let mut to_remove_segs: Vec<(PathBuf, u64, bool)> = Vec::new();
@@ -899,12 +988,15 @@ pub(crate) fn retain(dir: &Path, policy: &Policy, now_ms: u64) -> Result<(usize,
     let mut pruned_max = None::<u64>;
 
     for (path, meta) in listing.segments {
-        if meta.max_ts_ms < cutoff {
-            pruned_max = Some(pruned_max.map_or(meta.max_ts_ms, |m: u64| m.max(meta.max_ts_ms)));
+        if meta.max_ts_ms < cutoff
+            && let Some(valid_max) = validated_segment_max_ts(&path, &meta)
+            && valid_max < cutoff
+        {
+            pruned_max = Some(pruned_max.map_or(valid_max, |m: u64| m.max(valid_max)));
             to_remove_segs.push((path, meta.compressed_bytes, true));
-        } else {
-            remaining.push((path, meta));
+            continue;
         }
+        remaining.push((path, meta));
     }
     let size = |p: &PathBuf| p.metadata().map_or(0, |m| m.len());
     let active_bytes: u64 = listing.actives.iter().map(size).sum();
@@ -917,7 +1009,11 @@ pub(crate) fn retain(dir: &Path, policy: &Policy, now_ms: u64) -> Result<(usize,
         if total <= policy.max_bytes {
             break;
         }
-        pruned_max = Some(pruned_max.map_or(meta.max_ts_ms, |m: u64| m.max(meta.max_ts_ms)));
+        let Some(valid_max) = validated_segment_max_ts(path, meta) else {
+            // Corrupt/unresolved pre-v4 segment: preserve for recovery (R10#12).
+            continue;
+        };
+        pruned_max = Some(pruned_max.map_or(valid_max, |m: u64| m.max(valid_max)));
         to_remove_segs.push((path.clone(), meta.compressed_bytes, false));
         total = total.saturating_sub(meta.compressed_bytes);
     }
@@ -958,7 +1054,7 @@ pub(crate) fn retain(dir: &Path, policy: &Policy, now_ms: u64) -> Result<(usize,
     }
 
     if to_remove_segs.is_empty() && to_remove_raw.is_empty() {
-        return Ok((0, 0));
+        return Ok((0, 0, 0));
     }
 
     if let Some(max) = pruned_max {
@@ -968,8 +1064,9 @@ pub(crate) fn retain(dir: &Path, policy: &Policy, now_ms: u64) -> Result<(usize,
 
     let mut by_age = 0;
     let mut by_bytes = 0;
+    let mut freed_bytes = 0_u64;
     for (path, _, is_age) in to_remove_segs {
-        remove_segment_checked(dir, &path)?;
+        freed_bytes = freed_bytes.saturating_add(remove_segment_checked(dir, &path)?);
         if is_age {
             by_age += 1;
         } else {
@@ -977,32 +1074,32 @@ pub(crate) fn retain(dir: &Path, policy: &Policy, now_ms: u64) -> Result<(usize,
         }
     }
     for path in to_remove_raw {
-        remove_active_and_sidecar(&path)?;
+        freed_bytes = freed_bytes.saturating_add(remove_active_and_sidecar(&path)?);
         by_bytes += 1;
     }
     if by_age + by_bytes > 0 {
         sync_dir_checked(dir)?;
     }
-    Ok((by_age, by_bytes))
+    Ok((by_age, by_bytes, freed_bytes))
 }
 
 /// Validate a pre-upgrade segment (`version < CURRENT_INDEX_VERSION`) by checking its
-/// decompressed payload against the strict typed line classifier before trusting its index (R9#19).
-fn segment_payload_valid(path: &Path, meta: &SegmentMeta) -> bool {
+/// decompressed payload against the strict typed line classifier and returning its validated
+/// maximum timestamp bound (R9#19, R10#12).
+fn validated_segment_max_ts(path: &Path, meta: &SegmentMeta) -> Option<u64> {
     if meta.version >= crate::CURRENT_INDEX_VERSION {
-        return true;
+        return Some(meta.max_ts_ms);
     }
-    let Ok(f) = fs_security::open_private_file_read(path) else {
-        return false;
-    };
-    let Ok(mut dec) = zstd::stream::read::Decoder::new(f) else {
-        return false;
-    };
+    let f = fs_security::open_private_file_read(path).ok()?;
+    let mut dec = zstd::stream::read::Decoder::new(f).ok()?;
     let mut raw = Vec::new();
-    if dec.read_to_end(&mut raw).is_err() {
-        return false;
-    }
-    summarize_checked(&raw).is_ok()
+    dec.read_to_end(&mut raw).ok()?;
+    let checked = summarize_checked(&raw).ok()?;
+    Some(checked.max_ts_ms.max(meta.max_ts_ms))
+}
+
+fn segment_payload_valid(path: &Path, meta: &SegmentMeta) -> bool {
+    validated_segment_max_ts(path, meta).is_some()
 }
 
 /// Return `(max_ts_ms, compressed_bytes, filename)` for the oldest finalized segment in `dir`.

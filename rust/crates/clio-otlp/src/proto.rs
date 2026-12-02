@@ -342,14 +342,23 @@ fn decode_kvlist_value(
     Ok(out)
 }
 
-fn decode_resource_pb(
+/// Merge a Protobuf `Resource` fragment into `target` per proto3 singular-message merge rules (R10#24).
+fn merge_resource_pb(
     mut buf: &[u8],
+    target: &mut Option<Map<String, Value>>,
     budget: &mut DecodeBudget,
-) -> Result<Map<String, Value>, ProtoErr> {
+) -> Result<(), ProtoErr> {
     let ctx = DecodeContext::default();
-    budget.charge(32)?;
-    let mut attrs = Map::new();
-    let mut dropped = 0_u32;
+    if target.is_none() {
+        budget.charge(32)?;
+        *target = Some(Map::new());
+    }
+    let out = target.as_mut().expect("initialized");
+    let mut dropped = out
+        .get("dropped_attributes_count")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
     while !buf.is_empty() {
         let (tag, wire) = encoding::decode_key(&mut buf)?;
         match tag {
@@ -357,63 +366,76 @@ fn decode_resource_pb(
                 let sub = decode_len_delimited(&mut buf)?;
                 let (k, v) = decode_kv(sub, 0, budget)?;
                 if !k.is_empty() {
-                    attrs.insert(k, v);
+                    let attrs = out
+                        .entry("attributes".to_owned())
+                        .or_insert_with(|| Value::Object(Map::new()));
+                    if let Value::Object(map) = attrs {
+                        map.insert(k, v);
+                    }
                 }
             }
             2 => encoding::uint32::merge(wire, &mut dropped, &mut buf, ctx.clone())?,
             _ => encoding::skip_field(wire, tag, &mut buf, ctx.clone())?,
         }
     }
-    let mut out = Map::new();
-    if !attrs.is_empty() {
-        out.insert("attributes".into(), Value::Object(attrs));
-    }
     if dropped > 0 {
         out.insert("dropped_attributes_count".into(), Value::from(dropped));
     }
-    Ok(out)
+    Ok(())
 }
 
-fn decode_scope_pb(
+/// Merge a Protobuf `InstrumentationScope` fragment into `target` per proto3 merge rules (R10#24).
+fn merge_scope_pb(
     mut buf: &[u8],
+    target: &mut Option<Map<String, Value>>,
     budget: &mut DecodeBudget,
-) -> Result<Map<String, Value>, ProtoErr> {
+) -> Result<(), ProtoErr> {
     let ctx = DecodeContext::default();
-    budget.charge(32)?;
-    let mut name = String::new();
-    let mut version = String::new();
-    let mut attrs = Map::new();
-    let mut dropped = 0_u32;
+    if target.is_none() {
+        budget.charge(32)?;
+        *target = Some(Map::new());
+    }
+    let out = target.as_mut().expect("initialized");
+    let mut dropped = out
+        .get("dropped_attributes_count")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
     while !buf.is_empty() {
         let (tag, wire) = encoding::decode_key(&mut buf)?;
         match tag {
-            1 => name = decode_string_bounded(wire, &mut buf, budget)?,
-            2 => version = decode_string_bounded(wire, &mut buf, budget)?,
+            1 => {
+                let name = decode_string_bounded(wire, &mut buf, budget)?;
+                if !name.is_empty() {
+                    out.insert("name".into(), Value::String(name));
+                }
+            }
+            2 => {
+                let version = decode_string_bounded(wire, &mut buf, budget)?;
+                if !version.is_empty() {
+                    out.insert("version".into(), Value::String(version));
+                }
+            }
             3 if wire == WireType::LengthDelimited => {
                 let sub = decode_len_delimited(&mut buf)?;
                 let (k, v) = decode_kv(sub, 0, budget)?;
                 if !k.is_empty() {
-                    attrs.insert(k, v);
+                    let attrs = out
+                        .entry("attributes".to_owned())
+                        .or_insert_with(|| Value::Object(Map::new()));
+                    if let Value::Object(map) = attrs {
+                        map.insert(k, v);
+                    }
                 }
             }
             4 => encoding::uint32::merge(wire, &mut dropped, &mut buf, ctx.clone())?,
             _ => encoding::skip_field(wire, tag, &mut buf, ctx.clone())?,
         }
     }
-    let mut out = Map::new();
-    if !name.is_empty() {
-        out.insert("name".into(), Value::String(name));
-    }
-    if !version.is_empty() {
-        out.insert("version".into(), Value::String(version));
-    }
-    if !attrs.is_empty() {
-        out.insert("attributes".into(), Value::Object(attrs));
-    }
     if dropped > 0 {
         out.insert("dropped_attributes_count".into(), Value::from(dropped));
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Decode an OTLP/Protobuf `ExportLogsServiceRequest` with per-request memory and count caps.
@@ -479,7 +501,7 @@ fn decode_resource_logs_pb(
         match tag {
             1 if wire == WireType::LengthDelimited => {
                 let sub = decode_len_delimited(&mut scan)?;
-                resource = Some(decode_resource_pb(sub, &mut meta_budget)?);
+                merge_resource_pb(sub, &mut resource, &mut meta_budget)?;
             }
             2 if wire == WireType::LengthDelimited => {
                 let _ = decode_len_delimited(&mut scan)?;
@@ -547,7 +569,7 @@ fn decode_scope_logs_pb(
         match tag {
             1 if wire == WireType::LengthDelimited => {
                 let sub = decode_len_delimited(&mut scan)?;
-                scope = Some(decode_scope_pb(sub, &mut meta_budget)?);
+                merge_scope_pb(sub, &mut scope, &mut meta_budget)?;
             }
             2 if wire == WireType::LengthDelimited => {
                 let _ = decode_len_delimited(&mut scan)?;
@@ -758,10 +780,11 @@ fn decode_resource_spans_pb(
         let (tag, wire) = encoding::decode_key(&mut scan)?;
         match tag {
             1 if wire == WireType::LengthDelimited => {
-                resource = Some(decode_resource_pb(
+                merge_resource_pb(
                     decode_len_delimited(&mut scan)?,
+                    &mut resource,
                     &mut meta_budget,
-                )?);
+                )?;
             }
             2 if wire == WireType::LengthDelimited => {
                 let _ = decode_len_delimited(&mut scan)?;
@@ -826,10 +849,11 @@ fn decode_scope_spans_pb(
         let (tag, wire) = encoding::decode_key(&mut cursor)?;
         match tag {
             1 if wire == WireType::LengthDelimited => {
-                scope = Some(decode_scope_pb(
+                merge_scope_pb(
                     decode_len_delimited(&mut cursor)?,
+                    &mut scope,
                     &mut meta_budget,
-                )?);
+                )?;
             }
             2 if wire == WireType::LengthDelimited => {
                 let _ = decode_len_delimited(&mut cursor)?;
@@ -1123,15 +1147,6 @@ pub fn decode_metrics_protobuf_with_budget(
     Ok(out)
 }
 
-fn validate_pb_message_wire(mut buf: &[u8]) -> Result<(), ProtoErr> {
-    let ctx = DecodeContext::default();
-    while !buf.is_empty() {
-        let (tag, wire) = encoding::decode_key(&mut buf)?;
-        encoding::skip_field(wire, tag, &mut buf, ctx.clone())?;
-    }
-    Ok(())
-}
-
 fn validate_pb_string_wire(wire: WireType, buf: &mut &[u8]) -> Result<(), ProtoErr> {
     if wire != WireType::LengthDelimited {
         return Err(ProtoErr::Wire("expected length-delimited string".into()));
@@ -1143,54 +1158,312 @@ fn validate_pb_string_wire(wire: WireType, buf: &mut &[u8]) -> Result<(), ProtoE
     Ok(())
 }
 
-/// Zero-allocation wire-validating scan of an OTLP `Resource` protobuf message for `service.name`
-/// (up to 128 bytes) when full resource decoding exceeds the request budget (R8#16, R9#16).
-fn extract_pb_resource_service_name(mut res_buf: &[u8]) -> Result<Option<String>, ProtoErr> {
+/// Schema-aware, allocation-free validation of nested OTLP `AnyValue` (R10#22).
+fn validate_pb_any_value_wire(mut buf: &[u8], depth: usize) -> Result<(), ProtoErr> {
+    if depth > MAX_DEPTH {
+        return Err(ProtoErr::Wire(
+            "protobuf value nesting limit exceeded".into(),
+        ));
+    }
     let ctx = DecodeContext::default();
-    let mut found: Option<String> = None;
-    while !res_buf.is_empty() {
-        let (tag, wire) = encoding::decode_key(&mut res_buf)?;
-        if tag == 1 && wire == WireType::LengthDelimited {
-            let mut kv = decode_len_delimited(&mut res_buf)?;
-            let mut is_service = false;
-            let mut svc_val: Option<String> = None;
-            while !kv.is_empty() {
-                let (ktag, kwire) = encoding::decode_key(&mut kv)?;
-                match (ktag, kwire) {
-                    (1, WireType::LengthDelimited) => {
-                        let kbytes = decode_len_delimited(&mut kv)?;
-                        if std::str::from_utf8(kbytes).is_err() {
-                            return Err(ProtoErr::Wire("invalid UTF-8 in attribute key".into()));
-                        }
-                        if kbytes == b"service.name" {
-                            is_service = true;
-                        }
+    while !buf.is_empty() {
+        let (tag, wire) = encoding::decode_key(&mut buf)?;
+        match tag {
+            1 => validate_pb_string_wire(wire, &mut buf)?,
+            2 => {
+                let mut b = false;
+                encoding::bool::merge(wire, &mut b, &mut buf, ctx.clone())?;
+            }
+            3 => {
+                let mut i = 0_i64;
+                encoding::int64::merge(wire, &mut i, &mut buf, ctx.clone())?;
+            }
+            4 => {
+                let mut f = 0.0_f64;
+                encoding::double::merge(wire, &mut f, &mut buf, ctx.clone())?;
+            }
+            5 if wire == WireType::LengthDelimited => {
+                let mut arr = decode_len_delimited(&mut buf)?;
+                while !arr.is_empty() {
+                    let (atag, awire) = encoding::decode_key(&mut arr)?;
+                    if atag == 1 && awire == WireType::LengthDelimited {
+                        validate_pb_any_value_wire(decode_len_delimited(&mut arr)?, depth + 1)?;
+                    } else {
+                        encoding::skip_field(awire, atag, &mut arr, ctx.clone())?;
                     }
-                    (2, WireType::LengthDelimited) => {
-                        let mut av = decode_len_delimited(&mut kv)?;
-                        while !av.is_empty() {
-                            let (atag, awire) = encoding::decode_key(&mut av)?;
-                            if atag == 1 && awire == WireType::LengthDelimited {
-                                let sbytes = decode_len_delimited(&mut av)?;
-                                let s = std::str::from_utf8(sbytes).map_err(|_| {
-                                    ProtoErr::Wire("invalid UTF-8 in attribute string".into())
-                                })?;
-                                if sbytes.len() <= 128 && !s.trim().is_empty() {
-                                    svc_val = Some(s.to_owned());
-                                }
-                            } else {
-                                encoding::skip_field(awire, atag, &mut av, ctx.clone())?;
-                            }
-                        }
-                    }
-                    _ => encoding::skip_field(kwire, ktag, &mut kv, ctx.clone())?,
                 }
             }
-            if is_service && svc_val.is_some() {
-                found = svc_val;
+            6 if wire == WireType::LengthDelimited => {
+                let mut kvlist = decode_len_delimited(&mut buf)?;
+                while !kvlist.is_empty() {
+                    let (ktag, kwire) = encoding::decode_key(&mut kvlist)?;
+                    if ktag == 1 && kwire == WireType::LengthDelimited {
+                        validate_pb_kv_wire(decode_len_delimited(&mut kvlist)?, depth + 1)?;
+                    } else {
+                        encoding::skip_field(kwire, ktag, &mut kvlist, ctx.clone())?;
+                    }
+                }
             }
-        } else {
-            encoding::skip_field(wire, tag, &mut res_buf, ctx.clone())?;
+            7 if wire == WireType::LengthDelimited => {
+                let _ = decode_len_delimited(&mut buf)?;
+            }
+            _ => encoding::skip_field(wire, tag, &mut buf, ctx.clone())?,
+        }
+    }
+    Ok(())
+}
+
+/// Schema-aware, allocation-free validation of OTLP `KeyValue` (R10#22).
+fn validate_pb_kv_wire(mut buf: &[u8], depth: usize) -> Result<(), ProtoErr> {
+    if depth > MAX_DEPTH {
+        return Err(ProtoErr::Wire("protobuf kv nesting limit exceeded".into()));
+    }
+    let ctx = DecodeContext::default();
+    while !buf.is_empty() {
+        let (tag, wire) = encoding::decode_key(&mut buf)?;
+        match tag {
+            1 => validate_pb_string_wire(wire, &mut buf)?,
+            2 if wire == WireType::LengthDelimited => {
+                validate_pb_any_value_wire(decode_len_delimited(&mut buf)?, depth + 1)?;
+            }
+            _ => encoding::skip_field(wire, tag, &mut buf, ctx.clone())?,
+        }
+    }
+    Ok(())
+}
+
+/// Schema-aware, allocation-free validation of OTLP `Resource` (R10#22).
+fn validate_pb_resource_wire(mut buf: &[u8]) -> Result<(), ProtoErr> {
+    let ctx = DecodeContext::default();
+    while !buf.is_empty() {
+        let (tag, wire) = encoding::decode_key(&mut buf)?;
+        match tag {
+            1 if wire == WireType::LengthDelimited => {
+                validate_pb_kv_wire(decode_len_delimited(&mut buf)?, 0)?;
+            }
+            2 => {
+                let mut d = 0_u32;
+                encoding::uint32::merge(wire, &mut d, &mut buf, ctx.clone())?;
+            }
+            _ => encoding::skip_field(wire, tag, &mut buf, ctx.clone())?,
+        }
+    }
+    Ok(())
+}
+
+/// Schema-aware, allocation-free validation of OTLP `InstrumentationScope` (R10#22).
+fn validate_pb_scope_wire(mut buf: &[u8]) -> Result<(), ProtoErr> {
+    let ctx = DecodeContext::default();
+    while !buf.is_empty() {
+        let (tag, wire) = encoding::decode_key(&mut buf)?;
+        match tag {
+            1 | 2 => validate_pb_string_wire(wire, &mut buf)?,
+            3 if wire == WireType::LengthDelimited => {
+                validate_pb_kv_wire(decode_len_delimited(&mut buf)?, 0)?;
+            }
+            4 => {
+                let mut d = 0_u32;
+                encoding::uint32::merge(wire, &mut d, &mut buf, ctx.clone())?;
+            }
+            _ => encoding::skip_field(wire, tag, &mut buf, ctx.clone())?,
+        }
+    }
+    Ok(())
+}
+
+/// Schema-aware, allocation-free validation of `ExponentialHistogramDataPoint.Buckets` (R10#22).
+fn validate_pb_buckets_wire(mut buf: &[u8]) -> Result<(), ProtoErr> {
+    let ctx = DecodeContext::default();
+    while !buf.is_empty() {
+        let (tag, wire) = encoding::decode_key(&mut buf)?;
+        match tag {
+            1 => {
+                let mut off = 0_i32;
+                encoding::sint32::merge(wire, &mut off, &mut buf, ctx.clone())?;
+            }
+            2 if wire == WireType::LengthDelimited => {
+                let mut packed = decode_len_delimited(&mut buf)?;
+                while !packed.is_empty() {
+                    let _ = encoding::decode_varint(&mut packed)?;
+                }
+            }
+            2 if wire == WireType::Varint => {
+                let _ = encoding::decode_varint(&mut buf)?;
+            }
+            _ => encoding::skip_field(wire, tag, &mut buf, ctx.clone())?,
+        }
+    }
+    Ok(())
+}
+
+/// Schema-aware, allocation-free validation of a metric datapoint matching `arm_tag` (5=Gauge,
+/// 7=Sum, 9=Histogram, 10=ExpHistogram, 11=Summary) returning its `time_unix_nano` (R10#22).
+fn validate_pb_metric_dp_and_time(
+    arm_tag: u32,
+    mut dp: &[u8],
+    fallback_ns: u64,
+) -> Result<u64, ProtoErr> {
+    let ctx = DecodeContext::default();
+    let mut ts = 0_u64;
+    while !dp.is_empty() {
+        let (tag, wire) = encoding::decode_key(&mut dp)?;
+        match (arm_tag, tag) {
+            (_, 3) => encoding::fixed64::merge(wire, &mut ts, &mut dp, ctx.clone())?,
+            // Common start_time_unix_nano (tag 2) + fixed64 count/zero_count fields
+            (_, 2) | (9 | 11, 4) | (10, 4 | 7) => {
+                let mut v = 0_u64;
+                encoding::fixed64::merge(wire, &mut v, &mut dp, ctx.clone())?;
+            }
+            // Double value/sum/min/max/zero_threshold fields across datapoint types
+            (5 | 7, 4) | (9, 5 | 11 | 12) | (10, 5 | 12 | 13 | 14) | (11, 5) => {
+                let mut f = 0.0_f64;
+                encoding::double::merge(wire, &mut f, &mut dp, ctx.clone())?;
+            }
+            // NumberDataPoint as_int
+            (5 | 7, 6) => {
+                let mut i = 0_i64;
+                encoding::sfixed64::merge(wire, &mut i, &mut dp, ctx.clone())?;
+            }
+            // Repeated KeyValue attributes across datapoint types
+            (5 | 7 | 11, 7) | (9, 9) | (10, 1) if wire == WireType::LengthDelimited => {
+                validate_pb_kv_wire(decode_len_delimited(&mut dp)?, 0)?;
+            }
+            // uint32 flags across datapoint types
+            (5 | 7 | 11, 8) | (9 | 10, 10) => {
+                let mut fl = 0_u32;
+                encoding::uint32::merge(wire, &mut fl, &mut dp, ctx.clone())?;
+            }
+            // HistogramDataPoint packed bucket_counts / explicit_bounds
+            (9, 6) if wire == WireType::LengthDelimited => {
+                let packed = decode_len_delimited(&mut dp)?;
+                if packed.len() % 8 != 0 {
+                    return Err(ProtoErr::Wire(
+                        "truncated packed fixed64 bucket_counts".into(),
+                    ));
+                }
+            }
+            (9, 7) if wire == WireType::LengthDelimited => {
+                let packed = decode_len_delimited(&mut dp)?;
+                if packed.len() % 8 != 0 {
+                    return Err(ProtoErr::Wire(
+                        "truncated packed double explicit_bounds".into(),
+                    ));
+                }
+            }
+            // ExponentialHistogramDataPoint scale & buckets
+            (10, 6) => {
+                let mut sc = 0_i32;
+                encoding::sint32::merge(wire, &mut sc, &mut dp, ctx.clone())?;
+            }
+            (10, 8 | 9) if wire == WireType::LengthDelimited => {
+                validate_pb_buckets_wire(decode_len_delimited(&mut dp)?)?;
+            }
+            // SummaryDataPoint quantile_values
+            (11, 6) if wire == WireType::LengthDelimited => {
+                let mut qv = decode_len_delimited(&mut dp)?;
+                while !qv.is_empty() {
+                    let (qtag, qwire) = encoding::decode_key(&mut qv)?;
+                    if matches!(qtag, 1 | 2) {
+                        let mut f = 0.0_f64;
+                        encoding::double::merge(qwire, &mut f, &mut qv, ctx.clone())?;
+                    } else {
+                        encoding::skip_field(qwire, qtag, &mut qv, ctx.clone())?;
+                    }
+                }
+            }
+            _ => encoding::skip_field(wire, tag, &mut dp, ctx.clone())?,
+        }
+    }
+    Ok(if ts == 0 { fallback_ns } else { ts })
+}
+
+/// Schema-aware, allocation-free validation of an entire metric data arm container (R10#22).
+fn validate_pb_metric_container_wire(arm_tag: u32, mut buf: &[u8]) -> Result<(), ProtoErr> {
+    let ctx = DecodeContext::default();
+    while !buf.is_empty() {
+        let (tag, wire) = encoding::decode_key(&mut buf)?;
+        match (arm_tag, tag) {
+            (_, 1) if wire == WireType::LengthDelimited => {
+                let dp = decode_len_delimited(&mut buf)?;
+                let _ = validate_pb_metric_dp_and_time(arm_tag, dp, 0)?;
+            }
+            (7 | 9 | 10, 2) => {
+                let mut t = 0_i32;
+                encoding::int32::merge(wire, &mut t, &mut buf, ctx.clone())?;
+            }
+            (7, 3) => {
+                let mut m = false;
+                encoding::bool::merge(wire, &mut m, &mut buf, ctx.clone())?;
+            }
+            _ => encoding::skip_field(wire, tag, &mut buf, ctx.clone())?,
+        }
+    }
+    Ok(())
+}
+
+/// Zero-allocation wire-validating scan across ALL `Resource` fragments of a `ResourceMetrics`
+/// message for `service.name` (up to 128 bytes) when full resource decoding exceeds budget (R10#22, R10#24).
+fn extract_pb_resource_service_name_from_rm(mut rm_buf: &[u8]) -> Result<Option<String>, ProtoErr> {
+    let ctx = DecodeContext::default();
+    let mut found: Option<String> = None;
+    while !rm_buf.is_empty() {
+        let (rtag, rwire) = encoding::decode_key(&mut rm_buf)?;
+        if rtag != 1 || rwire != WireType::LengthDelimited {
+            encoding::skip_field(rwire, rtag, &mut rm_buf, ctx.clone())?;
+            continue;
+        }
+        let mut res_buf = decode_len_delimited(&mut rm_buf)?;
+        while !res_buf.is_empty() {
+            let (tag, wire) = encoding::decode_key(&mut res_buf)?;
+            if tag == 1 && wire == WireType::LengthDelimited {
+                let mut kv = decode_len_delimited(&mut res_buf)?;
+                let mut is_service = false;
+                let mut svc_val: Option<String> = None;
+                while !kv.is_empty() {
+                    let (ktag, kwire) = encoding::decode_key(&mut kv)?;
+                    match (ktag, kwire) {
+                        (1, WireType::LengthDelimited) => {
+                            let kbytes = decode_len_delimited(&mut kv)?;
+                            if std::str::from_utf8(kbytes).is_err() {
+                                return Err(ProtoErr::Wire(
+                                    "invalid UTF-8 in attribute key".into(),
+                                ));
+                            }
+                            if kbytes == b"service.name" {
+                                is_service = true;
+                            }
+                        }
+                        (2, WireType::LengthDelimited) => {
+                            let av_slice = decode_len_delimited(&mut kv)?;
+                            validate_pb_any_value_wire(av_slice, 0)?;
+                            let mut av = av_slice;
+                            while !av.is_empty() {
+                                let (atag, awire) = encoding::decode_key(&mut av)?;
+                                if atag == 1 && awire == WireType::LengthDelimited {
+                                    let sbytes = decode_len_delimited(&mut av)?;
+                                    if let Ok(s) = std::str::from_utf8(sbytes)
+                                        && sbytes.len() <= 128
+                                        && !s.trim().is_empty()
+                                    {
+                                        svc_val = Some(s.to_owned());
+                                    }
+                                } else {
+                                    encoding::skip_field(awire, atag, &mut av, ctx.clone())?;
+                                }
+                            }
+                        }
+                        _ => encoding::skip_field(kwire, ktag, &mut kv, ctx.clone())?,
+                    }
+                }
+                if is_service && svc_val.is_some() {
+                    found = svc_val;
+                }
+            } else if tag == 2 {
+                let mut d = 0_u32;
+                encoding::uint32::merge(wire, &mut d, &mut res_buf, ctx.clone())?;
+            } else {
+                encoding::skip_field(wire, tag, &mut res_buf, ctx.clone())?;
+            }
         }
     }
     Ok(found)
@@ -1238,7 +1511,6 @@ fn decode_resource_metrics_pb(
 ) -> Result<(), ProtoErr> {
     let ctx = DecodeContext::default();
     let mut resource = None;
-    let mut resource_raw: Option<&[u8]> = None;
     let mut resource_schema_url = String::new();
     let mut has_scopes = false;
     let mut meta_over_budget = false;
@@ -1250,14 +1522,13 @@ fn decode_resource_metrics_pb(
         match tag {
             1 if wire == WireType::LengthDelimited => {
                 let rbuf = decode_len_delimited(&mut scan)?;
-                resource_raw = Some(rbuf);
                 if meta_over_budget {
-                    validate_pb_message_wire(rbuf)?;
+                    validate_pb_resource_wire(rbuf)?;
                 } else {
-                    match decode_resource_pb(rbuf, &mut meta_budget) {
-                        Ok(r) => resource = Some(r),
+                    match merge_resource_pb(rbuf, &mut resource, &mut meta_budget) {
+                        Ok(()) => {}
                         Err(ProtoErr::BudgetExceeded) => {
-                            validate_pb_message_wire(rbuf)?;
+                            validate_pb_resource_wire(rbuf)?;
                             meta_over_budget = true;
                         }
                         Err(e) => return Err(e),
@@ -1286,13 +1557,7 @@ fn decode_resource_metrics_pb(
         return Ok(());
     }
     if meta_over_budget {
-        let recovered_service = if resource.is_some() {
-            Some(service_name_from_resource_map(resource.as_ref()).to_owned())
-        } else if let Some(raw) = resource_raw {
-            extract_pb_resource_service_name(raw)?
-        } else {
-            None
-        };
+        let recovered_service = extract_pb_resource_service_name_from_rm(buf)?;
         let service: Arc<str> = if let Some(s) = recovered_service {
             Arc::from(s)
         } else {
@@ -1377,12 +1642,12 @@ fn decode_scope_metrics_pb(
             1 if wire == WireType::LengthDelimited => {
                 let sbuf = decode_len_delimited(&mut scan)?;
                 if meta_over_budget {
-                    validate_pb_message_wire(sbuf)?;
+                    validate_pb_scope_wire(sbuf)?;
                 } else {
-                    match decode_scope_pb(sbuf, &mut meta_budget) {
-                        Ok(sc) => scope = Some(sc),
+                    match merge_scope_pb(sbuf, &mut scope, &mut meta_budget) {
+                        Ok(()) => {}
                         Err(ProtoErr::BudgetExceeded) => {
-                            validate_pb_message_wire(sbuf)?;
+                            validate_pb_scope_wire(sbuf)?;
                             meta_over_budget = true;
                         }
                         Err(e) => return Err(e),
@@ -1468,27 +1733,61 @@ fn decode_scope_metrics_pb(
     Ok(())
 }
 
-enum MetricDataOneof<'a> {
-    Gauge(Vec<&'a [u8]>),
-    Sum(Vec<&'a [u8]>),
-    Hist(Vec<&'a [u8]>),
-    ExpHist(Vec<&'a [u8]>),
-    Summary(Vec<&'a [u8]>),
-}
-
-impl<'a> MetricDataOneof<'a> {
-    fn slices(&self) -> &[&'a [u8]] {
-        match self {
-            Self::Gauge(v) | Self::Sum(v) | Self::Hist(v) | Self::ExpHist(v) | Self::Summary(v) => {
-                v
-            }
+/// Zero-allocation helper to iterate every occurrence of `arm_tag` inside `metric_buf[start_off..]`
+/// (R10#11).
+fn for_each_metric_arm_slice(
+    metric_buf: &[u8],
+    arm_tag: u32,
+    start_off: usize,
+    mut f: impl FnMut(&[u8]) -> Result<(), ProtoErr>,
+) -> Result<(), ProtoErr> {
+    let ctx = DecodeContext::default();
+    let mut scan = &metric_buf[start_off..];
+    while !scan.is_empty() {
+        let (tag, wire) = encoding::decode_key(&mut scan)?;
+        if tag == arm_tag && wire == WireType::LengthDelimited {
+            let slice = decode_len_delimited(&mut scan)?;
+            f(slice)?;
+        } else {
+            encoding::skip_field(wire, tag, &mut scan, ctx.clone())?;
         }
     }
+    Ok(())
+}
+
+/// Find the surviving `Metric.data` oneof arm `(arm_tag, start_offset)` without allocating a
+/// slice vector, validating all overwritten arms with schema-aware validation (R10#11, R10#22, R10#23).
+fn find_surviving_metric_arm(orig_buf: &[u8]) -> Result<Option<(u32, usize)>, ProtoErr> {
+    let ctx = DecodeContext::default();
+    let mut scan = orig_buf;
+    let mut active: Option<(u32, usize)> = None;
+    while !scan.is_empty() {
+        let field_off = orig_buf.len() - scan.len();
+        let (tag, wire) = encoding::decode_key(&mut scan)?;
+        if matches!(tag, 5 | 7 | 9 | 10 | 11) && wire == WireType::LengthDelimited {
+            let _ = decode_len_delimited(&mut scan)?;
+            match active {
+                Some((cur_tag, _)) if cur_tag == tag => {}
+                Some((prev_tag, prev_off)) => {
+                    for_each_metric_arm_slice(&orig_buf[..field_off], prev_tag, prev_off, |s| {
+                        validate_pb_metric_container_wire(prev_tag, s)
+                    })?;
+                    active = Some((tag, field_off));
+                }
+                None => {
+                    active = Some((tag, field_off));
+                }
+            }
+        } else {
+            encoding::skip_field(wire, tag, &mut scan, ctx.clone())?;
+        }
+    }
+    Ok(active)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn decode_metric_pb(
-    mut buf: &[u8],
+    orig_buf: &[u8],
     service: &Arc<str>,
     stream_fp: &Arc<str>,
     stream_id: &Arc<MetricStreamIdentity>,
@@ -1500,10 +1799,12 @@ fn decode_metric_pb(
     let ctx = DecodeContext::default();
     let mut name = String::new();
     let mut unit = String::new();
-    let mut active_data: Option<MetricDataOneof<'_>> = None;
+    let mut active_arm: Option<(u32, usize)> = None;
     let mut meta_budget = DecodeBudget::new(budget_limit.saturating_sub(*decoded_bytes));
     let mut meta_over_budget = false;
+    let mut buf = orig_buf;
     while !buf.is_empty() {
+        let field_off = orig_buf.len() - buf.len();
         let (tag, wire) = encoding::decode_key(&mut buf)?;
         match tag {
             1 => {
@@ -1528,69 +1829,22 @@ fn decode_metric_pb(
                     }
                 }
             }
-            5 if wire == WireType::LengthDelimited => {
-                let s = decode_len_delimited(&mut buf)?;
-                if let Some(MetricDataOneof::Gauge(v)) = &mut active_data {
-                    v.push(s);
-                } else {
-                    if let Some(prev) = active_data.take() {
-                        for old in prev.slices() {
-                            validate_pb_message_wire(old)?;
-                        }
+            5 | 7 | 9 | 10 | 11 if wire == WireType::LengthDelimited => {
+                let _ = decode_len_delimited(&mut buf)?;
+                match active_arm {
+                    Some((cur_tag, _)) if cur_tag == tag => {}
+                    Some((prev_tag, prev_off)) => {
+                        for_each_metric_arm_slice(
+                            &orig_buf[..field_off],
+                            prev_tag,
+                            prev_off,
+                            |s| validate_pb_metric_container_wire(prev_tag, s),
+                        )?;
+                        active_arm = Some((tag, field_off));
                     }
-                    active_data = Some(MetricDataOneof::Gauge(vec![s]));
-                }
-            }
-            7 if wire == WireType::LengthDelimited => {
-                let s = decode_len_delimited(&mut buf)?;
-                if let Some(MetricDataOneof::Sum(v)) = &mut active_data {
-                    v.push(s);
-                } else {
-                    if let Some(prev) = active_data.take() {
-                        for old in prev.slices() {
-                            validate_pb_message_wire(old)?;
-                        }
+                    None => {
+                        active_arm = Some((tag, field_off));
                     }
-                    active_data = Some(MetricDataOneof::Sum(vec![s]));
-                }
-            }
-            9 if wire == WireType::LengthDelimited => {
-                let s = decode_len_delimited(&mut buf)?;
-                if let Some(MetricDataOneof::Hist(v)) = &mut active_data {
-                    v.push(s);
-                } else {
-                    if let Some(prev) = active_data.take() {
-                        for old in prev.slices() {
-                            validate_pb_message_wire(old)?;
-                        }
-                    }
-                    active_data = Some(MetricDataOneof::Hist(vec![s]));
-                }
-            }
-            10 if wire == WireType::LengthDelimited => {
-                let s = decode_len_delimited(&mut buf)?;
-                if let Some(MetricDataOneof::ExpHist(v)) = &mut active_data {
-                    v.push(s);
-                } else {
-                    if let Some(prev) = active_data.take() {
-                        for old in prev.slices() {
-                            validate_pb_message_wire(old)?;
-                        }
-                    }
-                    active_data = Some(MetricDataOneof::ExpHist(vec![s]));
-                }
-            }
-            11 if wire == WireType::LengthDelimited => {
-                let s = decode_len_delimited(&mut buf)?;
-                if let Some(MetricDataOneof::Summary(v)) = &mut active_data {
-                    v.push(s);
-                } else {
-                    if let Some(prev) = active_data.take() {
-                        for old in prev.slices() {
-                            validate_pb_message_wire(old)?;
-                        }
-                    }
-                    active_data = Some(MetricDataOneof::Summary(vec![s]));
                 }
             }
             _ => encoding::skip_field(wire, tag, &mut buf, ctx.clone())?,
@@ -1601,9 +1855,11 @@ fn decode_metric_pb(
         .saturating_add(unit.len());
     if meta_over_budget || name.is_empty() || decoded_bytes.saturating_add(meta_cost) > budget_limit
     {
-        if let Some(data) = active_data {
-            reject_pb_container_dps(
-                data.slices(),
+        if let Some((arm_tag, arm_start)) = active_arm {
+            reject_pb_metric_arm(
+                orig_buf,
+                arm_tag,
+                arm_start,
                 service,
                 received_unix_nano,
                 decoded_bytes,
@@ -1619,10 +1875,12 @@ fn decode_metric_pb(
     *decoded_bytes = decoded_bytes.saturating_add(meta_cost);
     let name: Arc<str> = Arc::from(name);
     let unit: Arc<str> = Arc::from(unit);
-    match active_data {
-        Some(MetricDataOneof::Gauge(slices)) => {
+    match active_arm {
+        Some((5, arm_start)) => {
             decode_number_container_pb(
-                &slices,
+                orig_buf,
+                5,
+                arm_start,
                 service,
                 stream_fp,
                 stream_id,
@@ -1635,9 +1893,11 @@ fn decode_metric_pb(
                 out,
             )?;
         }
-        Some(MetricDataOneof::Sum(slices)) => {
+        Some((7, arm_start)) => {
             decode_number_container_pb(
-                &slices,
+                orig_buf,
+                7,
+                arm_start,
                 service,
                 stream_fp,
                 stream_id,
@@ -1650,9 +1910,11 @@ fn decode_metric_pb(
                 out,
             )?;
         }
-        Some(MetricDataOneof::Hist(slices) | MetricDataOneof::Summary(slices)) => {
-            reject_pb_container_dps(
-                &slices,
+        Some((arm_tag @ (9 | 11), arm_start)) => {
+            reject_pb_metric_arm(
+                orig_buf,
+                arm_tag,
+                arm_start,
                 service,
                 received_unix_nano,
                 decoded_bytes,
@@ -1660,9 +1922,10 @@ fn decode_metric_pb(
                 out,
             )?;
         }
-        Some(MetricDataOneof::ExpHist(slices)) => {
+        Some((10, arm_start)) => {
             decode_exp_hist_container_pb(
-                &slices,
+                orig_buf,
+                arm_start,
                 service,
                 stream_fp,
                 stream_id,
@@ -1674,25 +1937,9 @@ fn decode_metric_pb(
                 out,
             )?;
         }
-        None => {}
+        _ => {}
     }
     Ok(())
-}
-
-/// Extract `time_unix_nano` (field 3, fixed64 across all OTLP metric `DataPoint` types)
-/// without heap allocation while propagating any malformed inner wire framing (R9#16).
-fn extract_pb_dp_time_ns(mut dp: &[u8], fallback_ns: u64) -> Result<u64, ProtoErr> {
-    let ctx = DecodeContext::default();
-    let mut ts = 0_u64;
-    while !dp.is_empty() {
-        let (tag, wire) = encoding::decode_key(&mut dp)?;
-        if tag == 3 {
-            encoding::fixed64::merge(wire, &mut ts, &mut dp, ctx.clone())?;
-        } else {
-            encoding::skip_field(wire, tag, &mut dp, ctx.clone())?;
-        }
-    }
-    Ok(if ts == 0 { fallback_ns } else { ts })
 }
 
 fn reject_pb_scope_metrics_dps(
@@ -1708,23 +1955,21 @@ fn reject_pb_scope_metrics_dps(
     while !scope_buf.is_empty() {
         let (tag, wire) = encoding::decode_key(&mut scope_buf)?;
         if tag == 2 && wire == WireType::LengthDelimited {
-            let mut mbuf = decode_len_delimited(&mut scope_buf)?;
-            while !mbuf.is_empty() {
-                let (mtag, mwire) = encoding::decode_key(&mut mbuf)?;
-                if matches!(mtag, 5 | 7 | 9 | 10 | 11) && mwire == WireType::LengthDelimited {
-                    let cbuf = decode_len_delimited(&mut mbuf)?;
-                    saw_any = true;
-                    reject_pb_container_dps(
-                        &[cbuf],
-                        service,
-                        fallback_ns,
-                        decoded_bytes,
-                        budget_limit,
-                        out,
-                    )?;
-                } else {
-                    encoding::skip_field(mwire, mtag, &mut mbuf, ctx.clone())?;
-                }
+            let mbuf = decode_len_delimited(&mut scope_buf)?;
+            // Count rejected datapoints ONLY from the surviving oneof arm while validating
+            // overwritten arms (R10#22, R10#23).
+            if let Some((arm_tag, arm_start)) = find_surviving_metric_arm(mbuf)? {
+                saw_any = true;
+                reject_pb_metric_arm(
+                    mbuf,
+                    arm_tag,
+                    arm_start,
+                    service,
+                    fallback_ns,
+                    decoded_bytes,
+                    budget_limit,
+                    out,
+                )?;
             }
         } else {
             encoding::skip_field(wire, tag, &mut scope_buf, ctx.clone())?;
@@ -1736,8 +1981,11 @@ fn reject_pb_scope_metrics_dps(
     Ok(())
 }
 
-fn reject_pb_container_dps(
-    slices: &[&[u8]],
+#[allow(clippy::too_many_arguments)]
+fn reject_pb_metric_arm(
+    metric_buf: &[u8],
+    arm_tag: u32,
+    arm_start: usize,
     service: &Arc<str>,
     fallback_ns: u64,
     decoded_bytes: &mut usize,
@@ -1746,20 +1994,31 @@ fn reject_pb_container_dps(
 ) -> Result<(), ProtoErr> {
     let ctx = DecodeContext::default();
     let mut saw_any = false;
-    for &raw in slices {
+    for_each_metric_arm_slice(metric_buf, arm_tag, arm_start, |raw| {
         let mut buf = raw;
         while !buf.is_empty() {
             let (tag, wire) = encoding::decode_key(&mut buf)?;
             if tag == 1 && wire == WireType::LengthDelimited {
                 let dp = decode_len_delimited(&mut buf)?;
                 saw_any = true;
-                let ts = extract_pb_dp_time_ns(dp, fallback_ns)?;
+                let ts = validate_pb_metric_dp_and_time(arm_tag, dp, fallback_ns)?;
                 out.record_reject(service, ts, decoded_bytes, budget_limit);
             } else {
-                encoding::skip_field(wire, tag, &mut buf, ctx.clone())?;
+                match (arm_tag, tag) {
+                    (7 | 9 | 10, 2) => {
+                        let mut t = 0_i32;
+                        encoding::int32::merge(wire, &mut t, &mut buf, ctx.clone())?;
+                    }
+                    (7, 3) => {
+                        let mut m = false;
+                        encoding::bool::merge(wire, &mut m, &mut buf, ctx.clone())?;
+                    }
+                    _ => encoding::skip_field(wire, tag, &mut buf, ctx.clone())?,
+                }
             }
         }
-    }
+        Ok(())
+    })?;
     if !saw_any {
         out.record_reject(service, fallback_ns, decoded_bytes, budget_limit);
     }
@@ -1768,7 +2027,9 @@ fn reject_pb_container_dps(
 
 #[allow(clippy::too_many_arguments)]
 fn decode_number_container_pb(
-    slices: &[&[u8]],
+    metric_buf: &[u8],
+    arm_tag: u32,
+    arm_start: usize,
     service: &Arc<str>,
     stream_fp: &Arc<str>,
     stream_id: &Arc<MetricStreamIdentity>,
@@ -1785,8 +2046,7 @@ fn decode_number_container_pb(
     let mut is_monotonic = false;
     let mut has_dps = false;
 
-    // Pass 1: merge container metadata across all repeated occurrences of this oneof arm (R9#17).
-    for &buf in slices {
+    for_each_metric_arm_slice(metric_buf, arm_tag, arm_start, |buf| {
         let mut scan = buf;
         while !scan.is_empty() {
             let (tag, wire) = encoding::decode_key(&mut scan)?;
@@ -1806,20 +2066,20 @@ fn decode_number_container_pb(
                 _ => encoding::skip_field(wire, tag, &mut scan, ctx.clone())?,
             }
         }
-    }
+        Ok(())
+    })?;
     if !has_dps {
         return Ok(());
     }
 
-    // Pass 2: stream data points across all occurrences with an upfront DecodeBudget (R9#16, R9#17).
-    for &buf in slices {
+    for_each_metric_arm_slice(metric_buf, arm_tag, arm_start, |buf| {
         let mut scan = buf;
         while !scan.is_empty() {
             let (tag, wire) = encoding::decode_key(&mut scan)?;
             if tag == 1 && wire == WireType::LengthDelimited {
                 let dp = decode_len_delimited(&mut scan)?;
                 if out.points.len() >= MAX_ITEMS_PER_REQUEST || *decoded_bytes >= budget_limit {
-                    let ts = extract_pb_dp_time_ns(dp, received_unix_nano)?;
+                    let ts = validate_pb_metric_dp_and_time(arm_tag, dp, received_unix_nano)?;
                     out.record_reject(service, ts, decoded_bytes, budget_limit);
                     continue;
                 }
@@ -1855,7 +2115,7 @@ fn decode_number_container_pb(
                         });
                     }
                     Ok(None) | Err(ProtoErr::BudgetExceeded) => {
-                        let ts = extract_pb_dp_time_ns(dp, received_unix_nano)?;
+                        let ts = validate_pb_metric_dp_and_time(arm_tag, dp, received_unix_nano)?;
                         out.record_reject(service, ts, decoded_bytes, budget_limit);
                     }
                     Err(e @ ProtoErr::Wire(_)) => return Err(e),
@@ -1864,7 +2124,8 @@ fn decode_number_container_pb(
                 encoding::skip_field(wire, tag, &mut scan, ctx.clone())?;
             }
         }
-    }
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -1917,7 +2178,8 @@ fn decode_number_dp_pb(
 
 #[allow(clippy::too_many_arguments)]
 fn decode_exp_hist_container_pb(
-    slices: &[&[u8]],
+    metric_buf: &[u8],
+    arm_start: usize,
     service: &Arc<str>,
     stream_fp: &Arc<str>,
     stream_id: &Arc<MetricStreamIdentity>,
@@ -1932,7 +2194,7 @@ fn decode_exp_hist_container_pb(
     let mut temporality = AggregationTemporality::Unspecified;
     let mut has_dps = false;
 
-    for &buf in slices {
+    for_each_metric_arm_slice(metric_buf, 10, arm_start, |buf| {
         let mut scan = buf;
         while !scan.is_empty() {
             let (tag, wire) = encoding::decode_key(&mut scan)?;
@@ -1949,19 +2211,20 @@ fn decode_exp_hist_container_pb(
                 _ => encoding::skip_field(wire, tag, &mut scan, ctx.clone())?,
             }
         }
-    }
+        Ok(())
+    })?;
     if !has_dps {
         return Ok(());
     }
 
-    for &buf in slices {
+    for_each_metric_arm_slice(metric_buf, 10, arm_start, |buf| {
         let mut scan = buf;
         while !scan.is_empty() {
             let (tag, wire) = encoding::decode_key(&mut scan)?;
             if tag == 1 && wire == WireType::LengthDelimited {
                 let dp = decode_len_delimited(&mut scan)?;
                 if out.points.len() >= MAX_ITEMS_PER_REQUEST || *decoded_bytes >= budget_limit {
-                    let ts = extract_pb_dp_time_ns(dp, received_unix_nano)?;
+                    let ts = validate_pb_metric_dp_and_time(10, dp, received_unix_nano)?;
                     out.record_reject(service, ts, decoded_bytes, budget_limit);
                     continue;
                 }
@@ -1991,7 +2254,7 @@ fn decode_exp_hist_container_pb(
                         });
                     }
                     Ok(None) | Err(ProtoErr::BudgetExceeded) => {
-                        let ts = extract_pb_dp_time_ns(dp, received_unix_nano)?;
+                        let ts = validate_pb_metric_dp_and_time(10, dp, received_unix_nano)?;
                         out.record_reject(service, ts, decoded_bytes, budget_limit);
                     }
                     Err(e @ ProtoErr::Wire(_)) => return Err(e),
@@ -2000,7 +2263,8 @@ fn decode_exp_hist_container_pb(
                 encoding::skip_field(wire, tag, &mut scan, ctx.clone())?;
             }
         }
-    }
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -2049,10 +2313,10 @@ fn decode_exp_hist_dp_pb(
             6 => encoding::sint32::merge(dwire, &mut scale, &mut dp, ctx.clone())?,
             7 => encoding::fixed64::merge(dwire, &mut zero_count, &mut dp, ctx.clone())?,
             8 if dwire == WireType::LengthDelimited => {
-                positive = decode_buckets_pb(decode_len_delimited(&mut dp)?, budget)?;
+                merge_buckets_pb(decode_len_delimited(&mut dp)?, &mut positive, budget)?;
             }
             9 if dwire == WireType::LengthDelimited => {
-                negative = decode_buckets_pb(decode_len_delimited(&mut dp)?, budget)?;
+                merge_buckets_pb(decode_len_delimited(&mut dp)?, &mut negative, budget)?;
             }
             10 => encoding::uint32::merge(dwire, &mut flags, &mut dp, ctx.clone())?,
             12 => {
@@ -2100,34 +2364,33 @@ fn decode_exp_hist_dp_pb(
     )))
 }
 
-fn decode_buckets_pb(mut buf: &[u8], budget: &mut DecodeBudget) -> Result<Buckets, ProtoErr> {
+fn merge_buckets_pb(
+    mut buf: &[u8],
+    target: &mut Buckets,
+    budget: &mut DecodeBudget,
+) -> Result<(), ProtoErr> {
     let ctx = DecodeContext::default();
-    let mut offset = 0_i32;
-    let mut bucket_counts = Vec::new();
     while !buf.is_empty() {
         let (tag, wire) = encoding::decode_key(&mut buf)?;
         match tag {
-            1 => encoding::sint32::merge(wire, &mut offset, &mut buf, ctx.clone())?,
+            1 => encoding::sint32::merge(wire, &mut target.offset, &mut buf, ctx.clone())?,
             2 if wire == WireType::LengthDelimited => {
                 let mut packed = decode_len_delimited(&mut buf)?;
                 while !packed.is_empty() {
                     let v = encoding::decode_varint(&mut packed)?;
                     budget.charge(8)?;
-                    bucket_counts.push(v);
+                    target.bucket_counts.push(v);
                 }
             }
             2 if wire == WireType::Varint => {
                 let v = encoding::decode_varint(&mut buf)?;
                 budget.charge(8)?;
-                bucket_counts.push(v);
+                target.bucket_counts.push(v);
             }
             _ => encoding::skip_field(wire, tag, &mut buf, ctx.clone())?,
         }
     }
-    Ok(Buckets {
-        offset,
-        bucket_counts,
-    })
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

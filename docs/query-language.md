@@ -52,7 +52,9 @@ All given filters must match. Simple filters run before `--filter`.
 expr    := or
 or      := and ( "or" and )*
 and     := unary ( "and" unary )*
-unary   := "not" unary | "(" expr ")" | "exists" path | path op literal
+unary   := "not" unary | "(" expr ")" | "exists" path
+         | path ["not"] "in" ( "(" literal ("," literal)* ")" | "[" literal ("," literal)* "]" )
+         | path op literal
 op      := "=" | "==" | "!=" | "<" | "<=" | ">" | ">=" | "=~" | "!~"
 path    := body | msg | message
          | severity | level
@@ -65,7 +67,12 @@ path    := body | msg | message
 literal := "string" | 'string' | number | true | false | null | bare-word
 ```
 
-Keywords (`and`, `or`, `not`, `exists`) are case-insensitive.
+Keywords (`and`, `or`, `not`, `exists`, `in`) are case-insensitive.
+
+Equality and `in` predicates on `trace_id`, `span_id`, `code`/`event_name`,
+`service`, and `level` lower bounds are automatically pushed down to v4
+per-segment Bloom indexes (`seg-<n>.idx.json`) and raw-line byte prefiltering
+on validated compressed segments.
 
 ### Paths
 

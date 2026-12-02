@@ -11,7 +11,7 @@ mod record;
 mod webhook;
 
 pub use attr::{Attr, AttrMap, AttrValue, LogEvent, MAX_ATTR_DEPTH, Resource};
-pub use filter::{Filter, FilterError};
+pub use filter::{Filter, FilterError, IndexHints};
 pub use metrics::{Buckets, DataPoint, ExpHistogram, Number, PointValue};
 pub use record::{
     DecodedLine, Definition, LegacyRowView, Line, LineDecoder, LogRecord, MAX_FILE_DEFS, classify,
@@ -174,23 +174,28 @@ fn has_non_port_colon(prefix: &[u8]) -> bool {
     after.is_empty() || after.len() > 5 || !after.iter().all(u8::is_ascii_digit)
 }
 
-fn is_closing_single_quote(rest: &[u8], idx: usize) -> bool {
-    let Some(&next) = rest.get(idx + 1) else {
+fn is_closing_single_quote(authority_run: &[u8], idx: usize) -> bool {
+    let Some(&next) = authority_run.get(idx + 1) else {
         return true;
     };
-    if matches!(
-        next,
-        b' ' | b'\t' | b'\r' | b'\n' | b')' | b']' | b'}' | b'>' | b'"' | b'/'
-    ) {
-        return true;
+    if has_non_port_colon(&authority_run[..idx]) {
+        return false;
     }
     if matches!(next, b',' | b';')
-        && rest
+        && authority_run
             .get(idx + 2)
             .is_none_or(|&n| matches!(n, b'\'' | b'"') || n.is_ascii_whitespace())
-        && !has_non_port_colon(&rest[..idx])
     {
         return true;
+    }
+    if matches!(next, b')' | b']') {
+        return match authority_run.get(idx + 2) {
+            None => true,
+            Some(b',' | b';') => authority_run
+                .get(idx + 3)
+                .is_none_or(|&n| matches!(n, b'\'' | b'"') || n.is_ascii_whitespace()),
+            _ => false,
+        };
     }
     false
 }
@@ -250,15 +255,21 @@ pub fn strip_url_userinfo(input: &str) -> String {
         let rest = &input[rest_start..];
         let rbytes = rest.as_bytes();
         let single_quoted = scheme_start > 0 && bytes[scheme_start - 1] == b'\'';
-        let mut authority_end = rbytes.len();
+        let mut raw_end = rbytes.len();
         for (idx, &b) in rbytes.iter().enumerate() {
             if !is_authority_byte(b, false) {
-                authority_end = idx;
+                raw_end = idx;
                 break;
             }
-            if single_quoted && b == b'\'' && is_closing_single_quote(rbytes, idx) {
-                authority_end = idx;
-                break;
+        }
+        let mut authority_end = raw_end;
+        if single_quoted {
+            let run = &rbytes[..raw_end];
+            for (idx, &b) in run.iter().enumerate() {
+                if b == b'\'' && is_closing_single_quote(run, idx) {
+                    authority_end = idx;
+                    break;
+                }
             }
         }
         let authority = &rest[..authority_end];
@@ -964,5 +975,28 @@ User-Agent: clio-test",
         let sq_pair = redact_str("'https://example.test:8443','bob@corp.test'");
         assert!(sq_pair.contains("https://example.test:8443"), "{sq_pair}");
         assert!(sq_pair.contains("bob@corp.test"), "{sq_pair}");
+
+        // R10#1: password containing `')` before `@` must still redact up to `@`.
+        let sq_paren = redact_str("'https://alice:p')ass@example.test/v1'");
+        assert!(!sq_paren.contains("alice"), "{sq_paren}");
+        assert!(!sq_paren.contains("ass@"), "{sq_paren}");
+        assert!(
+            sq_paren.contains("'https://[REDACTED]@example.test/v1'"),
+            "{sq_paren}"
+        );
+
+        let sq_num_paren = redact_str("'https://alice:12345')ass@example.test/v1'");
+        assert!(!sq_num_paren.contains("12345"), "{sq_num_paren}");
+        assert!(
+            sq_num_paren.contains("'https://[REDACTED]@example.test/v1'"),
+            "{sq_num_paren}"
+        );
+
+        let sq_wrapped = redact_str("('https://example.test:8443'),'bob@corp.test'");
+        assert!(
+            sq_wrapped.contains("https://example.test:8443"),
+            "{sq_wrapped}"
+        );
+        assert!(sq_wrapped.contains("bob@corp.test"), "{sq_wrapped}");
     }
 }

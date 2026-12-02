@@ -258,13 +258,9 @@ impl EvidenceRef {
                 argv.push(format!("clio_service_id == {quoted_service}"));
             } else if dir_name == Some("_other") {
                 // Shared overflow directory (literal): exact equality so `api` never matches
-                // `api.service` (R8#22); for unnamed `unknown` logs also match legacy `"-"` rows (R9#23).
+                // `api.service` (R8#22) and unnamed `unknown` never pulls in a literal `"-"` service (R10#28).
                 argv.push("--filter".into());
-                if self.service == "unknown" {
-                    argv.push(r#"(service == "unknown" or service == "-")"#.into());
-                } else {
-                    argv.push(format!("service == {quoted_service}"));
-                }
+                argv.push(format!("service == {quoted_service}"));
             } else {
                 argv.push("--service".into());
                 argv.push(self.service.clone());

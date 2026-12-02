@@ -6,8 +6,8 @@
 //! counted — logging never slows the application.
 
 use crate::store::{
-    DefCharge, DefRef, Pending, StreamCore, compress, evict_segment_if_oldest,
-    oldest_evictable_segment, pending_raw, retain,
+    DefCharge, DefRef, Pending, StreamCore, compress_with_delta, evict_segment_if_oldest,
+    oldest_evictable_segment, pending_raw, retain_with_delta,
 };
 use crate::{FsError, Policy, now_epoch_ms};
 use clio_core::{Attr, AttrMap, Definition, LogEvent, Resource, Severity, severity_number};
@@ -21,7 +21,20 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// Tunables for [`AsyncLogWriter`].
-#[derive(Debug, Clone)]
+/// Active disk-budget reservation held while background compression or maintenance runs (R10#19).
+pub trait DiskBudgetGuard: Send + Sync {}
+
+/// Optional global disk-cap coordination hook for background compression & per-stream retention (R10#19).
+pub trait DiskBudgetHook: Send + Sync {
+    /// Reserve temporary workspace bytes before writing a compressed copy + index.
+    /// Returning `None` defers compression until global cap headroom is available.
+    fn try_reserve(&self, bytes: u64) -> Option<Box<dyn DiskBudgetGuard>>;
+    /// Atomically record net filesystem changes (`added`, `removed`), bump write generation,
+    /// and release any active reservation guard.
+    fn record_delta(&self, added: u64, removed: u64, guard: Option<Box<dyn DiskBudgetGuard>>);
+}
+
+#[derive(Clone)]
 pub struct WriterOptions {
     /// Longest time a queued record waits before it is appended.
     pub flush_interval: Duration,
@@ -33,6 +46,21 @@ pub struct WriterOptions {
     pub maintain_interval: Duration,
     /// Background compression rate limit, in bytes of raw input per second.
     pub compress_bytes_per_sec: u64,
+    /// Optional global disk budget coordinator for background compression & retention (R10#19).
+    pub disk_budget: Option<Arc<dyn DiskBudgetHook>>,
+}
+
+impl std::fmt::Debug for WriterOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WriterOptions")
+            .field("flush_interval", &self.flush_interval)
+            .field("max_queued_bytes", &self.max_queued_bytes)
+            .field("max_record_bytes", &self.max_record_bytes)
+            .field("maintain_interval", &self.maintain_interval)
+            .field("compress_bytes_per_sec", &self.compress_bytes_per_sec)
+            .field("has_disk_budget", &self.disk_budget.is_some())
+            .finish()
+    }
 }
 
 impl Default for WriterOptions {
@@ -43,6 +71,7 @@ impl Default for WriterOptions {
             max_record_bytes: 1024 * 1024,
             maintain_interval: Duration::from_mins(1),
             compress_bytes_per_sec: 32 * 1024 * 1024,
+            disk_budget: None,
         }
     }
 }
@@ -424,6 +453,7 @@ impl AsyncLogWriter {
             stats: Arc::clone(&stats),
             stop: Arc::clone(&stop_background),
             retain_lock: Arc::clone(&retain_lock),
+            disk_budget: options.disk_budget.clone(),
         };
         let background = std::thread::Builder::new()
             .name("clio-background".into())
@@ -662,7 +692,8 @@ impl AsyncLogWriter {
             .retain_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if crate::store::compress(&self.dir, n, zstd_level).unwrap_or(false) {
+        if crate::store::compress_with_delta(&self.dir, n, zstd_level).is_ok_and(|(did, _, _)| did)
+        {
             return true;
         }
         // If compression failed (e.g. ENOSPC or tight global cap), directly evict only
@@ -881,6 +912,7 @@ struct Background {
     stats: Arc<WriterStats>,
     stop: Arc<AtomicBool>,
     retain_lock: Arc<Mutex<()>>,
+    disk_budget: Option<Arc<dyn DiskBudgetHook>>,
 }
 
 impl Background {
@@ -888,8 +920,17 @@ impl Background {
         self.stop.load(Ordering::Acquire)
     }
 
-    /// Compress one file, then sleep long enough to respect the rate limit, and
-    /// yield while the application's queue is under pressure.
+    fn run_retain(&self) {
+        if let Ok((_, _, freed)) = retain_with_delta(&self.dir, &self.policy, now_epoch_ms())
+            && freed > 0
+            && let Some(hook) = &self.disk_budget
+        {
+            hook.record_delta(0, freed, None);
+        }
+    }
+
+    /// Compress one file, coordinating temporary compressed-copy headroom and net byte deltas
+    /// with any configured global disk budget hook (R10#19).
     fn compress_throttled(&self, n: u64) {
         let mut next_retain = Instant::now();
         while self.stats.queued_bytes.load(Ordering::Relaxed) > self.queue_limit / 2
@@ -901,7 +942,7 @@ impl Background {
                     .retain_lock
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let _ = retain(&self.dir, &self.policy, now_epoch_ms());
+                self.run_retain();
                 next_retain = Instant::now() + Duration::from_secs(5);
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -916,8 +957,29 @@ impl Background {
                 .retain_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let _ = compress(&self.dir, n, self.policy.zstd_level);
-            let _ = retain(&self.dir, &self.policy, now_epoch_ms());
+            let workspace = raw.saturating_add(64 * 1024);
+            let budget_guard = if let Some(hook) = &self.disk_budget {
+                let Some(g) = hook.try_reserve(workspace) else {
+                    self.run_retain();
+                    return;
+                };
+                Some(g)
+            } else {
+                None
+            };
+            match compress_with_delta(&self.dir, n, self.policy.zstd_level) {
+                Ok((_, added, removed)) => {
+                    if let Some(hook) = &self.disk_budget {
+                        hook.record_delta(added, removed, budget_guard);
+                    }
+                }
+                Err(_) => {
+                    if let Some(hook) = &self.disk_budget {
+                        hook.record_delta(0, 0, budget_guard);
+                    }
+                }
+            }
+            self.run_retain();
         }
         let pause = Duration::from_secs_f64(raw as f64 / self.rate as f64);
         let until = Instant::now() + pause;
@@ -949,7 +1011,7 @@ impl Background {
                         .retain_lock
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let _ = retain(&self.dir, &self.policy, now_epoch_ms());
+                    self.run_retain();
                 }
                 next_sweep = Instant::now() + self.interval;
             }

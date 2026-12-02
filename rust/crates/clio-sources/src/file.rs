@@ -136,21 +136,28 @@ impl NdjsonFileSource {
 
     /// Records, truncation, and whether some lines could not be parsed.
     pub fn query_ex(&self, spec: &QuerySpec) -> Result<(Vec<Row>, bool, bool), SourceError> {
+        self.query_ex_with_discard(spec)
+            .map(|(rows, trunc, inc, _)| (rows, trunc, inc))
+    }
+
+    /// Records, truncation, incompleteness, and max timestamp of any discarded matching row (R10#27).
+    pub fn query_ex_with_discard(
+        &self,
+        spec: &QuerySpec,
+    ) -> Result<(Vec<Row>, bool, bool, Option<u64>), SourceError> {
         let limit = if spec.limit == 0 { 200 } else { spec.limit };
         let max_bytes = if spec.max_bytes == 0 {
             256 * 1024
         } else {
             spec.max_bytes
         };
-        // Keep the newest `limit` matches (by time; later lines win ties),
-        // trimming as we go so memory stays bounded.
         let mut out: Vec<Row> = Vec::new();
         let mut truncated = false;
+        let mut discarded_max_ts: Option<u64> = None;
         let mut bad_lines = 0_usize;
         let mut failed_paths: Vec<String> = Vec::new();
         let mut decoders_unresolved = 0_usize;
         for path in &self.paths {
-            // An unreadable file makes the answer partial; the others still count.
             let opened = File::open(path).and_then(|file| -> std::io::Result<Box<dyn Read>> {
                 if path.extension().is_some_and(|e| e == "zst") {
                     Ok(Box::new(zstd::stream::read::Decoder::new(file)?))
@@ -166,7 +173,6 @@ impl NdjsonFileSource {
                 }
             };
             let mut reader = BufReader::new(reader);
-            // Definitions are file-local.
             let mut decoder = LineDecoder::default();
             let mut read_any = false;
             loop {
@@ -178,8 +184,6 @@ impl NdjsonFileSource {
                         continue;
                     }
                     Err(e) => {
-                        // Failing before any input (a directory, a corrupt
-                        // zstd header) means the file could not be read.
                         if read_any {
                             bad_lines += 1;
                         } else {
@@ -204,26 +208,36 @@ impl NdjsonFileSource {
                 out.extend(recs.into_iter().filter(|r| spec.matches(r)));
                 if out.len() >= limit.saturating_mul(2).max(1024) {
                     out.sort_by_key(|r| r.ts_ms);
-                    out.drain(..out.len() - limit);
+                    let cut = out.len() - limit;
+                    if let Some(last_dropped) = out[..cut].last() {
+                        discarded_max_ts = Some(
+                            discarded_max_ts
+                                .map_or(last_dropped.ts_ms, |c| c.max(last_dropped.ts_ms)),
+                        );
+                    }
+                    out.drain(..cut);
                     truncated = true;
                 }
             }
-            // Records that point at a missing definition lost their resource.
             decoders_unresolved += decoder.unresolved();
         }
         out.sort_by_key(|r| r.ts_ms);
-        // Newest records within the record and byte limits; each record is
-        // charged by its own serialized size.
         let mut used = 0_usize;
         let mut keep_from = out.len();
         while keep_from > 0 {
             let est = serde_json::to_vec(&out[keep_from - 1]).map_or(0, |b| b.len()) + 2;
-            if out.len() - keep_from >= limit || (used + est > max_bytes && keep_from < out.len()) {
+            if out.len() - keep_from >= limit || used.saturating_add(est) > max_bytes {
                 truncated = true;
                 break;
             }
             used += est;
             keep_from -= 1;
+        }
+        if keep_from > 0
+            && let Some(last_dropped) = out[..keep_from].last()
+        {
+            discarded_max_ts =
+                Some(discarded_max_ts.map_or(last_dropped.ts_ms, |c| c.max(last_dropped.ts_ms)));
         }
         if failed_paths.len() == self.paths.len() && !self.paths.is_empty() {
             return Err(SourceError::Unavailable(format!(
@@ -232,7 +246,12 @@ impl NdjsonFileSource {
             )));
         }
         let incomplete = bad_lines > 0 || !failed_paths.is_empty() || decoders_unresolved > 0;
-        Ok((out.split_off(keep_from), truncated, incomplete))
+        Ok((
+            out.split_off(keep_from),
+            truncated,
+            incomplete,
+            discarded_max_ts,
+        ))
     }
 
     /// Records of one line: Clio lines (legacy rows, `record`, definitions) through

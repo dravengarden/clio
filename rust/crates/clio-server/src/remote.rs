@@ -559,12 +559,17 @@ fn redact_diagnostic_text(raw: &str, was_truncated: bool) -> String {
             flush_plain(&mut plain_block, &mut out_lines);
             in_credential_header = false;
             out_lines.push(redact_diagnostic_json(&val).to_string());
+        } else if clio_core::line_has_credential_header(line) {
+            // Recognize prefixed credential headers (e.g. `[debug] Authorization: ...`) BEFORE
+            // incomplete-JSON classification so indented continuations stay attached (R10#2).
+            in_credential_header = true;
+            plain_block.push(line);
         } else if t.starts_with('{') || t.starts_with('[') || (was_truncated && t.contains("\":")) {
             flush_plain(&mut plain_block, &mut out_lines);
             in_credential_header = false;
             out_lines.push("[redacted incomplete structured diagnostic]".into());
         } else {
-            in_credential_header = clio_core::line_has_credential_header(line);
+            in_credential_header = false;
             plain_block.push(line);
         }
     }
@@ -3404,5 +3409,13 @@ mod tests {
         assert!(!clean_j.contains("quoted_secret_token"), "{clean_j}");
         assert!(!clean_j.contains("nested_secret"), "{clean_j}");
         assert!(clean_j.contains("X-Status: ok"), "{clean_j}");
+
+        // R10#2: bracket-prefixed credential header (`[debug] Authorization: ...`) must NOT take
+        // the incomplete-JSON branch and leak its folded continuation.
+        let prefixed = "[debug] Authorization: part1\n  \"prefixed_folded_secret\"\nX-Ok: 1";
+        let clean_p = redact_diagnostic_text(prefixed, false);
+        assert!(!clean_p.contains("part1"), "{clean_p}");
+        assert!(!clean_p.contains("prefixed_folded_secret"), "{clean_p}");
+        assert!(clean_p.contains("X-Ok: 1"), "{clean_p}");
     }
 }

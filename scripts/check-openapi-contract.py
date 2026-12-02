@@ -124,14 +124,54 @@ def _unquote_key(raw: str) -> str:
     return raw
 
 
+def _assert_balanced_flow(raw: str, open_ch: str, close_ch: str) -> None:
+    assert raw.endswith(close_ch), f"unterminated YAML flow collection: {raw!r}"
+    depth = 0
+    in_single = False
+    in_double = False
+    i = 0
+    while i < len(raw):
+        ch = raw[i]
+        if in_single:
+            if ch == "'":
+                if i + 1 < len(raw) and raw[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+        elif in_double:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+        else:
+            if ch == "'":
+                in_single = True
+            elif ch == '"':
+                in_double = True
+            elif ch in "[{":
+                depth += 1
+            elif ch in "]}":
+                depth -= 1
+                assert depth >= 0, f"unbalanced YAML flow collection: {raw!r}"
+                if depth == 0 and i != len(raw) - 1:
+                    raise AssertionError(f"trailing content after YAML flow collection: {raw!r}")
+        i += 1
+    assert depth == 0 and not in_single and not in_double, (
+        f"unterminated YAML flow collection: {raw!r}"
+    )
+
+
 def parse_inline_scalar(raw: str) -> Any:
     raw = _strip_yaml_comment(raw).strip()
-    if raw.startswith("[") and raw.endswith("]"):
+    if raw.startswith("["):
+        _assert_balanced_flow(raw, "[", "]")
         inner = raw[1:-1].strip()
         if not inner:
             return []
         return [parse_inline_scalar(part) for part in _split_flow_items(inner)]
-    if raw.startswith("{") and raw.endswith("}"):
+    if raw.startswith("{"):
+        _assert_balanced_flow(raw, "{", "}")
         inner = raw[1:-1].strip()
         if not inner:
             return {}
@@ -404,6 +444,16 @@ def validate_value(schemas: dict[str, dict[str, Any]], schema: dict[str, Any], v
     if value is None or isinstance(value, bool):
         return
 
+    if "enum" in schema:
+        # Enforce JSON Schema enum equality across all types while distinguishing bool from int (R10#31).
+        matched = any(
+            type(value) is type(opt) and value == opt
+            if isinstance(value, bool) or isinstance(opt, bool)
+            else value == opt
+            for opt in schema["enum"]
+        )
+        assert matched, f"{path}: {value!r} not in enum {schema['enum']}"
+
     if isinstance(value, dict):
         props = schema.get("properties", {})
         for req in schema.get("required", []):
@@ -446,8 +496,6 @@ def validate_value(schemas: dict[str, dict[str, Any]], schema: dict[str, Any], v
         return
 
     if isinstance(value, str):
-        if "enum" in schema:
-            assert value in schema["enum"], f"{path}: {value!r} not in enum {schema['enum']}"
         if "minLength" in schema:
             assert len(value) >= schema["minLength"], f"{path}: len {len(value)} < minLength {schema['minLength']}"
         if "maxLength" in schema:
@@ -467,6 +515,20 @@ def validate_spec_contract(spec: str, vec_bytes: bytes) -> None:
     assert isinstance(webhook_desc, str) and "X-Clio-Delivery-Id == event_id" in webhook_desc, (
         "delivery-id invariant missing from parsed webhooks.clioAlert.post.description"
     )
+    webhook_params = get_nested(doc, ["webhooks", "clioAlert", "post", "parameters"])
+    assert isinstance(webhook_params, list), "webhooks.clioAlert.post.parameters must be a list"
+    header_params: dict[str, dict[str, Any]] = {}
+    for param in webhook_params:
+        assert isinstance(param, dict), f"invalid webhook parameter entry: {param!r}"
+        pname = param.get("name")
+        if isinstance(pname, str):
+            header_params[pname] = param
+    for req_hdr in ("X-Clio-Delivery-Id", "X-Clio-Timestamp", "X-Clio-Signature"):
+        assert req_hdr in header_params, f"missing webhook header parameter {req_hdr}"
+        p = header_params[req_hdr]
+        assert p.get("in") == "header", f"webhook parameter {req_hdr} must have in: header"
+        assert p.get("required") is True, f"webhook parameter {req_hdr} must have required: true"
+        assert isinstance(p.get("schema"), dict), f"webhook parameter {req_hdr} missing schema"
 
     schemas = get_nested(doc, ["components", "schemas"])
     assert isinstance(schemas, dict), "components.schemas must be a mapping"
@@ -510,6 +572,14 @@ def validate_spec_contract(spec: str, vec_bytes: bytes) -> None:
     # Verify webhook vector HMAC, delivery ID, and full schema conformance (including nested EvidenceRef & EvidenceHint).
     v = json.loads(vec_bytes)
     hdrs = v["headers"]
+    for req_hdr in ("X-Clio-Delivery-Id", "X-Clio-Timestamp", "X-Clio-Signature"):
+        assert req_hdr in hdrs, f"webhook vector missing header {req_hdr}"
+        validate_value(
+            schemas,
+            header_params[req_hdr]["schema"],
+            hdrs[req_hdr],
+            f"webhooks.clioAlert.headers.{req_hdr}",
+        )
     msg = hdrs["X-Clio-Timestamp"] + "." + v["raw_body"]
     sig = "sha256=" + hmac.new(v["secret"].encode(), msg.encode(), hashlib.sha256).hexdigest()
     assert hdrs["X-Clio-Signature"] == sig, "vector HMAC mismatch"

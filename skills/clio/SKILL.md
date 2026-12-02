@@ -64,11 +64,29 @@ clio query --sources /etc/clio/sources.json --service api --from 1h \
   --filter 'level >= warning and attributes.http.route =~ "^/v1/"' --json
 ```
 
-### Correlate spans and logs for one request
+### Correlate spans and logs for one request (including cross-machine fan-out)
 
 ```bash
 clio trace <32-hex-trace-id> --data-dir /var/lib/clio --from 2h --json
 ```
+
+Clio stores cold segments compressed with zstd and v4 per-segment Bloom indexes
+(`trace_id`, `span_id`, `code`/`event_name`) plus raw-line byte prefiltering, so
+local trace lookups skip non-matching cold segments with near-zero CPU/memory overhead.
+
+**Cross-Machine Trace Playbook (zero centralized trace backend required):**
+1. Start from the `trace_id`, `machine`, and `from`/`to` window in an alert's `evidence_ref` (or any error log).
+2. Run `clio trace <trace_id> --data-dir /var/lib/clio --from <from> --to <to> --json` on that machine.
+3. Inspect the returned JSON discovery hints:
+   - `missing_parent_span_ids`: local spans whose parent ran on an **upstream caller machine**.
+   - `remote_peers`: downstream services/hosts observed in span/log attributes (`peer.service`, `server.address`, `rpc.service`, `url.host`).
+   - `linked_trace_ids`: sibling/async trace IDs connected via OTel span links (e.g. queues/fan-out).
+4. Run `clio trace <trace_id> --from <from> --to <to> --json` on each relevant peer host (e.g. over SSH) and stitch the combined `entries` by `parent_span_id -> span_id` and `ts_ms`.
+5. For multi-trace or multi-service batch queries in one shot, use `in (...)`:
+   ```bash
+   clio query --dir /var/lib/clio/logs/api --from 1h \
+     --filter 'trace_id in ("<tid1>", "<tid2>") and level >= warning' --json
+   ```
 
 ### Aggregate counts and latency percentiles
 
