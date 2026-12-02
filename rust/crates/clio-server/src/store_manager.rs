@@ -16,8 +16,8 @@ use clio_fs::{
     has_committed_stream_data, is_legacy_stream_dir, is_otlp_emitter_dir, lock_metrics_emitter,
     normalize_legacy_otlp_point, now_epoch_ms, oldest_evictable_raw_dir,
     oldest_evictable_segment_dir, read_metric_loss_ledger, reclaimable_stream_bytes,
-    retain_unopened_age_only, stream_has_watermark, try_lock_stream_dir, valid_interval,
-    validate_otlp_job_record,
+    reconcile_dormant_indexless_segments, retain_unopened_age_only, stream_has_watermark,
+    try_lock_stream_dir, valid_interval, validate_otlp_job_record,
 };
 use clio_otlp::{
     AggregationTemporality, OtlpMetricData, OtlpMetricPoint, OtlpSpan, SpanStatusCode,
@@ -38,6 +38,9 @@ const METRIC_INTERVAL_MS: u64 = 60_000;
 /// replacement never exceeds `global_max_bytes` at a full cap (R13#14).
 const RETENTION_WATERMARK_RESERVE: u64 = 1024;
 const MAX_POINTS_PER_INTERVAL: usize = 2_000;
+/// Temporary watermark file workspace reserved during stream segment/raw evictions (R16#23).
+const STREAM_WM_TEMP_BYTES: u64 = 1024;
+
 const MAX_INTERVAL_FILE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_METRIC_NAME_BYTES: usize = 256;
 const MAX_METRIC_UNIT_BYTES: usize = 64;
@@ -200,6 +203,9 @@ struct StreamPool {
     known: BTreeSet<String>,
     /// Reference-counted in-flight claims for slugs not yet promoted by a successful write (R10#15).
     provisional_refs: HashMap<String, usize>,
+    /// Per-destination serialization locks so cold writer open/recovery runs outside the global
+    /// `StreamPool` mutex without blocking hot-path streams (R16#28).
+    opening: HashMap<String, Arc<Mutex<()>>>,
     /// Set by `close_writers` during shutdown so late in-flight requests cannot reopen writers (R7#21).
     closed: bool,
 }
@@ -260,11 +266,72 @@ impl Drop for DiskReservation {
 struct DiskAccounting {
     total_bytes: u64,
     reserved_bytes: u64,
+    /// Pending bytes requested by the active slow-path eviction holder, kept separate from
+    /// `reserved_bytes` so watermark workspace checks see only committed + already-admitted bytes
+    /// while fast-path writers still respect it (R16#3).
+    evict_pending_bytes: u64,
     write_gen: u64,
     in_flight_commits: u64,
     /// Set when a reconciliation scan overlapped an in-flight commit or a failed writer open
     /// left untracked metadata so the next admission reconciles cleanly (R7#11, R10#18).
     needs_reconcile: bool,
+    /// Directories whose post-unlink `sync_dir` failed; reconciliation retries all pending dirs
+    /// before clearing `needs_reconcile` or crediting freed space (R16#8).
+    pending_unlink_sync_dirs: HashSet<PathBuf>,
+}
+
+struct EvictPendingGuard {
+    acct: Arc<Mutex<DiskAccounting>>,
+    bytes: u64,
+}
+
+impl EvictPendingGuard {
+    fn promote_if_fits(
+        mut self,
+        write_cap: u64,
+        writers_closed: &AtomicBool,
+    ) -> Option<DiskReservation> {
+        let bytes = self.bytes;
+        self.bytes = 0;
+        let mut g = self
+            .acct
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.evict_pending_bytes = g.evict_pending_bytes.saturating_sub(bytes);
+        if writers_closed.load(Ordering::Acquire)
+            || g.needs_reconcile
+            || !g.pending_unlink_sync_dirs.is_empty()
+        {
+            return None;
+        }
+        if g.total_bytes
+            .saturating_add(g.reserved_bytes)
+            .saturating_add(g.evict_pending_bytes)
+            .saturating_add(bytes)
+            <= write_cap
+        {
+            g.reserved_bytes = g.reserved_bytes.saturating_add(bytes);
+            Some(DiskReservation {
+                acct: Arc::clone(&self.acct),
+                bytes,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for EvictPendingGuard {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            let mut g = self
+                .acct
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.evict_pending_bytes = g.evict_pending_bytes.saturating_sub(self.bytes);
+            self.bytes = 0;
+        }
+    }
 }
 
 struct CommitGuard<'a> {
@@ -817,19 +884,22 @@ impl StreamManager {
                 open: BTreeMap::new(),
                 known: known_logs,
                 provisional_refs: HashMap::new(),
+                opening: HashMap::new(),
                 closed: false,
             }),
             trace_streams: Mutex::new(StreamPool {
                 open: BTreeMap::new(),
                 known: known_traces,
                 provisional_refs: HashMap::new(),
+                opening: HashMap::new(),
                 closed: false,
             }),
             metrics_state: Mutex::new(MetricsState {
                 emitters: existing_emitters,
                 provisional_refs: HashMap::new(),
                 index: init_metric_index,
-                loss_ledger_sync_dirty: false,
+                loss_ledger_sync_dirty: metrics_root.join(METRICS_LOSS_FILE).exists()
+                    && fs_security::sync_dir(&metrics_root).is_err(),
                 active_pending_paths: HashMap::new(),
                 active_pending_cutoffs: BTreeMap::new(),
             }),
@@ -840,9 +910,11 @@ impl StreamManager {
             disk_acct: Arc::new(Mutex::new(DiskAccounting {
                 total_bytes: init_total,
                 reserved_bytes: 0,
+                evict_pending_bytes: 0,
                 write_gen: 0,
                 in_flight_commits: 0,
                 needs_reconcile: init_needs_reconcile,
+                pending_unlink_sync_dirs: HashSet::new(),
             })),
             estimated_metrics_bytes: AtomicU64::new(init_metrics),
             last_cap_check_ms: AtomicU64::new(0),
@@ -971,10 +1043,12 @@ impl StreamManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !g.needs_reconcile
+            && g.pending_unlink_sync_dirs.is_empty()
             && !self.global_cap_exceeded.load(Ordering::Acquire)
             && !self.writers_closed.load(Ordering::Acquire)
             && g.total_bytes
                 .saturating_add(g.reserved_bytes)
+                .saturating_add(g.evict_pending_bytes)
                 .saturating_add(incoming_bytes)
                 <= write_cap
         {
@@ -986,6 +1060,51 @@ impl StreamManager {
         } else {
             None
         }
+    }
+
+    fn mark_unlink_sync_dirty(&self, dir: &Path) {
+        let mut g = self
+            .disk_acct
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.pending_unlink_sync_dirs.insert(dir.to_path_buf());
+        g.needs_reconcile = true;
+    }
+
+    fn drain_pending_unlink_syncs(&self) -> bool {
+        let dirs: Vec<PathBuf> = {
+            let g = self
+                .disk_acct
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if g.pending_unlink_sync_dirs.is_empty() {
+                return true;
+            }
+            g.pending_unlink_sync_dirs.iter().cloned().collect()
+        };
+        let mut all_ok = true;
+        for dir in dirs {
+            match fs_security::sync_dir(&dir) {
+                Ok(()) => {
+                    let mut g = self
+                        .disk_acct
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    g.pending_unlink_sync_dirs.remove(&dir);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    let mut g = self
+                        .disk_acct
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    g.pending_unlink_sync_dirs.remove(&dir);
+                }
+                Err(_) => {
+                    all_ok = false;
+                }
+            }
+        }
+        all_ok
     }
 
     /// Atomically top up an existing `DiskReservation` by `shortfall` bytes without double-reserving
@@ -1003,10 +1122,12 @@ impl StreamManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !g.needs_reconcile
+            && g.pending_unlink_sync_dirs.is_empty()
             && !self.global_cap_exceeded.load(Ordering::Acquire)
             && !self.writers_closed.load(Ordering::Acquire)
             && g.total_bytes
                 .saturating_add(g.reserved_bytes)
+                .saturating_add(g.evict_pending_bytes)
                 .saturating_add(shortfall)
                 <= write_cap
         {
@@ -1018,9 +1139,9 @@ impl StreamManager {
         }
     }
 
-    /// Reserve `incoming_bytes` after evicting under `evict_lock` (Level 1). Slow-path callers do
-    /// NOT add `incoming_bytes` to `reserved_bytes` until they own `evict_lock`, so queued waiters
-    /// cannot push `reserved_bytes` over the cap and drive eviction toward zero (R10#9, R13#3, R13#14).
+    /// Reserve `incoming_bytes` after evicting under `evict_lock` (Level 1), keeping `incoming_bytes`
+    /// in `evict_pending_bytes` rather than `reserved_bytes` during eviction so watermark workspace
+    /// reservations see only committed + already-admitted bytes (R10#9, R13#3, R16#3).
     fn try_reserve_disk_evict(
         &self,
         incoming_bytes: u64,
@@ -1046,16 +1167,20 @@ impl StreamManager {
         if let Some(fast) = self.try_reserve_disk_fast(incoming_bytes) {
             return Some(fast);
         }
-        let guard = {
+        let pending_guard = {
             let mut g = self
                 .disk_acct
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if g.reserved_bytes.saturating_add(incoming_bytes) > write_cap {
+            if g.reserved_bytes
+                .saturating_add(g.evict_pending_bytes)
+                .saturating_add(incoming_bytes)
+                > write_cap
+            {
                 return None;
             }
-            g.reserved_bytes = g.reserved_bytes.saturating_add(incoming_bytes);
-            DiskReservation {
+            g.evict_pending_bytes = g.evict_pending_bytes.saturating_add(incoming_bytes);
+            EvictPendingGuard {
                 acct: Arc::clone(&self.disk_acct),
                 bytes: incoming_bytes,
             }
@@ -1066,17 +1191,7 @@ impl StreamManager {
             locked_dest_dir,
             true,
         );
-        if self.writers_closed.load(Ordering::Acquire) {
-            return None;
-        }
-        let fits = {
-            let g = self
-                .disk_acct
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            !g.needs_reconcile && g.total_bytes.saturating_add(g.reserved_bytes) <= write_cap
-        };
-        fits.then_some(guard)
+        pending_guard.promote_if_fits(write_cap, &self.writers_closed)
     }
 
     fn try_reserve_disk_for_writers(&self, incoming_bytes: u64) -> Option<DiskReservation> {
@@ -1105,7 +1220,19 @@ impl StreamManager {
                     if !pool.open.contains_key(slug) {
                         let dir = self.stream_dir_for(kind, slug);
                         if !dir_has_committed_stream_data(&dir) {
+                            let policy_path = dir.join(clio_fs::POLICY_FILE);
+                            let policy_len =
+                                fs::symlink_metadata(&policy_path).map_or(0, |m| m.len());
+                            let commit = CommitGuard::enter(&self.disk_acct);
+                            let removed_policy = fs::remove_file(&policy_path).is_ok();
+                            let _ = fs::remove_file(dir.join("owner.lock"));
                             let _ = fs::remove_dir(&dir);
+                            let _ = fs_security::sync_dir(&self.data_dir.join(kind));
+                            if removed_policy && policy_len > 0 {
+                                commit.commit_remove(policy_len);
+                            } else {
+                                drop(commit);
+                            }
                             pool.known.remove(slug);
                         }
                     }
@@ -1804,8 +1931,11 @@ impl StreamManager {
                 *cnt = cnt.saturating_sub(1);
                 if *cnt == 0 {
                     state.provisional_refs.remove(emitter);
-                    if !dir_has_committed_metric_data(&self.data_dir.join("metrics").join(emitter))
-                    {
+                    let edir = self.data_dir.join("metrics").join(emitter);
+                    if !dir_has_committed_metric_data(&edir) {
+                        let _ = fs::remove_file(edir.join("owner.lock"));
+                        let _ = fs::remove_dir(&edir);
+                        let _ = fs_security::sync_dir(&self.data_dir.join("metrics"));
                         state.emitters.remove(emitter);
                     }
                 }
@@ -2158,11 +2288,13 @@ impl StreamManager {
             .lock()
             .map_or(true, |g| g.loss_ledger_sync_dirty);
         let pre_loss_has_entries = !pre_loss_buckets.is_empty() || !pre_loss_ranges.is_empty();
-        let pre_loss_is_noop = !pre_loss_has_entries
-            || (!loss_sync_dirty
-                && durable_ledger
-                    .as_ref()
-                    .is_some_and(|d| *d == pre_merged_ledger));
+        let pre_loss_ledger_unchanged = pre_loss_has_entries
+            && durable_ledger
+                .as_ref()
+                .is_some_and(|d| *d == pre_merged_ledger);
+        let pre_loss_sync_only = pre_loss_ledger_unchanged && loss_sync_dirty;
+        let pre_loss_is_noop =
+            !pre_loss_has_entries || (pre_loss_ledger_unchanged && !loss_sync_dirty);
         if all_buckets_vec.is_empty() && pre_loss_is_noop {
             self.release_provisional_metric_emitters(&provisional_emitters);
             return outcome;
@@ -2219,12 +2351,14 @@ impl StreamManager {
             pre_protected_paths.iter().cloned().collect(),
             earliest_end_ms,
         );
-        // Defer loss-headroom eviction until destination emitter & interval checks succeed (R15#1).
-        let mut pre_loss_reservation: Option<DiskReservation> = if has_pre_loss {
+        // Reserve upfront ONLY for the actual `pre_merged_ledger` (never unvalidated sibling
+        // buckets, R16#4), and require ZERO disk reservation for a sync-only equal-ledger retry (R16#10).
+        let mut pre_loss_reservation: Option<DiskReservation> = if has_pre_loss
+            && !pre_loss_sync_only
+        {
             let pre_need = pre_encoded_len
                 .saturating_add(pre_encoded_len.saturating_sub(existing_loss_len))
-                .saturating_add(512)
-                .max(loss_headroom_bytes);
+                .saturating_add(512);
             let Some(res) = self.try_reserve_disk_fast(pre_need).or_else(|| {
                 self.try_reserve_disk_evict(pre_need, &pre_protected_paths, earliest_end_ms, None)
             }) else {
@@ -2829,6 +2963,62 @@ impl StreamManager {
                     // Reserve full temporary replacement workspace (old + tmp coexist, #8) + new job.json (#14).
                     let workspace_bytes = new_len.saturating_add(if job_exists { 0 } else { 1024 });
 
+                    // Create and pin new metric emitter directory BEFORE any destructive eviction
+                    // so read-only parents or racing external owners fail before evicting history (R16#5).
+                    if emitter_lock.is_none() {
+                        if let Err(err) = ensure_private_dir(&dir).and_then(|()| {
+                            fs_security::sync_dir(&self.data_dir.join("metrics")).map_err(|e| {
+                                format!("sync metrics root after creating emitter `{emitter}`: {e}")
+                            })
+                        }) {
+                            let n = bucket_accepted.len() as u64;
+                            self.write_errors.fetch_add(1, Ordering::Relaxed);
+                            self.metrics_dropped
+                                .fetch_add(n + local_rejected, Ordering::Relaxed);
+                            outcome.rejected += local_rejected;
+                            outcome.storage_failed += n;
+                            outcome.set_error(err);
+                            drop(pre_reservation);
+                            break;
+                        }
+                        match lock_metrics_emitter(&dir) {
+                            Ok(guard) => {
+                                emitter_lock = Some(guard);
+                            }
+                            Err(err) => {
+                                let n = bucket_accepted.len() as u64;
+                                self.write_errors.fetch_add(1, Ordering::Relaxed);
+                                self.metrics_dropped
+                                    .fetch_add(n + local_rejected, Ordering::Relaxed);
+                                outcome.rejected += local_rejected;
+                                outcome.storage_failed += n;
+                                outcome.set_error(format!(
+                                    "lock OTLP metric emitter `{emitter}`: {err}"
+                                ));
+                                drop(pre_reservation);
+                                break;
+                            }
+                        }
+                        if validate_otlp_job_record(&dir, &emitter, METRIC_INTERVAL_MS).is_err()
+                            || !matches!(
+                                fs::symlink_metadata(&path),
+                                Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
+                            )
+                        {
+                            let n = bucket_accepted.len() as u64;
+                            self.write_errors.fetch_add(1, Ordering::Relaxed);
+                            self.metrics_dropped
+                                .fetch_add(n + local_rejected, Ordering::Relaxed);
+                            outcome.rejected += local_rejected;
+                            outcome.storage_failed += n;
+                            outcome.set_error(format!(
+                                "metric emitter `{emitter}` changed concurrently during creation"
+                            ));
+                            drop(pre_reservation);
+                            break;
+                        }
+                    }
+
                     let locked_dest_ref = emitter_lock.as_ref().map(|_| dir.as_path());
                     let effective_cutoff_end_ms = pending_bucket_ends
                         .values()
@@ -2916,67 +3106,12 @@ impl StreamManager {
                         }
                     }
 
-                    if emitter_lock.is_none() {
-                        if let Err(err) = ensure_private_dir(&dir).and_then(|()| {
-                            fs_security::sync_dir(&self.data_dir.join("metrics")).map_err(|e| {
-                                format!("sync metrics root after creating emitter `{emitter}`: {e}")
-                            })
-                        }) {
-                            drop(plan_victim_locks);
-                            let n = bucket_accepted.len() as u64;
-                            self.write_errors.fetch_add(1, Ordering::Relaxed);
-                            self.metrics_dropped
-                                .fetch_add(n + local_rejected, Ordering::Relaxed);
-                            outcome.rejected += local_rejected;
-                            outcome.storage_failed += n;
-                            outcome.set_error(err);
-                            drop(pre_reservation);
-                            break;
-                        }
-                        match lock_metrics_emitter(&dir) {
-                            Ok(guard) => {
-                                emitter_lock = Some(guard);
-                            }
-                            Err(err) => {
-                                drop(plan_victim_locks);
-                                let n = bucket_accepted.len() as u64;
-                                self.write_errors.fetch_add(1, Ordering::Relaxed);
-                                self.metrics_dropped
-                                    .fetch_add(n + local_rejected, Ordering::Relaxed);
-                                outcome.rejected += local_rejected;
-                                outcome.storage_failed += n;
-                                outcome.set_error(format!(
-                                    "lock OTLP metric emitter `{emitter}`: {err}"
-                                ));
-                                drop(pre_reservation);
-                                break;
-                            }
-                        }
-                        if validate_otlp_job_record(&dir, &emitter, METRIC_INTERVAL_MS).is_err()
-                            || !matches!(
-                                fs::symlink_metadata(&path),
-                                Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
-                            )
-                        {
-                            drop(plan_victim_locks);
-                            let n = bucket_accepted.len() as u64;
-                            self.write_errors.fetch_add(1, Ordering::Relaxed);
-                            self.metrics_dropped
-                                .fetch_add(n + local_rejected, Ordering::Relaxed);
-                            outcome.rejected += local_rejected;
-                            outcome.storage_failed += n;
-                            outcome.set_error(format!(
-                                "metric emitter `{emitter}` changed concurrently during creation"
-                            ));
-                            drop(pre_reservation);
-                            break;
-                        }
-                    }
-
                     let commit = CommitGuard::enter(&self.disk_acct);
                     let (_reclaimed, wm_ok) = self.apply_metric_victims_locked(
-                        &mut state.index,
+                        &mut state,
                         &metric_victims,
+                        &pending_bucket_paths,
+                        Some(effective_cutoff_end_ms),
                         Some(&dir),
                         &plan_victim_locks,
                         false,
@@ -3111,10 +3246,9 @@ impl StreamManager {
                         Ok(fs_security::AtomicWriteOutcome::Synced) => {
                             bucket_synced = true;
                             bucket_wrote = true;
-                            if bucket_accepted
-                                .iter()
-                                .any(|p| !matches!(p.data, OtlpMetricData::Gauge(_)))
-                            {
+                            if bucket_accepted.iter().any(|p| {
+                                !matches!(p.data, OtlpMetricData::Gauge(_)) || !p.has_explicit_time
+                            }) {
                                 any_replay_sensitive_commit = true;
                             }
                             state.index.upsert(MetricIntervalEntry {
@@ -3283,12 +3417,38 @@ impl StreamManager {
                 break;
             }
         }
-        // Count points in unvisited buckets after an early retryable break (R15#32).
+        // Count points in unvisited buckets after an early retryable break and persist durable
+        // coverage loss markers (falling back to a conservative time range if needed) (R15#32, R16#25).
         if !grouped.is_empty() {
+            let unvisited_buckets: Vec<(String, u64)> = grouped.keys().cloned().collect();
             let unvisited: u64 = grouped.values().map(|v| v.len() as u64).sum();
             if unvisited > 0 {
                 self.metrics_dropped.fetch_add(unvisited, Ordering::Relaxed);
                 outcome.storage_failed += unvisited;
+            }
+            if !unvisited_buckets.is_empty() {
+                let loss_res = self.record_metric_loss(
+                    &unvisited_buckets,
+                    &[],
+                    Some(&mut pre_loss_reservation),
+                );
+                if loss_res.is_err() {
+                    let min_start = unvisited_buckets
+                        .iter()
+                        .map(|(_, bk)| bk.saturating_mul(METRIC_INTERVAL_MS))
+                        .min()
+                        .unwrap_or(0);
+                    let max_end = unvisited_buckets
+                        .iter()
+                        .map(|(_, bk)| bk.saturating_add(1).saturating_mul(METRIC_INTERVAL_MS))
+                        .max()
+                        .unwrap_or(min_start);
+                    let _ = self.record_metric_loss(
+                        &[],
+                        &[(min_start, max_end)],
+                        Some(&mut pre_loss_reservation),
+                    );
+                }
             }
         }
         // Final request-wide invariant: NEVER return retryable 503 if ANY replay-sensitive delta committed (R12#1, R14#11).
@@ -3661,7 +3821,7 @@ impl StreamManager {
         }
         if fs_security::sync_dir(victim_dir).is_err() {
             self.write_errors.fetch_add(1, Ordering::Relaxed);
-            self.mark_disk_acct_dirty();
+            self.mark_unlink_sync_dirty(victim_dir);
             return MetricVictimUnlink::SyncFailed;
         }
         MetricVictimUnlink::Reclaimed(actual_len)
@@ -3799,10 +3959,13 @@ impl StreamManager {
             .then_some((victims, held_locks))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_metric_victims_locked(
         &self,
-        index: &mut MetricsRetentionIndex,
+        state: &mut MetricsState,
         victims: &[(u64, PathBuf, u64)],
+        protected_metrics: &HashSet<PathBuf>,
+        max_metric_evict_end_ms: Option<u64>,
         locked_dest_dir: Option<&Path>,
         held_emitter_locks: &HashMap<PathBuf, File>,
         stop_when_under_global_target: bool,
@@ -3810,17 +3973,26 @@ impl StreamManager {
         if self.writers_closed.load(Ordering::Acquire) {
             return (0, false);
         }
-        if let Some(max_end_ms) = victims.iter().map(|(e, _, _)| *e).max()
+        let eff_cutoff = state.effective_max_evict_end_ms(max_metric_evict_end_ms);
+        let eligible: Vec<&(u64, PathBuf, u64)> = victims
+            .iter()
+            .filter(|(end_ms, path, _)| {
+                !state.is_path_protected(path, protected_metrics)
+                    && eff_cutoff.is_none_or(|cut| *end_ms < cut)
+            })
+            .collect();
+        if eligible.is_empty() {
+            return (0, true);
+        }
+        if let Some(max_end_ms) = eligible.iter().map(|(e, _, _)| *e).max()
             && self.record_metrics_pruned_watermark(max_end_ms).is_err()
         {
             self.write_errors.fetch_add(1, Ordering::Relaxed);
             return (0, false);
         }
         let mut reclaimed = 0_u64;
-        for (end_ms, path, _planned_len) in victims {
+        for (end_ms, path, _planned_len) in eligible {
             if stop_when_under_global_target {
-                // Recheck whether competing reservations were released before each destructive
-                // unlink in a preplanned global-eviction metric batch (R14#3).
                 match self.coherent_committed_and_target() {
                     Some((cur_total, cur_target)) if cur_total <= cur_target => break,
                     None => break,
@@ -3830,7 +4002,7 @@ impl StreamManager {
             let commit = CommitGuard::enter(&self.disk_acct);
             match self.unlink_metric_victim(*end_ms, path, locked_dest_dir, held_emitter_locks) {
                 MetricVictimUnlink::Reclaimed(actual_len) => {
-                    index.remove(path);
+                    state.index.remove(path);
                     saturating_sub_atomic(&self.estimated_metrics_bytes, actual_len);
                     commit.commit_remove(actual_len);
                     reclaimed = reclaimed.saturating_add(actual_len);
@@ -3840,7 +4012,7 @@ impl StreamManager {
                     return (reclaimed, false);
                 }
                 MetricVictimUnlink::SyncFailed => {
-                    index.dirty = true;
+                    state.index.dirty = true;
                     drop(commit);
                     return (reclaimed, false);
                 }
@@ -3872,14 +4044,41 @@ impl StreamManager {
     /// `disk_acct` lock acquisition (after briefly waiting for `in_flight_commits == 0`), so a
     /// settled reservation can never be double-counted in both `total` and `reserved_bytes` (R11#9, R12#5).
     fn coherent_committed_and_target(&self) -> Option<(u64, u64)> {
+        if !self.drain_pending_unlink_syncs() {
+            return None;
+        }
+        // O(1) guarded fast path when accounting is clean, quiescent, and all unlink dir syncs
+        // succeeded, avoiding O(N^2) recursive directory walks during bulk eviction (R16#29).
+        {
+            let g = self
+                .disk_acct
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !g.needs_reconcile
+                && g.in_flight_commits == 0
+                && g.pending_unlink_sync_dirs.is_empty()
+            {
+                let write_cap = write_admission_cap(self.global_max_bytes);
+                let target = write_cap
+                    .saturating_sub(g.reserved_bytes.saturating_add(g.evict_pending_bytes));
+                return Some((g.total_bytes, target));
+            }
+        }
         for _ in 0..25_u8 {
-            let (gen_before, in_flight) = {
+            let (gen_before, in_flight, has_pending_sync) = {
                 let g = self
                     .disk_acct
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                (g.write_gen, g.in_flight_commits)
+                (
+                    g.write_gen,
+                    g.in_flight_commits,
+                    !g.pending_unlink_sync_dirs.is_empty(),
+                )
             };
+            if has_pending_sync && !self.drain_pending_unlink_syncs() {
+                return None;
+            }
             if in_flight == 0 {
                 let Ok(scanned) = dir_bytes(&self.data_dir) else {
                     let mut g = self
@@ -3893,11 +4092,15 @@ impl StreamManager {
                     .disk_acct
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if g.in_flight_commits == 0 && g.write_gen == gen_before {
+                if g.in_flight_commits == 0
+                    && g.write_gen == gen_before
+                    && g.pending_unlink_sync_dirs.is_empty()
+                {
                     g.total_bytes = scanned;
                     g.needs_reconcile = false;
                     let write_cap = write_admission_cap(self.global_max_bytes);
-                    let target = write_cap.saturating_sub(g.reserved_bytes);
+                    let target = write_cap
+                        .saturating_sub(g.reserved_bytes.saturating_add(g.evict_pending_bytes));
                     return Some((scanned, target));
                 }
             }
@@ -3929,7 +4132,6 @@ impl StreamManager {
     /// expired telemetry ages out after restart even below `global_max_bytes` (R14#31).
     fn sweep_dormant_unopened_streams(&self, now_ms: u64) {
         const MAX_DORMANT_SWEEP_DIRS: usize = 64;
-        const STREAM_WM_TEMP_BYTES: u64 = 1024;
         let open_logs: HashSet<String> = self
             .log_streams
             .lock()
@@ -3976,9 +4178,11 @@ impl StreamManager {
             let (dir, retain_secs) = &candidates[(start + step) % total];
             visited += 1;
             let commit = CommitGuard::enter(&self.disk_acct);
-            match retain_unopened_age_only(dir, *retain_secs, now_ms) {
-                Ok((_, added, freed)) => commit.commit_delta(added, freed),
-                Err(_) => drop(commit),
+            if let Ok((_, added, freed)) = retain_unopened_age_only(dir, *retain_secs, now_ms) {
+                commit.commit_delta(added, freed);
+            } else {
+                drop(commit);
+                self.mark_disk_acct_dirty();
             }
             drop(wm_res);
         }
@@ -4098,8 +4302,10 @@ impl StreamManager {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let (reclaimed, wm_ok) = self.apply_metric_victims_locked(
-                &mut mstate.index,
+                &mut mstate,
                 &planned_backfill_metrics,
+                protected_metrics,
+                max_metric_evict_end_ms,
                 locked_dest_dir,
                 &held_emitter_locks,
                 true,
@@ -4148,18 +4354,27 @@ impl StreamManager {
             let mut victim: Option<EvictVictim> = None;
 
             let mut open_log_slugs = HashSet::new();
-            if let Ok(guard) = self.log_streams.lock() {
-                for (slug, w) in &guard.open {
-                    open_log_slugs.insert(slug.clone());
-                    let sdir = w.dir().to_path_buf();
-                    if excluded.contains(&sdir) {
-                        continue;
-                    }
-                    if let Some((max_ts, _, filename)) = w.oldest_evictable_segment()
-                        && victim.as_ref().is_none_or(|v| max_ts < v.ts_ms())
-                    {
-                        victim = Some(EvictVictim::OpenLog(max_ts, slug.clone(), sdir, filename));
-                    }
+            let open_log_snap: Vec<(String, Arc<AsyncLogWriter>)> = self
+                .log_streams
+                .lock()
+                .map(|guard| {
+                    guard
+                        .open
+                        .iter()
+                        .map(|(slug, w)| (slug.clone(), Arc::clone(w)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for (slug, w) in open_log_snap {
+                open_log_slugs.insert(slug.clone());
+                let sdir = w.dir().to_path_buf();
+                if excluded.contains(&sdir) {
+                    continue;
+                }
+                if let Some((max_ts, _, filename)) = w.oldest_evictable_segment()
+                    && victim.as_ref().is_none_or(|v| max_ts < v.ts_ms())
+                {
+                    victim = Some(EvictVictim::OpenLog(max_ts, slug, sdir, filename));
                 }
             }
             for dir in list_subdir_paths(&self.data_dir.join("logs")) {
@@ -4176,18 +4391,27 @@ impl StreamManager {
             }
 
             let mut open_trace_slugs = HashSet::new();
-            if let Ok(guard) = self.trace_streams.lock() {
-                for (slug, w) in &guard.open {
-                    open_trace_slugs.insert(slug.clone());
-                    let sdir = w.dir().to_path_buf();
-                    if excluded.contains(&sdir) {
-                        continue;
-                    }
-                    if let Some((max_ts, _, filename)) = w.oldest_evictable_segment()
-                        && victim.as_ref().is_none_or(|v| max_ts < v.ts_ms())
-                    {
-                        victim = Some(EvictVictim::OpenTrace(max_ts, slug.clone(), sdir, filename));
-                    }
+            let open_trace_snap: Vec<(String, Arc<AsyncLogWriter>)> = self
+                .trace_streams
+                .lock()
+                .map(|guard| {
+                    guard
+                        .open
+                        .iter()
+                        .map(|(slug, w)| (slug.clone(), Arc::clone(w)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for (slug, w) in open_trace_snap {
+                open_trace_slugs.insert(slug.clone());
+                let sdir = w.dir().to_path_buf();
+                if excluded.contains(&sdir) {
+                    continue;
+                }
+                if let Some((max_ts, _, filename)) = w.oldest_evictable_segment()
+                    && victim.as_ref().is_none_or(|v| max_ts < v.ts_ms())
+                {
+                    victim = Some(EvictVictim::OpenTrace(max_ts, slug, sdir, filename));
                 }
             }
             for dir in list_subdir_paths(&self.data_dir.join("traces")) {
@@ -4255,13 +4479,12 @@ impl StreamManager {
                 // BEFORE forcing any live active rotation (R14#22), accounting exact `(added, freed)`
                 // deltas in one generation (R14#3).
                 let raw_step = self
-                    .try_evict_unopened_raw_stream(
+                    .try_evict_oldest_sealed_raw(
                         &open_log_slugs,
                         &open_trace_slugs,
                         &mut excluded,
                         &held_stream_locks,
                     )
-                    .or_else(|| self.try_evict_open_sealed_raw(&excluded))
                     .or_else(|| self.try_force_rotate_open_streams(&excluded, &mut rotated_dirs));
                 if let Some((added, freed)) = raw_step {
                     if let Some((post_total, post_target)) = self.coherent_committed_and_target() {
@@ -4285,6 +4508,14 @@ impl StreamManager {
                 break;
             }
             let candidate_key = chosen.key_path().to_path_buf();
+            let _stream_wm_res = if matches!(chosen, EvictVictim::Metric(..)) {
+                None
+            } else {
+                let Some(wm) = self.try_reserve_watermark_workspace(STREAM_WM_TEMP_BYTES) else {
+                    break;
+                };
+                Some(wm)
+            };
 
             let commit = CommitGuard::enter(&self.disk_acct);
             let mut evict_failed = false;
@@ -4345,28 +4576,36 @@ impl StreamManager {
                         .metrics_state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    match self.unlink_metric_victim(
-                        end_ms,
-                        &path,
-                        locked_dest_dir,
-                        &held_emitter_locks,
-                    ) {
-                        MetricVictimUnlink::Reclaimed(actual_len) => {
-                            mstate.index.remove(&path);
-                            saturating_sub_atomic(&self.estimated_metrics_bytes, actual_len);
-                            (0, actual_len)
+                    let eff_cutoff = mstate.effective_max_evict_end_ms(max_metric_evict_end_ms);
+                    if mstate.is_path_protected(&path, protected_metrics)
+                        || eff_cutoff.is_some_and(|cut| end_ms >= cut)
+                    {
+                        excluded.insert(path.clone());
+                        (0, 0)
+                    } else {
+                        match self.unlink_metric_victim(
+                            end_ms,
+                            &path,
+                            locked_dest_dir,
+                            &held_emitter_locks,
+                        ) {
+                            MetricVictimUnlink::Reclaimed(actual_len) => {
+                                mstate.index.remove(&path);
+                                saturating_sub_atomic(&self.estimated_metrics_bytes, actual_len);
+                                (0, actual_len)
+                            }
+                            MetricVictimUnlink::WatermarkFailed => {
+                                metrics_evict_blocked = true;
+                                (0, 0)
+                            }
+                            MetricVictimUnlink::SyncFailed => {
+                                mstate.index.dirty = true;
+                                metrics_evict_blocked = true;
+                                evict_failed = true;
+                                (0, 0)
+                            }
+                            MetricVictimUnlink::Skipped => (0, 0),
                         }
-                        MetricVictimUnlink::WatermarkFailed => {
-                            metrics_evict_blocked = true;
-                            (0, 0)
-                        }
-                        MetricVictimUnlink::SyncFailed => {
-                            mstate.index.dirty = true;
-                            metrics_evict_blocked = true;
-                            evict_failed = true;
-                            (0, 0)
-                        }
-                        MetricVictimUnlink::Skipped => (0, 0),
                     }
                 }
             };
@@ -4597,40 +4836,109 @@ impl StreamManager {
         (stream_reclaimable, stream_wm_workspace, metric_victims)
     }
 
-    /// Evict ONE already-sealed raw generation across open streams WITHOUT forcing any live
-    /// active rotation, accounting its exact `(added, freed)` delta in one generation (R13#9, R14#3, R14#22).
-    fn try_evict_open_sealed_raw(&self, excluded: &HashSet<PathBuf>) -> Option<(u64, u64)> {
-        let mut writers: Vec<Arc<AsyncLogWriter>> = Vec::new();
-        for pool in [&self.log_streams, &self.trace_streams] {
-            if let Ok(g) = pool.lock() {
-                for w in g.open.values() {
-                    if !excluded.contains(w.dir()) {
-                        writers.push(Arc::clone(w));
+    /// Evict the globally oldest cold/sealed raw generation across BOTH open and unopened log/trace
+    /// streams ranked by validated timestamp WITHOUT forcing any live active rotation (R14#22, R16#27).
+    fn try_evict_oldest_sealed_raw(
+        &self,
+        open_log_slugs: &HashSet<String>,
+        open_trace_slugs: &HashSet<String>,
+        excluded: &mut HashSet<PathBuf>,
+        held_stream_locks: &HashMap<PathBuf, File>,
+    ) -> Option<(u64, u64)> {
+        enum RawCandidate {
+            Open(Arc<AsyncLogWriter>, PathBuf),
+            Unopened(PathBuf, String),
+        }
+        loop {
+            let mut best: Option<(u64, RawCandidate)> = None;
+            let mut writers: Vec<Arc<AsyncLogWriter>> = Vec::new();
+            for pool in [&self.log_streams, &self.trace_streams] {
+                if let Ok(g) = pool.lock() {
+                    for w in g.open.values() {
+                        if !excluded.contains(w.dir()) {
+                            writers.push(Arc::clone(w));
+                        }
+                    }
+                }
+            }
+            for w in writers {
+                let sdir = w.dir().to_path_buf();
+                if let Some((eff_ts, _)) = w.oldest_evictable_sealed_raw()
+                    && best.as_ref().is_none_or(|(t, _)| eff_ts < *t)
+                {
+                    best = Some((eff_ts, RawCandidate::Open(w, sdir)));
+                }
+            }
+            for (sub, open_slugs) in [("logs", open_log_slugs), ("traces", open_trace_slugs)] {
+                for dir in list_subdir_paths(&self.data_dir.join(sub)) {
+                    if excluded.contains(&dir) || is_legacy_stream_dir(&dir).unwrap_or(true) {
+                        continue;
+                    }
+                    if let Some(name) = dir.file_name().and_then(|n| n.to_str())
+                        && !open_slugs.contains(name)
+                        && let Ok(Some((eff_ts, _, filename))) =
+                            oldest_evictable_raw_dir(&dir, true)
+                        && best.as_ref().is_none_or(|(t, _)| eff_ts < *t)
+                    {
+                        best = Some((eff_ts, RawCandidate::Unopened(dir, filename)));
+                    }
+                }
+            }
+            let (_, candidate) = best?;
+            let _wm_res = self.try_reserve_watermark_workspace(STREAM_WM_TEMP_BYTES)?;
+            match candidate {
+                RawCandidate::Open(w, sdir) => {
+                    let commit = CommitGuard::enter(&self.disk_acct);
+                    match w.evict_oldest_sealed_raw_with_delta() {
+                        Ok((added, freed)) if freed > 0 => {
+                            commit.commit_delta(added, freed);
+                            return Some((added, freed));
+                        }
+                        Ok(_) => {
+                            drop(commit);
+                            excluded.insert(sdir);
+                        }
+                        Err(_) => {
+                            drop(commit);
+                            self.write_errors.fetch_add(1, Ordering::Relaxed);
+                            self.mark_disk_acct_dirty();
+                            excluded.insert(sdir);
+                        }
+                    }
+                }
+                RawCandidate::Unopened(dir, filename) => {
+                    let commit = CommitGuard::enter(&self.disk_acct);
+                    let res = if let Some(lock) = held_stream_locks.get(&dir) {
+                        evict_oldest_raw_with_delta_and_lock(&dir, &filename, lock)
+                    } else {
+                        try_lock_stream_dir(&dir).and_then(|lock| {
+                            evict_oldest_raw_with_delta_and_lock(&dir, &filename, &lock)
+                        })
+                    };
+                    match res {
+                        Ok((added, freed)) if freed > 0 => {
+                            commit.commit_delta(added, freed);
+                            return Some((added, freed));
+                        }
+                        Ok(_) => {
+                            drop(commit);
+                            excluded.insert(dir);
+                        }
+                        Err(_) => {
+                            drop(commit);
+                            self.write_errors.fetch_add(1, Ordering::Relaxed);
+                            self.mark_disk_acct_dirty();
+                            excluded.insert(dir);
+                        }
                     }
                 }
             }
         }
-        for w in writers {
-            let commit = CommitGuard::enter(&self.disk_acct);
-            match w.evict_oldest_sealed_raw_with_delta() {
-                Ok((added, freed)) if freed > 0 => {
-                    commit.commit_delta(added, freed);
-                    return Some((added, freed));
-                }
-                Ok(_) => drop(commit),
-                Err(_) => {
-                    drop(commit);
-                    self.write_errors.fetch_add(1, Ordering::Relaxed);
-                    self.mark_disk_acct_dirty();
-                }
-            }
-        }
-        None
     }
 
     /// Seal and compress (or directly reclaim if compression cannot fit) ONE open active log/trace
     /// file ONLY after all cold/sealed raw files across open and unopened streams have been drained,
-    /// accounting exact `(added, freed)` deltas in one generation (R14#3, R14#22).
+    /// entering `CommitGuard` before mutating and marking accounting dirty on any error (R14#3, R16#24).
     fn try_force_rotate_open_streams(
         &self,
         excluded: &HashSet<PathBuf>,
@@ -4657,87 +4965,43 @@ impl StreamManager {
         }
         candidates.sort_by_key(|b| std::cmp::Reverse(b.0));
         for (_, w, sdir) in candidates {
+            let _wm_res = self.try_reserve_watermark_workspace(STREAM_WM_TEMP_BYTES)?;
             rotated_dirs.insert(sdir);
-            // Force-rotate and either compress (settled inside `disk_budget`) or evict sealed raw
-            // directly (settled here via `CommitGuard::commit_delta`) (R14#3).
-            let (compressed, (added, freed)) = w.force_rotate_and_reclaim_with_delta();
-            if compressed {
-                return Some((0, 0));
-            }
-            if freed > 0 {
-                let commit = CommitGuard::enter(&self.disk_acct);
-                commit.commit_delta(added, freed);
-                return Some((added, freed));
-            }
             let commit = CommitGuard::enter(&self.disk_acct);
-            match w.evict_oldest_sealed_raw_with_delta() {
-                Ok((a2, f2)) if f2 > 0 => {
-                    commit.commit_delta(a2, f2);
-                    return Some((a2, f2));
+            match w.force_rotate_and_reclaim_with_delta() {
+                Ok((true, _)) => {
+                    commit.commit_delta(0, 0);
+                    return Some((0, 0));
                 }
-                Ok(_) => drop(commit),
+                Ok((false, (added, freed))) if freed > 0 => {
+                    commit.commit_delta(added, freed);
+                    return Some((added, freed));
+                }
+                Ok((false, _)) => {
+                    drop(commit);
+                }
                 Err(_) => {
                     drop(commit);
+                    self.write_errors.fetch_add(1, Ordering::Relaxed);
+                    self.mark_disk_acct_dirty();
+                    continue;
+                }
+            }
+            let commit2 = CommitGuard::enter(&self.disk_acct);
+            match w.evict_oldest_sealed_raw_with_delta() {
+                Ok((a2, f2)) if f2 > 0 => {
+                    commit2.commit_delta(a2, f2);
+                    return Some((a2, f2));
+                }
+                Ok(_) => drop(commit2),
+                Err(_) => {
+                    drop(commit2);
                     self.write_errors.fetch_add(1, Ordering::Relaxed);
                     self.mark_disk_acct_dirty();
                 }
             }
         }
         None
-    }
-
-    /// Reclaim raw `active-*.jsonl` files in unopened writable v2 log/trace directories under
-    /// `owner.lock` (excluding legacy 0.1 streams) BEFORE forcing any live rotation, accounting
-    /// exact `(added, freed)` deltas in one generation (#12, R14#3, R14#4, R14#22).
-    fn try_evict_unopened_raw_stream(
-        &self,
-        open_log_slugs: &HashSet<String>,
-        open_trace_slugs: &HashSet<String>,
-        excluded: &mut HashSet<PathBuf>,
-        held_stream_locks: &HashMap<PathBuf, File>,
-    ) -> Option<(u64, u64)> {
-        loop {
-            let mut best: Option<(u64, PathBuf, String)> = None;
-            for (sub, open_slugs) in [("logs", open_log_slugs), ("traces", open_trace_slugs)] {
-                for dir in list_subdir_paths(&self.data_dir.join(sub)) {
-                    if excluded.contains(&dir) || is_legacy_stream_dir(&dir).unwrap_or(true) {
-                        continue;
-                    }
-                    if let Some(name) = dir.file_name().and_then(|n| n.to_str())
-                        && !open_slugs.contains(name)
-                        && let Ok(Some((eff_ts, _, filename))) =
-                            oldest_evictable_raw_dir(&dir, true)
-                        && best.as_ref().is_none_or(|(t, ..)| eff_ts < *t)
-                    {
-                        best = Some((eff_ts, dir, filename));
-                    }
-                }
-            }
-            let (_, dir, filename) = best?;
-            let commit = CommitGuard::enter(&self.disk_acct);
-            let res = if let Some(lock) = held_stream_locks.get(&dir) {
-                evict_oldest_raw_with_delta_and_lock(&dir, &filename, lock)
-            } else {
-                try_lock_stream_dir(&dir)
-                    .and_then(|lock| evict_oldest_raw_with_delta_and_lock(&dir, &filename, &lock))
-            };
-            match res {
-                Ok((added, freed)) if freed > 0 => {
-                    commit.commit_delta(added, freed);
-                    return Some((added, freed));
-                }
-                Ok(_) => {
-                    drop(commit);
-                    excluded.insert(dir);
-                }
-                Err(_) => {
-                    drop(commit);
-                    self.write_errors.fetch_add(1, Ordering::Relaxed);
-                    self.mark_disk_acct_dirty();
-                    excluded.insert(dir);
-                }
-            }
-        }
     }
 
     fn prune_expired_metrics_only(
@@ -4974,6 +5238,46 @@ impl StreamManager {
         drop(to_drop);
     }
 
+    /// Obtain or create a per-destination open lock outside the global `StreamPool` mutex so
+    /// slow cold recovery on one stream never stalls hot-path writes on other streams (R16#28).
+    fn acquire_dest_open_lock(
+        pool_mutex: &Mutex<StreamPool>,
+        dest_key: &str,
+    ) -> Result<Result<Arc<AsyncLogWriter>, Arc<Mutex<()>>>, ()> {
+        let mut pool = pool_mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if pool.closed {
+            return Err(());
+        }
+        if let Some(w) = pool.open.get(dest_key) {
+            return Ok(Ok(Arc::clone(w)));
+        }
+        let dest_lock = Arc::clone(
+            pool.opening
+                .entry(dest_key.to_owned())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        );
+        Ok(Err(dest_lock))
+    }
+
+    fn release_dest_open_lock(
+        pool_mutex: &Mutex<StreamPool>,
+        dest_key: &str,
+        dest_lock: &Arc<Mutex<()>>,
+    ) {
+        let mut pool = pool_mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if pool
+            .opening
+            .get(dest_key)
+            .is_some_and(|cur| Arc::ptr_eq(cur, dest_lock) && Arc::strong_count(cur) == 2)
+        {
+            pool.opening.remove(dest_key);
+        }
+    }
+
     fn pin_stream_dest_writer(
         &self,
         pool_mutex: &Mutex<StreamPool>,
@@ -4981,65 +5285,104 @@ impl StreamManager {
         dest_key: &str,
         policy: &Policy,
     ) -> Result<Option<(Arc<AsyncLogWriter>, bool)>, String> {
-        let mut pool = pool_mutex
+        let dest_lock = match Self::acquire_dest_open_lock(pool_mutex, dest_key) {
+            Err(()) => return Err(format!("local {kind} writer closed")),
+            Ok(Ok(w)) => {
+                if !w.is_healthy() {
+                    return Err(format!(
+                        "{kind} stream `{dest_key}` writer is halted or closed"
+                    ));
+                }
+                return Ok(Some((w, false)));
+            }
+            Ok(Err(l)) => l,
+        };
+        let dest_guard = dest_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if pool.closed {
-            return Err(format!("local {kind} writer closed"));
-        }
-        if let Some(w) = pool.open.get(dest_key) {
-            if !w.is_healthy() {
-                return Err(format!(
-                    "{kind} stream `{dest_key}` writer is halted or closed"
-                ));
-            }
-            return Ok(Some((Arc::clone(w), false)));
-        }
-        let dir = self.stream_dir_for(kind, dest_key);
-        match fs::symlink_metadata(&dir) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(format!("stat {kind} stream `{dest_key}`: {err}")),
-            Ok(meta) => {
-                if !meta.is_dir() {
-                    return Err(format!(
-                        "{kind} stream `{dest_key}` is not a regular directory"
-                    ));
+        let res = (|| -> Result<Option<(Arc<AsyncLogWriter>, bool)>, String> {
+            {
+                let pool = pool_mutex
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if pool.closed {
+                    return Err(format!("local {kind} writer closed"));
                 }
-                if is_legacy_stream_dir(&dir)
-                    .map_err(|err| format!("inspect {kind} stream `{dest_key}`: {err}"))?
-                {
-                    return Err(format!(
-                        "{kind} stream `{dest_key}` uses read-only legacy 0.1 layout"
-                    ));
-                }
-                if dir.join("stream.halted").exists() {
-                    return Err(format!("{kind} stream `{dest_key}` is halted"));
-                }
-                let opts = self.stream_writer_options();
-                let commit = CommitGuard::enter(&self.disk_acct);
-                match open_writer(&dir, policy, &opts) {
-                    Ok(w) => {
-                        let open_added = w.open_added_bytes();
-                        if open_added > 0 {
-                            commit.commit_add(open_added);
-                        } else {
-                            drop(commit);
-                        }
-                        let arc = Arc::new(w);
-                        if !arc.is_healthy() {
-                            return Err(format!("{kind} stream `{dest_key}` is halted"));
-                        }
-                        pool.open.insert(dest_key.to_owned(), Arc::clone(&arc));
-                        Ok(Some((arc, true)))
+                if let Some(w) = pool.open.get(dest_key) {
+                    if !w.is_healthy() {
+                        return Err(format!(
+                            "{kind} stream `{dest_key}` writer is halted or closed"
+                        ));
                     }
-                    Err(err) => {
+                    return Ok(Some((Arc::clone(w), false)));
+                }
+            }
+            let dir = self.stream_dir_for(kind, dest_key);
+            let _meta_res = match fs::symlink_metadata(&dir) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    let Some(meta_res) = self.try_reserve_watermark_workspace(STREAM_WM_TEMP_BYTES)
+                    else {
+                        return Err(format!(
+                            "no metadata workspace available to create {kind} stream `{dest_key}`"
+                        ));
+                    };
+                    Some(meta_res)
+                }
+                Err(err) => return Err(format!("stat {kind} stream `{dest_key}`: {err}")),
+                Ok(meta) => {
+                    if !meta.is_dir() {
+                        return Err(format!(
+                            "{kind} stream `{dest_key}` is not a regular directory"
+                        ));
+                    }
+                    if is_legacy_stream_dir(&dir)
+                        .map_err(|err| format!("inspect {kind} stream `{dest_key}`: {err}"))?
+                    {
+                        return Err(format!(
+                            "{kind} stream `{dest_key}` uses read-only legacy 0.1 layout"
+                        ));
+                    }
+                    if dir.join("stream.halted").exists() {
+                        return Err(format!("{kind} stream `{dest_key}` is halted"));
+                    }
+                    None
+                }
+            };
+            let opts = self.stream_writer_options();
+            let commit = CommitGuard::enter(&self.disk_acct);
+            let w = match open_writer(&dir, policy, &opts) {
+                Ok(w) => {
+                    let open_added = w.open_added_bytes();
+                    if open_added > 0 {
+                        commit.commit_add(open_added);
+                    } else {
                         drop(commit);
-                        self.mark_disk_acct_dirty();
-                        Err(format!("open {kind} stream `{dest_key}`: {err}"))
                     }
+                    Arc::new(w)
                 }
+                Err(err) => {
+                    drop(commit);
+                    self.mark_disk_acct_dirty();
+                    return Err(format!("open {kind} stream `{dest_key}`: {err}"));
+                }
+            };
+            if !w.is_healthy() {
+                return Err(format!("{kind} stream `{dest_key}` is halted"));
             }
-        }
+            let mut pool = pool_mutex
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if pool.closed {
+                drop(pool);
+                drop(w);
+                return Err(format!("local {kind} writer closed"));
+            }
+            pool.open.insert(dest_key.to_owned(), Arc::clone(&w));
+            Ok(Some((w, true)))
+        })();
+        drop(dest_guard);
+        Self::release_dest_open_lock(pool_mutex, dest_key, &dest_lock);
+        res
     }
 
     fn write_batch_to_pool(
@@ -5059,37 +5402,59 @@ impl StreamManager {
             }
             (w, was_fresh)
         } else {
-            let mut pool = pool_mutex
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if pool.closed {
-                return Err(());
-            }
-            let fresh = !pool.open.contains_key(dest_key);
-            if fresh {
-                let dir = self.stream_dir_for(kind, dest_key);
-                if dir.exists() && is_legacy_stream_dir(&dir).unwrap_or(true) {
-                    self.write_errors.fetch_add(1, Ordering::Relaxed);
-                    return Err(());
+            let open_res = match Self::acquire_dest_open_lock(pool_mutex, dest_key) {
+                Err(()) => return Err(()),
+                Ok(Ok(w)) => Ok((w, false)),
+                Ok(Err(dest_lock)) => {
+                    let dest_guard = dest_lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let r = (|| -> Result<(Arc<AsyncLogWriter>, bool), ()> {
+                        {
+                            let pool = pool_mutex
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if pool.closed {
+                                return Err(());
+                            }
+                            if let Some(w) = pool.open.get(dest_key) {
+                                return Ok((Arc::clone(w), false));
+                            }
+                        }
+                        let dir = self.stream_dir_for(kind, dest_key);
+                        if dir.exists() && is_legacy_stream_dir(&dir).unwrap_or(true) {
+                            self.write_errors.fetch_add(1, Ordering::Relaxed);
+                            return Err(());
+                        }
+                        if ensure_private_dir(&dir).is_err() {
+                            self.write_errors.fetch_add(1, Ordering::Relaxed);
+                            return Err(());
+                        }
+                        let opts = self.stream_writer_options();
+                        let Ok(w) = open_writer(&dir, policy, &opts) else {
+                            self.mark_disk_acct_dirty();
+                            self.write_errors.fetch_add(1, Ordering::Relaxed);
+                            return Err(());
+                        };
+                        open_added = w.open_added_bytes();
+                        let arc = Arc::new(w);
+                        let mut pool = pool_mutex
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if pool.closed {
+                            drop(pool);
+                            drop(arc);
+                            return Err(());
+                        }
+                        pool.open.insert(dest_key.to_owned(), Arc::clone(&arc));
+                        Ok((arc, true))
+                    })();
+                    drop(dest_guard);
+                    Self::release_dest_open_lock(pool_mutex, dest_key, &dest_lock);
+                    r
                 }
-                if ensure_private_dir(&dir).is_err() {
-                    self.write_errors.fetch_add(1, Ordering::Relaxed);
-                    return Err(());
-                }
-                let opts = self.stream_writer_options();
-                if let Ok(w) = open_writer(&dir, policy, &opts) {
-                    open_added = w.open_added_bytes();
-                    pool.open.insert(dest_key.to_owned(), Arc::new(w));
-                } else {
-                    self.mark_disk_acct_dirty();
-                    self.write_errors.fetch_add(1, Ordering::Relaxed);
-                    return Err(());
-                }
-            }
-            let Some(writer) = pool.open.get(dest_key).cloned() else {
-                return Err(());
             };
-            drop(pool);
+            let (writer, fresh) = open_res?;
             if !writer.is_healthy() {
                 self.write_errors.fetch_add(1, Ordering::Relaxed);
                 return Err(());
@@ -5273,7 +5638,10 @@ fn merge_data_point(
             let cur = slot.get_mut();
             match (&mut cur.value, dp.value) {
                 (PointValue::Gauge(cur_n), PointValue::Gauge(new_n)) => {
-                    if dp.time_unix_nano >= cur.time_unix_nano {
+                    if dp.time_unix_nano > cur.time_unix_nano
+                        || (dp.time_unix_nano == cur.time_unix_nano
+                            && compare_numbers_total(*cur_n, new_n) == std::cmp::Ordering::Less)
+                    {
                         *cur_n = new_n;
                         cur.time_unix_nano = dp.time_unix_nano;
                     }
@@ -5302,6 +5670,51 @@ fn merge_data_point(
                 _ => Err("conflicting metric point kind"),
             }
         }
+    }
+}
+
+fn compare_numbers_total(a: Number, b: Number) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match ((a.as_int, a.as_double), (b.as_int, b.as_double)) {
+        ((Some(ia), None), (Some(ib), None)) => ia.cmp(&ib),
+        ((None, Some(da)), (None, Some(db))) => da.total_cmp(&db),
+        ((Some(ia), None), (None, Some(db))) => compare_i64_f64(ia, db).then(Ordering::Less),
+        ((None, Some(da)), (Some(ib), None)) => {
+            compare_i64_f64(ib, da).reverse().then(Ordering::Greater)
+        }
+        _ => (a.as_int, a.as_double.map(f64::to_bits))
+            .cmp(&(b.as_int, b.as_double.map(f64::to_bits))),
+    }
+}
+
+fn compare_i64_f64(i: i64, f: f64) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    if !f.is_finite() {
+        return if f.is_sign_negative() {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        };
+    }
+    if f < (i64::MIN as f64) {
+        return Ordering::Greater;
+    }
+    if f >= 9_223_372_036_854_775_808.0 {
+        return Ordering::Less;
+    }
+    let trunc = f.trunc();
+    match i.cmp(&(trunc as i64)) {
+        Ordering::Equal => {
+            let frac = f - trunc;
+            if frac > 0.0 {
+                Ordering::Less
+            } else if frac < 0.0 {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            }
+        }
+        other => other,
     }
 }
 
@@ -5479,11 +5892,18 @@ fn list_otlp_metric_interval_files_checked(
             continue;
         };
         let edir = emitter.path();
-        if !ename.starts_with("otlp-") || !is_otlp_emitter_dir(&edir) {
+        if !ename.starts_with("otlp-") {
             continue;
         }
-        let job_valid =
-            validate_otlp_job_record(&edir, &ename, METRIC_INTERVAL_MS).ok() == Some(true);
+        let job_path = edir.join("job.json");
+        let job_valid = match fs_security::read_regular_file_bounded(&job_path, 64 * 1024) {
+            Ok(bytes) => match serde_json::from_slice::<JobRecord>(&bytes) {
+                Ok(job) if job.job_hash != OTLP_INGEST_JOB_HASH => continue,
+                Ok(job) if job.emitter == ename && job.interval_ms == METRIC_INTERVAL_MS => true,
+                Ok(_) | Err(_) => false,
+            },
+            Err(_) => false,
+        };
         let files = match fs::read_dir(&edir) {
             Ok(it) => it,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
@@ -5509,6 +5929,9 @@ fn list_otlp_metric_interval_files_checked(
                     (0, false)
                 }
             };
+            if !job_valid {
+                complete = false;
+            }
             let evictable = job_valid && is_regular;
             let end_ms = (k + 1).saturating_mul(METRIC_INTERVAL_MS);
             out.push(MetricIntervalEntry {
@@ -5523,12 +5946,56 @@ fn list_otlp_metric_interval_files_checked(
     (out, complete)
 }
 
+/// Return `true` ONLY for exact temporary filenames created by Clio's own atomic writers
+/// (`.<clio-target>.<16-hex-nonce>.tmp` and `.clio-preflight-probe-<pid>-<seq>.tmp`), never
+/// arbitrary third-party `*.tmp` files (R16#26).
 fn is_crash_tmp_filename(name: &str) -> bool {
-    name.contains(".tmp")
-        && (Path::new(name)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("tmp"))
-            || name.contains(".tmp-"))
+    if let Some(rest) = name
+        .strip_prefix(".clio-preflight-probe-")
+        .and_then(|s| s.strip_suffix(".tmp"))
+    {
+        return rest.split_once('-').is_some_and(|(a, b)| {
+            !a.is_empty()
+                && !b.is_empty()
+                && a.bytes().all(|c| c.is_ascii_digit())
+                && b.bytes().all(|c| c.is_ascii_digit())
+        });
+    }
+    let Some(inner) = name.strip_prefix('.').and_then(|s| s.strip_suffix(".tmp")) else {
+        return false;
+    };
+    let Some((stem, nonce)) = inner.rsplit_once('.') else {
+        return false;
+    };
+    if nonce.len() != 16 || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    is_clio_atomic_target_stem(stem)
+}
+
+fn is_clio_atomic_target_stem(stem: &str) -> bool {
+    if matches!(
+        stem,
+        "policy.json" | "pruned.json" | "job.json" | "metrics_loss.json" | "stream.halted"
+    ) {
+        return true;
+    }
+    if let Some(rest) = stem.strip_prefix("seg-").and_then(|s| {
+        s.strip_suffix(".jsonl.zst")
+            .or_else(|| s.strip_suffix(".idx.json"))
+    }) {
+        return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+    }
+    if let Some(rest) = stem.strip_prefix("active-").and_then(|s| {
+        s.strip_suffix(".jsonl.len")
+            .or_else(|| s.strip_suffix(".jsonl"))
+    }) {
+        return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+    }
+    if let Some(k_str) = stem.strip_suffix(".json") {
+        return k_str.len() == 20 && k_str.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
 }
 
 fn reap_dir_tmp_files(dir: &Path) -> bool {
@@ -5586,10 +6053,13 @@ fn reap_crash_debris(logs_root: &Path, traces_root: &Path, metrics_root: &Path) 
             if is_legacy_stream_dir(&sdir).unwrap_or(true) {
                 continue;
             }
-            let Ok(_lock) = try_lock_stream_dir(&sdir) else {
+            let Ok(lock) = try_lock_stream_dir(&sdir) else {
                 continue;
             };
             let mut removed_any = reap_dir_tmp_files(&sdir);
+            if reconcile_dormant_indexless_segments(&sdir, &lock) {
+                removed_any = true;
+            }
             if let Ok(entries) = fs::read_dir(&sdir) {
                 for entry in entries.flatten() {
                     let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
@@ -5742,6 +6212,7 @@ mod tests {
             unit: Arc::from("1"),
             attributes: BTreeMap::new(),
             start_time_unix_nano: 0,
+            has_explicit_time: true,
             time_unix_nano: 1_700_000_000_000_000_000, // years old
             data: OtlpMetricData::Gauge(Number::int(1)),
         };
@@ -5814,6 +6285,7 @@ mod tests {
             unit: Arc::from("1"),
             attributes: BTreeMap::from([("route".into(), Value::String("/pay".into()))]),
             start_time_unix_nano: start_ns,
+            has_explicit_time: true,
             time_unix_nano: ts_ns + 1_000_000_000,
             data: OtlpMetricData::Sum {
                 value: Number::int(5),
@@ -5917,6 +6389,7 @@ mod tests {
                     unit: Arc::from("1"),
                     attributes: BTreeMap::new(),
                     start_time_unix_nano: now_ns,
+                    has_explicit_time: true,
                     time_unix_nano: now_ns + i * 60_000_000_000,
                     data: OtlpMetricData::Gauge(Number::int(i.cast_signed())),
                 };
@@ -5957,6 +6430,7 @@ mod tests {
             unit: Arc::from("1"),
             attributes: std::collections::BTreeMap::new(),
             start_time_unix_nano: 0,
+            has_explicit_time: true,
             time_unix_nano: (now_ms + 3_600_000) * 1_000_000,
             data: OtlpMetricData::Gauge(clio_core::Number::int(1)),
         };
@@ -5977,6 +6451,7 @@ mod tests {
                 unit: Arc::from("1"),
                 attributes: std::collections::BTreeMap::new(),
                 start_time_unix_nano: 0,
+                has_explicit_time: true,
                 time_unix_nano: ts_ms * 1_000_000,
                 data: OtlpMetricData::Gauge(clio_core::Number::int(i64::try_from(i).unwrap())),
             });
@@ -6026,6 +6501,7 @@ max_bytes = "256KiB"
             unit: Arc::from("1"),
             attributes: std::collections::BTreeMap::new(),
             start_time_unix_nano: 0,
+            has_explicit_time: true,
             time_unix_nano: (k * METRIC_INTERVAL_MS + 1000) * 1_000_000,
             data: OtlpMetricData::Gauge(clio_core::Number::int(7)),
         }]);
@@ -6047,6 +6523,7 @@ max_bytes = "256KiB"
             unit: Arc::from("1"),
             attributes: std::collections::BTreeMap::new(),
             start_time_unix_nano: 0,
+            has_explicit_time: true,
             time_unix_nano: (base_k * METRIC_INTERVAL_MS + 1000) * 1_000_000,
             data: OtlpMetricData::Gauge(clio_core::Number::int(1)),
         }]);
@@ -6062,6 +6539,7 @@ max_bytes = "256KiB"
                 unit: Arc::from("1"),
                 attributes: std::collections::BTreeMap::new(),
                 start_time_unix_nano: 0,
+                has_explicit_time: true,
                 time_unix_nano: (bk * METRIC_INTERVAL_MS + 2000) * 1_000_000,
                 data: OtlpMetricData::Gauge(clio_core::Number::int(2)),
             });
@@ -6161,6 +6639,7 @@ max_bytes = "256KiB"
             unit: Arc::from("1"),
             attributes: BTreeMap::new(),
             start_time_unix_nano: k * METRIC_INTERVAL_MS * 1_000_000,
+            has_explicit_time: true,
             time_unix_nano: ts_ns,
             data: OtlpMetricData::Gauge(Number::int(1)),
         };
@@ -6264,6 +6743,7 @@ max_bytes = "256KiB"
             unit: Arc::from(""),
             attributes: BTreeMap::new(),
             start_time_unix_nano: 0,
+            has_explicit_time: true,
             time_unix_nano: ts_ns,
             data: OtlpMetricData::Gauge(Number::int(1)),
         }]);
@@ -6283,6 +6763,7 @@ max_bytes = "256KiB"
             unit: Arc::from(""),
             attributes: BTreeMap::new(),
             start_time_unix_nano: 0,
+            has_explicit_time: true,
             time_unix_nano: ts_ns,
             data: OtlpMetricData::Gauge(Number::int(2)),
         }]);
@@ -6359,6 +6840,7 @@ max_bytes = "256KiB"
             unit: Arc::from(""),
             attributes: BTreeMap::new(),
             start_time_unix_nano: 0,
+            has_explicit_time: true,
             time_unix_nano: prev_ts_ns,
             data: OtlpMetricData::Gauge(Number::int(3)),
         }]);
@@ -6388,6 +6870,7 @@ max_bytes = "256KiB"
             unit: Arc::from(""),
             attributes: BTreeMap::new(),
             start_time_unix_nano: 0,
+            has_explicit_time: true,
             time_unix_nano: ts_ns,
             data: OtlpMetricData::Gauge(Number::int(9)),
         }]);
@@ -6480,6 +6963,7 @@ max_bytes = "256KiB"
             unit: Arc::from(""),
             attributes: huge_attrs,
             start_time_unix_nano: 0,
+            has_explicit_time: true,
             time_unix_nano: ts_ns,
             data: OtlpMetricData::Gauge(Number::int(1)),
         }]);
@@ -6499,6 +6983,7 @@ max_bytes = "256KiB"
             unit: Arc::from(""),
             attributes: BTreeMap::new(),
             start_time_unix_nano: 0,
+            has_explicit_time: true,
             time_unix_nano: ts_ns,
             data: OtlpMetricData::Gauge(Number::int(42)),
         }]);
@@ -6576,6 +7061,7 @@ max_bytes = "256KiB"
                     unit: Arc::from(""),
                     attributes: BTreeMap::new(),
                     start_time_unix_nano: 0,
+                    has_explicit_time: true,
                     time_unix_nano: ts_ns,
                     data: OtlpMetricData::Gauge(Number::int(1)),
                 },
@@ -6587,6 +7073,7 @@ max_bytes = "256KiB"
                     unit: Arc::from(""),
                     attributes: BTreeMap::new(),
                     start_time_unix_nano: 0,
+                    has_explicit_time: true,
                     time_unix_nano: ts_ns,
                     data: OtlpMetricData::Gauge(Number::int(2)),
                 },
@@ -6598,6 +7085,7 @@ max_bytes = "256KiB"
                     unit: Arc::from(""),
                     attributes: huge_attrs,
                     start_time_unix_nano: 0,
+                    has_explicit_time: true,
                     time_unix_nano: ts_ns,
                     data: OtlpMetricData::Gauge(Number::int(3)),
                 },
@@ -6654,6 +7142,7 @@ max_bytes = "256KiB"
                 unit: Arc::from(""),
                 attributes: BTreeMap::new(),
                 start_time_unix_nano: 0,
+                has_explicit_time: true,
                 time_unix_nano: now_ns,
                 data: OtlpMetricData::Gauge(Number {
                     as_int: None,
@@ -6668,6 +7157,7 @@ max_bytes = "256KiB"
                 unit: Arc::from(""),
                 attributes: BTreeMap::new(),
                 start_time_unix_nano: 0,
+                has_explicit_time: true,
                 time_unix_nano: now_ns,
                 data: OtlpMetricData::Sum {
                     value: Number {
@@ -6755,9 +7245,12 @@ max_bytes = "256KiB"
         fs::create_dir_all(dir.join("metrics/otlp-svc")).unwrap();
         fs::create_dir_all(dir.join("logs/svc")).unwrap();
 
-        // R15#15: leftover crash-debris temp files and orphan sidecars are reaped at startup.
-        let m_tmp = dir.join("metrics/otlp-svc/00000000000000000001.json.tmp-9999");
-        let l_tmp = dir.join("logs/svc/policy.json.tmp-9999");
+        // R15#15 + R16#26: leftover Clio crash-debris temp files and orphan sidecars are reaped
+        // at startup while unrelated third-party `.tmp` files are preserved.
+        let m_tmp = dir.join("metrics/otlp-svc/.00000000000000000001.json.0123456789abcdef.tmp");
+        let l_tmp = dir.join("logs/svc/.policy.json.0123456789abcdef.tmp");
+        let foreign_tmp = dir.join("logs/svc/user-backup.tmp");
+        fs::write(&foreign_tmp, b"keep-me").unwrap();
         let orphan_len = dir.join("logs/svc/active-00000000000000000099.jsonl.len");
         let orphan_idx = dir.join("logs/svc/seg-00000000000000000099.idx.json");
         fs::write(&m_tmp, b"junk").unwrap();
@@ -6783,6 +7276,10 @@ max_bytes = "256KiB"
         assert!(
             !orphan_idx.exists(),
             "orphan .idx.json sidecar should be reaped at startup"
+        );
+        assert!(
+            foreign_tmp.exists(),
+            "unrelated third-party .tmp file must NOT be deleted by startup debris reaping"
         );
 
         // R15#39: explicit-bucket Histogram ingest merges cleanly and is readable offline via read_metrics.
@@ -6813,6 +7310,7 @@ max_bytes = "256KiB"
                 unit: Arc::from("ms"),
                 attributes: BTreeMap::new(),
                 start_time_unix_nano: ts_ns.saturating_sub(1_000_000),
+                has_explicit_time: true,
                 time_unix_nano: ts_ns,
                 data: OtlpMetricData::Histogram {
                     histogram: h1,
@@ -6827,6 +7325,7 @@ max_bytes = "256KiB"
                 unit: Arc::from("ms"),
                 attributes: BTreeMap::new(),
                 start_time_unix_nano: ts_ns.saturating_sub(500_000),
+                has_explicit_time: true,
                 time_unix_nano: ts_ns + 1_000,
                 data: OtlpMetricData::Histogram {
                     histogram: h2,
@@ -6856,9 +7355,10 @@ max_bytes = "256KiB"
             .as_ref()
             .expect("histogram summary");
         assert_eq!(hs.count, 5);
-        assert!((hs.sum - 150.0).abs() < 1e-6);
-        assert!((hs.min - 5.0).abs() < 1e-6);
-        assert!((hs.max - 60.0).abs() < 1e-6);
+        assert!((hs.sum.expect("sum") - 150.0).abs() < 1e-6);
+        assert!((hs.min.expect("min") - 5.0).abs() < 1e-6);
+        assert!((hs.max.expect("max") - 60.0).abs() < 1e-6);
+        assert!(hs.relative_error.is_none());
 
         // R15#31 & R15#32: Gauge-only commit in bucket 0 followed by pre-commit failure in bucket 1
         // stays retryable (503) AND counts unvisited bucket 2 in storage_failed.
@@ -6874,6 +7374,7 @@ max_bytes = "256KiB"
                 unit: Arc::from("%"),
                 attributes: BTreeMap::new(),
                 start_time_unix_nano: 0,
+                has_explicit_time: true,
                 time_unix_nano: ts_ns,
                 data: OtlpMetricData::Gauge(Number::int(42)),
             },
@@ -6885,6 +7386,7 @@ max_bytes = "256KiB"
                 unit: Arc::from("%"),
                 attributes: BTreeMap::new(),
                 start_time_unix_nano: 0,
+                has_explicit_time: true,
                 time_unix_nano: ts_ns,
                 data: OtlpMetricData::Gauge(Number::int(43)),
             },
@@ -6896,6 +7398,7 @@ max_bytes = "256KiB"
                 unit: Arc::from("%"),
                 attributes: BTreeMap::new(),
                 start_time_unix_nano: 0,
+                has_explicit_time: true,
                 time_unix_nano: ts_ns,
                 data: OtlpMetricData::Gauge(Number::int(44)),
             },
@@ -6912,6 +7415,69 @@ max_bytes = "256KiB"
         );
 
         drop(mgr);
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn round16_gauge_equal_ts_commutativity_corrupt_otlp_job_and_dormant_zst_reconcile() {
+        // R16#6: equal-timestamp gauge merge is commutative and idempotent across replays.
+        let make_dp = |v: i64| DataPoint {
+            name: "g".into(),
+            attributes: serde_json::Map::new(),
+            stream_meta: serde_json::Map::new(),
+            start_time_unix_nano: 0,
+            time_unix_nano: 1_700_000_000_000_000_000,
+            value: PointValue::Gauge(Number::int(v)),
+        };
+        let key: SeriesMergeKey = ("g".into(), "gauge", String::new(), String::new(), 0);
+        let mut m1 = BTreeMap::new();
+        merge_data_point(&mut m1, key.clone(), make_dp(10)).unwrap();
+        merge_data_point(&mut m1, key.clone(), make_dp(25)).unwrap();
+        // Replay older value 10 at the same timestamp must NOT clobber 25.
+        merge_data_point(&mut m1, key.clone(), make_dp(10)).unwrap();
+
+        let mut m2 = BTreeMap::new();
+        merge_data_point(&mut m2, key.clone(), make_dp(25)).unwrap();
+        merge_data_point(&mut m2, key.clone(), make_dp(10)).unwrap();
+        assert_eq!(m1.get(&key).unwrap().value, m2.get(&key).unwrap().value);
+
+        // R16#20: corrupt job.json in an otlp-* dir containing intervals marks listing incomplete.
+        let dir = std::env::temp_dir().join(format!(
+            "clio-sm-r16-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mroot = dir.join("metrics");
+        let bad_em = mroot.join("otlp-broken");
+        fs::create_dir_all(&bad_em).unwrap();
+        fs::write(bad_em.join("job.json"), b"{not-json").unwrap();
+        fs::write(bad_em.join("00000000000000000001.json"), b"{}").unwrap();
+        let (entries, complete) = list_otlp_metric_interval_files_checked(&mroot);
+        assert!(
+            !complete,
+            "corrupt job.json with intervals must fail closed"
+        );
+        assert_eq!(entries.len(), 1);
+        assert!(
+            !entries[0].evictable,
+            "uncertain interval must not be evictable"
+        );
+
+        // R16#26: reconcile_dormant_indexless_segments deletes indexless .zst when valid active exists
+        // and preserves sole indexless .zst when no active copy exists.
+        let sdir = dir.join("logs/dormant");
+        fs::create_dir_all(&sdir).unwrap();
+        let lock = clio_fs::try_lock_stream_dir(&sdir).expect("lock");
+        let raw_line = b"{\"v\":1,\"id\":\"1\",\"ts_ms\":1700000000000,\"level\":\"info\",\"service\":\"dormant\",\"msg\":\"ok\"}\n";
+        fs::write(sdir.join("active-00000000000000000001.jsonl"), raw_line).unwrap();
+        fs::write(sdir.join("seg-00000000000000000001.jsonl.zst"), b"partial").unwrap();
+        fs::write(sdir.join("seg-00000000000000000002.jsonl.zst"), b"sole").unwrap();
+        assert!(reconcile_dormant_indexless_segments(&sdir, &lock));
+        assert!(!sdir.join("seg-00000000000000000001.jsonl.zst").exists());
+        assert!(sdir.join("seg-00000000000000000002.jsonl.zst").exists());
+        drop(lock);
         let _ = fs::remove_dir_all(&dir);
     }
 }

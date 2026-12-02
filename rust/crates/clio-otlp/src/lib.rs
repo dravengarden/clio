@@ -122,7 +122,7 @@ fn decode_logs_json_inner(
     let mut out = Decoded::default();
     let mut definition_bytes = 0_usize;
     let mut decoded_bytes = 0_usize;
-    let resource_logs = match field(&doc, "resourceLogs", "resource_logs") {
+    let resource_logs = match strict_field(&doc, "resourceLogs", "resource_logs")? {
         None | Some(Value::Null) if allow_empty_request => return Ok(out),
         None => return Err(DecodeError::NotLogs),
         Some(v) => v,
@@ -262,8 +262,16 @@ fn count_records_strict(scope_logs: &[Value]) -> Result<u64, DecodeError> {
     Ok(total)
 }
 
-fn field<'a>(obj: &'a Map<String, Value>, camel: &str, snake: &str) -> Option<&'a Value> {
-    obj.get(camel).or_else(|| obj.get(snake))
+/// Strict `ProtoJSON` alias reader: rejects conflicting `camelCase` + `snake_case` siblings (R16#34).
+fn strict_field_bad<'a>(
+    obj: &'a Map<String, Value>,
+    camel: &str,
+    snake: &str,
+) -> Result<Option<&'a Value>, Bad> {
+    if camel != snake && obj.contains_key(camel) && obj.contains_key(snake) {
+        return Err(Bad);
+    }
+    Ok(obj.get(camel).or_else(|| obj.get(snake)))
 }
 
 /// Bad input marker; the caller decides what is rejected.
@@ -272,13 +280,17 @@ pub(crate) struct Bad;
 pub(crate) fn decode_resource(v: &Value) -> Result<Map<String, Value>, Bad> {
     let obj = v.as_object().ok_or(Bad)?;
     let mut out = Map::new();
-    if let Some(attrs) = obj.get("attributes") {
-        out.insert("attributes".into(), Value::Object(decode_kvs(attrs, 0)?));
+    match obj.get("attributes") {
+        None | Some(Value::Null) => {}
+        Some(attrs) => {
+            out.insert("attributes".into(), Value::Object(decode_kvs(attrs, 0)?));
+        }
     }
-    let dropped = field(obj, "droppedAttributesCount", "dropped_attributes_count")
-        .map(parse_u64)
-        .transpose()?
-        .unwrap_or(0);
+    let dropped = match strict_field_bad(obj, "droppedAttributesCount", "dropped_attributes_count")?
+    {
+        None | Some(Value::Null) => 0,
+        Some(v) => u64::from(u32::try_from(parse_u64(v)?).map_err(|_| Bad)?),
+    };
     if dropped > 0 {
         out.insert("dropped_attributes_count".into(), Value::from(dropped));
     }
@@ -289,12 +301,14 @@ pub(crate) fn decode_scope(v: &Value) -> Result<Map<String, Value>, Bad> {
     let obj = v.as_object().ok_or(Bad)?;
     let mut out = decode_resource(v)?;
     for key in ["name", "version"] {
-        if let Some(s) = obj
-            .get(key)
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            out.insert(key.into(), Value::from(s));
+        match obj.get(key) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(s)) => {
+                if !s.is_empty() {
+                    out.insert(key.into(), Value::from(s.as_str()));
+                }
+            }
+            Some(_) => return Err(Bad),
         }
     }
     Ok(out)
@@ -329,21 +343,25 @@ fn decode_record(v: &Value, received: u64, unknown: &mut u64) -> Option<LogRecor
         .filter(|k| !RECORD_FIELDS.contains(&k.as_str()))
         .count() as u64;
     let time = |camel, snake| -> Result<Option<u64>, Bad> {
-        Ok(field(obj, camel, snake)
-            .map(parse_u64)
-            .transpose()?
-            .filter(|&t| t > 0))
+        match strict_field_bad(obj, camel, snake)? {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => Ok(Some(parse_u64(v)?).filter(|&t| t > 0)),
+        }
+    };
+    let opt_str = |camel, snake| -> Option<Option<String>> {
+        match strict_field_bad(obj, camel, snake).ok()? {
+            None | Some(Value::Null) => Some(None),
+            Some(Value::String(s)) => Some((!s.is_empty()).then(|| s.clone())),
+            Some(_) => None,
+        }
     };
     let time_unix_nano = time("timeUnixNano", "time_unix_nano").ok()?;
     let observed_time_unix_nano = time("observedTimeUnixNano", "observed_time_unix_nano").ok()?;
-    let severity_number = match field(obj, "severityNumber", "severity_number") {
+    let severity_number = match strict_field_bad(obj, "severityNumber", "severity_number").ok()? {
         None | Some(Value::Null) => None,
         Some(v) => Some(parse_severity(v)?).filter(|&n| n > 0),
     };
-    let severity_text = field(obj, "severityText", "severity_text")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
+    let severity_text = opt_str("severityText", "severity_text")?;
     let body = match obj.get("body") {
         None | Some(Value::Null) => None,
         Some(v) => decode_any(v, 0).ok()?,
@@ -352,23 +370,18 @@ fn decode_record(v: &Value, received: u64, unknown: &mut u64) -> Option<LogRecor
         None | Some(Value::Null) => Map::new(),
         Some(v) => decode_kvs(v, 0).ok()?,
     };
-    let dropped_attributes_count = field(obj, "droppedAttributesCount", "dropped_attributes_count")
-        .map(parse_u64)
-        .transpose()
-        .ok()?
-        .map_or(Some(0), |n| u32::try_from(n).ok())?;
-    let flags = obj
-        .get("flags")
-        .map(parse_u64)
-        .transpose()
-        .ok()?
-        .map_or(Some(0), |n| u32::try_from(n).ok())?;
-    let trace_id = hex_id(field(obj, "traceId", "trace_id"), 32)?;
-    let span_id = hex_id(field(obj, "spanId", "span_id"), 16)?;
-    let event_name = field(obj, "eventName", "event_name")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
+    let dropped_attributes_count =
+        match strict_field_bad(obj, "droppedAttributesCount", "dropped_attributes_count").ok()? {
+            None | Some(Value::Null) => 0,
+            Some(v) => u32::try_from(parse_u64(v).ok()?).ok()?,
+        };
+    let flags = match obj.get("flags") {
+        None | Some(Value::Null) => 0,
+        Some(v) => u32::try_from(parse_u64(v).ok()?).ok()?,
+    };
+    let trace_id = hex_id(strict_field_bad(obj, "traceId", "trace_id").ok()?, 32)?;
+    let span_id = hex_id(strict_field_bad(obj, "spanId", "span_id").ok()?, 16)?;
+    let event_name = opt_str("eventName", "event_name")?;
     Some(LogRecord {
         time_unix_nano,
         observed_time_unix_nano,

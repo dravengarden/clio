@@ -677,7 +677,7 @@ fn emitted_metric_intervals_are_idempotent_and_readable() {
             .and_then(|s| s.histogram.clone())
             .expect("histogram");
         assert_eq!(hist.count, 40);
-        assert!((hist.min - 10.0).abs() < 1e-9 && (hist.max - 34.0).abs() < 1e-9);
+        assert!((hist.min.unwrap() - 10.0).abs() < 1e-9 && (hist.max.unwrap() - 34.0).abs() < 1e-9);
     }
     // A wider read window reports the intervals nobody computed as missing.
     let wide = read_metrics(
@@ -2104,5 +2104,66 @@ fn round15_full_digest_len_zero_recovery_corrupt_pruned_reopen_and_stats() {
     assert!(
         read_metric_loss_ledger(&mdir).is_err(),
         "unknown field in metrics_loss.json must fail closed"
+    );
+}
+
+#[test]
+fn round16_meta_integrity_mismatch_orphan_idx_and_duplicate_ledger_keys() {
+    let tmp = TempDir::new("round16");
+    let dir = tmp.0.join("stream");
+    let mut store = LogFsStore::open(&dir, Some(small_policy())).expect("open");
+    store.write_legacy_row(&rec(1, T0)).expect("write");
+    store.rotate_now(T0).expect("rotate");
+    drop(store);
+
+    // R16#21: tampering a sealed v5 sidecar reports unreadable >= 1 even when zstd parses cleanly.
+    let seg_path = dir.join(seg_name(1));
+    let idx_path = dir.join(idx_name(1));
+    let orig_idx = fs::read(&idx_path).expect("read idx");
+    let mut meta: SegmentMeta = serde_json::from_slice(&orig_idx).expect("parse idx");
+    meta.min_ts_ms = meta.min_ts_ms.saturating_add(1);
+    fs::write(&idx_path, serde_json::to_vec(&meta).unwrap()).unwrap();
+    let rep = query_dir_report(&dir, &QuerySpec::default()).expect("query tampered idx");
+    assert_eq!(
+        rep.records.len(),
+        1,
+        "fail-open scan still returns intact row"
+    );
+    assert!(
+        rep.unreadable >= 1,
+        "sealed meta integrity mismatch must mark coverage incomplete"
+    );
+    fs::write(&idx_path, &orig_idx).unwrap();
+    assert!(seg_path.exists());
+
+    // R16#21: orphan seg-<n>.idx.json without payload or active file increments unreadable.
+    fs::write(dir.join(idx_name(99)), &orig_idx).unwrap();
+    let rep_orphan = query_dir_report(&dir, &QuerySpec::default()).expect("query orphan idx");
+    assert!(
+        rep_orphan.unreadable >= 1,
+        "orphan .idx.json without payload must increment unreadable"
+    );
+    fs::remove_file(dir.join(idx_name(99))).unwrap();
+
+    // R16#33: duplicate top-level or bucket keys in metrics_loss.json must be rejected.
+    let mroot = tmp.0.join("metrics");
+    fs::create_dir_all(&mroot).unwrap();
+    fs::write(
+        mroot.join(METRICS_LOSS_FILE),
+        br#"{"global_ranges":[[1,2]],"global_ranges":[[3,4]]}"#,
+    )
+    .unwrap();
+    assert!(
+        read_metric_loss_ledger(&mroot).is_err(),
+        "duplicate top-level key in metrics_loss.json must fail closed"
+    );
+    fs::write(
+        mroot.join(METRICS_LOSS_FILE),
+        br#"{"buckets":{"otlp-a":[1],"otlp-a":[2]}}"#,
+    )
+    .unwrap();
+    assert!(
+        read_metric_loss_ledger(&mroot).is_err(),
+        "duplicate emitter bucket key in metrics_loss.json must fail closed"
     );
 }

@@ -520,6 +520,9 @@ pub struct OtlpMetricPoint {
     pub unit: Arc<str>,
     pub start_time_unix_nano: u64,
     pub time_unix_nano: u64,
+    /// True iff the incoming OTLP datapoint supplied an explicit positive `time_unix_nano`
+    /// rather than falling back to server receive wall-clock time (R16#6).
+    pub has_explicit_time: bool,
     pub attributes: BTreeMap<String, Value>,
     pub data: OtlpMetricData,
 }
@@ -1361,15 +1364,20 @@ pub fn decode_metrics_json_with_budget(
                 }
                 match m.get("sum") {
                     Some(Value::Object(sum)) => {
-                        let temp =
-                            json_field(sum, "aggregationTemporality", "aggregation_temporality")
-                                .map_or(
-                                    AggregationTemporality::Unspecified,
-                                    AggregationTemporality::from_json,
-                                );
-                        let mono = json_field(sum, "isMonotonic", "is_monotonic")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
+                        let temp = match json_field_strict(
+                            sum,
+                            "aggregationTemporality",
+                            "aggregation_temporality",
+                        ) {
+                            Ok(None | Some(Value::Null)) => AggregationTemporality::Unspecified,
+                            Ok(Some(v)) => AggregationTemporality::from_json(v),
+                            Err(()) => return Err(DecodeError::Malformed),
+                        };
+                        let mono = match json_field_strict(sum, "isMonotonic", "is_monotonic") {
+                            Ok(None | Some(Value::Null)) => false,
+                            Ok(Some(Value::Bool(b))) => *b,
+                            _ => return Err(DecodeError::Malformed),
+                        };
                         decode_json_number_points(
                             &service,
                             &stream_fp,
@@ -1583,9 +1591,9 @@ fn decode_json_explicit_histogram_points(
             out.record_reject(service, received_unix_nano, decoded_bytes, budget);
             continue;
         };
-        let ts_ns = match json_opt_u64(dp, "timeUnixNano", "time_unix_nano") {
-            Ok(Some(t)) if t > 0 => t,
-            Ok(_) => received_unix_nano,
+        let (ts_ns, has_explicit_time) = match json_opt_u64(dp, "timeUnixNano", "time_unix_nano") {
+            Ok(Some(t)) if t > 0 => (t, true),
+            Ok(_) => (received_unix_nano, false),
             Err(()) => {
                 out.record_reject(service, received_unix_nano, decoded_bytes, budget);
                 continue;
@@ -1603,16 +1611,40 @@ fn decode_json_explicit_histogram_points(
             out.record_reject(service, ts_ns, decoded_bytes, budget);
             continue;
         };
+        let flags = match json_opt_u64(dp, "flags", "flags") {
+            Ok(Some(f)) => {
+                let Ok(v) = u32::try_from(f) else {
+                    out.record_reject(service, ts_ns, decoded_bytes, budget);
+                    continue;
+                };
+                v
+            }
+            Ok(None) => 0,
+            Err(()) => {
+                out.record_reject(service, ts_ns, decoded_bytes, budget);
+                continue;
+            }
+        };
+        if flags & 1 != 0 {
+            out.record_reject(service, ts_ns, decoded_bytes, budget);
+            continue;
+        }
         let Ok(count_opt) = json_opt_u64(dp, "count", "count") else {
             out.record_reject(service, ts_ns, decoded_bytes, budget);
             continue;
         };
         let count = count_opt.unwrap_or(0);
+        let parse_protojson_finite_f64 = |v: &Value| -> Option<f64> {
+            match v {
+                Value::Number(n) => n.as_f64().filter(|x| x.is_finite()),
+                Value::String(s) => s.trim().parse::<f64>().ok().filter(|x| x.is_finite()),
+                _ => None,
+            }
+        };
         let parse_opt_f64 = |k: &str| -> Result<Option<f64>, ()> {
             match dp.get(k) {
                 None | Some(Value::Null) => Ok(None),
-                Some(Value::Number(n)) => n.as_f64().filter(|v| v.is_finite()).map(Some).ok_or(()),
-                Some(_) => Err(()),
+                Some(v) => parse_protojson_finite_f64(v).map(Some).ok_or(()),
             }
         };
         let (Ok(sum), Ok(min), Ok(max)) = (
@@ -1633,7 +1665,7 @@ fn decode_json_explicit_histogram_points(
                 let mut bs = Vec::with_capacity(arr.len());
                 let mut bad = false;
                 for v in arr {
-                    if let Some(f) = v.as_f64().filter(|x| x.is_finite()) {
+                    if let Some(f) = parse_protojson_finite_f64(v) {
                         bs.push(f);
                     } else {
                         bad = true;
@@ -1652,7 +1684,13 @@ fn decode_json_explicit_histogram_points(
             }
         };
         let bucket_counts = match json_field_strict(dp, "bucketCounts", "bucket_counts") {
-            Ok(None | Some(Value::Null)) => vec![0_u64; bounds.len() + 1],
+            Ok(None | Some(Value::Null)) => {
+                if bounds.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![0_u64; bounds.len() + 1]
+                }
+            }
             Ok(Some(Value::Array(arr))) => {
                 if arr.len() != bounds.len() + 1 {
                     out.record_reject(service, ts_ns, decoded_bytes, budget);
@@ -1700,6 +1738,7 @@ fn decode_json_explicit_histogram_points(
             attributes: attributes.into_iter().collect(),
             start_time_unix_nano: start_ns,
             time_unix_nano: ts_ns,
+            has_explicit_time,
             data: OtlpMetricData::Histogram {
                 histogram,
                 temporality,
@@ -1748,6 +1787,7 @@ fn decode_json_number_points(
             out.record_reject(service, received_unix_nano, decoded_bytes, budget);
             continue;
         };
+        let has_explicit_time = parsed_ts.is_some_and(|t| t > 0);
         let ts_ns = parsed_ts.filter(|&t| t > 0).unwrap_or(received_unix_nano);
         if out.points.len() >= MAX_ITEMS_PER_REQUEST || *decoded_bytes >= budget {
             out.record_reject(service, ts_ns, decoded_bytes, budget);
@@ -1816,6 +1856,7 @@ fn decode_json_number_points(
             unit: Arc::clone(unit),
             start_time_unix_nano: start_ns_opt.unwrap_or(0),
             time_unix_nano: ts_ns,
+            has_explicit_time,
             attributes: attrs_map.into_iter().collect(),
             data,
         });
@@ -1861,6 +1902,7 @@ fn decode_json_exp_hist_points(
             out.record_reject(service, received_unix_nano, decoded_bytes, budget);
             continue;
         };
+        let has_explicit_time = parsed_ts.is_some_and(|t| t > 0);
         let ts_ns = parsed_ts.filter(|&t| t > 0).unwrap_or(received_unix_nano);
         if out.points.len() >= MAX_ITEMS_PER_REQUEST || *decoded_bytes >= budget {
             out.record_reject(service, ts_ns, decoded_bytes, budget);
@@ -1951,6 +1993,7 @@ fn decode_json_exp_hist_points(
             unit: Arc::clone(unit),
             start_time_unix_nano: start_ns_opt.unwrap_or(0),
             time_unix_nano: ts_ns,
+            has_explicit_time,
             attributes: attrs_map.into_iter().collect(),
             data: OtlpMetricData::ExpHistogram {
                 histogram: hist,

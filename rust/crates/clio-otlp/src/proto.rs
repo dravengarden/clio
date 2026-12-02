@@ -607,26 +607,67 @@ fn decode_resource_logs_pb(
             .min(budget_limit.saturating_sub(*decoded_bytes)),
     );
 
-    // Pass 1: extract resource metadata while skipping scope slices (zero intermediate Vec).
+    // Pass 1: extract resource metadata; on definition-budget overflow, validate remaining wire
+    // bytes and child records rather than aborting valid siblings with HTTP 413 (R16#36).
+    let mut meta_over_budget = false;
     let mut scan = buf;
     while !scan.is_empty() {
         let (tag, wire) = encoding::decode_key(&mut scan)?;
         match tag {
             1 => {
-                require_ld(wire, "protobuf field")?;
+                require_ld(wire, "ResourceLogs.resource")?;
                 let sub = decode_len_delimited(&mut scan)?;
-                merge_resource_pb(sub, &mut resource, &mut meta_budget)?;
+                if meta_over_budget {
+                    validate_pb_resource_wire(sub)?;
+                } else {
+                    match merge_resource_pb(sub, &mut resource, &mut meta_budget) {
+                        Ok(()) => {}
+                        Err(ProtoErr::BudgetExceeded) => {
+                            meta_over_budget = true;
+                            validate_pb_resource_wire(sub)?;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
             }
             2 => {
-                require_ld(wire, "protobuf field")?;
+                require_ld(wire, "ResourceLogs.scope_logs")?;
                 let _ = decode_len_delimited(&mut scan)?;
                 has_scopes = true;
             }
-            3 => schema_url = decode_string_bounded(wire, &mut scan, &mut meta_budget)?,
+            3 => {
+                if meta_over_budget {
+                    validate_pb_string_wire(wire, &mut scan)?;
+                } else {
+                    let before = scan;
+                    match decode_string_bounded(wire, &mut scan, &mut meta_budget) {
+                        Ok(url) => schema_url = url,
+                        Err(ProtoErr::BudgetExceeded) => {
+                            meta_over_budget = true;
+                            scan = before;
+                            validate_pb_string_wire(wire, &mut scan)?;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
             _ => encoding::skip_field(wire, tag, &mut scan, ctx.clone())?,
         }
     }
     if !has_scopes {
+        return Ok(());
+    }
+    if meta_over_budget {
+        let mut vscan = buf;
+        while !vscan.is_empty() {
+            let (tag, wire) = encoding::decode_key(&mut vscan)?;
+            if tag == 2 {
+                require_ld(wire, "ResourceLogs.scope_logs")?;
+                out.rejected += validate_pb_scope_logs_wire(decode_len_delimited(&mut vscan)?)?;
+            } else {
+                encoding::skip_field(wire, tag, &mut vscan, ctx.clone())?;
+            }
+        }
         return Ok(());
     }
     let res_cost = resource.as_ref().map_or(0, estimate_map_bytes) + schema_url.len();
@@ -678,7 +719,8 @@ fn decode_scope_logs_pb(
             .min(budget_limit.saturating_sub(*decoded_bytes)),
     );
 
-    // Pass 1: extract scope metadata and count records without collecting slice vecs.
+    // Pass 1: extract scope metadata and count records; fall back to wire validation on budget overflow (R16#36).
+    let mut meta_over_budget = false;
     let mut scan = buf;
     while !scan.is_empty() {
         let (tag, wire) = encoding::decode_key(&mut scan)?;
@@ -686,14 +728,40 @@ fn decode_scope_logs_pb(
             1 => {
                 require_ld(wire, "ScopeLogs.scope")?;
                 let sub = decode_len_delimited(&mut scan)?;
-                merge_scope_pb(sub, &mut scope, &mut meta_budget)?;
+                if meta_over_budget {
+                    validate_pb_scope_wire(sub)?;
+                } else {
+                    match merge_scope_pb(sub, &mut scope, &mut meta_budget) {
+                        Ok(()) => {}
+                        Err(ProtoErr::BudgetExceeded) => {
+                            meta_over_budget = true;
+                            validate_pb_scope_wire(sub)?;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
             }
             2 => {
                 require_ld(wire, "ScopeLogs.log_records")?;
                 let _ = decode_len_delimited(&mut scan)?;
                 record_count += 1;
             }
-            3 => scope_schema_url = decode_string_bounded(wire, &mut scan, &mut meta_budget)?,
+            3 => {
+                if meta_over_budget {
+                    validate_pb_string_wire(wire, &mut scan)?;
+                } else {
+                    let before = scan;
+                    match decode_string_bounded(wire, &mut scan, &mut meta_budget) {
+                        Ok(url) => scope_schema_url = url,
+                        Err(ProtoErr::BudgetExceeded) => {
+                            meta_over_budget = true;
+                            scan = before;
+                            validate_pb_string_wire(wire, &mut scan)?;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
             _ => encoding::skip_field(wire, tag, &mut scan, ctx.clone())?,
         }
     }
@@ -702,7 +770,8 @@ fn decode_scope_logs_pb(
     }
     let scope_cost = scope.as_ref().map_or(0, estimate_map_bytes) + scope_schema_url.len();
     let def_cost = res_cost.saturating_add(scope_cost);
-    if def_bytes.saturating_add(def_cost) > MAX_DEFINITION_BYTES
+    if meta_over_budget
+        || def_bytes.saturating_add(def_cost) > MAX_DEFINITION_BYTES
         || decoded_bytes.saturating_add(def_cost) > budget_limit
     {
         // Even when definition budget is exhausted, validate nested wire bytes of every skipped
@@ -923,28 +992,65 @@ fn decode_resource_spans_pb(
             .min(budget_limit.saturating_sub(*decoded_bytes)),
     );
 
+    let mut meta_over_budget = false;
     let mut scan = buf;
     while !scan.is_empty() {
         let (tag, wire) = encoding::decode_key(&mut scan)?;
         match tag {
             1 => {
-                require_ld(wire, "protobuf field")?;
-                merge_resource_pb(
-                    decode_len_delimited(&mut scan)?,
-                    &mut resource,
-                    &mut meta_budget,
-                )?;
+                require_ld(wire, "ResourceSpans.resource")?;
+                let sub = decode_len_delimited(&mut scan)?;
+                if meta_over_budget {
+                    validate_pb_resource_wire(sub)?;
+                } else {
+                    match merge_resource_pb(sub, &mut resource, &mut meta_budget) {
+                        Ok(()) => {}
+                        Err(ProtoErr::BudgetExceeded) => {
+                            meta_over_budget = true;
+                            validate_pb_resource_wire(sub)?;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
             }
             2 => {
-                require_ld(wire, "protobuf field")?;
+                require_ld(wire, "ResourceSpans.scope_spans")?;
                 let _ = decode_len_delimited(&mut scan)?;
                 has_scopes = true;
             }
-            3 => schema_url = decode_string_bounded(wire, &mut scan, &mut meta_budget)?,
+            3 => {
+                if meta_over_budget {
+                    validate_pb_string_wire(wire, &mut scan)?;
+                } else {
+                    let before = scan;
+                    match decode_string_bounded(wire, &mut scan, &mut meta_budget) {
+                        Ok(url) => schema_url = url,
+                        Err(ProtoErr::BudgetExceeded) => {
+                            meta_over_budget = true;
+                            scan = before;
+                            validate_pb_string_wire(wire, &mut scan)?;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
             _ => encoding::skip_field(wire, tag, &mut scan, ctx.clone())?,
         }
     }
     if !has_scopes {
+        return Ok(());
+    }
+    if meta_over_budget {
+        let mut vscan = buf;
+        while !vscan.is_empty() {
+            let (tag, wire) = encoding::decode_key(&mut vscan)?;
+            if tag == 2 {
+                require_ld(wire, "ResourceSpans.scope_spans")?;
+                out.rejected += validate_pb_scope_spans_wire(decode_len_delimited(&mut vscan)?)?;
+            } else {
+                encoding::skip_field(wire, tag, &mut vscan, ctx.clone())?;
+            }
+        }
         return Ok(());
     }
     let res_cost = resource.as_ref().map_or(0, estimate_map_bytes) + schema_url.len();
@@ -995,24 +1101,48 @@ fn decode_scope_spans_pb(
             .min(budget_limit.saturating_sub(*decoded_bytes)),
     );
 
+    let mut meta_over_budget = false;
     let mut cursor = buf;
     while !cursor.is_empty() {
         let (tag, wire) = encoding::decode_key(&mut cursor)?;
         match tag {
             1 => {
                 require_ld(wire, "ScopeSpans.scope")?;
-                merge_scope_pb(
-                    decode_len_delimited(&mut cursor)?,
-                    &mut scope,
-                    &mut meta_budget,
-                )?;
+                let sub = decode_len_delimited(&mut cursor)?;
+                if meta_over_budget {
+                    validate_pb_scope_wire(sub)?;
+                } else {
+                    match merge_scope_pb(sub, &mut scope, &mut meta_budget) {
+                        Ok(()) => {}
+                        Err(ProtoErr::BudgetExceeded) => {
+                            meta_over_budget = true;
+                            validate_pb_scope_wire(sub)?;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
             }
             2 => {
                 require_ld(wire, "ScopeSpans.spans")?;
                 let _ = decode_len_delimited(&mut cursor)?;
                 span_count += 1;
             }
-            3 => scope_schema_url = decode_string_bounded(wire, &mut cursor, &mut meta_budget)?,
+            3 => {
+                if meta_over_budget {
+                    validate_pb_string_wire(wire, &mut cursor)?;
+                } else {
+                    let before = cursor;
+                    match decode_string_bounded(wire, &mut cursor, &mut meta_budget) {
+                        Ok(url) => scope_schema_url = url,
+                        Err(ProtoErr::BudgetExceeded) => {
+                            meta_over_budget = true;
+                            cursor = before;
+                            validate_pb_string_wire(wire, &mut cursor)?;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
             _ => encoding::skip_field(wire, tag, &mut cursor, ctx.clone())?,
         }
     }
@@ -1021,7 +1151,8 @@ fn decode_scope_spans_pb(
     }
     let scope_cost = scope.as_ref().map_or(0, estimate_map_bytes) + scope_schema_url.len();
     let def_cost = res_cost.saturating_add(scope_cost);
-    if def_bytes.saturating_add(def_cost) > MAX_DEFINITION_BYTES
+    if meta_over_budget
+        || def_bytes.saturating_add(def_cost) > MAX_DEFINITION_BYTES
         || decoded_bytes.saturating_add(def_cost) > budget_limit
     {
         // Validate every skipped span's wire structure on definition budget exhaustion (R15#36).
@@ -1061,7 +1192,7 @@ fn decode_scope_spans_pb(
             let avail = budget_limit.saturating_sub(*decoded_bytes);
             let mut item_budget = DecodeBudget::new(avail);
             match decode_span_pb(raw, received_unix_nano, &mut item_budget) {
-                Ok(span) => {
+                Ok(Some(span)) => {
                     let cost = item_budget.spent(avail).max(128);
                     if decoded_bytes.saturating_add(cost) > budget_limit {
                         out.rejected += 1;
@@ -1069,6 +1200,9 @@ fn decode_scope_spans_pb(
                     }
                     *decoded_bytes = decoded_bytes.saturating_add(cost);
                     out.spans.push((Arc::clone(&def), span));
+                }
+                Ok(None) => {
+                    out.rejected += 1;
                 }
                 Err(ProtoErr::BudgetExceeded) => {
                     validate_pb_span_wire(raw)?;
@@ -1087,7 +1221,7 @@ fn decode_span_pb(
     mut buf: &[u8],
     received_unix_nano: u64,
     budget: &mut DecodeBudget,
-) -> Result<OtlpSpan, ProtoErr> {
+) -> Result<Option<OtlpSpan>, ProtoErr> {
     budget.charge(128)?;
     let ctx = DecodeContext::default();
     let mut trace_id = Vec::new();
@@ -1104,6 +1238,7 @@ fn decode_span_pb(
     let mut dropped_events_count = 0_u32;
     let mut links = Vec::new();
     let mut dropped_links_count = 0_u32;
+    let mut invalid_ids = false;
     let mut status_code = SpanStatusCode::Unset;
     let mut status_message = None;
     let mut flags = 0_u32;
@@ -1148,10 +1283,10 @@ fn decode_span_pb(
             }
             13 => {
                 require_ld(wire, "protobuf field")?;
-                links.push(decode_span_link_pb(
-                    decode_len_delimited(&mut buf)?,
-                    budget,
-                )?);
+                match decode_span_link_pb(decode_len_delimited(&mut buf)?, budget)? {
+                    Some(link) => links.push(link),
+                    None => invalid_ids = true,
+                }
             }
             14 => {
                 encoding::uint32::merge(wire, &mut dropped_links_count, &mut buf, ctx.clone())?;
@@ -1182,7 +1317,13 @@ fn decode_span_pb(
         }
     }
 
-    Ok(OtlpSpan {
+    let trace_ok = trace_id.len() == 16 && trace_id.iter().any(|&b| b != 0);
+    let span_ok = span_id.len() == 8 && span_id.iter().any(|&b| b != 0);
+    let parent_ok = parent_span_id.is_empty() || parent_span_id.len() == 8;
+    if invalid_ids || !trace_ok || !span_ok || !parent_ok {
+        return Ok(None);
+    }
+    Ok(Some(OtlpSpan {
         trace_id: lower_hex(&trace_id),
         span_id: lower_hex(&span_id),
         parent_span_id: (!parent_span_id.is_empty() && parent_span_id.iter().any(|&b| b != 0))
@@ -1202,7 +1343,7 @@ fn decode_span_pb(
         links,
         dropped_links_count,
         flags,
-    })
+    }))
 }
 
 fn decode_span_event_pb(mut buf: &[u8], budget: &mut DecodeBudget) -> Result<SpanEvent, ProtoErr> {
@@ -1243,7 +1384,10 @@ fn decode_span_event_pb(mut buf: &[u8], budget: &mut DecodeBudget) -> Result<Spa
     })
 }
 
-fn decode_span_link_pb(mut buf: &[u8], budget: &mut DecodeBudget) -> Result<SpanLink, ProtoErr> {
+fn decode_span_link_pb(
+    mut buf: &[u8],
+    budget: &mut DecodeBudget,
+) -> Result<Option<SpanLink>, ProtoErr> {
     budget.charge(64)?;
     let ctx = DecodeContext::default();
     let mut trace_id = Vec::new();
@@ -1277,14 +1421,19 @@ fn decode_span_link_pb(mut buf: &[u8], budget: &mut DecodeBudget) -> Result<Span
             _ => encoding::skip_field(wire, tag, &mut buf, ctx.clone())?,
         }
     }
-    Ok(SpanLink {
+    let trace_ok = trace_id.len() == 16 && trace_id.iter().any(|&b| b != 0);
+    let span_ok = span_id.len() == 8 && span_id.iter().any(|&b| b != 0);
+    if !trace_ok || !span_ok {
+        return Ok(None);
+    }
+    Ok(Some(SpanLink {
         trace_id: lower_hex(&trace_id),
         span_id: lower_hex(&span_id),
         trace_state: (!trace_state.is_empty()).then_some(trace_state),
         attributes,
         dropped_attributes_count,
         flags,
-    })
+    }))
 }
 
 /// Decode an OTLP/Protobuf `ExportMetricsServiceRequest` with per-request budgets.
@@ -1328,6 +1477,50 @@ pub fn decode_metrics_protobuf_with_budget(
         }
     }
     Ok(out)
+}
+
+fn validate_pb_scope_logs_wire(mut buf: &[u8]) -> Result<u64, ProtoErr> {
+    let ctx = DecodeContext::default();
+    let mut count = 0_u64;
+    while !buf.is_empty() {
+        let (tag, wire) = encoding::decode_key(&mut buf)?;
+        match tag {
+            1 => {
+                require_ld(wire, "ScopeLogs.scope")?;
+                validate_pb_scope_wire(decode_len_delimited(&mut buf)?)?;
+            }
+            2 => {
+                require_ld(wire, "ScopeLogs.log_records")?;
+                validate_pb_log_record_wire(decode_len_delimited(&mut buf)?)?;
+                count += 1;
+            }
+            3 => validate_pb_string_wire(wire, &mut buf)?,
+            _ => encoding::skip_field(wire, tag, &mut buf, ctx.clone())?,
+        }
+    }
+    Ok(count)
+}
+
+fn validate_pb_scope_spans_wire(mut buf: &[u8]) -> Result<u64, ProtoErr> {
+    let ctx = DecodeContext::default();
+    let mut count = 0_u64;
+    while !buf.is_empty() {
+        let (tag, wire) = encoding::decode_key(&mut buf)?;
+        match tag {
+            1 => {
+                require_ld(wire, "ScopeSpans.scope")?;
+                validate_pb_scope_wire(decode_len_delimited(&mut buf)?)?;
+            }
+            2 => {
+                require_ld(wire, "ScopeSpans.spans")?;
+                validate_pb_span_wire(decode_len_delimited(&mut buf)?)?;
+                count += 1;
+            }
+            3 => validate_pb_string_wire(wire, &mut buf)?,
+            _ => encoding::skip_field(wire, tag, &mut buf, ctx.clone())?,
+        }
+    }
+    Ok(count)
 }
 
 fn validate_pb_string_wire(wire: WireType, buf: &mut &[u8]) -> Result<(), ProtoErr> {
@@ -1537,25 +1730,45 @@ fn validate_pb_metric_dp_and_time(
                 let mut fl = 0_u32;
                 encoding::uint32::merge(wire, &mut fl, &mut dp, ctx.clone())?;
             }
-            // HistogramDataPoint packed bucket_counts / explicit_bounds
-            (9, 6) => {
-                require_ld(wire, "protobuf field")?;
-                let packed = decode_len_delimited(&mut dp)?;
-                if packed.len() % 8 != 0 {
+            // HistogramDataPoint packed OR unpacked fixed64 bucket_counts / double explicit_bounds (R16#37)
+            (9, 6) => match wire {
+                WireType::LengthDelimited => {
+                    let packed = decode_len_delimited(&mut dp)?;
+                    if !packed.len().is_multiple_of(8) {
+                        return Err(ProtoErr::Wire(
+                            "truncated packed fixed64 bucket_counts".into(),
+                        ));
+                    }
+                }
+                WireType::SixtyFourBit => {
+                    let mut v = 0_u64;
+                    encoding::fixed64::merge(wire, &mut v, &mut dp, ctx.clone())?;
+                }
+                _ => {
                     return Err(ProtoErr::Wire(
-                        "truncated packed fixed64 bucket_counts".into(),
+                        "unexpected wire type for HistogramDataPoint.bucket_counts".into(),
                     ));
                 }
-            }
-            (9, 7) => {
-                require_ld(wire, "protobuf field")?;
-                let packed = decode_len_delimited(&mut dp)?;
-                if packed.len() % 8 != 0 {
+            },
+            (9, 7) => match wire {
+                WireType::LengthDelimited => {
+                    let packed = decode_len_delimited(&mut dp)?;
+                    if !packed.len().is_multiple_of(8) {
+                        return Err(ProtoErr::Wire(
+                            "truncated packed double explicit_bounds".into(),
+                        ));
+                    }
+                }
+                WireType::SixtyFourBit => {
+                    let mut v = 0.0_f64;
+                    encoding::double::merge(wire, &mut v, &mut dp, ctx.clone())?;
+                }
+                _ => {
                     return Err(ProtoErr::Wire(
-                        "truncated packed double explicit_bounds".into(),
+                        "unexpected wire type for HistogramDataPoint.explicit_bounds".into(),
                     ));
                 }
-            }
+            },
             // ExponentialHistogramDataPoint scale & buckets
             (10, 6) => {
                 let mut sc = 0_i32;
@@ -2584,7 +2797,7 @@ fn decode_number_container_pb(
                 let avail = budget_limit.saturating_sub(*decoded_bytes);
                 let mut item_budget = DecodeBudget::new(avail);
                 match decode_number_dp_pb(dp, received_unix_nano, &mut item_budget) {
-                    Ok(Some((start_ns, time_ns, attrs, val))) => {
+                    Ok(Some((start_ns, time_ns, has_explicit_time, attrs, val))) => {
                         let cost = item_budget.spent(avail).max(96);
                         if decoded_bytes.saturating_add(cost) > budget_limit {
                             out.record_reject(service, time_ns, decoded_bytes, budget_limit);
@@ -2608,6 +2821,7 @@ fn decode_number_container_pb(
                             unit: Arc::clone(unit),
                             start_time_unix_nano: start_ns,
                             time_unix_nano: time_ns,
+                            has_explicit_time,
                             attributes: attrs,
                             data,
                         });
@@ -2627,7 +2841,7 @@ fn decode_number_container_pb(
     Ok(())
 }
 
-type NumberDp = (u64, u64, BTreeMap<String, Value>, Number);
+type NumberDp = (u64, u64, bool, BTreeMap<String, Value>, Number);
 
 fn decode_number_dp_pb(
     mut dp: &[u8],
@@ -2638,14 +2852,14 @@ fn decode_number_dp_pb(
     let ctx = DecodeContext::default();
     let mut attrs = BTreeMap::new();
     let mut start_ns = 0_u64;
-    let mut time_ns = received_unix_nano;
+    let mut raw_time_ns = 0_u64;
     let mut num: Option<Number> = None;
     let mut flags = 0_u32;
     while !dp.is_empty() {
         let (dtag, dwire) = encoding::decode_key(&mut dp)?;
         match dtag {
             2 => encoding::fixed64::merge(dwire, &mut start_ns, &mut dp, ctx.clone())?,
-            3 => encoding::fixed64::merge(dwire, &mut time_ns, &mut dp, ctx.clone())?,
+            3 => encoding::fixed64::merge(dwire, &mut raw_time_ns, &mut dp, ctx.clone())?,
             4 => {
                 let mut f = 0.0_f64;
                 encoding::double::merge(dwire, &mut f, &mut dp, ctx.clone())?;
@@ -2678,7 +2892,13 @@ fn decode_number_dp_pb(
     if flags & 1 != 0 {
         return Ok(None);
     }
-    Ok(num.map(|val| (start_ns, time_ns, attrs, val)))
+    let has_explicit_time = raw_time_ns > 0;
+    let time_ns = if has_explicit_time {
+        raw_time_ns
+    } else {
+        received_unix_nano
+    };
+    Ok(num.map(|val| (start_ns, time_ns, has_explicit_time, attrs, val)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2730,7 +2950,7 @@ fn decode_explicit_hist_container_pb(
                 let avail = budget_limit.saturating_sub(*decoded_bytes);
                 let mut item_budget = DecodeBudget::new(avail);
                 match decode_explicit_hist_dp_pb(dp_buf, received_unix_nano, &mut item_budget) {
-                    Ok(Some((start_ns, ts_ns, attrs, histogram))) => {
+                    Ok(Some((start_ns, ts_ns, has_explicit_time, attrs, histogram))) => {
                         let pt = OtlpMetricPoint {
                             service: Arc::clone(service),
                             stream_fingerprint: Arc::clone(stream_fp),
@@ -2740,6 +2960,7 @@ fn decode_explicit_hist_container_pb(
                             attributes: attrs,
                             start_time_unix_nano: start_ns,
                             time_unix_nano: ts_ns,
+                            has_explicit_time,
                             data: OtlpMetricData::Histogram {
                                 histogram,
                                 temporality,
@@ -2772,7 +2993,7 @@ fn decode_explicit_hist_dp_pb(
     mut buf: &[u8],
     received_unix_nano: u64,
     budget: &mut DecodeBudget,
-) -> Result<Option<(u64, u64, BTreeMap<String, Value>, ExplicitHistogram)>, ProtoErr> {
+) -> Result<Option<(u64, u64, bool, BTreeMap<String, Value>, ExplicitHistogram)>, ProtoErr> {
     let ctx = DecodeContext::default();
     let mut attrs = BTreeMap::new();
     let mut start_ns = 0_u64;
@@ -2783,6 +3004,7 @@ fn decode_explicit_hist_dp_pb(
     let mut max: Option<f64> = None;
     let mut bucket_counts: Vec<u64> = Vec::new();
     let mut bounds: Vec<f64> = Vec::new();
+    let mut flags = 0_u32;
     let mut invalid = false;
 
     while !buf.is_empty() {
@@ -2892,7 +3114,6 @@ fn decode_explicit_hist_dp_pb(
                 validate_pb_exemplar_wire(decode_len_delimited(&mut buf)?)?;
             }
             10 => {
-                let mut flags = 0_u32;
                 encoding::uint32::merge(wire, &mut flags, &mut buf, ctx.clone())?;
             }
             11 => {
@@ -2918,10 +3139,10 @@ fn decode_explicit_hist_dp_pb(
             _ => encoding::skip_field(wire, tag, &mut buf, ctx.clone())?,
         }
     }
-    if invalid {
+    if invalid || (flags & 1 != 0) {
         return Ok(None);
     }
-    if bucket_counts.is_empty() {
+    if bucket_counts.is_empty() && !bounds.is_empty() {
         bucket_counts = vec![0_u64; bounds.len() + 1];
     }
     let histogram = ExplicitHistogram {
@@ -2935,8 +3156,19 @@ fn decode_explicit_hist_dp_pb(
     if !histogram.is_valid() {
         return Ok(None);
     }
-    let eff_ts = if ts_ns > 0 { ts_ns } else { received_unix_nano };
-    Ok(Some((start_ns, eff_ts, attrs, histogram)))
+    let has_explicit_time = ts_ns > 0;
+    let eff_ts = if has_explicit_time {
+        ts_ns
+    } else {
+        received_unix_nano
+    };
+    Ok(Some((
+        start_ns,
+        eff_ts,
+        has_explicit_time,
+        attrs,
+        histogram,
+    )))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2996,7 +3228,7 @@ fn decode_exp_hist_container_pb(
                 let avail = budget_limit.saturating_sub(*decoded_bytes);
                 let mut item_budget = DecodeBudget::new(avail);
                 match decode_exp_hist_dp_pb(dp, received_unix_nano, &mut item_budget) {
-                    Ok(Some((start_ns, time_ns, attrs, hist))) => {
+                    Ok(Some((start_ns, time_ns, has_explicit_time, attrs, hist))) => {
                         let cost = item_budget.spent(avail).max(128);
                         if decoded_bytes.saturating_add(cost) > budget_limit {
                             out.record_reject(service, time_ns, decoded_bytes, budget_limit);
@@ -3011,6 +3243,7 @@ fn decode_exp_hist_container_pb(
                             unit: Arc::clone(unit),
                             start_time_unix_nano: start_ns,
                             time_unix_nano: time_ns,
+                            has_explicit_time,
                             attributes: attrs,
                             data: OtlpMetricData::ExpHistogram {
                                 histogram: hist,
@@ -3033,7 +3266,7 @@ fn decode_exp_hist_container_pb(
     Ok(())
 }
 
-type ExpHistDp = (u64, u64, BTreeMap<String, Value>, ExpHistogram);
+type ExpHistDp = (u64, u64, bool, BTreeMap<String, Value>, ExpHistogram);
 
 fn decode_exp_hist_dp_pb(
     mut dp: &[u8],
@@ -3044,7 +3277,7 @@ fn decode_exp_hist_dp_pb(
     let ctx = DecodeContext::default();
     let mut attrs = BTreeMap::new();
     let mut start_ns = 0_u64;
-    let mut time_ns = received_unix_nano;
+    let mut raw_time_ns = 0_u64;
     let mut count = 0_u64;
     let mut sum = None;
     let mut scale = 0_i32;
@@ -3068,7 +3301,7 @@ fn decode_exp_hist_dp_pb(
                 }
             }
             2 => encoding::fixed64::merge(dwire, &mut start_ns, &mut dp, ctx.clone())?,
-            3 => encoding::fixed64::merge(dwire, &mut time_ns, &mut dp, ctx.clone())?,
+            3 => encoding::fixed64::merge(dwire, &mut raw_time_ns, &mut dp, ctx.clone())?,
             4 => encoding::fixed64::merge(dwire, &mut count, &mut dp, ctx.clone())?,
             5 => {
                 let mut f = 0.0_f64;
@@ -3119,9 +3352,16 @@ fn decode_exp_hist_dp_pb(
     if flags & 1 != 0 || zero_threshold_invalid {
         return Ok(None);
     }
+    let has_explicit_time = raw_time_ns > 0;
+    let time_ns = if has_explicit_time {
+        raw_time_ns
+    } else {
+        received_unix_nano
+    };
     Ok(Some((
         start_ns,
         time_ns,
+        has_explicit_time,
         attrs,
         ExpHistogram {
             count,

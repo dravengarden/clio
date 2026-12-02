@@ -506,10 +506,24 @@ pub fn load_and_check_config_file(
                     format!(" at line {line}, column {col}")
                 })
                 .unwrap_or_default();
+            // Classify error into a value-free category so credentials pasted into typed fields,
+            // enum variants, or unknown keys are NEVER echoed in diagnostics (R15#18, R16#16).
+            let raw_msg = err.message();
+            let category = if raw_msg.contains("unknown field") {
+                "unknown configuration field"
+            } else if raw_msg.contains("missing field") {
+                "missing required field"
+            } else if raw_msg.contains("unknown variant") || raw_msg.contains("invalid type") {
+                "invalid field type or value"
+            } else if raw_msg.contains("duplicate key") {
+                "duplicate configuration key"
+            } else {
+                "TOML syntax or schema error"
+            };
             report.error(
                 "<toml>",
                 "invalid_toml",
-                format!("invalid TOML{loc}: {}", err.message()),
+                format!("invalid TOML ({category}){loc}"),
                 Some("check TOML syntax and ensure there are no unknown or misspelled keys"),
             );
             return Err(report);
@@ -597,11 +611,11 @@ fn validate_config_and_load_secrets(
                     }
                 }
             }
-            Err(err) => {
+            Err(_) => {
                 report.error(
                     "server.http_listen",
                     "invalid_socket_addr",
-                    format!("invalid socket address `{listen}`: {err}"),
+                    "invalid server.http_listen socket address",
                     Some("use a literal IP and port such as `127.0.0.1:4318`"),
                 );
             }
@@ -1540,6 +1554,48 @@ logs = {{ allow_attributes = ["code"] }}
             !rendered.contains("toml_pw_secret"),
             "TOML parse error leaked source credentials: {rendered}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn round16_config_errors_never_leak_values_or_listen_secrets() {
+        let dir = std::env::temp_dir().join(format!(
+            "clio-cfg-r16-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let p1 = dir.join("unknown.toml");
+        std::fs::write(
+            &p1,
+            "[server]\nhttp_listen = \"127.0.0.1:4318\"\nextra_secret = \"https://user:supersecret99@bad.example.com\"\n",
+        )
+        .unwrap();
+        let rep1 = check_config_file(&p1);
+        assert!(!rep1.ok);
+        for e in &rep1.diagnostics {
+            assert!(
+                !e.message.contains("supersecret99"),
+                "unknown field error leaked value: {e:?}"
+            );
+        }
+
+        let p2 = dir.join("listen.toml");
+        std::fs::write(
+            &p2,
+            "[server]\nhttp_listen = \"user:listen_secret_77@127.0.0.1:4318\"\n",
+        )
+        .unwrap();
+        let rep2 = check_config_file(&p2);
+        assert!(!rep2.ok);
+        for e in &rep2.diagnostics {
+            assert!(
+                !e.message.contains("listen_secret_77"),
+                "http_listen error leaked value: {e:?}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

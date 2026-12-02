@@ -187,17 +187,27 @@ pub fn list(dir: &Path) -> Result<Listing, FsError> {
             }
         }
     }
+    let actives_set: std::collections::BTreeSet<u64> = actives.iter().copied().collect();
     let complete: std::collections::BTreeSet<u64> = indexes
         .iter()
         .copied()
         .filter(|n| dir.join(seg_name(*n)).exists())
         .collect();
+    // Orphan `seg-<n>.idx.json` whose `.jsonl.zst` payload is missing and uncovered by an
+    // `active-<n>.jsonl` file must report partial coverage (`unreadable += 1`, R16#21).
+    for n in &indexes {
+        if !complete.contains(n) && !actives_set.contains(n) {
+            listing.unreadable += 1;
+        }
+    }
     for n in &complete {
         let seg = seg_name(*n);
         if let Some(meta) = read_meta(&dir.join(idx_name(*n))) {
             listing.segments.push((dir.join(&seg), meta));
         } else {
-            // Sidecar cannot be trusted/parsed: still scan the segment payload fail-open (R11#6).
+            // Sidecar cannot be trusted/parsed: report unreadable while still scanning the
+            // segment payload fail-open so intact rows remain visible (R11#6, R16#21).
+            listing.unreadable += 1;
             listing
                 .segments
                 .push((dir.join(&seg), SegmentMeta::untrusted(seg)));
@@ -206,6 +216,7 @@ pub fn list(dir: &Path) -> Result<Listing, FsError> {
     for (meta_name, payload) in legacy_metas {
         let payload_path = dir.join(&payload);
         if !payload_path.exists() {
+            listing.unreadable += 1;
             continue;
         }
         if let Some(meta) = read_meta(&dir.join(&meta_name)) {

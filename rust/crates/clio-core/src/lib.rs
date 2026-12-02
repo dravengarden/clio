@@ -229,22 +229,31 @@ fn is_unambiguous_non_userinfo_host(prefix: &[u8]) -> bool {
     is_valid_host_label_bytes(prefix)
 }
 
+/// O(1) per-quote check using precomputed `last_at` and `is_first_quote` so quoted authority
+/// scanning never degrades to quadratic runtime on apostrophe-heavy inputs (R16#41).
 fn is_closing_single_quote(
     authority_run: &[u8],
     idx: usize,
+    last_at: Option<usize>,
+    is_first_quote: bool,
     tail_after_run: &[u8],
     enclosing_bracket: Option<u8>,
 ) -> bool {
     let Some(&next) = authority_run.get(idx + 1) else {
         return true;
     };
-    let prefix = &authority_run[..idx];
-    let has_later_at = authority_run[idx + 1..].contains(&b'@');
+    let has_later_at = last_at.is_some_and(|at| at > idx);
     if has_later_at {
         // If a URL path/query/fragment immediately follows the authority run, fail closed (R11#3).
         if matches!(tail_after_run.first(), Some(b'/' | b'?' | b'#')) {
             return false;
         }
+        // Any prefix containing an earlier `'` can never be a valid host label, so
+        // `is_unambiguous_non_userinfo_host` can only hold for the first `'` in the run (R16#41).
+        if !is_first_quote {
+            return false;
+        }
+        let prefix = &authority_run[..idx];
         if !is_unambiguous_non_userinfo_host(prefix) {
             return false;
         }
@@ -317,30 +326,58 @@ fn is_authority_byte(b: u8, stop_on_single_quote: bool) -> bool {
         )
 }
 
-/// Strip `userinfo@` from any RFC 3986 URL (`scheme://user:pass@host`) even when embedded
-/// after delimiters such as quotes or `endpoint=...`, preserving RFC 3986 sub-delims
-/// inside userinfo before locating `@` (#6, R7#1).
+/// Strip `userinfo@` from any RFC 3986 URL (`scheme://user:pass@host`) OR protocol-relative
+/// URL (`//user:pass@host`) even when embedded after delimiters such as quotes or `endpoint=...`,
+/// preserving RFC 3986 sub-delims (including commas and semicolons) inside userinfo before `@`
+/// in strictly linear time (#6, R7#1, R16#14, R16#41).
 #[must_use]
 pub fn strip_url_userinfo(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut cursor = 0;
     let bytes = input.as_bytes();
-    while let Some(rel) = input[cursor..].find("://") {
-        let sep = cursor + rel;
-        let mut scheme_start = sep;
-        while scheme_start > cursor && is_scheme_byte(bytes[scheme_start - 1]) {
-            scheme_start -= 1;
-        }
-        let valid_scheme = scheme_start < sep && bytes[scheme_start].is_ascii_alphabetic();
-        if !valid_scheme {
-            out.push_str(&input[cursor..sep + 3]);
-            cursor = sep + 3;
+    while let Some(rel) = input[cursor..].find("//") {
+        let slash = cursor + rel;
+        let url_start = if slash > cursor && bytes[slash - 1] == b':' {
+            let sep = slash - 1;
+            let mut scheme_start = sep;
+            while scheme_start > cursor && is_scheme_byte(bytes[scheme_start - 1]) {
+                scheme_start -= 1;
+            }
+            if scheme_start < sep && bytes[scheme_start].is_ascii_alphabetic() {
+                Some(scheme_start)
+            } else {
+                None
+            }
+        } else if slash == 0
+            || matches!(
+                bytes[slash - 1],
+                b' ' | b'\t'
+                    | b'\r'
+                    | b'\n'
+                    | b'('
+                    | b'['
+                    | b'{'
+                    | b'<'
+                    | b'"'
+                    | b'\''
+                    | b'='
+                    | b','
+                    | b';'
+            )
+        {
+            Some(slash)
+        } else {
+            None
+        };
+        let rest_start = slash + 2;
+        let Some(url_start) = url_start else {
+            out.push_str(&input[cursor..rest_start]);
+            cursor = rest_start;
             continue;
-        }
-        let rest_start = sep + 3;
+        };
         let rest = &input[rest_start..];
         let rbytes = rest.as_bytes();
-        let single_quoted = scheme_start > 0 && bytes[scheme_start - 1] == b'\'';
+        let single_quoted = url_start > 0 && bytes[url_start - 1] == b'\'';
         let mut raw_end = rbytes.len();
         for (idx, &b) in rbytes.iter().enumerate() {
             if !is_authority_byte(b, false) {
@@ -350,15 +387,21 @@ pub fn strip_url_userinfo(input: &str) -> String {
         }
         let mut authority_end = raw_end;
         if single_quoted {
-            let enclosing_bracket = (scheme_start >= 2)
-                .then(|| bytes[scheme_start - 2])
+            let enclosing_bracket = (url_start >= 2)
+                .then(|| bytes[url_start - 2])
                 .filter(|&b| matches!(b, b'(' | b'['));
             let run = &rbytes[..raw_end];
             let tail = &rbytes[raw_end..];
+            let last_at = run.iter().rposition(|&b| b == b'@');
+            let mut seen_quote = false;
             for (idx, &b) in run.iter().enumerate() {
-                if b == b'\'' && is_closing_single_quote(run, idx, tail, enclosing_bracket) {
-                    authority_end = idx;
-                    break;
+                if b == b'\'' {
+                    let first = !seen_quote;
+                    seen_quote = true;
+                    if is_closing_single_quote(run, idx, last_at, first, tail, enclosing_bracket) {
+                        authority_end = idx;
+                        break;
+                    }
                 }
             }
         }
@@ -445,7 +488,7 @@ pub(crate) fn fnv1a64_hex(s: &str) -> String {
 pub fn redact_str(input: &str) -> String {
     // 1. Strip RFC 3986 URL userinfo FIRST so passwords containing header-like substrings
     //    such as `cookie=` do not lose their `@` delimiter before URL redaction (R8#2).
-    let url_scrubbed = if input.contains("://") {
+    let url_scrubbed = if input.contains("//") && input.contains('@') {
         strip_url_userinfo(input)
     } else {
         input.to_owned()
@@ -1114,5 +1157,64 @@ User-Agent: clio-test",
                 "{raw_url} -> {scrubbed}"
             );
         }
+    }
+    #[test]
+    fn round16_url_userinfo_commas_protocol_relative_and_explicit_histogram_extrema() {
+        // R16#14 + R16#41: protocol-relative & comma/semicolon userinfo scrubbed linearly.
+        let s1 = redact_str("upstream //alice:s3cr,et;pw@proxy.example.com/v1?x=1");
+        assert!(!s1.contains("s3cr,et;pw"), "got: {s1}");
+        assert!(s1.contains("proxy.example.com/v1"), "got: {s1}");
+        let s2 = redact_str("https://bob:p,a;s@api.example.com/ingest");
+        assert!(!s2.contains("p,a;s"), "got: {s2}");
+        assert!(s2.contains("api.example.com/ingest"), "got: {s2}");
+
+        // R16#39 + R16#40: count-and-sum ExplicitHistogram & extrema-clamped quantile.
+        let mut h1 = crate::ExplicitHistogram {
+            count: 3,
+            sum: Some(30.0),
+            min: Some(10.0),
+            max: Some(10.0),
+            bounds: vec![],
+            bucket_counts: vec![],
+        };
+        let h2 = crate::ExplicitHistogram {
+            count: 2,
+            sum: Some(20.0),
+            min: Some(10.0),
+            max: Some(10.0),
+            bounds: vec![],
+            bucket_counts: vec![],
+        };
+        assert!(h1.is_valid());
+        assert!(h1.merge(&h2));
+        assert_eq!(h1.count, 5);
+        assert_eq!(h1.sum, Some(50.0));
+        assert_eq!(h1.quantile(0.5), Some(10.0));
+
+        // When bounds/buckets are empty and min != max, quantile must return None (not 0.0).
+        let h_span = crate::ExplicitHistogram {
+            count: 2,
+            sum: Some(15.0),
+            min: Some(5.0),
+            max: Some(10.0),
+            bounds: vec![],
+            bucket_counts: vec![],
+        };
+        assert_eq!(h_span.quantile(0.5), None);
+
+        // Bucket interpolation must clamp within observed [min, max].
+        let h_clamped = crate::ExplicitHistogram {
+            count: 2,
+            sum: Some(11.0),
+            min: Some(5.0),
+            max: Some(6.0),
+            bounds: vec![10.0],
+            bucket_counts: vec![2, 0],
+        };
+        let q50 = h_clamped.quantile(0.5).expect("clamped quantile");
+        assert!(
+            (5.0..=6.0).contains(&q50),
+            "expected q50 in [5,6], got {q50}"
+        );
     }
 }

@@ -433,7 +433,8 @@ impl ExplicitHistogram {
         if self.bounds.len() > MAX_EXPLICIT_HISTOGRAM_BOUNDS {
             return false;
         }
-        if self.bucket_counts.len() != self.bounds.len() + 1 {
+        let count_and_sum_only = self.bounds.is_empty() && self.bucket_counts.is_empty();
+        if !count_and_sum_only && self.bucket_counts.len() != self.bounds.len() + 1 {
             return false;
         }
         let mut prev: Option<f64> = None;
@@ -459,6 +460,9 @@ impl ExplicitHistogram {
         {
             return false;
         }
+        if count_and_sum_only {
+            return true;
+        }
         let sum_counts = self
             .bucket_counts
             .iter()
@@ -466,10 +470,13 @@ impl ExplicitHistogram {
         sum_counts == Some(self.count)
     }
 
-    /// Stable hash of bucket boundaries used to partition incompatible explicit-bucket schemas.
+    /// Stable hash of bucket boundaries (and presence of bucket distribution) used to partition
+    /// incompatible explicit-bucket schemas (R16#39).
     #[must_use]
     pub fn bounds_hash(&self) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        h ^= u64::from(self.bucket_counts.is_empty());
+        h = h.wrapping_mul(0x0100_0000_01b3);
         for b in (self.bounds.len() as u64).to_le_bytes() {
             h ^= u64::from(b);
             h = h.wrapping_mul(0x0100_0000_01b3);
@@ -496,6 +503,7 @@ impl ExplicitHistogram {
             return false;
         }
         if self.bounds.len() != other.bounds.len()
+            || self.bucket_counts.len() != other.bucket_counts.len()
             || !self.bounds.iter().zip(&other.bounds).all(|(a, b)| {
                 let ab = if *a == 0.0 {
                     0.0_f64.to_bits()
@@ -550,8 +558,19 @@ impl ExplicitHistogram {
 
     /// Estimate quantile `q` in `[0.0, 1.0]` via linear interpolation across explicit buckets.
     #[must_use]
+    /// Estimate quantile `q` in `[0.0, 1.0]` constrained to known `[min, max]` extrema;
+    /// returns `None` when bucket distribution is absent unless `min == max` (R16#40).
     pub fn quantile(&self, q: f64) -> Option<f64> {
         if !self.is_valid() || self.count == 0 || !q.is_finite() {
+            return None;
+        }
+        if let (Some(lo), Some(hi)) = (self.min, self.max)
+            && lo <= hi
+            && hi <= lo
+        {
+            return Some(lo);
+        }
+        if self.bucket_counts.is_empty() {
             return None;
         }
         let q = q.clamp(0.0, 1.0);
@@ -564,31 +583,33 @@ impl ExplicitHistogram {
             let prev_cum = cum;
             cum = cum.saturating_add(c);
             if (cum as f64) >= rank {
-                let frac = if c == 0 {
-                    0.5
-                } else {
-                    ((rank - prev_cum as f64) / (c as f64)).clamp(0.0, 1.0)
-                };
-                let est = if self.bounds.is_empty() {
+                let frac = ((rank - prev_cum as f64) / (c as f64)).clamp(0.0, 1.0);
+                let (mut lower, mut upper) = if self.bounds.is_empty() {
                     match (self.min, self.max) {
-                        (Some(lo), Some(hi)) => lo + frac * (hi - lo),
-                        (Some(v), None) | (None, Some(v)) => v,
-                        (None, None) => self.sum.map_or(0.0, |s| s / self.count as f64),
+                        (Some(lo), Some(hi)) => (lo, hi),
+                        _ => return None,
                     }
                 } else if i == 0 {
-                    let upper = self.bounds[0];
-                    let lower = self.min.map_or_else(|| upper.min(0.0), |lo| lo.min(upper));
-                    lower + frac * (upper - lower)
+                    let u = self.bounds[0];
+                    let l = self.min.map_or_else(|| u.min(0.0), |lo| lo.min(u));
+                    (l, u)
                 } else if i == self.bounds.len() {
-                    let lower = self.bounds[i - 1];
-                    let upper = self.max.map_or(lower, |hi| hi.max(lower));
-                    lower + frac * (upper - lower)
+                    let l = self.bounds[i - 1];
+                    let u = self.max.map_or(l, |hi| hi.max(l));
+                    (l, u)
                 } else {
-                    let lower = self.bounds[i - 1];
-                    let upper = self.bounds[i];
-                    lower + frac * (upper - lower)
+                    (self.bounds[i - 1], self.bounds[i])
                 };
-                return Some(est);
+                if let Some(lo) = self.min {
+                    lower = lower.max(lo);
+                    upper = upper.max(lo);
+                }
+                if let Some(hi) = self.max {
+                    upper = upper.min(hi);
+                    lower = lower.min(hi);
+                }
+                let est = lower + frac * (upper - lower);
+                return est.is_finite().then_some(est);
             }
         }
         self.max.or_else(|| self.bounds.last().copied())

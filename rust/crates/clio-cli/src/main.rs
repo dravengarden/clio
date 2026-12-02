@@ -856,10 +856,24 @@ fn main() -> Result<()> {
                     let emitter = s.emitter.as_deref().unwrap_or("*");
                     match (&s.value, &s.histogram) {
                         (Some(v), _) => println!("{emitter} {} {attrs} {}={v}", s.name, s.kind),
-                        (None, Some(h)) => println!(
-                            "{emitter} {} {attrs} count={} min={:.3} p50={:.3} p95={:.3} p99={:.3} max={:.3} zero_threshold={}",
-                            s.name, h.count, h.min, h.p50, h.p95, h.p99, h.max, h.zero_threshold
-                        ),
+                        (None, Some(h)) => {
+                            let fmt_opt = |v: Option<f64>| {
+                                v.map_or_else(|| "n/a".to_owned(), |x| format!("{x:.3}"))
+                            };
+                            let zt = h
+                                .zero_threshold
+                                .map_or_else(|| "n/a".to_owned(), |x| format!("{x}"));
+                            println!(
+                                "{emitter} {} {attrs} count={} min={} p50={} p95={} p99={} max={} zero_threshold={zt}",
+                                s.name,
+                                h.count,
+                                fmt_opt(h.min),
+                                fmt_opt(h.p50),
+                                fmt_opt(h.p95),
+                                fmt_opt(h.p99),
+                                fmt_opt(h.max)
+                            );
+                        }
                         (None, None) => {}
                     }
                 }

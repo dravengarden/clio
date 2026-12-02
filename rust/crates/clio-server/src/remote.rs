@@ -611,37 +611,33 @@ fn redact_diagnostic_text(raw: &str, was_truncated: bool) -> String {
 
     let mut out_lines = Vec::new();
     let mut plain_block: Vec<&str> = Vec::new();
-    let flush_plain = |block: &mut Vec<&str>, out: &mut Vec<String>| {
+    let flush_plain = |block: &mut Vec<&str>, out: &mut Vec<String>, pending_sens: &mut bool| {
         if block.is_empty() {
             return;
         }
-        // Pass contiguous plaintext lines together (preserving raw indentation and blank
-        // continuation lines) through `redact_str` BEFORE trimming so folded HTTP credential
-        // header continuations in stderr are scrubbed (R8#8).
         let scrubbed = redact_str(&block.join("\n"));
         block.clear();
-        // Carry sensitive-key continuation state across lines so `client_secret:\n  my_secret`
-        // redacts the indented/continuation value line too (R15#17).
-        let mut pending_sensitive_continuation = false;
         for sline in scrubbed.lines() {
             let indented = sline.starts_with([' ', '\t']);
             let t = sline.trim();
             if t.is_empty() {
                 continue;
             }
-            if pending_sensitive_continuation && (indented || !line_starts_new_key_value(t)) {
+            if *pending_sens && (indented || !line_starts_new_key_value(t)) {
                 out.push("[REDACTED]".into());
-                pending_sensitive_continuation = indented;
+                *pending_sens = indented;
                 continue;
             }
             let (clean_line, open_sensitive) = redact_structured_text_line(t);
             out.push(clean_line);
-            pending_sensitive_continuation = open_sensitive;
+            *pending_sens = open_sensitive;
         }
     };
     let mut in_credential_header = false;
     let mut in_malformed_structured = false;
+    let mut pending_sensitive_continuation = false;
     for line in raw.lines() {
+        let indented = line.starts_with([' ', '\t']);
         let t = line.trim();
         if t.is_empty() {
             if in_malformed_structured {
@@ -650,32 +646,59 @@ fn redact_diagnostic_text(raw: &str, was_truncated: bool) -> String {
             if !plain_block.is_empty() {
                 plain_block.push(line);
             }
-            // Whitespace-only lines preserve folded credential-header state (R8#3, R9#1).
             continue;
         }
-        if in_credential_header && line.starts_with([' ', '\t']) {
-            // Keep indented continuations (even JSON-shaped strings/objects) attached to the
-            // credential header block before JSON classification runs (R9#1).
+        if in_credential_header && indented {
             plain_block.push(line);
             continue;
         }
+        // Carry sensitive-key continuation state across line classification (including indented
+        // JSON strings/numbers and YAML block scalars, R16#15).
+        if !in_malformed_structured {
+            let prev_opens_sensitive = pending_sensitive_continuation
+                || plain_block
+                    .iter()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .is_some_and(|last| redact_structured_text_line(last.trim()).1);
+            if prev_opens_sensitive && (indented || !line_starts_new_key_value(t)) {
+                flush_plain(
+                    &mut plain_block,
+                    &mut out_lines,
+                    &mut pending_sensitive_continuation,
+                );
+                out_lines.push("[REDACTED]".into());
+                pending_sensitive_continuation = indented;
+                continue;
+            }
+        }
         if in_malformed_structured {
-            // Keep suppressing ALL lines inside a malformed multiline JSON fragment even if a
-            // line parses on its own as a standalone JSON string/number value (R12#2, R13#2).
+            // Keep suppressing ALL lines inside a malformed multiline JSON fragment.
         } else if let Ok(val) = serde_json::from_str::<serde_json::Value>(t) {
-            flush_plain(&mut plain_block, &mut out_lines);
+            flush_plain(
+                &mut plain_block,
+                &mut out_lines,
+                &mut pending_sensitive_continuation,
+            );
             in_credential_header = false;
-            out_lines.push(redact_diagnostic_json(&val).to_string());
+            if pending_sensitive_continuation && (indented || !line_starts_new_key_value(t)) {
+                out_lines.push("[REDACTED]".into());
+                pending_sensitive_continuation = indented;
+            } else {
+                pending_sensitive_continuation = false;
+                out_lines.push(redact_diagnostic_json(&val).to_string());
+            }
         } else if is_malformed_structured_diagnostic(t, was_truncated) {
-            // Malformed or truncated JSON (including escaped keys such as `pass\u0077ord` with
-            // an embedded `Authorization:` substring) must stay on the fail-closed path (R11#2, R12#2).
-            flush_plain(&mut plain_block, &mut out_lines);
+            flush_plain(
+                &mut plain_block,
+                &mut out_lines,
+                &mut pending_sensitive_continuation,
+            );
             in_credential_header = false;
+            pending_sensitive_continuation = false;
             in_malformed_structured = true;
             out_lines.push("[redacted incomplete structured diagnostic]".into());
         } else if clio_core::line_has_credential_header(line) {
-            // Plaintext or bracketed-log-prefix credential headers (`[debug] Authorization: ...`)
-            // keep their folded continuations attached (R10#2, R11#2).
             in_credential_header = true;
             plain_block.push(line);
         } else {
@@ -683,7 +706,11 @@ fn redact_diagnostic_text(raw: &str, was_truncated: bool) -> String {
             plain_block.push(line);
         }
     }
-    flush_plain(&mut plain_block, &mut out_lines);
+    flush_plain(
+        &mut plain_block,
+        &mut out_lines,
+        &mut pending_sensitive_continuation,
+    );
     let joined = out_lines.join(" | ");
     truncate_utf8(&joined, MAX_COMMAND_STDERR_BYTES)
 }
@@ -868,9 +895,16 @@ fn redact_structured_text_line(line: &str) -> (String, bool) {
                         }
                     }
                 }
+                let val_slice = line[v_start..v_end].trim();
+                let is_yaml_block_scalar =
+                    matches!(val_slice, "|" | ">" | "|-" | "|+" | ">-" | ">+")
+                        || ((val_slice.starts_with('|') || val_slice.starts_with('>'))
+                            && val_slice[1..]
+                                .bytes()
+                                .all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-')));
                 out.push_str(&line[start..v_start]);
                 out.push_str("[REDACTED]");
-                if v_start >= bytes.len() || unclosed_quote {
+                if v_start >= bytes.len() || unclosed_quote || is_yaml_block_scalar {
                     pending_multiline = true;
                 }
                 i = v_end;
@@ -965,15 +999,98 @@ fn map_otlp_response(
                 map_otlp_non_2xx_response(code, resp.headers())
             }
         }
-        Err(err) => DeliveryOutcome::Retryable {
-            reason: err.to_string(),
-            retry_after_ms: None,
-        },
+        Err(err) => {
+            let definitely_before_send = matches!(
+                err,
+                ureq::Error::HostNotFound
+                    | ureq::Error::ConnectionFailed
+                    | ureq::Error::BadUri(_)
+                    | ureq::Error::Tls(_)
+                    | ureq::Error::Timeout(ureq::Timeout::Resolve | ureq::Timeout::Connect)
+            );
+            if matches!(signal, OtlpSignalKind::Metrics) && !definitely_before_send {
+                // Ambiguous post-send transport error on replay-sensitive metric deltas (R16#43).
+                DeliveryOutcome::Indeterminate {
+                    reason: format!("ambiguous post-send OTLP metrics transport error: {err}"),
+                }
+            } else {
+                DeliveryOutcome::Retryable {
+                    reason: err.to_string(),
+                    retry_after_ms: None,
+                }
+            }
+        }
     }
 }
 
-/// Parse a `ProtoJSON` nonnegative `int64` (`0..=i64::MAX`), accepting integral numbers such as
-/// `1.0` and scientific integer strings such as `"1e0"`, and rejecting values above `i64::MAX` (R15#40).
+/// Exact decimal/scientific parser for nonnegative `int64` (`0..=i64::MAX`) without any `f64`
+/// rounding or underflow so values like `1.0000000000000001` or `1e-400` are rejected (R16#42).
+fn parse_exact_nonneg_decimal_i64(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 128 {
+        return None;
+    }
+    let (neg, unsigned) = if let Some(rest) = s.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = s.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, s)
+    };
+    let (mantissa, exp): (&str, i64) = match unsigned.find(['e', 'E']) {
+        Some(pos) => {
+            let exp_str = &unsigned[pos + 1..];
+            if exp_str.is_empty() {
+                return None;
+            }
+            let e: i64 = exp_str.parse().ok()?;
+            (&unsigned[..pos], e)
+        }
+        None => (unsigned, 0),
+    };
+    let (int_part, frac_part) = match mantissa.split_once('.') {
+        Some((a, b)) => (a, b),
+        None => (mantissa, ""),
+    };
+    if (int_part.is_empty() && frac_part.is_empty())
+        || !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let mut digits = Vec::with_capacity(int_part.len() + frac_part.len());
+    digits.extend_from_slice(int_part.as_bytes());
+    digits.extend_from_slice(frac_part.as_bytes());
+    let first_nz = digits.iter().position(|&b| b != b'0');
+    let Some(first_nz) = first_nz else {
+        return Some(0);
+    };
+    if neg {
+        return None;
+    }
+    let last_nz = digits.iter().rposition(|&b| b != b'0')?;
+    let sig = &digits[first_nz..=last_nz];
+    let trailing_zeros = i64::try_from(digits.len() - 1 - last_nz).ok()?;
+    let frac_len = i64::try_from(frac_part.len()).ok()?;
+    let scale = exp.checked_sub(frac_len)?.checked_add(trailing_zeros)?;
+    if scale < 0 {
+        return None;
+    }
+    let total_digits = i64::try_from(sig.len()).ok()?.checked_add(scale)?;
+    if total_digits > 19 {
+        return None;
+    }
+    let mut acc: u64 = 0;
+    for &b in sig {
+        acc = acc.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+    }
+    for _ in 0..scale {
+        acc = acc.checked_mul(10)?;
+    }
+    i64::try_from(acc).ok().map(|_| acc)
+}
+
+/// Parse a `ProtoJSON` nonnegative `int64` (`0..=i64::MAX`) without float rounding/underflow (R15#40, R16#42).
 fn parse_protojson_nonneg_i64(val: &serde_json::Value) -> Option<u64> {
     if let Some(i) = val.as_i64() {
         return u64::try_from(i).ok();
@@ -981,30 +1098,10 @@ fn parse_protojson_nonneg_i64(val: &serde_json::Value) -> Option<u64> {
     if let Some(u) = val.as_u64() {
         return i64::try_from(u).ok().map(|_| u);
     }
-    if let Some(f) = val.as_f64() {
-        if f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f < 9_223_372_036_854_775_808.0 {
-            return Some(f as u64);
-        }
-        return None;
+    if let serde_json::Value::Number(n) = val {
+        return parse_exact_nonneg_decimal_i64(&n.to_string());
     }
-    let s = val.as_str()?.trim();
-    if s.is_empty() {
-        return None;
-    }
-    if let Ok(i) = s.parse::<i64>() {
-        return u64::try_from(i).ok();
-    }
-    if !s
-        .bytes()
-        .all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.' | b'e' | b'E'))
-    {
-        return None;
-    }
-    let f: f64 = s.parse().ok()?;
-    if f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f <= (1_u64 << 53) as f64 {
-        return Some(f as u64);
-    }
-    None
+    parse_exact_nonneg_decimal_i64(val.as_str()?)
 }
 
 fn parse_otlp_partial_success(
@@ -1019,8 +1116,14 @@ fn parse_otlp_partial_success(
         return Ok(None);
     }
     if is_json {
-        let v: serde_json::Value =
-            serde_json::from_slice(body).map_err(|e| format!("invalid JSON: {e}"))?;
+        let body_str = std::str::from_utf8(body).map_err(|e| format!("invalid UTF-8 JSON: {e}"))?;
+        // Reject duplicate JSON keys so a trailing zero cannot hide an earlier rejection (R16#42).
+        let v = clio_otlp::parse_json_bounded(
+            body_str,
+            MAX_OTLP_RESPONSE_BYTES,
+            clio_otlp::MAX_JSON_DEPTH,
+        )
+        .map_err(|e| format!("invalid JSON: {e}"))?;
         let Some(root) = v.as_object() else {
             return Err("OTLP JSON response root is not an object".into());
         };
@@ -3343,6 +3446,7 @@ mod tests {
                 ("user.email".into(), serde_json::json!("alice@example.com")),
             ]),
             start_time_unix_nano: 0,
+            has_explicit_time: true,
             time_unix_nano: 1,
             data: clio_otlp::OtlpMetricData::Gauge(clio_core::Number::int(1)),
         };
@@ -3613,6 +3717,7 @@ mod tests {
             unit: Arc::from("ms Bearer eyJhbGciOiJIUzI1NiJ9.unit_secret"),
             attributes: std::collections::BTreeMap::new(),
             start_time_unix_nano: 0,
+            has_explicit_time: true,
             time_unix_nano: 1_796_000_000_000_000_000,
             data: clio_otlp::OtlpMetricData::Gauge(clio_core::Number::int(1)),
         };
@@ -3751,5 +3856,31 @@ mod tests {
             parse_otlp_partial_success(over_i64, true, OtlpSignalKind::Logs).is_err(),
             "value > i64::MAX must be rejected"
         );
+    }
+    #[test]
+    fn round16_yaml_block_scalar_redaction_and_exact_partial_success_validation() {
+        // R16#15: YAML block scalar secret continuation must be redacted.
+        let yaml_body = "authorization: |\n  Bearer topsecret_yaml_tok_99\nstatus: ok\n";
+        let scrubbed = redact_diagnostic_text(yaml_body, false);
+        assert!(
+            !scrubbed.contains("topsecret_yaml_tok_99"),
+            "YAML block scalar continuation leaked: {scrubbed}"
+        );
+
+        // R16#42: duplicate partialSuccess keys and fractional scientific underflow rejected.
+        let dup_ack = br#"{"partialSuccess":{"rejectedLogRecords":1,"rejectedLogRecords":0}}"#;
+        assert!(
+            parse_otlp_partial_success(dup_ack, true, OtlpSignalKind::Logs).is_err(),
+            "duplicate partialSuccess key must fail validation"
+        );
+        let frac_ack = br#"{"partialSuccess":{"rejectedLogRecords":1e-5}}"#;
+        assert!(
+            parse_otlp_partial_success(frac_ack, true, OtlpSignalKind::Logs).is_err(),
+            "fractional scientific rejected count must fail validation"
+        );
+        let exact_sci_ack = br#"{"partialSuccess":{"rejectedLogRecords":1e3}}"#;
+        let parsed = parse_otlp_partial_success(exact_sci_ack, true, OtlpSignalKind::Logs)
+            .expect("exact integer scientific count ok");
+        assert_eq!(parsed.as_ref().map(|p| p.0), Some(1000));
     }
 }

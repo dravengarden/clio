@@ -87,70 +87,135 @@ pub fn validate_dir_read_only(path: &Path) -> io::Result<bool> {
 pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         // Check existing target without following symlinks first.
-        match fs::symlink_metadata(path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
+        // Walk component-by-component from a pinned root (`/` or `.`) using `openat` + `mkdirat`
+        // with `O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC`, syncing the parent fd on creation (including
+        // the first component of a relative path like `"state"` via `.`) and tightening permissions
+        // directly on the resulting descriptor so intermediate symlinks/renames cannot redirect
+        // directory creation or chmod outside the target tree (R15#7, R16#11, R16#22).
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+        use std::path::Component;
+
+        let euid = unsafe { libc::geteuid() };
+        let open_dir_root = |root: &str| -> io::Result<fs::File> {
+            let c = CString::new(root)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
+            let fd = unsafe {
+                libc::open(
+                    c.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(unsafe { fs::File::from_raw_fd(fd) })
+            }
+        };
+
+        let mut cur_fd = if path.is_absolute() {
+            open_dir_root("/")?
+        } else {
+            open_dir_root(".")?
+        };
+        let mut parent_for_final_sync: Option<fs::File> = None;
+        let mut created_any = false;
+        let mut saw_component = false;
+
+        for comp in path.components() {
+            match comp {
+                Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+                Component::ParentDir => {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
-                        format!("refusing to use symlinked directory `{}`", path.display()),
+                        format!(
+                            "refusing `..` traversal in private directory `{}`",
+                            path.display()
+                        ),
                     ));
                 }
-                if !meta.is_dir() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("path `{}` exists and is not a directory", path.display()),
-                    ));
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                // Create missing components one by one under verified parents and sync each parent
-                // directory so newly created stream/emitter directories cannot vanish on power loss
-                // after their contents are synced (R15#7).
-                let mut missing = Vec::new();
-                let mut cur = path;
-                while fs::symlink_metadata(cur).is_err() {
-                    missing.push(cur.to_path_buf());
-                    let Some(parent) = cur.parent() else {
-                        break;
+                Component::Normal(name) => {
+                    saw_component = true;
+                    let name_c = CString::new(name.as_bytes()).map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in path component")
+                    })?;
+                    let mut next_raw = unsafe {
+                        libc::openat(
+                            cur_fd.as_raw_fd(),
+                            name_c.as_ptr(),
+                            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                        )
                     };
-                    if parent.as_os_str().is_empty() {
-                        break;
-                    }
-                    cur = parent;
-                }
-                for dir_part in missing.into_iter().rev() {
-                    let mut builder = fs::DirBuilder::new();
-                    builder.mode(0o700);
-                    match builder.create(&dir_part) {
-                        Ok(()) => {
-                            if let Some(parent) = dir_part.parent()
-                                && !parent.as_os_str().is_empty()
-                            {
-                                sync_dir(parent)?;
+                    if next_raw < 0 {
+                        let open_err = io::Error::last_os_error();
+                        match open_err.raw_os_error() {
+                            Some(libc::ENOENT) => {
+                                let mk_rc = unsafe {
+                                    libc::mkdirat(cur_fd.as_raw_fd(), name_c.as_ptr(), 0o700)
+                                };
+                                if mk_rc != 0 {
+                                    let mk_err = io::Error::last_os_error();
+                                    if mk_err.raw_os_error() != Some(libc::EEXIST) {
+                                        return Err(mk_err);
+                                    }
+                                }
+                                // Sync parent fd on BOTH fresh creation and AlreadyExists retry (R16#11).
+                                cur_fd.sync_all()?;
+                                created_any = true;
+                                next_raw = unsafe {
+                                    libc::openat(
+                                        cur_fd.as_raw_fd(),
+                                        name_c.as_ptr(),
+                                        libc::O_RDONLY
+                                            | libc::O_DIRECTORY
+                                            | libc::O_NOFOLLOW
+                                            | libc::O_CLOEXEC,
+                                    )
+                                };
+                                if next_raw < 0 {
+                                    return Err(io::Error::last_os_error());
+                                }
                             }
+                            Some(libc::ELOOP) => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::PermissionDenied,
+                                    format!(
+                                        "refusing symlinked path component `{}` in `{}`",
+                                        Path::new(name).display(),
+                                        path.display()
+                                    ),
+                                ));
+                            }
+                            Some(libc::ENOTDIR) => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidInput,
+                                    format!(
+                                        "path component `{}` in `{}` exists and is not a directory",
+                                        Path::new(name).display(),
+                                        path.display()
+                                    ),
+                                ));
+                            }
+                            _ => return Err(open_err),
                         }
-                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                        Err(e) => return Err(e),
                     }
+                    let next_fd = unsafe { fs::File::from_raw_fd(next_raw) };
+                    parent_for_final_sync = Some(cur_fd);
+                    cur_fd = next_fd;
                 }
             }
-            Err(err) => return Err(err),
         }
-        // Descriptor-based verification & permission tightening (no path TOCTOU).
-        let dir_fd = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(path)?;
-        let meta = dir_fd.metadata()?;
+        // Descriptor-based verification & permission tightening strictly on the walked `cur_fd` (R16#22).
+        let meta = cur_fd.metadata()?;
         if !meta.is_dir() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("path `{}` is not a directory", path.display()),
             ));
         }
-        let euid = unsafe { libc::geteuid() };
         if meta.uid() != euid {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -162,7 +227,14 @@ pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
             ));
         }
         if (meta.mode() & 0o777) != 0o700 {
-            dir_fd.set_permissions(fs::Permissions::from_mode(0o700))?;
+            cur_fd.set_permissions(fs::Permissions::from_mode(0o700))?;
+        }
+        if saw_component
+            && !created_any
+            && let Some(parent_fd) = parent_for_final_sync.as_ref()
+        {
+            // Complete parent barrier on first initialization / AlreadyExists retry (R16#11).
+            let _ = parent_fd.sync_all();
         }
         Ok(())
     }

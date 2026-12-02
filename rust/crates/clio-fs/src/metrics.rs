@@ -209,9 +209,14 @@ fn list_intervals(dir: &Path) -> Vec<u64> {
     ks
 }
 
+/// Maximum `job.json` size read by offline metric readers (R16#30).
+const MAX_JOB_FILE_BYTES: usize = 64 * 1024;
+/// Maximum interval file size read by offline metric readers (R16#30).
+const MAX_INTERVAL_FILE_BYTES: usize = 16 * 1024 * 1024;
+
 fn read_interval_checked(dir: &Path, k: u64) -> Result<Option<IntervalFile>, String> {
     let path = interval_path(dir, k);
-    let bytes = match fs_security::read_regular_file(&path) {
+    let bytes = match fs_security::read_regular_file_bounded(&path, MAX_INTERVAL_FILE_BYTES) {
         Ok(b) => b,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(format!("read `{}`: {err}", path.display())),
@@ -610,16 +615,24 @@ pub struct SeriesSummary {
 #[derive(Debug, Clone, Serialize)]
 pub struct HistogramSummary {
     pub count: u64,
-    pub sum: f64,
-    pub min: f64,
-    pub max: f64,
-    pub p50: f64,
-    pub p95: f64,
-    pub p99: f64,
-    pub relative_error: f64,
-    /// Values with magnitude up to this were counted as zero.
-    pub zero_threshold: f64,
-    /// Histograms with a different zero threshold that could not be merged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sum: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p50: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p95: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p99: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relative_error: Option<f64>,
+    /// Values with magnitude up to this were counted as zero (exponential histograms only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zero_threshold: Option<f64>,
+    /// Histograms with incompatible schema that could not be merged.
     pub unmerged: u64,
 }
 
@@ -851,8 +864,7 @@ pub const METRICS_LOSS_FILE: &str = "metrics_loss.json";
 const MAX_LOSS_BUCKETS: usize = 1024;
 const MAX_LOSS_RANGES: usize = 64;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct MetricLossLedger {
     /// Merged inclusive `[from_ms, to_ms]` ranges affected by unattributed/overflowed loss.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -860,6 +872,83 @@ pub struct MetricLossLedger {
     /// Bounded exact per-emitter interval indices `k` affected by dropped updates.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub buckets: BTreeMap<String, Vec<u64>>,
+}
+
+/// Deserializer helper for `MetricLossLedger.buckets` that rejects duplicate emitter keys (R16#33).
+struct UniqueBuckets(BTreeMap<String, Vec<u64>>);
+
+impl<'de> Deserialize<'de> for UniqueBuckets {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct MapVisitor;
+        impl<'de> serde::de::Visitor<'de> for MapVisitor {
+            type Value = UniqueBuckets;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a map of emitter names to sorted interval lists with unique keys")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut out = BTreeMap::new();
+                while let Some((k, v)) = map.next_entry::<String, Vec<u64>>()? {
+                    if out.contains_key(&k) {
+                        return Err(serde::de::Error::custom(format!(
+                            "duplicate emitter key `{k}` in metrics loss ledger buckets"
+                        )));
+                    }
+                    out.insert(k, v);
+                }
+                Ok(UniqueBuckets(out))
+            }
+        }
+        deserializer.deserialize_map(MapVisitor)
+    }
+}
+
+impl<'de> Deserialize<'de> for MetricLossLedger {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct LedgerVisitor;
+        impl<'de> serde::de::Visitor<'de> for LedgerVisitor {
+            type Value = MetricLossLedger;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a metrics loss ledger JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut global_ranges: Option<Vec<(u64, u64)>> = None;
+                let mut buckets: Option<BTreeMap<String, Vec<u64>>> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "global_ranges" => {
+                            if global_ranges.is_some() {
+                                return Err(serde::de::Error::duplicate_field("global_ranges"));
+                            }
+                            global_ranges = Some(map.next_value()?);
+                        }
+                        "buckets" => {
+                            if buckets.is_some() {
+                                return Err(serde::de::Error::duplicate_field("buckets"));
+                            }
+                            buckets = Some(map.next_value::<UniqueBuckets>()?.0);
+                        }
+                        other => {
+                            return Err(serde::de::Error::unknown_field(
+                                other,
+                                &["global_ranges", "buckets"],
+                            ));
+                        }
+                    }
+                }
+                Ok(MetricLossLedger {
+                    global_ranges: global_ranges.unwrap_or_default(),
+                    buckets: buckets.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_map(LedgerVisitor)
+    }
 }
 
 impl MetricLossLedger {
@@ -1002,14 +1091,9 @@ pub fn read_metric_loss_ledger(metrics_root: &Path) -> Result<Option<MetricLossL
             "metrics loss ledger exceeds size limit",
         )));
     }
-    let val: serde_json::Value = serde_json::from_slice(&bytes)?;
-    if !val.is_object() {
-        return Err(FsError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "metrics loss ledger top-level must be a JSON object",
-        )));
-    }
-    let ledger: MetricLossLedger = serde_json::from_value(val)?;
+    // Deserialize directly from raw bytes so duplicate top-level or bucket keys are rejected
+    // rather than silently overwritten by `serde_json::Value` (R16#33).
+    let ledger: MetricLossLedger = serde_json::from_slice(&bytes)?;
     if !ledger.is_valid() {
         return Err(FsError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -1165,7 +1249,7 @@ pub fn read_metrics(dir: &Path, q: &MetricsQuery) -> Result<MetricsReport, FsErr
     let mut acc: BTreeMap<SeriesKey, SeriesSlot> = BTreeMap::new();
     for emitter in emitters {
         let edir = root.join(&emitter);
-        let job = fs_security::read_regular_file(&edir.join(JOB_FILE))
+        let job = fs_security::read_regular_file_bounded(&edir.join(JOB_FILE), MAX_JOB_FILE_BYTES)
             .map_err(FsError::from)
             .and_then(|b| serde_json::from_slice::<JobRecord>(&b).map_err(FsError::from));
         let job = match job {
@@ -1369,14 +1453,14 @@ pub fn read_metrics(dir: &Path, q: &MetricsQuery) -> Result<MetricsReport, FsErr
                         None,
                         (h.count > 0).then(|| HistogramSummary {
                             count: h.count,
-                            sum: h.sum,
-                            min: h.min,
-                            max: h.max,
-                            p50: h.quantile(0.5).unwrap_or(0.0),
-                            p95: h.quantile(0.95).unwrap_or(0.0),
-                            p99: h.quantile(0.99).unwrap_or(0.0),
-                            relative_error: h.relative_error(),
-                            zero_threshold: h.zero_threshold,
+                            sum: Some(h.sum),
+                            min: Some(h.min),
+                            max: Some(h.max),
+                            p50: h.quantile(0.5),
+                            p95: h.quantile(0.95),
+                            p99: h.quantile(0.99),
+                            relative_error: Some(h.relative_error()),
+                            zero_threshold: Some(h.zero_threshold),
                             unmerged,
                         }),
                     )
@@ -1390,14 +1474,14 @@ pub fn read_metrics(dir: &Path, q: &MetricsQuery) -> Result<MetricsReport, FsErr
                     let summary = opt_h.and_then(|h| {
                         (h.count > 0).then(|| HistogramSummary {
                             count: h.count,
-                            sum: h.sum.unwrap_or(0.0),
-                            min: h.min.unwrap_or(0.0),
-                            max: h.max.unwrap_or(0.0),
-                            p50: h.quantile(0.5).unwrap_or(0.0),
-                            p95: h.quantile(0.95).unwrap_or(0.0),
-                            p99: h.quantile(0.99).unwrap_or(0.0),
-                            relative_error: 0.0,
-                            zero_threshold: 0.0,
+                            sum: h.sum,
+                            min: h.min,
+                            max: h.max,
+                            p50: h.quantile(0.5),
+                            p95: h.quantile(0.95),
+                            p99: h.quantile(0.99),
+                            relative_error: None,
+                            zero_threshold: None,
                             unmerged,
                         })
                     });

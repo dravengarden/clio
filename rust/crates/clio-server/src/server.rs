@@ -728,8 +728,12 @@ async fn bind_unix_socket_safely(
                 dev: st.st_dev as u64,
                 ino: st.st_ino as u64,
             };
-            match tokio::time::timeout(UNIX_PROBE_TIMEOUT, tokio::net::UnixStream::connect(sock))
-                .await
+            let anchored_sock = anchored_unix_socket_path(parent_fd.as_raw_fd(), sock_name, sock);
+            match tokio::time::timeout(
+                UNIX_PROBE_TIMEOUT,
+                tokio::net::UnixStream::connect(&anchored_sock),
+            )
+            .await
             {
                 Ok(Ok(_)) => {
                     return Err(format!(
@@ -778,27 +782,39 @@ async fn bind_unix_socket_safely(
         }
     }
 
-    let listener = tokio::net::UnixListener::bind(sock)
+    let anchored_bind = anchored_unix_socket_path(parent_fd.as_raw_fd(), sock_name, sock);
+    let listener = tokio::net::UnixListener::bind(&anchored_bind)
         .map_err(|e| format!("bind unix socket `{}`: {e}", sock.display()))?;
 
-    let pre = fstatat_nofollow(parent_fd.as_raw_fd(), &sock_c).map_err(|e| {
-        let _ = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), sock_c.as_ptr(), 0) };
-        format!("stat bound unix socket `{}`: {e}", sock.display())
-    })?;
+    let pre = fstatat_nofollow(parent_fd.as_raw_fd(), &sock_c)
+        .map_err(|e| format!("stat bound unix socket `{}`: {e}", sock.display()))?;
     if (pre.st_mode & libc::S_IFMT) != libc::S_IFSOCK || pre.st_uid != euid {
         return Err(format!(
             "bound unix socket `{}` failed ownership/type verification before chmod",
             sock.display()
         ));
     }
+    #[allow(clippy::unnecessary_cast)]
     let ident = UnixSocketIdentity {
         dev: pre.st_dev as u64,
         ino: pre.st_ino as u64,
     };
 
+    let unlink_pinned_if_owned = |expected: UnixSocketIdentity| {
+        #[allow(clippy::unnecessary_cast)]
+        if let Ok(st) = fstatat_nofollow(parent_fd.as_raw_fd(), &sock_c)
+            && (st.st_mode & libc::S_IFMT) == libc::S_IFSOCK
+            && st.st_uid == euid
+            && (st.st_dev as u64) == expected.dev
+            && (st.st_ino as u64) == expected.ino
+        {
+            let _ = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), sock_c.as_ptr(), 0) };
+        }
+    };
+
     if unsafe { libc::fchmodat(parent_fd.as_raw_fd(), sock_c.as_ptr(), 0o660, 0) } != 0 {
         let err = std::io::Error::last_os_error();
-        remove_unix_socket_if_owned(sock, ident);
+        unlink_pinned_if_owned(ident);
         return Err(format!(
             "set permissions 0660 on unix socket `{}`: {err}",
             sock.display()
@@ -806,9 +822,10 @@ async fn bind_unix_socket_safely(
     }
 
     let post = fstatat_nofollow(parent_fd.as_raw_fd(), &sock_c).map_err(|e| {
-        remove_unix_socket_if_owned(sock, ident);
+        unlink_pinned_if_owned(ident);
         format!("re-stat bound unix socket `{}`: {e}", sock.display())
     })?;
+    #[allow(clippy::unnecessary_cast)]
     if (post.st_mode & libc::S_IFMT) != libc::S_IFSOCK
         || post.st_uid != euid
         || (post.st_dev as u64) != ident.dev
@@ -821,6 +838,26 @@ async fn bind_unix_socket_safely(
     }
     drop(lock_file);
     Ok((listener, sock.to_path_buf(), ident))
+}
+
+#[cfg(unix)]
+fn anchored_unix_socket_path(
+    parent_fd: std::os::unix::io::RawFd,
+    sock_name: &std::ffi::OsStr,
+    fallback_sock: &Path,
+) -> PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        let proc_dir = PathBuf::from(format!("/proc/self/fd/{parent_fd}"));
+        if proc_dir.exists() {
+            let anchored = proc_dir.join(sock_name);
+            if anchored.as_os_str().len() < 104 {
+                return anchored;
+            }
+        }
+    }
+    let _ = (parent_fd, sock_name);
+    fallback_sock.to_path_buf()
 }
 
 #[cfg(unix)]
@@ -1566,6 +1603,7 @@ mod tests {
                     unit: Arc::from("1"),
                     attributes: std::collections::BTreeMap::new(),
                     start_time_unix_nano: ts_base - 1_000_000_000,
+has_explicit_time: true,
                     time_unix_nano: ts_base,
                     data: OtlpMetricData::Sum {
                         value: Number::int(42),
@@ -1581,6 +1619,7 @@ mod tests {
                     unit: Arc::from("1"),
                     attributes: std::collections::BTreeMap::new(),
                     start_time_unix_nano: ts_base,
+has_explicit_time: true,
                     time_unix_nano: ts_base + 5_000_000_000,
                     data: OtlpMetricData::Gauge(Number::int(7)),
                 },
@@ -1592,6 +1631,7 @@ mod tests {
                     unit: Arc::from("1"),
                     attributes: std::collections::BTreeMap::new(),
                     start_time_unix_nano: ts_base,
+has_explicit_time: true,
                     time_unix_nano: ts_base + 1_000_000_000,
                     data: OtlpMetricData::Gauge(Number::int(99)),
                 },

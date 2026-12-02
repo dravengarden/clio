@@ -742,30 +742,58 @@ impl AsyncLogWriter {
 
     /// Force-rotate the active file and either compress it (accounting via `disk_budget`) or
     /// directly evict the oldest sealed raw generation, returning `(compressed, (added, freed))` (R14#3).
-    pub fn force_rotate_and_reclaim_with_delta(&self) -> (bool, (u64, u64)) {
+    pub fn force_rotate_and_reclaim_with_delta(&self) -> Result<(bool, (u64, u64)), FsError> {
         if self.handle.stats.closed.load(Ordering::Acquire) {
-            return (false, (0, 0));
+            return Ok((false, (0, 0)));
         }
         let (tx, rx) = mpsc::sync_channel(1);
         if self.handle.tx.send(Msg::ForceRotate(tx)).is_err() {
-            return (false, (0, 0));
+            return Ok((false, (0, 0)));
         }
         self.wake_writer();
         let Ok(Some((n, zstd_level, sealed_gens))) = rx.recv() else {
-            return (false, (0, 0));
+            return Ok((false, (0, 0)));
         };
         let _guard = self
             .retain_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if compress_with_delta_budgeted(&self.dir, n, zstd_level, self.disk_budget.as_deref())
-            .is_ok_and(|did| did)
-        {
-            return (true, (0, 0));
+        let compress_res =
+            compress_with_delta_budgeted(&self.dir, n, zstd_level, self.disk_budget.as_deref());
+        if matches!(compress_res, Ok(true)) {
+            return Ok((true, (0, 0)));
         }
-        let delta = crate::store::evict_oldest_sealed_raw_in_with_delta(&self.dir, &sealed_gens)
-            .unwrap_or((0, 0));
-        (false, delta)
+        let evict_res =
+            crate::store::evict_oldest_sealed_raw_in_with_delta(&self.dir, &sealed_gens);
+        match (evict_res, compress_res) {
+            (Ok(delta), _) if delta.1 > 0 => Ok((false, delta)),
+            (Err(err), _) | (Ok(_), Err(err)) => Err(err),
+            (Ok(delta), Ok(_)) => Ok((false, delta)),
+        }
+    }
+
+    /// Inspect the oldest writer-pinned sealed raw generation `(eff_ts_ms, filename)` without
+    /// modifying disk state so global eviction ranks open and unopened raw files together (R16#27).
+    pub fn oldest_evictable_sealed_raw(&self) -> Option<(u64, String)> {
+        if self.handle.stats.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        if self.handle.tx.send(Msg::SealedRawGens(tx)).is_err() {
+            return None;
+        }
+        self.wake_writer();
+        let Ok(sealed_gens) = rx.recv() else {
+            return None;
+        };
+        if sealed_gens.is_empty() {
+            return None;
+        }
+        let _guard = self
+            .retain_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::store::oldest_evictable_sealed_raw_in(&self.dir, &sealed_gens)
     }
 
     /// Directly evict the oldest writer-pinned sealed raw file in this open stream without

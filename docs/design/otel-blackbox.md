@@ -111,7 +111,7 @@ explicitly configured.
 | Endpoint | Default | Local Storage | Behavior |
 | --- | --- | --- | --- |
 | `POST /v1/logs` | **enabled** | `<data_dir>/logs/<service>/` | Decodes OTLP `ExportLogsServiceRequest` into `clio-fs` `record` lines with per-file resource/scope definitions. Preserves `trace_id`, `span_id`, `event_name`, severity, body, and typed attributes. |
-| `POST /v1/metrics` | **enabled** | `<data_dir>/metrics/` | Decodes OTLP `ExportMetricsServiceRequest` (Sum, Gauge, Histogram, ExponentialHistogram) into bounded interval files readable by `clio metrics`. Complements log-derived metrics from `clio agg --emit-metrics`. |
+| `POST /v1/metrics` | **enabled** | `<data_dir>/metrics/` | Decodes OTLP `ExportMetricsServiceRequest` (Gauge plus delta-temporality Sum, explicit Histogram, and ExponentialHistogram) into bounded interval files readable by `clio metrics`. Cumulative Sums/Histograms are rejected with `partialSuccess`; configure OTel SDKs with `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta`. Complements log-derived metrics from `clio agg --emit-metrics`. |
 | `POST /v1/traces` | **`off`** | `<data_dir>/traces/<service>/` | Configurable trace retention level (below). |
 
 ### Configurable Trace Modes (`signals.traces.mode`)
@@ -227,8 +227,8 @@ max_bytes_per_stream = "128 MiB"
 [[remote.otlp]]
 name = "central-metrics"
 endpoint = "https://metrics.example.com/v1/metrics"
-signal = "metrics"         # logs | metrics | traces
-encoding = "protobuf"      # protobuf | json
+signal = "metrics"         # logs | metrics (traces remain local for `clio trace`)
+encoding = "protobuf"      # protobuf (JSON forwarding not yet supported; rejected at preflight)
 compression = "gzip"
 bearer_token_file = "/run/secrets/clio-metrics-token"
 allow_metrics = ["http.server.request.duration", "process.runtime.memory"]

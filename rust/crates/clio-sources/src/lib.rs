@@ -285,17 +285,23 @@ impl JournaldSource {
             cmd.args(["-u", unit]);
         }
         if let Some(from) = spec.from_ms {
-            cmd.args(["--since", &format!("@{}", from / 1000)]);
+            let secs = from / 1000;
+            let usecs = (from % 1000) * 1000;
+            cmd.args(["--since", &format!("@{secs}.{usecs:06}")]);
         }
         if let Some(to) = spec.to_ms {
-            cmd.args(["--until", &format!("@{}", (to / 1000).saturating_add(1))]);
+            let secs = to / 1000;
+            let usecs = (to % 1000) * 1000;
+            cmd.args(["--until", &format!("@{secs}.{usecs:06}")]);
         }
         let limit = if spec.limit == 0 { 200 } else { spec.limit };
         let has_client_filter = spec.filter.is_some()
             || spec.min_level.is_some()
             || spec.code.is_some()
             || spec.contains.is_some()
-            || !spec.field_equals.is_empty();
+            || !spec.field_equals.is_empty()
+            || spec.from_ms.is_some()
+            || spec.to_ms.is_some();
         let scan_cap = if has_client_filter {
             limit.saturating_mul(20).max(10_000)
         } else {
@@ -432,6 +438,7 @@ impl JournaldSource {
                     let line = String::from_utf8_lossy(&line_buf);
                     let line = line.trim_end_matches(['\r', '\n']);
                     let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                        input_lost = true;
                         continue;
                     };
                     let prio = v
@@ -499,13 +506,31 @@ impl JournaldSource {
             return Err(SourceError::Io(e));
         }
 
+        let reap_bounded = |child: &mut std::process::Child, max_wait: std::time::Duration| {
+            let until = std::time::Instant::now() + max_wait;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(st)) => return Some(st),
+                    Ok(None) => {
+                        if std::time::Instant::now() >= until {
+                            return None;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => return None,
+                }
+            }
+        };
+
         let wait_for = deadline.saturating_duration_since(std::time::Instant::now());
+        let mut timed_out = false;
         let reader_res = if let Ok(res) = out_rx.recv_timeout(wait_for) {
             Some(res)
         } else {
+            timed_out = true;
             stop_flag.store(true, std::sync::atomic::Ordering::Release);
             let _ = child.kill();
-            let _ = child.wait();
+            let _ = reap_bounded(&mut child, std::time::Duration::from_millis(200));
             out_rx
                 .recv_timeout(std::time::Duration::from_millis(200))
                 .ok()
@@ -516,7 +541,7 @@ impl JournaldSource {
             Some(Err(e)) => {
                 stop_flag.store(true, std::sync::atomic::Ordering::Release);
                 let _ = child.kill();
-                let _ = child.wait();
+                let _ = reap_bounded(&mut child, std::time::Duration::from_millis(200));
                 return Err(SourceError::Io(e));
             }
             None => {
@@ -525,34 +550,33 @@ impl JournaldSource {
                 ));
             }
         };
+        if timed_out {
+            input_lost = true;
+        }
 
         if stopped_early || input_lost {
             let _ = child.kill();
         }
-        // Bounded reap of child process so a stuck child can never block past the deadline (R15#34).
-        let exit_status = loop {
-            match child.try_wait() {
-                Ok(Some(st)) => break Some(st),
-                Ok(None) => {
-                    if std::time::Instant::now() >= deadline {
-                        input_lost = true;
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break None;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(SourceError::Io(e));
-                }
+        // Bounded reap of child process so a stuck child can never block past the deadline (R15#34, R16#44).
+        let exit_status = if timed_out {
+            None
+        } else {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            if let Some(st) = reap_bounded(&mut child, rem) {
+                Some(st)
+            } else {
+                timed_out = true;
+                input_lost = true;
+                let _ = child.kill();
+                let _ = reap_bounded(&mut child, std::time::Duration::from_millis(200));
+                None
             }
         };
         let stderr_text = err_rx
             .recv_timeout(std::time::Duration::from_millis(200))
             .unwrap_or_default();
-        if !stopped_early
+        if !timed_out
+            && !stopped_early
             && !input_lost
             && let Some(status) = exit_status
             && !status.success()
@@ -566,8 +590,10 @@ impl JournaldSource {
             || spec.code.is_some()
             || !spec.field_equals.is_empty()
             || spec.filter.is_some()
-            || spec.contains.is_some();
-        let incomplete = input_lost || (truncated && local_only);
+            || spec.contains.is_some()
+            || spec.from_ms.is_some()
+            || spec.to_ms.is_some();
+        let incomplete = input_lost || timed_out || (truncated && local_only);
         Ok((rows, truncated || input_lost, incomplete))
     }
 }

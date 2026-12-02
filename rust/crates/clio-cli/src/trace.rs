@@ -71,13 +71,60 @@ pub fn run_trace(
 
     for (sub, is_trace_dir) in [("traces", true), ("logs", false)] {
         let base = data_dir.join(sub);
+        match std::fs::symlink_metadata(&base) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                partial = true;
+                failed_sources += 1;
+                sources_tried.push(base.display().to_string());
+                reasons.push(format!("{}: {err}", base.display()));
+                continue;
+            }
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                partial = true;
+                failed_sources += 1;
+                sources_tried.push(base.display().to_string());
+                reasons.push(format!("{}: not a regular directory", base.display()));
+                continue;
+            }
+            Ok(_) => {}
+        }
         match std::fs::read_dir(&base) {
             Ok(entries) => {
-                let mut subdirs: Vec<PathBuf> = entries
-                    .flatten()
-                    .map(|e| e.path())
-                    .filter(|p| p.is_dir())
-                    .collect();
+                let mut subdirs: Vec<PathBuf> = Vec::new();
+                for entry_res in entries {
+                    match entry_res {
+                        Ok(entry) => {
+                            let p = entry.path();
+                            match entry.file_type() {
+                                Ok(ft) if ft.is_symlink() => {
+                                    partial = true;
+                                    failed_sources += 1;
+                                    sources_tried.push(p.display().to_string());
+                                    reasons.push(format!(
+                                        "{}: symlink directory refused",
+                                        p.display()
+                                    ));
+                                }
+                                Ok(ft) if ft.is_dir() => subdirs.push(p),
+                                Ok(_) => {}
+                                Err(err) => {
+                                    partial = true;
+                                    failed_sources += 1;
+                                    sources_tried.push(p.display().to_string());
+                                    reasons.push(format!("{}: {err}", p.display()));
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            partial = true;
+                            failed_sources += 1;
+                            sources_tried.push(base.display().to_string());
+                            reasons
+                                .push(format!("{}: read_dir entry error: {err}", base.display()));
+                        }
+                    }
+                }
                 subdirs.sort();
                 for p in subdirs {
                     dirs.push((p, is_trace_dir));
@@ -94,14 +141,31 @@ pub fn run_trace(
     }
 
     for d in extra_dirs {
-        if d.is_dir() {
-            dirs.push((d.clone(), false));
-        } else {
-            partial = true;
-            failed_sources += 1;
-            let label = d.display().to_string();
-            sources_tried.push(label.clone());
-            reasons.push(format!("{label}: directory not found or not a directory"));
+        match std::fs::symlink_metadata(d) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {
+                dirs.push((d.clone(), false));
+            }
+            Ok(meta) if meta.file_type().is_symlink() => {
+                partial = true;
+                failed_sources += 1;
+                let label = d.display().to_string();
+                sources_tried.push(label.clone());
+                reasons.push(format!("{label}: symlink directory refused"));
+            }
+            Ok(_) => {
+                partial = true;
+                failed_sources += 1;
+                let label = d.display().to_string();
+                sources_tried.push(label.clone());
+                reasons.push(format!("{label}: directory not found or not a directory"));
+            }
+            Err(err) => {
+                partial = true;
+                failed_sources += 1;
+                let label = d.display().to_string();
+                sources_tried.push(label.clone());
+                reasons.push(format!("{label}: {err}"));
+            }
         }
     }
 
@@ -295,11 +359,11 @@ pub fn run_trace(
                 ts_ms: row.ts_ms,
                 service: scrub_peer_or_url_value(&row.service),
                 level: row.level.as_str().to_owned(),
-                span_id,
-                parent_span_id,
+                span_id: span_id.map(|id| sanitize_report_id(&id, 16)),
+                parent_span_id: parent_span_id.map(|id| sanitize_report_id(&id, 16)),
                 duration_ms,
-                code: row.code.as_deref().map(clio_core::redact_str),
-                msg: scrub_text_with_urls(&row.msg),
+                code: row.code.as_deref().map(scrub_text_with_urls),
+                msg: scrub_structured_or_text_msg(&row.msg),
                 fields: scrub_report_peer_fields(row.fields),
             }
         })
@@ -350,12 +414,13 @@ pub fn run_trace(
             .cloned()
             .collect();
         let mut remaining_budget = MAX_TOTAL_PROBE_LINES;
+        let mut remaining_bytes_budget = clio_fs::DEFAULT_PROBE_MAX_BYTES;
         let mut probe_incomplete = false;
         for tdir in &trace_dirs {
             if probed.is_empty() {
                 break;
             }
-            if remaining_budget == 0 {
+            if remaining_budget == 0 || remaining_bytes_budget == 0 {
                 probe_incomplete = true;
                 break;
             }
@@ -366,6 +431,7 @@ pub fn run_trace(
                 from_ms,
                 to_ms,
                 &mut remaining_budget,
+                &mut remaining_bytes_budget,
             ) {
                 Ok(res) => {
                     if res.incomplete {
@@ -404,11 +470,20 @@ pub fn run_trace(
         );
     }
 
+    let safe_reasons: Vec<String> = reasons
+        .into_iter()
+        .map(|r| scrub_text_with_urls(&r))
+        .collect();
+    let safe_sources_tried: Vec<String> = sources_tried
+        .into_iter()
+        .map(|s| scrub_text_with_urls(&s))
+        .collect();
+
     TraceReport {
-        trace_id: target,
+        trace_id: sanitize_report_id(&target, 32),
         coverage,
-        reasons,
-        sources_tried,
+        reasons: safe_reasons,
+        sources_tried: safe_sources_tried,
         spans,
         logs,
         missing_parent_span_ids: missing_parents.into_iter().collect(),
@@ -490,47 +565,38 @@ fn scrub_peer_or_url_value(val: &str) -> String {
     }
 }
 
-/// Scrub free-form text (messages/errors) for secrets AND protocol-relative `//user:pass@host`
-/// tokens in addition to standard URLs handled by `clio_core::redact_str` (R15#16).
-fn scrub_text_with_urls(val: &str) -> String {
-    let base = clio_core::redact_str(val);
-    if !base.contains("//") || !base.contains('@') {
-        return base;
+/// Validate hex correlation IDs or scrub untrusted identifier strings before rendering (R16#12).
+fn sanitize_report_id(raw: &str, expected_hex_len: usize) -> String {
+    if let Some(valid) = validated_hex_id(raw, expected_hex_len) {
+        return valid;
     }
-    let mut out = String::with_capacity(base.len());
-    let mut rest = base.as_str();
-    while let Some(pos) = rest.find("//") {
-        let before = &rest[..pos];
-        let at_token_boundary = before.is_empty()
-            || before.ends_with(|c: char| {
-                c.is_ascii_whitespace() || matches!(c, '(' | '[' | '"' | '\'' | '=' | ',' | ';')
-            });
-        out.push_str(before);
-        let after = &rest[pos + 2..];
-        if at_token_boundary {
-            let end = after
-                .find(|c: char| {
-                    c.is_ascii_whitespace() || matches!(c, ')' | ']' | '"' | '\'' | ',' | ';')
-                })
-                .unwrap_or(after.len());
-            let token = &after[..end];
-            let (auth, suffix) = split_leading_authority(token);
-            if let Some((_, host)) = auth.rsplit_once('@') {
-                out.push_str("//[REDACTED]@");
-                out.push_str(host);
-                out.push_str(suffix);
-            } else {
-                out.push_str("//");
-                out.push_str(token);
-            }
-            rest = &after[end..];
-        } else {
-            out.push_str("//");
-            rest = after;
+    let cleaned: String = clio_core::redact_str(raw)
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(128)
+        .collect();
+    cleaned
+}
+
+/// Scrub free-form text (messages/errors/reasons) through the unified `clio_core::redact_str`
+/// authority and credential redactor (R15#16, R16#12, R16#14).
+fn scrub_text_with_urls(val: &str) -> String {
+    clio_core::redact_str(val)
+}
+
+/// Apply key-aware JSON redaction when `msg` carries a serialized structured JSON body
+/// (including OTLP `kvlistValue` structures) before falling back to text redaction (R16#13).
+fn scrub_structured_or_text_msg(val: &str) -> String {
+    let trimmed = val.trim();
+    let looks_json = (trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']'));
+    if looks_json && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        let redacted = clio_core::redact_json_value(&parsed, None);
+        if let Ok(serialized) = serde_json::to_string(&redacted) {
+            return serialized;
         }
     }
-    out.push_str(rest);
-    out
+    scrub_text_with_urls(val)
 }
 
 /// Extract a validated service or host[:port] token from a peer attribute using the same leading

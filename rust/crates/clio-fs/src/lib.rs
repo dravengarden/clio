@@ -31,7 +31,8 @@ pub use store::{
     evict_oldest_segment_locked, evict_oldest_segment_with_delta_and_lock,
     evict_oldest_segment_with_lock, has_committed_stream_data, is_legacy_stream_dir,
     oldest_evictable_raw_dir, oldest_evictable_segment_dir, reclaimable_stream_bytes,
-    retain_unopened_age_only, stream_has_watermark, try_lock_stream_dir,
+    reconcile_dormant_indexless_segments, retain_unopened_age_only, stream_has_watermark,
+    try_lock_stream_dir,
 };
 pub use writer::{
     AsyncLogWriter, DiskBudgetGuard, DiskBudgetHook, Logger, WriteOutcome, WriterOptions,
@@ -223,6 +224,13 @@ where
         .filter(BloomIndex::is_valid))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MetaTrust {
+    Trusted,
+    LegacyUnsealed,
+    IntegrityMismatch,
+}
+
 impl SegmentMeta {
     /// Compute the canonical 64-bit integrity checksum over all index fields (R14#10).
     #[must_use]
@@ -293,27 +301,45 @@ impl SegmentMeta {
         Ok(())
     }
 
+    /// Classify sidecar metadata trust so legacy unsealed segments fail open cleanly while
+    /// sealed/current segments with integrity mismatches report partial coverage (R14#10, R16#21).
+    #[must_use]
+    pub(crate) fn trust_for(&self, seg_path: &Path) -> MetaTrust {
+        if self.version < CURRENT_INDEX_VERSION
+            && self.meta_checksum.is_none()
+            && self.payload_tag.is_none()
+        {
+            return MetaTrust::LegacyUnsealed;
+        }
+        if self.version != CURRENT_INDEX_VERSION {
+            return MetaTrust::IntegrityMismatch;
+        }
+        if seg_path.file_name().and_then(|n| n.to_str()) != Some(self.file.as_str()) {
+            return MetaTrust::IntegrityMismatch;
+        }
+        let Some(expected_cksum) = self.meta_checksum else {
+            return MetaTrust::IntegrityMismatch;
+        };
+        if expected_cksum != self.compute_meta_checksum() {
+            return MetaTrust::IntegrityMismatch;
+        }
+        let Some(expected_tag) = self.payload_tag.as_deref() else {
+            return MetaTrust::IntegrityMismatch;
+        };
+        if compute_payload_tag(seg_path)
+            .is_ok_and(|(len, tag)| len == self.compressed_bytes && tag == expected_tag)
+        {
+            MetaTrust::Trusted
+        } else {
+            MetaTrust::IntegrityMismatch
+        }
+    }
+
     /// Return `true` only when this sidecar matches the exact current index version, generation
     /// filename, full metadata integrity checksum, and observed compressed payload tag (R14#10).
     #[must_use]
     pub(crate) fn is_trusted_for(&self, seg_path: &Path) -> bool {
-        if self.version != CURRENT_INDEX_VERSION {
-            return false;
-        }
-        if seg_path.file_name().and_then(|n| n.to_str()) != Some(self.file.as_str()) {
-            return false;
-        }
-        let Some(expected_cksum) = self.meta_checksum else {
-            return false;
-        };
-        if expected_cksum != self.compute_meta_checksum() {
-            return false;
-        }
-        let Some(expected_tag) = self.payload_tag.as_deref() else {
-            return false;
-        };
-        compute_payload_tag(seg_path)
-            .is_ok_and(|(len, tag)| len == self.compressed_bytes && tag == expected_tag)
+        self.trust_for(seg_path) == MetaTrust::Trusted
     }
 
     fn matches_query(&self, spec: &QuerySpec) -> bool {
@@ -687,9 +713,10 @@ fn scan_lines_with_prefilter(
         unreadable: listing.unreadable,
         ..ScanCounts::default()
     };
-    let mut line_buf = String::with_capacity(4096);
+    let mut line_bytes = Vec::with_capacity(4096);
     for (path, meta) in &listing.segments {
-        let trusted_index = meta.is_trusted_for(path);
+        let trust = meta.trust_for(path);
+        let trusted_index = trust == MetaTrust::Trusted;
         // Never prune pre-upgrade, unknown-version, or integrity-mismatched segments (R10#25, R14#10).
         if trusted_index && !keep(meta) {
             counts.pruned += 1;
@@ -712,18 +739,27 @@ fn scan_lines_with_prefilter(
         let use_prefilter = trusted_index && prefilter.is_some_and(LinePrefilter::is_active);
         let mut reader = BufReader::new(zst);
         let mut decoder = LineDecoder::default();
-        let mut file_corrupt = false;
+        // Count a sealed-index integrity mismatch once for this segment even if its zstd stream
+        // still parses cleanly (R16#21).
+        let mut file_corrupt = trust == MetaTrust::IntegrityMismatch;
         loop {
-            line_buf.clear();
-            match reader.read_line(&mut line_buf) {
-                Ok(0) => break,
-                Ok(_) => {}
+            match read_bounded_line(&mut reader, &mut line_bytes, MAX_OFFLINE_LINE_BYTES) {
+                Ok(None) => break,
+                Ok(Some((_, true))) => {
+                    file_corrupt = true;
+                    continue;
+                }
+                Ok(Some((_, false))) => {}
                 Err(_) => {
                     file_corrupt = true;
                     break;
                 }
             }
-            let line = line_buf.trim_end_matches(['\r', '\n']);
+            let Ok(line_str) = std::str::from_utf8(&line_bytes) else {
+                file_corrupt = true;
+                continue;
+            };
+            let line = line_str.trim_end_matches(['\r', '\n']);
             if line.is_empty() {
                 continue;
             }
@@ -1027,10 +1063,11 @@ pub fn query_dir_report(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<Query
     let prefilter = LinePrefilter::from_query(spec);
     let mut discarded_max_rank: Option<RowRank> = None;
     for file in newest_first_files(&listing) {
-        let validated_v4 = file
+        let trust = file
             .meta
             .as_ref()
-            .is_some_and(|m| m.is_trusted_for(&file.path));
+            .map_or(MetaTrust::LegacyUnsealed, |m| m.trust_for(&file.path));
+        let validated_v4 = trust == MetaTrust::Trusted;
         if let Some(meta) = &file.meta
             && validated_v4
         {
@@ -1046,7 +1083,9 @@ pub fn query_dir_report(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<Query
         }
         let use_prefilter = file.compressed && validated_v4 && prefilter.is_active();
         let mut decoder = LineDecoder::default();
-        let mut file_corrupt = false;
+        // Count a sealed-index integrity mismatch once for this segment even if remaining
+        // zstd lines still parse cleanly (R16#21).
+        let mut file_corrupt = trust == MetaTrust::IntegrityMismatch;
         let compact_threshold = limit.saturating_mul(2).max(64);
         let mut held_projected_bytes: usize = newest.iter().map(|(_, _, b)| *b).sum();
         let byte_compact_cap = max_bytes.saturating_mul(2).max(64 * 1024);
@@ -1170,6 +1209,54 @@ fn newest_first_files(listing: &layout::Listing) -> Vec<StoreFile> {
     files
 }
 
+/// Maximum single line size read by offline readers before draining and marking the file
+/// unreadable, bounding per-line allocation against hostile or corrupt streams (R16#30).
+const MAX_OFFLINE_LINE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Read a single newline-delimited line into `buf` without allocating more than `max_bytes + 1`.
+/// Returns `Ok(None)` at EOF, `Ok(Some((bytes_consumed, oversized)))` otherwise. When `oversized`
+/// is true, the remainder of the oversized line up to the next `\n` (or EOF) has been drained in
+/// bounded chunks so subsequent lines remain aligned.
+fn read_bounded_line(
+    reader: &mut impl BufRead,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<Option<(usize, bool)>> {
+    buf.clear();
+    let cap = (max_bytes as u64).saturating_add(1);
+    let n = std::io::Read::take(reader.by_ref(), cap).read_until(b'\n', buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes && buf.last() != Some(&b'\n') {
+        let mut total = n;
+        let mut scratch = [0_u8; 8192];
+        loop {
+            let chunk = reader.fill_buf()?;
+            if chunk.is_empty() {
+                break;
+            }
+            if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+                let consume = pos + 1;
+                reader.consume(consume);
+                total = total.saturating_add(consume);
+                break;
+            }
+            let consume = chunk.len().min(scratch.len());
+            scratch[..consume].copy_from_slice(&chunk[..consume]);
+            reader.consume(consume);
+            total = total.saturating_add(consume);
+        }
+        buf.clear();
+        return Ok(Some((total, true)));
+    }
+    if buf.len() > max_bytes {
+        buf.clear();
+        return Ok(Some((n, true)));
+    }
+    Ok(Some((n, false)))
+}
+
 /// The last `n` records, read newest file first so a small request does not
 /// decompress the whole store.
 fn stream_store_file_lines(file: &StoreFile, mut on_line: impl FnMut(&str)) -> bool {
@@ -1181,17 +1268,23 @@ fn stream_store_file_lines(file: &StoreFile, mut on_line: impl FnMut(&str)) -> b
             return false;
         };
         let mut reader = BufReader::new(zst);
-        let mut line = String::new();
+        let mut buf = Vec::with_capacity(4096);
+        let mut all_valid = true;
         loop {
-            line.clear();
-            match reader.read_line(&mut line) {
-                Ok(0) => return true,
-                Ok(_) => {
-                    let trimmed = line.trim_end_matches(['\r', '\n']);
-                    if !trimmed.is_empty() {
-                        on_line(trimmed);
-                    }
+            match read_bounded_line(&mut reader, &mut buf, MAX_OFFLINE_LINE_BYTES) {
+                Ok(None) => return all_valid,
+                Ok(Some((_, true))) => {
+                    all_valid = false;
                 }
+                Ok(Some((_, false))) => match std::str::from_utf8(&buf) {
+                    Ok(s) => {
+                        let trimmed = s.trim_end_matches(['\r', '\n']);
+                        if !trimmed.is_empty() {
+                            on_line(trimmed);
+                        }
+                    }
+                    Err(_) => all_valid = false,
+                },
                 Err(_) => return false,
             }
         }
@@ -1203,13 +1296,12 @@ fn stream_store_file_lines(file: &StoreFile, mut on_line: impl FnMut(&str)) -> b
     match layout::open_active_bounded(&file.path) {
         Ok((bounded, expected_len)) => {
             let mut reader = BufReader::new(bounded);
-            let mut buf = Vec::new();
+            let mut buf = Vec::with_capacity(4096);
             let mut all_valid = true;
             let mut bytes_read = 0_u64;
             loop {
-                buf.clear();
-                match reader.read_until(b'\n', &mut buf) {
-                    Ok(0) => {
+                match read_bounded_line(&mut reader, &mut buf, MAX_OFFLINE_LINE_BYTES) {
+                    Ok(None) => {
                         if let Some(exp) = expected_len
                             && bytes_read != exp
                         {
@@ -1217,7 +1309,11 @@ fn stream_store_file_lines(file: &StoreFile, mut on_line: impl FnMut(&str)) -> b
                         }
                         return all_valid;
                     }
-                    Ok(n) => {
+                    Ok(Some((n, true))) => {
+                        bytes_read = bytes_read.saturating_add(n as u64);
+                        all_valid = false;
+                    }
+                    Ok(Some((n, false))) => {
                         bytes_read = bytes_read.saturating_add(n as u64);
                         if buf.last() != Some(&b'\n') {
                             if expected_len.is_some() {
@@ -1645,7 +1741,8 @@ pub struct SpanProbeResult {
 /// exist for `trace_id` (lowercased 32-hex) in `dir`, without buffering full row JSON or tripping
 /// output-byte caps (R14#39). Decrements `max_lines_budget` as lines are inspected.
 const MAX_PROBE_LINE_BYTES: usize = 2 * 1024 * 1024;
-const MAX_PROBE_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+/// Default aggregate byte budget shared across all probed trace directories (R16#31).
+pub const DEFAULT_PROBE_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 pub fn probe_matching_span_ids(
     dir: impl AsRef<Path>,
@@ -1654,6 +1751,7 @@ pub fn probe_matching_span_ids(
     from_ms: Option<u64>,
     to_ms: Option<u64>,
     max_lines_budget: &mut usize,
+    max_bytes_budget: &mut usize,
 ) -> Result<SpanProbeResult, FsError> {
     let mut res = SpanProbeResult::default();
     if candidates.is_empty() {
@@ -1686,20 +1784,37 @@ pub fn probe_matching_span_ids(
 
     let mut remaining: BTreeSet<String> = candidates.clone();
     let mut line_bytes = Vec::with_capacity(4096);
-    let mut scanned_bytes = 0_usize;
     let mut scanned_paths: BTreeSet<std::path::PathBuf> = BTreeSet::new();
     for file in newest_first_files(&listing) {
         if remaining.is_empty() {
             break;
         }
-        if *max_lines_budget == 0 || scanned_bytes >= MAX_PROBE_TOTAL_BYTES {
+        if *max_lines_budget == 0 || *max_bytes_budget == 0 {
             res.incomplete = true;
             break;
         }
-        let trusted = file
-            .meta
-            .as_ref()
-            .is_some_and(|m| m.is_trusted_for(&file.path));
+        // Charge compressed payload bytes against the shared byte budget BEFORE full-file
+        // digest verification so multi-directory probes stay bounded even when Bloom skips (R16#31).
+        let trust = if let Some(meta) = &file.meta {
+            let seg_len = std::fs::symlink_metadata(&file.path)
+                .ok()
+                .filter(std::fs::Metadata::is_file)
+                .map(|m| m.len());
+            if let Some(len) = seg_len {
+                if len > *max_bytes_budget as u64 {
+                    res.incomplete = true;
+                    break;
+                }
+                *max_bytes_budget = max_bytes_budget.saturating_sub(len as usize);
+            }
+            meta.trust_for(&file.path)
+        } else {
+            MetaTrust::LegacyUnsealed
+        };
+        let trusted = trust == MetaTrust::Trusted;
+        if trust == MetaTrust::IntegrityMismatch {
+            res.incomplete = true;
+        }
         if let Some(meta) = &file.meta
             && trusted
             && !meta.matches_query(&probe_spec)
@@ -1757,13 +1872,13 @@ pub fn probe_matching_span_ids(
             }
         };
         loop {
-            if *max_lines_budget == 0 || scanned_bytes >= MAX_PROBE_TOTAL_BYTES {
+            if *max_lines_budget == 0 || *max_bytes_budget == 0 {
                 res.incomplete = true;
                 break;
             }
             line_bytes.clear();
-            let rem_total = MAX_PROBE_TOTAL_BYTES.saturating_sub(scanned_bytes);
-            let cap = (MAX_PROBE_LINE_BYTES + 1).min(rem_total + 1) as u64;
+            let rem_total = *max_bytes_budget;
+            let cap = (MAX_PROBE_LINE_BYTES + 1).min(rem_total.saturating_add(1)) as u64;
             let Ok(n) = std::io::Read::take(&mut reader, cap).read_until(b'\n', &mut line_bytes)
             else {
                 res.incomplete = true;
@@ -1772,13 +1887,14 @@ pub fn probe_matching_span_ids(
             if n == 0 {
                 break;
             }
-            scanned_bytes = scanned_bytes.saturating_add(n);
-            if scanned_bytes > MAX_PROBE_TOTAL_BYTES
+            if n > *max_bytes_budget
                 || (line_bytes.len() > MAX_PROBE_LINE_BYTES && !line_bytes.ends_with(b"\n"))
             {
+                *max_bytes_budget = 0;
                 res.incomplete = true;
                 break;
             }
+            *max_bytes_budget = max_bytes_budget.saturating_sub(n);
             *max_lines_budget = max_lines_budget.saturating_sub(1);
             let Ok(line_str) = std::str::from_utf8(&line_bytes) else {
                 continue;

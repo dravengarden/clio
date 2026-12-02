@@ -182,6 +182,7 @@ fn round_trips_logs_and_metrics_protobuf_preserving_types() {
         name: std::sync::Arc::from("orders.total"),
         unit: std::sync::Arc::from("1"),
         start_time_unix_nano: 1_795_999_940_000_000_000,
+        has_explicit_time: true,
         time_unix_nano: 1_796_000_000_000_000_000,
         attributes: [("route".into(), serde_json::json!("/charge"))]
             .into_iter()
@@ -310,6 +311,7 @@ fn outbound_metrics_protobuf_preserves_resource_and_scope_identity() {
         name: Arc::from("requests.total"),
         unit: Arc::from("1"),
         start_time_unix_nano: 10,
+        has_explicit_time: true,
         time_unix_nano: 20,
         attributes: std::collections::BTreeMap::new(),
         data: OtlpMetricData::Gauge(clio_core::Number::int(7)),
@@ -389,6 +391,7 @@ fn unnamed_json_metric_attributes_each_point_timestamp_and_bounds_rejected_meta(
             unit: Arc::from(""),
             attributes: std::collections::BTreeMap::new(),
             start_time_unix_nano: 0,
+            has_explicit_time: true,
             time_unix_nano: 1_796_000_060_000_000_000 + i * 60_000_000_000,
             data: OtlpMetricData::Gauge(clio_core::Number::int(1)),
         })
@@ -418,6 +421,7 @@ fn round8_pb_metrics_budget_charges_first_resource_metadata_and_validates_skippe
         unit: Arc::from("u".repeat(200)),
         attributes: std::collections::BTreeMap::new(),
         start_time_unix_nano: 0,
+        has_explicit_time: true,
         time_unix_nano: recv,
         data: OtlpMetricData::Gauge(clio_core::Number::int(7)),
     }];
@@ -892,5 +896,65 @@ fn round15_duplicate_keys_malformed_resource_ids_histogram_and_proto_wire() {
     assert!(
         decode_logs_protobuf_with_budget(&bad_wire, recv, 1024 * 1024).is_err(),
         "wrong wire type on known protobuf tag must fail"
+    );
+}
+
+#[test]
+fn round16_json_strictness_explicit_time_and_no_recorded_value_histogram() {
+    // R16#34: resource.attributes: null is accepted; non-string severityText rejected.
+    let ok_null_attrs = r#"{
+        "resourceLogs":[{
+            "resource":{"attributes":null},
+            "scopeLogs":[{
+                "scope":{"name":"svc"},
+                "logRecords":[{"timeUnixNano":"1700000000000000000","body":{"stringValue":"hi"}}]
+            }]
+        }]
+    }"#;
+    let dec = decode_request(ok_null_attrs, 1_700_000_000_000_000_000).expect("null attrs ok");
+    assert_eq!(dec.records.len(), 1);
+
+    let bad_sev_text = r#"{
+        "resourceLogs":[{
+            "scopeLogs":[{
+                "logRecords":[{"timeUnixNano":"1700000000000000000","severityText":123,"body":{"stringValue":"hi"}}]
+            }]
+        }]
+    }"#;
+    let dec_bad = decode_request(bad_sev_text, 1_700_000_000_000_000_000).expect("bad sev record");
+    assert_eq!(dec_bad.records.len(), 0);
+    assert_eq!(dec_bad.rejected, 1);
+
+    // R16#6 + R16#38: omitted timeUnixNano sets has_explicit_time=false; NO_RECORDED_VALUE
+    // explicit histogram datapoint is rejected.
+    let mjson = r#"{
+        "resourceMetrics":[{
+            "resource":{"attributes":[{"key":"service.name","value":{"stringValue":"svc"}}]},
+            "scopeMetrics":[{
+                "metrics":[
+                    {
+                        "name":"g",
+                        "gauge":{"dataPoints":[{"asInt":"7"}]}
+                    },
+                    {
+                        "name":"h",
+                        "histogram":{
+                            "aggregationTemporality":1,
+                            "dataPoints":[{"timeUnixNano":"1700000000000000000","flags":1,"count":"0"}]
+                        }
+                    }
+                ]
+            }]
+        }]
+    }"#;
+    let mdec = decode_metrics_json(mjson, 1_700_000_000_000_000_000).expect("decode metrics");
+    assert_eq!(mdec.points.len(), 1);
+    assert!(
+        !mdec.points[0].has_explicit_time,
+        "omitted timestamp must set has_explicit_time=false"
+    );
+    assert_eq!(
+        mdec.rejected, 1,
+        "NO_RECORDED_VALUE explicit histogram must be rejected"
     );
 }

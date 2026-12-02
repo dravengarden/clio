@@ -504,13 +504,26 @@ def resolve_schema_ref(schemas: dict[str, dict[str, Any]], ref: str, path: str) 
     return schemas[ref_name]
 
 
-def verify_all_doc_refs(doc: dict[str, Any], schemas: dict[str, dict[str, Any]]) -> None:
-    """Recursively verify EVERY `$ref` anywhere in the OpenAPI document (paths, webhooks,
-    headers, responses, requestBody, parameters, components) resolves cleanly (R8#25)."""
+def resolve_doc_ref(doc: dict[str, Any], ref: Any, path: str) -> dict[str, Any]:
+    assert isinstance(ref, str) and ref.startswith("#/"), (
+        f"{path}: $ref must be a local JSON Pointer, got {ref!r}"
+    )
+    target: Any = doc
+    for raw_seg in ref[2:].split("/"):
+        seg = raw_seg.replace("~1", "/").replace("~0", "~")
+        assert isinstance(target, dict) and seg in target, f"{path}: unresolved $ref {ref!r}"
+        target = target[seg]
+    assert isinstance(target, dict), f"{path}: $ref target must be an object, got {type(target).__name__}"
+    return target
+
+
+def verify_all_doc_refs(doc: dict[str, Any], _schemas: dict[str, dict[str, Any]]) -> None:
+    """Recursively verify EVERY `$ref` anywhere in the OpenAPI document resolves cleanly against
+    the full document root (supporting `#/components/parameters/...`, schemas, etc., R16#48)."""
     def walk(node: Any, path: str) -> None:
         if isinstance(node, dict):
             if "$ref" in node:
-                resolve_schema_ref(schemas, node["$ref"], path)
+                resolve_doc_ref(doc, node["$ref"], path)
             for k, v in node.items():
                 if k != "$ref":
                     walk(v, f"{path}.{k}" if path else k)
@@ -521,6 +534,22 @@ def verify_all_doc_refs(doc: dict[str, Any], schemas: dict[str, dict[str, Any]])
     walk(doc, "")
 
 
+def reject_non_finite_values(node: Any, path: str = "doc") -> None:
+    """Reject non-finite floats (`.inf`, `-.inf`, `.nan`) anywhere in parsed YAML/JSON (R16#49)."""
+    if isinstance(node, float) and not math.isfinite(node):
+        raise AssertionError(f"{path}: non-finite float {node!r} is not JSON-representable")
+    if isinstance(node, dict):
+        for k, v in node.items():
+            reject_non_finite_values(v, f"{path}.{k}")
+    elif isinstance(node, list):
+        for idx, item in enumerate(node):
+            reject_non_finite_values(item, f"{path}[{idx}]")
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise AssertionError(f"non-standard JSON numeric constant {token!r} is forbidden")
+
+
 def _matches_type(value: Any, typ: str) -> bool:
     if typ == "null":
         return value is None
@@ -529,7 +558,11 @@ def _matches_type(value: Any, typ: str) -> bool:
     if typ == "integer":
         return isinstance(value, int) and not isinstance(value, bool)
     if typ == "number":
-        return isinstance(value, (int, float)) and not isinstance(value, bool)
+        return (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and (not isinstance(value, float) or math.isfinite(value))
+        )
     if typ == "string":
         return isinstance(value, str)
     if typ == "array":
@@ -635,6 +668,7 @@ def validate_value(schemas: dict[str, dict[str, Any]], schema: dict[str, Any], v
 
 def validate_spec_contract(spec: str, vec_bytes: bytes) -> None:
     doc = parse_yaml_document(spec)
+    reject_non_finite_values(doc, "openapi")
     assert doc.get("openapi") == "3.1.0", "OpenAPI 3.1.0 header missing"
     assert "webhooks" in doc and isinstance(doc["webhooks"], dict), "webhooks section missing"
     webhook_desc = get_nested(doc, ["webhooks", "clioAlert", "post", "description"])
@@ -648,7 +682,9 @@ def validate_spec_contract(spec: str, vec_bytes: bytes) -> None:
     assert isinstance(path_item, dict), "webhooks.clioAlert must be a mapping"
     raw_path_params = path_item.get("parameters", [])
     assert isinstance(raw_path_params, list), "webhooks.clioAlert.parameters must be a list"
-    raw_op_params = get_nested(doc, ["webhooks", "clioAlert", "post", "parameters"])
+    op_post = get_nested(doc, ["webhooks", "clioAlert", "post"])
+    assert isinstance(op_post, dict), "webhooks.clioAlert.post must be a mapping"
+    raw_op_params = op_post.get("parameters", [])
     assert isinstance(raw_op_params, list), "webhooks.clioAlert.post.parameters must be a list"
 
     def _resolve_param(entry: Any) -> dict[str, Any]:
@@ -686,7 +722,7 @@ def validate_spec_contract(spec: str, vec_bytes: bytes) -> None:
 
     webhook_params = list(merged_params.values())
     header_params: dict[str, dict[str, Any]] = {
-        p["name"]: p for p in webhook_params if p.get("in") == "header"
+        p["name"].lower(): p for p in webhook_params if p.get("in") == "header"
     }
     expected_header_schemas = {
         "X-Clio-Delivery-Id": {"type": "string", "minLength": 8, "maxLength": 128},
@@ -694,20 +730,20 @@ def validate_spec_contract(spec: str, vec_bytes: bytes) -> None:
         "X-Clio-Signature": {"type": "string", "pattern": "^sha256=[0-9a-f]{64}$"},
     }
     # Reject any unexpected required webhook parameter (in any location, including inherited
-    # Path Item parameters) not sent by Clio (R14#53, R15#43).
+    # Path Item parameters) not sent by Clio; normalize header names case-insensitively (R16#48).
     required_params = {
-        (p.get("name"), p.get("in"))
+        (p["name"].lower() if p.get("in") == "header" else p.get("name"), p.get("in"))
         for p in webhook_params
         if p.get("required") is True
     }
-    expected_required_params = {(name, "header") for name in expected_header_schemas}
+    expected_required_params = {(name.lower(), "header") for name in expected_header_schemas}
     assert required_params == expected_required_params, (
         f"required webhook parameters must match sender contract {sorted(expected_required_params)!r}, "
         f"got {sorted(required_params)!r}"
     )
     for req_hdr, expected_sch in expected_header_schemas.items():
-        assert req_hdr in header_params, f"missing webhook header parameter {req_hdr}"
-        p = header_params[req_hdr]
+        assert req_hdr.lower() in header_params, f"missing webhook header parameter {req_hdr}"
+        p = header_params[req_hdr.lower()]
         assert p.get("in") == "header", f"webhook parameter {req_hdr} must have in: header"
         assert p.get("required") is True, f"webhook parameter {req_hdr} must have required: true"
         sch = p.get("schema")
@@ -767,7 +803,7 @@ def validate_spec_contract(spec: str, vec_bytes: bytes) -> None:
         assert req_hdr in hdrs, f"webhook vector missing header {req_hdr}"
         validate_value(
             schemas,
-            header_params[req_hdr]["schema"],
+            header_params[req_hdr.lower()]["schema"],
             hdrs[req_hdr],
             f"webhooks.clioAlert.headers.{req_hdr}",
         )
@@ -783,7 +819,7 @@ def validate_spec_contract(spec: str, vec_bytes: bytes) -> None:
             try:
                 validate_value(
                     schemas,
-                    header_params[req_hdr]["schema"],
+                    header_params[req_hdr.lower()]["schema"],
                     bad,
                     f"webhooks.clioAlert.headers.{req_hdr}",
                 )
@@ -795,7 +831,7 @@ def validate_spec_contract(spec: str, vec_bytes: bytes) -> None:
     msg = hdrs["X-Clio-Timestamp"] + "." + v["raw_body"]
     sig = "sha256=" + hmac.new(v["secret"].encode(), msg.encode(), hashlib.sha256).hexdigest()
     assert hdrs["X-Clio-Signature"] == sig, "vector HMAC mismatch"
-    body = json.loads(v["raw_body"])
+    body = json.loads(v["raw_body"], parse_constant=_reject_json_constant)
     assert body["event_id"] == hdrs["X-Clio-Delivery-Id"], "delivery id mismatch"
     validate_value(schemas, webhook_schema, body, "webhooks.clioAlert.requestBody")
 
