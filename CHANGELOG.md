@@ -6,7 +6,7 @@ shares one lockstep version.
 
 ## [Unreleased]
 
-## [0.3.0] - 2026-12-01
+## [0.3.0] - 2026-12-02
 
 ### Highlights
 
@@ -60,8 +60,11 @@ shares one lockstep version.
   `metrics`; remote OTLP `json` encoding and `traces` forwarding are rejected
   explicitly by `clio config check` until implemented.
 - Local OTLP metric interval storage supports `Gauge` and `Delta`-temporality
-  `Sum` / `ExponentialHistogram` points; cumulative sums and explicit-bucket
-  histograms are reported via OTLP `partialSuccess`.
+  `Sum`, explicit-bucket `Histogram`, and `ExponentialHistogram` points;
+  cumulative-temporality sums and histograms are reported via OTLP `partialSuccess`.
+- The `aarch64-apple-darwin` GitHub Release archive is ad hoc signed; browser
+  downloads require `xattr -d com.apple.quarantine clio` before first run
+  (Cargo, npm, and PyPI installs are unaffected).
 
 
 ## [0.2.0] - 2026-11-30
