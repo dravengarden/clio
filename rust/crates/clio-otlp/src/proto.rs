@@ -182,41 +182,41 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn decode_any_value(
+fn merge_any_value(
     mut buf: &[u8],
     depth: usize,
     budget: &mut DecodeBudget,
-) -> Result<Value, ProtoErr> {
+    target: &mut Value,
+) -> Result<(), ProtoErr> {
     if depth > MAX_DEPTH {
         return Err(ProtoErr::Wire("AnyValue nesting too deep".into()));
     }
     budget.charge(16)?;
     let ctx = DecodeContext::default();
-    let mut out = Value::Null;
     while !buf.is_empty() {
         let (tag, wire) = encoding::decode_key(&mut buf)?;
         match tag {
             1 => {
                 let s = decode_string_bounded(wire, &mut buf, budget)?;
-                out = Value::String(s);
+                *target = Value::String(s);
             }
             2 => {
                 let mut b = false;
                 encoding::bool::merge(wire, &mut b, &mut buf, ctx.clone())?;
                 budget.charge(16)?;
-                out = Value::Bool(b);
+                *target = Value::Bool(b);
             }
             3 => {
                 let mut n = 0_i64;
                 encoding::int64::merge(wire, &mut n, &mut buf, ctx.clone())?;
                 budget.charge(16)?;
-                out = Value::from(n);
+                *target = Value::from(n);
             }
             4 => {
                 let mut f = 0.0_f64;
                 encoding::double::merge(wire, &mut f, &mut buf, ctx.clone())?;
                 budget.charge(32)?;
-                out = if f.is_finite() {
+                *target = if f.is_finite() {
                     Value::from(f)
                 } else {
                     let label = if f.is_nan() {
@@ -231,12 +231,12 @@ fn decode_any_value(
             }
             5 => {
                 let sub = decode_len_delimited(&mut buf)?;
-                out = Value::Array(decode_array_value(sub, depth + 1, budget)?);
+                *target = Value::Array(decode_array_value(sub, depth + 1, budget)?);
             }
             6 => {
                 let sub = decode_len_delimited(&mut buf)?;
                 let map = decode_kvlist_value(sub, depth + 1, budget)?;
-                out = if map.contains_key("@t") {
+                *target = if map.contains_key("@t") {
                     let per_pair = std::mem::size_of::<Value>().saturating_mul(3)
                         + std::mem::size_of::<Vec<Value>>();
                     budget.charge(64_usize.saturating_add(map.len().saturating_mul(per_pair)))?;
@@ -259,11 +259,21 @@ fn decode_any_value(
                 let raw = decode_len_delimited(&mut buf)?;
                 let b64_len = raw.len().div_ceil(3).saturating_mul(4);
                 budget.charge(64_usize.saturating_add(b64_len))?;
-                out = serde_json::json!({"@t": "bytes", "v": base64_encode(raw)});
+                *target = serde_json::json!({"@t": "bytes", "v": base64_encode(raw)});
             }
             _ => encoding::skip_field(wire, tag, &mut buf, ctx.clone())?,
         }
     }
+    Ok(())
+}
+
+fn decode_any_value(
+    buf: &[u8],
+    depth: usize,
+    budget: &mut DecodeBudget,
+) -> Result<Value, ProtoErr> {
+    let mut out = Value::Null;
+    merge_any_value(buf, depth, budget, &mut out)?;
     Ok(out)
 }
 
@@ -310,8 +320,10 @@ fn decode_kv(
         match tag {
             1 => key = decode_string_bounded(wire, &mut buf, budget)?,
             2 if wire == WireType::LengthDelimited => {
+                // Proto3 merges repeated submessage `KeyValue.value` fragments, preserving a prior
+                // oneof arm when a subsequent fragment contains no recognized arm (R12#17).
                 let sub = decode_len_delimited(&mut buf)?;
-                val = decode_any_value(sub, depth + 1, budget)?;
+                merge_any_value(sub, depth + 1, budget, &mut val)?;
             }
             _ => encoding::skip_field(wire, tag, &mut buf, ctx.clone())?,
         }
@@ -1389,27 +1401,29 @@ fn validate_pb_metric_dp_and_time(
     Ok(if ts == 0 { fallback_ns } else { ts })
 }
 
-/// Schema-aware, allocation-free validation of an OTLP `Exemplar` message (R11#20).
+/// Schema-aware, allocation-free validation of an OTLP `Exemplar` message per
+/// `opentelemetry/proto/metrics/v1/metrics.proto` (`7=filtered_attributes`, `2=time_unix_nano`,
+/// `3=as_double`, `4=span_id`, `5=trace_id`, `6=as_int`) (R11#20, R12#14).
 fn validate_pb_exemplar_wire(mut ex: &[u8]) -> Result<(), ProtoErr> {
     let ctx = DecodeContext::default();
     while !ex.is_empty() {
         let (tag, wire) = encoding::decode_key(&mut ex)?;
         match tag {
-            2 if wire == WireType::LengthDelimited => {
+            7 if wire == WireType::LengthDelimited => {
                 validate_pb_kv_wire(decode_len_delimited(&mut ex)?, 0)?;
             }
-            3 => {
+            2 => {
                 let mut ts = 0_u64;
                 encoding::fixed64::merge(wire, &mut ts, &mut ex, ctx.clone())?;
+            }
+            3 => {
+                let mut f = 0.0_f64;
+                encoding::double::merge(wire, &mut f, &mut ex, ctx.clone())?;
             }
             4 | 5 if wire == WireType::LengthDelimited => {
                 let _ = decode_len_delimited(&mut ex)?;
             }
             6 => {
-                let mut f = 0.0_f64;
-                encoding::double::merge(wire, &mut f, &mut ex, ctx.clone())?;
-            }
-            7 => {
                 let mut i = 0_i64;
                 encoding::sfixed64::merge(wire, &mut i, &mut ex, ctx.clone())?;
             }
@@ -1445,7 +1459,15 @@ fn validate_pb_metric_container_wire(arm_tag: u32, mut buf: &[u8]) -> Result<(),
 
 /// Zero-allocation wire-validating scan across ALL `Resource` fragments of a `ResourceMetrics`
 /// message for `service.name` (up to 128 bytes) when full resource decoding exceeds budget (R10#22, R10#24).
-fn extract_pb_resource_service_name_from_rm(mut rm_buf: &[u8]) -> Result<Option<String>, ProtoErr> {
+enum ResourceServiceFallback {
+    Found(String),
+    Absent,
+    Unrecoverable,
+}
+
+fn extract_pb_resource_service_name_from_rm(
+    mut rm_buf: &[u8],
+) -> Result<ResourceServiceFallback, ProtoErr> {
     let ctx = DecodeContext::default();
     let mut found: Option<&str> = None;
     let mut unrecoverable = false;
@@ -1522,9 +1544,11 @@ fn extract_pb_resource_service_name_from_rm(mut rm_buf: &[u8]) -> Result<Option<
         }
     }
     if unrecoverable {
-        Ok(None)
+        Ok(ResourceServiceFallback::Unrecoverable)
+    } else if let Some(s) = found {
+        Ok(ResourceServiceFallback::Found(s.to_owned()))
     } else {
-        Ok(found.map(ToOwned::to_owned))
+        Ok(ResourceServiceFallback::Absent)
     }
 }
 
@@ -1616,21 +1640,27 @@ fn decode_resource_metrics_pb(
         return Ok(());
     }
     if meta_over_budget {
-        let recovered_service = extract_pb_resource_service_name_from_rm(buf)?;
-        let service: Arc<str> = if let Some(s) = recovered_service {
-            Arc::from(s)
-        } else {
-            out.rejected_meta_overflow = true;
-            Arc::from("unknown")
+        let fallback = extract_pb_resource_service_name_from_rm(buf)?;
+        let (service, unrecoverable): (Arc<str>, bool) = match fallback {
+            ResourceServiceFallback::Found(s) => (Arc::from(s), false),
+            ResourceServiceFallback::Absent => (Arc::from("unknown"), false),
+            ResourceServiceFallback::Unrecoverable => (Arc::from("unknown"), true),
         };
-        return reject_pb_resource_metrics_dps(
+        let rej_before = out.rejected;
+        reject_pb_resource_metrics_dps(
             buf,
             &service,
             received_unix_nano,
             decoded_bytes,
             budget_limit,
             out,
-        );
+        )?;
+        // Mark unattributed metadata-overflow loss ONLY when at least one datapoint was actually
+        // rejected AND the service name was genuinely unrecoverable (R12#16).
+        if unrecoverable && out.rejected > rej_before {
+            out.rejected_meta_overflow = true;
+        }
+        return Ok(());
     }
     // Borrow service name directly and check retained budget BEFORE moving `resource` into the
     // shared Arc so no duplicate resource copies are allocated against the permit (R9#18).
@@ -1837,6 +1867,9 @@ fn find_surviving_metric_arm(orig_buf: &[u8]) -> Result<Option<(u32, usize)>, Pr
                     active = Some((tag, field_off));
                 }
             }
+        } else if matches!(tag, 1..=3) {
+            // Validate Metric name/description/unit UTF-8 on discarded paths too (R12#15).
+            validate_pb_string_wire(wire, &mut scan)?;
         } else {
             encoding::skip_field(wire, tag, &mut scan, ctx.clone())?;
         }
@@ -1925,8 +1958,6 @@ fn decode_metric_pb(
                 budget_limit,
                 out,
             )?;
-        } else {
-            out.record_reject(service, received_unix_nano, decoded_bytes, budget_limit);
         }
         return Ok(());
     }
@@ -2205,9 +2236,9 @@ fn decode_number_dp_pb(
             4 => {
                 let mut f = 0.0_f64;
                 encoding::double::merge(dwire, &mut f, &mut dp, ctx.clone())?;
-                if f.is_finite() {
-                    num = Some(Number::double(f));
-                }
+                // Proto3 oneof last-arm wins: a final nonfinite `as_double` supersedes any
+                // earlier `as_int` or finite double so the datapoint is rejected (R12#18).
+                num = f.is_finite().then(|| Number::double(f));
             }
             6 => {
                 let mut i = 0_i64;

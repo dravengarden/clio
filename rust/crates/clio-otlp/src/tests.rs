@@ -567,17 +567,73 @@ fn round10_pb_merges_repeated_resource_validates_nested_kv_and_ignores_overwritt
         "only surviving Sum datapoint should be counted as rejected"
     );
 
-    // R11#20: truncated exemplar inside a budget-skipped datapoint must fail decoding.
+    // R11#20 & R12#14: valid OTLP Exemplar (tag 7 = filtered_attributes, tag 2 = time_unix_nano)
+    // passes on budget-skipped path, while truncated filtered_attributes at tag 7 fails validation.
+    let mut good_ex = Vec::new();
+    let mut env_kv = Vec::new();
+    env_kv.extend(encode_ld(1, b"env"));
+    env_kv.extend(encode_ld(2, &encode_ld(1, b"prod")));
+    good_ex.extend(encode_ld(7, &env_kv));
+    good_ex.push((2 << 3) | 1);
+    good_ex.extend_from_slice(&recv.to_le_bytes());
+    let mut good_ex_dp = make_dp(recv, 1);
+    good_ex_dp.extend(encode_ld(5, &good_ex));
+    let mut good_ex_metric = Vec::new();
+    good_ex_metric.extend(encode_ld(1, b"m_ex_ok"));
+    good_ex_metric.extend(encode_ld(5, &encode_ld(1, &good_ex_dp)));
+    let good_ex_req = encode_ld(1, &encode_ld(2, &encode_ld(2, &good_ex_metric)));
+    let good_ex_dec = decode_metrics_protobuf_with_budget(&good_ex_req, recv, 1)
+        .expect("valid OTLP exemplar with tag 7 attrs must not fail wire validation");
+    assert_eq!(good_ex_dec.rejected, 1);
+
     let mut bad_ex_dp = make_dp(recv, 1);
-    bad_ex_dp.extend(encode_ld(5, &[0x12, 0x05, 0x61])); // truncated nested KeyValue in exemplar
+    bad_ex_dp.extend(encode_ld(5, &[0x3a, 0x05, 0x61])); // tag 7 (0x3a) truncated filtered_attributes
     let mut bad_ex_metric = Vec::new();
     bad_ex_metric.extend(encode_ld(1, b"m_ex"));
     bad_ex_metric.extend(encode_ld(5, &encode_ld(1, &bad_ex_dp)));
     let bad_ex_req = encode_ld(1, &encode_ld(2, &encode_ld(2, &bad_ex_metric)));
     assert!(
         decode_metrics_protobuf_with_budget(&bad_ex_req, recv, 1).is_err(),
-        "truncated exemplar inside skipped datapoint must fail wire validation"
+        "truncated exemplar filtered_attributes inside skipped datapoint must fail wire validation"
     );
+
+    // R12#15: invalid UTF-8 in Metric.name on budget-discarded path must still fail decoding.
+    let mut bad_name_metric = Vec::new();
+    bad_name_metric.extend(encode_ld(1, &[0xff, 0xfe]));
+    bad_name_metric.extend(encode_ld(5, &encode_ld(1, &make_dp(recv, 1))));
+    let bad_name_req = encode_ld(1, &encode_ld(2, &encode_ld(2, &bad_name_metric)));
+    assert!(
+        decode_metrics_protobuf_with_budget(&bad_name_req, recv, 1).is_err(),
+        "invalid UTF-8 in Metric.name on discarded path must fail"
+    );
+
+    // R12#17: KeyValue with service string followed by empty AnyValue fragment preserves string.
+    let mut rep_kv = Vec::new();
+    rep_kv.extend(encode_ld(1, b"service.name"));
+    rep_kv.extend(encode_ld(2, &encode_ld(1, b"svc-kept")));
+    rep_kv.extend(encode_ld(2, &[])); // empty AnyValue fragment
+    let mut rep_rm = Vec::new();
+    rep_rm.extend(encode_ld(1, &encode_ld(1, &rep_kv)));
+    rep_rm.extend(encode_ld(2, &encode_ld(2, &good_ex_metric)));
+    let rep_dec = decode_metrics_protobuf(&encode_ld(1, &rep_rm), recv).expect("merge empty av");
+    assert_eq!(rep_dec.points.len(), 1);
+    assert_eq!(rep_dec.points[0].service.as_ref(), "svc-kept");
+
+    // R12#18: final nonfinite as_double after valid as_int must clear the earlier value and reject.
+    let mut nan_dp = make_dp(recv, 42);
+    nan_dp.push((4 << 3) | 1); // tag 4 fixed64 as_double
+    nan_dp.extend_from_slice(&f64::NAN.to_le_bytes());
+    let mut nan_metric = Vec::new();
+    nan_metric.extend(encode_ld(1, b"m_nan"));
+    nan_metric.extend(encode_ld(5, &encode_ld(1, &nan_dp)));
+    let nan_req = encode_ld(1, &encode_ld(2, &encode_ld(2, &nan_metric)));
+    let nan_dec = decode_metrics_protobuf(&nan_req, recv).expect("decode nan override");
+    assert_eq!(
+        nan_dec.points.len(),
+        0,
+        "final NaN arm must supersede earlier as_int"
+    );
+    assert_eq!(nan_dec.rejected, 1);
 
     // R11#22: overwritten Gauge arm + empty surviving Sum arm must NOT invent a rejected datapoint.
     let mut empty_surv_metric = Vec::new();

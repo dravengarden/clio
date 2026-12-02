@@ -576,9 +576,13 @@ fn redact_diagnostic_text(raw: &str, was_truncated: bool) -> String {
         }
     };
     let mut in_credential_header = false;
+    let mut in_malformed_structured = false;
     for line in raw.lines() {
         let t = line.trim();
         if t.is_empty() {
+            if in_malformed_structured {
+                continue;
+            }
             if !plain_block.is_empty() {
                 plain_block.push(line);
             }
@@ -594,12 +598,17 @@ fn redact_diagnostic_text(raw: &str, was_truncated: bool) -> String {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(t) {
             flush_plain(&mut plain_block, &mut out_lines);
             in_credential_header = false;
+            in_malformed_structured = false;
             out_lines.push(redact_diagnostic_json(&val).to_string());
+        } else if in_malformed_structured {
+            // Suppress all remaining lines of a malformed multiline JSON fragment so escaped keys
+            // like `"pass\u0077ord": "secret"` on subsequent lines never reach plaintext redaction (R12#2).
         } else if is_malformed_structured_diagnostic(t, was_truncated) {
             // Malformed or truncated JSON (including escaped keys such as `pass\u0077ord` with
-            // an embedded `Authorization:` substring) must stay on the fail-closed path (R11#2).
+            // an embedded `Authorization:` substring) must stay on the fail-closed path (R11#2, R12#2).
             flush_plain(&mut plain_block, &mut out_lines);
             in_credential_header = false;
+            in_malformed_structured = true;
             out_lines.push("[redacted incomplete structured diagnostic]".into());
         } else if clio_core::line_has_credential_header(line) {
             // Plaintext or bracketed-log-prefix credential headers (`[debug] Authorization: ...`)
@@ -3467,6 +3476,20 @@ mod tests {
         assert!(
             scrubbed_malformed.contains("redacted incomplete structured diagnostic"),
             "{scrubbed_malformed}"
+        );
+
+        // R12#2: multiline malformed JSON whose opening `{` is on line 1 and escaped key
+        // `"pass\u0077ord"` is on line 2 must suppress the entire fragment.
+        let multiline_malformed =
+            "{\n  \"pass\\u0077ord\": \"multiline_secret_77\",\n  \"msg\": \"boom\"";
+        let scrubbed_multi = redact_diagnostic_text(multiline_malformed, false);
+        assert!(
+            !scrubbed_multi.contains("multiline_secret_77"),
+            "{scrubbed_multi}"
+        );
+        assert!(
+            scrubbed_multi.contains("redacted incomplete structured diagnostic"),
+            "{scrubbed_multi}"
         );
     }
 }

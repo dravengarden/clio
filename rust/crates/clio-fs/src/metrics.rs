@@ -1130,7 +1130,7 @@ pub fn read_metrics(dir: &Path, q: &MetricsQuery) -> Result<MetricsReport, FsErr
             };
             if !valid_interval(&file, &job, k) {
                 incomplete.push(state(
-                    IntervalStatus::Missing,
+                    IntervalStatus::Partial,
                     Some("invalid interval file".to_owned()),
                 ));
                 continue;

@@ -35,9 +35,10 @@ pub trait DiskBudgetHook: Send + Sync {
     /// Reserve temporary workspace bytes AND enter an in-flight mutation before writing any output.
     /// Returning `None` defers compression until global cap headroom is available.
     fn try_reserve(&self, bytes: u64) -> Option<Box<dyn DiskBudgetGuard>>;
-    /// Enter an in-flight mutation guard BEFORE performing retention unlinks / `pruned.json` updates
-    /// so concurrent reconciliations cannot double-debit reclaimed bytes (R11#7).
-    fn begin_mutation(&self) -> Box<dyn DiskBudgetGuard>;
+    /// Enter an in-flight mutation guard reserving `workspace_bytes` (e.g. for `pruned.json`
+    /// replacement) BEFORE performing retention unlinks so concurrent reconciliations cannot
+    /// double-debit reclaimed bytes and watermark temp writes are accounted for (R11#7, R12#10).
+    fn begin_mutation(&self, workspace_bytes: u64) -> Box<dyn DiskBudgetGuard>;
 }
 
 #[derive(Clone)]
@@ -932,12 +933,10 @@ impl Background {
     }
 
     fn run_retain(&self) {
-        // Enter accounting generation BEFORE filesystem mutations so concurrent reconciliations
-        // cannot double-debit reclaimed bytes and `pruned.json` growth is charged (R11#7).
-        let mut_guard = self
-            .disk_budget
-            .as_deref()
-            .map(DiskBudgetHook::begin_mutation);
+        // Enter accounting generation with bounded watermark workspace BEFORE filesystem mutations
+        // so concurrent reconciliations cannot double-debit reclaimed bytes and `pruned.json`
+        // replacement temp bytes are accounted in global reservations (R11#7, R12#10).
+        let mut_guard = self.disk_budget.as_deref().map(|h| h.begin_mutation(512));
         match retain_with_delta(&self.dir, &self.policy, now_epoch_ms()) {
             Ok((_, _, added, removed)) => {
                 if let Some(g) = mut_guard {

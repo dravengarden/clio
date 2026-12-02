@@ -226,20 +226,39 @@ fn is_unambiguous_non_userinfo_host(prefix: &[u8]) -> bool {
     is_valid_host_label_bytes(prefix)
 }
 
-fn is_closing_single_quote(authority_run: &[u8], idx: usize, tail_after_run: &[u8]) -> bool {
+fn is_closing_single_quote(
+    authority_run: &[u8],
+    idx: usize,
+    tail_after_run: &[u8],
+    enclosing_bracket: Option<u8>,
+) -> bool {
     let Some(&next) = authority_run.get(idx + 1) else {
         return true;
     };
+    let prefix = &authority_run[..idx];
     let has_later_at = authority_run[idx + 1..].contains(&b'@');
     if has_later_at {
-        // If a URL path/query/fragment immediately follows the authority run (e.g.
-        // `'https://user.name:12345','sample@example.test/v1'`), fail closed and treat `'` as
-        // part of userinfo rather than a closing quote (R11#3).
+        // If a URL path/query/fragment immediately follows the authority run, fail closed (R11#3).
         if matches!(tail_after_run.first(), Some(b'/' | b'?' | b'#')) {
             return false;
         }
-        if !is_unambiguous_non_userinfo_host(&authority_run[..idx]) {
+        if !is_unambiguous_non_userinfo_host(prefix) {
             return false;
+        }
+        // When `prefix` contains `:` (e.g. `'https://user.name:12345','sample@example.test'`),
+        // `host:port` is syntactically indistinguishable from `user:numeric_pass`; fail closed
+        // unless an explicit matching outer bracket (`('https://...'),'bob@corp'`) establishes a
+        // separate quoted field (R12#3).
+        let prefix_has_colon = prefix.contains(&b':');
+        if prefix_has_colon {
+            let expected_close = match enclosing_bracket {
+                Some(b'(') => Some(b')'),
+                Some(b'[') => Some(b']'),
+                _ => None,
+            };
+            if expected_close != Some(next) {
+                return false;
+            }
         }
     }
     if matches!(next, b',' | b';')
@@ -328,10 +347,13 @@ pub fn strip_url_userinfo(input: &str) -> String {
         }
         let mut authority_end = raw_end;
         if single_quoted {
+            let enclosing_bracket = (scheme_start >= 2)
+                .then(|| bytes[scheme_start - 2])
+                .filter(|&b| matches!(b, b'(' | b'['));
             let run = &rbytes[..raw_end];
             let tail = &rbytes[raw_end..];
             for (idx, &b) in run.iter().enumerate() {
-                if b == b'\'' && is_closing_single_quote(run, idx, tail) {
+                if b == b'\'' && is_closing_single_quote(run, idx, tail, enclosing_bracket) {
                     authority_end = idx;
                     break;
                 }
@@ -1037,9 +1059,19 @@ User-Agent: clio-test",
             "{sq_pw}"
         );
 
-        let sq_pair = redact_str("'https://example.test:8443','bob@corp.test'");
-        assert!(sq_pair.contains("https://example.test:8443"), "{sq_pair}");
+        let sq_pair = redact_str("'https://example.test:8443/api','bob@corp.test'");
+        assert!(
+            sq_pair.contains("https://example.test:8443/api"),
+            "{sq_pair}"
+        );
         assert!(sq_pair.contains("bob@corp.test"), "{sq_pair}");
+
+        // R12#3: ambiguous `'https://user.name:12345','sample@example.test'` (no path, no outer
+        // bracket) must fail closed and redact up to `@`.
+        let sq_ambig = redact_str("'https://user.name:12345','sample@example.test'");
+        assert!(!sq_ambig.contains("12345"), "{sq_ambig}");
+        assert!(!sq_ambig.contains("sample@"), "{sq_ambig}");
+        assert!(sq_ambig.contains("[REDACTED]@example.test"), "{sq_ambig}");
 
         // R10#1: password containing `')` before `@` must still redact up to `@`.
         let sq_paren = redact_str("'https://alice:p')ass@example.test/v1'");

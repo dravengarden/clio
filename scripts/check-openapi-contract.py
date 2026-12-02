@@ -189,13 +189,31 @@ def parse_inline_scalar(raw: str) -> Any:
             assert key not in out, f"duplicate YAML flow mapping key {key!r}"
             out[key] = parse_inline_scalar(kv[1])
         return out
-    if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
+    if raw.startswith('"'):
+        # Require a single valid JSON double-quoted string with no trailing/adjacent tokens (R12#23).
         try:
-            return json.loads(raw)
-        except json.JSONDecodeError:
-            return raw[1:-1]
-    if len(raw) >= 2 and raw[0] == "'" and raw[-1] == "'":
-        return raw[1:-1].replace("''", "'")
+            val = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise AssertionError(f"invalid double-quoted YAML scalar: {raw!r}") from exc
+        assert isinstance(val, str), f"expected double-quoted YAML string: {raw!r}"
+        return val
+    if raw.startswith("'"):
+        assert len(raw) >= 2 and raw.endswith("'"), f"unterminated single-quoted YAML scalar: {raw!r}"
+        inner = raw[1:-1]
+        # Inside a YAML single-quoted scalar, `'` may only appear escaped as `''` (R12#23).
+        i = 0
+        out_chars: list[str] = []
+        while i < len(inner):
+            if inner[i] == "'":
+                assert i + 1 < len(inner) and inner[i + 1] == "'", (
+                    f"unexpected unescaped single quote in YAML scalar: {raw!r}"
+                )
+                out_chars.append("'")
+                i += 2
+            else:
+                out_chars.append(inner[i])
+                i += 1
+        return "".join(out_chars)
     if raw == "true":
         return True
     if raw == "false":
@@ -546,12 +564,23 @@ def validate_spec_contract(spec: str, vec_bytes: bytes) -> None:
         assert low not in seen_lower, f"duplicate webhook header parameter {pname!r}"
         seen_lower.add(low)
         header_params[pname] = param
-    for req_hdr in ("X-Clio-Delivery-Id", "X-Clio-Timestamp", "X-Clio-Signature"):
+    expected_header_schemas = {
+        "X-Clio-Delivery-Id": {"type": "string", "minLength": 8, "maxLength": 128},
+        "X-Clio-Timestamp": {"type": "string", "pattern": "^[0-9]{10,13}$"},
+        "X-Clio-Signature": {"type": "string", "pattern": "^sha256=[0-9a-f]{64}$"},
+    }
+    for req_hdr, expected_sch in expected_header_schemas.items():
         assert req_hdr in header_params, f"missing webhook header parameter {req_hdr}"
         p = header_params[req_hdr]
         assert p.get("in") == "header", f"webhook parameter {req_hdr} must have in: header"
         assert p.get("required") is True, f"webhook parameter {req_hdr} must have required: true"
-        assert isinstance(p.get("schema"), dict), f"webhook parameter {req_hdr} missing schema"
+        sch = p.get("schema")
+        assert isinstance(sch, dict), f"webhook parameter {req_hdr} missing schema"
+        # Enforce exact runtime webhook header schema constraints directly (R12#21).
+        for k, v in expected_sch.items():
+            assert sch.get(k) == v, (
+                f"webhook parameter {req_hdr}.schema.{k} must be {v!r}, got {sch.get(k)!r}"
+            )
 
     schemas = get_nested(doc, ["components", "schemas"])
     assert isinstance(schemas, dict), "components.schemas must be a mapping"

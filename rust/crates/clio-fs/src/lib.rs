@@ -114,8 +114,9 @@ impl Policy {
     }
 }
 
-/// Segment index version with strict unresolved-definition validation + Bloom indexes (R9#19, R10#25).
-pub(crate) const CURRENT_INDEX_VERSION: u8 = 4;
+/// Segment index version with strict unresolved-definition validation, checksummed Bloom indexes,
+/// and empty-string presence compatibility across `trace_id`/`span_id`/`code`/`event_name` (R9#19, R10#25, R12#12).
+pub(crate) const CURRENT_INDEX_VERSION: u8 = 5;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SegmentMeta {

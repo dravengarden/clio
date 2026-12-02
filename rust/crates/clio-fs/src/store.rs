@@ -764,7 +764,7 @@ pub(crate) fn compress_with_delta_budgeted(
         Err(err) => return Err(err.into()),
     };
     if bytes.is_empty() {
-        let mut_guard = disk_budget.map(crate::DiskBudgetHook::begin_mutation);
+        let mut_guard = disk_budget.map(|h| h.begin_mutation(0));
         let res = (|| -> Result<u64, FsError> {
             let removed = remove_active_and_sidecar(&active)?;
             sync_dir_checked(dir)?;
@@ -918,9 +918,9 @@ fn summarize_checked(bytes: &[u8]) -> Result<SegmentMeta, ()> {
                     .entry(rec.level.as_str().to_owned())
                     .or_insert(0) += 1;
                 services.insert(rec.service);
-                if let Some(tid) = rec.trace_id.as_deref()
-                    && !tid.is_empty()
-                {
+                // Index `trace_id` and `span_id` including explicit empty strings `""` so v5
+                // presence/Bloom flags stay sound for every equality predicate (R12#12).
+                if let Some(tid) = rec.trace_id.as_deref() {
                     meta.has_traces = true;
                     if !trace_overflow {
                         trace_ids.insert(tid.to_ascii_lowercase());
@@ -930,9 +930,7 @@ fn summarize_checked(bytes: &[u8]) -> Result<SegmentMeta, ()> {
                         }
                     }
                 }
-                if let Some(sid) = rec.fields.get("span_id").and_then(|v| v.as_str())
-                    && !sid.is_empty()
-                {
+                if let Some(sid) = rec.fields.get("span_id").and_then(|v| v.as_str()) {
                     meta.has_spans = true;
                     if !span_overflow {
                         span_ids.insert(sid.to_ascii_lowercase());
@@ -1061,17 +1059,25 @@ pub(crate) fn retain_with_delta(
             .iter()
             .map(|(_, m)| m.compressed_bytes)
             .sum::<u64>();
-    for (path, meta) in &remaining {
-        if total <= policy.max_bytes {
-            break;
+    if total > policy.max_bytes {
+        // Rank size-eviction candidates by validated payload timestamps so a pre-v5 segment with
+        // a stale low sidecar timestamp is never evicted ahead of an older sibling (R12#11).
+        let mut ranked: Vec<(u64, PathBuf, u64)> = remaining
+            .iter()
+            .filter_map(|(path, meta)| {
+                let valid_max = validated_segment_max_ts(path, meta)?;
+                Some((valid_max, path.clone(), meta.compressed_bytes))
+            })
+            .collect();
+        ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (valid_max, path, compressed_bytes) in ranked {
+            if total <= policy.max_bytes {
+                break;
+            }
+            pruned_max = Some(pruned_max.map_or(valid_max, |m: u64| m.max(valid_max)));
+            to_remove_segs.push((path, compressed_bytes, false));
+            total = total.saturating_sub(compressed_bytes);
         }
-        let Some(valid_max) = validated_segment_max_ts(path, meta) else {
-            // Corrupt/unresolved pre-v4 segment: preserve for recovery (R10#12).
-            continue;
-        };
-        pruned_max = Some(pruned_max.map_or(valid_max, |m: u64| m.max(valid_max)));
-        to_remove_segs.push((path.clone(), meta.compressed_bytes, false));
-        total = total.saturating_sub(meta.compressed_bytes);
     }
     let mut raw: Vec<&PathBuf> = listing
         .actives
@@ -1167,45 +1173,58 @@ fn segment_payload_valid(path: &Path, meta: &SegmentMeta) -> bool {
     validated_segment_max_ts(path, meta).is_some()
 }
 
-/// Return `(validated_max_ts_ms, compressed_bytes, filename)` for the oldest finalized segment in `dir`.
-pub fn oldest_evictable_segment_dir(dir: &Path) -> Result<Option<(u64, u64, String)>, FsError> {
+/// Pick the globally oldest valid finalized segment in `dir` ranked by `(validated_max_ts, filename)`
+/// so a pre-v5 segment with a stale low sidecar timestamp is never evicted ahead of an older sibling (R12#11).
+fn pick_oldest_validated_segment(
+    dir: &Path,
+) -> Result<Option<(u64, u64, PathBuf, String)>, FsError> {
     let listing = layout::list(dir)?;
-    for (p, m) in &listing.segments {
-        let Some(max_ts) = validated_segment_max_ts(p, m) else {
+    let mut best: Option<(u64, u64, PathBuf, String)> = None;
+    for (path, meta) in listing.segments {
+        let Some(max_ts) = validated_segment_max_ts(&path, &meta) else {
             continue;
         };
-        if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-            return Ok(Some((max_ts, m.compressed_bytes, name.to_owned())));
+        let Some(name) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(ToOwned::to_owned)
+        else {
+            continue;
+        };
+        let is_older = best
+            .as_ref()
+            .is_none_or(|(b_ts, _, _, b_name)| (max_ts, &name) < (*b_ts, b_name));
+        if is_older {
+            best = Some((max_ts, meta.compressed_bytes, path, name));
         }
     }
-    Ok(None)
+    Ok(best)
+}
+
+/// Return `(validated_max_ts_ms, compressed_bytes, filename)` for the oldest finalized segment in `dir`.
+pub fn oldest_evictable_segment_dir(dir: &Path) -> Result<Option<(u64, u64, String)>, FsError> {
+    Ok(pick_oldest_validated_segment(dir)?
+        .map(|(max_ts, compressed_bytes, _, name)| (max_ts, compressed_bytes, name)))
 }
 
 pub(crate) fn oldest_evictable_segment(dir: &Path) -> Result<Option<(u64, u64, String)>, FsError> {
     oldest_evictable_segment_dir(dir)
 }
 
-/// Evict the oldest finalized segment in `dir` only if its filename still equals `expected_name`,
-/// publishing its validated maximum timestamp to `pruned.json` (R11#11).
+/// Evict the oldest finalized segment in `dir` only if its filename still equals `expected_name`
+/// under the same validated-timestamp ranking, publishing its validated max timestamp to `pruned.json` (R11#11, R12#11).
 pub(crate) fn evict_segment_if_oldest(dir: &Path, expected_name: &str) -> Result<u64, FsError> {
-    let listing = layout::list(dir)?;
-    for (path, meta) in listing.segments {
-        let Some(max_ts) = validated_segment_max_ts(&path, &meta) else {
-            continue;
-        };
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            return Ok(0);
-        };
-        if name != expected_name {
-            return Ok(0);
-        }
-        record_pruned(dir, max_ts)?;
-        sync_dir_checked(dir)?;
-        let freed = remove_segment_checked(dir, &path)?;
-        sync_dir_checked(dir)?;
-        return Ok(freed);
+    let Some((max_ts, _, path, name)) = pick_oldest_validated_segment(dir)? else {
+        return Ok(0);
+    };
+    if name != expected_name {
+        return Ok(0);
     }
-    Ok(0)
+    record_pruned(dir, max_ts)?;
+    sync_dir_checked(dir)?;
+    let freed = remove_segment_checked(dir, &path)?;
+    sync_dir_checked(dir)?;
+    Ok(freed)
 }
 
 /// Acquire `owner.lock` non-blockingly on an unopened stream directory and evict `expected_name`
