@@ -977,8 +977,12 @@ pub fn valid_interval(file: &IntervalFile, job: &JobRecord, k: u64) -> bool {
             };
             bounds_ok
                 && match &p.value {
+                    PointValue::Sum(n) | PointValue::Gauge(n) => match (n.as_int, n.as_double) {
+                        (Some(_), None) => true,
+                        (None, Some(d)) => d.is_finite(),
+                        _ => false,
+                    },
                     PointValue::ExpHistogram(h) => h.is_valid(),
-                    _ => true,
                 }
         })
 }

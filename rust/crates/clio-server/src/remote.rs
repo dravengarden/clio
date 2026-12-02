@@ -595,14 +595,13 @@ fn redact_diagnostic_text(raw: &str, was_truncated: bool) -> String {
             plain_block.push(line);
             continue;
         }
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(t) {
+        if in_malformed_structured {
+            // Keep suppressing ALL lines inside a malformed multiline JSON fragment even if a
+            // line parses on its own as a standalone JSON string/number value (R12#2, R13#2).
+        } else if let Ok(val) = serde_json::from_str::<serde_json::Value>(t) {
             flush_plain(&mut plain_block, &mut out_lines);
             in_credential_header = false;
-            in_malformed_structured = false;
             out_lines.push(redact_diagnostic_json(&val).to_string());
-        } else if in_malformed_structured {
-            // Suppress all remaining lines of a malformed multiline JSON fragment so escaped keys
-            // like `"pass\u0077ord": "secret"` on subsequent lines never reach plaintext redaction (R12#2).
         } else if is_malformed_structured_diagnostic(t, was_truncated) {
             // Malformed or truncated JSON (including escaped keys such as `pass\u0077ord` with
             // an embedded `Authorization:` substring) must stay on the fail-closed path (R11#2, R12#2).
@@ -3490,6 +3489,15 @@ mod tests {
         assert!(
             scrubbed_multi.contains("redacted incomplete structured diagnostic"),
             "{scrubbed_multi}"
+        );
+
+        // R13#2: standalone JSON string value on its own line inside a malformed multiline object
+        // must remain suppressed rather than clearing suppression and leaking the secret.
+        let standalone_val = "{\n  \"token\":\n  \"standalone_secret_88\"\n";
+        let scrubbed_standalone = redact_diagnostic_text(standalone_val, false);
+        assert!(
+            !scrubbed_standalone.contains("standalone_secret_88"),
+            "{scrubbed_standalone}"
         );
     }
 }

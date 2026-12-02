@@ -1333,7 +1333,8 @@ fn reject_json_metric_dps(
     budget: usize,
     out: &mut DecodedMetrics,
 ) {
-    let mut saw_dp = false;
+    // Count ONLY actual datapoints on discarded paths; an unnamed/armless empty metric object
+    // must never fabricate a synthetic rejection (R13#19).
     for container in [
         metric.get("gauge"),
         metric.get("sum"),
@@ -1344,14 +1345,10 @@ fn reject_json_metric_dps(
     .into_iter()
     .flatten()
     {
-        if let Value::Object(obj) = container
-            && reject_json_container_dps(service, obj, fallback_ns, decoded_bytes, budget, out)
-        {
-            saw_dp = true;
+        if let Value::Object(obj) = container {
+            let _ =
+                reject_json_container_dps(service, obj, fallback_ns, decoded_bytes, budget, out);
         }
-    }
-    if !saw_dp {
-        out.record_reject(service, fallback_ns, decoded_bytes, budget);
     }
 }
 
@@ -1363,19 +1360,12 @@ fn reject_json_scope_dps(
     budget: usize,
     out: &mut DecodedMetrics,
 ) {
-    let mut saw_any = false;
     if let Some(Value::Array(metrics)) = sm.get("metrics") {
         for raw in metrics {
-            saw_any = true;
             if let Value::Object(m) = raw {
                 reject_json_metric_dps(service, m, fallback_ns, decoded_bytes, budget, out);
-            } else {
-                out.record_reject(service, fallback_ns, decoded_bytes, budget);
             }
         }
-    }
-    if !saw_any {
-        out.record_reject(service, fallback_ns, decoded_bytes, budget);
     }
 }
 

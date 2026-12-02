@@ -114,15 +114,37 @@ def _split_flow_items(inner: str) -> list[str]:
     return items
 
 
+def _parse_quoted_scalar(raw: str) -> str:
+    if raw.startswith('"'):
+        try:
+            val = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise AssertionError(f"invalid double-quoted YAML scalar: {raw!r}") from exc
+        assert isinstance(val, str), f"expected double-quoted YAML string: {raw!r}"
+        return val
+    assert raw.startswith("'") and len(raw) >= 2 and raw.endswith("'"), (
+        f"unterminated single-quoted YAML scalar: {raw!r}"
+    )
+    inner = raw[1:-1]
+    i = 0
+    out_chars: list[str] = []
+    while i < len(inner):
+        if inner[i] == "'":
+            assert i + 1 < len(inner) and inner[i + 1] == "'", (
+                f"unexpected unescaped single quote in YAML scalar: {raw!r}"
+            )
+            out_chars.append("'")
+            i += 2
+        else:
+            out_chars.append(inner[i])
+            i += 1
+    return "".join(out_chars)
+
+
 def _unquote_key(raw: str) -> str:
     raw = raw.strip()
-    if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
-        try:
-            return str(json.loads(raw))
-        except json.JSONDecodeError:
-            return raw[1:-1]
-    if len(raw) >= 2 and raw[0] == "'" and raw[-1] == "'":
-        return raw[1:-1].replace("''", "'")
+    if raw.startswith('"') or raw.startswith("'"):
+        return _parse_quoted_scalar(raw)
     return raw
 
 
@@ -189,31 +211,8 @@ def parse_inline_scalar(raw: str) -> Any:
             assert key not in out, f"duplicate YAML flow mapping key {key!r}"
             out[key] = parse_inline_scalar(kv[1])
         return out
-    if raw.startswith('"'):
-        # Require a single valid JSON double-quoted string with no trailing/adjacent tokens (R12#23).
-        try:
-            val = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            raise AssertionError(f"invalid double-quoted YAML scalar: {raw!r}") from exc
-        assert isinstance(val, str), f"expected double-quoted YAML string: {raw!r}"
-        return val
-    if raw.startswith("'"):
-        assert len(raw) >= 2 and raw.endswith("'"), f"unterminated single-quoted YAML scalar: {raw!r}"
-        inner = raw[1:-1]
-        # Inside a YAML single-quoted scalar, `'` may only appear escaped as `''` (R12#23).
-        i = 0
-        out_chars: list[str] = []
-        while i < len(inner):
-            if inner[i] == "'":
-                assert i + 1 < len(inner) and inner[i + 1] == "'", (
-                    f"unexpected unescaped single quote in YAML scalar: {raw!r}"
-                )
-                out_chars.append("'")
-                i += 2
-            else:
-                out_chars.append(inner[i])
-                i += 1
-        return "".join(out_chars)
+    if raw.startswith('"') or raw.startswith("'"):
+        return _parse_quoted_scalar(raw)
     if raw == "true":
         return True
     if raw == "false":
@@ -576,11 +575,14 @@ def validate_spec_contract(spec: str, vec_bytes: bytes) -> None:
         assert p.get("required") is True, f"webhook parameter {req_hdr} must have required: true"
         sch = p.get("schema")
         assert isinstance(sch, dict), f"webhook parameter {req_hdr} missing schema"
-        # Enforce exact runtime webhook header schema constraints directly (R12#21).
-        for k, v in expected_sch.items():
-            assert sch.get(k) == v, (
-                f"webhook parameter {req_hdr}.schema.{k} must be {v!r}, got {sch.get(k)!r}"
-            )
+        # Enforce exact validation-keyword equality so extra restrictive keywords (like `enum`)
+        # cannot sneak into webhook header schemas (R12#21, R13#21).
+        allowed_annotations = {"title", "description", "example", "examples"}
+        validation_keys = {k: v for k, v in sch.items() if k not in allowed_annotations}
+        assert validation_keys == expected_sch, (
+            f"webhook parameter {req_hdr}.schema validation keywords must be {expected_sch!r}, "
+            f"got {validation_keys!r}"
+        )
 
     schemas = get_nested(doc, ["components", "schemas"])
     assert isinstance(schemas, dict), "components.schemas must be a mapping"

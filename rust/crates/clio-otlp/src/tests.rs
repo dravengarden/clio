@@ -647,4 +647,60 @@ fn round10_pb_merges_repeated_resource_validates_nested_kv_and_ignores_overwritt
         empty_surv_dec.rejected, 0,
         "empty surviving metric arm must not fabricate a rejected datapoint"
     );
+
+    // R13#17: invalid UTF-8 in Metric.description (field 2) must fail normal protobuf decode.
+    let mut bad_desc_metric = Vec::new();
+    bad_desc_metric.extend(encode_ld(1, b"m_bad_desc"));
+    bad_desc_metric.extend(encode_ld(2, &[0xff, 0xfe]));
+    bad_desc_metric.extend(encode_ld(5, &encode_ld(1, &make_dp(recv, 7))));
+    let bad_desc_req = encode_ld(1, &encode_ld(2, &encode_ld(2, &bad_desc_metric)));
+    assert!(
+        decode_metrics_protobuf(&bad_desc_req, recv).is_err(),
+        "invalid UTF-8 Metric.description must fail protobuf decode"
+    );
+
+    // R13#18: truncated Exemplar submessage (tag 5) must fail normal NumberDataPoint decode too.
+    let mut bad_ex_dp = make_dp(recv, 9);
+    // Exemplar field 4 (span_id, length-delimited) declaring 8 bytes with only 1 byte present.
+    bad_ex_dp.extend(encode_ld(5, &[0x22, 0x08, 0xaa]));
+    let mut bad_ex_metric = Vec::new();
+    bad_ex_metric.extend(encode_ld(1, b"m_bad_ex"));
+    bad_ex_metric.extend(encode_ld(5, &encode_ld(1, &bad_ex_dp)));
+    let bad_ex_req = encode_ld(1, &encode_ld(2, &encode_ld(2, &bad_ex_metric)));
+    assert!(
+        decode_metrics_protobuf(&bad_ex_req, recv).is_err(),
+        "malformed Exemplar submessage must fail normal protobuf decode"
+    );
+
+    // R13#19: empty/armless OTLP/JSON metric must not fabricate a synthetic rejected count.
+    let empty_json = r#"{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"empty_m"}]}]}]}"#;
+    let empty_json_dec = decode_metrics_json(empty_json, recv).expect("empty json metric");
+    assert_eq!(empty_json_dec.points.len(), 0);
+    assert_eq!(
+        empty_json_dec.rejected, 0,
+        "armless JSON metric must not emit synthetic rejected count"
+    );
+
+    // R13#16: repeated array_value (tag 5) in one AnyValue merges elements instead of overwriting.
+    let av_elem_a = encode_ld(1, b"alpha");
+    let av_elem_b = encode_ld(1, b"beta");
+    let mut merged_av = Vec::new();
+    merged_av.extend(encode_ld(5, &encode_ld(1, &av_elem_a)));
+    merged_av.extend(encode_ld(5, &encode_ld(1, &av_elem_b)));
+    let mut arr_kv = Vec::new();
+    arr_kv.extend(encode_ld(1, b"tags"));
+    arr_kv.extend(encode_ld(2, &merged_av));
+    let mut arr_dp = make_dp(recv, 11);
+    arr_dp.extend(encode_ld(7, &arr_kv));
+    let mut arr_metric = Vec::new();
+    arr_metric.extend(encode_ld(1, b"m_arr"));
+    arr_metric.extend(encode_ld(5, &encode_ld(1, &arr_dp)));
+    let arr_req = encode_ld(1, &encode_ld(2, &encode_ld(2, &arr_metric)));
+    let arr_dec = decode_metrics_protobuf(&arr_req, recv).expect("merged array_value");
+    assert_eq!(arr_dec.points.len(), 1);
+    assert_eq!(
+        arr_dec.points[0].attributes.get("tags"),
+        Some(&serde_json::json!(["alpha", "beta"])),
+        "repeated array_value fragments in one AnyValue must merge"
+    );
 }

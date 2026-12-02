@@ -1041,42 +1041,45 @@ pub(crate) fn retain_with_delta(
     let mut remaining = Vec::new();
     let mut pruned_max = None::<u64>;
 
+    let size = |p: &PathBuf| p.metadata().map_or(0, |m| m.len());
     for (path, meta) in listing.segments {
-        if meta.max_ts_ms < cutoff
+        // For pre-v5 segments, ALWAYS validate payload timestamps rather than gating on a
+        // potentially stale-high sidecar timestamp (R13#12).
+        let should_check_age =
+            meta.version < crate::CURRENT_INDEX_VERSION || meta.max_ts_ms < cutoff;
+        if should_check_age
             && let Some(valid_max) = validated_segment_max_ts(&path, &meta)
             && valid_max < cutoff
         {
+            let obs_len = size(&path);
             pruned_max = Some(pruned_max.map_or(valid_max, |m: u64| m.max(valid_max)));
-            to_remove_segs.push((path, meta.compressed_bytes, true));
+            to_remove_segs.push((path, obs_len, true));
             continue;
         }
         remaining.push((path, meta));
     }
-    let size = |p: &PathBuf| p.metadata().map_or(0, |m| m.len());
     let active_bytes: u64 = listing.actives.iter().map(size).sum();
-    let mut total: u64 = active_bytes
-        + remaining
-            .iter()
-            .map(|(_, m)| m.compressed_bytes)
-            .sum::<u64>();
+    // Use observed on-disk payload lengths (NOT untrusted sidecar `compressed_bytes`, which is 0
+    // for segments with corrupt sidecars) for both initial total and planned debits (R13#13).
+    let mut total: u64 = active_bytes + remaining.iter().map(|(p, _)| size(p)).sum::<u64>();
     if total > policy.max_bytes {
         // Rank size-eviction candidates by validated payload timestamps so a pre-v5 segment with
-        // a stale low sidecar timestamp is never evicted ahead of an older sibling (R12#11).
+        // a stale low or high sidecar timestamp is ordered accurately (R12#11, R13#12, R13#13).
         let mut ranked: Vec<(u64, PathBuf, u64)> = remaining
             .iter()
             .filter_map(|(path, meta)| {
                 let valid_max = validated_segment_max_ts(path, meta)?;
-                Some((valid_max, path.clone(), meta.compressed_bytes))
+                Some((valid_max, path.clone(), size(path)))
             })
             .collect();
         ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        for (valid_max, path, compressed_bytes) in ranked {
+        for (valid_max, path, obs_bytes) in ranked {
             if total <= policy.max_bytes {
                 break;
             }
             pruned_max = Some(pruned_max.map_or(valid_max, |m: u64| m.max(valid_max)));
-            to_remove_segs.push((path, compressed_bytes, false));
-            total = total.saturating_sub(compressed_bytes);
+            to_remove_segs.push((path, obs_bytes, false));
+            total = total.saturating_sub(obs_bytes);
         }
     }
     let mut raw: Vec<&PathBuf> = listing
@@ -1166,7 +1169,9 @@ fn validated_segment_max_ts(path: &Path, meta: &SegmentMeta) -> Option<u64> {
     let mut raw = Vec::new();
     dec.read_to_end(&mut raw).ok()?;
     let checked = summarize_checked(&raw).ok()?;
-    Some(checked.max_ts_ms.max(meta.max_ts_ms))
+    // Return the actual validated payload maximum rather than letting a stale high sidecar
+    // timestamp mask an older pre-v5 segment during age/size eviction (R13#12).
+    Some(checked.max_ts_ms)
 }
 
 fn segment_payload_valid(path: &Path, meta: &SegmentMeta) -> bool {
@@ -1199,6 +1204,50 @@ fn pick_oldest_validated_segment(
         }
     }
     Ok(best)
+}
+
+/// Return `true` only when `dir` holds actual committed stream payload: a finalized segment
+/// with its published `.idx.json` sidecar, or an active file whose dual-slot checksummed `.len`
+/// boundary is nonzero and within payload length (or contains a newline when no `.len` sidecar
+/// exists) (R11#15, R12#13, R13#11).
+#[must_use]
+pub fn has_committed_stream_data(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        let path = e.path();
+        let Some(name) = e.file_name().to_str().map(ToOwned::to_owned) else {
+            return false;
+        };
+        if let Some(StoreName::Segment(n)) = parse_store_name(&name) {
+            return dir.join(idx_name(n)).exists();
+        }
+        if let Some(StoreName::Active(_)) = parse_store_name(&name) {
+            let payload_len = path.metadata().map_or(0, |m| m.len());
+            if payload_len == 0 {
+                return false;
+            }
+            match layout::read_committed_len(&path, false) {
+                Ok(Some(committed)) => return committed > 0 && committed <= payload_len,
+                Err(_) => return false,
+                Ok(None) => {
+                    if let Ok(mut f) = fs::File::open(&path) {
+                        let mut buf = [0_u8; 4096];
+                        while let Ok(n) = f.read(&mut buf) {
+                            if n == 0 {
+                                break;
+                            }
+                            if buf[..n].contains(&b'\n') {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        false
+    })
 }
 
 /// Return `(validated_max_ts_ms, compressed_bytes, filename)` for the oldest finalized segment in `dir`.

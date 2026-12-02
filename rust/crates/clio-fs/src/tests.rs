@@ -1782,5 +1782,59 @@ fn round9_short_active_prefix_equal_ms_ties_and_legacy_clio_unit() {
         corrupt_mrep.intervals_incomplete
     );
 
+    // R13#15 & R12#22: interval with empty Number (neither as_int nor as_double) fails valid_interval
+    // and reports Partial (not Complete or Missing).
+    let bad_num_iv = IntervalFile {
+        schema: INTERVAL_SCHEMA_V2.into(),
+        emitter: "otlp-broken".into(),
+        job_hash: OTLP_INGEST_JOB_HASH.into(),
+        interval_ms: 60_000,
+        k: k + 1,
+        status: IntervalStatus::Complete,
+        stale_reason: None,
+        coverage: Coverage {
+            complete: true,
+            unreadable_files: 0,
+            retention_gap: false,
+            pruned_until_ms: None,
+        },
+        computed_unix_nano: (k + 2) * 60_000 * 1_000_000,
+        points: vec![clio_core::DataPoint {
+            name: "empty_sum".into(),
+            attributes: serde_json::Map::new(),
+            stream_meta: serde_json::Map::new(),
+            start_time_unix_nano: (k + 1) * 60_000 * 1_000_000,
+            time_unix_nano: (k + 2) * 60_000 * 1_000_000,
+            value: clio_core::PointValue::Sum(clio_core::Number {
+                as_int: None,
+                as_double: None,
+            }),
+        }],
+    };
+    fs::write(
+        edir.join(format!("{:020}.json", k + 1)),
+        serde_json::to_vec(&bad_num_iv).unwrap(),
+    )
+    .unwrap();
+    let bad_num_rep = read_metrics(
+        &mdir,
+        &MetricsQuery {
+            from_ms: (k + 1) * 60_000,
+            to_ms: (k + 2) * 60_000,
+            ..MetricsQuery::default()
+        },
+    )
+    .expect("read bad num");
+    assert!(
+        bad_num_rep
+            .intervals_incomplete
+            .iter()
+            .any(|st| st.emitter == "otlp-broken"
+                && st.k == k + 1
+                && st.status == IntervalStatus::Partial),
+        "empty Number arm must fail valid_interval as Partial, got {:?}",
+        bad_num_rep.intervals_incomplete
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }

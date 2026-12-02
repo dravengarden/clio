@@ -332,41 +332,60 @@ pub fn run_trace(
             &mut linked_traces,
         );
     }
-    // When per-stream truncation or display limits may have dropped local parent spans, run a
-    // bounded span-only lookup across local trace dirs before reporting parents as missing (R12#19).
+    // When per-stream truncation or display limits may have dropped local parent spans, probe
+    // each distinct candidate parent ID with `limit: 1` (up to 16 IDs) so duplicate rows of one
+    // span can never evict another parent from the fallback check (R12#19, R13#20).
     if !missing_parents.is_empty() && partial && !trace_dirs.is_empty() {
-        let probe_list: Vec<String> = missing_parents
-            .iter()
-            .take(32)
-            .map(|id| format!("\"{}\"", escape_filter_literal(id)))
-            .collect();
-        let probe_expr = format!(
-            "trace_id = \"{}\" and span_id in ({})",
-            escape_filter_literal(&target),
-            probe_list.join(", ")
-        );
-        if let Ok(probe_filter) = Filter::parse(&probe_expr) {
+        const MAX_PARENT_PROBES: usize = 16;
+        let candidates: Vec<String> = missing_parents.iter().cloned().collect();
+        let mut unverified_parents = Vec::new();
+        for (idx, pid) in candidates.into_iter().enumerate() {
+            if idx >= MAX_PARENT_PROBES {
+                unverified_parents.push(pid);
+                continue;
+            }
+            let probe_expr = format!(
+                "trace_id = \"{}\" and span_id = \"{}\"",
+                escape_filter_literal(&target),
+                escape_filter_literal(&pid)
+            );
+            let Ok(probe_filter) = Filter::parse(&probe_expr) else {
+                unverified_parents.push(pid);
+                continue;
+            };
             let probe_spec = QuerySpec {
                 from_ms,
                 to_ms,
                 filter: Some(probe_filter),
-                limit: 64,
+                limit: 1,
                 ..QuerySpec::default()
             };
+            let mut found_locally = false;
             for tdir in &trace_dirs {
-                if let Ok(rep) = query_dir_report(tdir, &probe_spec) {
-                    for row in rep.records {
-                        if let Some(sid) = row
-                            .fields
+                if let Ok(rep) = query_dir_report(tdir, &probe_spec)
+                    && rep.records.iter().any(|row| {
+                        row.fields
                             .get("span_id")
                             .and_then(serde_json::Value::as_str)
                             .and_then(validated_span_id)
-                        {
-                            missing_parents.remove(&sid);
-                        }
-                    }
+                            .as_deref()
+                            == Some(pid.as_str())
+                    })
+                {
+                    found_locally = true;
+                    break;
                 }
             }
+            if found_locally {
+                missing_parents.remove(&pid);
+            }
+        }
+        if !unverified_parents.is_empty() {
+            reasons.push(format!(
+                "bounded parent probe skipped {} additional candidate IDs: {}",
+                unverified_parents.len(),
+                unverified_parents.join(",")
+            ));
         }
     }
     if !missing_parents.is_empty() && coverage != "complete" {
@@ -481,7 +500,15 @@ fn scrub_report_peer_fields(
     }
     for url_key in ["url.full", "http.url"] {
         if let Some(serde_json::Value::String(val)) = fields.get_mut(url_key) {
-            *val = clio_core::redact_str(val);
+            // Also scrub scheme-less `user:pass@host/path` values in URL attributes (R13#5).
+            let scrubbed = if val.contains("://") {
+                clio_core::redact_str(val)
+            } else if let Some((_, after)) = val.rsplit_once('@') {
+                clio_core::redact_str(&format!("[REDACTED]@{after}"))
+            } else {
+                clio_core::redact_str(val)
+            };
+            *val = scrubbed;
         }
     }
     fields
@@ -841,6 +868,10 @@ mod tests {
             serde_json::json!("dbuser:s3cr3tpw@secret-peer.example.test"),
         );
         log_attrs.insert(
+            "url.full".into(),
+            serde_json::json!("apiuser:urlpw99@api.example.test/v1"),
+        );
+        log_attrs.insert(
             "otel.span".into(),
             serde_json::json!({
                 "links": [{ "trace_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }]
@@ -884,8 +915,8 @@ mod tests {
         // R12#20: serialized entries[].fields must also scrub scheme-less credentials.
         let report_json = serde_json::to_string(&report2).expect("serialize report2");
         assert!(
-            !report_json.contains("s3cr3tpw"),
-            "scheme-less peer password must not leak into trace JSON fields: {report_json}"
+            !report_json.contains("s3cr3tpw") && !report_json.contains("urlpw99"),
+            "scheme-less peer/url passwords must not leak into trace JSON fields: {report_json}"
         );
 
         // R12#19: when a parent span exists locally in the same stream but `--limit 1` truncates it

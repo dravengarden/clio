@@ -182,11 +182,49 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn merge_any_value(
+/// Typed proto3 `AnyValue` oneof merge state so repeated occurrences of the same message arm
+/// (`array_value` or `kvlist_value`) merge elements instead of overwriting earlier values (R12#17, R13#16).
+#[derive(Default)]
+enum AnyValueState {
+    #[default]
+    Empty,
+    Scalar(Value),
+    Array(Vec<Value>),
+    KvList(Map<String, Value>),
+}
+
+impl AnyValueState {
+    fn into_value(self, budget: &mut DecodeBudget) -> Result<Value, ProtoErr> {
+        match self {
+            Self::Empty => Ok(Value::Null),
+            Self::Scalar(v) => Ok(v),
+            Self::Array(arr) => Ok(Value::Array(arr)),
+            Self::KvList(map) => {
+                if map.contains_key("@t") {
+                    let per_pair = std::mem::size_of::<Value>().saturating_mul(3)
+                        + std::mem::size_of::<Vec<Value>>();
+                    budget.charge(64_usize.saturating_add(map.len().saturating_mul(per_pair)))?;
+                    let mut pairs = Vec::with_capacity(map.len());
+                    for (k, v) in map {
+                        pairs.push(Value::Array(vec![Value::from(k), v]));
+                    }
+                    let mut wrapper = Map::with_capacity(2);
+                    wrapper.insert("@t".into(), Value::String("kvlist".into()));
+                    wrapper.insert("v".into(), Value::Array(pairs));
+                    Ok(Value::Object(wrapper))
+                } else {
+                    Ok(Value::Object(map))
+                }
+            }
+        }
+    }
+}
+
+fn merge_any_value_state(
     mut buf: &[u8],
     depth: usize,
     budget: &mut DecodeBudget,
-    target: &mut Value,
+    target: &mut AnyValueState,
 ) -> Result<(), ProtoErr> {
     if depth > MAX_DEPTH {
         return Err(ProtoErr::Wire("AnyValue nesting too deep".into()));
@@ -198,25 +236,25 @@ fn merge_any_value(
         match tag {
             1 => {
                 let s = decode_string_bounded(wire, &mut buf, budget)?;
-                *target = Value::String(s);
+                *target = AnyValueState::Scalar(Value::String(s));
             }
             2 => {
                 let mut b = false;
                 encoding::bool::merge(wire, &mut b, &mut buf, ctx.clone())?;
                 budget.charge(16)?;
-                *target = Value::Bool(b);
+                *target = AnyValueState::Scalar(Value::Bool(b));
             }
             3 => {
                 let mut n = 0_i64;
                 encoding::int64::merge(wire, &mut n, &mut buf, ctx.clone())?;
                 budget.charge(16)?;
-                *target = Value::from(n);
+                *target = AnyValueState::Scalar(Value::from(n));
             }
             4 => {
                 let mut f = 0.0_f64;
                 encoding::double::merge(wire, &mut f, &mut buf, ctx.clone())?;
                 budget.charge(32)?;
-                *target = if f.is_finite() {
+                let v = if f.is_finite() {
                     Value::from(f)
                 } else {
                     let label = if f.is_nan() {
@@ -228,29 +266,25 @@ fn merge_any_value(
                     };
                     serde_json::json!({"@t": "f64", "v": label})
                 };
+                *target = AnyValueState::Scalar(v);
             }
             5 => {
                 let sub = decode_len_delimited(&mut buf)?;
-                *target = Value::Array(decode_array_value(sub, depth + 1, budget)?);
+                let items = decode_array_value(sub, depth + 1, budget)?;
+                if let AnyValueState::Array(existing) = target {
+                    existing.extend(items);
+                } else {
+                    *target = AnyValueState::Array(items);
+                }
             }
             6 => {
                 let sub = decode_len_delimited(&mut buf)?;
                 let map = decode_kvlist_value(sub, depth + 1, budget)?;
-                *target = if map.contains_key("@t") {
-                    let per_pair = std::mem::size_of::<Value>().saturating_mul(3)
-                        + std::mem::size_of::<Vec<Value>>();
-                    budget.charge(64_usize.saturating_add(map.len().saturating_mul(per_pair)))?;
-                    let mut pairs = Vec::with_capacity(map.len());
-                    for (k, v) in map {
-                        pairs.push(Value::Array(vec![Value::from(k), v]));
-                    }
-                    let mut wrapper = Map::with_capacity(2);
-                    wrapper.insert("@t".into(), Value::String("kvlist".into()));
-                    wrapper.insert("v".into(), Value::Array(pairs));
-                    Value::Object(wrapper)
+                if let AnyValueState::KvList(existing) = target {
+                    existing.extend(map);
                 } else {
-                    Value::Object(map)
-                };
+                    *target = AnyValueState::KvList(map);
+                }
             }
             7 => {
                 if wire != WireType::LengthDelimited {
@@ -259,7 +293,9 @@ fn merge_any_value(
                 let raw = decode_len_delimited(&mut buf)?;
                 let b64_len = raw.len().div_ceil(3).saturating_mul(4);
                 budget.charge(64_usize.saturating_add(b64_len))?;
-                *target = serde_json::json!({"@t": "bytes", "v": base64_encode(raw)});
+                *target = AnyValueState::Scalar(
+                    serde_json::json!({"@t": "bytes", "v": base64_encode(raw)}),
+                );
             }
             _ => encoding::skip_field(wire, tag, &mut buf, ctx.clone())?,
         }
@@ -272,9 +308,9 @@ fn decode_any_value(
     depth: usize,
     budget: &mut DecodeBudget,
 ) -> Result<Value, ProtoErr> {
-    let mut out = Value::Null;
-    merge_any_value(buf, depth, budget, &mut out)?;
-    Ok(out)
+    let mut state = AnyValueState::Empty;
+    merge_any_value_state(buf, depth, budget, &mut state)?;
+    state.into_value(budget)
 }
 
 fn decode_array_value(
@@ -314,21 +350,20 @@ fn decode_kv(
 ) -> Result<(String, Value), ProtoErr> {
     let ctx = DecodeContext::default();
     let mut key = String::new();
-    let mut val = Value::Null;
+    let mut val_state = AnyValueState::Empty;
     while !buf.is_empty() {
         let (tag, wire) = encoding::decode_key(&mut buf)?;
         match tag {
             1 => key = decode_string_bounded(wire, &mut buf, budget)?,
             2 if wire == WireType::LengthDelimited => {
-                // Proto3 merges repeated submessage `KeyValue.value` fragments, preserving a prior
-                // oneof arm when a subsequent fragment contains no recognized arm (R12#17).
+                // Proto3 merges repeated submessage `KeyValue.value` fragments (R12#17, R13#16).
                 let sub = decode_len_delimited(&mut buf)?;
-                merge_any_value(sub, depth + 1, budget, &mut val)?;
+                merge_any_value_state(sub, depth + 1, budget, &mut val_state)?;
             }
             _ => encoding::skip_field(wire, tag, &mut buf, ctx.clone())?,
         }
     }
-    Ok((key, val))
+    Ok((key, val_state.into_value(budget)?))
 }
 
 fn decode_kvlist_value(
@@ -661,7 +696,8 @@ fn decode_log_record_pb(
     let mut observed_time_unix_nano = 0_u64;
     let mut severity_number = 0_i32;
     let mut severity_text = String::new();
-    let mut body = None;
+    let mut body_present = false;
+    let mut body_state = AnyValueState::Empty;
     let mut attributes = Map::new();
     let mut dropped_attributes_count = 0_u32;
     let mut flags = 0_u32;
@@ -677,7 +713,8 @@ fn decode_log_record_pb(
             3 => severity_text = decode_string_bounded(wire, &mut buf, budget)?,
             5 if wire == WireType::LengthDelimited => {
                 let sub = decode_len_delimited(&mut buf)?;
-                body = Some(decode_any_value(sub, 0, budget)?);
+                body_present = true;
+                merge_any_value_state(sub, 0, budget, &mut body_state)?;
             }
             6 if wire == WireType::LengthDelimited => {
                 let sub = decode_len_delimited(&mut buf)?;
@@ -726,7 +763,11 @@ fn decode_log_record_pb(
         clio_service_id: None,
         severity_number: sev_num,
         severity_text: (!severity_text.is_empty()).then_some(severity_text),
-        body,
+        body: if body_present {
+            Some(body_state.into_value(budget)?)
+        } else {
+            None
+        },
         attributes,
         dropped_attributes_count,
         flags,
@@ -1910,6 +1951,10 @@ fn decode_metric_pb(
                     }
                 }
             }
+            2 => {
+                // Validate `Metric.description` UTF-8 on the normal decode path too (R13#17).
+                validate_pb_string_wire(wire, &mut buf)?;
+            }
             3 => {
                 if meta_over_budget {
                     validate_pb_string_wire(wire, &mut buf)?;
@@ -2240,6 +2285,9 @@ fn decode_number_dp_pb(
                 // earlier `as_int` or finite double so the datapoint is rejected (R12#18).
                 num = f.is_finite().then(|| Number::double(f));
             }
+            5 if dwire == WireType::LengthDelimited => {
+                validate_pb_exemplar_wire(decode_len_delimited(&mut dp)?)?;
+            }
             6 => {
                 let mut i = 0_i64;
                 encoding::sfixed64::merge(dwire, &mut i, &mut dp, ctx.clone())?;
@@ -2404,6 +2452,9 @@ fn decode_exp_hist_dp_pb(
                 merge_buckets_pb(decode_len_delimited(&mut dp)?, &mut negative, budget)?;
             }
             10 => encoding::uint32::merge(dwire, &mut flags, &mut dp, ctx.clone())?,
+            11 if dwire == WireType::LengthDelimited => {
+                validate_pb_exemplar_wire(decode_len_delimited(&mut dp)?)?;
+            }
             12 => {
                 let mut f = 0.0_f64;
                 encoding::double::merge(dwire, &mut f, &mut dp, ctx.clone())?;

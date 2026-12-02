@@ -28,8 +28,8 @@ pub use metrics::{
 pub use store::LogFsStore;
 pub use store::{
     evict_oldest_raw_locked, evict_oldest_raw_with_lock, evict_oldest_segment_locked,
-    evict_oldest_segment_with_lock, oldest_evictable_raw_dir, oldest_evictable_segment_dir,
-    reclaimable_stream_bytes, try_lock_stream_dir,
+    evict_oldest_segment_with_lock, has_committed_stream_data, oldest_evictable_raw_dir,
+    oldest_evictable_segment_dir, reclaimable_stream_bytes, try_lock_stream_dir,
 };
 pub use writer::{
     AsyncLogWriter, DiskBudgetGuard, DiskBudgetHook, Logger, WriteOutcome, WriterOptions,
