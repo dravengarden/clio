@@ -522,19 +522,42 @@ fn redact_diagnostic_text(raw: &str, was_truncated: bool) -> String {
     }
 
     let mut out_lines = Vec::new();
+    let mut plain_block: Vec<&str> = Vec::new();
+    let flush_plain = |block: &mut Vec<&str>, out: &mut Vec<String>| {
+        if block.is_empty() {
+            return;
+        }
+        // Pass contiguous plaintext lines together (preserving raw indentation and blank
+        // continuation lines) through `redact_str` BEFORE trimming so folded HTTP credential
+        // header continuations in stderr are scrubbed (R8#8).
+        let scrubbed = redact_str(&block.join("\n"));
+        block.clear();
+        for sline in scrubbed.lines() {
+            let t = sline.trim();
+            if !t.is_empty() {
+                out.push(redact_structured_text_line(t));
+            }
+        }
+    };
     for line in raw.lines() {
         let t = line.trim();
         if t.is_empty() {
+            if !plain_block.is_empty() {
+                plain_block.push(line);
+            }
             continue;
         }
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(t) {
+            flush_plain(&mut plain_block, &mut out_lines);
             out_lines.push(redact_diagnostic_json(&val).to_string());
         } else if t.starts_with('{') || t.starts_with('[') || (was_truncated && t.contains("\":")) {
+            flush_plain(&mut plain_block, &mut out_lines);
             out_lines.push("[redacted incomplete structured diagnostic]".into());
         } else {
-            out_lines.push(redact_structured_text_line(t));
+            plain_block.push(line);
         }
     }
+    flush_plain(&mut plain_block, &mut out_lines);
     let joined = out_lines.join(" | ");
     truncate_utf8(&joined, MAX_COMMAND_STDERR_BYTES)
 }
@@ -3353,5 +3376,14 @@ mod tests {
         let met_lossy = String::from_utf8_lossy(&met_pb);
         assert!(!met_lossy.contains("name_secret"), "{met_lossy}");
         assert!(!met_lossy.contains("unit_secret"), "{met_lossy}");
+    }
+
+    #[test]
+    fn round8_diagnostic_text_scrubs_folded_credential_header_continuations() {
+        let raw = "Authorization: part1\n   \n  folded_secret_token\nX-Status: failed";
+        let clean = redact_diagnostic_text(raw, false);
+        assert!(!clean.contains("part1"), "{clean}");
+        assert!(!clean.contains("folded_secret_token"), "{clean}");
+        assert!(clean.contains("X-Status: failed"), "{clean}");
     }
 }

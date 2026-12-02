@@ -247,12 +247,19 @@ impl EvidenceRef {
             let expected_enc_dir = self
                 .service_redacted
                 .then(|| format!("_enc-{}", self.service));
+            let quoted_service = serde_json::to_string(&self.service)
+                .unwrap_or_else(|_| format!("\"{}\"", self.service));
             if expected_enc_dir.as_deref() == dir_name {
                 // Dedicated per-service opaque directory: `--dir` already isolates the service.
             } else if self.service_redacted && dir_name == Some("_other") {
-                // Shared overflow directory: filter by writer-owned `clio_service_id`.
+                // Shared overflow directory (redacted): match writer-owned `clio_service_id`
+                // (with legacy resource-derived fallback in Filter, R7#22, R8#21).
                 argv.push("--filter".into());
-                argv.push(format!("clio_service_id == \"{}\"", self.service));
+                argv.push(format!("clio_service_id == {quoted_service}"));
+            } else if dir_name == Some("_other") {
+                // Shared overflow directory (literal): exact equality so `api` never matches `api.service` (R8#22).
+                argv.push("--filter".into());
+                argv.push(format!("service == {quoted_service}"));
             } else {
                 argv.push("--service".into());
                 argv.push(self.service.clone());
@@ -530,8 +537,10 @@ mod tests {
             }],
         };
         let argv = literal_ev.to_query_argv();
-        assert!(argv.iter().any(|a| a == "--service"), "{argv:?}");
-        assert!(!argv.iter().any(|a| a == "--filter"), "{argv:?}");
+        assert!(!argv.iter().any(|a| a == "--service"), "{argv:?}");
+        let fidx = argv.iter().position(|a| a == "--filter").expect("--filter");
+        assert_eq!(argv[fidx + 1], r#"service == "redacted-a1b2c3d4e5f60718""#);
+        crate::Filter::parse(&argv[fidx + 1]).expect("literal _other filter must parse");
 
         // Writer-owned `clio_service_id` filter must NOT match producer-supplied `fields["clio.service_id"]`.
         let filter =
@@ -558,5 +567,48 @@ mod tests {
             ..spoofed_row
         };
         assert!(filter.matches(&owned_row));
+    }
+
+    #[test]
+    fn round8_evidence_ref_exact_other_filter_and_legacy_redacted_service_id() {
+        // R8#22: literal service in `_other` emits exact `--filter service == "..."`, not `--service`.
+        let ev = EvidenceRef {
+            machine: "box-1".into(),
+            service: "api".into(),
+            service_redacted: false,
+            from: "2026-11-28T00:00:00Z".into(),
+            to: "2026-11-28T00:05:00Z".into(),
+            trace_id: None,
+            hints: vec![EvidenceHint {
+                kind: EvidenceHintKind::LogFs,
+                locator: "/var/lib/clio/logs/_other".into(),
+            }],
+        };
+        let argv = ev.to_query_argv();
+        assert!(!argv.iter().any(|a| a == "--service"), "{argv:?}");
+        assert!(
+            argv.windows(2)
+                .any(|w| w[0] == "--filter" && w[1] == "service == \"api\""),
+            "{argv:?}"
+        );
+
+        // R8#21: pre-upgrade `_other` row with stored sensitive `service` derives `clio_service_id`
+        // strictly from `row.service` without reading producer `fields`.
+        let raw_svc = "https://u:pw@svc.example/v1";
+        let expected_id = format!("redacted-{}", crate::fnv1a64_hex(raw_svc));
+        let filter =
+            crate::Filter::parse(&format!("clio_service_id == \"{expected_id}\"")).unwrap();
+        let legacy_row = crate::Row {
+            ts_ms: 1,
+            id: None,
+            level: crate::Severity::Error,
+            service: raw_svc.into(),
+            code: None,
+            trace_id: None,
+            msg: "m".into(),
+            clio_service_id: None,
+            fields: BTreeMap::new(),
+        };
+        assert!(filter.matches(&legacy_row));
     }
 }

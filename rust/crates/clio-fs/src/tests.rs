@@ -1291,4 +1291,196 @@ fn query_dir_report_enforces_max_bytes_on_first_row_and_legacy_overflow_migrates
         Some("overflow-svc")
     );
     assert!(!overflow_gauge.attributes.contains_key("clio.service"));
+
+    // R8#24: standalone `clio.unit` on an `otlp-_other` point with `clio.service` but NO
+    // legacy stream_fp / sum monotonic provenance must remain a user attribute.
+    let mut overflow_with_unit = clio_core::DataPoint {
+        name: "custom".into(),
+        attributes: {
+            let mut m = serde_json::Map::new();
+            m.insert("clio.service".into(), serde_json::json!("overflow-svc"));
+            m.insert("clio.unit".into(), serde_json::json!("user-unit"));
+            m
+        },
+        stream_meta: serde_json::Map::new(),
+        start_time_unix_nano: 0,
+        time_unix_nano: 1_000_000_000,
+        value: clio_core::PointValue::Gauge(clio_core::Number::int(7)),
+    };
+    normalize_legacy_otlp_point(
+        "clio-metric-interval-v1",
+        "otlp-_other",
+        &mut overflow_with_unit,
+    );
+    assert_eq!(
+        overflow_with_unit
+            .attributes
+            .get("clio.unit")
+            .and_then(|v| v.as_str()),
+        Some("user-unit")
+    );
+}
+
+#[test]
+fn round8_reopen_len_sidecar_halted_unreadable_compaction_and_metrics_loss_isolation() {
+    use clio_core::{Definition, LogRecord, QuerySpec};
+    use std::sync::Arc;
+
+    let dir = std::env::temp_dir().join(format!("clio-fs-round8-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let stream_dir = dir.join("stream");
+    let def = Definition::service("svc");
+
+    // R8#1 + R8#11: first write creates 76-byte `.len` sidecar (counted in written bytes),
+    // and reopen preserves the valid 76-byte `.len` without truncating it.
+    {
+        let writer =
+            AsyncLogWriter::open(&stream_dir, None, &WriterOptions::default()).expect("open 1");
+        let rec = LogRecord {
+            time_unix_nano: Some(1_796_000_001_000_000_000),
+            received_unix_nano: 1_796_000_001_000_000_000,
+            body: Some(serde_json::json!("first")),
+            ..LogRecord::default()
+        };
+        let (outs, written) = writer.write_batch_sync(&[(Arc::new(def.clone()), rec)]);
+        assert_eq!(outs, vec![WriteOutcome::Accepted]);
+        let len_path = stream_dir.join(format!("{}.len", active_name(1)));
+        let raw_len = fs::metadata(stream_dir.join(active_name(1))).unwrap().len();
+        assert_eq!(fs::metadata(&len_path).unwrap().len(), 76);
+        assert!(
+            written >= raw_len + 76,
+            "written={written} raw_len={raw_len}"
+        );
+    }
+    {
+        let writer =
+            AsyncLogWriter::open(&stream_dir, None, &WriterOptions::default()).expect("reopen 2");
+        let len_path = stream_dir.join(format!("{}.len", active_name(1)));
+        assert_eq!(fs::metadata(&len_path).unwrap().len(), 76);
+        let rec2 = LogRecord {
+            time_unix_nano: Some(1_796_000_002_000_000_000),
+            received_unix_nano: 1_796_000_002_000_000_000,
+            body: Some(serde_json::json!("second")),
+            ..LogRecord::default()
+        };
+        let (outs, _) = writer.write_batch_sync(&[(Arc::new(def.clone()), rec2)]);
+        assert_eq!(outs, vec![WriteOutcome::Accepted]);
+        assert_eq!(fs::metadata(&len_path).unwrap().len(), 76);
+    }
+
+    // R8#26: `stream.halted` alone must mark listing & query_dir_report unreadable.
+    fs::write(stream_dir.join("stream.halted"), b"halted").unwrap();
+    let rep = query_dir_report(&stream_dir, &QuerySpec::default()).expect("query halted");
+    assert!(rep.unreadable >= 1);
+    let _ = fs::remove_file(stream_dir.join("stream.halted"));
+
+    // R8#19: segment-boundary-independent max_bytes truncation (`discarded_max_ts`).
+    let seg_dir = dir.join("seg-order");
+    let pol = Policy {
+        segment_bytes: 4096,
+        ..Policy::default()
+    };
+    let writer =
+        AsyncLogWriter::open(&seg_dir, Some(pol), &WriterOptions::default()).expect("open seg");
+    let small_old = LogRecord {
+        time_unix_nano: Some(1_796_000_001_000_000_000),
+        received_unix_nano: 1_796_000_001_000_000_000,
+        body: Some(serde_json::json!("a")),
+        ..LogRecord::default()
+    };
+    let big_mid = LogRecord {
+        time_unix_nano: Some(1_796_000_002_000_000_000),
+        received_unix_nano: 1_796_000_002_000_000_000,
+        body: Some(serde_json::json!("x".repeat(400))),
+        ..LogRecord::default()
+    };
+    let small_new = LogRecord {
+        time_unix_nano: Some(1_796_000_003_000_000_000),
+        received_unix_nano: 1_796_000_003_000_000_000,
+        body: Some(serde_json::json!("b")),
+        ..LogRecord::default()
+    };
+    let _ = writer.write_batch_sync(&[(Arc::new(def.clone()), small_old)]);
+    assert!(writer.force_rotate_and_compress());
+    let _ = writer.write_batch_sync(&[
+        (Arc::new(def.clone()), big_mid),
+        (Arc::new(def.clone()), small_new),
+    ]);
+    drop(writer);
+    let q = QuerySpec {
+        max_bytes: 250,
+        ..QuerySpec::default()
+    };
+    let r = query_dir_report(&seg_dir, &q).expect("query bounded");
+    assert!(r.truncated);
+    assert_eq!(
+        r.records.len(),
+        1,
+        "older small row must not skip past discarded newer big row: {:?}",
+        r.records
+    );
+    assert_eq!(r.records[0].msg, "b");
+
+    // R8#23 + R8#15: metrics_loss.json applies ONLY to OTLP jobs, and lock-only phantom
+    // emitter dirs are ignored by read_metrics.
+    let mroot = dir.join("metrics");
+    let cli_dir = mroot.join("cli-job");
+    crate::fs_security::ensure_private_dir(&mroot).unwrap();
+    crate::fs_security::ensure_private_dir(&cli_dir).unwrap();
+    let k = 1_796_000_000_000_u64 / 60_000;
+    let cli_job = JobRecord {
+        emitter: "cli-job".into(),
+        job_hash: "cli-custom-hash".into(),
+        interval_ms: 60_000,
+    };
+    crate::fs_security::atomic_write_private(
+        &cli_dir.join("job.json"),
+        &serde_json::to_vec(&cli_job).unwrap(),
+    )
+    .unwrap();
+    let iv = IntervalFile {
+        schema: INTERVAL_SCHEMA_V2.into(),
+        emitter: "cli-job".into(),
+        job_hash: "cli-custom-hash".into(),
+        interval_ms: 60_000,
+        k,
+        status: IntervalStatus::Complete,
+        stale_reason: None,
+        coverage: Coverage {
+            complete: true,
+            unreadable_files: 0,
+            retention_gap: false,
+            pruned_until_ms: None,
+        },
+        computed_unix_nano: (k + 1) * 60_000 * 1_000_000,
+        points: Vec::new(),
+    };
+    crate::fs_security::atomic_write_private(
+        &cli_dir.join(format!("{k:020}.json")),
+        &serde_json::to_vec(&iv).unwrap(),
+    )
+    .unwrap();
+    let mut ledger = MetricLossLedger::default();
+    ledger.record_range(0, u64::MAX);
+    write_metric_loss_ledger(&mroot, &ledger).unwrap();
+    let phantom = mroot.join("otlp-phantom");
+    crate::fs_security::ensure_private_dir(&phantom).unwrap();
+    crate::fs_security::atomic_write_private(&phantom.join("owner.lock"), b"").unwrap();
+
+    let mrep = read_metrics(
+        &dir,
+        &MetricsQuery {
+            from_ms: k * 60_000,
+            to_ms: (k + 1) * 60_000,
+            ..MetricsQuery::default()
+        },
+    )
+    .expect("read metrics");
+    assert!(
+        mrep.intervals_incomplete.is_empty(),
+        "non-OTLP job and lock-only phantom dir must not appear incomplete: {:?}",
+        mrep.intervals_incomplete
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }

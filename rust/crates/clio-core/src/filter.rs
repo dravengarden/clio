@@ -434,7 +434,17 @@ fn get<'a>(rec: &'a Row, path: &Path) -> Option<Val<'a>> {
         Path::Id => Val::Str(rec.id.as_deref()?.into()),
         Path::TraceId => Val::Str(rec.trace_id.as_deref()?.into()),
         Path::Ts => Val::Num(rec.ts_ms as f64),
-        Path::ServiceId => Val::Str(rec.clio_service_id.as_deref()?.into()),
+        Path::ServiceId => {
+            if let Some(sid) = rec.clio_service_id.as_deref() {
+                Val::Str(sid.into())
+            } else if crate::redact_str(&rec.service) != rec.service {
+                // Pre-upgrade `_other` compatibility: derive selector strictly from the stored
+                // resource `service.name`, never from producer-controlled attributes (R8#21).
+                Val::Str(format!("redacted-{}", crate::fnv1a64_hex(&rec.service)).into())
+            } else {
+                return None;
+            }
+        }
         Path::Field(k) => match rec.fields.get(k)? {
             Value::String(s) => Val::Str(s.as_str().into()),
             Value::Number(n) => Val::Num(n.as_f64()?),

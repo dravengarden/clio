@@ -792,7 +792,7 @@ pub fn normalize_legacy_otlp_point(schema: &str, emitter: &str, dp: &mut DataPoi
     if has_legacy_overflow_service && let Some(v) = dp.attributes.remove("clio.service") {
         dp.stream_meta.insert("service".into(), v);
     }
-    if (has_legacy_stream_fp || has_legacy_sum_monotonic || has_legacy_overflow_service)
+    if (has_legacy_stream_fp || has_legacy_sum_monotonic)
         && dp
             .attributes
             .get("clio.unit")
@@ -967,6 +967,25 @@ pub fn read_metrics(dir: &Path, q: &MetricsQuery) -> Result<MetricsReport, FsErr
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(err) => return Err(err.into()),
     };
+    // Ignore lock-only phantom emitter directories that have neither `job.json` nor any
+    // interval `*.json` files (e.g. after a first OTLP write failed storage admission),
+    // while retaining missing-job errors for directories with actual orphaned intervals (R8#15).
+    emitters.retain(|emitter| {
+        let edir = root.join(emitter);
+        if fs::symlink_metadata(edir.join(JOB_FILE)).is_ok() {
+            return true;
+        }
+        fs::read_dir(&edir).ok().is_some_and(|rd| {
+            rd.flatten().any(|e| {
+                e.file_name().to_str().is_some_and(|name| {
+                    name != LOCK_FILE
+                        && Path::new(name)
+                            .extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+                })
+            })
+        })
+    });
     emitters.sort();
     let mut complete = 0;
     let mut incomplete = Vec::new();
@@ -1035,12 +1054,18 @@ pub fn read_metrics(dir: &Path, q: &MetricsQuery) -> Result<MetricsReport, FsErr
             }
             let start_ms = k * width;
             let end_ms = (k + 1) * width;
-            let loss_affected_reason = match &loss_ledger_state {
-                Ok(Some(ledger)) if ledger.affects(&emitter, k, start_ms, end_ms) => {
-                    Some("metrics loss recorded for interval".to_owned())
+            // Apply the OTLP loss ledger ONLY to OTLP-ingested metric jobs so independent
+            // log-derived metric jobs are never marked partial by OTLP drops (R8#23).
+            let loss_affected_reason = if job.job_hash == OTLP_INGEST_JOB_HASH {
+                match &loss_ledger_state {
+                    Ok(Some(ledger)) if ledger.affects(&emitter, k, start_ms, end_ms) => {
+                        Some("metrics loss recorded for interval".to_owned())
+                    }
+                    Err(_) => Some("unreadable metrics_loss.json".to_owned()),
+                    _ => None,
                 }
-                Err(_) => Some("unreadable metrics_loss.json".to_owned()),
-                _ => None,
+            } else {
+                None
             };
             match (file.status, loss_affected_reason) {
                 (IntervalStatus::Complete, None) => complete += 1,

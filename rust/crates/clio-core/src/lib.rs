@@ -283,15 +283,35 @@ fn scrub_credential_headers_line(line: &str) -> (String, bool) {
     }
 }
 
+/// Deterministic FNV-1a 64-bit hex digest used for opaque redacted service selectors.
+#[must_use]
+pub(crate) fn fnv1a64_hex(s: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
 /// Fast, allocation-light, regex-free secret redactor suitable for hot paths and WASM.
 #[must_use]
 pub fn redact_str(input: &str) -> String {
-    // First scrub line-scoped credential headers (`Authorization:`, `Cookie:`, `X-Api-Key:`, etc.)
-    // including folded/indented RFC 7230 continuation lines (#7, R7#18).
-    let header_scrubbed = if input.contains(':') || input.contains('=') {
-        let mut out = String::with_capacity(input.len());
+    // 1. Strip RFC 3986 URL userinfo FIRST so passwords containing header-like substrings
+    //    such as `cookie=` do not lose their `@` delimiter before URL redaction (R8#2).
+    let url_scrubbed = if input.contains("://") {
+        strip_url_userinfo(input)
+    } else {
+        input.to_owned()
+    };
+
+    // 2. Scrub line-scoped credential headers (`Authorization:`, `Cookie:`, `X-Api-Key:`, etc.)
+    //    preserving continuation state across EVERY line starting with space or tab, including
+    //    whitespace-only folded continuation lines (#7, R7#18, R8#3).
+    let header_scrubbed = if url_scrubbed.contains(':') || url_scrubbed.contains('=') {
+        let mut out = String::with_capacity(url_scrubbed.len());
         let mut in_credential_header = false;
-        for seg in input.split_inclusive('\n') {
+        for seg in url_scrubbed.split_inclusive('\n') {
             let (body, nl) = if let Some(b) = seg.strip_suffix("\r\n") {
                 (b, "\r\n")
             } else if let Some(b) = seg.strip_suffix('\n') {
@@ -304,15 +324,18 @@ pub fn redact_str(input: &str) -> String {
                     .as_bytes()
                     .first()
                     .is_some_and(|&b| matches!(b, b' ' | b'\t'))
-                && !body.trim().is_empty()
             {
-                let indent_len = body
-                    .as_bytes()
-                    .iter()
-                    .take_while(|&&b| matches!(b, b' ' | b'\t'))
-                    .count();
-                out.push_str(&body[..indent_len]);
-                out.push_str("[REDACTED]");
+                if body.trim().is_empty() {
+                    out.push_str(body);
+                } else {
+                    let indent_len = body
+                        .as_bytes()
+                        .iter()
+                        .take_while(|&&b| matches!(b, b' ' | b'\t'))
+                        .count();
+                    out.push_str(&body[..indent_len]);
+                    out.push_str("[REDACTED]");
+                }
                 out.push_str(nl);
                 continue;
             }
@@ -323,7 +346,7 @@ pub fn redact_str(input: &str) -> String {
         }
         out
     } else {
-        input.to_owned()
+        url_scrubbed
     };
 
     let mut tokens = Vec::new();
@@ -867,5 +890,20 @@ User-Agent: clio-test",
         assert!(!multiline.contains("part2_secret"), "{multiline}");
         assert!(!multiline.contains("part3_secret"), "{multiline}");
         assert!(multiline.contains("User-Agent: clio-test"), "{multiline}");
+
+        // R8#2: URL userinfo containing `cookie=` must redact the whole userinfo up to `@`.
+        let url_cookie = redact_str("https://alice:prefix!cookie=tail@example.test/path");
+        assert!(!url_cookie.contains("alice"), "{url_cookie}");
+        assert!(!url_cookie.contains("prefix"), "{url_cookie}");
+        assert!(!url_cookie.contains("tail"), "{url_cookie}");
+        assert!(
+            url_cookie.contains("https://[REDACTED]@example.test/path"),
+            "{url_cookie}"
+        );
+
+        // R8#3: whitespace-only continuation line must NOT clear `in_credential_header`.
+        let ws_cont = redact_str("Authorization: a\n   \n  secret_after_blank\nX-Ok: yes");
+        assert!(!ws_cont.contains("secret_after_blank"), "{ws_cont}");
+        assert!(ws_cont.contains("X-Ok: yes"), "{ws_cont}");
     }
 }

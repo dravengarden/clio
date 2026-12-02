@@ -1122,6 +1122,88 @@ pub fn decode_metrics_protobuf_with_budget(
     Ok(out)
 }
 
+/// Zero-allocation best-effort scan of an OTLP `Resource` protobuf message for `service.name`
+/// (up to 128 bytes) when full resource decoding exceeds the request budget (R8#16).
+fn extract_pb_resource_service_name(mut res_buf: &[u8]) -> Option<String> {
+    let ctx = DecodeContext::default();
+    while !res_buf.is_empty() {
+        let (tag, wire) = encoding::decode_key(&mut res_buf).ok()?;
+        if tag == 1 && wire == WireType::LengthDelimited {
+            let mut kv = decode_len_delimited(&mut res_buf).ok()?;
+            let mut is_service = false;
+            let mut svc_val: Option<String> = None;
+            while !kv.is_empty() {
+                let (ktag, kwire) = encoding::decode_key(&mut kv).ok()?;
+                match (ktag, kwire) {
+                    (1, WireType::LengthDelimited) => {
+                        let kbytes = decode_len_delimited(&mut kv).ok()?;
+                        if kbytes == b"service.name" {
+                            is_service = true;
+                        }
+                    }
+                    (2, WireType::LengthDelimited) => {
+                        let mut av = decode_len_delimited(&mut kv).ok()?;
+                        while !av.is_empty() {
+                            let (atag, awire) = encoding::decode_key(&mut av).ok()?;
+                            if atag == 1 && awire == WireType::LengthDelimited {
+                                let sbytes = decode_len_delimited(&mut av).ok()?;
+                                if sbytes.len() <= 128
+                                    && let Ok(s) = std::str::from_utf8(sbytes)
+                                    && !s.trim().is_empty()
+                                {
+                                    svc_val = Some(s.to_owned());
+                                }
+                            } else {
+                                encoding::skip_field(awire, atag, &mut av, ctx.clone()).ok()?;
+                            }
+                        }
+                    }
+                    _ => encoding::skip_field(kwire, ktag, &mut kv, ctx.clone()).ok()?,
+                }
+            }
+            if is_service && svc_val.is_some() {
+                return svc_val;
+            }
+        } else {
+            encoding::skip_field(wire, tag, &mut res_buf, ctx.clone()).ok()?;
+        }
+    }
+    None
+}
+
+fn reject_pb_resource_metrics_dps(
+    mut buf: &[u8],
+    service: &Arc<str>,
+    received_unix_nano: u64,
+    decoded_bytes: &mut usize,
+    budget_limit: usize,
+    out: &mut DecodedMetrics,
+) -> Result<(), ProtoErr> {
+    let ctx = DecodeContext::default();
+    let mut saw_scope = false;
+    while !buf.is_empty() {
+        let (tag, wire) = encoding::decode_key(&mut buf)?;
+        if tag == 2 && wire == WireType::LengthDelimited {
+            let sm = decode_len_delimited(&mut buf)?;
+            saw_scope = true;
+            reject_pb_scope_metrics_dps(
+                sm,
+                service,
+                received_unix_nano,
+                decoded_bytes,
+                budget_limit,
+                out,
+            )?;
+        } else {
+            encoding::skip_field(wire, tag, &mut buf, ctx.clone())?;
+        }
+    }
+    if !saw_scope {
+        out.record_reject(service, received_unix_nano, decoded_bytes, budget_limit);
+    }
+    Ok(())
+}
+
 fn decode_resource_metrics_pb(
     buf: &[u8],
     received_unix_nano: u64,
@@ -1131,8 +1213,10 @@ fn decode_resource_metrics_pb(
 ) -> Result<(), ProtoErr> {
     let ctx = DecodeContext::default();
     let mut resource = None;
+    let mut resource_raw: Option<&[u8]> = None;
     let mut resource_schema_url = String::new();
     let mut has_scopes = false;
+    let mut meta_over_budget = false;
     let mut meta_budget = DecodeBudget::new(budget_limit.saturating_sub(*decoded_bytes));
 
     let mut scan = buf;
@@ -1140,68 +1224,67 @@ fn decode_resource_metrics_pb(
         let (tag, wire) = encoding::decode_key(&mut scan)?;
         match tag {
             1 if wire == WireType::LengthDelimited => {
-                match decode_resource_pb(decode_len_delimited(&mut scan)?, &mut meta_budget) {
-                    Ok(r) => resource = Some(r),
-                    Err(ProtoErr::BudgetExceeded) if *decoded_bytes > 0 => {
-                        out.rejected_meta_overflow = true;
-                        let unknown: Arc<str> = Arc::from("unknown");
-                        let mut rscan = buf;
-                        let mut saw_scope = false;
-                        while !rscan.is_empty() {
-                            let Ok((rtag, rwire)) = encoding::decode_key(&mut rscan) else {
-                                break;
-                            };
-                            if rtag == 2 && rwire == WireType::LengthDelimited {
-                                let Ok(sm) = decode_len_delimited(&mut rscan) else {
-                                    break;
-                                };
-                                saw_scope = true;
-                                reject_pb_scope_metrics_dps(
-                                    sm,
-                                    &unknown,
-                                    received_unix_nano,
-                                    decoded_bytes,
-                                    budget_limit,
-                                    out,
-                                );
-                            } else if encoding::skip_field(rwire, rtag, &mut rscan, ctx.clone())
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        if !saw_scope {
-                            out.record_reject(
-                                &unknown,
-                                received_unix_nano,
-                                decoded_bytes,
-                                budget_limit,
-                            );
-                        }
-                        return Ok(());
+                let rbuf = decode_len_delimited(&mut scan)?;
+                resource_raw = Some(rbuf);
+                if !meta_over_budget {
+                    match decode_resource_pb(rbuf, &mut meta_budget) {
+                        Ok(r) => resource = Some(r),
+                        Err(ProtoErr::BudgetExceeded) => meta_over_budget = true,
+                        Err(e) => return Err(e),
                     }
-                    Err(e) => return Err(e),
                 }
             }
             2 if wire == WireType::LengthDelimited => {
                 let _ = decode_len_delimited(&mut scan)?;
                 has_scopes = true;
             }
-            3 => match decode_string_bounded(wire, &mut scan, &mut meta_budget) {
-                Ok(s) => resource_schema_url = s,
-                Err(ProtoErr::BudgetExceeded) if *decoded_bytes > 0 => {
-                    out.rejected_meta_overflow = true;
-                    let unknown: Arc<str> = Arc::from("unknown");
-                    out.record_reject(&unknown, received_unix_nano, decoded_bytes, budget_limit);
-                    return Ok(());
+            3 => {
+                if meta_over_budget {
+                    if wire != WireType::LengthDelimited {
+                        return Err(ProtoErr::Wire("expected length-delimited string".into()));
+                    }
+                    let _ = decode_len_delimited(&mut scan)?;
+                } else {
+                    match decode_string_bounded(wire, &mut scan, &mut meta_budget) {
+                        Ok(s) => resource_schema_url = s,
+                        Err(ProtoErr::BudgetExceeded) => meta_over_budget = true,
+                        Err(e) => return Err(e),
+                    }
                 }
-                Err(e) => return Err(e),
-            },
+            }
             _ => encoding::skip_field(wire, tag, &mut scan, ctx.clone())?,
         }
     }
     if !has_scopes {
         return Ok(());
+    }
+    if meta_over_budget {
+        let recovered_service = resource
+            .as_ref()
+            .map(|r| {
+                let def = Definition {
+                    resource: Some(r.clone()),
+                    resource_schema_url: String::new(),
+                    scope: None,
+                    scope_schema_url: String::new(),
+                };
+                service_name_from_def(&def)
+            })
+            .or_else(|| resource_raw.and_then(extract_pb_resource_service_name));
+        let service: Arc<str> = if let Some(s) = recovered_service {
+            Arc::from(s)
+        } else {
+            out.rejected_meta_overflow = true;
+            Arc::from("unknown")
+        };
+        return reject_pb_resource_metrics_dps(
+            buf,
+            &service,
+            received_unix_nano,
+            decoded_bytes,
+            budget_limit,
+            out,
+        );
     }
     let def = Definition {
         resource: resource.clone(),
@@ -1215,33 +1298,14 @@ fn decode_resource_metrics_pb(
     let res_fp_seed = hash_resource_fingerprint_seed(resource.as_ref(), &shared_res_schema);
     let res_cost = resource.as_ref().map_or(0, estimate_map_bytes) + shared_res_schema.len() + 32;
     if decoded_bytes.saturating_add(res_cost) > budget_limit {
-        let mut rscan = buf;
-        let mut saw_scope = false;
-        while !rscan.is_empty() {
-            let Ok((tag, wire)) = encoding::decode_key(&mut rscan) else {
-                break;
-            };
-            if tag == 2 && wire == WireType::LengthDelimited {
-                let Ok(sm) = decode_len_delimited(&mut rscan) else {
-                    break;
-                };
-                saw_scope = true;
-                reject_pb_scope_metrics_dps(
-                    sm,
-                    &service,
-                    received_unix_nano,
-                    decoded_bytes,
-                    budget_limit,
-                    out,
-                );
-            } else if encoding::skip_field(wire, tag, &mut rscan, ctx.clone()).is_err() {
-                break;
-            }
-        }
-        if !saw_scope {
-            out.record_reject(&service, received_unix_nano, decoded_bytes, budget_limit);
-        }
-        return Ok(());
+        return reject_pb_resource_metrics_dps(
+            buf,
+            &service,
+            received_unix_nano,
+            decoded_bytes,
+            budget_limit,
+            out,
+        );
     }
     *decoded_bytes = decoded_bytes.saturating_add(res_cost);
 
@@ -1284,6 +1348,7 @@ fn decode_scope_metrics_pb(
     let mut scope = None;
     let mut scope_schema_url = String::new();
     let mut has_metrics = false;
+    let mut meta_over_budget = false;
     let mut meta_budget = DecodeBudget::new(budget_limit.saturating_sub(*decoded_bytes));
 
     let mut scan = buf;
@@ -1291,32 +1356,48 @@ fn decode_scope_metrics_pb(
         let (tag, wire) = encoding::decode_key(&mut scan)?;
         match tag {
             1 if wire == WireType::LengthDelimited => {
-                match decode_scope_pb(decode_len_delimited(&mut scan)?, &mut meta_budget) {
-                    Ok(sc) => scope = Some(sc),
-                    Err(ProtoErr::BudgetExceeded) if *decoded_bytes > 0 => {
-                        reject_pb_scope_metrics_dps(
-                            buf,
-                            service,
-                            received_unix_nano,
-                            decoded_bytes,
-                            budget_limit,
-                            out,
-                        );
-                        return Ok(());
+                let sbuf = decode_len_delimited(&mut scan)?;
+                if !meta_over_budget {
+                    match decode_scope_pb(sbuf, &mut meta_budget) {
+                        Ok(sc) => scope = Some(sc),
+                        Err(ProtoErr::BudgetExceeded) => meta_over_budget = true,
+                        Err(e) => return Err(e),
                     }
-                    Err(e) => return Err(e),
                 }
             }
             2 if wire == WireType::LengthDelimited => {
                 let _ = decode_len_delimited(&mut scan)?;
                 has_metrics = true;
             }
-            3 => scope_schema_url = decode_string_bounded(wire, &mut scan, &mut meta_budget)?,
+            3 => {
+                if meta_over_budget {
+                    if wire != WireType::LengthDelimited {
+                        return Err(ProtoErr::Wire("expected length-delimited string".into()));
+                    }
+                    let _ = decode_len_delimited(&mut scan)?;
+                } else {
+                    match decode_string_bounded(wire, &mut scan, &mut meta_budget) {
+                        Ok(s) => scope_schema_url = s,
+                        Err(ProtoErr::BudgetExceeded) => meta_over_budget = true,
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
             _ => encoding::skip_field(wire, tag, &mut scan, ctx.clone())?,
         }
     }
     if !has_metrics {
         return Ok(());
+    }
+    if meta_over_budget {
+        return reject_pb_scope_metrics_dps(
+            buf,
+            service,
+            received_unix_nano,
+            decoded_bytes,
+            budget_limit,
+            out,
+        );
     }
     let stream_fp: Arc<str> = Arc::from(finish_metric_stream_fingerprint(
         res_fp_seed,
@@ -1331,7 +1412,7 @@ fn decode_scope_metrics_pb(
     ));
     let id_cost = stream_id.estimate_scope_bytes();
     if decoded_bytes.saturating_add(id_cost) > budget_limit {
-        reject_pb_scope_metrics_dps(
+        return reject_pb_scope_metrics_dps(
             buf,
             service,
             received_unix_nano,
@@ -1339,7 +1420,6 @@ fn decode_scope_metrics_pb(
             budget_limit,
             out,
         );
-        return Ok(());
     }
     *decoded_bytes = decoded_bytes.saturating_add(id_cost);
 
@@ -1384,28 +1464,39 @@ fn decode_metric_pb(
     let mut hist_buf = None;
     let mut exp_hist_buf = None;
     let mut summary_buf = None;
-    let orig_buf = buf;
     let mut meta_budget = DecodeBudget::new(budget_limit.saturating_sub(*decoded_bytes));
     let mut meta_over_budget = false;
     while !buf.is_empty() {
         let (tag, wire) = encoding::decode_key(&mut buf)?;
         match tag {
-            1 => match decode_string_bounded(wire, &mut buf, &mut meta_budget) {
-                Ok(s) => name = s,
-                Err(ProtoErr::BudgetExceeded) => {
-                    meta_over_budget = true;
-                    break;
+            1 => {
+                if meta_over_budget {
+                    if wire != WireType::LengthDelimited {
+                        return Err(ProtoErr::Wire("expected length-delimited string".into()));
+                    }
+                    let _ = decode_len_delimited(&mut buf)?;
+                } else {
+                    match decode_string_bounded(wire, &mut buf, &mut meta_budget) {
+                        Ok(s) => name = s,
+                        Err(ProtoErr::BudgetExceeded) => meta_over_budget = true,
+                        Err(e) => return Err(e),
+                    }
                 }
-                Err(e) => return Err(e),
-            },
-            3 => match decode_string_bounded(wire, &mut buf, &mut meta_budget) {
-                Ok(s) => unit = s,
-                Err(ProtoErr::BudgetExceeded) => {
-                    meta_over_budget = true;
-                    break;
+            }
+            3 => {
+                if meta_over_budget {
+                    if wire != WireType::LengthDelimited {
+                        return Err(ProtoErr::Wire("expected length-delimited string".into()));
+                    }
+                    let _ = decode_len_delimited(&mut buf)?;
+                } else {
+                    match decode_string_bounded(wire, &mut buf, &mut meta_budget) {
+                        Ok(s) => unit = s,
+                        Err(ProtoErr::BudgetExceeded) => meta_over_budget = true,
+                        Err(e) => return Err(e),
+                    }
                 }
-                Err(e) => return Err(e),
-            },
+            }
             5 if wire == WireType::LengthDelimited => {
                 gauge_buf = Some(decode_len_delimited(&mut buf)?);
             }
@@ -1424,36 +1515,11 @@ fn decode_metric_pb(
             _ => encoding::skip_field(wire, tag, &mut buf, ctx.clone())?,
         }
     }
-    if meta_over_budget {
-        let mut mscan = orig_buf;
-        let mut saw_container = false;
-        while !mscan.is_empty() {
-            let Ok((mtag, mwire)) = encoding::decode_key(&mut mscan) else {
-                break;
-            };
-            if matches!(mtag, 5 | 7 | 9 | 10 | 11) && mwire == WireType::LengthDelimited {
-                let Ok(cbuf) = decode_len_delimited(&mut mscan) else {
-                    break;
-                };
-                saw_container = true;
-                reject_pb_container_dps(
-                    cbuf,
-                    service,
-                    received_unix_nano,
-                    decoded_bytes,
-                    budget_limit,
-                    out,
-                );
-            } else if encoding::skip_field(mwire, mtag, &mut mscan, ctx.clone()).is_err() {
-                break;
-            }
-        }
-        if !saw_container {
-            out.record_reject(service, received_unix_nano, decoded_bytes, budget_limit);
-        }
-        return Ok(());
-    }
-    if name.is_empty() {
+    let meta_cost = 48_usize
+        .saturating_add(name.len())
+        .saturating_add(unit.len());
+    if meta_over_budget || name.is_empty() || decoded_bytes.saturating_add(meta_cost) > budget_limit
+    {
         let mut saw_container = false;
         for container in [gauge_buf, sum_buf, hist_buf, exp_hist_buf, summary_buf]
             .into_iter()
@@ -1467,13 +1533,15 @@ fn decode_metric_pb(
                 decoded_bytes,
                 budget_limit,
                 out,
-            );
+            )?;
         }
         if !saw_container {
             out.record_reject(service, received_unix_nano, decoded_bytes, budget_limit);
         }
         return Ok(());
     }
+    // Charge retained shared `name` and `unit` storage once against request budget (R8#17).
+    *decoded_bytes = decoded_bytes.saturating_add(meta_cost);
     let name: Arc<str> = Arc::from(name);
     let unit: Arc<str> = Arc::from(unit);
     if let Some(g) = gauge_buf {
@@ -1514,7 +1582,7 @@ fn decode_metric_pb(
             decoded_bytes,
             budget_limit,
             out,
-        );
+        )?;
     }
     if let Some(sum_raw) = summary_buf {
         reject_pb_container_dps(
@@ -1524,7 +1592,7 @@ fn decode_metric_pb(
             decoded_bytes,
             budget_limit,
             out,
-        );
+        )?;
     }
     if let Some(eh) = exp_hist_buf {
         decode_exp_hist_container_pb(
@@ -1568,25 +1636,17 @@ fn reject_pb_scope_metrics_dps(
     decoded_bytes: &mut usize,
     budget_limit: usize,
     out: &mut DecodedMetrics,
-) {
+) -> Result<(), ProtoErr> {
     let ctx = DecodeContext::default();
     let mut saw_any = false;
     while !scope_buf.is_empty() {
-        let Ok((tag, wire)) = encoding::decode_key(&mut scope_buf) else {
-            break;
-        };
+        let (tag, wire) = encoding::decode_key(&mut scope_buf)?;
         if tag == 2 && wire == WireType::LengthDelimited {
-            let Ok(mut mbuf) = decode_len_delimited(&mut scope_buf) else {
-                break;
-            };
+            let mut mbuf = decode_len_delimited(&mut scope_buf)?;
             while !mbuf.is_empty() {
-                let Ok((mtag, mwire)) = encoding::decode_key(&mut mbuf) else {
-                    break;
-                };
+                let (mtag, mwire) = encoding::decode_key(&mut mbuf)?;
                 if matches!(mtag, 5 | 7 | 9 | 10 | 11) && mwire == WireType::LengthDelimited {
-                    let Ok(cbuf) = decode_len_delimited(&mut mbuf) else {
-                        break;
-                    };
+                    let cbuf = decode_len_delimited(&mut mbuf)?;
                     saw_any = true;
                     reject_pb_container_dps(
                         cbuf,
@@ -1595,18 +1655,19 @@ fn reject_pb_scope_metrics_dps(
                         decoded_bytes,
                         budget_limit,
                         out,
-                    );
-                } else if encoding::skip_field(mwire, mtag, &mut mbuf, ctx.clone()).is_err() {
-                    break;
+                    )?;
+                } else {
+                    encoding::skip_field(mwire, mtag, &mut mbuf, ctx.clone())?;
                 }
             }
-        } else if encoding::skip_field(wire, tag, &mut scope_buf, ctx.clone()).is_err() {
-            break;
+        } else {
+            encoding::skip_field(wire, tag, &mut scope_buf, ctx.clone())?;
         }
     }
     if !saw_any {
         out.record_reject(service, fallback_ns, decoded_bytes, budget_limit);
     }
+    Ok(())
 }
 
 fn reject_pb_container_dps(
@@ -1616,27 +1677,24 @@ fn reject_pb_container_dps(
     decoded_bytes: &mut usize,
     budget_limit: usize,
     out: &mut DecodedMetrics,
-) {
+) -> Result<(), ProtoErr> {
     let ctx = DecodeContext::default();
     let mut saw_any = false;
     while !buf.is_empty() {
-        let Ok((tag, wire)) = encoding::decode_key(&mut buf) else {
-            break;
-        };
+        let (tag, wire) = encoding::decode_key(&mut buf)?;
         if tag == 1 && wire == WireType::LengthDelimited {
-            let Ok(dp) = decode_len_delimited(&mut buf) else {
-                break;
-            };
+            let dp = decode_len_delimited(&mut buf)?;
             saw_any = true;
             let ts = extract_pb_dp_time_ns(dp, fallback_ns);
             out.record_reject(service, ts, decoded_bytes, budget_limit);
-        } else if encoding::skip_field(wire, tag, &mut buf, ctx.clone()).is_err() {
-            break;
+        } else {
+            encoding::skip_field(wire, tag, &mut buf, ctx.clone())?;
         }
     }
     if !saw_any {
         out.record_reject(service, fallback_ns, decoded_bytes, budget_limit);
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

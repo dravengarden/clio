@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 
 pub(crate) const LEGACY_ACTIVE: &str = "active.jsonl";
 pub(crate) const LOCK_FILE: &str = "owner.lock";
+pub(crate) const HALTED_FILE: &str = "stream.halted";
 
 #[must_use]
 pub(crate) fn active_name(n: u64) -> String {
@@ -169,7 +170,9 @@ pub fn list(dir: &Path) -> Result<Listing, FsError> {
             }
             None if name == LEGACY_ACTIVE => legacy_active = Some(dir.join(&name)),
             None => {
-                if let Some(n) = parse_quarantine_name(&name) {
+                if name == HALTED_FILE {
+                    listing.unreadable += 1;
+                } else if let Some(n) = parse_quarantine_name(&name) {
                     listing.max_n = Some(listing.max_n.map_or(n, |m| m.max(n)));
                     listing.unreadable += 1;
                 } else if let Some(payload) = legacy_payload_for_meta(&name) {
@@ -263,7 +266,7 @@ pub(crate) fn encode_committed_len_pair(len: u64) -> [u8; LEN_FILE_BYTES] {
     out
 }
 
-fn parse_committed_len_slot(slot: &[u8]) -> Option<u64> {
+pub(crate) fn parse_committed_len_slot(slot: &[u8]) -> Option<u64> {
     if slot.len() != LEN_SLOT_BYTES || slot[20] != b':' || slot[37] != b'\n' {
         return None;
     }

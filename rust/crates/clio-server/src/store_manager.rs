@@ -11,10 +11,11 @@ use clio_fs::fs_security;
 use clio_fs::{
     AsyncLogWriter, Coverage, FsError, INTERVAL_SCHEMA_V2, IntervalFile, IntervalStatus, JobRecord,
     OTLP_INGEST_JOB_HASH, Policy, WriteOutcome, WriterOptions, ensure_otlp_job_record_locked,
-    evict_oldest_raw_locked, evict_oldest_segment_locked, is_otlp_emitter_dir,
-    lock_metrics_emitter, normalize_legacy_otlp_point, now_epoch_ms, oldest_evictable_raw_dir,
+    evict_oldest_raw_locked, evict_oldest_raw_with_lock, evict_oldest_segment_locked,
+    evict_oldest_segment_with_lock, is_otlp_emitter_dir, lock_metrics_emitter,
+    normalize_legacy_otlp_point, now_epoch_ms, oldest_evictable_raw_dir,
     oldest_evictable_segment_dir, read_metric_loss_ledger, reclaimable_stream_bytes,
-    valid_interval, validate_otlp_job_record, write_metric_loss_ledger,
+    try_lock_stream_dir, valid_interval, validate_otlp_job_record, write_metric_loss_ledger,
 };
 use clio_otlp::{
     AggregationTemporality, OtlpMetricData, OtlpMetricPoint, OtlpSpan, SpanStatusCode,
@@ -304,6 +305,8 @@ pub struct StreamManager {
     reserved_bytes: AtomicU64,
     estimated_metrics_bytes: AtomicU64,
     last_cap_check_ms: AtomicU64,
+    writers_closed: AtomicBool,
+    synced_metrics_pruned_wm: AtomicU64,
     observer: Option<Arc<dyn IngestObserver>>,
     observer_closed: AtomicBool,
     observer_gate: RwLock<()>,
@@ -395,7 +398,7 @@ impl StreamManager {
         let init_total = dir_bytes(&data_dir);
         let init_metrics = list_otlp_metric_interval_files(&metrics_root)
             .iter()
-            .map(|(_, _, len)| *len)
+            .map(|e| e.len)
             .sum();
 
         let mgr = Self {
@@ -437,6 +440,8 @@ impl StreamManager {
             reserved_bytes: AtomicU64::new(0),
             estimated_metrics_bytes: AtomicU64::new(init_metrics),
             last_cap_check_ms: AtomicU64::new(0),
+            writers_closed: AtomicBool::new(false),
+            synced_metrics_pruned_wm: AtomicU64::new(0),
             observer,
             observer_closed: AtomicBool::new(false),
             observer_gate: RwLock::new(()),
@@ -476,6 +481,11 @@ impl StreamManager {
     /// `AsyncLogWriter`s inside bounded blocking shutdown teardown so late requests cannot
     /// reopen writers and joins never run unbounded on the async caller (#5, R7#21).
     pub fn close_writers(&self) {
+        self.writers_closed.store(true, Ordering::Release);
+        let evict_guard = self
+            .evict_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let log_writers: Vec<AsyncLogWriter> = self
             .log_streams
             .lock()
@@ -492,6 +502,7 @@ impl StreamManager {
                 std::mem::take(&mut g.open).into_values().collect()
             })
             .unwrap_or_default();
+        drop(evict_guard);
         drop(log_writers);
         drop(trace_writers);
     }
@@ -553,8 +564,12 @@ impl StreamManager {
         protected_metric: Option<&Path>,
         max_metric_evict_end_ms: Option<u64>,
         locked_dest_dir: Option<&Path>,
+        require_writers_open: bool,
     ) -> Option<DiskReservation<'_>> {
         if incoming_bytes > self.global_max_bytes {
+            return None;
+        }
+        if require_writers_open && self.writers_closed.load(Ordering::Acquire) {
             return None;
         }
         let prev_res = self
@@ -573,6 +588,7 @@ impl StreamManager {
         };
         if !needs_reconcile
             && !self.global_cap_exceeded.load(Ordering::Acquire)
+            && (!require_writers_open || !self.writers_closed.load(Ordering::Acquire))
             && cur_total
                 .saturating_add(prev_res)
                 .saturating_add(incoming_bytes)
@@ -586,6 +602,9 @@ impl StreamManager {
             .evict_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if require_writers_open && self.writers_closed.load(Ordering::Acquire) {
+            return None;
+        }
         let total_reserved = self.reserved_bytes.load(Ordering::Acquire);
         if total_reserved > self.global_max_bytes {
             return None;
@@ -597,6 +616,9 @@ impl StreamManager {
             max_metric_evict_end_ms,
             locked_dest_dir,
         );
+        if require_writers_open && self.writers_closed.load(Ordering::Acquire) {
+            return None;
+        }
         let final_total = self.current_total_bytes();
         if final_total.saturating_add(self.reserved_bytes.load(Ordering::Acquire))
             <= self.global_max_bytes
@@ -607,9 +629,84 @@ impl StreamManager {
         }
     }
 
-    /// Atomically reserve `incoming_bytes` against `storage.global_max_bytes`.
-    fn try_reserve_disk(&self, incoming_bytes: u64) -> Option<DiskReservation<'_>> {
-        self.try_reserve_disk_evict(incoming_bytes, None, None, None)
+    fn try_reserve_disk_for_writers(&self, incoming_bytes: u64) -> Option<DiskReservation<'_>> {
+        self.try_reserve_disk_evict(incoming_bytes, None, None, None, true)
+    }
+
+    fn prepare_stream_record(
+        &self,
+        pool_mutex: &Mutex<StreamPool>,
+        dest_cache: &mut HashMap<Arc<str>, Arc<str>>,
+        slug: &Arc<str>,
+        record: &mut LogRecord,
+        max_record_bytes: usize,
+    ) -> Result<(Arc<str>, u64), RecordPrepError> {
+        let redacted_id = slug
+            .strip_prefix("_enc-redacted-")
+            .map(|hex| format!("redacted-{hex}"));
+
+        if let Some(dest) = dest_cache.get(slug) {
+            record.clio_service_id = if dest.as_ref() == "_other" {
+                redacted_id
+            } else {
+                None
+            };
+            let rec_bytes = exact_record_disk_bytes(record, max_record_bytes)
+                .map_err(|_| RecordPrepError::Rejected)?;
+            return Ok((Arc::clone(dest), rec_bytes));
+        }
+
+        let (closed, already_known, has_slot) = {
+            let pool = pool_mutex
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                pool.closed,
+                pool.known.contains(slug.as_ref()),
+                pool.known.len() < self.max_streams,
+            )
+        };
+        if closed {
+            return Err(RecordPrepError::Closed);
+        }
+
+        if !already_known && !has_slot {
+            record.clio_service_id = redacted_id;
+            let rec_bytes = exact_record_disk_bytes(record, max_record_bytes)
+                .map_err(|_| RecordPrepError::Rejected)?;
+            let dest: Arc<str> = Arc::from("_other");
+            dest_cache.insert(Arc::clone(slug), Arc::clone(&dest));
+            return Ok((dest, rec_bytes));
+        }
+
+        record.clio_service_id = None;
+        let rec_bytes = exact_record_disk_bytes(record, max_record_bytes)
+            .map_err(|_| RecordPrepError::Rejected)?;
+
+        let dest_key = {
+            let mut pool = pool_mutex
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if pool.closed {
+                return Err(RecordPrepError::Closed);
+            }
+            if pool.known.contains(slug.as_ref()) || pool.known.len() < self.max_streams {
+                pool.known.insert(slug.to_string());
+                Arc::clone(slug)
+            } else {
+                Arc::from("_other")
+            }
+        };
+
+        if dest_key.as_ref() == "_other" && redacted_id.is_some() {
+            record.clio_service_id = redacted_id;
+            let tagged_bytes = exact_record_disk_bytes(record, max_record_bytes)
+                .map_err(|_| RecordPrepError::Rejected)?;
+            dest_cache.insert(Arc::clone(slug), Arc::clone(&dest_key));
+            return Ok((dest_key, tagged_bytes));
+        }
+        dest_cache.insert(Arc::clone(slug), Arc::clone(&dest_key));
+        Ok((dest_key, rec_bytes))
     }
 
     /// Resolve and validate service name + slug once per shared `Arc<Definition>` pointer
@@ -637,13 +734,19 @@ impl StreamManager {
             outcome.dropped_by_policy = batch.len() as u64;
             return outcome;
         }
+        if self.writers_closed.load(Ordering::Acquire) {
+            let n = batch.len() as u64;
+            self.logs_dropped.fetch_add(n, Ordering::Relaxed);
+            outcome.storage_failed = n;
+            outcome.set_error("local log writer closed");
+            return outcome;
+        }
 
-        // Pre-validate BOTH definition size AND exact serialized record bytes before
-        // reserving disk or evicting retained history (#8, #10).
         let max_record_bytes = WriterOptions::default().max_record_bytes;
         let max_def_bytes = max_record_bytes as u64;
         let seg_bytes = self.logs_policy.segment_bytes.max(1);
         let mut def_cache: HashMap<usize, (Arc<str>, Arc<str>)> = HashMap::new();
+        let mut dest_cache: HashMap<Arc<str>, Arc<str>> = HashMap::new();
         let mut def_len_cache: HashMap<usize, (u64, u64)> = HashMap::new();
         let mut seen_stream_defs: HashSet<(Arc<str>, usize)> = HashSet::new();
         let mut stream_bytes: HashMap<Arc<str>, (u64, u64)> = HashMap::new();
@@ -652,7 +755,7 @@ impl StreamManager {
         let mut exact_growth = 0_u64;
         let mut eligible_count = 0_u64;
 
-        for (def, record) in batch {
+        for (def, mut record) in batch {
             let def_ptr = Arc::as_ptr(&def) as usize;
             let (bare_def_bytes, def_bytes) = *def_len_cache.entry(def_ptr).or_insert_with(|| {
                 let bare = serde_json::to_vec(def.as_ref()).map_or(u64::MAX, |v| v.len() as u64);
@@ -664,41 +767,45 @@ impl StreamManager {
                 outcome.set_error("log resource/scope definition exceeded writer size limit");
                 continue;
             }
-            if let Ok(rec_bytes) = exact_record_disk_bytes(&record, max_record_bytes) {
-                let (service, slug) = Self::resolve_def_service(&mut def_cache, &def);
-                let entry = stream_bytes.entry(Arc::clone(&slug)).or_insert((0, 0));
-                if seen_stream_defs.insert((Arc::clone(&slug), def_ptr)) {
-                    exact_growth = exact_growth.saturating_add(def_bytes);
-                    entry.1 = entry.1.saturating_add(def_bytes);
-                    *stream_def_counts.entry(Arc::clone(&slug)).or_insert(0) += 1;
+            let (service, slug) = Self::resolve_def_service(&mut def_cache, &def);
+            match self.prepare_stream_record(
+                &self.log_streams,
+                &mut dest_cache,
+                &slug,
+                &mut record,
+                max_record_bytes,
+            ) {
+                Ok((dest_key, rec_bytes)) => {
+                    let entry = stream_bytes.entry(Arc::clone(&dest_key)).or_insert((0, 0));
+                    if seen_stream_defs.insert((Arc::clone(&dest_key), def_ptr)) {
+                        exact_growth = exact_growth.saturating_add(def_bytes);
+                        entry.1 = entry.1.saturating_add(def_bytes);
+                        *stream_def_counts.entry(Arc::clone(&dest_key)).or_insert(0) += 1;
+                    }
+                    exact_growth = exact_growth.saturating_add(rec_bytes);
+                    entry.0 = entry.0.saturating_add(rec_bytes);
+                    grouped
+                        .entry(dest_key)
+                        .or_default()
+                        .push((service, def, record));
+                    eligible_count += 1;
                 }
-                // Reserve extra bytes when a redacted service may route to `_other` and receive
-                // writer-owned `"clio_service_id":"redacted-<16hex>"` metadata.
-                let selector_overhead = if slug.starts_with("_enc-redacted-") {
-                    48_u64
-                } else {
-                    0
-                };
-                let adj_rec_bytes = rec_bytes.saturating_add(selector_overhead);
-                exact_growth = exact_growth.saturating_add(adj_rec_bytes);
-                entry.0 = entry.0.saturating_add(adj_rec_bytes);
-                grouped
-                    .entry(slug)
-                    .or_default()
-                    .push((service, def, record));
-                eligible_count += 1;
-            } else {
-                self.logs_dropped.fetch_add(1, Ordering::Relaxed);
-                outcome.rejected += 1;
-                outcome.set_error("log record exceeded writer size or validity limits");
+                Err(RecordPrepError::Rejected) => {
+                    self.logs_dropped.fetch_add(1, Ordering::Relaxed);
+                    outcome.rejected += 1;
+                    outcome.set_error("log record exceeded writer size or validity limits");
+                }
+                Err(RecordPrepError::Closed) => {
+                    self.logs_dropped.fetch_add(1, Ordering::Relaxed);
+                    outcome.storage_failed += 1;
+                    outcome.set_error("local log writer closed");
+                }
             }
         }
 
-        // Account for definition re-emission across byte-based OR def-count rotations INCLUDING
-        // crossing an already-accumulated active file boundary (+1 rotation + `.len` sidecar, #8, #12, R7#10).
-        for (slug, (rec_sum, unique_def_sum)) in &stream_bytes {
+        for (dest_key, (rec_sum, unique_def_sum)) in &stream_bytes {
             let byte_rots = rec_sum.saturating_add(*unique_def_sum) / seg_bytes;
-            let def_rots = (*stream_def_counts.get(slug).unwrap_or(&0) / 256) as u64;
+            let def_rots = (*stream_def_counts.get(dest_key).unwrap_or(&0) / 256) as u64;
             let extra_rotations = 1_u64.saturating_add(byte_rots.max(def_rots));
             exact_growth = exact_growth
                 .saturating_add(unique_def_sum.saturating_mul(extra_rotations))
@@ -709,15 +816,19 @@ impl StreamManager {
             return outcome;
         }
 
-        let Some(_disk_guard) = self.try_reserve_disk(exact_growth) else {
+        let Some(_disk_guard) = self.try_reserve_disk_for_writers(exact_growth) else {
             self.logs_dropped
                 .fetch_add(eligible_count, Ordering::Relaxed);
-            outcome.storage_failed = eligible_count;
-            outcome.set_error("local storage global_max_bytes cap exceeded");
+            outcome.storage_failed += eligible_count;
+            if self.writers_closed.load(Ordering::Acquire) {
+                outcome.set_error("local log writer closed");
+            } else {
+                outcome.set_error("local storage global_max_bytes cap exceeded");
+            }
             return outcome;
         };
 
-        for (slug, group) in grouped {
+        for (dest_key, group) in grouped {
             let items: Vec<(Arc<Definition>, LogRecord)> = group
                 .iter()
                 .map(|(_, d, r)| (Arc::clone(d), r.clone()))
@@ -726,7 +837,7 @@ impl StreamManager {
             if let Ok((stream_dir, outcomes, written_bytes)) = self.write_batch_to_pool(
                 &self.log_streams,
                 "logs",
-                &slug,
+                &dest_key,
                 &self.logs_policy,
                 &items,
             ) {
@@ -807,6 +918,7 @@ impl StreamManager {
         let max_def_bytes = max_record_bytes as u64;
         let seg_bytes = self.traces_policy.segment_bytes.max(1);
         let mut def_cache: HashMap<usize, (Arc<str>, Arc<str>)> = HashMap::new();
+        let mut dest_cache: HashMap<Arc<str>, Arc<str>> = HashMap::new();
         let mut def_len_cache: HashMap<usize, (u64, u64)> = HashMap::new();
         let mut seen_stream_defs: HashSet<(Arc<str>, usize)> = HashSet::new();
         let mut stream_bytes: HashMap<Arc<str>, (u64, u64)> = HashMap::new();
@@ -832,6 +944,12 @@ impl StreamManager {
                 outcome.dropped_by_policy += 1;
                 continue;
             }
+            if self.writers_closed.load(Ordering::Acquire) {
+                self.traces_dropped_overflow.fetch_add(1, Ordering::Relaxed);
+                outcome.storage_failed += 1;
+                outcome.set_error("local trace writer closed");
+                continue;
+            }
             let def_ptr = Arc::as_ptr(&def) as usize;
             let (bare_def_bytes, def_bytes) = *def_len_cache.entry(def_ptr).or_insert_with(|| {
                 let bare = serde_json::to_vec(def.as_ref()).map_or(u64::MAX, |v| v.len() as u64);
@@ -843,29 +961,43 @@ impl StreamManager {
                 outcome.set_error("span resource/scope definition exceeded writer size limit");
                 continue;
             }
-            let record = span.to_log_record(summary_only);
-            if let Ok(rec_bytes) = exact_record_disk_bytes(&record, max_record_bytes) {
-                let (_, slug) = Self::resolve_def_service(&mut def_cache, &def);
-                let entry = stream_bytes.entry(Arc::clone(&slug)).or_insert((0, 0));
-                if seen_stream_defs.insert((Arc::clone(&slug), def_ptr)) {
-                    exact_growth = exact_growth.saturating_add(def_bytes);
-                    entry.1 = entry.1.saturating_add(def_bytes);
-                    *stream_def_counts.entry(Arc::clone(&slug)).or_insert(0) += 1;
+            let mut record = span.to_log_record(summary_only);
+            let (_, slug) = Self::resolve_def_service(&mut def_cache, &def);
+            match self.prepare_stream_record(
+                &self.trace_streams,
+                &mut dest_cache,
+                &slug,
+                &mut record,
+                max_record_bytes,
+            ) {
+                Ok((dest_key, rec_bytes)) => {
+                    let entry = stream_bytes.entry(Arc::clone(&dest_key)).or_insert((0, 0));
+                    if seen_stream_defs.insert((Arc::clone(&dest_key), def_ptr)) {
+                        exact_growth = exact_growth.saturating_add(def_bytes);
+                        entry.1 = entry.1.saturating_add(def_bytes);
+                        *stream_def_counts.entry(Arc::clone(&dest_key)).or_insert(0) += 1;
+                    }
+                    exact_growth = exact_growth.saturating_add(rec_bytes);
+                    entry.0 = entry.0.saturating_add(rec_bytes);
+                    grouped.entry(dest_key).or_default().push((def, record));
+                    kept_count += 1;
                 }
-                exact_growth = exact_growth.saturating_add(rec_bytes);
-                entry.0 = entry.0.saturating_add(rec_bytes);
-                grouped.entry(slug).or_default().push((def, record));
-                kept_count += 1;
-            } else {
-                self.traces_dropped_overflow.fetch_add(1, Ordering::Relaxed);
-                outcome.rejected += 1;
-                outcome.set_error("span record exceeded writer size or validity limits");
+                Err(RecordPrepError::Rejected) => {
+                    self.traces_dropped_overflow.fetch_add(1, Ordering::Relaxed);
+                    outcome.rejected += 1;
+                    outcome.set_error("span record exceeded writer size or validity limits");
+                }
+                Err(RecordPrepError::Closed) => {
+                    self.traces_dropped_overflow.fetch_add(1, Ordering::Relaxed);
+                    outcome.storage_failed += 1;
+                    outcome.set_error("local trace writer closed");
+                }
             }
         }
 
-        for (slug, (rec_sum, unique_def_sum)) in &stream_bytes {
+        for (dest_key, (rec_sum, unique_def_sum)) in &stream_bytes {
             let byte_rots = rec_sum.saturating_add(*unique_def_sum) / seg_bytes;
-            let def_rots = (*stream_def_counts.get(slug).unwrap_or(&0) / 256) as u64;
+            let def_rots = (*stream_def_counts.get(dest_key).unwrap_or(&0) / 256) as u64;
             let extra_rotations = 1_u64.saturating_add(byte_rots.max(def_rots));
             exact_growth = exact_growth
                 .saturating_add(unique_def_sum.saturating_mul(extra_rotations))
@@ -875,20 +1007,24 @@ impl StreamManager {
         if kept_count == 0 {
             return outcome;
         }
-        let Some(_disk_guard) = self.try_reserve_disk(exact_growth) else {
+        let Some(_disk_guard) = self.try_reserve_disk_for_writers(exact_growth) else {
             self.traces_dropped_overflow
                 .fetch_add(kept_count, Ordering::Relaxed);
-            outcome.storage_failed = kept_count;
-            outcome.set_error("local storage global_max_bytes cap exceeded");
+            outcome.storage_failed += kept_count;
+            if self.writers_closed.load(Ordering::Acquire) {
+                outcome.set_error("local trace writer closed");
+            } else {
+                outcome.set_error("local storage global_max_bytes cap exceeded");
+            }
             return outcome;
         };
 
-        for (slug, items) in grouped {
+        for (dest_key, items) in grouped {
             let commit = CommitGuard::enter(&self.disk_acct);
             if let Ok((_, outcomes, written_bytes)) = self.write_batch_to_pool(
                 &self.trace_streams,
                 "traces",
-                &slug,
+                &dest_key,
                 &self.traces_policy,
                 &items,
             ) {
@@ -949,7 +1085,9 @@ impl StreamManager {
         decode_rejects_overflow: bool,
     ) -> IngestOutcome {
         let mut outcome = IngestOutcome::default();
-        if !self.metrics_enabled || (points.is_empty() && decode_rejects.is_empty()) {
+        if !self.metrics_enabled
+            || (points.is_empty() && decode_rejects.is_empty() && !decode_rejects_overflow)
+        {
             outcome.dropped_by_policy = points.len() as u64;
             return outcome;
         }
@@ -1144,7 +1282,13 @@ impl StreamManager {
                 }
                 (lo, hi)
             });
-            self.record_metric_loss(&dropped_loss_buckets, overflow_range);
+            if let Err(err) = self.record_metric_loss(&dropped_loss_buckets, overflow_range) {
+                let remaining: u64 = grouped.values().map(|v| v.len() as u64).sum();
+                self.metrics_dropped.fetch_add(remaining, Ordering::Relaxed);
+                outcome.storage_failed += remaining.max(1);
+                outcome.set_error(err);
+                return outcome;
+            }
         }
 
         let mut succeeded_for_observer: Vec<Arc<OtlpMetricPoint>> = Vec::new();
@@ -1157,20 +1301,56 @@ impl StreamManager {
             let start_ns = k.saturating_mul(interval_ns);
             let interval_end_ms = k.saturating_add(1).saturating_mul(METRIC_INTERVAL_MS);
 
-            // Serialize in-process writes per emitter, validate `job.json` read-only, and lock
-            // destination emitter `owner.lock` BEFORE any destructive admission or eviction (R7#6).
+            let mut bucket_had_loss = pre_reason.is_some();
+            let mut bucket_persisted = false;
+            let storage_failed_before = outcome.storage_failed;
+
             let inproc_emitter_mutex = self.emitter_inproc_lock(&emitter);
             let _inproc_guard = inproc_emitter_mutex
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-            let job_exists_initial = match validate_otlp_job_record(
-                &dir,
-                &emitter,
-                METRIC_INTERVAL_MS,
-            ) {
-                Ok(exists) => exists,
+            let dir_exists = match fs::symlink_metadata(&dir) {
+                Ok(_) => true,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
                 Err(err) => {
+                    let n = bucket.len() as u64;
+                    if n > 0 {
+                        self.write_errors.fetch_add(1, Ordering::Relaxed);
+                        self.metrics_dropped.fetch_add(n, Ordering::Relaxed);
+                        outcome.storage_failed += n;
+                        outcome.set_error(format!(
+                            "inspect metric emitter directory `{}`: {err}",
+                            dir.display()
+                        ));
+                    }
+                    if bucket_had_loss
+                        && let Err(loss_err) =
+                            self.record_metric_loss(&[(emitter.clone(), k)], None)
+                    {
+                        if outcome.storage_failed == storage_failed_before {
+                            outcome.storage_failed += 1;
+                        }
+                        outcome.set_error(loss_err);
+                    }
+                    continue;
+                }
+            };
+
+            if !dir_exists && bucket.is_empty() {
+                if bucket_had_loss
+                    && let Err(loss_err) = self.record_metric_loss(&[(emitter.clone(), k)], None)
+                {
+                    if outcome.storage_failed == storage_failed_before {
+                        outcome.storage_failed += 1;
+                    }
+                    outcome.set_error(loss_err);
+                }
+                continue;
+            }
+
+            let mut emitter_lock: Option<File> = if dir_exists {
+                if let Err(err) = validate_otlp_job_record(&dir, &emitter, METRIC_INTERVAL_MS) {
                     let n = bucket.len() as u64;
                     if n > 0 {
                         self.write_errors.fetch_add(1, Ordering::Relaxed);
@@ -1181,41 +1361,46 @@ impl StreamManager {
                             job_path.display()
                         ));
                     }
-                    continue;
-                }
-            };
-            // Ensure emitter directory exists and acquire destination `owner.lock` BEFORE any eviction
-            // so a busy external owner fails fast without evicting history (R7#6).
-            if let Err(err) = ensure_private_dir(&dir) {
-                let n = bucket.len() as u64;
-                if n > 0 {
-                    self.write_errors.fetch_add(1, Ordering::Relaxed);
-                    self.metrics_dropped.fetch_add(n, Ordering::Relaxed);
-                    outcome.storage_failed += n;
-                    outcome.set_error(err);
-                }
-                continue;
-            }
-            let emitter_lock = match lock_metrics_emitter(&dir) {
-                Ok(guard) => guard,
-                Err(err) => {
-                    let n = bucket.len() as u64;
-                    if n > 0 {
-                        self.write_errors.fetch_add(1, Ordering::Relaxed);
-                        self.metrics_dropped.fetch_add(n, Ordering::Relaxed);
-                        outcome.storage_failed += n;
-                        outcome.set_error(format!("lock OTLP metric emitter `{emitter}`: {err}"));
+                    if bucket_had_loss
+                        && let Err(loss_err) =
+                            self.record_metric_loss(&[(emitter.clone(), k)], None)
+                    {
+                        if outcome.storage_failed == storage_failed_before {
+                            outcome.storage_failed += 1;
+                        }
+                        outcome.set_error(loss_err);
                     }
                     continue;
                 }
+                match lock_metrics_emitter(&dir) {
+                    Ok(guard) => Some(guard),
+                    Err(err) => {
+                        let n = bucket.len() as u64;
+                        if n > 0 {
+                            self.write_errors.fetch_add(1, Ordering::Relaxed);
+                            self.metrics_dropped.fetch_add(n, Ordering::Relaxed);
+                            outcome.storage_failed += n;
+                            outcome
+                                .set_error(format!("lock OTLP metric emitter `{emitter}`: {err}"));
+                        }
+                        if bucket_had_loss
+                            && let Err(loss_err) =
+                                self.record_metric_loss(&[(emitter.clone(), k)], None)
+                        {
+                            if outcome.storage_failed == storage_failed_before {
+                                outcome.storage_failed += 1;
+                            }
+                            outcome.set_error(loss_err);
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                None
             };
 
-            // Strict lock order (#1): hold `metrics_state` (Level 2) for read/merge/plan,
-            // never write `job.json` or unlink non-expired intervals until BOTH metric AND
-            // global caps are confirmed (#14, #15).
             let mut pre_reservation: Option<DiskReservation<'_>> = None;
             let mut retries = 0_u8;
-            let _ = job_exists_initial;
 
             loop {
                 let state = self
@@ -1534,6 +1719,9 @@ impl StreamManager {
                     }
                 }
 
+                if lost_in_interval || local_rejected > 0 {
+                    bucket_had_loss = true;
+                }
                 if lost_in_interval {
                     interval_status = IntervalStatus::Partial;
                     interval_coverage.complete = false;
@@ -1596,13 +1784,13 @@ impl StreamManager {
                 // Reserve full temporary replacement workspace (old + tmp coexist, #8) + new job.json (#14).
                 let workspace_bytes = new_len.saturating_add(if job_exists { 0 } else { 1024 });
 
-                // Plan metric headroom FIRST without unlinking non-expired intervals (#15).
-                let Some(metric_victims) = self.plan_metric_headroom_locked(
+                let locked_dest_ref = emitter_lock.as_ref().map(|_| dir.as_path());
+                let Some((metric_victims, plan_victim_locks)) = self.plan_metric_headroom_locked(
                     current_ms,
                     &path,
                     interval_end_ms,
                     workspace_bytes,
-                    Some(&dir),
+                    locked_dest_ref,
                 ) else {
                     let n = bucket_accepted.len() as u64;
                     self.metrics_dropped
@@ -1613,8 +1801,6 @@ impl StreamManager {
                     break;
                 };
 
-                // Acquire global disk reservation BEFORE unlinking non-expired metric intervals
-                // or creating `job.json` (#1, #11, #14, #15).
                 let have_global_res = pre_reservation
                     .as_ref()
                     .is_some_and(|r| r.bytes >= workspace_bytes);
@@ -1622,13 +1808,15 @@ impl StreamManager {
                     if let Some(guard) = self.try_reserve_disk_fast(workspace_bytes) {
                         pre_reservation = Some(guard);
                     } else if retries < 2 {
+                        drop(plan_victim_locks);
                         drop(pre_reservation.take());
-                        drop(state); // Release Level 2 BEFORE acquiring Level 1 `evict_lock` (#1).
+                        drop(state);
                         let Some(guard) = self.try_reserve_disk_evict(
                             workspace_bytes,
                             Some(&path),
                             Some(interval_end_ms),
-                            Some(&dir),
+                            locked_dest_ref,
+                            false,
                         ) else {
                             let n = bucket_accepted.len() as u64;
                             self.metrics_dropped
@@ -1642,6 +1830,7 @@ impl StreamManager {
                         retries += 1;
                         continue;
                     } else {
+                        drop(plan_victim_locks);
                         let n = bucket_accepted.len() as u64;
                         self.metrics_dropped
                             .fetch_add(n + local_rejected, Ordering::Relaxed);
@@ -1652,17 +1841,72 @@ impl StreamManager {
                     }
                 }
 
-                // Both metric AND global admission succeeded (destination `emitter_lock` already
-                // held from before destructive admission). Acquire each victim emitter lock,
-                // revalidate, advance watermark, unlink, and confirm actual reclaimed headroom (R7#6, R7#7).
+                if emitter_lock.is_none() {
+                    if let Err(err) = ensure_private_dir(&dir) {
+                        drop(plan_victim_locks);
+                        let n = bucket_accepted.len() as u64;
+                        self.write_errors.fetch_add(1, Ordering::Relaxed);
+                        self.metrics_dropped
+                            .fetch_add(n + local_rejected, Ordering::Relaxed);
+                        outcome.rejected += local_rejected;
+                        outcome.storage_failed += n;
+                        outcome.set_error(err);
+                        drop(pre_reservation);
+                        break;
+                    }
+                    match lock_metrics_emitter(&dir) {
+                        Ok(guard) => {
+                            emitter_lock = Some(guard);
+                        }
+                        Err(err) => {
+                            drop(plan_victim_locks);
+                            let n = bucket_accepted.len() as u64;
+                            self.write_errors.fetch_add(1, Ordering::Relaxed);
+                            self.metrics_dropped
+                                .fetch_add(n + local_rejected, Ordering::Relaxed);
+                            outcome.rejected += local_rejected;
+                            outcome.storage_failed += n;
+                            outcome
+                                .set_error(format!("lock OTLP metric emitter `{emitter}`: {err}"));
+                            drop(pre_reservation);
+                            break;
+                        }
+                    }
+                    if validate_otlp_job_record(&dir, &emitter, METRIC_INTERVAL_MS).is_err()
+                        || !matches!(
+                            fs::symlink_metadata(&path),
+                            Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
+                        )
+                    {
+                        drop(plan_victim_locks);
+                        let n = bucket_accepted.len() as u64;
+                        self.write_errors.fetch_add(1, Ordering::Relaxed);
+                        self.metrics_dropped
+                            .fetch_add(n + local_rejected, Ordering::Relaxed);
+                        outcome.rejected += local_rejected;
+                        outcome.storage_failed += n;
+                        outcome.set_error(format!(
+                            "metric emitter `{emitter}` changed concurrently during creation"
+                        ));
+                        drop(pre_reservation);
+                        break;
+                    }
+                }
+
                 let commit = CommitGuard::enter(&self.disk_acct);
-                let _reclaimed = self.apply_metric_victims_locked(&metric_victims, Some(&dir));
-                if !metric_victims.is_empty()
-                    && self
-                        .estimated_metrics_bytes
-                        .load(Ordering::Acquire)
-                        .saturating_add(workspace_bytes)
-                        > self.metrics_max_bytes
+                let (_reclaimed, wm_ok) = self.apply_metric_victims_locked(
+                    &metric_victims,
+                    Some(&dir),
+                    &plan_victim_locks,
+                );
+                drop(plan_victim_locks);
+                if !wm_ok
+                    || (!metric_victims.is_empty()
+                        && self
+                            .estimated_metrics_bytes
+                            .load(Ordering::Acquire)
+                            .saturating_add(workspace_bytes)
+                            > self.metrics_max_bytes)
                 {
                     drop(commit);
                     let n = bucket_accepted.len() as u64;
@@ -1671,9 +1915,11 @@ impl StreamManager {
                         .fetch_add(n + local_rejected, Ordering::Relaxed);
                     outcome.rejected += local_rejected;
                     outcome.storage_failed += n;
-                    outcome.set_error(
-                        "failed to reclaim enough metric headroom under signals.metrics.max_bytes",
-                    );
+                    outcome.set_error(if wm_ok {
+                        "failed to reclaim enough metric headroom under signals.metrics.max_bytes"
+                    } else {
+                        "failed to publish durable metrics pruned watermark"
+                    });
                     drop(pre_reservation);
                     break;
                 }
@@ -1709,6 +1955,7 @@ impl StreamManager {
 
                 match fs_security::atomic_write_private_checked(&path, &encoded) {
                     Ok(fs_security::AtomicWriteOutcome::Synced) => {
+                        bucket_persisted = true;
                         if new_len >= existing_file_len {
                             self.estimated_metrics_bytes
                                 .fetch_add(new_len - existing_file_len, Ordering::AcqRel);
@@ -1725,6 +1972,7 @@ impl StreamManager {
                         succeeded_for_observer.extend(bucket_accepted);
                     }
                     Ok(fs_security::AtomicWriteOutcome::PublishedUnsynced(_sync_err)) => {
+                        bucket_persisted = true;
                         if new_len >= existing_file_len {
                             self.estimated_metrics_bytes
                                 .fetch_add(new_len - existing_file_len, Ordering::AcqRel);
@@ -1761,6 +2009,15 @@ impl StreamManager {
                 break;
             }
             drop(emitter_lock);
+            if bucket_had_loss
+                && !bucket_persisted
+                && let Err(loss_err) = self.record_metric_loss(&[(emitter.clone(), k)], None)
+            {
+                if outcome.storage_failed == storage_failed_before {
+                    outcome.storage_failed += 1;
+                }
+                outcome.set_error(loss_err);
+            }
         }
 
         if let Some(obs) = &self.observer
@@ -1801,48 +2058,68 @@ impl StreamManager {
         val.get("pruned_until_ms").and_then(Value::as_u64)
     }
 
-    /// Durably advance `metrics/pruned_metrics.json` BEFORE unlinking any age- or size-evicted
-    /// metric interval. Returns `Err` if publication fails so the caller MUST stop deletion (R7#7).
     fn record_metrics_pruned_watermark(&self, evicted_end_ms: u64) -> Result<(), String> {
-        let metrics_root = self.data_dir.join("metrics");
-        ensure_private_dir(&metrics_root)?;
-        let current = self.read_metrics_pruned_watermark().unwrap_or(0);
-        let next = current.max(evicted_end_ms);
-        if next == current && current > 0 {
+        if evicted_end_ms == 0 {
             return Ok(());
         }
+        if self.synced_metrics_pruned_wm.load(Ordering::Acquire) >= evicted_end_ms {
+            return Ok(());
+        }
+        let metrics_root = self.data_dir.join("metrics");
+        ensure_private_dir(&metrics_root)?;
         let wm_path = metrics_root.join(METRICS_PRUNED_FILE);
+        let current = self.read_metrics_pruned_watermark().unwrap_or(0);
+        if current >= evicted_end_ms {
+            let file = fs_security::open_private_file_read(&wm_path)
+                .map_err(|e| format!("open metrics pruned watermark for sync: {e}"))?;
+            file.sync_all()
+                .map_err(|e| format!("sync metrics pruned watermark file: {e}"))?;
+            fs_security::sync_dir(&metrics_root)
+                .map_err(|e| format!("sync metrics pruned watermark dir: {e}"))?;
+            self.synced_metrics_pruned_wm
+                .fetch_max(current, Ordering::AcqRel);
+            return Ok(());
+        }
+        let next = evicted_end_ms;
         let bytes = serde_json::to_vec(&serde_json::json!({
             "pruned_until_ms": next,
         }))
         .map_err(|e| format!("serialize metrics pruned watermark: {e}"))?;
         fs_security::atomic_write_private(&wm_path, &bytes)
-            .map_err(|e| format!("write metrics pruned watermark: {e}"))
+            .map_err(|e| format!("write metrics pruned watermark: {e}"))?;
+        self.synced_metrics_pruned_wm
+            .fetch_max(next, Ordering::AcqRel);
+        Ok(())
     }
 
     fn record_metric_loss(
         &self,
         dropped_buckets: &[(String, u64)],
         overflow_range: Option<(u64, u64)>,
-    ) {
+    ) -> Result<(), String> {
         let _guard = self
             .metrics_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let metrics_root = self.data_dir.join("metrics");
-        let mut ledger = read_metric_loss_ledger(&metrics_root)
-            .ok()
-            .flatten()
-            .unwrap_or_default();
+        let mut ledger = match read_metric_loss_ledger(&metrics_root) {
+            Ok(Some(l)) => l,
+            Ok(None) => clio_fs::MetricLossLedger::default(),
+            Err(err) => {
+                self.write_errors.fetch_add(1, Ordering::Relaxed);
+                return Err(format!("read metric loss ledger: {err}"));
+            }
+        };
         for (emitter, k) in dropped_buckets {
             ledger.record_bucket(emitter, *k, METRIC_INTERVAL_MS);
         }
         if let Some((from_ms, to_ms)) = overflow_range {
             ledger.record_range(from_ms, to_ms);
         }
-        if write_metric_loss_ledger(&metrics_root, &ledger).is_err() {
+        write_metric_loss_ledger(&metrics_root, &ledger).map_err(|err| {
             self.write_errors.fetch_add(1, Ordering::Relaxed);
-        }
+            format!("write metric loss ledger: {err}")
+        })
     }
 
     fn metric_loss_affects(&self, emitter: &str, k: u64, start_ms: u64, end_ms: u64) -> bool {
@@ -1850,41 +2127,49 @@ impl StreamManager {
         match read_metric_loss_ledger(&metrics_root) {
             Ok(Some(ledger)) => ledger.affects(emitter, k, start_ms, end_ms),
             Ok(None) => false,
-            Err(_) => true, // Fail closed when loss ledger is unreadable
+            Err(_) => true,
         }
     }
 
-    /// Acquire the victim emitter's `owner.lock` (unless already held by `locked_dest_dir`),
-    /// revalidate the OTLP job and regular-file size under that lock, durably advance
-    /// `pruned_metrics.json` BEFORE unlinking, and return verified reclaimed bytes (R7#6, R7#7).
     fn unlink_metric_victim(
         &self,
         end_ms: u64,
         path: &Path,
         locked_dest_dir: Option<&Path>,
-    ) -> Option<u64> {
-        let victim_dir = path.parent()?;
-        let victim_emitter = victim_dir.file_name()?.to_str()?;
-        let _victim_lock = if locked_dest_dir == Some(victim_dir) {
-            None
-        } else {
-            Some(lock_metrics_emitter(victim_dir).ok()?)
+        held_emitter_locks: &HashMap<PathBuf, File>,
+    ) -> MetricVictimUnlink {
+        let Some(victim_dir) = path.parent() else {
+            return MetricVictimUnlink::Skipped;
         };
-        if validate_otlp_job_record(victim_dir, victim_emitter, METRIC_INTERVAL_MS).ok()
-            != Some(true)
-        {
-            return None;
+        let Some(victim_emitter) = victim_dir.file_name().and_then(|n| n.to_str()) else {
+            return MetricVictimUnlink::Skipped;
+        };
+        let Some(k) = parse_interval_k(path) else {
+            return MetricVictimUnlink::Skipped;
+        };
+        let _victim_lock =
+            if locked_dest_dir == Some(victim_dir) || held_emitter_locks.contains_key(victim_dir) {
+                None
+            } else {
+                let Ok(lock) = lock_metrics_emitter(victim_dir) else {
+                    return MetricVictimUnlink::Skipped;
+                };
+                Some(lock)
+            };
+        let Some(actual_len) =
+            validate_otlp_interval_file_for_eviction(victim_dir, victim_emitter, path, k)
+        else {
+            return MetricVictimUnlink::Skipped;
+        };
+        if self.record_metrics_pruned_watermark(end_ms).is_err() {
+            self.write_errors.fetch_add(1, Ordering::Relaxed);
+            return MetricVictimUnlink::WatermarkFailed;
         }
-        let meta = fs::symlink_metadata(path).ok()?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return None;
+        if fs::remove_file(path).is_err() {
+            return MetricVictimUnlink::Skipped;
         }
-        let actual_len = meta.len();
-        // Publish durable watermark BEFORE unlinking; abort deletion if publication fails (R7#7).
-        self.record_metrics_pruned_watermark(end_ms).ok()?;
-        fs::remove_file(path).ok()?;
         let _ = fs_security::sync_dir(victim_dir);
-        Some(actual_len)
+        MetricVictimUnlink::Reclaimed(actual_len)
     }
 
     fn plan_metric_headroom_locked(
@@ -1894,67 +2179,105 @@ impl StreamManager {
         incoming_end_ms: u64,
         workspace_bytes: u64,
         locked_dest_dir: Option<&Path>,
-    ) -> Option<Vec<(u64, PathBuf, u64)>> {
+    ) -> Option<PlannedMetricHeadroom> {
         let cutoff_ms = now_ms.saturating_sub(self.metrics_max_age_ms);
         let mut files = list_otlp_metric_interval_files(&self.data_dir.join("metrics"));
-        files.sort_by_key(|(end_ms, _, _)| *end_ms);
+        files.sort_by_key(|e| e.end_ms);
 
+        let no_locks: HashMap<PathBuf, File> = HashMap::new();
         let mut remaining = Vec::with_capacity(files.len());
         let mut total_bytes = 0_u64;
-        for (end_ms, path, len) in files {
-            if path != protected_path
-                && end_ms < cutoff_ms
-                && let Some(actual_len) = self.unlink_metric_victim(end_ms, &path, locked_dest_dir)
+        let mut watermark_failed = false;
+        for entry in files {
+            if !watermark_failed
+                && entry.evictable
+                && entry.path != protected_path
+                && entry.end_ms < cutoff_ms
             {
-                self.subtract_total_bytes(actual_len);
-                continue;
+                match self.unlink_metric_victim(
+                    entry.end_ms,
+                    &entry.path,
+                    locked_dest_dir,
+                    &no_locks,
+                ) {
+                    MetricVictimUnlink::Reclaimed(actual_len) => {
+                        self.subtract_total_bytes(actual_len);
+                        continue;
+                    }
+                    MetricVictimUnlink::WatermarkFailed => {
+                        watermark_failed = true;
+                    }
+                    MetricVictimUnlink::Skipped => {}
+                }
             }
-            total_bytes = total_bytes.saturating_add(len);
-            remaining.push((end_ms, path, len));
+            total_bytes = total_bytes.saturating_add(entry.len);
+            remaining.push(entry);
         }
         self.estimated_metrics_bytes
             .store(total_bytes, Ordering::Release);
 
         if total_bytes.saturating_add(workspace_bytes) <= self.metrics_max_bytes {
-            return Some(Vec::new());
+            return Some((Vec::new(), HashMap::new()));
+        }
+        if watermark_failed {
+            return None;
         }
         let target = self.metrics_max_bytes.saturating_sub(workspace_bytes);
         let mut planned_total = total_bytes;
         let mut victims = Vec::new();
-        for (end_ms, path, len) in remaining {
+        let mut held_locks: HashMap<PathBuf, File> = HashMap::new();
+        for entry in remaining {
             if planned_total <= target {
                 break;
             }
-            if path == protected_path || end_ms >= incoming_end_ms {
+            if !entry.evictable || entry.path == protected_path || entry.end_ms >= incoming_end_ms {
                 continue;
             }
-            // Only plan victims whose emitter lock is available right now (R7#6).
-            let Some(vdir) = path.parent() else {
+            let Some(vdir) = entry.path.parent() else {
                 continue;
             };
-            if locked_dest_dir != Some(vdir) && lock_metrics_emitter(vdir).is_err() {
+            let Some(vemitter) = vdir.file_name().and_then(|n| n.to_str()) else {
                 continue;
+            };
+            if locked_dest_dir != Some(vdir) && !held_locks.contains_key(vdir) {
+                let Ok(lock) = lock_metrics_emitter(vdir) else {
+                    continue;
+                };
+                held_locks.insert(vdir.to_path_buf(), lock);
             }
-            planned_total = planned_total.saturating_sub(len);
-            victims.push((end_ms, path, len));
+            let Some(actual_len) =
+                validate_otlp_interval_file_for_eviction(vdir, vemitter, &entry.path, entry.k)
+            else {
+                continue;
+            };
+            planned_total = planned_total.saturating_sub(actual_len);
+            victims.push((entry.end_ms, entry.path, actual_len));
         }
-        (planned_total.saturating_add(workspace_bytes) <= self.metrics_max_bytes).then_some(victims)
+        (planned_total.saturating_add(workspace_bytes) <= self.metrics_max_bytes)
+            .then_some((victims, held_locks))
     }
 
     fn apply_metric_victims_locked(
         &self,
         victims: &[(u64, PathBuf, u64)],
         locked_dest_dir: Option<&Path>,
-    ) -> u64 {
+        held_emitter_locks: &HashMap<PathBuf, File>,
+    ) -> (u64, bool) {
         let mut reclaimed = 0_u64;
         for (end_ms, path, _planned_len) in victims {
-            if let Some(actual_len) = self.unlink_metric_victim(*end_ms, path, locked_dest_dir) {
-                saturating_sub_atomic(&self.estimated_metrics_bytes, actual_len);
-                self.subtract_total_bytes(actual_len);
-                reclaimed = reclaimed.saturating_add(actual_len);
+            match self.unlink_metric_victim(*end_ms, path, locked_dest_dir, held_emitter_locks) {
+                MetricVictimUnlink::Reclaimed(actual_len) => {
+                    saturating_sub_atomic(&self.estimated_metrics_bytes, actual_len);
+                    self.subtract_total_bytes(actual_len);
+                    reclaimed = reclaimed.saturating_add(actual_len);
+                }
+                MetricVictimUnlink::WatermarkFailed => {
+                    return (reclaimed, false);
+                }
+                MetricVictimUnlink::Skipped => {}
             }
         }
-        reclaimed
+        (reclaimed, true)
     }
 
     /// Flush all open log and trace writers to disk (used in tests and graceful shutdown).
@@ -1996,12 +2319,16 @@ impl StreamManager {
         let now_ms = now_epoch_ms();
         self.last_cap_check_ms.store(now_ms, Ordering::Relaxed);
 
-        // Step 1a: prune strictly expired (`end_ms < cutoff_ms`) OTLP metric intervals first
-        // (always safe, never touches non-expired data, R7#5, R7#7).
-        self.prune_expired_metrics_only(now_ms, protected_metric, locked_dest_dir);
+        let mut held_emitter_locks: HashMap<PathBuf, File> = HashMap::new();
+        let mut held_stream_locks: HashMap<PathBuf, File> = HashMap::new();
 
-        // Step 2: pre-flight check for age-bounded backfills BEFORE ANY non-expired deletion
-        // (including non-expired metric size retention, R7#5).
+        let mut metrics_evict_blocked = !self.prune_expired_metrics_only(
+            now_ms,
+            protected_metric,
+            locked_dest_dir,
+            &held_emitter_locks,
+        );
+
         let mut total = dir_bytes(&self.data_dir);
         let mut excluded: HashSet<PathBuf> = HashSet::new();
         let mut rotated_dirs: HashSet<PathBuf> = HashSet::new();
@@ -2010,24 +2337,34 @@ impl StreamManager {
         }
 
         let skip_eviction = if max_metric_evict_end_ms.is_some() && total > target_bytes {
-            let reclaimable = self.estimate_eligible_reclaimable_bytes(
+            let reclaimable = self.preflight_reclaimable_and_lock(
                 protected_metric,
                 max_metric_evict_end_ms,
                 locked_dest_dir,
+                metrics_evict_blocked,
+                &mut held_emitter_locks,
+                &mut held_stream_locks,
             );
-            total.saturating_sub(reclaimable) > target_bytes
+            let abort = total.saturating_sub(reclaimable) > target_bytes;
+            if abort {
+                held_emitter_locks.clear();
+                held_stream_locks.clear();
+            }
+            abort
         } else {
             false
         };
 
-        // Step 1b: non-expired metric size-cap pruning runs only when not aborting an infeasible
-        // age-bounded backfill (R7#5).
-        if !skip_eviction {
-            let freed_m = self.prune_metrics_size_cap(
+        if !skip_eviction && !metrics_evict_blocked {
+            let (freed_m, wm_ok) = self.prune_metrics_size_cap(
                 protected_metric,
                 max_metric_evict_end_ms,
                 locked_dest_dir,
+                &held_emitter_locks,
             );
+            if !wm_ok {
+                metrics_evict_blocked = true;
+            }
             if freed_m > 0 {
                 total = total.saturating_sub(freed_m);
             }
@@ -2092,32 +2429,32 @@ impl StreamManager {
                 }
             }
 
-            // OTLP-owned metric interval files only (respecting backfill age cap, #11).
-            let metric_candidate = {
-                let _guard = self
-                    .metrics_state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                oldest_otlp_metric_interval_file_excluding(
-                    &self.data_dir.join("metrics"),
-                    &excluded,
-                    max_metric_evict_end_ms,
-                )
-            };
-            if let Some((t, path, sz)) = metric_candidate
-                && victim.as_ref().is_none_or(|v| t < v.ts_ms())
-            {
-                victim = Some(EvictVictim::Metric(t, path, sz));
+            if !metrics_evict_blocked {
+                let metric_candidate = {
+                    let _guard = self
+                        .metrics_state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    oldest_otlp_metric_interval_file_excluding(
+                        &self.data_dir.join("metrics"),
+                        &excluded,
+                        max_metric_evict_end_ms,
+                    )
+                };
+                if let Some((t, path, sz)) = metric_candidate
+                    && victim.as_ref().is_none_or(|v| t < v.ts_ms())
+                {
+                    victim = Some(EvictVictim::Metric(t, path, sz));
+                }
             }
 
             let Some(chosen) = victim else {
-                // No finalized segment or metric interval left: try force-rotating open active
-                // streams (skipping empty ones), then reclaim raw files in unopened streams (#11, #12).
                 if self.try_force_rotate_open_streams(&excluded, &mut rotated_dirs)
                     || self.try_evict_unopened_raw_stream(
                         &open_log_slugs,
                         &open_trace_slugs,
                         &mut excluded,
+                        &held_stream_locks,
                     )
                 {
                     total = dir_bytes(&self.data_dir);
@@ -2149,20 +2486,32 @@ impl StreamManager {
                     })
                     .unwrap_or(0),
                 EvictVictim::UnopenedStream(_, dir, filename) => {
-                    evict_oldest_segment_locked(&dir, &filename).unwrap_or(0)
+                    if let Some(lock) = held_stream_locks.get(&dir) {
+                        evict_oldest_segment_with_lock(&dir, &filename, lock).unwrap_or(0)
+                    } else {
+                        evict_oldest_segment_locked(&dir, &filename).unwrap_or(0)
+                    }
                 }
                 EvictVictim::Metric(end_ms, path, _sz) => {
                     let _guard = self
                         .metrics_state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if let Some(actual_len) =
-                        self.unlink_metric_victim(end_ms, &path, locked_dest_dir)
-                    {
-                        saturating_sub_atomic(&self.estimated_metrics_bytes, actual_len);
-                        actual_len
-                    } else {
-                        0
+                    match self.unlink_metric_victim(
+                        end_ms,
+                        &path,
+                        locked_dest_dir,
+                        &held_emitter_locks,
+                    ) {
+                        MetricVictimUnlink::Reclaimed(actual_len) => {
+                            saturating_sub_atomic(&self.estimated_metrics_bytes, actual_len);
+                            actual_len
+                        }
+                        MetricVictimUnlink::WatermarkFailed => {
+                            metrics_evict_blocked = true;
+                            0
+                        }
+                        MetricVictimUnlink::Skipped => 0,
                     }
                 }
             };
@@ -2175,6 +2524,9 @@ impl StreamManager {
                 total = total.saturating_sub(freed);
             }
         }
+
+        drop(held_emitter_locks);
+        drop(held_stream_locks);
 
         // Atomic generation + in-flight reconciliation with CommitGuard (#7, #10, R7#11).
         // Only overwrite `disk_acct.total_bytes` from a quiescent directory scan; if all
@@ -2225,14 +2577,14 @@ impl StreamManager {
             .collect()
     }
 
-    /// Count ONLY genuinely evictable, lockable victims (segments + valid non-corrupt raw files
-    /// in owned or lockable streams + eligible lockable OTLP metric intervals), excluding policy
-    /// files, locks, quarantined/corrupt files, and busy streams (R7#5).
-    fn estimate_eligible_reclaimable_bytes(
+    fn preflight_reclaimable_and_lock(
         &self,
         protected_metric: Option<&Path>,
         max_metric_evict_end_ms: Option<u64>,
         locked_dest_dir: Option<&Path>,
+        metrics_evict_blocked: bool,
+        held_emitter_locks: &mut HashMap<PathBuf, File>,
+        held_stream_locks: &mut HashMap<PathBuf, File>,
     ) -> u64 {
         let mut reclaimable = 0_u64;
         let mut open_log_dirs = HashSet::new();
@@ -2244,8 +2596,11 @@ impl StreamManager {
             }
         }
         for sdir in Self::list_stream_dirs(&self.data_dir.join("logs")) {
-            if !open_log_dirs.contains(&sdir) {
-                reclaimable = reclaimable.saturating_add(reclaimable_stream_bytes(&sdir, true));
+            if !open_log_dirs.contains(&sdir)
+                && let Ok(lock) = try_lock_stream_dir(&sdir)
+            {
+                reclaimable = reclaimable.saturating_add(reclaimable_stream_bytes(&sdir, false));
+                held_stream_locks.insert(sdir, lock);
             }
         }
 
@@ -2258,33 +2613,54 @@ impl StreamManager {
             }
         }
         for sdir in Self::list_stream_dirs(&self.data_dir.join("traces")) {
-            if !open_trace_dirs.contains(&sdir) {
-                reclaimable = reclaimable.saturating_add(reclaimable_stream_bytes(&sdir, true));
+            if !open_trace_dirs.contains(&sdir)
+                && let Ok(lock) = try_lock_stream_dir(&sdir)
+            {
+                reclaimable = reclaimable.saturating_add(reclaimable_stream_bytes(&sdir, false));
+                held_stream_locks.insert(sdir, lock);
             }
+        }
+
+        if metrics_evict_blocked {
+            return reclaimable;
         }
 
         let _guard = self
             .metrics_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut emitter_lockable: HashMap<PathBuf, bool> = HashMap::new();
-        for (end_ms, path, len) in list_otlp_metric_interval_files(&self.data_dir.join("metrics")) {
-            if protected_metric.is_some_and(|p| p == path) {
+        let mut busy_emitters: HashSet<PathBuf> = HashSet::new();
+        for entry in list_otlp_metric_interval_files(&self.data_dir.join("metrics")) {
+            if !entry.evictable {
                 continue;
             }
-            if max_metric_evict_end_ms.is_some_and(|cap| end_ms >= cap) {
+            if protected_metric.is_some_and(|p| p == entry.path) {
                 continue;
             }
-            let Some(edir) = path.parent() else {
+            if max_metric_evict_end_ms.is_some_and(|cap| entry.end_ms >= cap) {
+                continue;
+            }
+            let Some(edir) = entry.path.parent() else {
                 continue;
             };
-            let lockable = *emitter_lockable
-                .entry(edir.to_path_buf())
-                .or_insert_with(|| {
-                    locked_dest_dir == Some(edir) || lock_metrics_emitter(edir).is_ok()
-                });
-            if lockable {
-                reclaimable = reclaimable.saturating_add(len);
+            let Some(emitter) = edir.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if busy_emitters.contains(edir) {
+                continue;
+            }
+            if locked_dest_dir != Some(edir) && !held_emitter_locks.contains_key(edir) {
+                if let Ok(lock) = lock_metrics_emitter(edir) {
+                    held_emitter_locks.insert(edir.to_path_buf(), lock);
+                } else {
+                    busy_emitters.insert(edir.to_path_buf());
+                    continue;
+                }
+            }
+            if let Some(actual_len) =
+                validate_otlp_interval_file_for_eviction(edir, emitter, &entry.path, entry.k)
+            {
+                reclaimable = reclaimable.saturating_add(actual_len);
             }
         }
         reclaimable
@@ -2362,6 +2738,7 @@ impl StreamManager {
         open_log_slugs: &HashSet<String>,
         open_trace_slugs: &HashSet<String>,
         excluded: &mut HashSet<PathBuf>,
+        held_stream_locks: &HashMap<PathBuf, File>,
     ) -> bool {
         loop {
             let mut best: Option<(u64, PathBuf, String)> = None;
@@ -2383,7 +2760,12 @@ impl StreamManager {
             let Some((_, dir, filename)) = best else {
                 return false;
             };
-            match evict_oldest_raw_locked(&dir, &filename) {
+            let res = if let Some(lock) = held_stream_locks.get(&dir) {
+                evict_oldest_raw_with_lock(&dir, &filename, lock)
+            } else {
+                evict_oldest_raw_locked(&dir, &filename)
+            };
+            match res {
                 Ok(_) => return true,
                 Err(_) => {
                     excluded.insert(dir);
@@ -2392,79 +2774,103 @@ impl StreamManager {
         }
     }
 
-    /// Prune ONLY strictly expired (`end_ms < cutoff_ms`) OTLP metric intervals, acquiring
-    /// each victim emitter's lock and durably advancing `pruned_metrics.json` BEFORE unlink (R7#6, R7#7).
     fn prune_expired_metrics_only(
         &self,
         now_ms: u64,
         protected_metric: Option<&Path>,
         locked_dest_dir: Option<&Path>,
-    ) {
+        held_emitter_locks: &HashMap<PathBuf, File>,
+    ) -> bool {
         let _guard = self
             .metrics_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let cutoff_ms = now_ms.saturating_sub(self.metrics_max_age_ms);
         let mut files = list_otlp_metric_interval_files(&self.data_dir.join("metrics"));
-        files.sort_by_key(|(end_ms, _, _)| *end_ms);
+        files.sort_by_key(|e| e.end_ms);
 
         let mut total_bytes = 0_u64;
-        for (end_ms, path, len) in files {
-            if protected_metric.is_some_and(|p| p == path) {
-                total_bytes = total_bytes.saturating_add(len);
+        let mut watermark_ok = true;
+        for entry in files {
+            if protected_metric.is_some_and(|p| p == entry.path) {
+                total_bytes = total_bytes.saturating_add(entry.len);
                 continue;
             }
-            if end_ms < cutoff_ms {
-                if let Some(actual_len) = self.unlink_metric_victim(end_ms, &path, locked_dest_dir)
-                {
-                    self.subtract_total_bytes(actual_len);
-                } else {
-                    total_bytes = total_bytes.saturating_add(len);
+            if watermark_ok && entry.evictable && entry.end_ms < cutoff_ms {
+                match self.unlink_metric_victim(
+                    entry.end_ms,
+                    &entry.path,
+                    locked_dest_dir,
+                    held_emitter_locks,
+                ) {
+                    MetricVictimUnlink::Reclaimed(actual_len) => {
+                        self.subtract_total_bytes(actual_len);
+                    }
+                    MetricVictimUnlink::WatermarkFailed => {
+                        watermark_ok = false;
+                        total_bytes = total_bytes.saturating_add(entry.len);
+                    }
+                    MetricVictimUnlink::Skipped => {
+                        total_bytes = total_bytes.saturating_add(entry.len);
+                    }
                 }
             } else {
-                total_bytes = total_bytes.saturating_add(len);
+                total_bytes = total_bytes.saturating_add(entry.len);
             }
         }
         self.estimated_metrics_bytes
             .store(total_bytes, Ordering::Release);
+        watermark_ok
     }
 
-    /// Enforce `signals.metrics.max_bytes` on non-expired OTLP metric intervals, acquiring
-    /// each victim emitter's lock and durably advancing `pruned_metrics.json` BEFORE unlink (R7#5, R7#6, R7#7).
     fn prune_metrics_size_cap(
         &self,
         protected_metric: Option<&Path>,
         max_metric_evict_end_ms: Option<u64>,
         locked_dest_dir: Option<&Path>,
-    ) -> u64 {
+        held_emitter_locks: &HashMap<PathBuf, File>,
+    ) -> (u64, bool) {
         let _guard = self
             .metrics_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut files = list_otlp_metric_interval_files(&self.data_dir.join("metrics"));
-        files.sort_by_key(|(end_ms, _, _)| *end_ms);
+        files.sort_by_key(|e| e.end_ms);
 
-        let mut total_bytes: u64 = files.iter().map(|(_, _, l)| *l).sum();
+        let mut total_bytes: u64 = files.iter().map(|e| e.len).sum();
         let mut freed_total = 0_u64;
-        for (end_ms, path, len) in files {
+        let mut watermark_ok = true;
+        for entry in files {
             if total_bytes <= self.metrics_max_bytes {
                 break;
             }
-            if protected_metric.is_some_and(|p| p == path) {
+            if !entry.evictable || protected_metric.is_some_and(|p| p == entry.path) {
                 continue;
             }
-            if max_metric_evict_end_ms.is_some_and(|cap| end_ms >= cap) {
+            if max_metric_evict_end_ms.is_some_and(|cap| entry.end_ms >= cap) {
                 continue;
             }
-            if let Some(actual_len) = self.unlink_metric_victim(end_ms, &path, locked_dest_dir) {
-                total_bytes = total_bytes.saturating_sub(len);
-                self.subtract_total_bytes(actual_len);
-                freed_total = freed_total.saturating_add(actual_len);
+            match self.unlink_metric_victim(
+                entry.end_ms,
+                &entry.path,
+                locked_dest_dir,
+                held_emitter_locks,
+            ) {
+                MetricVictimUnlink::Reclaimed(actual_len) => {
+                    total_bytes = total_bytes.saturating_sub(entry.len);
+                    self.subtract_total_bytes(actual_len);
+                    freed_total = freed_total.saturating_add(actual_len);
+                }
+                MetricVictimUnlink::WatermarkFailed => {
+                    watermark_ok = false;
+                    break;
+                }
+                MetricVictimUnlink::Skipped => {}
             }
         }
         self.estimated_metrics_bytes
             .store(total_bytes, Ordering::Release);
-        freed_total
+        (freed_total, watermark_ok)
     }
 
     #[must_use]
@@ -2530,7 +2936,7 @@ impl StreamManager {
         &self,
         pool_mutex: &Mutex<StreamPool>,
         kind: &str,
-        slug: &str,
+        dest_key: &str,
         policy: &Policy,
         items: &[(Arc<Definition>, LogRecord)],
     ) -> Result<(PathBuf, Vec<WriteOutcome>, u64), ()> {
@@ -2540,15 +2946,8 @@ impl StreamManager {
         if pool.closed {
             return Err(());
         }
-        // Enforce `storage.max_streams` against persisted + opened stream identities (#16).
-        let key = if pool.known.contains(slug) || pool.known.len() < self.max_streams {
-            pool.known.insert(slug.to_owned());
-            slug.to_owned()
-        } else {
-            "_other".to_owned()
-        };
-        if !pool.open.contains_key(&key) {
-            let dir = self.stream_dir_for(kind, &key);
+        if !pool.open.contains_key(dest_key) {
+            let dir = self.stream_dir_for(kind, dest_key);
             if ensure_private_dir(&dir).is_err() {
                 self.write_errors.fetch_add(1, Ordering::Relaxed);
                 return Err(());
@@ -2559,47 +2958,40 @@ impl StreamManager {
                 ..WriterOptions::default()
             };
             if let Ok(w) = open_writer(&dir, policy, &opts) {
-                pool.open.insert(key.clone(), w);
+                pool.open.insert(dest_key.to_owned(), w);
             } else {
                 self.write_errors.fetch_add(1, Ordering::Relaxed);
                 return Err(());
             }
         }
-        let Some(writer) = pool.open.get(&key) else {
+        let Some(writer) = pool.open.get(dest_key) else {
             return Err(());
         };
         let stream_dir = writer.dir().to_path_buf();
-        let (outcomes, written_bytes) = if key == "_other"
-            && let Some(hex) = slug.strip_prefix("_enc-redacted-")
-        {
-            let service_id = format!("redacted-{hex}");
-            let tagged: Vec<(Arc<Definition>, LogRecord)> = items
-                .iter()
-                .map(|(d, r)| {
-                    let mut rec = r.clone();
-                    rec.clio_service_id = Some(service_id.clone());
-                    (Arc::clone(d), rec)
-                })
-                .collect();
-            writer.write_batch_sync(&tagged)
-        } else {
-            // Ensure writer-owned selector is never carried over from non-overflow paths.
-            if items.iter().any(|(_, r)| r.clio_service_id.is_some()) {
-                let cleaned: Vec<(Arc<Definition>, LogRecord)> = items
-                    .iter()
-                    .map(|(d, r)| {
-                        let mut rec = r.clone();
-                        rec.clio_service_id = None;
-                        (Arc::clone(d), rec)
-                    })
-                    .collect();
-                writer.write_batch_sync(&cleaned)
-            } else {
-                writer.write_batch_sync(items)
-            }
-        };
+        let (outcomes, written_bytes) = writer.write_batch_sync(items);
         Ok((stream_dir, outcomes, written_bytes))
     }
+}
+
+enum RecordPrepError {
+    Rejected,
+    Closed,
+}
+
+type PlannedMetricHeadroom = (Vec<(u64, PathBuf, u64)>, HashMap<PathBuf, File>);
+
+enum MetricVictimUnlink {
+    Reclaimed(u64),
+    Skipped,
+    WatermarkFailed,
+}
+
+struct MetricIntervalEntry {
+    end_ms: u64,
+    k: u64,
+    path: PathBuf,
+    len: u64,
+    evictable: bool,
 }
 
 enum EvictVictim {
@@ -2805,9 +3197,45 @@ fn list_subdir_paths(root: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// List interval files strictly inside OTLP-owned emitter directories (`otlp-*` with matching
-/// `job_hash == OTLP_INGEST_JOB_HASH`), never touching CLI-owned `clio agg --emit-metrics` dirs.
-fn list_otlp_metric_interval_files(metrics_root: &Path) -> Vec<(u64, PathBuf, u64)> {
+fn parse_interval_k(path: &Path) -> Option<u64> {
+    let name_str = path.file_name()?.to_str()?;
+    let stem = name_str.strip_suffix(".json")?;
+    if stem.len() != 20 {
+        return None;
+    }
+    stem.parse::<u64>().ok()
+}
+
+fn validate_otlp_interval_file_for_eviction(
+    victim_dir: &Path,
+    victim_emitter: &str,
+    path: &Path,
+    k: u64,
+) -> Option<u64> {
+    if !victim_emitter.starts_with("otlp-") {
+        return None;
+    }
+    if validate_otlp_job_record(victim_dir, victim_emitter, METRIC_INTERVAL_MS).ok() != Some(true) {
+        return None;
+    }
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let bytes = fs_security::read_private_file(path).ok()?;
+    let file: IntervalFile = serde_json::from_slice(&bytes).ok()?;
+    let expected_job = JobRecord {
+        emitter: victim_emitter.to_owned(),
+        job_hash: OTLP_INGEST_JOB_HASH.into(),
+        interval_ms: METRIC_INTERVAL_MS,
+    };
+    if !valid_interval(&file, &expected_job, k) {
+        return None;
+    }
+    Some(bytes.len() as u64)
+}
+
+fn list_otlp_metric_interval_files(metrics_root: &Path) -> Vec<MetricIntervalEntry> {
     let mut out = Vec::new();
     let Ok(emitters) = fs::read_dir(metrics_root) else {
         return out;
@@ -2819,29 +3247,31 @@ fn list_otlp_metric_interval_files(metrics_root: &Path) -> Vec<(u64, PathBuf, u6
         let Some(ename) = emitter.file_name().to_str().map(ToOwned::to_owned) else {
             continue;
         };
-        if !ename.starts_with("otlp-") || !is_otlp_emitter_dir(&emitter.path()) {
+        let edir = emitter.path();
+        if !ename.starts_with("otlp-") || !is_otlp_emitter_dir(&edir) {
             continue;
         }
-        let Ok(files) = fs::read_dir(emitter.path()) else {
+        let job_valid =
+            validate_otlp_job_record(&edir, &ename, METRIC_INTERVAL_MS).ok() == Some(true);
+        let Ok(files) = fs::read_dir(&edir) else {
             continue;
         };
         for file in files.flatten() {
-            let name = file.file_name();
-            let Some(name_str) = name.to_str() else {
+            let fpath = file.path();
+            let Some(k) = parse_interval_k(&fpath) else {
                 continue;
             };
-            let Some(stem) = name_str.strip_suffix(".json") else {
-                continue;
-            };
-            if stem.len() != 20 {
-                continue;
-            }
-            let Ok(k) = stem.parse::<u64>() else {
-                continue;
-            };
-            let len = file.metadata().map_or(0, |m| m.len());
+            let len = fs::symlink_metadata(&fpath).map_or(0, |m| m.len());
+            let evictable = job_valid
+                && validate_otlp_interval_file_for_eviction(&edir, &ename, &fpath, k).is_some();
             let end_ms = (k + 1).saturating_mul(METRIC_INTERVAL_MS);
-            out.push((end_ms, file.path(), len));
+            out.push(MetricIntervalEntry {
+                end_ms,
+                k,
+                path: fpath,
+                len,
+                evictable,
+            });
         }
     }
     out
@@ -2854,10 +3284,13 @@ fn oldest_otlp_metric_interval_file_excluding(
 ) -> Option<(u64, PathBuf, u64)> {
     list_otlp_metric_interval_files(metrics_root)
         .into_iter()
-        .filter(|(end_ms, p, _)| {
-            !excluded.contains(p) && max_end_ms.is_none_or(|cap| *end_ms < cap)
+        .filter(|e| {
+            e.evictable
+                && !excluded.contains(&e.path)
+                && max_end_ms.is_none_or(|cap| e.end_ms < cap)
         })
-        .min_by_key(|(end_ms, _, _)| *end_ms)
+        .min_by_key(|e| e.end_ms)
+        .map(|e| (e.end_ms, e.path, e.len))
 }
 
 fn dir_bytes(path: &Path) -> u64 {
@@ -3322,6 +3755,128 @@ max_bytes = "256KiB"
         assert_eq!(late.accepted, 0);
         assert_eq!(late.storage_failed, 1);
         assert!(mgr.log_streams.lock().unwrap().open.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn round8_overflow_tag_validation_loss_ledger_invalid_interval_and_shutdown_guards() {
+        let dir = std::env::temp_dir().join(format!("clio-sm-r8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = test_cfg(&dir);
+        cfg.storage.max_streams = 1;
+        cfg.storage.global_max_bytes = "2 MiB".into();
+        cfg.signals.metrics.max_bytes = "512 KiB".into();
+        let mgr = StreamManager::open(&cfg, None).expect("open manager");
+        let now_ms = now_epoch_ms();
+        let k = now_ms / METRIC_INTERVAL_MS;
+        let ts_ns = k * METRIC_INTERVAL_MS * 1_000_000 + 5_000_000_000;
+
+        // Fill max_streams=1 so subsequent redacted service routes to `_other`.
+        let d_base = Arc::new(Definition::service("base-svc"));
+        assert_eq!(
+            mgr.ingest_logs(vec![(
+                Arc::clone(&d_base),
+                LogRecord {
+                    received_unix_nano: ts_ns,
+                    body: Some(Value::String("keep-me".into())),
+                    ..LogRecord::default()
+                },
+            )])
+            .accepted,
+            1
+        );
+
+        // R8#6: overflowed redacted log record that fits bare but exceeds max_record_bytes once
+        // `clio_service_id` is attached must be rejected BEFORE reservation/eviction.
+        let max_rec = WriterOptions::default().max_record_bytes;
+        let d_redacted = Arc::new(Definition::service("https://u:pw@overflow.example/v1"));
+        let mut probe = LogRecord {
+            received_unix_nano: ts_ns,
+            body: Some(Value::String(String::new())),
+            ..LogRecord::default()
+        };
+        let bare_overhead = serde_json::to_vec(&probe).unwrap().len();
+        probe.body = Some(Value::String(
+            "a".repeat(max_rec.saturating_sub(bare_overhead) - 10),
+        ));
+        assert!(serde_json::to_vec(&probe).unwrap().len() <= max_rec);
+        let rej_out = mgr.ingest_logs(vec![(Arc::clone(&d_redacted), probe)]);
+        assert_eq!(rej_out.accepted, 0);
+        assert_eq!(rej_out.rejected, 1);
+
+        // R8#12: overflow-only metric rejection (empty points & empty decode_rejects) persists
+        // `metrics_loss.json` so existing Complete intervals read back as Partial.
+        let pt = OtlpMetricPoint {
+            service: Arc::from("svc-m"),
+            stream_fingerprint: Arc::from("fp1"),
+            stream_identity: Arc::default(),
+            name: Arc::from("req"),
+            unit: Arc::from("1"),
+            attributes: BTreeMap::new(),
+            start_time_unix_nano: k * METRIC_INTERVAL_MS * 1_000_000,
+            time_unix_nano: ts_ns,
+            data: OtlpMetricData::Gauge(Number::int(1)),
+        };
+        assert_eq!(mgr.ingest_metrics(vec![pt]).accepted, 1);
+        let ov = mgr.ingest_metrics_with_rejects_full(Vec::new(), Vec::new(), true);
+        assert_eq!(ov.storage_failed, 0);
+        let mrep = clio_fs::read_metrics(
+            &dir,
+            &clio_fs::MetricsQuery {
+                from_ms: k * METRIC_INTERVAL_MS,
+                to_ms: (k + 1) * METRIC_INTERVAL_MS,
+                ..clio_fs::MetricsQuery::default()
+            },
+        )
+        .expect("read metrics");
+        assert_eq!(mrep.intervals_incomplete.len(), 1);
+        assert_eq!(mrep.intervals_incomplete[0].status, IntervalStatus::Partial);
+
+        // R8#9: invalid/corrupt metric interval file must NOT be deleted by age/size/global retention.
+        let em_dir = dir.join("metrics").join("otlp-svc-m");
+        let corrupt_path = em_dir.join(format!("{:020}.json", 1_u64));
+        fs::write(
+            &corrupt_path,
+            br#"{"schema":"clio-metric-interval-v2","emitter":"wrong"}"#,
+        )
+        .unwrap();
+        let _ = mgr.enforce_global_cap();
+        assert!(
+            corrupt_path.exists(),
+            "corrupt interval must be preserved by retention"
+        );
+
+        // R8#15: decode-rejection-only for brand-new emitter must not create phantom emitter dir.
+        let _ = mgr.ingest_metrics_with_rejects(Vec::new(), vec![(Arc::from("brand-new"), ts_ns)]);
+        assert!(
+            !dir.join("metrics").join("otlp-brand-new").exists(),
+            "brand-new rejected emitter must not create phantom dir"
+        );
+
+        // R8#10: after close_writers, late log/trace requests must not evict retained files.
+        mgr.close_writers();
+        let before_files: Vec<_> = fs::read_dir(dir.join("logs").join("base-svc"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        let late = mgr.ingest_logs(vec![(
+            Arc::clone(&d_base),
+            LogRecord {
+                received_unix_nano: ts_ns,
+                body: Some(Value::String("after-close".into())),
+                ..LogRecord::default()
+            },
+        )]);
+        assert_eq!(late.accepted, 0);
+        assert_eq!(late.storage_failed, 1);
+        let after_files: Vec<_> = fs::read_dir(dir.join("logs").join("base-svc"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(before_files, after_files);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

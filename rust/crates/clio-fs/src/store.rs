@@ -75,7 +75,7 @@ pub(crate) struct Pending {
     pub(crate) _def_charge: Option<Arc<DefCharge>>,
 }
 
-const HALTED_FILE: &str = "stream.halted";
+use crate::layout::HALTED_FILE;
 
 struct Active {
     n: u64,
@@ -306,21 +306,34 @@ impl StreamCore {
         if now.saturating_sub(opened_ms) >= self.policy.rotate_seconds * 1000 {
             return None;
         }
-        // Ensure a pre-allocated 2-slot `.len` sidecar is durably initialized to `len`
-        // before opening `path` for append (R7#3).
+        // Reuse an existing valid 2-slot `.len` sidecar in place without truncating it;
+        // if migrating a legacy or missing sidecar, publish the 2-slot pair atomically so a
+        // crash can never leave an unreadable zero-byte `.len` file (R7#3, R8#1).
         let len_path = layout::committed_len_path(&path);
-        let pair = layout::encode_committed_len_pair(len);
-        let mut len_file = fs_security::open_private_file_rw(&len_path, true).ok()?;
-        len_file.set_len(0).ok()?;
-        len_file.write_all(&pair).ok()?;
-        len_file.sync_all().ok()?;
-        fs_security::sync_dir(&self.dir).ok()?;
+        let len_slot = match fs_security::read_private_file(&len_path) {
+            Ok(raw) if raw.len() == layout::LEN_FILE_BYTES => {
+                let s0 = layout::parse_committed_len_slot(&raw[..layout::LEN_SLOT_BYTES]);
+                let s1 = layout::parse_committed_len_slot(&raw[layout::LEN_SLOT_BYTES..]);
+                match (s0, s1) {
+                    (Some(a), Some(b)) if a.max(b) == len => u8::from(b > a),
+                    (Some(a), None) if a == len => 0,
+                    (None, Some(b)) if b == len => 1,
+                    _ => return None,
+                }
+            }
+            Ok(_) | Err(_) => {
+                let pair = layout::encode_committed_len_pair(len);
+                fs_security::atomic_write_private(&len_path, &pair).ok()?;
+                0
+            }
+        };
+        let len_file = fs_security::open_private_file_rw(&len_path, false).ok()?;
         let file = fs_security::open_private_file_append(&path, false).ok()?;
         Some(Active {
             n,
             file,
             len_file,
-            len_slot: 0,
+            len_slot,
             bytes: len,
             opened_ms,
         })
@@ -344,12 +357,12 @@ impl StreamCore {
         if recs.is_empty() {
             return (0, 0, Ok(()));
         }
-        if let Err(err) = self.ensure_active(now_ms) {
-            return (0, 0, Err(err));
-        }
+        let mut total_written = match self.ensure_active(now_ms) {
+            Ok(sidecar_bytes) => sidecar_bytes,
+            Err(err) => return (0, 0, Err(err)),
+        };
         let mut buf = Vec::with_capacity(recs.iter().map(|r| r.line.len() + 16).sum());
         let mut committed = 0_usize;
-        let mut total_written = 0_u64;
         let mut saved_file_defs = self.file_defs.clone();
         for (idx, rec) in recs.iter().enumerate() {
             // Readers keep at most `MAX_FILE_DEFS` definitions per file; start a
@@ -357,17 +370,24 @@ impl StreamCore {
             if self.file_defs.len() >= clio_core::MAX_FILE_DEFS - 1
                 && !matches!(rec.def, DefRef::None)
             {
-                if let Err(err) = self.append_with_def_rollback(&buf, now_ms, &saved_file_defs) {
-                    return (committed, total_written, Err(err));
+                match self.append_with_def_rollback(&buf, now_ms, &saved_file_defs) {
+                    Ok(extra_sidecar) => {
+                        total_written = total_written
+                            .saturating_add(buf.len() as u64)
+                            .saturating_add(extra_sidecar);
+                    }
+                    Err(err) => return (committed, total_written, Err(err)),
                 }
-                total_written = total_written.saturating_add(buf.len() as u64);
                 committed = idx;
                 buf.clear();
                 if let Err(err) = self.rotate() {
                     return (committed, total_written, Err(err));
                 }
-                if let Err(err) = self.ensure_active(now_ms) {
-                    return (committed, total_written, Err(err));
+                match self.ensure_active(now_ms) {
+                    Ok(sidecar_bytes) => {
+                        total_written = total_written.saturating_add(sidecar_bytes);
+                    }
+                    Err(err) => return (committed, total_written, Err(err)),
                 }
                 saved_file_defs = self.file_defs.clone();
             }
@@ -389,10 +409,14 @@ impl StreamCore {
             }
             buf.push(b'\n');
         }
-        if let Err(err) = self.append_with_def_rollback(&buf, now_ms, &saved_file_defs) {
-            return (committed, total_written, Err(err));
+        match self.append_with_def_rollback(&buf, now_ms, &saved_file_defs) {
+            Ok(extra_sidecar) => {
+                total_written = total_written
+                    .saturating_add(buf.len() as u64)
+                    .saturating_add(extra_sidecar);
+            }
+            Err(err) => return (committed, total_written, Err(err)),
         }
-        total_written = total_written.saturating_add(buf.len() as u64);
         (recs.len(), total_written, Ok(()))
     }
 
@@ -475,7 +499,9 @@ impl StreamCore {
         id
     }
 
-    fn ensure_active(&mut self, now_ms: u64) -> Result<(), FsError> {
+    /// Ensure a live active file exists, returning persistent `.len` sidecar bytes newly
+    /// created on disk (`LEN_FILE_BYTES` when opening a new generation, `0` otherwise, R8#11).
+    fn ensure_active(&mut self, now_ms: u64) -> Result<u64, FsError> {
         if self.halted {
             return Err(FsError::Io(io::Error::other(
                 "stream halted after unrecoverable write rollback",
@@ -522,8 +548,9 @@ impl StreamCore {
                 opened_ms: now_ms,
             });
             self.file_defs.clear();
+            return Ok(layout::LEN_FILE_BYTES as u64);
         }
-        Ok(())
+        Ok(0)
     }
 
     fn seal_or_quarantine_torn(&mut self, torn: Active, start_len: u64) {
@@ -562,11 +589,11 @@ impl StreamCore {
         lines: &[u8],
         now_ms: u64,
         saved_file_defs: &HashSet<u32>,
-    ) -> Result<(), FsError> {
+    ) -> Result<u64, FsError> {
         if lines.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
-        self.ensure_active(now_ms)?;
+        let sidecar_bytes = self.ensure_active(now_ms)?;
         let active = self.active.as_mut().expect("active file");
         let start_len = active.bytes;
         if let Err(err) = active.file.write_all(lines) {
@@ -587,7 +614,7 @@ impl StreamCore {
             return Err(err.into());
         }
         active.bytes = new_len;
-        Ok(())
+        Ok(sidecar_bytes)
     }
 
     #[must_use]
@@ -780,7 +807,7 @@ fn summarize_checked(bytes: &[u8]) -> Result<SegmentMeta, ()> {
                     .or_insert(0) += 1;
                 services.insert(rec.service);
             }
-            DecodedLine::Corrupt => return Err(()),
+            DecodedLine::UnresolvedRow(_) | DecodedLine::Corrupt => return Err(()),
         }
     }
     if meta.record_count == 0 {
@@ -1055,14 +1082,28 @@ pub(crate) fn evict_oldest_sealed_raw_in(
     Ok(0)
 }
 
-pub fn evict_oldest_raw_locked(dir: &Path, expected_name: &str) -> Result<u64, FsError> {
+/// Non-blockingly validate and acquire the exclusive `owner.lock` for a stream directory.
+pub fn try_lock_stream_dir(dir: &Path) -> Result<File, FsError> {
     fs_security::validate_dir_read_only(dir)?;
     let lock = fs_security::open_private_file_rw(&dir.join(LOCK_FILE), true)?;
     match lock.try_lock() {
-        Ok(()) => {}
-        Err(fs::TryLockError::WouldBlock) => return Err(FsError::StreamBusy),
-        Err(fs::TryLockError::Error(err)) => return Err(err.into()),
+        Ok(()) => Ok(lock),
+        Err(fs::TryLockError::WouldBlock) => Err(FsError::StreamBusy),
+        Err(fs::TryLockError::Error(err)) => Err(err.into()),
     }
+}
+
+/// Evict `expected_name` raw file when the caller already holds the stream's `owner.lock`.
+pub fn evict_oldest_raw_with_lock(
+    dir: &Path,
+    expected_name: &str,
+    _lock: &File,
+) -> Result<u64, FsError> {
+    evict_raw_if_oldest(dir, expected_name, true)
+}
+
+pub fn evict_oldest_raw_locked(dir: &Path, expected_name: &str) -> Result<u64, FsError> {
+    let lock = try_lock_stream_dir(dir)?;
     let res = evict_raw_if_oldest(dir, expected_name, true);
     drop(lock);
     res
@@ -1116,14 +1157,17 @@ pub fn reclaimable_stream_bytes(dir: &Path, check_lock: bool) -> u64 {
     bytes
 }
 
+/// Evict `expected_name` finalized segment when the caller already holds the stream's `owner.lock`.
+pub fn evict_oldest_segment_with_lock(
+    dir: &Path,
+    expected_name: &str,
+    _lock: &File,
+) -> Result<u64, FsError> {
+    evict_segment_if_oldest(dir, expected_name)
+}
+
 pub fn evict_oldest_segment_locked(dir: &Path, expected_name: &str) -> Result<u64, FsError> {
-    fs_security::validate_dir_read_only(dir)?;
-    let lock = fs_security::open_private_file_rw(&dir.join(LOCK_FILE), true)?;
-    match lock.try_lock() {
-        Ok(()) => {}
-        Err(fs::TryLockError::WouldBlock) => return Err(FsError::StreamBusy),
-        Err(fs::TryLockError::Error(err)) => return Err(err.into()),
-    }
+    let lock = try_lock_stream_dir(dir)?;
     let res = evict_segment_if_oldest(dir, expected_name);
     drop(lock);
     res

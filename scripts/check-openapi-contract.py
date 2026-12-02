@@ -9,15 +9,140 @@ import sys
 from typing import Any
 
 
-def parse_inline_scalar(raw: str) -> Any:
+def _strip_yaml_comment(text: str) -> str:
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(text):
+        if escaped:
+            escaped = False
+            continue
+        if in_double:
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+        elif in_single:
+            if ch == "'":
+                in_single = False
+        else:
+            if ch == '"':
+                in_double = True
+            elif ch == "'":
+                in_single = True
+            elif ch == "#" and (idx == 0 or text[idx - 1].isspace()):
+                return text[:idx].rstrip()
+    return text.rstrip()
+
+
+def _split_key_value(text: str) -> tuple[str, str] | None:
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(text):
+        if escaped:
+            escaped = False
+            continue
+        if in_double:
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+        elif in_single:
+            if ch == "'":
+                in_single = False
+        else:
+            if ch == '"':
+                in_double = True
+            elif ch == "'":
+                in_single = True
+            elif ch == ":" and (idx + 1 == len(text) or text[idx + 1].isspace()):
+                return text[:idx].strip(), text[idx + 1 :].strip()
+    return None
+
+
+def _split_flow_items(inner: str) -> list[str]:
+    items: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    in_single = False
+    in_double = False
+    escaped = False
+    for ch in inner:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            continue
+        if in_double:
+            buf.append(ch)
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+        elif in_single:
+            buf.append(ch)
+            if ch == "'":
+                in_single = False
+        else:
+            if ch == '"':
+                in_double = True
+                buf.append(ch)
+            elif ch == "'":
+                in_single = True
+                buf.append(ch)
+            elif ch in "[{":
+                depth += 1
+                buf.append(ch)
+            elif ch in "]}":
+                depth -= 1
+                buf.append(ch)
+            elif ch == "," and depth == 0:
+                items.append("".join(buf).strip())
+                buf = []
+            else:
+                buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        items.append(tail)
+    return items
+
+
+def _unquote_key(raw: str) -> str:
     raw = raw.strip()
+    if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
+        try:
+            return str(json.loads(raw))
+        except json.JSONDecodeError:
+            return raw[1:-1]
+    if len(raw) >= 2 and raw[0] == "'" and raw[-1] == "'":
+        return raw[1:-1].replace("''", "'")
+    return raw
+
+
+def parse_inline_scalar(raw: str) -> Any:
+    raw = _strip_yaml_comment(raw).strip()
     if raw.startswith("[") and raw.endswith("]"):
         inner = raw[1:-1].strip()
         if not inner:
             return []
-        return [parse_inline_scalar(part) for part in inner.split(",")]
-    if (raw.startswith('"') and raw.endswith('"')) or (raw.startswith("'") and raw.endswith("'")):
-        return raw[1:-1]
+        return [parse_inline_scalar(part) for part in _split_flow_items(inner)]
+    if raw.startswith("{") and raw.endswith("}"):
+        inner = raw[1:-1].strip()
+        if not inner:
+            return {}
+        out: dict[str, Any] = {}
+        for part in _split_flow_items(inner):
+            kv = _split_key_value(part)
+            assert kv is not None, f"invalid flow mapping entry: {part!r}"
+            out[_unquote_key(kv[0])] = parse_inline_scalar(kv[1])
+        return out
+    if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            return raw[1:-1]
+    if len(raw) >= 2 and raw[0] == "'" and raw[-1] == "'":
+        return raw[1:-1].replace("''", "'")
     if raw == "true":
         return True
     if raw == "false":
@@ -34,164 +159,172 @@ def parse_inline_scalar(raw: str) -> Any:
         return raw
 
 
-def parse_openapi_schemas(spec_text: str) -> dict[str, dict[str, Any]]:
-    """Parse `components.schemas.*` including type, additionalProperties (bool or schema),
-    required, properties, field types, minimum, minLength, maxLength, minItems, maxItems,
-    pattern, enum, items, and $ref."""
-    schemas: dict[str, dict[str, Any]] = {}
-    lines = spec_text.splitlines()
-    in_components = False
-    in_schemas = False
-    cur_schema: str | None = None
-    cur_section: str | None = None
-    cur_prop: str | None = None
-    sub_block: str | None = None
-
-    for raw in lines:
-        stripped = raw.strip()
+def _skip_blank_and_comments(lines: list[str], idx: int) -> int:
+    n = len(lines)
+    while idx < n:
+        stripped = lines[idx].strip()
         if not stripped or stripped.startswith("#"):
+            idx += 1
+        else:
+            break
+    return idx
+
+
+def _consume_block_scalar(lines: list[str], idx: int, parent_indent: int) -> tuple[str, int]:
+    collected: list[str] = []
+    n = len(lines)
+    content_indent: int | None = None
+    while idx < n:
+        raw = lines[idx]
+        if not raw.strip():
+            collected.append("")
+            idx += 1
             continue
         indent = len(raw) - len(raw.lstrip(" "))
+        if indent <= parent_indent:
+            break
+        if content_indent is None:
+            content_indent = indent
+        collected.append(raw[min(content_indent, indent) :])
+        idx += 1
+    return "\n".join(collected).rstrip("\n"), idx
 
-        if indent == 0:
-            in_components = stripped == "components:"
-            in_schemas = False
-            cur_schema = None
-            cur_section = None
-            cur_prop = None
-            sub_block = None
-            continue
-        if in_components and indent == 2:
-            in_schemas = stripped == "schemas:"
-            cur_schema = None
-            cur_section = None
-            cur_prop = None
-            sub_block = None
-            continue
-        if not in_schemas:
-            continue
 
-        if indent == 4 and stripped.endswith(":"):
-            cur_schema = stripped[:-1].strip()
-            schemas[cur_schema] = {
-                "type": None,
-                "additionalProperties": True,
-                "required": [],
-                "properties": {},
-            }
-            cur_section = None
-            cur_prop = None
-            sub_block = None
-            continue
-        if cur_schema is None:
-            continue
+def _parse_block(lines: list[str], idx: int, expected_indent: int) -> tuple[Any, int]:
+    idx = _skip_blank_and_comments(lines, idx)
+    if idx >= len(lines):
+        return {}, idx
+    raw = lines[idx]
+    indent = len(raw) - len(raw.lstrip(" "))
+    if indent < expected_indent:
+        return {}, idx
+    content = _strip_yaml_comment(raw[indent:])
+    if content == "-" or content.startswith("- "):
+        return _parse_sequence(lines, idx, indent)
+    return _parse_mapping(lines, idx, indent)
 
-        sc = schemas[cur_schema]
-        if indent == 6:
-            cur_section = None
-            cur_prop = None
-            sub_block = None
-            if stripped == "required:":
-                cur_section = "required"
-            elif stripped == "properties:":
-                cur_section = "properties"
-            elif ":" in stripped:
-                k, v = stripped.split(":", 1)
-                sc[k.strip()] = parse_inline_scalar(v)
-        elif cur_section == "required" and indent == 8 and stripped.startswith("- "):
-            sc["required"].append(parse_inline_scalar(stripped[2:]))
-        elif cur_section == "properties" and indent == 8 and stripped.endswith(":"):
-            cur_prop = stripped[:-1].strip()
-            sc["properties"][cur_prop] = {}
-            sub_block = None
-        elif cur_section == "properties" and cur_prop is not None and indent == 10:
-            sub_block = None
-            if stripped in ("items:", "additionalProperties:"):
-                key = stripped[:-1]
-                sc["properties"][cur_prop][key] = {}
-                sub_block = key
-            elif ":" in stripped:
-                k, v = stripped.split(":", 1)
-                sc["properties"][cur_prop][k.strip()] = parse_inline_scalar(v)
-        elif cur_section == "properties" and cur_prop is not None and sub_block is not None and indent == 12:
-            if ":" in stripped:
-                k, v = stripped.split(":", 1)
-                sc["properties"][cur_prop][sub_block][k.strip()] = parse_inline_scalar(v)
 
+def _parse_sequence(lines: list[str], idx: int, seq_indent: int) -> tuple[list[Any], int]:
+    items: list[Any] = []
+    n = len(lines)
+    while idx < n:
+        idx = _skip_blank_and_comments(lines, idx)
+        if idx >= n:
+            break
+        raw = lines[idx]
+        indent = len(raw) - len(raw.lstrip(" "))
+        if indent < seq_indent:
+            break
+        if indent > seq_indent:
+            raise AssertionError(f"unexpected indentation {indent} in sequence at line {idx + 1}")
+        content = _strip_yaml_comment(raw[indent:])
+        if not (content == "-" or content.startswith("- ")):
+            break
+        rest = content[1:].lstrip(" ")
+        idx += 1
+        if not rest:
+            next_idx = _skip_blank_and_comments(lines, idx)
+            if next_idx < n:
+                next_indent = len(lines[next_idx]) - len(lines[next_idx].lstrip(" "))
+                if next_indent > seq_indent:
+                    val, idx = _parse_block(lines, next_idx, next_indent)
+                    items.append(val)
+                    continue
+            items.append(None)
+            continue
+        kv = _split_key_value(rest)
+        if kv is not None:
+            k_raw, v_raw = kv
+            k = _unquote_key(k_raw)
+            obj: dict[str, Any] = {}
+            val, idx = _parse_mapping_value(lines, idx, seq_indent + 2, v_raw)
+            obj[k] = val
+            # Consume any sibling keys belonging to this sequence item mapping.
+            next_idx = _skip_blank_and_comments(lines, idx)
+            if next_idx < n:
+                next_indent = len(lines[next_idx]) - len(lines[next_idx].lstrip(" "))
+                if next_indent > seq_indent:
+                    more, idx = _parse_mapping(lines, next_idx, next_indent)
+                    obj.update(more)
+            items.append(obj)
+        else:
+            items.append(parse_inline_scalar(rest))
+    return items, idx
+
+
+def _parse_mapping_value(
+    lines: list[str], idx: int, parent_indent: int, v_raw: str
+) -> tuple[Any, int]:
+    v_clean = _strip_yaml_comment(v_raw).strip()
+    if v_clean in ("|", "|-", "|+", ">", ">-", ">+"):
+        return _consume_block_scalar(lines, idx, parent_indent)
+    if v_clean:
+        return parse_inline_scalar(v_clean), idx
+    next_idx = _skip_blank_and_comments(lines, idx)
+    if next_idx < len(lines):
+        next_raw = lines[next_idx]
+        next_indent = len(next_raw) - len(next_raw.lstrip(" "))
+        next_content = _strip_yaml_comment(next_raw[next_indent:])
+        if next_indent > parent_indent:
+            return _parse_block(lines, next_idx, next_indent)
+        if next_indent == parent_indent and (next_content == "-" or next_content.startswith("- ")):
+            return _parse_sequence(lines, next_idx, next_indent)
+    return None, idx
+
+
+def _parse_mapping(lines: list[str], idx: int, map_indent: int) -> tuple[dict[str, Any], int]:
+    mapping: dict[str, Any] = {}
+    n = len(lines)
+    while idx < n:
+        idx = _skip_blank_and_comments(lines, idx)
+        if idx >= n:
+            break
+        raw = lines[idx]
+        indent = len(raw) - len(raw.lstrip(" "))
+        if indent < map_indent:
+            break
+        if indent > map_indent:
+            raise AssertionError(f"unexpected indentation {indent} in mapping at line {idx + 1}")
+        content = _strip_yaml_comment(raw[indent:])
+        if content == "-" or content.startswith("- "):
+            break
+        kv = _split_key_value(content)
+        assert kv is not None, f"expected `key: value` at line {idx + 1}: {raw!r}"
+        k_raw, v_raw = kv
+        key = _unquote_key(k_raw)
+        idx += 1
+        val, idx = _parse_mapping_value(lines, idx, map_indent, v_raw)
+        mapping[key] = val
+    return mapping, idx
+
+
+def parse_yaml_document(spec_text: str) -> dict[str, Any]:
+    """Parse an OpenAPI YAML document into nested Python dicts/lists preserving full hierarchy."""
+    lines = spec_text.splitlines()
+    doc, idx = _parse_block(lines, 0, 0)
+    idx = _skip_blank_and_comments(lines, idx)
+    assert idx == len(lines), f"unparsed trailing YAML content at line {idx + 1}: {lines[idx]!r}"
+    assert isinstance(doc, dict), "OpenAPI root document must be a YAML mapping"
+    return doc
+
+
+def parse_openapi_schemas(spec_text: str) -> dict[str, dict[str, Any]]:
+    doc = parse_yaml_document(spec_text)
+    schemas = get_nested(doc, ["components", "schemas"])
+    assert isinstance(schemas, dict), "components.schemas must be a mapping"
     return schemas
 
 
-def parse_declared_operation_refs(spec_text: str) -> dict[str, str]:
-    """Extract declared schema `$ref` bindings from `paths:` and `webhooks:` sections so
-    contract validation resolves through the actual public endpoint/webhook declarations."""
-    refs: dict[str, str] = {}
-    lines = spec_text.splitlines()
-    top_section: str | None = None
-    cur_key: str | None = None
-    cur_method: str | None = None
-    cur_sub: str | None = None
-    cur_status: str | None = None
-    in_app_json = False
-    in_schema = False
-
-    for raw in lines:
-        stripped = raw.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        indent = len(raw) - len(raw.lstrip(" "))
-        if indent == 0:
-            top_section = stripped[:-1] if stripped.endswith(":") else None
-            cur_key = None
-            cur_method = None
-            cur_sub = None
-            cur_status = None
-            in_app_json = False
-            in_schema = False
-            continue
-        if top_section not in ("paths", "webhooks"):
-            continue
-
-        if indent == 2 and stripped.endswith(":"):
-            cur_key = stripped[:-1].strip()
-            cur_method = None
-            cur_sub = None
-            cur_status = None
-            in_app_json = False
-            in_schema = False
-        elif indent == 4 and stripped.endswith(":"):
-            cur_method = stripped[:-1].strip()
-            cur_sub = None
-            cur_status = None
-            in_app_json = False
-            in_schema = False
-        elif indent == 6 and stripped.endswith(":"):
-            cur_sub = stripped[:-1].strip()
-            cur_status = None
-            in_app_json = False
-            in_schema = False
-        elif cur_sub == "responses" and indent == 8 and stripped.endswith(":"):
-            cur_status = str(parse_inline_scalar(stripped[:-1]))
-            in_app_json = False
-            in_schema = False
-        elif stripped == "application/json:":
-            in_app_json = True
-            in_schema = False
-        elif in_app_json and stripped == "schema:":
-            in_schema = True
-        elif in_schema and stripped.startswith("$ref:"):
-            _, v = stripped.split(":", 1)
-            ref = parse_inline_scalar(v)
-            if cur_key and cur_method and cur_sub:
-                if cur_sub == "responses" and cur_status:
-                    refs[f"{top_section}:{cur_key}:{cur_method}:response:{cur_status}"] = ref
-                elif cur_sub == "requestBody":
-                    refs[f"{top_section}:{cur_key}:{cur_method}:requestBody"] = ref
-            in_schema = False
-        elif indent <= 8:
-            in_app_json = False
-            in_schema = False
-
-    return refs
+def get_nested(doc: dict[str, Any], path: list[str]) -> Any:
+    cur: Any = doc
+    walked: list[str] = []
+    for key in path:
+        walked.append(key)
+        assert isinstance(cur, dict) and key in cur, (
+            f"missing OpenAPI path `{'.'.join(walked)}`"
+        )
+        cur = cur[key]
+    return cur
 
 
 def resolve_schema_ref(schemas: dict[str, dict[str, Any]], ref: str, path: str) -> dict[str, Any]:
@@ -199,27 +332,27 @@ def resolve_schema_ref(schemas: dict[str, dict[str, Any]], ref: str, path: str) 
     assert isinstance(ref, str) and ref.startswith(prefix), (
         f"{path}: $ref must be a local components.schemas JSON Pointer, got {ref!r}"
     )
-    ref_name = ref[len(prefix):]
+    ref_name = ref[len(prefix) :]
     assert ref_name and "/" not in ref_name, f"{path}: invalid schema $ref {ref!r}"
     assert ref_name in schemas, f"{path}: unresolved $ref {ref!r}"
     return schemas[ref_name]
 
 
-def verify_all_schema_refs(schemas: dict[str, dict[str, Any]]) -> None:
-    """Verify every `$ref` inside `components.schemas.*` resolves to a defined schema."""
+def verify_all_doc_refs(doc: dict[str, Any], schemas: dict[str, dict[str, Any]]) -> None:
+    """Recursively verify EVERY `$ref` anywhere in the OpenAPI document (paths, webhooks,
+    headers, responses, requestBody, parameters, components) resolves cleanly (R8#25)."""
     def walk(node: Any, path: str) -> None:
         if isinstance(node, dict):
             if "$ref" in node:
                 resolve_schema_ref(schemas, node["$ref"], path)
             for k, v in node.items():
                 if k != "$ref":
-                    walk(v, f"{path}.{k}")
+                    walk(v, f"{path}.{k}" if path else k)
         elif isinstance(node, list):
             for idx, item in enumerate(node):
                 walk(item, f"{path}[{idx}]")
 
-    for name, sc in schemas.items():
-        walk(sc, f"components.schemas.{name}")
+    walk(doc, "")
 
 
 def _matches_type(value: Any, typ: str) -> bool:
@@ -301,30 +434,49 @@ def validate_value(schemas: dict[str, dict[str, Any]], schema: dict[str, Any], v
 
 
 def validate_spec_contract(spec: str, vec_bytes: bytes) -> None:
-    assert "openapi: 3.1.0" in spec, "OpenAPI 3.1.0 header missing"
-    assert "webhooks:" in spec, "webhooks section missing"
+    doc = parse_yaml_document(spec)
+    assert doc.get("openapi") == "3.1.0", "OpenAPI 3.1.0 header missing"
+    assert "webhooks" in doc and isinstance(doc["webhooks"], dict), "webhooks section missing"
     assert "X-Clio-Delivery-Id == event_id" in spec, "delivery-id invariant missing"
 
-    schemas = parse_openapi_schemas(spec)
-    verify_all_schema_refs(schemas)
-    op_refs = parse_declared_operation_refs(spec)
+    schemas = get_nested(doc, ["components", "schemas"])
+    assert isinstance(schemas, dict), "components.schemas must be a mapping"
+    verify_all_doc_refs(doc, schemas)
 
-    # Resolve public endpoint & webhook schemas from actual OpenAPI declarations (R7#23).
-    health_ref = op_refs.get("paths:/healthz:get:response:200")
-    stats_ref = op_refs.get("paths:/stats:get:response:200")
-    webhook_ref = op_refs.get("webhooks:clioAlert:post:requestBody")
-    assert health_ref, "missing paths./healthz.get.responses.200 schema $ref"
-    assert stats_ref, "missing paths./stats.get.responses.200 schema $ref"
-    assert webhook_ref, "missing webhooks.clioAlert.post.requestBody schema $ref"
+    # Resolve public endpoint & webhook schemas through exact nested OpenAPI paths (R7#23, R8#25).
+    health_schema = get_nested(
+        doc, ["paths", "/healthz", "get", "responses", "200", "content", "application/json", "schema"]
+    )
+    stats_schema = get_nested(
+        doc, ["paths", "/stats", "get", "responses", "200", "content", "application/json", "schema"]
+    )
+    webhook_schema = get_nested(
+        doc, ["webhooks", "clioAlert", "post", "requestBody", "content", "application/json", "schema"]
+    )
+    assert isinstance(health_schema, dict) and "$ref" in health_schema, (
+        "paths./healthz.get.responses.200.content.application/json.schema must declare $ref"
+    )
+    assert isinstance(stats_schema, dict) and "$ref" in stats_schema, (
+        "paths./stats.get.responses.200.content.application/json.schema must declare $ref"
+    )
+    assert isinstance(webhook_schema, dict) and "$ref" in webhook_schema, (
+        "webhooks.clioAlert.post.requestBody.content.application/json.schema must declare $ref"
+    )
 
-    health_schema = resolve_schema_ref(schemas, health_ref, "paths./healthz.get.responses.200")
-    stats_schema = resolve_schema_ref(schemas, stats_ref, "paths./stats.get.responses.200")
-    webhook_schema = resolve_schema_ref(schemas, webhook_ref, "webhooks.clioAlert.post.requestBody")
-
-    for name in ("HealthResponse", "StatsResponse", "IngestStats", "StorageStats", "RemoteSinkStats",
-                 "WebhookEvent", "EvidenceRef", "EvidenceHint"):
+    for name in (
+        "HealthResponse",
+        "StatsResponse",
+        "IngestStats",
+        "StorageStats",
+        "RemoteSinkStats",
+        "WebhookEvent",
+        "EvidenceRef",
+        "EvidenceHint",
+    ):
         assert name in schemas, f"missing components.schemas.{name}"
-        assert schemas[name]["additionalProperties"] is False, f"{name} must disallow additionalProperties"
+        assert schemas[name].get("additionalProperties") is False, (
+            f"{name} must disallow additionalProperties"
+        )
 
     # Verify webhook vector HMAC, delivery ID, and full schema conformance (including nested EvidenceRef & EvidenceHint).
     v = json.loads(vec_bytes)
@@ -387,7 +539,9 @@ def main() -> int:
         root / "rust/crates/clio-core/src/webhook_vector.json",
         root / "rust/crates/clio-server/src/webhook_vector.json",
     ):
-        assert crate_vec.read_bytes() == vec_bytes, f"{crate_vec} drifted from spec/vectors/webhook-signed.json"
+        assert crate_vec.read_bytes() == vec_bytes, (
+            f"{crate_vec} drifted from spec/vectors/webhook-signed.json"
+        )
 
     validate_spec_contract(spec, vec_bytes)
     return 0

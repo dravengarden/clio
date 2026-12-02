@@ -747,9 +747,7 @@ impl SourceChain {
         let mut keep_from = records.len();
         while keep_from > 0 {
             let est = serde_json::to_vec(&records[keep_from - 1]).map_or(0, |b| b.len()) + 2;
-            if records.len() - keep_from >= limit
-                || (used + est > max_bytes && keep_from < records.len())
-            {
+            if records.len() - keep_from >= limit || used.saturating_add(est) > max_bytes {
                 break;
             }
             used += est;
@@ -937,6 +935,21 @@ mod tests {
         assert_eq!(res.coverage, Coverage::Complete);
         assert_eq!(res.records.len(), 2);
         assert!(res.truncated);
+
+        // R8#20: final SourceChain max_bytes cap must also omit an oversized first row.
+        let tiny = chain.query(
+            &QuerySpec {
+                service: Some("target".into()),
+                max_bytes: 1,
+                ..QuerySpec::default()
+            },
+            ChainMode::Fallback,
+        );
+        assert!(
+            tiny.records.is_empty(),
+            "oversized first row must be omitted"
+        );
+        assert!(tiny.truncated);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

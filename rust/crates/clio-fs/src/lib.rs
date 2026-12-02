@@ -25,8 +25,9 @@ pub use metrics::{
 };
 pub use store::LogFsStore;
 pub use store::{
-    evict_oldest_raw_locked, evict_oldest_segment_locked, oldest_evictable_raw_dir,
-    oldest_evictable_segment_dir, reclaimable_stream_bytes,
+    evict_oldest_raw_locked, evict_oldest_raw_with_lock, evict_oldest_segment_locked,
+    evict_oldest_segment_with_lock, oldest_evictable_raw_dir, oldest_evictable_segment_dir,
+    reclaimable_stream_bytes, try_lock_stream_dir,
 };
 pub use writer::{AsyncLogWriter, Logger, WriteOutcome, WriterOptions, WriterStats};
 
@@ -286,6 +287,13 @@ pub(crate) fn scan_lines(
                         return Ok(counts);
                     }
                 }
+                DecodedLine::UnresolvedRow(rec) => {
+                    file_corrupt = true;
+                    if visit(&rec, line.len()).is_break() {
+                        counts.unreadable += 1;
+                        return Ok(counts);
+                    }
+                }
                 DecodedLine::Corrupt => {
                     file_corrupt = true;
                 }
@@ -333,6 +341,13 @@ pub(crate) fn scan_lines(
                         if file_corrupt {
                             counts.unreadable += 1;
                         }
+                        return Ok(counts);
+                    }
+                }
+                DecodedLine::UnresolvedRow(rec) => {
+                    file_corrupt = true;
+                    if visit(&rec, line.len()).is_break() {
+                        counts.unreadable += 1;
                         return Ok(counts);
                     }
                 }
@@ -478,10 +493,14 @@ fn compact_newest(
     limit: usize,
     max_bytes: usize,
     truncated: &mut bool,
+    discarded_max_ts: &mut Option<u64>,
 ) {
     newest.sort_by_key(|(row, _)| row.ts_ms);
     if newest.len() > limit {
-        newest.drain(..newest.len() - limit);
+        let drop_end = newest.len() - limit;
+        let max_dropped = newest[drop_end - 1].0.ts_ms;
+        *discarded_max_ts = Some(discarded_max_ts.map_or(max_dropped, |cur| cur.max(max_dropped)));
+        newest.drain(..drop_end);
         *truncated = true;
     }
     let mut sum = 0_usize;
@@ -496,6 +515,8 @@ fn compact_newest(
         keep_from -= 1;
     }
     if keep_from > 0 {
+        let max_dropped = newest[keep_from - 1].0.ts_ms;
+        *discarded_max_ts = Some(discarded_max_ts.map_or(max_dropped, |cur| cur.max(max_dropped)));
         newest.drain(..keep_from);
     }
 }
@@ -514,14 +535,17 @@ pub fn query_dir_report(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<Query
     let mut unreadable = listing.unreadable;
     let mut newest: Vec<(Row, usize)> = Vec::new();
     let mut truncated = false;
+    let mut discarded_max_ts: Option<u64> = None;
     for file in newest_first_files(&listing) {
         if let Some(meta) = &file.meta {
             if !meta.matches_query(spec) {
                 continue;
             }
-            // Once `limit` matches are held (sorted ascending by `ts_ms`), a segment whose
-            // newest record is not newer than the oldest held one cannot improve the result.
-            if newest.len() >= limit && meta.max_ts_ms <= newest[newest.len() - limit].0.ts_ms {
+            // Once `limit` or `max_bytes` has discarded a newer match at `discarded_max_ts`,
+            // older segments cannot fill gaps behind that discarded match (R8#19).
+            if discarded_max_ts.is_some_and(|cut| meta.max_ts_ms <= cut)
+                || (newest.len() >= limit && meta.max_ts_ms <= newest[newest.len() - limit].0.ts_ms)
+            {
                 truncated = true;
                 continue;
             }
@@ -533,14 +557,27 @@ pub fn query_dir_report(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<Query
         let byte_compact_cap = max_bytes.saturating_mul(2).max(64 * 1024);
         let ok = stream_store_file_lines(&file, |line| match decoder.decode_classified(line) {
             DecodedLine::Empty | DecodedLine::Definition => {}
-            DecodedLine::Row(r) => {
+            DecodedLine::Row(r) | DecodedLine::UnresolvedRow(r) => {
+                if matches!(r.service.as_str(), "-") && decoder.unresolved() > 0 {
+                    file_corrupt = true;
+                }
                 if spec.matches(&r) {
+                    if discarded_max_ts.is_some_and(|cut| r.ts_ms <= cut) {
+                        truncated = true;
+                        return;
+                    }
                     let row_bytes = serialized_row_bytes(&r);
                     held_projected_bytes = held_projected_bytes.saturating_add(row_bytes);
                     newest.push((r, row_bytes));
                     if newest.len() >= compact_threshold || held_projected_bytes > byte_compact_cap
                     {
-                        compact_newest(&mut newest, limit, max_bytes, &mut truncated);
+                        compact_newest(
+                            &mut newest,
+                            limit,
+                            max_bytes,
+                            &mut truncated,
+                            &mut discarded_max_ts,
+                        );
                         held_projected_bytes = newest.iter().map(|(_, b)| *b).sum();
                     }
                 }
@@ -549,12 +586,21 @@ pub fn query_dir_report(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<Query
                 file_corrupt = true;
             }
         });
+        if decoder.unresolved() > 0 {
+            file_corrupt = true;
+        }
         if file_corrupt || !ok {
             unreadable += 1;
         }
         // Always restore the sorted and capped invariant on every scan exit — even after
-        // a failed segment read — before the next segment applies index pruning (R7#17).
-        compact_newest(&mut newest, limit, max_bytes, &mut truncated);
+        // a failed segment read — before the next segment applies index pruning (R7#17, R8#19).
+        compact_newest(
+            &mut newest,
+            limit,
+            max_bytes,
+            &mut truncated,
+            &mut discarded_max_ts,
+        );
     }
     let records = newest.into_iter().map(|(r, _)| r).collect();
     let retention_gap =

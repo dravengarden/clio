@@ -406,3 +406,29 @@ fn unnamed_json_metric_attributes_each_point_timestamp_and_bounds_rejected_meta(
         "expected rejected_meta_overflow latched"
     );
 }
+
+#[test]
+fn round8_pb_metrics_budget_charges_first_resource_metadata_and_validates_skipped_wire() {
+    let recv = 1_796_000_000_000_000_000_u64;
+    let pts = vec![OtlpMetricPoint {
+        service: Arc::from("svc-a"),
+        stream_fingerprint: Arc::from(""),
+        stream_identity: Arc::default(),
+        name: Arc::from("x".repeat(400)),
+        unit: Arc::from("u".repeat(200)),
+        attributes: std::collections::BTreeMap::new(),
+        start_time_unix_nano: 0,
+        time_unix_nano: recv,
+        data: OtlpMetricData::Gauge(clio_core::Number::int(7)),
+    }];
+    let pb = encode_metrics_protobuf(&pts);
+
+    // Budget smaller than first resource/metric metadata must reject the datapoint (R8#7, R8#17).
+    let tiny = decode_metrics_protobuf_with_budget(&pb, recv, 128).expect("decode tiny budget");
+    assert_eq!(tiny.points.len(), 0);
+    assert_eq!(tiny.rejected, 1);
+
+    // Truncated/malformed wire inside an over-budget payload must still return Err(Malformed) (R8#16).
+    let truncated = &pb[..pb.len() - 3];
+    assert!(decode_metrics_protobuf_with_budget(truncated, recv, 64).is_err());
+}

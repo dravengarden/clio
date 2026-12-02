@@ -347,6 +347,9 @@ pub enum DecodedLine {
     Empty,
     Definition,
     Row(Row),
+    /// Record whose `res` referenced a missing definition: yields the diagnostic row
+    /// while flagging the file damaged for coverage, compression, and eviction (R8#18).
+    UnresolvedRow(Row),
     Corrupt,
 }
 
@@ -373,10 +376,15 @@ impl LineDecoder {
                 }
                 DecodedLine::Definition
             }
-            Some(other) => match self.accept(other) {
-                Some(row) => DecodedLine::Row(row),
-                None => DecodedLine::Corrupt,
-            },
+            Some(Line::Record(rec)) => {
+                let def = rec.res.and_then(|id| self.defs.get(&id));
+                if rec.res.is_some() && def.is_none() {
+                    self.unresolved += 1;
+                    return DecodedLine::UnresolvedRow(rec.to_row(None));
+                }
+                DecodedLine::Row(rec.to_row(def))
+            }
+            Some(Line::Legacy(row)) => DecodedLine::Row(row),
             None => DecodedLine::Corrupt,
         }
     }
