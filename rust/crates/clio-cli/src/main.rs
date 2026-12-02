@@ -54,7 +54,7 @@ enum WebhookCommand {
         #[arg(long, env = "CLIO_CONFIG")]
         config: PathBuf,
         /// Name of the `[[remote.webhook]]` sink to test.
-        #[arg(long)]
+        #[arg(long, alias = "name")]
         sink: String,
     },
 }
@@ -64,7 +64,7 @@ enum ConfigCommand {
     /// Validate a candidate `clio.toml` file before starting or replacing `clio serve`.
     Check {
         /// Path to the candidate TOML configuration file.
-        #[arg(long)]
+        #[arg(long, alias = "config", env = "CLIO_CONFIG")]
         file: PathBuf,
         /// Emit structured JSON diagnostics.
         #[arg(long)]
@@ -74,6 +74,7 @@ enum ConfigCommand {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Query segmented local logs, NDJSON files, or multi-source backends.
     Query {
         #[arg(long)]
         dir: Option<PathBuf>,
@@ -113,6 +114,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Stream-aggregate logs by fields/buckets and optionally emit metric intervals.
     Agg {
         #[arg(long)]
         dir: PathBuf,
@@ -158,8 +160,8 @@ enum Commands {
     },
     /// Read metric interval files and report totals per series.
     Metrics {
-        /// Metrics directory written by `clio agg --emit-metrics`.
-        #[arg(long)]
+        /// Clio data directory or `metrics/` directory written by `clio serve` / `clio agg --emit-metrics`.
+        #[arg(long, alias = "data-dir")]
         dir: PathBuf,
         #[arg(long)]
         emitter: Option<String>,
@@ -176,12 +178,14 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Inspect storage usage, segment counts, and retention stats for a stream directory.
     Stats {
         #[arg(long)]
         dir: PathBuf,
         #[arg(long)]
         json: bool,
     },
+    /// Print the newest records from a local stream directory.
     Tail {
         #[arg(long)]
         dir: PathBuf,
@@ -190,6 +194,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Run one-shot rotation, compression, and retention maintenance on a stream directory.
     Maintain {
         #[arg(long)]
         dir: PathBuf,
@@ -256,6 +261,7 @@ enum Commands {
         /// Input files (stdin when none).
         files: Vec<PathBuf>,
     },
+    /// Validate a JSON document against Clio contracts (webhook event, legacy row, or sources).
     Validate {
         #[arg(long, value_enum)]
         kind: ValidateKind,
@@ -740,6 +746,18 @@ fn main() -> Result<()> {
                         entry.msg,
                         dur
                     );
+                }
+                if !report.missing_parent_span_ids.is_empty() {
+                    println!(
+                        "missing_parents={}",
+                        report.missing_parent_span_ids.join(",")
+                    );
+                }
+                if !report.remote_peers.is_empty() {
+                    println!("remote_peers={}", report.remote_peers.join(","));
+                }
+                if !report.linked_trace_ids.is_empty() {
+                    println!("linked_traces={}", report.linked_trace_ids.join(","));
                 }
             }
             match report.coverage {

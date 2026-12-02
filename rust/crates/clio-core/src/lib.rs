@@ -714,6 +714,7 @@ fn redact_query_params_in_token(tok: &str) -> String {
         first = false;
         if let Some((k, v)) = pair.split_once('=')
             && is_sensitive_param_name(k)
+            && !v.starts_with("[REDACTED]")
             && !v
                 .trim_matches(|c| matches!(c, '"' | '\'' | ',' | ';' | ')' | ']'))
                 .is_empty()

@@ -506,16 +506,31 @@ pub fn load_and_check_config_file(
             // Classify error into a value-free category so credentials pasted into typed fields,
             // enum variants, or unknown keys are NEVER echoed in diagnostics (R15#18, R16#16).
             let raw_msg = err.message();
-            let category = if raw_msg.contains("unknown field") {
-                "unknown configuration field"
+            let missing_field_name = raw_msg
+                .split_once("missing field `")
+                .and_then(|(_, rest)| rest.split_once('`'))
+                .map(|(name, _)| name)
+                .filter(|name| {
+                    !name.is_empty()
+                        && name.len() <= 64
+                        && name.bytes().all(|b| {
+                            b.is_ascii_lowercase()
+                                || b.is_ascii_digit()
+                                || matches!(b, b'_' | b'-' | b'.')
+                        })
+                });
+            let category: std::borrow::Cow<'static, str> = if raw_msg.contains("unknown field") {
+                "unknown configuration field".into()
+            } else if let Some(field) = missing_field_name {
+                format!("missing required field `{field}`").into()
             } else if raw_msg.contains("missing field") {
-                "missing required field"
+                "missing required field".into()
             } else if raw_msg.contains("unknown variant") || raw_msg.contains("invalid type") {
-                "invalid field type or value"
+                "invalid field type or value".into()
             } else if raw_msg.contains("duplicate key") {
-                "duplicate configuration key"
+                "duplicate configuration key".into()
             } else {
-                "TOML syntax or schema error"
+                "TOML syntax or schema error".into()
             };
             report.error(
                 "<toml>",

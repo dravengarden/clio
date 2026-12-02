@@ -1154,7 +1154,19 @@ pub fn valid_interval(file: &IntervalFile, job: &JobRecord, k: u64) -> bool {
 
 /// Read interval files in `[from_ms, to_ms)` and add them up per series.
 pub fn read_metrics(dir: &Path, q: &MetricsQuery) -> Result<MetricsReport, FsError> {
-    let root = dir.join("metrics");
+    let nested = dir.join("metrics");
+    let root = if matches!(
+        fs::symlink_metadata(&nested),
+        Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
+    ) && dir.file_name().and_then(|n| n.to_str()) == Some("metrics")
+        && fs::symlink_metadata(dir)
+            .ok()
+            .is_some_and(|m| !m.file_type().is_symlink() && m.is_dir())
+    {
+        dir.to_path_buf()
+    } else {
+        nested
+    };
     let mut enum_errors: Vec<(String, String)> = Vec::new();
     let mut emitters: Vec<String> = Vec::new();
     let root_ok = match fs::symlink_metadata(&root) {
