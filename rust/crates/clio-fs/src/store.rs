@@ -16,7 +16,12 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+/// Maximum serialized NDJSON line length (including `"res":<id>` and trailing newline) accepted
+/// on admission, matching the bounded streaming reader and compressor limit (R17#12).
+pub const MAX_RECORD_LINE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_RES_SUFFIX_BYTES: usize = 32;
 
 /// Owner state of one stream directory. Holds the `owner.lock` for its lifetime.
 pub(crate) struct StreamCore {
@@ -24,7 +29,7 @@ pub(crate) struct StreamCore {
     policy: Policy,
     _lock: File,
     active: Option<Active>,
-    next_n: u64,
+    next_n: Option<u64>,
     /// Finished active files (rotated, or left by a crashed owner) awaiting compression.
     pub(crate) finished: Vec<u64>,
     /// Definition ids by canonical definition JSON.
@@ -35,13 +40,15 @@ pub(crate) struct StreamCore {
     ptr_ids: HashMap<usize, (Weak<Definition>, u32)>,
     /// Ids of the service-only definitions of the legacy-row write API.
     service_ids: HashMap<String, u32>,
-    next_def_id: u32,
+    next_def_id: u64,
     /// Definitions already written into the current active file.
     file_defs: HashSet<u32>,
     /// Set true if a failed append could neither truncate nor persist a `.len` boundary (#1).
     halted: bool,
     /// Net metadata bytes added during `open` (e.g. policy file or `.len` sidecar migration, R9#12).
     pub(crate) open_added_bytes: u64,
+    /// Bytes freed during `open` recovery (e.g. crash temps, duplicate raw copies, R17#14).
+    pub(crate) open_freed_bytes: u64,
 }
 
 /// Which resource/scope a pending record belongs to.
@@ -180,7 +187,7 @@ impl StreamCore {
             policy,
             _lock: lock,
             active: None,
-            next_n: 1,
+            next_n: Some(1),
             finished: Vec::new(),
             def_ids: HashMap::new(),
             def_key_bytes: 0,
@@ -190,6 +197,7 @@ impl StreamCore {
             file_defs: HashSet::new(),
             halted: false,
             open_added_bytes: new_policy_len.saturating_sub(old_policy_len),
+            open_freed_bytes: old_policy_len.saturating_sub(new_policy_len),
         };
         core.recover()?;
         Ok(core)
@@ -218,16 +226,11 @@ impl StreamCore {
             let Ok(name) = entry.file_name().into_string() else {
                 continue;
             };
-            let is_tmp = Path::new(&name)
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("tmp"));
-            if is_tmp
-                && (name.starts_with('.')
-                    || name.starts_with("seg-")
-                    || name.starts_with("policy")
-                    || name.starts_with("pruned"))
-            {
-                let _ = fs::remove_file(entry.path());
+            if fs_security::is_clio_crash_tmp_filename(&name) {
+                let len = fs::symlink_metadata(entry.path()).map_or(0, |m| m.len());
+                if fs::remove_file(entry.path()).is_ok() {
+                    self.open_freed_bytes = self.open_freed_bytes.saturating_add(len);
+                }
                 continue;
             }
             match parse_store_name(&name) {
@@ -256,44 +259,53 @@ impl StreamCore {
                 }
             }
         }
+        let pruned_watermark = read_pruned_checked(&self.dir).ok().flatten();
+        let mut ambiguous_gens = BTreeSet::new();
         for &n in &segments {
             if indexes.contains(&n) {
                 continue;
             }
-            // Either compression was interrupted before the index (the raw file is
-            // still there and is recompressed) or retention was interrupted after
-            // removing the index (the data already expired). Never resurrect it.
-            let _ = fs::remove_file(self.dir.join(seg_name(n)));
+            let seg_path = self.dir.join(seg_name(n));
+            let active_path = self.dir.join(active_name(n));
+            let disposable = (actives.contains(&n)
+                && compressed_matches_committed_raw(&seg_path, &active_path))
+                || pruned_watermark.is_some_and(|wm| {
+                    validated_segment_max_ts(&seg_path, &SegmentMeta::untrusted(seg_name(n)))
+                        .is_some_and(|max_ts| max_ts <= wm)
+                });
+            if disposable {
+                let len = fs::symlink_metadata(&seg_path).map_or(0, |m| m.len());
+                if fs::remove_file(&seg_path).is_ok() {
+                    self.open_freed_bytes = self.open_freed_bytes.saturating_add(len);
+                }
+            } else {
+                ambiguous_gens.insert(n);
+            }
         }
         let mut open_raw = Vec::new();
         for &n in &actives {
+            if ambiguous_gens.contains(&n) {
+                continue;
+            }
             let active_path = self.dir.join(active_name(n));
             let seg_path = self.dir.join(seg_name(n));
             let idx_path = self.dir.join(idx_name(n));
             if indexes.contains(&n) && seg_path.exists() {
-                // Only unlink the committed raw copy when BOTH the sealed index is trusted AND
-                // decompressed segment bytes match the committed active prefix byte-for-byte.
-                // Never delete the compressed copy on an unreadable index; preserve both when
-                // equivalence cannot be established (R15#3, R16#1).
                 let idx_meta = layout::read_meta(&idx_path);
                 let trusted_seal = idx_meta
                     .as_ref()
                     .is_some_and(|meta| meta.is_trusted_for(&seg_path));
-                let exact_match = compressed_matches_committed_raw(&seg_path, &active_path);
-                if trusted_seal && exact_match {
-                    let _ = remove_active_and_sidecar(&active_path);
-                } else if idx_meta.is_some() && summarize_active_file_checked(&active_path).is_ok()
-                {
-                    let _ = fs::remove_file(&idx_path);
-                    let _ = fs::remove_file(&seg_path);
-                    open_raw.push(n);
+                let exact_match =
+                    trusted_seal && compressed_matches_committed_raw(&seg_path, &active_path);
+                if exact_match && let Ok(freed) = remove_active_and_sidecar(&active_path) {
+                    self.open_freed_bytes = self.open_freed_bytes.saturating_add(freed);
                 }
             } else {
                 open_raw.push(n);
             }
         }
         sync_dir(&self.dir);
-        self.next_n = max_n + 1;
+        self.next_n = max_n.checked_add(1);
         // Keep appending to the newest raw file if it ends cleanly and is small,
         // so short-lived owners (one `clio emit` per call) do not create one
         // segment per run.
@@ -432,7 +444,10 @@ impl StreamCore {
                 DecodedLine::UnresolvedRow(_) | DecodedLine::Corrupt => return None,
             }
         }
-        let next_def_id = max_def_id.checked_add(1)?.max(1);
+        if max_def_id == u32::MAX {
+            return None;
+        }
+        let next_def_id = u64::from(max_def_id) + 1;
         let len_file = fs_security::open_private_file_rw(&len_path, false).ok()?;
         let file = fs_security::open_private_file_append(&path, false).ok()?;
         self.def_ids = restored_def_ids;
@@ -478,10 +493,12 @@ impl StreamCore {
         let mut committed = 0_usize;
         let mut saved_file_defs = self.file_defs.clone();
         for (idx, rec) in recs.iter().enumerate() {
-            // Readers keep at most `MAX_FILE_DEFS` definitions per file; start a
-            // new file before a file could need more.
-            if self.file_defs.len() >= clio_core::MAX_FILE_DEFS - 1
-                && !matches!(rec.def, DefRef::None)
+            // Readers keep at most `MAX_FILE_DEFS` definitions per file, and definition IDs are
+            // 32-bit unsigned. Rotate with fresh definition maps before exceeding either limit
+            // so definition IDs can never alias within an active file (R17#21).
+            let def_id_exhausted = self.next_def_id > u64::from(u32::MAX);
+            if !matches!(rec.def, DefRef::None)
+                && (self.file_defs.len() >= clio_core::MAX_FILE_DEFS - 1 || def_id_exhausted)
             {
                 match self.append_with_def_rollback(&buf, now_ms, &saved_file_defs) {
                     Ok(extra_sidecar) => {
@@ -495,6 +512,13 @@ impl StreamCore {
                 buf.clear();
                 if let Err(err) = self.rotate() {
                     return (committed, total_written, Err(err));
+                }
+                if def_id_exhausted {
+                    self.def_key_bytes = 0;
+                    self.def_ids.clear();
+                    self.ptr_ids.clear();
+                    self.service_ids.clear();
+                    self.next_def_id = 1;
                 }
                 match self.ensure_active(now_ms) {
                     Ok(sidecar_bytes) => {
@@ -607,8 +631,9 @@ impl StreamCore {
     }
 
     fn alloc_def_id(&mut self) -> u32 {
-        let id = self.next_def_id;
-        self.next_def_id = self.next_def_id.saturating_add(1);
+        debug_assert!(u32::try_from(self.next_def_id).is_ok());
+        let id = u32::try_from(self.next_def_id).expect("definition ID checked before allocation");
+        self.next_def_id += 1;
         id
     }
 
@@ -621,13 +646,15 @@ impl StreamCore {
             )));
         }
         if self.active.is_none() {
-            let n = self.next_n;
-            self.next_n += 1;
+            let n = self.next_n.ok_or_else(|| {
+                FsError::Io(io::Error::other("stream generation number exhausted"))
+            })?;
             let active_path = self.dir.join(active_name(n));
             let len_path = layout::committed_len_path(&active_path);
-            // Create & durably sync the pre-allocated 2-slot `.len` boundary BEFORE creating
-            // `active-<n>.jsonl` so no reader or crash can ever observe an unbounded active file (R7#3).
-            let mut len_file = fs_security::open_private_file_rw(&len_path, true)?;
+            // Exclusively create & durably sync the 2-slot `.len` boundary BEFORE creating
+            // `active-<n>.jsonl` so generation collisions fail closed without truncating any
+            // existing boundary sidecar (R7#3, R17#22).
+            let mut len_file = fs_security::open_private_file_rw_excl(&len_path)?;
             if let Err(err) = (|| -> io::Result<()> {
                 len_file.set_len(0)?;
                 len_file.write_all(&layout::encode_committed_len_pair(0))?;
@@ -652,6 +679,7 @@ impl StreamCore {
                 let _ = remove_active_and_sidecar(&active_path);
                 return Err(err.into());
             }
+            self.next_n = n.checked_add(1);
             self.active = Some(Active {
                 n,
                 file,
@@ -739,13 +767,18 @@ impl StreamCore {
     }
 
     /// Close the active file (after `fsync`) and queue it for compression.
+    /// Syncs both data and `.len` boundary BEFORE clearing `self.active` / `self.file_defs`
+    /// so a transient barrier failure retains the live generation for retry (R17#20).
     pub(crate) fn rotate(&mut self) -> Result<Option<u64>, FsError> {
-        let Some(active) = self.active.take() else {
-            return Ok(None);
-        };
+        {
+            let Some(active) = self.active.as_ref() else {
+                return Ok(None);
+            };
+            active.file.sync_all()?;
+            active.len_file.sync_all()?;
+        }
+        let active = self.active.take().expect("active checked above");
         self.file_defs.clear();
-        active.file.sync_all()?;
-        active.len_file.sync_all()?;
         drop(active.file);
         drop(active.len_file);
         self.finished.push(active.n);
@@ -757,11 +790,6 @@ impl StreamCore {
         self.active.as_ref().map(|a| a.n)
     }
 
-    #[must_use]
-    pub(crate) fn next_gen(&self) -> u64 {
-        self.next_n
-    }
-
     /// Snapshot the exact set of raw `active-<n>.jsonl` generations currently on disk
     /// that are sealed (not the live active file and `< next_n`) so eviction can never
     /// unlink a live or newly-opened writer file (R7#2).
@@ -771,13 +799,17 @@ impl StreamCore {
             return Vec::new();
         };
         let active_n = self.active_gen();
-        let next_n = self.next_gen();
+        let next_n = self.next_n;
         let mut gens: Vec<u64> = listing
             .actives
             .iter()
             .filter_map(|p| p.file_name()?.to_str().and_then(parse_store_name))
             .filter_map(|sn| match sn {
-                StoreName::Active(n) if Some(n) != active_n && n < next_n => Some(n),
+                StoreName::Active(n)
+                    if Some(n) != active_n && next_n.is_none_or(|limit| n < limit) =>
+                {
+                    Some(n)
+                }
                 _ => None,
             })
             .collect();
@@ -793,10 +825,9 @@ impl StreamCore {
 
 /// Compress a finished `active-<n>` into a complete segment. Safe to run from a
 /// background thread of the owner process; only touches generation `n`.
-/// Maximum supported committed active-file prefix for streaming validation/compression, aligned
-/// with the 256 MiB config maximum plus definition/overhead margin (R16#18).
-const MAX_STREAMING_ACTIVE_BYTES: u64 = 512 * 1024 * 1024;
-
+/// Return the validated committed byte prefix of an on-disk `active-<n>.jsonl` file.
+/// Streams in O(1) RAM so pre-existing generations larger than the 256 MiB policy cap remain
+/// readable and compressible during migration (R16#18, R17#12).
 fn committed_active_prefix_len(path: &Path) -> io::Result<u64> {
     let limit = layout::read_committed_len(path, true)?;
     let mut f = fs_security::open_private_file_read(path)?;
@@ -806,12 +837,6 @@ fn committed_active_prefix_len(path: &Path) -> io::Result<u64> {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "active file shorter than committed .len boundary",
-            ));
-        }
-        if max_len > MAX_STREAMING_ACTIVE_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "committed active prefix exceeds streaming safety cap",
             ));
         }
         if max_len > 0 {
@@ -827,12 +852,6 @@ fn committed_active_prefix_len(path: &Path) -> io::Result<u64> {
             }
         }
         return Ok(max_len);
-    }
-    if actual_len > MAX_STREAMING_ACTIVE_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "active file exceeds streaming safety cap",
-        ));
     }
     let mut last_nl_end = 0_u64;
     let mut off = 0_u64;
@@ -892,12 +911,19 @@ fn compressed_matches_committed_raw(seg_path: &Path, active_path: &Path) -> bool
     }
 }
 
+/// Maximum retained exact service-name bytes per segment index before failing open (R17#17).
+const MAX_INDEX_SERVICES_BYTES: usize = 64 * 1024;
+const MAX_INDEX_SERVICES_COUNT: usize = 256;
+
+#[allow(clippy::struct_excessive_bools)]
 struct SegmentSummaryBuilder {
     meta: SegmentMeta,
     services: BTreeSet<String>,
-    trace_ids: BTreeSet<String>,
-    span_ids: BTreeSet<String>,
-    codes: BTreeSet<String>,
+    services_bytes: usize,
+    services_overflow: bool,
+    trace_hashes: HashSet<(u64, u64)>,
+    span_hashes: HashSet<(u64, u64)>,
+    code_hashes: HashSet<(u64, u64)>,
     trace_overflow: bool,
     span_overflow: bool,
     code_overflow: bool,
@@ -927,9 +953,11 @@ impl SegmentSummaryBuilder {
                 meta_checksum: None,
             },
             services: BTreeSet::new(),
-            trace_ids: BTreeSet::new(),
-            span_ids: BTreeSet::new(),
-            codes: BTreeSet::new(),
+            services_bytes: 0,
+            services_overflow: false,
+            trace_hashes: HashSet::new(),
+            span_hashes: HashSet::new(),
+            code_hashes: HashSet::new(),
             trace_overflow: false,
             span_overflow: false,
             code_overflow: false,
@@ -950,48 +978,60 @@ impl SegmentSummaryBuilder {
                     .level_counts
                     .entry(rec.level.as_str().to_owned())
                     .or_insert(0) += 1;
-                self.services.insert(rec.service);
-                // Index `trace_id` and `span_id` including explicit empty strings `""` so v5
-                // presence/Bloom flags stay sound for every equality predicate (R12#12).
+                if !self.services_overflow && !self.services.contains(&rec.service) {
+                    let next_bytes = self.services_bytes.saturating_add(rec.service.len());
+                    if self.services.len() >= MAX_INDEX_SERVICES_COUNT
+                        || next_bytes > MAX_INDEX_SERVICES_BYTES
+                    {
+                        self.services_overflow = true;
+                        self.services.clear();
+                        self.services_bytes = 0;
+                    } else {
+                        self.services_bytes = next_bytes;
+                        self.services.insert(rec.service);
+                    }
+                }
                 if let Some(tid) = rec.trace_id.as_deref() {
                     self.meta.has_traces = true;
                     if !self.trace_overflow {
-                        self.trace_ids.insert(tid.to_ascii_lowercase());
-                        if self.trace_ids.len() > max_keys {
+                        self.trace_hashes
+                            .insert(crate::bloom::double_hash_ascii_lower(tid.as_bytes()));
+                        if self.trace_hashes.len() > max_keys {
                             self.trace_overflow = true;
-                            self.trace_ids.clear();
+                            self.trace_hashes.clear();
                         }
                     }
                 }
                 if let Some(sid) = rec.fields.get("span_id").and_then(|v| v.as_str()) {
                     self.meta.has_spans = true;
                     if !self.span_overflow {
-                        self.span_ids.insert(sid.to_ascii_lowercase());
-                        if self.span_ids.len() > max_keys {
+                        self.span_hashes
+                            .insert(crate::bloom::double_hash_ascii_lower(sid.as_bytes()));
+                        if self.span_hashes.len() > max_keys {
                             self.span_overflow = true;
-                            self.span_ids.clear();
+                            self.span_hashes.clear();
                         }
                     }
                 }
-                // Index `code` and `event_name` including explicit empty strings `""` so exact
-                // `code == ""` / `event_name == ""` predicates are never pruned (R11#13).
                 if let Some(code) = rec.code.as_deref() {
                     self.meta.has_codes = true;
                     if !self.code_overflow {
-                        self.codes.insert(code.to_owned());
-                        if self.codes.len() > max_keys {
+                        self.code_hashes
+                            .insert(crate::bloom::double_hash(code.as_bytes()));
+                        if self.code_hashes.len() > max_keys {
                             self.code_overflow = true;
-                            self.codes.clear();
+                            self.code_hashes.clear();
                         }
                     }
                 }
                 if let Some(ev) = rec.fields.get("event_name").and_then(|v| v.as_str()) {
                     self.meta.has_codes = true;
                     if !self.code_overflow {
-                        self.codes.insert(ev.to_owned());
-                        if self.codes.len() > max_keys {
+                        self.code_hashes
+                            .insert(crate::bloom::double_hash(ev.as_bytes()));
+                        if self.code_hashes.len() > max_keys {
                             self.code_overflow = true;
-                            self.codes.clear();
+                            self.code_hashes.clear();
                         }
                     }
                 }
@@ -1005,23 +1045,27 @@ impl SegmentSummaryBuilder {
         if self.meta.record_count == 0 {
             self.meta.min_ts_ms = 0;
         }
-        self.meta.services = self.services.into_iter().collect();
+        self.meta.services = if self.services_overflow {
+            Vec::new()
+        } else {
+            self.services.into_iter().collect()
+        };
         if !self.trace_overflow {
-            self.meta.trace_bloom = crate::BloomIndex::from_keys(
-                self.trace_ids.iter().map(String::as_str),
-                self.trace_ids.len(),
+            self.meta.trace_bloom = crate::BloomIndex::from_hashes(
+                self.trace_hashes.iter().copied(),
+                self.trace_hashes.len(),
             );
         }
         if !self.span_overflow {
-            self.meta.span_bloom = crate::BloomIndex::from_keys(
-                self.span_ids.iter().map(String::as_str),
-                self.span_ids.len(),
+            self.meta.span_bloom = crate::BloomIndex::from_hashes(
+                self.span_hashes.iter().copied(),
+                self.span_hashes.len(),
             );
         }
         if !self.code_overflow {
-            self.meta.code_bloom = crate::BloomIndex::from_keys(
-                self.codes.iter().map(String::as_str),
-                self.codes.len(),
+            self.meta.code_bloom = crate::BloomIndex::from_hashes(
+                self.code_hashes.iter().copied(),
+                self.code_hashes.len(),
             );
         }
         self.meta
@@ -1237,7 +1281,9 @@ fn remove_segment_checked(dir: &Path, payload: &Path) -> Result<u64, FsError> {
 
     if let Some(StoreName::Segment(n)) = parse_store_name(name) {
         let dup_raw = dir.join(active_name(n));
-        freed = freed.saturating_add(remove_active_and_sidecar(&dup_raw)?);
+        if dup_raw.exists() && compressed_matches_committed_raw(payload, &dup_raw) {
+            freed = freed.saturating_add(remove_active_and_sidecar(&dup_raw)?);
+        }
     }
 
     let payload_len = match fs::symlink_metadata(payload) {
@@ -1435,35 +1481,112 @@ fn active_generation_bytes(active_path: &Path) -> u64 {
     payload.saturating_add(sidecar)
 }
 
-/// Maximum decompressed bytes inspected when stream-validating an untrusted/pre-upgrade segment (R14#17).
-const MAX_VALIDATE_DECOMPRESSED_BYTES: usize = 512 * 1024 * 1024;
+/// Baseline decompressed byte budget for small untrusted/pre-upgrade segments (blocks tiny zstd bombs).
+const MAX_VALIDATE_DECOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
+/// Upper decompressed byte bound for legitimately large pre-existing segments (R17#12).
+const MAX_LEGACY_VALIDATE_DECOMPRESSED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Maximum single line length accepted during bounded streaming segment validation (R14#17).
-const MAX_VALIDATE_LINE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_VALIDATE_LINE_BYTES: usize = MAX_RECORD_LINE_BYTES;
 
-/// Stream-validate a compressed segment with bounded line and total-byte budgets, retaining only
-/// definition state and the maximum validated record timestamp (never allocating a full raw `Vec`
-/// or Bloom index during retention) (R13#12, R14#10, R14#17).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct FileIdentity {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+}
+
+fn file_identity(path: &Path) -> Option<FileIdentity> {
+    let md = fs::symlink_metadata(path).ok()?;
+    if md.file_type().is_symlink() || !md.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(FileIdentity {
+            dev: md.dev(),
+            ino: md.ino(),
+            len: md.len(),
+            mtime_sec: md.mtime(),
+            mtime_nsec: md.mtime_nsec(),
+            ctime_sec: md.ctime(),
+            ctime_nsec: md.ctime_nsec(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let mtime = md
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .unwrap_or_default();
+        Some(FileIdentity {
+            dev: 0,
+            ino: 0,
+            len: md.len(),
+            mtime_sec: mtime.as_secs() as i64,
+            mtime_nsec: i64::from(mtime.subsec_nanos()),
+            ctime_sec: 0,
+            ctime_nsec: 0,
+        })
+    }
+}
+
+fn sidecar_identity(dir: &Path, seg_path: &Path) -> Option<FileIdentity> {
+    let name = seg_path.file_name()?.to_str()?;
+    let sc = if let Some(StoreName::Segment(n)) = parse_store_name(name) {
+        dir.join(idx_name(n))
+    } else {
+        let stem = name.strip_suffix(".jsonl.zst")?;
+        dir.join(format!("{stem}.meta.json"))
+    };
+    file_identity(&sc)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct SegmentCacheKey {
+    seg: FileIdentity,
+    sidecar: Option<FileIdentity>,
+}
+
+fn validated_segment_cache() -> &'static Mutex<HashMap<SegmentCacheKey, Option<u64>>> {
+    static CACHE: OnceLock<Mutex<HashMap<SegmentCacheKey, Option<u64>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Stream-validate a compressed segment directly from disk with bounded line and decompressed-byte
+/// budgets, retaining only definition state and the maximum validated record timestamp (R13#12, R14#10, R17#12).
 fn validated_segment_max_ts(path: &Path, meta: &SegmentMeta) -> Option<u64> {
     if meta.is_trusted_for(path) {
         return Some(meta.max_ts_ms);
     }
     let f = fs_security::open_private_file_read(path).ok()?;
+    let compressed_len = f.metadata().ok()?.len();
+    let max_decompressed = MAX_VALIDATE_DECOMPRESSED_BYTES.max(
+        compressed_len
+            .saturating_mul(256)
+            .min(MAX_LEGACY_VALIDATE_DECOMPRESSED_BYTES),
+    );
     let dec = zstd::stream::read::Decoder::new(f).ok()?;
     let mut reader = BufReader::new(dec);
     let mut decoder = LineDecoder::default();
     let mut buf = Vec::with_capacity(4096);
-    let mut total_bytes = 0_usize;
+    let mut total_bytes = 0_u64;
     let mut max_ts_ms = 0_u64;
     loop {
         buf.clear();
-        let remaining = MAX_VALIDATE_DECOMPRESSED_BYTES.saturating_sub(total_bytes);
-        let cap = (MAX_VALIDATE_LINE_BYTES + 1).min(remaining + 1) as u64;
+        let remaining = max_decompressed.saturating_sub(total_bytes);
+        let cap = ((MAX_VALIDATE_LINE_BYTES + 1) as u64).min(remaining.saturating_add(1));
         let n = (&mut reader).take(cap).read_until(b'\n', &mut buf).ok()?;
         if n == 0 {
             break;
         }
-        total_bytes = total_bytes.saturating_add(n);
-        if total_bytes > MAX_VALIDATE_DECOMPRESSED_BYTES {
+        total_bytes = total_bytes.saturating_add(n as u64);
+        if total_bytes > max_decompressed {
             return None;
         }
         if buf.len() > MAX_VALIDATE_LINE_BYTES && !buf.ends_with(b"\n") {
@@ -1486,12 +1609,60 @@ fn validated_segment_max_ts(path: &Path, meta: &SegmentMeta) -> Option<u64> {
     Some(max_ts_ms)
 }
 
+fn validated_segment_max_ts_cached(dir: &Path, path: &Path, meta: &SegmentMeta) -> Option<u64> {
+    const MAX_CACHE_ENTRIES: usize = 4096;
+    let Some(seg_id) = file_identity(path) else {
+        return validated_segment_max_ts(path, meta);
+    };
+    let key = SegmentCacheKey {
+        seg: seg_id,
+        sidecar: sidecar_identity(dir, path),
+    };
+    if let Ok(cache) = validated_segment_cache().lock()
+        && let Some(&cached) = cache.get(&key)
+    {
+        return cached;
+    }
+    let val = validated_segment_max_ts(path, meta);
+    if let Ok(mut cache) = validated_segment_cache().lock() {
+        if cache.len() >= MAX_CACHE_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(key, val);
+    }
+    val
+}
+
 fn segment_payload_valid(path: &Path, meta: &SegmentMeta) -> bool {
     validated_segment_max_ts(path, meta).is_some()
 }
 
-/// Pick the globally oldest valid finalized segment in `dir` ranked by `(validated_max_ts, filename)`
-/// so a pre-upgrade or untrusted segment is ordered accurately (R12#11, R14#4, R14#30).
+/// Return all valid finalized segments in `dir` ranked ascending by `(validated_max_ts, filename)`
+/// using identity-verified caching to avoid quadratic re-hashing during bulk eviction (R17#25).
+pub fn list_evictable_segments_dir(dir: &Path) -> Result<Vec<(u64, u64, String)>, FsError> {
+    if is_legacy_dir(dir)? {
+        return Ok(Vec::new());
+    }
+    let listing = layout::list(dir)?;
+    let mut out = Vec::with_capacity(listing.segments.len());
+    for (path, meta) in listing.segments {
+        let Some(max_ts) = validated_segment_max_ts_cached(dir, &path, &meta) else {
+            continue;
+        };
+        let Some(name) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(ToOwned::to_owned)
+        else {
+            continue;
+        };
+        let gen_bytes = segment_generation_bytes(dir, &path);
+        out.push((max_ts, gen_bytes, name));
+    }
+    out.sort_by(|a, b| (a.0, &a.2).cmp(&(b.0, &b.2)));
+    Ok(out)
+}
+
 fn pick_oldest_validated_segment(
     dir: &Path,
 ) -> Result<Option<(u64, u64, PathBuf, String)>, FsError> {
@@ -1501,7 +1672,7 @@ fn pick_oldest_validated_segment(
     let listing = layout::list(dir)?;
     let mut best: Option<(u64, u64, PathBuf, String)> = None;
     for (path, meta) in listing.segments {
-        let Some(max_ts) = validated_segment_max_ts(&path, &meta) else {
+        let Some(max_ts) = validated_segment_max_ts_cached(dir, &path, &meta) else {
             continue;
         };
         let Some(name) = path
@@ -1663,10 +1834,20 @@ pub(crate) fn oldest_evictable_segment(dir: &Path) -> Result<Option<(u64, u64, S
 }
 
 /// Advance `pruned.json` and return `(added_bytes, freed_bytes)` delta of the watermark file.
+/// Performs zero disk writes when the existing durable watermark already covers `max` (R17#9).
 fn record_pruned_with_delta(dir: &Path, max: u64) -> Result<(u64, u64), FsError> {
+    let current = read_pruned_checked(dir)?;
+    if current.is_some_and(|cur| cur >= max) {
+        return Ok((0, 0));
+    }
     let pruned_path = dir.join(PRUNED_FILE);
     let old_len = fs::symlink_metadata(&pruned_path).map_or(0, |m| m.len());
-    record_pruned(dir, max)?;
+    crate::atomic_write_json(
+        &pruned_path,
+        &Pruned {
+            pruned_effective_max_ms: max,
+        },
+    )?;
     sync_dir_checked(dir)?;
     let new_len = fs::symlink_metadata(&pruned_path).map_or(0, |m| m.len());
     if new_len >= old_len {
@@ -1682,18 +1863,36 @@ pub fn stream_has_watermark(dir: &Path) -> bool {
     matches!(read_pruned_checked(dir), Ok(Some(_)))
 }
 
+/// Return `true` when `dir` already has a valid `pruned.json` watermark `>= ts_ms`, so evicting
+/// a victim at `ts_ms` requires zero watermark temporary workspace (R17#9).
+#[must_use]
+pub fn stream_watermark_covers(dir: &Path, ts_ms: u64) -> bool {
+    matches!(read_pruned_checked(dir), Ok(Some(cur)) if cur >= ts_ms)
+}
+
 /// Evict the oldest finalized segment in `dir` only if its filename still equals `expected_name`
-/// under the same validated-timestamp ranking, returning `(added_bytes, freed_bytes)` (R11#11, R12#11, R14#3).
+/// under the same validated-timestamp ranking, revalidating the selected victim directly from
+/// disk before advancing `pruned.json` and unlinking (R11#11, R12#11, R14#3, R17#25).
 pub(crate) fn evict_segment_if_oldest_with_delta(
     dir: &Path,
     expected_name: &str,
 ) -> Result<(u64, u64), FsError> {
-    let Some((max_ts, _, path, name)) = pick_oldest_validated_segment(dir)? else {
+    let Some((_, _, path, name)) = pick_oldest_validated_segment(dir)? else {
         return Ok((0, 0));
     };
     if name != expected_name {
         return Ok((0, 0));
     }
+    let fresh_meta = match parse_store_name(&name) {
+        Some(StoreName::Segment(n)) => layout::read_meta(&dir.join(idx_name(n))),
+        _ => name
+            .strip_suffix(".jsonl.zst")
+            .and_then(|stem| layout::read_meta(&dir.join(format!("{stem}.meta.json")))),
+    }
+    .unwrap_or_else(|| SegmentMeta::untrusted(name.clone()));
+    let Some(max_ts) = validated_segment_max_ts(&path, &fresh_meta) else {
+        return Ok((0, 0));
+    };
     let (added, wm_freed) = record_pruned_with_delta(dir, max_ts)?;
     let freed = remove_segment_checked(dir, &path)?;
     sync_dir_checked(dir)?;
@@ -1726,6 +1925,7 @@ pub fn oldest_evictable_raw_dir(
     if !include_newest {
         raws.pop();
     }
+    let mut best: Option<(u64, u64, String)> = None;
     for path in raws {
         let Ok((_, checked_meta)) = summarize_active_file_checked(path) else {
             continue;
@@ -1738,11 +1938,17 @@ pub fn oldest_evictable_raw_dir(
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map_or_else(crate::now_epoch_ms, |d| d.as_millis() as u64);
         let eff_max = checked_meta.max_ts_ms.max(mtime_ms);
-        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-            return Ok(Some((eff_max, len, name.to_owned())));
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if best
+            .as_ref()
+            .is_none_or(|(b_ts, _, b_name)| (eff_max, name) < (*b_ts, b_name.as_str()))
+        {
+            best = Some((eff_max, len, name.to_owned()));
         }
     }
-    Ok(None)
+    Ok(best)
 }
 
 pub(crate) fn evict_raw_if_oldest_with_delta(
@@ -1770,10 +1976,6 @@ pub(crate) fn evict_raw_if_oldest(
     Ok(evict_raw_if_oldest_with_delta(dir, expected_name, include_newest)?.1)
 }
 
-/// Evict the oldest raw `active-<n>.jsonl` file strictly within the writer-pinned
-/// `allowed_sealed_gens` set (sorted ascending), returning `(added_bytes, freed_bytes)` (R7#2, R14#3).
-/// Inspect writer-pinned sealed raw generations and return the oldest valid `(eff_ts_ms, filename)`
-/// so global eviction can rank open sealed raw files alongside unopened streams (R16#27).
 pub(crate) fn oldest_evictable_sealed_raw_in(
     dir: &Path,
     allowed_sealed_gens: &[u64],
@@ -1792,20 +1994,21 @@ pub(crate) fn oldest_evictable_sealed_raw_in(
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map_or_else(crate::now_epoch_ms, |d| d.as_millis() as u64);
         let eff_max = checked_meta.max_ts_ms.max(mtime_ms);
-        if best.as_ref().is_none_or(|(ts, _)| eff_max < *ts) {
+        if best
+            .as_ref()
+            .is_none_or(|(b_ts, b_name)| (eff_max, name.as_str()) < (*b_ts, b_name.as_str()))
+        {
             best = Some((eff_max, name));
         }
     }
     best
 }
 
-/// Reconcile indexless `seg-<n>.jsonl.zst` files in a dormant stream directory under `owner.lock`:
-/// delete an indexless `.zst` ONLY when a valid committed `active-<n>.jsonl` exists for generation
-/// `n`; preserve ambiguous or sole copies without an index (R16#26).
 pub fn reconcile_dormant_indexless_segments(dir: &Path, _lock: &File) -> bool {
     let Ok(entries) = fs::read_dir(dir) else {
         return false;
     };
+    let pruned_watermark = read_pruned_checked(dir).ok().flatten();
     let mut removed_any = false;
     for entry in entries.flatten() {
         let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
@@ -1817,44 +2020,52 @@ pub fn reconcile_dormant_indexless_segments(dir: &Path, _lock: &File) -> bool {
         if dir.join(idx_name(n)).exists() {
             continue;
         }
+        let seg_path = entry.path();
+        if !fs::symlink_metadata(&seg_path)
+            .ok()
+            .is_some_and(|m| !m.file_type().is_symlink() && m.is_file())
+        {
+            continue;
+        }
         let active_path = dir.join(active_name(n));
-        if active_path.exists() && summarize_active_file_checked(&active_path).is_ok() {
-            let seg_path = entry.path();
-            if fs::symlink_metadata(&seg_path)
-                .ok()
-                .is_some_and(|m| !m.file_type().is_symlink() && m.is_file())
-                && fs::remove_file(&seg_path).is_ok()
-            {
-                removed_any = true;
-            }
+        let disposable = (active_path.exists()
+            && compressed_matches_committed_raw(&seg_path, &active_path))
+            || pruned_watermark.is_some_and(|wm| {
+                validated_segment_max_ts(&seg_path, &SegmentMeta::untrusted(seg_name(n)))
+                    .is_some_and(|max_ts| max_ts <= wm)
+            });
+        if disposable && fs::remove_file(&seg_path).is_ok() {
+            removed_any = true;
         }
     }
     removed_any
+}
+
+pub(crate) fn evict_sealed_raw_if_oldest_in_with_delta(
+    dir: &Path,
+    allowed_sealed_gens: &[u64],
+    expected_name: Option<&str>,
+) -> Result<(u64, u64), FsError> {
+    let Some((eff_max, name)) = oldest_evictable_sealed_raw_in(dir, allowed_sealed_gens) else {
+        return Ok((0, 0));
+    };
+    if let Some(exp) = expected_name
+        && name != exp
+    {
+        return Ok((0, 0));
+    }
+    let path = dir.join(&name);
+    let (added, wm_freed) = record_pruned_with_delta(dir, eff_max)?;
+    let freed = remove_active_and_sidecar(&path)?;
+    sync_dir_checked(dir)?;
+    Ok((added, freed.saturating_add(wm_freed)))
 }
 
 pub(crate) fn evict_oldest_sealed_raw_in_with_delta(
     dir: &Path,
     allowed_sealed_gens: &[u64],
 ) -> Result<(u64, u64), FsError> {
-    for &n in allowed_sealed_gens {
-        let name = active_name(n);
-        let path = dir.join(&name);
-        let Ok((_, checked_meta)) = summarize_active_file_checked(&path) else {
-            continue;
-        };
-        let mtime_ms = path
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or_else(crate::now_epoch_ms, |d| d.as_millis() as u64);
-        let eff_max = checked_meta.max_ts_ms.max(mtime_ms);
-        let (added, wm_freed) = record_pruned_with_delta(dir, eff_max)?;
-        let freed = remove_active_and_sidecar(&path)?;
-        sync_dir_checked(dir)?;
-        return Ok((added, freed.saturating_add(wm_freed)));
-    }
-    Ok((0, 0))
+    evict_sealed_raw_if_oldest_in_with_delta(dir, allowed_sealed_gens, None)
 }
 
 /// Non-blockingly validate and acquire the exclusive `owner.lock` for a writable v2 stream directory.
@@ -2165,6 +2376,21 @@ impl LogFsStore {
 
     fn push(&mut self, def: DefRef, record: &impl serde::Serialize) -> Result<(), FsError> {
         let line = serde_json::to_vec(record)?;
+        let def_too_large = match &def {
+            DefRef::None => false,
+            DefRef::Service(svc) => {
+                Definition::service(svc).to_line(u32::MAX).len() + 1 > MAX_RECORD_LINE_BYTES
+            }
+            DefRef::Def(d) => d.to_line(u32::MAX).len() + 1 > MAX_RECORD_LINE_BYTES,
+        };
+        if def_too_large || line.len().saturating_add(MAX_RES_SUFFIX_BYTES) > MAX_RECORD_LINE_BYTES
+        {
+            self.dropped_records += 1;
+            return Err(FsError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "serialized record or definition exceeds maximum on-disk line size",
+            )));
+        }
         self.buffered_bytes += line.len();
         self.buffer.push(Pending {
             def,

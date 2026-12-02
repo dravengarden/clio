@@ -41,10 +41,22 @@ impl BloomIndex {
         keys: impl IntoIterator<Item = &'a str>,
         count_hint: usize,
     ) -> Option<Self> {
+        Self::from_hashes(
+            keys.into_iter().map(|k| double_hash(k.as_bytes())),
+            count_hint,
+        )
+    }
+
+    /// Build a compact Bloom filter directly from precomputed `(h1, h2)` hashes so streaming
+    /// segment summarization never retains full distinct key strings in RAM (R17#17).
+    #[must_use]
+    pub(crate) fn from_hashes(
+        hashes: impl IntoIterator<Item = (u64, u64)>,
+        count_hint: usize,
+    ) -> Option<Self> {
         if count_hint == 0 || count_hint > MAX_BLOOM_KEYS {
             return None;
         }
-        // ~10 bits per key rounded up to a byte boundary, clamped to [8 B, 16 KiB].
         let target_bits = count_hint.saturating_mul(10);
         let num_bytes = target_bits
             .div_ceil(8)
@@ -52,9 +64,8 @@ impl BloomIndex {
         let num_bits = (num_bytes * 8) as u64;
         let mut bytes = vec![0_u8; num_bytes];
         let mut inserted = 0_usize;
-        for key in keys {
+        for (h1, h2) in hashes {
             inserted += 1;
-            let (h1, h2) = double_hash(key.as_bytes());
             for i in 0..u64::from(DEFAULT_K) {
                 let pos = (h1.wrapping_add(i.wrapping_mul(h2)) % num_bits) as usize;
                 bytes[pos >> 3] |= 1_u8 << (pos & 7);
@@ -140,10 +151,24 @@ fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-fn double_hash(bytes: &[u8]) -> (u64, u64) {
+pub(crate) fn double_hash(bytes: &[u8]) -> (u64, u64) {
     let h1 = splitmix64(fnv1a64(bytes, 0xcbf2_9ce4_8422_2325));
     let h2 = splitmix64(fnv1a64(bytes, 0x8422_2325_cbf2_9ce4)) | 1;
     (h1, h2)
+}
+
+/// Compute `double_hash` over ASCII-lowercased bytes without allocating a temporary `String` (R17#17).
+pub(crate) fn double_hash_ascii_lower(bytes: &[u8]) -> (u64, u64) {
+    let mut h1 = 0xcbf2_9ce4_8422_2325_u64;
+    let mut h2 = 0x8422_2325_cbf2_9ce4_u64;
+    for &b in bytes {
+        let lb = u64::from(b.to_ascii_lowercase());
+        h1 ^= lb;
+        h1 = h1.wrapping_mul(0x0100_0000_01b3);
+        h2 ^= lb;
+        h2 = h2.wrapping_mul(0x0100_0000_01b3);
+    }
+    (splitmix64(h1), splitmix64(h2) | 1)
 }
 
 const B64_ENC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

@@ -14,7 +14,7 @@ pub use attr::{Attr, AttrMap, AttrValue, LogEvent, MAX_ATTR_DEPTH, Resource};
 pub use filter::{Filter, FilterError, IndexHints};
 pub use metrics::{
     Buckets, DataPoint, ExpHistogram, ExplicitHistogram, MAX_EXPLICIT_HISTOGRAM_BOUNDS, Number,
-    PointValue,
+    PointValue, compare_numbers_total,
 };
 pub use record::{
     DecodedLine, Definition, LegacyRowView, Line, LineDecoder, LogRecord, MAX_FILE_DEFS, classify,
@@ -558,7 +558,8 @@ pub fn redact_str(input: &str) -> String {
         }
     }
 
-    // Handle `Bearer <token>` / `Basic <token>` pairs.
+    // Handle `Bearer <token>` / `Basic <token>` pairs and spaced sensitive `key: value` / `key= value`
+    // pairs (including inline JSON/YAML like `{"password": "secret"}` or `api_key: secret`, R17#11).
     let mut i = 0;
     while i + 2 < tokens.len() {
         if (tokens[i].eq_ignore_ascii_case("bearer") || tokens[i].eq_ignore_ascii_case("basic"))
@@ -568,6 +569,31 @@ pub fn redact_str(input: &str) -> String {
             "[REDACTED]".clone_into(&mut tokens[i + 2]);
             i += 3;
             continue;
+        }
+        if let Some(key) = tokens[i]
+            .strip_suffix(':')
+            .or_else(|| tokens[i].strip_suffix('='))
+            && is_sensitive_param_name(key)
+            && !tokens[i + 1].is_empty()
+            && tokens[i + 1].bytes().all(|b| b == b' ' || b == b'\t')
+        {
+            let val_tok = &tokens[i + 2];
+            let trimmed_v = val_tok.trim_matches(['"', '\'', ',', ';', '}', ']', ')']);
+            if !trimmed_v.is_empty() && !matches!(trimmed_v, "{" | "[" | "null" | "true" | "false")
+            {
+                let lead_quote = if val_tok.starts_with('"') { "\"" } else { "" };
+                let suffix: String = val_tok
+                    .chars()
+                    .rev()
+                    .take_while(|c| matches!(c, '"' | '\'' | ',' | ';' | '}' | ']' | ')'))
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                tokens[i + 2] = format!("{lead_quote}[REDACTED]{suffix}");
+                i += 3;
+                continue;
+            }
         }
         i += 1;
     }
@@ -598,30 +624,147 @@ fn redact_token(tok: &str) -> String {
             return "[REDACTED]".to_owned();
         }
     }
-    if let Some((key, val)) = tok.split_once('=').or_else(|| tok.split_once(':')) {
-        let lower = key.to_ascii_lowercase();
-        let sensitive = [
-            "token",
-            "secret",
-            "password",
-            "passwd",
-            "api_key",
-            "apikey",
-            "authorization",
-        ]
-        .iter()
-        .any(|needle| lower.contains(needle));
-        if sensitive
-            && val
-                .trim_matches(|c| matches!(c, '"' | '\'' | ',' | ';'))
-                .len()
-                >= 6
-        {
-            let sep = if tok.contains('=') { '=' } else { ':' };
-            return format!("{key}{sep}[REDACTED]");
+    if tok.contains('?') || (tok.contains('&') && tok.contains('=')) {
+        let redacted = redact_query_params_in_token(tok);
+        if redacted != tok {
+            return redacted;
         }
     }
+    if let Some((key, val)) = tok.split_once('=').or_else(|| tok.split_once(':'))
+        && is_sensitive_param_name(key)
+        && val
+            .trim_matches(|c| matches!(c, '"' | '\'' | ',' | ';'))
+            .len()
+            >= 6
+    {
+        let sep = if tok.contains('=') { '=' } else { ':' };
+        return format!("{key}{sep}[REDACTED]");
+    }
     tok.to_owned()
+}
+
+fn is_sensitive_param_name(raw: &str) -> bool {
+    let decoded = percent_decode_ascii_lossy(raw);
+    let lower = decoded.to_ascii_lowercase();
+    [
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "api_key",
+        "apikey",
+        "api-key",
+        "authorization",
+        "credential",
+        "signature",
+        "sig",
+        "cookie",
+        "session",
+        "x-api-key",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn percent_decode_ascii_lossy(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Redact sensitive URL query parameters anywhere in a token (`?a=1&token=secret#frag`) (R17#40).
+fn redact_query_params_in_token(tok: &str) -> String {
+    let (before_frag, frag) = match tok.find('#') {
+        Some(pos) => (&tok[..pos], &tok[pos..]),
+        None => (tok, ""),
+    };
+    let (prefix, query) = match before_frag.find('?') {
+        Some(pos) => (&before_frag[..=pos], &before_frag[pos + 1..]),
+        None => ("", before_frag),
+    };
+    let mut out = String::with_capacity(tok.len());
+    out.push_str(prefix);
+    let mut first = true;
+    for pair in query.split('&') {
+        if !first {
+            out.push('&');
+        }
+        first = false;
+        if let Some((k, v)) = pair.split_once('=')
+            && is_sensitive_param_name(k)
+            && !v
+                .trim_matches(|c| matches!(c, '"' | '\'' | ',' | ';' | ')' | ']'))
+                .is_empty()
+        {
+            let trimmed_v = v.trim_end_matches(['"', '\'', ',', ';', ')', ']']);
+            let suffix = &v[trimmed_v.len()..];
+            out.push_str(k);
+            out.push_str("=[REDACTED]");
+            out.push_str(suffix);
+        } else {
+            out.push_str(pair);
+        }
+    }
+    out.push_str(frag);
+    out
+}
+
+/// Redact a log message body that may contain serialized JSON (including OTLP `kvlistValue`
+/// structures) or plain text, running key-aware JSON redaction before falling back to text
+/// scrubbing (R16#12, R17#11).
+#[must_use]
+pub fn redact_structured_str(val: &str) -> String {
+    const MAX_JSON_REDACT_BYTES: usize = 2 * 1024 * 1024;
+    let trimmed = val.trim();
+    let looks_json = (trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']'));
+    if looks_json
+        && trimmed.len() <= MAX_JSON_REDACT_BYTES
+        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed)
+    {
+        let redacted = redact_json_value(&parsed, None);
+        if let Ok(serialized) = serde_json::to_string(&redacted) {
+            return serialized;
+        }
+    }
+    if val.len() <= MAX_JSON_REDACT_BYTES
+        && let (Some(start), Some(end)) = (val.find('{'), val.rfind('}'))
+        && start < end
+        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&val[start..=end])
+    {
+        let redacted = redact_json_value(&parsed, None);
+        if let Ok(serialized) = serde_json::to_string(&redacted) {
+            return format!(
+                "{}{}{}",
+                redact_str(&val[..start]),
+                serialized,
+                redact_str(&val[end + 1..])
+            );
+        }
+    }
+    redact_str(val)
 }
 
 /// Storm-protection episode budget: deduplicates repeating alerts within a
@@ -1216,5 +1359,109 @@ User-Agent: clio-test",
             (5.0..=6.0).contains(&q50),
             "expected q50 in [5,6], got {q50}"
         );
+    }
+
+    #[test]
+    fn round17_redaction_histograms_and_webhook_sanitization() {
+        // R17#40: later and percent-encoded URL query params are redacted.
+        let red =
+            redact_str("https://example.com/a?foo=1&access_token=tok123&api%5Fkey=sec456&bar=2");
+        assert!(
+            !red.contains("tok123"),
+            "later token must be redacted: {red}"
+        );
+        assert!(
+            !red.contains("sec456"),
+            "percent-encoded param must be redacted: {red}"
+        );
+        assert!(red.contains("foo=1") && red.contains("bar=2"));
+
+        // R17#11: JSON-formatted secret string values are redacted before truncation.
+        let mut attrs = BTreeMap::new();
+        attrs.insert(
+            "payload".into(),
+            crate::ScalarAttr::String(r#"{"password": "super-secret-pw-99"}"#.into()),
+        );
+        let ev = crate::WebhookEvent {
+            event_id: "01234567-89ab-cdef-0123-456789abcdef".into(),
+            kind: crate::WebhookKind::Alert,
+            state: crate::AlertState::Firing,
+            severity: crate::AlertSeverity::Error,
+            occurred_at: "2026-01-01T00:00:00Z".into(),
+            machine: "node-a".into(),
+            service: "svc".into(),
+            event_name: Some("log.alert".into()),
+            episode_key: "ep-1".into(),
+            summary: r#"failed: {"password": "summary-secret-42"}"#.into(),
+            attributes: attrs,
+            evidence_ref: crate::EvidenceRef {
+                machine: "node-a".into(),
+                service: "svc".into(),
+                service_redacted: false,
+                from: "2026-01-01T00:00:00Z".into(),
+                to: "2026-01-01T00:01:00Z".into(),
+                trace_id: None,
+                hints: vec![crate::EvidenceHint {
+                    kind: crate::EvidenceHintKind::LogFs,
+                    locator: "/var/lib/clio/logs/svc".into(),
+                }],
+            },
+        }
+        .sanitized(crate::MAX_WEBHOOK_PAYLOAD_BYTES)
+        .expect("sanitize webhook event");
+        assert!(!ev.summary.contains("summary-secret-42"));
+        match &ev.attributes["payload"] {
+            crate::ScalarAttr::String(v) => assert!(!v.contains("super-secret-pw-99")),
+            other => panic!("expected string attr, got {other:?}"),
+        }
+
+        // R17#31: ExplicitHistogram::merge fails without mutating self on sum overflow.
+        let mut h1 = crate::ExplicitHistogram {
+            count: 1,
+            sum: Some(f64::MAX),
+            min: Some(1.0),
+            max: Some(10.0),
+            bounds: vec![10.0],
+            bucket_counts: vec![1, 0],
+        };
+        let h2 = crate::ExplicitHistogram {
+            count: 2,
+            sum: Some(f64::MAX),
+            min: Some(0.5),
+            max: Some(20.0),
+            bounds: vec![10.0],
+            bucket_counts: vec![1, 1],
+        };
+        let orig = h1.clone();
+        assert!(!h1.merge(&h2));
+        assert_eq!(h1, orig);
+
+        // R17#32: ExplicitHistogram::quantile stays finite across extreme opposite-sign bounds.
+        let wide = crate::ExplicitHistogram {
+            count: 2,
+            sum: Some(0.0),
+            min: Some(-1e308),
+            max: Some(1e308),
+            bounds: vec![-1e308, 1e308],
+            bucket_counts: vec![0, 2, 0],
+        };
+        assert!(wide.quantile(0.5).is_some_and(f64::is_finite));
+
+        // R17#33: ExpHistogram::relative_error stays finite at scale -10.
+        let eh = crate::ExpHistogram {
+            scale: -10,
+            count: 1,
+            zero_count: 0,
+            zero_threshold: 0.0,
+            positive: crate::Buckets {
+                offset: 0,
+                bucket_counts: vec![1],
+            },
+            negative: crate::Buckets::default(),
+            sum: f64::NAN,
+            min: f64::NAN,
+            max: f64::NAN,
+        };
+        assert!(eh.relative_error().is_finite());
     }
 }

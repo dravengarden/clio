@@ -373,8 +373,10 @@ impl ExpHistogram {
     /// Worst-case relative error of [`Self::quantile`] at the current scale.
     #[must_use]
     pub fn relative_error(&self) -> f64 {
-        let base = (-f64::from(self.scale)).exp2().exp2();
-        (base - 1.0) / (base + 1.0)
+        // Compute `(base - 1) / (base + 1) = (1 - base^-1) / (1 + base^-1)` using the reciprocal
+        // base so negative scales down to `-10` (`2^1024`) remain finite (`1.0`) instead of `NaN` (R17#33).
+        let inv_base = (-((-f64::from(self.scale)).exp2())).exp2();
+        (1.0 - inv_base) / (1.0 + inv_base)
     }
 }
 
@@ -531,7 +533,13 @@ impl ExplicitHistogram {
             merged_counts.push(c);
         }
         let merged_sum = match (self.sum, other.sum) {
-            (Some(a), Some(b)) if (a + b).is_finite() => Some(a + b),
+            (Some(a), Some(b)) => {
+                let s = a + b;
+                if !s.is_finite() {
+                    return false;
+                }
+                Some(s)
+            }
             (Some(a), None) if other.count == 0 => Some(a),
             (None, Some(b)) if self.count == 0 => Some(b),
             _ => None,
@@ -608,11 +616,72 @@ impl ExplicitHistogram {
                     upper = upper.min(hi);
                     lower = lower.min(hi);
                 }
-                let est = lower + frac * (upper - lower);
+                let est = if frac <= 0.0 {
+                    lower
+                } else if frac >= 1.0 {
+                    upper
+                } else {
+                    let diff = upper - lower;
+                    if diff.is_finite() {
+                        lower + frac * diff
+                    } else {
+                        // Opposite-sign large finite endpoints (e.g. -1e308..1e308): avoid
+                        // `(upper - lower)` overflow with convex combination (R17#32).
+                        lower * (1.0 - frac) + upper * frac
+                    }
+                };
                 return est.is_finite().then_some(est);
             }
         }
         self.max.or_else(|| self.bounds.last().copied())
+    }
+}
+
+/// Strict total order over finite `Number` values so equal-timestamp gauge merges and offline
+/// cross-emitter aggregations are deterministic, commutative, and idempotent (R16#6, R17#34).
+#[must_use]
+pub fn compare_numbers_total(a: Number, b: Number) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match ((a.as_int, a.as_double), (b.as_int, b.as_double)) {
+        ((Some(ia), None), (Some(ib), None)) => ia.cmp(&ib),
+        ((None, Some(da)), (None, Some(db))) => da.total_cmp(&db),
+        ((Some(ia), None), (None, Some(db))) => compare_i64_f64(ia, db).then(Ordering::Less),
+        ((None, Some(da)), (Some(ib), None)) => {
+            compare_i64_f64(ib, da).reverse().then(Ordering::Greater)
+        }
+        _ => (a.as_int, a.as_double.map(f64::to_bits))
+            .cmp(&(b.as_int, b.as_double.map(f64::to_bits))),
+    }
+}
+
+fn compare_i64_f64(i: i64, f: f64) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    if !f.is_finite() {
+        return if f.is_sign_negative() {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        };
+    }
+    if f < (i64::MIN as f64) {
+        return Ordering::Greater;
+    }
+    if f >= 9_223_372_036_854_775_808.0 {
+        return Ordering::Less;
+    }
+    let trunc = f.trunc();
+    match i.cmp(&(trunc as i64)) {
+        Ordering::Equal => {
+            let frac = f - trunc;
+            if frac > 0.0 {
+                Ordering::Less
+            } else if frac < 0.0 {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            }
+        }
+        other => other,
     }
 }
 

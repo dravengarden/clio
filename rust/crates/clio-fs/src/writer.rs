@@ -115,11 +115,13 @@ pub enum WriteOutcome {
     Closed,
 }
 
+type ForceRotateAck = Result<Option<(u64, i32, Vec<u64>)>, FsError>;
+
 enum Msg {
     Line(Pending),
     SyncBatch(Vec<Pending>, u64, SyncSender<(usize, u64)>),
     Flush(SyncSender<()>),
-    ForceRotate(SyncSender<Option<(u64, i32, Vec<u64>)>>),
+    ForceRotate(SyncSender<ForceRotateAck>),
     SealedRawGens(SyncSender<Vec<u64>>),
     Shutdown,
 }
@@ -427,6 +429,7 @@ impl Logger {
 pub struct AsyncLogWriter {
     dir: PathBuf,
     open_added_bytes: u64,
+    open_freed_bytes: u64,
     handle: LogHandle,
     retain_lock: Arc<Mutex<()>>,
     disk_budget: Option<Arc<dyn DiskBudgetHook>>,
@@ -445,6 +448,7 @@ impl AsyncLogWriter {
     ) -> Result<Self, FsError> {
         let core = StreamCore::open(dir.as_ref(), policy)?;
         let open_added_bytes = core.open_added_bytes;
+        let open_freed_bytes = core.open_freed_bytes;
         let stats = Arc::new(WriterStats::default());
         if core.is_halted() {
             stats.halted.store(true, Ordering::Release);
@@ -475,14 +479,18 @@ impl AsyncLogWriter {
         let background = std::thread::Builder::new()
             .name("clio-background".into())
             .spawn(move || bg.run(&bg_rx))?;
+        let max_record_bytes = options
+            .max_record_bytes
+            .min(crate::MAX_RECORD_LINE_BYTES.saturating_sub(64));
         Ok(Self {
             dir,
             open_added_bytes,
+            open_freed_bytes,
             handle: LogHandle {
                 tx,
                 stats,
                 max_queued_bytes: options.max_queued_bytes,
-                max_record_bytes: options.max_record_bytes,
+                max_record_bytes,
             },
             retain_lock,
             disk_budget: options.disk_budget.clone(),
@@ -529,6 +537,12 @@ impl AsyncLogWriter {
     #[must_use]
     pub fn open_added_bytes(&self) -> u64 {
         self.open_added_bytes
+    }
+
+    /// Full `(added_bytes, freed_bytes)` recovery delta observed during `open` (R17#14).
+    #[must_use]
+    pub fn open_delta_bytes(&self) -> (u64, u64) {
+        (self.open_added_bytes, self.open_freed_bytes)
     }
 
     /// True when the writer is neither closed nor halted due to an unrecoverable append error (R15#2).
@@ -687,6 +701,18 @@ impl AsyncLogWriter {
         oldest_evictable_segment(&self.dir).ok().flatten()
     }
 
+    /// List all valid finalized segments ranked ascending by `(validated_max_ts, filename)` (R17#25).
+    pub fn list_evictable_segments(&self) -> Vec<(u64, u64, String)> {
+        if self.handle.stats.closed.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let _guard = self
+            .retain_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::store::list_evictable_segments_dir(&self.dir).unwrap_or_default()
+    }
+
     /// Evict the oldest finalized segment in this stream under owner coordination only if its
     /// filename still equals `expected_name`, returning `(added_bytes, reclaimed_bytes)`.
     pub fn evict_segment_if_oldest_with_delta(
@@ -720,7 +746,7 @@ impl AsyncLogWriter {
             return false;
         }
         self.wake_writer();
-        let Ok(Some((n, zstd_level, sealed_gens))) = rx.recv() else {
+        let Ok(Ok(Some((n, zstd_level, sealed_gens)))) = rx.recv() else {
             return false;
         };
         let _guard = self
@@ -751,8 +777,19 @@ impl AsyncLogWriter {
             return Ok((false, (0, 0)));
         }
         self.wake_writer();
-        let Ok(Some((n, zstd_level, sealed_gens))) = rx.recv() else {
-            return Ok((false, (0, 0)));
+        let (n, zstd_level, sealed_gens) = match rx.recv() {
+            Ok(Ok(Some(v))) => v,
+            Ok(Ok(None)) => return Ok((false, (0, 0))),
+            Ok(Err(err)) => return Err(err),
+            Err(_) => {
+                return if self.handle.stats.closed.load(Ordering::Acquire) {
+                    Ok((false, (0, 0)))
+                } else {
+                    Err(FsError::Io(std::io::Error::other(
+                        "writer thread exited during force rotate",
+                    )))
+                };
+            }
         };
         let _guard = self
             .retain_lock
@@ -799,6 +836,37 @@ impl AsyncLogWriter {
     /// Directly evict the oldest writer-pinned sealed raw file in this open stream without
     /// creating temporary compression workspace or unlinking the live active file, returning
     /// `(added_bytes, freed_bytes)` (#13, R7#2, R14#3).
+    /// Directly evict `expected_name` from writer-pinned sealed raw generations ONLY if it still
+    /// ranks oldest by `(eff_ts_ms, filename)` under the retention lock (R17#13).
+    pub fn evict_sealed_raw_if_oldest_with_delta(
+        &self,
+        expected_name: &str,
+    ) -> Result<(u64, u64), FsError> {
+        if self.handle.stats.closed.load(Ordering::Acquire) {
+            return Ok((0, 0));
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        if self.handle.tx.send(Msg::SealedRawGens(tx)).is_err() {
+            return Ok((0, 0));
+        }
+        self.wake_writer();
+        let Ok(sealed_gens) = rx.recv() else {
+            return Ok((0, 0));
+        };
+        if sealed_gens.is_empty() {
+            return Ok((0, 0));
+        }
+        let _guard = self
+            .retain_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::store::evict_sealed_raw_if_oldest_in_with_delta(
+            &self.dir,
+            &sealed_gens,
+            Some(expected_name),
+        )
+    }
+
     pub fn evict_oldest_sealed_raw_with_delta(&self) -> Result<(u64, u64), FsError> {
         if self.handle.stats.closed.load(Ordering::Acquire) {
             return Ok((0, 0));
@@ -950,10 +1018,15 @@ fn writer_loop(
                 Ok(Msg::ForceRotate(ack)) => {
                     flush(&mut core, &mut buf, &mut buf_bytes);
                     let zstd_level = core.policy().zstd_level;
-                    let rotated = core.rotate().ok().flatten().map(|n| {
-                        let sealed = core.sealed_raw_gens();
-                        (n, zstd_level, sealed)
+                    let rotated = core.rotate().map(|opt| {
+                        opt.map(|n| {
+                            let sealed = core.sealed_raw_gens();
+                            (n, zstd_level, sealed)
+                        })
                     });
+                    if core.is_halted() {
+                        stats.halted.store(true, Ordering::Release);
+                    }
                     let _ = ack.send(rotated);
                 }
                 Ok(Msg::SealedRawGens(ack)) => {
@@ -990,7 +1063,7 @@ fn writer_loop(
                             }
                             Msg::ForceRotate(ack) => {
                                 flush(&mut core, &mut buf, &mut buf_bytes);
-                                let _ = ack.send(None);
+                                let _ = ack.send(Ok(None));
                             }
                             Msg::SealedRawGens(ack) => {
                                 let _ = ack.send(Vec::new());

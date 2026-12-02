@@ -120,20 +120,42 @@ pub fn is_sensitive_key(key: &str) -> bool {
 /// Recursively scrub sensitive keys and secret patterns in any JSON value.
 #[must_use]
 pub fn redact_json_value(value: &serde_json::Value, key_hint: Option<&str>) -> serde_json::Value {
+    redact_json_value_depth(value, key_hint, 0)
+}
+
+fn redact_json_value_depth(
+    value: &serde_json::Value,
+    key_hint: Option<&str>,
+    json_str_depth: usize,
+) -> serde_json::Value {
     if key_hint.is_some_and(is_sensitive_key) {
         return serde_json::Value::String("[REDACTED]".into());
     }
     match value {
-        serde_json::Value::String(s) => serde_json::Value::String(redact_str(s)),
+        serde_json::Value::String(s) => {
+            if json_str_depth < 2 {
+                let trimmed = s.trim();
+                let looks_json = (trimmed.starts_with('{') && trimmed.ends_with('}'))
+                    || (trimmed.starts_with('[') && trimmed.ends_with(']'));
+                if looks_json
+                    && trimmed.len() <= 2 * 1024 * 1024
+                    && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed)
+                {
+                    let redacted = redact_json_value_depth(&parsed, None, json_str_depth + 1);
+                    if let Ok(serialized) = serde_json::to_string(&redacted) {
+                        return serde_json::Value::String(serialized);
+                    }
+                }
+            }
+            serde_json::Value::String(redact_str(s))
+        }
         serde_json::Value::Array(items) => serde_json::Value::Array(
             items
                 .iter()
-                .map(|item| redact_json_value(item, None))
+                .map(|item| redact_json_value_depth(item, None, json_str_depth))
                 .collect(),
         ),
         serde_json::Value::Object(map) => {
-            // Handle canonical OTLP key-value list `{"@t":"kvlist","v":[[key, val], ...]}`
-            // so sensitive keys inside nested kvlist bodies are redacted using each pair's key.
             if map.len() == 2
                 && map.get("@t").and_then(serde_json::Value::as_str) == Some("kvlist")
                 && let Some(serde_json::Value::Array(pairs)) = map.get("v")
@@ -146,10 +168,10 @@ pub fn redact_json_value(value: &serde_json::Value, key_hint: Option<&str>) -> s
                     {
                         redacted_pairs.push(serde_json::Value::Array(vec![
                             serde_json::Value::String(k.to_owned()),
-                            redact_json_value(&items[1], Some(k)),
+                            redact_json_value_depth(&items[1], Some(k), json_str_depth),
                         ]));
                     } else {
-                        redacted_pairs.push(redact_json_value(pair, None));
+                        redacted_pairs.push(redact_json_value_depth(pair, None, json_str_depth));
                     }
                 }
                 let mut out = serde_json::Map::with_capacity(2);
@@ -159,7 +181,10 @@ pub fn redact_json_value(value: &serde_json::Value, key_hint: Option<&str>) -> s
             }
             let mut out = serde_json::Map::with_capacity(map.len());
             for (k, v) in map {
-                out.insert(k.clone(), redact_json_value(v, Some(k)));
+                out.insert(
+                    k.clone(),
+                    redact_json_value_depth(v, Some(k), json_str_depth),
+                );
             }
             serde_json::Value::Object(out)
         }
@@ -249,7 +274,7 @@ impl EvidenceRef {
                 .then(|| format!("_enc-{}", self.service));
             let quoted_service = serde_json::to_string(&self.service)
                 .unwrap_or_else(|_| format!("\"{}\"", self.service));
-            if expected_enc_dir.as_deref() == dir_name {
+            if expected_enc_dir.is_some() && expected_enc_dir.as_deref() == dir_name {
                 // Dedicated per-service opaque directory: `--dir` already isolates the service.
             } else if self.service_redacted && dir_name == Some("_other") {
                 // Shared overflow directory (redacted): match writer-owned `clio_service_id`
@@ -354,7 +379,7 @@ impl WebhookEvent {
             return Err(ValidationError::PayloadTooLarge(1, 0));
         }
         let mut copy = self.clone();
-        copy.summary = truncate_utf8(&redact_str(&copy.summary), 512);
+        copy.summary = truncate_utf8(&crate::redact_structured_str(&copy.summary), 512);
         copy.episode_key = truncate_utf8(&redact_str(&copy.episode_key), 256);
         if let Some(name) = &copy.event_name {
             copy.event_name = Some(truncate_utf8(&redact_str(name), 256));
@@ -384,7 +409,7 @@ impl WebhookEvent {
             } else {
                 match v {
                     ScalarAttr::String(s) => {
-                        ScalarAttr::String(truncate_utf8(&redact_str(&s), 256))
+                        ScalarAttr::String(truncate_utf8(&crate::redact_structured_str(&s), 256))
                     }
                     other => other,
                 }

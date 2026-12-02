@@ -155,6 +155,7 @@ pub fn list(dir: &Path) -> Result<Listing, FsError> {
     };
     let mut actives = Vec::new();
     let mut indexes = Vec::new();
+    let mut segment_nums = Vec::new();
     let mut legacy_metas = Vec::new();
     let mut legacy_active = None;
     for entry in entries {
@@ -172,6 +173,7 @@ pub fn list(dir: &Path) -> Result<Listing, FsError> {
                 listing.max_n = Some(listing.max_n.map_or(n, |m| m.max(n)));
             }
             Some(StoreName::Segment(n)) => {
+                segment_nums.push(n);
                 listing.max_n = Some(listing.max_n.map_or(n, |m| m.max(n)));
             }
             None if name == LEGACY_ACTIVE => legacy_active = Some(dir.join(&name)),
@@ -193,6 +195,7 @@ pub fn list(dir: &Path) -> Result<Listing, FsError> {
         .copied()
         .filter(|n| dir.join(seg_name(*n)).exists())
         .collect();
+    let indexes_set: std::collections::BTreeSet<u64> = indexes.iter().copied().collect();
     // Orphan `seg-<n>.idx.json` whose `.jsonl.zst` payload is missing and uncovered by an
     // `active-<n>.jsonl` file must report partial coverage (`unreadable += 1`, R16#21).
     for n in &indexes {
@@ -200,17 +203,46 @@ pub fn list(dir: &Path) -> Result<Listing, FsError> {
             listing.unreadable += 1;
         }
     }
+    // Sole indexless `seg-<n>.jsonl.zst` (no `idx-<n>` and no `active-<n>`) must report
+    // incomplete coverage (`unreadable += 1`, R17#3).
+    for &n in &segment_nums {
+        if !indexes_set.contains(&n) && !actives_set.contains(&n) {
+            listing.unreadable += 1;
+        }
+    }
+    let mut conflict_actives = std::collections::BTreeSet::new();
     for n in &complete {
         let seg = seg_name(*n);
+        let seg_path = dir.join(&seg);
         if let Some(meta) = read_meta(&dir.join(idx_name(*n))) {
-            listing.segments.push((dir.join(&seg), meta));
+            if actives_set.contains(n) {
+                // Conflicting preserved raw + sealed generation must report incomplete coverage
+                // and keep an intact raw copy readable if the sealed copy fails trust or is shorter (R17#2).
+                let active_path = dir.join(active_name(*n));
+                let raw_len = match open_active_bounded(&active_path) {
+                    Ok((_, Some(exp_len))) => Some(exp_len),
+                    Ok((_, None)) => fs::symlink_metadata(&active_path).ok().map(|m| m.len()),
+                    Err(_) => None,
+                };
+                let trusted = meta.is_trusted_for(&seg_path);
+                if !trusted || raw_len != Some(meta.raw_bytes) {
+                    listing.unreadable += 1;
+                }
+                if !trusted || raw_len.is_none_or(|len| len > meta.raw_bytes) {
+                    conflict_actives.insert(*n);
+                }
+            }
+            listing.segments.push((seg_path, meta));
         } else {
             // Sidecar cannot be trusted/parsed: report unreadable while still scanning the
             // segment payload fail-open so intact rows remain visible (R11#6, R16#21).
             listing.unreadable += 1;
+            if actives_set.contains(n) {
+                conflict_actives.insert(*n);
+            }
             listing
                 .segments
-                .push((dir.join(&seg), SegmentMeta::untrusted(seg)));
+                .push((seg_path, SegmentMeta::untrusted(seg)));
         }
     }
     for (meta_name, payload) in legacy_metas {
@@ -233,7 +265,7 @@ pub fn list(dir: &Path) -> Result<Listing, FsError> {
     }
     actives.sort_unstable();
     for n in actives {
-        if !complete.contains(&n) {
+        if !complete.contains(&n) || conflict_actives.contains(&n) {
             listing.actives.push(dir.join(active_name(n)));
         }
     }
@@ -434,35 +466,6 @@ pub(crate) fn open_active_bounded(path: &Path) -> io::Result<(io::Take<fs::File>
     }
     let max_bytes = limit.unwrap_or(u64::MAX);
     Ok((file.take(max_bytes), limit))
-}
-
-/// Read an active file via checked regular-file open up to its committed boundary.
-/// When a `.len` sidecar is present, requires the full committed prefix to exist and end
-/// on a newline (if non-empty) so short/truncated files are marked unreadable (R9#8).
-pub(crate) fn read_complete_lines(path: &Path) -> io::Result<Vec<u8>> {
-    let (mut reader, expected) = open_active_bounded(path)?;
-    let mut bytes = Vec::new();
-    reader.read_to_end(&mut bytes)?;
-    if let Some(exp) = expected {
-        if bytes.len() as u64 != exp {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "active file shorter than committed .len boundary",
-            ));
-        }
-        if exp > 0 && bytes.last() != Some(&b'\n') {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "committed active prefix does not end on newline",
-            ));
-        }
-        return Ok(bytes);
-    }
-    match bytes.iter().rposition(|&b| b == b'\n') {
-        Some(pos) => bytes.truncate(pos + 1),
-        None => bytes.clear(),
-    }
-    Ok(bytes)
 }
 
 #[cfg(test)]

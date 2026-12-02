@@ -407,13 +407,11 @@ pub fn parse_byte_size(raw: &str) -> Result<u64, String> {
     }
     let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
     if split == 0 {
-        return Err(format!(
-            "invalid byte size `{raw}`: missing leading integer"
-        ));
+        return Err("invalid byte size: missing leading non-negative integer".into());
     }
     let value: u64 = s[..split]
         .parse()
-        .map_err(|_| format!("invalid byte size integer in `{raw}`"))?;
+        .map_err(|_| "invalid byte size: integer overflows u64".to_owned())?;
     let unit = s[split..].trim().to_ascii_lowercase();
     let mul: u64 = match unit.as_str() {
         "" | "b" => 1,
@@ -426,14 +424,15 @@ pub fn parse_byte_size(raw: &str) -> Result<u64, String> {
         "t" | "tb" => 1_000_000_000_000,
         "tib" => 1024 * 1024 * 1024 * 1024,
         _ => {
-            return Err(format!(
-                "unknown byte size unit `{unit}` in `{raw}` (use B, KiB, MiB, GiB, KB, MB, GB)"
-            ));
+            return Err(
+                "invalid byte size: unsupported unit (allowed: B, KiB, MiB, GiB, TiB, KB, MB, GB, TB)"
+                    .into(),
+            );
         }
     };
     value
         .checked_mul(mul)
-        .ok_or_else(|| format!("byte size `{raw}` overflows u64"))
+        .ok_or_else(|| "invalid byte size: value overflows u64".to_owned())
 }
 
 /// Parse a positive duration such as `"500ms"`, `"60s"`, `"5m"`, `"72h"`, or `"7d"`.
@@ -444,11 +443,11 @@ pub fn parse_duration_ms(raw: &str) -> Result<u64, String> {
     }
     let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
     if split == 0 {
-        return Err(format!("invalid duration `{raw}`: missing leading integer"));
+        return Err("invalid duration: missing leading non-negative integer".into());
     }
     let value: u64 = s[..split]
         .parse()
-        .map_err(|_| format!("invalid duration integer in `{raw}`"))?;
+        .map_err(|_| "invalid duration: integer overflows u64".to_owned())?;
     let unit = s[split..].trim().to_ascii_lowercase();
     let mul: u64 = match unit.as_str() {
         "ms" => 1,
@@ -457,14 +456,12 @@ pub fn parse_duration_ms(raw: &str) -> Result<u64, String> {
         "h" => 3_600_000,
         "d" => 86_400_000,
         _ => {
-            return Err(format!(
-                "unknown duration unit `{unit}` in `{raw}` (use ms, s, m, h, d)"
-            ));
+            return Err("invalid duration: unsupported unit (allowed: ms, s, m, h, d)".into());
         }
     };
     value
         .checked_mul(mul)
-        .ok_or_else(|| format!("duration `{raw}` overflows u64"))
+        .ok_or_else(|| "invalid duration: value overflows u64".to_owned())
 }
 
 /// Read, parse, and strictly validate a `clio.toml` file in one pass, returning the
@@ -1032,59 +1029,34 @@ fn resolve_against_cwd(path: &Path) -> PathBuf {
 fn check_writable_dir(field: &str, path: &Path, report: &mut ConfigCheckReport) {
     let resolved = resolve_against_cwd(path);
     let path = resolved.as_path();
-    match clio_fs::fs_security::validate_dir_read_only(path) {
-        Ok(true) => {
-            probe_dir_writable(field, path, report);
-            return;
+    // Share the runtime non-mutating `O_NOFOLLOW` descriptor walk across every ancestor so
+    // `config check` rejects symlinks and untrusted/group-writable parents identically to `serve` (R17#42).
+    match clio_fs::fs_security::validate_ancestor_chain_read_only(path, true) {
+        Ok((existing_dir, true)) => {
+            probe_dir_writable(field, &existing_dir, report);
+        }
+        Ok((nearest_anc, false)) => {
+            probe_dir_writable(field, &nearest_anc, report);
+            if Some(nearest_anc.as_path()) != path.parent() {
+                report.warning(
+                    field,
+                    "parent_dir_missing",
+                    format!(
+                        "`{}` and its immediate parent do not exist yet",
+                        path.display()
+                    ),
+                    Some("ensure the service has permission to create the directory on startup"),
+                );
+            }
         }
         Err(err) => {
             report.error(
                 field,
                 "invalid_storage_directory",
                 err.to_string(),
-                Some("storage directories must be real directories owned by the clio daemon user"),
+                Some("storage and socket directories must have real, trusted, non-group-writable ancestors owned by root or the clio daemon user"),
             );
-            return;
         }
-        Ok(false) => {}
-    }
-    // Walk up to the nearest existing ancestor and verify it is a writable directory.
-    let mut cur = path.parent();
-    while let Some(anc) = cur {
-        if anc.as_os_str().is_empty() {
-            break;
-        }
-        if std::fs::symlink_metadata(anc).is_ok() {
-            if anc.is_dir() {
-                probe_dir_writable(field, anc, report);
-                if Some(anc) != path.parent() {
-                    report.warning(
-                        field,
-                        "parent_dir_missing",
-                        format!(
-                            "`{}` and its immediate parent do not exist yet",
-                            path.display()
-                        ),
-                        Some(
-                            "ensure the service has permission to create the directory on startup",
-                        ),
-                    );
-                }
-            } else {
-                report.error(
-                    field,
-                    "ancestor_not_a_directory",
-                    format!(
-                        "ancestor `{}` of `{}` exists but is not a directory",
-                        anc.display(),
-                        path.display()
-                    ),
-                    None,
-                );
-            }
-            return;
-        }
-        cur = anc.parent();
     }
 }
 
@@ -1155,7 +1127,7 @@ fn check_size_field(
             report.error(
                 field,
                 "size_out_of_range",
-                format!("byte size `{raw}` ({v} bytes) is out of allowed range [{min}, {max}]"),
+                format!("byte size ({v} bytes) is out of allowed range [{min}, {max}]"),
                 None,
             );
             None

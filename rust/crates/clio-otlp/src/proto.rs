@@ -3022,12 +3022,7 @@ fn decode_explicit_hist_dp_pb(
             5 => {
                 let mut v = 0.0_f64;
                 encoding::double::merge(wire, &mut v, &mut buf, ctx.clone())?;
-                if v.is_finite() {
-                    sum = Some(v);
-                } else {
-                    sum = None;
-                    invalid = true;
-                }
+                sum = Some(v);
             }
             6 => match wire {
                 WireType::LengthDelimited => {
@@ -3119,27 +3114,22 @@ fn decode_explicit_hist_dp_pb(
             11 => {
                 let mut v = 0.0_f64;
                 encoding::double::merge(wire, &mut v, &mut buf, ctx.clone())?;
-                if v.is_finite() {
-                    min = Some(v);
-                } else {
-                    min = None;
-                    invalid = true;
-                }
+                min = Some(v);
             }
             12 => {
                 let mut v = 0.0_f64;
                 encoding::double::merge(wire, &mut v, &mut buf, ctx.clone())?;
-                if v.is_finite() {
-                    max = Some(v);
-                } else {
-                    max = None;
-                    invalid = true;
-                }
+                max = Some(v);
             }
             _ => encoding::skip_field(wire, tag, &mut buf, ctx.clone())?,
         }
     }
-    if invalid || (flags & 1 != 0) {
+    if invalid
+        || (flags & 1 != 0)
+        || !sum.is_none_or(f64::is_finite)
+        || !min.is_none_or(f64::is_finite)
+        || !max.is_none_or(f64::is_finite)
+    {
         return Ok(None);
     }
     if bucket_counts.is_empty() && !bounds.is_empty() {

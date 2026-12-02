@@ -27,12 +27,13 @@ pub use metrics::{
 };
 pub use store::LogFsStore;
 pub use store::{
-    evict_oldest_raw_locked, evict_oldest_raw_with_delta_and_lock, evict_oldest_raw_with_lock,
-    evict_oldest_segment_locked, evict_oldest_segment_with_delta_and_lock,
-    evict_oldest_segment_with_lock, has_committed_stream_data, is_legacy_stream_dir,
+    MAX_RECORD_LINE_BYTES, evict_oldest_raw_locked, evict_oldest_raw_with_delta_and_lock,
+    evict_oldest_raw_with_lock, evict_oldest_segment_locked,
+    evict_oldest_segment_with_delta_and_lock, evict_oldest_segment_with_lock,
+    has_committed_stream_data, is_legacy_stream_dir, list_evictable_segments_dir,
     oldest_evictable_raw_dir, oldest_evictable_segment_dir, reclaimable_stream_bytes,
     reconcile_dormant_indexless_segments, retain_unopened_age_only, stream_has_watermark,
-    try_lock_stream_dir,
+    stream_watermark_covers, try_lock_stream_dir,
 };
 pub use writer::{
     AsyncLogWriter, DiskBudgetGuard, DiskBudgetHook, Logger, WriteOutcome, WriterOptions,
@@ -102,8 +103,10 @@ impl Policy {
                 "rotate_seconds must be in 1..=retain_seconds",
             ));
         }
-        if self.segment_bytes < 4096 {
-            return Err(FsError::InvalidPolicy("segment_bytes must be >= 4096"));
+        if self.segment_bytes < 4096 || self.segment_bytes > 256 * 1024 * 1024 {
+            return Err(FsError::InvalidPolicy(
+                "segment_bytes must be in 4096..=268435456",
+            ));
         }
         if self.max_bytes < self.segment_bytes * 2 {
             return Err(FsError::InvalidPolicy(
@@ -358,6 +361,7 @@ impl SegmentMeta {
             return false;
         }
         if let Some(svc) = &spec.service
+            && !(self.record_count > 0 && self.services.is_empty())
             && !self
                 .services
                 .iter()
@@ -387,6 +391,7 @@ impl SegmentMeta {
         if let Some(filter) = &spec.filter {
             let hints = filter.index_hints();
             if let Some(svcs) = &hints.services
+                && !(self.record_count > 0 && self.services.is_empty())
                 && (svcs.is_empty()
                     || !svcs
                         .iter()
@@ -796,72 +801,46 @@ fn scan_lines_with_prefilter(
         }
     }
     for path in &listing.actives {
-        let bytes = match layout::read_complete_lines(path) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                // Compressed since the listing: read that file number's segment.
-                let Some(seg) = layout::segment_for_active(path) else {
-                    continue;
-                };
-                if let Ok(bytes) = read_segment(&seg) {
-                    bytes
-                } else {
-                    counts.unreadable += 1;
-                    continue;
-                }
-            }
-            Err(_) => {
-                counts.unreadable += 1;
-                continue;
-            }
+        let sf = StoreFile {
+            path: path.clone(),
+            compressed: false,
+            file_order: (0, 0),
+            meta: None,
         };
         counts.scanned += 1;
         let mut decoder = LineDecoder::default();
         let mut file_corrupt = false;
-        for raw_line in bytes.split(|&b| b == b'\n') {
-            if raw_line.is_empty() {
-                continue;
+        let mut stopped = false;
+        let ok = stream_store_file_lines(&sf, |line| {
+            if stopped {
+                return;
             }
-            let Ok(line) = std::str::from_utf8(raw_line) else {
-                file_corrupt = true;
-                continue;
-            };
             match decoder.decode_classified(line) {
                 DecodedLine::Empty | DecodedLine::Definition => {}
                 DecodedLine::Row(rec) => {
                     if visit(&rec, line.len()).is_break() {
-                        if file_corrupt {
-                            counts.unreadable += 1;
-                        }
-                        return Ok(counts);
+                        stopped = true;
                     }
                 }
                 DecodedLine::UnresolvedRow(rec) => {
                     file_corrupt = true;
                     if visit(&rec, line.len()).is_break() {
-                        counts.unreadable += 1;
-                        return Ok(counts);
+                        stopped = true;
                     }
                 }
                 DecodedLine::Corrupt => {
                     file_corrupt = true;
                 }
             }
-        }
-        if file_corrupt {
+        });
+        if file_corrupt || !ok {
             counts.unreadable += 1;
+        }
+        if stopped {
+            return Ok(counts);
         }
     }
     Ok(counts)
-}
-
-fn read_segment(path: &Path) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    std::io::Read::read_to_end(
-        &mut zstd::stream::read::Decoder::new(fs_security::open_regular_file_read(path)?)?,
-        &mut bytes,
-    )?;
-    Ok(bytes)
 }
 
 pub fn stats_dir(dir: impl AsRef<Path>) -> Result<StoreStats, FsError> {
@@ -1544,13 +1523,20 @@ struct TsOnlyLine {
 fn scan_active_ts_bounds(path: &Path) -> io::Result<(Option<u64>, Option<u64>)> {
     let (bounded, _expected_len) = layout::open_active_bounded(path)?;
     let mut reader = BufReader::new(bounded);
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(4096);
     let mut oldest: Option<u64> = None;
     let mut newest: Option<u64> = None;
+    let mut saw_oversized = false;
     loop {
-        buf.clear();
-        let n = reader.read_until(b'\n', &mut buf)?;
-        if n == 0 || buf.last() != Some(&b'\n') {
+        match read_bounded_line(&mut reader, &mut buf, MAX_OFFLINE_LINE_BYTES)? {
+            None => break,
+            Some((_, true)) => {
+                saw_oversized = true;
+                continue;
+            }
+            Some((_, false)) => {}
+        }
+        if buf.last() != Some(&b'\n') {
             break;
         }
         let Ok(parsed) = serde_json::from_slice::<TsOnlyLine>(&buf) else {
@@ -1574,6 +1560,12 @@ fn scan_active_ts_bounds(path: &Path) -> io::Result<(Option<u64>, Option<u64>)> 
         };
         oldest = Some(oldest.map_or(ts, |o| o.min(ts)));
         newest = Some(newest.map_or(ts, |hi| hi.max(ts)));
+    }
+    if saw_oversized {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "active file contains oversized line",
+        ));
     }
     Ok((oldest, newest))
 }

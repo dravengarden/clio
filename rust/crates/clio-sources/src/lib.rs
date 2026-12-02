@@ -291,7 +291,9 @@ impl JournaldSource {
         }
         if let Some(to) = spec.to_ms {
             let secs = to / 1000;
-            let usecs = (to % 1000) * 1000;
+            // Include the entire final millisecond (`to_ms * 1000 + 999` us) since Clio floors
+            // journald timestamps to milliseconds and treats `to_ms` as inclusive (R17#36).
+            let usecs = (to % 1000) * 1000 + 999;
             cmd.args(["--until", &format!("@{secs}.{usecs:06}")]);
         }
         let limit = if spec.limit == 0 { 200 } else { spec.limit };

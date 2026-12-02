@@ -199,8 +199,11 @@ fn ingest_otlp(store: &mut LogFsStore, text: &str, counts: &mut Counts) {
             counts.rejected += decoded.rejected;
             counts.unknown_fields += decoded.unknown_fields;
             for (def, rec) in decoded.records {
-                // Store errors are counted by the store and reported at the end.
-                let _ = store.write(&rec, Some(&def));
+                if let Err(clio_fs::FsError::Io(ref err)) = store.write(&rec, Some(&def))
+                    && err.kind() == std::io::ErrorKind::InvalidInput
+                {
+                    counts.rejected += 1;
+                }
             }
         }
         Err(err) => {
@@ -260,15 +263,18 @@ fn ingest_ndjson(
                 Some(id) if !defs.contains_key(&id) => false,
                 res => {
                     let def = res.and_then(|id| defs.get(&id)).cloned();
-                    let _ = store.write(&rec, def.as_ref());
-                    true
+                    !matches!(
+                        store.write(&rec, def.as_ref()),
+                        Err(clio_fs::FsError::Io(ref err))
+                            if err.kind() == std::io::ErrorKind::InvalidInput
+                    )
                 }
             }
         }
-        Some(Line::Legacy(rec)) => {
-            let _ = store.write_legacy_row(&rec);
-            true
-        }
+        Some(Line::Legacy(rec)) => !matches!(
+            store.write_legacy_row(&rec),
+            Err(clio_fs::FsError::Io(ref err)) if err.kind() == std::io::ErrorKind::InvalidInput
+        ),
         None => false,
     };
     if !accepted {

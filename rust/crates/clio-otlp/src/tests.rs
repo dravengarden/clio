@@ -958,3 +958,47 @@ fn round16_json_strictness_explicit_time_and_no_recorded_value_histogram() {
         "NO_RECORDED_VALUE explicit histogram must be rejected"
     );
 }
+
+#[test]
+fn round17_exact_json_lexemes_strict_enums_and_anyvalue_extensions() {
+    // R17#27: exact integer lexeme > 2^53 preserved; nonzero underflow rejected in strict mode.
+    let v = crate::parse_json_bounded(r#"{"n": 9007199254740993.0}"#, 4096, 64)
+        .expect("parse exact int");
+    assert_eq!(v["n"].as_u64(), Some(9_007_199_254_740_993));
+    assert!(crate::parse_json_bounded_strict_numbers(r#"{"x": 1e-325}"#, 4096, 64).is_err());
+
+    // R17#44: unknown extension keys on AnyValue ignored; null recognized arm ignored.
+    let logs = r#"{"resourceLogs":[{"scopeLogs":[{"logRecords":[{
+        "timeUnixNano":"1700000000000000000",
+        "severityNumber":9,
+        "body":{"stringValue":"hi","intValue":null,"futureExtension":"ok"}
+    }]}]}]}"#;
+    let dec = decode_request(logs, 1_700_000_000_000_000_000).expect("decode anyvalue ext");
+    assert_eq!(dec.records.len(), 1);
+    assert_eq!(dec.records[0].1.body, Some(serde_json::json!("hi")));
+
+    // R17#29: out-of-range span kind/status.code rejected without wrapping.
+    let bad_span = r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{
+        "traceId":"0102030405060708090a0b0c0d0e0f10",
+        "spanId":"0102030405060708",
+        "name":"op",
+        "kind":4294967297,
+        "startTimeUnixNano":"1000",
+        "endTimeUnixNano":"2000"
+    }]}]}]}"#;
+    let sdec = decode_traces_json(bad_span, 3000).expect("decode traces");
+    assert_eq!(sdec.spans.len(), 0);
+    assert_eq!(sdec.rejected, 1);
+
+    // R17#30: explicit empty bucketCounts: [] normalized to count-and-sum histogram.
+    let hjson = r#"{"resourceMetrics":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"svc"}}]},"scopeMetrics":[{"metrics":[{
+        "name":"lat",
+        "histogram":{
+            "aggregationTemporality":1,
+            "dataPoints":[{"timeUnixNano":"1700000000000000000","count":"4","sum":12.5,"bucketCounts":[]}]
+        }
+    }]}]}]}"#;
+    let mdec = decode_metrics_json(hjson, 1_700_000_000_000_000_000).expect("decode hist");
+    assert_eq!(mdec.points.len(), 1);
+    assert_eq!(mdec.rejected, 0);
+}

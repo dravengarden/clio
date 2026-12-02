@@ -403,11 +403,13 @@ impl RemoteSink for CommandSink {
                 }
                 if exit_status.is_none() {
                     let _ = child.kill();
-                    let _ = child.wait();
-                    exit_status = Some(Err("cancelled during shutdown".to_owned()));
-                } else {
-                    pipe_timed_out = true;
+                    reap_child_bounded(child);
+                    return DeliveryOutcome::Retryable {
+                        reason: "cancelled during shutdown".to_owned(),
+                        retry_after_ms: None,
+                    };
                 }
+                pipe_timed_out = true;
                 break;
             }
 
@@ -417,14 +419,16 @@ impl RemoteSink for CommandSink {
                 }
                 if exit_status.is_none() {
                     let _ = child.kill();
-                    let _ = child.wait();
-                    exit_status = Some(Err(format!(
-                        "command `{program}` timed out after {}ms",
-                        self.timeout.as_millis()
-                    )));
-                } else {
-                    pipe_timed_out = true;
+                    reap_child_bounded(child);
+                    return DeliveryOutcome::Retryable {
+                        reason: format!(
+                            "command `{program}` timed out after {}ms",
+                            self.timeout.as_millis()
+                        ),
+                        retry_after_ms: None,
+                    };
                 }
+                pipe_timed_out = true;
                 break;
             }
 
@@ -491,6 +495,35 @@ fn set_nonblocking_fd<T: std::os::unix::io::AsRawFd>(fd_owner: &T) {
             let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
         }
     }
+}
+
+/// Bound child reaping after kill so an uninterruptible/stuck child never stalls the sink worker
+/// indefinitely; if still alive after 200ms, hand off reaping to a detached bounded reaper (R17#43).
+fn reap_child_bounded(mut child: std::process::Child) {
+    let deadline = Instant::now() + Duration::from_millis(200);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) if Instant::now() >= deadline => break,
+            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    let _ = std::thread::Builder::new()
+        .name("clio-cmd-reap".into())
+        .spawn(move || {
+            let max_wait = Instant::now() + Duration::from_secs(30);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => break,
+                    Ok(None) if Instant::now() >= max_wait => {
+                        let _ = child.kill();
+                        let _ = child.try_wait();
+                        break;
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                }
+            }
+        });
 }
 
 fn kill_process_group(pid: u32) {
@@ -1118,7 +1151,7 @@ fn parse_otlp_partial_success(
     if is_json {
         let body_str = std::str::from_utf8(body).map_err(|e| format!("invalid UTF-8 JSON: {e}"))?;
         // Reject duplicate JSON keys so a trailing zero cannot hide an earlier rejection (R16#42).
-        let v = clio_otlp::parse_json_bounded(
+        let v = clio_otlp::parse_json_bounded_strict_numbers(
             body_str,
             MAX_OTLP_RESPONSE_BYTES,
             clio_otlp::MAX_JSON_DEPTH,
@@ -1923,16 +1956,19 @@ impl IngestObserver for RemotePipeline {
             return;
         };
 
-        let est_bytes = estimate_log_job_bytes(def, record);
-        for route in &self.otlp_logs {
-            if sev < route.min_severity {
-                continue;
+        let need_otlp_logs = self.otlp_logs.iter().any(|r| sev >= r.min_severity);
+        if need_otlp_logs {
+            let est_bytes = estimate_log_job_bytes(def, record);
+            for route in &self.otlp_logs {
+                if sev < route.min_severity {
+                    continue;
+                }
+                enqueue_bounded(&route.tx, &route.metrics, est_bytes, |permit| RawLogJob {
+                    def: Arc::clone(def),
+                    record: Arc::clone(record),
+                    permit,
+                });
             }
-            enqueue_bounded(&route.tx, &route.metrics, est_bytes, |permit| RawLogJob {
-                def: Arc::clone(def),
-                record: Arc::clone(record),
-                permit,
-            });
         }
 
         let need_alerts = self.webhooks.iter().any(|r| sev >= r.min_severity)
@@ -2023,9 +2059,55 @@ fn estimate_record_bytes(rec: &LogRecord) -> u64 {
         .saturating_add(owned_strings)
 }
 
+fn estimate_value_bytes(v: &serde_json::Value) -> u64 {
+    match v {
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => 16,
+        serde_json::Value::String(s) => 24_u64.saturating_add(s.len() as u64),
+        serde_json::Value::Array(arr) => 24_u64.saturating_add(
+            arr.iter()
+                .map(estimate_value_bytes)
+                .fold(0_u64, u64::saturating_add),
+        ),
+        serde_json::Value::Object(map) => 48_u64.saturating_add(
+            map.iter()
+                .map(|(k, val)| {
+                    (k.len() as u64)
+                        .saturating_add(estimate_value_bytes(val))
+                        .saturating_add(16)
+                })
+                .fold(0_u64, u64::saturating_add),
+        ),
+    }
+}
+
+fn estimate_definition_bytes(def: &Definition) -> u64 {
+    let res = def.resource.as_ref().map_or(0_u64, |m| {
+        m.iter()
+            .map(|(k, v)| {
+                (k.len() as u64)
+                    .saturating_add(estimate_value_bytes(v))
+                    .saturating_add(8)
+            })
+            .sum()
+    });
+    let scope = def.scope.as_ref().map_or(0_u64, |m| {
+        m.iter()
+            .map(|(k, v)| {
+                (k.len() as u64)
+                    .saturating_add(estimate_value_bytes(v))
+                    .saturating_add(8)
+            })
+            .sum()
+    });
+    64_u64
+        .saturating_add(res)
+        .saturating_add(scope)
+        .saturating_add(def.resource_schema_url.len() as u64)
+        .saturating_add(def.scope_schema_url.len() as u64)
+}
+
 fn estimate_log_job_bytes(def: &Definition, rec: &LogRecord) -> u64 {
-    let def_b = serde_json::to_vec(def).map_or(128, |v| v.len() as u64);
-    def_b.saturating_add(estimate_record_bytes(rec))
+    estimate_definition_bytes(def).saturating_add(estimate_record_bytes(rec))
 }
 
 fn enqueue_bounded<T: HasPermit>(

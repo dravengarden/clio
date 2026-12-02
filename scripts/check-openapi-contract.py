@@ -511,8 +511,18 @@ def resolve_doc_ref(doc: dict[str, Any], ref: Any, path: str) -> dict[str, Any]:
     target: Any = doc
     for raw_seg in ref[2:].split("/"):
         seg = raw_seg.replace("~1", "/").replace("~0", "~")
-        assert isinstance(target, dict) and seg in target, f"{path}: unresolved $ref {ref!r}"
-        target = target[seg]
+        if isinstance(target, dict):
+            assert seg in target, f"{path}: unresolved $ref {ref!r}"
+            target = target[seg]
+        elif isinstance(target, list):
+            assert seg.isdigit() and (seg == "0" or not seg.startswith("0")), (
+                f"{path}: invalid array index {seg!r} in $ref {ref!r}"
+            )
+            idx = int(seg)
+            assert 0 <= idx < len(target), f"{path}: array index out of bounds in $ref {ref!r}"
+            target = target[idx]
+        else:
+            raise AssertionError(f"{path}: cannot traverse {type(target).__name__} in $ref {ref!r}")
     assert isinstance(target, dict), f"{path}: $ref target must be an object, got {type(target).__name__}"
     return target
 

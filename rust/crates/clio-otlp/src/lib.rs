@@ -11,7 +11,7 @@ pub mod bounded_json;
 pub mod proto;
 pub mod signals;
 
-pub use bounded_json::{MAX_JSON_DEPTH, parse_json_bounded};
+pub use bounded_json::{MAX_JSON_DEPTH, parse_json_bounded, parse_json_bounded_strict_numbers};
 pub use proto::{
     decode_logs_protobuf, decode_logs_protobuf_with_budget, decode_metrics_protobuf,
     decode_metrics_protobuf_with_budget, decode_partial_success_protobuf, decode_traces_protobuf,
@@ -569,18 +569,44 @@ pub(crate) fn decode_kvs(v: &Value, depth: usize) -> Result<Map<String, Value>, 
 }
 
 /// An `AnyValue` as local JSON (`Ok(None)` for an empty value).
+/// Ignores unrecognized extension fields, treats `null` arms as unset, and rejects conflicts
+/// only among recognized populated oneof arms (R17#44).
 fn decode_any(v: &Value, depth: usize) -> Result<Option<Value>, Bad> {
     if depth > MAX_DEPTH {
         return Err(Bad);
     }
     let obj = v.as_object().ok_or(Bad)?;
-    let Some((kind, inner)) = obj.iter().next() else {
+    let mut selected: Option<(&str, &Value)> = None;
+    for (k, val) in obj {
+        let is_known = matches!(
+            k.as_str(),
+            "stringValue"
+                | "string_value"
+                | "boolValue"
+                | "bool_value"
+                | "intValue"
+                | "int_value"
+                | "doubleValue"
+                | "double_value"
+                | "bytesValue"
+                | "bytes_value"
+                | "arrayValue"
+                | "array_value"
+                | "kvlistValue"
+                | "kvlist_value"
+        );
+        if !is_known || val.is_null() {
+            continue;
+        }
+        if selected.is_some() {
+            return Err(Bad);
+        }
+        selected = Some((k.as_str(), val));
+    }
+    let Some((kind, inner)) = selected else {
         return Ok(None);
     };
-    if obj.len() > 1 {
-        return Err(Bad);
-    }
-    let out = match kind.as_str() {
+    let out = match kind {
         "stringValue" | "string_value" => Value::from(inner.as_str().ok_or(Bad)?),
         "boolValue" | "bool_value" => Value::from(inner.as_bool().ok_or(Bad)?),
         "intValue" | "int_value" => Value::from(parse_i64(inner)?),

@@ -51,6 +51,8 @@ pub struct TraceReport {
 
 /// Scan `<data_dir>/traces/*/` and `<data_dir>/logs/*/` (plus any extra stream
 /// directories and optional `sources.json`) for records matching `trace_id`.
+const MAX_LOCAL_SPAN_IDS: usize = 65_536;
+
 pub fn run_trace(
     trace_id: &str,
     data_dir: &Path,
@@ -140,10 +142,27 @@ pub fn run_trace(
         }
     }
 
+    let mut seen_dir_ids: std::collections::HashSet<(u64, u64)> = std::collections::HashSet::new();
+    let mut seen_canon_paths: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut record_dir_identity = |p: &Path| -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if let Ok(meta) = std::fs::symlink_metadata(p) {
+                return seen_dir_ids.insert((meta.dev(), meta.ino()));
+            }
+        }
+        let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        seen_canon_paths.insert(canon)
+    };
+    dirs.retain(|(p, _)| record_dir_identity(p));
+
     for d in extra_dirs {
         match std::fs::symlink_metadata(d) {
             Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {
-                dirs.push((d.clone(), false));
+                if record_dir_identity(d) {
+                    dirs.push((d.clone(), false));
+                }
             }
             Ok(meta) if meta.file_type().is_symlink() => {
                 partial = true;
@@ -186,6 +205,33 @@ pub fn run_trace(
         .map(|(d, _)| d.clone())
         .collect();
     let mut matched: Vec<(bool, Row)> = Vec::new();
+    let mut local_span_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut fanin_truncated = false;
+    let push_matched = |is_span: bool,
+                        row: Row,
+                        matched: &mut Vec<(bool, Row)>,
+                        local_span_ids: &mut std::collections::BTreeSet<String>,
+                        fanin_truncated: &mut bool| {
+        if is_span
+            && local_span_ids.len() < MAX_LOCAL_SPAN_IDS
+            && let Some(sid) = row
+                .fields
+                .get("span_id")
+                .and_then(serde_json::Value::as_str)
+                .and_then(validated_span_id)
+        {
+            local_span_ids.insert(sid);
+        }
+        matched.push((is_span, row));
+        if matched.len() >= effective_limit.saturating_mul(2).max(64) {
+            matched.sort_by_key(|(sp, r)| (r.ts_ms, u8::from(!*sp)));
+            if matched.len() > effective_limit {
+                let drop_count = matched.len() - effective_limit;
+                matched.drain(..drop_count);
+                *fanin_truncated = true;
+            }
+        }
+    };
 
     for (dir, is_trace_dir) in dirs {
         let label = dir.display().to_string();
@@ -206,9 +252,13 @@ pub fn run_trace(
                         .as_deref()
                         .is_some_and(|t| t.eq_ignore_ascii_case(&target))
                     {
-                        // Determine span vs log strictly from stream origin so an app log with
-                        // `event_name = "otel.span"` is never misclassified as a span.
-                        matched.push((is_trace_dir, row));
+                        push_matched(
+                            is_trace_dir,
+                            row,
+                            &mut matched,
+                            &mut local_span_ids,
+                            &mut fanin_truncated,
+                        );
                     }
                 }
             }
@@ -265,7 +315,13 @@ pub fn run_trace(
                         .as_deref()
                         .is_some_and(|t| t.eq_ignore_ascii_case(&target))
                     {
-                        matched.push((false, row));
+                        push_matched(
+                            false,
+                            row,
+                            &mut matched,
+                            &mut local_span_ids,
+                            &mut fanin_truncated,
+                        );
                     }
                 }
             }
@@ -278,26 +334,13 @@ pub fn run_trace(
         }
     }
 
-    // Build known local span IDs strictly from actual span rows BEFORE display truncation so
-    // logs cannot suppress missing-parent hints and truncated local spans are not misreported
-    // as missing (R11#18).
-    let local_span_ids: std::collections::BTreeSet<String> = matched
-        .iter()
-        .filter(|(is_span, _)| *is_span)
-        .filter_map(|(_, row)| {
-            row.fields
-                .get("span_id")
-                .and_then(serde_json::Value::as_str)
-        })
-        .filter_map(validated_span_id)
-        .collect();
-
-    // Sort chronologically, retaining the newest `effective_limit` matches consistently with
-    // `query_dir_report`'s newest-matching semantics before presenting in ascending order.
     matched.sort_by_key(|(is_span, row)| (row.ts_ms, u8::from(!*is_span)));
     if matched.len() > effective_limit {
         let drop_count = matched.len() - effective_limit;
         matched.drain(..drop_count);
+        fanin_truncated = true;
+    }
+    if fanin_truncated {
         partial = true;
         reasons.push(format!("truncated to newest {effective_limit} entries"));
     }

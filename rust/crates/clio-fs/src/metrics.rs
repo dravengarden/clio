@@ -773,7 +773,7 @@ pub fn validate_otlp_job_record(
     interval_ms: u64,
 ) -> Result<bool, FsError> {
     let path = emitter_dir.join(JOB_FILE);
-    let bytes = match fs_security::read_private_file(&path) {
+    let bytes = match fs_security::read_private_file_bounded(&path, MAX_JOB_FILE_BYTES) {
         Ok(b) => b,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(err) => return Err(err.into()),
@@ -794,7 +794,9 @@ pub fn validate_otlp_job_record(
 
 #[must_use]
 pub fn is_otlp_emitter_dir(emitter_dir: &Path) -> bool {
-    let Ok(bytes) = fs_security::read_regular_file(&emitter_dir.join(JOB_FILE)) else {
+    let Ok(bytes) =
+        fs_security::read_regular_file_bounded(&emitter_dir.join(JOB_FILE), MAX_JOB_FILE_BYTES)
+    else {
         return false;
     };
     serde_json::from_slice::<JobRecord>(&bytes)
@@ -1155,38 +1157,59 @@ pub fn read_metrics(dir: &Path, q: &MetricsQuery) -> Result<MetricsReport, FsErr
     let root = dir.join("metrics");
     let mut enum_errors: Vec<(String, String)> = Vec::new();
     let mut emitters: Vec<String> = Vec::new();
-    match fs::read_dir(&root) {
-        Ok(entries) => {
-            for entry in entries {
-                match entry {
-                    Ok(e) => match e.file_type() {
-                        Ok(ft) if ft.is_dir() => {
-                            if let Some(name) = e.file_name().to_str() {
-                                emitters.push(name.to_owned());
-                            } else {
+    let root_ok = match fs::symlink_metadata(&root) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            enum_errors.push(("*".to_owned(), "metrics root is a symlink".to_owned()));
+            false
+        }
+        Ok(meta) if !meta.is_dir() => {
+            enum_errors.push(("*".to_owned(), "metrics root is not a directory".to_owned()));
+            false
+        }
+        Ok(_) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => return Err(err.into()),
+    };
+    if root_ok {
+        match fs::read_dir(&root) {
+            Ok(entries) => {
+                for entry in entries {
+                    match entry {
+                        Ok(e) => match e.file_type() {
+                            Ok(ft) if ft.is_symlink() => {
                                 enum_errors.push((
                                     e.file_name().to_string_lossy().into_owned(),
-                                    "non-UTF-8 emitter directory name".to_owned(),
+                                    "symlinked metrics emitter entry refused".to_owned(),
                                 ));
                             }
-                        }
-                        Ok(_) => {}
+                            Ok(ft) if ft.is_dir() => {
+                                if let Some(name) = e.file_name().to_str() {
+                                    emitters.push(name.to_owned());
+                                } else {
+                                    enum_errors.push((
+                                        e.file_name().to_string_lossy().into_owned(),
+                                        "non-UTF-8 emitter directory name".to_owned(),
+                                    ));
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                enum_errors.push((
+                                    e.file_name().to_string_lossy().into_owned(),
+                                    format!("inspect metrics entry: {err}"),
+                                ));
+                            }
+                        },
                         Err(err) => {
-                            enum_errors.push((
-                                e.file_name().to_string_lossy().into_owned(),
-                                format!("inspect metrics entry: {err}"),
-                            ));
+                            enum_errors
+                                .push(("*".to_owned(), format!("enumerate metrics root: {err}")));
                         }
-                    },
-                    Err(err) => {
-                        enum_errors
-                            .push(("*".to_owned(), format!("enumerate metrics root: {err}")));
                     }
                 }
             }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err.into()),
     }
     // Ignore lock-only phantom emitter directories that have neither `job.json` nor any
     // interval `*.json` files (e.g. after a first OTLP write failed storage admission),
@@ -1330,7 +1353,18 @@ pub fn read_metrics(dir: &Path, q: &MetricsQuery) -> Result<MetricsReport, FsErr
                     }
                 }
             }
-            let effective_reason = loss_affected_reason.or_else(|| {
+            let cov_incomplete_reason =
+                if !file.coverage.complete
+                    || file.coverage.retention_gap
+                    || file.coverage.unreadable_files > 0
+                {
+                    Some(file.stale_reason.clone().unwrap_or_else(|| {
+                        "interval metadata reports incomplete coverage".to_owned()
+                    }))
+                } else {
+                    None
+                };
+            let effective_reason = loss_affected_reason.or(cov_incomplete_reason).or_else(|| {
                 ambiguous_legacy_unit
                     .then(|| "legacy v1 interval contains ambiguous clio.unit attribute".to_owned())
             });
@@ -1386,7 +1420,11 @@ pub fn read_metrics(dir: &Path, q: &MetricsQuery) -> Result<MetricsReport, FsErr
                         }
                     }
                     (Acc::Gauge(last, at), PointValue::Gauge(n)) => {
-                        if p.time_unix_nano >= *at {
+                        if p.time_unix_nano > *at
+                            || (p.time_unix_nano == *at
+                                && clio_core::compare_numbers_total(*last, n)
+                                    == std::cmp::Ordering::Less)
+                        {
                             *last = n;
                             *at = p.time_unix_nano;
                         }
@@ -1453,9 +1491,9 @@ pub fn read_metrics(dir: &Path, q: &MetricsQuery) -> Result<MetricsReport, FsErr
                         None,
                         (h.count > 0).then(|| HistogramSummary {
                             count: h.count,
-                            sum: Some(h.sum),
-                            min: Some(h.min),
-                            max: Some(h.max),
+                            sum: h.sum.is_finite().then_some(h.sum),
+                            min: h.min.is_finite().then_some(h.min),
+                            max: h.max.is_finite().then_some(h.max),
                             p50: h.quantile(0.5),
                             p95: h.quantile(0.95),
                             p99: h.quantile(0.99),

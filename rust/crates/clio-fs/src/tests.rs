@@ -214,7 +214,12 @@ fn interrupted_retention_does_not_resurrect_expired_data() {
     }
     store.rotate_now(T0).expect("rotate");
     drop(store);
-    // Retention removed the index, then the process died before the payload.
+    // Retention durably advanced `pruned.json` (private 0600) and removed the index, then died before the payload.
+    crate::fs_security::atomic_write_private(
+        &dir.join("pruned.json"),
+        format!(r#"{{"pruned_effective_max_ms":{}}}"#, T0 + 4000).as_bytes(),
+    )
+    .expect("write pruned watermark");
     fs::remove_file(dir.join(idx_name(1))).expect("unlink idx");
     assert!(all_ids(dir).is_empty());
     let _store = LogFsStore::open(dir, None).expect("reopen");
@@ -1048,13 +1053,16 @@ fn eviction_retires_duplicate_raw_generation_without_resurrection() {
         .to_str()
         .unwrap()
         .to_owned();
-    // Simulate a crash that left both `active-1.jsonl` and `seg-1.jsonl.zst`+`seg-1.idx.json`.
+    // Simulate a crash that left the exact uncompressed `active-1.jsonl` alongside `seg-1.jsonl.zst`+`seg-1.idx.json`.
     let raw_dup = dir.join(active_name(1));
-    fs::write(
-        &raw_dup,
-        "{\"ts_ms\":10000,\"level\":\"info\",\"service\":\"s\",\"msg\":\"a\"}\n",
+    let mut decompressed = Vec::new();
+    std::io::Read::read_to_end(
+        &mut zstd::stream::read::Decoder::new(fs::File::open(dir.join(&seg_name)).unwrap())
+            .unwrap(),
+        &mut decompressed,
     )
-    .expect("write dup raw");
+    .expect("decompress seg");
+    crate::fs_security::atomic_write_private(&raw_dup, &decompressed).expect("write dup raw");
     let freed = evict_oldest_segment_locked(dir, &seg_name).expect("evict");
     assert!(freed > 0);
     assert!(
@@ -2166,4 +2174,71 @@ fn round16_meta_integrity_mismatch_orphan_idx_and_duplicate_ledger_keys() {
         read_metric_loss_ledger(&mroot).is_err(),
         "duplicate emitter bucket key in metrics_loss.json must fail closed"
     );
+}
+
+#[test]
+fn round17_recovery_preserves_conflicts_indexless_and_enforces_line_limit() {
+    // R17#12: Policy::validate caps segment_bytes at 256 MiB and LogFsStore rejects > 2 MiB rows.
+    let bad_policy = Policy {
+        segment_bytes: 512 * 1024 * 1024,
+        ..Policy::default()
+    };
+    assert!(bad_policy.validate().is_err());
+
+    let tmp = TempDir::new("r17-fs");
+    let dir = &tmp.0;
+    {
+        let mut store = LogFsStore::open(dir, None).expect("open");
+        let huge = Row {
+            msg: "x".repeat(crate::MAX_RECORD_LINE_BYTES),
+            ..rec(1, T0)
+        };
+        assert!(store.write_legacy_row(&huge).is_err());
+        store.write_legacy_row(&rec(1, T0)).expect("write 1");
+        store.write_legacy_row(&rec(2, T0)).expect("write 2");
+        store.rotate_now(T0).expect("rotate");
+    }
+
+    // R17#2: shorter committed raw copy alongside sealed segment preserves BOTH and reports unreadable.
+    let active1 = dir.join(active_name(1));
+    crate::fs_security::atomic_write_private(
+        &active1,
+        b"{\"ts_ms\":1700000000000,\"level\":\"info\",\"service\":\"alpha\",\"msg\":\"short\"}\n",
+    )
+    .unwrap();
+    {
+        let _reopen = LogFsStore::open(dir, None).expect("reopen conflict");
+    }
+    assert!(
+        dir.join(seg_name(1)).exists(),
+        "sealed segment must be preserved on conflict"
+    );
+    assert!(
+        dir.join(idx_name(1)).exists(),
+        "sealed index must be preserved on conflict"
+    );
+    assert!(active1.exists(), "conflicting raw file must be preserved");
+    let rep = query_dir_report(dir, &QuerySpec::default()).expect("report");
+    assert!(
+        rep.unreadable > 0,
+        "conflicting generation must report unreadable"
+    );
+
+    // R17#3: sole unpruned indexless segment is preserved on open and reported unreadable.
+    let tmp2 = TempDir::new("r17-indexless");
+    let d2 = &tmp2.0;
+    {
+        let mut store = LogFsStore::open(d2, None).expect("open2");
+        store.write_legacy_row(&rec(1, T0)).expect("write");
+        store.rotate_now(T0).expect("rotate");
+    }
+    fs::remove_file(d2.join(idx_name(1))).expect("unlink idx");
+    {
+        let _reopen = LogFsStore::open(d2, None).expect("reopen2");
+    }
+    assert!(
+        d2.join(seg_name(1)).exists(),
+        "sole unpruned indexless segment must be preserved"
+    );
+    assert!(list_dir(d2).expect("list").unreadable > 0);
 }

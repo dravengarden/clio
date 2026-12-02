@@ -81,21 +81,55 @@ pub fn validate_dir_read_only(path: &Path) -> io::Result<bool> {
     }
 }
 
-/// Ensure `path` exists as a real (non-symlink) directory owned by the current
-/// effective UID with mode `0700` on Unix, using descriptor-based `O_NOFOLLOW`
-/// + `O_DIRECTORY` checks to prevent symlink races.
-pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
+/// Verify an intermediate ancestor directory fd is owned by `euid` or `root` and is not writable
+/// by other unprivileged users (permitting root-owned sticky directories such as `/tmp`) (R17#10).
+#[cfg(unix)]
+fn verify_ancestor_dir_fd(fd: &fs::File, path: &Path, euid: u32) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fd.metadata()?;
+    if !meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("ancestor of `{}` is not a directory", path.display()),
+        ));
+    }
+    let uid = meta.uid();
+    let mode = meta.mode();
+    if uid != euid && uid != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "ancestor of `{}` is owned by untrusted uid {uid} (expected {euid} or 0)",
+                path.display()
+            ),
+        ));
+    }
+    let is_root_sticky = uid == 0 && (mode & 0o1000) != 0;
+    if !is_root_sticky && (mode & 0o022) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "ancestor of `{}` has unsafe group/world-writable mode {:o}",
+                path.display(),
+                mode & 0o7777
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Non-mutating descriptor walk verifying `path` and every existing ancestor component with
+/// `O_NOFOLLOW` + trusted ownership/permission checks. Returns `(nearest_existing_ancestor, exists)`
+/// so `config check` applies the exact same ancestor, symlink, and permission checks as runtime (R17#10, R17#42).
+pub fn validate_ancestor_chain_read_only(
+    path: &Path,
+    require_private_leaf: bool,
+) -> io::Result<(PathBuf, bool)> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        // Check existing target without following symlinks first.
-        // Walk component-by-component from a pinned root (`/` or `.`) using `openat` + `mkdirat`
-        // with `O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC`, syncing the parent fd on creation (including
-        // the first component of a relative path like `"state"` via `.`) and tightening permissions
-        // directly on the resulting descriptor so intermediate symlinks/renames cannot redirect
-        // directory creation or chmod outside the target tree (R15#7, R16#11, R16#22).
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
         use std::os::unix::io::{AsRawFd, FromRawFd};
         use std::path::Component;
 
@@ -121,11 +155,152 @@ pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
         } else {
             open_dir_root(".")?
         };
+        let mut cur_path = if path.is_absolute() {
+            PathBuf::from("/")
+        } else {
+            PathBuf::from(".")
+        };
+        verify_ancestor_dir_fd(&cur_fd, path, euid)?;
+
+        let components: Vec<Component<'_>> = path.components().collect();
+        for (idx, comp) in components.iter().enumerate() {
+            let is_last = idx + 1 == components.len();
+            match comp {
+                Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+                Component::ParentDir => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("refusing `..` traversal in `{}`", path.display()),
+                    ));
+                }
+                Component::Normal(name) => {
+                    let cname = CString::new(name.as_bytes()).map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "NUL in path component")
+                    })?;
+                    let next_raw = unsafe {
+                        libc::openat(
+                            cur_fd.as_raw_fd(),
+                            cname.as_ptr(),
+                            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                        )
+                    };
+                    if next_raw < 0 {
+                        let err = io::Error::last_os_error();
+                        match err.raw_os_error() {
+                            Some(libc::ENOENT) => return Ok((cur_path, false)),
+                            Some(libc::ELOOP) => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::PermissionDenied,
+                                    format!("refusing symlink component in `{}`", path.display()),
+                                ));
+                            }
+                            Some(libc::ENOTDIR) => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidInput,
+                                    format!(
+                                        "component `{}` in `{}` exists and is not a directory",
+                                        Path::new(name).display(),
+                                        path.display()
+                                    ),
+                                ));
+                            }
+                            _ => return Err(err),
+                        }
+                    }
+                    let next_fd = unsafe { fs::File::from_raw_fd(next_raw) };
+                    cur_path.push(name);
+                    if is_last && require_private_leaf {
+                        let meta = next_fd.metadata()?;
+                        if meta.uid() != euid {
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                format!(
+                                    "directory `{}` is owned by uid {}, expected {euid}",
+                                    path.display(),
+                                    meta.uid()
+                                ),
+                            ));
+                        }
+                        if (meta.mode() & 0o022) != 0 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                format!(
+                                    "directory `{}` has unsafe group/world-writable mode {:o}",
+                                    path.display(),
+                                    meta.mode() & 0o777
+                                ),
+                            ));
+                        }
+                    } else {
+                        verify_ancestor_dir_fd(&next_fd, path, euid)?;
+                    }
+                    cur_fd = next_fd;
+                }
+            }
+        }
+        Ok((cur_path, true))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = require_private_leaf;
+        if path.exists() {
+            Ok((path.to_path_buf(), true))
+        } else {
+            Ok((
+                path.parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .to_path_buf(),
+                false,
+            ))
+        }
+    }
+}
+
+/// Ensure `path` exists as a private `0700` directory owned by the current effective UID.
+/// Walks every component with `openat(O_NOFOLLOW)` + `mkdirat`, validates trusted ownership and
+/// non-group/world-writable permissions on the entire ancestor chain (R17#10), and propagates
+/// every ancestor directory sync barrier on creation and retries (R16#11, R16#22, R17#5).
+pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+        use std::path::Component;
+
+        let euid = unsafe { libc::geteuid() };
+        let open_dir_root = |root: &str| -> io::Result<fs::File> {
+            let c = CString::new(root)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
+            let fd = unsafe {
+                libc::open(
+                    c.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(unsafe { fs::File::from_raw_fd(fd) })
+            }
+        };
+
+        let mut cur_fd = if path.is_absolute() {
+            open_dir_root("/")?
+        } else {
+            open_dir_root(".")?
+        };
+        verify_ancestor_dir_fd(&cur_fd, path, euid)?;
+
+        let mut owned_ancestors: Vec<fs::File> = Vec::new();
         let mut parent_for_final_sync: Option<fs::File> = None;
         let mut created_any = false;
         let mut saw_component = false;
 
-        for comp in path.components() {
+        let components: Vec<Component<'_>> = path.components().collect();
+        for (idx, comp) in components.iter().enumerate() {
+            let is_last = idx + 1 == components.len();
             match comp {
                 Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
                 Component::ParentDir => {
@@ -139,13 +314,13 @@ pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
                 }
                 Component::Normal(name) => {
                     saw_component = true;
-                    let name_c = CString::new(name.as_bytes()).map_err(|_| {
-                        io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in path component")
+                    let cname = CString::new(name.as_bytes()).map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "NUL in path component")
                     })?;
                     let mut next_raw = unsafe {
                         libc::openat(
                             cur_fd.as_raw_fd(),
-                            name_c.as_ptr(),
+                            cname.as_ptr(),
                             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
                         )
                     };
@@ -153,22 +328,23 @@ pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
                         let open_err = io::Error::last_os_error();
                         match open_err.raw_os_error() {
                             Some(libc::ENOENT) => {
-                                let mk_rc = unsafe {
-                                    libc::mkdirat(cur_fd.as_raw_fd(), name_c.as_ptr(), 0o700)
+                                let mk = unsafe {
+                                    libc::mkdirat(cur_fd.as_raw_fd(), cname.as_ptr(), 0o700)
                                 };
-                                if mk_rc != 0 {
+                                if mk < 0 {
                                     let mk_err = io::Error::last_os_error();
                                     if mk_err.raw_os_error() != Some(libc::EEXIST) {
                                         return Err(mk_err);
                                     }
+                                } else {
+                                    created_any = true;
                                 }
-                                // Sync parent fd on BOTH fresh creation and AlreadyExists retry (R16#11).
+                                // Propagate parent sync on BOTH creation and AlreadyExists (R16#11, R17#5).
                                 cur_fd.sync_all()?;
-                                created_any = true;
                                 next_raw = unsafe {
                                     libc::openat(
                                         cur_fd.as_raw_fd(),
-                                        name_c.as_ptr(),
+                                        cname.as_ptr(),
                                         libc::O_RDONLY
                                             | libc::O_DIRECTORY
                                             | libc::O_NOFOLLOW
@@ -183,8 +359,7 @@ pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
                                 return Err(io::Error::new(
                                     io::ErrorKind::PermissionDenied,
                                     format!(
-                                        "refusing symlinked path component `{}` in `{}`",
-                                        Path::new(name).display(),
+                                        "refusing symlink component in private directory `{}`",
                                         path.display()
                                     ),
                                 ));
@@ -193,7 +368,7 @@ pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
                                 return Err(io::Error::new(
                                     io::ErrorKind::InvalidInput,
                                     format!(
-                                        "path component `{}` in `{}` exists and is not a directory",
+                                        "component `{}` in `{}` exists and is not a directory",
                                         Path::new(name).display(),
                                         path.display()
                                     ),
@@ -203,12 +378,22 @@ pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
                         }
                     }
                     let next_fd = unsafe { fs::File::from_raw_fd(next_raw) };
-                    parent_for_final_sync = Some(cur_fd);
+                    if !is_last {
+                        verify_ancestor_dir_fd(&next_fd, path, euid)?;
+                    }
+                    let prev_owned = cur_fd.metadata().is_ok_and(|m| m.uid() == euid);
+                    if let Some(prev_parent) = parent_for_final_sync.take()
+                        && prev_parent.metadata().is_ok_and(|m| m.uid() == euid)
+                    {
+                        owned_ancestors.push(prev_parent);
+                    }
+                    if prev_owned || is_last {
+                        parent_for_final_sync = Some(cur_fd);
+                    }
                     cur_fd = next_fd;
                 }
             }
         }
-        // Descriptor-based verification & permission tightening strictly on the walked `cur_fd` (R16#22).
         let meta = cur_fd.metadata()?;
         if !meta.is_dir() {
             return Err(io::Error::new(
@@ -229,12 +414,19 @@ pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
         if (meta.mode() & 0o777) != 0o700 {
             cur_fd.set_permissions(fs::Permissions::from_mode(0o700))?;
         }
+        for anc in &owned_ancestors {
+            anc.sync_all()?;
+        }
         if saw_component
             && !created_any
             && let Some(parent_fd) = parent_for_final_sync.as_ref()
         {
-            // Complete parent barrier on first initialization / AlreadyExists retry (R16#11).
-            let _ = parent_fd.sync_all();
+            let parent_owned = parent_fd.metadata().is_ok_and(|m| m.uid() == euid);
+            match parent_fd.sync_all() {
+                Ok(()) => {}
+                Err(_) if !parent_owned => {}
+                Err(err) => return Err(err),
+            }
         }
         Ok(())
     }
@@ -292,6 +484,21 @@ pub fn verify_private_file_fd(file: &File, path: &Path, enforce_mode: bool) -> i
 pub fn open_private_file_rw(path: &Path, create: bool) -> io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create(create).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path)?;
+    verify_private_file_fd(&file, path, true)?;
+    Ok(file)
+}
+
+/// Exclusively create a new private `0600` read/write file without overwriting or truncating
+/// any existing file (R17#22).
+pub fn open_private_file_rw_excl(path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -534,20 +741,39 @@ pub fn write_new_private_excl_checked(path: &Path, bytes: &[u8]) -> io::Result<A
             }
         }
         Err(err) if err.kind() == io::ErrorKind::Unsupported => {
-            if fs::symlink_metadata(path).is_ok() {
+            #[cfg(target_os = "linux")]
+            {
+                use std::ffi::CString;
+                use std::os::unix::ffi::OsStrExt;
+                let tmp_c = CString::new(tmp_path.as_os_str().as_bytes())
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in temp path"))?;
+                let dst_c = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "NUL in target path")
+                })?;
+                let rc = unsafe {
+                    libc::syscall(
+                        libc::SYS_renameat2,
+                        libc::AT_FDCWD,
+                        tmp_c.as_ptr(),
+                        libc::AT_FDCWD,
+                        dst_c.as_ptr(),
+                        libc::RENAME_NOREPLACE,
+                    )
+                };
+                if rc == 0 {
+                    return match sync_dir(parent) {
+                        Ok(()) => Ok(AtomicWriteOutcome::Synced),
+                        Err(sync_err) => Ok(AtomicWriteOutcome::PublishedUnsynced(sync_err)),
+                    };
+                }
+                let ren_err = io::Error::last_os_error();
                 let _ = fs::remove_file(&tmp_path);
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    format!("file `{}` already exists", path.display()),
-                ));
+                Err(ren_err)
             }
-            if let Err(ren_err) = fs::rename(&tmp_path, path) {
+            #[cfg(not(target_os = "linux"))]
+            {
                 let _ = fs::remove_file(&tmp_path);
-                return Err(ren_err);
-            }
-            match sync_dir(parent) {
-                Ok(()) => Ok(AtomicWriteOutcome::Synced),
-                Err(sync_err) => Ok(AtomicWriteOutcome::PublishedUnsynced(sync_err)),
+                Err(err)
             }
         }
         Err(err) => {
@@ -562,4 +788,68 @@ pub fn write_new_private_excl(path: &Path, bytes: &[u8]) -> io::Result<()> {
         AtomicWriteOutcome::Synced => Ok(()),
         AtomicWriteOutcome::PublishedUnsynced(err) => Err(err),
     }
+}
+
+/// Return `true` ONLY for exact temporary filenames created by Clio's own atomic writers
+/// (`.<clio-target>.<16-hex-nonce>.tmp`, `.clio-preflight-probe-<pid>-<seq>.tmp`, or legacy
+/// `seg-<digits>.jsonl.zst.tmp`), never arbitrary third-party `*.tmp` files (R16#26, R17#23).
+#[must_use]
+pub fn is_clio_crash_tmp_filename(name: &str) -> bool {
+    if let Some(rest) = name
+        .strip_prefix(".clio-preflight-probe-")
+        .and_then(|s| s.strip_suffix(".tmp"))
+    {
+        return rest.split_once('-').is_some_and(|(a, b)| {
+            !a.is_empty()
+                && !b.is_empty()
+                && a.bytes().all(|c| c.is_ascii_digit())
+                && b.bytes().all(|c| c.is_ascii_digit())
+        });
+    }
+    if let Some(rest) = name
+        .strip_prefix("seg-")
+        .and_then(|s| s.strip_suffix(".jsonl.zst.tmp"))
+    {
+        return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+    }
+    let Some(inner) = name.strip_prefix('.').and_then(|s| s.strip_suffix(".tmp")) else {
+        return false;
+    };
+    let Some((stem, nonce)) = inner.rsplit_once('.') else {
+        return false;
+    };
+    if nonce.len() != 16 || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    is_clio_atomic_target_stem(stem)
+}
+
+fn is_clio_atomic_target_stem(stem: &str) -> bool {
+    if matches!(
+        stem,
+        "policy.json"
+            | "pruned.json"
+            | "pruned_metrics.json"
+            | "job.json"
+            | "metrics_loss.json"
+            | "stream.halted"
+    ) {
+        return true;
+    }
+    if let Some(rest) = stem.strip_prefix("seg-").and_then(|s| {
+        s.strip_suffix(".jsonl.zst")
+            .or_else(|| s.strip_suffix(".idx.json"))
+    }) {
+        return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+    }
+    if let Some(rest) = stem.strip_prefix("active-").and_then(|s| {
+        s.strip_suffix(".jsonl.len")
+            .or_else(|| s.strip_suffix(".jsonl"))
+    }) {
+        return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+    }
+    if let Some(k_str) = stem.strip_suffix(".json") {
+        return k_str.len() == 20 && k_str.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
 }
