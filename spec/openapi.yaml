@@ -329,6 +329,9 @@ components:
           type: string
           minLength: 1
           maxLength: 128
+        service_redacted:
+          type: boolean
+          description: True when `service` is an opaque redacted selector (`redacted-<hex>`) rather than a literal service name.
         from:
           type: string
           format: date-time

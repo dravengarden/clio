@@ -172,23 +172,24 @@ impl RunningServer {
         );
 
         let mgr_flush = Arc::clone(&self.manager);
+        #[cfg(unix)]
+        let sock_cleanup = self.unix_socket.clone().zip(self.unix_identity);
         let flush_ok = matches!(
             tokio::time::timeout(
                 teardown_deadline.saturating_duration_since(tokio::time::Instant::now()),
                 tokio::task::spawn_blocking(move || {
                     mgr_flush.flush_all();
                     mgr_flush.close_writers();
+                    #[cfg(unix)]
+                    if let Some((sock, ident)) = sock_cleanup {
+                        remove_unix_socket_if_owned(&sock, ident);
+                    }
                 }),
             )
             .await,
             Ok(Ok(()))
         );
         let flush_timed_out = !close_ok || !flush_ok;
-
-        #[cfg(unix)]
-        if let (Some(sock), Some(ident)) = (&self.unix_socket, self.unix_identity) {
-            remove_unix_socket_if_owned(sock, ident);
-        }
 
         let remaining_requests = self.active_requests.load(Ordering::Acquire);
         let remaining_connections = self.active_connections.load(Ordering::Acquire);
@@ -629,11 +630,11 @@ fn remove_unix_socket_if_owned(sock: &Path, expected: UnixSocketIdentity) {
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW);
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     let Ok(lock_file) = lock_opts.open(&lock_path) else {
         return;
     };
-    if lock_file.lock().is_err() {
+    if lock_file.try_lock().is_err() {
         return;
     }
     if let Ok(meta) = std::fs::symlink_metadata(sock)
@@ -1277,6 +1278,7 @@ mod tests {
                 observed_time_unix_nano: None,
                 received_unix_nano: 1_700_000_000_000_000_000,
                 res: None,
+                clio_service_id: None,
                 severity_number: Some(17),
                 severity_text: Some("ERROR".into()),
                 body: Some(serde_json::json!("payment failed")),

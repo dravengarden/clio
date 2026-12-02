@@ -77,7 +77,8 @@ enum Msg {
     Line(Pending),
     SyncBatch(Vec<Pending>, u64, SyncSender<(usize, u64)>),
     Flush(SyncSender<()>),
-    ForceRotate(SyncSender<Option<(u64, i32)>>),
+    ForceRotate(SyncSender<Option<(u64, i32, Vec<u64>)>>),
+    SealedRawGens(SyncSender<Vec<u64>>),
     Shutdown,
 }
 
@@ -645,7 +646,7 @@ impl AsyncLogWriter {
             return false;
         }
         self.wake_writer();
-        let Ok(Some((n, zstd_level))) = rx.recv() else {
+        let Ok(Some((n, zstd_level, sealed_gens))) = rx.recv() else {
             return false;
         };
         let _guard = self
@@ -655,22 +656,34 @@ impl AsyncLogWriter {
         if crate::store::compress(&self.dir, n, zstd_level).unwrap_or(false) {
             return true;
         }
-        // If compression failed (e.g. ENOSPC or tight global cap), directly evict the
-        // oldest sealed raw file in this stream after advancing `pruned.json` (#13).
-        crate::store::evict_oldest_sealed_raw(&self.dir).is_ok_and(|freed| freed > 0)
+        // If compression failed (e.g. ENOSPC or tight global cap), directly evict only
+        // from the writer-pinned sealed generations (never a newer active generation, R7#2).
+        crate::store::evict_oldest_sealed_raw_in(&self.dir, &sealed_gens)
+            .is_ok_and(|freed| freed > 0)
     }
 
-    /// Directly evict the oldest sealed raw file in this open stream without creating
-    /// temporary compression workspace (#13).
+    /// Directly evict the oldest writer-pinned sealed raw file in this open stream without
+    /// creating temporary compression workspace or unlinking the live active file (#13, R7#2).
     pub fn evict_oldest_sealed_raw(&self) -> Result<u64, FsError> {
         if self.handle.stats.closed.load(Ordering::Acquire) {
+            return Ok(0);
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        if self.handle.tx.send(Msg::SealedRawGens(tx)).is_err() {
+            return Ok(0);
+        }
+        self.wake_writer();
+        let Ok(sealed_gens) = rx.recv() else {
+            return Ok(0);
+        };
+        if sealed_gens.is_empty() {
             return Ok(0);
         }
         let _guard = self
             .retain_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::store::evict_oldest_sealed_raw(&self.dir)
+        crate::store::evict_oldest_sealed_raw_in(&self.dir, &sealed_gens)
     }
 
     /// Append everything queued so far (blocks until the writer thread did it).
@@ -789,8 +802,14 @@ fn writer_loop(
                 Ok(Msg::ForceRotate(ack)) => {
                     flush(&mut core, &mut buf, &mut buf_bytes);
                     let zstd_level = core.policy().zstd_level;
-                    let rotated = core.rotate().ok().flatten().map(|n| (n, zstd_level));
+                    let rotated = core.rotate().ok().flatten().map(|n| {
+                        let sealed = core.sealed_raw_gens();
+                        (n, zstd_level, sealed)
+                    });
                     let _ = ack.send(rotated);
+                }
+                Ok(Msg::SealedRawGens(ack)) => {
+                    let _ = ack.send(core.sealed_raw_gens());
                 }
                 Err(TryRecvError::Empty) => break,
                 Ok(Msg::Shutdown) | Err(TryRecvError::Disconnected) => {
@@ -824,6 +843,9 @@ fn writer_loop(
                             Msg::ForceRotate(ack) => {
                                 flush(&mut core, &mut buf, &mut buf_bytes);
                                 let _ = ack.send(None);
+                            }
+                            Msg::SealedRawGens(ack) => {
+                                let _ = ack.send(Vec::new());
                             }
                             Msg::Shutdown => {}
                         }

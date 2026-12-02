@@ -257,6 +257,7 @@ impl OtlpSpan {
                 .then_some(self.end_time_unix_nano),
             received_unix_nano: self.received_unix_nano,
             res: None,
+            clio_service_id: None,
             severity_number: Some(sev),
             severity_text: Some(
                 if self.status_code == SpanStatusCode::Error {
@@ -478,20 +479,37 @@ pub struct DecodedMetrics {
     rejected_seen: std::collections::HashSet<(usize, u64)>,
 }
 
+/// Approximate heap cost of one deduplicated rejection entry across `rejected_seen`
+/// and `rejected_meta` (charged against the per-request decoded-memory budget, R7#9).
+const REJECTED_META_ENTRY_BYTES: usize = 64;
+
 impl DecodedMetrics {
-    pub(crate) fn record_reject(&mut self, service: &Arc<str>, ts_ns: u64) {
+    pub(crate) fn record_reject(
+        &mut self,
+        service: &Arc<str>,
+        ts_ns: u64,
+        decoded_bytes: &mut usize,
+        budget: usize,
+    ) {
         self.rejected += 1;
         // Deduplicate by shared `Arc<str>` pointer address + minute bucket in O(1) without
-        // re-hashing long service strings per rejected point (#8).
+        // re-hashing long service strings per rejected point (#8). Never grow `rejected_seen`
+        // past `MAX_ITEMS_PER_REQUEST` or the request decoded-memory budget (R7#9).
         let svc_id = Arc::as_ptr(service).cast::<u8>() as usize;
         let bucket_k = ts_ns.saturating_sub(1) / 60_000_000_000;
-        if self.rejected_seen.insert((svc_id, bucket_k)) {
-            if self.rejected_meta.len() < MAX_ITEMS_PER_REQUEST {
-                self.rejected_meta.push((Arc::clone(service), ts_ns));
-            } else {
-                self.rejected_meta_overflow = true;
-            }
+        let key = (svc_id, bucket_k);
+        if self.rejected_seen.contains(&key) {
+            return;
         }
+        if self.rejected_meta.len() >= MAX_ITEMS_PER_REQUEST
+            || decoded_bytes.saturating_add(REJECTED_META_ENTRY_BYTES) > budget
+        {
+            self.rejected_meta_overflow = true;
+            return;
+        }
+        *decoded_bytes = decoded_bytes.saturating_add(REJECTED_META_ENTRY_BYTES);
+        self.rejected_seen.insert(key);
+        self.rejected_meta.push((Arc::clone(service), ts_ns));
     }
 }
 
@@ -989,14 +1007,6 @@ pub fn decode_metrics_json_with_budget(
         };
         let resource = rm.get("resource").and_then(|r| decode_resource(r).ok());
         let resource_schema_url_str = json_str(rm, "schemaUrl", "schema_url");
-        let res_cost =
-            resource.as_ref().map_or(0, estimate_map_bytes) + resource_schema_url_str.len() + 32;
-        if decoded_bytes.saturating_add(res_cost) > budget {
-            out.rejected += 1;
-            continue;
-        }
-        decoded_bytes = decoded_bytes.saturating_add(res_cost);
-
         let def = Definition {
             resource: resource.clone(),
             resource_schema_url: resource_schema_url_str.clone(),
@@ -1004,17 +1014,43 @@ pub fn decode_metrics_json_with_budget(
             scope_schema_url: String::new(),
         };
         let service: Arc<str> = Arc::from(service_name_from_def(&def));
-        let shared_res_attrs = MetricStreamIdentity::resource_attrs_from_map(resource.as_ref());
-        let shared_res_schema: Arc<str> = Arc::from(resource_schema_url_str);
-        let res_fp_seed = hash_resource_fingerprint_seed(resource.as_ref(), &shared_res_schema);
+        let res_cost =
+            resource.as_ref().map_or(0, estimate_map_bytes) + resource_schema_url_str.len() + 32;
         let scope_metrics = match json_field(rm, "scopeMetrics", "scope_metrics") {
             None | Some(Value::Null) => continue,
             Some(Value::Array(arr)) => arr,
             Some(_) => return Err(DecodeError::Malformed),
         };
+        if decoded_bytes.saturating_add(res_cost) > budget {
+            let mut saw_any = false;
+            for sm in scope_metrics {
+                saw_any = true;
+                if let Value::Object(sm_obj) = sm {
+                    reject_json_scope_dps(
+                        &service,
+                        sm_obj,
+                        received_unix_nano,
+                        &mut decoded_bytes,
+                        budget,
+                        &mut out,
+                    );
+                } else {
+                    out.record_reject(&service, received_unix_nano, &mut decoded_bytes, budget);
+                }
+            }
+            if !saw_any {
+                out.record_reject(&service, received_unix_nano, &mut decoded_bytes, budget);
+            }
+            continue;
+        }
+        decoded_bytes = decoded_bytes.saturating_add(res_cost);
+
+        let shared_res_attrs = MetricStreamIdentity::resource_attrs_from_map(resource.as_ref());
+        let shared_res_schema: Arc<str> = Arc::from(resource_schema_url_str);
+        let res_fp_seed = hash_resource_fingerprint_seed(resource.as_ref(), &shared_res_schema);
         for sm in scope_metrics {
             let Value::Object(sm) = sm else {
-                out.record_reject(&service, received_unix_nano);
+                out.record_reject(&service, received_unix_nano, &mut decoded_bytes, budget);
                 continue;
             };
             let scope = sm.get("scope").and_then(|s| decode_scope(s).ok());
@@ -1022,7 +1058,14 @@ pub fn decode_metrics_json_with_budget(
             let scope_cost =
                 scope.as_ref().map_or(0, estimate_map_bytes) + scope_schema_url.len() + 64;
             if decoded_bytes.saturating_add(scope_cost) > budget {
-                out.record_reject(&service, received_unix_nano);
+                reject_json_scope_dps(
+                    &service,
+                    sm,
+                    received_unix_nano,
+                    &mut decoded_bytes,
+                    budget,
+                    &mut out,
+                );
                 continue;
             }
             decoded_bytes = decoded_bytes.saturating_add(scope_cost);
@@ -1045,18 +1088,32 @@ pub fn decode_metrics_json_with_budget(
             };
             for raw in metrics {
                 let Value::Object(m) = raw else {
-                    out.record_reject(&service, received_unix_nano);
+                    out.record_reject(&service, received_unix_nano, &mut decoded_bytes, budget);
                     continue;
                 };
                 let name_str = json_str(m, "name", "name");
                 if name_str.is_empty() {
-                    out.record_reject(&service, received_unix_nano);
+                    reject_json_metric_dps(
+                        &service,
+                        m,
+                        received_unix_nano,
+                        &mut decoded_bytes,
+                        budget,
+                        &mut out,
+                    );
                     continue;
                 }
                 let unit_str = json_str(m, "unit", "unit");
                 let meta_cost = 48 + name_str.len() + unit_str.len();
                 if decoded_bytes.saturating_add(meta_cost) > budget {
-                    out.record_reject(&service, received_unix_nano);
+                    reject_json_metric_dps(
+                        &service,
+                        m,
+                        received_unix_nano,
+                        &mut decoded_bytes,
+                        budget,
+                        &mut out,
+                    );
                     continue;
                 }
                 decoded_bytes = decoded_bytes.saturating_add(meta_cost);
@@ -1138,6 +1195,8 @@ pub fn decode_metrics_json_with_budget(
                             &service,
                             h,
                             received_unix_nano,
+                            &mut decoded_bytes,
+                            budget,
                             &mut out,
                         )?;
                         continue;
@@ -1151,6 +1210,8 @@ pub fn decode_metrics_json_with_budget(
                             &service,
                             summary,
                             received_unix_nano,
+                            &mut decoded_bytes,
+                            budget,
                             &mut out,
                         )?;
                     }
@@ -1163,28 +1224,112 @@ pub fn decode_metrics_json_with_budget(
     Ok(out)
 }
 
+fn json_dp_time_ns(dp: &Value, fallback_ns: u64) -> u64 {
+    dp.as_object()
+        .and_then(|o| json_field(o, "timeUnixNano", "time_unix_nano"))
+        .and_then(json_u64)
+        .filter(|&t| t > 0)
+        .unwrap_or(fallback_ns)
+}
+
+fn reject_json_container_dps(
+    service: &Arc<str>,
+    container: &Map<String, Value>,
+    fallback_ns: u64,
+    decoded_bytes: &mut usize,
+    budget: usize,
+    out: &mut DecodedMetrics,
+) -> bool {
+    match json_field(container, "dataPoints", "data_points") {
+        Some(Value::Array(arr)) if !arr.is_empty() => {
+            for dp in arr {
+                out.record_reject(
+                    service,
+                    json_dp_time_ns(dp, fallback_ns),
+                    decoded_bytes,
+                    budget,
+                );
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn reject_json_metric_dps(
+    service: &Arc<str>,
+    metric: &Map<String, Value>,
+    fallback_ns: u64,
+    decoded_bytes: &mut usize,
+    budget: usize,
+    out: &mut DecodedMetrics,
+) {
+    let mut saw_dp = false;
+    for container in [
+        metric.get("gauge"),
+        metric.get("sum"),
+        json_field(metric, "exponentialHistogram", "exponential_histogram"),
+        metric.get("histogram"),
+        metric.get("summary"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Value::Object(obj) = container
+            && reject_json_container_dps(service, obj, fallback_ns, decoded_bytes, budget, out)
+        {
+            saw_dp = true;
+        }
+    }
+    if !saw_dp {
+        out.record_reject(service, fallback_ns, decoded_bytes, budget);
+    }
+}
+
+fn reject_json_scope_dps(
+    service: &Arc<str>,
+    sm: &Map<String, Value>,
+    fallback_ns: u64,
+    decoded_bytes: &mut usize,
+    budget: usize,
+    out: &mut DecodedMetrics,
+) {
+    let mut saw_any = false;
+    if let Some(Value::Array(metrics)) = sm.get("metrics") {
+        for raw in metrics {
+            saw_any = true;
+            if let Value::Object(m) = raw {
+                reject_json_metric_dps(service, m, fallback_ns, decoded_bytes, budget, out);
+            } else {
+                out.record_reject(service, fallback_ns, decoded_bytes, budget);
+            }
+        }
+    }
+    if !saw_any {
+        out.record_reject(service, fallback_ns, decoded_bytes, budget);
+    }
+}
+
 fn reject_json_unsupported_data_points(
     service: &Arc<str>,
     container: &Map<String, Value>,
     received_unix_nano: u64,
+    decoded_bytes: &mut usize,
+    budget: usize,
     out: &mut DecodedMetrics,
 ) -> Result<(), DecodeError> {
     match json_field(container, "dataPoints", "data_points") {
         None | Some(Value::Null) => {
-            out.record_reject(service, received_unix_nano);
+            out.record_reject(service, received_unix_nano, decoded_bytes, budget);
             Ok(())
         }
         Some(Value::Array(arr)) => {
             if arr.is_empty() {
-                out.record_reject(service, received_unix_nano);
+                out.record_reject(service, received_unix_nano, decoded_bytes, budget);
             } else {
                 for dp in arr {
-                    let ts = dp
-                        .as_object()
-                        .and_then(|o| json_field(o, "timeUnixNano", "time_unix_nano"))
-                        .and_then(json_u64)
-                        .unwrap_or(received_unix_nano);
-                    out.record_reject(service, ts);
+                    let ts = json_dp_time_ns(dp, received_unix_nano);
+                    out.record_reject(service, ts, decoded_bytes, budget);
                 }
             }
             Ok(())
@@ -1218,17 +1363,18 @@ fn decode_json_number_points(
             .as_object()
             .and_then(|o| json_field(o, "timeUnixNano", "time_unix_nano"))
             .and_then(json_u64)
+            .filter(|&t| t > 0)
             .unwrap_or(received_unix_nano);
         if out.points.len() >= MAX_ITEMS_PER_REQUEST || *decoded_bytes >= budget {
-            out.record_reject(service, ts_ns);
+            out.record_reject(service, ts_ns, decoded_bytes, budget);
             continue;
         }
         let Value::Object(dp) = dp else {
-            out.record_reject(service, ts_ns);
+            out.record_reject(service, ts_ns, decoded_bytes, budget);
             continue;
         };
         if dp.get("flags").and_then(json_u64).unwrap_or(0) & 1 != 0 {
-            out.record_reject(service, ts_ns);
+            out.record_reject(service, ts_ns, decoded_bytes, budget);
             continue;
         }
         let num = if let Some(i) = json_field(dp, "asInt", "as_int").and_then(json_i64) {
@@ -1236,7 +1382,7 @@ fn decode_json_number_points(
         } else if let Some(f) = json_field(dp, "asDouble", "as_double").and_then(json_f64) {
             Number::double(f)
         } else {
-            out.record_reject(service, ts_ns);
+            out.record_reject(service, ts_ns, decoded_bytes, budget);
             continue;
         };
         let attrs_map = dp
@@ -1245,7 +1391,7 @@ fn decode_json_number_points(
             .unwrap_or_default();
         let cost = 96 + estimate_map_bytes(&attrs_map);
         if decoded_bytes.saturating_add(cost) > budget {
-            out.record_reject(service, ts_ns);
+            out.record_reject(service, ts_ns, decoded_bytes, budget);
             continue;
         }
         *decoded_bytes = decoded_bytes.saturating_add(cost);
@@ -1306,17 +1452,18 @@ fn decode_json_exp_hist_points(
             .as_object()
             .and_then(|o| json_field(o, "timeUnixNano", "time_unix_nano"))
             .and_then(json_u64)
+            .filter(|&t| t > 0)
             .unwrap_or(received_unix_nano);
         if out.points.len() >= MAX_ITEMS_PER_REQUEST || *decoded_bytes >= budget {
-            out.record_reject(service, ts_ns);
+            out.record_reject(service, ts_ns, decoded_bytes, budget);
             continue;
         }
         let Value::Object(dp) = dp else {
-            out.record_reject(service, ts_ns);
+            out.record_reject(service, ts_ns, decoded_bytes, budget);
             continue;
         };
         if dp.get("flags").and_then(json_u64).unwrap_or(0) & 1 != 0 {
-            out.record_reject(service, ts_ns);
+            out.record_reject(service, ts_ns, decoded_bytes, budget);
             continue;
         }
         let count = dp.get("count").and_then(json_u64).unwrap_or(0);
@@ -1324,7 +1471,7 @@ fn decode_json_exp_hist_points(
         let Ok(scale) = dp.get("scale").map_or(Ok(0_i32), |v| {
             json_i64(v).and_then(|n| i32::try_from(n).ok()).ok_or(())
         }) else {
-            out.record_reject(service, ts_ns);
+            out.record_reject(service, ts_ns, decoded_bytes, budget);
             continue;
         };
         let zero_count = json_field(dp, "zeroCount", "zero_count")
@@ -1334,11 +1481,11 @@ fn decode_json_exp_hist_points(
             .and_then(json_f64)
             .unwrap_or(0.0);
         let Ok(positive) = decode_json_buckets(dp.get("positive")) else {
-            out.record_reject(service, ts_ns);
+            out.record_reject(service, ts_ns, decoded_bytes, budget);
             continue;
         };
         let Ok(negative) = decode_json_buckets(dp.get("negative")) else {
-            out.record_reject(service, ts_ns);
+            out.record_reject(service, ts_ns, decoded_bytes, budget);
             continue;
         };
         let min = dp.get("min").and_then(json_f64);
@@ -1362,7 +1509,7 @@ fn decode_json_exp_hist_points(
             + estimate_map_bytes(&attrs_map)
             + (hist.positive.bucket_counts.len() + hist.negative.bucket_counts.len()) * 8;
         if decoded_bytes.saturating_add(cost) > budget {
-            out.record_reject(service, ts_ns);
+            out.record_reject(service, ts_ns, decoded_bytes, budget);
             continue;
         }
         *decoded_bytes = decoded_bytes.saturating_add(cost);

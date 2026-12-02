@@ -326,6 +326,7 @@ fn decode_record(v: &Value, received: u64, unknown: &mut u64) -> Option<LogRecor
         flags,
         event_name,
         res: None,
+        clio_service_id: None,
     })
 }
 

@@ -320,6 +320,7 @@ impl NdjsonFileSource {
             code,
             trace_id,
             msg,
+            clio_service_id: None,
             fields,
         })
     }

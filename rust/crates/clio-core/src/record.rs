@@ -40,6 +40,9 @@ pub struct LogRecord {
     /// Resource/scope definition id within the file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub res: Option<u32>,
+    /// Writer-owned opaque service selector for overflow `_other` streams (never producer-supplied).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clio_service_id: Option<String>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -254,6 +257,7 @@ impl LogRecord {
             code: code.or_else(|| self.event_name.clone()),
             trace_id: self.trace_id.clone(),
             msg,
+            clio_service_id: self.clio_service_id.clone(),
             fields,
         }
     }
@@ -337,6 +341,15 @@ impl Serialize for LegacyRowView<'_> {
 /// Most live definitions a reader keeps per file.
 pub const MAX_FILE_DEFS: usize = 4096;
 
+/// Typed classification of one non-EOF NDJSON line (R7#8).
+#[derive(Debug)]
+pub enum DecodedLine {
+    Empty,
+    Definition,
+    Row(Row),
+    Corrupt,
+}
+
 /// Per-file decoder: remembers definitions and turns every record line into
 /// the [`Row`] query shape.
 #[derive(Debug, Default)]
@@ -346,6 +359,28 @@ pub struct LineDecoder {
 }
 
 impl LineDecoder {
+    /// Decode one line with explicit distinction between empty, definition,
+    /// record/legacy row, and corrupt input (R7#8).
+    #[must_use]
+    pub fn decode_classified(&mut self, line: &str) -> DecodedLine {
+        if line.trim().is_empty() {
+            return DecodedLine::Empty;
+        }
+        match classify(line) {
+            Some(Line::Definition(id, def)) => {
+                if self.defs.len() < MAX_FILE_DEFS || self.defs.contains_key(&id) {
+                    self.defs.insert(id, def);
+                }
+                DecodedLine::Definition
+            }
+            Some(other) => match self.accept(other) {
+                Some(row) => DecodedLine::Row(row),
+                None => DecodedLine::Corrupt,
+            },
+            None => DecodedLine::Corrupt,
+        }
+    }
+
     #[must_use]
     pub fn decode(&mut self, line: &str) -> Option<Row> {
         self.accept(classify(line)?)
@@ -426,6 +461,7 @@ mod tests {
             code: Some("E".into()),
             trace_id: None,
             msg: "m".into(),
+            clio_service_id: None,
             fields,
         };
         let record = LogRecord::from_row(&legacy, 9);
@@ -454,6 +490,7 @@ mod classify_tests {
             code: Some("C".into()),
             trace_id: None,
             msg: "m".into(),
+            clio_service_id: None,
             fields: BTreeMap::from([("code".to_owned(), Value::from("field"))]),
         };
         let back = LogRecord::from_row(&rec, 1).to_row(None);
@@ -481,6 +518,7 @@ mod view_tests {
                 code: code.map(Into::into),
                 trace_id: trace.map(Into::into),
                 msg: "m".into(),
+                clio_service_id: None,
                 fields: fields.clone(),
             };
             let a: Value = serde_json::to_value(LogRecord::from_row(&rec, 9)).unwrap();

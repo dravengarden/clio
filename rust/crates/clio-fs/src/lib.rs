@@ -17,18 +17,20 @@ mod writer;
 pub use layout::{Listing, Source, list as list_dir};
 pub use metrics::{
     Coverage, EmitReport, HistogramSummary, INTERVAL_SCHEMA_V2, IntervalFile, IntervalState,
-    IntervalStatus, MetricJob, MetricsQuery, MetricsReport, OTLP_INGEST_JOB_HASH, SeriesSummary,
-    emit_metrics, ensure_otlp_job_record, ensure_otlp_job_record_locked, is_otlp_emitter_dir,
-    lock_metrics_emitter, normalize_legacy_otlp_point, read_metrics, validate_otlp_job_record,
+    IntervalStatus, JobRecord, METRICS_LOSS_FILE, MetricJob, MetricLossLedger, MetricsQuery,
+    MetricsReport, OTLP_INGEST_JOB_HASH, SeriesSummary, emit_metrics, ensure_otlp_job_record,
+    ensure_otlp_job_record_locked, is_otlp_emitter_dir, lock_metrics_emitter,
+    normalize_legacy_otlp_point, read_metric_loss_ledger, read_metrics, valid_interval,
+    validate_otlp_job_record, write_metric_loss_ledger,
 };
 pub use store::LogFsStore;
 pub use store::{
     evict_oldest_raw_locked, evict_oldest_segment_locked, oldest_evictable_raw_dir,
-    oldest_evictable_segment_dir,
+    oldest_evictable_segment_dir, reclaimable_stream_bytes,
 };
 pub use writer::{AsyncLogWriter, Logger, WriteOutcome, WriterOptions, WriterStats};
 
-use clio_core::{LineDecoder, QuerySpec, Row, Severity, SinkHealth};
+use clio_core::{DecodedLine, LineDecoder, QuerySpec, Row, Severity, SinkHealth};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, BufReader};
@@ -268,16 +270,29 @@ pub(crate) fn scan_lines(
             continue;
         };
         let mut decoder = LineDecoder::default();
+        let mut file_corrupt = false;
         for line in BufReader::new(zst).lines() {
             let Ok(line) = line else {
-                counts.unreadable += 1;
+                file_corrupt = true;
                 break;
             };
-            if let Some(rec) = decoder.decode(&line)
-                && visit(&rec, line.len()).is_break()
-            {
-                return Ok(counts);
+            match decoder.decode_classified(&line) {
+                DecodedLine::Empty | DecodedLine::Definition => {}
+                DecodedLine::Row(rec) => {
+                    if visit(&rec, line.len()).is_break() {
+                        if file_corrupt {
+                            counts.unreadable += 1;
+                        }
+                        return Ok(counts);
+                    }
+                }
+                DecodedLine::Corrupt => {
+                    file_corrupt = true;
+                }
             }
+        }
+        if file_corrupt {
+            counts.unreadable += 1;
         }
     }
     for path in &listing.actives {
@@ -302,15 +317,32 @@ pub(crate) fn scan_lines(
         };
         counts.scanned += 1;
         let mut decoder = LineDecoder::default();
-        for line in bytes.split(|&b| b == b'\n') {
-            let Ok(line) = std::str::from_utf8(line) else {
+        let mut file_corrupt = false;
+        for raw_line in bytes.split(|&b| b == b'\n') {
+            if raw_line.is_empty() {
+                continue;
+            }
+            let Ok(line) = std::str::from_utf8(raw_line) else {
+                file_corrupt = true;
                 continue;
             };
-            if let Some(rec) = decoder.decode(line)
-                && visit(&rec, line.len()).is_break()
-            {
-                return Ok(counts);
+            match decoder.decode_classified(line) {
+                DecodedLine::Empty | DecodedLine::Definition => {}
+                DecodedLine::Row(rec) => {
+                    if visit(&rec, line.len()).is_break() {
+                        if file_corrupt {
+                            counts.unreadable += 1;
+                        }
+                        return Ok(counts);
+                    }
+                }
+                DecodedLine::Corrupt => {
+                    file_corrupt = true;
+                }
             }
+        }
+        if file_corrupt {
+            counts.unreadable += 1;
         }
     }
     Ok(counts)
@@ -421,26 +453,50 @@ pub fn query_dir(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<(Vec<Row>, b
 }
 
 /// Estimate projected `Row` memory + JSON output size including expanded resource/scope fields (#9).
-fn estimate_projected_row_bytes(row: &Row, raw_line_len: usize) -> usize {
-    let field_bytes: usize = row
-        .fields
-        .iter()
-        .map(|(k, v)| k.len() + estimate_json_val_bytes(v) + 16)
-        .sum();
-    raw_line_len.max(64 + row.service.len() + row.msg.len() + field_bytes)
+struct CountingWriter(usize);
+
+impl io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
-fn estimate_json_val_bytes(v: &serde_json::Value) -> usize {
-    match v {
-        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => 16,
-        serde_json::Value::String(s) => 24 + s.len(),
-        serde_json::Value::Array(a) => 24 + a.iter().map(estimate_json_val_bytes).sum::<usize>(),
-        serde_json::Value::Object(m) => {
-            32 + m
-                .iter()
-                .map(|(k, val)| 24 + k.len() + estimate_json_val_bytes(val))
-                .sum::<usize>()
+/// Exact serialized JSON byte length of a projected `Row` including JSON escaping (R7#16).
+fn serialized_row_bytes(row: &Row) -> usize {
+    let mut w = CountingWriter(0);
+    let _ = serde_json::to_writer(&mut w, row);
+    w.0
+}
+
+fn compact_newest(
+    newest: &mut Vec<(Row, usize)>,
+    limit: usize,
+    max_bytes: usize,
+    truncated: &mut bool,
+) {
+    newest.sort_by_key(|(row, _)| row.ts_ms);
+    if newest.len() > limit {
+        newest.drain(..newest.len() - limit);
+        *truncated = true;
+    }
+    let mut sum = 0_usize;
+    let mut keep_from = newest.len();
+    while keep_from > 0 {
+        let sz = newest[keep_from - 1].1.saturating_add(2);
+        if sum.saturating_add(sz) > max_bytes {
+            *truncated = true;
+            break;
         }
+        sum = sum.saturating_add(sz);
+        keep_from -= 1;
+    }
+    if keep_from > 0 {
+        newest.drain(..keep_from);
     }
 }
 
@@ -463,8 +519,8 @@ pub fn query_dir_report(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<Query
             if !meta.matches_query(spec) {
                 continue;
             }
-            // Once `limit` matches are held, a segment whose newest record is
-            // not newer than the oldest held one cannot improve the result.
+            // Once `limit` matches are held (sorted ascending by `ts_ms`), a segment whose
+            // newest record is not newer than the oldest held one cannot improve the result.
             if newest.len() >= limit && meta.max_ts_ms <= newest[newest.len() - limit].0.ts_ms {
                 truncated = true;
                 continue;
@@ -475,72 +531,32 @@ pub fn query_dir_report(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<Query
         let compact_threshold = limit.saturating_mul(2).max(64);
         let mut held_projected_bytes: usize = newest.iter().map(|(_, b)| *b).sum();
         let byte_compact_cap = max_bytes.saturating_mul(2).max(64 * 1024);
-        let ok = stream_store_file_lines(&file, |line| {
-            let before_defs = decoder.def_count();
-            if let Some(r) = decoder.decode(line) {
+        let ok = stream_store_file_lines(&file, |line| match decoder.decode_classified(line) {
+            DecodedLine::Empty | DecodedLine::Definition => {}
+            DecodedLine::Row(r) => {
                 if spec.matches(&r) {
-                    let row_bytes = estimate_projected_row_bytes(&r, line.len());
+                    let row_bytes = serialized_row_bytes(&r);
                     held_projected_bytes = held_projected_bytes.saturating_add(row_bytes);
                     newest.push((r, row_bytes));
                     if newest.len() >= compact_threshold || held_projected_bytes > byte_compact_cap
                     {
-                        newest.sort_by_key(|(row, _)| row.ts_ms);
-                        if newest.len() > limit {
-                            newest.drain(..newest.len() - limit);
-                            truncated = true;
-                        }
-                        let mut sum = 0_usize;
-                        let mut keep_from = newest.len();
-                        while keep_from > 0 {
-                            let sz = newest[keep_from - 1].1 + 2;
-                            if sum + sz > max_bytes && keep_from < newest.len() {
-                                truncated = true;
-                                break;
-                            }
-                            sum += sz;
-                            keep_from -= 1;
-                        }
-                        if keep_from > 0 {
-                            newest.drain(..keep_from);
-                        }
+                        compact_newest(&mut newest, limit, max_bytes, &mut truncated);
                         held_projected_bytes = newest.iter().map(|(_, b)| *b).sum();
                     }
                 }
-            } else if decoder.def_count() == before_defs && !line.contains("\"clio_def\"") {
+            }
+            DecodedLine::Corrupt => {
                 file_corrupt = true;
             }
         });
-        if file_corrupt {
+        if file_corrupt || !ok {
             unreadable += 1;
         }
-        if !ok {
-            unreadable += 1;
-            continue;
-        }
-        newest.sort_by_key(|(r, _)| r.ts_ms);
-        if newest.len() > limit {
-            newest.drain(..newest.len() - limit);
-            truncated = true;
-        }
+        // Always restore the sorted and capped invariant on every scan exit — even after
+        // a failed segment read — before the next segment applies index pruning (R7#17).
+        compact_newest(&mut newest, limit, max_bytes, &mut truncated);
     }
-    // Keep the newest records within the record and byte limits.
-    let mut used = 0_usize;
-    let mut keep_from = newest.len();
-    while keep_from > 0 {
-        let est = newest[keep_from - 1].1 + 2;
-        if newest.len() - keep_from >= limit || (used + est > max_bytes && keep_from < newest.len())
-        {
-            truncated = true;
-            break;
-        }
-        used += est;
-        keep_from -= 1;
-    }
-    let records = newest
-        .split_off(keep_from)
-        .into_iter()
-        .map(|(r, _)| r)
-        .collect();
+    let records = newest.into_iter().map(|(r, _)| r).collect();
     let retention_gap =
         pruned_watermark(dir).is_some_and(|pruned| spec.from_ms.is_none_or(|from| from <= pruned));
     Ok(QueryReport {
@@ -633,22 +649,23 @@ fn stream_store_file_lines(file: &StoreFile, mut on_line: impl FnMut(&str)) -> b
         Ok(bounded) => {
             let mut reader = BufReader::new(bounded);
             let mut buf = Vec::new();
+            let mut all_valid = true;
             loop {
                 buf.clear();
                 match reader.read_until(b'\n', &mut buf) {
-                    Ok(0) => return true,
+                    Ok(0) => return all_valid,
                     Ok(_) => {
                         if buf.last() != Some(&b'\n') {
-                            return true;
+                            return all_valid;
                         }
                         buf.pop();
                         if buf.last() == Some(&b'\r') {
                             buf.pop();
                         }
-                        if let Ok(line) = std::str::from_utf8(&buf)
-                            && !line.is_empty()
-                        {
-                            on_line(line);
+                        match std::str::from_utf8(&buf) {
+                            Ok(line) if !line.is_empty() => on_line(line),
+                            Ok(_) => {}
+                            Err(_) => all_valid = false,
                         }
                     }
                     Err(_) => return false,

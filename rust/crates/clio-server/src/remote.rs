@@ -2410,6 +2410,7 @@ fn sanitize_otlp_log(
     }
     rec.attributes = filter_and_redact_map(&rec.attributes, allow_attributes, false);
     rec.body = rec.body.as_ref().map(|v| redact_json_value(v, None));
+    rec.severity_text = rec.severity_text.as_deref().map(redact_str);
     rec.event_name = rec.event_name.as_deref().map(redact_str);
     (def, rec)
 }
@@ -2419,6 +2420,8 @@ fn sanitize_otlp_metric(
     allow_attributes: &HashSet<String>,
 ) -> OtlpMetricPoint {
     pt.service = Arc::from(redact_str(&pt.service));
+    pt.name = Arc::from(redact_str(&pt.name));
+    pt.unit = Arc::from(redact_str(&pt.unit));
     pt.attributes = pt
         .attributes
         .into_iter()
@@ -2503,10 +2506,11 @@ fn build_webhook_event(
 
     let scrubbed_machine = redact_str(machine);
     let scrubbed_service = redact_str(service);
-    let evidence_service = if scrubbed_service == service {
-        scrubbed_service.clone()
-    } else {
+    let service_redacted = scrubbed_service != service;
+    let evidence_service = if service_redacted {
         format!("redacted-{}", fnv1a64_hex(service))
+    } else {
+        scrubbed_service.clone()
     };
     let evidence_locator = redact_str(&stream_dir.display().to_string());
 
@@ -2563,6 +2567,7 @@ fn build_webhook_event(
         evidence_ref: EvidenceRef {
             machine: scrubbed_machine,
             service: evidence_service,
+            service_redacted,
             from,
             to,
             trace_id: rec.trace_id.clone(),
@@ -2707,6 +2712,7 @@ pub fn send_test_webhook(
         evidence_ref: EvidenceRef {
             machine: cfg.machine.clone(),
             service: "clio".into(),
+            service_redacted: false,
             from,
             to,
             trace_id: None,
@@ -2812,6 +2818,7 @@ mod tests {
             observed_time_unix_nano: None,
             received_unix_nano: 1_796_000_000_000_000_000,
             res: None,
+            clio_service_id: None,
             severity_number: Some(21),
             severity_text: Some("FATAL".into()),
             body: Some(serde_json::json!("boom")),
@@ -2893,6 +2900,7 @@ mod tests {
             observed_time_unix_nano: None,
             received_unix_nano: 1_700_000_000_000_000_000,
             res: None,
+            clio_service_id: None,
             severity_number: None,
             severity_text: Some("ERROR".into()),
             body: Some(serde_json::json!({"msg": "db failed", "api_key": "supersecret"})),
@@ -3314,5 +3322,36 @@ mod tests {
         let (clean_def, _) = sanitize_otlp_log(def, rec, &HashSet::new());
         assert!(!clean_def.resource_schema_url.contains("topsecret"));
         assert!(!clean_def.scope_schema_url.contains("tok2"));
+    }
+
+    #[test]
+    fn outbound_otlp_sanitizers_redact_severity_text_and_metric_unit_in_protobuf() {
+        let def = Definition::service("svc");
+        let rec = LogRecord {
+            received_unix_nano: 1_796_000_000_000_000_000,
+            severity_text: Some("ERROR https://u:sev_secret@host/a".into()),
+            ..LogRecord::default()
+        };
+        let (c_def, c_rec) = sanitize_otlp_log(def, rec, &HashSet::new());
+        let log_pb = clio_otlp::encode_logs_protobuf(&[(Arc::new(c_def), c_rec)]);
+        let log_lossy = String::from_utf8_lossy(&log_pb);
+        assert!(!log_lossy.contains("sev_secret"), "{log_lossy}");
+
+        let pt = OtlpMetricPoint {
+            service: Arc::from("svc"),
+            stream_fingerprint: Arc::from(""),
+            stream_identity: Arc::default(),
+            name: Arc::from("lat https://u:name_secret@host/m"),
+            unit: Arc::from("ms Bearer eyJhbGciOiJIUzI1NiJ9.unit_secret"),
+            attributes: std::collections::BTreeMap::new(),
+            start_time_unix_nano: 0,
+            time_unix_nano: 1_796_000_000_000_000_000,
+            data: clio_otlp::OtlpMetricData::Gauge(clio_core::Number::int(1)),
+        };
+        let clean_pt = sanitize_otlp_metric(pt, &HashSet::new());
+        let met_pb = clio_otlp::encode_metrics_protobuf(&[clean_pt]);
+        let met_lossy = String::from_utf8_lossy(&met_pb);
+        assert!(!met_lossy.contains("name_secret"), "{met_lossy}");
+        assert!(!met_lossy.contains("unit_secret"), "{met_lossy}");
     }
 }

@@ -126,10 +126,10 @@ impl MetricJob {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct JobRecord {
-    emitter: String,
-    job_hash: String,
-    interval_ms: u64,
+pub struct JobRecord {
+    pub emitter: String,
+    pub job_hash: String,
+    pub interval_ms: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -776,36 +776,157 @@ pub fn normalize_legacy_otlp_point(schema: &str, emitter: &str, dp: &mut DataPoi
             .get("clio.monotonic")
             .and_then(serde_json::Value::as_bool)
             == Some(false);
-    if !has_legacy_stream_fp && !has_legacy_sum_monotonic {
-        return;
-    }
+    // In v1, the `otlp-_other` overflow emitter ALWAYS attached `clio.service` even for
+    // simple gauges whose resource contained only `service.name` (R7#15).
+    let has_legacy_overflow_service = emitter == "otlp-_other"
+        && dp
+            .attributes
+            .get("clio.service")
+            .is_some_and(serde_json::Value::is_string);
     if has_legacy_stream_fp && let Some(v) = dp.attributes.remove("clio.stream") {
         dp.stream_meta.insert("stream".into(), v);
     }
     if has_legacy_sum_monotonic && let Some(v) = dp.attributes.remove("clio.monotonic") {
         dp.stream_meta.insert("monotonic".into(), v);
     }
-    if emitter == "otlp-_other"
-        && dp
-            .attributes
-            .get("clio.service")
-            .is_some_and(serde_json::Value::is_string)
-        && let Some(v) = dp.attributes.remove("clio.service")
-    {
+    if has_legacy_overflow_service && let Some(v) = dp.attributes.remove("clio.service") {
         dp.stream_meta.insert("service".into(), v);
     }
-    if dp
-        .attributes
-        .get("clio.unit")
-        .is_some_and(serde_json::Value::is_string)
+    if (has_legacy_stream_fp || has_legacy_sum_monotonic || has_legacy_overflow_service)
+        && dp
+            .attributes
+            .get("clio.unit")
+            .is_some_and(serde_json::Value::is_string)
         && let Some(v) = dp.attributes.remove("clio.unit")
     {
         dp.stream_meta.insert("unit".into(), v);
     }
 }
 
+/// Persisted bounded loss ledger (`metrics/metrics_loss.json`) recording intervals affected
+/// by fan-out drops or decode rejection metadata overflow so already-complete intervals are
+/// never falsely reported as `Complete` (R7#12).
+pub const METRICS_LOSS_FILE: &str = "metrics_loss.json";
+const MAX_LOSS_BUCKETS: usize = 1024;
+const MAX_LOSS_RANGES: usize = 64;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MetricLossLedger {
+    /// Merged inclusive `[from_ms, to_ms]` ranges affected by unattributed/overflowed loss.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub global_ranges: Vec<(u64, u64)>,
+    /// Bounded exact per-emitter interval indices `k` affected by dropped updates.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub buckets: BTreeMap<String, Vec<u64>>,
+}
+
+impl MetricLossLedger {
+    pub fn record_range(&mut self, from_ms: u64, to_ms: u64) {
+        let (a, b) = if from_ms <= to_ms {
+            (from_ms, to_ms)
+        } else {
+            (to_ms, from_ms)
+        };
+        self.global_ranges.push((a, b));
+        self.compact_ranges();
+    }
+
+    pub fn record_bucket(&mut self, emitter: &str, k: u64, interval_ms: u64) {
+        let total: usize = self.buckets.values().map(Vec::len).sum();
+        if let Some(list) = self.buckets.get_mut(emitter) {
+            if list.binary_search(&k).is_ok() {
+                return;
+            }
+            if total < MAX_LOSS_BUCKETS {
+                let pos = list.binary_search(&k).unwrap_err();
+                list.insert(pos, k);
+                return;
+            }
+        } else if total < MAX_LOSS_BUCKETS {
+            self.buckets.insert(emitter.to_owned(), vec![k]);
+            return;
+        }
+        // Bounded cap reached: fold into a conservative merged range.
+        let start_ms = k.saturating_mul(interval_ms);
+        let end_ms = k.saturating_add(1).saturating_mul(interval_ms);
+        self.record_range(start_ms, end_ms);
+    }
+
+    fn compact_ranges(&mut self) {
+        if self.global_ranges.is_empty() {
+            return;
+        }
+        self.global_ranges.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(self.global_ranges.len());
+        for (s, e) in self.global_ranges.drain(..) {
+            if let Some(last) = merged.last_mut()
+                && s <= last.1.saturating_add(1)
+            {
+                last.1 = last.1.max(e);
+            } else {
+                merged.push((s, e));
+            }
+        }
+        while merged.len() > MAX_LOSS_RANGES {
+            // Merge the two adjacent ranges with the smallest gap to stay strictly bounded.
+            let mut best_i = 0;
+            let mut best_gap = u64::MAX;
+            for i in 0..merged.len() - 1 {
+                let gap = merged[i + 1].0.saturating_sub(merged[i].1);
+                if gap < best_gap {
+                    best_gap = gap;
+                    best_i = i;
+                }
+            }
+            merged[best_i].1 = merged[best_i].1.max(merged[best_i + 1].1);
+            merged.remove(best_i + 1);
+        }
+        self.global_ranges = merged;
+    }
+
+    #[must_use]
+    pub fn affects(&self, emitter: &str, k: u64, start_ms: u64, end_ms: u64) -> bool {
+        if self
+            .buckets
+            .get(emitter)
+            .is_some_and(|ks| ks.binary_search(&k).is_ok())
+        {
+            return true;
+        }
+        self.global_ranges
+            .iter()
+            .any(|&(r_from, r_to)| r_from < end_ms && start_ms <= r_to)
+    }
+}
+
+/// Read the optional persisted `metrics_loss.json` ledger from `metrics_root`.
+/// Returns `Ok(None)` if absent; returns `Err` if present and unreadable/corrupt (fail closed).
+pub fn read_metric_loss_ledger(metrics_root: &Path) -> Result<Option<MetricLossLedger>, FsError> {
+    let path = metrics_root.join(METRICS_LOSS_FILE);
+    match fs_security::read_regular_file(&path) {
+        Ok(bytes) => {
+            let ledger: MetricLossLedger = serde_json::from_slice(&bytes)?;
+            Ok(Some(ledger))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Atomically persist `metrics_loss.json` inside `metrics_root`.
+pub fn write_metric_loss_ledger(
+    metrics_root: &Path,
+    ledger: &MetricLossLedger,
+) -> Result<(), FsError> {
+    fs_security::ensure_private_dir(metrics_root)?;
+    let bytes = serde_json::to_vec(ledger)?;
+    fs_security::atomic_write_private(&metrics_root.join(METRICS_LOSS_FILE), &bytes)?;
+    Ok(())
+}
+
 /// An interval file that belongs where it was found and is internally valid.
-fn valid_interval(file: &IntervalFile, job: &JobRecord, k: u64) -> bool {
+#[must_use]
+pub fn valid_interval(file: &IntervalFile, job: &JobRecord, k: u64) -> bool {
     let start_ns = k.saturating_mul(job.interval_ms).saturating_mul(1_000_000);
     let end_ns = (k + 1)
         .saturating_mul(job.interval_ms)
@@ -865,6 +986,7 @@ pub fn read_metrics(dir: &Path, q: &MetricsQuery) -> Result<MetricsReport, FsErr
     } else if emitters.is_empty() {
         incomplete.push(whole("*", IntervalStatus::Missing, "no emitters"));
     }
+    let loss_ledger_state = read_metric_loss_ledger(&root);
     let mut acc: BTreeMap<SeriesKey, SeriesSlot> = BTreeMap::new();
     for emitter in emitters {
         let edir = root.join(&emitter);
@@ -911,9 +1033,21 @@ pub fn read_metrics(dir: &Path, q: &MetricsQuery) -> Result<MetricsReport, FsErr
                 ));
                 continue;
             }
-            match file.status {
-                IntervalStatus::Complete => complete += 1,
-                status => incomplete.push(state(status, file.stale_reason.clone())),
+            let start_ms = k * width;
+            let end_ms = (k + 1) * width;
+            let loss_affected_reason = match &loss_ledger_state {
+                Ok(Some(ledger)) if ledger.affects(&emitter, k, start_ms, end_ms) => {
+                    Some("metrics loss recorded for interval".to_owned())
+                }
+                Err(_) => Some("unreadable metrics_loss.json".to_owned()),
+                _ => None,
+            };
+            match (file.status, loss_affected_reason) {
+                (IntervalStatus::Complete, None) => complete += 1,
+                (IntervalStatus::Complete, Some(reason)) => {
+                    incomplete.push(state(IntervalStatus::Partial, Some(reason)));
+                }
+                (status, _) => incomplete.push(state(status, file.stale_reason.clone())),
             }
             let emitter_key = (!q.combine_emitters).then(|| emitter.clone());
             let allow_legacy_norm = job.job_hash == OTLP_INGEST_JOB_HASH

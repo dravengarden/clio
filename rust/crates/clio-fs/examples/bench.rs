@@ -61,6 +61,7 @@ fn record(i: u64) -> Row {
             "request {i} handled for tenant-{} in region eu-west",
             i % 13
         ),
+        clio_service_id: None,
         fields,
     }
 }

@@ -237,6 +237,7 @@ fn parse_victoria_record(v: &serde_json::Value, raw_line: &str) -> Row {
             .and_then(|x| x.as_str())
             .unwrap_or(raw_line)
             .to_owned(),
+        clio_service_id: None,
         fields: BTreeMap::new(),
     }
 }
@@ -346,6 +347,7 @@ impl LogSource for JournaldSource {
                 code: None,
                 trace_id,
                 msg,
+                clio_service_id: None,
                 fields,
             };
             if spec.matches(&rec) {
@@ -794,6 +796,7 @@ mod tests {
                 code: None,
                 trace_id: None,
                 msg: "found".into(),
+                clio_service_id: None,
                 fields: BTreeMap::new(),
             })
             .expect("write");
@@ -832,6 +835,7 @@ mod tests {
                 code: Some("E_DISK".into()),
                 trace_id: None,
                 msg: "disk full".into(),
+                clio_service_id: None,
                 fields: BTreeMap::new(),
             })
             .expect("write");

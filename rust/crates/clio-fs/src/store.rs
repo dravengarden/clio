@@ -10,7 +10,7 @@ use crate::layout::{
     self, LOCK_FILE, StoreName, active_name, idx_name, parse_store_name, seg_name,
 };
 use crate::{FsError, MaintainReport, POLICY_FILE, Policy, SegmentMeta, now_epoch_ms};
-use clio_core::{Definition, LineDecoder, LocalSink, LogRecord, Row, SinkHealth};
+use clio_core::{DecodedLine, Definition, LineDecoder, LocalSink, LogRecord, Row, SinkHealth};
 use std::collections::{BTreeMap, BTreeSet};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -75,11 +75,27 @@ pub(crate) struct Pending {
     pub(crate) _def_charge: Option<Arc<DefCharge>>,
 }
 
+const HALTED_FILE: &str = "stream.halted";
+
 struct Active {
     n: u64,
     file: File,
+    len_file: File,
+    len_slot: u8,
     bytes: u64,
     opened_ms: u64,
+}
+
+impl Active {
+    fn persist_committed_len(&mut self, new_len: u64) -> io::Result<()> {
+        let next_slot = 1 - self.len_slot;
+        let offset = u64::from(next_slot) * (layout::LEN_SLOT_BYTES as u64);
+        let slot = layout::encode_committed_len_slot(new_len);
+        std::io::Seek::seek(&mut self.len_file, std::io::SeekFrom::Start(offset))?;
+        self.len_file.write_all(&slot)?;
+        self.len_slot = next_slot;
+        Ok(())
+    }
 }
 
 pub(crate) fn create_private_dir(dir: &Path) -> io::Result<()> {
@@ -207,7 +223,11 @@ impl StreamCore {
                     max_n = max_n.max(n);
                 }
                 None => {
-                    if let Some(stem) = name.strip_suffix(".len")
+                    if name == HALTED_FILE {
+                        self.halted = true;
+                    } else if let Some(n) = layout::parse_quarantine_name(&name) {
+                        max_n = max_n.max(n);
+                    } else if let Some(stem) = name.strip_suffix(".len")
                         && let Some(StoreName::Active(n)) = parse_store_name(stem)
                     {
                         max_n = max_n.max(n);
@@ -249,17 +269,24 @@ impl StreamCore {
     }
 
     fn reopen(&self, n: u64) -> Option<Active> {
-        let path = self.dir.join(active_name(n));
-        // Any active file with a `.len` committed boundary is sealed and must not be reopened (#2).
-        if fs::symlink_metadata(layout::committed_len_path(&path)).is_ok() {
+        if self.halted {
             return None;
         }
+        let path = self.dir.join(active_name(n));
         let meta = fs::symlink_metadata(&path).ok()?;
         if meta.file_type().is_symlink() || !meta.is_file() {
             return None;
         }
         let len = meta.len();
         if len == 0 || len >= self.policy.segment_bytes {
+            return None;
+        }
+        // If a `.len` sidecar exists, refuse to reopen whenever physical length differs
+        // from the committed boundary (torn/sealed file) or the sidecar is corrupt (#2, R7#3).
+        let committed = layout::read_committed_len(&path, true).ok()?;
+        if let Some(c) = committed
+            && c != len
+        {
             return None;
         }
         let mut file = fs_security::open_private_file_read(&path).ok()?;
@@ -279,10 +306,21 @@ impl StreamCore {
         if now.saturating_sub(opened_ms) >= self.policy.rotate_seconds * 1000 {
             return None;
         }
+        // Ensure a pre-allocated 2-slot `.len` sidecar is durably initialized to `len`
+        // before opening `path` for append (R7#3).
+        let len_path = layout::committed_len_path(&path);
+        let pair = layout::encode_committed_len_pair(len);
+        let mut len_file = fs_security::open_private_file_rw(&len_path, true).ok()?;
+        len_file.set_len(0).ok()?;
+        len_file.write_all(&pair).ok()?;
+        len_file.sync_all().ok()?;
+        fs_security::sync_dir(&self.dir).ok()?;
         let file = fs_security::open_private_file_append(&path, false).ok()?;
         Some(Active {
             n,
             file,
+            len_file,
+            len_slot: 0,
             bytes: len,
             opened_ms,
         })
@@ -446,10 +484,40 @@ impl StreamCore {
         if self.active.is_none() {
             let n = self.next_n;
             self.next_n += 1;
-            let file = fs_security::open_private_file_append(&self.dir.join(active_name(n)), true)?;
+            let active_path = self.dir.join(active_name(n));
+            let len_path = layout::committed_len_path(&active_path);
+            // Create & durably sync the pre-allocated 2-slot `.len` boundary BEFORE creating
+            // `active-<n>.jsonl` so no reader or crash can ever observe an unbounded active file (R7#3).
+            let mut len_file = fs_security::open_private_file_rw(&len_path, true)?;
+            if let Err(err) = (|| -> io::Result<()> {
+                len_file.set_len(0)?;
+                len_file.write_all(&layout::encode_committed_len_pair(0))?;
+                len_file.sync_all()?;
+                fs_security::sync_dir(&self.dir)
+            })() {
+                drop(len_file);
+                let _ = fs::remove_file(&len_path);
+                return Err(err.into());
+            }
+            let file = match fs_security::open_private_file_append(&active_path, true) {
+                Ok(f) => f,
+                Err(err) => {
+                    drop(len_file);
+                    let _ = fs::remove_file(&len_path);
+                    return Err(err.into());
+                }
+            };
+            if let Err(err) = fs_security::sync_dir(&self.dir) {
+                drop(file);
+                drop(len_file);
+                let _ = remove_active_and_sidecar(&active_path);
+                return Err(err.into());
+            }
             self.active = Some(Active {
                 n,
                 file,
+                len_file,
+                len_slot: 0,
                 bytes: 0,
                 opened_ms: now_ms,
             });
@@ -458,11 +526,37 @@ impl StreamCore {
         Ok(())
     }
 
+    fn seal_or_quarantine_torn(&mut self, torn: Active, start_len: u64) {
+        self.file_defs.clear();
+        let torn_n = torn.n;
+        drop(torn.file);
+        drop(torn.len_file);
+        let torn_path = self.dir.join(active_name(torn_n));
+        // Because `.len` was pre-allocated and synced to `start_len` BEFORE the append,
+        // verify it still equals `start_len`. If so, `[0..start_len]` remains durably
+        // readable and any rejected tail beyond `start_len` is invisible to readers/compression (R7#3).
+        if layout::read_committed_len(&torn_path, true).ok() == Some(Some(start_len)) {
+            if start_len == 0 {
+                let _ = remove_active_and_sidecar(&torn_path);
+            } else {
+                self.finished.push(torn_n);
+            }
+            return;
+        }
+        // Fallback if `.len` was externally damaged: quarantine with checked rename + dir sync
+        // and persist a durable halt marker so recovery never reuses `torn_n` or ignores the fault.
+        let quarantine = self.dir.join(layout::quarantine_name(torn_n));
+        let _ = fs::rename(&torn_path, &quarantine);
+        let _ = fs_security::sync_dir(&self.dir);
+        let _ = fs_security::atomic_write_private(&self.dir.join(HALTED_FILE), b"1\n");
+        self.halted = true;
+    }
+
     /// Append complete NDJSON lines (each ending in `\n`) to the active file.
-    /// On short write, truncates back to the pre-append committed boundary and
-    /// restores `saved_file_defs` so retries re-emit any rolled-back definition lines (#6).
-    /// If truncation itself fails, detaches and quarantines/drops the torn file so
-    /// compression never publishes uncommitted bytes.
+    /// The committed boundary `.len` holds `start_len` before the write and advances only
+    /// after `write_all` succeeds. On short write, truncates back to `start_len` and
+    /// restores `saved_file_defs`; if truncation fails, seals the file at `start_len`
+    /// without hiding acknowledged records or exposing rejected ones (#6, R7#3).
     fn append_with_def_rollback(
         &mut self,
         lines: &[u8],
@@ -479,34 +573,20 @@ impl StreamCore {
             if active.file.set_len(start_len).is_ok() {
                 self.file_defs.clone_from(saved_file_defs);
             } else if let Some(torn) = self.active.take() {
-                // Truncation failed: preserve committed prefix [0..start_len] via a durable `.len`
-                // boundary sidecar; halt the stream if that boundary cannot be persisted (#1).
-                self.file_defs.clear();
-                drop(torn.file);
-                let torn_path = self.dir.join(active_name(torn.n));
-                let safe = if start_len == 0 && fs::remove_file(&torn_path).is_ok() {
-                    true
-                } else {
-                    let len_path = layout::committed_len_path(&torn_path);
-                    fs_security::atomic_write_private(&len_path, start_len.to_string().as_bytes())
-                        .is_ok()
-                };
-                if safe {
-                    if start_len > 0 {
-                        self.finished.push(torn.n);
-                    }
-                } else {
-                    // Neither truncation nor `.len` publication succeeded: move the torn file
-                    // out of the `active-*` namespace if possible so readers/recovery cannot
-                    // expose uncommitted lines, then permanently halt this writer (#1).
-                    let quarantine = self.dir.join(format!("torn-{:020}.quarantine", torn.n));
-                    let _ = fs::rename(&torn_path, &quarantine);
-                    self.halted = true;
-                }
+                self.seal_or_quarantine_torn(torn, start_len);
             }
             return Err(err.into());
         }
-        active.bytes += lines.len() as u64;
+        let new_len = start_len + lines.len() as u64;
+        if let Err(err) = active.persist_committed_len(new_len) {
+            if active.file.set_len(start_len).is_ok() {
+                self.file_defs.clone_from(saved_file_defs);
+            } else if let Some(torn) = self.active.take() {
+                self.seal_or_quarantine_torn(torn, start_len);
+            }
+            return Err(err.into());
+        }
+        active.bytes = new_len;
         Ok(())
     }
 
@@ -525,9 +605,44 @@ impl StreamCore {
         };
         self.file_defs.clear();
         active.file.sync_all()?;
+        active.len_file.sync_all()?;
         drop(active.file);
+        drop(active.len_file);
         self.finished.push(active.n);
         Ok(Some(active.n))
+    }
+
+    #[must_use]
+    pub(crate) fn active_gen(&self) -> Option<u64> {
+        self.active.as_ref().map(|a| a.n)
+    }
+
+    #[must_use]
+    pub(crate) fn next_gen(&self) -> u64 {
+        self.next_n
+    }
+
+    /// Snapshot the exact set of raw `active-<n>.jsonl` generations currently on disk
+    /// that are sealed (not the live active file and `< next_n`) so eviction can never
+    /// unlink a live or newly-opened writer file (R7#2).
+    #[must_use]
+    pub(crate) fn sealed_raw_gens(&self) -> Vec<u64> {
+        let Ok(listing) = layout::list(&self.dir) else {
+            return Vec::new();
+        };
+        let active_n = self.active_gen();
+        let next_n = self.next_gen();
+        let mut gens: Vec<u64> = listing
+            .actives
+            .iter()
+            .filter_map(|p| p.file_name()?.to_str().and_then(parse_store_name))
+            .filter_map(|sn| match sn {
+                StoreName::Active(n) if Some(n) != active_n && n < next_n => Some(n),
+                _ => None,
+            })
+            .collect();
+        gens.sort_unstable();
+        gens
     }
 
     #[must_use]
@@ -553,9 +668,9 @@ fn read_private_complete_lines(path: &Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Unlink raw active file FIRST, sync directory, and only then retire its `.len`
-/// boundary sidecar so concurrent readers or crashes can never observe the raw file
-/// without its committed-length bound (#3).
+/// Unlink raw active file FIRST, sync directory (propagating any error!), and only then
+/// retire its `.len` boundary sidecar so concurrent readers or crashes can never observe
+/// the raw file without its committed-length bound (#3, R7#4).
 fn remove_active_and_sidecar(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
         Ok(()) => {}
@@ -563,9 +678,13 @@ fn remove_active_and_sidecar(path: &Path) -> io::Result<()> {
         Err(err) => return Err(err),
     }
     if let Some(parent) = path.parent() {
-        sync_dir(parent);
+        fs_security::sync_dir(parent)?;
     }
-    let _ = fs::remove_file(layout::committed_len_path(path));
+    match fs::remove_file(layout::committed_len_path(path)) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
     Ok(())
 }
 
@@ -577,11 +696,18 @@ pub(crate) fn compress(dir: &Path, n: u64, zstd_level: i32) -> Result<bool, FsEr
         Err(err) => return Err(err.into()),
     };
     if bytes.is_empty() {
-        let _ = remove_active_and_sidecar(&active);
-        sync_dir(dir);
+        remove_active_and_sidecar(&active)?;
+        sync_dir_checked(dir)?;
         return Ok(false);
     }
-    let mut meta = summarize(&bytes);
+    // Use the strict typed line classifier so corrupt raw files are never published as
+    // evictable segments with misleading timestamp bounds derived only from surviving rows (R7#8).
+    let mut meta = summarize_checked(&bytes).map_err(|()| {
+        FsError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "refusing to compress raw file containing corrupt lines",
+        ))
+    })?;
     let seg = dir.join(seg_name(n));
     let (tmp, out) = fs_security::create_private_temp_file(dir, &seg_name(n))?;
     let written = (|| -> io::Result<()> {
@@ -619,45 +745,10 @@ pub(crate) fn compress(dir: &Path, n: u64, zstd_level: i32) -> Result<bool, FsEr
     Ok(true)
 }
 
-fn summarize(bytes: &[u8]) -> SegmentMeta {
-    let mut meta = SegmentMeta {
-        version: 2,
-        file: String::new(),
-        min_ts_ms: u64::MAX,
-        max_ts_ms: 0,
-        record_count: 0,
-        raw_bytes: bytes.len() as u64,
-        compressed_bytes: 0,
-        level_counts: BTreeMap::new(),
-        services: Vec::new(),
-    };
-    let mut services = BTreeSet::new();
-    let mut decoder = LineDecoder::default();
-    for line in bytes.split(|&b| b == b'\n') {
-        let Ok(line) = std::str::from_utf8(line) else {
-            continue;
-        };
-        if let Some(rec) = decoder.decode(line) {
-            meta.min_ts_ms = meta.min_ts_ms.min(rec.ts_ms);
-            meta.max_ts_ms = meta.max_ts_ms.max(rec.ts_ms);
-            meta.record_count += 1;
-            *meta
-                .level_counts
-                .entry(rec.level.as_str().to_owned())
-                .or_insert(0) += 1;
-            services.insert(rec.service);
-        }
-    }
-    if meta.record_count == 0 {
-        meta.min_ts_ms = 0;
-    }
-    meta.services = services.into_iter().collect();
-    meta
-}
-
-/// Summarize complete lines of a raw file, returning `Err(())` if any non-empty complete
-/// line is invalid UTF-8 or malformed JSON/record so retention never deletes corrupt files
-/// under an incomplete watermark (#23).
+/// Summarize complete lines of a raw file using the unified typed `DecodedLine` classifier,
+/// returning `Err(())` if any non-empty complete line is invalid UTF-8 or malformed JSON/record
+/// (including malformed `clio_def` lines) so neither compression nor eviction can proceed under
+/// incomplete bounds (#23, R7#8).
 fn summarize_checked(bytes: &[u8]) -> Result<SegmentMeta, ()> {
     let mut meta = SegmentMeta {
         version: 2,
@@ -677,21 +768,19 @@ fn summarize_checked(bytes: &[u8]) -> Result<SegmentMeta, ()> {
             continue;
         }
         let line = std::str::from_utf8(raw_line).map_err(|_| ())?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let before_defs = decoder.def_count();
-        if let Some(rec) = decoder.decode(line) {
-            meta.min_ts_ms = meta.min_ts_ms.min(rec.ts_ms);
-            meta.max_ts_ms = meta.max_ts_ms.max(rec.ts_ms);
-            meta.record_count += 1;
-            *meta
-                .level_counts
-                .entry(rec.level.as_str().to_owned())
-                .or_insert(0) += 1;
-            services.insert(rec.service);
-        } else if decoder.def_count() == before_defs && !line.contains("\"clio_def\"") {
-            return Err(());
+        match decoder.decode_classified(line) {
+            DecodedLine::Empty | DecodedLine::Definition => {}
+            DecodedLine::Row(rec) => {
+                meta.min_ts_ms = meta.min_ts_ms.min(rec.ts_ms);
+                meta.max_ts_ms = meta.max_ts_ms.max(rec.ts_ms);
+                meta.record_count += 1;
+                *meta
+                    .level_counts
+                    .entry(rec.level.as_str().to_owned())
+                    .or_insert(0) += 1;
+                services.insert(rec.service);
+            }
+            DecodedLine::Corrupt => return Err(()),
         }
     }
     if meta.record_count == 0 {
@@ -934,17 +1023,36 @@ pub(crate) fn evict_raw_if_oldest(
     Ok(len)
 }
 
-/// Acquire `owner.lock` non-blockingly on an unopened stream directory and evict `expected_name`
-/// (a raw `active-*.jsonl` file) after durably advancing `pruned.json` (#12, #13).
-pub(crate) fn evict_oldest_sealed_raw(dir: &Path) -> Result<u64, FsError> {
-    let Some((eff_max, len, name)) = oldest_evictable_raw_dir(dir, true)? else {
-        return Ok(0);
-    };
-    record_pruned(dir, eff_max)?;
-    sync_dir_checked(dir)?;
-    remove_active_and_sidecar(&dir.join(&name))?;
-    sync_dir_checked(dir)?;
-    Ok(len)
+/// Evict the oldest raw `active-<n>.jsonl` file strictly within the writer-pinned
+/// `allowed_sealed_gens` set (sorted ascending) after durably advancing `pruned.json` (R7#2).
+pub(crate) fn evict_oldest_sealed_raw_in(
+    dir: &Path,
+    allowed_sealed_gens: &[u64],
+) -> Result<u64, FsError> {
+    for &n in allowed_sealed_gens {
+        let name = active_name(n);
+        let path = dir.join(&name);
+        let Ok(bytes) = read_private_complete_lines(&path) else {
+            continue;
+        };
+        let Ok(checked_meta) = summarize_checked(&bytes) else {
+            continue;
+        };
+        let len = path.metadata().map_or(0, |m| m.len());
+        let mtime_ms = path
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or_else(crate::now_epoch_ms, |d| d.as_millis() as u64);
+        let eff_max = checked_meta.max_ts_ms.max(mtime_ms);
+        record_pruned(dir, eff_max)?;
+        sync_dir_checked(dir)?;
+        remove_active_and_sidecar(&path)?;
+        sync_dir_checked(dir)?;
+        return Ok(len);
+    }
+    Ok(0)
 }
 
 pub fn evict_oldest_raw_locked(dir: &Path, expected_name: &str) -> Result<u64, FsError> {
@@ -958,6 +1066,54 @@ pub fn evict_oldest_raw_locked(dir: &Path, expected_name: &str) -> Result<u64, F
     let res = evict_raw_if_oldest(dir, expected_name, true);
     drop(lock);
     res
+}
+
+/// Sum bytes in `dir` that are genuinely evictable (finalized segments + their index
+/// sidecars, plus valid non-corrupt `active-*.jsonl` files). Excludes policy files,
+/// locks, watermarks, quarantined files, corrupt raw files, and busy streams when
+/// `check_lock` is true (R7#5).
+#[must_use]
+pub fn reclaimable_stream_bytes(dir: &Path, check_lock: bool) -> u64 {
+    if check_lock {
+        if fs_security::validate_dir_read_only(dir).is_err() {
+            return 0;
+        }
+        let Ok(lock) = fs_security::open_private_file_rw(&dir.join(LOCK_FILE), true) else {
+            return 0;
+        };
+        if lock.try_lock().is_err() {
+            return 0;
+        }
+    }
+    let Ok(listing) = layout::list(dir) else {
+        return 0;
+    };
+    let mut bytes = 0_u64;
+    for (seg_path, _) in &listing.segments {
+        bytes = bytes.saturating_add(seg_path.metadata().map_or(0, |m| m.len()));
+        if let Some(name) = seg_path.file_name().and_then(|n| n.to_str())
+            && let Some(StoreName::Segment(n)) = parse_store_name(name)
+        {
+            let idx_path = dir.join(idx_name(n));
+            bytes = bytes.saturating_add(idx_path.metadata().map_or(0, |m| m.len()));
+        }
+    }
+    for raw_path in &listing.actives {
+        let is_store_raw = raw_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(parse_store_name)
+            .is_some_and(|sn| matches!(sn, StoreName::Active(_)));
+        if !is_store_raw {
+            continue;
+        }
+        if let Ok(raw_bytes) = read_private_complete_lines(raw_path)
+            && summarize_checked(&raw_bytes).is_ok()
+        {
+            bytes = bytes.saturating_add(raw_path.metadata().map_or(0, |m| m.len()));
+        }
+    }
+    bytes
 }
 
 pub fn evict_oldest_segment_locked(dir: &Path, expected_name: &str) -> Result<u64, FsError> {
@@ -1213,7 +1369,7 @@ pub(crate) fn count_lines<R: Read>(r: R) -> usize {
 
 #[cfg(test)]
 pub(crate) fn tests_summarize(raw: &[u8], seg: &Path) -> SegmentMeta {
-    let mut meta = summarize(raw);
+    let mut meta = summarize_checked(raw).expect("valid test raw");
     meta.file = seg
         .file_name()
         .and_then(|n| n.to_str())

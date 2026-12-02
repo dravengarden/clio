@@ -14,7 +14,7 @@ pub use attr::{Attr, AttrMap, AttrValue, LogEvent, MAX_ATTR_DEPTH, Resource};
 pub use filter::{Filter, FilterError};
 pub use metrics::{Buckets, DataPoint, ExpHistogram, Number, PointValue};
 pub use record::{
-    Definition, LegacyRowView, Line, LineDecoder, LogRecord, MAX_FILE_DEFS, classify,
+    DecodedLine, Definition, LegacyRowView, Line, LineDecoder, LogRecord, MAX_FILE_DEFS, classify,
     severity_from_number, severity_number,
 };
 pub use webhook::{
@@ -81,6 +81,9 @@ pub struct Row {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trace_id: Option<String>,
     pub msg: String,
+    /// Writer-owned opaque service selector for overflow `_other` streams (isolated from `fields`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clio_service_id: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub fields: BTreeMap<String, Value>,
 }
@@ -161,8 +164,40 @@ fn is_scheme_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')
 }
 
+fn is_authority_byte(b: u8, stop_on_single_quote: bool) -> bool {
+    if stop_on_single_quote && b == b'\'' {
+        return false;
+    }
+    // RFC 3986 authority = [ userinfo "@" ] host [ ":" port ]
+    // userinfo/host allow unreserved, pct-encoded, sub-delims (`!$&'()*+,;=`), `:`, `@`, `[`, `]`.
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'-' | b'.'
+                | b'_'
+                | b'~'
+                | b'%'
+                | b':'
+                | b'@'
+                | b'['
+                | b']'
+                | b'!'
+                | b'$'
+                | b'&'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b';'
+                | b'='
+        )
+}
+
 /// Strip `userinfo@` from any RFC 3986 URL (`scheme://user:pass@host`) even when embedded
-/// after delimiters such as quotes or `endpoint=...` (#6).
+/// after delimiters such as quotes or `endpoint=...`, preserving RFC 3986 sub-delims
+/// inside userinfo before locating `@` (#6, R7#1).
 #[must_use]
 pub fn strip_url_userinfo(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -182,14 +217,11 @@ pub fn strip_url_userinfo(input: &str) -> String {
         }
         let rest_start = sep + 3;
         let rest = &input[rest_start..];
+        let stop_on_single_quote = scheme_start > 0 && bytes[scheme_start - 1] == b'\'';
         let authority_end = rest
-            .find(|c: char| {
-                c.is_ascii_whitespace()
-                    || matches!(
-                        c,
-                        '/' | '?' | '#' | '"' | '\'' | ')' | ']' | '}' | ',' | ';'
-                    )
-            })
+            .as_bytes()
+            .iter()
+            .position(|&b| !is_authority_byte(b, stop_on_single_quote))
             .unwrap_or(rest.len());
         let authority = &rest[..authority_end];
         if let Some(at_pos) = authority.rfind('@') {
@@ -214,7 +246,7 @@ const FULL_LINE_CREDENTIAL_HEADERS: &[&str] = &[
     "x-auth-token",
 ];
 
-fn scrub_credential_headers_line(line: &str) -> String {
+fn scrub_credential_headers_line(line: &str) -> (String, bool) {
     let lower = line.to_ascii_lowercase();
     let bytes = lower.as_bytes();
     let mut earliest: Option<usize> = None;
@@ -227,12 +259,12 @@ fn scrub_credential_headers_line(line: &str) -> String {
                     || matches!(bytes[idx - 1], b'_' | b'-' | b'.'));
             let after = idx + hdr.len();
             let mut colon = after;
-            while colon < bytes.len() && bytes[colon] == b' ' {
+            while colon < bytes.len() && matches!(bytes[colon], b' ' | b'\t') {
                 colon += 1;
             }
             if left_ok && colon < bytes.len() && matches!(bytes[colon], b':' | b'=') {
                 let mut v_start = colon + 1;
-                while v_start < bytes.len() && bytes[v_start] == b' ' {
+                while v_start < bytes.len() && matches!(bytes[v_start], b' ' | b'\t') {
                     v_start += 1;
                 }
                 earliest = Some(earliest.map_or(v_start, |cur| cur.min(v_start)));
@@ -245,20 +277,21 @@ fn scrub_credential_headers_line(line: &str) -> String {
         let mut out = String::with_capacity(v_start + 10);
         out.push_str(&line[..v_start]);
         out.push_str("[REDACTED]");
-        out
+        (out, true)
     } else {
-        line.to_owned()
+        (line.to_owned(), false)
     }
 }
 
 /// Fast, allocation-light, regex-free secret redactor suitable for hot paths and WASM.
 #[must_use]
 pub fn redact_str(input: &str) -> String {
-    // First scrub line-scoped credential headers (`Authorization:`, `Cookie:`, `X-Api-Key:`, etc.) (#7).
+    // First scrub line-scoped credential headers (`Authorization:`, `Cookie:`, `X-Api-Key:`, etc.)
+    // including folded/indented RFC 7230 continuation lines (#7, R7#18).
     let header_scrubbed = if input.contains(':') || input.contains('=') {
         let mut out = String::with_capacity(input.len());
-        for (idx, seg) in input.split_inclusive('\n').enumerate() {
-            let _ = idx;
+        let mut in_credential_header = false;
+        for seg in input.split_inclusive('\n') {
             let (body, nl) = if let Some(b) = seg.strip_suffix("\r\n") {
                 (b, "\r\n")
             } else if let Some(b) = seg.strip_suffix('\n') {
@@ -266,7 +299,26 @@ pub fn redact_str(input: &str) -> String {
             } else {
                 (seg, "")
             };
-            out.push_str(&scrub_credential_headers_line(body));
+            if in_credential_header
+                && body
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|&b| matches!(b, b' ' | b'\t'))
+                && !body.trim().is_empty()
+            {
+                let indent_len = body
+                    .as_bytes()
+                    .iter()
+                    .take_while(|&&b| matches!(b, b' ' | b'\t'))
+                    .count();
+                out.push_str(&body[..indent_len]);
+                out.push_str("[REDACTED]");
+                out.push_str(nl);
+                continue;
+            }
+            let (scrubbed, matched) = scrub_credential_headers_line(body);
+            in_credential_header = matched;
+            out.push_str(&scrubbed);
             out.push_str(nl);
         }
         out
@@ -787,5 +839,33 @@ mod tests {
         assert!(is_sensitive_key("X-Api-Key"));
         assert!(is_sensitive_key("Proxy-Authorization"));
         assert!(is_sensitive_key("set-cookie"));
+    }
+
+    #[test]
+    fn redact_str_handles_rfc3986_subdelim_userinfo_and_header_continuations() {
+        // Standalone & embedded URLs with legal RFC 3986 userinfo sub-delims (`;`, `,`, `)`).
+        let standalone = strip_url_userinfo("https://user:p;a,s)s@db.example/v1");
+        assert_eq!(standalone, "https://[REDACTED]@db.example/v1");
+        let embedded = redact_str("see (https://user:p)ass,1;2@api.example/v2) ok");
+        assert!(!embedded.contains("ass"), "{embedded}");
+        assert!(
+            embedded.contains("https://[REDACTED]@api.example/v2"),
+            "{embedded}"
+        );
+        // Single-quoted URL followed by unrelated email does not cross the closing quote.
+        let single_quoted = strip_url_userinfo("'https://example.com','bob@corp.com'");
+        assert_eq!(single_quoted, "'https://example.com','bob@corp.com'");
+
+        // Multiline RFC 7230 credential header continuations (space and tab folding).
+        let multiline = redact_str(
+            "Authorization: part1
+  part2_secret
+	part3_secret
+User-Agent: clio-test",
+        );
+        assert!(!multiline.contains("part1"), "{multiline}");
+        assert!(!multiline.contains("part2_secret"), "{multiline}");
+        assert!(!multiline.contains("part3_secret"), "{multiline}");
+        assert!(multiline.contains("User-Agent: clio-test"), "{multiline}");
     }
 }

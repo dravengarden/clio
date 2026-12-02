@@ -32,6 +32,18 @@ pub(crate) fn idx_name(n: u64) -> String {
     format!("seg-{n:020}.idx.json")
 }
 
+#[must_use]
+pub(crate) fn quarantine_name(n: u64) -> String {
+    format!("torn-{n:020}.quarantine")
+}
+
+#[must_use]
+pub(crate) fn parse_quarantine_name(name: &str) -> Option<u64> {
+    name.strip_prefix("torn-")?
+        .strip_suffix(".quarantine")
+        .and_then(parse_number)
+}
+
 /// A recognized store file name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StoreName {
@@ -157,7 +169,10 @@ pub fn list(dir: &Path) -> Result<Listing, FsError> {
             }
             None if name == LEGACY_ACTIVE => legacy_active = Some(dir.join(&name)),
             None => {
-                if let Some(payload) = legacy_payload_for_meta(&name) {
+                if let Some(n) = parse_quarantine_name(&name) {
+                    listing.max_n = Some(listing.max_n.map_or(n, |m| m.max(n)));
+                    listing.unreadable += 1;
+                } else if let Some(payload) = legacy_payload_for_meta(&name) {
                     legacy_metas.push((name, payload));
                 }
             }
@@ -221,9 +236,48 @@ pub(crate) fn committed_len_path(active_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+pub(crate) const LEN_SLOT_BYTES: usize = 38;
+pub(crate) const LEN_FILE_BYTES: usize = LEN_SLOT_BYTES * 2;
+
+fn committed_len_hash(len: u64) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ 0x636c_696f_6c65_6e31;
+    for b in len.to_le_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+pub(crate) fn encode_committed_len_slot(len: u64) -> [u8; LEN_SLOT_BYTES] {
+    let s = format!("{len:020}:{:016x}\n", committed_len_hash(len));
+    let mut out = [0u8; LEN_SLOT_BYTES];
+    out.copy_from_slice(s.as_bytes());
+    out
+}
+
+pub(crate) fn encode_committed_len_pair(len: u64) -> [u8; LEN_FILE_BYTES] {
+    let slot = encode_committed_len_slot(len);
+    let mut out = [0u8; LEN_FILE_BYTES];
+    out[..LEN_SLOT_BYTES].copy_from_slice(&slot);
+    out[LEN_SLOT_BYTES..].copy_from_slice(&slot);
+    out
+}
+
+fn parse_committed_len_slot(slot: &[u8]) -> Option<u64> {
+    if slot.len() != LEN_SLOT_BYTES || slot[20] != b':' || slot[37] != b'\n' {
+        return None;
+    }
+    let len_str = std::str::from_utf8(&slot[..20]).ok()?;
+    let hash_str = std::str::from_utf8(&slot[21..37]).ok()?;
+    let len = len_str.parse::<u64>().ok()?;
+    let hash = u64::from_str_radix(hash_str, 16).ok()?;
+    (hash == committed_len_hash(len)).then_some(len)
+}
+
 /// Read the optional committed-length boundary sidecar for `active_path`.
-/// Returns `Ok(None)` when no sidecar exists; returns `Err` if the sidecar exists
-/// but cannot be safely read or parsed (so uncommitted tail bytes are never exposed, #1).
+/// Supports both the pre-allocated 2-slot checksummed format (76 bytes) and legacy
+/// plain ASCII decimal `.len` files. Returns `Ok(None)` when no sidecar exists;
+/// returns `Err` if the sidecar exists but cannot be safely read or verified (#1, R7#3).
 pub(crate) fn read_committed_len(
     active_path: &Path,
     private_only: bool,
@@ -236,16 +290,34 @@ pub(crate) fn read_committed_len(
     };
     match raw {
         Ok(b) => {
-            let s = std::str::from_utf8(&b).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "invalid utf8 in .len sidecar")
-            })?;
-            let n = s.trim().parse::<u64>().map_err(|_| {
-                io::Error::new(
+            if b.len() == LEN_FILE_BYTES {
+                let s0 = parse_committed_len_slot(&b[..LEN_SLOT_BYTES]);
+                let s1 = parse_committed_len_slot(&b[LEN_SLOT_BYTES..]);
+                match (s0, s1) {
+                    (Some(a), Some(c)) => Ok(Some(a.max(c))),
+                    (Some(a), None) | (None, Some(a)) => Ok(Some(a)),
+                    (None, None) => Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "corrupt .len sidecar checksums",
+                    )),
+                }
+            } else if b.len() <= 24 {
+                let s = std::str::from_utf8(&b).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid utf8 in .len sidecar")
+                })?;
+                let n = s.trim().parse::<u64>().map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid integer in .len sidecar",
+                    )
+                })?;
+                Ok(Some(n))
+            } else {
+                Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "invalid integer in .len sidecar",
-                )
-            })?;
-            Ok(Some(n))
+                    "unexpected .len sidecar length",
+                ))
+            }
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err),
@@ -253,10 +325,15 @@ pub(crate) fn read_committed_len(
 }
 
 /// Open an active file via checked regular-file open and wrap it in a reader bounded
-/// by any persisted `.len` committed boundary (#1, #16).
+/// by any persisted `.len` committed boundary (#1, #16, R7#3).
 pub(crate) fn open_active_bounded(path: &Path) -> io::Result<io::Take<fs::File>> {
+    // `.len` is created before `active` and unlinked strictly after `active` + `sync_dir`.
     let limit = read_committed_len(path, false)?;
     let file = fs_security::open_regular_file_read(path)?;
+    let limit = match limit {
+        Some(n) => Some(n),
+        None => read_committed_len(path, false)?,
+    };
     let max_bytes = limit.unwrap_or(u64::MAX);
     Ok(file.take(max_bytes))
 }

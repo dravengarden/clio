@@ -332,6 +332,7 @@ mod tests {
             observed_time_unix_nano: None,
             received_unix_nano: 1_796_000_000_200_000_000,
             res: None,
+            clio_service_id: None,
             severity_number: Some(17),
             severity_text: Some("ERROR".into()),
             body: Some(serde_json::json!("db query timed out")),
@@ -351,6 +352,7 @@ mod tests {
                 observed_time_unix_nano: None,
                 received_unix_nano: 1_796_000_001_000_000_000 + i * 1_000_000,
                 res: None,
+                clio_service_id: None,
                 severity_number: Some(9),
                 severity_text: Some("INFO".into()),
                 body: Some(serde_json::json!("unrelated noise")),
@@ -451,6 +453,7 @@ mod tests {
                 observed_time_unix_nano: None,
                 received_unix_nano: 1_796_000_001_000_000_000,
                 res: None,
+                clio_service_id: None,
                 severity_number: Some(9),
                 severity_text: Some("INFO".into()),
                 body: Some(serde_json::json!("canonical-span")),
@@ -479,6 +482,7 @@ mod tests {
                 msg: "legacy-span".into(),
                 code: None,
                 trace_id: Some(trace_id.into()),
+                clio_service_id: None,
                 fields: legacy_fields,
             };
             store.write_legacy_row(&legacy_row).expect("write legacy");

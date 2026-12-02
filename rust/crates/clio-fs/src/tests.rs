@@ -60,6 +60,7 @@ fn rec(i: u64, t0: u64) -> Row {
         }),
         trace_id: None,
         msg: format!("processed request #{i} with payload padding for compression"),
+        clio_service_id: None,
         fields,
     }
 }
@@ -302,7 +303,13 @@ fn short_lived_owners_reuse_the_newest_raw_file() {
     let raw: Vec<_> = fs::read_dir(dir)
         .expect("dir")
         .filter_map(Result::ok)
-        .filter(|e| e.file_name().to_string_lossy().starts_with("active-"))
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            matches!(
+                crate::layout::parse_store_name(&n),
+                Some(crate::layout::StoreName::Active(_))
+            )
+        })
         .collect();
     assert_eq!(raw.len(), 1);
     assert_eq!(all_ids(dir).len(), 5);
@@ -1198,4 +1205,90 @@ fn normalize_legacy_otlp_point_requires_legacy_provenance() {
     assert!(gauge.attributes.contains_key("clio.monotonic"));
     assert!(gauge.attributes.contains_key("clio.unit"));
     assert!(gauge.attributes.contains_key("clio.service"));
+}
+
+#[test]
+fn sealed_raw_eviction_never_unlinks_live_active_file() {
+    let tmp = TempDir::new("sealed_pin");
+    let writer = AsyncLogWriter::open(&tmp.0, None, &WriterOptions::default()).expect("open");
+    let log = writer.logger(clio_core::Resource::service("api"));
+    assert!(log.log(Severity::Info, "live-record", &[]));
+    writer.flush();
+    // Only the live active file exists -> must return 0 and keep it intact!
+    assert_eq!(writer.evict_oldest_sealed_raw().expect("evict"), 0);
+    let (rows, _) = query_dir(&tmp.0, &QuerySpec::default()).expect("query");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].msg, "live-record");
+}
+
+#[test]
+fn corrupt_clio_def_raw_line_blocks_compression_and_reports_unreadable() {
+    let tmp = TempDir::new("corrupt_def");
+    fs::create_dir_all(&tmp.0).unwrap();
+    let raw_path = tmp.0.join("active-00000000000000000001.jsonl");
+    let good = serde_json::to_string(&rec(1, T0)).unwrap();
+    // Malformed line containing `"clio_def"` must NOT be exempted as a valid definition (R7#8).
+    let content = format!("{good}\n{{\"clio_def\":\"res\",\"id\":\"bad\"}}\n");
+    fs::write(&raw_path, content).expect("write");
+    assert!(crate::store::compress(&tmp.0, 1, 1).is_err());
+    assert!(
+        oldest_evictable_raw_dir(&tmp.0, true)
+            .expect("scan")
+            .is_none()
+    );
+    let rep = query_dir_report(&tmp.0, &QuerySpec::default()).expect("query");
+    assert!(rep.unreadable >= 1, "expected unreadable >= 1, got {rep:?}");
+}
+
+#[test]
+fn query_dir_report_enforces_max_bytes_on_first_row_and_legacy_overflow_migrates_service() {
+    let tmp = TempDir::new("cap_first");
+    let mut store = LogFsStore::open(&tmp.0, None).expect("open");
+    let mut big = rec(1, T0);
+    big.msg = "x".repeat(400);
+    store.write_legacy_row(&big).expect("write");
+    store.flush().expect("flush");
+    let rep = query_dir_report(
+        &tmp.0,
+        &QuerySpec {
+            max_bytes: 50,
+            ..QuerySpec::default()
+        },
+    )
+    .expect("query");
+    assert!(
+        rep.records.is_empty(),
+        "oversized first row must be omitted"
+    );
+    assert!(
+        rep.truncated,
+        "omitted oversized row must set truncated=true"
+    );
+
+    // Legacy v1 `otlp-_other` gauge with only `service.name` + `clio.service` migrates `clio.service` (R7#15).
+    let mut overflow_gauge = clio_core::DataPoint {
+        name: "mem.bytes".into(),
+        attributes: {
+            let mut m = serde_json::Map::new();
+            m.insert("clio.service".into(), json!("overflow-svc"));
+            m
+        },
+        stream_meta: serde_json::Map::new(),
+        start_time_unix_nano: 0,
+        time_unix_nano: 1_000_000_000,
+        value: clio_core::PointValue::Gauge(clio_core::Number::int(42)),
+    };
+    normalize_legacy_otlp_point(
+        "clio-metric-interval-v1",
+        "otlp-_other",
+        &mut overflow_gauge,
+    );
+    assert_eq!(
+        overflow_gauge
+            .stream_meta
+            .get("service")
+            .and_then(|v| v.as_str()),
+        Some("overflow-svc")
+    );
+    assert!(!overflow_gauge.attributes.contains_key("clio.service"));
 }

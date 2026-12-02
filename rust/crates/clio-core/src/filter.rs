@@ -78,6 +78,7 @@ enum Path {
     Id,
     TraceId,
     Ts,
+    ServiceId,
     Field(String),
 }
 
@@ -343,6 +344,7 @@ impl Parser {
             "id" => return Ok(Path::Id),
             "trace_id" => return Ok(Path::TraceId),
             "ts" | "time" => return Ok(Path::Ts),
+            "clio_service_id" => return Ok(Path::ServiceId),
             "fields" | "attributes" => "",
             // Resource attributes and the scope are projected into the record
             // as `resource.<key>` and `scope.name`/`scope.version`.
@@ -432,6 +434,7 @@ fn get<'a>(rec: &'a Row, path: &Path) -> Option<Val<'a>> {
         Path::Id => Val::Str(rec.id.as_deref()?.into()),
         Path::TraceId => Val::Str(rec.trace_id.as_deref()?.into()),
         Path::Ts => Val::Num(rec.ts_ms as f64),
+        Path::ServiceId => Val::Str(rec.clio_service_id.as_deref()?.into()),
         Path::Field(k) => match rec.fields.get(k)? {
             Value::String(s) => Val::Str(s.as_str().into()),
             Value::Number(n) => Val::Num(n.as_f64()?),
@@ -532,6 +535,7 @@ mod tests {
             code: Some("E_TIMEOUT".into()),
             trace_id: None,
             msg: "upstream timeout".into(),
+            clio_service_id: None,
             fields,
         }
     }

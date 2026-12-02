@@ -49,6 +49,10 @@ pub struct EvidenceHint {
 pub struct EvidenceRef {
     pub machine: String,
     pub service: String,
+    /// Explicit provenance indicating `service` is an opaque redacted selector (`redacted-<hex>`)
+    /// rather than a literal service name (R7#22).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub service_redacted: bool,
     pub from: String,
     pub to: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -234,27 +238,21 @@ impl EvidenceRef {
                 "--dir".into(),
                 hint.locator.clone(),
             ];
-            // Only treat the service as redacted when paired with an opaque `_enc-redacted-<hex>`
-            // stream directory or `_other` shared stream so literal services named `redacted-*`
-            // retain their `--service` filter (#25).
-            let redacted_hex = self
-                .service
-                .strip_prefix("redacted-")
-                .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+            // Use explicit `service_redacted` provenance so literal services named `redacted-*`
+            // always query `--service`, while redacted services in `_other` match the writer-owned
+            // `clio_service_id` metadata field isolated from producer attributes (#25, R7#22).
             let dir_name = std::path::Path::new(&hint.locator)
                 .file_name()
                 .and_then(|s| s.to_str());
-            if let Some(hex) = redacted_hex
-                && dir_name == Some(format!("_enc-redacted-{hex}").as_str())
-            {
+            let expected_enc_dir = self
+                .service_redacted
+                .then(|| format!("_enc-{}", self.service));
+            if expected_enc_dir.as_deref() == dir_name {
                 // Dedicated per-service opaque directory: `--dir` already isolates the service.
-            } else if redacted_hex.is_some() && dir_name == Some("_other") {
-                // Shared overflow directory: filter by the safe redacted service selector.
+            } else if self.service_redacted && dir_name == Some("_other") {
+                // Shared overflow directory: filter by writer-owned `clio_service_id`.
                 argv.push("--filter".into());
-                argv.push(format!(
-                    "fields[\"clio.service_id\"] == \"{}\"",
-                    self.service
-                ));
+                argv.push(format!("clio_service_id == \"{}\"", self.service));
             } else {
                 argv.push("--service".into());
                 argv.push(self.service.clone());
@@ -447,6 +445,7 @@ mod tests {
         let ev = EvidenceRef {
             machine: "node-1".into(),
             service: "api;rm -rf /".into(),
+            service_redacted: false,
             from: "2026-11-30T08:48:20Z".into(),
             to: "2026-11-30T08:54:20Z".into(),
             trace_id: None,
@@ -494,6 +493,7 @@ mod tests {
         let ev = EvidenceRef {
             machine: "box-1".into(),
             service: "redacted-a1b2c3d4e5f60718".into(),
+            service_redacted: true,
             from: "2026-11-28T00:00:00Z".into(),
             to: "2026-11-28T00:05:00Z".into(),
             trace_id: None,
@@ -510,8 +510,53 @@ mod tests {
         let filter_expr = &argv[idx + 1];
         assert_eq!(
             filter_expr,
-            r#"fields["clio.service_id"] == "redacted-a1b2c3d4e5f60718""#
+            r#"clio_service_id == "redacted-a1b2c3d4e5f60718""#
         );
         crate::Filter::parse(filter_expr).expect("evidence filter must parse cleanly");
+    }
+
+    #[test]
+    fn literal_redacted_service_in_other_uses_service_flag_and_isolates_writer_selector() {
+        let literal_ev = EvidenceRef {
+            machine: "box-1".into(),
+            service: "redacted-a1b2c3d4e5f60718".into(),
+            service_redacted: false,
+            from: "2026-11-28T00:00:00Z".into(),
+            to: "2026-11-28T00:05:00Z".into(),
+            trace_id: None,
+            hints: vec![EvidenceHint {
+                kind: EvidenceHintKind::LogFs,
+                locator: "/var/lib/clio/logs/_other".into(),
+            }],
+        };
+        let argv = literal_ev.to_query_argv();
+        assert!(argv.iter().any(|a| a == "--service"), "{argv:?}");
+        assert!(!argv.iter().any(|a| a == "--filter"), "{argv:?}");
+
+        // Writer-owned `clio_service_id` filter must NOT match producer-supplied `fields["clio.service_id"]`.
+        let filter =
+            crate::Filter::parse(r#"clio_service_id == "redacted-a1b2c3d4e5f60718""#).unwrap();
+        let mut spoofed_fields = BTreeMap::new();
+        spoofed_fields.insert(
+            "clio.service_id".into(),
+            serde_json::Value::String("redacted-a1b2c3d4e5f60718".into()),
+        );
+        let spoofed_row = crate::Row {
+            ts_ms: 1,
+            id: None,
+            level: crate::Severity::Error,
+            service: "other".into(),
+            code: None,
+            trace_id: None,
+            msg: "spoof".into(),
+            clio_service_id: None,
+            fields: spoofed_fields,
+        };
+        assert!(!filter.matches(&spoofed_row));
+        let owned_row = crate::Row {
+            clio_service_id: Some("redacted-a1b2c3d4e5f60718".into()),
+            ..spoofed_row
+        };
+        assert!(filter.matches(&owned_row));
     }
 }

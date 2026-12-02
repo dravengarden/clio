@@ -139,6 +139,7 @@ fn round_trips_logs_and_metrics_protobuf_preserving_types() {
         observed_time_unix_nano: None,
         received_unix_nano: 1_796_000_000_000_000_000,
         res: None,
+        clio_service_id: None,
         severity_number: Some(17),
         severity_text: Some("ERROR".into()),
         body: Some(serde_json::json!("upstream timeout")),
@@ -344,4 +345,64 @@ fn json_exp_histogram_rejects_malformed_bucket_without_shifting_indices() {
     assert_eq!(decoded.points.len(), 0);
     assert_eq!(decoded.rejected, 1);
     assert_eq!(decoded.rejected_meta.len(), 1);
+}
+
+#[test]
+fn unnamed_json_metric_attributes_each_point_timestamp_and_bounds_rejected_meta() {
+    let ts_a: u64 = 1_796_000_060_000_000_000;
+    let ts_b: u64 = 1_796_000_180_000_000_000;
+    let recv: u64 = 1_796_000_600_000_000_000;
+    let payload = format!(
+        r#"{{
+        "resourceMetrics": [{{
+            "resource": {{"attributes": [{{"key": "service.name", "value": {{"stringValue": "hist-svc"}}}}]}},
+            "scopeMetrics": [{{
+                "metrics": [{{
+                    "name": "",
+                    "gauge": {{
+                        "dataPoints": [
+                            {{"timeUnixNano": "{ts_a}", "asInt": "1"}},
+                            {{"timeUnixNano": "{ts_b}", "asInt": "2"}}
+                        ]
+                    }}
+                }}]
+            }}]
+        }}]
+    }}"#
+    );
+    let decoded = decode_metrics_json(&payload, recv).expect("decode");
+    assert_eq!(decoded.points.len(), 0);
+    assert_eq!(decoded.rejected, 2);
+    let ts_list: Vec<u64> = decoded.rejected_meta.iter().map(|(_, t)| *t).collect();
+    assert!(ts_list.contains(&ts_a), "{ts_list:?}");
+    assert!(ts_list.contains(&ts_b), "{ts_list:?}");
+    assert!(!ts_list.contains(&recv), "{ts_list:?}");
+
+    // Compact protobuf with 40 distinct-minute unnamed-metric points under a tight decoded
+    // budget caps `rejected_meta` / `rejected_seen` and latches `rejected_meta_overflow` (R7#9).
+    let pts: Vec<OtlpMetricPoint> = (0..40_u64)
+        .map(|i| OtlpMetricPoint {
+            service: Arc::from("svc"),
+            stream_fingerprint: Arc::from(""),
+            stream_identity: Arc::default(),
+            name: Arc::from(""),
+            unit: Arc::from(""),
+            attributes: std::collections::BTreeMap::new(),
+            start_time_unix_nano: 0,
+            time_unix_nano: 1_796_000_060_000_000_000 + i * 60_000_000_000,
+            data: OtlpMetricData::Gauge(clio_core::Number::int(1)),
+        })
+        .collect();
+    let pb = encode_metrics_protobuf(&pts);
+    let tight = decode_metrics_protobuf_with_budget(&pb, recv, pb.len().max(512) + 256)
+        .expect("decode pb tight");
+    assert_eq!(tight.rejected, 40);
+    assert!(
+        tight.rejected_meta.len() < 40,
+        "expected budget cap on rejected_meta"
+    );
+    assert!(
+        tight.rejected_meta_overflow,
+        "expected rejected_meta_overflow latched"
+    );
 }
