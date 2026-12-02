@@ -53,6 +53,14 @@ impl LogFsSource {
     /// Records, output truncation, and whether input was incomplete (unreadable
     /// files or a window reaching into data already removed by retention).
     pub fn query_ex(&self, spec: &QuerySpec) -> Result<(Vec<Row>, bool, bool), SourceError> {
+        self.query_ex_with_discard(spec)
+            .map(|(recs, trunc, inc, _)| (recs, trunc, inc))
+    }
+
+    fn query_ex_with_discard(
+        &self,
+        spec: &QuerySpec,
+    ) -> Result<(Vec<Row>, bool, bool, Option<u64>), SourceError> {
         if !self.dir.exists() {
             return Err(SourceError::Unavailable(format!(
                 "directory not found: {}",
@@ -61,7 +69,12 @@ impl LogFsSource {
         }
         let report = clio_fs::query_dir_report(&self.dir, spec)?;
         let incomplete = report.incomplete();
-        Ok((report.records, report.truncated, incomplete))
+        Ok((
+            report.records,
+            report.truncated,
+            incomplete,
+            report.discarded_max_ts,
+        ))
     }
 }
 
@@ -495,6 +508,16 @@ impl AnySource {
             other @ Self::Command(_) => other.query(spec).map(|(r, t)| (r, t, false)),
         }
     }
+
+    fn query_chain_ex(
+        &self,
+        spec: &QuerySpec,
+    ) -> Result<(Vec<Row>, bool, bool, Option<u64>), SourceError> {
+        match self {
+            Self::LogFs(s) => s.query_ex_with_discard(spec),
+            _ => self.query_ex(spec).map(|(r, t, inc)| (r, t, inc, None)),
+        }
+    }
 }
 
 impl LogSource for AnySource {
@@ -630,12 +653,12 @@ impl SourceChain {
     pub fn query(&self, spec: &QuerySpec, mode: ChainMode) -> QueryResult {
         let mut attempts = Vec::new();
         let mut reasons = Vec::new();
-        // (records, truncated, coverage) of each successful source, in order.
-        let mut answers: Vec<(Vec<Row>, bool, Coverage)> = Vec::new();
+        // (records, truncated, coverage, discarded_max_ts) of each successful source, in order.
+        let mut answers: Vec<(Vec<Row>, bool, Coverage, Option<u64>)> = Vec::new();
         let mut failed = false;
         for src in &self.sources {
-            match src.query_ex(spec) {
-                Ok((recs, trunc, incomplete)) => {
+            match src.query_chain_ex(spec) {
+                Ok((recs, trunc, incomplete, disc_ts)) => {
                     let coverage = if incomplete {
                         reasons.push(format!("source `{}` is missing input", src.name()));
                         Coverage::Partial
@@ -660,7 +683,7 @@ impl SourceChain {
                     });
                     // Fallback stops at the first source that has records.
                     let done = mode == ChainMode::Fallback && !recs.is_empty();
-                    answers.push((recs, trunc, coverage));
+                    answers.push((recs, trunc, coverage, disc_ts));
                     if done {
                         break;
                     }
@@ -701,7 +724,7 @@ impl SourceChain {
                 // primary data may be missing; propagate Partial into the fallback result (#24, #27).
                 let earlier_truncated = answers[..pick].iter().any(|a| a.1);
                 let earlier_partial = answers[..pick].iter().any(|a| a.2 == Coverage::Partial);
-                let (recs, pick_trunc, mut pick_cov) = answers.swap_remove(pick);
+                let (recs, pick_trunc, mut pick_cov, _) = answers.swap_remove(pick);
                 if earlier_truncated || earlier_partial {
                     pick_cov = pick_cov.max(Coverage::Partial);
                 }
@@ -726,9 +749,22 @@ impl SourceChain {
             }
             let mut records = Vec::new();
             let mut truncated = false;
-            for (recs, trunc, _) in answers {
+            let mut max_discarded_ts: Option<u64> = None;
+            for (recs, trunc, _, disc_ts) in answers {
                 records.extend(recs);
                 truncated |= trunc;
+                if let Some(d) = disc_ts {
+                    max_discarded_ts = Some(max_discarded_ts.map_or(d, |cur| cur.max(d)));
+                }
+            }
+            // Enforce merged newest-suffix monotonicity across fan-out sources so an older row
+            // from one source never fills behind a newer oversized/capped row discarded by another (R9#21).
+            if let Some(cut) = max_discarded_ts {
+                let before = records.len();
+                records.retain(|r| r.ts_ms > cut);
+                if records.len() < before {
+                    truncated = true;
+                }
             }
             (records, truncated, coverage)
         };
@@ -950,6 +986,61 @@ mod tests {
             "oversized first row must be omitted"
         );
         assert!(tiny.truncated);
+
+        // R9#21: FanOut must propagate discarded_max_ts across sibling sources so an older row
+        // from source B cannot survive after source A dropped a newer oversized row.
+        let d_a = dir.join("fan_a");
+        let d_b = dir.join("fan_b");
+        let wa = clio_fs::AsyncLogWriter::open(
+            &d_a,
+            Some(Policy::default()),
+            &clio_fs::WriterOptions::default(),
+        )
+        .expect("open fan_a");
+        let wb = clio_fs::AsyncLogWriter::open(
+            &d_b,
+            Some(Policy::default()),
+            &clio_fs::WriterOptions::default(),
+        )
+        .expect("open fan_b");
+        let def_fan = std::sync::Arc::new(clio_core::Definition::service("fan-svc"));
+        let _ = wa.write_batch_sync(&[(
+            std::sync::Arc::clone(&def_fan),
+            clio_core::LogRecord {
+                received_unix_nano: 2_000_000_000,
+                body: Some(serde_json::Value::String("x".repeat(400))),
+                ..clio_core::LogRecord::default()
+            },
+        )]);
+        let _ = wb.write_batch_sync(&[(
+            std::sync::Arc::clone(&def_fan),
+            clio_core::LogRecord {
+                received_unix_nano: 1_000_000_000,
+                body: Some(serde_json::Value::String("ok".into())),
+                ..clio_core::LogRecord::default()
+            },
+        )]);
+        drop(wa);
+        drop(wb);
+        let mut fan = SourceChain::new();
+        fan.push(AnySource::LogFs(LogFsSource::new("a", &d_a)));
+        fan.push(AnySource::LogFs(LogFsSource::new("b", &d_b)));
+        let fan_res = fan.query(
+            &QuerySpec {
+                service: Some("fan-svc".into()),
+                limit: 10,
+                max_bytes: 180,
+                ..QuerySpec::default()
+            },
+            ChainMode::FanOut,
+        );
+        assert!(
+            fan_res.records.is_empty(),
+            "older source-B row must not survive when newer source-A row was dropped by max_bytes: {:?}",
+            fan_res.records
+        );
+        assert!(fan_res.truncated);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

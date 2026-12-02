@@ -252,7 +252,8 @@ impl LogRecord {
             level,
             service: def
                 .and_then(Definition::service_name)
-                .unwrap_or("-")
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("unknown")
                 .to_owned(),
             code: code.or_else(|| self.event_name.clone()),
             trace_id: self.trace_id.clone(),

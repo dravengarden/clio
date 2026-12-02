@@ -109,6 +109,9 @@ impl Policy {
     }
 }
 
+/// Segment index version written by the strict unresolved-definition validator (R9#19).
+pub(crate) const CURRENT_INDEX_VERSION: u8 = 3;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SegmentMeta {
     pub version: u8,
@@ -446,6 +449,8 @@ pub struct QueryReport {
     pub unreadable: usize,
     /// The window reaches back into time already removed by retention.
     pub retention_gap: bool,
+    /// Highest timestamp (ms) among matching rows discarded due to `limit` or `max_bytes` (R9#21).
+    pub discarded_max_ts: Option<u64>,
 }
 
 impl QueryReport {
@@ -488,25 +493,34 @@ fn serialized_row_bytes(row: &Row) -> usize {
     w.0
 }
 
+/// Total ordering key for rows independent of segment rotation boundaries (R9#20).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct RowRank {
+    ts_ms: u64,
+    file_order: (u8, u64),
+    line_idx: usize,
+}
+
 fn compact_newest(
-    newest: &mut Vec<(Row, usize)>,
+    newest: &mut Vec<(RowRank, Row, usize)>,
     limit: usize,
     max_bytes: usize,
     truncated: &mut bool,
-    discarded_max_ts: &mut Option<u64>,
+    discarded_max_rank: &mut Option<RowRank>,
 ) {
-    newest.sort_by_key(|(row, _)| row.ts_ms);
+    newest.sort_by_key(|(rank, _, _)| *rank);
     if newest.len() > limit {
         let drop_end = newest.len() - limit;
-        let max_dropped = newest[drop_end - 1].0.ts_ms;
-        *discarded_max_ts = Some(discarded_max_ts.map_or(max_dropped, |cur| cur.max(max_dropped)));
+        let max_dropped = newest[drop_end - 1].0;
+        *discarded_max_rank =
+            Some(discarded_max_rank.map_or(max_dropped, |cur| cur.max(max_dropped)));
         newest.drain(..drop_end);
         *truncated = true;
     }
     let mut sum = 0_usize;
     let mut keep_from = newest.len();
     while keep_from > 0 {
-        let sz = newest[keep_from - 1].1.saturating_add(2);
+        let sz = newest[keep_from - 1].2.saturating_add(2);
         if sum.saturating_add(sz) > max_bytes {
             *truncated = true;
             break;
@@ -515,8 +529,9 @@ fn compact_newest(
         keep_from -= 1;
     }
     if keep_from > 0 {
-        let max_dropped = newest[keep_from - 1].0.ts_ms;
-        *discarded_max_ts = Some(discarded_max_ts.map_or(max_dropped, |cur| cur.max(max_dropped)));
+        let max_dropped = newest[keep_from - 1].0;
+        *discarded_max_rank =
+            Some(discarded_max_rank.map_or(max_dropped, |cur| cur.max(max_dropped)));
         newest.drain(..keep_from);
     }
 }
@@ -529,21 +544,19 @@ pub fn query_dir_report(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<Query
     } else {
         spec.max_bytes
     };
-    // Newest files first, so `--limit N` returns the newest matches and stops
-    // early; records are returned oldest first.
     let listing = layout::list(dir)?;
     let mut unreadable = listing.unreadable;
-    let mut newest: Vec<(Row, usize)> = Vec::new();
+    let mut newest: Vec<(RowRank, Row, usize)> = Vec::new();
     let mut truncated = false;
-    let mut discarded_max_ts: Option<u64> = None;
+    let mut discarded_max_rank: Option<RowRank> = None;
     for file in newest_first_files(&listing) {
-        if let Some(meta) = &file.meta {
+        if let Some(meta) = &file.meta
+            && meta.version >= CURRENT_INDEX_VERSION
+        {
             if !meta.matches_query(spec) {
                 continue;
             }
-            // Once `limit` or `max_bytes` has discarded a newer match at `discarded_max_ts`,
-            // older segments cannot fill gaps behind that discarded match (R8#19).
-            if discarded_max_ts.is_some_and(|cut| meta.max_ts_ms <= cut)
+            if discarded_max_rank.is_some_and(|cut| meta.max_ts_ms <= cut.ts_ms)
                 || (newest.len() >= limit && meta.max_ts_ms <= newest[newest.len() - limit].0.ts_ms)
             {
                 truncated = true;
@@ -553,37 +566,49 @@ pub fn query_dir_report(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<Query
         let mut decoder = LineDecoder::default();
         let mut file_corrupt = false;
         let compact_threshold = limit.saturating_mul(2).max(64);
-        let mut held_projected_bytes: usize = newest.iter().map(|(_, b)| *b).sum();
+        let mut held_projected_bytes: usize = newest.iter().map(|(_, _, b)| *b).sum();
         let byte_compact_cap = max_bytes.saturating_mul(2).max(64 * 1024);
-        let ok = stream_store_file_lines(&file, |line| match decoder.decode_classified(line) {
-            DecodedLine::Empty | DecodedLine::Definition => {}
-            DecodedLine::Row(r) | DecodedLine::UnresolvedRow(r) => {
-                if matches!(r.service.as_str(), "-") && decoder.unresolved() > 0 {
+        let mut line_idx = 0_usize;
+        let file_order = file.file_order;
+        let ok = stream_store_file_lines(&file, |line| {
+            let cur_line = line_idx;
+            line_idx = line_idx.saturating_add(1);
+            match decoder.decode_classified(line) {
+                DecodedLine::Empty | DecodedLine::Definition => {}
+                DecodedLine::Row(r) | DecodedLine::UnresolvedRow(r) => {
+                    if matches!(r.service.as_str(), "-" | "unknown") && decoder.unresolved() > 0 {
+                        file_corrupt = true;
+                    }
+                    if spec.matches(&r) {
+                        let rank = RowRank {
+                            ts_ms: r.ts_ms,
+                            file_order,
+                            line_idx: cur_line,
+                        };
+                        if discarded_max_rank.is_some_and(|cut| rank <= cut) {
+                            truncated = true;
+                            return;
+                        }
+                        let row_bytes = serialized_row_bytes(&r);
+                        held_projected_bytes = held_projected_bytes.saturating_add(row_bytes);
+                        newest.push((rank, r, row_bytes));
+                        if newest.len() >= compact_threshold
+                            || held_projected_bytes > byte_compact_cap
+                        {
+                            compact_newest(
+                                &mut newest,
+                                limit,
+                                max_bytes,
+                                &mut truncated,
+                                &mut discarded_max_rank,
+                            );
+                            held_projected_bytes = newest.iter().map(|(_, _, b)| *b).sum();
+                        }
+                    }
+                }
+                DecodedLine::Corrupt => {
                     file_corrupt = true;
                 }
-                if spec.matches(&r) {
-                    if discarded_max_ts.is_some_and(|cut| r.ts_ms <= cut) {
-                        truncated = true;
-                        return;
-                    }
-                    let row_bytes = serialized_row_bytes(&r);
-                    held_projected_bytes = held_projected_bytes.saturating_add(row_bytes);
-                    newest.push((r, row_bytes));
-                    if newest.len() >= compact_threshold || held_projected_bytes > byte_compact_cap
-                    {
-                        compact_newest(
-                            &mut newest,
-                            limit,
-                            max_bytes,
-                            &mut truncated,
-                            &mut discarded_max_ts,
-                        );
-                        held_projected_bytes = newest.iter().map(|(_, b)| *b).sum();
-                    }
-                }
-            }
-            DecodedLine::Corrupt => {
-                file_corrupt = true;
             }
         });
         if decoder.unresolved() > 0 {
@@ -592,17 +617,15 @@ pub fn query_dir_report(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<Query
         if file_corrupt || !ok {
             unreadable += 1;
         }
-        // Always restore the sorted and capped invariant on every scan exit — even after
-        // a failed segment read — before the next segment applies index pruning (R7#17, R8#19).
         compact_newest(
             &mut newest,
             limit,
             max_bytes,
             &mut truncated,
-            &mut discarded_max_ts,
+            &mut discarded_max_rank,
         );
     }
-    let records = newest.into_iter().map(|(r, _)| r).collect();
+    let records = newest.into_iter().map(|(_, r, _)| r).collect();
     let retention_gap =
         pruned_watermark(dir).is_some_and(|pruned| spec.from_ms.is_none_or(|from| from <= pruned));
     Ok(QueryReport {
@@ -610,6 +633,7 @@ pub fn query_dir_report(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<Query
         truncated,
         unreadable,
         retention_gap,
+        discarded_max_ts: discarded_max_rank.map(|r| r.ts_ms),
     })
 }
 
@@ -617,6 +641,7 @@ pub fn query_dir_report(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<Query
 struct StoreFile {
     path: std::path::PathBuf,
     compressed: bool,
+    file_order: (u8, u64),
     meta: Option<SegmentMeta>,
 }
 
@@ -633,32 +658,24 @@ fn newest_first_files(listing: &layout::Listing) -> Vec<StoreFile> {
             _ => (1, fallback),
         }
     };
-    let mut files: Vec<((u8, u64), StoreFile)> = listing
+    let mut files: Vec<StoreFile> = listing
         .segments
         .iter()
-        .map(|(p, m)| {
-            (
-                order(p, m.max_ts_ms),
-                StoreFile {
-                    path: p.clone(),
-                    compressed: true,
-                    meta: Some(m.clone()),
-                },
-            )
+        .map(|(p, m)| StoreFile {
+            path: p.clone(),
+            compressed: true,
+            file_order: order(p, m.max_ts_ms),
+            meta: Some(m.clone()),
         })
         .collect();
-    files.extend(listing.actives.iter().map(|p| {
-        (
-            order(p, u64::MAX),
-            StoreFile {
-                path: p.clone(),
-                compressed: false,
-                meta: None,
-            },
-        )
+    files.extend(listing.actives.iter().map(|p| StoreFile {
+        path: p.clone(),
+        compressed: false,
+        file_order: order(p, u64::MAX),
+        meta: None,
     }));
-    files.sort_by_key(|(k, _)| std::cmp::Reverse(*k));
-    files.into_iter().map(|(_, f)| f).collect()
+    files.sort_by_key(|f| std::cmp::Reverse(f.file_order));
+    files
 }
 
 /// The last `n` records, read newest file first so a small request does not
@@ -692,16 +709,28 @@ fn stream_store_file_lines(file: &StoreFile, mut on_line: impl FnMut(&str)) -> b
         return stream_zstd(&file.path, &mut on_line);
     }
     match layout::open_active_bounded(&file.path) {
-        Ok(bounded) => {
+        Ok((bounded, expected_len)) => {
             let mut reader = BufReader::new(bounded);
             let mut buf = Vec::new();
             let mut all_valid = true;
+            let mut bytes_read = 0_u64;
             loop {
                 buf.clear();
                 match reader.read_until(b'\n', &mut buf) {
-                    Ok(0) => return all_valid,
-                    Ok(_) => {
+                    Ok(0) => {
+                        if let Some(exp) = expected_len
+                            && bytes_read != exp
+                        {
+                            return false;
+                        }
+                        return all_valid;
+                    }
+                    Ok(n) => {
+                        bytes_read = bytes_read.saturating_add(n as u64);
                         if buf.last() != Some(&b'\n') {
+                            if expected_len.is_some() {
+                                return false;
+                            }
                             return all_valid;
                         }
                         buf.pop();
@@ -923,7 +952,7 @@ struct TsOnlyLine {
 /// Stream an active NDJSON file line-by-line extracting ONLY effective timestamps
 /// in O(1) memory without expanding or cloning shared definitions (#2).
 fn scan_active_ts_bounds(path: &Path) -> io::Result<(Option<u64>, Option<u64>)> {
-    let bounded = layout::open_active_bounded(path)?;
+    let (bounded, _expected_len) = layout::open_active_bounded(path)?;
     let mut reader = BufReader::new(bounded);
     let mut buf = Vec::new();
     let mut oldest: Option<u64> = None;

@@ -40,6 +40,8 @@ pub(crate) struct StreamCore {
     file_defs: HashSet<u32>,
     /// Set true if a failed append could neither truncate nor persist a `.len` boundary (#1).
     halted: bool,
+    /// Net metadata bytes added during `open` (e.g. policy file or `.len` sidecar migration, R9#12).
+    pub(crate) open_added_bytes: u64,
 }
 
 /// Which resource/scope a pending record belongs to.
@@ -158,7 +160,9 @@ impl StreamCore {
         if is_legacy_dir(dir)? {
             return Err(FsError::LegacyLayout);
         }
+        let old_policy_len = fs::symlink_metadata(dir.join(POLICY_FILE)).map_or(0, |m| m.len());
         let policy = load_or_store_policy(dir, policy)?;
+        let new_policy_len = fs::symlink_metadata(dir.join(POLICY_FILE)).map_or(0, |m| m.len());
         let mut core = Self {
             dir: dir.to_path_buf(),
             policy,
@@ -173,6 +177,7 @@ impl StreamCore {
             next_def_id: 1,
             file_defs: HashSet::new(),
             halted: false,
+            open_added_bytes: new_policy_len.saturating_sub(old_policy_len),
         };
         core.recover()?;
         Ok(core)
@@ -259,16 +264,17 @@ impl StreamCore {
         // so short-lived owners (one `clio emit` per call) do not create one
         // segment per run.
         if let Some(&last) = open_raw.last()
-            && let Some(active) = self.reopen(last)
+            && let Some((active, migration_delta)) = self.reopen(last)
         {
             open_raw.pop();
             self.active = Some(active);
+            self.open_added_bytes = self.open_added_bytes.saturating_add(migration_delta);
         }
         self.finished = open_raw;
         Ok(())
     }
 
-    fn reopen(&self, n: u64) -> Option<Active> {
+    fn reopen(&self, n: u64) -> Option<(Active, u64)> {
         if self.halted {
             return None;
         }
@@ -310,33 +316,41 @@ impl StreamCore {
         // if migrating a legacy or missing sidecar, publish the 2-slot pair atomically so a
         // crash can never leave an unreadable zero-byte `.len` file (R7#3, R8#1).
         let len_path = layout::committed_len_path(&path);
-        let len_slot = match fs_security::read_private_file(&len_path) {
+        let old_sidecar_len = fs::symlink_metadata(&len_path).map_or(0, |m| m.len());
+        let (len_slot, migration_delta) = match fs_security::read_private_file(&len_path) {
             Ok(raw) if raw.len() == layout::LEN_FILE_BYTES => {
                 let s0 = layout::parse_committed_len_slot(&raw[..layout::LEN_SLOT_BYTES]);
                 let s1 = layout::parse_committed_len_slot(&raw[layout::LEN_SLOT_BYTES..]);
-                match (s0, s1) {
+                let slot = match (s0, s1) {
                     (Some(a), Some(b)) if a.max(b) == len => u8::from(b > a),
                     (Some(a), None) if a == len => 0,
                     (None, Some(b)) if b == len => 1,
                     _ => return None,
-                }
+                };
+                (slot, 0_u64)
             }
             Ok(_) | Err(_) => {
                 let pair = layout::encode_committed_len_pair(len);
                 fs_security::atomic_write_private(&len_path, &pair).ok()?;
-                0
+                (
+                    0,
+                    (layout::LEN_FILE_BYTES as u64).saturating_sub(old_sidecar_len),
+                )
             }
         };
         let len_file = fs_security::open_private_file_rw(&len_path, false).ok()?;
         let file = fs_security::open_private_file_append(&path, false).ok()?;
-        Some(Active {
-            n,
-            file,
-            len_file,
-            len_slot,
-            bytes: len,
-            opened_ms,
-        })
+        Some((
+            Active {
+                n,
+                file,
+                len_file,
+                len_slot,
+                bytes: len,
+                opened_ms,
+            },
+            migration_delta,
+        ))
     }
 
     /// Append records, writing each resource/scope definition into the current
@@ -684,8 +698,23 @@ fn read_private_complete_lines(path: &Path) -> io::Result<Vec<u8>> {
     let limit = layout::read_committed_len(path, true)?;
     let mut bytes = fs_security::read_private_file(path)?;
     if let Some(max_len) = limit {
-        let cap = usize::try_from(max_len).unwrap_or(bytes.len());
+        if (bytes.len() as u64) < max_len {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "active file shorter than committed .len boundary",
+            ));
+        }
+        let cap = usize::try_from(max_len).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, ".len boundary exceeds usize")
+        })?;
         bytes.truncate(cap);
+        if max_len > 0 && bytes.last() != Some(&b'\n') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "committed active prefix does not end on newline",
+            ));
+        }
+        return Ok(bytes);
     }
     if let Some(last_nl) = bytes.iter().rposition(|&b| b == b'\n') {
         bytes.truncate(last_nl + 1);
@@ -698,21 +727,25 @@ fn read_private_complete_lines(path: &Path) -> io::Result<Vec<u8>> {
 /// Unlink raw active file FIRST, sync directory (propagating any error!), and only then
 /// retire its `.len` boundary sidecar so concurrent readers or crashes can never observe
 /// the raw file without its committed-length bound (#3, R7#4).
-fn remove_active_and_sidecar(path: &Path) -> io::Result<()> {
+fn remove_active_and_sidecar(path: &Path) -> io::Result<u64> {
+    let mut freed = 0_u64;
+    let raw_len = fs::symlink_metadata(path).map_or(0, |m| m.len());
     match fs::remove_file(path) {
-        Ok(()) => {}
+        Ok(()) => freed = freed.saturating_add(raw_len),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(err),
     }
     if let Some(parent) = path.parent() {
         fs_security::sync_dir(parent)?;
     }
-    match fs::remove_file(layout::committed_len_path(path)) {
-        Ok(()) => {}
+    let len_path = layout::committed_len_path(path);
+    let sidecar_len = fs::symlink_metadata(&len_path).map_or(0, |m| m.len());
+    match fs::remove_file(&len_path) {
+        Ok(()) => freed = freed.saturating_add(sidecar_len),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(err),
     }
-    Ok(())
+    Ok(freed)
 }
 
 pub(crate) fn compress(dir: &Path, n: u64, zstd_level: i32) -> Result<bool, FsError> {
@@ -778,7 +811,7 @@ pub(crate) fn compress(dir: &Path, n: u64, zstd_level: i32) -> Result<bool, FsEr
 /// incomplete bounds (#23, R7#8).
 fn summarize_checked(bytes: &[u8]) -> Result<SegmentMeta, ()> {
     let mut meta = SegmentMeta {
-        version: 2,
+        version: crate::CURRENT_INDEX_VERSION,
         file: String::new(),
         min_ts_ms: u64::MAX,
         max_ts_ms: 0,
@@ -828,11 +861,7 @@ fn remove_segment_checked(dir: &Path, payload: &Path) -> Result<u64, FsError> {
 
     if let Some(StoreName::Segment(n)) = parse_store_name(name) {
         let dup_raw = dir.join(active_name(n));
-        let raw_len = dup_raw.metadata().map_or(0, |m| m.len());
-        match remove_active_and_sidecar(&dup_raw) {
-            Ok(()) => freed = freed.saturating_add(raw_len),
-            Err(err) => return Err(err.into()),
-        }
+        freed = freed.saturating_add(remove_active_and_sidecar(&dup_raw)?);
     }
 
     let payload_len = payload.metadata().map_or(0, |m| m.len());
@@ -957,13 +986,37 @@ pub(crate) fn retain(dir: &Path, policy: &Policy, now_ms: u64) -> Result<(usize,
     Ok((by_age, by_bytes))
 }
 
+/// Validate a pre-upgrade segment (`version < CURRENT_INDEX_VERSION`) by checking its
+/// decompressed payload against the strict typed line classifier before trusting its index (R9#19).
+fn segment_payload_valid(path: &Path, meta: &SegmentMeta) -> bool {
+    if meta.version >= crate::CURRENT_INDEX_VERSION {
+        return true;
+    }
+    let Ok(f) = fs_security::open_private_file_read(path) else {
+        return false;
+    };
+    let Ok(mut dec) = zstd::stream::read::Decoder::new(f) else {
+        return false;
+    };
+    let mut raw = Vec::new();
+    if dec.read_to_end(&mut raw).is_err() {
+        return false;
+    }
+    summarize_checked(&raw).is_ok()
+}
+
 /// Return `(max_ts_ms, compressed_bytes, filename)` for the oldest finalized segment in `dir`.
 pub fn oldest_evictable_segment_dir(dir: &Path) -> Result<Option<(u64, u64, String)>, FsError> {
     let listing = layout::list(dir)?;
-    Ok(listing.segments.first().and_then(|(p, m)| {
-        let name = p.file_name()?.to_str()?.to_owned();
-        Some((m.max_ts_ms, m.compressed_bytes, name))
-    }))
+    for (p, m) in &listing.segments {
+        if !segment_payload_valid(p, m) {
+            continue;
+        }
+        if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+            return Ok(Some((m.max_ts_ms, m.compressed_bytes, name.to_owned())));
+        }
+    }
+    Ok(None)
 }
 
 pub(crate) fn oldest_evictable_segment(dir: &Path) -> Result<Option<(u64, u64, String)>, FsError> {
@@ -973,20 +1026,23 @@ pub(crate) fn oldest_evictable_segment(dir: &Path) -> Result<Option<(u64, u64, S
 /// Evict the oldest finalized segment in `dir` only if its filename still equals `expected_name`.
 pub(crate) fn evict_segment_if_oldest(dir: &Path, expected_name: &str) -> Result<u64, FsError> {
     let listing = layout::list(dir)?;
-    let Some((path, meta)) = listing.segments.into_iter().next() else {
-        return Ok(0);
-    };
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return Ok(0);
-    };
-    if name != expected_name {
-        return Ok(0);
+    for (path, meta) in listing.segments {
+        if !segment_payload_valid(&path, &meta) {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            return Ok(0);
+        };
+        if name != expected_name {
+            return Ok(0);
+        }
+        record_pruned(dir, meta.max_ts_ms)?;
+        sync_dir_checked(dir)?;
+        let freed = remove_segment_checked(dir, &path)?;
+        sync_dir_checked(dir)?;
+        return Ok(freed);
     }
-    record_pruned(dir, meta.max_ts_ms)?;
-    sync_dir_checked(dir)?;
-    let freed = remove_segment_checked(dir, &path)?;
-    sync_dir_checked(dir)?;
-    Ok(freed)
+    Ok(0)
 }
 
 /// Acquire `owner.lock` non-blockingly on an unopened stream directory and evict `expected_name`
@@ -1037,7 +1093,7 @@ pub(crate) fn evict_raw_if_oldest(
     expected_name: &str,
     include_newest: bool,
 ) -> Result<u64, FsError> {
-    let Some((eff_max, len, name)) = oldest_evictable_raw_dir(dir, include_newest)? else {
+    let Some((eff_max, _, name)) = oldest_evictable_raw_dir(dir, include_newest)? else {
         return Ok(0);
     };
     if name != expected_name {
@@ -1045,9 +1101,9 @@ pub(crate) fn evict_raw_if_oldest(
     }
     record_pruned(dir, eff_max)?;
     sync_dir_checked(dir)?;
-    remove_active_and_sidecar(&dir.join(&name))?;
+    let freed = remove_active_and_sidecar(&dir.join(&name))?;
     sync_dir_checked(dir)?;
-    Ok(len)
+    Ok(freed)
 }
 
 /// Evict the oldest raw `active-<n>.jsonl` file strictly within the writer-pinned
@@ -1065,7 +1121,6 @@ pub(crate) fn evict_oldest_sealed_raw_in(
         let Ok(checked_meta) = summarize_checked(&bytes) else {
             continue;
         };
-        let len = path.metadata().map_or(0, |m| m.len());
         let mtime_ms = path
             .metadata()
             .and_then(|m| m.modified())
@@ -1075,9 +1130,9 @@ pub(crate) fn evict_oldest_sealed_raw_in(
         let eff_max = checked_meta.max_ts_ms.max(mtime_ms);
         record_pruned(dir, eff_max)?;
         sync_dir_checked(dir)?;
-        remove_active_and_sidecar(&path)?;
+        let freed = remove_active_and_sidecar(&path)?;
         sync_dir_checked(dir)?;
-        return Ok(len);
+        return Ok(freed);
     }
     Ok(0)
 }
@@ -1130,7 +1185,10 @@ pub fn reclaimable_stream_bytes(dir: &Path, check_lock: bool) -> u64 {
         return 0;
     };
     let mut bytes = 0_u64;
-    for (seg_path, _) in &listing.segments {
+    for (seg_path, seg_meta) in &listing.segments {
+        if !segment_payload_valid(seg_path, seg_meta) {
+            continue;
+        }
         bytes = bytes.saturating_add(seg_path.metadata().map_or(0, |m| m.len()));
         if let Some(name) = seg_path.file_name().and_then(|n| n.to_str())
             && let Some(StoreName::Segment(n)) = parse_store_name(name)
@@ -1152,6 +1210,9 @@ pub fn reclaimable_stream_bytes(dir: &Path, check_lock: bool) -> u64 {
             && summarize_checked(&raw_bytes).is_ok()
         {
             bytes = bytes.saturating_add(raw_path.metadata().map_or(0, |m| m.len()));
+            let sidecar_len =
+                fs::symlink_metadata(layout::committed_len_path(raw_path)).map_or(0, |m| m.len());
+            bytes = bytes.saturating_add(sidecar_len);
         }
     }
     bytes

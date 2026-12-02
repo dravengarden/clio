@@ -373,10 +373,13 @@ pub async fn start_server(
     #[cfg(not(unix))]
     let bound_unix: Option<PathBuf> = None;
 
-    // Periodic global disk-cap and metric-retention enforcement task.
+    // Periodic global disk-cap and metric-retention enforcement task, tracked by the
+    // active-request drain counter so shutdown waits for in-flight blocking maintenance (R9#11).
     {
         let mgr = Arc::clone(&manager);
         let rx = shutdown_rx;
+        let active_m = Arc::clone(&active_requests);
+        let drained_m = Arc::clone(&requests_drained);
         accept_tasks.push(tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_mins(1));
             interval.tick().await;
@@ -386,7 +389,12 @@ pub async fn start_server(
                     break;
                 }
                 let m = Arc::clone(&mgr);
-                let _ = tokio::task::spawn_blocking(move || m.enforce_global_cap()).await;
+                let guard = CounterGuard::enter(&active_m, &drained_m);
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _guard = guard;
+                    m.enforce_global_cap()
+                })
+                .await;
             }
         }));
     }
@@ -1028,8 +1036,10 @@ fn build_otlp_response(
     decode_rejected: u64,
     outcome: &IngestOutcome,
 ) -> Response<Full<Bytes>> {
-    // Full local storage failure with zero accepted items -> 503 google.rpc.Status so OTLP retries.
-    if outcome.storage_failed > 0 && outcome.accepted == 0 {
+    // Full local storage failure with zero accepted items — OR any failed loss-marker
+    // publication that would leave affected intervals falsely Complete — MUST return retryable
+    // 503 google.rpc.Status instead of nonretryable HTTP 200 partial success (R9#4, R9#5).
+    if (outcome.storage_failed > 0 && outcome.accepted == 0) || outcome.retryable_storage_failure {
         let msg = outcome
             .error_message
             .as_deref()

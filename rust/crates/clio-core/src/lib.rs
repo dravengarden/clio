@@ -164,6 +164,37 @@ fn is_scheme_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')
 }
 
+fn has_non_port_colon(prefix: &[u8]) -> bool {
+    let Some(pos) = prefix.iter().rposition(|&b| b == b':') else {
+        return false;
+    };
+    let after = &prefix[pos + 1..];
+    // A valid host:port suffix has 1..=5 ASCII digits after `:`; anything else indicates
+    // userinfo (`user:pass`) where a following `'` may be part of the password (R9#2).
+    after.is_empty() || after.len() > 5 || !after.iter().all(u8::is_ascii_digit)
+}
+
+fn is_closing_single_quote(rest: &[u8], idx: usize) -> bool {
+    let Some(&next) = rest.get(idx + 1) else {
+        return true;
+    };
+    if matches!(
+        next,
+        b' ' | b'\t' | b'\r' | b'\n' | b')' | b']' | b'}' | b'>' | b'"' | b'/'
+    ) {
+        return true;
+    }
+    if matches!(next, b',' | b';')
+        && rest
+            .get(idx + 2)
+            .is_none_or(|&n| matches!(n, b'\'' | b'"') || n.is_ascii_whitespace())
+        && !has_non_port_colon(&rest[..idx])
+    {
+        return true;
+    }
+    false
+}
+
 fn is_authority_byte(b: u8, stop_on_single_quote: bool) -> bool {
     if stop_on_single_quote && b == b'\'' {
         return false;
@@ -217,12 +248,19 @@ pub fn strip_url_userinfo(input: &str) -> String {
         }
         let rest_start = sep + 3;
         let rest = &input[rest_start..];
-        let stop_on_single_quote = scheme_start > 0 && bytes[scheme_start - 1] == b'\'';
-        let authority_end = rest
-            .as_bytes()
-            .iter()
-            .position(|&b| !is_authority_byte(b, stop_on_single_quote))
-            .unwrap_or(rest.len());
+        let rbytes = rest.as_bytes();
+        let single_quoted = scheme_start > 0 && bytes[scheme_start - 1] == b'\'';
+        let mut authority_end = rbytes.len();
+        for (idx, &b) in rbytes.iter().enumerate() {
+            if !is_authority_byte(b, false) {
+                authority_end = idx;
+                break;
+            }
+            if single_quoted && b == b'\'' && is_closing_single_quote(rbytes, idx) {
+                authority_end = idx;
+                break;
+            }
+        }
         let authority = &rest[..authority_end];
         if let Some(at_pos) = authority.rfind('@') {
             out.push_str(&input[cursor..rest_start]);
@@ -245,6 +283,13 @@ const FULL_LINE_CREDENTIAL_HEADERS: &[&str] = &[
     "x-api-key",
     "x-auth-token",
 ];
+
+/// Return true if `line` contains a credential header (`Authorization`, `Cookie`, etc.)
+/// whose value may continue across subsequent indented lines (R9#1).
+#[must_use]
+pub fn line_has_credential_header(line: &str) -> bool {
+    scrub_credential_headers_line(line).1
+}
 
 fn scrub_credential_headers_line(line: &str) -> (String, bool) {
     let lower = line.to_ascii_lowercase();
@@ -905,5 +950,19 @@ User-Agent: clio-test",
         let ws_cont = redact_str("Authorization: a\n   \n  secret_after_blank\nX-Ok: yes");
         assert!(!ws_cont.contains("secret_after_blank"), "{ws_cont}");
         assert!(ws_cont.contains("X-Ok: yes"), "{ws_cont}");
+
+        // R9#2: single-quoted URL whose password contains an apostrophe must redact up to `@`,
+        // while preserving adjacent single-quoted URLs and email addresses.
+        let sq_pw = redact_str("'https://alice:p'ass@example.test/v1'");
+        assert!(!sq_pw.contains("alice"), "{sq_pw}");
+        assert!(!sq_pw.contains("p'ass"), "{sq_pw}");
+        assert!(
+            sq_pw.contains("'https://[REDACTED]@example.test/v1'"),
+            "{sq_pw}"
+        );
+
+        let sq_pair = redact_str("'https://example.test:8443','bob@corp.test'");
+        assert!(sq_pair.contains("https://example.test:8443"), "{sq_pair}");
+        assert!(sq_pair.contains("bob@corp.test"), "{sq_pair}");
     }
 }

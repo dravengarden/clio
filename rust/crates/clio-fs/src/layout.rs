@@ -328,8 +328,9 @@ pub(crate) fn read_committed_len(
 }
 
 /// Open an active file via checked regular-file open and wrap it in a reader bounded
-/// by any persisted `.len` committed boundary (#1, #16, R7#3).
-pub(crate) fn open_active_bounded(path: &Path) -> io::Result<io::Take<fs::File>> {
+/// by any persisted `.len` committed boundary, rejecting files shorter than their
+/// checksummed `.len` boundary (R7#3, R9#8).
+pub(crate) fn open_active_bounded(path: &Path) -> io::Result<(io::Take<fs::File>, Option<u64>)> {
     // `.len` is created before `active` and unlinked strictly after `active` + `sync_dir`.
     let limit = read_committed_len(path, false)?;
     let file = fs_security::open_regular_file_read(path)?;
@@ -337,15 +338,41 @@ pub(crate) fn open_active_bounded(path: &Path) -> io::Result<io::Take<fs::File>>
         Some(n) => Some(n),
         None => read_committed_len(path, false)?,
     };
+    if let Some(expected) = limit {
+        let actual_len = file.metadata()?.len();
+        if actual_len < expected {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "active file shorter than committed .len boundary",
+            ));
+        }
+    }
     let max_bytes = limit.unwrap_or(u64::MAX);
-    Ok(file.take(max_bytes))
+    Ok((file.take(max_bytes), limit))
 }
 
-/// Read an active file via checked regular-file open up to its committed boundary and
-/// last newline. Trailing partial lines — or uncommitted bytes beyond `.len` — are ignored (#1, #16).
+/// Read an active file via checked regular-file open up to its committed boundary.
+/// When a `.len` sidecar is present, requires the full committed prefix to exist and end
+/// on a newline (if non-empty) so short/truncated files are marked unreadable (R9#8).
 pub(crate) fn read_complete_lines(path: &Path) -> io::Result<Vec<u8>> {
+    let (mut reader, expected) = open_active_bounded(path)?;
     let mut bytes = Vec::new();
-    open_active_bounded(path)?.read_to_end(&mut bytes)?;
+    reader.read_to_end(&mut bytes)?;
+    if let Some(exp) = expected {
+        if bytes.len() as u64 != exp {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "active file shorter than committed .len boundary",
+            ));
+        }
+        if exp > 0 && bytes.last() != Some(&b'\n') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "committed active prefix does not end on newline",
+            ));
+        }
+        return Ok(bytes);
+    }
     match bytes.iter().rposition(|&b| b == b'\n') {
         Some(pos) => bytes.truncate(pos + 1),
         None => bytes.clear(),

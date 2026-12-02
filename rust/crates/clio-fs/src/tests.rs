@@ -1484,3 +1484,151 @@ fn round8_reopen_len_sidecar_halted_unreadable_compaction_and_metrics_loss_isola
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn round9_short_active_prefix_equal_ms_ties_and_legacy_clio_unit() {
+    use clio_core::{Definition, LogRecord, QuerySpec};
+    use std::sync::Arc;
+
+    let dir = std::env::temp_dir().join(format!(
+        "clio-fs-round9-{}-{}",
+        std::process::id(),
+        crate::now_epoch_ms()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+
+    // R9#8: active file physically shorter than its `.len` sidecar must be treated as unreadable
+    // during query rather than yielding a partial prefix.
+    let sdir = dir.join("short-active");
+    let w = AsyncLogWriter::open(&sdir, Some(Policy::default()), &WriterOptions::default())
+        .expect("open");
+    let def = Arc::new(Definition::service("svc-short"));
+    let _ = w.write_batch_sync(&[(
+        Arc::clone(&def),
+        LogRecord {
+            received_unix_nano: 1_700_000_000_000_000_000,
+            body: Some(serde_json::Value::String("hello-short".into())),
+            ..LogRecord::default()
+        },
+    )]);
+    drop(w);
+    let active = fs::read_dir(&sdir)
+        .unwrap()
+        .flatten()
+        .find(|e| {
+            let n = e.file_name();
+            let s = n.to_string_lossy();
+            s.starts_with("active-") && s.ends_with(".jsonl")
+        })
+        .expect("active file")
+        .path();
+    let sidecar = sdir.join(format!(
+        "{}.len",
+        active.file_name().unwrap().to_string_lossy()
+    ));
+    let actual_len = fs::metadata(&active).unwrap().len();
+    fs::write(&sidecar, format!("{}\n", actual_len + 64)).unwrap();
+
+    let rep = query_dir_report(&sdir, &QuerySpec::default()).expect("query short active");
+    assert!(
+        rep.unreadable > 0,
+        "truncated committed prefix must increment unreadable"
+    );
+    assert!(
+        rep.records.is_empty(),
+        "truncated active file must not yield partial prefix rows"
+    );
+
+    // R9#20: equal-millisecond tie-breaking must be identical before and after rotation.
+    let tdir = dir.join("equal-ms");
+    let w2 = AsyncLogWriter::open(&tdir, Some(Policy::default()), &WriterOptions::default())
+        .expect("open equal-ms");
+    let now_ns = crate::now_epoch_ms().saturating_mul(1_000_000);
+    let mut batch = Vec::new();
+    for i in 0..4 {
+        batch.push((
+            Arc::clone(&def),
+            LogRecord {
+                received_unix_nano: now_ns,
+                body: Some(serde_json::Value::String(format!("msg-{i}"))),
+                ..LogRecord::default()
+            },
+        ));
+    }
+    let _ = w2.write_batch_sync(&batch);
+    let q = QuerySpec {
+        limit: 2,
+        ..QuerySpec::default()
+    };
+    let before: Vec<String> = query_dir_report(&tdir, &q)
+        .unwrap()
+        .records
+        .into_iter()
+        .map(|r| r.msg)
+        .collect();
+    assert!(w2.force_rotate_and_compress());
+    drop(w2);
+    let after: Vec<String> = query_dir_report(&tdir, &q)
+        .unwrap()
+        .records
+        .into_iter()
+        .map(|r| r.msg)
+        .collect();
+    assert_eq!(
+        before, after,
+        "equal-ms newest tie-breaking must survive rotation"
+    );
+    assert_eq!(before, vec!["msg-2".to_string(), "msg-3".to_string()]);
+
+    // R9#25: legacy v1 interval with ambiguous `attributes["clio.unit"]` downgrades to Partial.
+    let mdir = dir.join("metrics-legacy");
+    let edir = mdir.join("metrics").join("otlp-legacy-unit");
+    crate::ensure_otlp_job_record(&edir, "otlp-legacy-unit", 60_000).unwrap();
+    let k = 28_500_000_u64;
+    let mut attrs = serde_json::Map::new();
+    attrs.insert("clio.unit".into(), serde_json::Value::String("ms".into()));
+    let iv = IntervalFile {
+        schema: "clio-metric-interval".into(),
+        emitter: "otlp-legacy-unit".into(),
+        job_hash: OTLP_INGEST_JOB_HASH.into(),
+        interval_ms: 60_000,
+        k,
+        status: IntervalStatus::Complete,
+        stale_reason: None,
+        coverage: Coverage {
+            complete: true,
+            unreadable_files: 0,
+            retention_gap: false,
+            pruned_until_ms: None,
+        },
+        computed_unix_nano: (k + 1) * 60_000 * 1_000_000,
+        points: vec![clio_core::DataPoint {
+            name: "req.latency".into(),
+            attributes: attrs,
+            stream_meta: serde_json::Map::new(),
+            start_time_unix_nano: k * 60_000 * 1_000_000,
+            time_unix_nano: k * 60_000 * 1_000_000 + 1_000,
+            value: clio_core::PointValue::Gauge(clio_core::Number::int(5)),
+        }],
+    };
+    crate::fs_security::atomic_write_private(
+        &edir.join(format!("{k:020}.json")),
+        &serde_json::to_vec(&iv).unwrap(),
+    )
+    .unwrap();
+    let mrep = read_metrics(
+        &mdir,
+        &MetricsQuery {
+            from_ms: k * 60_000,
+            to_ms: (k + 1) * 60_000,
+            ..MetricsQuery::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        !mrep.intervals_incomplete.is_empty(),
+        "legacy v1 interval with ambiguous clio.unit must downgrade to Partial"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

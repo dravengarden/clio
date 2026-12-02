@@ -382,6 +382,58 @@ impl MetricStreamIdentity {
         Arc::new(resource_attributes)
     }
 
+    /// Move resource attributes into the shared identity without cloning values (R9#18).
+    #[must_use]
+    pub fn resource_attrs_into_arc(
+        resource: Option<Map<String, Value>>,
+    ) -> Arc<BTreeMap<String, Value>> {
+        let mut resource_attributes = BTreeMap::new();
+        if let Some(mut res) = resource
+            && let Some(Value::Object(attrs)) = res.remove("attributes")
+        {
+            for (k, v) in attrs {
+                if k != "service.name" {
+                    resource_attributes.insert(k, v);
+                }
+            }
+        }
+        Arc::new(resource_attributes)
+    }
+
+    /// Move scope fields into `MetricStreamIdentity` without cloning values (R9#18).
+    #[must_use]
+    pub fn from_shared_resource_owned(
+        resource_attributes: Arc<BTreeMap<String, Value>>,
+        resource_schema_url: Arc<str>,
+        scope: Option<Map<String, Value>>,
+        scope_schema_url: String,
+    ) -> Self {
+        let mut scope_name = String::new();
+        let mut scope_version = String::new();
+        let mut scope_attributes = BTreeMap::new();
+        if let Some(mut sc) = scope {
+            if let Some(Value::String(n)) = sc.remove("name") {
+                scope_name = n;
+            }
+            if let Some(Value::String(v)) = sc.remove("version") {
+                scope_version = v;
+            }
+            if let Some(Value::Object(attrs)) = sc.remove("attributes") {
+                for (k, v) in attrs {
+                    scope_attributes.insert(k, v);
+                }
+            }
+        }
+        Self {
+            resource_attributes,
+            resource_schema_url,
+            scope_name,
+            scope_version,
+            scope_attributes,
+            scope_schema_url,
+        }
+    }
+
     #[must_use]
     pub fn from_shared_resource(
         resource_attributes: Arc<BTreeMap<String, Value>>,
@@ -513,18 +565,22 @@ impl DecodedMetrics {
     }
 }
 
-/// Extract `service.name` from a Clio `Definition`.
+/// Borrow `service.name` directly from a decoded resource map without allocating (R9#18).
 #[must_use]
-pub fn service_name_from_def(def: &Definition) -> String {
-    def.resource
-        .as_ref()
+pub fn service_name_from_resource_map(resource: Option<&Map<String, Value>>) -> &str {
+    resource
         .and_then(|r| r.get("attributes"))
         .and_then(Value::as_object)
         .and_then(|a| a.get("service.name"))
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("unknown")
-        .to_owned()
+}
+
+/// Extract `service.name` from a Clio `Definition`.
+#[must_use]
+pub fn service_name_from_def(def: &Definition) -> String {
+    service_name_from_resource_map(def.resource.as_ref()).to_owned()
 }
 
 #[must_use]

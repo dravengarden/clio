@@ -6,7 +6,8 @@ use crate::signals::{
     AggregationTemporality, DecodedMetrics, DecodedSpans, MAX_DECODED_BYTES, MAX_ITEMS_PER_REQUEST,
     MetricStreamIdentity, OtlpMetricData, OtlpMetricPoint, OtlpSpan, ResourceFingerprintSeed,
     SpanEvent, SpanKind, SpanLink, SpanStatusCode, estimate_map_bytes,
-    finish_metric_stream_fingerprint, hash_resource_fingerprint_seed, service_name_from_def,
+    finish_metric_stream_fingerprint, hash_resource_fingerprint_seed,
+    service_name_from_resource_map,
 };
 use crate::{DecodeError, Decoded, MAX_DEFINITION_BYTES, MAX_DEPTH, MAX_LINE_BYTES};
 use clio_core::{Buckets, Definition, ExpHistogram, LogRecord, Number};
@@ -1122,53 +1123,77 @@ pub fn decode_metrics_protobuf_with_budget(
     Ok(out)
 }
 
-/// Zero-allocation best-effort scan of an OTLP `Resource` protobuf message for `service.name`
-/// (up to 128 bytes) when full resource decoding exceeds the request budget (R8#16).
-fn extract_pb_resource_service_name(mut res_buf: &[u8]) -> Option<String> {
+fn validate_pb_message_wire(mut buf: &[u8]) -> Result<(), ProtoErr> {
     let ctx = DecodeContext::default();
+    while !buf.is_empty() {
+        let (tag, wire) = encoding::decode_key(&mut buf)?;
+        encoding::skip_field(wire, tag, &mut buf, ctx.clone())?;
+    }
+    Ok(())
+}
+
+fn validate_pb_string_wire(wire: WireType, buf: &mut &[u8]) -> Result<(), ProtoErr> {
+    if wire != WireType::LengthDelimited {
+        return Err(ProtoErr::Wire("expected length-delimited string".into()));
+    }
+    let bytes = decode_len_delimited(buf)?;
+    if std::str::from_utf8(bytes).is_err() {
+        return Err(ProtoErr::Wire("invalid UTF-8 in protobuf string".into()));
+    }
+    Ok(())
+}
+
+/// Zero-allocation wire-validating scan of an OTLP `Resource` protobuf message for `service.name`
+/// (up to 128 bytes) when full resource decoding exceeds the request budget (R8#16, R9#16).
+fn extract_pb_resource_service_name(mut res_buf: &[u8]) -> Result<Option<String>, ProtoErr> {
+    let ctx = DecodeContext::default();
+    let mut found: Option<String> = None;
     while !res_buf.is_empty() {
-        let (tag, wire) = encoding::decode_key(&mut res_buf).ok()?;
+        let (tag, wire) = encoding::decode_key(&mut res_buf)?;
         if tag == 1 && wire == WireType::LengthDelimited {
-            let mut kv = decode_len_delimited(&mut res_buf).ok()?;
+            let mut kv = decode_len_delimited(&mut res_buf)?;
             let mut is_service = false;
             let mut svc_val: Option<String> = None;
             while !kv.is_empty() {
-                let (ktag, kwire) = encoding::decode_key(&mut kv).ok()?;
+                let (ktag, kwire) = encoding::decode_key(&mut kv)?;
                 match (ktag, kwire) {
                     (1, WireType::LengthDelimited) => {
-                        let kbytes = decode_len_delimited(&mut kv).ok()?;
+                        let kbytes = decode_len_delimited(&mut kv)?;
+                        if std::str::from_utf8(kbytes).is_err() {
+                            return Err(ProtoErr::Wire("invalid UTF-8 in attribute key".into()));
+                        }
                         if kbytes == b"service.name" {
                             is_service = true;
                         }
                     }
                     (2, WireType::LengthDelimited) => {
-                        let mut av = decode_len_delimited(&mut kv).ok()?;
+                        let mut av = decode_len_delimited(&mut kv)?;
                         while !av.is_empty() {
-                            let (atag, awire) = encoding::decode_key(&mut av).ok()?;
+                            let (atag, awire) = encoding::decode_key(&mut av)?;
                             if atag == 1 && awire == WireType::LengthDelimited {
-                                let sbytes = decode_len_delimited(&mut av).ok()?;
-                                if sbytes.len() <= 128
-                                    && let Ok(s) = std::str::from_utf8(sbytes)
-                                    && !s.trim().is_empty()
-                                {
+                                let sbytes = decode_len_delimited(&mut av)?;
+                                let s = std::str::from_utf8(sbytes).map_err(|_| {
+                                    ProtoErr::Wire("invalid UTF-8 in attribute string".into())
+                                })?;
+                                if sbytes.len() <= 128 && !s.trim().is_empty() {
                                     svc_val = Some(s.to_owned());
                                 }
                             } else {
-                                encoding::skip_field(awire, atag, &mut av, ctx.clone()).ok()?;
+                                encoding::skip_field(awire, atag, &mut av, ctx.clone())?;
                             }
                         }
                     }
-                    _ => encoding::skip_field(kwire, ktag, &mut kv, ctx.clone()).ok()?,
+                    _ => encoding::skip_field(kwire, ktag, &mut kv, ctx.clone())?,
                 }
             }
             if is_service && svc_val.is_some() {
-                return svc_val;
+                found = svc_val;
             }
         } else {
-            encoding::skip_field(wire, tag, &mut res_buf, ctx.clone()).ok()?;
+            encoding::skip_field(wire, tag, &mut res_buf, ctx.clone())?;
         }
     }
-    None
+    Ok(found)
 }
 
 fn reject_pb_resource_metrics_dps(
@@ -1226,10 +1251,15 @@ fn decode_resource_metrics_pb(
             1 if wire == WireType::LengthDelimited => {
                 let rbuf = decode_len_delimited(&mut scan)?;
                 resource_raw = Some(rbuf);
-                if !meta_over_budget {
+                if meta_over_budget {
+                    validate_pb_message_wire(rbuf)?;
+                } else {
                     match decode_resource_pb(rbuf, &mut meta_budget) {
                         Ok(r) => resource = Some(r),
-                        Err(ProtoErr::BudgetExceeded) => meta_over_budget = true,
+                        Err(ProtoErr::BudgetExceeded) => {
+                            validate_pb_message_wire(rbuf)?;
+                            meta_over_budget = true;
+                        }
                         Err(e) => return Err(e),
                     }
                 }
@@ -1240,10 +1270,7 @@ fn decode_resource_metrics_pb(
             }
             3 => {
                 if meta_over_budget {
-                    if wire != WireType::LengthDelimited {
-                        return Err(ProtoErr::Wire("expected length-delimited string".into()));
-                    }
-                    let _ = decode_len_delimited(&mut scan)?;
+                    validate_pb_string_wire(wire, &mut scan)?;
                 } else {
                     match decode_string_bounded(wire, &mut scan, &mut meta_budget) {
                         Ok(s) => resource_schema_url = s,
@@ -1259,18 +1286,13 @@ fn decode_resource_metrics_pb(
         return Ok(());
     }
     if meta_over_budget {
-        let recovered_service = resource
-            .as_ref()
-            .map(|r| {
-                let def = Definition {
-                    resource: Some(r.clone()),
-                    resource_schema_url: String::new(),
-                    scope: None,
-                    scope_schema_url: String::new(),
-                };
-                service_name_from_def(&def)
-            })
-            .or_else(|| resource_raw.and_then(extract_pb_resource_service_name));
+        let recovered_service = if resource.is_some() {
+            Some(service_name_from_resource_map(resource.as_ref()).to_owned())
+        } else if let Some(raw) = resource_raw {
+            extract_pb_resource_service_name(raw)?
+        } else {
+            None
+        };
         let service: Arc<str> = if let Some(s) = recovered_service {
             Arc::from(s)
         } else {
@@ -1286,18 +1308,12 @@ fn decode_resource_metrics_pb(
             out,
         );
     }
-    let def = Definition {
-        resource: resource.clone(),
-        resource_schema_url: resource_schema_url.clone(),
-        scope: None,
-        scope_schema_url: String::new(),
-    };
-    let service: Arc<str> = Arc::from(service_name_from_def(&def));
-    let shared_res_attrs = MetricStreamIdentity::resource_attrs_from_map(resource.as_ref());
-    let shared_res_schema: Arc<str> = Arc::from(resource_schema_url.as_str());
-    let res_fp_seed = hash_resource_fingerprint_seed(resource.as_ref(), &shared_res_schema);
-    let res_cost = resource.as_ref().map_or(0, estimate_map_bytes) + shared_res_schema.len() + 32;
+    // Borrow service name directly and check retained budget BEFORE moving `resource` into the
+    // shared Arc so no duplicate resource copies are allocated against the permit (R9#18).
+    let service: Arc<str> = Arc::from(service_name_from_resource_map(resource.as_ref()));
+    let res_cost = resource.as_ref().map_or(0, estimate_map_bytes) + resource_schema_url.len() + 32;
     if decoded_bytes.saturating_add(res_cost) > budget_limit {
+        drop(resource);
         return reject_pb_resource_metrics_dps(
             buf,
             &service,
@@ -1307,6 +1323,9 @@ fn decode_resource_metrics_pb(
             out,
         );
     }
+    let res_fp_seed = hash_resource_fingerprint_seed(resource.as_ref(), &resource_schema_url);
+    let shared_res_schema: Arc<str> = Arc::from(resource_schema_url);
+    let shared_res_attrs = MetricStreamIdentity::resource_attrs_into_arc(resource);
     *decoded_bytes = decoded_bytes.saturating_add(res_cost);
 
     let mut scan = buf;
@@ -1357,10 +1376,15 @@ fn decode_scope_metrics_pb(
         match tag {
             1 if wire == WireType::LengthDelimited => {
                 let sbuf = decode_len_delimited(&mut scan)?;
-                if !meta_over_budget {
+                if meta_over_budget {
+                    validate_pb_message_wire(sbuf)?;
+                } else {
                     match decode_scope_pb(sbuf, &mut meta_budget) {
                         Ok(sc) => scope = Some(sc),
-                        Err(ProtoErr::BudgetExceeded) => meta_over_budget = true,
+                        Err(ProtoErr::BudgetExceeded) => {
+                            validate_pb_message_wire(sbuf)?;
+                            meta_over_budget = true;
+                        }
                         Err(e) => return Err(e),
                     }
                 }
@@ -1371,10 +1395,7 @@ fn decode_scope_metrics_pb(
             }
             3 => {
                 if meta_over_budget {
-                    if wire != WireType::LengthDelimited {
-                        return Err(ProtoErr::Wire("expected length-delimited string".into()));
-                    }
-                    let _ = decode_len_delimited(&mut scan)?;
+                    validate_pb_string_wire(wire, &mut scan)?;
                 } else {
                     match decode_string_bounded(wire, &mut scan, &mut meta_budget) {
                         Ok(s) => scope_schema_url = s,
@@ -1399,19 +1420,10 @@ fn decode_scope_metrics_pb(
             out,
         );
     }
-    let stream_fp: Arc<str> = Arc::from(finish_metric_stream_fingerprint(
-        res_fp_seed,
-        scope.as_ref(),
-        &scope_schema_url,
-    ));
-    let stream_id = Arc::new(MetricStreamIdentity::from_shared_resource(
-        Arc::clone(shared_res_attrs),
-        Arc::clone(shared_res_schema),
-        scope.as_ref(),
-        &scope_schema_url,
-    ));
-    let id_cost = stream_id.estimate_scope_bytes();
-    if decoded_bytes.saturating_add(id_cost) > budget_limit {
+    // Check scope budget BEFORE moving `scope` into `MetricStreamIdentity` (R9#18).
+    let scope_cost = 48 + scope_schema_url.len() + scope.as_ref().map_or(0, estimate_map_bytes);
+    if decoded_bytes.saturating_add(scope_cost) > budget_limit {
+        drop(scope);
         return reject_pb_scope_metrics_dps(
             buf,
             service,
@@ -1421,7 +1433,18 @@ fn decode_scope_metrics_pb(
             out,
         );
     }
-    *decoded_bytes = decoded_bytes.saturating_add(id_cost);
+    let stream_fp: Arc<str> = Arc::from(finish_metric_stream_fingerprint(
+        res_fp_seed,
+        scope.as_ref(),
+        &scope_schema_url,
+    ));
+    let stream_id = Arc::new(MetricStreamIdentity::from_shared_resource_owned(
+        Arc::clone(shared_res_attrs),
+        Arc::clone(shared_res_schema),
+        scope,
+        scope_schema_url,
+    ));
+    *decoded_bytes = decoded_bytes.saturating_add(scope_cost);
 
     let mut scan = buf;
     while !scan.is_empty() {
@@ -1445,6 +1468,24 @@ fn decode_scope_metrics_pb(
     Ok(())
 }
 
+enum MetricDataOneof<'a> {
+    Gauge(Vec<&'a [u8]>),
+    Sum(Vec<&'a [u8]>),
+    Hist(Vec<&'a [u8]>),
+    ExpHist(Vec<&'a [u8]>),
+    Summary(Vec<&'a [u8]>),
+}
+
+impl<'a> MetricDataOneof<'a> {
+    fn slices(&self) -> &[&'a [u8]] {
+        match self {
+            Self::Gauge(v) | Self::Sum(v) | Self::Hist(v) | Self::ExpHist(v) | Self::Summary(v) => {
+                v
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn decode_metric_pb(
     mut buf: &[u8],
@@ -1459,11 +1500,7 @@ fn decode_metric_pb(
     let ctx = DecodeContext::default();
     let mut name = String::new();
     let mut unit = String::new();
-    let mut gauge_buf = None;
-    let mut sum_buf = None;
-    let mut hist_buf = None;
-    let mut exp_hist_buf = None;
-    let mut summary_buf = None;
+    let mut active_data: Option<MetricDataOneof<'_>> = None;
     let mut meta_budget = DecodeBudget::new(budget_limit.saturating_sub(*decoded_bytes));
     let mut meta_over_budget = false;
     while !buf.is_empty() {
@@ -1471,10 +1508,7 @@ fn decode_metric_pb(
         match tag {
             1 => {
                 if meta_over_budget {
-                    if wire != WireType::LengthDelimited {
-                        return Err(ProtoErr::Wire("expected length-delimited string".into()));
-                    }
-                    let _ = decode_len_delimited(&mut buf)?;
+                    validate_pb_string_wire(wire, &mut buf)?;
                 } else {
                     match decode_string_bounded(wire, &mut buf, &mut meta_budget) {
                         Ok(s) => name = s,
@@ -1485,10 +1519,7 @@ fn decode_metric_pb(
             }
             3 => {
                 if meta_over_budget {
-                    if wire != WireType::LengthDelimited {
-                        return Err(ProtoErr::Wire("expected length-delimited string".into()));
-                    }
-                    let _ = decode_len_delimited(&mut buf)?;
+                    validate_pb_string_wire(wire, &mut buf)?;
                 } else {
                     match decode_string_bounded(wire, &mut buf, &mut meta_budget) {
                         Ok(s) => unit = s,
@@ -1498,19 +1529,69 @@ fn decode_metric_pb(
                 }
             }
             5 if wire == WireType::LengthDelimited => {
-                gauge_buf = Some(decode_len_delimited(&mut buf)?);
+                let s = decode_len_delimited(&mut buf)?;
+                if let Some(MetricDataOneof::Gauge(v)) = &mut active_data {
+                    v.push(s);
+                } else {
+                    if let Some(prev) = active_data.take() {
+                        for old in prev.slices() {
+                            validate_pb_message_wire(old)?;
+                        }
+                    }
+                    active_data = Some(MetricDataOneof::Gauge(vec![s]));
+                }
             }
             7 if wire == WireType::LengthDelimited => {
-                sum_buf = Some(decode_len_delimited(&mut buf)?);
+                let s = decode_len_delimited(&mut buf)?;
+                if let Some(MetricDataOneof::Sum(v)) = &mut active_data {
+                    v.push(s);
+                } else {
+                    if let Some(prev) = active_data.take() {
+                        for old in prev.slices() {
+                            validate_pb_message_wire(old)?;
+                        }
+                    }
+                    active_data = Some(MetricDataOneof::Sum(vec![s]));
+                }
             }
             9 if wire == WireType::LengthDelimited => {
-                hist_buf = Some(decode_len_delimited(&mut buf)?);
+                let s = decode_len_delimited(&mut buf)?;
+                if let Some(MetricDataOneof::Hist(v)) = &mut active_data {
+                    v.push(s);
+                } else {
+                    if let Some(prev) = active_data.take() {
+                        for old in prev.slices() {
+                            validate_pb_message_wire(old)?;
+                        }
+                    }
+                    active_data = Some(MetricDataOneof::Hist(vec![s]));
+                }
             }
             10 if wire == WireType::LengthDelimited => {
-                exp_hist_buf = Some(decode_len_delimited(&mut buf)?);
+                let s = decode_len_delimited(&mut buf)?;
+                if let Some(MetricDataOneof::ExpHist(v)) = &mut active_data {
+                    v.push(s);
+                } else {
+                    if let Some(prev) = active_data.take() {
+                        for old in prev.slices() {
+                            validate_pb_message_wire(old)?;
+                        }
+                    }
+                    active_data = Some(MetricDataOneof::ExpHist(vec![s]));
+                }
             }
             11 if wire == WireType::LengthDelimited => {
-                summary_buf = Some(decode_len_delimited(&mut buf)?);
+                let s = decode_len_delimited(&mut buf)?;
+                if let Some(MetricDataOneof::Summary(v)) = &mut active_data {
+                    v.push(s);
+                } else {
+                    if let Some(prev) = active_data.take() {
+                        for old in prev.slices() {
+                            validate_pb_message_wire(old)?;
+                        }
+                    }
+                    active_data = Some(MetricDataOneof::Summary(vec![s]));
+                }
             }
             _ => encoding::skip_field(wire, tag, &mut buf, ctx.clone())?,
         }
@@ -1520,22 +1601,16 @@ fn decode_metric_pb(
         .saturating_add(unit.len());
     if meta_over_budget || name.is_empty() || decoded_bytes.saturating_add(meta_cost) > budget_limit
     {
-        let mut saw_container = false;
-        for container in [gauge_buf, sum_buf, hist_buf, exp_hist_buf, summary_buf]
-            .into_iter()
-            .flatten()
-        {
-            saw_container = true;
+        if let Some(data) = active_data {
             reject_pb_container_dps(
-                container,
+                data.slices(),
                 service,
                 received_unix_nano,
                 decoded_bytes,
                 budget_limit,
                 out,
             )?;
-        }
-        if !saw_container {
+        } else {
             out.record_reject(service, received_unix_nano, decoded_bytes, budget_limit);
         }
         return Ok(());
@@ -1544,89 +1619,80 @@ fn decode_metric_pb(
     *decoded_bytes = decoded_bytes.saturating_add(meta_cost);
     let name: Arc<str> = Arc::from(name);
     let unit: Arc<str> = Arc::from(unit);
-    if let Some(g) = gauge_buf {
-        decode_number_container_pb(
-            g,
-            service,
-            stream_fp,
-            stream_id,
-            &name,
-            &unit,
-            false,
-            received_unix_nano,
-            budget_limit,
-            decoded_bytes,
-            out,
-        )?;
-    }
-    if let Some(s) = sum_buf {
-        decode_number_container_pb(
-            s,
-            service,
-            stream_fp,
-            stream_id,
-            &name,
-            &unit,
-            true,
-            received_unix_nano,
-            budget_limit,
-            decoded_bytes,
-            out,
-        )?;
-    }
-    if let Some(h) = hist_buf {
-        reject_pb_container_dps(
-            h,
-            service,
-            received_unix_nano,
-            decoded_bytes,
-            budget_limit,
-            out,
-        )?;
-    }
-    if let Some(sum_raw) = summary_buf {
-        reject_pb_container_dps(
-            sum_raw,
-            service,
-            received_unix_nano,
-            decoded_bytes,
-            budget_limit,
-            out,
-        )?;
-    }
-    if let Some(eh) = exp_hist_buf {
-        decode_exp_hist_container_pb(
-            eh,
-            service,
-            stream_fp,
-            stream_id,
-            &name,
-            &unit,
-            received_unix_nano,
-            budget_limit,
-            decoded_bytes,
-            out,
-        )?;
+    match active_data {
+        Some(MetricDataOneof::Gauge(slices)) => {
+            decode_number_container_pb(
+                &slices,
+                service,
+                stream_fp,
+                stream_id,
+                &name,
+                &unit,
+                false,
+                received_unix_nano,
+                budget_limit,
+                decoded_bytes,
+                out,
+            )?;
+        }
+        Some(MetricDataOneof::Sum(slices)) => {
+            decode_number_container_pb(
+                &slices,
+                service,
+                stream_fp,
+                stream_id,
+                &name,
+                &unit,
+                true,
+                received_unix_nano,
+                budget_limit,
+                decoded_bytes,
+                out,
+            )?;
+        }
+        Some(MetricDataOneof::Hist(slices) | MetricDataOneof::Summary(slices)) => {
+            reject_pb_container_dps(
+                &slices,
+                service,
+                received_unix_nano,
+                decoded_bytes,
+                budget_limit,
+                out,
+            )?;
+        }
+        Some(MetricDataOneof::ExpHist(slices)) => {
+            decode_exp_hist_container_pb(
+                &slices,
+                service,
+                stream_fp,
+                stream_id,
+                &name,
+                &unit,
+                received_unix_nano,
+                budget_limit,
+                decoded_bytes,
+                out,
+            )?;
+        }
+        None => {}
     }
     Ok(())
 }
 
 /// Extract `time_unix_nano` (field 3, fixed64 across all OTLP metric `DataPoint` types)
-/// without heap allocation so rejected points mark the affected interval (#20).
-fn extract_pb_dp_time_ns(mut dp: &[u8], fallback_ns: u64) -> u64 {
+/// without heap allocation while propagating any malformed inner wire framing (R9#16).
+fn extract_pb_dp_time_ns(mut dp: &[u8], fallback_ns: u64) -> Result<u64, ProtoErr> {
     let ctx = DecodeContext::default();
     let mut ts = 0_u64;
     while !dp.is_empty() {
-        let Ok((tag, wire)) = encoding::decode_key(&mut dp) else {
-            break;
-        };
-        if tag == 3 && wire == WireType::SixtyFourBit {
-            let _ = encoding::fixed64::merge(wire, &mut ts, &mut dp, ctx.clone());
-        } else if encoding::skip_field(wire, tag, &mut dp, ctx.clone()).is_err() {
-            break;
+        let (tag, wire) = encoding::decode_key(&mut dp)?;
+        if tag == 3 {
+            encoding::fixed64::merge(wire, &mut ts, &mut dp, ctx.clone())?;
+        } else {
+            encoding::skip_field(wire, tag, &mut dp, ctx.clone())?;
         }
     }
-    if ts == 0 { fallback_ns } else { ts }
+    Ok(if ts == 0 { fallback_ns } else { ts })
 }
 
 fn reject_pb_scope_metrics_dps(
@@ -1649,7 +1715,7 @@ fn reject_pb_scope_metrics_dps(
                     let cbuf = decode_len_delimited(&mut mbuf)?;
                     saw_any = true;
                     reject_pb_container_dps(
-                        cbuf,
+                        &[cbuf],
                         service,
                         fallback_ns,
                         decoded_bytes,
@@ -1671,7 +1737,7 @@ fn reject_pb_scope_metrics_dps(
 }
 
 fn reject_pb_container_dps(
-    mut buf: &[u8],
+    slices: &[&[u8]],
     service: &Arc<str>,
     fallback_ns: u64,
     decoded_bytes: &mut usize,
@@ -1680,15 +1746,18 @@ fn reject_pb_container_dps(
 ) -> Result<(), ProtoErr> {
     let ctx = DecodeContext::default();
     let mut saw_any = false;
-    while !buf.is_empty() {
-        let (tag, wire) = encoding::decode_key(&mut buf)?;
-        if tag == 1 && wire == WireType::LengthDelimited {
-            let dp = decode_len_delimited(&mut buf)?;
-            saw_any = true;
-            let ts = extract_pb_dp_time_ns(dp, fallback_ns);
-            out.record_reject(service, ts, decoded_bytes, budget_limit);
-        } else {
-            encoding::skip_field(wire, tag, &mut buf, ctx.clone())?;
+    for &raw in slices {
+        let mut buf = raw;
+        while !buf.is_empty() {
+            let (tag, wire) = encoding::decode_key(&mut buf)?;
+            if tag == 1 && wire == WireType::LengthDelimited {
+                let dp = decode_len_delimited(&mut buf)?;
+                saw_any = true;
+                let ts = extract_pb_dp_time_ns(dp, fallback_ns)?;
+                out.record_reject(service, ts, decoded_bytes, budget_limit);
+            } else {
+                encoding::skip_field(wire, tag, &mut buf, ctx.clone())?;
+            }
         }
     }
     if !saw_any {
@@ -1699,7 +1768,7 @@ fn reject_pb_container_dps(
 
 #[allow(clippy::too_many_arguments)]
 fn decode_number_container_pb(
-    buf: &[u8],
+    slices: &[&[u8]],
     service: &Arc<str>,
     stream_fp: &Arc<str>,
     stream_id: &Arc<MetricStreamIdentity>,
@@ -1716,88 +1785,84 @@ fn decode_number_container_pb(
     let mut is_monotonic = false;
     let mut has_dps = false;
 
-    // Pass 1: read container metadata without collecting slice vecs.
-    let mut scan = buf;
-    while !scan.is_empty() {
-        let (tag, wire) = encoding::decode_key(&mut scan)?;
-        match tag {
-            1 if wire == WireType::LengthDelimited => {
-                let _ = decode_len_delimited(&mut scan)?;
-                has_dps = true;
+    // Pass 1: merge container metadata across all repeated occurrences of this oneof arm (R9#17).
+    for &buf in slices {
+        let mut scan = buf;
+        while !scan.is_empty() {
+            let (tag, wire) = encoding::decode_key(&mut scan)?;
+            match tag {
+                1 if wire == WireType::LengthDelimited => {
+                    let _ = decode_len_delimited(&mut scan)?;
+                    has_dps = true;
+                }
+                2 if is_sum => {
+                    let mut t = 0_i32;
+                    encoding::int32::merge(wire, &mut t, &mut scan, ctx.clone())?;
+                    temporality = AggregationTemporality::from_proto(t);
+                }
+                3 if is_sum => {
+                    encoding::bool::merge(wire, &mut is_monotonic, &mut scan, ctx.clone())?;
+                }
+                _ => encoding::skip_field(wire, tag, &mut scan, ctx.clone())?,
             }
-            2 if is_sum => {
-                let mut t = 0_i32;
-                encoding::int32::merge(wire, &mut t, &mut scan, ctx.clone())?;
-                temporality = AggregationTemporality::from_proto(t);
-            }
-            3 if is_sum => {
-                encoding::bool::merge(wire, &mut is_monotonic, &mut scan, ctx.clone())?;
-            }
-            _ => encoding::skip_field(wire, tag, &mut scan, ctx.clone())?,
         }
     }
     if !has_dps {
         return Ok(());
     }
 
-    // Pass 2: stream data points directly with an upfront DecodeBudget.
-    let mut scan = buf;
-    while !scan.is_empty() {
-        let (tag, wire) = encoding::decode_key(&mut scan)?;
-        if tag == 1 && wire == WireType::LengthDelimited {
-            let dp = decode_len_delimited(&mut scan)?;
-            if out.points.len() >= MAX_ITEMS_PER_REQUEST || *decoded_bytes >= budget_limit {
-                out.record_reject(
-                    service,
-                    extract_pb_dp_time_ns(dp, received_unix_nano),
-                    decoded_bytes,
-                    budget_limit,
-                );
-                continue;
-            }
-            let avail = budget_limit.saturating_sub(*decoded_bytes);
-            let mut item_budget = DecodeBudget::new(avail);
-            match decode_number_dp_pb(dp, received_unix_nano, &mut item_budget) {
-                Ok(Some((start_ns, time_ns, attrs, val))) => {
-                    let cost = item_budget.spent(avail).max(96);
-                    if decoded_bytes.saturating_add(cost) > budget_limit {
-                        out.record_reject(service, time_ns, decoded_bytes, budget_limit);
-                        continue;
-                    }
-                    *decoded_bytes = decoded_bytes.saturating_add(cost);
-                    let data = if is_sum {
-                        OtlpMetricData::Sum {
-                            value: val,
-                            temporality,
-                            is_monotonic,
+    // Pass 2: stream data points across all occurrences with an upfront DecodeBudget (R9#16, R9#17).
+    for &buf in slices {
+        let mut scan = buf;
+        while !scan.is_empty() {
+            let (tag, wire) = encoding::decode_key(&mut scan)?;
+            if tag == 1 && wire == WireType::LengthDelimited {
+                let dp = decode_len_delimited(&mut scan)?;
+                if out.points.len() >= MAX_ITEMS_PER_REQUEST || *decoded_bytes >= budget_limit {
+                    let ts = extract_pb_dp_time_ns(dp, received_unix_nano)?;
+                    out.record_reject(service, ts, decoded_bytes, budget_limit);
+                    continue;
+                }
+                let avail = budget_limit.saturating_sub(*decoded_bytes);
+                let mut item_budget = DecodeBudget::new(avail);
+                match decode_number_dp_pb(dp, received_unix_nano, &mut item_budget) {
+                    Ok(Some((start_ns, time_ns, attrs, val))) => {
+                        let cost = item_budget.spent(avail).max(96);
+                        if decoded_bytes.saturating_add(cost) > budget_limit {
+                            out.record_reject(service, time_ns, decoded_bytes, budget_limit);
+                            continue;
                         }
-                    } else {
-                        OtlpMetricData::Gauge(val)
-                    };
-                    out.points.push(OtlpMetricPoint {
-                        service: Arc::clone(service),
-                        stream_fingerprint: Arc::clone(stream_fp),
-                        stream_identity: Arc::clone(stream_id),
-                        name: Arc::clone(name),
-                        unit: Arc::clone(unit),
-                        start_time_unix_nano: start_ns,
-                        time_unix_nano: time_ns,
-                        attributes: attrs,
-                        data,
-                    });
+                        *decoded_bytes = decoded_bytes.saturating_add(cost);
+                        let data = if is_sum {
+                            OtlpMetricData::Sum {
+                                value: val,
+                                temporality,
+                                is_monotonic,
+                            }
+                        } else {
+                            OtlpMetricData::Gauge(val)
+                        };
+                        out.points.push(OtlpMetricPoint {
+                            service: Arc::clone(service),
+                            stream_fingerprint: Arc::clone(stream_fp),
+                            stream_identity: Arc::clone(stream_id),
+                            name: Arc::clone(name),
+                            unit: Arc::clone(unit),
+                            start_time_unix_nano: start_ns,
+                            time_unix_nano: time_ns,
+                            attributes: attrs,
+                            data,
+                        });
+                    }
+                    Ok(None) | Err(ProtoErr::BudgetExceeded) => {
+                        let ts = extract_pb_dp_time_ns(dp, received_unix_nano)?;
+                        out.record_reject(service, ts, decoded_bytes, budget_limit);
+                    }
+                    Err(e @ ProtoErr::Wire(_)) => return Err(e),
                 }
-                Ok(None) | Err(ProtoErr::BudgetExceeded) => {
-                    out.record_reject(
-                        service,
-                        extract_pb_dp_time_ns(dp, received_unix_nano),
-                        decoded_bytes,
-                        budget_limit,
-                    );
-                }
-                Err(e @ ProtoErr::Wire(_)) => return Err(e),
+            } else {
+                encoding::skip_field(wire, tag, &mut scan, ctx.clone())?;
             }
-        } else {
-            encoding::skip_field(wire, tag, &mut scan, ctx.clone())?;
         }
     }
     Ok(())
@@ -1852,7 +1917,7 @@ fn decode_number_dp_pb(
 
 #[allow(clippy::too_many_arguments)]
 fn decode_exp_hist_container_pb(
-    buf: &[u8],
+    slices: &[&[u8]],
     service: &Arc<str>,
     stream_fp: &Arc<str>,
     stream_id: &Arc<MetricStreamIdentity>,
@@ -1867,77 +1932,73 @@ fn decode_exp_hist_container_pb(
     let mut temporality = AggregationTemporality::Unspecified;
     let mut has_dps = false;
 
-    let mut scan = buf;
-    while !scan.is_empty() {
-        let (tag, wire) = encoding::decode_key(&mut scan)?;
-        match tag {
-            1 if wire == WireType::LengthDelimited => {
-                let _ = decode_len_delimited(&mut scan)?;
-                has_dps = true;
+    for &buf in slices {
+        let mut scan = buf;
+        while !scan.is_empty() {
+            let (tag, wire) = encoding::decode_key(&mut scan)?;
+            match tag {
+                1 if wire == WireType::LengthDelimited => {
+                    let _ = decode_len_delimited(&mut scan)?;
+                    has_dps = true;
+                }
+                2 => {
+                    let mut t = 0_i32;
+                    encoding::int32::merge(wire, &mut t, &mut scan, ctx.clone())?;
+                    temporality = AggregationTemporality::from_proto(t);
+                }
+                _ => encoding::skip_field(wire, tag, &mut scan, ctx.clone())?,
             }
-            2 => {
-                let mut t = 0_i32;
-                encoding::int32::merge(wire, &mut t, &mut scan, ctx.clone())?;
-                temporality = AggregationTemporality::from_proto(t);
-            }
-            _ => encoding::skip_field(wire, tag, &mut scan, ctx.clone())?,
         }
     }
     if !has_dps {
         return Ok(());
     }
 
-    let mut scan = buf;
-    while !scan.is_empty() {
-        let (tag, wire) = encoding::decode_key(&mut scan)?;
-        if tag == 1 && wire == WireType::LengthDelimited {
-            let dp = decode_len_delimited(&mut scan)?;
-            if out.points.len() >= MAX_ITEMS_PER_REQUEST || *decoded_bytes >= budget_limit {
-                out.record_reject(
-                    service,
-                    extract_pb_dp_time_ns(dp, received_unix_nano),
-                    decoded_bytes,
-                    budget_limit,
-                );
-                continue;
-            }
-            let avail = budget_limit.saturating_sub(*decoded_bytes);
-            let mut item_budget = DecodeBudget::new(avail);
-            match decode_exp_hist_dp_pb(dp, received_unix_nano, &mut item_budget) {
-                Ok(Some((start_ns, time_ns, attrs, hist))) => {
-                    let cost = item_budget.spent(avail).max(128);
-                    if decoded_bytes.saturating_add(cost) > budget_limit {
-                        out.record_reject(service, time_ns, decoded_bytes, budget_limit);
-                        continue;
+    for &buf in slices {
+        let mut scan = buf;
+        while !scan.is_empty() {
+            let (tag, wire) = encoding::decode_key(&mut scan)?;
+            if tag == 1 && wire == WireType::LengthDelimited {
+                let dp = decode_len_delimited(&mut scan)?;
+                if out.points.len() >= MAX_ITEMS_PER_REQUEST || *decoded_bytes >= budget_limit {
+                    let ts = extract_pb_dp_time_ns(dp, received_unix_nano)?;
+                    out.record_reject(service, ts, decoded_bytes, budget_limit);
+                    continue;
+                }
+                let avail = budget_limit.saturating_sub(*decoded_bytes);
+                let mut item_budget = DecodeBudget::new(avail);
+                match decode_exp_hist_dp_pb(dp, received_unix_nano, &mut item_budget) {
+                    Ok(Some((start_ns, time_ns, attrs, hist))) => {
+                        let cost = item_budget.spent(avail).max(128);
+                        if decoded_bytes.saturating_add(cost) > budget_limit {
+                            out.record_reject(service, time_ns, decoded_bytes, budget_limit);
+                            continue;
+                        }
+                        *decoded_bytes = decoded_bytes.saturating_add(cost);
+                        out.points.push(OtlpMetricPoint {
+                            service: Arc::clone(service),
+                            stream_fingerprint: Arc::clone(stream_fp),
+                            stream_identity: Arc::clone(stream_id),
+                            name: Arc::clone(name),
+                            unit: Arc::clone(unit),
+                            start_time_unix_nano: start_ns,
+                            time_unix_nano: time_ns,
+                            attributes: attrs,
+                            data: OtlpMetricData::ExpHistogram {
+                                histogram: hist,
+                                temporality,
+                            },
+                        });
                     }
-                    *decoded_bytes = decoded_bytes.saturating_add(cost);
-                    out.points.push(OtlpMetricPoint {
-                        service: Arc::clone(service),
-                        stream_fingerprint: Arc::clone(stream_fp),
-                        stream_identity: Arc::clone(stream_id),
-                        name: Arc::clone(name),
-                        unit: Arc::clone(unit),
-                        start_time_unix_nano: start_ns,
-                        time_unix_nano: time_ns,
-                        attributes: attrs,
-                        data: OtlpMetricData::ExpHistogram {
-                            histogram: hist,
-                            temporality,
-                        },
-                    });
+                    Ok(None) | Err(ProtoErr::BudgetExceeded) => {
+                        let ts = extract_pb_dp_time_ns(dp, received_unix_nano)?;
+                        out.record_reject(service, ts, decoded_bytes, budget_limit);
+                    }
+                    Err(e @ ProtoErr::Wire(_)) => return Err(e),
                 }
-                Ok(None) | Err(ProtoErr::BudgetExceeded) => {
-                    out.record_reject(
-                        service,
-                        extract_pb_dp_time_ns(dp, received_unix_nano),
-                        decoded_bytes,
-                        budget_limit,
-                    );
-                }
-                Err(e @ ProtoErr::Wire(_)) => return Err(e),
+            } else {
+                encoding::skip_field(wire, tag, &mut scan, ctx.clone())?;
             }
-        } else {
-            encoding::skip_field(wire, tag, &mut scan, ctx.clone())?;
         }
     }
     Ok(())

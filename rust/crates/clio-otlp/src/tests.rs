@@ -432,3 +432,56 @@ fn round8_pb_metrics_budget_charges_first_resource_metadata_and_validates_skippe
     let truncated = &pb[..pb.len() - 3];
     assert!(decode_metrics_protobuf_with_budget(truncated, recv, 64).is_err());
 }
+
+#[test]
+fn round9_pb_metrics_merges_repeated_same_oneof_arm_and_validates_skipped_dp_wire() {
+    fn encode_ld(field_num: u32, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let tag = (field_num << 3) | 2;
+        prost::encoding::encode_varint(u64::from(tag), &mut out);
+        prost::encoding::encode_varint(payload.len() as u64, &mut out);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    let recv = 1_796_000_000_000_000_000_u64;
+
+    let make_dp = |ts: u64, val: i64| -> Vec<u8> {
+        let mut dp = Vec::new();
+        prost::encoding::encode_varint((3 << 3) | 1, &mut dp);
+        dp.extend_from_slice(&ts.to_le_bytes());
+        prost::encoding::encode_varint((6 << 3) | 1, &mut dp);
+        dp.extend_from_slice(&val.to_le_bytes());
+        dp
+    };
+
+    // Metric message with TWO separate `gauge` (field 5) occurrences (proto3 merge semantics, R9#17).
+    let mut metric = Vec::new();
+    metric.extend(encode_ld(1, b"cpu.util"));
+    metric.extend(encode_ld(5, &encode_ld(1, &make_dp(recv, 11))));
+    metric.extend(encode_ld(5, &encode_ld(1, &make_dp(recv + 1_000_000, 22))));
+
+    let sm = encode_ld(2, &metric);
+    let rm = encode_ld(2, &sm);
+    let req = encode_ld(1, &rm);
+
+    let decoded = decode_metrics_protobuf(&req, recv).expect("merge repeated gauge arms");
+    assert_eq!(
+        decoded.points.len(),
+        2,
+        "both repeated Gauge oneof slices must be merged, not overwritten"
+    );
+
+    // Malformed fixed64 inside a budget-skipped datapoint must return Err(Malformed) (R9#16).
+    let mut bad_dp = Vec::new();
+    prost::encoding::encode_varint((3 << 3) | 1, &mut bad_dp);
+    bad_dp.extend_from_slice(&[1, 2, 3]);
+    let mut bad_metric = Vec::new();
+    bad_metric.extend(encode_ld(1, b"bad.metric"));
+    bad_metric.extend(encode_ld(5, &encode_ld(1, &bad_dp)));
+    let bad_req = encode_ld(1, &encode_ld(2, &encode_ld(2, &bad_metric)));
+    assert!(
+        decode_metrics_protobuf_with_budget(&bad_req, recv, 1).is_err(),
+        "malformed skipped datapoint wire must fail decoding"
+    );
+}

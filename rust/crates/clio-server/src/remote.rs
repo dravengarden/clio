@@ -539,21 +539,32 @@ fn redact_diagnostic_text(raw: &str, was_truncated: bool) -> String {
             }
         }
     };
+    let mut in_credential_header = false;
     for line in raw.lines() {
         let t = line.trim();
         if t.is_empty() {
             if !plain_block.is_empty() {
                 plain_block.push(line);
             }
+            // Whitespace-only lines preserve folded credential-header state (R8#3, R9#1).
+            continue;
+        }
+        if in_credential_header && line.starts_with([' ', '\t']) {
+            // Keep indented continuations (even JSON-shaped strings/objects) attached to the
+            // credential header block before JSON classification runs (R9#1).
+            plain_block.push(line);
             continue;
         }
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(t) {
             flush_plain(&mut plain_block, &mut out_lines);
+            in_credential_header = false;
             out_lines.push(redact_diagnostic_json(&val).to_string());
         } else if t.starts_with('{') || t.starts_with('[') || (was_truncated && t.contains("\":")) {
             flush_plain(&mut plain_block, &mut out_lines);
+            in_credential_header = false;
             out_lines.push("[redacted incomplete structured diagnostic]".into());
         } else {
+            in_credential_header = clio_core::line_has_credential_header(line);
             plain_block.push(line);
         }
     }
@@ -3385,5 +3396,13 @@ mod tests {
         assert!(!clean.contains("part1"), "{clean}");
         assert!(!clean.contains("folded_secret_token"), "{clean}");
         assert!(clean.contains("X-Status: failed"), "{clean}");
+
+        // R9#1: JSON-shaped indented continuation lines after a credential header must stay in
+        // header continuation mode and be scrubbed instead of re-parsed as standalone JSON.
+        let json_cont = "Authorization: part1\n   \n  \"quoted_secret_token\"\n  {\"raw\":\"nested_secret\"}\nX-Status: ok";
+        let clean_j = redact_diagnostic_text(json_cont, false);
+        assert!(!clean_j.contains("quoted_secret_token"), "{clean_j}");
+        assert!(!clean_j.contains("nested_secret"), "{clean_j}");
+        assert!(clean_j.contains("X-Status: ok"), "{clean_j}");
     }
 }

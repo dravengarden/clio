@@ -384,6 +384,7 @@ impl Logger {
 /// Owns a stream directory and its writer and background threads.
 pub struct AsyncLogWriter {
     dir: PathBuf,
+    open_added_bytes: u64,
     handle: LogHandle,
     retain_lock: Arc<Mutex<()>>,
     writer: Option<JoinHandle<StreamCore>>,
@@ -400,6 +401,7 @@ impl AsyncLogWriter {
         options: &WriterOptions,
     ) -> Result<Self, FsError> {
         let core = StreamCore::open(dir.as_ref(), policy)?;
+        let open_added_bytes = core.open_added_bytes;
         let stats = Arc::new(WriterStats::default());
         // Why a count bound as well: it caps per-message overhead for tiny records.
         let (tx, rx) = mpsc::sync_channel::<Msg>(65_536);
@@ -428,6 +430,7 @@ impl AsyncLogWriter {
             .spawn(move || bg.run(&bg_rx))?;
         Ok(Self {
             dir,
+            open_added_bytes,
             handle: LogHandle {
                 tx,
                 stats,
@@ -472,6 +475,12 @@ impl AsyncLogWriter {
     #[must_use]
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// Net metadata bytes written during `open` (e.g. policy creation or `.len` migration, R9#12).
+    #[must_use]
+    pub fn open_added_bytes(&self) -> u64 {
+        self.open_added_bytes
     }
 
     /// Synchronously validate, enqueue, and append a batch of OTLP records, returning per-item

@@ -39,6 +39,7 @@ def _split_key_value(text: str) -> tuple[str, str] | None:
     in_single = False
     in_double = False
     escaped = False
+    depth = 0
     for idx, ch in enumerate(text):
         if escaped:
             escaped = False
@@ -56,7 +57,11 @@ def _split_key_value(text: str) -> tuple[str, str] | None:
                 in_double = True
             elif ch == "'":
                 in_single = True
-            elif ch == ":" and (idx + 1 == len(text) or text[idx + 1].isspace()):
+            elif ch in "[{":
+                depth += 1
+            elif ch in "]}":
+                depth = max(0, depth - 1)
+            elif depth == 0 and ch == ":" and (idx + 1 == len(text) or text[idx + 1].isspace()):
                 return text[:idx].strip(), text[idx + 1 :].strip()
     return None
 
@@ -134,7 +139,9 @@ def parse_inline_scalar(raw: str) -> Any:
         for part in _split_flow_items(inner):
             kv = _split_key_value(part)
             assert kv is not None, f"invalid flow mapping entry: {part!r}"
-            out[_unquote_key(kv[0])] = parse_inline_scalar(kv[1])
+            key = _unquote_key(kv[0])
+            assert key not in out, f"duplicate YAML flow mapping key {key!r}"
+            out[key] = parse_inline_scalar(kv[1])
         return out
     if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
         try:
@@ -232,6 +239,9 @@ def _parse_sequence(lines: list[str], idx: int, seq_indent: int) -> tuple[list[A
                     continue
             items.append(None)
             continue
+        if rest.startswith("{") or rest.startswith("["):
+            items.append(parse_inline_scalar(rest))
+            continue
         kv = _split_key_value(rest)
         if kv is not None:
             k_raw, v_raw = kv
@@ -245,7 +255,9 @@ def _parse_sequence(lines: list[str], idx: int, seq_indent: int) -> tuple[list[A
                 next_indent = len(lines[next_idx]) - len(lines[next_idx].lstrip(" "))
                 if next_indent > seq_indent:
                     more, idx = _parse_mapping(lines, next_idx, next_indent)
-                    obj.update(more)
+                    for mk, mv in more.items():
+                        assert mk not in obj, f"duplicate YAML mapping key {mk!r} in sequence item"
+                        obj[mk] = mv
             items.append(obj)
         else:
             items.append(parse_inline_scalar(rest))
@@ -292,6 +304,7 @@ def _parse_mapping(lines: list[str], idx: int, map_indent: int) -> tuple[dict[st
         assert kv is not None, f"expected `key: value` at line {idx + 1}: {raw!r}"
         k_raw, v_raw = kv
         key = _unquote_key(k_raw)
+        assert key not in mapping, f"duplicate YAML mapping key {key!r} at line {idx + 1}"
         idx += 1
         val, idx = _parse_mapping_value(lines, idx, map_indent, v_raw)
         mapping[key] = val
@@ -374,16 +387,19 @@ def _matches_type(value: Any, typ: str) -> bool:
 
 
 def validate_value(schemas: dict[str, dict[str, Any]], schema: dict[str, Any], value: Any, path: str) -> None:
-    if "$ref" in schema:
+    has_ref = "$ref" in schema
+    if has_ref:
         target = resolve_schema_ref(schemas, schema["$ref"], path)
         validate_value(schemas, target, value, path)
-        return
+        if len(schema) == 1:
+            return
 
-    expected_type = schema.get("type")
-    allowed_types = expected_type if isinstance(expected_type, list) else [expected_type]
-    assert any(isinstance(t, str) and _matches_type(value, t) for t in allowed_types), (
-        f"{path}: value {value!r} ({type(value).__name__}) does not match allowed types {allowed_types}"
-    )
+    if not has_ref or "type" in schema:
+        expected_type = schema.get("type")
+        allowed_types = expected_type if isinstance(expected_type, list) else [expected_type]
+        assert any(isinstance(t, str) and _matches_type(value, t) for t in allowed_types), (
+            f"{path}: value {value!r} ({type(value).__name__}) does not match allowed types {allowed_types}"
+        )
 
     if value is None or isinstance(value, bool):
         return
@@ -392,6 +408,14 @@ def validate_value(schemas: dict[str, dict[str, Any]], schema: dict[str, Any], v
         props = schema.get("properties", {})
         for req in schema.get("required", []):
             assert req in value, f"{path}: missing required key `{req}`"
+        if "minProperties" in schema:
+            assert len(value) >= schema["minProperties"], (
+                f"{path}: len {len(value)} < minProperties {schema['minProperties']}"
+            )
+        if "maxProperties" in schema:
+            assert len(value) <= schema["maxProperties"], (
+                f"{path}: len {len(value)} > maxProperties {schema['maxProperties']}"
+            )
         addl = schema.get("additionalProperties", True)
         if addl is False:
             extra = set(value.keys()) - set(props.keys())
@@ -417,6 +441,8 @@ def validate_value(schemas: dict[str, dict[str, Any]], schema: dict[str, Any], v
     if isinstance(value, (int, float)):
         if "minimum" in schema:
             assert value >= schema["minimum"], f"{path}: {value} < minimum {schema['minimum']}"
+        if "maximum" in schema:
+            assert value <= schema["maximum"], f"{path}: {value} > maximum {schema['maximum']}"
         return
 
     if isinstance(value, str):
@@ -437,7 +463,10 @@ def validate_spec_contract(spec: str, vec_bytes: bytes) -> None:
     doc = parse_yaml_document(spec)
     assert doc.get("openapi") == "3.1.0", "OpenAPI 3.1.0 header missing"
     assert "webhooks" in doc and isinstance(doc["webhooks"], dict), "webhooks section missing"
-    assert "X-Clio-Delivery-Id == event_id" in spec, "delivery-id invariant missing"
+    webhook_desc = get_nested(doc, ["webhooks", "clioAlert", "post", "description"])
+    assert isinstance(webhook_desc, str) and "X-Clio-Delivery-Id == event_id" in webhook_desc, (
+        "delivery-id invariant missing from parsed webhooks.clioAlert.post.description"
+    )
 
     schemas = get_nested(doc, ["components", "schemas"])
     assert isinstance(schemas, dict), "components.schemas must be a mapping"

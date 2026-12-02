@@ -149,11 +149,54 @@ fn lex(src: &str) -> Result<Vec<Tok>, FilterError> {
                         let Some(&esc) = chars.get(i) else {
                             return Err(err("unterminated string"));
                         };
-                        s.push(match esc {
-                            'n' => '\n',
-                            't' => '\t',
-                            other => other,
-                        });
+                        match esc {
+                            'n' => s.push('\n'),
+                            'r' => s.push('\r'),
+                            't' => s.push('\t'),
+                            'b' => s.push('\u{0008}'),
+                            'f' => s.push('\u{000c}'),
+                            '\\' => s.push('\\'),
+                            '"' => s.push('"'),
+                            '\'' => s.push('\''),
+                            '/' => s.push('/'),
+                            'u' => {
+                                let parse_hex4 = |start: usize| -> Result<u16, FilterError> {
+                                    let slice = chars
+                                        .get(start..start + 4)
+                                        .ok_or_else(|| err("incomplete \\uXXXX escape"))?;
+                                    let hex: String = slice.iter().collect();
+                                    u16::from_str_radix(&hex, 16)
+                                        .map_err(|_| err("invalid \\uXXXX escape"))
+                                };
+                                let code = parse_hex4(i + 1)?;
+                                i += 4;
+                                if (0xD800..=0xDBFF).contains(&code) {
+                                    if chars.get(i + 1) != Some(&'\\')
+                                        || chars.get(i + 2) != Some(&'u')
+                                    {
+                                        return Err(err("unpaired high surrogate in \\u escape"));
+                                    }
+                                    let low = parse_hex4(i + 3)?;
+                                    if !(0xDC00..=0xDFFF).contains(&low) {
+                                        return Err(err("invalid low surrogate in \\u escape"));
+                                    }
+                                    i += 6;
+                                    let cp = 0x10000
+                                        + ((u32::from(code) - 0xD800) << 10)
+                                        + (u32::from(low) - 0xDC00);
+                                    let decoded = char::from_u32(cp)
+                                        .ok_or_else(|| err("invalid unicode scalar"))?;
+                                    s.push(decoded);
+                                } else if (0xDC00..=0xDFFF).contains(&code) {
+                                    return Err(err("unpaired low surrogate in \\u escape"));
+                                } else {
+                                    let decoded = char::from_u32(u32::from(code))
+                                        .ok_or_else(|| err("invalid unicode scalar"))?;
+                                    s.push(decoded);
+                                }
+                            }
+                            other => s.push(other),
+                        }
                     } else {
                         s.push(ch);
                     }
@@ -637,5 +680,22 @@ mod tests {
         let json = serde_json::to_string(&f).expect("ser");
         let back: Filter = serde_json::from_str(&json).expect("de");
         assert_eq!(back.source(), "level >= warning");
+    }
+
+    #[test]
+    fn round9_json_string_escapes_and_surrogate_pairs_round_trip() {
+        let mut r = rec();
+        r.service = "svc\r\n\u{000b}\u{1f680}".into();
+        let expr = format!(
+            "service == {}",
+            serde_json::to_string(&r.service).expect("json escape")
+        );
+        let f = Filter::parse(&expr).expect("parse escaped service");
+        assert!(f.matches(&r), "escaped filter {expr} must match record");
+
+        // Explicit surrogate pair form for U+1F680 (rocket): \uD83D\uDE80
+        let f_surr =
+            Filter::parse(r#"service == "svc\r\n\u000b\uD83D\uDE80""#).expect("parse surrogate");
+        assert!(f_surr.matches(&r), "surrogate pair must decode to U+1F680");
     }
 }

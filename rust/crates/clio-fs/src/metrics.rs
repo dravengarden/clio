@@ -757,11 +757,14 @@ pub fn is_otlp_emitter_dir(emitter_dir: &Path) -> bool {
 /// strictly for recognized legacy schemas (`clio-metric-interval` / `clio-metric-interval-v1`),
 /// validating per-key provenance by point kind and emitter context so ordinary user attributes
 /// (such as `clio.monotonic=false` on a Gauge or standalone `clio.unit`) are preserved (#19).
-pub fn normalize_legacy_otlp_point(schema: &str, emitter: &str, dp: &mut DataPoint) {
+/// Returns `true` if a legacy v1 point contains an ambiguous `attributes["clio.unit"]`
+/// without legacy stream provenance (`clio.stream` / `clio.monotonic`), so callers can mark
+/// the affected interval `Partial` rather than silently splitting series across upgrades (R9#25).
+pub fn normalize_legacy_otlp_point(schema: &str, emitter: &str, dp: &mut DataPoint) -> bool {
     if !matches!(schema, "clio-metric-interval" | "clio-metric-interval-v1")
         || !dp.stream_meta.is_empty()
     {
-        return;
+        return false;
     }
     let has_legacy_stream_fp = dp
         .attributes
@@ -792,14 +795,17 @@ pub fn normalize_legacy_otlp_point(schema: &str, emitter: &str, dp: &mut DataPoi
     if has_legacy_overflow_service && let Some(v) = dp.attributes.remove("clio.service") {
         dp.stream_meta.insert("service".into(), v);
     }
-    if (has_legacy_stream_fp || has_legacy_sum_monotonic)
-        && dp
-            .attributes
-            .get("clio.unit")
-            .is_some_and(serde_json::Value::is_string)
-        && let Some(v) = dp.attributes.remove("clio.unit")
-    {
-        dp.stream_meta.insert("unit".into(), v);
+    let has_clio_unit = dp
+        .attributes
+        .get("clio.unit")
+        .is_some_and(serde_json::Value::is_string);
+    if has_clio_unit && (has_legacy_stream_fp || has_legacy_sum_monotonic) {
+        if let Some(v) = dp.attributes.remove("clio.unit") {
+            dp.stream_meta.insert("unit".into(), v);
+        }
+        false
+    } else {
+        has_clio_unit
     }
 }
 
@@ -970,21 +976,32 @@ pub fn read_metrics(dir: &Path, q: &MetricsQuery) -> Result<MetricsReport, FsErr
     // Ignore lock-only phantom emitter directories that have neither `job.json` nor any
     // interval `*.json` files (e.g. after a first OTLP write failed storage admission),
     // while retaining missing-job errors for directories with actual orphaned intervals (R8#15).
+    // Ignore ONLY emitter directories positively verified to have NotFound `job.json` AND
+    // a readable directory listing with zero `*.json` files. Any inaccessible directory
+    // (`PermissionDenied` / I/O error) is retained so coverage reports incomplete (R8#15, R9#24).
     emitters.retain(|emitter| {
         let edir = root.join(emitter);
-        if fs::symlink_metadata(edir.join(JOB_FILE)).is_ok() {
-            return true;
+        match fs::symlink_metadata(edir.join(JOB_FILE)) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return true,
         }
-        fs::read_dir(&edir).ok().is_some_and(|rd| {
-            rd.flatten().any(|e| {
-                e.file_name().to_str().is_some_and(|name| {
-                    name != LOCK_FILE
-                        && Path::new(name)
-                            .extension()
-                            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
-                })
-            })
-        })
+        let Ok(rd) = fs::read_dir(&edir) else {
+            return true;
+        };
+        for entry in rd {
+            let Ok(e) = entry else {
+                return true;
+            };
+            if e.file_name().to_str().is_some_and(|name| {
+                name != LOCK_FILE
+                    && Path::new(name)
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+            }) {
+                return true;
+            }
+        }
+        false
     });
     emitters.sort();
     let mut complete = 0;
@@ -1067,21 +1084,31 @@ pub fn read_metrics(dir: &Path, q: &MetricsQuery) -> Result<MetricsReport, FsErr
             } else {
                 None
             };
-            match (file.status, loss_affected_reason) {
+            let emitter_key = (!q.combine_emitters).then(|| emitter.clone());
+            let allow_legacy_norm = job.job_hash == OTLP_INGEST_JOB_HASH
+                && file.schema != INTERVAL_SCHEMA_V2
+                && file.points.iter().all(|p| p.stream_meta.is_empty());
+            let mut normalized_points = file.points;
+            let mut ambiguous_legacy_unit = false;
+            if allow_legacy_norm {
+                for p in &mut normalized_points {
+                    if normalize_legacy_otlp_point(&file.schema, &emitter, p) {
+                        ambiguous_legacy_unit = true;
+                    }
+                }
+            }
+            let effective_reason = loss_affected_reason.or_else(|| {
+                ambiguous_legacy_unit
+                    .then(|| "legacy v1 interval contains ambiguous clio.unit attribute".to_owned())
+            });
+            match (file.status, effective_reason) {
                 (IntervalStatus::Complete, None) => complete += 1,
                 (IntervalStatus::Complete, Some(reason)) => {
                     incomplete.push(state(IntervalStatus::Partial, Some(reason)));
                 }
                 (status, _) => incomplete.push(state(status, file.stale_reason.clone())),
             }
-            let emitter_key = (!q.combine_emitters).then(|| emitter.clone());
-            let allow_legacy_norm = job.job_hash == OTLP_INGEST_JOB_HASH
-                && file.schema != INTERVAL_SCHEMA_V2
-                && file.points.iter().all(|p| p.stream_meta.is_empty());
-            for mut p in file.points {
-                if allow_legacy_norm {
-                    normalize_legacy_otlp_point(&file.schema, &emitter, &mut p);
-                }
+            for p in normalized_points {
                 if !q.names.is_empty() && !q.names.contains(&p.name) {
                     continue;
                 }
