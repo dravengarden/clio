@@ -190,10 +190,14 @@ pub fn list(dir: &Path) -> Result<Listing, FsError> {
         .filter(|n| dir.join(seg_name(*n)).exists())
         .collect();
     for n in &complete {
+        let seg = seg_name(*n);
         if let Some(meta) = read_meta(&dir.join(idx_name(*n))) {
-            listing.segments.push((dir.join(seg_name(*n)), meta));
+            listing.segments.push((dir.join(&seg), meta));
         } else {
-            listing.unreadable += 1;
+            // Sidecar cannot be trusted/parsed: still scan the segment payload fail-open (R11#6).
+            listing
+                .segments
+                .push((dir.join(&seg), SegmentMeta::untrusted(seg)));
         }
     }
     for (meta_name, payload) in legacy_metas {

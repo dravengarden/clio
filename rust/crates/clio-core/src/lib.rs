@@ -164,36 +164,100 @@ fn is_scheme_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')
 }
 
-fn has_non_port_colon(prefix: &[u8]) -> bool {
-    let Some(pos) = prefix.iter().rposition(|&b| b == b':') else {
+fn is_valid_host_label_bytes(host: &[u8]) -> bool {
+    if host.is_empty() {
         return false;
-    };
-    let after = &prefix[pos + 1..];
-    // A valid host:port suffix has 1..=5 ASCII digits after `:`; anything else indicates
-    // userinfo (`user:pass`) where a following `'` may be part of the password (R9#2).
-    after.is_empty() || after.len() > 5 || !after.iter().all(u8::is_ascii_digit)
+    }
+    if host.starts_with(b"[") && host.ends_with(b"]") {
+        let inner = &host[1..host.len() - 1];
+        return !inner.is_empty()
+            && inner
+                .iter()
+                .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.'));
+    }
+    host.split(|&b| b == b'.').all(|label| {
+        !label.is_empty()
+            && label.first().is_some_and(u8::is_ascii_alphanumeric)
+            && label.last().is_some_and(u8::is_ascii_alphanumeric)
+            && label
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+    })
 }
 
-fn is_closing_single_quote(authority_run: &[u8], idx: usize) -> bool {
+fn is_unambiguous_non_userinfo_host(prefix: &[u8]) -> bool {
+    if prefix.is_empty() || prefix.contains(&b'@') {
+        return false;
+    }
+    if prefix.starts_with(b"[") {
+        let Some(end) = prefix.iter().position(|&b| b == b']') else {
+            return false;
+        };
+        if !is_valid_host_label_bytes(&prefix[..=end]) {
+            return false;
+        }
+        let rest = &prefix[end + 1..];
+        if rest.is_empty() {
+            return true;
+        }
+        let Some(port) = rest.strip_prefix(b":") else {
+            return false;
+        };
+        return std::str::from_utf8(port)
+            .ok()
+            .and_then(|s| s.parse::<u16>().ok())
+            .is_some_and(|p| p > 0 && !port.starts_with(b"0"));
+    }
+    if let Some(pos) = prefix.iter().rposition(|&b| b == b':') {
+        let host = &prefix[..pos];
+        let port = &prefix[pos + 1..];
+        // A single-label `alice:12345` before `'` is ambiguous with `user:numeric_pass` when
+        // `@` follows later in the run; require a dotted FQDN/IPv4 or `localhost` + valid port (R11#3).
+        let dotted_or_local = host.contains(&b'.') || host.eq_ignore_ascii_case(b"localhost");
+        let valid_port = !port.is_empty()
+            && port.len() <= 5
+            && !port.starts_with(b"0")
+            && std::str::from_utf8(port)
+                .ok()
+                .and_then(|s| s.parse::<u16>().ok())
+                .is_some_and(|p| p > 0);
+        return dotted_or_local && valid_port && is_valid_host_label_bytes(host);
+    }
+    is_valid_host_label_bytes(prefix)
+}
+
+fn is_closing_single_quote(authority_run: &[u8], idx: usize, tail_after_run: &[u8]) -> bool {
     let Some(&next) = authority_run.get(idx + 1) else {
         return true;
     };
-    if has_non_port_colon(&authority_run[..idx]) {
-        return false;
+    let has_later_at = authority_run[idx + 1..].contains(&b'@');
+    if has_later_at {
+        // If a URL path/query/fragment immediately follows the authority run (e.g.
+        // `'https://user.name:12345','sample@example.test/v1'`), fail closed and treat `'` as
+        // part of userinfo rather than a closing quote (R11#3).
+        if matches!(tail_after_run.first(), Some(b'/' | b'?' | b'#')) {
+            return false;
+        }
+        if !is_unambiguous_non_userinfo_host(&authority_run[..idx]) {
+            return false;
+        }
     }
     if matches!(next, b',' | b';')
         && authority_run
             .get(idx + 2)
             .is_none_or(|&n| matches!(n, b'\'' | b'"') || n.is_ascii_whitespace())
     {
-        return true;
+        return !has_later_at || authority_run.last() == Some(&b'\'');
     }
     if matches!(next, b')' | b']') {
         return match authority_run.get(idx + 2) {
             None => true,
-            Some(b',' | b';') => authority_run
-                .get(idx + 3)
-                .is_none_or(|&n| matches!(n, b'\'' | b'"') || n.is_ascii_whitespace()),
+            Some(b',' | b';') => {
+                authority_run
+                    .get(idx + 3)
+                    .is_none_or(|&n| matches!(n, b'\'' | b'"') || n.is_ascii_whitespace())
+                    && (!has_later_at || authority_run.last() == Some(&b'\''))
+            }
             _ => false,
         };
     }
@@ -265,8 +329,9 @@ pub fn strip_url_userinfo(input: &str) -> String {
         let mut authority_end = raw_end;
         if single_quoted {
             let run = &rbytes[..raw_end];
+            let tail = &rbytes[raw_end..];
             for (idx, &b) in run.iter().enumerate() {
-                if b == b'\'' && is_closing_single_quote(run, idx) {
+                if b == b'\'' && is_closing_single_quote(run, idx, tail) {
                     authority_end = idx;
                     break;
                 }
@@ -998,5 +1063,21 @@ User-Agent: clio-test",
             "{sq_wrapped}"
         );
         assert!(sq_wrapped.contains("bob@corp.test"), "{sq_wrapped}");
+
+        // R11#3: single-quoted URL whose password contains `','` after numeric digits must still
+        // redact up to `@` instead of mistaking `alice:12345` for `host:port`.
+        for raw_url in [
+            "'https://alice:12345','sample@example.test/v1'",
+            "'https://alice:12345','sample@example.test'",
+            "'https://user.name:12345','sample@example.test/v1'",
+        ] {
+            let scrubbed = redact_str(raw_url);
+            assert!(!scrubbed.contains("12345"), "{raw_url} -> {scrubbed}");
+            assert!(!scrubbed.contains("sample@"), "{raw_url} -> {scrubbed}");
+            assert!(
+                scrubbed.contains("[REDACTED]@example.test"),
+                "{raw_url} -> {scrubbed}"
+            );
+        }
     }
 }

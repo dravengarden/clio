@@ -209,6 +209,20 @@ pub fn run_trace(
         }
     }
 
+    // Build known local span IDs strictly from actual span rows BEFORE display truncation so
+    // logs cannot suppress missing-parent hints and truncated local spans are not misreported
+    // as missing (R11#18).
+    let local_span_ids: std::collections::BTreeSet<String> = matched
+        .iter()
+        .filter(|(is_span, _)| *is_span)
+        .filter_map(|(_, row)| {
+            row.fields
+                .get("span_id")
+                .and_then(serde_json::Value::as_str)
+        })
+        .filter_map(validated_span_id)
+        .collect();
+
     // Sort chronologically, retaining the newest `effective_limit` matches consistently with
     // `query_dir_report`'s newest-matching semantics before presenting in ascending order.
     matched.sort_by_key(|(is_span, row)| (row.ts_ms, u8::from(!*is_span)));
@@ -294,25 +308,29 @@ pub fn run_trace(
         "complete"
     };
 
-    let local_span_ids: std::collections::BTreeSet<&str> = entries
-        .iter()
-        .filter_map(|e| e.span_id.as_deref())
-        .collect();
     let mut missing_parents = std::collections::BTreeSet::new();
     let mut remote_peers = std::collections::BTreeSet::new();
     let mut linked_traces = std::collections::BTreeSet::new();
     for entry in &entries {
-        if let Some(pid) = entry.parent_span_id.as_deref()
-            && !pid.is_empty()
-            && !local_span_ids.contains(pid)
+        let is_span = entry.kind == "span";
+        if is_span
+            && let Some(pid) = entry.parent_span_id.as_deref().and_then(validated_span_id)
+            && !local_span_ids.contains(&pid)
         {
-            missing_parents.insert(pid.to_owned());
+            missing_parents.insert(pid);
         }
         collect_cross_machine_hints(
+            is_span,
             &entry.fields,
             &target,
             &mut remote_peers,
             &mut linked_traces,
+        );
+    }
+    if !missing_parents.is_empty() && coverage != "complete" {
+        reasons.push(
+            "missing_parent_span_ids reflects parent spans unresolved in the queried window/coverage"
+                .to_owned(),
         );
     }
 
@@ -330,17 +348,84 @@ pub fn run_trace(
     }
 }
 
+fn validated_hex_id(raw: &str, expected_len: usize) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() != expected_len
+        || !trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+        || trimmed.bytes().all(|b| b == b'0')
+    {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
+fn validated_span_id(raw: &str) -> Option<String> {
+    validated_hex_id(raw, 16)
+}
+
+fn validated_trace_id(raw: &str) -> Option<String> {
+    validated_hex_id(raw, 32)
+}
+
+/// Extract a validated service or host[:port] token from a peer attribute, rejecting/stripping
+/// scheme-less `user:password@host`, whitespace, control characters, and credential-bearing text (R11#17).
+fn sanitize_peer_hint(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        return None;
+    }
+    let candidate = if trimmed.contains("://") {
+        let safe = clio_core::strip_url_userinfo(trimmed);
+        let (_, after) = safe.split_once("://")?;
+        after
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or_default()
+            .rsplit('@')
+            .next()
+            .unwrap_or_default()
+            .to_owned()
+    } else if trimmed.contains('@') {
+        // Scheme-less `user:pass@host[:port]` must drop everything up to the last `@`.
+        trimmed.rsplit('@').next().unwrap_or_default().to_owned()
+    } else {
+        trimmed.to_owned()
+    };
+    let clean = clio_core::redact_str(&candidate);
+    let clean = clean.trim();
+    if clean.is_empty()
+        || clean.len() > 256
+        || clean.contains("[REDACTED]")
+        || clean.bytes().any(|b| {
+            b.is_ascii_control()
+                || b.is_ascii_whitespace()
+                || matches!(b, b'@' | b'/' | b'?' | b'#' | b'\'' | b'"')
+        })
+    {
+        return None;
+    }
+    // Only allow safe service/host[:port] characters (DNS, IPv6 brackets, gRPC/service names).
+    if !clean
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'[' | b']'))
+    {
+        return None;
+    }
+    Some(clean.to_owned())
+}
+
 fn collect_cross_machine_hints(
+    is_span: bool,
     fields: &std::collections::BTreeMap<String, serde_json::Value>,
     self_trace_id: &str,
     remote_peers: &mut std::collections::BTreeSet<String>,
     linked_traces: &mut std::collections::BTreeSet<String>,
 ) {
     let mut record_peer = |raw: &str| {
-        let cleaned = clio_core::redact_str(raw.trim());
-        let trimmed = cleaned.trim();
-        if !trimmed.is_empty() && trimmed.len() <= 256 && remote_peers.len() < 32 {
-            remote_peers.insert(trimmed.to_owned());
+        if remote_peers.len() < 32
+            && let Some(peer) = sanitize_peer_hint(raw)
+        {
+            remote_peers.insert(peer);
         }
     };
     for key in ["peer.service", "rpc.service", "net.peer.name", "url.host"] {
@@ -351,42 +436,40 @@ fn collect_cross_machine_hints(
     if let Some(addr) = fields
         .get("server.address")
         .and_then(serde_json::Value::as_str)
+        && let Some(host) = sanitize_peer_hint(addr)
     {
         if let Some(port) = fields
             .get("server.port")
             .and_then(serde_json::Value::as_u64)
+            .filter(|&p| p > 0 && p <= 65_535)
         {
-            record_peer(&format!("{addr}:{port}"));
+            record_peer(&format!("{host}:{port}"));
         } else {
-            record_peer(addr);
+            record_peer(&host);
         }
     }
     for url_key in ["url.full", "http.url"] {
         if let Some(raw) = fields.get(url_key).and_then(serde_json::Value::as_str) {
-            let safe = clio_core::strip_url_userinfo(raw);
-            if let Some((_, after_scheme)) = safe.split_once("://") {
-                let host = after_scheme
-                    .split(['/', '?', '#'])
-                    .next()
-                    .unwrap_or_default()
-                    .rsplit('@')
-                    .next()
-                    .unwrap_or_default();
-                record_peer(host);
-            }
+            record_peer(raw);
         }
     }
-    if let Some(links) = fields
-        .get("otel.span")
-        .and_then(|v| v.get("links"))
-        .and_then(serde_json::Value::as_array)
+    // Read `otel.span.links` ONLY from canonical span rows and require valid nonzero 32-hex
+    // trace IDs so log attributes cannot inject arbitrary text (R11#17).
+    if is_span
+        && let Some(links) = fields
+            .get("otel.span")
+            .and_then(|v| v.get("links"))
+            .and_then(serde_json::Value::as_array)
     {
         for link in links {
-            if let Some(tid) = link.get("trace_id").and_then(serde_json::Value::as_str) {
-                let low = tid.trim().to_ascii_lowercase();
-                if !low.is_empty() && low != self_trace_id && linked_traces.len() < 32 {
-                    linked_traces.insert(low);
-                }
+            if let Some(tid) = link
+                .get("trace_id")
+                .and_then(serde_json::Value::as_str)
+                .and_then(validated_trace_id)
+                && tid != self_trace_id
+                && linked_traces.len() < 32
+            {
+                linked_traces.insert(tid);
             }
         }
     }
@@ -671,6 +754,59 @@ mod tests {
         assert_eq!(
             report.linked_trace_ids,
             vec!["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+        );
+
+        // R11#17 & R11#18: log rows carrying parent span_id or forged `otel.span.links` must NOT
+        // suppress missing_parent_span_ids or pollute linked_trace_ids; scheme-less `user:pass@host`
+        // peer attributes must strip credentials; truncated local parent spans must not be missing.
+        let ldir = dir.join("logs").join("billing");
+        let lw = AsyncLogWriter::open(&ldir, None, &WriterOptions::default()).expect("open log");
+        let mut log_attrs = serde_json::Map::new();
+        log_attrs.insert("span_id".into(), serde_json::json!("1111222233334444"));
+        log_attrs.insert(
+            "peer.service".into(),
+            serde_json::json!("dbuser:s3cr3tpw@secret-peer.example.test"),
+        );
+        log_attrs.insert(
+            "otel.span".into(),
+            serde_json::json!({
+                "links": [{ "trace_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }]
+            }),
+        );
+        let _ = lw.write_batch_sync(&[(
+            std::sync::Arc::new(Definition::service("billing")),
+            LogRecord {
+                received_unix_nano: 1_700_000_001_500_000_000,
+                trace_id: Some(tid.into()),
+                attributes: log_attrs,
+                body: Some(serde_json::Value::String("log with parent span_id".into())),
+                ..LogRecord::default()
+            },
+        )]);
+        drop(lw);
+
+        let report2 = run_trace(tid, &dir, &[], None, None, None, 50);
+        assert_eq!(
+            report2.missing_parent_span_ids,
+            vec!["1111222233334444"],
+            "log carrying parent span_id must NOT suppress missing_parent_span_ids"
+        );
+        assert_eq!(
+            report2.linked_trace_ids,
+            vec!["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+            "forged log otel.span.links must be ignored"
+        );
+        assert!(
+            report2
+                .remote_peers
+                .contains(&"secret-peer.example.test".to_owned()),
+            "scheme-less user:pass@host should retain only validated host: {:?}",
+            report2.remote_peers
+        );
+        assert!(
+            !report2.remote_peers.iter().any(|p| p.contains("s3cr3tpw")),
+            "scheme-less credentials must never leak: {:?}",
+            report2.remote_peers
         );
 
         let _ = std::fs::remove_dir_all(&dir);

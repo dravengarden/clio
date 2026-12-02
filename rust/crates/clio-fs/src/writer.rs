@@ -6,7 +6,7 @@
 //! counted — logging never slows the application.
 
 use crate::store::{
-    DefCharge, DefRef, Pending, StreamCore, compress_with_delta, evict_segment_if_oldest,
+    DefCharge, DefRef, Pending, StreamCore, compress_with_delta_budgeted, evict_segment_if_oldest,
     oldest_evictable_segment, pending_raw, retain_with_delta,
 };
 use crate::{FsError, Policy, now_epoch_ms};
@@ -21,17 +21,23 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// Tunables for [`AsyncLogWriter`].
-/// Active disk-budget reservation held while background compression or maintenance runs (R10#19).
-pub trait DiskBudgetGuard: Send + Sync {}
+/// Active disk-budget/mutation guard entered BEFORE filesystem changes and settled atomically (R10#19, R11#7).
+pub trait DiskBudgetGuard: Send + Sync {
+    /// Atomically record exact `(added, removed)` net bytes, bump write generation, decrement
+    /// in-flight mutations, and release any reserved workspace bytes.
+    fn settle(self: Box<Self>, added: u64, removed: u64);
+    /// Force reconciliation on partial/failed filesystem mutations while releasing any reservation.
+    fn mark_dirty(self: Box<Self>);
+}
 
-/// Optional global disk-cap coordination hook for background compression & per-stream retention (R10#19).
+/// Optional global disk-cap coordination hook for compression & per-stream retention (R10#19, R11#7, R11#8).
 pub trait DiskBudgetHook: Send + Sync {
-    /// Reserve temporary workspace bytes before writing a compressed copy + index.
+    /// Reserve temporary workspace bytes AND enter an in-flight mutation before writing any output.
     /// Returning `None` defers compression until global cap headroom is available.
     fn try_reserve(&self, bytes: u64) -> Option<Box<dyn DiskBudgetGuard>>;
-    /// Atomically record net filesystem changes (`added`, `removed`), bump write generation,
-    /// and release any active reservation guard.
-    fn record_delta(&self, added: u64, removed: u64, guard: Option<Box<dyn DiskBudgetGuard>>);
+    /// Enter an in-flight mutation guard BEFORE performing retention unlinks / `pruned.json` updates
+    /// so concurrent reconciliations cannot double-debit reclaimed bytes (R11#7).
+    fn begin_mutation(&self) -> Box<dyn DiskBudgetGuard>;
 }
 
 #[derive(Clone)]
@@ -416,6 +422,7 @@ pub struct AsyncLogWriter {
     open_added_bytes: u64,
     handle: LogHandle,
     retain_lock: Arc<Mutex<()>>,
+    disk_budget: Option<Arc<dyn DiskBudgetHook>>,
     writer: Option<JoinHandle<StreamCore>>,
     background: Option<JoinHandle<()>>,
     stop_background: Arc<AtomicBool>,
@@ -468,6 +475,7 @@ impl AsyncLogWriter {
                 max_record_bytes: options.max_record_bytes,
             },
             retain_lock,
+            disk_budget: options.disk_budget.clone(),
             writer: Some(writer),
             background: Some(background),
             stop_background,
@@ -692,12 +700,15 @@ impl AsyncLogWriter {
             .retain_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if crate::store::compress_with_delta(&self.dir, n, zstd_level).is_ok_and(|(did, _, _)| did)
+        // Always reserve a checked upper bound for both compressed payload and index sidecar
+        // BEFORE creating temporary files, even on forced rotation under cap pressure (R11#8).
+        if compress_with_delta_budgeted(&self.dir, n, zstd_level, self.disk_budget.as_deref())
+            .is_ok_and(|did| did)
         {
             return true;
         }
-        // If compression failed (e.g. ENOSPC or tight global cap), directly evict only
-        // from the writer-pinned sealed generations (never a newer active generation, R7#2).
+        // If compression was deferred or failed (tight global cap / ENOSPC), directly evict only
+        // from the writer-pinned sealed generations (never a newer active generation, R7#2, R11#8).
         crate::store::evict_oldest_sealed_raw_in(&self.dir, &sealed_gens)
             .is_ok_and(|freed| freed > 0)
     }
@@ -921,16 +932,28 @@ impl Background {
     }
 
     fn run_retain(&self) {
-        if let Ok((_, _, freed)) = retain_with_delta(&self.dir, &self.policy, now_epoch_ms())
-            && freed > 0
-            && let Some(hook) = &self.disk_budget
-        {
-            hook.record_delta(0, freed, None);
+        // Enter accounting generation BEFORE filesystem mutations so concurrent reconciliations
+        // cannot double-debit reclaimed bytes and `pruned.json` growth is charged (R11#7).
+        let mut_guard = self
+            .disk_budget
+            .as_deref()
+            .map(DiskBudgetHook::begin_mutation);
+        match retain_with_delta(&self.dir, &self.policy, now_epoch_ms()) {
+            Ok((_, _, added, removed)) => {
+                if let Some(g) = mut_guard {
+                    g.settle(added, removed);
+                }
+            }
+            Err(_) => {
+                if let Some(g) = mut_guard {
+                    g.mark_dirty();
+                }
+            }
         }
     }
 
-    /// Compress one file, coordinating temporary compressed-copy headroom and net byte deltas
-    /// with any configured global disk budget hook (R10#19).
+    /// Compress one file, reserving a checked upper bound for both compressed output and sidecar
+    /// index BEFORE touching disk and settling net deltas atomically (R10#19, R11#7, R11#8).
     fn compress_throttled(&self, n: u64) {
         let mut next_retain = Instant::now();
         while self.stats.queued_bytes.load(Ordering::Relaxed) > self.queue_limit / 2
@@ -957,28 +980,12 @@ impl Background {
                 .retain_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let workspace = raw.saturating_add(64 * 1024);
-            let budget_guard = if let Some(hook) = &self.disk_budget {
-                let Some(g) = hook.try_reserve(workspace) else {
-                    self.run_retain();
-                    return;
-                };
-                Some(g)
-            } else {
-                None
-            };
-            match compress_with_delta(&self.dir, n, self.policy.zstd_level) {
-                Ok((_, added, removed)) => {
-                    if let Some(hook) = &self.disk_budget {
-                        hook.record_delta(added, removed, budget_guard);
-                    }
-                }
-                Err(_) => {
-                    if let Some(hook) = &self.disk_budget {
-                        hook.record_delta(0, 0, budget_guard);
-                    }
-                }
-            }
+            let _ = compress_with_delta_budgeted(
+                &self.dir,
+                n,
+                self.policy.zstd_level,
+                self.disk_budget.as_deref(),
+            );
             self.run_retain();
         }
         let pause = Duration::from_secs_f64(raw as f64 / self.rate as f64);

@@ -17,19 +17,25 @@ pub(crate) const MAX_BLOOM_KEYS: usize = 20_000;
 /// Number of independent double-hashed probe positions (`k = 7` -> ~0.8% FPR at 10 bits/key).
 const DEFAULT_K: u8 = 7;
 
+/// Maximum valid probe count `k`.
+const MAX_K: u8 = 32;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BloomIndex {
     /// Number of hash probes (`k`).
     pub k: u8,
-    /// Number of bits (`bits = decoded_bytes.len() * 8`).
+    /// Number of bits (`bits == decoded_bytes.len() * 8`).
     pub bits: u32,
-    /// Standard base64-encoded bitset (no padding overhead issues).
+    /// Canonical standard base64-encoded bitset.
     pub data: String,
+    /// 64-bit integrity digest over `(k, bits, raw_bytes)` so tampered metadata or flipped bits
+    /// fail open instead of silently pruning matching rows (R11#6).
+    pub checksum: u64,
 }
 
 impl BloomIndex {
-    /// Build a compact Bloom filter for `keys`. Returns `None` if `keys` is empty or
-    /// exceeds `MAX_BLOOM_KEYS` (fail-open to avoid bloated or saturated indexes).
+    /// Build a compact Bloom filter for `keys` (empty string keys are valid and indexed, R11#13).
+    /// Returns `None` if `keys` is empty or exceeds `MAX_BLOOM_KEYS`.
     #[must_use]
     pub fn from_keys<'a>(
         keys: impl IntoIterator<Item = &'a str>,
@@ -47,9 +53,6 @@ impl BloomIndex {
         let mut bytes = vec![0_u8; num_bytes];
         let mut inserted = 0_usize;
         for key in keys {
-            if key.is_empty() {
-                continue;
-            }
             inserted += 1;
             let (h1, h2) = double_hash(key.as_bytes());
             for i in 0..u64::from(DEFAULT_K) {
@@ -60,27 +63,49 @@ impl BloomIndex {
         if inserted == 0 {
             return None;
         }
+        let bits = num_bits as u32;
+        let checksum = bloom_checksum(DEFAULT_K, bits, &bytes);
         Some(Self {
             k: DEFAULT_K,
-            bits: num_bits as u32,
+            bits,
             data: b64_encode(&bytes),
+            checksum,
         })
     }
 
+    fn decode_verified(&self) -> Option<Vec<u8>> {
+        if self.k == 0
+            || self.k > MAX_K
+            || self.bits == 0
+            || !self.bits.is_multiple_of(8)
+            || (self.bits as usize) > MAX_BLOOM_BYTES * 8
+        {
+            return None;
+        }
+        let bytes = b64_decode(&self.data)?;
+        if bytes.len().saturating_mul(8) != self.bits as usize {
+            return None;
+        }
+        if self.checksum != bloom_checksum(self.k, self.bits, &bytes) {
+            return None;
+        }
+        Some(bytes)
+    }
+
+    /// Return `true` iff this Bloom filter passes exact encoding and integrity checks.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.decode_verified().is_some()
+    }
+
     /// Return `false` ONLY if `key` is guaranteed absent from this segment.
-    /// Returns `true` if `key` may be present OR if the stored filter is malformed (fail-open).
+    /// Returns `true` if `key` may be present OR if the stored filter fails validation (fail-open).
     #[must_use]
     pub fn might_contain(&self, key: &[u8]) -> bool {
-        if self.k == 0 || self.bits == 0 || (self.bits as usize) > MAX_BLOOM_BYTES * 8 {
-            return true;
-        }
-        let Some(bytes) = b64_decode(&self.data) else {
+        let Some(bytes) = self.decode_verified() else {
             return true;
         };
         let num_bits = u64::from(self.bits);
-        if bytes.len().saturating_mul(8) < self.bits as usize {
-            return true;
-        }
         let (h1, h2) = double_hash(key);
         for i in 0..u64::from(self.k) {
             let pos = (h1.wrapping_add(i.wrapping_mul(h2)) % num_bits) as usize;
@@ -90,6 +115,13 @@ impl BloomIndex {
         }
         true
     }
+}
+
+fn bloom_checksum(k: u8, bits: u32, bytes: &[u8]) -> u64 {
+    let mut h = fnv1a64(&[k], 0x517c_c1b7_2722_0a95);
+    h = fnv1a64(&bits.to_le_bytes(), h);
+    h = fnv1a64(bytes, h);
+    splitmix64(h)
 }
 
 fn fnv1a64(bytes: &[u8], seed: u64) -> u64 {
@@ -169,7 +201,8 @@ fn b64_decode(input: &str) -> Option<Vec<u8>> {
         let b = b64_val(chunk[1])?;
         out.push((a << 2) | (b >> 4));
         if chunk[2] == b'=' {
-            if !is_last || chunk[3] != b'=' {
+            // Canonical base64 requires unused trailing 4 bits of `b` to be zero (R11#6).
+            if !is_last || chunk[3] != b'=' || (b & 0x0f) != 0 {
                 return None;
             }
             break;
@@ -177,7 +210,8 @@ fn b64_decode(input: &str) -> Option<Vec<u8>> {
         let c = b64_val(chunk[2])?;
         out.push((b << 4) | (c >> 2));
         if chunk[3] == b'=' {
-            if !is_last {
+            // Canonical base64 requires unused trailing 2 bits of `c` to be zero (R11#6).
+            if !is_last || (c & 0x03) != 0 {
                 return None;
             }
             break;
@@ -208,5 +242,28 @@ mod tests {
             }
         }
         assert!(fp < 30, "unexpectedly high false positive rate: {fp}/1000");
+
+        // R11#6: tampered `k`, `bits`, or bitset data must fail validation and fail-open.
+        let mut bad_k = bloom.clone();
+        bad_k.k = 3;
+        assert!(!bad_k.is_valid());
+        assert!(bad_k.might_contain(b"definitely-not-inserted"));
+
+        let mut bad_bits = bloom.clone();
+        bad_bits.bits -= 8;
+        assert!(!bad_bits.is_valid());
+        assert!(bad_bits.might_contain(b"definitely-not-inserted"));
+
+        let mut flipped = bloom.clone();
+        let mut raw = b64_decode(&flipped.data).unwrap();
+        raw[0] ^= 0xff;
+        flipped.data = b64_encode(&raw);
+        assert!(!flipped.is_valid());
+        assert!(flipped.might_contain(b"definitely-not-inserted"));
+
+        // R11#13: empty string key is indexed and matched without false negatives.
+        let empty_bloom = BloomIndex::from_keys([""], 1).expect("empty key bloom");
+        assert!(empty_bloom.is_valid());
+        assert!(empty_bloom.might_contain(b""));
     }
 }

@@ -34,6 +34,9 @@ pub struct IndexHints {
     pub trace_ids: Option<Vec<String>>,
     pub span_ids: Option<Vec<String>>,
     pub codes: Option<Vec<String>>,
+    /// Tracked independently from `codes` so rows with both `legacy.code` and `event_name`
+    /// never intersect to empty (R11#5).
+    pub event_names: Option<Vec<String>>,
     pub services: Option<Vec<String>>,
     pub min_level: Option<Severity>,
 }
@@ -577,7 +580,7 @@ fn hint_from_equality(path: &Path, lits: &[Lit]) -> IndexHints {
         Path::TraceId => out.trace_ids = collect_strings(true),
         Path::Field(f) if f == "span_id" => out.span_ids = collect_strings(true),
         Path::Code => out.codes = collect_strings(false),
-        Path::Field(f) if f == "event_name" => out.codes = collect_strings(false),
+        Path::Field(f) if f == "event_name" => out.event_names = collect_strings(false),
         Path::Service => out.services = collect_strings(false),
         Path::Level => {
             let mut min_lvl: Option<Severity> = None;
@@ -604,6 +607,7 @@ fn extract_hints(node: &Node) -> IndexHints {
                 trace_ids: intersect_sets(ha.trace_ids, hb.trace_ids),
                 span_ids: intersect_sets(ha.span_ids, hb.span_ids),
                 codes: intersect_sets(ha.codes, hb.codes),
+                event_names: intersect_sets(ha.event_names, hb.event_names),
                 services: intersect_sets(ha.services, hb.services),
                 min_level: match (ha.min_level, hb.min_level) {
                     (Some(x), Some(y)) => Some(x.max(y)),
@@ -619,6 +623,7 @@ fn extract_hints(node: &Node) -> IndexHints {
                 trace_ids: union_sets(ha.trace_ids, hb.trace_ids),
                 span_ids: union_sets(ha.span_ids, hb.span_ids),
                 codes: union_sets(ha.codes, hb.codes),
+                event_names: union_sets(ha.event_names, hb.event_names),
                 services: union_sets(ha.services, hb.services),
                 min_level: match (ha.min_level, hb.min_level) {
                     (Some(x), Some(y)) => Some(x.min(y)),
@@ -929,5 +934,11 @@ mod tests {
         let h_or = f_or.index_hints();
         assert_eq!(h_or.trace_ids, Some(vec!["aaa".into(), "bbb".into()]));
         assert_eq!(h_or.min_level, Some(Severity::Warning));
+
+        // R11#5: combining `code == "A"` and `event_name == "B"` must keep them independent.
+        let f_both = Filter::parse(r#"code == "A" and event_name == "B""#).expect("parse both");
+        let h_both = f_both.index_hints();
+        assert_eq!(h_both.codes, Some(vec!["A".into()]));
+        assert_eq!(h_both.event_names, Some(vec!["B".into()]));
     }
 }

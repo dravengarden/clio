@@ -11,7 +11,7 @@ use clio_fs::fs_security;
 use clio_fs::{
     AsyncLogWriter, Coverage, DiskBudgetGuard, DiskBudgetHook, FsError, INTERVAL_SCHEMA_V2,
     IntervalFile, IntervalStatus, JobRecord, METRICS_LOSS_FILE, OTLP_INGEST_JOB_HASH, Policy,
-    WriteOutcome, WriterOptions, ensure_otlp_job_record_locked, evict_oldest_raw_locked,
+    WriteOutcome, WriterOptions, ensure_otlp_job_record_locked_checked, evict_oldest_raw_locked,
     evict_oldest_raw_with_lock, evict_oldest_segment_locked, evict_oldest_segment_with_lock,
     is_otlp_emitter_dir, lock_metrics_emitter, normalize_legacy_otlp_point, now_epoch_ms,
     oldest_evictable_raw_dir, oldest_evictable_segment_dir, read_metric_loss_ledger,
@@ -103,9 +103,13 @@ pub struct IngestOutcome {
     pub storage_failed: u64,
     /// Items intentionally discarded by policy (e.g. `traces.mode = "off"` or `"errors_slow"`).
     pub dropped_by_policy: u64,
-    /// Forces a retryable HTTP 503 response even if sibling items succeeded (e.g. failed loss-marker
-    /// publication that would otherwise leave affected intervals falsely Complete, R9#4, R9#5).
+    /// Forces a retryable HTTP 503 response when ZERO updates from this request became visible
+    /// on disk (safe for OTLP exporter retry, R9#4, R11#1).
     pub retryable_storage_failure: bool,
+    /// Forces a NON-retryable HTTP 500 response when a storage/sync/loss-ledger failure occurred
+    /// AFTER at least one update from this request became visible on disk (prevents retry
+    /// double-counting of committed sums/histograms, R11#1).
+    pub nonretryable_storage_failure: bool,
     pub error_message: Option<String>,
 }
 
@@ -345,26 +349,60 @@ impl Drop for CommitGuard<'_> {
 struct BgBudgetGuard {
     acct: Arc<Mutex<DiskAccounting>>,
     bytes: u64,
+    settled: bool,
 }
 
-impl DiskBudgetGuard for BgBudgetGuard {}
-
-impl Drop for BgBudgetGuard {
-    fn drop(&mut self) {
-        if self.bytes > 0 {
+impl DiskBudgetGuard for BgBudgetGuard {
+    fn settle(mut self: Box<Self>, added: u64, removed: u64) {
+        if !self.settled {
             let mut g = self
                 .acct
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.total_bytes = g.total_bytes.saturating_add(added).saturating_sub(removed);
             g.reserved_bytes = g.reserved_bytes.saturating_sub(self.bytes);
             g.in_flight_commits = g.in_flight_commits.saturating_sub(1);
+            g.write_gen = g.write_gen.wrapping_add(1);
             self.bytes = 0;
+            self.settled = true;
+        }
+    }
+
+    fn mark_dirty(mut self: Box<Self>) {
+        if !self.settled {
+            let mut g = self
+                .acct
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.needs_reconcile = true;
+            g.reserved_bytes = g.reserved_bytes.saturating_sub(self.bytes);
+            g.in_flight_commits = g.in_flight_commits.saturating_sub(1);
+            g.write_gen = g.write_gen.wrapping_add(1);
+            self.bytes = 0;
+            self.settled = true;
         }
     }
 }
 
-/// Coordinates `AsyncLogWriter` background compression & retention with `StreamManager`'s
-/// global disk cap and accounting generation (R10#19).
+impl Drop for BgBudgetGuard {
+    fn drop(&mut self) {
+        if !self.settled {
+            let mut g = self
+                .acct
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.needs_reconcile = true;
+            g.reserved_bytes = g.reserved_bytes.saturating_sub(self.bytes);
+            g.in_flight_commits = g.in_flight_commits.saturating_sub(1);
+            g.write_gen = g.write_gen.wrapping_add(1);
+            self.bytes = 0;
+            self.settled = true;
+        }
+    }
+}
+
+/// Coordinates `AsyncLogWriter` compression & retention with `StreamManager`'s global disk cap
+/// and atomic accounting generation (R10#19, R11#7, R11#8).
 struct ManagerDiskHook {
     acct: Arc<Mutex<DiskAccounting>>,
     global_max_bytes: u64,
@@ -396,19 +434,21 @@ impl DiskBudgetHook for ManagerDiskHook {
         Some(Box::new(BgBudgetGuard {
             acct: Arc::clone(&self.acct),
             bytes,
+            settled: false,
         }))
     }
 
-    fn record_delta(&self, added: u64, removed: u64, guard: Option<Box<dyn DiskBudgetGuard>>) {
-        {
-            let mut g = self
-                .acct
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            g.total_bytes = g.total_bytes.saturating_add(added).saturating_sub(removed);
-            g.write_gen = g.write_gen.wrapping_add(1);
-        }
-        drop(guard);
+    fn begin_mutation(&self) -> Box<dyn DiskBudgetGuard> {
+        let mut g = self
+            .acct
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.in_flight_commits += 1;
+        Box::new(BgBudgetGuard {
+            acct: Arc::clone(&self.acct),
+            bytes: 0,
+            settled: false,
+        })
     }
 }
 
@@ -517,7 +557,7 @@ impl StreamManager {
                     && let Some(name) = entry.file_name().to_str()
                     && name.starts_with("otlp-")
                     && name != "otlp-_other"
-                    && is_otlp_emitter_dir(&entry.path())
+                    && dir_has_committed_metric_data(&entry.path())
                 {
                     existing_emitters.insert(name.to_owned());
                 }
@@ -1321,12 +1361,7 @@ impl StreamManager {
                 *cnt = cnt.saturating_sub(1);
                 if *cnt == 0 {
                     state.provisional_refs.remove(emitter);
-                    if !self
-                        .data_dir
-                        .join("metrics")
-                        .join(emitter)
-                        .join("job.json")
-                        .exists()
+                    if !dir_has_committed_metric_data(&self.data_dir.join("metrics").join(emitter))
                     {
                         state.emitters.remove(emitter);
                     }
@@ -1636,7 +1671,22 @@ impl StreamManager {
             .saturating_add((all_buckets_vec.len() as u64).saturating_mul(128))
             .min(self.global_max_bytes / 4);
         let mut pre_loss_reservation: Option<DiskReservation> = if loss_headroom_bytes > 0 {
-            self.try_reserve_disk_fast(loss_headroom_bytes)
+            let Some(res) = self
+                .try_reserve_disk_fast(loss_headroom_bytes)
+                .or_else(|| self.try_reserve_disk_evict(loss_headroom_bytes, None, None, None))
+            else {
+                // Fail cleanly BEFORE mutating bucket 0 so the request stays safely retryable
+                // with zero visible updates on disk (R11#1).
+                self.release_provisional_metric_emitters(&provisional_emitters);
+                let remaining: u64 = grouped.values().map(|v| v.len() as u64).sum();
+                self.write_errors.fetch_add(1, Ordering::Relaxed);
+                self.metrics_dropped.fetch_add(remaining, Ordering::Relaxed);
+                outcome.storage_failed += remaining.max(1);
+                outcome.retryable_storage_failure = true;
+                outcome.set_error("insufficient disk headroom for metric loss ledger");
+                return outcome;
+            };
+            Some(res)
         } else {
             None
         };
@@ -1658,6 +1708,7 @@ impl StreamManager {
         }
 
         let mut succeeded_for_observer: Vec<Arc<OtlpMetricPoint>> = Vec::new();
+        let mut any_visible_mutation = false;
         for (emitter, k) in all_buckets_vec {
             let bucket = grouped.remove(&(emitter.clone(), k)).unwrap_or_default();
             let pre_reason = pre_rejections.remove(&(emitter.clone(), k));
@@ -1669,6 +1720,7 @@ impl StreamManager {
 
             let bucket_has_points = !bucket.is_empty();
             let mut bucket_needs_loss = pre_reason.is_some();
+            let mut bucket_had_rejected = pre_reason.is_some();
             let mut bucket_synced = false;
             let mut bucket_wrote = false;
             let storage_failed_before = outcome.storage_failed;
@@ -2108,6 +2160,7 @@ impl StreamManager {
 
                     if lost_in_interval || local_rejected > 0 {
                         bucket_needs_loss = true;
+                        bucket_had_rejected = true;
                     }
                     if lost_in_interval {
                         interval_status = IntervalStatus::Partial;
@@ -2322,25 +2375,55 @@ impl StreamManager {
 
                     let mut extra_job_bytes = 0_u64;
                     if !job_exists {
-                        if let Err(err) =
-                            ensure_otlp_job_record_locked(&dir, &emitter, METRIC_INTERVAL_MS)
-                                .map_err(|e| format!("prepare OTLP metric job `{emitter}`: {e}"))
-                        {
-                            drop(commit);
-                            let n = bucket_accepted.len() as u64;
-                            self.write_errors.fetch_add(1, Ordering::Relaxed);
-                            self.metrics_dropped
-                                .fetch_add(n + local_rejected, Ordering::Relaxed);
-                            outcome.rejected += local_rejected;
-                            outcome.storage_failed += n;
-                            outcome.set_error(err);
-                            drop(pre_reservation);
-                            break;
+                        match ensure_otlp_job_record_locked_checked(
+                            &dir,
+                            &emitter,
+                            METRIC_INTERVAL_MS,
+                        ) {
+                            Ok(fs_security::AtomicWriteOutcome::Synced) => {
+                                extra_job_bytes = job_path.metadata().map_or(0, |m| m.len());
+                            }
+                            Ok(fs_security::AtomicWriteOutcome::PublishedUnsynced(sync_err)) => {
+                                // `job.json` is visible on disk; charge its visible bytes explicitly
+                                // and do NOT promote the emitter slot (no interval committed, R11#14).
+                                let job_len = job_path.metadata().map_or(0, |m| m.len());
+                                if job_len > 0 {
+                                    commit.commit_add(job_len);
+                                } else {
+                                    drop(commit);
+                                }
+                                let n = bucket_accepted.len() as u64;
+                                self.write_errors.fetch_add(1, Ordering::Relaxed);
+                                self.metrics_dropped
+                                    .fetch_add(n + local_rejected, Ordering::Relaxed);
+                                outcome.rejected += local_rejected;
+                                outcome.storage_failed += n;
+                                outcome.set_error(format!(
+                                    "sync OTLP metric job directory `{}`: {sync_err}",
+                                    dir.display()
+                                ));
+                                drop(pre_reservation);
+                                break;
+                            }
+                            Err(err) => {
+                                drop(commit);
+                                let n = bucket_accepted.len() as u64;
+                                self.write_errors.fetch_add(1, Ordering::Relaxed);
+                                self.metrics_dropped
+                                    .fetch_add(n + local_rejected, Ordering::Relaxed);
+                                outcome.rejected += local_rejected;
+                                outcome.storage_failed += n;
+                                outcome.set_error(format!(
+                                    "prepare OTLP metric job `{emitter}`: {err}"
+                                ));
+                                drop(pre_reservation);
+                                break;
+                            }
                         }
-                        extra_job_bytes = job_path.metadata().map_or(0, |m| m.len());
                     }
 
                     if local_rejected > 0 {
+                        bucket_had_rejected = true;
                         self.metrics_dropped
                             .fetch_add(local_rejected, Ordering::Relaxed);
                         outcome.rejected += local_rejected;
@@ -2353,6 +2436,7 @@ impl StreamManager {
                         Ok(fs_security::AtomicWriteOutcome::Synced) => {
                             bucket_synced = true;
                             bucket_wrote = true;
+                            any_visible_mutation = true;
                             if new_len >= existing_file_len {
                                 self.estimated_metrics_bytes
                                     .fetch_add(new_len - existing_file_len, Ordering::AcqRel);
@@ -2378,11 +2462,14 @@ impl StreamManager {
                             succeeded_for_observer.extend(bucket_accepted);
                         }
                         Ok(fs_security::AtomicWriteOutcome::PublishedUnsynced(sync_err)) => {
-                            // Directory sync failed after rename: account visible disk bytes,
-                            // do NOT acknowledge or forward points, and record durable loss so
-                            // crash-lost updates can never appear Complete (R10#3).
+                            // Directory sync failed after rename: merged deltas are already visible
+                            // on disk! Account visible bytes, mark nonretryable (HTTP 500) so an
+                            // OTLP retry cannot double-count sums/histograms, and record durable
+                            // loss so crash-lost updates never appear Complete (R10#3, R11#1).
                             bucket_wrote = true;
                             bucket_needs_loss = true;
+                            any_visible_mutation = true;
+                            outcome.nonretryable_storage_failure = true;
                             if new_len >= existing_file_len {
                                 self.estimated_metrics_bytes
                                     .fetch_add(new_len - existing_file_len, Ordering::AcqRel);
@@ -2441,9 +2528,12 @@ impl StreamManager {
             if bucket_has_points && !bucket_wrote {
                 bucket_needs_loss = true;
             }
-            if bucket_needs_loss && !bucket_synced {
-                let is_tentative = tentative_overflow_buckets.contains(&(emitter.clone(), k));
-                let loss_res = if !is_tentative && job_path.exists() {
+            let is_tentative = tentative_overflow_buckets.contains(&(emitter.clone(), k));
+            // Persist durable loss when a bucket failed to sync OR when a tentative overflow bucket
+            // had rejected points (even if `otlp-_other` synced cleanly) so a service later winning
+            // a freed dedicated slot cannot report that minute Complete (R10#13, R11#12).
+            if (bucket_needs_loss && !bucket_synced) || (is_tentative && bucket_had_rejected) {
+                let loss_res = if !is_tentative && dir_has_committed_metric_data(&dir) {
                     self.record_metric_loss(
                         &[(emitter.clone(), k)],
                         &[],
@@ -2463,7 +2553,11 @@ impl StreamManager {
                     if outcome.storage_failed == storage_failed_before {
                         outcome.storage_failed += 1;
                     }
-                    outcome.retryable_storage_failure = true;
+                    if any_visible_mutation {
+                        outcome.nonretryable_storage_failure = true;
+                    } else {
+                        outcome.retryable_storage_failure = true;
+                    }
                     outcome.set_error(loss_err);
                 }
             }
@@ -2471,8 +2565,9 @@ impl StreamManager {
         drop(pre_loss_reservation);
         self.release_provisional_metric_emitters(&provisional_emitters);
 
-        // Never forward points to remote observers when returning a retryable 503 failure (R10#5).
+        // Never forward points to remote observers when returning a storage failure (R10#5, R11#1).
         if !outcome.retryable_storage_failure
+            && !outcome.nonretryable_storage_failure
             && let Some(obs) = &self.observer
             && !self.observer_closed.load(Ordering::Acquire)
         {
@@ -2914,7 +3009,47 @@ impl StreamManager {
             &held_emitter_locks,
         );
 
-        let mut total = dir_bytes(&self.data_dir);
+        // Obtain a consistent committed-byte baseline without double-counting in-flight reserved
+        // files already on disk: briefly wait for active commits to quiesce; if still busy, plan
+        // from the committed `disk_acct.total_bytes` (or defer if dirty) (R11#9).
+        let mut total = {
+            let mut snapshot = None;
+            for _ in 0..25_u8 {
+                let (gen_before, in_flight) = {
+                    let g = self
+                        .disk_acct
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    (g.write_gen, g.in_flight_commits)
+                };
+                if in_flight == 0 {
+                    let scanned = dir_bytes(&self.data_dir);
+                    let mut g = self
+                        .disk_acct
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if g.in_flight_commits == 0 && g.write_gen == gen_before {
+                        g.total_bytes = scanned;
+                        g.needs_reconcile = false;
+                        snapshot = Some(scanned);
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            if let Some(s) = snapshot {
+                s
+            } else {
+                let g = self
+                    .disk_acct
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if g.needs_reconcile {
+                    return false;
+                }
+                g.total_bytes
+            }
+        };
         let mut excluded: HashSet<PathBuf> = HashSet::new();
         let mut rotated_dirs: HashSet<PathBuf> = HashSet::new();
         if let Some(p) = protected_metric {
@@ -2996,6 +3131,11 @@ impl StreamManager {
                     skip_eviction = true;
                 }
             }
+        }
+        // In backfill mode (`max_metric_evict_end_ms.is_some()`), NEVER delete unplanned metric
+        // intervals outside the locked, watermark-budgeted preflight plan (R11#10).
+        if max_metric_evict_end_ms.is_some() {
+            metrics_evict_blocked = true;
         }
 
         if !skip_eviction && !metrics_evict_blocked {
@@ -3625,7 +3765,8 @@ impl StreamManager {
             return Err(());
         }
         let mut open_added = 0_u64;
-        if !pool.open.contains_key(dest_key) {
+        let opened_fresh = !pool.open.contains_key(dest_key);
+        if opened_fresh {
             let dir = self.stream_dir_for(kind, dest_key);
             if ensure_private_dir(&dir).is_err() {
                 self.write_errors.fetch_add(1, Ordering::Relaxed);
@@ -3661,9 +3802,16 @@ impl StreamManager {
         };
         let stream_dir = writer.dir().to_path_buf();
         let (outcomes, written_bytes) = writer.write_batch_sync(items);
+        let mut uncommitted = None;
         if outcomes.iter().any(|o| matches!(o, WriteOutcome::Accepted)) {
             pool.provisional_refs.remove(dest_key);
+        } else if opened_fresh && pool.provisional_refs.contains_key(dest_key) {
+            // Failed first append on a newly opened provisional stream: remove and close the
+            // writer outside the pool lock so the provisional slot can be released cleanly (R11#15).
+            uncommitted = pool.open.remove(dest_key);
         }
+        drop(pool);
+        drop(uncommitted);
         Ok((
             stream_dir,
             outcomes,
@@ -3885,20 +4033,39 @@ fn ensure_private_dir(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("prepare storage directory `{}`: {e}", path.display()))
 }
 
+/// Return `true` only when a stream directory holds actual committed payload (a finalized
+/// segment or a non-empty active file), ignoring `policy.json`-only failed-first-write dirs (R11#15).
 fn dir_has_committed_stream_data(dir: &Path) -> bool {
     let Ok(entries) = fs::read_dir(dir) else {
         return false;
     };
     entries.flatten().any(|e| {
-        e.file_name().to_str().is_some_and(|name| {
-            name == "policy.json"
-                || (name.starts_with("active-")
-                    && Path::new(name)
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl")))
-                || (name.starts_with("seg-") && name.ends_with(".jsonl.zst"))
-        })
+        let Some(name) = e.file_name().to_str().map(ToOwned::to_owned) else {
+            return false;
+        };
+        if name.starts_with("seg-") && name.ends_with(".jsonl.zst") {
+            return true;
+        }
+        name.starts_with("active-")
+            && Path::new(&name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
+            && e.metadata().is_ok_and(|m| m.len() > 0)
     })
+}
+
+/// Return `true` only when an OTLP metric emitter directory has a valid `job.json` AND at least
+/// one committed interval file so a `job.json`-only failed first write never pins a slot (R11#14).
+fn dir_has_committed_metric_data(dir: &Path) -> bool {
+    if !is_otlp_emitter_dir(dir) {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries
+        .flatten()
+        .any(|e| parse_interval_k(&e.path()).is_some())
 }
 
 fn list_subdir_paths(root: &Path) -> Vec<PathBuf> {
@@ -4787,9 +4954,17 @@ max_bytes = "256KiB"
         let dir = std::env::temp_dir().join(format!("clio-r10-store-mgr-{}", now_epoch_ms()));
         let _ = fs::remove_dir_all(&dir);
 
-        // R10#16: pre-existing empty stream directory on disk must NOT consume a max_streams slot
-        // at startup.
-        fs::create_dir_all(dir.join("logs").join("stale-empty")).expect("empty stream dir");
+        // R10#16 & R11#15: pre-existing empty or `policy.json`-only stream directory on disk must
+        // NOT consume a max_streams slot at startup.
+        let stale_log = dir.join("logs").join("stale-empty");
+        fs::create_dir_all(&stale_log).expect("empty stream dir");
+        fs::write(stale_log.join("policy.json"), b"{}").expect("policy-only stream dir");
+        // R11#14: pre-existing `job.json`-only metric emitter dir (no committed intervals) must
+        // NOT consume a max_streams metric slot at startup.
+        let stale_metric = dir.join("metrics").join("otlp-stale-job-only");
+        fs::create_dir_all(&stale_metric).expect("job-only metric dir");
+        clio_fs::ensure_otlp_job_record(&stale_metric, "otlp-stale-job-only", METRIC_INTERVAL_MS)
+            .expect("write job-only");
         let mut cfg = test_cfg(&dir);
         cfg.storage.max_streams = 1;
         cfg.storage.global_max_bytes = "32MiB".into();

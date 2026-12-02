@@ -757,17 +757,17 @@ impl SourceChain {
                     tagged.push((src_idx, row_pos, r));
                 }
             }
-            // Enforce merged newest-suffix monotonicity across sibling fan-out sources while
-            // preserving a source's own retained rows tied at its discard timestamp (R9#21, R10#26).
+            // Enforce merged newest-suffix monotonicity using the exact `(ts_ms, src_idx)` total
+            // merge order so two sources discarding at the same millisecond still retain the
+            // deterministic winner instead of cancelling each other out (R10#26, R11#16).
             let before = tagged.len();
             tagged.retain(|(src_idx, _, r)| {
-                let max_other_discard = source_discards
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| *i != *src_idx)
-                    .filter_map(|(_, d)| *d)
-                    .max();
-                max_other_discard.is_none_or(|cut| r.ts_ms > cut)
+                source_discards.iter().enumerate().all(|(other_idx, disc)| {
+                    if other_idx == *src_idx {
+                        return true;
+                    }
+                    disc.is_none_or(|cut| (r.ts_ms, *src_idx) > (cut, other_idx))
+                })
             });
             if tagged.len() < before {
                 truncated = true;
@@ -1092,6 +1092,48 @@ mod tests {
             "winning tied row must survive FanOut"
         );
         assert_eq!(tie_res.records[0].msg, "second-at-ts");
+
+        // R11#16: two sibling FanOut sources each discarding at the same timestamp with `--limit 1`
+        // must still return the deterministic winner instead of cancelling each other to empty.
+        let d_tie_b = dir.join("fan-tie-b");
+        let wtb = clio_fs::AsyncLogWriter::open(&d_tie_b, None, &clio_fs::WriterOptions::default())
+            .expect("open tie b");
+        let _ = wtb.write_batch_sync(&[
+            (
+                std::sync::Arc::clone(&def_fan),
+                clio_core::LogRecord {
+                    received_unix_nano: 5_000_000_000,
+                    body: Some(serde_json::Value::String("b-first-at-ts".into())),
+                    ..clio_core::LogRecord::default()
+                },
+            ),
+            (
+                std::sync::Arc::clone(&def_fan),
+                clio_core::LogRecord {
+                    received_unix_nano: 5_000_000_000,
+                    body: Some(serde_json::Value::String("b-second-at-ts".into())),
+                    ..clio_core::LogRecord::default()
+                },
+            ),
+        ]);
+        drop(wtb);
+        let mut fan_dual = SourceChain::new();
+        fan_dual.push(AnySource::LogFs(LogFsSource::new("tie-a", &d_tie)));
+        fan_dual.push(AnySource::LogFs(LogFsSource::new("tie-b", &d_tie_b)));
+        let dual_res = fan_dual.query(
+            &QuerySpec {
+                service: Some("fan-svc".into()),
+                limit: 1,
+                ..QuerySpec::default()
+            },
+            ChainMode::FanOut,
+        );
+        assert_eq!(
+            dual_res.records.len(),
+            1,
+            "dual same-timestamp discards must retain deterministic winner"
+        );
+        assert_eq!(dual_res.records[0].msg, "b-second-at-ts");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

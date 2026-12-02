@@ -380,11 +380,13 @@ fn merge_resource_pb(
     }
     if dropped > 0 {
         out.insert("dropped_attributes_count".into(), Value::from(dropped));
+    } else {
+        out.remove("dropped_attributes_count");
     }
     Ok(())
 }
 
-/// Merge a Protobuf `InstrumentationScope` fragment into `target` per proto3 merge rules (R10#24).
+/// Merge a Protobuf `InstrumentationScope` fragment into `target` per proto3 merge rules (R10#24, R11#21).
 fn merge_scope_pb(
     mut buf: &[u8],
     target: &mut Option<Map<String, Value>>,
@@ -406,13 +408,17 @@ fn merge_scope_pb(
         match tag {
             1 => {
                 let name = decode_string_bounded(wire, &mut buf, budget)?;
-                if !name.is_empty() {
+                if name.is_empty() {
+                    out.remove("name");
+                } else {
                     out.insert("name".into(), Value::String(name));
                 }
             }
             2 => {
                 let version = decode_string_bounded(wire, &mut buf, budget)?;
-                if !version.is_empty() {
+                if version.is_empty() {
+                    out.remove("version");
+                } else {
                     out.insert("version".into(), Value::String(version));
                 }
             }
@@ -434,6 +440,8 @@ fn merge_scope_pb(
     }
     if dropped > 0 {
         out.insert("dropped_attributes_count".into(), Value::from(dropped));
+    } else {
+        out.remove("dropped_attributes_count");
     }
     Ok(())
 }
@@ -1328,6 +1336,10 @@ fn validate_pb_metric_dp_and_time(
             (5 | 7 | 11, 7) | (9, 9) | (10, 1) if wire == WireType::LengthDelimited => {
                 validate_pb_kv_wire(decode_len_delimited(&mut dp)?, 0)?;
             }
+            // Exemplar submessages (NumberDataPoint=5, Histogram=8, ExpHistogram=11) (R11#20)
+            (5 | 7, 5) | (9, 8) | (10, 11) if wire == WireType::LengthDelimited => {
+                validate_pb_exemplar_wire(decode_len_delimited(&mut dp)?)?;
+            }
             // uint32 flags across datapoint types
             (5 | 7 | 11, 8) | (9 | 10, 10) => {
                 let mut fl = 0_u32;
@@ -1377,6 +1389,36 @@ fn validate_pb_metric_dp_and_time(
     Ok(if ts == 0 { fallback_ns } else { ts })
 }
 
+/// Schema-aware, allocation-free validation of an OTLP `Exemplar` message (R11#20).
+fn validate_pb_exemplar_wire(mut ex: &[u8]) -> Result<(), ProtoErr> {
+    let ctx = DecodeContext::default();
+    while !ex.is_empty() {
+        let (tag, wire) = encoding::decode_key(&mut ex)?;
+        match tag {
+            2 if wire == WireType::LengthDelimited => {
+                validate_pb_kv_wire(decode_len_delimited(&mut ex)?, 0)?;
+            }
+            3 => {
+                let mut ts = 0_u64;
+                encoding::fixed64::merge(wire, &mut ts, &mut ex, ctx.clone())?;
+            }
+            4 | 5 if wire == WireType::LengthDelimited => {
+                let _ = decode_len_delimited(&mut ex)?;
+            }
+            6 => {
+                let mut f = 0.0_f64;
+                encoding::double::merge(wire, &mut f, &mut ex, ctx.clone())?;
+            }
+            7 => {
+                let mut i = 0_i64;
+                encoding::sfixed64::merge(wire, &mut i, &mut ex, ctx.clone())?;
+            }
+            _ => encoding::skip_field(wire, tag, &mut ex, ctx.clone())?,
+        }
+    }
+    Ok(())
+}
+
 /// Schema-aware, allocation-free validation of an entire metric data arm container (R10#22).
 fn validate_pb_metric_container_wire(arm_tag: u32, mut buf: &[u8]) -> Result<(), ProtoErr> {
     let ctx = DecodeContext::default();
@@ -1405,7 +1447,8 @@ fn validate_pb_metric_container_wire(arm_tag: u32, mut buf: &[u8]) -> Result<(),
 /// message for `service.name` (up to 128 bytes) when full resource decoding exceeds budget (R10#22, R10#24).
 fn extract_pb_resource_service_name_from_rm(mut rm_buf: &[u8]) -> Result<Option<String>, ProtoErr> {
     let ctx = DecodeContext::default();
-    let mut found: Option<String> = None;
+    let mut found: Option<&str> = None;
+    let mut unrecoverable = false;
     while !rm_buf.is_empty() {
         let (rtag, rwire) = encoding::decode_key(&mut rm_buf)?;
         if rtag != 1 || rwire != WireType::LengthDelimited {
@@ -1418,7 +1461,8 @@ fn extract_pb_resource_service_name_from_rm(mut rm_buf: &[u8]) -> Result<Option<
             if tag == 1 && wire == WireType::LengthDelimited {
                 let mut kv = decode_len_delimited(&mut res_buf)?;
                 let mut is_service = false;
-                let mut svc_val: Option<String> = None;
+                let mut svc_val: Option<&str> = None;
+                let mut val_oversized = false;
                 while !kv.is_empty() {
                     let (ktag, kwire) = encoding::decode_key(&mut kv)?;
                     match (ktag, kwire) {
@@ -1429,9 +1473,8 @@ fn extract_pb_resource_service_name_from_rm(mut rm_buf: &[u8]) -> Result<Option<
                                     "invalid UTF-8 in attribute key".into(),
                                 ));
                             }
-                            if kbytes == b"service.name" {
-                                is_service = true;
-                            }
+                            // Proto3 last-field wins for KeyValue.key (R11#19).
+                            is_service = kbytes == b"service.name";
                         }
                         (2, WireType::LengthDelimited) => {
                             let av_slice = decode_len_delimited(&mut kv)?;
@@ -1441,13 +1484,24 @@ fn extract_pb_resource_service_name_from_rm(mut rm_buf: &[u8]) -> Result<Option<
                                 let (atag, awire) = encoding::decode_key(&mut av)?;
                                 if atag == 1 && awire == WireType::LengthDelimited {
                                     let sbytes = decode_len_delimited(&mut av)?;
-                                    if let Ok(s) = std::str::from_utf8(sbytes)
-                                        && sbytes.len() <= 128
-                                        && !s.trim().is_empty()
-                                    {
-                                        svc_val = Some(s.to_owned());
+                                    let s = std::str::from_utf8(sbytes).map_err(|_| {
+                                        ProtoErr::Wire(
+                                            "invalid UTF-8 in AnyValue.string_value".into(),
+                                        )
+                                    })?;
+                                    if sbytes.len() <= 128 && !s.trim().is_empty() {
+                                        svc_val = Some(s);
+                                        val_oversized = false;
+                                    } else {
+                                        svc_val = None;
+                                        val_oversized = sbytes.len() > 128;
                                     }
                                 } else {
+                                    // Any other AnyValue oneof arm supersedes an earlier string_value (R11#19).
+                                    if matches!(atag, 2..=7) {
+                                        svc_val = None;
+                                        val_oversized = false;
+                                    }
                                     encoding::skip_field(awire, atag, &mut av, ctx.clone())?;
                                 }
                             }
@@ -1455,8 +1509,9 @@ fn extract_pb_resource_service_name_from_rm(mut rm_buf: &[u8]) -> Result<Option<
                         _ => encoding::skip_field(kwire, ktag, &mut kv, ctx.clone())?,
                     }
                 }
-                if is_service && svc_val.is_some() {
+                if is_service {
                     found = svc_val;
+                    unrecoverable = val_oversized;
                 }
             } else if tag == 2 {
                 let mut d = 0_u32;
@@ -1466,7 +1521,11 @@ fn extract_pb_resource_service_name_from_rm(mut rm_buf: &[u8]) -> Result<Option<
             }
         }
     }
-    Ok(found)
+    if unrecoverable {
+        Ok(None)
+    } else {
+        Ok(found.map(ToOwned::to_owned))
+    }
 }
 
 fn reject_pb_resource_metrics_dps(
@@ -1478,26 +1537,26 @@ fn reject_pb_resource_metrics_dps(
     out: &mut DecodedMetrics,
 ) -> Result<(), ProtoErr> {
     let ctx = DecodeContext::default();
-    let mut saw_scope = false;
     while !buf.is_empty() {
         let (tag, wire) = encoding::decode_key(&mut buf)?;
-        if tag == 2 && wire == WireType::LengthDelimited {
-            let sm = decode_len_delimited(&mut buf)?;
-            saw_scope = true;
-            reject_pb_scope_metrics_dps(
-                sm,
-                service,
-                received_unix_nano,
-                decoded_bytes,
-                budget_limit,
-                out,
-            )?;
-        } else {
-            encoding::skip_field(wire, tag, &mut buf, ctx.clone())?;
+        match tag {
+            1 if wire == WireType::LengthDelimited => {
+                validate_pb_resource_wire(decode_len_delimited(&mut buf)?)?;
+            }
+            2 if wire == WireType::LengthDelimited => {
+                let sm = decode_len_delimited(&mut buf)?;
+                reject_pb_scope_metrics_dps(
+                    sm,
+                    service,
+                    received_unix_nano,
+                    decoded_bytes,
+                    budget_limit,
+                    out,
+                )?;
+            }
+            3 => validate_pb_string_wire(wire, &mut buf)?,
+            _ => encoding::skip_field(wire, tag, &mut buf, ctx.clone())?,
         }
-    }
-    if !saw_scope {
-        out.record_reject(service, received_unix_nano, decoded_bytes, budget_limit);
     }
     Ok(())
 }
@@ -1951,32 +2010,32 @@ fn reject_pb_scope_metrics_dps(
     out: &mut DecodedMetrics,
 ) -> Result<(), ProtoErr> {
     let ctx = DecodeContext::default();
-    let mut saw_any = false;
     while !scope_buf.is_empty() {
         let (tag, wire) = encoding::decode_key(&mut scope_buf)?;
-        if tag == 2 && wire == WireType::LengthDelimited {
-            let mbuf = decode_len_delimited(&mut scope_buf)?;
-            // Count rejected datapoints ONLY from the surviving oneof arm while validating
-            // overwritten arms (R10#22, R10#23).
-            if let Some((arm_tag, arm_start)) = find_surviving_metric_arm(mbuf)? {
-                saw_any = true;
-                reject_pb_metric_arm(
-                    mbuf,
-                    arm_tag,
-                    arm_start,
-                    service,
-                    fallback_ns,
-                    decoded_bytes,
-                    budget_limit,
-                    out,
-                )?;
+        match tag {
+            1 if wire == WireType::LengthDelimited => {
+                validate_pb_scope_wire(decode_len_delimited(&mut scope_buf)?)?;
             }
-        } else {
-            encoding::skip_field(wire, tag, &mut scope_buf, ctx.clone())?;
+            2 if wire == WireType::LengthDelimited => {
+                let mbuf = decode_len_delimited(&mut scope_buf)?;
+                // Count rejected datapoints ONLY from actual datapoints in the surviving oneof arm
+                // while validating overwritten arms (R10#22, R10#23, R11#22).
+                if let Some((arm_tag, arm_start)) = find_surviving_metric_arm(mbuf)? {
+                    reject_pb_metric_arm(
+                        mbuf,
+                        arm_tag,
+                        arm_start,
+                        service,
+                        fallback_ns,
+                        decoded_bytes,
+                        budget_limit,
+                        out,
+                    )?;
+                }
+            }
+            3 => validate_pb_string_wire(wire, &mut scope_buf)?,
+            _ => encoding::skip_field(wire, tag, &mut scope_buf, ctx.clone())?,
         }
-    }
-    if !saw_any {
-        out.record_reject(service, fallback_ns, decoded_bytes, budget_limit);
     }
     Ok(())
 }
@@ -1993,14 +2052,12 @@ fn reject_pb_metric_arm(
     out: &mut DecodedMetrics,
 ) -> Result<(), ProtoErr> {
     let ctx = DecodeContext::default();
-    let mut saw_any = false;
     for_each_metric_arm_slice(metric_buf, arm_tag, arm_start, |raw| {
         let mut buf = raw;
         while !buf.is_empty() {
             let (tag, wire) = encoding::decode_key(&mut buf)?;
             if tag == 1 && wire == WireType::LengthDelimited {
                 let dp = decode_len_delimited(&mut buf)?;
-                saw_any = true;
                 let ts = validate_pb_metric_dp_and_time(arm_tag, dp, fallback_ns)?;
                 out.record_reject(service, ts, decoded_bytes, budget_limit);
             } else {
@@ -2019,9 +2076,6 @@ fn reject_pb_metric_arm(
         }
         Ok(())
     })?;
-    if !saw_any {
-        out.record_reject(service, fallback_ns, decoded_bytes, budget_limit);
-    }
     Ok(())
 }
 

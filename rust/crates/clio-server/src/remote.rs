@@ -506,6 +506,42 @@ fn kill_process_group(pid: u32) {
 #[cfg(not(unix))]
 fn kill_process_group(_pid: u32) {}
 
+fn is_bracketed_log_prefix(trimmed: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix('[') else {
+        return false;
+    };
+    let Some(end) = rest.find(']') else {
+        return false;
+    };
+    let tag = &rest[..end];
+    if tag.is_empty()
+        || !tag.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':' | b'.' | b'+' | b'/' | b' ')
+        })
+    {
+        return false;
+    }
+    let after = &rest[end + 1..];
+    if !after.starts_with([' ', '\t']) {
+        return false;
+    }
+    let body = after.trim_start();
+    !body.starts_with('{') && !body.starts_with('[')
+}
+
+fn is_malformed_structured_diagnostic(trimmed: &str, was_truncated: bool) -> bool {
+    if trimmed.starts_with('{') {
+        return true;
+    }
+    if trimmed.starts_with('[') && !is_bracketed_log_prefix(trimmed) {
+        return true;
+    }
+    if trimmed.contains("{\"") {
+        return true;
+    }
+    was_truncated && trimmed.contains("\":")
+}
+
 fn redact_diagnostic_text(raw: &str, was_truncated: bool) -> String {
     if raw.is_empty() {
         return String::new();
@@ -559,15 +595,17 @@ fn redact_diagnostic_text(raw: &str, was_truncated: bool) -> String {
             flush_plain(&mut plain_block, &mut out_lines);
             in_credential_header = false;
             out_lines.push(redact_diagnostic_json(&val).to_string());
-        } else if clio_core::line_has_credential_header(line) {
-            // Recognize prefixed credential headers (e.g. `[debug] Authorization: ...`) BEFORE
-            // incomplete-JSON classification so indented continuations stay attached (R10#2).
-            in_credential_header = true;
-            plain_block.push(line);
-        } else if t.starts_with('{') || t.starts_with('[') || (was_truncated && t.contains("\":")) {
+        } else if is_malformed_structured_diagnostic(t, was_truncated) {
+            // Malformed or truncated JSON (including escaped keys such as `pass\u0077ord` with
+            // an embedded `Authorization:` substring) must stay on the fail-closed path (R11#2).
             flush_plain(&mut plain_block, &mut out_lines);
             in_credential_header = false;
             out_lines.push("[redacted incomplete structured diagnostic]".into());
+        } else if clio_core::line_has_credential_header(line) {
+            // Plaintext or bracketed-log-prefix credential headers (`[debug] Authorization: ...`)
+            // keep their folded continuations attached (R10#2, R11#2).
+            in_credential_header = true;
+            plain_block.push(line);
         } else {
             in_credential_header = false;
             plain_block.push(line);
@@ -3417,5 +3455,18 @@ mod tests {
         assert!(!clean_p.contains("part1"), "{clean_p}");
         assert!(!clean_p.contains("prefixed_folded_secret"), "{clean_p}");
         assert!(clean_p.contains("X-Ok: 1"), "{clean_p}");
+
+        // R11#2: malformed JSON containing an escaped secret key + embedded `Authorization:`
+        // substring must stay on the fail-closed path rather than plaintext header parsing.
+        let malformed_json = r#"{"pass\u0077ord":"supersecret99","msg":"Authorization: bearer tok"#;
+        let scrubbed_malformed = redact_diagnostic_text(malformed_json, false);
+        assert!(
+            !scrubbed_malformed.contains("supersecret99"),
+            "{scrubbed_malformed}"
+        );
+        assert!(
+            scrubbed_malformed.contains("redacted incomplete structured diagnostic"),
+            "{scrubbed_malformed}"
+        );
     }
 }

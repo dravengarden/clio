@@ -748,71 +748,129 @@ fn remove_active_and_sidecar(path: &Path) -> io::Result<u64> {
     Ok(freed)
 }
 
-pub(crate) fn compress_with_delta(
+/// Compress `active-<n>.jsonl` into `seg-<n>.jsonl.zst` + `seg-<n>.idx.json`, reserving a
+/// checked upper bound for BOTH outputs BEFORE creating any temporary file when a global
+/// [`crate::DiskBudgetHook`] is attached (R10#19, R11#7, R11#8).
+pub(crate) fn compress_with_delta_budgeted(
     dir: &Path,
     n: u64,
     zstd_level: i32,
-) -> Result<(bool, u64, u64), FsError> {
+    disk_budget: Option<&dyn crate::DiskBudgetHook>,
+) -> Result<bool, FsError> {
     let active = dir.join(active_name(n));
     let bytes = match read_private_complete_lines(&active) {
         Ok(b) => b,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok((false, 0, 0)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(err) => return Err(err.into()),
     };
     if bytes.is_empty() {
-        let removed = remove_active_and_sidecar(&active)?;
-        sync_dir_checked(dir)?;
-        return Ok((false, 0, removed));
+        let mut_guard = disk_budget.map(crate::DiskBudgetHook::begin_mutation);
+        let res = (|| -> Result<u64, FsError> {
+            let removed = remove_active_and_sidecar(&active)?;
+            sync_dir_checked(dir)?;
+            Ok(removed)
+        })();
+        match res {
+            Ok(removed) => {
+                if let Some(g) = mut_guard {
+                    g.settle(0, removed);
+                }
+                return Ok(false);
+            }
+            Err(err) => {
+                if let Some(g) = mut_guard {
+                    g.mark_dirty();
+                }
+                return Err(err);
+            }
+        }
     }
-    // Use the strict typed line classifier so corrupt raw files are never published as
-    // evictable segments with misleading timestamp bounds derived only from surviving rows (R7#8).
+    // Summarize and compute an exact upper bound for the index sidecar IN MEMORY BEFORE
+    // creating any file on disk (R7#8, R11#8).
     let mut meta = summarize_checked(&bytes).map_err(|()| {
         FsError::Io(io::Error::new(
             io::ErrorKind::InvalidData,
             "refusing to compress raw file containing corrupt lines",
         ))
     })?;
-    let seg = dir.join(seg_name(n));
-    let (tmp, out) = fs_security::create_private_temp_file(dir, &seg_name(n))?;
-    let written = (|| -> io::Result<()> {
-        let mut enc = zstd::stream::write::Encoder::new(out, zstd_level)?;
-        enc.include_checksum(true)?;
-        enc.write_all(&bytes)?;
-        enc.finish()?.sync_all()
-    })();
-    if let Err(err) = written {
-        // Disk full: drop the partial output; the raw file stays for a retry.
-        let _ = fs::remove_file(&tmp);
-        return Err(err.into());
-    }
-    // Verify the compressed copy before it replaces the source.
-    let mut check = Vec::with_capacity(bytes.len());
-    zstd::stream::read::Decoder::new(fs_security::open_private_file_read(&tmp)?)?
-        .read_to_end(&mut check)?;
-    if check != bytes {
-        let _ = fs::remove_file(&tmp);
-        return Err(FsError::Io(io::Error::other("compressed segment mismatch")));
-    }
-    fs::rename(&tmp, &seg)?;
     meta.file = seg_name(n);
-    meta.compressed_bytes = seg.metadata()?.len();
-    let idx = dir.join(idx_name(n));
-    if let Err(err) = crate::atomic_write_json(&idx, &meta) {
-        let _ = fs::remove_file(&seg);
-        return Err(err);
+    meta.compressed_bytes = u64::MAX;
+    let idx_upper = serde_json::to_vec(&meta)
+        .map_or(64 * 1024, |v| v.len() as u64)
+        .saturating_add(256);
+    // Worst-case zstd frame overhead for incompressible data is < raw/64 + 4 KiB; add full
+    // index sidecar upper bound so compression can never silently breach global_max_bytes (R11#8).
+    let raw_len = bytes.len() as u64;
+    let zstd_upper = raw_len.saturating_add(raw_len / 64).saturating_add(4096);
+    let workspace_upper = zstd_upper.saturating_add(idx_upper);
+    let budget_guard = if let Some(hook) = disk_budget {
+        let Some(g) = hook.try_reserve(workspace_upper) else {
+            return Ok(false);
+        };
+        Some(g)
+    } else {
+        None
+    };
+
+    let res = (|| -> Result<(u64, u64), FsError> {
+        let seg = dir.join(seg_name(n));
+        let (tmp, out) = fs_security::create_private_temp_file(dir, &seg_name(n))?;
+        let written = (|| -> io::Result<()> {
+            let mut enc = zstd::stream::write::Encoder::new(out, zstd_level)?;
+            enc.include_checksum(true)?;
+            enc.write_all(&bytes)?;
+            enc.finish()?.sync_all()
+        })();
+        if let Err(err) = written {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+        // Verify the compressed copy before it replaces the source.
+        let mut check = Vec::with_capacity(bytes.len());
+        let dec_res = (|| -> io::Result<()> {
+            zstd::stream::read::Decoder::new(fs_security::open_private_file_read(&tmp)?)?
+                .read_to_end(&mut check)?;
+            Ok(())
+        })();
+        if let Err(err) = dec_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+        if check != bytes {
+            let _ = fs::remove_file(&tmp);
+            return Err(FsError::Io(io::Error::other("compressed segment mismatch")));
+        }
+        fs::rename(&tmp, &seg)?;
+        meta.compressed_bytes = seg.metadata()?.len();
+        let idx = dir.join(idx_name(n));
+        if let Err(err) = crate::atomic_write_json(&idx, &meta) {
+            let _ = fs::remove_file(&seg);
+            return Err(err);
+        }
+        let idx_len = idx.metadata().map_or(0, |m| m.len());
+        let removed_raw = remove_active_and_sidecar(&active)?;
+        sync_dir(dir);
+        Ok((meta.compressed_bytes.saturating_add(idx_len), removed_raw))
+    })();
+
+    match res {
+        Ok((added, removed)) => {
+            if let Some(g) = budget_guard {
+                g.settle(added, removed);
+            }
+            Ok(true)
+        }
+        Err(err) => {
+            if let Some(g) = budget_guard {
+                g.mark_dirty();
+            }
+            Err(err)
+        }
     }
-    let idx_len = idx.metadata().map_or(0, |m| m.len());
-    let removed_raw = remove_active_and_sidecar(&active)?;
-    sync_dir(dir);
-    Ok((
-        true,
-        meta.compressed_bytes.saturating_add(idx_len),
-        removed_raw,
-    ))
 }
 
 pub(crate) fn compress(dir: &Path, n: u64, zstd_level: i32) -> Result<bool, FsError> {
-    compress_with_delta(dir, n, zstd_level).map(|(did, _, _)| did)
+    compress_with_delta_budgeted(dir, n, zstd_level, None)
 }
 
 /// Summarize complete lines of a raw file using the unified typed `DecodedLine` classifier,
@@ -884,9 +942,9 @@ fn summarize_checked(bytes: &[u8]) -> Result<SegmentMeta, ()> {
                         }
                     }
                 }
-                if let Some(code) = rec.code.as_deref()
-                    && !code.is_empty()
-                {
+                // Index `code` and `event_name` including explicit empty strings `""` so exact
+                // `code == ""` / `event_name == ""` predicates are never pruned (R11#13).
+                if let Some(code) = rec.code.as_deref() {
                     meta.has_codes = true;
                     if !code_overflow {
                         codes.insert(code.to_owned());
@@ -896,9 +954,7 @@ fn summarize_checked(bytes: &[u8]) -> Result<SegmentMeta, ()> {
                         }
                     }
                 }
-                if let Some(ev) = rec.fields.get("event_name").and_then(|v| v.as_str())
-                    && !ev.is_empty()
-                {
+                if let Some(ev) = rec.fields.get("event_name").and_then(|v| v.as_str()) {
                     meta.has_codes = true;
                     if !code_overflow {
                         codes.insert(ev.to_owned());
@@ -973,14 +1029,14 @@ fn remove_segment_checked(dir: &Path, payload: &Path) -> Result<u64, FsError> {
 /// Durably publishes and syncs `pruned.json` before removing any segment or raw file,
 /// and propagates directory sync and unlink failures.
 pub(crate) fn retain(dir: &Path, policy: &Policy, now_ms: u64) -> Result<(usize, usize), FsError> {
-    retain_with_delta(dir, policy, now_ms).map(|(age, bytes, _)| (age, bytes))
+    retain_with_delta(dir, policy, now_ms).map(|(age, bytes, _, _)| (age, bytes))
 }
 
 pub(crate) fn retain_with_delta(
     dir: &Path,
     policy: &Policy,
     now_ms: u64,
-) -> Result<(usize, usize, u64), FsError> {
+) -> Result<(usize, usize, u64, u64), FsError> {
     let listing = layout::list(dir)?;
     let cutoff = now_ms.saturating_sub(policy.retain_seconds.saturating_mul(1000));
     let mut to_remove_segs: Vec<(PathBuf, u64, bool)> = Vec::new();
@@ -1054,17 +1110,26 @@ pub(crate) fn retain_with_delta(
     }
 
     if to_remove_segs.is_empty() && to_remove_raw.is_empty() {
-        return Ok((0, 0, 0));
+        return Ok((0, 0, 0, 0));
     }
 
+    let mut added_bytes = 0_u64;
+    let mut freed_bytes = 0_u64;
     if let Some(max) = pruned_max {
+        let pruned_path = dir.join(PRUNED_FILE);
+        let old_len = fs::symlink_metadata(&pruned_path).map_or(0, |m| m.len());
         record_pruned(dir, max)?;
         sync_dir_checked(dir)?;
+        let new_len = fs::symlink_metadata(&pruned_path).map_or(0, |m| m.len());
+        if new_len >= old_len {
+            added_bytes = added_bytes.saturating_add(new_len - old_len);
+        } else {
+            freed_bytes = freed_bytes.saturating_add(old_len - new_len);
+        }
     }
 
     let mut by_age = 0;
     let mut by_bytes = 0;
-    let mut freed_bytes = 0_u64;
     for (path, _, is_age) in to_remove_segs {
         freed_bytes = freed_bytes.saturating_add(remove_segment_checked(dir, &path)?);
         if is_age {
@@ -1080,7 +1145,7 @@ pub(crate) fn retain_with_delta(
     if by_age + by_bytes > 0 {
         sync_dir_checked(dir)?;
     }
-    Ok((by_age, by_bytes, freed_bytes))
+    Ok((by_age, by_bytes, added_bytes, freed_bytes))
 }
 
 /// Validate a pre-upgrade segment (`version < CURRENT_INDEX_VERSION`) by checking its
@@ -1102,15 +1167,15 @@ fn segment_payload_valid(path: &Path, meta: &SegmentMeta) -> bool {
     validated_segment_max_ts(path, meta).is_some()
 }
 
-/// Return `(max_ts_ms, compressed_bytes, filename)` for the oldest finalized segment in `dir`.
+/// Return `(validated_max_ts_ms, compressed_bytes, filename)` for the oldest finalized segment in `dir`.
 pub fn oldest_evictable_segment_dir(dir: &Path) -> Result<Option<(u64, u64, String)>, FsError> {
     let listing = layout::list(dir)?;
     for (p, m) in &listing.segments {
-        if !segment_payload_valid(p, m) {
+        let Some(max_ts) = validated_segment_max_ts(p, m) else {
             continue;
-        }
+        };
         if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-            return Ok(Some((m.max_ts_ms, m.compressed_bytes, name.to_owned())));
+            return Ok(Some((max_ts, m.compressed_bytes, name.to_owned())));
         }
     }
     Ok(None)
@@ -1120,20 +1185,21 @@ pub(crate) fn oldest_evictable_segment(dir: &Path) -> Result<Option<(u64, u64, S
     oldest_evictable_segment_dir(dir)
 }
 
-/// Evict the oldest finalized segment in `dir` only if its filename still equals `expected_name`.
+/// Evict the oldest finalized segment in `dir` only if its filename still equals `expected_name`,
+/// publishing its validated maximum timestamp to `pruned.json` (R11#11).
 pub(crate) fn evict_segment_if_oldest(dir: &Path, expected_name: &str) -> Result<u64, FsError> {
     let listing = layout::list(dir)?;
     for (path, meta) in listing.segments {
-        if !segment_payload_valid(&path, &meta) {
+        let Some(max_ts) = validated_segment_max_ts(&path, &meta) else {
             continue;
-        }
+        };
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             return Ok(0);
         };
         if name != expected_name {
             return Ok(0);
         }
-        record_pruned(dir, meta.max_ts_ms)?;
+        record_pruned(dir, max_ts)?;
         sync_dir_checked(dir)?;
         let freed = remove_segment_checked(dir, &path)?;
         sync_dir_checked(dir)?;

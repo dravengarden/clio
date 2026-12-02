@@ -566,4 +566,29 @@ fn round10_pb_merges_repeated_resource_validates_nested_kv_and_ignores_overwritt
         over_dec.rejected, 1,
         "only surviving Sum datapoint should be counted as rejected"
     );
+
+    // R11#20: truncated exemplar inside a budget-skipped datapoint must fail decoding.
+    let mut bad_ex_dp = make_dp(recv, 1);
+    bad_ex_dp.extend(encode_ld(5, &[0x12, 0x05, 0x61])); // truncated nested KeyValue in exemplar
+    let mut bad_ex_metric = Vec::new();
+    bad_ex_metric.extend(encode_ld(1, b"m_ex"));
+    bad_ex_metric.extend(encode_ld(5, &encode_ld(1, &bad_ex_dp)));
+    let bad_ex_req = encode_ld(1, &encode_ld(2, &encode_ld(2, &bad_ex_metric)));
+    assert!(
+        decode_metrics_protobuf_with_budget(&bad_ex_req, recv, 1).is_err(),
+        "truncated exemplar inside skipped datapoint must fail wire validation"
+    );
+
+    // R11#22: overwritten Gauge arm + empty surviving Sum arm must NOT invent a rejected datapoint.
+    let mut empty_surv_metric = Vec::new();
+    empty_surv_metric.extend(encode_ld(1, b"emptied"));
+    empty_surv_metric.extend(encode_ld(5, &encode_ld(1, &make_dp(recv, 1))));
+    empty_surv_metric.extend(encode_ld(7, &[])); // empty surviving Sum arm
+    let empty_surv_req = encode_ld(1, &encode_ld(2, &encode_ld(2, &empty_surv_metric)));
+    let empty_surv_dec =
+        decode_metrics_protobuf_with_budget(&empty_surv_req, recv, 1).expect("empty surviving");
+    assert_eq!(
+        empty_surv_dec.rejected, 0,
+        "empty surviving metric arm must not fabricate a rejected datapoint"
+    );
 }

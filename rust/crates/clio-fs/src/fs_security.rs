@@ -379,7 +379,7 @@ pub fn atomic_write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// Atomically publish a complete private file at `path` WITHOUT replacing an existing
 /// file: writes and fsyncs a private temp file first, installs it via atomic no-replace
 /// `hard_link` (`EEXIST` if `path` exists), unlinks the temp name, and fsyncs the parent (#18).
-pub fn write_new_private_excl(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub fn write_new_private_excl_checked(path: &Path, bytes: &[u8]) -> io::Result<AtomicWriteOutcome> {
     let parent = path.parent().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -401,8 +401,10 @@ pub fn write_new_private_excl(path: &Path, bytes: &[u8]) -> io::Result<()> {
     match fs::hard_link(&tmp_path, path) {
         Ok(()) => {
             let _ = fs::remove_file(&tmp_path);
-            sync_dir(parent)?;
-            Ok(())
+            match sync_dir(parent) {
+                Ok(()) => Ok(AtomicWriteOutcome::Synced),
+                Err(sync_err) => Ok(AtomicWriteOutcome::PublishedUnsynced(sync_err)),
+            }
         }
         Err(err) if err.kind() == io::ErrorKind::Unsupported => {
             if fs::symlink_metadata(path).is_ok() {
@@ -416,12 +418,21 @@ pub fn write_new_private_excl(path: &Path, bytes: &[u8]) -> io::Result<()> {
                 let _ = fs::remove_file(&tmp_path);
                 return Err(ren_err);
             }
-            sync_dir(parent)?;
-            Ok(())
+            match sync_dir(parent) {
+                Ok(()) => Ok(AtomicWriteOutcome::Synced),
+                Err(sync_err) => Ok(AtomicWriteOutcome::PublishedUnsynced(sync_err)),
+            }
         }
         Err(err) => {
             let _ = fs::remove_file(&tmp_path);
             Err(err)
         }
+    }
+}
+
+pub fn write_new_private_excl(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    match write_new_private_excl_checked(path, bytes)? {
+        AtomicWriteOutcome::Synced => Ok(()),
+        AtomicWriteOutcome::PublishedUnsynced(err) => Err(err),
     }
 }

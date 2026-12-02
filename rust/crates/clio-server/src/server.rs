@@ -43,6 +43,7 @@ const PERMIT_UNIT_BYTES: usize = 1024;
 // Standard google.rpc.Code values for OTLP/HTTP Status responses.
 const RPC_INVALID_ARGUMENT: i32 = 3;
 const RPC_DEADLINE_EXCEEDED: i32 = 4;
+const RPC_INTERNAL: i32 = 13;
 const RPC_UNAVAILABLE: i32 = 14;
 
 #[cfg(unix)]
@@ -1036,9 +1037,26 @@ fn build_otlp_response(
     decode_rejected: u64,
     outcome: &IngestOutcome,
 ) -> Response<Full<Bytes>> {
-    // Full local storage failure with zero accepted items — OR any failed loss-marker
-    // publication that would leave affected intervals falsely Complete — MUST return retryable
-    // 503 google.rpc.Status instead of nonretryable HTTP 200 partial success (R9#4, R9#5).
+    // If any delta from this request already became visible on disk (e.g. directory sync failed
+    // after rename or a later loss-ledger write failed after a sibling bucket committed), return
+    // NON-retryable HTTP 500 (OTLP INTERNAL) so OTLP exporters never retry and double-count
+    // committed sums/histograms while still failing the request (R11#1).
+    if outcome.nonretryable_storage_failure {
+        let msg = outcome
+            .error_message
+            .as_deref()
+            .unwrap_or("local telemetry storage durability error after visible update");
+        return otlp_error_response(
+            is_json,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            RPC_INTERNAL,
+            msg,
+            false,
+        );
+    }
+
+    // Full local storage failure with zero visible updates — OR a pre-commit loss-marker
+    // failure before any bucket mutated disk — returns retryable 503 google.rpc.Status (R9#4, R11#1).
     if (outcome.storage_failed > 0 && outcome.accepted == 0) || outcome.retryable_storage_failure {
         let msg = outcome
             .error_message

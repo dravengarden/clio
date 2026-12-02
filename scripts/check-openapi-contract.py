@@ -102,7 +102,9 @@ def _split_flow_items(inner: str) -> list[str]:
                 depth -= 1
                 buf.append(ch)
             elif ch == "," and depth == 0:
-                items.append("".join(buf).strip())
+                item = "".join(buf).strip()
+                assert item, f"empty interior item in YAML flow collection: {inner!r}"
+                items.append(item)
                 buf = []
             else:
                 buf.append(ch)
@@ -125,8 +127,10 @@ def _unquote_key(raw: str) -> str:
 
 
 def _assert_balanced_flow(raw: str, open_ch: str, close_ch: str) -> None:
-    assert raw.endswith(close_ch), f"unterminated YAML flow collection: {raw!r}"
-    depth = 0
+    assert raw.startswith(open_ch) and raw.endswith(close_ch), (
+        f"unterminated YAML flow collection: {raw!r}"
+    )
+    stack: list[str] = []
     in_single = False
     in_double = False
     i = 0
@@ -149,15 +153,17 @@ def _assert_balanced_flow(raw: str, open_ch: str, close_ch: str) -> None:
                 in_single = True
             elif ch == '"':
                 in_double = True
-            elif ch in "[{":
-                depth += 1
+            elif ch == "[":
+                stack.append("]")
+            elif ch == "{":
+                stack.append("}")
             elif ch in "]}":
-                depth -= 1
-                assert depth >= 0, f"unbalanced YAML flow collection: {raw!r}"
-                if depth == 0 and i != len(raw) - 1:
+                assert stack and stack[-1] == ch, f"mismatched YAML flow delimiter in {raw!r}"
+                stack.pop()
+                if not stack and i != len(raw) - 1:
                     raise AssertionError(f"trailing content after YAML flow collection: {raw!r}")
         i += 1
-    assert depth == 0 and not in_single and not in_double, (
+    assert not stack and not in_single and not in_double, (
         f"unterminated YAML flow collection: {raw!r}"
     )
 
@@ -426,6 +432,22 @@ def _matches_type(value: Any, typ: str) -> bool:
     return False
 
 
+def _json_schema_equal(a: Any, b: Any) -> bool:
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if a is None or b is None:
+        return a is None and b is None
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return a == b
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_json_schema_equal(x, y) for x, y in zip(a, b))
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_json_schema_equal(a[k], b[k]) for k in a)
+    return a == b
+
+
 def validate_value(schemas: dict[str, dict[str, Any]], schema: dict[str, Any], value: Any, path: str) -> None:
     has_ref = "$ref" in schema
     if has_ref:
@@ -441,18 +463,15 @@ def validate_value(schemas: dict[str, dict[str, Any]], schema: dict[str, Any], v
             f"{path}: value {value!r} ({type(value).__name__}) does not match allowed types {allowed_types}"
         )
 
+    if "enum" in schema:
+        # Enforce recursive JSON Schema enum equality BEFORE scalar early returns so booleans,
+        # nulls, and nested containers cannot bypass enum checks (R10#31, R11#24).
+        assert any(_json_schema_equal(value, opt) for opt in schema["enum"]), (
+            f"{path}: {value!r} not in enum {schema['enum']}"
+        )
+
     if value is None or isinstance(value, bool):
         return
-
-    if "enum" in schema:
-        # Enforce JSON Schema enum equality across all types while distinguishing bool from int (R10#31).
-        matched = any(
-            type(value) is type(opt) and value == opt
-            if isinstance(value, bool) or isinstance(opt, bool)
-            else value == opt
-            for opt in schema["enum"]
-        )
-        assert matched, f"{path}: {value!r} not in enum {schema['enum']}"
 
     if isinstance(value, dict):
         props = schema.get("properties", {})
@@ -518,11 +537,15 @@ def validate_spec_contract(spec: str, vec_bytes: bytes) -> None:
     webhook_params = get_nested(doc, ["webhooks", "clioAlert", "post", "parameters"])
     assert isinstance(webhook_params, list), "webhooks.clioAlert.post.parameters must be a list"
     header_params: dict[str, dict[str, Any]] = {}
+    seen_lower: set[str] = set()
     for param in webhook_params:
         assert isinstance(param, dict), f"invalid webhook parameter entry: {param!r}"
         pname = param.get("name")
-        if isinstance(pname, str):
-            header_params[pname] = param
+        assert isinstance(pname, str) and pname, f"invalid webhook parameter name: {param!r}"
+        low = pname.lower()
+        assert low not in seen_lower, f"duplicate webhook header parameter {pname!r}"
+        seen_lower.add(low)
+        header_params[pname] = param
     for req_hdr in ("X-Clio-Delivery-Id", "X-Clio-Timestamp", "X-Clio-Signature"):
         assert req_hdr in header_params, f"missing webhook header parameter {req_hdr}"
         p = header_params[req_hdr]
@@ -580,6 +603,27 @@ def validate_spec_contract(spec: str, vec_bytes: bytes) -> None:
             hdrs[req_hdr],
             f"webhooks.clioAlert.headers.{req_hdr}",
         )
+    # Enforce that webhook header schemas actually reject weakened/malformed runtime values (R11#25).
+    neg_headers = {
+        "X-Clio-Delivery-Id": ["", "short", "x" * 129],
+        "X-Clio-Timestamp": ["123", "12345678901234", "123456789a"],
+        "X-Clio-Signature": ["sha256=deadbeef", "sha256=" + "A" * 64, "md5=" + "0" * 64],
+    }
+    for req_hdr, bad_vals in neg_headers.items():
+        for bad in bad_vals:
+            rejected = False
+            try:
+                validate_value(
+                    schemas,
+                    header_params[req_hdr]["schema"],
+                    bad,
+                    f"webhooks.clioAlert.headers.{req_hdr}",
+                )
+            except AssertionError:
+                rejected = True
+            assert rejected, (
+                f"webhook header schema for {req_hdr} is too weak: accepted invalid value {bad!r}"
+            )
     msg = hdrs["X-Clio-Timestamp"] + "." + v["raw_body"]
     sig = "sha256=" + hmac.new(v["secret"].encode(), msg.encode(), hashlib.sha256).hexdigest()
     assert hdrs["X-Clio-Signature"] == sig, "vector HMAC mismatch"

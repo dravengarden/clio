@@ -1686,5 +1686,101 @@ fn round9_short_active_prefix_equal_ms_ties_and_legacy_clio_unit() {
         "non-matching cold segment must be pruned by v4 trace_bloom"
     );
 
+    // R11#4: `--contains` must still match attributes inherited from `def` lines on v4 cold segments.
+    let res_def = clio_core::Resource::service("svc-def-contains")
+        .attr("deployment.region", "eu-west-unique-needle")
+        .definition();
+    let rdir = dir.join("r11-def-contains");
+    let rw = AsyncLogWriter::open(&rdir, Some(Policy::default()), &WriterOptions::default())
+        .expect("open def-contains");
+    let mut ev_attrs = serde_json::Map::new();
+    ev_attrs.insert(
+        "event_name".into(),
+        serde_json::Value::String(String::new()),
+    );
+    let _ = rw.write_batch_sync(&[(
+        Arc::new(res_def),
+        LogRecord {
+            received_unix_nano: (T0 + 5_000) * 1_000_000,
+            attributes: ev_attrs,
+            body: Some(serde_json::Value::String("plain body".into())),
+            ..LogRecord::default()
+        },
+    )]);
+    assert!(rw.force_rotate_and_compress());
+    drop(rw);
+    let def_hit = query_dir_report(
+        &rdir,
+        &QuerySpec {
+            contains: Some("eu-west-unique-needle".into()),
+            ..QuerySpec::default()
+        },
+    )
+    .expect("contains def query");
+    assert_eq!(
+        def_hit.records.len(),
+        1,
+        "def attribute needle must match after compression"
+    );
+
+    // R11#13: empty `event_name == ""` must NOT be pruned by v4 presence/Bloom flags.
+    let empty_ev_hit = query_dir_report(
+        &rdir,
+        &QuerySpec {
+            filter: Some(clio_core::Filter::parse(r#"event_name == """#).unwrap()),
+            ..QuerySpec::default()
+        },
+    )
+    .expect("empty event_name query");
+    assert_eq!(
+        empty_ev_hit.records.len(),
+        1,
+        "empty event_name must survive v4 index"
+    );
+
+    // R11#6: corrupting `trace_bloom` to wrong JSON type in sidecar must NOT hide the segment.
+    let idx_path = rdir.join("seg-00000000000000000001.idx.json");
+    let mut idx_val: serde_json::Value =
+        serde_json::from_slice(&fs::read(&idx_path).unwrap()).unwrap();
+    idx_val["trace_bloom"] = serde_json::json!(12345);
+    fs::write(&idx_path, serde_json::to_vec(&idx_val).unwrap()).unwrap();
+    let corrupt_bloom_hit =
+        query_dir_report(&rdir, &QuerySpec::default()).expect("read corrupt bloom");
+    assert_eq!(
+        corrupt_bloom_hit.records.len(),
+        1,
+        "wrong-typed bloom must fail open, not hide segment"
+    );
+
+    // R11#23: corrupt metric interval file must report Partial with error reason, not unqualified Missing.
+    let mdir = dir.join("r11-corrupt-metric");
+    let edir = mdir.join("metrics").join("otlp-broken");
+    fs::create_dir_all(&edir).unwrap();
+    ensure_otlp_job_record(&edir, "otlp-broken", 60_000).expect("job");
+    let k = T0 / 60_000;
+    fs::write(edir.join(format!("{k:020}.json")), b"{corrupt-json").unwrap();
+    let corrupt_mrep = read_metrics(
+        &mdir,
+        &MetricsQuery {
+            from_ms: k * 60_000,
+            to_ms: (k + 1) * 60_000,
+            ..MetricsQuery::default()
+        },
+    )
+    .expect("read_metrics");
+    assert!(
+        corrupt_mrep
+            .intervals_incomplete
+            .iter()
+            .any(|st| st.emitter == "otlp-broken"
+                && st.status == IntervalStatus::Partial
+                && st
+                    .reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("unreadable"))),
+        "corrupt interval must report Partial with reason, got {:?}",
+        corrupt_mrep.intervals_incomplete
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }

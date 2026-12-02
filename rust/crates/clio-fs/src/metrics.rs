@@ -205,9 +205,20 @@ fn list_intervals(dir: &Path) -> Vec<u64> {
     ks
 }
 
+fn read_interval_checked(dir: &Path, k: u64) -> Result<Option<IntervalFile>, String> {
+    let path = interval_path(dir, k);
+    let bytes = match fs_security::read_regular_file(&path) {
+        Ok(b) => b,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("read `{}`: {err}", path.display())),
+    };
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|err| format!("parse `{}`: {err}", path.display()))
+}
+
 fn read_interval(dir: &Path, k: u64) -> Option<IntervalFile> {
-    let bytes = fs_security::read_regular_file(&interval_path(dir, k)).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    read_interval_checked(dir, k).ok().flatten()
 }
 
 #[derive(Default)]
@@ -673,11 +684,11 @@ pub fn ensure_otlp_job_record(
 }
 
 /// Same as [`ensure_otlp_job_record`] when the caller already holds [`lock_metrics_emitter`].
-pub fn ensure_otlp_job_record_locked(
+pub fn ensure_otlp_job_record_locked_checked(
     emitter_dir: &Path,
     emitter: &str,
     interval_ms: u64,
-) -> Result<(), FsError> {
+) -> Result<fs_security::AtomicWriteOutcome, FsError> {
     if !emitter.starts_with("otlp-") {
         return Err(FsError::InvalidJob(format!(
             "OTLP metric emitter `{emitter}` must start with `otlp-`"
@@ -693,8 +704,8 @@ pub fn ensure_otlp_job_record_locked(
         interval_ms,
     };
     let encoded = serde_json::to_vec_pretty(&record)?;
-    match fs_security::write_new_private_excl(&path, &encoded) {
-        Ok(()) => Ok(()),
+    match fs_security::write_new_private_excl_checked(&path, &encoded) {
+        Ok(outcome) => Ok(outcome),
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
             let existing: JobRecord =
                 serde_json::from_slice(&fs_security::read_private_file(&path)?)?;
@@ -702,7 +713,7 @@ pub fn ensure_otlp_job_record_locked(
                 && existing.job_hash == OTLP_INGEST_JOB_HASH
                 && existing.interval_ms == interval_ms
             {
-                Ok(())
+                Ok(fs_security::AtomicWriteOutcome::Synced)
             } else {
                 Err(FsError::InvalidJob(format!(
                     "emitter `{emitter}` already has a conflicting job.json (job_hash={}, interval_ms={})",
@@ -711,6 +722,17 @@ pub fn ensure_otlp_job_record_locked(
             }
         }
         Err(err) => Err(err.into()),
+    }
+}
+
+pub fn ensure_otlp_job_record_locked(
+    emitter_dir: &Path,
+    emitter: &str,
+    interval_ms: u64,
+) -> Result<(), FsError> {
+    match ensure_otlp_job_record_locked_checked(emitter_dir, emitter, interval_ms)? {
+        fs_security::AtomicWriteOutcome::Synced => Ok(()),
+        fs_security::AtomicWriteOutcome::PublishedUnsynced(err) => Err(err.into()),
     }
 }
 
@@ -1092,9 +1114,19 @@ pub fn read_metrics(dir: &Path, q: &MetricsQuery) -> Result<MetricsReport, FsErr
                 status,
                 reason,
             };
-            let Some(file) = read_interval(&edir, k) else {
-                incomplete.push(state(IntervalStatus::Missing, None));
-                continue;
+            let file = match read_interval_checked(&edir, k) {
+                Ok(Some(f)) => f,
+                Ok(None) => {
+                    incomplete.push(state(IntervalStatus::Missing, None));
+                    continue;
+                }
+                Err(err) => {
+                    incomplete.push(state(
+                        IntervalStatus::Partial,
+                        Some(format!("unreadable interval file: {err}")),
+                    ));
+                    continue;
+                }
             };
             if !valid_interval(&file, &job, k) {
                 incomplete.push(state(

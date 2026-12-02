@@ -21,9 +21,9 @@ pub use metrics::{
     Coverage, EmitReport, HistogramSummary, INTERVAL_SCHEMA_V2, IntervalFile, IntervalState,
     IntervalStatus, JobRecord, METRICS_LOSS_FILE, MetricJob, MetricLossLedger, MetricsQuery,
     MetricsReport, OTLP_INGEST_JOB_HASH, SeriesSummary, emit_metrics, ensure_otlp_job_record,
-    ensure_otlp_job_record_locked, is_otlp_emitter_dir, lock_metrics_emitter,
-    normalize_legacy_otlp_point, read_metric_loss_ledger, read_metrics, valid_interval,
-    validate_otlp_job_record, write_metric_loss_ledger,
+    ensure_otlp_job_record_locked, ensure_otlp_job_record_locked_checked, is_otlp_emitter_dir,
+    lock_metrics_emitter, normalize_legacy_otlp_point, read_metric_loss_ledger, read_metrics,
+    valid_interval, validate_otlp_job_record, write_metric_loss_ledger,
 };
 pub use store::LogFsStore;
 pub use store::{
@@ -138,14 +138,41 @@ pub struct SegmentMeta {
     #[serde(default)]
     pub has_codes: bool,
     /// Compact Bloom filter over lowercased `trace_id` values present in this segment.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_bloom",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub trace_bloom: Option<BloomIndex>,
     /// Compact Bloom filter over lowercased `span_id` values present in this segment.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_bloom",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub span_bloom: Option<BloomIndex>,
     /// Compact Bloom filter over `code` and `event_name` values present in this segment.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_bloom",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub code_bloom: Option<BloomIndex>,
+}
+
+fn deserialize_opt_bloom<'de, D>(deserializer: D) -> Result<Option<BloomIndex>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // A wrong-typed or checksum-corrupt Bloom object must NEVER fail sidecar deserialization
+    // or silently prune rows; fail open to `None` so the segment payload stays readable (R11#6).
+    let raw: Option<serde_json::Value> = Option::deserialize(deserializer)?;
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    Ok(serde_json::from_value::<BloomIndex>(val)
+        .ok()
+        .filter(BloomIndex::is_valid))
 }
 
 impl SegmentMeta {
@@ -239,8 +266,38 @@ impl SegmentMeta {
                     return false;
                 }
             }
+            if let Some(events) = &hints.event_names {
+                if events.is_empty() || !self.has_codes {
+                    return false;
+                }
+                if let Some(bloom) = &self.code_bloom
+                    && !events.iter().any(|e| bloom.might_contain(e.as_bytes()))
+                {
+                    return false;
+                }
+            }
         }
         true
+    }
+
+    pub(crate) fn untrusted(file: String) -> Self {
+        Self {
+            version: 0,
+            file,
+            min_ts_ms: 0,
+            max_ts_ms: 0,
+            record_count: 0,
+            raw_bytes: 0,
+            compressed_bytes: 0,
+            level_counts: BTreeMap::new(),
+            services: Vec::new(),
+            has_traces: true,
+            has_spans: true,
+            has_codes: true,
+            trace_bloom: None,
+            span_bloom: None,
+            code_bloom: None,
+        }
     }
 }
 
@@ -352,11 +409,8 @@ impl LinePrefilter {
         {
             groups.push(vec![(code.as_bytes().to_vec(), false)]);
         }
-        if let Some(sub) = &spec.contains
-            && is_safe_json_literal(sub)
-        {
-            groups.push(vec![(sub.to_ascii_lowercase().into_bytes(), true)]);
-        }
+        // NOTE: Do NOT push down `spec.contains` to raw record lines because `--contains` also
+        // matches resource/scope attributes inherited from separate definition lines (R11#4).
         let mut push_group = |vals: &[String], ci: bool| {
             if !vals.is_empty() && vals.iter().all(|v| is_safe_json_literal(v)) {
                 groups.push(
@@ -386,6 +440,9 @@ impl LinePrefilter {
             if let Some(codes) = &hints.codes {
                 push_group(codes, false);
             }
+            if let Some(events) = &hints.event_names {
+                push_group(events, false);
+            }
         }
         Self { groups }
     }
@@ -398,8 +455,12 @@ impl LinePrefilter {
     #[inline]
     fn line_might_match(&self, line: &str) -> bool {
         let hay = line.as_bytes();
-        // Always decode per-file definition lines so resource/scope context stays exact.
-        if bytes_contains(hay, b"\"clio_def\"") || bytes_contains(hay, b"\"def\"") {
+        // Always decode per-file definition lines AND any line containing JSON backslash escapes
+        // (e.g. `\uXXXX` in raw/legacy JSON copied verbatim during compression, R11#4).
+        if hay.contains(&b'\\')
+            || bytes_contains(hay, b"\"clio_def\"")
+            || bytes_contains(hay, b"\"def\"")
+        {
             return true;
         }
         self.groups.iter().all(|group| {
