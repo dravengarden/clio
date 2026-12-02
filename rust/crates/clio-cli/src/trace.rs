@@ -332,59 +332,68 @@ pub fn run_trace(
             &mut linked_traces,
         );
     }
-    // When per-stream truncation or display limits may have dropped local parent spans, probe
-    // each distinct candidate parent ID with `limit: 1` (up to 16 IDs) so duplicate rows of one
-    // span can never evict another parent from the fallback check (R12#19, R13#20).
+    // When per-stream truncation or display limits may have dropped local parent spans, perform
+    // ONE existence-only pass per trace directory across up to 32 candidate parent IDs with a
+    // shared total line budget (avoiding repeated scans and 256 KiB output truncation) (R12#19, R13#20, R14#39).
     if !missing_parents.is_empty() && partial && !trace_dirs.is_empty() {
-        const MAX_PARENT_PROBES: usize = 16;
-        let candidates: Vec<String> = missing_parents.iter().cloned().collect();
-        let mut unverified_parents = Vec::new();
-        for (idx, pid) in candidates.into_iter().enumerate() {
-            if idx >= MAX_PARENT_PROBES {
-                unverified_parents.push(pid);
-                continue;
+        const MAX_PARENT_PROBES: usize = 32;
+        const MAX_TOTAL_PROBE_LINES: usize = 200_000;
+        let all_candidates: Vec<String> = missing_parents.iter().cloned().collect();
+        let mut probed: std::collections::BTreeSet<String> = all_candidates
+            .iter()
+            .take(MAX_PARENT_PROBES)
+            .cloned()
+            .collect();
+        let skipped_excess: Vec<String> = all_candidates
+            .iter()
+            .skip(MAX_PARENT_PROBES)
+            .cloned()
+            .collect();
+        let mut remaining_budget = MAX_TOTAL_PROBE_LINES;
+        let mut probe_incomplete = false;
+        for tdir in &trace_dirs {
+            if probed.is_empty() {
+                break;
             }
-            let probe_expr = format!(
-                "trace_id = \"{}\" and span_id = \"{}\"",
-                escape_filter_literal(&target),
-                escape_filter_literal(&pid)
-            );
-            let Ok(probe_filter) = Filter::parse(&probe_expr) else {
-                unverified_parents.push(pid);
-                continue;
-            };
-            let probe_spec = QuerySpec {
+            if remaining_budget == 0 {
+                probe_incomplete = true;
+                break;
+            }
+            match clio_fs::probe_matching_span_ids(
+                tdir,
+                &target,
+                &probed,
                 from_ms,
                 to_ms,
-                filter: Some(probe_filter),
-                limit: 1,
-                ..QuerySpec::default()
-            };
-            let mut found_locally = false;
-            for tdir in &trace_dirs {
-                if let Ok(rep) = query_dir_report(tdir, &probe_spec)
-                    && rep.records.iter().any(|row| {
-                        row.fields
-                            .get("span_id")
-                            .and_then(serde_json::Value::as_str)
-                            .and_then(validated_span_id)
-                            .as_deref()
-                            == Some(pid.as_str())
-                    })
-                {
-                    found_locally = true;
-                    break;
+                &mut remaining_budget,
+            ) {
+                Ok(res) => {
+                    if res.incomplete {
+                        probe_incomplete = true;
+                    }
+                    for found_id in res.found {
+                        probed.remove(&found_id);
+                        missing_parents.remove(&found_id);
+                    }
+                }
+                Err(_) => {
+                    probe_incomplete = true;
                 }
             }
-            if found_locally {
-                missing_parents.remove(&pid);
-            }
         }
-        if !unverified_parents.is_empty() {
+        if !skipped_excess.is_empty() {
             reasons.push(format!(
                 "bounded parent probe skipped {} additional candidate IDs: {}",
-                unverified_parents.len(),
-                unverified_parents.join(",")
+                skipped_excess.len(),
+                skipped_excess.join(",")
+            ));
+        }
+        if probe_incomplete && !probed.is_empty() {
+            let unverified: Vec<String> = probed.into_iter().collect();
+            reasons.push(format!(
+                "bounded parent probe incomplete (unreadable files or scan budget exhausted) for {} candidate IDs: {}",
+                unverified.len(),
+                unverified.join(",")
             ));
         }
     }
@@ -428,30 +437,64 @@ fn validated_trace_id(raw: &str) -> Option<String> {
     validated_hex_id(raw, 32)
 }
 
-/// Extract a validated service or host[:port] token from a peer attribute, rejecting/stripping
-/// scheme-less `user:password@host`, whitespace, control characters, and credential-bearing text (R11#17).
+/// Return `Some((scheme_prefix, rest))` only when `s` begins with a valid RFC 3986 scheme
+/// followed immediately by `://` (never matching a nested URL in query/path text, R14#14).
+fn split_leading_scheme(s: &str) -> Option<(&str, &str)> {
+    let idx = s.find("://")?;
+    let scheme = &s[..idx];
+    let mut bytes = scheme.bytes();
+    let first = bytes.next()?;
+    if !first.is_ascii_alphabetic() {
+        return None;
+    }
+    if !bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) {
+        return None;
+    }
+    Some((&s[..idx + 3], &s[idx + 3..]))
+}
+
+/// Split the leading authority segment (before the first `/`, `?`, or `#`) into `(authority, rest)`.
+fn split_leading_authority(s: &str) -> (&str, &str) {
+    match s.find(['/', '?', '#']) {
+        Some(pos) => (&s[..pos], &s[pos..]),
+        None => (s, ""),
+    }
+}
+
+/// Scrub leading authority userinfo (both schemeful and scheme-less, even when followed by a nested
+/// URL in path/query text) and run `clio_core::redact_str` over the remainder (R14#14).
+fn scrub_peer_or_url_value(val: &str) -> String {
+    let trimmed = val.trim();
+    if let Some((prefix, rest)) = split_leading_scheme(trimmed) {
+        let (auth, suffix) = split_leading_authority(rest);
+        let safe_auth = match auth.rsplit_once('@') {
+            Some((_, host)) => format!("[REDACTED]@{host}"),
+            None => auth.to_owned(),
+        };
+        clio_core::redact_str(&format!("{prefix}{safe_auth}{suffix}"))
+    } else {
+        let (auth, suffix) = split_leading_authority(trimmed);
+        if let Some((_, host)) = auth.rsplit_once('@') {
+            clio_core::redact_str(&format!("[REDACTED]@{host}{suffix}"))
+        } else {
+            clio_core::redact_str(val)
+        }
+    }
+}
+
+/// Extract a validated service or host[:port] token from a peer attribute using the same leading
+/// authority parser as report scrubbing, rejecting/stripping credentials (R11#17, R14#14).
 fn sanitize_peer_hint(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 256 {
         return None;
     }
-    let candidate = if trimmed.contains("://") {
-        let safe = clio_core::strip_url_userinfo(trimmed);
-        let (_, after) = safe.split_once("://")?;
-        after
-            .split(['/', '?', '#'])
-            .next()
-            .unwrap_or_default()
-            .rsplit('@')
-            .next()
-            .unwrap_or_default()
-            .to_owned()
-    } else if trimmed.contains('@') {
-        // Scheme-less `user:pass@host[:port]` must drop everything up to the last `@`.
-        trimmed.rsplit('@').next().unwrap_or_default().to_owned()
+    let authority = if let Some((_, rest)) = split_leading_scheme(trimmed) {
+        split_leading_authority(rest).0
     } else {
-        trimmed.to_owned()
+        split_leading_authority(trimmed).0
     };
+    let candidate = authority.rsplit('@').next().unwrap_or_default().to_owned();
     let clean = clio_core::redact_str(&candidate);
     let clean = clean.trim();
     if clean.is_empty()
@@ -475,41 +518,64 @@ fn sanitize_peer_hint(raw: &str) -> Option<String> {
     Some(clean.to_owned())
 }
 
-/// Scrub scheme-less `user:pass@host` and URL userinfo from peer/URL attributes in the serialized
-/// trace timeline JSON so credentials removed from `remote_peers` never leak in `entries[].fields` (R12#20).
+fn is_peer_or_url_key(key: &str) -> bool {
+    let base = key
+        .strip_prefix("resource.")
+        .or_else(|| key.strip_prefix("scope."))
+        .unwrap_or(key);
+    matches!(
+        base,
+        "peer.service"
+            | "rpc.service"
+            | "net.peer.name"
+            | "url.host"
+            | "server.address"
+            | "url.full"
+            | "http.url"
+            | "http.target"
+            | "db.connection_string"
+    ) || std::path::Path::new(base)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("url"))
+        || base.ends_with(".url.full")
+        || base.ends_with(".http.url")
+        || base.ends_with(".peer.service")
+        || base.ends_with(".rpc.service")
+        || base.ends_with(".net.peer.name")
+        || base.ends_with(".url.host")
+        || base.ends_with(".server.address")
+}
+
+fn scrub_report_value(key_hint: Option<&str>, val: &mut serde_json::Value) {
+    match val {
+        serde_json::Value::String(s) => {
+            if key_hint.is_some_and(is_peer_or_url_key) {
+                *s = scrub_peer_or_url_value(s);
+            } else {
+                *s = clio_core::redact_str(s);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                scrub_report_value(key_hint, item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                scrub_report_value(Some(k.as_str()), v);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Recursively scrub credentials and scheme-less/schemeful URL userinfo across top-level fields,
+/// projected `resource.*` attributes, and nested OTLP span `events`/`links` collections (R12#20, R14#14, R14#15).
 fn scrub_report_peer_fields(
     mut fields: std::collections::BTreeMap<String, serde_json::Value>,
 ) -> std::collections::BTreeMap<String, serde_json::Value> {
-    for key in [
-        "peer.service",
-        "rpc.service",
-        "net.peer.name",
-        "url.host",
-        "server.address",
-    ] {
-        if let Some(serde_json::Value::String(val)) = fields.get_mut(key) {
-            let scrubbed = if val.contains("://") {
-                clio_core::redact_str(val)
-            } else if let Some((_, after)) = val.rsplit_once('@') {
-                clio_core::redact_str(&format!("[REDACTED]@{after}"))
-            } else {
-                clio_core::redact_str(val)
-            };
-            *val = scrubbed;
-        }
-    }
-    for url_key in ["url.full", "http.url"] {
-        if let Some(serde_json::Value::String(val)) = fields.get_mut(url_key) {
-            // Also scrub scheme-less `user:pass@host/path` values in URL attributes (R13#5).
-            let scrubbed = if val.contains("://") {
-                clio_core::redact_str(val)
-            } else if let Some((_, after)) = val.rsplit_once('@') {
-                clio_core::redact_str(&format!("[REDACTED]@{after}"))
-            } else {
-                clio_core::redact_str(val)
-            };
-            *val = scrubbed;
-        }
+    for (k, v) in &mut fields {
+        scrub_report_value(Some(k.as_str()), v);
     }
     fields
 }
@@ -951,6 +1017,68 @@ mod tests {
             lim1.missing_parent_span_ids
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn round14_scrubs_schemeless_authority_nested_urls_and_resource_events() {
+        // R14#14: scheme-less peer with credentials and nested URL query param.
+        let scrubbed_peer = sanitize_peer_hint(
+            "alice:supersecret@db.example:5432/path?next=https://x:y@other.test",
+        );
+        assert_eq!(scrubbed_peer.as_deref(), Some("db.example:5432"));
+        assert!(!scrubbed_peer.unwrap().contains("supersecret"));
+
+        // R14#15: recursive scrubbing covers resource.*, events, and links.
+        let mut rec = LogRecord {
+            received_unix_nano: 1_700_000_000_000_000_000,
+            ..LogRecord::default()
+        };
+        rec.attributes.insert(
+            "events".into(),
+            serde_json::json!([{"name": "redir", "attributes": {"url.full": "https://u:p@api.test/v1?token=secret"}}]),
+        );
+        rec.attributes.insert(
+            "resource.url.full".into(),
+            serde_json::Value::String("https://ruser:rpass@res.test/p?secret=1".into()),
+        );
+        rec.attributes.insert(
+            "links".into(),
+            serde_json::json!([{"attributes": {"http.url": "https://u2:p2@link.test/a?api_key=mysecret"}}]),
+        );
+        let mut def = Definition::service("web");
+        def.resource.get_or_insert_with(Default::default).insert(
+            "url.full".into(),
+            serde_json::Value::String("https://ruser:rpass@res.test/p?secret=1".into()),
+        );
+        let dir = std::env::temp_dir().join(format!("clio-r14-trace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tw = AsyncLogWriter::open(
+            dir.join("traces").join("web"),
+            None,
+            &WriterOptions::default(),
+        )
+        .unwrap();
+        let tid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        rec.trace_id = Some(tid.into());
+        let _ = tw.write_batch_sync(&[(std::sync::Arc::new(def), rec)]);
+        drop(tw);
+
+        let rep = run_trace(tid, &dir, &[], None, None, None, 10);
+        let rendered = serde_json::to_string(&rep).unwrap();
+        for leaked in [
+            "supersecret",
+            "rpass",
+            "token=secret",
+            "api_key=mysecret",
+            "u2:p2",
+            "u:p",
+        ] {
+            assert!(
+                !rendered.contains(leaked),
+                "trace report leaked `{leaked}`: {rendered}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

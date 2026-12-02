@@ -277,6 +277,8 @@ fn legacy_layout_stays_readable_and_sidecar_file_field_is_not_trusted() {
         trace_bloom: None,
         span_bloom: None,
         code_bloom: None,
+        payload_tag: None,
+        meta_checksum: None,
     };
     atomic_write_json(&dir.join(format!("{base}.meta.json")), &meta).expect("meta");
     let mut active = Vec::new();
@@ -478,8 +480,16 @@ fn query_reports_unreadable_and_retention_gaps_as_incomplete() {
     store.rotate_now(T0).expect("rotate");
     let all = QuerySpec::default();
     assert!(!query_dir_report(dir, &all).expect("q").incomplete());
+    let orig_seg = fs::read(dir.join(seg_name(1))).expect("orig seg");
     fs::write(dir.join(seg_name(1)), b"not zstd").expect("corrupt");
     assert!(query_dir_report(dir, &all).expect("q").incomplete());
+    // R14#10: a mismatched/corrupted payload must NOT be blindly age-evicted via its old sidecar.
+    store
+        .maintain_report(T0 + 10_000_000, false)
+        .expect("preserve mismatched");
+    assert!(dir.join(seg_name(1)).exists());
+    // Restore the valid segment and verify age retention prunes it and records `retention_gap`.
+    fs::write(dir.join(seg_name(1)), orig_seg).expect("restore seg");
     store
         .maintain_report(T0 + 10_000_000, false)
         .expect("prune");
@@ -1352,9 +1362,12 @@ fn round8_reopen_len_sidecar_halted_unreadable_compaction_and_metrics_loss_isola
         assert_eq!(outs, vec![WriteOutcome::Accepted]);
         let len_path = stream_dir.join(format!("{}.len", active_name(1)));
         let raw_len = fs::metadata(stream_dir.join(active_name(1))).unwrap().len();
-        assert_eq!(fs::metadata(&len_path).unwrap().len(), 76);
+        assert_eq!(
+            fs::metadata(&len_path).unwrap().len(),
+            layout::LEN_FILE_BYTES as u64
+        );
         assert!(
-            written >= raw_len + 76,
+            written >= raw_len + layout::LEN_FILE_BYTES as u64,
             "written={written} raw_len={raw_len}"
         );
     }
@@ -1362,7 +1375,10 @@ fn round8_reopen_len_sidecar_halted_unreadable_compaction_and_metrics_loss_isola
         let writer =
             AsyncLogWriter::open(&stream_dir, None, &WriterOptions::default()).expect("reopen 2");
         let len_path = stream_dir.join(format!("{}.len", active_name(1)));
-        assert_eq!(fs::metadata(&len_path).unwrap().len(), 76);
+        assert_eq!(
+            fs::metadata(&len_path).unwrap().len(),
+            layout::LEN_FILE_BYTES as u64
+        );
         let rec2 = LogRecord {
             time_unix_nano: Some(1_796_000_002_000_000_000),
             received_unix_nano: 1_796_000_002_000_000_000,
@@ -1371,7 +1387,10 @@ fn round8_reopen_len_sidecar_halted_unreadable_compaction_and_metrics_loss_isola
         };
         let (outs, _) = writer.write_batch_sync(&[(Arc::new(def.clone()), rec2)]);
         assert_eq!(outs, vec![WriteOutcome::Accepted]);
-        assert_eq!(fs::metadata(&len_path).unwrap().len(), 76);
+        assert_eq!(
+            fs::metadata(&len_path).unwrap().len(),
+            layout::LEN_FILE_BYTES as u64
+        );
     }
 
     // R8#26: `stream.halted` alone must mark listing & query_dir_report unreadable.
@@ -1837,4 +1856,120 @@ fn round9_short_active_prefix_equal_ms_ties_and_legacy_clio_unit() {
     );
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn round14_len_discriminator_meta_seal_corrupt_watermark_and_loss_ledger() {
+    use clio_core::{Definition, LogRecord, QuerySpec};
+    use std::sync::Arc;
+
+    let tmp = TempDir::new("r14-fs");
+    let stream_dir = tmp.0.join("stream");
+
+    // R14#1: truncated zero-padded prefix `000` in .len sidecar must NOT parse as 0 bytes
+    // or unlink a nonempty active file during compression.
+    let w = AsyncLogWriter::open(
+        &stream_dir,
+        Some(Policy {
+            segment_bytes: 64 * 1024,
+            ..Policy::default()
+        }),
+        &WriterOptions::default(),
+    )
+    .expect("open writer");
+    let def = Arc::new(Definition::service("svc"));
+    let rec = LogRecord {
+        received_unix_nano: 1_700_000_000_000_000_000,
+        body: Some(serde_json::Value::String("preserve-me".into())),
+        ..LogRecord::default()
+    };
+    let (outs, _) = w.write_batch_sync(&[(Arc::clone(&def), rec.clone())]);
+    assert!(matches!(outs[0], WriteOutcome::Accepted));
+    drop(w);
+
+    let active_raw = fs::read_dir(&stream_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
+        .expect("active raw");
+    let len_path = layout::committed_len_path(&active_raw);
+    let raw_bytes_before = fs::read(&active_raw).unwrap();
+    assert!(!raw_bytes_before.is_empty());
+    fs::write(&len_path, b"000").unwrap();
+    assert!(
+        layout::read_committed_len(&active_raw, false).is_err(),
+        "zero-padded truncated `000` .len sidecar must fail as InvalidData"
+    );
+    let q = query_dir_report(&stream_dir, &QuerySpec::default()).expect("query corrupt len");
+    assert!(q.unreadable > 0, "corrupt .len must report unreadable");
+    assert!(
+        active_raw.exists() && fs::read(&active_raw).unwrap() == raw_bytes_before,
+        "nonempty active file must be preserved when .len is ambiguous"
+    );
+    // Restore valid committed length via dual-slot writer and compress to test R14#10 & R14#34.
+    fs::write(
+        &len_path,
+        layout::encode_committed_len_pair(raw_bytes_before.len() as u64),
+    )
+    .unwrap();
+    let _ = maintain_dir(&stream_dir, None, 1_700_000_001_000, true)
+        .expect("maintain compresses active-1");
+
+    // R14#10: tampered SegmentMeta (future version or mismatched payload_tag) must not be trusted.
+    let seg_path = fs::read_dir(&stream_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.to_string_lossy().ends_with(".jsonl.zst"))
+        .expect("compressed segment");
+    let meta_path = seg_path.with_file_name(idx_name(1));
+    let orig_meta_bytes = fs::read(&meta_path).unwrap();
+    let mut meta: SegmentMeta = serde_json::from_slice(&orig_meta_bytes).unwrap();
+    assert!(meta.is_trusted_for(&seg_path));
+    meta.version = 99;
+    fs::write(&meta_path, serde_json::to_vec(&meta).unwrap()).unwrap();
+    let loaded: SegmentMeta = serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
+    assert!(
+        !loaded.is_trusted_for(&seg_path),
+        "future version meta must be untrusted"
+    );
+    // Even with untrusted meta, query still scans conservatively and finds the record!
+    let q2 = query_dir_report(&stream_dir, &QuerySpec::default()).expect("scan untrusted meta");
+    assert_eq!(q2.records.len(), 1);
+    fs::write(&meta_path, &orig_meta_bytes).unwrap();
+
+    // R14#34: corrupt pruned.json must fail closed and refuse eviction.
+    let pruned_path = stream_dir.join("pruned.json");
+    fs::write(&pruned_path, b"{not-json").unwrap();
+    assert_eq!(
+        reclaimable_stream_bytes(&stream_dir, false),
+        0,
+        "corrupt watermark must report 0 reclaimable bytes"
+    );
+    let seg_name = seg_path.file_name().unwrap().to_str().unwrap();
+    assert!(
+        crate::store::evict_segment_if_oldest(&stream_dir, seg_name).is_err(),
+        "corrupt pruned.json must refuse destructive eviction"
+    );
+    assert!(seg_path.exists(), "segment must survive failed eviction");
+
+    // R14#37: malformed/unsorted MetricLossLedger must be rejected on read.
+    let mdir = tmp.0.join("metrics");
+    fs::create_dir_all(&mdir).unwrap();
+    let mut buckets = std::collections::BTreeMap::new();
+    buckets.insert("svc".to_owned(), vec![20, 10]); // unsorted buckets
+    let bad_ledger = MetricLossLedger {
+        global_ranges: vec![(100, 50)], // invalid s > e
+        buckets,
+    };
+    fs::write(
+        mdir.join(METRICS_LOSS_FILE),
+        serde_json::to_vec(&bad_ledger).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        read_metric_loss_ledger(&mdir).is_err(),
+        "unsorted/invalid MetricLossLedger must fail closed"
+    );
 }

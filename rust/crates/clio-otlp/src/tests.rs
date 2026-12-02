@@ -704,3 +704,135 @@ fn round10_pb_merges_repeated_resource_validates_nested_kv_and_ignores_overwritt
         "repeated array_value fragments in one AnyValue must merge"
     );
 }
+
+#[test]
+fn round14_json_strictness_proto_wire_validation_and_base64() {
+    fn encode_ld(field: u32, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut tag = (u64::from(field) << 3) | 2;
+        loop {
+            let mut b = (tag & 0x7f) as u8;
+            tag >>= 7;
+            if tag != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if tag == 0 {
+                break;
+            }
+        }
+        let mut len = payload.len() as u64;
+        loop {
+            let mut b = (len & 0x7f) as u8;
+            len >>= 7;
+            if len != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if len == 0 {
+                break;
+            }
+        }
+        out.extend_from_slice(payload);
+        out
+    }
+    let recv = 1_700_000_000_000_000_000_u64;
+
+    // R14#7: malformed attribute in JSON gauge point rejects the point (never merges unlabeled).
+    let bad_attr_json = r#"{
+        "resourceMetrics": [{
+            "scopeMetrics": [{
+                "metrics": [{
+                    "name": "m_bad_attr",
+                    "gauge": {
+                        "dataPoints": [
+                            {"timeUnixNano": "1700000000000000000", "asInt": "1", "attributes": [{"key": 42, "value": {"stringValue": "x"}}]},
+                            {"timeUnixNano": "1700000000000000000", "asInt": "2", "attributes": [{"key": "ok", "value": {"stringValue": "y"}}]}
+                        ]
+                    }
+                }]
+            }]
+        }]
+    }"#;
+    let dec = decode_metrics_json(bad_attr_json, recv).expect("bad attr json");
+    assert_eq!(dec.points.len(), 1, "valid sibling point must survive");
+    assert_eq!(
+        dec.rejected, 1,
+        "malformed point attributes must be rejected"
+    );
+    assert_eq!(dec.rejected_meta.len(), 1);
+
+    // R14#40: conflicting metric oneof arms & conflicting asInt/asDouble must return Malformed.
+    let conflict_arm = r#"{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"c","gauge":{"dataPoints":[]},"sum":{"dataPoints":[]}}]}]}]}"#;
+    assert!(decode_metrics_json(conflict_arm, recv).is_err());
+    let conflict_num = r#"{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"c","gauge":{"dataPoints":[{"timeUnixNano":"1000","asInt":"1","asDouble":1.0}]}}]}]}]}"#;
+    assert!(decode_metrics_json(conflict_num, recv).is_err());
+
+    // R14#41: empty unsupported JSON histogram reports 0 rejected; non-array errors.
+    let empty_hist = r#"{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"h","histogram":{"dataPoints":[]}}]}]}]}"#;
+    let h_dec = decode_metrics_json(empty_hist, recv).expect("empty unsupported hist");
+    assert_eq!(h_dec.rejected, 0);
+    let bad_hist = r#"{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"h","histogram":{"dataPoints":"nope"}}]}]}]}"#;
+    assert!(decode_metrics_json(bad_hist, recv).is_err());
+
+    // R14#42: ProtoJSON scientific-notation u64 timestamp parses cleanly.
+    let sci_ts = r#"{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"s","gauge":{"dataPoints":[{"timeUnixNano":"1e18","asInt":"5"}]}}]}]}]}"#;
+    let s_dec = decode_metrics_json(sci_ts, recv).expect("scientific u64");
+    assert_eq!(s_dec.points.len(), 1);
+    assert_eq!(s_dec.points[0].time_unix_nano, 1_000_000_000_000_000_000);
+
+    // R14#43: wrong wire type on AnyValue tag 5 (varint instead of length-delimited) errors.
+    let bad_any = vec![5 << 3, 1];
+    let mut bad_kv = Vec::new();
+    bad_kv.extend(encode_ld(1, b"k"));
+    bad_kv.extend(encode_ld(2, &bad_any));
+    let bad_lr = encode_ld(6, &bad_kv);
+    let bad_log_req = encode_ld(1, &encode_ld(2, &encode_ld(2, &bad_lr)));
+    assert!(decode_logs_protobuf(&bad_log_req, recv).is_err());
+
+    // R14#44: wrong wire type on Exemplar tag 4 (varint instead of fixed64) errors.
+    let bad_ex = vec![4 << 3, 1];
+    let mut dp_ex = Vec::new();
+    dp_ex.push((3 << 3) | 1);
+    dp_ex.extend_from_slice(&recv.to_le_bytes());
+    dp_ex.push((6 << 3) | 1);
+    dp_ex.extend_from_slice(&1_i64.to_le_bytes());
+    dp_ex.extend(encode_ld(5, &bad_ex));
+    let mut m_ex = Vec::new();
+    m_ex.extend(encode_ld(1, b"m_ex"));
+    m_ex.extend(encode_ld(5, &encode_ld(1, &dp_ex)));
+    let req_ex = encode_ld(1, &encode_ld(2, &encode_ld(2, &m_ex)));
+    assert!(decode_metrics_protobuf(&req_ex, recv).is_err());
+
+    // R14#45: repeated protobuf Span.status merges code and message fragments.
+    let mut sp = Vec::new();
+    sp.extend(encode_ld(1, &[1_u8; 16]));
+    sp.extend(encode_ld(2, &[2_u8; 8]));
+    sp.extend(encode_ld(5, b"op"));
+    let st1 = vec![3 << 3, 2]; // STATUS_CODE_ERROR
+    let st2 = encode_ld(2, b"boom"); // message only, code omitted
+    sp.extend(encode_ld(15, &st1));
+    sp.extend(encode_ld(15, &st2));
+    let tr_req = encode_ld(1, &encode_ld(2, &encode_ld(2, &sp)));
+    let tr_dec = decode_traces_protobuf(&tr_req, recv).expect("merged span status");
+    assert_eq!(tr_dec.spans.len(), 1);
+    assert_eq!(tr_dec.spans[0].1.status_code, SpanStatusCode::Error);
+    assert_eq!(tr_dec.spans[0].1.status_message.as_deref(), Some("boom"));
+
+    // R14#47: URL-safe unpadded bytesValue accepted and canonicalized.
+    let b64_json =
+        r#"{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"body":{"bytesValue":"-_8"}}]}]}]}"#;
+    let b64_dec = decode_logs_json_request_with_budget(b64_json, recv, 1024 * 1024)
+        .expect("url-safe unpadded bytesValue");
+    assert_eq!(b64_dec.records.len(), 1);
+    assert_eq!(
+        b64_dec.records[0].1.body,
+        Some(serde_json::json!({"@t": "bytes", "v": "+/8="}))
+    );
+
+    // R14#49: empty JSON `{}` accepted by decode_logs_json_request_with_budget.
+    let empty_dec = decode_logs_json_request_with_budget("{}", recv, 1024 * 1024)
+        .expect("empty {} OTLP logs request");
+    assert!(empty_dec.records.is_empty());
+    assert_eq!(empty_dec.rejected, 0);
+}

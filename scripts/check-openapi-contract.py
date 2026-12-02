@@ -40,29 +40,53 @@ def _split_key_value(text: str) -> tuple[str, str] | None:
     in_double = False
     escaped = False
     depth = 0
-    for idx, ch in enumerate(text):
+    # Track whether the top-level prefix immediately preceding `:` is a closed quoted key.
+    # YAML 1.2 permits `:` immediately adjacent to a quoted key without following whitespace
+    # (e.g. `{"a":1}` or `"a":1`) (R14#54).
+    just_closed_quote = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
         if escaped:
             escaped = False
+            i += 1
             continue
         if in_double:
             if ch == "\\":
                 escaped = True
             elif ch == '"':
                 in_double = False
+                if depth == 0:
+                    just_closed_quote = True
         elif in_single:
             if ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    i += 2
+                    continue
                 in_single = False
+                if depth == 0:
+                    just_closed_quote = True
         else:
             if ch == '"':
                 in_double = True
+                just_closed_quote = False
             elif ch == "'":
                 in_single = True
+                just_closed_quote = False
             elif ch in "[{":
                 depth += 1
+                just_closed_quote = False
             elif ch in "]}":
                 depth = max(0, depth - 1)
-            elif depth == 0 and ch == ":" and (idx + 1 == len(text) or text[idx + 1].isspace()):
-                return text[:idx].strip(), text[idx + 1 :].strip()
+                just_closed_quote = False
+            elif depth == 0 and ch == ":" and (
+                i + 1 == n or text[i + 1].isspace() or just_closed_quote
+            ):
+                return text[:i].strip(), text[i + 1 :].strip()
+            elif not ch.isspace():
+                just_closed_quote = False
+        i += 1
     return None
 
 
@@ -114,14 +138,70 @@ def _split_flow_items(inner: str) -> list[str]:
     return items
 
 
+_YAML_SIMPLE_ESCAPES = {
+    "0": "\x00",
+    "a": "\x07",
+    "b": "\x08",
+    "t": "\t",
+    "\t": "\t",
+    "n": "\n",
+    "v": "\x0b",
+    "f": "\x0c",
+    "r": "\r",
+    "e": "\x1b",
+    " ": " ",
+    '"': '"',
+    "/": "/",
+    "\\": "\\",
+    "N": "\u0085",
+    "_": "\u00a0",
+    "L": "\u2028",
+    "P": "\u2029",
+}
+
+
+def _parse_yaml_double_quoted(raw: str) -> str:
+    assert raw.startswith('"') and len(raw) >= 2 and raw.endswith('"'), (
+        f"unterminated double-quoted YAML scalar: {raw!r}"
+    )
+    inner = raw[1:-1]
+    out: list[str] = []
+    i = 0
+    n = len(inner)
+    while i < n:
+        ch = inner[i]
+        if ch == '"':
+            raise AssertionError(f"unescaped quote inside double-quoted YAML scalar: {raw!r}")
+        if ch != "\\":
+            out.append(ch)
+            i += 1
+            continue
+        i += 1
+        assert i < n, f"trailing backslash in double-quoted YAML scalar: {raw!r}"
+        esc = inner[i]
+        if esc in _YAML_SIMPLE_ESCAPES:
+            out.append(_YAML_SIMPLE_ESCAPES[esc])
+            i += 1
+        elif esc in ("x", "u", "U"):
+            width = {"x": 2, "u": 4, "U": 8}[esc]
+            hex_part = inner[i + 1 : i + 1 + width]
+            assert len(hex_part) == width and all(c in "0123456789abcdefABCDEF" for c in hex_part), (
+                f"invalid YAML \\{esc} escape in {raw!r}"
+            )
+            cp = int(hex_part, 16)
+            assert 0 <= cp <= 0x10FFFF and not (0xD800 <= cp <= 0xDFFF), (
+                f"invalid Unicode scalar value in {raw!r}"
+            )
+            out.append(chr(cp))
+            i += 1 + width
+        else:
+            raise AssertionError(f"unsupported YAML escape \\{esc} in {raw!r}")
+    return "".join(out)
+
+
 def _parse_quoted_scalar(raw: str) -> str:
     if raw.startswith('"'):
-        try:
-            val = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            raise AssertionError(f"invalid double-quoted YAML scalar: {raw!r}") from exc
-        assert isinstance(val, str), f"expected double-quoted YAML string: {raw!r}"
-        return val
+        return _parse_yaml_double_quoted(raw)
     assert raw.startswith("'") and len(raw) >= 2 and raw.endswith("'"), (
         f"unterminated single-quoted YAML scalar: {raw!r}"
     )
@@ -213,20 +293,23 @@ def parse_inline_scalar(raw: str) -> Any:
         return out
     if raw.startswith('"') or raw.startswith("'"):
         return _parse_quoted_scalar(raw)
-    if raw == "true":
+    if raw in ("true", "True", "TRUE"):
         return True
-    if raw == "false":
+    if raw in ("false", "False", "FALSE"):
         return False
-    if raw == "null":
+    if raw in ("null", "Null", "NULL", "~"):
         return None
-    try:
-        return int(raw)
-    except ValueError:
-        pass
-    try:
+    # YAML 1.2 Core Schema numeric resolution is strictly ASCII; never use Python's
+    # Unicode-aware `int()`/`float()` which would accept fullwidth digits like `８` (R14#54).
+    if re.fullmatch(r"[+-]?[0-9]+", raw):
+        return int(raw, 10)
+    if re.fullmatch(r"0o[0-7]+", raw):
+        return int(raw[2:], 8)
+    if re.fullmatch(r"0x[0-9a-fA-F]+", raw):
+        return int(raw[2:], 16)
+    if re.fullmatch(r"[+-]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][+-]?[0-9]+)?", raw):
         return float(raw)
-    except ValueError:
-        return raw
+    return raw
 
 
 def _skip_blank_and_comments(lines: list[str], idx: int) -> int:
@@ -568,6 +651,17 @@ def validate_spec_contract(spec: str, vec_bytes: bytes) -> None:
         "X-Clio-Timestamp": {"type": "string", "pattern": "^[0-9]{10,13}$"},
         "X-Clio-Signature": {"type": "string", "pattern": "^sha256=[0-9a-f]{64}$"},
     }
+    # Reject any unexpected required webhook parameter (in any location) not sent by Clio (R14#53).
+    required_params = {
+        (p.get("name"), p.get("in"))
+        for p in webhook_params
+        if p.get("required") is True
+    }
+    expected_required_params = {(name, "header") for name in expected_header_schemas}
+    assert required_params == expected_required_params, (
+        f"required webhook parameters must match sender contract {sorted(expected_required_params)!r}, "
+        f"got {sorted(required_params)!r}"
+    )
     for req_hdr, expected_sch in expected_header_schemas.items():
         assert req_hdr in header_params, f"missing webhook header parameter {req_hdr}"
         p = header_params[req_hdr]

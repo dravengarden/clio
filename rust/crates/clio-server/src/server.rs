@@ -6,10 +6,11 @@ use crate::store_manager::{IngestObserver, IngestOutcome, StatsResponse, StreamM
 use bytes::Bytes;
 use clio_fs::now_epoch_ms;
 use clio_otlp::{
-    DecodeError, MAX_DECODED_BYTES, decode_logs_protobuf_with_budget,
-    decode_metrics_json_with_budget, decode_metrics_protobuf_with_budget,
-    decode_request_with_budget, decode_traces_json_with_budget, decode_traces_protobuf_with_budget,
-    encode_partial_success_protobuf, encode_rpc_status_protobuf,
+    DecodeError, MAX_DECODED_BYTES, decode_logs_json_request_with_budget,
+    decode_logs_protobuf_with_budget, decode_metrics_json_with_budget,
+    decode_metrics_protobuf_with_budget, decode_traces_json_with_budget,
+    decode_traces_protobuf_with_budget, encode_partial_success_protobuf,
+    encode_rpc_status_protobuf,
 };
 use flate2::read::MultiGzDecoder;
 use http::{HeaderValue, Method, Request, Response, StatusCode, header};
@@ -501,14 +502,33 @@ async fn bind_unix_socket_safely(
         DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt,
     };
 
-    if let Some(parent) = sock.parent()
-        && !parent.as_os_str().is_empty()
+    let parent_dir = match sock.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
     {
         let mut builder = std::fs::DirBuilder::new();
         builder.recursive(true).mode(0o700);
         builder
-            .create(parent)
-            .map_err(|e| format!("create unix socket parent `{}`: {e}", parent.display()))?;
+            .create(parent_dir)
+            .map_err(|e| format!("create unix socket parent `{}`: {e}", parent_dir.display()))?;
+        let pmeta = std::fs::symlink_metadata(parent_dir)
+            .map_err(|e| format!("stat unix socket parent `{}`: {e}", parent_dir.display()))?;
+        if !pmeta.file_type().is_dir() {
+            return Err(format!(
+                "unix socket parent `{}` must be a real directory, not a symlink",
+                parent_dir.display()
+            ));
+        }
+        // SAFETY: `geteuid` has no preconditions and returns the process effective UID.
+        let euid = unsafe { libc::geteuid() };
+        if pmeta.uid() != euid || (pmeta.mode() & 0o022) != 0 {
+            return Err(format!(
+                "unix socket parent `{}` must be owned by uid {euid} and not group/world writable (mode {:04o})",
+                parent_dir.display(),
+                pmeta.mode() & 0o7777
+            ));
+        }
     }
 
     // Serialize probe -> unlink -> bind across concurrent starts using an adjacent lock file (#16).
@@ -601,22 +621,44 @@ async fn bind_unix_socket_safely(
     let listener = tokio::net::UnixListener::bind(sock)
         .map_err(|e| format!("bind unix socket `{}`: {e}", sock.display()))?;
 
-    if let Err(err) = std::fs::set_permissions(sock, std::fs::Permissions::from_mode(0o660)) {
+    let pre_meta = std::fs::symlink_metadata(sock).map_err(|e| {
         let _ = std::fs::remove_file(sock);
+        format!("stat bound unix socket `{}`: {e}", sock.display())
+    })?;
+    // SAFETY: `geteuid` has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    if !pre_meta.file_type().is_socket() || pre_meta.uid() != euid {
+        return Err(format!(
+            "bound unix socket `{}` failed ownership/type verification before chmod",
+            sock.display()
+        ));
+    }
+    let ident = UnixSocketIdentity {
+        dev: pre_meta.dev(),
+        ino: pre_meta.ino(),
+    };
+
+    if let Err(err) = std::fs::set_permissions(sock, std::fs::Permissions::from_mode(0o660)) {
+        remove_unix_socket_if_owned(sock, ident);
         return Err(format!(
             "set permissions 0660 on unix socket `{}`: {err}",
             sock.display()
         ));
     }
 
-    let meta = std::fs::symlink_metadata(sock).map_err(|e| {
-        let _ = std::fs::remove_file(sock);
-        format!("stat bound unix socket `{}`: {e}", sock.display())
+    let post_meta = std::fs::symlink_metadata(sock).map_err(|e| {
+        remove_unix_socket_if_owned(sock, ident);
+        format!("re-stat bound unix socket `{}`: {e}", sock.display())
     })?;
-    let ident = UnixSocketIdentity {
-        dev: meta.dev(),
-        ino: meta.ino(),
-    };
+    if !post_meta.file_type().is_socket()
+        || post_meta.dev() != ident.dev
+        || post_meta.ino() != ident.ino
+    {
+        return Err(format!(
+            "unix socket `{}` changed identity during permission setup",
+            sock.display()
+        ));
+    }
     drop(lock_file);
     Ok((listener, sock.to_path_buf(), ident))
 }
@@ -956,13 +998,14 @@ async fn handle_otlp(
                             "invalid UTF-8".to_owned(),
                         )
                     })?;
-                    decode_request_with_budget(s, received_ns, decoded_cap)
+                    decode_logs_json_request_with_budget(s, received_ns, decoded_cap)
                         .map_err(map_decode_err)?
                 } else {
                     decode_logs_protobuf_with_budget(&payload, received_ns, decoded_cap)
                         .map_err(map_decode_err)?
                 };
                 drop(payload);
+                mgr.record_log_decode_rejections(decoded.rejected);
                 Ok((decoded.rejected, mgr.ingest_logs(decoded.records)))
             }
             SignalPath::Metrics => {
@@ -981,6 +1024,7 @@ async fn handle_otlp(
                         .map_err(map_decode_err)?
                 };
                 drop(payload);
+                mgr.record_metric_decode_rejections(decoded.rejected);
                 Ok((
                     decoded.rejected,
                     mgr.ingest_metrics_with_rejects_full(
@@ -1006,6 +1050,7 @@ async fn handle_otlp(
                         .map_err(map_decode_err)?
                 };
                 drop(payload);
+                mgr.record_trace_decode_rejections(decoded.rejected);
                 Ok((decoded.rejected, mgr.ingest_traces(decoded.spans)))
             }
         }
@@ -1085,9 +1130,10 @@ fn build_otlp_response(
                 "some items could not be ingested"
             });
         if is_json {
+            // ProtoJSON encodes protobuf `int64` fields as decimal strings (R14#50).
             let body = serde_json::json!({
                 "partialSuccess": {
-                    signal.json_rejected_field(): total_rejected,
+                    signal.json_rejected_field(): total_rejected.to_string(),
                     "errorMessage": err_msg,
                 }
             });
@@ -1781,5 +1827,74 @@ mod tests {
         let root_schema = schemas.get("StatsResponse").expect("StatsResponse");
         assert_json_matches_schema(&schemas, root_schema, &val, "StatsResponse");
         assert_eq!(val["remote_sinks"][0]["rejected"].as_u64(), Some(2));
+    }
+
+    #[test]
+    fn round14_empty_logs_json_string_partial_success_and_decode_drop_stats() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(format!("clio-srv-r14-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let cfg = ClioConfig {
+                machine: "node-r14".into(),
+                server: ServerConfig {
+                    http_listen: Some("127.0.0.1:0".into()),
+                    allow_non_loopback: false,
+                    unix_socket: None,
+                    max_request_bytes: "1 MiB".into(),
+                },
+                storage: StorageConfig {
+                    data_dir: dir.clone(),
+                    global_max_bytes: "64 MiB".into(),
+                    max_streams: 16,
+                },
+                signals: SignalsConfig::default(),
+                remote: crate::config::RemoteConfig::default(),
+            };
+            let srv = start_server(&cfg, None).await.expect("start server");
+            let addr = srv.http_addr.expect("http addr");
+            let base = format!("http://{addr}");
+
+            // R14#49: empty JSON `{}` at /v1/logs returns 200 OK.
+            let resp_empty = ureq::post(&format!("{base}/v1/logs"))
+                .header("content-type", "application/json")
+                .send("{}")
+                .expect("empty {} logs");
+            assert_eq!(resp_empty.status(), 200);
+
+            // R14#50 + R14#51: partial decode rejection emits ProtoJSON decimal string count and
+            // increments /stats signals.logs.dropped.
+            let bad_and_good = r#"{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"body":{"stringValue":"ok"}},{"severityNumber":"not-a-number"}]}]}]}"#;
+            let resp_partial = ureq::post(&format!("{base}/v1/logs"))
+                .header("content-type", "application/json")
+                .send(bad_and_good)
+                .expect("partial logs");
+            assert_eq!(resp_partial.status(), 200);
+            let parsed: serde_json::Value = resp_partial.into_body().read_json().expect("json ack");
+            assert_eq!(
+                parsed["partialSuccess"]["rejectedLogRecords"],
+                serde_json::Value::String("1".into()),
+                "ProtoJSON int64 rejectedLogRecords must serialize as decimal string: {parsed}"
+            );
+
+            let stats_val: serde_json::Value = ureq::get(&format!("{base}/stats"))
+                .call()
+                .expect("stats")
+                .into_body()
+                .read_json()
+                .expect("stats json");
+            assert!(
+                stats_val["ingest"]["logs_dropped"].as_u64().unwrap_or(0) >= 1,
+                "decode rejections must increment signals.logs.dropped: {stats_val}"
+            );
+
+            srv.shutdown().await;
+            let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 }

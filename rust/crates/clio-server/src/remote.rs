@@ -529,6 +529,36 @@ fn is_bracketed_log_prefix(trimmed: &str) -> bool {
     !body.starts_with('{') && !body.starts_with('[')
 }
 
+/// Return `true` when `s` contains an unclosed `{` or `[` (outside JSON strings), catching
+/// plaintext-prefixed multiline structured fragments such as `adapter response: {` (R14#12).
+fn has_unclosed_structured_opener(s: &str) -> bool {
+    let mut brace_depth = 0_i32;
+    let mut bracket_depth = 0_i32;
+    let mut in_str = false;
+    let mut escaped = false;
+    for b in s.bytes() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth = (brace_depth - 1).max(0),
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = (bracket_depth - 1).max(0),
+            _ => {}
+        }
+    }
+    brace_depth > 0 || bracket_depth > 0
+}
+
 fn is_malformed_structured_diagnostic(trimmed: &str, was_truncated: bool) -> bool {
     if trimmed.starts_with('{') {
         return true;
@@ -537,6 +567,16 @@ fn is_malformed_structured_diagnostic(trimmed: &str, was_truncated: bool) -> boo
         return true;
     }
     if trimmed.contains("{\"") {
+        return true;
+    }
+    let body_after_prefix = if is_bracketed_log_prefix(trimmed) {
+        trimmed
+            .find(']')
+            .map_or(trimmed, |idx| trimmed[idx + 1..].trim_start())
+    } else {
+        trimmed
+    };
+    if has_unclosed_structured_opener(body_after_prefix) {
         return true;
     }
     was_truncated && trimmed.contains("\":")
@@ -813,18 +853,22 @@ fn map_otlp_response(
                 }
                 match parse_otlp_partial_success(&body, is_json, signal) {
                     Ok(Some((rejected, msg))) => {
+                        // Redact and bound downstream OTLP error text before storing in `/stats` (R14#13).
+                        let safe_msg = redact_diagnostic_text(&msg, false);
                         let reason = if rejected > 0 {
-                            if msg.is_empty() {
+                            if safe_msg.is_empty() {
                                 format!(
                                     "downstream OTLP partialSuccess rejected {rejected} item(s)"
                                 )
                             } else {
                                 format!(
-                                    "downstream OTLP partialSuccess ({rejected} rejected): {msg}"
+                                    "downstream OTLP partialSuccess ({rejected} rejected): {safe_msg}"
                                 )
                             }
+                        } else if safe_msg.is_empty() {
+                            "downstream OTLP partialSuccess warning".into()
                         } else {
-                            format!("downstream OTLP partialSuccess warning: {msg}")
+                            format!("downstream OTLP partialSuccess warning: {safe_msg}")
                         };
                         DeliveryOutcome::Partial { rejected, reason }
                     }
@@ -836,7 +880,9 @@ fn map_otlp_response(
                     },
                 }
             } else {
-                map_non_2xx_response(code, resp.headers())
+                // OTLP/HTTP retryable codes exclude HTTP 500 so committed metric deltas are never
+                // replayed and double-counted after a receiver-side post-commit durability error (R14#5).
+                map_otlp_non_2xx_response(code, resp.headers())
             }
         }
         Err(err) => DeliveryOutcome::Retryable {
@@ -966,6 +1012,25 @@ fn map_ureq_response(result: Result<http::Response<ureq::Body>, ureq::Error>) ->
             reason: err.to_string(),
             retry_after_ms: None,
         },
+    }
+}
+
+/// OTLP/HTTP retry classification per OTLP spec: only 429, 502, 503, and 504 are retryable;
+/// HTTP 500 is treated as permanent so delta metrics are never double-counted on replay (R14#5).
+fn map_otlp_non_2xx_response(code: u16, headers: &http::HeaderMap) -> DeliveryOutcome {
+    if matches!(code, 429 | 502 | 503 | 504) {
+        let retry_after_ms = headers
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| parse_retry_after_ms(s, now_epoch_ms()));
+        DeliveryOutcome::Retryable {
+            reason: format!("HTTP {code}"),
+            retry_after_ms,
+        }
+    } else {
+        DeliveryOutcome::Permanent {
+            reason: format!("HTTP {code}"),
+        }
     }
 }
 
@@ -1734,7 +1799,14 @@ fn estimate_record_bytes(rec: &LogRecord) -> u64 {
         .iter()
         .map(|(k, v)| k.len() as u64 + v.to_string().len() as u64 + 16)
         .sum();
-    128 + body + attrs
+    let owned_strings = rec.severity_text.as_deref().map_or(0, str::len) as u64
+        + rec.event_name.as_deref().map_or(0, str::len) as u64
+        + rec.trace_id.as_deref().map_or(0, str::len) as u64
+        + rec.span_id.as_deref().map_or(0, str::len) as u64;
+    128_u64
+        .saturating_add(body)
+        .saturating_add(attrs)
+        .saturating_add(owned_strings)
 }
 
 fn estimate_log_job_bytes(def: &Definition, rec: &LogRecord) -> u64 {
@@ -3499,5 +3571,33 @@ mod tests {
             !scrubbed_standalone.contains("standalone_secret_88"),
             "{scrubbed_standalone}"
         );
+
+        // R14#5: OTLP HTTP 500 is permanent (non-retryable to avoid delta double-counting),
+        // while 429/502/503/504 remain retryable.
+        let empty_hdrs = http::HeaderMap::new();
+        assert!(matches!(
+            map_otlp_non_2xx_response(500, &empty_hdrs),
+            DeliveryOutcome::Permanent { .. }
+        ));
+        assert!(matches!(
+            map_otlp_non_2xx_response(503, &empty_hdrs),
+            DeliveryOutcome::Retryable { .. }
+        ));
+
+        // R14#12: plaintext-prefixed multiline malformed JSON opener suppresses continuation secrets.
+        let prefixed = "adapter response: {\n  \"authorization\": \"Bearer prefixed_secret_91\"\n";
+        let scrubbed_prefixed = redact_diagnostic_text(prefixed, false);
+        assert!(
+            !scrubbed_prefixed.contains("prefixed_secret_91"),
+            "{scrubbed_prefixed}"
+        );
+
+        // R14#13: downstream partialSuccess.errorMessage is redacted before entering delivery reason.
+        let ps_body = br#"{"partialSuccess":{"rejectedLogRecords":"1","errorMessage":"bad token=downstream_secret_92"}}"#;
+        let ps = parse_otlp_partial_success(ps_body, true, OtlpSignalKind::Logs)
+            .expect("valid partialSuccess ack");
+        let (_, raw_msg) = ps.expect("partialSuccess tuple");
+        let msg = redact_diagnostic_text(&raw_msg, false);
+        assert!(!msg.contains("downstream_secret_92"), "{msg}");
     }
 }

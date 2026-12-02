@@ -901,11 +901,13 @@ fn check_sink_name(
 }
 
 fn check_http_endpoint(field: &str, url: &str, report: &mut ConfigCheckReport) {
+    // Never interpolate raw endpoint URLs into config-check diagnostics, since invalid or
+    // plaintext endpoints may carry userinfo or query tokens (R14#16).
     let Ok(uri) = url.parse::<http::Uri>() else {
         report.error(
             field,
             "invalid_url",
-            format!("endpoint `{url}` is not a valid HTTP(S) URI"),
+            format!("{field} is not a valid HTTP(S) URI"),
             Some("use https://host/path or http://127.0.0.1:port/path for local testing"),
         );
         return;
@@ -915,7 +917,7 @@ fn check_http_endpoint(field: &str, url: &str, report: &mut ConfigCheckReport) {
         report.error(
             field,
             "invalid_url",
-            format!("endpoint `{url}` must use http:// or https://"),
+            format!("{field} must use http:// or https://"),
             Some("use https:// for remote endpoints or http://127.0.0.1:... for local testing"),
         );
         return;
@@ -924,16 +926,21 @@ fn check_http_endpoint(field: &str, url: &str, report: &mut ConfigCheckReport) {
         report.error(
             field,
             "invalid_url",
-            format!("endpoint `{url}` is missing a host authority"),
+            format!("{field} is missing a host authority"),
             Some("specify a valid hostname or IP address"),
         );
         return;
     };
-    if scheme == "http" && !is_loopback_host(host) {
+    let safe_host = host.rsplit('@').next().unwrap_or(host);
+    if scheme == "http" && !is_loopback_host(safe_host) {
+        let safe_origin = match uri.port_u16() {
+            Some(port) => format!("{scheme}://{safe_host}:{port}"),
+            None => format!("{scheme}://{safe_host}"),
+        };
         report.warning(
             field,
             "plaintext_remote_url",
-            format!("remote endpoint `{url}` uses unencrypted http://"),
+            format!("remote endpoint `{safe_origin}` uses unencrypted http://"),
             Some("use https:// when crossing host boundaries"),
         );
     }
@@ -1454,6 +1461,44 @@ signal = "metrics"
             r2.diagnostics
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn round14_endpoint_diagnostics_never_leak_url_credentials() {
+        let dir = std::env::temp_dir().join(format!("clio-cfg-r14-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("cred.toml");
+        std::fs::write(
+            &cfg,
+            format!(
+                r#"machine = "node-1"
+[storage]
+data_dir = "{}"
+[[remote.sinks]]
+name = "otlp-bad"
+kind = "otlp_http"
+endpoint = "http://user:topsecret99@example.com/v1/logs?token=qssecret88"
+allow_plaintext_http = true
+[remote.sinks.export]
+logs = {{ allow_attributes = ["code"] }}
+"#,
+                dir.display()
+            ),
+        )
+        .unwrap();
+        let rep = check_config_file(&cfg);
+        assert!(!rep.ok, "userinfo endpoint must fail validation");
+        let rendered = format!("{:?}", rep.diagnostics);
+        assert!(
+            !rendered.contains("topsecret99"),
+            "leaked password: {rendered}"
+        );
+        assert!(
+            !rendered.contains("qssecret88"),
+            "leaked query token: {rendered}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

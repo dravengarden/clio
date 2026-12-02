@@ -27,9 +27,11 @@ pub use metrics::{
 };
 pub use store::LogFsStore;
 pub use store::{
-    evict_oldest_raw_locked, evict_oldest_raw_with_lock, evict_oldest_segment_locked,
-    evict_oldest_segment_with_lock, has_committed_stream_data, oldest_evictable_raw_dir,
-    oldest_evictable_segment_dir, reclaimable_stream_bytes, try_lock_stream_dir,
+    evict_oldest_raw_locked, evict_oldest_raw_with_delta_and_lock, evict_oldest_raw_with_lock,
+    evict_oldest_segment_locked, evict_oldest_segment_with_delta_and_lock,
+    evict_oldest_segment_with_lock, has_committed_stream_data, is_legacy_stream_dir,
+    oldest_evictable_raw_dir, oldest_evictable_segment_dir, reclaimable_stream_bytes,
+    retain_unopened_age_only, stream_has_watermark, try_lock_stream_dir,
 };
 pub use writer::{
     AsyncLogWriter, DiskBudgetGuard, DiskBudgetHook, Logger, WriteOutcome, WriterOptions,
@@ -159,6 +161,69 @@ pub struct SegmentMeta {
         skip_serializing_if = "Option::is_none"
     )]
     pub code_bloom: Option<BloomIndex>,
+    /// 128-bit digest binding this index to its `.jsonl.zst` payload's length and head/tail bytes (R14#10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_tag: Option<String>,
+    /// 64-bit integrity checksum over the entire `SegmentMeta` (version, generation filename,
+    /// timestamps, counts, services, presence flags, Bloom digests, and `payload_tag`) (R14#10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta_checksum: Option<u64>,
+}
+
+/// Compute `(file_len, 32-hex-char tag)` binding a segment sidecar to its exact compressed
+/// payload (full payload for files <= 8 KiB, or length + first 4 KiB + last 4 KiB in O(1)) (R14#10).
+pub(crate) fn compute_payload_tag(path: &Path) -> io::Result<(u64, String)> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut f = fs_security::open_regular_file_read(path)?;
+    let len = f.metadata()?.len();
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325 ^ 0x7061_796c_6f61_6431;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4 ^ 0x7061_796c_6f61_6432;
+    let mix = |h1: &mut u64, h2: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h1 ^= u64::from(b);
+            *h1 = h1.wrapping_mul(0x0100_0000_01b3);
+            *h2 = h2.rotate_left(7) ^ u64::from(b);
+            *h2 = h2.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+    };
+    mix(&mut h1, &mut h2, &len.to_le_bytes());
+    let mut buf = [0_u8; 4096];
+    if len <= 8192 {
+        loop {
+            let n = f.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            mix(&mut h1, &mut h2, &buf[..n]);
+        }
+    } else {
+        let mut head_rem = 4096_usize;
+        while head_rem > 0 {
+            let n = f.read(&mut buf[..head_rem])?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "segment truncated while reading head tag",
+                ));
+            }
+            mix(&mut h1, &mut h2, &buf[..n]);
+            head_rem -= n;
+        }
+        f.seek(SeekFrom::Start(len - 4096))?;
+        let mut tail_rem = 4096_usize;
+        while tail_rem > 0 {
+            let n = f.read(&mut buf[..tail_rem])?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "segment truncated while reading tail tag",
+                ));
+            }
+            mix(&mut h1, &mut h2, &buf[..n]);
+            tail_rem -= n;
+        }
+    }
+    Ok((len, format!("{h1:016x}{h2:016x}")))
 }
 
 fn deserialize_opt_bloom<'de, D>(deserializer: D) -> Result<Option<BloomIndex>, D::Error>
@@ -177,9 +242,101 @@ where
 }
 
 impl SegmentMeta {
+    /// Compute the canonical 64-bit integrity checksum over all index fields (R14#10).
+    #[must_use]
+    pub(crate) fn compute_meta_checksum(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ 0x6964_786d_6574_6135;
+        let feed = |h: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *h ^= u64::from(b);
+                *h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        let feed_str = |h: &mut u64, s: &str| {
+            feed(h, &(s.len() as u64).to_le_bytes());
+            feed(h, s.as_bytes());
+        };
+        feed(&mut h, &[self.version]);
+        feed_str(&mut h, &self.file);
+        feed(&mut h, &self.min_ts_ms.to_le_bytes());
+        feed(&mut h, &self.max_ts_ms.to_le_bytes());
+        feed(&mut h, &self.record_count.to_le_bytes());
+        feed(&mut h, &self.raw_bytes.to_le_bytes());
+        feed(&mut h, &self.compressed_bytes.to_le_bytes());
+        feed(&mut h, &(self.level_counts.len() as u64).to_le_bytes());
+        for (k, v) in &self.level_counts {
+            feed_str(&mut h, k);
+            feed(&mut h, &v.to_le_bytes());
+        }
+        feed(&mut h, &(self.services.len() as u64).to_le_bytes());
+        for s in &self.services {
+            feed_str(&mut h, s);
+        }
+        feed(
+            &mut h,
+            &[
+                u8::from(self.has_traces),
+                u8::from(self.has_spans),
+                u8::from(self.has_codes),
+            ],
+        );
+        for b in [&self.trace_bloom, &self.span_bloom, &self.code_bloom] {
+            match b {
+                Some(bl) => {
+                    feed(&mut h, &[1]);
+                    feed(&mut h, &[bl.k]);
+                    feed(&mut h, &bl.bits.to_le_bytes());
+                    feed(&mut h, &bl.checksum.to_le_bytes());
+                    feed_str(&mut h, &bl.data);
+                }
+                None => feed(&mut h, &[0]),
+            }
+        }
+        match self.payload_tag.as_deref() {
+            Some(tag) => {
+                feed(&mut h, &[1]);
+                feed_str(&mut h, tag);
+            }
+            None => feed(&mut h, &[0]),
+        }
+        h
+    }
+
+    /// Seal `payload_tag` and `meta_checksum` against the finalized compressed file `seg_path`.
+    pub(crate) fn seal_for_segment(&mut self, seg_path: &Path) -> io::Result<()> {
+        let (len, tag) = compute_payload_tag(seg_path)?;
+        self.compressed_bytes = len;
+        self.payload_tag = Some(tag);
+        self.meta_checksum = Some(self.compute_meta_checksum());
+        Ok(())
+    }
+
+    /// Return `true` only when this sidecar matches the exact current index version, generation
+    /// filename, full metadata integrity checksum, and observed compressed payload tag (R14#10).
+    #[must_use]
+    pub(crate) fn is_trusted_for(&self, seg_path: &Path) -> bool {
+        if self.version != CURRENT_INDEX_VERSION {
+            return false;
+        }
+        if seg_path.file_name().and_then(|n| n.to_str()) != Some(self.file.as_str()) {
+            return false;
+        }
+        let Some(expected_cksum) = self.meta_checksum else {
+            return false;
+        };
+        if expected_cksum != self.compute_meta_checksum() {
+            return false;
+        }
+        let Some(expected_tag) = self.payload_tag.as_deref() else {
+            return false;
+        };
+        compute_payload_tag(seg_path)
+            .is_ok_and(|(len, tag)| len == self.compressed_bytes && tag == expected_tag)
+    }
+
     fn matches_query(&self, spec: &QuerySpec) -> bool {
-        // Never prune pre-v4 segments whose index predates current projection/Bloom invariants (R9#19, R10#25).
-        if self.version < CURRENT_INDEX_VERSION {
+        // Never prune pre-upgrade or unknown future index versions (R9#19, R10#25, R14#10).
+        if self.version != CURRENT_INDEX_VERSION {
             return true;
         }
         if let Some(from) = spec.from_ms
@@ -298,6 +455,8 @@ impl SegmentMeta {
             trace_bloom: None,
             span_bloom: None,
             code_bloom: None,
+            payload_tag: None,
+            meta_checksum: None,
         }
     }
 }
@@ -548,8 +707,9 @@ fn scan_lines_with_prefilter(
     };
     let mut line_buf = String::with_capacity(4096);
     for (path, meta) in &listing.segments {
-        // Never prune pre-v4 segments in shared scanner (R10#25).
-        if meta.version >= CURRENT_INDEX_VERSION && !keep(meta) {
+        let trusted_index = meta.is_trusted_for(path);
+        // Never prune pre-upgrade, unknown-version, or integrity-mismatched segments (R10#25, R14#10).
+        if trusted_index && !keep(meta) {
             counts.pruned += 1;
             continue;
         }
@@ -567,8 +727,7 @@ fn scan_lines_with_prefilter(
             counts.unreadable += 1;
             continue;
         };
-        let use_prefilter = meta.version >= CURRENT_INDEX_VERSION
-            && prefilter.is_some_and(LinePrefilter::is_active);
+        let use_prefilter = trusted_index && prefilter.is_some_and(LinePrefilter::is_active);
         let mut reader = BufReader::new(zst);
         let mut decoder = LineDecoder::default();
         let mut file_corrupt = false;
@@ -866,7 +1025,7 @@ pub fn query_dir_report(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<Query
         let validated_v4 = file
             .meta
             .as_ref()
-            .is_some_and(|m| m.version >= CURRENT_INDEX_VERSION);
+            .is_some_and(|m| m.is_trusted_for(&file.path));
         if let Some(meta) = &file.meta
             && validated_v4
         {
@@ -1365,6 +1524,160 @@ pub fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Outcome of an existence-only parent-span probe across a single stream directory (R14#39).
+#[derive(Debug, Default)]
+pub struct SpanProbeResult {
+    pub found: BTreeSet<String>,
+    pub incomplete: bool,
+}
+
+/// Existence-only, single-pass probe for whether any of `candidates` (`span_id`, lowercased 16-hex)
+/// exist for `trace_id` (lowercased 32-hex) in `dir`, without buffering full row JSON or tripping
+/// output-byte caps (R14#39). Decrements `max_lines_budget` as lines are inspected.
+pub fn probe_matching_span_ids(
+    dir: impl AsRef<Path>,
+    trace_id: &str,
+    candidates: &BTreeSet<String>,
+    from_ms: Option<u64>,
+    to_ms: Option<u64>,
+    max_lines_budget: &mut usize,
+) -> Result<SpanProbeResult, FsError> {
+    let mut res = SpanProbeResult::default();
+    if candidates.is_empty() {
+        return Ok(res);
+    }
+    let dir = dir.as_ref();
+    let listing = layout::list(dir)?;
+    if listing.unreadable > 0 {
+        res.incomplete = true;
+    }
+    let mut probe_spec = QuerySpec {
+        from_ms,
+        to_ms,
+        ..QuerySpec::default()
+    };
+    let in_list = candidates
+        .iter()
+        .map(|id| format!("\"{}\"", id.replace('\\', "\\\\").replace('"', "\\\"")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let expr = format!(
+        "trace_id = \"{}\" and span_id in [{}]",
+        trace_id.replace('\\', "\\\\").replace('"', "\\\""),
+        in_list
+    );
+    if let Ok(filter) = clio_core::Filter::parse(&expr) {
+        probe_spec.filter = Some(filter);
+    }
+    let prefilter = LinePrefilter::from_query(&probe_spec);
+
+    let mut remaining: BTreeSet<String> = candidates.clone();
+    let mut line_buf = String::with_capacity(4096);
+    for file in newest_first_files(&listing) {
+        if remaining.is_empty() {
+            break;
+        }
+        if *max_lines_budget == 0 {
+            res.incomplete = true;
+            break;
+        }
+        let trusted = file
+            .meta
+            .as_ref()
+            .is_some_and(|m| m.is_trusted_for(&file.path));
+        if let Some(meta) = &file.meta
+            && trusted
+            && !meta.matches_query(&probe_spec)
+        {
+            continue;
+        }
+        let use_prefilter = file.compressed && trusted && prefilter.is_active();
+        let mut decoder = LineDecoder::default();
+        let mut reader: Box<dyn BufRead> = if file.compressed {
+            let Ok(f) = fs_security::open_regular_file_read(&file.path) else {
+                res.incomplete = true;
+                continue;
+            };
+            let Ok(zst) = zstd::stream::read::Decoder::new(f) else {
+                res.incomplete = true;
+                continue;
+            };
+            Box::new(BufReader::new(zst))
+        } else {
+            match layout::open_active_bounded(&file.path) {
+                Ok((bounded, _)) => Box::new(BufReader::new(bounded)),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => {
+                    res.incomplete = true;
+                    continue;
+                }
+            }
+        };
+        loop {
+            if *max_lines_budget == 0 {
+                res.incomplete = true;
+                break;
+            }
+            line_buf.clear();
+            match reader.read_line(&mut line_buf) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(_) => {
+                    res.incomplete = true;
+                    break;
+                }
+            }
+            *max_lines_budget = max_lines_budget.saturating_sub(1);
+            let line = line_buf.trim_end_matches(['\r', '\n']);
+            if line.is_empty() {
+                continue;
+            }
+            if use_prefilter && !prefilter.line_might_match(line) {
+                continue;
+            }
+            match decoder.decode_classified(line) {
+                DecodedLine::Empty | DecodedLine::Definition => {}
+                DecodedLine::Row(rec) | DecodedLine::UnresolvedRow(rec) => {
+                    if let Some(from) = from_ms
+                        && rec.ts_ms < from
+                    {
+                        continue;
+                    }
+                    if let Some(to) = to_ms
+                        && rec.ts_ms > to
+                    {
+                        continue;
+                    }
+                    if !rec
+                        .trace_id
+                        .as_deref()
+                        .is_some_and(|t| t.eq_ignore_ascii_case(trace_id))
+                    {
+                        continue;
+                    }
+                    if let Some(sid) = rec
+                        .fields
+                        .get("span_id")
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        let low = sid.trim().to_ascii_lowercase();
+                        if remaining.remove(&low) {
+                            res.found.insert(low);
+                            if remaining.is_empty() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                DecodedLine::Corrupt => {
+                    res.incomplete = true;
+                }
+            }
+        }
+    }
+    Ok(res)
 }
 
 #[cfg(test)]

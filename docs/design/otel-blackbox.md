@@ -295,7 +295,7 @@ pub trait RemoteSink: Send + Sync {
 
 - **HTTP-only built-in network transports (`otlp_http` and `webhook`):** Zero
   idle connections, zero heartbeats, zero stateful server requirements. `2xx`
-  acknowledges delivery; `429` / `5xx` retries with capped exponential backoff;
+  acknowledges delivery; OTLP retries `429` / `502` / `503` / `504` (never `500`, preventing delta replay double-counting) and webhooks retry `429` / `5xx`, both with capped exponential backoff;
   other `4xx` counts as permanent failure and drops immediately.
 - **No WebSocket built in:** Unidirectional low-frequency uploads do not need
   long-lived sockets. Future bidirectional or custom transports plug into

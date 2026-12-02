@@ -114,7 +114,7 @@ fn lower_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn base64_encode(bytes: &[u8]) -> String {
+pub(crate) fn base64_encode(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
@@ -146,19 +146,43 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
+/// Decode standard or URL-safe base64, padded or unpadded, per `ProtoJSON` bytes rules (R14#47).
 #[allow(clippy::many_single_char_names)]
-fn base64_decode(s: &str) -> Option<Vec<u8>> {
-    let bytes: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if !bytes.len().is_multiple_of(4) {
+pub(crate) fn base64_decode_flexible(s: &str) -> Option<Vec<u8>> {
+    let mut bytes: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if bytes.is_empty() {
+        return Some(Vec::new());
+    }
+    let has_std = bytes.iter().any(|&b| b == b'+' || b == b'/');
+    let has_url = bytes.iter().any(|&b| b == b'-' || b == b'_');
+    if has_std && has_url {
         return None;
+    }
+    let pad_pos = bytes.iter().position(|&b| b == b'=');
+    if let Some(p) = pad_pos {
+        // Padding is only valid at the very end, completing a 4-char quantum with 1 or 2 `=`.
+        if !bytes.len().is_multiple_of(4)
+            || bytes.len() - p > 2
+            || !bytes[p..].iter().all(|&b| b == b'=')
+        {
+            return None;
+        }
+    } else {
+        match bytes.len() % 4 {
+            0 => {}
+            1 => return None,
+            2 => bytes.extend_from_slice(b"=="),
+            3 => bytes.push(b'='),
+            _ => unreachable!(),
+        }
     }
     let val = |b: u8| -> Option<u32> {
         match b {
             b'A'..=b'Z' => Some(u32::from(b - b'A')),
             b'a'..=b'z' => Some(u32::from(b - b'a' + 26)),
             b'0'..=b'9' => Some(u32::from(b - b'0' + 52)),
-            b'+' => Some(62),
-            b'/' => Some(63),
+            b'+' | b'-' => Some(62),
+            b'/' | b'_' => Some(63),
             _ => None,
         }
     };
@@ -168,6 +192,9 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
         let b = val(chunk[1])?;
         let pad1 = chunk[2] == b'=';
         let pad2 = chunk[3] == b'=';
+        if pad1 && !pad2 {
+            return None;
+        }
         let c = if pad1 { 0 } else { val(chunk[2])? };
         let d = if pad2 { 0 } else { val(chunk[3])? };
         let n = (a << 18) | (b << 12) | (c << 6) | d;
@@ -269,6 +296,11 @@ fn merge_any_value_state(
                 *target = AnyValueState::Scalar(v);
             }
             5 => {
+                if wire != WireType::LengthDelimited {
+                    return Err(ProtoErr::Wire(
+                        "expected length-delimited array_value".into(),
+                    ));
+                }
                 let sub = decode_len_delimited(&mut buf)?;
                 let items = decode_array_value(sub, depth + 1, budget)?;
                 if let AnyValueState::Array(existing) = target {
@@ -278,6 +310,11 @@ fn merge_any_value_state(
                 }
             }
             6 => {
+                if wire != WireType::LengthDelimited {
+                    return Err(ProtoErr::Wire(
+                        "expected length-delimited kvlist_value".into(),
+                    ));
+                }
                 let sub = decode_len_delimited(&mut buf)?;
                 let map = decode_kvlist_value(sub, depth + 1, budget)?;
                 if let AnyValueState::KvList(existing) = target {
@@ -661,6 +698,7 @@ fn decode_scope_logs_pb(
         if tag == 2 && wire == WireType::LengthDelimited {
             let rec_bytes = decode_len_delimited(&mut scan)?;
             if out.records.len() >= MAX_ITEMS_PER_REQUEST || *decoded_bytes >= budget_limit {
+                validate_pb_log_record_wire(rec_bytes)?;
                 out.rejected += 1;
                 continue;
             }
@@ -676,7 +714,11 @@ fn decode_scope_logs_pb(
                     *decoded_bytes = decoded_bytes.saturating_add(cost);
                     out.records.push((Arc::clone(&def), rec));
                 }
-                Err(_) => out.rejected += 1,
+                Err(ProtoErr::BudgetExceeded) => {
+                    validate_pb_log_record_wire(rec_bytes)?;
+                    out.rejected += 1;
+                }
+                Err(err @ ProtoErr::Wire(_)) => return Err(err),
             }
         } else {
             encoding::skip_field(wire, tag, &mut scan, ctx.clone())?;
@@ -950,6 +992,7 @@ fn decode_scope_spans_pb(
         if tag == 2 && wire == WireType::LengthDelimited {
             let raw = decode_len_delimited(&mut cursor)?;
             if out.spans.len() >= MAX_ITEMS_PER_REQUEST || *decoded_bytes >= budget_limit {
+                validate_pb_span_wire(raw)?;
                 out.rejected += 1;
                 continue;
             }
@@ -965,7 +1008,11 @@ fn decode_scope_spans_pb(
                     *decoded_bytes = decoded_bytes.saturating_add(cost);
                     out.spans.push((Arc::clone(&def), span));
                 }
-                Err(_) => out.rejected += 1,
+                Err(ProtoErr::BudgetExceeded) => {
+                    validate_pb_span_wire(raw)?;
+                    out.rejected += 1;
+                }
+                Err(err @ ProtoErr::Wire(_)) => return Err(err),
             }
         } else {
             encoding::skip_field(wire, tag, &mut cursor, ctx.clone())?;
@@ -1045,20 +1092,23 @@ fn decode_span_pb(
                 encoding::uint32::merge(wire, &mut dropped_links_count, &mut buf, ctx.clone())?;
             }
             15 if wire == WireType::LengthDelimited => {
+                // Protobuf message merge semantics: repeated `Span.status` fragments update only
+                // the fields present in each fragment instead of resetting prior code/message (R14#45).
                 let mut st = decode_len_delimited(&mut buf)?;
-                let mut msg = String::new();
-                let mut code = 0_i32;
                 while !st.is_empty() {
                     let (stag, swire) = encoding::decode_key(&mut st)?;
                     match stag {
-                        2 => msg = decode_string_bounded(swire, &mut st, budget)?,
-                        3 => encoding::int32::merge(swire, &mut code, &mut st, ctx.clone())?,
+                        2 => {
+                            let msg = decode_string_bounded(swire, &mut st, budget)?;
+                            status_message = (!msg.is_empty()).then_some(msg);
+                        }
+                        3 => {
+                            let mut code = 0_i32;
+                            encoding::int32::merge(swire, &mut code, &mut st, ctx.clone())?;
+                            status_code = SpanStatusCode::from_proto(code);
+                        }
                         _ => encoding::skip_field(swire, stag, &mut st, ctx.clone())?,
                     }
-                }
-                status_code = SpanStatusCode::from_proto(code);
-                if !msg.is_empty() {
-                    status_message = Some(msg);
                 }
             }
             16 => encoding::fixed32::merge(wire, &mut flags, &mut buf, ctx.clone())?,
@@ -1389,8 +1439,11 @@ fn validate_pb_metric_dp_and_time(
             (5 | 7 | 11, 7) | (9, 9) | (10, 1) if wire == WireType::LengthDelimited => {
                 validate_pb_kv_wire(decode_len_delimited(&mut dp)?, 0)?;
             }
-            // Exemplar submessages (NumberDataPoint=5, Histogram=8, ExpHistogram=11) (R11#20)
-            (5 | 7, 5) | (9, 8) | (10, 11) if wire == WireType::LengthDelimited => {
+            // Exemplar submessages (NumberDataPoint=5, Histogram=8, ExpHistogram=11) (R11#20, R14#44)
+            (5 | 7, 5) | (9, 8) | (10, 11) => {
+                if wire != WireType::LengthDelimited {
+                    return Err(ProtoErr::Wire("expected length-delimited exemplar".into()));
+                }
                 validate_pb_exemplar_wire(decode_len_delimited(&mut dp)?)?;
             }
             // uint32 flags across datapoint types
@@ -1450,7 +1503,12 @@ fn validate_pb_exemplar_wire(mut ex: &[u8]) -> Result<(), ProtoErr> {
     while !ex.is_empty() {
         let (tag, wire) = encoding::decode_key(&mut ex)?;
         match tag {
-            7 if wire == WireType::LengthDelimited => {
+            7 => {
+                if wire != WireType::LengthDelimited {
+                    return Err(ProtoErr::Wire(
+                        "expected length-delimited exemplar filtered_attributes".into(),
+                    ));
+                }
                 validate_pb_kv_wire(decode_len_delimited(&mut ex)?, 0)?;
             }
             2 => {
@@ -1461,7 +1519,12 @@ fn validate_pb_exemplar_wire(mut ex: &[u8]) -> Result<(), ProtoErr> {
                 let mut f = 0.0_f64;
                 encoding::double::merge(wire, &mut f, &mut ex, ctx.clone())?;
             }
-            4 | 5 if wire == WireType::LengthDelimited => {
+            4 | 5 => {
+                if wire != WireType::LengthDelimited {
+                    return Err(ProtoErr::Wire(
+                        "expected length-delimited exemplar id".into(),
+                    ));
+                }
                 let _ = decode_len_delimited(&mut ex)?;
             }
             6 => {
@@ -1469,6 +1532,185 @@ fn validate_pb_exemplar_wire(mut ex: &[u8]) -> Result<(), ProtoErr> {
                 encoding::sfixed64::merge(wire, &mut i, &mut ex, ctx.clone())?;
             }
             _ => encoding::skip_field(wire, tag, &mut ex, ctx.clone())?,
+        }
+    }
+    Ok(())
+}
+
+/// Zero-allocation structural wire validator for budget-rejected `LogRecord` messages (R14#48).
+fn validate_pb_log_record_wire(mut buf: &[u8]) -> Result<(), ProtoErr> {
+    let ctx = DecodeContext::default();
+    while !buf.is_empty() {
+        let (tag, wire) = encoding::decode_key(&mut buf)?;
+        match tag {
+            1 | 11 => {
+                let mut ts = 0_u64;
+                encoding::fixed64::merge(wire, &mut ts, &mut buf, ctx.clone())?;
+            }
+            2 => {
+                let mut sev = 0_i32;
+                encoding::int32::merge(wire, &mut sev, &mut buf, ctx.clone())?;
+            }
+            3 | 12 => validate_pb_string_wire(wire, &mut buf)?,
+            5 => {
+                if wire != WireType::LengthDelimited {
+                    return Err(ProtoErr::Wire("expected length-delimited log body".into()));
+                }
+                validate_pb_any_value_wire(decode_len_delimited(&mut buf)?, 0)?;
+            }
+            6 => {
+                if wire != WireType::LengthDelimited {
+                    return Err(ProtoErr::Wire(
+                        "expected length-delimited log attribute".into(),
+                    ));
+                }
+                validate_pb_kv_wire(decode_len_delimited(&mut buf)?, 0)?;
+            }
+            7 => {
+                let mut n = 0_u32;
+                encoding::uint32::merge(wire, &mut n, &mut buf, ctx.clone())?;
+            }
+            8 => {
+                let mut fl = 0_u32;
+                encoding::fixed32::merge(wire, &mut fl, &mut buf, ctx.clone())?;
+            }
+            9 | 10 => {
+                if wire != WireType::LengthDelimited {
+                    return Err(ProtoErr::Wire("expected length-delimited log id".into()));
+                }
+                let _ = decode_len_delimited(&mut buf)?;
+            }
+            _ => encoding::skip_field(wire, tag, &mut buf, ctx.clone())?,
+        }
+    }
+    Ok(())
+}
+
+/// Zero-allocation structural wire validator for budget-rejected `Span` messages (R14#48).
+fn validate_pb_span_wire(mut buf: &[u8]) -> Result<(), ProtoErr> {
+    let ctx = DecodeContext::default();
+    while !buf.is_empty() {
+        let (tag, wire) = encoding::decode_key(&mut buf)?;
+        match tag {
+            1 | 2 | 4 => {
+                if wire != WireType::LengthDelimited {
+                    return Err(ProtoErr::Wire("expected length-delimited span id".into()));
+                }
+                let _ = decode_len_delimited(&mut buf)?;
+            }
+            3 | 5 => validate_pb_string_wire(wire, &mut buf)?,
+            6 => {
+                let mut k = 0_i32;
+                encoding::int32::merge(wire, &mut k, &mut buf, ctx.clone())?;
+            }
+            7 | 8 => {
+                let mut ts = 0_u64;
+                encoding::fixed64::merge(wire, &mut ts, &mut buf, ctx.clone())?;
+            }
+            9 => {
+                if wire != WireType::LengthDelimited {
+                    return Err(ProtoErr::Wire(
+                        "expected length-delimited span attribute".into(),
+                    ));
+                }
+                validate_pb_kv_wire(decode_len_delimited(&mut buf)?, 0)?;
+            }
+            10 | 12 | 14 => {
+                let mut n = 0_u32;
+                encoding::uint32::merge(wire, &mut n, &mut buf, ctx.clone())?;
+            }
+            11 => {
+                if wire != WireType::LengthDelimited {
+                    return Err(ProtoErr::Wire(
+                        "expected length-delimited span event".into(),
+                    ));
+                }
+                let mut ev = decode_len_delimited(&mut buf)?;
+                while !ev.is_empty() {
+                    let (etag, ewire) = encoding::decode_key(&mut ev)?;
+                    match etag {
+                        1 => {
+                            let mut ts = 0_u64;
+                            encoding::fixed64::merge(ewire, &mut ts, &mut ev, ctx.clone())?;
+                        }
+                        2 => validate_pb_string_wire(ewire, &mut ev)?,
+                        3 => {
+                            if ewire != WireType::LengthDelimited {
+                                return Err(ProtoErr::Wire(
+                                    "expected length-delimited event attr".into(),
+                                ));
+                            }
+                            validate_pb_kv_wire(decode_len_delimited(&mut ev)?, 0)?;
+                        }
+                        4 => {
+                            let mut n = 0_u32;
+                            encoding::uint32::merge(ewire, &mut n, &mut ev, ctx.clone())?;
+                        }
+                        _ => encoding::skip_field(ewire, etag, &mut ev, ctx.clone())?,
+                    }
+                }
+            }
+            13 => {
+                if wire != WireType::LengthDelimited {
+                    return Err(ProtoErr::Wire("expected length-delimited span link".into()));
+                }
+                let mut lk = decode_len_delimited(&mut buf)?;
+                while !lk.is_empty() {
+                    let (ltag, lwire) = encoding::decode_key(&mut lk)?;
+                    match ltag {
+                        1 | 2 => {
+                            if lwire != WireType::LengthDelimited {
+                                return Err(ProtoErr::Wire(
+                                    "expected length-delimited link id".into(),
+                                ));
+                            }
+                            let _ = decode_len_delimited(&mut lk)?;
+                        }
+                        3 => validate_pb_string_wire(lwire, &mut lk)?,
+                        4 => {
+                            if lwire != WireType::LengthDelimited {
+                                return Err(ProtoErr::Wire(
+                                    "expected length-delimited link attr".into(),
+                                ));
+                            }
+                            validate_pb_kv_wire(decode_len_delimited(&mut lk)?, 0)?;
+                        }
+                        5 => {
+                            let mut n = 0_u32;
+                            encoding::uint32::merge(lwire, &mut n, &mut lk, ctx.clone())?;
+                        }
+                        6 => {
+                            let mut fl = 0_u32;
+                            encoding::fixed32::merge(lwire, &mut fl, &mut lk, ctx.clone())?;
+                        }
+                        _ => encoding::skip_field(lwire, ltag, &mut lk, ctx.clone())?,
+                    }
+                }
+            }
+            15 => {
+                if wire != WireType::LengthDelimited {
+                    return Err(ProtoErr::Wire(
+                        "expected length-delimited span status".into(),
+                    ));
+                }
+                let mut st = decode_len_delimited(&mut buf)?;
+                while !st.is_empty() {
+                    let (stag, swire) = encoding::decode_key(&mut st)?;
+                    match stag {
+                        2 => validate_pb_string_wire(swire, &mut st)?,
+                        3 => {
+                            let mut c = 0_i32;
+                            encoding::int32::merge(swire, &mut c, &mut st, ctx.clone())?;
+                        }
+                        _ => encoding::skip_field(swire, stag, &mut st, ctx.clone())?,
+                    }
+                }
+            }
+            16 => {
+                let mut fl = 0_u32;
+                encoding::fixed32::merge(wire, &mut fl, &mut buf, ctx.clone())?;
+            }
+            _ => encoding::skip_field(wire, tag, &mut buf, ctx.clone())?,
         }
     }
     Ok(())
@@ -2285,7 +2527,10 @@ fn decode_number_dp_pb(
                 // earlier `as_int` or finite double so the datapoint is rejected (R12#18).
                 num = f.is_finite().then(|| Number::double(f));
             }
-            5 if dwire == WireType::LengthDelimited => {
+            5 => {
+                if dwire != WireType::LengthDelimited {
+                    return Err(ProtoErr::Wire("expected length-delimited exemplar".into()));
+                }
                 validate_pb_exemplar_wire(decode_len_delimited(&mut dp)?)?;
             }
             6 => {
@@ -2422,6 +2667,7 @@ fn decode_exp_hist_dp_pb(
     let mut min = None;
     let mut max = None;
     let mut zero_threshold = 0.0_f64;
+    let mut zero_threshold_invalid = false;
     let mut flags = 0_u32;
 
     while !dp.is_empty() {
@@ -2439,9 +2685,8 @@ fn decode_exp_hist_dp_pb(
             5 => {
                 let mut f = 0.0_f64;
                 encoding::double::merge(dwire, &mut f, &mut dp, ctx.clone())?;
-                if f.is_finite() {
-                    sum = Some(f);
-                }
+                // Last-field wins: a nonfinite override clears any earlier finite sum (R14#46).
+                sum = f.is_finite().then_some(f);
             }
             6 => encoding::sint32::merge(dwire, &mut scale, &mut dp, ctx.clone())?,
             7 => encoding::fixed64::merge(dwire, &mut zero_count, &mut dp, ctx.clone())?,
@@ -2452,34 +2697,36 @@ fn decode_exp_hist_dp_pb(
                 merge_buckets_pb(decode_len_delimited(&mut dp)?, &mut negative, budget)?;
             }
             10 => encoding::uint32::merge(dwire, &mut flags, &mut dp, ctx.clone())?,
-            11 if dwire == WireType::LengthDelimited => {
+            11 => {
+                if dwire != WireType::LengthDelimited {
+                    return Err(ProtoErr::Wire("expected length-delimited exemplar".into()));
+                }
                 validate_pb_exemplar_wire(decode_len_delimited(&mut dp)?)?;
             }
             12 => {
                 let mut f = 0.0_f64;
                 encoding::double::merge(dwire, &mut f, &mut dp, ctx.clone())?;
-                if f.is_finite() {
-                    min = Some(f);
-                }
+                min = f.is_finite().then_some(f);
             }
             13 => {
                 let mut f = 0.0_f64;
                 encoding::double::merge(dwire, &mut f, &mut dp, ctx.clone())?;
-                if f.is_finite() {
-                    max = Some(f);
-                }
+                max = f.is_finite().then_some(f);
             }
             14 => {
                 let mut f = 0.0_f64;
                 encoding::double::merge(dwire, &mut f, &mut dp, ctx.clone())?;
-                if f.is_finite() {
+                if f.is_finite() && f >= 0.0 {
                     zero_threshold = f;
+                    zero_threshold_invalid = false;
+                } else {
+                    zero_threshold_invalid = true;
                 }
             }
             _ => encoding::skip_field(dwire, dtag, &mut dp, ctx.clone())?,
         }
     }
-    if flags & 1 != 0 {
+    if flags & 1 != 0 || zero_threshold_invalid {
         return Ok(None);
     }
     Ok(Some((
@@ -2586,7 +2833,7 @@ fn encode_any_value(v: &Value, out: &mut Vec<u8>) {
                 match tag.as_str() {
                     "bytes" => {
                         if let Some(b64) = val.as_str()
-                            && let Some(raw) = base64_decode(b64)
+                            && let Some(raw) = base64_decode_flexible(b64)
                         {
                             encoding::bytes::encode(7, &raw, out);
                             return;

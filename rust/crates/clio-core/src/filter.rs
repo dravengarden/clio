@@ -560,7 +560,14 @@ fn next_severity(s: Severity) -> Option<Severity> {
 
 fn hint_from_equality(path: &Path, lits: &[Lit]) -> IndexHints {
     let mut out = IndexHints::default();
-    let collect_strings = |lowercase: bool| -> Option<Vec<String>> {
+    let collect_strings = |lowercase: bool, flexible_attr: bool| -> Option<Vec<String>> {
+        // Flexible JSON attributes (`fields.*` / `attributes.*`) can match non-string values
+        // (e.g. `fields.span_id = 7` or mixed-type `in [7, "abc"]`). Never emit a string-only
+        // index hint when any literal is non-string, or segments holding typed attributes would
+        // be pruned with false complete coverage (R14#33).
+        if flexible_attr && lits.iter().any(|lit| !matches!(lit, Lit::Str(_))) {
+            return None;
+        }
         let mut vals = Vec::new();
         for lit in lits {
             if let Lit::Str(s) = lit {
@@ -577,11 +584,11 @@ fn hint_from_equality(path: &Path, lits: &[Lit]) -> IndexHints {
         Some(vals)
     };
     match path {
-        Path::TraceId => out.trace_ids = collect_strings(true),
-        Path::Field(f) if f == "span_id" => out.span_ids = collect_strings(true),
-        Path::Code => out.codes = collect_strings(false),
-        Path::Field(f) if f == "event_name" => out.event_names = collect_strings(false),
-        Path::Service => out.services = collect_strings(false),
+        Path::TraceId => out.trace_ids = collect_strings(true, false),
+        Path::Field(f) if f == "span_id" => out.span_ids = collect_strings(true, true),
+        Path::Code => out.codes = collect_strings(false, false),
+        Path::Field(f) if f == "event_name" => out.event_names = collect_strings(false, true),
+        Path::Service => out.services = collect_strings(false, false),
         Path::Level => {
             let mut min_lvl: Option<Severity> = None;
             for lit in lits {
@@ -940,5 +947,13 @@ mod tests {
         let h_both = f_both.index_hints();
         assert_eq!(h_both.codes, Some(vec!["A".into()]));
         assert_eq!(h_both.event_names, Some(vec!["B".into()]));
+
+        // R14#33: non-string equality or mixed-type `in` on flexible fields disables string-only hints.
+        let f_num = Filter::parse("fields.span_id == 7").expect("parse num span_id");
+        assert_eq!(f_num.index_hints().span_ids, None);
+        let f_mix = Filter::parse(r#"fields.span_id in [7, "abc"]"#).expect("parse mix span_id");
+        assert_eq!(f_mix.index_hints().span_ids, None);
+        let f_str = Filter::parse(r#"fields.span_id == "abc""#).expect("parse str span_id");
+        assert_eq!(f_str.index_hints().span_ids, Some(vec!["abc".into()]));
     }
 }

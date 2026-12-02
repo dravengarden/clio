@@ -838,7 +838,7 @@ pub const METRICS_LOSS_FILE: &str = "metrics_loss.json";
 const MAX_LOSS_BUCKETS: usize = 1024;
 const MAX_LOSS_RANGES: usize = 64;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetricLossLedger {
     /// Merged inclusive `[from_ms, to_ms]` ranges affected by unattributed/overflowed loss.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -927,18 +927,75 @@ impl MetricLossLedger {
     }
 }
 
-/// Read the optional persisted `metrics_loss.json` ledger from `metrics_root`.
-/// Returns `Ok(None)` if absent; returns `Err` if present and unreadable/corrupt (fail closed).
-pub fn read_metric_loss_ledger(metrics_root: &Path) -> Result<Option<MetricLossLedger>, FsError> {
-    let path = metrics_root.join(METRICS_LOSS_FILE);
-    match fs_security::read_regular_file(&path) {
-        Ok(bytes) => {
-            let ledger: MetricLossLedger = serde_json::from_slice(&bytes)?;
-            Ok(Some(ledger))
+/// Maximum byte size accepted for `metrics_loss.json` (R14#37).
+pub const MAX_LOSS_LEDGER_BYTES: usize = 512 * 1024;
+
+impl MetricLossLedger {
+    /// Validate that a deserialized ledger satisfies all writer invariants (sorted unique exact
+    /// buckets within `MAX_LOSS_BUCKETS`, sorted non-overlapping ranges with `start <= end` within
+    /// `MAX_LOSS_RANGES`). Malformed ledgers must fail closed as partial coverage (R14#37).
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        if self.global_ranges.len() > MAX_LOSS_RANGES {
+            return false;
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err.into()),
+        let mut prev_end: Option<u64> = None;
+        for &(s, e) in &self.global_ranges {
+            if s > e {
+                return false;
+            }
+            if let Some(pe) = prev_end
+                && s <= pe
+            {
+                return false;
+            }
+            prev_end = Some(e);
+        }
+        let mut total_buckets = 0_usize;
+        for (emitter, ks) in &self.buckets {
+            if emitter.is_empty() || ks.is_empty() {
+                return false;
+            }
+            total_buckets = total_buckets.saturating_add(ks.len());
+            if total_buckets > MAX_LOSS_BUCKETS {
+                return false;
+            }
+            if !ks.windows(2).all(|w| w[0] < w[1]) {
+                return false;
+            }
+        }
+        true
     }
+}
+
+/// Read the optional persisted `metrics_loss.json` ledger from `metrics_root`.
+/// Enforces a strict byte cap and validates all sorting/cap/range invariants; returns `Ok(None)`
+/// if absent and `Err` if present and oversized, unreadable, or malformed (fail closed, R14#37).
+pub fn read_metric_loss_ledger(metrics_root: &Path) -> Result<Option<MetricLossLedger>, FsError> {
+    use std::io::Read as _;
+    let path = metrics_root.join(METRICS_LOSS_FILE);
+    let file = match fs_security::open_regular_file_read(&path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    let mut bytes = Vec::new();
+    file.take((MAX_LOSS_LEDGER_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_LOSS_LEDGER_BYTES {
+        return Err(FsError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "metrics loss ledger exceeds size limit",
+        )));
+    }
+    let ledger: MetricLossLedger = serde_json::from_slice(&bytes)?;
+    if !ledger.is_valid() {
+        return Err(FsError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "malformed metrics loss ledger invariants",
+        )));
+    }
+    Ok(Some(ledger))
 }
 
 /// Atomically persist `metrics_loss.json` inside `metrics_root`.

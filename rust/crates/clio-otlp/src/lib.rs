@@ -75,13 +75,36 @@ pub fn decode_request_with_budget(
     received_unix_nano: u64,
     max_decoded_bytes: usize,
 ) -> Result<Decoded, DecodeError> {
+    decode_logs_json_inner(line, received_unix_nano, max_decoded_bytes, false)
+}
+
+/// Decode an OTLP/HTTP JSON `ExportLogsServiceRequest` where omitted/null `resourceLogs`
+/// (e.g. `{}`) represents a valid empty export request per `ProtoJSON` semantics (R14#49).
+pub fn decode_logs_json_request_with_budget(
+    line: &str,
+    received_unix_nano: u64,
+    max_decoded_bytes: usize,
+) -> Result<Decoded, DecodeError> {
+    decode_logs_json_inner(line, received_unix_nano, max_decoded_bytes, true)
+}
+
+fn decode_logs_json_inner(
+    line: &str,
+    received_unix_nano: u64,
+    max_decoded_bytes: usize,
+    allow_empty_request: bool,
+) -> Result<Decoded, DecodeError> {
     if line.len() > MAX_LINE_BYTES {
         return Err(DecodeError::TooLarge);
     }
     let budget = max_decoded_bytes.min(MAX_DECODED_BYTES);
     let doc = parse_json_bounded(line, budget, MAX_JSON_DEPTH)?;
     let Value::Object(doc) = doc else {
-        return Err(DecodeError::NotLogs);
+        return Err(if allow_empty_request {
+            DecodeError::Malformed
+        } else {
+            DecodeError::NotLogs
+        });
     };
     for (key, what) in [
         ("resourceMetrics", "metrics"),
@@ -93,11 +116,16 @@ pub fn decode_request_with_budget(
             return Err(DecodeError::Unsupported(what));
         }
     }
+    if doc.contains_key("resourceLogs") && doc.contains_key("resource_logs") {
+        return Err(DecodeError::Malformed);
+    }
     let mut out = Decoded::default();
     let mut definition_bytes = 0_usize;
     let mut decoded_bytes = 0_usize;
-    let Some(resource_logs) = field(&doc, "resourceLogs", "resource_logs") else {
-        return Err(DecodeError::NotLogs);
+    let resource_logs = match field(&doc, "resourceLogs", "resource_logs") {
+        None | Some(Value::Null) if allow_empty_request => return Ok(out),
+        None => return Err(DecodeError::NotLogs),
+        Some(v) => v,
     };
     let Value::Array(resource_logs) = resource_logs else {
         return Err(DecodeError::Malformed);
@@ -386,7 +414,7 @@ fn severity_by_name(name: &str) -> Option<u8> {
 
 /// An unsigned integer in any `ProtoJSON` form: number, string, exponent, or
 /// `1.0`, as long as it is an exact in-range integer.
-fn parse_u64(v: &Value) -> Result<u64, Bad> {
+pub(crate) fn parse_u64(v: &Value) -> Result<u64, Bad> {
     match v {
         Value::Number(n) => n
             .as_u64()
@@ -401,7 +429,7 @@ fn parse_u64(v: &Value) -> Result<u64, Bad> {
     }
 }
 
-fn parse_i64(v: &Value) -> Result<i64, Bad> {
+pub(crate) fn parse_i64(v: &Value) -> Result<i64, Bad> {
     match v {
         Value::Number(n) => n
             .as_i64()
@@ -516,8 +544,10 @@ fn decode_any(v: &Value, depth: usize) -> Result<Option<Value>, Bad> {
         "intValue" | "int_value" => Value::from(parse_i64(inner)?),
         "doubleValue" | "double_value" => double(inner)?,
         "bytesValue" | "bytes_value" => {
+            // Validate & canonicalize standard/URL-safe padded/unpadded base64 on ingress (R14#47).
             let b64 = inner.as_str().ok_or(Bad)?;
-            serde_json::json!({"@t": "bytes", "v": b64})
+            let raw = proto::base64_decode_flexible(b64).ok_or(Bad)?;
+            serde_json::json!({"@t": "bytes", "v": proto::base64_encode(&raw)})
         }
         "arrayValue" | "array_value" => {
             let values =

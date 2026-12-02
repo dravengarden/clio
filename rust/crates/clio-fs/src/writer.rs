@@ -6,8 +6,8 @@
 //! counted — logging never slows the application.
 
 use crate::store::{
-    DefCharge, DefRef, Pending, StreamCore, compress_with_delta_budgeted, evict_segment_if_oldest,
-    oldest_evictable_segment, pending_raw, retain_with_delta,
+    DefCharge, DefRef, Pending, StreamCore, compress_with_delta_budgeted,
+    evict_segment_if_oldest_with_delta, oldest_evictable_segment, pending_raw, retain_with_delta,
 };
 use crate::{FsError, Policy, now_epoch_ms};
 use clio_core::{Attr, AttrMap, Definition, LogEvent, Resource, Severity, severity_number};
@@ -38,7 +38,7 @@ pub trait DiskBudgetHook: Send + Sync {
     /// Enter an in-flight mutation guard reserving `workspace_bytes` (e.g. for `pruned.json`
     /// replacement) BEFORE performing retention unlinks so concurrent reconciliations cannot
     /// double-debit reclaimed bytes and watermark temp writes are accounted for (R11#7, R12#10).
-    fn begin_mutation(&self, workspace_bytes: u64) -> Box<dyn DiskBudgetGuard>;
+    fn begin_mutation(&self, workspace_bytes: u64) -> Option<Box<dyn DiskBudgetGuard>>;
 }
 
 #[derive(Clone)]
@@ -55,6 +55,9 @@ pub struct WriterOptions {
     pub compress_bytes_per_sec: u64,
     /// Optional global disk budget coordinator for background compression & retention (R10#19).
     pub disk_budget: Option<Arc<dyn DiskBudgetHook>>,
+    /// Bounded queue slot count for the writer channel (default 65,536 for embedded async apps;
+    /// servers using synchronous batches should set a small value like 64 to avoid idle RAM bloat, R14#18).
+    pub channel_capacity: usize,
 }
 
 impl std::fmt::Debug for WriterOptions {
@@ -66,6 +69,7 @@ impl std::fmt::Debug for WriterOptions {
             .field("maintain_interval", &self.maintain_interval)
             .field("compress_bytes_per_sec", &self.compress_bytes_per_sec)
             .field("has_disk_budget", &self.disk_budget.is_some())
+            .field("channel_capacity", &self.channel_capacity)
             .finish()
     }
 }
@@ -79,6 +83,7 @@ impl Default for WriterOptions {
             maintain_interval: Duration::from_mins(1),
             compress_bytes_per_sec: 32 * 1024 * 1024,
             disk_budget: None,
+            channel_capacity: 65_536,
         }
     }
 }
@@ -441,7 +446,7 @@ impl AsyncLogWriter {
         let open_added_bytes = core.open_added_bytes;
         let stats = Arc::new(WriterStats::default());
         // Why a count bound as well: it caps per-message overhead for tiny records.
-        let (tx, rx) = mpsc::sync_channel::<Msg>(65_536);
+        let (tx, rx) = mpsc::sync_channel::<Msg>(options.channel_capacity.max(1));
         let (bg_tx, bg_rx) = mpsc::channel::<u64>();
         let dir: PathBuf = core.dir().to_path_buf();
         let policy = core.policy().clone();
@@ -671,16 +676,25 @@ impl AsyncLogWriter {
     }
 
     /// Evict the oldest finalized segment in this stream under owner coordination only if its
-    /// filename still equals `expected_name`.
-    pub fn evict_segment_if_oldest(&self, expected_name: &str) -> Result<u64, FsError> {
+    /// filename still equals `expected_name`, returning `(added_bytes, reclaimed_bytes)`.
+    pub fn evict_segment_if_oldest_with_delta(
+        &self,
+        expected_name: &str,
+    ) -> Result<(u64, u64), FsError> {
         if self.handle.stats.closed.load(Ordering::Acquire) {
-            return Ok(0);
+            return Ok((0, 0));
         }
         let _guard = self
             .retain_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        evict_segment_if_oldest(&self.dir, expected_name)
+        evict_segment_if_oldest_with_delta(&self.dir, expected_name)
+    }
+
+    /// Evict the oldest finalized segment in this stream under owner coordination only if its
+    /// filename still equals `expected_name`.
+    pub fn evict_segment_if_oldest(&self, expected_name: &str) -> Result<u64, FsError> {
+        Ok(self.evict_segment_if_oldest_with_delta(expected_name)?.1)
     }
 
     /// Flush, seal/rotate the current active file, and compress it so global cap pressure
@@ -710,32 +724,65 @@ impl AsyncLogWriter {
         }
         // If compression was deferred or failed (tight global cap / ENOSPC), directly evict only
         // from the writer-pinned sealed generations (never a newer active generation, R7#2, R11#8).
-        crate::store::evict_oldest_sealed_raw_in(&self.dir, &sealed_gens)
-            .is_ok_and(|freed| freed > 0)
+        crate::store::evict_oldest_sealed_raw_in_with_delta(&self.dir, &sealed_gens)
+            .is_ok_and(|(_, freed)| freed > 0)
+    }
+
+    /// Force-rotate the active file and either compress it (accounting via `disk_budget`) or
+    /// directly evict the oldest sealed raw generation, returning `(compressed, (added, freed))` (R14#3).
+    pub fn force_rotate_and_reclaim_with_delta(&self) -> (bool, (u64, u64)) {
+        if self.handle.stats.closed.load(Ordering::Acquire) {
+            return (false, (0, 0));
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        if self.handle.tx.send(Msg::ForceRotate(tx)).is_err() {
+            return (false, (0, 0));
+        }
+        self.wake_writer();
+        let Ok(Some((n, zstd_level, sealed_gens))) = rx.recv() else {
+            return (false, (0, 0));
+        };
+        let _guard = self
+            .retain_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if compress_with_delta_budgeted(&self.dir, n, zstd_level, self.disk_budget.as_deref())
+            .is_ok_and(|did| did)
+        {
+            return (true, (0, 0));
+        }
+        let delta = crate::store::evict_oldest_sealed_raw_in_with_delta(&self.dir, &sealed_gens)
+            .unwrap_or((0, 0));
+        (false, delta)
     }
 
     /// Directly evict the oldest writer-pinned sealed raw file in this open stream without
-    /// creating temporary compression workspace or unlinking the live active file (#13, R7#2).
-    pub fn evict_oldest_sealed_raw(&self) -> Result<u64, FsError> {
+    /// creating temporary compression workspace or unlinking the live active file, returning
+    /// `(added_bytes, freed_bytes)` (#13, R7#2, R14#3).
+    pub fn evict_oldest_sealed_raw_with_delta(&self) -> Result<(u64, u64), FsError> {
         if self.handle.stats.closed.load(Ordering::Acquire) {
-            return Ok(0);
+            return Ok((0, 0));
         }
         let (tx, rx) = mpsc::sync_channel(1);
         if self.handle.tx.send(Msg::SealedRawGens(tx)).is_err() {
-            return Ok(0);
+            return Ok((0, 0));
         }
         self.wake_writer();
         let Ok(sealed_gens) = rx.recv() else {
-            return Ok(0);
+            return Ok((0, 0));
         };
         if sealed_gens.is_empty() {
-            return Ok(0);
+            return Ok((0, 0));
         }
         let _guard = self
             .retain_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::store::evict_oldest_sealed_raw_in(&self.dir, &sealed_gens)
+        crate::store::evict_oldest_sealed_raw_in_with_delta(&self.dir, &sealed_gens)
+    }
+
+    pub fn evict_oldest_sealed_raw(&self) -> Result<u64, FsError> {
+        Ok(self.evict_oldest_sealed_raw_with_delta()?.1)
     }
 
     /// Append everything queued so far (blocks until the writer thread did it).
@@ -933,10 +980,16 @@ impl Background {
     }
 
     fn run_retain(&self) {
-        // Enter accounting generation with bounded watermark workspace BEFORE filesystem mutations
-        // so concurrent reconciliations cannot double-debit reclaimed bytes and `pruned.json`
-        // replacement temp bytes are accounted in global reservations (R11#7, R12#10).
-        let mut_guard = self.disk_budget.as_deref().map(|h| h.begin_mutation(512));
+        // Require the full watermark replacement workspace inside `global_max_bytes` before
+        // publishing temporary watermark files; defer if the global cap cannot fit it (R11#7, R14#20).
+        let mut_guard = if let Some(h) = self.disk_budget.as_deref() {
+            let Some(g) = h.begin_mutation(512) else {
+                return;
+            };
+            Some(g)
+        } else {
+            None
+        };
         match retain_with_delta(&self.dir, &self.policy, now_epoch_ms()) {
             Ok((_, _, added, removed)) => {
                 if let Some(g) = mut_guard {

@@ -277,6 +277,11 @@ impl LogSource for JournaldSource {
         "journald"
     }
     fn query(&self, spec: &QuerySpec) -> Result<(Vec<Row>, bool), Self::Error> {
+        use std::io::BufRead as _;
+        const MAX_JOURNALD_STDOUT_BYTES: usize = 16 * 1024 * 1024;
+        const MAX_JOURNALD_LINE_BYTES: usize = 512 * 1024;
+        const MAX_JOURNALD_STDERR_BYTES: usize = 64 * 1024;
+        const MAX_JOURNALD_WALL: std::time::Duration = std::time::Duration::from_secs(10);
         let mut cmd = Command::new("journalctl");
         cmd.args(["--no-pager", "-o", "json"]);
         if let Some(unit) = self.unit.as_deref().or(spec.service.as_deref()) {
@@ -301,24 +306,110 @@ impl LogSource for JournaldSource {
         } else {
             limit
         };
+
         cmd.args(["-n", &scan_cap.to_string()]);
-        let output = cmd.output().map_err(|e| {
+        cmd.stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = cmd.spawn().map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 SourceError::Unavailable("journalctl not installed".into())
             } else {
                 SourceError::Io(e)
             }
         })?;
-        if !output.status.success() {
-            return Err(SourceError::CommandFailed {
-                status: output.status.code().unwrap_or(-1),
-                stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-            });
-        }
-        let mut out = Vec::new();
+        let stderr_handle = child.stderr.take().map(|err_pipe| {
+            std::thread::spawn(move || {
+                use std::io::Read as _;
+                let mut buf = Vec::new();
+                let _ = err_pipe
+                    .take(MAX_JOURNALD_STDERR_BYTES as u64)
+                    .read_to_end(&mut buf);
+                String::from_utf8_lossy(&buf).trim().to_owned()
+            })
+        });
+        let Some(stdout_pipe) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(SourceError::Io(std::io::Error::other(
+                "journalctl stdout unavailable",
+            )));
+        };
+
+        // Stream journalctl output with bounded line, total-byte, and wall-time budgets so a
+        // filtered query cannot buffer unbounded memory (R14#52).
+        let deadline = std::time::Instant::now() + MAX_JOURNALD_WALL;
+        let mut reader = std::io::BufReader::new(stdout_pipe);
+        let mut out = std::collections::VecDeque::with_capacity(limit.min(4096));
         let mut raw_rows = 0_usize;
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let mut total_bytes = 0_usize;
+        let mut truncated = false;
+        let mut stopped_early = false;
+        let mut line_buf = Vec::new();
+        loop {
+            if std::time::Instant::now() >= deadline {
+                truncated = true;
+                stopped_early = true;
+                break;
+            }
+            if raw_rows >= scan_cap || total_bytes >= MAX_JOURNALD_STDOUT_BYTES {
+                truncated = true;
+                stopped_early = true;
+                break;
+            }
+            line_buf.clear();
+            let remaining_total = MAX_JOURNALD_STDOUT_BYTES.saturating_sub(total_bytes);
+            let read_cap = (MAX_JOURNALD_LINE_BYTES + 1).min(remaining_total + 1) as u64;
+            let n = {
+                use std::io::{BufRead as _, Read as _};
+                (&mut reader)
+                    .take(read_cap)
+                    .read_until(b'\n', &mut line_buf)
+                    .map_err(SourceError::Io)?
+            };
+            if n == 0 {
+                break;
+            }
+            total_bytes = total_bytes.saturating_add(n);
+            if total_bytes > MAX_JOURNALD_STDOUT_BYTES {
+                truncated = true;
+                stopped_early = true;
+                break;
+            }
+            if line_buf.len() > MAX_JOURNALD_LINE_BYTES && !line_buf.ends_with(b"\n") {
+                // Oversized line exceeds per-line memory budget; skip remaining bytes of this
+                // line up to total budget and mark coverage partial.
+                truncated = true;
+                let mut discard = [0u8; 4096];
+                loop {
+                    if std::time::Instant::now() >= deadline
+                        || total_bytes >= MAX_JOURNALD_STDOUT_BYTES
+                    {
+                        stopped_early = true;
+                        break;
+                    }
+                    let avail = reader.fill_buf().map_err(SourceError::Io)?;
+                    if avail.is_empty() {
+                        break;
+                    }
+                    if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+                        let take_n = pos + 1;
+                        reader.consume(take_n);
+                        total_bytes = total_bytes.saturating_add(take_n);
+                        break;
+                    }
+                    let take_n = avail.len().min(discard.len());
+                    discard[..take_n].copy_from_slice(&avail[..take_n]);
+                    reader.consume(take_n);
+                    total_bytes = total_bytes.saturating_add(take_n);
+                }
+                if stopped_early {
+                    break;
+                }
+                continue;
+            }
             raw_rows += 1;
+            let line = String::from_utf8_lossy(&line_buf);
+            let line = line.trim_end_matches(['\r', '\n']);
             let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
                 continue;
             };
@@ -364,16 +455,31 @@ impl LogSource for JournaldSource {
                 fields,
             };
             if spec.matches(&rec) {
-                out.push(rec);
+                if out.len() == limit {
+                    out.pop_front();
+                    truncated = true;
+                }
+                out.push_back(rec);
             }
         }
-        let mut truncated = raw_rows >= scan_cap;
-        if out.len() > limit {
-            let drop_n = out.len() - limit;
-            out.drain(..drop_n);
+        drop(reader);
+        if stopped_early {
+            let _ = child.kill();
+        }
+        let status = child.wait().map_err(SourceError::Io)?;
+        let stderr_text = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        if !stopped_early && !status.success() {
+            return Err(SourceError::CommandFailed {
+                status: status.code().unwrap_or(-1),
+                stderr: stderr_text,
+            });
+        }
+        if raw_rows >= scan_cap {
             truncated = true;
         }
-        Ok((out, truncated))
+        Ok((out.into_iter().collect(), truncated))
     }
 }
 

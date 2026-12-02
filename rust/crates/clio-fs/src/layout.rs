@@ -246,8 +246,12 @@ pub(crate) fn committed_len_path(active_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-pub(crate) const LEN_SLOT_BYTES: usize = 38;
+/// Dual-slot checksummed `.len` sidecar with explicit `c2:` format discriminator so a
+/// truncated prefix can never be confused with a legacy plain-decimal `.len` file (R14#1).
+pub(crate) const LEN_SLOT_BYTES: usize = 41; // `c2:` (3) + 20 digits + `:` (1) + 16 hex + `\n` (1)
 pub(crate) const LEN_FILE_BYTES: usize = LEN_SLOT_BYTES * 2;
+const LEGACY_V1_SLOT_BYTES: usize = 38;
+const LEGACY_V1_FILE_BYTES: usize = LEGACY_V1_SLOT_BYTES * 2;
 
 fn committed_len_hash(len: u64) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ 0x636c_696f_6c65_6e31;
@@ -259,7 +263,7 @@ fn committed_len_hash(len: u64) -> u64 {
 }
 
 pub(crate) fn encode_committed_len_slot(len: u64) -> [u8; LEN_SLOT_BYTES] {
-    let s = format!("{len:020}:{:016x}\n", committed_len_hash(len));
+    let s = format!("c2:{len:020}:{:016x}\n", committed_len_hash(len));
     let mut out = [0u8; LEN_SLOT_BYTES];
     out.copy_from_slice(s.as_bytes());
     out
@@ -274,7 +278,22 @@ pub(crate) fn encode_committed_len_pair(len: u64) -> [u8; LEN_FILE_BYTES] {
 }
 
 pub(crate) fn parse_committed_len_slot(slot: &[u8]) -> Option<u64> {
-    if slot.len() != LEN_SLOT_BYTES || slot[20] != b':' || slot[37] != b'\n' {
+    if slot.len() != LEN_SLOT_BYTES
+        || !slot.starts_with(b"c2:")
+        || slot[23] != b':'
+        || slot[40] != b'\n'
+    {
+        return None;
+    }
+    let len_str = std::str::from_utf8(&slot[3..23]).ok()?;
+    let hash_str = std::str::from_utf8(&slot[24..40]).ok()?;
+    let len = len_str.parse::<u64>().ok()?;
+    let hash = u64::from_str_radix(hash_str, 16).ok()?;
+    (hash == committed_len_hash(len)).then_some(len)
+}
+
+fn parse_committed_len_slot_v1(slot: &[u8]) -> Option<u64> {
+    if slot.len() != LEGACY_V1_SLOT_BYTES || slot[20] != b':' || slot[37] != b'\n' {
         return None;
     }
     let len_str = std::str::from_utf8(&slot[..20]).ok()?;
@@ -285,9 +304,9 @@ pub(crate) fn parse_committed_len_slot(slot: &[u8]) -> Option<u64> {
 }
 
 /// Read the optional committed-length boundary sidecar for `active_path`.
-/// Supports both the pre-allocated 2-slot checksummed format (76 bytes) and legacy
-/// plain ASCII decimal `.len` files. Returns `Ok(None)` when no sidecar exists;
-/// returns `Err` if the sidecar exists but cannot be safely read or verified (#1, R7#3).
+/// Supports the discriminated `c2:` dual-slot checksummed format (82 bytes), legacy 76-byte
+/// checksummed slots, and strict legacy plain ASCII decimal `.len` files (rejecting ambiguous
+/// zero-padded prefixes like `000` that can come from a truncated checksummed slot) (R14#1).
 pub(crate) fn read_committed_len(
     active_path: &Path,
     private_only: bool,
@@ -300,34 +319,68 @@ pub(crate) fn read_committed_len(
     };
     match raw {
         Ok(b) => {
-            if b.len() == LEN_FILE_BYTES {
-                let s0 = parse_committed_len_slot(&b[..LEN_SLOT_BYTES]);
-                let s1 = parse_committed_len_slot(&b[LEN_SLOT_BYTES..]);
-                match (s0, s1) {
+            if b.starts_with(b"c2:") || b.len() == LEN_FILE_BYTES {
+                let s0 = (b.len() >= LEN_SLOT_BYTES)
+                    .then(|| parse_committed_len_slot(&b[..LEN_SLOT_BYTES]))
+                    .flatten();
+                let s1 = (b.len() >= LEN_FILE_BYTES)
+                    .then(|| parse_committed_len_slot(&b[LEN_SLOT_BYTES..LEN_FILE_BYTES]))
+                    .flatten();
+                return match (s0, s1) {
                     (Some(a), Some(c)) => Ok(Some(a.max(c))),
                     (Some(a), None) | (None, Some(a)) => Ok(Some(a)),
                     (None, None) => Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "corrupt .len sidecar checksums",
+                        "corrupt or truncated c2 .len sidecar",
                     )),
-                }
-            } else if b.len() <= 24 {
+                };
+            }
+            if b.len() >= LEGACY_V1_SLOT_BYTES && b.len() <= LEGACY_V1_FILE_BYTES {
+                let s0 = parse_committed_len_slot_v1(&b[..LEGACY_V1_SLOT_BYTES]);
+                let s1 = (b.len() == LEGACY_V1_FILE_BYTES)
+                    .then(|| parse_committed_len_slot_v1(&b[LEGACY_V1_SLOT_BYTES..]))
+                    .flatten();
+                return match (s0, s1) {
+                    (Some(a), Some(c)) => Ok(Some(a.max(c))),
+                    (Some(a), None) | (None, Some(a)) => Ok(Some(a)),
+                    (None, None) => Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "corrupt v1 .len sidecar checksums",
+                    )),
+                };
+            }
+            // Strict legacy plain-decimal `.len` parser: reject empty, leading-zero multi-digit
+            // prefixes (e.g. `000` from a truncated v1 slot), colons, or non-ASCII digits (R14#1).
+            if b.len() <= 22 && !b.contains(&b':') {
                 let s = std::str::from_utf8(&b).map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidData, "invalid utf8 in .len sidecar")
                 })?;
-                let n = s.trim().parse::<u64>().map_err(|_| {
+                let trimmed = s
+                    .strip_suffix("\r\n")
+                    .or_else(|| s.strip_suffix('\n'))
+                    .unwrap_or(s);
+                let canonical_plain = trimmed == "0"
+                    || (!trimmed.is_empty()
+                        && matches!(trimmed.as_bytes()[0], b'1'..=b'9')
+                        && trimmed.bytes().all(|c| c.is_ascii_digit()));
+                if !canonical_plain {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "ambiguous or truncated .len sidecar",
+                    ));
+                }
+                let n = trimmed.parse::<u64>().map_err(|_| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
                         "invalid integer in .len sidecar",
                     )
                 })?;
-                Ok(Some(n))
-            } else {
-                Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "unexpected .len sidecar length",
-                ))
+                return Ok(Some(n));
             }
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected .len sidecar length",
+            ))
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err),

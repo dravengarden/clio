@@ -773,23 +773,11 @@ pub fn estimate_metric_point_bytes(pt: &OtlpMetricPoint) -> usize {
 }
 
 fn json_u64(v: &Value) -> Option<u64> {
-    if let Some(u) = v.as_u64() {
-        return Some(u);
-    }
-    if let Some(s) = v.as_str() {
-        return s.parse::<u64>().ok();
-    }
-    None
+    crate::parse_u64(v).ok()
 }
 
 fn json_i64(v: &Value) -> Option<i64> {
-    if let Some(i) = v.as_i64() {
-        return Some(i);
-    }
-    if let Some(s) = v.as_str() {
-        return s.parse::<i64>().ok();
-    }
-    None
+    crate::parse_i64(v).ok()
 }
 
 fn json_f64(v: &Value) -> Option<f64> {
@@ -804,6 +792,35 @@ fn json_f64(v: &Value) -> Option<f64> {
 
 fn json_field<'a>(obj: &'a Map<String, Value>, camel: &str, snake: &str) -> Option<&'a Value> {
     obj.get(camel).or_else(|| obj.get(snake))
+}
+
+/// Strict `ProtoJSON` alias lookup: reject objects that set both `camel` and `snake` aliases (R14#40).
+fn json_field_strict<'a>(
+    obj: &'a Map<String, Value>,
+    camel: &str,
+    snake: &str,
+) -> Result<Option<&'a Value>, ()> {
+    if camel != snake && obj.contains_key(camel) && obj.contains_key(snake) {
+        return Err(());
+    }
+    Ok(obj.get(camel).or_else(|| obj.get(snake)))
+}
+
+/// Distinguish absent/`null` `ProtoJSON` integer fields from invalid supplied values (R14#42).
+fn json_opt_u64(obj: &Map<String, Value>, camel: &str, snake: &str) -> Result<Option<u64>, ()> {
+    match json_field_strict(obj, camel, snake)? {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => json_u64(v).map(Some).ok_or(()),
+    }
+}
+
+/// Decode an optional `attributes` array, propagating malformed KV errors instead of silently
+/// discarding attributes (R14#7).
+fn json_opt_attrs(obj: &Map<String, Value>) -> Result<Map<String, Value>, ()> {
+    match obj.get("attributes") {
+        None | Some(Value::Null) => Ok(Map::new()),
+        Some(v) => decode_kvs(v, 0).map_err(|_| ()),
+    }
 }
 
 fn json_str(obj: &Map<String, Value>, camel: &str, snake: &str) -> String {
@@ -896,7 +913,10 @@ pub fn decode_traces_json_with_budget(
                     out.rejected += 1;
                     continue;
                 };
-                let span = decode_json_span(sp, received_unix_nano);
+                let Ok(span) = decode_json_span(sp, received_unix_nano) else {
+                    out.rejected += 1;
+                    continue;
+                };
                 let cost = estimate_span_bytes(&span);
                 if decoded_bytes.saturating_add(cost) > budget {
                     out.rejected += 1;
@@ -910,7 +930,7 @@ pub fn decode_traces_json_with_budget(
     Ok(out)
 }
 
-fn decode_json_span(sp: &Map<String, Value>, received_unix_nano: u64) -> OtlpSpan {
+fn decode_json_span(sp: &Map<String, Value>, received_unix_nano: u64) -> Result<OtlpSpan, ()> {
     let trace_id = json_str(sp, "traceId", "trace_id").to_ascii_lowercase();
     let span_id = json_str(sp, "spanId", "span_id").to_ascii_lowercase();
     let parent_span_id = {
@@ -925,12 +945,10 @@ fn decode_json_span(sp: &Map<String, Value>, received_unix_nano: u64) -> OtlpSpa
     let kind = sp
         .get("kind")
         .map_or(SpanKind::Unspecified, SpanKind::from_json);
-    let start_time_unix_nano = json_field(sp, "startTimeUnixNano", "start_time_unix_nano")
-        .and_then(json_u64)
-        .unwrap_or(0);
-    let end_time_unix_nano = json_field(sp, "endTimeUnixNano", "end_time_unix_nano")
-        .and_then(json_u64)
-        .unwrap_or(0);
+    let start_time_unix_nano =
+        json_opt_u64(sp, "startTimeUnixNano", "start_time_unix_nano")?.unwrap_or(0);
+    let end_time_unix_nano =
+        json_opt_u64(sp, "endTimeUnixNano", "end_time_unix_nano")?.unwrap_or(0);
     let (status_code, status_message) = if let Some(Value::Object(st)) = sp.get("status") {
         let code = st
             .get("code")
@@ -944,80 +962,63 @@ fn decode_json_span(sp: &Map<String, Value>, received_unix_nano: u64) -> OtlpSpa
     } else {
         (SpanStatusCode::Unset, None)
     };
-    let attributes = sp
-        .get("attributes")
-        .map(|a| decode_kvs(a, 0))
-        .transpose()
-        .ok()
-        .flatten()
-        .unwrap_or_default();
+    let attributes = json_opt_attrs(sp)?;
     let dropped_attributes_count =
-        json_field(sp, "droppedAttributesCount", "dropped_attributes_count")
-            .and_then(json_u64)
-            .unwrap_or(0) as u32;
-    let events = sp
-        .get("events")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_object)
-                .map(|ev| SpanEvent {
-                    time_unix_nano: json_field(ev, "timeUnixNano", "time_unix_nano")
-                        .and_then(json_u64)
+        json_opt_u64(sp, "droppedAttributesCount", "dropped_attributes_count")?.unwrap_or(0) as u32;
+    let events = match sp.get("events") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => {
+            let mut evs = Vec::with_capacity(arr.len());
+            for raw_ev in arr {
+                let ev = raw_ev.as_object().ok_or(())?;
+                evs.push(SpanEvent {
+                    time_unix_nano: json_opt_u64(ev, "timeUnixNano", "time_unix_nano")?
                         .unwrap_or(0),
                     name: json_str(ev, "name", "name"),
-                    attributes: ev
-                        .get("attributes")
-                        .and_then(|a| decode_kvs(a, 0).ok())
-                        .unwrap_or_default(),
-                    dropped_attributes_count: json_field(
+                    attributes: json_opt_attrs(ev)?,
+                    dropped_attributes_count: json_opt_u64(
                         ev,
                         "droppedAttributesCount",
                         "dropped_attributes_count",
-                    )
-                    .and_then(json_u64)
+                    )?
                     .unwrap_or(0) as u32,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let dropped_events_count = json_field(sp, "droppedEventsCount", "dropped_events_count")
-        .and_then(json_u64)
-        .unwrap_or(0) as u32;
-    let links = sp
-        .get("links")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_object)
-                .map(|lk| {
-                    let ts = json_str(lk, "traceState", "trace_state");
-                    SpanLink {
-                        trace_id: json_str(lk, "traceId", "trace_id").to_ascii_lowercase(),
-                        span_id: json_str(lk, "spanId", "span_id").to_ascii_lowercase(),
-                        trace_state: (!ts.is_empty()).then_some(ts),
-                        attributes: lk
-                            .get("attributes")
-                            .and_then(|a| decode_kvs(a, 0).ok())
-                            .unwrap_or_default(),
-                        dropped_attributes_count: json_field(
-                            lk,
-                            "droppedAttributesCount",
-                            "dropped_attributes_count",
-                        )
-                        .and_then(json_u64)
-                        .unwrap_or(0) as u32,
-                        flags: lk.get("flags").and_then(json_u64).unwrap_or(0) as u32,
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let dropped_links_count = json_field(sp, "droppedLinksCount", "dropped_links_count")
-        .and_then(json_u64)
-        .unwrap_or(0) as u32;
-    let flags = sp.get("flags").and_then(json_u64).unwrap_or(0) as u32;
-    OtlpSpan {
+                });
+            }
+            evs
+        }
+        Some(_) => return Err(()),
+    };
+    let dropped_events_count =
+        json_opt_u64(sp, "droppedEventsCount", "dropped_events_count")?.unwrap_or(0) as u32;
+    let links = match sp.get("links") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => {
+            let mut lks = Vec::with_capacity(arr.len());
+            for raw_lk in arr {
+                let lk = raw_lk.as_object().ok_or(())?;
+                let ts = json_str(lk, "traceState", "trace_state");
+                lks.push(SpanLink {
+                    trace_id: json_str(lk, "traceId", "trace_id").to_ascii_lowercase(),
+                    span_id: json_str(lk, "spanId", "span_id").to_ascii_lowercase(),
+                    trace_state: (!ts.is_empty()).then_some(ts),
+                    attributes: json_opt_attrs(lk)?,
+                    dropped_attributes_count: json_opt_u64(
+                        lk,
+                        "droppedAttributesCount",
+                        "dropped_attributes_count",
+                    )?
+                    .unwrap_or(0) as u32,
+                    flags: json_opt_u64(lk, "flags", "flags")?.unwrap_or(0) as u32,
+                });
+            }
+            lks
+        }
+        Some(_) => return Err(()),
+    };
+    let dropped_links_count =
+        json_opt_u64(sp, "droppedLinksCount", "dropped_links_count")?.unwrap_or(0) as u32;
+    let flags = json_opt_u64(sp, "flags", "flags")?.unwrap_or(0) as u32;
+    Ok(OtlpSpan {
         trace_id,
         span_id,
         parent_span_id,
@@ -1036,7 +1037,7 @@ fn decode_json_span(sp: &Map<String, Value>, received_unix_nano: u64) -> OtlpSpa
         links,
         dropped_links_count,
         flags,
-    }
+    })
 }
 
 /// Decode an OTLP/JSON `ExportMetricsServiceRequest` document with per-request budgets.
@@ -1074,7 +1075,43 @@ pub fn decode_metrics_json_with_budget(
             out.rejected += 1;
             continue;
         };
-        let resource = rm.get("resource").and_then(|r| decode_resource(r).ok());
+        let scope_metrics = match json_field_strict(rm, "scopeMetrics", "scope_metrics")
+            .map_err(|()| DecodeError::Malformed)?
+        {
+            None | Some(Value::Null) => continue,
+            Some(Value::Array(arr)) => arr,
+            Some(_) => return Err(DecodeError::Malformed),
+        };
+        let resource = match rm.get("resource") {
+            None | Some(Value::Null) => None,
+            Some(r) => {
+                if let Ok(map) = decode_resource(r) {
+                    Some(map)
+                } else {
+                    let fallback_svc: Arc<str> = Arc::from("unknown_service");
+                    for sm in scope_metrics {
+                        if let Value::Object(sm_obj) = sm {
+                            reject_json_scope_dps(
+                                &fallback_svc,
+                                sm_obj,
+                                received_unix_nano,
+                                &mut decoded_bytes,
+                                budget,
+                                &mut out,
+                            );
+                        } else {
+                            out.record_reject(
+                                &fallback_svc,
+                                received_unix_nano,
+                                &mut decoded_bytes,
+                                budget,
+                            );
+                        }
+                    }
+                    continue;
+                }
+            }
+        };
         let resource_schema_url_str = json_str(rm, "schemaUrl", "schema_url");
         let def = Definition {
             resource: resource.clone(),
@@ -1085,11 +1122,6 @@ pub fn decode_metrics_json_with_budget(
         let service: Arc<str> = Arc::from(service_name_from_def(&def));
         let res_cost =
             resource.as_ref().map_or(0, estimate_map_bytes) + resource_schema_url_str.len() + 32;
-        let scope_metrics = match json_field(rm, "scopeMetrics", "scope_metrics") {
-            None | Some(Value::Null) => continue,
-            Some(Value::Array(arr)) => arr,
-            Some(_) => return Err(DecodeError::Malformed),
-        };
         if decoded_bytes.saturating_add(res_cost) > budget {
             let mut saw_any = false;
             for sm in scope_metrics {
@@ -1122,7 +1154,24 @@ pub fn decode_metrics_json_with_budget(
                 out.record_reject(&service, received_unix_nano, &mut decoded_bytes, budget);
                 continue;
             };
-            let scope = sm.get("scope").and_then(|s| decode_scope(s).ok());
+            let scope = match sm.get("scope") {
+                None | Some(Value::Null) => None,
+                Some(s) => {
+                    if let Ok(map) = decode_scope(s) {
+                        Some(map)
+                    } else {
+                        reject_json_scope_dps(
+                            &service,
+                            sm,
+                            received_unix_nano,
+                            &mut decoded_bytes,
+                            budget,
+                            &mut out,
+                        );
+                        continue;
+                    }
+                }
+            };
             let scope_schema_url = json_str(sm, "schemaUrl", "schema_url");
             let scope_cost =
                 scope.as_ref().map_or(0, estimate_map_bytes) + scope_schema_url.len() + 64;
@@ -1188,6 +1237,26 @@ pub fn decode_metrics_json_with_budget(
                 decoded_bytes = decoded_bytes.saturating_add(meta_cost);
                 let name: Arc<str> = Arc::from(name_str);
                 let unit: Arc<str> = Arc::from(unit_str);
+                let exp_hist_val =
+                    json_field_strict(m, "exponentialHistogram", "exponential_histogram")
+                        .map_err(|()| DecodeError::Malformed)?;
+                let mut present_arms = 0_usize;
+                for v in [
+                    m.get("gauge"),
+                    m.get("sum"),
+                    exp_hist_val,
+                    m.get("histogram"),
+                    m.get("summary"),
+                ] {
+                    if let Some(val) = v
+                        && !val.is_null()
+                    {
+                        present_arms += 1;
+                    }
+                }
+                if present_arms > 1 {
+                    return Err(DecodeError::Malformed);
+                }
                 match m.get("gauge") {
                     Some(Value::Object(gauge)) => {
                         decode_json_number_points(
@@ -1377,19 +1446,14 @@ fn reject_json_unsupported_data_points(
     budget: usize,
     out: &mut DecodedMetrics,
 ) -> Result<(), DecodeError> {
-    match json_field(container, "dataPoints", "data_points") {
-        None | Some(Value::Null) => {
-            out.record_reject(service, received_unix_nano, decoded_bytes, budget);
-            Ok(())
-        }
+    match json_field_strict(container, "dataPoints", "data_points")
+        .map_err(|()| DecodeError::Malformed)?
+    {
+        None | Some(Value::Null) => Ok(()),
         Some(Value::Array(arr)) => {
-            if arr.is_empty() {
-                out.record_reject(service, received_unix_nano, decoded_bytes, budget);
-            } else {
-                for dp in arr {
-                    let ts = json_dp_time_ns(dp, received_unix_nano);
-                    out.record_reject(service, ts, decoded_bytes, budget);
-                }
+            for dp in arr {
+                let ts = json_dp_time_ns(dp, received_unix_nano);
+                out.record_reject(service, ts, decoded_bytes, budget);
             }
             Ok(())
         }
@@ -1412,42 +1476,68 @@ fn decode_json_number_points(
     decoded_bytes: &mut usize,
     out: &mut DecodedMetrics,
 ) -> Result<(), DecodeError> {
-    let dps = match json_field(container, "dataPoints", "data_points") {
+    let dps = match json_field_strict(container, "dataPoints", "data_points")
+        .map_err(|()| DecodeError::Malformed)?
+    {
         None | Some(Value::Null) => return Ok(()),
         Some(Value::Array(dps)) => dps,
         Some(_) => return Err(DecodeError::Malformed),
     };
     for dp in dps {
-        let ts_ns = dp
-            .as_object()
-            .and_then(|o| json_field(o, "timeUnixNano", "time_unix_nano"))
-            .and_then(json_u64)
-            .filter(|&t| t > 0)
-            .unwrap_or(received_unix_nano);
+        let Some(dp) = dp.as_object() else {
+            out.record_reject(service, received_unix_nano, decoded_bytes, budget);
+            continue;
+        };
+        let Ok(parsed_ts) = json_opt_u64(dp, "timeUnixNano", "time_unix_nano") else {
+            out.record_reject(service, received_unix_nano, decoded_bytes, budget);
+            continue;
+        };
+        let ts_ns = parsed_ts.filter(|&t| t > 0).unwrap_or(received_unix_nano);
         if out.points.len() >= MAX_ITEMS_PER_REQUEST || *decoded_bytes >= budget {
             out.record_reject(service, ts_ns, decoded_bytes, budget);
             continue;
         }
-        let Value::Object(dp) = dp else {
+        let Ok(flags_opt) = json_opt_u64(dp, "flags", "flags") else {
             out.record_reject(service, ts_ns, decoded_bytes, budget);
             continue;
         };
-        if dp.get("flags").and_then(json_u64).unwrap_or(0) & 1 != 0 {
+        if flags_opt.unwrap_or(0) & 1 != 0 {
             out.record_reject(service, ts_ns, decoded_bytes, budget);
             continue;
         }
-        let num = if let Some(i) = json_field(dp, "asInt", "as_int").and_then(json_i64) {
+        let int_field = json_field_strict(dp, "asInt", "as_int")
+            .map_err(|()| DecodeError::Malformed)?
+            .filter(|v| !v.is_null());
+        let dbl_field = json_field_strict(dp, "asDouble", "as_double")
+            .map_err(|()| DecodeError::Malformed)?
+            .filter(|v| !v.is_null());
+        if int_field.is_some() && dbl_field.is_some() {
+            return Err(DecodeError::Malformed);
+        }
+        let num = if let Some(v) = int_field {
+            let Some(i) = json_i64(v) else {
+                out.record_reject(service, ts_ns, decoded_bytes, budget);
+                continue;
+            };
             Number::int(i)
-        } else if let Some(f) = json_field(dp, "asDouble", "as_double").and_then(json_f64) {
+        } else if let Some(v) = dbl_field {
+            let Some(f) = json_f64(v) else {
+                out.record_reject(service, ts_ns, decoded_bytes, budget);
+                continue;
+            };
             Number::double(f)
         } else {
             out.record_reject(service, ts_ns, decoded_bytes, budget);
             continue;
         };
-        let attrs_map = dp
-            .get("attributes")
-            .and_then(|a| decode_kvs(a, 0).ok())
-            .unwrap_or_default();
+        let Ok(start_ns_opt) = json_opt_u64(dp, "startTimeUnixNano", "start_time_unix_nano") else {
+            out.record_reject(service, ts_ns, decoded_bytes, budget);
+            continue;
+        };
+        let Ok(attrs_map) = json_opt_attrs(dp) else {
+            out.record_reject(service, ts_ns, decoded_bytes, budget);
+            continue;
+        };
         let cost = 96 + estimate_map_bytes(&attrs_map);
         if decoded_bytes.saturating_add(cost) > budget {
             out.record_reject(service, ts_ns, decoded_bytes, budget);
@@ -1468,9 +1558,7 @@ fn decode_json_number_points(
             stream_identity: Arc::clone(stream_identity),
             name: Arc::clone(name),
             unit: Arc::clone(unit),
-            start_time_unix_nano: json_field(dp, "startTimeUnixNano", "start_time_unix_nano")
-                .and_then(json_u64)
-                .unwrap_or(0),
+            start_time_unix_nano: start_ns_opt.unwrap_or(0),
             time_unix_nano: ts_ns,
             attributes: attrs_map.into_iter().collect(),
             data,
@@ -1501,44 +1589,67 @@ fn decode_json_exp_hist_points(
         AggregationTemporality::Unspecified,
         AggregationTemporality::from_json,
     );
-    let dps = match json_field(container, "dataPoints", "data_points") {
+    let dps = match json_field_strict(container, "dataPoints", "data_points")
+        .map_err(|()| DecodeError::Malformed)?
+    {
         None | Some(Value::Null) => return Ok(()),
         Some(Value::Array(dps)) => dps,
         Some(_) => return Err(DecodeError::Malformed),
     };
     for dp in dps {
-        let ts_ns = dp
-            .as_object()
-            .and_then(|o| json_field(o, "timeUnixNano", "time_unix_nano"))
-            .and_then(json_u64)
-            .filter(|&t| t > 0)
-            .unwrap_or(received_unix_nano);
+        let Some(dp) = dp.as_object() else {
+            out.record_reject(service, received_unix_nano, decoded_bytes, budget);
+            continue;
+        };
+        let Ok(parsed_ts) = json_opt_u64(dp, "timeUnixNano", "time_unix_nano") else {
+            out.record_reject(service, received_unix_nano, decoded_bytes, budget);
+            continue;
+        };
+        let ts_ns = parsed_ts.filter(|&t| t > 0).unwrap_or(received_unix_nano);
         if out.points.len() >= MAX_ITEMS_PER_REQUEST || *decoded_bytes >= budget {
             out.record_reject(service, ts_ns, decoded_bytes, budget);
             continue;
         }
-        let Value::Object(dp) = dp else {
+        let Ok(flags_opt) = json_opt_u64(dp, "flags", "flags") else {
             out.record_reject(service, ts_ns, decoded_bytes, budget);
             continue;
         };
-        if dp.get("flags").and_then(json_u64).unwrap_or(0) & 1 != 0 {
+        if flags_opt.unwrap_or(0) & 1 != 0 {
             out.record_reject(service, ts_ns, decoded_bytes, budget);
             continue;
         }
-        let count = dp.get("count").and_then(json_u64).unwrap_or(0);
+        let Ok(count_opt) = json_opt_u64(dp, "count", "count") else {
+            out.record_reject(service, ts_ns, decoded_bytes, budget);
+            continue;
+        };
+        let count = count_opt.unwrap_or(0);
         let sum = dp.get("sum").and_then(json_f64);
         let Ok(scale) = dp.get("scale").map_or(Ok(0_i32), |v| {
-            json_i64(v).and_then(|n| i32::try_from(n).ok()).ok_or(())
+            if v.is_null() {
+                Ok(0_i32)
+            } else {
+                json_i64(v).and_then(|n| i32::try_from(n).ok()).ok_or(())
+            }
         }) else {
             out.record_reject(service, ts_ns, decoded_bytes, budget);
             continue;
         };
-        let zero_count = json_field(dp, "zeroCount", "zero_count")
-            .and_then(json_u64)
-            .unwrap_or(0);
-        let zero_threshold = json_field(dp, "zeroThreshold", "zero_threshold")
-            .and_then(json_f64)
-            .unwrap_or(0.0);
+        let Ok(zero_count_opt) = json_opt_u64(dp, "zeroCount", "zero_count") else {
+            out.record_reject(service, ts_ns, decoded_bytes, budget);
+            continue;
+        };
+        let zero_count = zero_count_opt.unwrap_or(0);
+        let zero_threshold = match json_field_strict(dp, "zeroThreshold", "zero_threshold") {
+            Ok(None | Some(Value::Null)) => 0.0,
+            Ok(Some(v)) => {
+                let Some(f) = json_f64(v).filter(|&f| f >= 0.0) else {
+                    out.record_reject(service, ts_ns, decoded_bytes, budget);
+                    continue;
+                };
+                f
+            }
+            Err(()) => return Err(DecodeError::Malformed),
+        };
         let Ok(positive) = decode_json_buckets(dp.get("positive")) else {
             out.record_reject(service, ts_ns, decoded_bytes, budget);
             continue;
@@ -1560,10 +1671,14 @@ fn decode_json_exp_hist_points(
             positive,
             negative,
         };
-        let attrs_map = dp
-            .get("attributes")
-            .and_then(|a| decode_kvs(a, 0).ok())
-            .unwrap_or_default();
+        let Ok(start_ns_opt) = json_opt_u64(dp, "startTimeUnixNano", "start_time_unix_nano") else {
+            out.record_reject(service, ts_ns, decoded_bytes, budget);
+            continue;
+        };
+        let Ok(attrs_map) = json_opt_attrs(dp) else {
+            out.record_reject(service, ts_ns, decoded_bytes, budget);
+            continue;
+        };
         let cost = 128
             + estimate_map_bytes(&attrs_map)
             + (hist.positive.bucket_counts.len() + hist.negative.bucket_counts.len()) * 8;
@@ -1578,9 +1693,7 @@ fn decode_json_exp_hist_points(
             stream_identity: Arc::clone(stream_identity),
             name: Arc::clone(name),
             unit: Arc::clone(unit),
-            start_time_unix_nano: json_field(dp, "startTimeUnixNano", "start_time_unix_nano")
-                .and_then(json_u64)
-                .unwrap_or(0),
+            start_time_unix_nano: start_ns_opt.unwrap_or(0),
             time_unix_nano: ts_ns,
             attributes: attrs_map.into_iter().collect(),
             data: OtlpMetricData::ExpHistogram {
