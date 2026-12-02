@@ -121,10 +121,36 @@ fn verify_ancestor_dir_fd(fd: &fs::File, path: &Path, euid: u32) -> io::Result<(
 /// Non-mutating descriptor walk verifying `path` and every existing ancestor component with
 /// `O_NOFOLLOW` + trusted ownership/permission checks. Returns `(nearest_existing_ancestor, exists)`
 /// so `config check` applies the exact same ancestor, symlink, and permission checks as runtime (R17#10, R17#42).
+/// On macOS, `/var`, `/tmp`, and `/etc` are immutable root-owned OS symlinks to `/private/...`.
+/// Normalize those three exact prefixes before `openat(O_NOFOLLOW)` directory walks so macOS
+/// temp/system paths work while still rejecting every other symlink component.
+#[cfg(target_os = "macos")]
+fn normalize_macos_os_prefix(path: &Path) -> std::borrow::Cow<'_, Path> {
+    for (alias, target) in [
+        ("/var", "/private/var"),
+        ("/tmp", "/private/tmp"),
+        ("/etc", "/private/etc"),
+    ] {
+        if let Ok(rest) = path.strip_prefix(alias) {
+            let mut out = PathBuf::from(target);
+            out.push(rest);
+            return std::borrow::Cow::Owned(out);
+        }
+    }
+    std::borrow::Cow::Borrowed(path)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn normalize_macos_os_prefix(path: &Path) -> std::borrow::Cow<'_, Path> {
+    std::borrow::Cow::Borrowed(path)
+}
+
 pub fn validate_ancestor_chain_read_only(
     path: &Path,
     require_private_leaf: bool,
 ) -> io::Result<(PathBuf, bool)> {
+    let path = normalize_macos_os_prefix(path);
+    let path = path.as_ref();
     #[cfg(unix)]
     {
         use std::ffi::CString;
@@ -261,6 +287,8 @@ pub fn validate_ancestor_chain_read_only(
 /// non-group/world-writable permissions on the entire ancestor chain (R17#10), and propagates
 /// every ancestor directory sync barrier on creation and retries (R16#11, R16#22, R17#5).
 pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    let path = normalize_macos_os_prefix(path);
+    let path = path.as_ref();
     #[cfg(unix)]
     {
         use std::ffi::CString;
