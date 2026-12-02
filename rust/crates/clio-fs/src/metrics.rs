@@ -198,6 +198,32 @@ fn parse_interval_name(name: &str) -> Option<u64> {
     (stem.len() == 20).then(|| stem.parse().ok()).flatten()
 }
 
+/// Canonicalize `path`, or canonicalize its deepest existing ancestor and
+/// re-append the missing suffix so missing paths stay consistent with existing
+/// ones across symlinked directories (such as macOS `/var` -> `/private/var`).
+fn canonicalize_or_normalize(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut cur = abs.as_path();
+    let mut suffix = Vec::new();
+    while let Some(name) = cur.file_name() {
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        suffix.push(name.to_os_string());
+        if let Ok(mut base) = fs::canonicalize(parent) {
+            for part in suffix.into_iter().rev() {
+                base.push(part);
+            }
+            return base;
+        }
+        cur = parent;
+    }
+    abs
+}
+
 fn list_intervals(dir: &Path) -> Vec<u64> {
     let mut ks: Vec<u64> = fs::read_dir(dir)
         .into_iter()
@@ -280,14 +306,11 @@ pub fn emit_metrics(
     let mut canonical: Vec<String> = inputs
         .iter()
         .map(|p| {
-            // An absolute path even when the input is missing right now, so a
-            // temporarily missing input reports stale intervals rather than a
-            // changed job.
-            fs::canonicalize(p)
-                .or_else(|_| std::path::absolute(p))
-                .unwrap_or_else(|_| p.clone())
-                .to_string_lossy()
-                .into_owned()
+            // An absolute, ancestor-canonicalized path even when the input is
+            // missing right now, so a temporarily missing input (including under
+            // symlinked OS prefixes such as macOS `/var` -> `/private/var`)
+            // reports stale intervals rather than a changed job.
+            canonicalize_or_normalize(p).to_string_lossy().into_owned()
         })
         .collect();
     canonical.sort();
@@ -298,7 +321,7 @@ pub fn emit_metrics(
         ));
     }
     // Metrics live in their own directory, never inside a log stream.
-    let out_abs = fs::canonicalize(out).unwrap_or_else(|_| out.to_path_buf());
+    let out_abs = canonicalize_or_normalize(out);
     for dir in out_abs.ancestors() {
         if dir.join(crate::POLICY_FILE).exists() || dir.join("active.jsonl").exists() {
             return Err(FsError::InvalidJob(format!(
