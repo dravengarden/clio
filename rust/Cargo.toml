@@ -27,7 +27,7 @@ thiserror = "2"
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode"] }
 bytes = "1"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-hmac = "0.12"
+hmac = "0.13"
 http = "1"
 libc = "0.2"
 http-body-util = "0.1"
