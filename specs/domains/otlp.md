@@ -1,0 +1,66 @@
+---
+type: domain
+status: accepted
+description: OTLP HTTP signal ingestion, budgets, and acknowledgment semantics.
+---
+
+# OTLP ingress
+
+### req-c7w4p9: HTTP encodings
+
+Accept POST requests at /v1/logs, /v1/metrics and /v1/traces using
+`application/x-protobuf` (default) or `application/json`, with identity
+or gzip content encoding. Unsupported media or encodings return 415.
+Malformed payloads return 400; valid requests may reject individual
+invalid items while preserving valid siblings.
+
+- Verified-by: `test:rust/crates/clio-server/src/server.rs::otlp_http_ingests_protobuf_json_gzip_and_metrics_are_readable_offline`
+- Verified-by: `test:rust/crates/clio-otlp/src/tests.rs::rejects_malformed_records_but_keeps_siblings`
+
+### req-k9v2m6: Signals
+
+Decode logs into records with resource/scope definitions. Metrics decode
+gauge, sum, explicit and exponential histogram points into local metric
+intervals; unsupported summaries are rejected. Trace spans preserve
+correlation IDs, with retention controlled by trace mode: off, errors_slow,
+summary or full. Off (default) discards by policy; errors_slow keeps
+error/slow spans and roots of qualifying traces within the request.
+Summary storage omits full span detail and full mode retains events and links.
+
+- Verified-by: `test:rust/crates/clio-otlp/src/tests.rs::round_trips_logs_and_metrics_protobuf_preserving_types`
+- Verified-by: `test:rust/crates/clio-otlp/src/tests.rs::json_summary_rejected_and_malformed_datapoints_fail`
+- Verified-by: `test:rust/crates/clio-otlp/src/tests.rs::decodes_traces_json_preserving_events_links_in_full_mode`
+
+### req-2f8h5s: Bounded ingestion
+
+Enforce configured wire body cap (default 4 MiB, validated range 1 KiB to
+64 MiB), including streaming bodies. Gzip expansion is capped at the
+smaller of four times the configured cap and 16 MiB. Decoding has a
+per-request memory budget capped at 16 MiB, item cap of 10,000 and
+nesting limits. Reserve aggregate in-flight memory before collection;
+over-budget bodies/decoded payloads return 413, and a body read timeout
+returns 408. Decode and ingest work runs off the asynchronous runtime.
+
+- Verified-by: `test:rust/crates/clio-otlp/src/tests.rs::bounded_json_rejects_amplification_before_tree_build`
+
+### req-t5b8j3: Retryable overload and pre-commit failure
+
+Return HTTP 503 with OTLP UNAVAILABLE status and Retry-After for retryable
+overload (including unavailable in-flight memory or shutdown) and full
+local storage failure with no accepted updates, or explicitly retryable
+pre-commit storage failure. This is not HTTP 429. Error responses use
+google.rpc.Status in the request encoding where the OTLP handler responds.
+
+### req-7m3q6v: Acknowledge local outcomes
+
+Successful requests return HTTP 200 (empty Protobuf response or JSON
+object). Intentional trace-policy drops are counted separately from
+rejections. Partial success returns HTTP 200 with signal-specific rejected
+counts and error message, including decode and ingest rejections; JSON
+int64 counts are decimal strings. A partial success is not a request to
+retry the batch. If a storage durability failure occurs after an update
+has become visible, the explicit nonretryable storage failure path returns
+500 INTERNAL rather than retryable 503, avoiding replay of committed metric
+deltas. This is not an exactly-once guarantee or per-request fsync guarantee.
+
+- Verified-by: `test:rust/crates/clio-server/src/server.rs::round14_empty_logs_json_string_partial_success_and_decode_drop_stats`
