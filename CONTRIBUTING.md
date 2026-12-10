@@ -3,7 +3,7 @@
 Thanks for considering a contribution. Clio is small on purpose: the bar for
 new mechanisms is high, and a change that makes rare failures lossless at the
 cost of application impact or complexity will be declined (see the design
-principle in [README.md](README.md#design-principle)).
+principle in [README.md](README.md#design-principles)).
 
 ## Before you write code
 
