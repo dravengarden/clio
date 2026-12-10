@@ -8,4 +8,30 @@ operational guidance and historical design records remain in
 [docs/INDEX.md](../docs/INDEX.md).
 
 <!-- vasco:auto-index:start -->
+
+## specs/architecture
+
+- [System architecture](architecture/system.md) — Clio collector, local stores, and independent diagnostics.
+
+## specs/decisions
+
+- [ADR 0001: Plain-file storage](decisions/adr-0001-plain-file-storage.md) — Choose file-granularity consistency and independent reads over transactional storage.
+- [ADR 0002: Native OTLP integration](decisions/adr-0002-otlp-native-integration.md) — Replace proprietary client SDKs with official OpenTelemetry integrations.
+- [ADR 0003 — Truthful ingest acknowledgments](decisions/adr-0003-ingest-acknowledgments.md) — Record synchronous stream append and delta-metric retry decisions.
+- [ADR 0004 — Conservative offline coverage](decisions/adr-0004-offline-coverage.md) — Record retained-suffix consistency and trace coverage semantics.
+
+## specs/domains
+
+- [Configuration and integration](domains/configuration.md) — Describe strict TOML defaults, preflight and standard OpenTelemetry integration.
+- [Distribution and release contracts](domains/distribution.md) — Specify release artifact inventory, native executable hygiene and publishing gates.
+- [Metric intervals and aggregation](domains/metrics.md) — Distinguish recomputable log metrics from collector delta ingestion and offline aggregation.
+- [OTLP ingress](domains/otlp.md) — OTLP HTTP signal ingestion, budgets, and acknowledgment semantics.
+- [Query and ordinary aggregation](domains/query.md) — Diagnostic selection, retained ordering, coverage and ordinary aggregation.
+- [Records and values](domains/records.md) — OpenTelemetry record representation and legacy query projection.
+- [Remote sink delivery](domains/remote-sinks.md) — Define bounded asynchronous delivery, filtering, accounting and retry behavior.
+- [Query sources](domains/sources.md) — Read-only source configuration, fallback and fan-out evidence semantics.
+- [Log and span file storage](domains/storage.md) — Single-owner segmented file storage, recovery, indexing and retention.
+- [Trace retention and correlation](domains/traces.md) — Define collector span selection and offline trace timeline coverage.
+- [Signed webhooks and evidence references](domains/webhooks.md) — Specify live OpenAPI webhook envelopes, signing and offline evidence selectors.
+
 <!-- vasco:auto-index:end -->

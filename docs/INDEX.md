@@ -37,9 +37,9 @@ operations, and design records.
 
 ### Contract and reference
 
-- [Living Specs](../specs/README.md) — Durable contracts and architecture decisions (progressive migration)
+- [Living Specs](../specs/README.md) — Canonical normative contracts, architecture invariants, and ADRs managed with Vasco (authoritative where historical docs below differ)
 
-- [`product-contract.md`](product-contract.md) — What writing, reading, metrics, and ingest guarantee, and what they deliberately do not
+- [`product-contract.md`](product-contract.md) — Historical 0.2/0.3 product contract reference (superseded by [Living Specs](../specs/README.md) where they differ)
 - [`architecture.md`](architecture.md) — Crates and SDKs, data flow, fallback and fan-out, L0–L3 event tiers, failure table
 - [`storage.md`](storage.md) — Stream layout, `policy.json`, index and retention files, write lifecycle, recovery, metrics directories, legacy (0.1) compatibility
 - [`otel-mapping.md`](otel-mapping.md) — `record` versus OTel `LogRecord`, definitions, values, severity, OTLP import, query projection, legacy rows, metric data points
