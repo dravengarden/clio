@@ -1,3 +1,7 @@
+---
+description: Provides operational procedures for streams, retention, metric intervals, and diagnostic failures.
+---
+
 # Runbook
 
 Operating procedures for Clio streams, metric intervals, and queries. Paths

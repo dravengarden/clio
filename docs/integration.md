@@ -1,3 +1,7 @@
+---
+description: Shows how to integrate applications using official OpenTelemetry SDKs and receive signed webhooks.
+---
+
 # Integrating with Clio
 
 Clio ships **no proprietary client SDKs**. Applications instrument with

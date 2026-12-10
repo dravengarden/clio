@@ -1,3 +1,7 @@
+---
+description: Summarizes the historical 0.2 architecture and design goals.
+---
+
 # Clio design overview
 
 Status: **Draft** (simplified). Implemented in 0.2.0 except where docs/ROADMAP.md lists items as planned or deferred.

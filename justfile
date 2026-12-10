@@ -10,6 +10,7 @@ check-rust:
 
 check-spec:
     python3 scripts/check-openapi-contract.py
+    vasco check --strict --require-specs --allow-warning=STALE_CHANGE
 
 cli-path:
     @echo "$(cd rust && cargo metadata --format-version 1 --no-deps | jq -r .target_directory)/debug/clio"

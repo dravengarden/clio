@@ -1,3 +1,7 @@
+---
+description: Describes the release workflow, artifact matrix, and verification procedure.
+---
+
 # Releasing Clio
 
 Clio releases follow one rule: **local build and verification are

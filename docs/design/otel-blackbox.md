@@ -1,3 +1,7 @@
+---
+description: Explains the redesign around standard OTLP ingress, offline diagnosis, and optional remote sinks.
+---
+
 # Clio Redesign: Local OTel Blackbox & Zero-SPOF Diagnostic CLI
 
 Status: **Accepted** (Phase 1 in progress)

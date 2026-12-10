@@ -1,3 +1,7 @@
+---
+description: Describes the mapping between OpenTelemetry fields and Clio records, metric points, and legacy rows.
+---
+
 # OpenTelemetry mapping
 
 Clio stores logs in the OpenTelemetry (OTel) logs data model and computes

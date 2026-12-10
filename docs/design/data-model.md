@@ -1,3 +1,7 @@
+---
+description: Records the historical 0.2 design for telemetry records, metrics, and legacy row mapping.
+---
+
 # Clio data model
 
 Status: **Draft, revision 7** (aligned with the file-based storage,

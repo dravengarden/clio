@@ -1,3 +1,7 @@
+---
+description: Explains query inputs, filters, source selection, coverage, and diagnostic command output.
+---
+
 # Query language and query contract
 
 This document specifies how `clio query`, `clio agg`, `clio tail`, and
@@ -199,7 +203,7 @@ source must print legacy rows (`ts_ms`, `level`, `service`, `msg`, ...;
 `contracts/legacy-row.json`).
 
 `--mode fallback` (default) and `--mode fanout` are described in
-[architecture.md](architecture.md#source-chain). Fan-out does not
+[architecture.md](architecture.md#read-path-zero-spof). Fan-out does not
 deduplicate rows returned by more than one source.
 
 ## Result document

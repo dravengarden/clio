@@ -1,3 +1,7 @@
+---
+description: Records the historical distribution, packaging, and release design.
+---
+
 # Clio SDKs, packaging, repository standard, and release
 
 Status: **Draft, revision 10** (simplified: the heimdall release scheme plus

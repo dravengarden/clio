@@ -1,3 +1,7 @@
+---
+description: Explains the plain-file storage design, single-owner lifecycle, and legacy compatibility.
+---
+
 # Clio storage
 
 Status: **Draft, revision 11** (plain files, modelled on journald and

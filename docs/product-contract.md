@@ -1,3 +1,7 @@
+---
+description: Summarizes the foundational 0.2 storage and diagnostic guarantees and their limits.
+---
+
 # Product contract
 
 This is the single normative summary of what Clio 0.2.0 guarantees and what

@@ -28,6 +28,16 @@ Operating rules for coding agents and humans working in this repository.
   | `examples/` | Reference `clio.toml` and 20-line official OTel SDK recipes |
   | `skills/clio/` | Agent skill for integrating with Clio and diagnosing production systems |
 
+## Living specifications
+
+- Use [specs/README.md](specs/README.md) for durable architecture, domain
+  contracts, and ADRs. Migrate progressively from verified source and tests;
+  distinguish documentation drift, intentional trade-offs, and suspected bugs
+  rather than turning accidental behavior into a requirement.
+- Keep operational guidance in [docs/INDEX.md](docs/INDEX.md) and the HTTP
+  contract and vectors in `spec/`. Run `just check-spec` for both the OpenAPI
+  contract check and the strict Vasco documentation/specification gate.
+
 ## Invariants
 
 - **100% OTLP/HTTP compatibility:** Never add proprietary client logging SDKs

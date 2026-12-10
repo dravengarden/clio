@@ -1,3 +1,7 @@
+---
+description: Describes the Clio collector, local storage, remote delivery, and offline read paths.
+---
+
 # Clio Architecture
 
 Clio is a single Rust binary combining a local OTLP/HTTP telemetry blackbox

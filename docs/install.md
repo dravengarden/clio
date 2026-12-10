@@ -1,3 +1,7 @@
+---
+description: Explains how to install and upgrade the Clio CLI through supported distribution channels.
+---
+
 # Install
 
 Clio ships one static command-line executable (`clio`), which runs both the

@@ -7,11 +7,17 @@
     inputs.nixpkgs.follows = "nixpkgs";
   };
 
+  inputs.vasco = {
+    url = "github:dravengarden/vasco/4ca51a5a41519b153caed73236c70642539f5cd3";
+    inputs.nixpkgs.follows = "nixpkgs";
+  };
+
   outputs =
     {
       self,
       nixpkgs,
       rust-overlay,
+      vasco,
     }:
     let
       system = "x86_64-linux";
@@ -150,6 +156,7 @@
           pkgs.go
           pkgs.nodejs_22
           pkgs.typescript
+          vasco.packages.${system}.default
           pkgs.just
           pkgs.jq
           pkgs.nixfmt

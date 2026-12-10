@@ -37,6 +37,8 @@ operations, and design records.
 
 ### Contract and reference
 
+- [Living Specs](../specs/README.md) — Durable contracts and architecture decisions (progressive migration)
+
 - [`product-contract.md`](product-contract.md) — What writing, reading, metrics, and ingest guarantee, and what they deliberately do not
 - [`architecture.md`](architecture.md) — Crates and SDKs, data flow, fallback and fan-out, L0–L3 event tiers, failure table
 - [`storage.md`](storage.md) — Stream layout, `policy.json`, index and retention files, write lifecycle, recovery, metrics directories, legacy (0.1) compatibility

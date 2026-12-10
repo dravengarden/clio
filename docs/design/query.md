@@ -1,3 +1,7 @@
+---
+description: Records the historical query, aggregation, ingest, and performance design.
+---
+
 # Clio query, aggregation, and ingest
 
 Status: **Draft, revision 7** (aligned with the file-based storage,

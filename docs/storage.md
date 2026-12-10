@@ -1,3 +1,7 @@
+---
+description: Describes the stream and metric directory formats, recovery, and read-only legacy layout.
+---
+
 # Storage format
 
 This document describes the on-disk layout of a Clio stream directory as
