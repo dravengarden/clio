@@ -68,6 +68,16 @@ post-publish smoke tests install exact released versions. See the
 [workflow contract](../../tests/release/workflows.sh) and
 [smoke test](../../tests/smoke/post-publish.sh).
 
+### req-5k8v3n: Dependency release gates
+
+The release tooling gate checks dependency advisories, licenses, source
+registries and forbids duplicate crate versions. Do not waive known
+security advisories; update affected lockfile dependencies and verify the
+core crate still builds for wasm32-unknown-unknown.
+
+- Verified-by: `check:release-tooling-check`
+- Verified-by: `check:check-rust`
+
 ## Non-normative notes
 
 The top-level README describes one static CLI binary across Linux and macOS.

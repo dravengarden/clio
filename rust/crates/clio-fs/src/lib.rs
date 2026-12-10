@@ -51,6 +51,7 @@ use thiserror::Error;
 
 pub const POLICY_FILE: &str = "policy.json";
 const MAX_SAMPLES_PER_GROUP: usize = 4096;
+const MAX_AGGREGATE_GROUPS: usize = 1024;
 
 #[derive(Debug, Error)]
 pub enum FsError {
@@ -165,7 +166,7 @@ pub struct SegmentMeta {
         skip_serializing_if = "Option::is_none"
     )]
     pub code_bloom: Option<BloomIndex>,
-    /// 128-bit digest binding this index to its `.jsonl.zst` payload's length and head/tail bytes (R14#10).
+    /// 128-bit digest binding this index to its `.jsonl.zst` payload's length and full contents (R14#10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload_tag: Option<String>,
     /// 64-bit integrity checksum over the entire `SegmentMeta` (version, generation filename,
@@ -539,6 +540,11 @@ pub struct AggregateGroup {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AggregateResult {
+    pub coverage: clio_core::Coverage,
+    pub reasons: Vec<String>,
+    pub truncated: bool,
+    /// Matching rows omitted because their group could not be admitted.
+    pub dropped_group_records: u64,
     pub scanned_records: u64,
     pub matched_records: u64,
     pub segments_scanned: usize,
@@ -1459,6 +1465,7 @@ pub fn aggregate_dir(
     let mut groups: BTreeMap<(Option<u64>, BTreeMap<String, String>), GroupAcc> = BTreeMap::new();
     let mut scanned_records = 0_u64;
     let mut matched_records = 0_u64;
+    let mut dropped_group_records = 0_u64;
     let prefilter = LinePrefilter::from_query(&spec.filter);
     let counts = scan_lines_with_prefilter(
         dir.as_ref(),
@@ -1475,10 +1482,20 @@ pub fn aggregate_dir(
                 .filter(|&b| b > 0)
                 .map(|b| (rec.ts_ms / b) * b);
             let key = group_key(rec, &spec.group_by);
-            groups
-                .entry((bucket, key))
-                .or_default()
-                .observe(rec, spec.metric_field.as_deref());
+            let at_capacity = groups.len() >= MAX_AGGREGATE_GROUPS;
+            match groups.entry((bucket, key)) {
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    entry.get_mut().observe(rec, spec.metric_field.as_deref());
+                }
+                std::collections::btree_map::Entry::Vacant(entry) if !at_capacity => {
+                    entry
+                        .insert(GroupAcc::default())
+                        .observe(rec, spec.metric_field.as_deref());
+                }
+                std::collections::btree_map::Entry::Vacant(_) => {
+                    dropped_group_records += 1;
+                }
+            }
             ControlFlow::Continue(())
         },
     )?;
@@ -1490,11 +1507,35 @@ pub fn aggregate_dir(
         b.count
             .cmp(&a.count)
             .then_with(|| a.bucket_ms.cmp(&b.bucket_ms))
+            .then_with(|| a.key.cmp(&b.key))
     });
-    if spec.top > 0 && out.len() > spec.top {
+    let top_truncated = spec.top > 0 && out.len() > spec.top;
+    if top_truncated {
         out.truncate(spec.top);
     }
+    let mut reasons = Vec::new();
+    if dropped_group_records > 0 {
+        reasons.push(format!("aggregation group limit ({MAX_AGGREGATE_GROUPS}) reached; {dropped_group_records} matching records omitted"));
+    }
+    if counts.unreadable > 0 {
+        reasons.push(format!("{} unreadable files", counts.unreadable));
+    }
+    match pruned_watermark_checked(dir.as_ref()) {
+        Ok(Some(pruned)) if spec.filter.from_ms.is_none_or(|from| from <= pruned) => {
+            reasons.push("requested range overlaps pruned data".into());
+        }
+        Err(_) => reasons.push("unreadable retention watermark".into()),
+        _ => {}
+    }
     Ok(AggregateResult {
+        coverage: if reasons.is_empty() {
+            clio_core::Coverage::Complete
+        } else {
+            clio_core::Coverage::Partial
+        },
+        reasons,
+        truncated: top_truncated || dropped_group_records > 0,
+        dropped_group_records,
         scanned_records,
         matched_records,
         segments_scanned: counts.scanned,

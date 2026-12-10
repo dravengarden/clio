@@ -118,8 +118,9 @@ These are deliberate. Do not build on them.
 - **Late records.** Metric emission recomputes recent intervals (two times a
   two-minute lateness allowance plus one interval) and any incomplete stored
   interval; records arriving later than that are not reflected.
-- **`clio agg` output carries no coverage value.** It reports scan counters
-  such as `segments_unreadable` and always exits `0` on success.
+- **`clio agg` reports partial coverage** (exit 3) for unreadable files,
+  retention gaps or matching records omitted by the 1,024-group accumulation
+  cap. A top-only output limit does not degrade coverage.
 
 ## Platforms
 

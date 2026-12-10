@@ -77,9 +77,16 @@ positive top limit to final groups (default 50; zero means no top limit).
 
 - Verified-by: `test:rust/crates/clio-fs/src/tests.rs::rotates_compresses_prunes_and_aggregates_with_segment_skipping`
 
-## Known Implementation Deviations
+### req-7n4k2v: Bounded ordinary group admission
 
-- F22: Ordinary aggregation creates a map of all groups before applying
-  the output top limit. Although each group has a sample reservoir capped
-  at 4096, there is no hard cap on the group count or total accumulator memory. The output limit is not a memory
-  bound; this is a known gap, not an invariant to preserve.
+Admit at most 1,024 distinct bucket/key groups in scan order; keep counting
+admitted groups and scanning matching rows even after the cap is reached.
+Each group retains at most 4,096 numeric samples. Scan ties use file path
+order; output ties use bucket then group key order. Report omitted matching
+records, truncation, partial coverage and a reason when admission fails,
+independent of the final top limit. Top-only truncation is not partial
+coverage. Unreadable input and retention gaps also report partial coverage;
+the CLI exits 3 for partial aggregates.
+
+- Verified-by: `test:rust/crates/clio-fs/src/tests.rs::ordinary_aggregation_bounds_groups_and_reports_omitted_records`
+- Verified-by: `test:rust/crates/clio-cli/tests/validation.rs::aggregate_group_limit_exits_partial`

@@ -4,33 +4,70 @@
   "title": "Clio Evidence Reference",
   "description": "Backend-neutral pointer to full on-machine diagnostic evidence with multi-source fallback hints.",
   "type": "object",
-  "required": ["machine", "window_ms"],
+  "additionalProperties": false,
+  "required": [
+    "machine",
+    "service",
+    "from",
+    "to",
+    "hints"
+  ],
   "properties": {
-    "machine": { "type": "string", "minLength": 1, "maxLength": 128 },
-    "service": { "type": ["string", "null"], "maxLength": 128 },
-    "unit": { "type": ["string", "null"], "maxLength": 160 },
-    "evidence_id": { "type": ["string", "null"], "maxLength": 128 },
-    "scope": { "type": ["string", "null"], "maxLength": 256 },
-    "window_ms": {
-      "type": "array",
-      "minItems": 2,
-      "maxItems": 2,
-      "items": { "type": "integer", "minimum": 0 }
+    "machine": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "service": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "service_redacted": {
+      "type": "boolean",
+      "description": "True when `service` is an opaque redacted selector (`redacted-<hex>`) rather than a literal service name."
+    },
+    "from": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "to": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "trace_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$"
     },
     "hints": {
       "type": "array",
-      "maxItems": 16,
+      "minItems": 1,
+      "maxItems": 8,
       "items": {
         "type": "object",
-        "required": ["kind"],
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "locator"
+        ],
         "properties": {
-          "kind": { "type": "string", "minLength": 1, "maxLength": 64 },
-          "locator": { "type": ["string", "null"], "maxLength": 512 },
-          "query": { "type": ["string", "null"], "maxLength": 512 }
-        },
-        "additionalProperties": false
+          "kind": {
+            "type": "string",
+            "enum": [
+              "log_fs",
+              "journald",
+              "victoria_logs",
+              "trace"
+            ]
+          },
+          "locator": {
+            "type": "string",
+            "description": "Stream path, systemd unit, or source name for on-demand `clio query` / `clio trace`.",
+            "minLength": 1,
+            "maxLength": 512
+          }
+        }
       }
     }
-  },
-  "additionalProperties": false
+  }
 }

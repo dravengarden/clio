@@ -888,6 +888,20 @@ def validate_spec_contract(spec: str, vec_bytes: bytes) -> None:
     validate_value(schemas, stats_schema, stats_fixture, "paths./stats.200")
 
 
+def check_evidence_ref_contract(root: pathlib.Path, spec: str, vec_bytes: bytes) -> None:
+    schemas = parse_openapi_schemas(spec)
+    expected = json.loads(json.dumps(schemas["EvidenceRef"]))
+    expected["properties"]["hints"]["items"] = schemas["EvidenceHint"]
+    standalone = json.loads((root / "contracts/evidence-ref.json").read_text(encoding="utf-8"))
+    validation = {k: v for k, v in standalone.items() if k not in {
+        "$schema", "$id", "title", "description"
+    }}
+    assert validation == expected, "standalone EvidenceRef contract drifted from OpenAPI"
+    value = json.loads(vec_bytes)["event"]["evidence_ref"]
+    validate_value(schemas, standalone, value, "evidence_ref")
+
+
+
 def main() -> int:
     root = pathlib.Path(__file__).resolve().parent.parent
     spec = (root / "spec/openapi.yaml").read_text(encoding="utf-8")
@@ -901,6 +915,7 @@ def main() -> int:
         )
 
     validate_spec_contract(spec, vec_bytes)
+    check_evidence_ref_contract(root, spec, vec_bytes)
     return 0
 
 

@@ -33,7 +33,21 @@
             "additionalProperties": false
           }
         },
-        "additionalProperties": false
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": { "properties": { "kind": { "enum": ["log_fs", "ndjson_file"] } } },
+            "then": { "required": ["path"], "properties": { "path": { "type": "string" } } }
+          },
+          {
+            "if": { "properties": { "kind": { "const": "victoria_logs" } } },
+            "then": { "required": ["endpoint"], "properties": { "endpoint": { "type": "string" } } }
+          },
+          {
+            "if": { "properties": { "kind": { "const": "command" } } },
+            "then": { "required": ["command"], "properties": { "command": { "minItems": 1 } } }
+          }
+        ]
       }
     }
   },

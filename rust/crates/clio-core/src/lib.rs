@@ -136,7 +136,19 @@ pub(crate) fn check_non_empty(
 
 impl Row {
     pub fn validate(&self) -> Result<(), ValidationError> {
-        check_non_empty("service", &self.service, 128)?;
+        if self.service.trim().is_empty() {
+            return Err(ValidationError::EmptyField("service"));
+        }
+        for (name, value) in [
+            ("service", Some(self.service.as_str())),
+            ("id", self.id.as_deref()),
+            ("code", self.code.as_deref()),
+            ("trace_id", self.trace_id.as_deref()),
+        ] {
+            if value.is_some_and(|v| v.chars().count() > 128) {
+                return Err(ValidationError::FieldTooLong(name, 128));
+            }
+        }
         Ok(())
     }
 }
@@ -1142,6 +1154,41 @@ pub fn parse_rfc3339_ms(raw: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_row_length_bounds_match_schema() {
+        let schema: Value =
+            serde_json::from_str(include_str!("../../../../contracts/legacy-row.json")).unwrap();
+        let base = serde_json::json!({"ts_ms": 0, "level": "info", "service": "api", "msg": ""});
+        let validate = |value: Value| serde_json::from_value::<Row>(value).unwrap().validate();
+        for field in ["service", "id", "code", "trace_id"] {
+            let max = schema["properties"][field]["maxLength"].as_u64().unwrap() as usize;
+            assert_eq!(max, 128);
+            for character in ["a", "é"] {
+                let mut value = base.clone();
+                value[field] = Value::String(character.repeat(max));
+                assert_eq!(validate(value.clone()), Ok(()));
+                value[field] = Value::String(character.repeat(max + 1));
+                assert_eq!(
+                    validate(value),
+                    Err(ValidationError::FieldTooLong(field, max))
+                );
+            }
+            let mut value = base.clone();
+            value[field] = Value::String(String::new());
+            if field == "service" {
+                assert_eq!(schema["properties"][field]["minLength"], 1);
+                assert_eq!(validate(value), Err(ValidationError::EmptyField(field)));
+            } else {
+                assert_eq!(validate(value.clone()), Ok(()));
+                value[field] = Value::Null;
+                assert_eq!(validate(value), Ok(()));
+            }
+        }
+        let mut blank = base;
+        blank["service"] = Value::String("  ".into());
+        assert_eq!(validate(blank), Err(ValidationError::EmptyField("service")));
+    }
 
     #[test]
     fn redacts_secrets_and_url_userinfo() {

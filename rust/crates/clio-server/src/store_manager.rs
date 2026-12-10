@@ -2188,7 +2188,7 @@ impl StreamManager {
                 } => *temporality == AggregationTemporality::Delta && histogram.is_valid(),
             };
             if !supported {
-                let reason = "only gauge and delta-temporality sum/exponential-histogram data points are supported";
+                let reason = "only gauge and delta-temporality sum/explicit-bucket histogram/exponential-histogram data points are supported";
                 self.metrics_dropped.fetch_add(1, Ordering::Relaxed);
                 outcome.rejected += 1;
                 outcome.set_error(reason);
@@ -6360,6 +6360,51 @@ mod tests {
         assert!(!slug.contains("eyJsecretToken123456"), "slug={slug}");
         assert!(!slug.contains("Bearer"), "slug={slug}");
         assert!(!slug.contains("payments"), "slug={slug}");
+    }
+
+    #[test]
+    fn unsupported_metric_diagnostic_lists_supported_histograms() {
+        let dir =
+            std::env::temp_dir().join(format!("clio-sm-metric-diagnostic-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cfg = test_cfg(&dir);
+        let mgr = StreamManager::open(&cfg, None).unwrap();
+        let ts_ns = now_epoch_ms() * 1_000_000;
+        let out = mgr.ingest_metrics(vec![OtlpMetricPoint {
+            service: Arc::from("svc"),
+            stream_fingerprint: Arc::from(""),
+            stream_identity: Arc::default(),
+            name: Arc::from("metric"),
+            unit: Arc::from("1"),
+            attributes: BTreeMap::new(),
+            start_time_unix_nano: ts_ns - 1_000_000,
+            has_explicit_time: true,
+            time_unix_nano: ts_ns,
+            data: OtlpMetricData::Histogram {
+                histogram: clio_core::ExplicitHistogram {
+                    bounds: vec![10.0],
+                    bucket_counts: vec![1, 0],
+                    count: 1,
+                    sum: Some(5.0),
+                    min: Some(5.0),
+                    max: Some(5.0),
+                },
+                temporality: AggregationTemporality::Cumulative,
+            },
+        }]);
+        assert_eq!(out.rejected, 1);
+        assert_eq!(out.accepted, 0);
+        let message = out.error_message.unwrap();
+        for supported in [
+            "gauge",
+            "delta-temporality sum",
+            "explicit-bucket histogram",
+            "exponential-histogram",
+        ] {
+            assert!(message.contains(supported), "{message}");
+        }
+        drop(mgr);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

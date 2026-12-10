@@ -65,8 +65,12 @@ hint, use trace ID if present, otherwise service query.
 - Verified-by: `test:rust/crates/clio-core/src/webhook.rs::round8_evidence_ref_exact_other_filter_and_legacy_redacted_service_id`
 - Verified-by: `test:rust/crates/clio-core/src/webhook.rs::literal_redacted_service_in_other_uses_service_flag_and_isolates_writer_selector`
 
-## Non-normative notes
+### req-4v7k8p: Standalone evidence reference contract
 
-The older [evidence-ref schema](../../contracts/evidence-ref.json) uses window_ms,
-optional service and different hint fields and limits. It is out of sync with the live
-Rust EvidenceRef and OpenAPI contract; do not treat it as the current wire model.
+The [standalone schema](../../contracts/evidence-ref.json) mirrors the OpenAPI
+EvidenceRef and inlines its EvidenceHint schema. The OpenAPI contract gate
+checks equality, and Rust serialization checks required and optional fields
+and every hint kind against the standalone schema.
+
+- Verified-by: `test:rust/crates/clio-core/src/webhook.rs::evidence_ref_serialization_matches_standalone_contract`
+- Verified-by: `check:check-spec`

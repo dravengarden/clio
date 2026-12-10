@@ -282,9 +282,12 @@ clio agg --dir DIR [--group-by service,level] [--bucket 5m] [--metric-field F]
   `p99` of a numeric field.
 - `--top` keeps the largest groups by count.
 - Output reports `scanned_records`, `matched_records`, `segments_scanned`,
-  `segments_pruned`, and `segments_unreadable`. `clio agg` does not report a
-  coverage value; check `segments_unreadable` and the retention window
-  yourself.
+  `segments_pruned`, `segments_unreadable`, `coverage`, `reasons`,
+  `truncated`, and `dropped_group_records`. At most 1,024 distinct groups
+  are admitted in scan order; existing groups continue accumulating.
+  Groups omitted by this cap, unreadable files, and retention gaps
+  produce partial coverage (exit 3). A top-only limit truncates output
+  without degrading coverage.
 
 With `--emit-metrics --out DIR --emitter ID`, `agg` writes metric interval
 files instead of printing groups; see

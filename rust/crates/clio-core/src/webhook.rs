@@ -446,6 +446,65 @@ mod tests {
     }
 
     #[test]
+    fn evidence_ref_serialization_matches_standalone_contract() {
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../contracts/evidence-ref.json")).unwrap();
+        let vector: VectorFile = serde_json::from_str(include_str!("webhook_vector.json")).unwrap();
+        let mut evidence = vector.event.evidence_ref;
+        evidence.service_redacted = true;
+        evidence.hints = [
+            EvidenceHintKind::LogFs,
+            EvidenceHintKind::Journald,
+            EvidenceHintKind::VictoriaLogs,
+            EvidenceHintKind::Trace,
+        ]
+        .into_iter()
+        .map(|kind| EvidenceHint {
+            kind,
+            locator: "example".into(),
+        })
+        .collect();
+        evidence.validate().unwrap();
+        let value = serde_json::to_value(&evidence).unwrap();
+        assert_eq!(
+            value.as_object().unwrap().keys().collect::<Vec<_>>(),
+            schema["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>()
+        );
+        let hint_schema = &schema["properties"]["hints"]["items"];
+        for (hint, kind) in value["hints"].as_array().unwrap().iter().zip(
+            hint_schema["properties"]["kind"]["enum"]
+                .as_array()
+                .unwrap(),
+        ) {
+            assert_eq!(&hint["kind"], kind);
+            assert_eq!(
+                hint.as_object().unwrap().keys().collect::<Vec<_>>(),
+                hint_schema["properties"]
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .collect::<Vec<_>>()
+            );
+        }
+        assert_eq!(
+            serde_json::from_value::<EvidenceRef>(value).unwrap(),
+            evidence
+        );
+        evidence.service_redacted = false;
+        evidence.trace_id = None;
+        let value = serde_json::to_value(&evidence).unwrap();
+        let required = schema["required"].as_array().unwrap();
+        assert_eq!(value.as_object().unwrap().len(), required.len());
+        for field in required {
+            assert!(value.get(field.as_str().unwrap()).is_some());
+        }
+    }
+
+    #[test]
     fn validates_openapi_webhook_vector() {
         let vec: VectorFile =
             serde_json::from_str(include_str!("webhook_vector.json")).expect("parse vector");

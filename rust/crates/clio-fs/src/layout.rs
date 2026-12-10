@@ -257,9 +257,9 @@ pub fn list(dir: &Path) -> Result<Listing, FsError> {
             listing.unreadable += 1;
         }
     }
-    listing
-        .segments
-        .sort_by_key(|(_, m)| (m.min_ts_ms, m.max_ts_ms));
+    listing.segments.sort_by(|(a, m), (b, n)| {
+        (m.min_ts_ms, m.max_ts_ms, a).cmp(&(n.min_ts_ms, n.max_ts_ms, b))
+    });
     if let Some(p) = legacy_active {
         listing.actives.push(p);
     }

@@ -549,10 +549,9 @@ fn main() -> Result<()> {
                     );
                 }
             }
-            // Some input could not be read: the totals are partial.
-            if res.segments_unreadable > 0 {
-                eprintln!("# partial: {} unreadable files", res.segments_unreadable);
-                std::process::exit(3);
+            if res.coverage != clio_core::Coverage::Complete {
+                eprintln!("# partial: {}", res.reasons.join("; "));
+                std::process::exit(res.coverage.exit_code());
             }
         }
         Commands::Stats { dir, json } => {
@@ -920,7 +919,7 @@ fn main() -> Result<()> {
                 }
                 ValidateKind::LegacyRow => serde_json::from_str::<Row>(&raw)?.validate()?,
                 ValidateKind::Sources => {
-                    let _ = serde_json::from_str::<SourcesConfig>(&raw)?.build_chain()?;
+                    SourcesConfig::parse(raw.as_bytes())?;
                 }
             }
             println!("valid");

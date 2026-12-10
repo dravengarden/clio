@@ -71,13 +71,13 @@ to the merged suffix and report truncation.
 
 - Verified-by: `test:rust/crates/clio-sources/src/lib.rs::fallback_preserves_primary_scan_cap_even_when_fallback_hits_limit`
 
-## Known Implementation Deviations
+### req-4k7v2p: Shared source validation
 
-- F45: The schema bounds source name length to 1–128 characters and
-  priority to 0–1000. Rust deserialization/chain construction does not
-  enforce the name bounds or the priority upper bound (priority is u32).
-  This is schema/runtime drift, not a broader configuration contract.
-- F46: `SourcesConfig::load` checks version 1 and query uses that path.
-  The CLI `validate sources` command instead deserializes and calls
-  `build_chain` directly, which does not validate version. Unsupported
-  versions can therefore pass checking and fail at query time.
+Require version 1, names of 1–128 Unicode characters and integer priorities
+of 0–1000. File sources require a non-null path, VictoriaLogs requires a
+non-null endpoint, and command sources require nonempty argv. Runtime
+loading and CLI validation use the same validated parser; constructing a
+chain directly also validates the configuration before creating adapters.
+
+- Verified-by: `test:rust/crates/clio-sources/src/lib.rs::source_config_schema_bounds_and_required_fields`
+- Verified-by: `test:rust/crates/clio-cli/tests/validation.rs::source_validation_matches_runtime_and_cli`

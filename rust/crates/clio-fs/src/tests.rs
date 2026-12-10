@@ -2242,3 +2242,69 @@ fn round17_recovery_preserves_conflicts_indexless_and_enforces_line_limit() {
     );
     assert!(list_dir(d2).expect("list").unreadable > 0);
 }
+
+#[test]
+fn ordinary_aggregation_bounds_groups_and_reports_omitted_records() {
+    let tmp = TempDir::new("agg-cap");
+    fs::create_dir_all(&tmp.0).unwrap();
+    let mut file = File::create(tmp.0.join("active.jsonl")).unwrap();
+    for i in 0..MAX_AGGREGATE_GROUPS + 3 {
+        let mut row = rec(i as u64, T0);
+        row.service = format!("group-{i:04}");
+        writeln!(file, "{}", serde_json::to_string(&row).unwrap()).unwrap();
+    }
+    // Continue counting admitted groups even when new groups are rejected.
+    let mut row = rec(0, T0);
+    row.service = "group-0000".into();
+    for _ in 0..=MAX_SAMPLES_PER_GROUP {
+        writeln!(file, "{}", serde_json::to_string(&row).unwrap()).unwrap();
+    }
+    drop(file);
+    let spec = AggregateSpec {
+        group_by: vec!["service".into()],
+        metric_field: Some("latency_ms".into()),
+        top: 0,
+        ..Default::default()
+    };
+    let result = aggregate_dir(&tmp.0, &spec).unwrap();
+    assert_eq!(result.groups.len(), MAX_AGGREGATE_GROUPS);
+    assert_eq!(result.dropped_group_records, 3);
+    assert_eq!(
+        result.matched_records,
+        (MAX_AGGREGATE_GROUPS + MAX_SAMPLES_PER_GROUP + 4) as u64
+    );
+    assert_eq!(result.groups[0].count, (MAX_SAMPLES_PER_GROUP + 2) as u64);
+    assert_eq!(
+        result.groups[0].metric.as_ref().unwrap().samples,
+        result.groups[0].count
+    );
+    assert_eq!(result.groups[1].key["service"], "group-0001");
+    assert_eq!(result.coverage, clio_core::Coverage::Partial);
+    assert!(result.truncated);
+    assert!(result.reasons[0].contains("aggregation group limit"));
+    let mut accumulator = GroupAcc::default();
+    for _ in 0..=MAX_SAMPLES_PER_GROUP {
+        accumulator.observe(&row, Some("latency_ms"));
+    }
+    assert_eq!(accumulator.reservoir.len(), MAX_SAMPLES_PER_GROUP);
+    let top = aggregate_dir(&tmp.0, &AggregateSpec { top: 1, ..spec }).unwrap();
+    assert_eq!(top.groups.len(), 1);
+    assert_eq!(top.dropped_group_records, 3);
+    assert_eq!(top.coverage, clio_core::Coverage::Partial);
+    let complete = aggregate_dir(
+        &tmp.0,
+        &AggregateSpec {
+            filter: QuerySpec {
+                to_ms: Some(T0 + (MAX_AGGREGATE_GROUPS as u64 - 1) * 1000),
+                ..Default::default()
+            },
+            group_by: vec!["service".into()],
+            top: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(complete.coverage, clio_core::Coverage::Complete);
+    assert!(complete.truncated);
+    assert_eq!(complete.dropped_group_records, 0);
+}

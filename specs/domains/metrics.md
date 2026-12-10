@@ -46,13 +46,15 @@ The collector stores OTLP gauges and delta sums, explicit histograms and exponen
 histograms in 60-second interval files under `metrics/otlp-<service-slug>/` (or the
 bounded `otlp-_other` overflow emitter). It merges received points into existing
 intervals; it does not recompute them from logs. Cumulative sums and histograms are
-rejected. Expired points are rejected without creating emitter directories; future
+rejected; the unsupported-semantics diagnostic lists all four supported
+point kinds, including explicit-bucket delta histograms. Expired points are rejected without creating emitter directories; future
 interval-end skew is bounded to five minutes and request bucket fan-out to 128 distinct
 emitter/interval buckets.
 
 - Verified-by: `test:rust/crates/clio-server/src/store_manager.rs::expired_metric_points_are_rejected_without_creating_emitter_dir`
 - Verified-by: `test:rust/crates/clio-server/src/store_manager.rs::metric_future_skew_and_bucket_fanout_are_bounded`
 - Verified-by: `test:rust/crates/clio-server/src/store_manager.rs::round15_histogram_ingest_crash_debris_and_gauge_replay_safety`
+- Verified-by: `test:rust/crates/clio-server/src/store_manager.rs::unsupported_metric_diagnostic_lists_supported_histograms`
 
 ### req-b20005: Collector loss and replay
 
@@ -89,6 +91,7 @@ bucket schemas (including distribution presence) and refuse overflow. Do not rep
 exponential relative-error bounds for explicit histograms.
 
 - Verified-by: `test:rust/crates/clio-server/src/store_manager.rs::round15_histogram_ingest_crash_debris_and_gauge_replay_safety`
+- Verified-by: `test:rust/crates/clio-server/src/store_manager.rs::unsupported_metric_diagnostic_lists_supported_histograms`
 
 ### req-b20008: Offline metric coverage
 

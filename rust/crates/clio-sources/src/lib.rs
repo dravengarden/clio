@@ -818,17 +818,51 @@ pub struct SourcesConfig {
 
 impl SourcesConfig {
     pub fn load(path: impl AsRef<Path>) -> Result<Self, SourceError> {
-        let cfg: Self = serde_json::from_slice(&std::fs::read(path)?)?;
-        if cfg.version != 1 {
-            return Err(SourceError::Unavailable(format!(
-                "unsupported version {}",
-                cfg.version
-            )));
-        }
+        Self::parse(&std::fs::read(path)?)
+    }
+
+    pub fn parse(raw: &[u8]) -> Result<Self, SourceError> {
+        let cfg: Self = serde_json::from_slice(raw)?;
+        cfg.validate()?;
         Ok(cfg)
     }
 
+    pub fn validate(&self) -> Result<(), SourceError> {
+        if self.version != 1 {
+            return Err(SourceError::Unavailable(format!(
+                "unsupported version {}",
+                self.version
+            )));
+        }
+        for entry in &self.sources {
+            if !(1..=128).contains(&entry.name.chars().count()) {
+                return Err(SourceError::Unavailable(
+                    "source name must have 1..=128 characters".into(),
+                ));
+            }
+            if entry.priority > 1000 {
+                return Err(SourceError::Unavailable(
+                    "source priority must be in 0..=1000".into(),
+                ));
+            }
+            let reason = match entry.kind.as_str() {
+                "log_fs" | "ndjson_file" if entry.path.is_none() => "file source requires path",
+                "victoria_logs" if entry.endpoint.is_none() => "victoria_logs requires endpoint",
+                "command" if entry.command.is_empty() => "command requires nonempty argv",
+                "log_fs" | "ndjson_file" | "victoria_logs" | "journald" | "command" => continue,
+                other => {
+                    return Err(SourceError::Unavailable(format!(
+                        "unknown source kind `{other}`"
+                    )));
+                }
+            };
+            return Err(SourceError::Unavailable(reason.into()));
+        }
+        Ok(())
+    }
+
     pub fn build_chain(&self) -> Result<SourceChain, SourceError> {
+        self.validate()?;
         let mut entries = self.sources.clone();
         entries.sort_by_key(|e| e.priority);
         let mut chain = SourceChain::new();
@@ -1052,6 +1086,54 @@ impl SourceChain {
 mod tests {
     use super::*;
     use clio_fs::{LogFsStore, Policy, now_epoch_ms};
+
+    #[test]
+    fn source_config_schema_bounds_and_required_fields() {
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../contracts/sources.json")).unwrap();
+        let props = &schema["properties"]["sources"]["items"]["properties"];
+        let max_name = props["name"]["maxLength"].as_u64().unwrap() as usize;
+        let max_priority = props["priority"]["maximum"].as_u64().unwrap();
+        let good = serde_json::json!({"version": 1, "sources": [
+            {"kind": "journald", "name": "é".repeat(max_name), "priority": max_priority},
+            {"kind": "log_fs", "name": "local", "path": "."},
+            {"kind": "ndjson_file", "name": "file", "path": ".", "map": {"time": null}},
+            {"kind": "victoria_logs", "name": "remote", "endpoint": "http://example.com"},
+            {"kind": "command", "name": "argv", "command": ["example"]}
+        ]});
+        let parse =
+            |value: &serde_json::Value| SourcesConfig::parse(&serde_json::to_vec(value).unwrap());
+        let cfg = parse(&good).unwrap();
+        assert!(cfg.build_chain().is_ok());
+        for (index, field) in [
+            (0, "name"),
+            (0, "kind"),
+            (1, "path"),
+            (2, "path"),
+            (3, "endpoint"),
+            (4, "command"),
+        ] {
+            let mut invalid = good.clone();
+            invalid["sources"][index]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            assert!(parse(&invalid).is_err(), "{invalid}");
+        }
+        for (field, value) in [
+            ("name", serde_json::json!("é".repeat(max_name + 1))),
+            ("priority", serde_json::json!(max_priority + 1)),
+            ("map", serde_json::json!({"unknown": "field"})),
+            ("unknown", serde_json::json!(true)),
+        ] {
+            let mut invalid = good.clone();
+            invalid["sources"][0][field] = value;
+            assert!(parse(&invalid).is_err(), "{invalid}");
+        }
+        let mut invalid = cfg;
+        invalid.version = 2;
+        assert!(invalid.build_chain().is_err());
+    }
 
     #[test]
     fn fallback_prefers_records_over_an_empty_complete_source() {

@@ -67,9 +67,11 @@ not the old row-only storage format.
 - Verified-by: `test:rust/crates/clio-core/src/record.rs::legacy_row_round_trip_keeps_fields_and_code`
 - Verified-by: `test:rust/crates/clio-fs/src/tests.rs::legacy_rows_and_records_mix_in_one_file`
 
-## Known Implementation Deviations
+### req-6k4v8n: Legacy row length validation
 
-- F44: `Row::validate` checks only nonblank service and its maximum
-  128-byte length, while the legacy schema declares maximum lengths of
-  128 characters for service, id, code and trace_id. Optional field length
-  checks are absent; this is a validation mismatch, not a relaxation of the schema.
+Validate a nonblank service of at most 128 Unicode characters and optional
+id, code and trace_id of at most 128 characters each; absent, null and empty
+optional values are allowed. Keep the declared legacy schema bounds aligned
+with explicit Row validation.
+
+- Verified-by: `test:rust/crates/clio-core/src/lib.rs::legacy_row_length_bounds_match_schema`
