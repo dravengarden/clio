@@ -23,7 +23,9 @@ one Rust model and validated by JSON Schema 2020-12 referenced from OpenAPI
   integer-division semantics match standard CEL; ratio-context integer division
   emits actionable lint `CEL_INTEGER_RATIO`.
 
-- Verified-by: `manual:Phase 1 CEL conformance suite and compiler negative diagnostic tests`
+- Verified-by: `test:rust/crates/clio-cel/tests/conformance.rs::upstream`
+- Verified-by: `test:rust/crates/clio-cel/tests/conformance.rs::profile`
+- Verified-by: `test:rust/crates/clio-cel/tests/conformance.rs::rejects`
 
 ### req-c7m4r2: Declarative typed field bindings and missing-value policies
 
@@ -34,7 +36,8 @@ required bindings to `unknown`. Missing or type-mismatched telemetry must never
 be silently coerced to `0`, `false`, or success, and type drift counts must be
 surfaced in result metadata.
 
-- Verified-by: `manual:Phase 1 typed binding resolution, missing-policy, and type-drift tests`
+- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::typed_policies_and_reducers`
+- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::joint_unknowns_and_raw_membership`
 
 ### req-c7m5s6: Minimal orthogonal computation primitives
 
@@ -46,7 +49,9 @@ offsets, multi-window comparisons), `Track` (bounded per-key finite automata
 for `consecutive`, `without`, and `sequence`), and `Decide` (classifications,
 assertions, and episode transitions).
 
-- Verified-by: `manual:Phase 1–3 deterministic vector tests covering all seven primitive families`
+- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::typed_policies_and_reducers`
+- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::track_patterns_virtual_clock_and_isolation`
+- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::aligned_windows_and_combined_cohort_dependencies`
 
 ### req-c7m6t9: Tiered zero-alloc execution, shared dispatch, and equivalence
 
@@ -65,7 +70,11 @@ reusable projected `RowSlots` without constructing legacy `Row` or full
 - Integrity verification optimizations must preserve v5 payload corruption
   detection guarantees.
 
-- Verified-by: `manual:Phase 1–2 differential equivalence tests, allocation counters, and constrained-host benchmarks`
+- Verified-by: `test:rust/crates/clio-cel/tests/alloc.rs::both_tiers_are_allocation_free`
+- Verified-by: `test:rust/crates/clio-cli/tests/live_alloc.rs::warmed_live_dispatch_does_not_allocate`
+- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::projection_escapes_and_file_local_definitions`
+- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::v5_full_payload_tag_and_pruning`
+- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::catalog_ranges_cohorts_and_parallel_differential`
 
 ### req-c7m7v3: Machine-readable LLM introspection and diagnostics
 
@@ -79,7 +88,8 @@ while bounded top-N values for strictly structural low-cardinality metadata
 fields (`service`, `event_name`, `level`) are emitted when obtainable without
 extra full-scan overhead.
 
-- Verified-by: `manual:Phase 1 CLI contract tests for schema redaction, capabilities, diagnostics, and explain output`
+- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::discover_and_run`
+- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::structural_event_and_resource_precedence`
 
 ### req-c7m8w5: Coverage algebra and evidence-preserving envelopes
 
@@ -90,7 +100,8 @@ invalid/missing required bindings, cardinality overflow, or dropped live
 compute batches must degrade reported coverage or finality explicitly rather
 than presenting partial evidence as complete.
 
-- Verified-by: `manual:Phase 1–2 coverage propagation and degraded-evidence regression tests`
+- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::predicate_gaps_only_degrade_affected_windows`
+- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::metric_temporality_and_queue_loss`
 
 ### req-c7m9x7: Bounded memory admission and type-specific overflow policies
 
@@ -106,7 +117,9 @@ block local OTLP ingress:
   evidence-loss accounting.
 - Active firing episodes preserve admitted identities under pressure.
 
-- Verified-by: `manual:Phase 1–3 cardinality-attack, deterministic parallel merge, and Track overflow isolation tests`
+- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::deterministic_bounded_groups`
+- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::shared_multiwindow_and_overflow_preserve_firing`
+- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::track_patterns_virtual_clock_and_isolation`
 
 ### req-c7n2y4: Deterministic clocks, episode lifecycle, and replay parity
 
@@ -120,7 +133,10 @@ independent. Offline replay distinguishes `recompute` (default) from opt-in
 `decision_replay`; restart warm-up and evidence gaps must freeze established
 firing state and never fabricate recovery.
 
-- Verified-by: `manual:Phase 2 virtual-clock parity, late-data, silence/absence, and restart warm-up tests`
+- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::hysteresis_restart_loss_and_cooldown`
+- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::silence_skew_lateness_and_limits`
+- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::rule_check_and_recompute_match_virtual_clock`
+- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::durable_decisions_are_read_without_signal_history`
 
 ### req-c7n3z8: Pre-storage conditional span retention separation
 
@@ -129,7 +145,7 @@ data and are modeled separately from post-admission replayable rules, making
 discarded-attribute replay limitations explicit and avoiding unbounded
 distributed tail-sampling buffers inside Clio.
 
-- Verified-by: `manual:Phase 2 pre-storage span predicate tests and replay limitation diagnostics`
+- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::pre_storage_span_filter_and_replay_limit`
 
 ### req-c7n4k6: Configurable default performance ceilings and zero-hot-path pacing
 
@@ -152,4 +168,4 @@ Compute execution supports configurable performance ceilings in `clio.toml`
 - `clio capabilities`, `plan explain`, and execution results report active
   ceilings and observed `throttled_ms`.
 
-- Verified-by: `manual:Phase 3 constrained-vs-performance ceiling benchmarks, coarse-boundary pacing accuracy, and wall-budget partial-coverage tests`
+- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::profiles_wall_sources_and_decision_history`

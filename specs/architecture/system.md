@@ -60,7 +60,8 @@ lives in `clio-compute` (pure deterministic kernel depending primarily on
 dependencies isolated from runtime execution and preserving lock-free offline
 diagnostics and isolated collector queues.
 
-- Verified-by: `manual:Phase 1 architecture gate — verify crate dependency graph and public JSON Schema contain zero domain-specific rule types`
+- Verified-by: `check:check-spec`
+- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::published_examples_and_materialized_stale`
 
 ## Crate boundaries
 
