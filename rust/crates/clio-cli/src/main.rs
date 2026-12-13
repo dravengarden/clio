@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::PathBuf;
 
+mod compute;
 mod ingest;
 mod trace;
 
@@ -74,6 +75,23 @@ enum ConfigCommand {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Discover local log fields without sampling attribute values.
+    Schema {
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Report the bounded offline execution profile.
+    Capabilities {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check, explain or execute a `PlanV1` document.
+    Plan {
+        #[command(subcommand)]
+        action: compute::Action,
+    },
     /// Query segmented local logs, NDJSON files, or multi-source backends.
     Query {
         #[arg(long)]
@@ -355,6 +373,9 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let now_ms = now_epoch_ms();
     match cli.command {
+        Commands::Schema { dir, .. } => compute::schema(&dir),
+        Commands::Capabilities { .. } => compute::capabilities(),
+        Commands::Plan { action } => compute::plan(action)?,
         Commands::Query {
             dir,
             files,

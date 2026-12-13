@@ -159,11 +159,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
+name = "clio-cel"
+version = "0.3.0"
+dependencies = [
+ "clio-compute",
+ "regex",
+ "serde_json",
+]
+
+[[package]]
 name = "clio-cli"
 version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
+ "clio-cel",
+ "clio-compute",
  "clio-core",
  "clio-fs",
  "clio-otlp",
@@ -173,6 +184,16 @@ dependencies = [
  "serde_json",
  "tokio",
  "toml",
+ "zstd",
+]
+
+[[package]]
+name = "clio-compute"
+version = "0.3.0"
+dependencies = [
+ "clio-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -189,6 +210,7 @@ dependencies = [
 name = "clio-fs"
 version = "0.3.0"
 dependencies = [
+ "clio-compute",
  "clio-core",
  "libc",
  "serde",

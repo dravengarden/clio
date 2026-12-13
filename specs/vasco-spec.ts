@@ -4,6 +4,8 @@ export default defineSpecConfig({
   version: 1,
   visibility: "public",
   areas: {
+    compute: { paths: ["rust/crates/clio-compute/**"], specs: ["specs/architecture/system.md"], requireSpec: true },
+    cel: { paths: ["rust/crates/clio-cel/**"], specs: ["specs/architecture/system.md"], requireSpec: true },
     core: {
       paths: ["rust/crates/clio-core/**"],
       specs: [

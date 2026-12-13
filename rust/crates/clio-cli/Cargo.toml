@@ -17,6 +17,8 @@ name = "clio"
 path = "src/main.rs"
 
 [dependencies]
+clio-cel.workspace = true
+clio-compute.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 clio-core.workspace = true
@@ -31,3 +33,6 @@ toml.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+zstd.workspace = true

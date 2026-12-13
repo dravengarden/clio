@@ -9,6 +9,7 @@
 //! See `docs/design/storage.md`.
 
 pub mod bloom;
+pub mod compute;
 pub mod fs_security;
 mod layout;
 mod metrics;
@@ -175,42 +176,58 @@ pub struct SegmentMeta {
     pub meta_checksum: Option<u64>,
 }
 
-/// Compute `(file_len, 32-hex-char tag)` binding a segment sidecar to its exact compressed
-/// payload (full payload for files <= 8 KiB, or length + first 4 KiB + last 4 KiB in O(1)) (R14#10).
-pub(crate) fn compute_payload_tag(path: &Path) -> io::Result<(u64, String)> {
-    use std::io::Read as _;
-    let mut f = fs_security::open_regular_file_read(path)?;
-    let len = f.metadata()?.len();
-    let mut h1: u64 = 0xcbf2_9ce4_8422_2325 ^ 0x7061_796c_6f61_6431;
-    let mut h2: u64 = 0x8422_2325_cbf2_9ce4 ^ 0x7061_796c_6f61_6432;
-    let mix = |h1: &mut u64, h2: &mut u64, bytes: &[u8]| {
+/// Stream the complete v5 compressed payload through the same tag function
+/// for pre-pruning verification and for fused decompression.
+struct TaggedFile {
+    file: std::fs::File,
+    len: u64,
+    read: u64,
+    h1: u64,
+    h2: u64,
+}
+impl TaggedFile {
+    fn open(path: &Path) -> io::Result<Self> {
+        let file = fs_security::open_regular_file_read(path)?;
+        let len = file.metadata()?.len();
+        let mut tag = Self {
+            file,
+            len,
+            read: 0,
+            h1: 0xcbf2_9ce4_8422_2325 ^ 0x7061_796c_6f61_6431,
+            h2: 0x8422_2325_cbf2_9ce4 ^ 0x7061_796c_6f61_6432,
+        };
+        tag.mix(&len.to_le_bytes());
+        Ok(tag)
+    }
+    fn mix(&mut self, bytes: &[u8]) {
         for &b in bytes {
-            *h1 ^= u64::from(b);
-            *h1 = h1.wrapping_mul(0x0100_0000_01b3);
-            *h2 = h2.rotate_left(7) ^ u64::from(b);
-            *h2 = h2.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            self.h1 ^= u64::from(b);
+            self.h1 = self.h1.wrapping_mul(0x0100_0000_01b3);
+            self.h2 = self.h2.rotate_left(7) ^ u64::from(b);
+            self.h2 = self.h2.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         }
-    };
-    // Stream-hash the entire compressed segment payload so interior corruption is always
-    // detected before trusting index metadata for pruning or destructive retention (R15#9).
-    mix(&mut h1, &mut h2, &len.to_le_bytes());
-    let mut buf = [0_u8; 8192];
-    let mut total_read = 0_u64;
-    loop {
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
+    }
+    fn finish(mut self) -> io::Result<(u64, String)> {
+        io::copy(&mut self, &mut io::sink())?;
+        if self.read != self.len {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "segment size changed while computing payload tag",
+            ));
         }
-        total_read = total_read.saturating_add(n as u64);
-        mix(&mut h1, &mut h2, &buf[..n]);
+        Ok((self.len, format!("{:016x}{:016x}", self.h1, self.h2)))
     }
-    if total_read != len {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "segment size changed while computing payload tag",
-        ));
+}
+impl io::Read for TaggedFile {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.file.read(buf)?;
+        self.mix(&buf[..n]);
+        self.read += n as u64;
+        Ok(n)
     }
-    Ok((len, format!("{h1:016x}{h2:016x}")))
+}
+pub(crate) fn compute_payload_tag(path: &Path) -> io::Result<(u64, String)> {
+    TaggedFile::open(path)?.finish()
 }
 
 fn deserialize_opt_bloom<'de, D>(deserializer: D) -> Result<Option<BloomIndex>, D::Error>
@@ -309,6 +326,13 @@ impl SegmentMeta {
     /// sealed/current segments with integrity mismatches report partial coverage (R14#10, R16#21).
     #[must_use]
     pub(crate) fn trust_for(&self, seg_path: &Path) -> MetaTrust {
+        self.trust_with(seg_path, || compute_payload_tag(seg_path))
+    }
+    fn trust_with(
+        &self,
+        seg_path: &Path,
+        tag: impl FnOnce() -> io::Result<(u64, String)>,
+    ) -> MetaTrust {
         if self.version < CURRENT_INDEX_VERSION
             && self.meta_checksum.is_none()
             && self.payload_tag.is_none()
@@ -330,9 +354,7 @@ impl SegmentMeta {
         let Some(expected_tag) = self.payload_tag.as_deref() else {
             return MetaTrust::IntegrityMismatch;
         };
-        if compute_payload_tag(seg_path)
-            .is_ok_and(|(len, tag)| len == self.compressed_bytes && tag == expected_tag)
-        {
+        if tag().is_ok_and(|(len, tag)| len == self.compressed_bytes && tag == expected_tag) {
             MetaTrust::Trusted
         } else {
             MetaTrust::IntegrityMismatch

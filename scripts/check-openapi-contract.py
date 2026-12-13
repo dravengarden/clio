@@ -902,6 +902,29 @@ def check_evidence_ref_contract(root: pathlib.Path, spec: str, vec_bytes: bytes)
 
 
 
+def check_plan_contract(root: pathlib.Path) -> None:
+    plan = json.loads((root / "contracts/plan-v1.json").read_text(encoding="utf-8"))
+    assert plan["$schema"] == "https://json-schema.org/draft/2020-12/schema"
+    assert plan["required"] == ["version", "reduce"]
+    props = plan["properties"]
+    assert props["version"]["enum"] == [1]
+    assert props["profile"]["enum"] == ["cel-v1"]
+    reducer = props["reduce"]["additionalProperties"]["properties"]
+    assert set(reducer["op"]["enum"]) == {
+        "count", "count_if", "sum", "min", "max", "first", "last", "histogram"
+    }
+    for example in plan["examples"]:
+        validate_value({}, plan, example, "PlanV1")
+    for invalid in ({"version": 1, "reduce": {}},
+                    {"version": 2, "reduce": {"n": {"op": "count"}}},
+                    {"version": 1, "reduce": {"n": {"op": "unknown"}}}):
+        try:
+            validate_value({}, plan, invalid, "PlanV1")
+        except AssertionError:
+            continue
+        raise AssertionError(f"PlanV1 accepted {invalid}")
+
+
 def main() -> int:
     root = pathlib.Path(__file__).resolve().parent.parent
     spec = (root / "spec/openapi.yaml").read_text(encoding="utf-8")
@@ -914,6 +937,7 @@ def main() -> int:
             f"{crate_vec} drifted from spec/vectors/webhook-signed.json"
         )
 
+    check_plan_contract(root)
     validate_spec_contract(spec, vec_bytes)
     check_evidence_ref_contract(root, spec, vec_bytes)
     return 0
