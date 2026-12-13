@@ -1347,12 +1347,17 @@ version = 1
 id = "reading"
 input = "log"
 step_ms = 10000
-fields = { event = {attr = "event_name", type = "string"}, v = {attr = "attributes.v", type = "int", missing = "default", default = 0} }
-select = "event == 'reading' && v >= 0"
+select = "event == 'reading' && 10 / (v + 1) >= 0"
 windows = { w = {width_ms = 10000} }
 reduce = { value = {op = "max", expr = "v"} }
 when = "w_value > 5"
 emit_metric = "w_value"
+
+[compute.rules.fields]
+event = {attr = "event_name", type = "string"}
+v = {attr = "attributes.v", type = "int", missing = "default", default = 0}
+guard = {attr = "attributes.guard", type = "int", missing = "default", default = 1, invalid = "exclude"}
+required = {attr = "attributes.required", type = "int", missing = "default", default = 1}
 "#;
     fs::write(dir.0.join("c.toml"), config).unwrap();
     toml::from_str::<clio_server::ClioConfig>(config)
@@ -1371,7 +1376,7 @@ fn replay_stream(dir: &Temp, path: &str, memory: &str, code: i32) -> Value {
             "--since",
             "0",
             "--until",
-            "60000",
+            "1000000",
             "--dir",
             path,
             "--max-memory-bytes",
@@ -1419,6 +1424,7 @@ fn replay_read_only_directory_and_invalid_paths() {
 
 #[test]
 fn replay_select_preserves_clock_gaps_and_intervals() {
+    assert!(size_of::<clio_compute::ReplayInput>() <= 24);
     for gaps in [false, true] {
         compare_select_replay(gaps);
     }
@@ -1436,8 +1442,10 @@ fn compare_select_replay(gaps: bool) {
     let mut intervals = vec![];
     // Compare against feeding every record to the full-budget live engine.
     let mut records = vec![];
-    for i in 1..=5000 {
-        let t = i * 10;
+    // The long tail spans more intervals than a single 128 KiB engine
+    // advance can emit. Noise must neither fill the sort buffer nor hide ticks.
+    for i in 0..5000 {
+        let t = i * 200 + 1;
         let mut rec = LogRecord {
             received_unix_nano: t * 1_000_000,
             event_name: Some("noise".into()),
@@ -1445,15 +1453,27 @@ fn compare_select_replay(gaps: bool) {
             ..LogRecord::default()
         };
         match i {
-            1 | 4001 => {
+            1 | 151 => {
                 rec.event_name = Some("reading".into());
                 rec.attributes.insert("v".into(), json!(8));
             }
-            1001 => rec.event_name = Some("reading".into()),
-            2100 if gaps => rec.event_name = None,
-            2200 if gaps => rec.time_unix_nano = Some(1_000_000),
-            2300 if gaps => rec.time_unix_nano = Some(30_000_000_000),
-            2400 if gaps => {
+            51 => rec.event_name = Some("reading".into()),
+            110 if gaps => rec.event_name = None,
+            115 if gaps => rec.time_unix_nano = Some(1_000_000),
+            120 if gaps => rec.time_unix_nano = Some(30_000_000_000),
+            125 if gaps => {
+                rec.event_name = Some("reading".into());
+                rec.attributes.insert("v".into(), json!(-1));
+            }
+            126 if gaps => {
+                rec.event_name = Some("reading".into());
+                rec.attributes.insert("required".into(), json!("bad"));
+            }
+            127 => {
+                rec.event_name = Some("reading".into());
+                rec.attributes.insert("guard".into(), json!("bad"));
+            }
+            128 if gaps => {
                 rec.event_name = Some("reading".into());
                 rec.attributes.insert("v".into(), json!("bad"));
             }
@@ -1476,7 +1496,7 @@ fn compare_select_replay(gaps: bool) {
         );
         records.push(rec);
     }
-    let out = live.advance(60000);
+    let out = live.advance(1_000_000);
     transitions.extend(out.transitions);
     intervals.extend(out.intervals);
     assert!(!transitions.is_empty() && !intervals.is_empty());
@@ -1485,11 +1505,17 @@ fn compare_select_replay(gaps: bool) {
         store.write(rec, Some(&def)).unwrap();
     }
     drop(store);
-    for budget in ["1 MiB", "32 MiB"] {
+    for budget in ["128 KiB", "32 MiB"] {
         let replay = replay_stream(&dir, "stream", budget, if gaps { 3 } else { 0 });
         assert_eq!(replay["transitions"], json!(transitions));
         assert_eq!(replay["intervals"], json!(intervals));
         assert_eq!(replay["health"], json!(live.health("reading")));
-        assert_eq!(replay["health"]["gaps"], if gaps { 4 } else { 0 });
+        assert_eq!(
+            replay["population"]["excluded"],
+            if gaps { 4991 } else { 4997 }
+        );
+        assert_eq!(replay["health"]["late"], u64::from(gaps));
+        assert_eq!(replay["health"]["future"], u64::from(gaps));
+        assert_eq!(replay["health"]["gaps"], if gaps { 6 } else { 0 });
     }
 }

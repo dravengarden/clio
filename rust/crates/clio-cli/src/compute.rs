@@ -690,6 +690,9 @@ pub fn replay(args: &Replay) -> Result<()> {
             }
             advance(&mut engine, t);
         }
+        if pace.batch(0) {
+            advance(&mut engine, end);
+        }
     } else {
         let mut rows = vec![];
         let mut budget = pace.limits.max_memory_bytes / 2;
@@ -734,12 +737,14 @@ pub fn replay(args: &Replay) -> Result<()> {
                 {
                     return;
                 }
-                let input = engine.project_replay(signal, row, event);
+                let Some(input) = engine.project_replay(signal, received, row, event) else {
+                    return;
+                };
                 let cost = input.sort_bytes();
                 budget = budget
                     .checked_sub(cost)
                     .unwrap_or_else(|| unavailable("replay sort budget exceeded, narrow --since"));
-                rows.push((received, row.ts_ms, input));
+                rows.push(input);
             })
             .unwrap_or_else(|e| unavailable(e));
             reasons.extend(issues);
@@ -747,39 +752,33 @@ pub fn replay(args: &Replay) -> Result<()> {
         if !reasons.is_empty() {
             engine.gap(signal, end);
         }
-        rows.sort_by_key(|(t, event_time, _)| (*t, *event_time));
+        rows.sort_by_key(clio_compute::ReplayInput::sort_key);
         let mut clock = start;
-        'batches: for (i, (received, event_time, input)) in rows.into_iter().enumerate() {
-            if i % 256 == 0 && !pace.batch(0) {
+        // Each advance has its own output ceiling. Close at most one tick
+        // per call, independent of how many excluded inputs were discarded.
+        let mut advance_to = |engine: &mut clio_compute::Live, target| {
+            let mut ticks = 0;
+            while target - clock > rule.step_ms {
+                if ticks % 1024 == 0 && !pace.batch(0) {
+                    return false;
+                }
+                clock += rule.step_ms;
+                advance(engine, clock);
+                ticks += 1;
+            }
+            advance(engine, target);
+            clock = target;
+            true
+        };
+        for (i, input) in rows.into_iter().enumerate() {
+            if (i % 256 == 0 && !pace.batch(0)) || !advance_to(&mut engine, input.sort_key().0) {
                 break;
             }
-
-            while received - clock > rule.step_ms * 1024 {
-                if !pace.batch(0) {
-                    break 'batches;
-                }
-                clock += rule.step_ms * 1024;
-                advance(&mut engine, clock);
-            }
-            advance(&mut engine, received);
-            clock = received;
-            engine.push_replay(
-                signal,
-                EvalContext {
-                    event_time,
-                    receive_time: received,
-                    evaluation_time: received,
-                },
-                input,
-            );
+            engine.push_replay(signal, input);
         }
-        while end - clock > rule.step_ms * 1024 && pace.batch(0) {
-            clock += rule.step_ms * 1024;
-            advance(&mut engine, clock);
+        if pace.batch(0) {
+            advance_to(&mut engine, end);
         }
-    }
-    if pace.batch(0) {
-        advance(&mut engine, end);
     }
     pace.report(&mut reasons);
     let health = engine.health(&rule.id).unwrap();

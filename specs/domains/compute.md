@@ -144,9 +144,10 @@ firing state and never fabricate recovery.
 
 Recompute accepts readable signal directories owned by another user and
 rejects symlinks, non-directories, and inaccessible paths. Log and span
-replay may discard unselected payloads before sorting, while preserving
-receive-order clock advancement, timestamp checks, population counts, and
-predicate errors exactly as in live evaluation.
+replay counts in-time exclusions without buffering them. It sorts projected
+matches and timestamped gap and unknown markers in receive order. Clock
+advancement must preserve every tick across excluded inputs, including
+during long periods without a match.
 
 - Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::hysteresis_restart_loss_and_cooldown`
 - Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::silence_skew_lateness_and_limits`

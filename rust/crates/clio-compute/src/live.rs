@@ -389,45 +389,68 @@ impl Retention {
     }
 }
 
-#[derive(Clone, Copy)]
 enum Selection {
-    Selected,
+    Selected(u64),
     Excluded,
     Unknown,
 }
 
+#[derive(Clone, Copy)]
+enum TimeError {
+    Future,
+    Late,
+}
+
 struct SelectedFields {
+    event_time: u64,
     slots: RowSlots,
     missing_mask: u64,
 }
 
-/// Single-rule replay keeps the clock and health effects of non-matches,
-/// but only selected inputs need field values after sorting.
-pub struct ReplayInput {
-    selection: Selection,
-    missing: u8,
-    invalid: u8,
-    values: Option<Box<SelectedFields>>,
+enum ReplayKind {
+    Gap(u64, TimeError),
+    Unknown(u64),
+    Matched(Box<SelectedFields>),
 }
+
+/// Single-rule replay buffers only changes that must happen in receive order.
+pub struct ReplayInput {
+    received: u64,
+    kind: ReplayKind,
+}
+
 impl ReplayInput {
+    #[must_use]
+    pub fn sort_key(&self) -> (u64, u64) {
+        let event_time = match &self.kind {
+            ReplayKind::Gap(t, _) | ReplayKind::Unknown(t) => *t,
+            ReplayKind::Matched(fields) => fields.event_time,
+        };
+        (self.received, event_time)
+    }
+
     /// Include vector growth and stable sort scratch, plus projected scalar storage.
     #[must_use]
     pub fn sort_bytes(&self) -> usize {
-        2 * size_of::<(u64, u64, Self)>()
-            + self.values.as_ref().map_or(0, |v| {
-                64 + v
-                    .slots
-                    .0
-                    .iter()
-                    .map(|s| {
-                        size_of::<S>()
-                            + match s {
-                                S::String(t) | S::Bytes(t) => 32 + t.len(),
-                                _ => 0,
-                            }
-                    })
-                    .sum::<usize>()
-            })
+        let entry = 3 * size_of::<Self>();
+        let ReplayKind::Matched(fields) = &self.kind else {
+            return entry;
+        };
+        entry
+            + size_of::<SelectedFields>()
+            + 32
+            + fields
+                .slots
+                .0
+                .iter()
+                .map(|s| {
+                    size_of::<S>()
+                        + match s {
+                            S::String(t) | S::Bytes(t) => 32 + t.len(),
+                            _ => 0,
+                        }
+                })
+                .sum::<usize>()
     }
 }
 
@@ -451,40 +474,34 @@ impl Expression {
 }
 
 impl Family {
-    fn admit_time(&mut self, ctx: EvalContext) -> bool {
+    fn time_error(&self, ctx: EvalContext) -> Option<TimeError> {
         let r = &self.decisions[0].spec;
-        let h = &mut self.history;
         let t = ctx.event_time;
         if t > ctx.receive_time || ctx.receive_time > ctx.evaluation_time {
-            h.health.future += 1;
-            h.gap(ctx.evaluation_time);
-            return false;
+            return Some(TimeError::Future);
         }
         let start = t - t % r.step_ms;
-        if start < h.watermark
+        if start < self.history.watermark
             || start
                 .saturating_add(r.step_ms)
                 .saturating_add(r.lateness_ms)
                 <= ctx.receive_time
         {
-            h.health.late += 1;
-            h.gap(ctx.evaluation_time);
-            return false;
+            return Some(TimeError::Late);
         }
 
-        true
+        None
     }
 
     fn project(
-        &self,
+        &mut self,
         fields: &mut [Field],
         expressions: &mut [Expression],
         slots: &mut RowSlots,
         regs: &mut Registers,
         row: &Row,
         event: Option<&str>,
-    ) -> (Selection, u64, u8) {
-        let mut invalid = 0;
+    ) -> Selection {
         let mut missing = 0;
         slots.0.clear();
         for (i, &index) in self.fields.iter().enumerate() {
@@ -492,37 +509,28 @@ impl Family {
             slots.0.push(field.get(row, event));
             if field.missing {
                 missing |= 1 << i;
+                self.history.health.missing += 1;
             }
-            invalid += u8::from(field.invalid);
+            self.history.health.invalid += u64::from(field.invalid);
         }
 
-        if let Some(p) = self.predicate {
-            match expressions[p].eval(slots, regs, missing) {
-                S::Bool(true) => (),
-                S::Bool(false) | S::Excluded => return (Selection::Excluded, missing, invalid),
-                _ => return (Selection::Unknown, missing, invalid),
+        let predicate = self
+            .predicate
+            .map_or(S::Bool(true), |p| expressions[p].eval(slots, regs, missing));
+        match predicate {
+            S::Bool(true) if !slots.0.contains(&S::Excluded) => {
+                if slots.0.iter().any(|s| s.ty().is_none()) {
+                    Selection::Unknown
+                } else {
+                    Selection::Selected(missing)
+                }
             }
+            S::Bool(_) | S::Excluded => {
+                self.history.health.population.observe(&S::Excluded);
+                Selection::Excluded
+            }
+            _ => Selection::Unknown,
         }
-        let selection = if slots.0.contains(&S::Excluded) {
-            Selection::Excluded
-        } else if slots.0.iter().any(|s| s.ty().is_none()) {
-            Selection::Unknown
-        } else {
-            Selection::Selected
-        };
-        (selection, missing, invalid)
-    }
-
-    fn selected(&mut self, now: u64, selection: Selection, missing: u8, invalid: u8) -> bool {
-        let h = &mut self.history;
-        h.health.missing += u64::from(missing);
-        h.health.invalid += u64::from(invalid);
-        match selection {
-            Selection::Selected => return true,
-            Selection::Excluded => h.health.population.observe(&S::Excluded),
-            Selection::Unknown => h.unknown(now),
-        }
-        false
     }
 
     fn record_selected(
@@ -770,93 +778,105 @@ impl Live {
                 continue;
             }
 
-            if !family.admit_time(ctx) {
+            if let Some(error) = family.time_error(ctx) {
+                family.history.time_gap(ctx.evaluation_time, error);
                 continue;
             }
-            let (selection, missing, invalid) = family.project(
+            match family.project(
                 &mut graph.fields,
                 &mut graph.expressions,
                 &mut self.slots,
                 &mut self.regs,
                 row,
                 event,
-            );
-            if family.selected(
-                ctx.evaluation_time,
-                selection,
-                missing.count_ones() as u8,
-                invalid,
             ) {
-                family.record_selected(
+                Selection::Selected(missing) => family.record_selected(
                     ctx,
                     &mut graph.expressions,
                     &mut self.slots,
                     &mut self.regs,
                     missing,
+                ),
+                Selection::Unknown => family.history.unknown(ctx.evaluation_time),
+                Selection::Excluded => (),
+            }
+        }
+    }
+
+    /// Scan service-matched logs or spans before advancing a single-rule engine.
+    /// Only additive health counters change here. An in-time exclusion needs
+    /// no sort entry because no decision reads those counters.
+    pub fn project_replay(
+        &mut self,
+        signal: Signal,
+        received: u64,
+        row: &Row,
+        event: Option<&str>,
+    ) -> Option<ReplayInput> {
+        let graph = &mut self.graphs[signal as usize];
+        graph.reset_row();
+        let [family] = graph.families.as_mut_slice() else {
+            panic!("replay requires one rule family")
+        };
+        // A bucket closed by any later watermark up to this receive time
+        // already fails the bucket-end + lateness check at scan time.
+        let ctx = EvalContext {
+            event_time: row.ts_ms,
+            receive_time: received,
+            evaluation_time: received,
+        };
+        let kind = if let Some(error) = family.time_error(ctx) {
+            ReplayKind::Gap(row.ts_ms, error)
+        } else {
+            match family.project(
+                &mut graph.fields,
+                &mut graph.expressions,
+                &mut self.slots,
+                &mut self.regs,
+                row,
+                event,
+            ) {
+                Selection::Excluded => return None,
+                Selection::Unknown => ReplayKind::Unknown(row.ts_ms),
+                Selection::Selected(missing_mask) => {
+                    ReplayKind::Matched(Box::new(SelectedFields {
+                        event_time: row.ts_ms,
+                        slots: self.slots.clone(),
+                        missing_mask,
+                    }))
+                }
+            }
+        };
+        Some(ReplayInput { received, kind })
+    }
+
+    /// Apply a projection after advancing to its receive time.
+    pub fn push_replay(&mut self, signal: Signal, input: ReplayInput) {
+        let graph = &mut self.graphs[signal as usize];
+        let family = &mut graph.families[0];
+        let now = input.received;
+        match input.kind {
+            ReplayKind::Gap(_, error) => family.history.time_gap(now, error),
+            ReplayKind::Unknown(_) => family.history.unknown(now),
+            ReplayKind::Matched(mut fields) => {
+                for expr in &mut graph.expressions {
+                    expr.value = None;
+                }
+                family.record_selected(
+                    EvalContext {
+                        event_time: fields.event_time,
+                        receive_time: now,
+                        evaluation_time: now,
+                    },
+                    &mut graph.expressions,
+                    &mut fields.slots,
+                    &mut self.regs,
+                    fields.missing_mask,
                 );
             }
         }
     }
 
-    /// Project a service-matched log or span for a single-rule replay.
-    /// No history changes until the caller advances to its receive time.
-    pub fn project_replay(
-        &mut self,
-        signal: Signal,
-        row: &Row,
-        event: Option<&str>,
-    ) -> ReplayInput {
-        let graph = &mut self.graphs[signal as usize];
-        graph.reset_row();
-        let [family] = graph.families.as_slice() else {
-            panic!("replay requires one rule family")
-        };
-        let (selection, missing, invalid) = family.project(
-            &mut graph.fields,
-            &mut graph.expressions,
-            &mut self.slots,
-            &mut self.regs,
-            row,
-            event,
-        );
-        ReplayInput {
-            selection,
-            missing: missing.count_ones() as u8,
-            invalid,
-            values: matches!(selection, Selection::Selected).then(|| {
-                Box::new(SelectedFields {
-                    slots: self.slots.clone(),
-                    missing_mask: missing,
-                })
-            }),
-        }
-    }
-
-    /// Apply a projection in receive order, checking timestamps before selection.
-    pub fn push_replay(&mut self, signal: Signal, ctx: EvalContext, input: ReplayInput) {
-        let graph = &mut self.graphs[signal as usize];
-        let family = &mut graph.families[0];
-        if family.admit_time(ctx)
-            && family.selected(
-                ctx.evaluation_time,
-                input.selection,
-                input.missing,
-                input.invalid,
-            )
-        {
-            let mut fields = input.values.expect("selected replay fields");
-            for expr in &mut graph.expressions {
-                expr.value = None;
-            }
-            family.record_selected(
-                ctx,
-                &mut graph.expressions,
-                &mut fields.slots,
-                &mut self.regs,
-                fields.missing_mask,
-            );
-        }
-    }
     pub fn advance(&mut self, now: u64) -> Decisions {
         let mut out = Decisions::default();
         let mut output_left = self.limit / 8;
@@ -958,6 +978,13 @@ impl Live {
     }
 }
 impl History {
+    fn time_gap(&mut self, now: u64, error: TimeError) {
+        match error {
+            TimeError::Future => self.health.future += 1,
+            TimeError::Late => self.health.late += 1,
+        }
+        self.gap(now);
+    }
     fn unknown(&mut self, t: u64) {
         self.health.population.observe(&S::Error);
         self.gap(t);
