@@ -168,6 +168,7 @@ pub(crate) fn list_paced(
     let mut segment_nums = Vec::new();
     let mut legacy_metas = Vec::new();
     let mut legacy_active = None;
+    let mut extra_logs = Vec::new();
     for entry in entries {
         let entry = entry?;
         let Ok(name) = entry.file_name().into_string() else {
@@ -195,8 +196,30 @@ pub(crate) fn list_paced(
                     listing.unreadable += 1;
                 } else if let Some(payload) = legacy_payload_for_meta(&name) {
                     legacy_metas.push((name, payload));
+                } else if std::path::Path::new(&name)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
+                    || name
+                        .strip_suffix(".zst")
+                        .or_else(|| name.strip_suffix(".ZST"))
+                        .is_some_and(|base| {
+                            std::path::Path::new(base)
+                                .extension()
+                                .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
+                        })
+                {
+                    extra_logs.push(name);
                 }
             }
+        }
+    }
+    let legacy_payloads: std::collections::BTreeSet<&str> = legacy_metas
+        .iter()
+        .map(|(_, payload)| payload.as_str())
+        .collect();
+    for name in &extra_logs {
+        if !legacy_payloads.contains(name.as_str()) {
+            listing.unreadable += 1;
         }
     }
     let actives_set: std::collections::BTreeSet<u64> = actives.iter().copied().collect();

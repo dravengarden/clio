@@ -129,6 +129,10 @@ impl NdjsonFileSource {
         }
     }
 
+    pub(crate) fn is_accessible(&self) -> bool {
+        self.paths.iter().any(|p| std::fs::metadata(p).is_ok())
+    }
+
     #[must_use]
     pub fn name(&self) -> &str {
         &self.name

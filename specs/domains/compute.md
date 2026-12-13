@@ -103,6 +103,7 @@ than presenting partial evidence as complete.
 
 - Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::predicate_gaps_only_degrade_affected_windows`
 - Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::metric_temporality_and_queue_loss`
+- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::pilot_replay_dir_isolated_and_unrecognized_extra_logs_partial`
 
 ### req-c7m9x7: Bounded memory admission and type-specific overflow policies
 
@@ -139,6 +140,7 @@ firing state and never fabricate recovery.
 - Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::rule_check_and_recompute_match_virtual_clock`
 - Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::durable_decisions_are_read_without_signal_history`
 - Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::pilot_ergonomics_kebab_range_replay_dir_and_schema`
+- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::pilot_replay_dir_isolated_and_unrecognized_extra_logs_partial`
 
 ### req-c7n3z8: Pre-storage conditional span retention separation
 
@@ -171,3 +173,4 @@ Compute execution supports configurable performance ceilings in `clio.toml`
   ceilings and observed `throttled_ms`.
 
 - Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::profiles_wall_sources_and_decision_history`
+- Verified-by: `test:rust/crates/clio-sources/src/lib.rs::fanout_reclaims_budget_and_truncates_victoria_response_cleanly`

@@ -1073,3 +1073,81 @@ fn pilot_ergonomics_kebab_range_replay_dir_and_schema() {
     assert_eq!(rep["population"]["matched"], 40);
     assert!(!rep["transitions"].as_array().unwrap().is_empty());
 }
+
+#[test]
+fn pilot_replay_dir_isolated_and_unrecognized_extra_logs_partial() {
+    let dir = Temp::new("pilot-bugs");
+    let stream = dir.0.join("standalone");
+    fs::create_dir_all(&stream).unwrap();
+    let mut store = LogFsStore::open(&stream, None).unwrap();
+    let res = Arc::new(Definition::service("api"));
+    for i in 0_u64..10 {
+        let mut rec = LogRecord {
+            time_unix_nano: Some((i + 1) * 1_000_000_000),
+            received_unix_nano: (i + 1) * 1_000_000_000,
+            severity_number: Some(17),
+            event_name: Some("req".into()),
+            ..LogRecord::default()
+        };
+        rec.attributes.insert("status".into(), json!(500));
+        store.write(&rec, Some(&res)).unwrap();
+    }
+    drop(store);
+
+    // 1. replay --dir works even when config storage.data_dir has no logs/ subdirectory.
+    let unrelated_root = dir.0.join("unrelated-empty-root");
+    fs::create_dir_all(&unrelated_root).unwrap();
+    let cfg = dir.0.join("rule-isolated.toml");
+    fs::write(
+        &cfg,
+        format!(
+            "machine = \"node-1\"\n[storage]\ndata_dir = \"{}\"\n[[compute.rules]]\nversion = 1\nid = \"isolated-replay\"\ninput = \"log\"\nservice = \"api\"\nfields = {{ status = {{ attr = \"attributes.status\", type = \"int\" }} }}\nstep_ms = 1000\nlateness_ms = 0\nwindows = {{ w = {{ width_ms = 5000 }} }}\nreduce = {{ err = {{ op = \"count_if\", expr = \"status >= 500\" }} }}\nwhen = \"w_err >= 3\"\nclear_when = \"w_err == 0\"\nfor = 0\nclear_for = 1000\ncooldown = 0\nepisode_key = \"node-1:api:isolated\"\nseverity = \"error\"\nactions = []\n",
+            unrelated_root.display()
+        ),
+    )
+    .unwrap();
+    let rep = dir.run(
+        &[
+            "replay",
+            "--config",
+            cfg.to_str().unwrap(),
+            "--rule",
+            "isolated-replay",
+            "--since",
+            "0",
+            "--until",
+            "20000",
+            "--dir",
+            stream.to_str().unwrap(),
+        ],
+        0,
+    );
+    assert_eq!(rep["population"]["matched"], 10);
+    assert!(!rep["transitions"].as_array().unwrap().is_empty());
+
+    // 2. Unrecognized rotated .jsonl files (e.g. active.prev.jsonl) must degrade coverage to partial.
+    fs::write(
+        stream.join("active.prev.jsonl"),
+        "{\"ts\":1000,\"level\":\"error\",\"msg\":\"rotated\"}\n",
+    )
+    .unwrap();
+    let plan = dir.0.join("count.toml");
+    fs::write(
+        &plan,
+        "version = 1\n[fields]\ne = { attr = \"event_name\", type = \"string\" }\n[reduce]\nn = { op = \"count\" }\n",
+    )
+    .unwrap();
+    let out = dir.run(
+        &[
+            "plan",
+            "run",
+            "--file",
+            plan.to_str().unwrap(),
+            "--dir",
+            stream.to_str().unwrap(),
+        ],
+        3,
+    );
+    assert_eq!(out["coverage"], "partial");
+    assert_eq!(out["results"][0]["values"]["n"]["value"], 10);
+}

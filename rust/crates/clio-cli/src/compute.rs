@@ -557,7 +557,12 @@ pub fn replay(args: &Replay) -> Result<()> {
         Signal::Span => "traces",
         Signal::Metric => "metrics",
     };
-    if !clio_fs::fs_security::validate_dir_read_only(&root.join(source)).unwrap_or(false) {
+    let check_dir = if signal == Signal::Metric {
+        root.join(source)
+    } else {
+        args.dir.clone().unwrap_or_else(|| root.join(source))
+    };
+    if !clio_fs::fs_security::validate_dir_read_only(&check_dir).unwrap_or(false) {
         println!(
             "{}",
             json!({"limits":pace.limits,"throttled_ms":pace.throttled_ms(),"mode":args.mode,"rule":rule.id,"coverage":Coverage::Unavailable,"sources_tried":[source],"reasons":["missing or inaccessible signal directory"],"transitions":[]})

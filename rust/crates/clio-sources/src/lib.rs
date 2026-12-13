@@ -174,22 +174,31 @@ impl VictoriaLogsSource {
             .post(&url)
             .send_form(form)
             .map_err(|e| SourceError::Http(e.to_string()))?;
-        let text = if let Some(pace) = pace {
+        let (text, byte_truncated) = if let Some(pace) = pace {
             use std::io::Read;
-            let mut text = String::new();
+            let mut raw = Vec::new();
             clio_fs::compute::metered(resp.body_mut().as_reader(), pace, true)
                 .take(spec.max_bytes as u64 + 1)
-                .read_to_string(&mut text)?;
-            if text.len() > spec.max_bytes {
-                return Err(SourceError::Unavailable(
-                    "compute source byte budget exceeded".into(),
-                ));
+                .read_to_end(&mut raw)?;
+            let truncated = raw.len() > spec.max_bytes;
+            if truncated {
+                raw.truncate(spec.max_bytes);
+                if let Some(last_nl) = raw.iter().rposition(|&b| b == b'\n') {
+                    raw.truncate(last_nl + 1);
+                } else {
+                    raw.clear();
+                }
             }
-            text
+            let text = String::from_utf8(raw)
+                .map_err(|e| SourceError::Http(format!("victoria_logs invalid utf-8: {e}")))?;
+            (text, truncated)
         } else {
-            resp.body_mut()
-                .read_to_string()
-                .map_err(|e| SourceError::Http(e.to_string()))?
+            (
+                resp.body_mut()
+                    .read_to_string()
+                    .map_err(|e| SourceError::Http(e.to_string()))?,
+                false,
+            )
         };
         let mut out = Vec::new();
         let mut raw_rows = 0_usize;
@@ -206,8 +215,8 @@ impl VictoriaLogsSource {
                 out.push(rec);
             }
         }
-        // The backend stopped at its row cap: more rows may exist.
-        Ok((out, raw_rows >= limit))
+        // The backend stopped at its row or byte cap: more rows may exist.
+        Ok((out, raw_rows >= limit || byte_truncated))
     }
 }
 
@@ -1097,6 +1106,28 @@ impl SourcesConfig {
     }
 }
 
+struct ByteCounter(usize);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_byte_len(row: &Row) -> usize {
+    let mut counter = ByteCounter(0);
+    if serde_json::to_writer(&mut counter, row).is_ok() {
+        counter.0
+    } else {
+        256
+    }
+}
+
 #[derive(Default)]
 pub struct SourceChain {
     files: BTreeMap<usize, PathBuf>,
@@ -1129,17 +1160,38 @@ impl SourceChain {
         // (records, truncated, coverage, discarded_max_ts) of each successful source, in order.
         let mut answers: Vec<(Vec<Row>, bool, Coverage, Option<u64>)> = Vec::new();
         let mut failed = false;
+        let mut remaining_limit = if spec.limit == 0 { 200 } else { spec.limit };
+        let mut remaining_bytes = if spec.max_bytes == 0 {
+            256 * 1024
+        } else {
+            spec.max_bytes
+        };
+        let accessible: Vec<bool> = self
+            .sources
+            .iter()
+            .map(|src| match src {
+                AnySource::LogFs(s) => std::fs::read_dir(&s.dir).is_ok(),
+                AnySource::NdjsonFile(s) => s.is_accessible(),
+                _ => true,
+            })
+            .collect();
         for (index, src) in self.sources.iter().enumerate() {
             if pace.is_some_and(Pacer::expired) {
                 break;
             }
             let mut local = spec.clone();
             if pace.is_some() && mode == ChainMode::FanOut {
-                local.limit = (local.limit / self.sources.len()).max(1);
-                local.max_bytes = (local.max_bytes / self.sources.len()).max(1);
+                let rem_sources = accessible[index..].iter().filter(|&&ok| ok).count().max(1);
+                local.limit = (remaining_limit / rem_sources).max(1);
+                local.max_bytes = (remaining_bytes / rem_sources).max(1);
             }
             match src.query_chain_ex(&local, pace, self.files.get(&index).map(PathBuf::as_path)) {
                 Ok((recs, trunc, incomplete, disc_ts)) => {
+                    if pace.is_some() && mode == ChainMode::FanOut {
+                        let used_bytes: usize = recs.iter().map(json_byte_len).sum();
+                        remaining_limit = remaining_limit.saturating_sub(recs.len());
+                        remaining_bytes = remaining_bytes.saturating_sub(used_bytes);
+                    }
                     let coverage = if incomplete {
                         reasons.push(format!("source `{}` is missing input", src.name()));
                         Coverage::Partial
@@ -1663,6 +1715,114 @@ mod tests {
         );
         assert_eq!(dual_res.records[0].msg, "b-second-at-ts");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fanout_reclaims_budget_and_truncates_victoria_response_cleanly() {
+        use std::fmt::Write as _;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!("clio-fanout-budget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let empty_dir = dir.join("empty");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+
+        let mut payload = String::new();
+        for i in 0..20 {
+            let _ = writeln!(
+                payload,
+                "{{\"_time\":\"2026-01-01T00:00:{i:02}Z\",\"_msg\":\"row-{i:02}-padding-for-size-test\",\"service\":\"web\"}}"
+            );
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body_for_server = payload.clone();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req_buf = [0_u8; 4096];
+                let _ = stream.read(&mut req_buf);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/stream+json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_for_server.len(),
+                    body_for_server
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let mut chain = SourceChain::new();
+        chain.push(AnySource::LogFs(LogFsSource::new(
+            "missing-1",
+            dir.join("missing-1"),
+        )));
+        chain.push(AnySource::LogFs(LogFsSource::new(
+            "missing-2",
+            dir.join("missing-2"),
+        )));
+        chain.push(AnySource::LogFs(LogFsSource::new("empty", &empty_dir)));
+        chain.push(AnySource::VictoriaLogs(VictoriaLogsSource::new(
+            "victoria",
+            format!("http://{addr}"),
+        )));
+
+        let pace = Pacer::new(
+            clio_fs::compute::Limits {
+                profile: Some("standard".into()),
+                ..clio_fs::compute::Limits::default()
+            }
+            .resolve()
+            .unwrap(),
+            false,
+        );
+
+        // 1. Tight byte budget truncates VictoriaLogs cleanly at newline boundary instead of Unavailable.
+        let truncated_res = chain.query_paced(
+            &QuerySpec {
+                limit: 100,
+                max_bytes: 900,
+                ..QuerySpec::default()
+            },
+            Some(&pace),
+            ChainMode::FanOut,
+        );
+        let vl_attempt = truncated_res
+            .sources_tried
+            .iter()
+            .find(|a| a.name == "victoria")
+            .expect("victoria attempt");
+        assert_eq!(vl_attempt.status, SourceStatus::Ok);
+        assert!(vl_attempt.truncated);
+        assert!(
+            !truncated_res.records.is_empty() && truncated_res.records.len() < 20,
+            "expected partial newline-truncated rows, got {}",
+            truncated_res.records.len()
+        );
+
+        // 2. Generous budget reclaimed across missing + empty sources delivers all 20 rows without truncation.
+        let full_res = chain.query_paced(
+            &QuerySpec {
+                limit: 40,
+                max_bytes: 16 * 1024,
+                ..QuerySpec::default()
+            },
+            Some(&pace),
+            ChainMode::FanOut,
+        );
+        let vl_full = full_res
+            .sources_tried
+            .iter()
+            .find(|a| a.name == "victoria")
+            .expect("victoria attempt");
+        assert_eq!(vl_full.status, SourceStatus::Ok);
+        assert!(!vl_full.truncated);
+        assert_eq!(full_res.records.len(), 20);
+
+        server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

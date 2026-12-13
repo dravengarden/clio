@@ -7,8 +7,8 @@ use super::{
     read_bounded_line, scan_lines,
 };
 pub use catalog::Catalog;
-pub use clio_compute::Pacer;
 use clio_compute::{Engine, Output, PhysicalPlan};
+pub use clio_compute::{Limits, Pacer};
 use clio_core::Row;
 use std::io::Read;
 use std::{
