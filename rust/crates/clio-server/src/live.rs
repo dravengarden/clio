@@ -45,6 +45,7 @@ impl Worker {
             return Ok(None);
         }
         let config = cfg.compute.clone();
+        let limits = config.limits.resolve()?;
         let mut active = [false; 3];
         for r in &config.rules {
             active[r.input as usize] = true;
@@ -54,7 +55,7 @@ impl Worker {
         let root = cfg.storage.data_dir.clone();
         let path = root.join("compute.checkpoint");
         let retain = parse_duration_ms(&cfg.signals.metrics.max_age)?;
-        let limit = (config.max_memory_bytes / 8).min(2 << 20) as u64;
+        let limit = (config.max_memory_bytes.min(limits.max_memory_bytes) / 8).min(2 << 20) as u64;
         let metric_lag = config
             .rules
             .iter()
@@ -67,10 +68,19 @@ impl Worker {
         let handle = thread::Builder::new()
             .name("clio-compute".into())
             .spawn(move || {
+                let mut journal = config
+                    .decision_journal
+                    .then(|| crate::journal::Writer::new(&config, start));
+
+                let mut gap_detected = false;
                 if path.exists()
-                    && !fs_security::read_private_file_bounded(&path, config.max_memory_bytes)
-                        .is_ok_and(|data| engine.restore(&data, start))
+                    && !fs_security::read_private_file_bounded(
+                        &path,
+                        config.max_memory_bytes.min(limits.max_memory_bytes),
+                    )
+                    .is_ok_and(|data| engine.restore(&data, start))
                 {
+                    gap_detected = true;
                     eprintln!("compute checkpoint incompatible or unreadable, warming");
                     for signal in [Signal::Log, Signal::Span, Signal::Metric] {
                         engine.gap(signal, start);
@@ -79,6 +89,9 @@ impl Worker {
                 let mut last_save = start;
                 let mut minute = start.saturating_sub(metric_lag.unwrap_or(0)) / 60000;
                 loop {
+                    // A live worker has no terminal deadline. Apply the wall
+                    // ceiling to each dispatch batch and expose overruns as gaps.
+                    let pace = clio_compute::Pacer::new(limits.clone(), true);
                     let mut drained = false;
                     for i in 0..1024 {
                         let job = if i == 0 {
@@ -93,6 +106,15 @@ impl Worker {
                         state.bytes.fetch_sub(job.bytes, Ordering::Relaxed);
                         let row = job.record.to_row(Some(&job.def));
                         let now = now_epoch_ms();
+                        if let Some(j) = &mut journal {
+                            j.input(
+                                job.signal,
+                                &row,
+                                job.record.received_unix_nano / 1_000_000,
+                                now,
+                                job.record.event_name.as_deref(),
+                            );
+                        }
                         engine.push(
                             job.signal,
                             EvalContext {
@@ -110,30 +132,41 @@ impl Worker {
                         && minute < now.saturating_sub(lag) / 60000
                     {
                         if now.saturating_sub(lag) / 60000 - minute > 1 {
+                            gap_detected = true;
                             engine.gap(Signal::Metric, now);
                         }
                         minute = now.saturating_sub(lag) / 60000;
                         let end = minute * 60000;
                         state.metric_closed.store(end, Ordering::Release);
-                        if !clio_fs::metric_minute(&root, end, |row, name, kind| {
-                            engine.push(
-                                Signal::Metric,
-                                EvalContext {
-                                    event_time: row.ts_ms,
-                                    receive_time: end - 1,
-                                    evaluation_time: now,
-                                },
-                                &row,
-                                Some(&name),
-                                Some(kind),
-                            );
-                        })
+                        if !clio_fs::metric_minute_paced(
+                            &root,
+                            end,
+                            Some(&pace),
+                            |row, name, kind| {
+                                if let Some(j) = &mut journal {
+                                    j.input(Signal::Metric, &row, end - 1, now, Some(&name));
+                                }
+                                engine.push(
+                                    Signal::Metric,
+                                    EvalContext {
+                                        event_time: row.ts_ms,
+                                        receive_time: end - 1,
+                                        evaluation_time: now,
+                                    },
+                                    &row,
+                                    Some(&name),
+                                    Some(kind),
+                                );
+                            },
+                        )
                         .unwrap_or(false)
                         {
+                            gap_detected = true;
                             engine.gap(Signal::Metric, now);
                         }
                     }
                     if state.metric_gap.swap(false, Ordering::AcqRel) {
+                        gap_detected = true;
                         engine.gap(Signal::Metric, now);
                     }
                     let mut lost = 0;
@@ -147,7 +180,29 @@ impl Worker {
                     if lost > 0 {
                         eprintln!("compute evidence gap: {lost} dropped records");
                     }
+                    if !pace.batch(0) {
+                        for signal in [Signal::Log, Signal::Span, Signal::Metric] {
+                            engine.gap(signal, now);
+                        }
+                        gap_detected = true;
+                    }
                     let output = engine.advance(now);
+                    if let Some(j) = &mut journal {
+                        j.tick(
+                            &root,
+                            budget.as_ref(),
+                            now,
+                            &output,
+                            gap_detected
+                                || lost > 0
+                                || !drained
+                                || config
+                                    .rules
+                                    .iter()
+                                    .any(|r| engine.health(&r.id).is_none_or(|h| !h.complete())),
+                        );
+                        gap_detected = false;
+                    }
                     let stop = state.stop.load(Ordering::Acquire) && drained;
                     if stop
                         || lost > 0
@@ -155,6 +210,7 @@ impl Worker {
                         || now.saturating_sub(last_save) >= 5000
                     {
                         if let Err(e) = save(&engine, &path, budget.as_ref()) {
+                            gap_detected = true;
                             eprintln!("compute checkpoint failed: {e}");
                         }
                         last_save = now;

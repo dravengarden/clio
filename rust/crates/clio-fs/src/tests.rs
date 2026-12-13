@@ -284,6 +284,7 @@ fn legacy_layout_stays_readable_and_sidecar_file_field_is_not_trusted() {
         code_bloom: None,
         payload_tag: None,
         meta_checksum: None,
+        catalog: None,
     };
     atomic_write_json(&dir.join(format!("{base}.meta.json")), &meta).expect("meta");
     let mut active = Vec::new();

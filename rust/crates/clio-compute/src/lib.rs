@@ -1,4 +1,8 @@
 //! Deterministic compute. All time bounds are supplied by the author.
+mod track;
+pub use track::*;
+mod limits;
+pub use limits::*;
 mod live;
 pub use live::*;
 mod reduce;
@@ -89,6 +93,9 @@ pub struct PlanV1 {
     pub fields: BTreeMap<String, Binding>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub select: Option<String>,
+    pub track: Option<Track>,
+    #[serde(default)]
+    pub populations: BTreeMap<String, String>,
     #[serde(default)]
     pub group_by: Vec<String>,
     pub reduce: BTreeMap<String, Reducer>,
@@ -135,6 +142,8 @@ pub struct CheckedLogicalPlan {
 pub struct PhysicalPlan {
     pub logical: CheckedLogicalPlan,
     pub predicate: Option<Program>,
+    pub track: Option<Automaton>,
+    pub populations: Vec<Program>,
     pub keys: Vec<SlotId>,
     pub reductions: Vec<Option<Program>>,
     pub post: Vec<Program>,

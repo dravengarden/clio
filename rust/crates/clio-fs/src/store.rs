@@ -951,6 +951,7 @@ impl SegmentSummaryBuilder {
                 code_bloom: None,
                 payload_tag: None,
                 meta_checksum: None,
+                catalog: Some(crate::compute::Catalog::default()),
             },
             services: BTreeSet::new(),
             services_bytes: 0,
@@ -967,78 +968,91 @@ impl SegmentSummaryBuilder {
 
     fn feed_line(&mut self, line: &str) -> Result<(), ()> {
         let max_keys = crate::bloom::MAX_BLOOM_KEYS;
-        match self.decoder.decode_classified(line) {
-            DecodedLine::Empty | DecodedLine::Definition => Ok(()),
-            DecodedLine::Row(rec) => {
-                self.meta.min_ts_ms = self.meta.min_ts_ms.min(rec.ts_ms);
-                self.meta.max_ts_ms = self.meta.max_ts_ms.max(rec.ts_ms);
-                self.meta.record_count += 1;
-                *self
-                    .meta
-                    .level_counts
-                    .entry(rec.level.as_str().to_owned())
-                    .or_insert(0) += 1;
-                if !self.services_overflow && !self.services.contains(&rec.service) {
-                    let next_bytes = self.services_bytes.saturating_add(rec.service.len());
-                    if self.services.len() >= MAX_INDEX_SERVICES_COUNT
-                        || next_bytes > MAX_INDEX_SERVICES_BYTES
-                    {
-                        self.services_overflow = true;
-                        self.services.clear();
-                        self.services_bytes = 0;
-                    } else {
-                        self.services_bytes = next_bytes;
-                        self.services.insert(rec.service);
-                    }
-                }
-                if let Some(tid) = rec.trace_id.as_deref() {
-                    self.meta.has_traces = true;
-                    if !self.trace_overflow {
-                        self.trace_hashes
-                            .insert(crate::bloom::double_hash_ascii_lower(tid.as_bytes()));
-                        if self.trace_hashes.len() > max_keys {
-                            self.trace_overflow = true;
-                            self.trace_hashes.clear();
-                        }
-                    }
-                }
-                if let Some(sid) = rec.fields.get("span_id").and_then(|v| v.as_str()) {
-                    self.meta.has_spans = true;
-                    if !self.span_overflow {
-                        self.span_hashes
-                            .insert(crate::bloom::double_hash_ascii_lower(sid.as_bytes()));
-                        if self.span_hashes.len() > max_keys {
-                            self.span_overflow = true;
-                            self.span_hashes.clear();
-                        }
-                    }
-                }
-                if let Some(code) = rec.code.as_deref() {
-                    self.meta.has_codes = true;
-                    if !self.code_overflow {
-                        self.code_hashes
-                            .insert(crate::bloom::double_hash(code.as_bytes()));
-                        if self.code_hashes.len() > max_keys {
-                            self.code_overflow = true;
-                            self.code_hashes.clear();
-                        }
-                    }
-                }
-                if let Some(ev) = rec.fields.get("event_name").and_then(|v| v.as_str()) {
-                    self.meta.has_codes = true;
-                    if !self.code_overflow {
-                        self.code_hashes
-                            .insert(crate::bloom::double_hash(ev.as_bytes()));
-                        if self.code_hashes.len() > max_keys {
-                            self.code_overflow = true;
-                            self.code_hashes.clear();
-                        }
-                    }
-                }
-                Ok(())
-            }
-            DecodedLine::UnresolvedRow(_) | DecodedLine::Corrupt => Err(()),
+        if line.trim().is_empty() {
+            return Ok(());
         }
+        let decoded = clio_core::classify(line).ok_or(())?;
+        let event = if let clio_core::Line::Record(r) = &decoded {
+            r.event_name.clone()
+        } else {
+            None
+        };
+        let Some(rec) = self.decoder.accept(decoded) else {
+            return Ok(());
+        };
+        if self.decoder.unresolved() > 0 {
+            return Err(());
+        }
+        if let Some(c) = &mut self.meta.catalog {
+            c.observe(&rec, event.as_deref());
+        }
+
+        self.meta.min_ts_ms = self.meta.min_ts_ms.min(rec.ts_ms);
+        self.meta.max_ts_ms = self.meta.max_ts_ms.max(rec.ts_ms);
+        self.meta.record_count += 1;
+        *self
+            .meta
+            .level_counts
+            .entry(rec.level.as_str().to_owned())
+            .or_insert(0) += 1;
+        if !self.services_overflow && !self.services.contains(&rec.service) {
+            let next_bytes = self.services_bytes.saturating_add(rec.service.len());
+            if self.services.len() >= MAX_INDEX_SERVICES_COUNT
+                || next_bytes > MAX_INDEX_SERVICES_BYTES
+            {
+                self.services_overflow = true;
+                self.services.clear();
+                self.services_bytes = 0;
+            } else {
+                self.services_bytes = next_bytes;
+                self.services.insert(rec.service);
+            }
+        }
+        if let Some(tid) = rec.trace_id.as_deref() {
+            self.meta.has_traces = true;
+            if !self.trace_overflow {
+                self.trace_hashes
+                    .insert(crate::bloom::double_hash_ascii_lower(tid.as_bytes()));
+                if self.trace_hashes.len() > max_keys {
+                    self.trace_overflow = true;
+                    self.trace_hashes.clear();
+                }
+            }
+        }
+        if let Some(sid) = rec.fields.get("span_id").and_then(|v| v.as_str()) {
+            self.meta.has_spans = true;
+            if !self.span_overflow {
+                self.span_hashes
+                    .insert(crate::bloom::double_hash_ascii_lower(sid.as_bytes()));
+                if self.span_hashes.len() > max_keys {
+                    self.span_overflow = true;
+                    self.span_hashes.clear();
+                }
+            }
+        }
+        if let Some(code) = rec.code.as_deref() {
+            self.meta.has_codes = true;
+            if !self.code_overflow {
+                self.code_hashes
+                    .insert(crate::bloom::double_hash(code.as_bytes()));
+                if self.code_hashes.len() > max_keys {
+                    self.code_overflow = true;
+                    self.code_hashes.clear();
+                }
+            }
+        }
+        if let Some(ev) = rec.fields.get("event_name").and_then(|v| v.as_str()) {
+            self.meta.has_codes = true;
+            if !self.code_overflow {
+                self.code_hashes
+                    .insert(crate::bloom::double_hash(ev.as_bytes()));
+                if self.code_hashes.len() > max_keys {
+                    self.code_overflow = true;
+                    self.code_hashes.clear();
+                }
+            }
+        }
+        Ok(())
     }
 
     fn finish(mut self) -> SegmentMeta {

@@ -79,3 +79,32 @@ loss. Narrow the time range if the bounded sort or output buffer fills.
 A cold start, checkpoint mismatch or evidence gap requires a complete
 window before duration timers can run. A compatible checkpoint preserves
 active episodes through warm-up.
+
+## Track and decision replay
+
+Rules support the same [Track patterns and compute limits](cel-v1.md)
+as plans. The worker advances deadlines at event time and closed watermarks.
+Track discards pending correlations on an evidence gap or restart. Existing
+episodes freeze during warm-up. The live wall limit applies to each worker
+batch. Overruns enter the evidence gap path.
+
+Enable the optional journal in the compute table.
+
+```toml
+[compute]
+decision_journal = true
+```
+
+The worker writes a private, checksummed `compute.decisions` file in
+the storage root under the global disk budget. Each batch records the
+configuration digest, session, sequence number, logical clock, ordered
+input digests with timestamps, loss markers and original decisions.
+Raw input attributes are omitted. The journal rolls over at 8 MiB.
+Oversized frames above 1 MiB or failed writes create evidence gaps.
+
+`clio replay --config clio.toml --rule volume --since 1h --mode decision --json`
+returns the recorded transitions and intervals by evaluation time in
+`(since, until]`. It never delivers actions. Choose an end time covered by
+a flushed tick. Missing, damaged or expired frames, configuration changes,
+warm-up and recorded losses give partial coverage with explicit reasons.
+The default `--mode recompute` remains independent of the journal.

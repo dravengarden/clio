@@ -23,8 +23,8 @@ pub use metrics::{
     IntervalStatus, JobRecord, METRICS_LOSS_FILE, MetricJob, MetricLossLedger, MetricsQuery,
     MetricsReport, OTLP_INGEST_JOB_HASH, SeriesSummary, emit_metrics, ensure_otlp_job_record,
     ensure_otlp_job_record_locked, ensure_otlp_job_record_locked_checked, is_otlp_emitter_dir,
-    lock_metrics_emitter, metric_minute, normalize_legacy_otlp_point, publish_rule,
-    read_metric_loss_ledger, read_metrics, valid_interval, validate_otlp_job_record,
+    lock_metrics_emitter, metric_minute, metric_minute_paced, normalize_legacy_otlp_point,
+    publish_rule, read_metric_loss_ledger, read_metrics, valid_interval, validate_otlp_job_record,
     write_metric_loss_ledger,
 };
 pub use store::LogFsStore;
@@ -129,6 +129,9 @@ pub(crate) const CURRENT_INDEX_VERSION: u8 = 5;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SegmentMeta {
+    // Load only on demand to avoid retaining catalogs for an entire stream.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub catalog: Option<compute::Catalog>,
     pub version: u8,
     pub file: String,
     pub min_ts_ms: u64,
@@ -320,6 +323,9 @@ impl SegmentMeta {
         self.compressed_bytes = len;
         self.payload_tag = Some(tag);
         self.meta_checksum = Some(self.compute_meta_checksum());
+        if let Some(c) = &mut self.catalog {
+            c.seal(self.meta_checksum.unwrap());
+        }
         Ok(())
     }
 
@@ -494,6 +500,7 @@ impl SegmentMeta {
             code_bloom: None,
             payload_tag: None,
             meta_checksum: None,
+            catalog: None,
         }
     }
 }

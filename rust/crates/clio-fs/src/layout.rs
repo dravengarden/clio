@@ -147,6 +147,16 @@ pub(crate) fn read_meta(path: &Path) -> Option<SegmentMeta> {
 /// List a store directory (store and legacy layouts). A store generation is read from its
 /// segment once the index exists, otherwise from its active file, never both.
 pub fn list(dir: &Path) -> Result<Listing, FsError> {
+    list_paced(dir, None)
+}
+pub(crate) fn list_paced(
+    dir: &Path,
+    pace: Option<&clio_compute::Pacer>,
+) -> Result<Listing, FsError> {
+    let read_meta = |path: &Path| {
+        let data = crate::compute::bounded(path, MAX_INDEX_FILE_BYTES, pace).ok()?;
+        serde_json::from_slice::<SegmentMeta>(&data).ok()
+    };
     let mut listing = Listing::default();
     let entries = match fs::read_dir(dir) {
         Ok(e) => e,
@@ -212,6 +222,9 @@ pub fn list(dir: &Path) -> Result<Listing, FsError> {
     }
     let mut conflict_actives = std::collections::BTreeSet::new();
     for n in &complete {
+        if pace.is_some_and(clio_compute::Pacer::expired) {
+            return Ok(listing);
+        }
         let seg = seg_name(*n);
         let seg_path = dir.join(&seg);
         if let Some(meta) = read_meta(&dir.join(idx_name(*n))) {

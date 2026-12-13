@@ -107,6 +107,7 @@ impl State {
 struct WindowState {
     reductions: Vec<State>,
     post: Vec<Population>,
+    qualified: Vec<Population>,
 }
 type Group = Vec<WindowState>;
 fn group(plan: &PhysicalPlan) -> Group {
@@ -115,6 +116,7 @@ fn group(plan: &PhysicalPlan) -> Group {
         .keys()
         .map(|_| WindowState {
             post: vec![Population::default(); plan.post.len()],
+            qualified: vec![Population::default(); plan.post.len()],
             reductions: plan
                 .logical
                 .plan
@@ -134,6 +136,9 @@ fn group(plan: &PhysicalPlan) -> Group {
 }
 fn merge(plan: &PhysicalPlan, target: &mut Group, from: Group) {
     for (dst, src) in target.iter_mut().zip(from) {
+        for (a, b) in dst.qualified.iter_mut().zip(src.qualified) {
+            a.merge(b);
+        }
         for (a, b) in dst.post.iter_mut().zip(src.post) {
             a.merge(b);
         }
@@ -171,6 +176,8 @@ impl Ord for Key {
 
 pub struct Engine<'a> {
     plan: &'a PhysicalPlan,
+    tracker: crate::track::Tracker,
+    loss: BTreeMap<&'static str, u64>,
     regs: Registers,
     groups: BTreeMap<Key, Group>,
     overflow: Option<Group>,
@@ -183,8 +190,9 @@ pub struct Engine<'a> {
 #[derive(Debug, Serialize)]
 pub struct Output {
     pub coverage: Coverage,
+    pub track_loss: BTreeMap<&'static str, u64>,
     pub reasons: Vec<String>,
-    pub sources_tried: Vec<&'static str>,
+    pub sources_tried: std::sync::Arc<Value>,
     pub selection: Population,
     pub fields: BTreeMap<String, Value>,
     pub results: Vec<WindowOutput>,
@@ -211,7 +219,7 @@ pub struct Envelope {
     pub quality: Quality,
     pub coverage: Coverage,
     pub reasons: Vec<String>,
-    pub sources_tried: [&'static str; 1],
+    pub sources_tried: std::sync::Arc<Value>,
 }
 
 impl<'a> Engine<'a> {
@@ -223,6 +231,8 @@ impl<'a> Engine<'a> {
         }
         Self {
             plan,
+            tracker: crate::track::Tracker::default(),
+            loss: BTreeMap::new(),
             regs: Registers::default(),
             groups,
             overflow: None,
@@ -251,6 +261,13 @@ impl<'a> Engine<'a> {
         let p = self.plan;
         if !p.intersects(t, t) {
             return;
+        }
+        if p.track.is_some() {
+            row.0.truncate(p.logical.slots.len());
+            if p.logical.plan.evaluation_ms.is_some_and(|end| t > end) {
+                return;
+            }
+            self.expire(t);
         }
         let mut missing = 0_u64;
         for (i, ((slot, b), drift)) in row
@@ -288,6 +305,58 @@ impl<'a> Engine<'a> {
                 }
             }
         }
+        if let Some(a) = &p.track {
+            match self.tracker.observe(a, t, row, missing, &mut self.regs) {
+                Ok(true) => (),
+                Ok(false) => return,
+                Err(e) => {
+                    *self.loss.entry(e).or_default() += 1;
+                    if e != "track max_keys exceeded" {
+                        self.tracker = crate::track::Tracker::default();
+                    }
+                    return;
+                }
+            }
+        }
+        self.reduce(t, row, missing);
+    }
+    fn expire(&mut self, t: u64) {
+        while let Some((time, row, missing)) = self.tracker.expire(t) {
+            self.reduce(time, &row, missing);
+        }
+    }
+
+    /// Only order-independent reducers can merge partial state. Sums
+    /// preserve their exact overflow and rounding order via projected rows.
+    #[must_use]
+    pub fn mergeable(&self) -> bool {
+        self.plan.track.is_none()
+            && self
+                .plan
+                .logical
+                .plan
+                .reduce
+                .values()
+                .all(|r| r.op != Op::Sum)
+    }
+    pub fn append(&mut self, other: Self) {
+        assert!(std::ptr::eq(self.plan, other.plan) && self.mergeable());
+        self.selection.merge(other.selection);
+        self.uncertain_windows |= other.uncertain_windows;
+        for (a, b) in self.drift.iter_mut().zip(other.drift) {
+            a.invalid += b.invalid;
+            a.missing += b.missing;
+        }
+        let p = self.plan;
+        for (key, g) in other.groups {
+            merge(p, admit(p, &mut self.groups, &mut self.overflow, key), g);
+        }
+        if let Some(g) = other.overflow {
+            merge(p, self.overflow.get_or_insert_with(|| group(p)), g);
+        }
+    }
+    fn reduce(&mut self, t: u64, row: &RowSlots, missing: u64) {
+        let p = self.plan;
         let mut key = Key(Vec::with_capacity(p.keys.len()));
         for &i in &p.keys {
             let v = &row.0[i as usize];
@@ -304,21 +373,18 @@ impl<'a> Engine<'a> {
                 expr.eval_bound(row, &mut self.regs, missing)
             }));
         }
-        // Keep the lexicographically smallest keys, independently of arrival order.
-        // Evicted state is merged exactly once into a distinct, unforgeable bucket.
-        let g = if self.groups.len() == p.logical.plan.max_groups && !self.groups.contains_key(&key)
-        {
-            let overflow = self.overflow.get_or_insert_with(|| group(p));
-            if &key > self.groups.last_key_value().unwrap().0 {
-                overflow
-            } else {
-                merge(p, overflow, self.groups.pop_last().unwrap().1);
-                self.groups.entry(key).or_insert_with(|| group(p))
+        let g = admit(p, &mut self.groups, &mut self.overflow, key);
+        for (idx, (states, &(lo, hi))) in g.iter_mut().zip(p.logical.ranges.values()).enumerate() {
+            if let Some(pred) = p.populations.get(idx) {
+                match pred.eval_bound(row, &mut self.regs, missing) {
+                    S::Bool(true) => (),
+                    S::Bool(false) | S::Excluded => continue,
+                    _ => {
+                        self.uncertain_windows |= 1 << idx;
+                        continue;
+                    }
+                }
             }
-        } else {
-            self.groups.entry(key).or_insert_with(|| group(p))
-        };
-        for (states, &(lo, hi)) in g.iter_mut().zip(p.logical.ranges.values()) {
             if !(lo..=hi).contains(&t) {
                 continue;
             }
@@ -342,27 +408,53 @@ impl<'a> Engine<'a> {
             }
             // Count joint validity once per row, even when several
             // dependencies share the same missing or invalid binding.
-            for (pop, expr) in states.post.iter_mut().zip(&p.post) {
-                pop.observe(&if unknown & expr.dependencies != 0 {
+            let n = p.reductions.len();
+            let mask = (1_u64 << n) - 1;
+            let observe = |pop: &mut Population, deps: u64| {
+                pop.observe(&if unknown & deps != 0 {
                     S::Error
-                } else if excluded & expr.dependencies != 0 {
+                } else if excluded & deps != 0 {
                     S::Excluded
                 } else {
                     S::Bool(true)
                 });
+            };
+            for ((pop, qualified), expr) in states
+                .post
+                .iter_mut()
+                .zip(&mut states.qualified)
+                .zip(&p.post)
+            {
+                let local = expr.dependencies & mask;
+                let aligned = expr
+                    .dependencies
+                    .checked_shr(((idx + 1) * n) as u32)
+                    .unwrap_or(0)
+                    & mask;
+                if aligned != 0 {
+                    observe(qualified, aligned);
+                }
+                if local != 0 || expr.dependencies == 0 {
+                    observe(pop, local | aligned);
+                }
             }
         }
     }
 
     #[must_use]
-    pub fn finish(mut self, reasons: Vec<String>) -> Output {
+    pub fn finish(mut self, mut reasons: Vec<String>) -> Output {
         const UNCERTAIN: &str = "unknown selection or group key";
         let p = self.plan;
+        if let Some(end) = p.logical.plan.evaluation_ms {
+            self.expire(end);
+        }
+        reasons.extend(self.loss.keys().map(|e| (*e).to_owned()));
         let acquisition_issues = reasons.len();
         let mut out = Output {
             coverage: Coverage::Complete,
             reasons,
-            sources_tried: vec!["log_fs"],
+            track_loss: self.loss,
+            sources_tried: json!(["log_fs"]).into(),
             selection: self.selection,
             fields: p
                 .logical
@@ -385,6 +477,26 @@ impl<'a> Engine<'a> {
             .map(|(k, g)| (Some(k.0), g))
             .chain(self.overflow.map(|g| (None, g)));
         for (key, g) in groups {
+            let n = p.reductions.len();
+            let aligned: Vec<_> = if g.len() > 1 && g.len() * n <= 32 && !p.post.is_empty() {
+                g.iter()
+                    .flat_map(|state| {
+                        state
+                            .reductions
+                            .iter()
+                            .zip(p.logical.plan.reduce.values())
+                            .map(|(s, r)| (s.scalar(r.op), s.failed))
+                    })
+                    .collect()
+            } else {
+                vec![]
+            };
+            let mut joint = vec![Population::default(); p.post.len()];
+            for state in &g {
+                for (total, &pop) in joint.iter_mut().zip(&state.qualified) {
+                    total.merge(pop);
+                }
+            }
             for (idx, ((window, range), states)) in p.logical.ranges.iter().zip(g).enumerate() {
                 let mut values = BTreeMap::new();
                 let mut emit = |name: &str, value: Value, pop: Population, failed: bool| {
@@ -422,7 +534,7 @@ impl<'a> Engine<'a> {
                                 Coverage::Partial
                             },
                             reasons: issues,
-                            sources_tried: ["log_fs"],
+                            sources_tried: out.sources_tried.clone(),
                         },
                     );
                 };
@@ -437,14 +549,43 @@ impl<'a> Engine<'a> {
                     emit(name, val, s.pop, s.failed);
                     slots.0.push(v);
                 }
-                for ((name, prog), pop) in p.logical.plan.post.keys().zip(&p.post).zip(states.post)
+                slots.0.extend(aligned.iter().map(|s| s.0.clone()));
+                for (post_idx, ((name, prog), mut pop)) in p
+                    .logical
+                    .plan
+                    .post
+                    .keys()
+                    .zip(&p.post)
+                    .zip(states.post)
+                    .enumerate()
                 {
                     let v = prog.eval(&slots, &mut self.regs);
-                    let bad = states
-                        .reductions
-                        .iter()
-                        .enumerate()
-                        .any(|(i, s)| s.failed && prog.dependencies & (1 << i) != 0);
+                    let mut cross_bad = false;
+                    if prog.dependencies >> n != 0 {
+                        if prog.dependencies & ((1 << n) - 1) == 0 {
+                            pop = joint[post_idx];
+                        } else {
+                            let mut totals = joint[post_idx];
+                            let overlap = states.qualified[post_idx];
+                            totals.matched -= overlap.matched;
+                            totals.valid -= overlap.valid;
+                            totals.unknown -= overlap.unknown;
+                            totals.excluded -= overlap.excluded;
+                            pop.merge(totals);
+                        }
+                        for (j, (_, failed)) in aligned.iter().enumerate() {
+                            if prog.dependencies & (1 << (n + j)) != 0 {
+                                cross_bad |=
+                                    *failed || self.uncertain_windows & (1 << (j / n)) != 0;
+                            }
+                        }
+                    }
+                    let bad = cross_bad
+                        || states
+                            .reductions
+                            .iter()
+                            .enumerate()
+                            .any(|(i, s)| s.failed && prog.dependencies & (1 << i) != 0);
                     let failed =
                         bad || v.ty().is_none() || matches!(v,S::Double(d) if !d.is_finite());
                     emit(
@@ -467,5 +608,26 @@ impl<'a> Engine<'a> {
             out.coverage = Coverage::Partial;
         }
         out
+    }
+}
+
+fn admit<'a>(
+    p: &PhysicalPlan,
+    groups: &'a mut BTreeMap<Key, Group>,
+    extra: &'a mut Option<Group>,
+    key: Key,
+) -> &'a mut Group {
+    // Keep the lexicographically smallest keys, independently of arrival order.
+    // Evicted state is merged exactly once into a distinct, unforgeable bucket.
+    if groups.len() == p.logical.plan.max_groups && !groups.contains_key(&key) {
+        let overflow = extra.get_or_insert_with(|| group(p));
+        if &key > groups.last_key_value().unwrap().0 {
+            overflow
+        } else {
+            merge(p, overflow, groups.pop_last().unwrap().1);
+            groups.entry(key).or_insert_with(|| group(p))
+        }
+    } else {
+        groups.entry(key).or_insert_with(|| group(p))
     }
 }

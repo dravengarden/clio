@@ -51,6 +51,8 @@ pub struct RuleV1 {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub select: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub track: Option<crate::Track>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub group_by: Option<String>,
     pub reduce: BTreeMap<String, Reducer>,
     pub windows: BTreeMap<String, Window>,
@@ -90,15 +92,24 @@ fn severity() -> AlertSeverity {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ComputeConfig {
+    #[serde(default, skip_serializing_if = "default_limits")]
+    pub limits: crate::Limits,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub decision_journal: bool,
     #[serde(default = "budget")]
     pub max_memory_bytes: usize,
     #[serde(default)]
     pub rules: Vec<RuleV1>,
 }
+fn default_limits(l: &crate::Limits) -> bool {
+    *l == crate::Limits::default()
+}
 impl Default for ComputeConfig {
     fn default() -> Self {
         Self {
             max_memory_bytes: MAX_STATE,
+            limits: crate::Limits::default(),
+            decision_journal: false,
             rules: vec![],
         }
     }
@@ -218,6 +229,8 @@ pub struct Health {
     pub late: u64,
     pub future: u64,
     pub overflow: u64,
+    #[serde(default)]
+    pub track_loss: u64,
     pub gaps: u64,
     pub warming: bool,
 }
@@ -242,6 +255,8 @@ struct Group {
 }
 #[derive(Default, Serialize, Deserialize)]
 struct History {
+    #[serde(default, skip)]
+    tracker: crate::track::Tracker,
     groups: BTreeMap<String, Group>,
     overflow: Group,
     health: Health,
@@ -256,6 +271,7 @@ struct Decision {
     columns: Vec<usize>,
 }
 struct Family {
+    track: Option<crate::Automaton>,
     fields: Vec<usize>,
     predicate: Option<usize>,
     key: Option<usize>,
@@ -382,7 +398,13 @@ impl Live {
             regs: Registers::default(),
             slots: RowSlots(Vec::with_capacity(64)),
             hash: digest(&serde_json::to_vec(config).unwrap()),
-            limit: config.max_memory_bytes,
+            limit: config.max_memory_bytes.min(
+                config
+                    .limits
+                    .resolve()
+                    .expect("admitted limits")
+                    .max_memory_bytes,
+            ),
         };
         let mut programs: [BTreeMap<Vec<u8>, usize>; 3] = Default::default();
         for CompiledRule {
@@ -438,6 +460,8 @@ impl Live {
                         || (r.reduce == spec.reduce
                             && f.reducers.len() == spec.reduce.len()
                             && f.decisions.iter().all(|d| d.spec.reduce == spec.reduce)))
+                        && spec.track.is_none()
+                        && r.track.is_none()
                         && f.fields == fields
                         && f.key == key
                         && f.predicate == predicate
@@ -464,6 +488,7 @@ impl Live {
                         history.groups.insert(k.clone(), Group::default());
                     }
                     graph.families.push(Family {
+                        track: base.track,
                         fields: fields.clone(),
                         predicate,
                         key,
@@ -610,97 +635,112 @@ impl Live {
                 h.unknown(ctx.evaluation_time);
                 continue;
             }
-            let key = match family.key.map(|k| &self.slots.0[k]) {
-                None => SINGLE,
-                Some(S::String(s)) if s.len() <= 128 => s.as_ref(),
-                _ => {
-                    h.unknown(ctx.evaluation_time);
-                    continue;
+            if family.track.is_some() {
+                family.expire(t, &graph.expressions, &mut self.regs);
+                let r = &family.decisions[0].spec;
+                let h = &mut family.history;
+                match h.tracker.observe(
+                    family.track.as_ref().unwrap(),
+                    t,
+                    &mut self.slots,
+                    missing,
+                    &mut self.regs,
+                ) {
+                    Ok(false) => continue,
+                    Err(e) => {
+                        h.health.track_loss += 1;
+                        if e == "track max_keys exceeded" {
+                            // Reject only the new key. Preserve previously admitted keys,
+                            // but freeze decisions over any affected evidence window.
+                            h.health.overflow += 1;
+                            let admitted = std::mem::take(&mut h.tracker);
+                            h.unknown(ctx.evaluation_time);
+                            h.tracker = admitted;
+                        } else {
+                            h.unknown(ctx.evaluation_time);
+                        }
+                        continue;
+                    }
+                    Ok(true) => (),
                 }
-            };
-            if !r.expected_keys.is_empty() && !h.groups.contains_key(key) {
-                h.health.population.observe(&S::Excluded);
-                continue;
-            }
-            let group = if !h.groups.contains_key(key) && h.groups.len() >= r.max_groups {
-                h.health.overflow += 1;
-                &mut h.overflow
+                h.record(
+                    r,
+                    family.key,
+                    family.buckets,
+                    &family.reducers,
+                    &self.slots,
+                    t,
+                    ctx.evaluation_time,
+                    |i| {
+                        graph.expressions[i].program.eval_bound(
+                            &self.slots,
+                            &mut self.regs,
+                            missing,
+                        )
+                    },
+                );
             } else {
-                if !h.groups.contains_key(key) {
-                    h.groups.insert(key.into(), Group::default());
-                }
-                h.groups.get_mut(key).unwrap()
-            };
-
-            let index = (start / r.step_ms) % family.buckets as u64;
-            let bucket = group.ring.entry(index).or_insert_with(|| Bucket {
-                start,
-                latest: t,
-                values: vec![State::default(); family.reducers.len()],
-            });
-            if bucket.start != start {
-                if bucket.start > start {
-                    h.unknown(ctx.evaluation_time);
-                    continue;
-                }
-                bucket.start = start;
-                bucket.latest = t;
-                bucket.values.fill_with(State::default);
-            }
-            bucket.latest = bucket.latest.max(t);
-            let mut bad = false;
-            for (state, &(op, program)) in bucket.values.iter_mut().zip(&family.reducers) {
-                let v = program.map_or(S::Int(1), &mut eval);
-                bad |= !finite(&v);
-                state.add(op, t, v, &[]);
-                bad |= state.failed;
-            }
-            if bad {
-                h.unknown(ctx.evaluation_time);
-            } else {
-                h.health.population.observe(&S::Bool(true));
+                h.record(
+                    r,
+                    family.key,
+                    family.buckets,
+                    &family.reducers,
+                    &self.slots,
+                    t,
+                    ctx.evaluation_time,
+                    eval,
+                );
             }
         }
     }
     pub fn advance(&mut self, now: u64) -> Decisions {
         let mut out = Decisions::default();
         let mut output_left = self.limit / 8;
-        for f in self.graphs.iter_mut().flat_map(|g| &mut g.families) {
-            let step = f.decisions[0].spec.step_ms;
-            let lag = f.decisions[0].spec.lateness_ms;
-            let end = now.saturating_sub(lag) / step * step;
-            if end.saturating_sub(f.history.watermark) / step > 4096 {
-                f.history.gap(now);
-                f.history.watermark = end;
-            }
-            while f.history.watermark < end {
-                // Reserve the worst case for this tick before mutating episodes.
-                let cost = f
-                    .decisions
-                    .iter()
-                    .map(|d| {
-                        512 * f.history.groups.len()
-                            + if d.emit.is_some() {
-                                256 + 256 * f.history.groups.len()
-                            } else {
-                                0
-                            }
-                    })
-                    .sum::<usize>();
-                if cost > output_left {
+        for graph in &mut self.graphs {
+            for f in &mut graph.families {
+                let step = f.decisions[0].spec.step_ms;
+                let lag = f.decisions[0].spec.lateness_ms;
+                let end = now.saturating_sub(lag) / step * step;
+                if end.saturating_sub(f.history.watermark) / step > 4096 {
                     f.history.gap(now);
                     f.history.watermark = end;
-                    break;
                 }
-                let before = out.transitions.len();
-                let intervals = out.intervals.len();
-                f.history.watermark += step;
-                f.tick(&mut self.slots, &mut self.regs, &mut out);
-                output_left -= (out.transitions.len() - before) * 512
-                    + out.intervals[intervals..]
+                while f.history.watermark < end {
+                    if f.track.is_some() {
+                        f.expire(
+                            f.history.watermark + step - 1,
+                            &graph.expressions,
+                            &mut self.regs,
+                        );
+                    }
+                    // Reserve the worst case for this tick before mutating episodes.
+                    let cost = f
+                        .decisions
                         .iter()
-                        .map(|m| 256 + 256 * m.points.len())
+                        .map(|d| {
+                            512 * f.history.groups.len()
+                                + if d.emit.is_some() {
+                                    256 + 256 * f.history.groups.len()
+                                } else {
+                                    0
+                                }
+                        })
                         .sum::<usize>();
+                    if cost > output_left {
+                        f.history.gap(now);
+                        f.history.watermark = end;
+                        break;
+                    }
+                    let before = out.transitions.len();
+                    let intervals = out.intervals.len();
+                    f.history.watermark += step;
+                    f.tick(&mut self.slots, &mut self.regs, &mut out);
+                    output_left -= (out.transitions.len() - before) * 512
+                        + out.intervals[intervals..]
+                            .iter()
+                            .map(|m| 256 + 256 * m.points.len())
+                            .sum::<usize>();
+                }
             }
         }
         out
@@ -759,6 +799,7 @@ impl History {
         self.gap(t);
     }
     fn gap(&mut self, t: u64) {
+        self.tracker = crate::track::Tracker::default();
         self.clean_since = self.clean_since.max(t);
         self.health.gaps += 1;
         self.health.warming = true;
@@ -897,6 +938,90 @@ impl Family {
             if d.emit.is_some() {
                 out.intervals.push(interval);
             }
+        }
+    }
+}
+
+impl History {
+    #[allow(clippy::too_many_arguments)]
+    fn record(
+        &mut self,
+        r: &RuleV1,
+        key_slot: Option<usize>,
+        buckets: usize,
+        reducers: &[(Op, Option<usize>)],
+        slots: &RowSlots,
+        t: u64,
+        now: u64,
+        mut eval: impl FnMut(usize) -> S,
+    ) {
+        let h = self;
+        let start = t - t % r.step_ms;
+        let key = match key_slot.map(|k| &slots.0[k]) {
+            None => SINGLE,
+            Some(S::String(s)) if s.len() <= 128 => s.as_ref(),
+            _ => {
+                h.unknown(now);
+                return;
+            }
+        };
+        if !r.expected_keys.is_empty() && !h.groups.contains_key(key) {
+            h.health.population.observe(&S::Excluded);
+            return;
+        }
+        let group = if !h.groups.contains_key(key) && h.groups.len() >= r.max_groups {
+            h.health.overflow += 1;
+            &mut h.overflow
+        } else {
+            if !h.groups.contains_key(key) {
+                h.groups.insert(key.into(), Group::default());
+            }
+            h.groups.get_mut(key).unwrap()
+        };
+
+        let index = (start / r.step_ms) % buckets as u64;
+        let bucket = group.ring.entry(index).or_insert_with(|| Bucket {
+            start,
+            latest: t,
+            values: vec![State::default(); reducers.len()],
+        });
+        if bucket.start != start {
+            if bucket.start > start {
+                h.unknown(now);
+                return;
+            }
+            bucket.start = start;
+            bucket.latest = t;
+            bucket.values.fill_with(State::default);
+        }
+        bucket.latest = bucket.latest.max(t);
+        let mut bad = false;
+        for (state, &(op, program)) in bucket.values.iter_mut().zip(reducers) {
+            let v = program.map_or(S::Int(1), &mut eval);
+            bad |= !finite(&v);
+            state.add(op, t, v, &[]);
+            bad |= state.failed;
+        }
+        if bad {
+            h.unknown(now);
+        } else {
+            h.health.population.observe(&S::Bool(true));
+        }
+    }
+}
+impl Family {
+    fn expire(&mut self, t: u64, expressions: &[Expression], regs: &mut Registers) {
+        while let Some((time, row, missing)) = self.history.tracker.expire(t) {
+            self.history.record(
+                &self.decisions[0].spec,
+                self.key,
+                self.buckets,
+                &self.reducers,
+                &row,
+                time,
+                t,
+                |i| expressions[i].program.eval_bound(&row, regs, missing),
+            );
         }
     }
 }

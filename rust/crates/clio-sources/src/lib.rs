@@ -7,6 +7,7 @@ pub use file::{FieldMap, NdjsonFileSource};
 use clio_core::{
     Coverage, LogSource, QueryResult, QuerySpec, Row, Severity, SourceAttempt, SourceStatus,
 };
+use clio_fs::compute::Pacer;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -34,6 +35,10 @@ pub enum SourceError {
 pub enum ChainMode {
     Fallback,
     FanOut,
+}
+
+fn phase_timeout(pace: Option<&Pacer>, cap: Duration) -> Duration {
+    pace.map_or(cap, |p| p.remaining(cap))
 }
 
 pub struct LogFsSource {
@@ -122,6 +127,15 @@ impl LogSource for VictoriaLogsSource {
         "victoria_logs"
     }
     fn query(&self, spec: &QuerySpec) -> Result<(Vec<Row>, bool), Self::Error> {
+        self.snapshot(spec, None)
+    }
+}
+impl VictoriaLogsSource {
+    fn snapshot(
+        &self,
+        spec: &QuerySpec,
+        pace: Option<&Pacer>,
+    ) -> Result<(Vec<Row>, bool), SourceError> {
         let mut parts = Vec::new();
         if let Some(svc) = &spec.service {
             let base = svc.strip_suffix(".service").unwrap_or(svc);
@@ -146,7 +160,7 @@ impl LogSource for VictoriaLogsSource {
             self.endpoint.trim_end_matches('/')
         );
         let agent = ureq::Agent::config_builder()
-            .timeout_global(Some(self.timeout))
+            .timeout_global(Some(phase_timeout(pace, self.timeout)))
             .build()
             .new_agent();
         let mut form = vec![("query", query), ("limit", limit.to_string())];
@@ -160,10 +174,23 @@ impl LogSource for VictoriaLogsSource {
             .post(&url)
             .send_form(form)
             .map_err(|e| SourceError::Http(e.to_string()))?;
-        let text = resp
-            .body_mut()
-            .read_to_string()
-            .map_err(|e| SourceError::Http(e.to_string()))?;
+        let text = if let Some(pace) = pace {
+            use std::io::Read;
+            let mut text = String::new();
+            clio_fs::compute::metered(resp.body_mut().as_reader(), pace, true)
+                .take(spec.max_bytes as u64 + 1)
+                .read_to_string(&mut text)?;
+            if text.len() > spec.max_bytes {
+                return Err(SourceError::Unavailable(
+                    "compute source byte budget exceeded".into(),
+                ));
+            }
+            text
+        } else {
+            resp.body_mut()
+                .read_to_string()
+                .map_err(|e| SourceError::Http(e.to_string()))?
+        };
         let mut out = Vec::new();
         let mut raw_rows = 0_usize;
         for line in text.lines() {
@@ -273,12 +300,23 @@ impl JournaldSource {
     /// distinguishing ordinary `--limit` truncation from input loss (timeout, byte cap, or
     /// oversized skipped line) (R14#52, R15#34, R15#35).
     pub fn query_ex(&self, spec: &QuerySpec) -> Result<(Vec<Row>, bool, bool), SourceError> {
+        self.snapshot(spec, None)
+    }
+    fn snapshot(
+        &self,
+        spec: &QuerySpec,
+        pace: Option<&Pacer>,
+    ) -> Result<(Vec<Row>, bool, bool), SourceError> {
         use std::io::{BufRead as _, Read as _};
-        const MAX_JOURNALD_STDOUT_BYTES: usize = 16 * 1024 * 1024;
         const MAX_JOURNALD_LINE_BYTES: usize = 512 * 1024;
         const MAX_JOURNALD_STDERR_BYTES: usize = 64 * 1024;
         const MAX_JOURNALD_WALL: std::time::Duration = std::time::Duration::from_secs(10);
 
+        let stdout_cap = if pace.is_some() {
+            spec.max_bytes.min(16 << 20)
+        } else {
+            16 << 20
+        };
         let mut cmd = Command::new("journalctl");
         cmd.args(["--no-pager", "-o", "json"]);
         if let Some(unit) = self.unit.as_deref().or(spec.service.as_deref()) {
@@ -342,7 +380,7 @@ impl JournaldSource {
         // Stream stdout in a dedicated reader thread so the caller enforces a hard wall-time
         // deadline even if `journalctl` stalls mid-line or never closes its pipe (R15#34).
         let spec_cloned = spec.clone();
-        let deadline = std::time::Instant::now() + MAX_JOURNALD_WALL;
+        let deadline = std::time::Instant::now() + phase_timeout(pace, MAX_JOURNALD_WALL);
         let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_reader = std::sync::Arc::clone(&stop_flag);
         let (out_tx, out_rx) = std::sync::mpsc::sync_channel::<
@@ -372,13 +410,13 @@ impl JournaldSource {
                         stopped_early = true;
                         break;
                     }
-                    if total_bytes >= MAX_JOURNALD_STDOUT_BYTES {
+                    if total_bytes >= stdout_cap {
                         input_lost = true;
                         stopped_early = true;
                         break;
                     }
                     line_buf.clear();
-                    let remaining_total = MAX_JOURNALD_STDOUT_BYTES.saturating_sub(total_bytes);
+                    let remaining_total = stdout_cap.saturating_sub(total_bytes);
                     let read_cap = (MAX_JOURNALD_LINE_BYTES + 1).min(remaining_total + 1) as u64;
                     let n = match (&mut reader)
                         .take(read_cap)
@@ -394,7 +432,7 @@ impl JournaldSource {
                         break;
                     }
                     total_bytes = total_bytes.saturating_add(n);
-                    if total_bytes > MAX_JOURNALD_STDOUT_BYTES {
+                    if total_bytes > stdout_cap {
                         input_lost = true;
                         stopped_early = true;
                         break;
@@ -405,7 +443,7 @@ impl JournaldSource {
                         loop {
                             if stop_reader.load(std::sync::atomic::Ordering::Acquire)
                                 || std::time::Instant::now() >= deadline
-                                || total_bytes >= MAX_JOURNALD_STDOUT_BYTES
+                                || total_bytes >= stdout_cap
                             {
                                 stopped_early = true;
                                 break;
@@ -668,6 +706,92 @@ impl CommandSource {
         }
     }
 }
+impl CommandSource {
+    // A compute scan must bound stdout before parsing or buffering it.
+    fn snapshot(
+        &self,
+        spec: &QuerySpec,
+        pace: &Pacer,
+    ) -> Result<(Vec<Row>, bool, bool, Option<u64>), SourceError> {
+        use std::io::Read;
+        use std::process::Stdio;
+        let Some((program, args)) = self.argv.split_first() else {
+            return Err(SourceError::Unavailable("empty command".into()));
+        };
+        let mut child = Command::new(program)
+            .args(args)
+            .envs(&self.env)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut stdout = child.stdout.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            loop {
+                let mut block = vec![0; 65536];
+                match stdout.read(&mut block) {
+                    Ok(n) => {
+                        block.truncate(n);
+                        if tx.send(Ok(block)).is_err() || n == 0 {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        break;
+                    }
+                }
+            }
+        });
+        let mut bytes = vec![];
+        let mut complete = false;
+        let deadline = std::time::Instant::now() + pace.remaining(Duration::from_secs(10));
+        while let Ok(Ok(block)) =
+            rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+        {
+            if block.is_empty() {
+                complete = true;
+                break;
+            }
+            if !pace.batch(block.len()) || bytes.len() + block.len() > spec.max_bytes {
+                break;
+            }
+            bytes.extend(block);
+        }
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if !complete || std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                break child.wait()?;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        if !complete || !status.success() {
+            return Err(SourceError::Unavailable(
+                "compute command failed or exceeded time/byte budget".into(),
+            ));
+        }
+        let mut rows = Vec::new();
+        let mut bad = false;
+        for line in bytes.split(|&b| b == b'\n').filter(|line| !line.is_empty()) {
+            match serde_json::from_slice::<Row>(line) {
+                Ok(row) if spec.matches(&row) => {
+                    if rows.len() >= spec.limit {
+                        return Ok((rows, true, bad, None));
+                    }
+                    rows.push(row);
+                }
+                Ok(_) => (),
+                Err(_) => bad = true,
+            }
+        }
+        rows.sort_by_key(|row| row.ts_ms);
+        Ok((rows, false, bad, None))
+    }
+}
 impl LogSource for CommandSource {
     type Error = SourceError;
     fn name(&self) -> &str {
@@ -747,7 +871,71 @@ impl AnySource {
     fn query_chain_ex(
         &self,
         spec: &QuerySpec,
+        pace: Option<&Pacer>,
+        file: Option<&Path>,
     ) -> Result<(Vec<Row>, bool, bool, Option<u64>), SourceError> {
+        if let Some(pace) = pace {
+            match self {
+                Self::NdjsonFile(src) => {
+                    // The NDJSON adapter owns decoding and suffix selection. Charge
+                    // its input file as a single source batch before acquisition.
+                    if let Some(path) = file {
+                        let len = std::fs::metadata(path)?.len();
+                        if !pace.batch(usize::try_from(len).unwrap_or(usize::MAX)) {
+                            return Ok((vec![], true, true, None));
+                        }
+                    }
+                    return src.query_ex_with_discard(spec);
+                }
+                Self::LogFs(src) => {
+                    // Keep a count- and byte-bounded newest suffix even on unsorted
+                    // input. Remember the discarded boundary for cross-source ties.
+                    let mut rows = BTreeMap::new();
+                    let mut used = 0;
+                    let mut ordinal = 0_u64;
+                    let mut discard = None::<u64>;
+                    let issues = clio_fs::compute::history(
+                        &src.dir,
+                        spec.from_ms.unwrap_or(0),
+                        pace,
+                        |row, _, _| {
+                            if !spec.matches(row) || discard.is_some_and(|t| row.ts_ms < t) {
+                                return;
+                            }
+                            ordinal += 1;
+                            let size = serde_json::to_vec(row).unwrap().len() + 2;
+                            used += size;
+                            rows.insert((row.ts_ms, ordinal), (row.clone(), size));
+                            while rows.len() > spec.limit || used > spec.max_bytes {
+                                let ((t, _), (_, cost)) = rows.pop_first().unwrap();
+                                used -= cost;
+                                discard = Some(t);
+                            }
+                        },
+                    )?;
+                    return Ok((
+                        rows.into_values().map(|(r, _)| r).collect(),
+                        discard.is_some(),
+                        !issues.is_empty(),
+                        discard,
+                    ));
+                }
+                Self::VictoriaLogs(src) => {
+                    return src
+                        .snapshot(spec, Some(pace))
+                        .map(|(rows, trunc)| (rows, trunc, trunc, None));
+                }
+                Self::Command(src) => return src.snapshot(spec, pace),
+                Self::Journald(src) => {
+                    let (rows, trunc, inc) = src.snapshot(spec, Some(pace))?;
+                    let bytes = rows
+                        .iter()
+                        .map(|r| serde_json::to_vec(r).unwrap().len())
+                        .sum();
+                    return Ok((rows, trunc, inc || !pace.batch(bytes), None));
+                }
+            }
+        }
         match self {
             Self::LogFs(s) => s.query_ex_with_discard(spec),
             Self::NdjsonFile(s) => s.query_ex_with_discard(spec),
@@ -867,6 +1055,11 @@ impl SourcesConfig {
         entries.sort_by_key(|e| e.priority);
         let mut chain = SourceChain::new();
         for e in entries {
+            if e.kind == "ndjson_file"
+                && let Some(path) = &e.path
+            {
+                chain.files.insert(chain.sources.len(), path.into());
+            }
             let src = match e.kind.as_str() {
                 "log_fs" => AnySource::LogFs(LogFsSource::new(
                     e.name,
@@ -906,14 +1099,13 @@ impl SourcesConfig {
 
 #[derive(Default)]
 pub struct SourceChain {
+    files: BTreeMap<usize, PathBuf>,
     sources: Vec<AnySource>,
 }
 impl SourceChain {
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            sources: Vec::new(),
-        }
+        Self::default()
     }
     pub fn push(&mut self, source: AnySource) {
         self.sources.push(source);
@@ -921,13 +1113,32 @@ impl SourceChain {
 
     #[must_use]
     pub fn query(&self, spec: &QuerySpec, mode: ChainMode) -> QueryResult {
+        self.query_paced(spec, None, mode)
+    }
+    /// Bounded compute snapshots retain acquisition order for ties and
+    /// propagate any truncation, including an incomplete fallback source.
+    #[must_use]
+    pub fn query_paced(
+        &self,
+        spec: &QuerySpec,
+        pace: Option<&Pacer>,
+        mode: ChainMode,
+    ) -> QueryResult {
         let mut attempts = Vec::new();
         let mut reasons = Vec::new();
         // (records, truncated, coverage, discarded_max_ts) of each successful source, in order.
         let mut answers: Vec<(Vec<Row>, bool, Coverage, Option<u64>)> = Vec::new();
         let mut failed = false;
-        for src in &self.sources {
-            match src.query_chain_ex(spec) {
+        for (index, src) in self.sources.iter().enumerate() {
+            if pace.is_some_and(Pacer::expired) {
+                break;
+            }
+            let mut local = spec.clone();
+            if pace.is_some() && mode == ChainMode::FanOut {
+                local.limit = (local.limit / self.sources.len()).max(1);
+                local.max_bytes = (local.max_bytes / self.sources.len()).max(1);
+            }
+            match src.query_chain_ex(&local, pace, self.files.get(&index).map(PathBuf::as_path)) {
                 Ok((recs, trunc, incomplete, disc_ts)) => {
                     let coverage = if incomplete {
                         reasons.push(format!("source `{}` is missing input", src.name()));

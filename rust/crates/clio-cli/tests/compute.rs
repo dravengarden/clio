@@ -616,3 +616,378 @@ fn shared_multiwindow_and_overflow_preserve_firing() {
     assert_eq!(firing[0].episode_key, resolved[0].episode_key);
     assert!(!resolved[0].firing);
 }
+
+#[test]
+fn track_patterns_virtual_clock_and_isolation() {
+    for (pattern, events, elapsed) in [
+        (
+            json!({"pattern":"sequence","end":"v == 2"}),
+            vec![(10, 1), (50, 1), (80, 2)],
+            70,
+        ),
+        (
+            json!({"pattern":"consecutive","count":2}),
+            vec![(10, 1), (20, 0), (40, 1), (80, 1)],
+            40,
+        ),
+        (
+            json!({"pattern":"without","end":"v == 2","duration_ms":50}),
+            vec![(10, 1), (20, 2), (30, 1)],
+            50,
+        ),
+    ] {
+        let mut track = json!({"key":"k","max_keys":1,"ttl_ms":100,"start":"v == 1"});
+        track
+            .as_object_mut()
+            .unwrap()
+            .extend(pattern.as_object().unwrap().clone());
+        let mut spec = json!({"version":1,"evaluation_ms":100,"fields":{"k":{"attr":"service","type":"string"},"v":{"attr":"attributes.v","type":"int"}},"track":track,"reduce":{"duration":{"op":"sum","expr":"elapsed_ms"}}});
+        let checked = plan(spec.clone());
+        let mut engine = Engine::new(&checked);
+        spec.as_object_mut().unwrap().remove("evaluation_ms");
+        spec.as_object_mut().unwrap().extend(json!({"id":"track","input":"log","step_ms":100,"windows":{"w":{"width_ms":100}},"when":format!("w_duration == {elapsed}")}).as_object().unwrap().clone());
+        let cfg: ComputeConfig = serde_json::from_value(json!({"rules":[spec]})).unwrap();
+        let mut live = clio_cel::live(&cfg, 0).unwrap();
+        for (t, v) in events {
+            engine.push(t, &mut RowSlots(vec![S::text("unknown"), S::Int(v)]));
+            let mut rec = LogRecord {
+                received_unix_nano: t * 1_000_000,
+                ..LogRecord::default()
+            };
+            rec.attributes.insert("v".into(), json!(v));
+            live.push(
+                Signal::Log,
+                EvalContext {
+                    event_time: t,
+                    receive_time: t,
+                    evaluation_time: t,
+                },
+                &rec.to_row(None),
+                None,
+                None,
+            );
+        }
+        let out = engine.finish(vec![]);
+        assert_eq!(out.results[0].values["duration"].value, elapsed);
+        assert_eq!(live.advance(100).transitions.len(), 1);
+    }
+    let p = plan(
+        json!({"version":1,"fields":{"k":{"attr":"service","type":"string"},"v":{"attr":"attributes.v","type":"int"}},"track":{"key":"k","max_keys":1,"ttl_ms":10,"pattern":"sequence","start":"v == 1","end":"v == 2"},"reduce":{"n":{"op":"count"}}}),
+    );
+    let mut engine = Engine::new(&p);
+    for (t, key, v) in [(0, "one", 1), (1, "two", 1), (2, "two", 2), (10, "one", 2)] {
+        engine.push(t, &mut RowSlots(vec![S::text(key), S::Int(v)]));
+    }
+    let out = engine.finish(vec![]);
+    assert_eq!(out.coverage, Coverage::Partial);
+    assert_eq!(out.track_loss["track max_keys exceeded"], 1);
+    assert_eq!(out.results[0].values["n"].value, 0);
+}
+
+#[test]
+fn catalog_ranges_cohorts_and_parallel_differential() {
+    let dir = Temp::new("catalog");
+    let mut store = LogFsStore::open(&dir.0, None).unwrap();
+    for i in 1..=4 {
+        let mut rec = LogRecord {
+            received_unix_nano: i * 1_000_000,
+            ..LogRecord::default()
+        };
+        rec.attributes.insert("v".into(), json!(i));
+        store.write(&rec, None).unwrap();
+        assert!(store.rotate_now(i).unwrap());
+    }
+    drop(store);
+    let schema = dir.run(&["schema", "--profile", "performance"], 0);
+    assert_eq!(schema["paths"]["attributes.v"]["types"]["int"], 4);
+    let mut spec = json!({"version":1,"fields":{"v":{"attr":"attributes.v","type":"int"}},"populations":{"low":"v <= 1","high":"v > 1"},"reduce":{"n":{"op":"count"}},"post":{"change":"high_n - low_n"}});
+    let result = dir.compare(&plan(spec.clone()));
+    assert_eq!(result["results"][0]["values"]["change"]["value"], 2);
+    spec["select"] = json!("v >= 3");
+    let checked = plan(spec.clone());
+    let expected = dir.compare(&checked);
+    let pace = clio_compute::Pacer::new(
+        clio_compute::Limits {
+            profile: Some("performance".into()),
+            max_threads: Some(4),
+            ..clio_compute::Limits::default()
+        }
+        .resolve()
+        .unwrap(),
+        false,
+    );
+    assert_eq!(
+        expected,
+        json!(clio_fs::compute::limited_scan(&dir.0, &checked, &pace).unwrap())
+    );
+    spec = json!({"version":1,"fields":{"v":{"attr":"attributes.v","type":"int"}},"group_by":["v"],"max_groups":1,"reduce":{"n":{"op":"count"}}});
+    for reducer in [json!({"op":"count"}), json!({"op":"sum","expr":"v"})] {
+        spec["reduce"]["n"] = reducer;
+        let checked = plan(spec.clone());
+        assert_eq!(
+            dir.compare(&checked),
+            json!(clio_fs::compute::limited_scan(&dir.0, &checked, &pace).unwrap())
+        );
+    }
+    let idx = dir
+        .0
+        .read_dir()
+        .unwrap()
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().ends_with(".idx.json"))
+        .unwrap()
+        .path();
+    let mut meta: Value = serde_json::from_slice(&fs::read(&idx).unwrap()).unwrap();
+    assert!(meta["catalog"]["fields"]["attributes.v"]["min"].is_number());
+    meta["catalog"]["fields"]["attributes.v"]["max"] = json!(-1);
+    fs::write(&idx, meta.to_string()).unwrap();
+    assert_eq!(dir.compare(&checked), expected);
+    meta.as_object_mut().unwrap().remove("catalog");
+    fs::write(&idx, meta.to_string()).unwrap();
+    assert_eq!(dir.compare(&checked), expected);
+}
+
+#[test]
+fn profiles_wall_sources_and_decision_history() {
+    let dir = Temp::new("limits");
+    fs::write(
+        dir.0.join("p.json"),
+        r#"{"version":1,"reduce":{"n":{"op":"count"}}}"#,
+    )
+    .unwrap();
+    let defaults = dir.run(&["capabilities"], 0);
+    assert_eq!(defaults["limits"]["max_cpu_ratio"], 0.25);
+    assert_eq!(defaults["limits"]["max_read_bytes_per_sec"], 32 << 20);
+    fs::write(dir.0.join("c.toml"),"machine='example'\n[storage]\ndata_dir='.'\n[compute.limits]\nprofile='standard'\nmax_memory_bytes='12 MiB'\n[[compute.rules]]\nid='t'\nversion=1\nstep_ms=100\ninput='log'\nwhen='w_n > 0'\nwindows={w={width_ms=100}}\nreduce={n={op='count'}}").unwrap();
+    let explain = dir.run(
+        &[
+            "plan",
+            "explain",
+            "--file",
+            "p.json",
+            "--config",
+            "c.toml",
+            "--max-threads",
+            "3",
+        ],
+        0,
+    );
+    assert_eq!(explain["limits"]["max_threads"], 3);
+    assert_eq!(explain["limits"]["max_memory_bytes"], 12 << 20);
+    let replay = dir.run(
+        &[
+            "replay", "--config", "c.toml", "--rule", "t", "--since", "0", "--until", "100",
+            "--mode", "decision",
+        ],
+        3,
+    );
+    assert!(
+        replay["limitations"][0]
+            .as_str()
+            .unwrap()
+            .contains("absent")
+    );
+    for (i, path) in ["a", "b"].iter().enumerate() {
+        fs::create_dir(dir.0.join(path)).unwrap();
+        fs::write(
+            dir.0.join(path).join("active.jsonl"),
+            format!("{{\"received_unix_nano\":1{i}000001}}\n"),
+        )
+        .unwrap();
+    }
+    fs::write(dir.0.join("sources.json"),r#"{"version":1,"sources":[{"name":"one","kind":"log_fs","path":"a"},{"name":"two","kind":"log_fs","path":"b"}]}"#).unwrap();
+    let out = dir.run(
+        &[
+            "plan",
+            "run",
+            "--file",
+            "p.json",
+            "--sources",
+            "sources.json",
+        ],
+        0,
+    );
+    assert_eq!(out["sources_tried"].as_array().unwrap().len(), 2);
+    assert_eq!(out["results"][0]["values"]["n"]["value"], 2);
+    let out = dir.run(
+        &[
+            "plan",
+            "run",
+            "--dir",
+            "a",
+            "--file",
+            "p.json",
+            "--max-read-bytes-per-sec",
+            "1",
+            "--max-wall-ms",
+            "25",
+        ],
+        3,
+    );
+    assert!(
+        out["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("compute_budget_exceeded"))
+    );
+    assert!(out["throttled_ms"].as_u64().unwrap() >= 10);
+}
+
+#[test]
+fn durable_decisions_are_read_without_signal_history() {
+    let dir = Temp::new("journal");
+    let root = dir.0.join("data");
+    let config = format!(
+        r"machine='example'
+[storage]
+data_dir='{}'
+[compute]
+decision_journal=true
+[[compute.rules]]
+id='absence'
+input='log'
+version=1
+step_ms=100
+fields={{key={{attr='service',type='string'}}}}
+group_by='key'
+expected_keys=['example']
+missing_for=100
+when='missing'
+windows={{w={{width_ms=100}}}}
+reduce={{n={{op='count'}}}}",
+        root.display()
+    );
+    fs::write(dir.0.join("rules.toml"), &config).unwrap();
+    let cfg: clio_server::ClioConfig = toml::from_str(&config).unwrap();
+    let start = (clio_fs::now_epoch_ms() - 1000).to_string();
+    let manager = clio_server::StreamManager::open(&cfg, None).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    let end = clio_fs::now_epoch_ms().to_string();
+    manager.close_observer();
+    let args = [
+        "replay",
+        "--mode",
+        "decision",
+        "--config",
+        "rules.toml",
+        "--rule",
+        "absence",
+        "--since",
+        &start,
+        "--until",
+        &end,
+    ];
+    let out = dir.run(&args, 3);
+    assert_eq!(out["transitions"][0]["firing"], true, "{out}");
+    let journal = root.join("compute.decisions");
+    assert!(journal.metadata().unwrap().len() <= 8 << 20);
+    let mut data = fs::read(&journal).unwrap();
+    let mut frames = data.as_slice();
+    let mut checked = false;
+    while !frames.is_empty() {
+        let len = u32::from_le_bytes(frames[..4].try_into().unwrap()) as usize;
+        let frame: Value = serde_json::from_slice(&frames[4..4 + len - 32]).unwrap();
+        frames = &frames[4 + len..];
+        if frame["output"]["transitions"][0]["firing"] == true {
+            assert_eq!(frame["loss"], false);
+            let since = frame["from"].to_string();
+            let until = frame["tick"].to_string();
+            let mut exact = args;
+            exact[8] = &since;
+            exact[10] = &until;
+            let clean = dir.run(&exact, 0);
+            assert_eq!(clean["transitions"], out["transitions"]);
+            checked = true;
+        }
+    }
+    assert!(checked);
+    data[5] ^= 1;
+    fs::write(&journal, data).unwrap();
+    let damaged = dir.run(&args, 3);
+    assert!(damaged["reasons"].to_string().contains("damaged"));
+}
+
+#[test]
+#[ignore = "release benchmark with CPU time and peak RSS"]
+fn phase3_benchmark() {
+    let dir = Temp::new("perf");
+    let mut store = LogFsStore::open(&dir.0, None).unwrap();
+    let def = Arc::new(Definition::service("example"));
+    for i in 1..=480_000_u64 {
+        let mut rec = LogRecord {
+            received_unix_nano: i * 1_000_000,
+            ..LogRecord::default()
+        };
+        rec.attributes.insert("v".into(), json!(i % 100));
+        rec.attributes
+            .insert("noise".into(), json!(i.wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+        store.write(&rec, Some(&def)).unwrap();
+        if i % 20_000 == 0 {
+            assert!(store.rotate_now(i).unwrap());
+        }
+    }
+    drop(store);
+    let mut spec = json!({"version":1,"fields":{"v":{"attr":"attributes.v","type":"int"}},"select":"v >= 0","reduce":{"n":{"op":"count"}}});
+    fs::write(dir.0.join("scan.json"), spec.to_string()).unwrap();
+    spec["fields"]["k"] = json!({"attr":"service","type":"string"});
+    spec["track"] = json!({"pattern":"consecutive","key":"k","start":"v >= 0","count":3,"max_keys":128,"ttl_ms":500});
+    fs::write(dir.0.join("track.json"), spec.to_string()).unwrap();
+    assert!(
+        Command::new("python3")
+            .args(["-c", include_str!("phase3.py"), env!("CARGO_BIN_EXE_clio")])
+            .current_dir(&dir.0)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[test]
+fn aligned_windows_and_combined_cohort_dependencies() {
+    let mut spec = json!({"version":1,"evaluation_ms":200,"windows":{"old":{"width_ms":100,"offset_ms":100},"newest":{"width_ms":100}},"fields":{"v":{"attr":"attributes.v","type":"int"}},"reduce":{"n":{"op":"count"},"total":{"op":"sum","expr":"v"}},"post":{"change":"newest_total / newest_n - old_total / old_n"}});
+    let p = plan(spec.clone());
+    let mut engine = Engine::new(&p);
+    for (t, n) in [(1, 3), (5, 1), (101, 7)] {
+        engine.push(t, &mut RowSlots(vec![S::Int(n)]));
+    }
+    let output = json!(engine.finish(vec![]));
+    for w in output["results"].as_array().unwrap() {
+        assert_eq!(w["values"]["change"]["value"], 5);
+        assert_eq!(w["values"]["change"]["population"]["matched"], 3);
+    }
+    spec.as_object_mut().unwrap().remove("windows");
+    spec["populations"] = json!({"newest":"v > 3","old":"v <= 3"});
+    let p = plan(spec);
+    let mut engine = Engine::new(&p);
+    for n in [S::Int(6), S::Int(2), S::Missing] {
+        engine.push(10, &mut RowSlots(vec![n]));
+    }
+    assert_eq!(engine.finish(vec![]).coverage, Coverage::Partial);
+}
+#[test]
+fn catalog_caps_names_and_falls_back_on_drift() {
+    let dir = Temp::new("drift");
+    let mut store = LogFsStore::open(&dir.0, None).unwrap();
+    let mut rec = LogRecord {
+        received_unix_nano: 1_000_000,
+        ..LogRecord::default()
+    };
+    for n in 0..800 {
+        rec.attributes.insert(format!("key{n}"), json!(n));
+    }
+    store.write(&rec, None).unwrap();
+    rec.attributes.clear();
+    rec.received_unix_nano += 1_000_000;
+    rec.attributes.insert("key0".into(), json!("bad"));
+    store.write(&rec, None).unwrap();
+    assert!(store.rotate_now(3).unwrap());
+    drop(store);
+    let schema = dir.run(&["schema"], 3);
+    assert!(schema["paths"].as_object().unwrap().len() <= 518);
+    let p = plan(
+        json!({"version":1,"fields":{"v":{"attr":"attributes.key0","type":"int"}},"select":"v > 100","reduce":{"n":{"op":"count"}}}),
+    );
+    let out = dir.compare(&p);
+    assert_eq!(out["fields"]["v"]["invalid"], 1);
+    assert_eq!(out["coverage"], "partial");
+}

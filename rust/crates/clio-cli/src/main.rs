@@ -77,6 +77,8 @@ enum ConfigCommand {
 enum Commands {
     /// Discover local log fields without sampling attribute values.
     Schema {
+        #[command(flatten)]
+        offline: compute::Offline,
         #[arg(long, default_value = ".")]
         dir: PathBuf,
         #[arg(long)]
@@ -84,6 +86,8 @@ enum Commands {
     },
     /// Report the bounded offline execution profile.
     Capabilities {
+        #[command(flatten)]
+        offline: compute::Offline,
         #[arg(long)]
         json: bool,
     },
@@ -380,8 +384,8 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let now_ms = now_epoch_ms();
     match cli.command {
-        Commands::Schema { dir, .. } => compute::schema(&dir),
-        Commands::Capabilities { .. } => compute::capabilities(),
+        Commands::Schema { dir, offline, .. } => compute::schema(&dir, &offline),
+        Commands::Capabilities { offline, .. } => compute::capabilities(&offline),
         Commands::Rule { action } => compute::rule(action),
         Commands::Replay(args) => compute::replay(&args)?,
         Commands::Plan { action } => compute::plan(action)?,

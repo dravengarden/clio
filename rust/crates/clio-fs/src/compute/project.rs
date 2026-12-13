@@ -1,4 +1,4 @@
-use clio_compute::{Engine, PhysicalPlan, RowSlots, Scalar as S};
+use clio_compute::{PhysicalPlan, RowSlots, Scalar as S};
 use clio_core::{Line, LogRecord, MAX_FILE_DEFS, Severity, classify, severity_from_number};
 use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 use std::{borrow::Cow, collections::BTreeMap, fmt};
@@ -77,7 +77,7 @@ impl<'a> Projection<'a> {
             cache_bytes: 0,
         }
     }
-    pub(super) fn line(&mut self, s: &str, engine: &mut Engine) -> bool {
+    pub(super) fn line(&mut self, s: &str, push: &mut impl FnMut(u64, &mut RowSlots)) -> bool {
         if s.trim().is_empty() {
             return true;
         }
@@ -115,7 +115,7 @@ impl<'a> Projection<'a> {
                         self.row.0[*i] = v.clone();
                     }
                 }
-                engine.push(t, &mut self.row);
+                push(t, &mut self.row);
                 return ok;
             }
         }
@@ -168,7 +168,7 @@ impl<'a> Projection<'a> {
             }
             Some(Line::Legacy(row)) => {
                 self.row.project(self.plan, &row, None);
-                engine.push(row.ts_ms, &mut self.row);
+                push(row.ts_ms, &mut self.row);
                 true
             }
             Some(Line::Record(rec)) => {
@@ -180,7 +180,7 @@ impl<'a> Projection<'a> {
                         self.row.0[*i] = v.clone();
                     }
                 }
-                engine.push(row.ts_ms, &mut self.row);
+                push(row.ts_ms, &mut self.row);
                 rec.res.is_none() || definition.is_some()
             }
             None => false,

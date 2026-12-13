@@ -942,6 +942,12 @@ def main() -> int:
     assert rule["$schema"] == "https://json-schema.org/draft/2020-12/schema"
     assert rule["properties"]["input"]["enum"] == ["log", "span", "metric"]
     assert rule["additionalProperties"] is False
+    plan = json.loads((root / "contracts/plan-v1.json").read_text(encoding="utf-8"))
+    assert plan["properties"]["populations"]["maxProperties"] == 8
+    track = rule["properties"]["track"]
+    assert track == plan["properties"]["track"]
+    assert set(track["properties"]["pattern"]["enum"]) == {"consecutive", "without", "sequence"}
+    assert track["properties"]["max_keys"]["maximum"] == 4096
     for example in rule["examples"]:
         validate_value({}, rule, example, "RuleV1")
     for change in ({"version": 2}, {"input": "unknown"}, {"unexpected": True},

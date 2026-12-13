@@ -12,7 +12,7 @@ clio plan explain --file plan.toml --json
 clio plan run --dir logs --file plan.toml --json
 ```
 
-The directory defaults to the current directory. One execution reads a single
+The directory defaults to the current directory. By default a run reads a single
 local log store without an owner lock. The document never supplies a filename
 to read, executable code or a destination.
 
@@ -104,3 +104,76 @@ Check coverage before consuming a partial value. Exit codes are 0 for complete,
 CEL diagnostic spans are half-open byte offsets in the expression at `path`.
 Run `cargo run --release -p clio-cli --example phase1` from the Rust workspace
 for a synthetic v5 scan and warmed scalar benchmark.
+
+## Compute limits
+
+`plan check`, `plan explain`, `plan run`, `capabilities`, `schema` and
+`replay` accept `--config clio.toml`. Replay requires it. The CLI
+`--profile` option selects a fresh preset. Individual CLI limits apply
+last. The CEL version remains `profile = "cel-v1"` in a plan or rule.
+
+| Preset | Threads | CPU per thread | Read per second | Compute memory |
+| --- | ---: | ---: | ---: | ---: |
+| constrained (default) | 1 | 0.25 | 32 MiB | 32 MiB |
+| standard | 2 | 0.5 | 128 MiB | 64 MiB |
+| performance | available CPUs up to 64 | 1 | unlimited | 256 MiB |
+
+```toml
+[compute.limits]
+profile = "standard"
+max_threads = 2
+max_cpu_ratio = 0.5
+max_read_bytes_per_sec = "64 MiB"
+max_memory_bytes = "48 MiB"
+max_wall_ms = 30000
+```
+
+Use `--max-threads`, `--max-cpu-ratio`, `--max-read-bytes-per-sec`,
+`--max-memory-bytes` and `--max-wall-ms` for overrides. Sizes accept
+integer bytes or KiB, MiB and GiB. Read rate zero or `unlimited` disables
+read pacing. A missing wall limit allows the job to run to completion.
+An exhausted deadline yields partial coverage and `compute_budget_exceeded`.
+The CPU ceiling applies to the combined thread budget. Pacing uses batches
+and 64 KiB chunks. Reported `throttled_ms` sums worker sleep time.
+The individual plan and live state budgets still apply. Extra memory
+admits parallel workers, replay buffers and source snapshots. Scans merge
+segments in store order. Sums and Track use bounded batches to preserve
+the exact serial fold order. The CLI reports the active ceilings even if
+fewer segments or insufficient workspace limit parallelism.
+
+## Correlation and comparisons
+
+`track` accepts a declared string `key`, a positive `ttl_ms` up to seven
+days, `max_keys` from 1 to 4096 and boolean CEL predicates. The same
+object works in RuleV1. Track reserves the integer reducer variable
+`elapsed_ms`. It runs after selection and before grouping. Matches consume
+the current event. Repeated starts leave the original deadline unchanged.
+Deadlines are exclusive. At an equal timestamp, expirations run first,
+then inputs in scan or admission order. Regressing event time degrades
+coverage. Excess keys are rejected and reported as lost evidence.
+
+| Pattern | Behavior |
+| --- | --- |
+| consecutive | Emit after `count` consecutive true `start` predicates for that key. A false predicate resets its run. |
+| sequence | Emit on the first `end` after `start` within TTL. Reduce the ending row with the elapsed time. |
+| without | Emit the saved start fields at the deadline unless an `end` intervenes. Set `duration_ms` within TTL. Offline plans must provide `evaluation_ms` to advance time. |
+
+A plan can use up to eight named `populations` instead of windows. Each
+value is a boolean CEL expression. The same group and reducers apply to
+each cohort. For two or more cohorts or windows with at most 32 total
+columns, post expressions can name aligned results as `name_reducer`.
+For example, `recent_n - prior_n` compares counts for the same key.
+Each result reports the comparison. Joint validity counts an observation
+once per referenced population, including when several reducers use it.
+See the [examples](plan-v1.json) for complete plans.
+
+Use `clio plan run --file plan.json --sources sources.json --mode fanout`
+to run over bounded source snapshots. The alternative `--mode fallback`
+uses priority order. Fan-out shares the row and byte budget across sources.
+Input truncation, missing sources, unverifiable inputs and missing structural
+event names are reported. Source rows are processed in stable timestamp
+order. Local scans verify the full compressed tag even on catalog hits.
+Old or invalid catalogs fall back to payload decoding.
+
+Run the release benchmark from the Rust workspace on Linux with
+`cargo test --release -p clio-cli --test compute phase3_benchmark -- --ignored --nocapture`.

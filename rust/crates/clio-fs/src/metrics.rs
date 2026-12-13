@@ -241,8 +241,18 @@ const MAX_JOB_FILE_BYTES: usize = 64 * 1024;
 const MAX_INTERVAL_FILE_BYTES: usize = 16 * 1024 * 1024;
 
 fn read_interval_checked(dir: &Path, k: u64) -> Result<Option<IntervalFile>, String> {
+    read_interval_paced(dir, k, None)
+}
+fn read_interval_paced(
+    dir: &Path,
+    k: u64,
+    pace: Option<&clio_compute::Pacer>,
+) -> Result<Option<IntervalFile>, String> {
     let path = interval_path(dir, k);
-    let bytes = match fs_security::read_regular_file_bounded(&path, MAX_INTERVAL_FILE_BYTES) {
+    let max = pace.map_or(MAX_INTERVAL_FILE_BYTES, |p| {
+        MAX_INTERVAL_FILE_BYTES.min(p.limits.max_memory_bytes / 2)
+    });
+    let bytes = match crate::compute::bounded(&path, max, pace) {
         Ok(b) => b,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(format!("read `{}`: {err}", path.display())),
@@ -1612,7 +1622,7 @@ pub fn publish_rule(
     let hash = fnv64(&serde_json::to_string(rule)?);
     let emitter = format!("rule-{hash}");
     let dir = emitter_dir(root, &emitter);
-    let _lock = lock_metrics_emitter(&dir)?;
+    let lock = lock_metrics_emitter(&dir)?;
     let job = JobRecord {
         emitter: emitter.clone(),
         job_hash: hash.clone(),
@@ -1698,6 +1708,9 @@ pub fn publish_rule(
     if let Some(g) = guard {
         g.settle(bytes.len() as u64, removed);
     }
+    // A concurrent fork can retain the open file description until exec.
+    // Release ownership after the final mutation, before the next tick.
+    lock.unlock()?;
     Ok(())
 }
 
@@ -1706,6 +1719,14 @@ pub fn publish_rule(
 pub fn metric_minute(
     root: &Path,
     end: u64,
+    visit: impl FnMut(clio_core::Row, String, clio_compute::Temporality),
+) -> Result<bool, FsError> {
+    metric_minute_paced(root, end, None, visit)
+}
+pub fn metric_minute_paced(
+    root: &Path,
+    end: u64,
+    pace: Option<&clio_compute::Pacer>,
     mut visit: impl FnMut(clio_core::Row, String, clio_compute::Temporality),
 ) -> Result<bool, FsError> {
     let dir = root.join("metrics");
@@ -1739,7 +1760,7 @@ pub fn metric_minute(
         complete &= !ledger
             .as_ref()
             .is_some_and(|l| l.affects(&emitter, k, end - width, end));
-        let Some(file) = read_interval_checked(&path, k).map_err(FsError::InvalidJob)? else {
+        let Some(file) = read_interval_paced(&path, k, pace).map_err(FsError::InvalidJob)? else {
             continue;
         };
         let job = JobRecord {

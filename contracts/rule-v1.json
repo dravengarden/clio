@@ -328,6 +328,138 @@
     "for": {
       "type": "integer",
       "minimum": 0
+    },
+    "track": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "pattern",
+        "key",
+        "max_keys",
+        "ttl_ms",
+        "start"
+      ],
+      "properties": {
+        "pattern": {
+          "type": "string",
+          "enum": [
+            "consecutive",
+            "without",
+            "sequence"
+          ]
+        },
+        "key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "ttl_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 604800000
+        },
+        "max_keys": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4096
+        },
+        "start": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "end": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 604800000
+        }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "pattern": {
+              "enum": [
+                "consecutive"
+              ]
+            }
+          },
+          "required": [
+            "count"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "end"
+                ]
+              },
+              {
+                "required": [
+                  "duration_ms"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "properties": {
+            "pattern": {
+              "enum": [
+                "without"
+              ]
+            }
+          },
+          "required": [
+            "end",
+            "duration_ms"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "count"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "properties": {
+            "pattern": {
+              "enum": [
+                "sequence"
+              ]
+            }
+          },
+          "required": [
+            "end"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "duration_ms"
+                ]
+              },
+              {
+                "required": [
+                  "count"
+                ]
+              }
+            ]
+          }
+        }
+      ]
     }
   },
   "if": {
@@ -431,6 +563,42 @@
           "type": "int"
         }
       }
+    },
+    {
+      "version": 1,
+      "fields": {
+        "key": {
+          "attr": "service",
+          "type": "string"
+        },
+        "event": {
+          "attr": "event_name",
+          "type": "string"
+        }
+      },
+      "track": {
+        "key": "key",
+        "pattern": "sequence",
+        "ttl_ms": 10000,
+        "max_keys": 128,
+        "start": "event == 'open'",
+        "end": "event == 'close'"
+      },
+      "reduce": {
+        "peak": {
+          "op": "max",
+          "expr": "elapsed_ms"
+        }
+      },
+      "id": "latency",
+      "input": "log",
+      "windows": {
+        "w": {
+          "width_ms": 60000
+        }
+      },
+      "step_ms": 1000,
+      "when": "w_peak > 500"
     }
   ],
   "allOf": [

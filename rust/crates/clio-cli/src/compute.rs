@@ -2,16 +2,17 @@ use anyhow::Result;
 use clap::{Args, Subcommand};
 use clio_compute::{Diagnostic, MAX_CODE, MAX_PLAN, MAX_STATE, MAX_TEXT, PlanV1};
 use clio_core::Coverage;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    hash::{DefaultHasher, Hash, Hasher},
+    collections::BTreeMap,
     io::Read,
     path::{Path, PathBuf},
 };
 
 #[derive(Args)]
 pub struct Input {
+    #[command(flatten)]
+    offline: Offline,
     #[arg(long)]
     file: PathBuf,
     #[arg(long)]
@@ -26,16 +27,104 @@ pub enum Action {
         input: Input,
         #[arg(long, default_value = ".")]
         dir: PathBuf,
+        #[arg(long)]
+        sources: Option<PathBuf>,
+        #[arg(long,default_value="fanout",value_parser=["fanout","fallback"])]
+        mode: String,
     },
 }
-pub fn capabilities() {
-    let limits = json!({
+use clio_compute::{Limits, Pacer, Size};
+#[derive(Args, Default)]
+pub struct Options {
+    #[arg(long)]
+    profile: Option<String>,
+    #[arg(long)]
+    max_threads: Option<usize>,
+    #[arg(long)]
+    max_cpu_ratio: Option<f64>,
+    #[arg(long)]
+    max_read_bytes_per_sec: Option<String>,
+    #[arg(long)]
+    max_memory_bytes: Option<String>,
+    #[arg(long)]
+    max_wall_ms: Option<u64>,
+}
+impl Options {
+    fn pacer(&self, base: Option<Limits>) -> Pacer {
+        let mut l = base.unwrap_or_default();
+        if let Some(p) = &self.profile {
+            l = Limits {
+                profile: Some(p.clone()),
+                ..Default::default()
+            };
+        }
+        l.max_threads = self.max_threads.or(l.max_threads);
+        l.max_cpu_ratio = self.max_cpu_ratio.or(l.max_cpu_ratio);
+        l.max_wall_ms = self.max_wall_ms.or(l.max_wall_ms);
+        l.max_read_bytes_per_sec = self
+            .max_read_bytes_per_sec
+            .clone()
+            .map(Size::Text)
+            .or(l.max_read_bytes_per_sec);
+        l.max_memory_bytes = self
+            .max_memory_bytes
+            .clone()
+            .map(Size::Text)
+            .or(l.max_memory_bytes);
+        Pacer::new(l.resolve().unwrap_or_else(|e| invalid_limit(&e)), false)
+    }
+}
+fn invalid_limit(s: &str) -> ! {
+    fail(&Diagnostic {
+        code: "COMPUTE_LIMIT",
+        path: "compute.limits".into(),
+        suggestion: s.into(),
+        span: [0, 0],
+    })
+}
+#[derive(Args)]
+pub struct Offline {
+    #[command(flatten)]
+    options: Options,
+    #[arg(long)]
+    config: Option<PathBuf>,
+}
+impl Offline {
+    fn pacer(&self) -> Pacer {
+        let base = self.config.as_ref().map(|path| {
+            #[derive(serde::Deserialize, Default)]
+            struct File {
+                #[serde(default)]
+                compute: Section,
+            }
+            #[derive(serde::Deserialize, Default)]
+            struct Section {
+                #[serde(default)]
+                limits: Limits,
+            }
+            toml::from_str::<File>(
+                &std::fs::read_to_string(path).unwrap_or_else(|e| unavailable(e)),
+            )
+            .unwrap_or_else(|_| invalid_limit("invalid configuration"))
+            .compute
+            .limits
+        });
+        self.options.pacer(base)
+    }
+}
+pub fn capabilities(options: &Offline) {
+    let pace = options.pacer();
+    let mut limits = json!({
         "memory_bytes":MAX_STATE, "expression_ops":MAX_CODE, "scalar_bytes":MAX_TEXT,
         "plan_bytes":MAX_PLAN, "groups":4096, "fields":64, "windows":8, "histogram_bounds":64,
         "expression_bytes":4096, "total_ops":1024, "reducers":32, "post":16, "group_keys":4
     });
+    limits
+        .as_object_mut()
+        .unwrap()
+        .extend(json!(pace.limits).as_object().unwrap().clone());
     let profile = json!({
-        "rules":"contracts/rule-v1.json","replay":["recompute"],"version":1,"profile":"cel-v1","source":"log_fs","schema":"contracts/plan-v1.json",
+        "rules":"contracts/rule-v1.json","replay":["recompute","decision"],"track":["sequence","consecutive","without"],"populations":true,"profiles":["constrained","standard","performance"],"throttled_ms":0,"active_limits":pace.limits,"version":1,"profile":"cel-v1","source":"log_fs","schema":"contracts/plan-v1.json",
         "types":["bool","int","double","string","bytes","duration","timestamp"],
         "functions":["size","contains","startsWith","endsWith","double","bytes","duration","timestamp"],
         "reducers":["count","count_if","sum","min","max","first","last","histogram"],
@@ -87,18 +176,115 @@ fn load(file: &Path) -> Result<PlanV1> {
         }))
     }
 }
+#[derive(serde::Serialize)]
+struct RunOutput<'a> {
+    #[serde(flatten)]
+    result: &'a clio_compute::Output,
+    limits: &'a clio_compute::Budget,
+    throttled_ms: u64,
+}
 pub fn plan(action: Action) -> Result<()> {
     let input = match &action {
         Action::Check(i) | Action::Explain(i) | Action::Run { input: i, .. } => i,
     };
     let checked = clio_cel::check(load(&input.file)?).unwrap_or_else(|e| fail(&e));
+    let pace = input.offline.pacer();
+    if checked.logical.state_bytes > pace.limits.max_memory_bytes {
+        invalid_limit("plan exceeds max_memory_bytes")
+    }
     match action {
         Action::Check(_) => println!("{}", json!({"ok":true,"diagnostics":checked.logical.lints})),
-        Action::Explain(_) => println!("{}", serde_json::to_string(&checked)?),
-        Action::Run { dir, .. } => {
-            let result =
-                clio_fs::compute::optimized_scan(&dir, &checked).unwrap_or_else(|e| unavailable(e));
-            serde_json::to_writer(std::io::stdout().lock(), &result)?;
+        Action::Explain(_) => {
+            let mut v = json!(checked);
+            v["limits"] = json!(pace.limits);
+            v["throttled_ms"] = json!(0);
+            println!("{v}");
+        }
+        Action::Run {
+            dir, sources, mode, ..
+        } => {
+            let mut attempts = None;
+            let result = if let Some(path) = sources {
+                use clio_sources::{ChainMode, SourcesConfig};
+                let chain = SourcesConfig::load(&path)?.build_chain()?;
+                let room = pace.limits.max_memory_bytes - checked.logical.state_bytes;
+                if room < 65536 {
+                    invalid_limit("reserve memory for source rows")
+                }
+                let spec = clio_core::QuerySpec {
+                    limit: (room / 2048).min(100_000),
+                    max_bytes: room / 8,
+                    ..Default::default()
+                };
+                let mut q = chain.query_paced(
+                    &spec,
+                    Some(&pace),
+                    if mode == "fanout" {
+                        ChainMode::FanOut
+                    } else {
+                        ChainMode::Fallback
+                    },
+                );
+                let mut engine = clio_compute::Engine::new(&checked);
+                let mut slots = checked.row();
+                if q.truncated || q.coverage != Coverage::Complete {
+                    q.reasons.push(format!(
+                        "source coverage {:?}, truncated={}",
+                        q.coverage, q.truncated
+                    ));
+                }
+                if checked
+                    .logical
+                    .plan
+                    .fields
+                    .values()
+                    .any(|b| b.attr == "event_name")
+                {
+                    q.reasons.push("sources omit structural event_name".into());
+                }
+                q.records.sort_by_key(|r| r.ts_ms);
+                for rows in q.records.chunks(256) {
+                    if !pace.batch(0) {
+                        break;
+                    }
+                    for row in rows {
+                        slots.project(&checked, row, None);
+                        engine.push(row.ts_ms, &mut slots);
+                    }
+                }
+                pace.report(&mut q.reasons);
+                let mut out = engine.finish(q.reasons);
+                if matches!(q.coverage, Coverage::Unavailable | Coverage::Unverified)
+                    && !pace.expired()
+                {
+                    out.coverage = q.coverage;
+                }
+                attempts = Some(q.sources_tried);
+                out
+            } else {
+                clio_fs::compute::limited_scan(&dir, &checked, &pace)
+                    .unwrap_or_else(|e| unavailable(e))
+            };
+            let mut result = result;
+            if let Some(a) = attempts {
+                result.sources_tried = json!(a).into();
+                for w in &mut result.results {
+                    for value in w.values.values_mut() {
+                        value.sources_tried = result.sources_tried.clone();
+                        if result.coverage == Coverage::Unavailable {
+                            value.coverage = result.coverage;
+                        }
+                    }
+                }
+            }
+            serde_json::to_writer(
+                std::io::stdout().lock(),
+                &RunOutput {
+                    result: &result,
+                    limits: &pace.limits,
+                    throttled_ms: pace.throttled_ms(),
+                },
+            )?;
             println!();
             std::process::exit(result.coverage.exit_code())
         }
@@ -106,84 +292,17 @@ pub fn plan(action: Action) -> Result<()> {
     Ok(())
 }
 
-#[derive(Default)]
-struct Field {
-    types: BTreeMap<&'static str, u64>,
-    distinct: BTreeSet<u64>,
-    top: BTreeMap<String, u64>,
-    omit: bool,
-}
-impl Field {
-    fn add(&mut self, ty: &'static str, value: &Value, structural: bool) {
-        *self.types.entry(ty).or_default() += 1;
-        if self.distinct.len() <= 128 {
-            let mut h = DefaultHasher::new();
-            value.hash(&mut h);
-            self.distinct.insert(h.finish());
-        }
-        if structural && !self.omit {
-            let s = value.as_str().unwrap();
-            if s.len() > 128
-                || s.chars().any(char::is_control)
-                || (self.top.len() >= 32 && !self.top.contains_key(s))
-            {
-                self.top.clear();
-                self.omit = true;
-            } else {
-                *self.top.entry(s.to_owned()).or_default() += 1;
-            }
-        }
+pub fn schema(dir: &Path, options: &Offline) -> ! {
+    let pace = options.pacer();
+    if pace.limits.max_memory_bytes < 4 << 20 {
+        invalid_limit("reserve at least 4 MiB for schema discovery")
     }
-}
-pub fn schema(dir: &Path) -> ! {
-    let mut fields = BTreeMap::<String, Field>::new();
-    let mut total = 0_u64;
-    let mut capped = false;
-    let mut reasons = clio_fs::compute::visit_rows(dir, |row, event| {
-        total += 1;
-        for (name, text) in [
-            ("service", Some(row.service.as_str())),
-            ("level", Some(row.level.as_str())),
-            ("event_name", event),
-            ("trace_id", row.trace_id.as_deref()),
-            ("msg", Some(row.msg.as_str())),
-        ] {
-            if let Some(s) = text {
-                fields.entry(name.into()).or_default().add(
-                    "string",
-                    &Value::from(s),
-                    matches!(name, "service" | "level" | "event_name"),
-                );
-            }
-        }
-        fields
-            .entry("ts_ms".into())
-            .or_default()
-            .add("int", &row.ts_ms.into(), false);
-        for (k, v) in &row.fields {
-            if k.len() > 256 || k.is_empty() {
-                capped = true;
-                continue;
-            }
-            let path = format!("attributes.{k}");
-            if fields.len() >= 512 && !fields.contains_key(&path) {
-                capped = true;
-                continue;
-            }
-            let ty = match v {
-                Value::Null => "null",
-                Value::Bool(_) => "bool",
-                Value::String(_) => "string",
-                Value::Number(n) if n.is_i64() => "int",
-                Value::Number(n) if n.is_f64() => "double",
-                Value::Number(_) => "uint",
-                Value::Object(_) => "object",
-                Value::Array(_) => "array",
-            };
-            fields.entry(path).or_default().add(ty, v, false);
-        }
-    })
-    .unwrap_or_else(|e| unavailable(e));
+    let (catalog, mut reasons) =
+        clio_fs::compute::schema(dir, &pace).unwrap_or_else(|e| unavailable(e));
+    pace.report(&mut reasons);
+    let total = catalog.total;
+    let fields = catalog.fields;
+    let capped = catalog.capped;
     if capped {
         reasons.push("field catalog limit reached".into());
     }
@@ -195,11 +314,11 @@ pub fn schema(dir: &Path) -> ! {
     let mut observed = BTreeMap::new();
     let mut suggestions = BTreeMap::new();
     for (path, f) in fields {
-        let mut info = json!({"types":f.types,"missing":total-f.types.values().sum::<u64>(),"cardinality":f.distinct.len().min(128),"capped":f.distinct.len()>128});
+        let mut info = json!({"types":f.types,"present":f.present,"missing":total-f.present,"cardinality":f.distinct.len().min(128),"capped":f.distinct.len()>128});
         if let Some((ty, _)) = f
             .types
             .iter()
-            .filter(|(k, _)| matches!(**k, "int" | "double" | "string" | "bool"))
+            .filter(|(k, _)| matches!(k.as_str(), "int" | "double" | "string" | "bool"))
             .max_by_key(|(_, n)| *n)
             && suggestions.len() < 64
         {
@@ -218,7 +337,7 @@ pub fn schema(dir: &Path) -> ! {
     }
     println!(
         "{}",
-        json!({"records":total,"paths":observed,"fields":suggestions,"coverage":coverage,"reasons":reasons,"sources_tried":["log_fs"]})
+        json!({"limits":pace.limits,"throttled_ms":pace.throttled_ms(),"records":total,"paths":observed,"fields":suggestions,"coverage":coverage,"reasons":reasons,"sources_tried":["log_fs"]})
     );
     std::process::exit(coverage.exit_code())
 }
@@ -242,6 +361,8 @@ pub fn rule(RuleAction::Check { config, .. }: RuleAction) {
 
 #[derive(Args)]
 pub struct Replay {
+    #[command(flatten)]
+    options: Options,
     #[arg(long)]
     config: PathBuf,
     #[arg(long)]
@@ -251,7 +372,7 @@ pub struct Replay {
     since: String,
     #[arg(long)]
     until: Option<u64>,
-    #[arg(long,default_value="recompute",value_parser=["recompute"])]
+    #[arg(long,default_value="recompute",value_parser=["recompute","decision"])]
     mode: String,
     #[arg(long)]
     json: bool,
@@ -270,6 +391,12 @@ pub fn replay(args: &Replay) -> Result<()> {
     // Recompute is an offline reader. No sink initialization or secret file access.
     let mut cfg: clio_server::ClioConfig = toml::from_str(&std::fs::read_to_string(&args.config)?)
         .map_err(|_| anyhow::anyhow!("invalid configuration, run clio rule check"))?;
+    let pace = args.options.pacer(Some(cfg.compute.limits.clone()));
+    let epoch = clio_server::journal::epoch(&cfg.compute);
+    cfg.compute.limits = Limits {
+        max_memory_bytes: Some(Size::Bytes(pace.limits.max_memory_bytes as u64)),
+        ..Limits::default()
+    };
     cfg.compute.rules.retain(|r| r.id == args.rule);
     let [rule] = cfg.compute.rules.as_slice() else {
         fail(&Diagnostic {
@@ -279,6 +406,10 @@ pub fn replay(args: &Replay) -> Result<()> {
             suggestion: "choose one configured rule id".into(),
         })
     };
+    cfg.compute.max_memory_bytes = cfg
+        .compute
+        .max_memory_bytes
+        .min(pace.limits.max_memory_bytes);
     let mut engine = clio_cel::live(&cfg.compute, start).unwrap_or_else(|d| fail(&d));
     if start >= end || end > u64::MAX / 1_000_000 || (end - start) / rule.step_ms > 1_000_000 {
         fail(&Diagnostic {
@@ -289,6 +420,21 @@ pub fn replay(args: &Replay) -> Result<()> {
         })
     }
     let root = &cfg.storage.data_dir;
+    if args.mode == "decision" {
+        let replay = clio_server::journal::read(root, &epoch, rule, start, end, &pace);
+        let mut reasons: Vec<_> = replay.reasons.into_iter().collect();
+        pace.report(&mut reasons);
+        let coverage = if reasons.is_empty() {
+            Coverage::Complete
+        } else {
+            Coverage::Partial
+        };
+        println!(
+            "{}",
+            json!({"limits":pace.limits,"throttled_ms":pace.throttled_ms(),"mode":args.mode,"rule":rule.id,"config_epoch":epoch,"ticks":replay.ticks,"coverage":coverage,"sources_tried":["decision_journal"],"reasons":reasons,"limitations":reasons,"transitions":replay.transitions,"intervals":replay.intervals})
+        );
+        std::process::exit(coverage.exit_code());
+    }
     let signal = rule.input;
     let source = match signal {
         Signal::Log => "logs",
@@ -298,7 +444,7 @@ pub fn replay(args: &Replay) -> Result<()> {
     if !clio_fs::fs_security::validate_dir_read_only(&root.join(source)).unwrap_or(false) {
         println!(
             "{}",
-            json!({"mode":args.mode,"rule":rule.id,"coverage":Coverage::Unavailable,"sources_tried":[source],"reasons":["missing or inaccessible signal directory"],"transitions":[]})
+            json!({"limits":pace.limits,"throttled_ms":pace.throttled_ms(),"mode":args.mode,"rule":rule.id,"coverage":Coverage::Unavailable,"sources_tried":[source],"reasons":["missing or inaccessible signal directory"],"transitions":[]})
         );
         std::process::exit(1);
     }
@@ -326,8 +472,8 @@ pub fn replay(args: &Replay) -> Result<()> {
                 .iter()
                 .map(|m| 256 + 256 * m.points.len())
                 .sum::<usize>();
-        if bytes > 8 << 20 {
-            unavailable("replay output exceeds 8 MiB, narrow --since")
+        if bytes > pace.limits.max_memory_bytes / 4 {
+            unavailable("replay output exceeds budget, narrow --since")
         }
         transitions.extend(out.transitions);
         intervals.extend(out.intervals);
@@ -335,8 +481,11 @@ pub fn replay(args: &Replay) -> Result<()> {
     if signal == Signal::Metric {
         limits.push("OTLP intervals use retained minute deltas and latest gauges, original arrival order unavailable");
         for minute in start / 60000 + 1..=end / 60000 {
+            if !pace.batch(0) {
+                break;
+            }
             let t = minute * 60000;
-            if !clio_fs::metric_minute(root, t, |row, name, kind| {
+            if !clio_fs::metric_minute_paced(root, t, Some(&pace), |row, name, kind| {
                 engine.push(
                     signal,
                     EvalContext {
@@ -357,7 +506,7 @@ pub fn replay(args: &Replay) -> Result<()> {
         }
     } else {
         let mut rows = vec![];
-        let mut budget = 16_usize << 20;
+        let mut budget = pace.limits.max_memory_bytes / 2;
         let mut paths = vec![];
         for entry in root
             .join(source)
@@ -374,7 +523,10 @@ pub fn replay(args: &Replay) -> Result<()> {
         }
         paths.sort();
         for dir in paths {
-            let issues = clio_fs::compute::visit_history(&dir, start, |row, event, received| {
+            if pace.expired() {
+                break;
+            }
+            let issues = clio_fs::compute::history(&dir, start, &pace, |row, event, received| {
                 if received < start
                     || received >= end
                     || rule.service.as_ref().is_some_and(|s| s != &row.service)
@@ -395,31 +547,43 @@ pub fn replay(args: &Replay) -> Result<()> {
         }
         rows.sort_by_key(|(t, row, _)| (*t, row.ts_ms));
         let mut clock = start;
-        for (received, row, event) in rows {
-            while received - clock > rule.step_ms * 1024 {
-                clock += rule.step_ms * 1024;
-                advance(&mut engine, clock);
+        'batches: for batch in rows.chunks(256) {
+            if !pace.batch(0) {
+                break;
             }
-            advance(&mut engine, received);
-            clock = received;
-            engine.push(
-                signal,
-                EvalContext {
-                    event_time: row.ts_ms,
-                    receive_time: received,
-                    evaluation_time: received,
-                },
-                &row,
-                event.as_deref(),
-                None,
-            );
+            for (received, row, event) in batch {
+                let received = *received;
+                while received - clock > rule.step_ms * 1024 {
+                    if !pace.batch(0) {
+                        break 'batches;
+                    }
+                    clock += rule.step_ms * 1024;
+                    advance(&mut engine, clock);
+                }
+                advance(&mut engine, received);
+                clock = received;
+                engine.push(
+                    signal,
+                    EvalContext {
+                        event_time: row.ts_ms,
+                        receive_time: received,
+                        evaluation_time: received,
+                    },
+                    row,
+                    event.as_deref(),
+                    None,
+                );
+            }
         }
-        while end - clock > rule.step_ms * 1024 {
+        while end - clock > rule.step_ms * 1024 && pace.batch(0) {
             clock += rule.step_ms * 1024;
             advance(&mut engine, clock);
         }
     }
-    advance(&mut engine, end);
+    if pace.batch(0) {
+        advance(&mut engine, end);
+    }
+    pace.report(&mut reasons);
     let health = engine.health(&rule.id).unwrap();
     if health.warming {
         reasons.push("warming".into());
@@ -427,8 +591,11 @@ pub fn replay(args: &Replay) -> Result<()> {
     if health.gaps > 0 {
         reasons.push("incomplete or late evidence".into());
     }
+    if health.track_loss > 0 {
+        reasons.push("track correlation evidence loss".into());
+    }
     if health.overflow > 0 {
-        reasons.push("group overflow".into());
+        reasons.push("key or group overflow".into());
     }
     if !health.complete() && reasons.is_empty() {
         reasons.push("unknown decision input".into());
@@ -445,7 +612,7 @@ pub fn replay(args: &Replay) -> Result<()> {
     };
     println!(
         "{}",
-        json!({"mode":args.mode,"rule":rule.id,"coverage":coverage,"reasons":reasons,"population":health.population,"quality":quality,"health":health,"sources_tried":[source],"limitations":limits,"transitions":transitions,"intervals":intervals})
+        json!({"limits":pace.limits,"throttled_ms":pace.throttled_ms(),"mode":args.mode,"rule":rule.id,"coverage":coverage,"reasons":reasons,"population":health.population,"quality":quality,"health":health,"sources_tried":[source],"limitations":limits,"transitions":transitions,"intervals":intervals})
     );
     std::process::exit(coverage.exit_code())
 }

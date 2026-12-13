@@ -113,9 +113,26 @@ pub fn check(plan: PlanV1) -> Result<PhysicalPlan, Diagnostic> {
         }
         symbols.insert(name.clone(), slot);
     }
+    if plan.populations.len() > 8
+        || (!plan.populations.is_empty() && !plan.windows.is_empty())
+        || (!plan.populations.is_empty() && plan.populations.len() * plan.reduce.len() > 32)
+    {
+        return Err(error(
+            "populations",
+            "use up to eight cohorts and 32 combined columns, or aligned windows",
+        ));
+    }
     let mut ranges = BTreeMap::new();
     if plan.windows.is_empty() {
-        ranges.insert("all".into(), (0, u64::MAX));
+        if plan.populations.is_empty() {
+            ranges.insert("all".into(), (0, u64::MAX));
+        }
+        for k in plan.populations.keys() {
+            if !identifier(k) {
+                return Err(error(k, "choose a population identifier"));
+            }
+            ranges.insert(k.clone(), (0, u64::MAX));
+        }
     }
     for (name, w) in &plan.windows {
         let Some(t) = plan
@@ -163,6 +180,64 @@ pub fn check(plan: PlanV1) -> Result<PhysicalPlan, Diagnostic> {
     if predicate.as_ref().is_some_and(|p| p.ty != Type::Bool) {
         return Err(error("select", "use a boolean predicate"));
     }
+    let mut boolean = |expr: &str, path: &str| {
+        let p = build(expr, path, &symbols, &attrs)?;
+        if p.ty != Type::Bool {
+            return Err(error(path, "use a boolean predicate"));
+        }
+        Ok(p)
+    };
+    let populations = plan
+        .populations
+        .iter()
+        .map(|(k, v)| boolean(v, k))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut track_bytes = 0;
+    let track = if let Some(s) = &plan.track {
+        use clio_compute::Pattern;
+        let Some(&(key, Type::String)) = symbols.get(&s.key) else {
+            return Err(error("track.key", "use a string field"));
+        };
+        if symbols.len() >= 64
+            || symbols.contains_key("elapsed_ms")
+            || !(1..=4096).contains(&s.max_keys)
+            || !(1..=604_800_000).contains(&s.ttl_ms)
+            || match s.pattern {
+                Pattern::Consecutive => {
+                    s.count.unwrap_or(0) == 0 || s.end.is_some() || s.duration_ms.is_some()
+                }
+                Pattern::Sequence => {
+                    s.end.is_none() || s.count.is_some() || s.duration_ms.is_some()
+                }
+                Pattern::Without => {
+                    s.end.is_none()
+                        || s.count.is_some()
+                        || !(1..=s.ttl_ms).contains(&s.duration_ms.unwrap_or(0))
+                        || plan.evaluation_ms.is_none()
+                }
+            }
+        {
+            return Err(error(
+                "track",
+                "reserve elapsed_ms, set 1..4096 keys, positive ttl_ms up to 7d and pattern-specific count or end (without needs duration_ms <= ttl and evaluation_ms)",
+            ));
+        }
+        track_bytes = s.charge(symbols.len());
+        let a = clio_compute::Automaton {
+            key: key as usize,
+            spec: s.clone(),
+            start: boolean(&s.start, "track.start")?,
+            end: s
+                .end
+                .as_deref()
+                .map(|e| boolean(e, "track.end"))
+                .transpose()?,
+        };
+        symbols.insert("elapsed_ms".into(), (symbols.len() as u16, Type::Int));
+        Some(a)
+    } else {
+        None
+    };
     let mut reductions = vec![];
     let mut outputs = BTreeMap::new();
     let mut aggregates = Symbols::new();
@@ -212,6 +287,18 @@ pub fn check(plan: PlanV1) -> Result<PhysicalPlan, Diagnostic> {
             };
         reductions.push(prog);
     }
+    if ranges.len() * plan.reduce.len() <= 32 && ranges.len() > 1 {
+        for (i, w) in ranges.keys().enumerate() {
+            for (j, k) in plan.reduce.keys().enumerate() {
+                if let Some(&ty) = outputs.get(k) {
+                    let name = format!("{w}_{k}");
+                    aggregates
+                        .entry(name)
+                        .or_insert(((plan.reduce.len() * (i + 1) + j) as u16, ty));
+                }
+            }
+        }
+    }
     let mut post = vec![];
     for (name, s) in &plan.post {
         if plan.reduce.contains_key(name) {
@@ -223,7 +310,8 @@ pub fn check(plan: PlanV1) -> Result<PhysicalPlan, Diagnostic> {
     }
     // Reserve workspace for the projection cache, registers and compiler constants.
     // Include one overflow group and one temporary merge group.
-    let state_bytes = (4 << 20)
+    let state_bytes = track_bytes
+        + (4 << 20)
         + (if keys.is_empty() {
             1
         } else {
@@ -237,6 +325,9 @@ pub fn check(plan: PlanV1) -> Result<PhysicalPlan, Diagnostic> {
             "reduce groups, windows, expression work (1024 instructions) or buckets to fit the 32 MiB budget",
         ));
     }
+    if track.is_some() {
+        symbols.remove("elapsed_ms");
+    }
     let slots = symbols.into_iter().map(|(k, (i, _))| (k, i)).collect();
     Ok(PhysicalPlan {
         logical: CheckedLogicalPlan {
@@ -248,6 +339,8 @@ pub fn check(plan: PlanV1) -> Result<PhysicalPlan, Diagnostic> {
             lints,
         },
         predicate,
+        track,
+        populations,
         keys,
         reductions,
         post,
@@ -347,10 +440,12 @@ fn decision(rule: &RuleV1) -> Result<(CompiledRule, usize), Diagnostic> {
         profile: rule.profile.clone(),
         fields: rule.fields.clone(),
         select: rule.select.clone(),
+        track: rule.track.clone(),
+        populations: BTreeMap::new(),
         group_by: rule.group_by.iter().cloned().collect(),
         reduce: rule.reduce.clone(),
         windows: BTreeMap::new(),
-        evaluation_ms: None,
+        evaluation_ms: Some(0),
         post: BTreeMap::new(),
         max_groups: rule.max_groups,
         memory_bytes: MAX_STATE,
@@ -431,7 +526,11 @@ fn decision(rule: &RuleV1) -> Result<(CompiledRule, usize), Diagnostic> {
         .chain(emit.iter())
         .map(|p| p.code.len())
         .sum::<usize>();
-    let charge = 16384
+    let charge = rule
+        .track
+        .as_ref()
+        .map_or(0, |t| t.charge(rule.fields.len()))
+        + 16384
         + instructions * 128
         + size * 8
         + rule.fields.len() * 2048
@@ -456,7 +555,8 @@ fn decision(rule: &RuleV1) -> Result<(CompiledRule, usize), Diagnostic> {
 }
 
 pub fn live(config: &ComputeConfig, start: u64) -> Result<Live, Diagnostic> {
-    let mut remaining = config.max_memory_bytes;
+    let limits = config.limits.resolve().map_err(|e| error("limits", &e))?;
+    let mut remaining = config.max_memory_bytes.min(limits.max_memory_bytes);
     if !(65536..=MAX_STATE).contains(&remaining) || config.rules.len() > 256 {
         return Err(error(
             "max_memory_bytes",

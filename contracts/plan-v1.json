@@ -273,6 +273,151 @@
       "minimum": 1,
       "maximum": 33554432,
       "default": 33554432
+    },
+    "track": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "pattern",
+        "key",
+        "max_keys",
+        "ttl_ms",
+        "start"
+      ],
+      "properties": {
+        "pattern": {
+          "type": "string",
+          "enum": [
+            "consecutive",
+            "without",
+            "sequence"
+          ]
+        },
+        "key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "ttl_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 604800000
+        },
+        "max_keys": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4096
+        },
+        "start": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "end": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 604800000
+        }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "pattern": {
+              "enum": [
+                "consecutive"
+              ]
+            }
+          },
+          "required": [
+            "count"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "end"
+                ]
+              },
+              {
+                "required": [
+                  "duration_ms"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "properties": {
+            "pattern": {
+              "enum": [
+                "without"
+              ]
+            }
+          },
+          "required": [
+            "end",
+            "duration_ms"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "count"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "properties": {
+            "pattern": {
+              "enum": [
+                "sequence"
+              ]
+            }
+          },
+          "required": [
+            "end"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "duration_ms"
+                ]
+              },
+              {
+                "required": [
+                  "count"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "populations": {
+      "type": "object",
+      "maxProperties": 8,
+      "propertyNames": {
+        "type": "string",
+        "pattern": "^[A-Za-z_][A-Za-z_0-9]{0,63}$"
+      },
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 4096
+      }
     }
   },
   "if": {
@@ -310,6 +455,54 @@
       },
       "post": {
         "share": "double(positive) / double(total)"
+      }
+    },
+    {
+      "version": 1,
+      "fields": {
+        "v": {
+          "attr": "attributes.v",
+          "type": "int"
+        }
+      },
+      "populations": {
+        "positive": "v > 0",
+        "negative": "v < 0"
+      },
+      "reduce": {
+        "n": {
+          "op": "count"
+        }
+      },
+      "post": {
+        "delta": "positive_n - negative_n"
+      }
+    },
+    {
+      "version": 1,
+      "fields": {
+        "key": {
+          "attr": "service",
+          "type": "string"
+        },
+        "event": {
+          "attr": "event_name",
+          "type": "string"
+        }
+      },
+      "track": {
+        "key": "key",
+        "pattern": "sequence",
+        "ttl_ms": 10000,
+        "max_keys": 128,
+        "start": "event == 'open'",
+        "end": "event == 'close'"
+      },
+      "reduce": {
+        "peak": {
+          "op": "max",
+          "expr": "elapsed_ms"
+        }
       }
     }
   ]

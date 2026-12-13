@@ -170,7 +170,7 @@ pub enum Instruction {
     Choose(u16, u16, u16),
 }
 #[derive(Debug, Serialize)]
-pub struct Test(SlotId, C, S);
+pub struct Test(pub SlotId, pub C, pub S);
 #[derive(Debug, Serialize)]
 pub struct Program {
     pub ty: Type,
