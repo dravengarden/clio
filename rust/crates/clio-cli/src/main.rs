@@ -87,6 +87,13 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Validate and admit configured live rules.
+    Rule {
+        #[command(subcommand)]
+        action: compute::RuleAction,
+    },
+    /// Recompute logical transitions from retained evidence without dispatch.
+    Replay(compute::Replay),
     /// Check, explain or execute a `PlanV1` document.
     Plan {
         #[command(subcommand)]
@@ -375,6 +382,8 @@ fn main() -> Result<()> {
     match cli.command {
         Commands::Schema { dir, .. } => compute::schema(&dir),
         Commands::Capabilities { .. } => compute::capabilities(),
+        Commands::Rule { action } => compute::rule(action),
+        Commands::Replay(args) => compute::replay(&args)?,
         Commands::Plan { action } => compute::plan(action)?,
         Commands::Query {
             dir,

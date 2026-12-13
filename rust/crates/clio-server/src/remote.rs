@@ -1633,7 +1633,28 @@ struct RawLogJob {
     permit: QueueBytePermit,
 }
 
+fn apply_transition(
+    mut event: WebhookEvent,
+    transition: Option<&clio_compute::Transition>,
+    cap: usize,
+) -> Result<WebhookEvent, clio_core::ValidationError> {
+    let Some(t) = transition else {
+        return Ok(event);
+    };
+    event.state = if t.firing {
+        AlertState::Firing
+    } else {
+        AlertState::Resolved
+    };
+    event.episode_key.clone_from(&t.episode_key);
+    event.event_id.clone_from(&t.transition_id);
+    event.evidence_ref.from = format_rfc3339_utc(t.evidence_from_ms);
+    event.evidence_ref.to = format_rfc3339_utc(t.evidence_to_ms);
+    event.sanitized(cap)
+}
+
 struct RawAlertJob {
+    transition: Option<clio_compute::Transition>,
     service: Arc<str>,
     stream_dir: Arc<PathBuf>,
     record: Arc<LogRecord>,
@@ -1945,6 +1966,55 @@ impl RemotePipeline {
 }
 
 impl IngestObserver for RemotePipeline {
+    fn on_transition(
+        &self,
+        rule: &clio_compute::RuleV1,
+        event: &clio_compute::Transition,
+        root: &Path,
+    ) {
+        let service: Arc<str> = rule.service.as_deref().unwrap_or("all").into();
+        let dir = root.join(match rule.input {
+            clio_compute::Signal::Log => "logs",
+            clio_compute::Signal::Span => "traces",
+            clio_compute::Signal::Metric => "metrics",
+        });
+        let stream_dir = Arc::new(rule.service.as_ref().map_or_else(
+            || dir.clone(),
+            |name| {
+                let slug = crate::sanitize_service_slug(name);
+                if rule.input == clio_compute::Signal::Metric {
+                    dir.join(format!("otlp-{slug}"))
+                } else {
+                    dir.join(slug)
+                }
+            },
+        ));
+        let record = Arc::new(LogRecord {
+            received_unix_nano: event.evaluation_time.saturating_mul(1_000_000),
+            event_name: Some(rule.id.clone()),
+            body: Some(
+                format!(
+                    "rule {} {}",
+                    rule.id,
+                    if event.firing { "firing" } else { "resolved" }
+                )
+                .into(),
+            ),
+            ..LogRecord::default()
+        });
+        for route in self.webhooks.iter().chain(&self.commands) {
+            if rule.severity >= route.min_severity && rule.actions.contains(&route.metrics.name) {
+                enqueue_bounded(&route.tx, &route.metrics, 2048, |permit| RawAlertJob {
+                    service: service.clone(),
+                    stream_dir: stream_dir.clone(),
+                    record: record.clone(),
+                    severity: rule.severity,
+                    permit,
+                    transition: Some(event.clone()),
+                });
+            }
+        }
+    }
     fn on_log(
         &self,
         service: &str,
@@ -1986,6 +2056,7 @@ impl IngestObserver for RemotePipeline {
             }
             enqueue_bounded(&route.tx, &route.metrics, alert_bytes, |permit| {
                 RawAlertJob {
+                    transition: None,
                     service: Arc::clone(&service_arc),
                     stream_dir: Arc::clone(&dir_arc),
                     record: Arc::clone(record),
@@ -2001,6 +2072,7 @@ impl IngestObserver for RemotePipeline {
             }
             enqueue_bounded(&route.tx, &route.metrics, alert_bytes, |permit| {
                 RawAlertJob {
+                    transition: None,
                     service: Arc::clone(&service_arc),
                     stream_dir: Arc::clone(&dir_arc),
                     record: Arc::clone(record),
@@ -2106,6 +2178,29 @@ fn estimate_definition_bytes(def: &Definition) -> u64 {
         .saturating_add(def.scope_schema_url.len() as u64)
 }
 
+/// Charge retained arcs without serializing records on the ingest thread.
+pub(crate) fn compute_bytes(def: &Definition, record: &LogRecord) -> u64 {
+    let attributes = record
+        .attributes
+        .iter()
+        .map(|(k, v)| 64 + k.len() as u64 + estimate_value_bytes(v))
+        .sum::<u64>();
+    let strings = [
+        &record.severity_text,
+        &record.event_name,
+        &record.trace_id,
+        &record.span_id,
+        &record.clio_service_id,
+    ]
+    .into_iter()
+    .flatten()
+    .map(|s| s.capacity() as u64)
+    .sum::<u64>();
+    512 + strings
+        + 4 * (estimate_definition_bytes(def)
+            + attributes
+            + record.body.as_ref().map_or(0, estimate_value_bytes))
+}
 fn estimate_log_job_bytes(def: &Definition, rec: &LogRecord) -> u64 {
     estimate_definition_bytes(def).saturating_add(estimate_record_bytes(rec))
 }
@@ -2589,7 +2684,7 @@ fn spawn_webhook_route(
                     }
                 };
                 let event = match build_webhook_event(
-                    delivery_id.clone(),
+                    delivery_id,
                     &machine,
                     &job.service,
                     &job.stream_dir,
@@ -2598,7 +2693,9 @@ fn spawn_webhook_route(
                     &job.record,
                     job.severity,
                     max_payload_bytes,
-                ) {
+                )
+                .and_then(|ev| apply_transition(ev, job.transition.as_ref(), max_payload_bytes))
+                {
                     Ok(ev) => ev,
                     Err(err) => {
                         worker_metrics.dropped.fetch_add(1, Ordering::Relaxed);
@@ -2625,7 +2722,7 @@ fn spawn_webhook_route(
                         let ts = (now_epoch_ms() / 1000).to_string();
                         let sig = sign_webhook(signing_secret.as_bytes(), &ts, &body);
                         let payload = OutboundPayload::Webhook {
-                            delivery_id: delivery_id.clone(),
+                            delivery_id: event.event_id.clone(),
                             timestamp: ts,
                             signature: sig,
                             body: body.clone(),
@@ -2702,7 +2799,10 @@ fn spawn_command_route(
                     &job.record,
                     job.severity,
                     MAX_WEBHOOK_PAYLOAD_BYTES,
-                ) {
+                )
+                .and_then(|ev| {
+                    apply_transition(ev, job.transition.as_ref(), MAX_WEBHOOK_PAYLOAD_BYTES)
+                }) {
                     Ok(ev) => ev,
                     Err(err) => {
                         worker_metrics.dropped.fetch_add(1, Ordering::Relaxed);
@@ -3390,6 +3490,11 @@ mod tests {
 
     #[test]
     fn webhook_sink_signs_verifies_and_respects_budget_only_on_delivery() {
+        verify_delivery(false);
+        verify_delivery(true);
+    }
+
+    fn verify_delivery(live: bool) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock webhook");
         let addr = listener.local_addr().unwrap();
         let captured = Arc::new(Mutex::new(Vec::<(String, String, String, Vec<u8>)>::new()));
@@ -3448,6 +3553,7 @@ mod tests {
         std::fs::write(&secret_file, "test-signing-secret").unwrap();
 
         let cfg = ClioConfig {
+            compute: clio_compute::ComputeConfig::default(),
             machine: "node-1".into(),
             server: ServerConfig::default(),
             storage: StorageConfig {
@@ -3478,8 +3584,33 @@ mod tests {
             webhook_secrets: BTreeMap::from([("alerts".into(), "test-signing-secret".into())]),
         };
 
-        let outcome = send_test_webhook(&loaded, "alerts").expect("send_test_webhook");
-        assert_eq!(outcome, DeliveryOutcome::Delivered);
+        if live {
+            let mut loaded = loaded;
+            loaded.config.compute = serde_json::from_value(serde_json::json!({"rules":[{
+                "id":"absence","input":"log","step_ms":100,"version":1,
+                "fields":{"key":{"attr":"service","type":"string"}},
+                "group_by":"key","expected_keys":["example"],"missing_for":100,
+                "when":"missing","windows":{"w":{"width_ms":100}},"reduce":{"n":{"op":"count"}},
+                "actions":["alerts"],"service":"example"
+            }]}))
+            .unwrap();
+            let pipeline = Arc::new(RemotePipeline::from_loaded_config(&loaded).unwrap());
+            let manager =
+                crate::StreamManager::open(&loaded.config, Some(pipeline.clone())).unwrap();
+            for _ in 0..200 {
+                if !captured.lock().unwrap().is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            manager.close_observer();
+            let _ = pipeline.shutdown(Duration::from_secs(1));
+            assert!(dir.join("compute.checkpoint").exists());
+            assert!(!captured.lock().unwrap().is_empty());
+        } else {
+            let outcome = send_test_webhook(&loaded, "alerts").expect("send_test_webhook");
+            assert_eq!(outcome, DeliveryOutcome::Delivered);
+        }
         srv.join().unwrap();
 
         let items = captured.lock().unwrap();
@@ -3496,7 +3627,19 @@ mod tests {
         )
         .expect("verified and delivery id matched");
         assert_eq!(parsed.event_id, *delivery_id);
-        assert_eq!(parsed.kind, WebhookKind::Test);
+        assert!(body.len() <= 4096);
+        assert_eq!(
+            parsed.kind,
+            if live {
+                WebhookKind::Alert
+            } else {
+                WebhookKind::Test
+            }
+        );
+        if live {
+            assert_eq!(parsed.event_name.as_deref(), Some("absence"));
+            assert_eq!(parsed.state, AlertState::Firing);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

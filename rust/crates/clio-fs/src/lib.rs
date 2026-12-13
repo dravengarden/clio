@@ -23,8 +23,9 @@ pub use metrics::{
     IntervalStatus, JobRecord, METRICS_LOSS_FILE, MetricJob, MetricLossLedger, MetricsQuery,
     MetricsReport, OTLP_INGEST_JOB_HASH, SeriesSummary, emit_metrics, ensure_otlp_job_record,
     ensure_otlp_job_record_locked, ensure_otlp_job_record_locked_checked, is_otlp_emitter_dir,
-    lock_metrics_emitter, normalize_legacy_otlp_point, read_metric_loss_ledger, read_metrics,
-    valid_interval, validate_otlp_job_record, write_metric_loss_ledger,
+    lock_metrics_emitter, metric_minute, normalize_legacy_otlp_point, publish_rule,
+    read_metric_loss_ledger, read_metrics, valid_interval, validate_otlp_job_record,
+    write_metric_loss_ledger,
 };
 pub use store::LogFsStore;
 pub use store::{

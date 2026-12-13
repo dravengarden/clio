@@ -1523,6 +1523,7 @@ mod tests {
             let dir = std::env::temp_dir().join(format!("clio-serve-test-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             let cfg = ClioConfig {
+                compute: clio_compute::ComputeConfig::default(),
                 machine: "test-host".into(),
                 server: ServerConfig {
                     http_listen: Some("127.0.0.1:0".into()),
@@ -2058,6 +2059,7 @@ has_explicit_time: true,
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let cfg = ClioConfig {
+                compute: clio_compute::ComputeConfig::default(),
                 machine: "node-r14".into(),
                 server: ServerConfig {
                     http_listen: Some("127.0.0.1:0".into()),

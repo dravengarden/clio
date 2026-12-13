@@ -1,4 +1,6 @@
-//! Deterministic offline compute. All time bounds are supplied by the author.
+//! Deterministic compute. All time bounds are supplied by the author.
+mod live;
+pub use live::*;
 mod reduce;
 mod vm;
 pub use reduce::*;
@@ -24,7 +26,7 @@ pub enum Type {
     Duration,
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Policy {
     Exclude,
@@ -33,7 +35,7 @@ pub enum Policy {
     Default,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Binding {
     pub attr: String,
@@ -48,7 +50,7 @@ pub struct Binding {
     pub default: Option<Value>,
 }
 
-#[derive(Debug, Copy, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Op {
     Count,
@@ -61,7 +63,7 @@ pub enum Op {
     Histogram,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Reducer {
     pub op: Op,
@@ -70,14 +72,14 @@ pub struct Reducer {
     #[serde(default)]
     pub bounds: Vec<f64>,
 }
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Window {
     pub width_ms: u64,
     #[serde(default)]
     pub offset_ms: u64,
 }
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlanV1 {
     pub version: u8,

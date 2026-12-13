@@ -35,7 +35,7 @@ pub fn capabilities() {
         "expression_bytes":4096, "total_ops":1024, "reducers":32, "post":16, "group_keys":4
     });
     let profile = json!({
-        "version":1,"profile":"cel-v1","source":"log_fs","schema":"contracts/plan-v1.json",
+        "rules":"contracts/rule-v1.json","replay":["recompute"],"version":1,"profile":"cel-v1","source":"log_fs","schema":"contracts/plan-v1.json",
         "types":["bool","int","double","string","bytes","duration","timestamp"],
         "functions":["size","contains","startsWith","endsWith","double","bytes","duration","timestamp"],
         "reducers":["count","count_if","sum","min","max","first","last","histogram"],
@@ -219,6 +219,233 @@ pub fn schema(dir: &Path) -> ! {
     println!(
         "{}",
         json!({"records":total,"paths":observed,"fields":suggestions,"coverage":coverage,"reasons":reasons,"sources_tried":["log_fs"]})
+    );
+    std::process::exit(coverage.exit_code())
+}
+
+#[derive(Subcommand)]
+pub enum RuleAction {
+    Check {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+}
+pub fn rule(RuleAction::Check { config, .. }: RuleAction) {
+    let report = clio_server::check_config_file(&config);
+    println!("{}", serde_json::to_string(&report).unwrap());
+    if !report.ok {
+        std::process::exit(2)
+    }
+}
+
+#[derive(Args)]
+pub struct Replay {
+    #[arg(long)]
+    config: PathBuf,
+    #[arg(long)]
+    rule: String,
+    /// Epoch milliseconds, RFC 3339 or a duration before --until.
+    #[arg(long)]
+    since: String,
+    #[arg(long)]
+    until: Option<u64>,
+    #[arg(long,default_value="recompute",value_parser=["recompute"])]
+    mode: String,
+    #[arg(long)]
+    json: bool,
+}
+
+pub fn replay(args: &Replay) -> Result<()> {
+    use clio_compute::{EvalContext, Signal};
+    let end = args.until.unwrap_or_else(clio_fs::now_epoch_ms);
+    let start = if let Ok(t) = args.since.parse::<u64>() {
+        t
+    } else if let Some(t) = clio_core::parse_rfc3339_ms(&args.since) {
+        t
+    } else {
+        end.saturating_sub(super::parse_duration_ms(&args.since)?)
+    };
+    // Recompute is an offline reader. No sink initialization or secret file access.
+    let mut cfg: clio_server::ClioConfig = toml::from_str(&std::fs::read_to_string(&args.config)?)
+        .map_err(|_| anyhow::anyhow!("invalid configuration, run clio rule check"))?;
+    cfg.compute.rules.retain(|r| r.id == args.rule);
+    let [rule] = cfg.compute.rules.as_slice() else {
+        fail(&Diagnostic {
+            code: "RULE_ID",
+            path: "rule".into(),
+            span: [0, 0],
+            suggestion: "choose one configured rule id".into(),
+        })
+    };
+    let mut engine = clio_cel::live(&cfg.compute, start).unwrap_or_else(|d| fail(&d));
+    if start >= end || end > u64::MAX / 1_000_000 || (end - start) / rule.step_ms > 1_000_000 {
+        fail(&Diagnostic {
+            code: "RULE_RANGE",
+            path: "since".into(),
+            span: [0, args.since.len()],
+            suggestion: "use a positive range of at most 1000000 steps".into(),
+        })
+    }
+    let root = &cfg.storage.data_dir;
+    let signal = rule.input;
+    let source = match signal {
+        Signal::Log => "logs",
+        Signal::Span => "traces",
+        Signal::Metric => "metrics",
+    };
+    if !clio_fs::fs_security::validate_dir_read_only(&root.join(source)).unwrap_or(false) {
+        println!(
+            "{}",
+            json!({"mode":args.mode,"rule":rule.id,"coverage":Coverage::Unavailable,"sources_tried":[source],"reasons":["missing or inaccessible signal directory"],"transitions":[]})
+        );
+        std::process::exit(1);
+    }
+    let mut limits =
+        vec!["recompute uses retained inputs, excludes original queue loss and delivery history"];
+    if signal == Signal::Span {
+        if cfg.signals.traces.retain_if.is_some() {
+            limits.push(
+                "pre-storage retain_if discarded spans and their attributes cannot be replayed",
+            );
+        }
+        if cfg.signals.traces.mode != clio_server::TraceMode::Full {
+            limits.push("span attributes omitted by trace retention cannot be reconstructed");
+        }
+    }
+    let mut reasons = vec![];
+    let mut transitions = vec![];
+    let mut intervals = vec![];
+    let mut bytes = 0;
+    let mut advance = |engine: &mut clio_compute::Live, t| {
+        let out = engine.advance(t);
+        bytes += out.transitions.len() * 512
+            + out
+                .intervals
+                .iter()
+                .map(|m| 256 + 256 * m.points.len())
+                .sum::<usize>();
+        if bytes > 8 << 20 {
+            unavailable("replay output exceeds 8 MiB, narrow --since")
+        }
+        transitions.extend(out.transitions);
+        intervals.extend(out.intervals);
+    };
+    if signal == Signal::Metric {
+        limits.push("OTLP intervals use retained minute deltas and latest gauges, original arrival order unavailable");
+        for minute in start / 60000 + 1..=end / 60000 {
+            let t = minute * 60000;
+            if !clio_fs::metric_minute(root, t, |row, name, kind| {
+                engine.push(
+                    signal,
+                    EvalContext {
+                        event_time: row.ts_ms,
+                        receive_time: t - 1,
+                        evaluation_time: t,
+                    },
+                    &row,
+                    Some(&name),
+                    Some(kind),
+                );
+            })
+            .unwrap_or(false)
+            {
+                engine.gap(signal, t);
+            }
+            advance(&mut engine, t);
+        }
+    } else {
+        let mut rows = vec![];
+        let mut budget = 16_usize << 20;
+        let mut paths = vec![];
+        for entry in root
+            .join(source)
+            .read_dir()
+            .unwrap_or_else(|e| unavailable(e))
+        {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                paths.push(entry.path());
+            }
+            if paths.len() > 4096 {
+                unavailable("too many streams")
+            }
+        }
+        paths.sort();
+        for dir in paths {
+            let issues = clio_fs::compute::visit_history(&dir, start, |row, event, received| {
+                if received < start
+                    || received >= end
+                    || rule.service.as_ref().is_some_and(|s| s != &row.service)
+                {
+                    return;
+                }
+                let cost = 512 + serde_json::to_vec(row).unwrap().len() * 4;
+                budget = budget
+                    .checked_sub(cost)
+                    .unwrap_or_else(|| unavailable("replay sort budget exceeded, narrow --since"));
+                rows.push((received, row.clone(), event.map(str::to_owned)));
+            })
+            .unwrap_or_else(|e| unavailable(e));
+            reasons.extend(issues);
+        }
+        if !reasons.is_empty() {
+            engine.gap(signal, end);
+        }
+        rows.sort_by_key(|(t, row, _)| (*t, row.ts_ms));
+        let mut clock = start;
+        for (received, row, event) in rows {
+            while received - clock > rule.step_ms * 1024 {
+                clock += rule.step_ms * 1024;
+                advance(&mut engine, clock);
+            }
+            advance(&mut engine, received);
+            clock = received;
+            engine.push(
+                signal,
+                EvalContext {
+                    event_time: row.ts_ms,
+                    receive_time: received,
+                    evaluation_time: received,
+                },
+                &row,
+                event.as_deref(),
+                None,
+            );
+        }
+        while end - clock > rule.step_ms * 1024 {
+            clock += rule.step_ms * 1024;
+            advance(&mut engine, clock);
+        }
+    }
+    advance(&mut engine, end);
+    let health = engine.health(&rule.id).unwrap();
+    if health.warming {
+        reasons.push("warming".into());
+    }
+    if health.gaps > 0 {
+        reasons.push("incomplete or late evidence".into());
+    }
+    if health.overflow > 0 {
+        reasons.push("group overflow".into());
+    }
+    if !health.complete() && reasons.is_empty() {
+        reasons.push("unknown decision input".into());
+    }
+    let coverage = if reasons.is_empty() {
+        Coverage::Complete
+    } else {
+        Coverage::Partial
+    };
+    let quality = if health.overflow > 0 {
+        "overflowed"
+    } else {
+        "final"
+    };
+    println!(
+        "{}",
+        json!({"mode":args.mode,"rule":rule.id,"coverage":coverage,"reasons":reasons,"population":health.population,"quality":quality,"health":health,"sources_tried":[source],"limitations":limits,"transitions":transitions,"intervals":intervals})
     );
     std::process::exit(coverage.exit_code())
 }

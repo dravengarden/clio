@@ -1581,3 +1581,214 @@ pub fn read_metrics(dir: &Path, q: &MetricsQuery) -> Result<MetricsReport, FsErr
         series,
     })
 }
+
+/// Publish an aligned gauge snapshot. Sliding totals are gauges, never additive
+/// deltas. Keep the last stronger snapshot on a degraded recomputation.
+pub fn publish_rule(
+    root: &Path,
+    rule: &clio_compute::RuleV1,
+    output: &clio_compute::Materialized,
+    retain_ms: u64,
+    budget: Option<&dyn crate::DiskBudgetHook>,
+) -> Result<(), FsError> {
+    let width = rule.step_ms;
+    if width < MIN_INTERVAL_MS
+        || output.end_ms < width
+        || !output.end_ms.is_multiple_of(width)
+        || output.rule != rule.id
+    {
+        return Err(FsError::InvalidJob("unaligned rule output".into()));
+    }
+    let reserve = |size| {
+        budget
+            .map(|b| {
+                b.try_reserve(size)
+                    .ok_or_else(|| FsError::InvalidJob("compute disk budget exhausted".into()))
+            })
+            .transpose()
+    };
+    let metadata_guard = reserve(512)?;
+    let mut added = 0;
+    let hash = fnv64(&serde_json::to_string(rule)?);
+    let emitter = format!("rule-{hash}");
+    let dir = emitter_dir(root, &emitter);
+    let _lock = lock_metrics_emitter(&dir)?;
+    let job = JobRecord {
+        emitter: emitter.clone(),
+        job_hash: hash.clone(),
+        interval_ms: width,
+    };
+    let path = dir.join(JOB_FILE);
+    match fs_security::read_private_file_bounded(&path, MAX_JOB_FILE_BYTES) {
+        Ok(data) => {
+            let old: JobRecord = serde_json::from_slice(&data)?;
+            if old.job_hash != hash || old.emitter != emitter || old.interval_ms != width {
+                return Err(FsError::InvalidJob("rule job mismatch".into()));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            atomic_write_json(&path, &job)?;
+            added = path.metadata()?.len();
+        }
+        Err(e) => return Err(e.into()),
+    }
+    if let Some(guard) = metadata_guard {
+        guard.settle(added, 0);
+    }
+    let k = output.end_ms / width - 1;
+    let path = interval_path(&dir, k);
+    let mut file = IntervalFile {
+        schema: INTERVAL_SCHEMA_V2.into(),
+        emitter,
+        job_hash: hash,
+        interval_ms: width,
+        k,
+        status: if output.complete {
+            IntervalStatus::Complete
+        } else {
+            IntervalStatus::Partial
+        },
+        coverage: Coverage {
+            complete: output.complete,
+            ..Coverage::default()
+        },
+        computed_unix_nano: crate::now_epoch_ms() * 1_000_000,
+        stale_reason: None,
+        points: vec![],
+    };
+    for (key, value) in &output.points {
+        let number = match value {
+            clio_compute::Scalar::Int(n) => Number::int(*n),
+            clio_compute::Scalar::Double(n) => Number::double(*n),
+            _ => return Err(FsError::InvalidJob("non-numeric output".into())),
+        };
+        let mut attributes = Map::new();
+        if let Some(name) = &rule.group_by {
+            attributes.insert(name.clone(), Value::String(key.clone()));
+        }
+        file.points.push(DataPoint {
+            name: format!("clio.rule.{}", rule.id),
+            attributes,
+            stream_meta: Map::new(),
+            start_time_unix_nano: (output.end_ms - width) * 1_000_000,
+            time_unix_nano: output.end_ms * 1_000_000,
+            value: PointValue::Gauge(number),
+        });
+    }
+    if let Some(mut old) = read_interval_checked(&dir, k).map_err(FsError::InvalidJob)? {
+        if !valid_interval(&old, &job, k) {
+            return Err(FsError::InvalidJob("invalid stored rule interval".into()));
+        }
+        if !output.complete && old.coverage.complete {
+            old.status = IntervalStatus::Stale;
+            old.stale_reason = Some("rule evidence incomplete".into());
+            file = old;
+        }
+    }
+    let bytes = serde_json::to_vec(&file)?;
+    let guard = reserve(bytes.len() as u64)?;
+    let mut removed = path.metadata().map_or(0, |m| m.len());
+    fs_security::atomic_write_private(&path, &bytes)?;
+    let oldest = output.end_ms.saturating_sub(retain_ms) / width;
+    for index in list_intervals(&dir).into_iter().take_while(|i| *i < oldest) {
+        let victim = interval_path(&dir, index);
+        removed += victim.symlink_metadata()?.len();
+        fs::remove_file(victim)?;
+    }
+    if let Some(g) = guard {
+        g.settle(bytes.len() as u64, removed);
+    }
+    Ok(())
+}
+
+/// Read each admitted OTLP series once per closed minute. An absent point is
+/// distinct from a damaged interval or a durable loss marker.
+pub fn metric_minute(
+    root: &Path,
+    end: u64,
+    mut visit: impl FnMut(clio_core::Row, String, clio_compute::Temporality),
+) -> Result<bool, FsError> {
+    let dir = root.join("metrics");
+    let width = 60000;
+    let k = end / width - 1;
+    let mut complete = true;
+    let ledger = read_metric_loss_ledger(&dir)?;
+    match fs_security::read_regular_file_bounded(
+        &dir.join("pruned_metrics.json"),
+        MAX_JOB_FILE_BYTES,
+    ) {
+        Ok(bytes) => {
+            complete = serde_json::from_slice::<Value>(&bytes)?["pruned_until_ms"]
+                .as_u64()
+                .is_some_and(|t| t <= end - width);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
+    for entry in dir.read_dir()? {
+        let entry = entry?;
+        let emitter = entry.file_name().to_string_lossy().into_owned();
+        if !emitter.starts_with("otlp-") {
+            continue;
+        }
+        if !entry.file_type()?.is_dir() {
+            complete = false;
+            continue;
+        }
+        let path = entry.path();
+        complete &= !ledger
+            .as_ref()
+            .is_some_and(|l| l.affects(&emitter, k, end - width, end));
+        let Some(file) = read_interval_checked(&path, k).map_err(FsError::InvalidJob)? else {
+            continue;
+        };
+        let job = JobRecord {
+            emitter: emitter.clone(),
+            job_hash: OTLP_INGEST_JOB_HASH.into(),
+            interval_ms: width,
+        };
+        if !validate_otlp_job_record(&path, &emitter, width)?
+            || !valid_interval(&file, &job, k)
+            || file.status != IntervalStatus::Complete
+            || !file.coverage.complete
+        {
+            complete = false;
+            continue;
+        }
+        for mut point in file.points {
+            let (number, kind) = match point.value {
+                PointValue::Sum(n) => (n, clio_compute::Temporality::Delta),
+                PointValue::Gauge(n) => (n, clio_compute::Temporality::Gauge),
+                _ => continue,
+            };
+            let mut fields: BTreeMap<_, _> = point.attributes.into_iter().collect();
+            fields.insert(
+                "metric.value".into(),
+                number
+                    .as_int
+                    .map_or_else(|| Value::from(number.as_double), Value::from),
+            );
+            let service = point
+                .stream_meta
+                .remove("service")
+                .and_then(|s| s.as_str().map(str::to_owned))
+                .unwrap_or_else(|| emitter[5..].to_owned());
+            visit(
+                clio_core::Row {
+                    ts_ms: (point.time_unix_nano - 1) / 1_000_000,
+                    service,
+                    level: Severity::Info,
+                    id: None,
+                    code: None,
+                    trace_id: None,
+                    msg: String::new(),
+                    clio_service_id: None,
+                    fields,
+                },
+                point.name,
+                kind,
+            );
+        }
+    }
+    Ok(complete)
+}

@@ -253,3 +253,236 @@ pub fn check(plan: PlanV1) -> Result<PhysicalPlan, Diagnostic> {
         post,
     })
 }
+
+use clio_compute::{CompiledRule, ComputeConfig, Live, Program, Retention, RuleV1, Signal};
+
+pub fn retention(spec: &Retention) -> Result<Program, Diagnostic> {
+    let mut plan: PlanV1 =
+        serde_json::from_value(serde_json::json!({"version":1,"reduce":{"n":{"op":"count"}}}))
+            .unwrap();
+    plan.fields.clone_from(&spec.fields);
+    plan.select = Some(spec.select.clone());
+    Ok(check(plan)?.predicate.unwrap())
+}
+
+fn decision(rule: &RuleV1) -> Result<(CompiledRule, usize), Diagnostic> {
+    let step = rule.step_ms;
+    if !identifier(&rule.id)
+        || rule.episode_key.as_deref().is_some_and(|k| !identifier(k))
+        || rule.actions.len() > 16
+        || rule.actions.iter().any(|s| s.is_empty() || s.len() > 128)
+        || rule
+            .service
+            .as_ref()
+            .is_some_and(|s| s.is_empty() || s.len() > 128)
+    {
+        return Err(error(
+            "id",
+            "use ASCII identifiers for id and episode_key, up to 16 named actions and a bounded service",
+        ));
+    }
+    if !(100..=86_400_000).contains(&step)
+        || rule.windows.is_empty()
+        || rule.windows.len() > 8
+        || rule.lateness_ms > 86_400_000
+        || rule.windows.values().any(|w| {
+            w.width_ms == 0
+                || w.width_ms > 604_800_000
+                || w.offset_ms > 604_800_000
+                || w.width_ms % step != 0
+                || w.offset_ms % step != 0
+        })
+    {
+        return Err(error(
+            "windows",
+            "use 1–8 windows with widths and offsets aligned to step_ms (100..86400000), at most 7d per width/offset and 1d lateness",
+        ));
+    }
+    if rule.input == Signal::Metric {
+        if !step.is_multiple_of(60000)
+            || rule
+                .metric_name
+                .as_ref()
+                .is_none_or(|n| n.is_empty() || n.len() > 256)
+            || rule.temporality.is_none()
+        {
+            return Err(error(
+                "metric_name",
+                "set metric_name and temporality (delta or gauge), align step_ms to whole minutes",
+            ));
+        }
+    } else if rule.metric_name.is_some() || rule.temporality.is_some() {
+        return Err(error(
+            "input",
+            "only metric inputs take metric_name and temporality",
+        ));
+    }
+    if rule.emit_metric.is_some() && step < 10000 {
+        return Err(error(
+            "step_ms",
+            "materialized intervals require at least 10000 ms",
+        ));
+    }
+    if rule
+        .group_by
+        .as_ref()
+        .is_some_and(|k| rule.fields.get(k).is_none_or(|b| b.ty != Type::String))
+        || rule.expected_keys.len() > rule.max_groups
+        || rule
+            .expected_keys
+            .iter()
+            .any(|k| k.is_empty() || k.len() > 128)
+        || rule.missing_for.is_some() == rule.expected_keys.is_empty()
+        || rule
+            .missing_for
+            .is_some_and(|ms| ms == 0 || rule.group_by.is_none())
+    {
+        return Err(error(
+            "expected_keys",
+            "use a string group_by and up to max_groups expected keys (128 bytes each) with positive missing_for",
+        ));
+    }
+    let base = check(PlanV1 {
+        version: rule.version,
+        profile: rule.profile.clone(),
+        fields: rule.fields.clone(),
+        select: rule.select.clone(),
+        group_by: rule.group_by.iter().cloned().collect(),
+        reduce: rule.reduce.clone(),
+        windows: BTreeMap::new(),
+        evaluation_ms: None,
+        post: BTreeMap::new(),
+        max_groups: rule.max_groups,
+        memory_bytes: MAX_STATE,
+    })?;
+    let mut symbols = Symbols::new();
+    for w in rule.windows.keys() {
+        if !identifier(w) {
+            return Err(error("windows", "choose an ASCII window identifier"));
+        }
+        for name in rule.reduce.keys() {
+            let Some(&ty @ (Type::Int | Type::Double)) = base.logical.outputs.get(name) else {
+                return Err(error(
+                    "reduce",
+                    "live rules require numeric scalar reductions",
+                ));
+            };
+            let key = format!("{w}_{name}");
+            if symbols.insert(key, (symbols.len() as u16, ty)).is_some() {
+                return Err(error("windows", "choose unambiguous window_reducer names"));
+            }
+        }
+    }
+    if rule.missing_for.is_some() {
+        symbols.insert("missing".into(), (symbols.len() as u16, Type::Bool));
+    }
+    let build = |expr: &str, path: &str| {
+        let (p, _) = compile(expr, path, &symbols, &Symbols::new())?;
+        if if path == "emit_metric" {
+            !matches!(p.ty, Type::Int | Type::Double)
+        } else {
+            p.ty != Type::Bool
+        } {
+            return Err(error(
+                path,
+                "use boolean decisions or numeric emit_metric over window_reducer variables",
+            ));
+        }
+        Ok(p)
+    };
+    let when = build(&rule.when, "when")?;
+    let clear = rule
+        .clear_when
+        .as_ref()
+        .map(|s| build(s, "clear_when"))
+        .transpose()?;
+    let emit = rule
+        .emit_metric
+        .as_ref()
+        .map(|s| build(s, "emit_metric"))
+        .transpose()?;
+    let buckets = (rule
+        .windows
+        .values()
+        .map(|w| w.width_ms + w.offset_ms)
+        .max()
+        .unwrap()
+        / step
+        + rule.lateness_ms.div_ceil(step)
+        + 2) as usize;
+    let groups = if rule.group_by.is_some() {
+        rule.max_groups + 1
+    } else {
+        1
+    };
+    let size = serde_json::to_vec(rule).unwrap().len();
+    if buckets > 4096 || size > MAX_PLAN {
+        return Err(error(
+            "windows",
+            "use at most 4096 buckets and 65536 bytes per rule",
+        ));
+    }
+    let instructions = base
+        .predicate
+        .iter()
+        .chain(base.reductions.iter().flatten())
+        .chain([&when])
+        .chain(clear.iter())
+        .chain(emit.iter())
+        .map(|p| p.code.len())
+        .sum::<usize>();
+    let charge = 16384
+        + instructions * 128
+        + size * 8
+        + rule.fields.len() * 2048
+        + groups * (2048 + buckets * (384 + rule.reduce.len() * 512));
+    if charge > rule.memory_bytes || rule.memory_bytes > MAX_STATE {
+        return Err(error(
+            "memory_bytes",
+            "reduce max_groups, fields or window/step ratio (4096 buckets) to fit the per-rule budget",
+        ));
+    }
+    Ok((
+        CompiledRule {
+            spec: rule.clone(),
+            base,
+            when,
+            clear,
+            emit,
+            buckets,
+        },
+        charge,
+    ))
+}
+
+pub fn live(config: &ComputeConfig, start: u64) -> Result<Live, Diagnostic> {
+    let mut remaining = config.max_memory_bytes;
+    if !(65536..=MAX_STATE).contains(&remaining) || config.rules.len() > 256 {
+        return Err(error(
+            "max_memory_bytes",
+            "use 65536..33554432 bytes and at most 256 rules",
+        ));
+    }
+    // Keep room for the post-admission queue and bounded tick outputs.
+    remaining -= remaining / 4;
+    let mut rules = vec![];
+    let mut ids = std::collections::BTreeSet::new();
+    for (i, r) in config.rules.iter().enumerate() {
+        if !ids.insert(&r.id) {
+            return Err(error("id", "choose a unique rule id"));
+        }
+        let (compiled, cost) = decision(r).map_err(|mut e| {
+            e.path = format!("rules[{i}].{}", e.path);
+            e.code = "RULE_INVALID";
+            e
+        })?;
+        remaining = remaining.checked_sub(cost).ok_or_else(|| {
+            error(
+                "max_memory_bytes",
+                "reduce rules, groups or buckets to fit global compute budget",
+            )
+        })?;
+        rules.push(compiled);
+    }
+    Ok(Live::new(config, rules, start))
+}

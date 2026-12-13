@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::sync::Arc;
 
 pub type SlotId = u16;
-#[derive(Debug, Clone, PartialEq, PartialOrd, Serialize)]
+#[derive(Debug, Clone, PartialEq, PartialOrd, serde::Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum Scalar {
     Bool(bool),

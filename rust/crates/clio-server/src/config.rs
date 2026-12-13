@@ -11,9 +11,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const DEFAULT_HTTP_LISTEN: &str = "127.0.0.1:4318";
 static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClioConfig {
+    #[serde(default)]
+    pub compute: clio_compute::ComputeConfig,
     pub machine: String,
     #[serde(default)]
     pub server: ServerConfig,
@@ -219,6 +221,8 @@ pub enum TraceMode {
 #[serde(deny_unknown_fields)]
 pub struct TracesSignalConfig {
     #[serde(default)]
+    pub retain_if: Option<clio_compute::Retention>,
+    #[serde(default)]
     pub mode: TraceMode,
     #[serde(default = "default_slow_threshold_ms")]
     pub slow_threshold_ms: u64,
@@ -232,6 +236,7 @@ impl Default for TracesSignalConfig {
     fn default() -> Self {
         Self {
             mode: TraceMode::Off,
+            retain_if: None,
             slow_threshold_ms: default_slow_threshold_ms(),
             max_age: default_traces_max_age(),
             max_bytes_per_stream: default_traces_max_bytes(),
@@ -355,6 +360,9 @@ pub struct CheckDiagnostic {
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
+    /// Byte range within the expression, when supplied by the CEL checker.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub span: Option<[usize; 2]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -379,6 +387,19 @@ impl ConfigCheckReport {
             code: code.into(),
             message: message.into(),
             hint: hint.map(ToOwned::to_owned),
+            span: None,
+        });
+    }
+
+    fn compute_error(&mut self, prefix: &str, d: clio_compute::Diagnostic) {
+        self.ok = false;
+        self.diagnostics.push(CheckDiagnostic {
+            severity: CheckSeverity::Error,
+            field: format!("{prefix}.{}", d.path),
+            code: d.code.into(),
+            message: d.suggestion,
+            hint: Some("check contracts/rule-v1.json".into()),
+            span: Some(d.span),
         });
     }
 
@@ -395,6 +416,7 @@ impl ConfigCheckReport {
             code: code.into(),
             message: message.into(),
             hint: hint.map(ToOwned::to_owned),
+            span: None,
         });
     }
 }
@@ -574,6 +596,49 @@ fn validate_config_and_load_secrets(
     cfg: &ClioConfig,
     report: &mut ConfigCheckReport,
 ) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+    if let Err(d) = clio_cel::live(&cfg.compute, 0) {
+        report.compute_error("compute", d);
+    }
+    if let Some(retain) = &cfg.signals.traces.retain_if
+        && let Err(d) = clio_cel::retention(retain)
+    {
+        report.compute_error("signals.traces.retain_if", d);
+    }
+    for (i, r) in cfg.compute.rules.iter().enumerate() {
+        for name in &r.actions {
+            if !cfg
+                .remote
+                .webhook
+                .iter()
+                .any(|s| s.name == *name && s.min_severity <= r.severity)
+                && !cfg
+                    .remote
+                    .command
+                    .iter()
+                    .any(|s| s.name == *name && s.min_severity <= r.severity)
+            {
+                report.error(
+                    format!("compute.rules[{i}].actions"),
+                    "RULE_ROUTE",
+                    "choose a configured webhook or command accepting this severity",
+                    None,
+                );
+            }
+        }
+        if matches!(r.input, clio_compute::Signal::Span)
+            && cfg.signals.traces.mode == TraceMode::Off
+            || matches!(r.input, clio_compute::Signal::Log) && !cfg.signals.logs.enabled
+            || (matches!(r.input, clio_compute::Signal::Metric) || r.emit_metric.is_some())
+                && !cfg.signals.metrics.enabled
+        {
+            report.error(
+                format!("compute.rules[{i}].input"),
+                "RULE_DISABLED",
+                "enable the rule's input and output signals",
+                None,
+            );
+        }
+    }
     let mut otlp_tokens = BTreeMap::new();
     let mut webhook_secrets = BTreeMap::new();
 

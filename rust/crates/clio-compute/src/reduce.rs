@@ -4,15 +4,15 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-#[derive(Default, Clone, Copy, Debug, Serialize)]
+#[derive(Default, Clone, Copy, Debug, Serialize, serde::Deserialize)]
 pub struct Population {
-    matched: u64,
-    valid: u64,
-    excluded: u64,
-    unknown: u64,
+    pub(crate) matched: u64,
+    pub(crate) valid: u64,
+    pub(crate) excluded: u64,
+    pub(crate) unknown: u64,
 }
 impl Population {
-    fn observe(&mut self, v: &S) {
+    pub(crate) fn observe(&mut self, v: &S) {
         self.matched += 1;
         match v {
             S::Excluded => self.excluded += 1,
@@ -34,16 +34,16 @@ struct Drift {
     invalid: u64,
 }
 
-#[derive(Default)]
-struct State {
+#[derive(Default, Clone, Serialize, serde::Deserialize)]
+pub(crate) struct State {
     pop: Population,
-    value: Option<S>,
-    time: u64,
+    pub(crate) value: Option<S>,
+    pub(crate) time: u64,
     buckets: Vec<u64>,
-    failed: bool,
+    pub(crate) failed: bool,
 }
 impl State {
-    fn fold(&mut self, op: Op, t: u64, v: S) {
+    pub(crate) fn fold(&mut self, op: Op, t: u64, v: S) {
         let Some(old) = self.value.as_ref() else {
             self.value = Some(v);
             self.time = t;
@@ -70,7 +70,7 @@ impl State {
             self.time = t;
         }
     }
-    fn add(&mut self, op: Op, t: u64, v: S, bounds: &[f64]) {
+    pub(crate) fn add(&mut self, op: Op, t: u64, v: S, bounds: &[f64]) {
         let before = self.pop.valid;
         self.pop.observe(&v);
         if self.pop.valid == before {
@@ -90,7 +90,7 @@ impl State {
             (_, v) => self.fold(op, t, v),
         }
     }
-    fn scalar(&self, op: Op) -> S {
+    pub(crate) fn scalar(&self, op: Op) -> S {
         if self.failed {
             return S::Error;
         }

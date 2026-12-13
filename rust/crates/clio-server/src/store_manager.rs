@@ -135,6 +135,13 @@ impl IngestOutcome {
 /// Optional observer notified strictly after records/metrics are durably accepted locally.
 /// Uses shared `Arc` references so multiple sinks never deep-copy on the ingest path.
 pub trait IngestObserver: Send + Sync {
+    fn on_transition(
+        &self,
+        _rule: &clio_compute::RuleV1,
+        _event: &clio_compute::Transition,
+        _root: &Path,
+    ) {
+    }
     fn on_log(
         &self,
         service: &str,
@@ -639,6 +646,8 @@ fn write_admission_cap(global_max_bytes: u64) -> u64 {
 }
 
 pub struct StreamManager {
+    compute: Option<crate::live::Worker>,
+    retention: Option<(clio_compute::Retention, clio_compute::Program)>,
     data_dir: PathBuf,
     global_max_bytes: u64,
     max_streams: usize,
@@ -926,7 +935,20 @@ impl StreamManager {
         let init_metric_index = MetricsRetentionIndex::from_scan(&metrics_root);
         let init_metrics = init_metric_index.total_bytes;
 
-        let mgr = Self {
+        let retention = cfg
+            .signals
+            .traces
+            .retain_if
+            .as_ref()
+            .map(|r| {
+                clio_cel::retention(r)
+                    .map(|p| (r.clone(), p))
+                    .map_err(|d| d.suggestion)
+            })
+            .transpose()?;
+        let mut mgr = Self {
+            retention,
+            compute: None,
             data_dir,
             global_max_bytes,
             max_streams: cfg.storage.max_streams,
@@ -998,6 +1020,13 @@ impl StreamManager {
             write_errors: AtomicU64::new(0),
         };
         let _ = mgr.enforce_global_cap();
+        if !cfg.compute.rules.is_empty() {
+            mgr.compute = crate::live::Worker::start(
+                cfg,
+                mgr.observer.clone(),
+                mgr.stream_writer_options().disk_budget.unwrap(),
+            )?;
+        }
         Ok(mgr)
     }
 
@@ -1013,6 +1042,9 @@ impl StreamManager {
 
     /// Stop further observer notifications and wait for any in-progress callback to finish (#15).
     pub fn close_observer(&self) {
+        if let Some(worker) = &self.compute {
+            worker.close();
+        }
         self.observer_closed.store(true, Ordering::Release);
         let _w = self
             .observer_gate
@@ -1689,7 +1721,7 @@ impl StreamManager {
                         WriteOutcome::Accepted => {
                             self.logs_accepted.fetch_add(1, Ordering::Relaxed);
                             outcome.accepted += 1;
-                            if self.observer.is_some()
+                            if (self.observer.is_some() || self.compute.is_some())
                                 && !self.observer_closed.load(Ordering::Acquire)
                             {
                                 observer_events.push((service, stream_dir.clone(), def, record));
@@ -1721,10 +1753,7 @@ impl StreamManager {
         // Release any remaining reservation & failed provisional slots BEFORE observer callbacks (R9#9, R9#13).
         drop(disk_guard);
         self.release_provisional_stream_slots(&self.log_streams, "logs", &provisional_slugs);
-        if let Some(obs) = &self.observer
-            && !observer_events.is_empty()
-            && !self.observer_closed.load(Ordering::Acquire)
-        {
+        if !observer_events.is_empty() && !self.observer_closed.load(Ordering::Acquire) {
             let _gate = self
                 .observer_gate
                 .read()
@@ -1732,7 +1761,12 @@ impl StreamManager {
             if !self.observer_closed.load(Ordering::Acquire) {
                 for (service, stream_dir, def, record) in observer_events {
                     let rec_arc = Arc::new(record);
-                    obs.on_log(&service, &stream_dir, &def, &rec_arc);
+                    if let Some(worker) = &self.compute {
+                        worker.send(clio_compute::Signal::Log, def.clone(), rec_arc.clone());
+                    }
+                    if let Some(obs) = &self.observer {
+                        obs.on_log(&service, &stream_dir, &def, &rec_arc);
+                    }
                 }
             }
         }
@@ -1782,6 +1816,7 @@ impl StreamManager {
         let mut kept_count = 0_u64;
         let mut exact_growth = 0_u64;
 
+        let batch_size = spans.len();
         for (def, span) in spans {
             let keep = match self.traces_mode {
                 TraceMode::Off => false,
@@ -1793,7 +1828,14 @@ impl StreamManager {
                 }
                 TraceMode::Summary | TraceMode::Full => true,
             };
-            if !keep {
+            if !keep
+                || self.retention.as_ref().is_some_and(|(spec, p)| {
+                    let mut full = span.to_log_record(false);
+                    full.attributes
+                        .insert("batch.span_count".into(), batch_size.into());
+                    !spec.matches(p, &full.to_row(Some(&def)), full.event_name.as_deref())
+                })
+            {
                 self.traces_dropped_by_policy
                     .fetch_add(1, Ordering::Relaxed);
                 outcome.dropped_by_policy += 1;
@@ -1983,9 +2025,12 @@ impl StreamManager {
                     stream_res.max(written_bytes),
                     &mut disk_guard,
                 );
-                for item_out in outcomes {
+                for (item_out, (def, record)) in outcomes.into_iter().zip(items) {
                     match item_out {
                         WriteOutcome::Accepted => {
+                            if let Some(worker) = &self.compute {
+                                worker.send(clio_compute::Signal::Span, def, Arc::new(record));
+                            }
                             self.traces_accepted.fetch_add(1, Ordering::Relaxed);
                             outcome.accepted += 1;
                         }
@@ -3410,6 +3455,9 @@ impl StreamManager {
                             let n = bucket_accepted.len() as u64;
                             self.metrics_accepted.fetch_add(n, Ordering::Relaxed);
                             outcome.accepted += n;
+                            if let Some(worker) = &self.compute {
+                                worker.metric_committed(interval_end_ms);
+                            }
                             succeeded_for_observer.extend(bucket_accepted);
                         }
                         Ok(fs_security::AtomicWriteOutcome::PublishedUnsynced(sync_err)) => {
@@ -6318,6 +6366,7 @@ mod tests {
 
     fn test_cfg(dir: &Path) -> ClioConfig {
         ClioConfig {
+            compute: clio_compute::ComputeConfig::default(),
             machine: "test-node".into(),
             server: crate::config::ServerConfig::default(),
             storage: crate::config::StorageConfig {
@@ -7323,6 +7372,7 @@ max_bytes = "256KiB"
         fs::write(&legacy_file, vec![b'x'; 2048]).unwrap();
 
         let cfg = ClioConfig {
+            compute: clio_compute::ComputeConfig::default(),
             machine: "node-r14".into(),
             storage: crate::config::StorageConfig {
                 data_dir: dir.clone(),

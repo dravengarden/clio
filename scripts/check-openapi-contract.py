@@ -938,6 +938,19 @@ def main() -> int:
         )
 
     check_plan_contract(root)
+    rule = json.loads((root / "contracts/rule-v1.json").read_text(encoding="utf-8"))
+    assert rule["$schema"] == "https://json-schema.org/draft/2020-12/schema"
+    assert rule["properties"]["input"]["enum"] == ["log", "span", "metric"]
+    assert rule["additionalProperties"] is False
+    for example in rule["examples"]:
+        validate_value({}, rule, example, "RuleV1")
+    for change in ({"version": 2}, {"input": "unknown"}, {"unexpected": True},
+                   {"windows": {}}, {"step_ms": 0}, {"severity": "info"}):
+        try:
+            validate_value({}, rule, rule["examples"][0] | change, "RuleV1")
+        except AssertionError:
+            continue
+        raise AssertionError(f"RuleV1 accepted {change}")
     validate_spec_contract(spec, vec_bytes)
     check_evidence_ref_contract(root, spec, vec_bytes)
     return 0

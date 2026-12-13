@@ -38,6 +38,13 @@ fn catalog(
     lower: u64,
     mut visit: impl FnMut(&Row, Option<&str>),
 ) -> Result<Vec<String>, FsError> {
+    visit_history(dir, lower, |row, event, _| visit(row, event))
+}
+pub fn visit_history(
+    dir: &Path,
+    lower: u64,
+    mut visit: impl FnMut(&Row, Option<&str>, u64),
+) -> Result<Vec<String>, FsError> {
     dir.read_dir()?;
     let listing = layout::list(dir)?;
     let mut unreadable = listing.unreadable;
@@ -65,13 +72,17 @@ fn catalog(
                 ok = false;
                 return;
             };
-            let event = if let clio_core::Line::Record(r) = &line {
-                r.event_name.clone()
+            let (event, received) = if let clio_core::Line::Record(r) = &line {
+                (r.event_name.clone(), r.received_unix_nano / 1_000_000)
             } else {
-                None
+                (None, 0)
             };
             if let Some(row) = decoder.accept(line) {
-                visit(&row, event.as_deref());
+                visit(
+                    &row,
+                    event.as_deref(),
+                    if received == 0 { row.ts_ms } else { received },
+                );
             }
         });
         if !ok || decoder.unresolved() > 0 {

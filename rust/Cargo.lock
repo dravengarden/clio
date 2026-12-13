@@ -194,6 +194,7 @@ dependencies = [
  "clio-core",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -235,6 +236,8 @@ name = "clio-server"
 version = "0.3.0"
 dependencies = [
  "bytes",
+ "clio-cel",
+ "clio-compute",
  "clio-core",
  "clio-fs",
  "clio-otlp",
