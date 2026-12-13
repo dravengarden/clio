@@ -166,9 +166,12 @@ etc.) may enter the public schema:
    and derived interval outputs, episode machine, expected-key absence
    (`missing_for`), checkpoints/warm-up, `recompute` replay, pre-storage
    conditional span retention, existing webhook/command sinks.
-3. **Phase 3 — Bounded trajectories and advanced execution**: `Track` automata,
-   cross-population comparisons, cross-source execution, opt-in exact
-   `decision_replay` journal, sidecar field catalogs and numeric zone maps.
+3. **Phase 3 — Bounded trajectories, performance ceilings, and advanced execution**:
+   `Track` automata, configurable default performance ceilings with coarse-boundary
+   pacing (`constrained`/`standard`/`performance` profiles plus per-field overrides
+   for `max_threads`, `max_cpu_ratio`, `max_read_bytes_per_sec`, `max_memory_bytes`,
+   `max_wall_ms`), cross-population comparisons, cross-source execution, opt-in
+   exact `decision_replay` journal, sidecar field catalogs and numeric zone maps.
 
 ## Migration / Compatibility
 
@@ -321,6 +324,29 @@ distributed tail-sampling buffers inside Clio.
 
 - Verified-by: `manual:Phase 2 pre-storage span predicate tests and replay limitation diagnostics`
 
+### ADDED req-c7n4k6: Configurable default performance ceilings and zero-hot-path pacing
+
+Compute execution supports configurable performance ceilings in `clio.toml`
+(`[compute.limits]`) and offline CLI commands (`constrained`, `standard`, and
+`performance` presets plus per-field overrides for `max_threads`,
+`max_cpu_ratio`, `max_read_bytes_per_sec`, `max_memory_bytes`, and
+`max_wall_ms`):
+
+- Conservative defaults (`max_threads = 1`, `max_cpu_ratio = 0.25`,
+  `max_read_bytes_per_sec = "32 MiB"`, `max_memory_bytes = "32 MiB"`) protect
+  the primary host service on constrained machines; raising the ceiling or
+  selecting a higher profile saturates up to 100% of the permitted budget.
+- CPU duty-cycle and disk-read pacing run strictly at coarse batch or chunk
+  boundaries (for example 64 KiB read chunks or batch windows), never inside
+  the per-record scalar evaluation loop; unthrottled settings (`max_cpu_ratio =
+  1.0`, unlimited read rate) take a zero-overhead fast path.
+- Exhausting `max_wall_ms` stops cleanly and degrades output explicitly
+  (`coverage = "partial"`, reason `"compute_budget_exceeded"`).
+- `clio capabilities`, `plan explain`, and execution results report active
+  ceilings and observed `throttled_ms`.
+
+- Verified-by: `manual:Phase 3 constrained-vs-performance ceiling benchmarks, coarse-boundary pacing accuracy, and wall-budget partial-coverage tests`
+
 ## Verification
 
 - Architecture specification gate: `just check-spec` and `just scan-private`.
@@ -337,3 +363,6 @@ distributed tail-sampling buffers inside Clio.
     where valid.
   - Cardinality spike and incomplete-checkpoint restart: bounded RSS, explicit
     degradation, zero fabricated firing or recovery.
+  - Constrained default ceiling vs `performance` profile: constrained run holds
+    configured CPU/read-bandwidth caps without hot-path regression; unthrottled
+    run saturates permitted threads and scan throughput.
