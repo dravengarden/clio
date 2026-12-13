@@ -36,6 +36,8 @@
     { "file": "clio-{version}-aarch64-apple-darwin.tar.gz", "kind": "archive", "registry": "github", "target": "aarch64-apple-darwin" },
 
     { "file": "clio-core-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "clio-core" },
+    { "file": "clio-compute-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "clio-compute" },
+    { "file": "clio-cel-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "clio-cel" },
     { "file": "clio-otlp-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "clio-otlp" },
     { "file": "clio-fs-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "clio-fs" },
     { "file": "clio-sources-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "clio-sources" },
