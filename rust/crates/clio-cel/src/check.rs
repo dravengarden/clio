@@ -358,10 +358,23 @@ pub fn retention(spec: &Retention) -> Result<Program, Diagnostic> {
     Ok(check(plan)?.predicate.unwrap())
 }
 
+fn slug(s: &str, max: usize, colon: bool) -> bool {
+    !s.is_empty()
+        && s.len() <= max
+        && !s.contains("..")
+        && s.as_bytes()[0].is_ascii_alphanumeric()
+        && s.bytes().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.') || (colon && c == b':')
+        })
+}
+
 fn decision(rule: &RuleV1) -> Result<(CompiledRule, usize), Diagnostic> {
     let step = rule.step_ms;
-    if !identifier(&rule.id)
-        || rule.episode_key.as_deref().is_some_and(|k| !identifier(k))
+    if !slug(&rule.id, 64, false)
+        || rule
+            .episode_key
+            .as_deref()
+            .is_some_and(|k| !slug(k, 128, true))
         || rule.actions.len() > 16
         || rule.actions.iter().any(|s| s.is_empty() || s.len() > 128)
         || rule
@@ -371,7 +384,7 @@ fn decision(rule: &RuleV1) -> Result<(CompiledRule, usize), Diagnostic> {
     {
         return Err(error(
             "id",
-            "use ASCII identifiers for id and episode_key, up to 16 named actions and a bounded service",
+            "use ASCII slug identifiers (letters, digits, '.', '_', '-'; ':' allowed in episode_key) for id and episode_key, up to 16 named actions and a bounded service",
         ));
     }
     if !(100..=86_400_000).contains(&step)

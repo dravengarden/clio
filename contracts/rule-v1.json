@@ -232,7 +232,7 @@
     },
     "id": {
       "type": "string",
-      "pattern": "^[A-Za-z_][A-Za-z_0-9]{0,63}$"
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
     },
     "input": {
       "type": "string",
@@ -289,7 +289,7 @@
     },
     "episode_key": {
       "type": "string",
-      "pattern": "^[A-Za-z_][A-Za-z_0-9]{0,63}$"
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
     },
     "missing_for": {
       "type": "integer",

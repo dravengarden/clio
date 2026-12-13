@@ -90,6 +90,7 @@ extra full-scan overhead.
 
 - Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::discover_and_run`
 - Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::structural_event_and_resource_precedence`
+- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::pilot_ergonomics_kebab_range_replay_dir_and_schema`
 
 ### req-c7m8w5: Coverage algebra and evidence-preserving envelopes
 
@@ -137,6 +138,7 @@ firing state and never fabricate recovery.
 - Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::silence_skew_lateness_and_limits`
 - Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::rule_check_and_recompute_match_virtual_clock`
 - Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::durable_decisions_are_read_without_signal_history`
+- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::pilot_ergonomics_kebab_range_replay_dir_and_schema`
 
 ### req-c7n3z8: Pre-storage conditional span retention separation
 

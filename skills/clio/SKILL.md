@@ -100,6 +100,47 @@ clio agg --dir /var/lib/clio/logs/api --from 1h --group-by service --metric-fiel
 clio metrics --dir /var/lib/clio --from 1h --json
 ```
 
+## 4. Bounded Compute Engine (`capabilities`, `schema`, `plan`, `rule`, `replay`)
+
+For ratios, SLIs, multi-window burn rates, performance budgets, cross-cohort
+comparisons, bounded `Track` trajectories (`consecutive` / `without` /
+`sequence`), and live stateful episode alerts, use the domain-neutral `PlanV1` /
+`RuleV1` compute layer (`cel-v1` non-Turing-complete profile):
+
+```bash
+# 1. Discover engine limits, supported CEL functions, and real stream schema
+clio capabilities --json
+clio schema --dir /var/lib/clio/logs/api --json
+
+# 2. Validate, inspect cost/pushdowns, and run an offline PlanV1 (JSON or TOML)
+clio plan check --file plan.toml --json
+clio plan explain --file plan.toml --json
+clio plan run --file plan.toml --dir /var/lib/clio/logs/api --from 1h --json
+
+# 3. Cross-source plan run with explicit time window
+clio plan run --file plan.toml --sources /etc/clio/sources.json --from 30m --mode fallback --json
+
+# 4. Validate live [[compute.rules]] and replay against retained history
+clio rule check --config /etc/clio/clio.toml --json
+clio replay --config /etc/clio/clio.toml --rule api-high-error-rate --since 24h --json
+clio replay --config /etc/clio/clio.toml --rule api-high-error-rate --dir /var/lib/service/logs --since 24h --json
+```
+
+### Performance ceilings (protect constrained hosts by default)
+
+Compute commands default to the conservative `constrained` profile (`1` thread,
+`25%` CPU duty cycle, `32 MiB/s` read cap, `32 MiB` compute state) so Clio never
+starves a host's main service. Raise the ceiling explicitly on strong hosts:
+
+```bash
+clio plan run --file plan.toml --dir /var/lib/clio/logs/api --profile performance --json
+clio plan run --file plan.toml --dir /var/lib/clio/logs/api --max-threads 4 --max-cpu-ratio 0.5 --max-wall-ms 5000 --json
+```
+
+Always inspect `coverage`, `reasons`, `population`, `quality`, `limits`, and
+`throttled_ms` in the JSON output. See [`../../contracts/cel-v1.md`](../../contracts/cel-v1.md)
+and [`../../contracts/rule-v1.md`](../../contracts/rule-v1.md).
+
 ### Judge completeness before reporting
 
 | Exit | `coverage` | Interpretation |

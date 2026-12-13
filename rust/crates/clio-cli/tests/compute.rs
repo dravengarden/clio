@@ -991,3 +991,85 @@ fn catalog_caps_names_and_falls_back_on_drift() {
     assert_eq!(out["fields"]["v"]["invalid"], 1);
     assert_eq!(out["coverage"], "partial");
 }
+#[test]
+fn pilot_ergonomics_kebab_range_replay_dir_and_schema() {
+    use std::fmt::Write as _;
+    let dir = Temp::new("pilot-ux");
+    let logs = dir.0.join("logs");
+    fs::create_dir_all(&logs).unwrap();
+    let mut lines = String::new();
+    for i in 0..40 {
+        let _ = writeln!(
+            lines,
+            "{{\"ts_ms\":{},\"level\":\"error\",\"service\":\"api\",\"code\":\"evt.{}\",\"msg\":\"m\",\"fields\":{{\"duration_ms\":{},\"http.status\":500}}}}",
+            1_000 + i * 1_000,
+            i,
+            100 + i
+        );
+    }
+    fs::write(logs.join("active.jsonl"), lines).unwrap();
+
+    // 1. Semantic binding names + top-10 structural values across 40 legacy event codes.
+    let schema = dir.run(&["schema", "--dir", logs.to_str().unwrap()], 0);
+    assert!(schema["fields"]["duration_ms"].is_object());
+    assert!(schema["fields"]["http_status"].is_object());
+    let top = schema["paths"]["event_name"]["top"].as_array().unwrap();
+    assert_eq!(top.len(), 10);
+
+    // 2. --from / --to bounds on plan run.
+    let pfile = dir.0.join("range.toml");
+    fs::write(
+        &pfile,
+        "version = 1\n[fields]\ne = { attr = \"event_name\", type = \"string\" }\n[reduce]\nn = { op = \"count\" }\n",
+    )
+    .unwrap();
+    let ranged = dir.run(
+        &[
+            "plan",
+            "run",
+            "--file",
+            pfile.to_str().unwrap(),
+            "--dir",
+            logs.to_str().unwrap(),
+            "--from",
+            "5000",
+            "--to",
+            "10000",
+        ],
+        0,
+    );
+    assert_eq!(ranged["results"][0]["values"]["n"]["value"], 6);
+
+    // 3. Kebab-case rule id + episode_key + flat standalone stream replay (both auto and --dir).
+    let cfg = dir.0.join("rule.toml");
+    fs::write(
+        &cfg,
+        format!(
+            "machine = \"node-1\"\n[storage]\ndata_dir = \"{}\"\n[[compute.rules]]\nversion = 1\nid = \"api-error-burst\"\ninput = \"log\"\nservice = \"api\"\nfields = {{ status = {{ attr = \"attributes.http.status\", type = \"int\" }} }}\nstep_ms = 1000\nlateness_ms = 0\nwindows = {{ w = {{ width_ms = 5000 }} }}\nreduce = {{ err = {{ op = \"count_if\", expr = \"status >= 500\" }} }}\nwhen = \"w_err >= 3\"\nclear_when = \"w_err == 0\"\nfor = 0\nclear_for = 1000\ncooldown = 0\nepisode_key = \"node-1:api:error-burst\"\nseverity = \"error\"\nactions = []\n",
+            dir.0.display()
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        dir.run(&["rule", "check", "--config", cfg.to_str().unwrap()], 0)["ok"],
+        true
+    );
+    let rep = dir.run(
+        &[
+            "replay",
+            "--config",
+            cfg.to_str().unwrap(),
+            "--rule",
+            "api-error-burst",
+            "--since",
+            "0",
+            "--until",
+            "50000",
+            "--dir",
+            logs.to_str().unwrap(),
+        ],
+        0,
+    );
+    assert_eq!(rep["population"]["matched"], 40);
+    assert!(!rep["transitions"].as_array().unwrap().is_empty());
+}

@@ -48,9 +48,10 @@ event time `ts_ms` (int), or a query attribute using `attributes.` followed by
 its literal key, including any dots. Resource and scope keys follow the query
 view. Only the original record's event name counts as structural metadata.
 String and byte values are limited to 1024 bytes. Schema discovery returns
-at most 512 paths, 64 suggestions, and cardinalities capped at 128. Only
-service, level and event name can have top values, limited to five per path
-with at most 32 distinct short values.
+at most 512 paths, 64 semantic field suggestions, and cardinalities capped at
+128. Only service, level and event name can have top values, limited to ten per
+path with at most 128 distinct short values (legacy LogFs top-level `code` maps
+to `event_name`, while v2 OTLP attributes never override structural event names).
 
 The profile supports signed 64-bit decimal integers, doubles, booleans,
 UTF-8 strings, UTF-8 bytes (`b'abc'`), timestamps and durations. Use single or
@@ -167,8 +168,10 @@ Each result reports the comparison. Joint validity counts an observation
 once per referenced population, including when several reducers use it.
 See the [examples](plan-v1.json) for complete plans.
 
-Use `clio plan run --file plan.json --sources sources.json --mode fanout`
-to run over bounded source snapshots. The alternative `--mode fallback`
+Use `clio plan run --file plan.json --sources sources.json --from 1h --mode fanout`
+to run over bounded source snapshots (`--from` and `--to` accept epoch
+milliseconds, RFC 3339 timestamps, or relative durations such as `30m` and `1h`,
+and also prune local `--dir` segments). The alternative `--mode fallback`
 uses priority order. Fan-out shares the row and byte budget across sources.
 Input truncation, missing sources, unverifiable inputs and missing structural
 event names are reported. Source rows are processed in stable timestamp

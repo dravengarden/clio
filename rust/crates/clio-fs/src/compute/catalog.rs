@@ -31,7 +31,7 @@ impl Field {
             let s = value.as_str().unwrap();
             if s.len() > 128
                 || s.chars().any(char::is_control)
-                || (self.top.len() >= 32 && !self.top.contains_key(s))
+                || (self.top.len() >= 128 && !self.top.contains_key(s))
             {
                 self.top.clear();
                 self.omit = true;
@@ -162,7 +162,7 @@ impl Catalog {
             for (v, n) in f.top {
                 *dst.top.entry(v).or_default() += n;
             }
-            if dst.omit || dst.top.len() > 32 {
+            if dst.omit || dst.top.len() > 128 {
                 dst.omit = true;
                 dst.top.clear();
             }

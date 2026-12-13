@@ -31,6 +31,12 @@ pub enum Action {
         sources: Option<PathBuf>,
         #[arg(long,default_value="fanout",value_parser=["fanout","fallback"])]
         mode: String,
+        /// Inclusive start bound (epoch ms, RFC 3339, or relative duration like 30m, 1h).
+        #[arg(long)]
+        from: Option<String>,
+        /// Inclusive end bound (epoch ms, RFC 3339, or relative duration like 5m).
+        #[arg(long)]
+        to: Option<String>,
     },
 }
 use clio_compute::{Limits, Pacer, Size};
@@ -183,6 +189,93 @@ struct RunOutput<'a> {
     limits: &'a clio_compute::Budget,
     throttled_ms: u64,
 }
+fn parse_time_arg(raw: &str, now_ms: u64, field: &str) -> u64 {
+    if let Ok(t) = raw.parse::<u64>() {
+        return t;
+    }
+    if let Some(t) = clio_core::parse_rfc3339_ms(raw) {
+        return t;
+    }
+    if let Ok(d) = super::parse_duration_ms(raw) {
+        return now_ms.saturating_sub(d);
+    }
+    fail(&Diagnostic {
+        code: "PLAN_TIME",
+        path: field.into(),
+        span: [0, raw.len()],
+        suggestion: "use epoch milliseconds, RFC 3339 timestamp, or duration (e.g. 30m, 1h)".into(),
+    })
+}
+
+fn suggest_binding_name(path: &str, used: &BTreeMap<String, serde_json::Value>) -> String {
+    let raw = path.strip_prefix("attributes.").unwrap_or(path);
+    let mut base = String::with_capacity(raw.len().min(64));
+    let mut prev_sep = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            base.push(ch);
+            prev_sep = false;
+        } else if !prev_sep && !base.is_empty() {
+            base.push('_');
+            prev_sep = true;
+        }
+        if base.len() >= 56 {
+            break;
+        }
+    }
+    while base.ends_with('_') {
+        base.pop();
+    }
+    if base.is_empty()
+        || base.as_bytes()[0].is_ascii_digit()
+        || matches!(
+            base.as_str(),
+            "attributes"
+                | "true"
+                | "false"
+                | "null"
+                | "in"
+                | "as"
+                | "break"
+                | "const"
+                | "continue"
+                | "else"
+                | "for"
+                | "function"
+                | "if"
+                | "import"
+                | "let"
+                | "loop"
+                | "package"
+                | "namespace"
+                | "return"
+                | "var"
+                | "void"
+                | "while"
+        )
+    {
+        base = format!("f_{base}");
+    }
+    if base.len() > 64 {
+        base.truncate(64);
+    }
+    if !used.contains_key(&base) {
+        return base;
+    }
+    for n in 2..=128 {
+        let suffix = format!("_{n}");
+        let mut candidate = base.clone();
+        if candidate.len() + suffix.len() > 64 {
+            candidate.truncate(64 - suffix.len());
+        }
+        candidate.push_str(&suffix);
+        if !used.contains_key(&candidate) {
+            return candidate;
+        }
+    }
+    format!("field_{}", used.len())
+}
+
 pub fn plan(action: Action) -> Result<()> {
     let input = match &action {
         Action::Check(i) | Action::Explain(i) | Action::Run { input: i, .. } => i,
@@ -201,8 +294,28 @@ pub fn plan(action: Action) -> Result<()> {
             println!("{v}");
         }
         Action::Run {
-            dir, sources, mode, ..
+            dir,
+            sources,
+            mode,
+            from,
+            to,
+            ..
         } => {
+            let now = clio_fs::now_epoch_ms();
+            let to_ms = to.as_deref().map(|s| parse_time_arg(s, now, "to"));
+            let from_ms = from
+                .as_deref()
+                .map(|s| parse_time_arg(s, to_ms.unwrap_or(now), "from"));
+            if let (Some(lo), Some(hi)) = (from_ms, to_ms)
+                && lo > hi
+            {
+                fail(&Diagnostic {
+                    code: "PLAN_TIME",
+                    path: "from".into(),
+                    span: [0, 0],
+                    suggestion: "--from must not be after --to".into(),
+                });
+            }
             let mut attempts = None;
             let result = if let Some(path) = sources {
                 use clio_sources::{ChainMode, SourcesConfig};
@@ -212,6 +325,8 @@ pub fn plan(action: Action) -> Result<()> {
                     invalid_limit("reserve memory for source rows")
                 }
                 let spec = clio_core::QuerySpec {
+                    from_ms,
+                    to_ms,
                     limit: (room / 2048).min(100_000),
                     max_bytes: room / 8,
                     ..Default::default()
@@ -262,7 +377,7 @@ pub fn plan(action: Action) -> Result<()> {
                 attempts = Some(q.sources_tried);
                 out
             } else {
-                clio_fs::compute::limited_scan(&dir, &checked, &pace)
+                clio_fs::compute::limited_scan_range(&dir, &checked, &pace, from_ms, to_ms)
                     .unwrap_or_else(|e| unavailable(e))
             };
             let mut result = result;
@@ -322,15 +437,13 @@ pub fn schema(dir: &Path, options: &Offline) -> ! {
             .max_by_key(|(_, n)| *n)
             && suggestions.len() < 64
         {
-            suggestions.insert(
-                format!("field_{}", suggestions.len()),
-                json!({"attr":path,"type":ty}),
-            );
+            let name = suggest_binding_name(&path, &suggestions);
+            suggestions.insert(name, json!({"attr":path,"type":ty}));
         }
         if !f.top.is_empty() {
             let mut top: Vec<_> = f.top.into_iter().collect();
-            top.sort_by_key(|v| std::cmp::Reverse(v.1));
-            top.truncate(5);
+            top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            top.truncate(10);
             info["top"] = json!(top);
         }
         observed.insert(path, info);
@@ -367,6 +480,9 @@ pub struct Replay {
     config: PathBuf,
     #[arg(long)]
     rule: String,
+    /// Optional standalone `LogFs` stream directory (overrides `data_dir/logs/<service>` discovery).
+    #[arg(long)]
+    dir: Option<PathBuf>,
     /// Epoch milliseconds, RFC 3339 or a duration before --until.
     #[arg(long)]
     since: String,
@@ -508,20 +624,35 @@ pub fn replay(args: &Replay) -> Result<()> {
         let mut rows = vec![];
         let mut budget = pace.limits.max_memory_bytes / 2;
         let mut paths = vec![];
-        for entry in root
-            .join(source)
-            .read_dir()
-            .unwrap_or_else(|e| unavailable(e))
-        {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() {
-                paths.push(entry.path());
+        if let Some(dir) = &args.dir {
+            paths.push(dir.clone());
+        } else {
+            let base = root.join(source);
+            let mut has_stream_files = false;
+            for entry in base.read_dir().unwrap_or_else(|e| unavailable(e)) {
+                let entry = entry?;
+                let ft = entry.file_type()?;
+                if ft.is_dir() {
+                    let name = entry.file_name();
+                    if !name.to_string_lossy().starts_with('.') {
+                        paths.push(entry.path());
+                    }
+                } else if ft.is_file() {
+                    let name = entry.file_name();
+                    let s = name.to_string_lossy();
+                    if s.ends_with(".jsonl") || s.ends_with(".jsonl.zst") {
+                        has_stream_files = true;
+                    }
+                }
+                if paths.len() > 4096 {
+                    unavailable("too many streams")
+                }
             }
-            if paths.len() > 4096 {
-                unavailable("too many streams")
+            if paths.is_empty() && has_stream_files {
+                paths.push(base);
             }
+            paths.sort();
         }
-        paths.sort();
         for dir in paths {
             if pace.expired() {
                 break;

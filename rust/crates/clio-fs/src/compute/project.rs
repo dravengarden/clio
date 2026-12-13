@@ -167,7 +167,7 @@ impl<'a> Projection<'a> {
                 true
             }
             Some(Line::Legacy(row)) => {
-                self.row.project(self.plan, &row, None);
+                self.row.project(self.plan, &row, row.code.as_deref());
                 push(row.ts_ms, &mut self.row);
                 true
             }

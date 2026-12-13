@@ -69,7 +69,12 @@ fields = { elapsed = { attr = "attributes.otel.span.duration_ms", type = "double
 select = "elapsed >= 10.0"
 ```
 
-Run `clio replay --config clio.toml --rule volume --since 1h --json`.
+Run `clio replay --config clio.toml --rule volume --since 1h --json` (pass
+`--dir <stream-dir>` to replay directly against a standalone flat LogFs stream
+directory; otherwise Clio discovers `data_dir/logs/<service>` subdirectories or
+flat stream files directly under `data_dir/logs`). Rule `id` accepts ASCII slugs
+(`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`) and `episode_key` also allows `:` up to 128
+characters.
 The lower bound accepts an epoch millisecond, RFC 3339 time or duration
 relative to now or `--until` (epoch milliseconds). Recompute uses retained
 receive order, with event time as the fallback for legacy rows. It sends

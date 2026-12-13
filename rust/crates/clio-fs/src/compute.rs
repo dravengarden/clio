@@ -65,10 +65,10 @@ fn decode_file(
         let Some(line) = clio_core::classify(s) else {
             return false;
         };
-        let (event, received) = if let clio_core::Line::Record(r) = &line {
-            (r.event_name.clone(), r.received_unix_nano / 1_000_000)
-        } else {
-            (None, 0)
+        let (event, received) = match &line {
+            clio_core::Line::Record(r) => (r.event_name.clone(), r.received_unix_nano / 1_000_000),
+            clio_core::Line::Legacy(r) => (r.code.clone(), 0),
+            clio_core::Line::Definition(..) => (None, 0),
         };
         if let Some(row) = decoder.accept(line) {
             let t = if received == 0 { row.ts_ms } else { received };
@@ -338,26 +338,49 @@ fn fast() -> Pacer {
 pub fn optimized_scan(dir: &Path, p: &PhysicalPlan) -> Result<Output, FsError> {
     limited_scan(dir, p, &fast())
 }
-fn project_file(
+fn project_file_range(
     path: &Path,
     m: Option<&super::SegmentMeta>,
     p: &PhysicalPlan,
     pace: &Pacer,
+    from_ms: Option<u64>,
+    to_ms: Option<u64>,
     mut push: impl FnMut(u64, &mut clio_compute::RowSlots),
 ) -> bool {
-    if let Some(m) = m
-        && (!p.intersects(m.min_ts_ms, m.max_ts_ms)
+    if let Some(m) = m {
+        let out_of_range =
+            from_ms.is_some_and(|lo| m.max_ts_ms < lo) || to_ms.is_some_and(|hi| m.min_ts_ms > hi);
+        if (out_of_range
+            || !p.intersects(m.min_ts_ms, m.max_ts_ms)
             || (p.track.is_none()
                 && p.predicate.as_ref().is_some_and(|v| !v.tests.is_empty())
                 && Catalog::load(path, m, pace).is_some_and(|c| c.excludes(p))))
-        && verified(path, m, pace)
-    {
-        return true;
+            && verified(path, m, pace)
+        {
+            return true;
+        }
     }
     let mut projection = project::Projection::new(p);
-    scan(path, m, pace, |s| projection.line(s, &mut push)).unwrap_or(false)
+    scan(path, m, pace, |s| {
+        projection.line(s, &mut |t, slots| {
+            if from_ms.is_some_and(|lo| t < lo) || to_ms.is_some_and(|hi| t > hi) {
+                return;
+            }
+            push(t, slots);
+        })
+    })
+    .unwrap_or(false)
 }
 pub fn limited_scan(dir: &Path, p: &PhysicalPlan, pace: &Pacer) -> Result<Output, FsError> {
+    limited_scan_range(dir, p, pace, None, None)
+}
+pub fn limited_scan_range(
+    dir: &Path,
+    p: &PhysicalPlan,
+    pace: &Pacer,
+    from_ms: Option<u64>,
+    to_ms: Option<u64>,
+) -> Result<Output, FsError> {
     dir.read_dir()?;
     let listing = layout::list_paced(dir, Some(pace))?;
     let mut engine = Engine::new(p);
@@ -387,15 +410,23 @@ pub fn limited_scan(dir: &Path, p: &PhysicalPlan, pace: &Pacer) -> Result<Output
                     .map(|(path, m)| {
                         scope.spawn(move || {
                             let mut partial = Engine::new(p);
-                            let ok =
-                                project_file(path, Some(m), p, pace, |t, row| partial.push(t, row));
+                            let ok = project_file_range(
+                                path,
+                                Some(m),
+                                p,
+                                pace,
+                                from_ms,
+                                to_ms,
+                                |t, row| partial.push(t, row),
+                            );
                             (partial, ok)
                         })
                     })
                     .collect();
                 let (path, m) = &chunk[0];
-                if !project_file(path, Some(m), p, pace, |t, row| engine.push(t, row))
-                    && !pace.expired()
+                if !project_file_range(path, Some(m), p, pace, from_ms, to_ms, |t, row| {
+                    engine.push(t, row);
+                }) && !pace.expired()
                 {
                     damaged += 1;
                 }
@@ -412,26 +443,27 @@ pub fn limited_scan(dir: &Path, p: &PhysicalPlan, pace: &Pacer) -> Result<Output
                 let task = scope.spawn(move || {
                     let mut batch = Vec::new();
                     let mut size = 0;
-                    let ok = project_file(path, Some(m), p, pace, |t, row| {
-                        size += 24
-                            + row.0.len() * 40
-                            + row
-                                .0
-                                .iter()
-                                .map(|s| {
-                                    if let clio_compute::Scalar::String(v) = s {
-                                        v.len()
-                                    } else {
-                                        0
-                                    }
-                                })
-                                .sum::<usize>();
-                        batch.push((t, row.clone()));
-                        if size >= 128 * 1024 {
-                            let _ = tx.send(std::mem::take(&mut batch));
-                            size = 0;
-                        }
-                    });
+                    let ok =
+                        project_file_range(path, Some(m), p, pace, from_ms, to_ms, |t, row| {
+                            size += 24
+                                + row.0.len() * 40
+                                + row
+                                    .0
+                                    .iter()
+                                    .map(|s| {
+                                        if let clio_compute::Scalar::String(v) = s {
+                                            v.len()
+                                        } else {
+                                            0
+                                        }
+                                    })
+                                    .sum::<usize>();
+                            batch.push((t, row.clone()));
+                            if size >= 128 * 1024 {
+                                let _ = tx.send(std::mem::take(&mut batch));
+                                size = 0;
+                            }
+                        });
                     if !batch.is_empty() {
                         let _ = tx.send(batch);
                     }
@@ -440,8 +472,9 @@ pub fn limited_scan(dir: &Path, p: &PhysicalPlan, pace: &Pacer) -> Result<Output
                 pending.push((rx, task));
             }
             let (path, m) = &chunk[0];
-            if !project_file(path, Some(m), p, pace, |t, row| engine.push(t, row))
-                && !pace.expired()
+            if !project_file_range(path, Some(m), p, pace, from_ms, to_ms, |t, row| {
+                engine.push(t, row);
+            }) && !pace.expired()
             {
                 damaged += 1;
             }
@@ -463,11 +496,15 @@ pub fn limited_scan(dir: &Path, p: &PhysicalPlan, pace: &Pacer) -> Result<Output
         if pace.expired() {
             break;
         }
-        if !project_file(&path, None, p, pace, |t, row| engine.push(t, row)) && !pace.expired() {
+        if !project_file_range(&path, None, p, pace, from_ms, to_ms, |t, row| {
+            engine.push(t, row);
+        }) && !pace.expired()
+        {
             damaged += 1;
         }
     }
-    let mut issues = reasons(dir, damaged, from(p));
+    let lower = from_ms.map_or_else(|| from(p), |lo| lo.max(from(p)));
+    let mut issues = reasons(dir, damaged, lower);
     pace.report(&mut issues);
     Ok(engine.finish(issues))
 }
