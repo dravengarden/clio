@@ -4,8 +4,16 @@ export default defineSpecConfig({
   version: 1,
   visibility: "public",
   areas: {
-    compute: { paths: ["rust/crates/clio-compute/**"], specs: ["specs/architecture/system.md"], requireSpec: true },
-    cel: { paths: ["rust/crates/clio-cel/**"], specs: ["specs/architecture/system.md"], requireSpec: true },
+    compute: {
+      paths: ["rust/crates/clio-compute/**"],
+      specs: ["specs/architecture/system.md", "specs/domains/compute.md"],
+      requireSpec: true,
+    },
+    cel: {
+      paths: ["rust/crates/clio-cel/**"],
+      specs: ["specs/architecture/system.md", "specs/domains/compute.md"],
+      requireSpec: true,
+    },
     core: {
       paths: ["rust/crates/clio-core/**"],
       specs: [
@@ -30,12 +38,13 @@ export default defineSpecConfig({
         "specs/domains/storage.md",
         "specs/domains/query.md",
         "specs/domains/metrics.md",
+        "specs/domains/compute.md",
       ],
       requireSpec: true,
     },
     sources: {
       paths: ["rust/crates/clio-sources/**"],
-      specs: ["specs/domains/sources.md"],
+      specs: ["specs/domains/sources.md", "specs/domains/compute.md"],
       requireSpec: true,
     },
     collector: {
@@ -47,6 +56,7 @@ export default defineSpecConfig({
         "specs/domains/configuration.md",
         "specs/domains/metrics.md",
         "specs/domains/traces.md",
+        "specs/domains/compute.md",
       ],
       requireSpec: true,
     },
@@ -56,6 +66,7 @@ export default defineSpecConfig({
         "specs/domains/query.md",
         "specs/domains/traces.md",
         "specs/domains/configuration.md",
+        "specs/domains/compute.md",
       ],
       requireSpec: true,
     },
@@ -65,6 +76,7 @@ export default defineSpecConfig({
         "specs/domains/records.md",
         "specs/domains/sources.md",
         "specs/domains/webhooks.md",
+        "specs/domains/compute.md",
       ],
       requireSpec: true,
     },

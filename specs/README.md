@@ -22,6 +22,7 @@ operational guidance and historical design records remain in
 
 ## specs/domains
 
+- [Bounded compute engine](domains/compute.md) — Define domain-neutral compute plans, bounded CEL profile, tiered execution, coverage algebra, resource ceilings, and replay parity.
 - [Configuration and integration](domains/configuration.md) — Describe strict TOML defaults, preflight and standard OpenTelemetry integration.
 - [Distribution and release contracts](domains/distribution.md) — Specify release artifact inventory, native executable hygiene and publishing gates.
 - [Metric intervals and aggregation](domains/metrics.md) — Distinguish recomputable log metrics from collector delta ingestion and offline aggregation.

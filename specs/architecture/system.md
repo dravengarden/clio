@@ -50,9 +50,25 @@ or command execution must not block local writes or HTTP ingress. Local
 admission and retention protect bounded resources; remote delivery is not a
 condition of local acceptance.
 
+### req-c7m2p4: Domain-neutral compute boundary and crate separation
+
+Clio owns generic telemetry computation primitives only and must not introduce
+product-specific rule types or business KPIs into its public schema. Execution
+lives in `clio-compute` (pure deterministic kernel depending primarily on
+`clio-core` with virtual-clock testability) and expression compilation lives in
+`clio-cel` (bounded frontend lowering to `clio-compute`), keeping parsing
+dependencies isolated from runtime execution and preserving lock-free offline
+diagnostics and isolated collector queues.
+
+- Verified-by: `manual:Phase 1 architecture gate — verify crate dependency graph and public JSON Schema contain zero domain-specific rule types`
+
 ## Crate boundaries
 
 - `clio-core`: typed records, projection, filters, coverage and shared models.
+- `clio-compute`: deterministic bounded compute kernel, projections, reductions,
+  windows, bounded track automata, performance ceilings, and episode machine.
+- `clio-cel`: bounded standard CEL (`cel-v1`) parser, type checker, and lowering
+  frontend targeting `clio-compute`.
 - `clio-otlp`: OTLP JSON and Protobuf codecs independent of HTTP serving.
 - `clio-fs`: single-owner storage and lock-free readers.
 - `clio-server`: configuration, HTTP handling, service routing, budgets and
@@ -61,4 +77,5 @@ condition of local acceptance.
 - `clio-cli`: command entry points and diagnostic output/exit status.
 
 See [storage](../domains/storage.md), [OTLP](../domains/otlp.md),
-[query](../domains/query.md), [records](../domains/records.md) and [native integration ADR](../decisions/adr-0002-otlp-native-integration.md).
+[query](../domains/query.md), [compute](../domains/compute.md),
+[records](../domains/records.md) and [native integration ADR](../decisions/adr-0002-otlp-native-integration.md).
