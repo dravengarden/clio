@@ -1336,3 +1336,160 @@ fn victoria_schema_pushes_filters_and_preserves_unverified_coverage() {
     assert_eq!(schema["records"], 1);
     assert_eq!(schema["paths"]["event_name"]["top"], json!([["slow", 1]]));
 }
+
+fn replay_config(dir: &Temp) -> ComputeConfig {
+    let config = r#"
+machine = "example"
+[storage]
+data_dir = "."
+[[compute.rules]]
+version = 1
+id = "reading"
+input = "log"
+step_ms = 10000
+fields = { event = {attr = "event_name", type = "string"}, v = {attr = "attributes.v", type = "int", missing = "default", default = 0} }
+select = "event == 'reading' && v >= 0"
+windows = { w = {width_ms = 10000} }
+reduce = { value = {op = "max", expr = "v"} }
+when = "w_value > 5"
+emit_metric = "w_value"
+"#;
+    fs::write(dir.0.join("c.toml"), config).unwrap();
+    toml::from_str::<clio_server::ClioConfig>(config)
+        .unwrap()
+        .compute
+}
+
+fn replay_stream(dir: &Temp, path: &str, memory: &str, code: i32) -> Value {
+    dir.run(
+        &[
+            "replay",
+            "--config",
+            "c.toml",
+            "--rule",
+            "reading",
+            "--since",
+            "0",
+            "--until",
+            "60000",
+            "--dir",
+            path,
+            "--max-memory-bytes",
+            memory,
+        ],
+        code,
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn replay_read_only_directory_and_invalid_paths() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = Temp::new("replay-directory");
+    replay_config(&dir);
+    let stream = dir.0.join("stream");
+    fs::create_dir(&stream).unwrap();
+    fs::write(
+        stream.join("active.jsonl"),
+        r#"{"ts_ms":1,"level":"info","service":"api","msg":"","code":"reading"}
+"#,
+    )
+    .unwrap();
+    symlink(&stream, dir.0.join("link")).unwrap();
+    fs::set_permissions(&stream, fs::Permissions::from_mode(0o555)).unwrap();
+    let out = replay_stream(&dir, "stream", "1 MiB", 0);
+    fs::set_permissions(&stream, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(out["population"]["valid"], 1);
+    for path in ["link", "link/", "absent", "c.toml"] {
+        let err = replay_stream(&dir, path, "1 MiB", 1);
+        assert_eq!(
+            err,
+            json!({"limits":out["limits"],"throttled_ms":0,"mode":"recompute","rule":"reading","coverage":"unavailable","sources_tried":["logs"],"reasons":["missing or inaccessible signal directory"],"transitions":[]})
+        );
+    }
+    fs::set_permissions(&stream, fs::Permissions::from_mode(0o000)).unwrap();
+    if stream.read_dir().is_err() {
+        assert_eq!(
+            replay_stream(&dir, "stream", "1 MiB", 1)["coverage"],
+            "unavailable"
+        );
+    }
+    fs::set_permissions(&stream, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn replay_select_preserves_clock_gaps_and_intervals() {
+    for gaps in [false, true] {
+        compare_select_replay(gaps);
+    }
+}
+
+fn compare_select_replay(gaps: bool) {
+    let dir = Temp::new("replay-select");
+    let cfg = replay_config(&dir);
+    let mut live = clio_cel::live(&cfg, 0).unwrap();
+    let stream = dir.0.join("stream");
+    fs::create_dir(&stream).unwrap();
+    let mut store = LogFsStore::open(&stream, None).unwrap();
+    let def = Arc::new(Definition::service("example"));
+    let mut transitions = vec![];
+    let mut intervals = vec![];
+    // Compare against feeding every record to the full-budget live engine.
+    let mut records = vec![];
+    for i in 1..=5000 {
+        let t = i * 10;
+        let mut rec = LogRecord {
+            received_unix_nano: t * 1_000_000,
+            event_name: Some("noise".into()),
+            body: Some(json!("x".repeat(256))),
+            ..LogRecord::default()
+        };
+        match i {
+            1 | 4001 => {
+                rec.event_name = Some("reading".into());
+                rec.attributes.insert("v".into(), json!(8));
+            }
+            1001 => rec.event_name = Some("reading".into()),
+            2100 if gaps => rec.event_name = None,
+            2200 if gaps => rec.time_unix_nano = Some(1_000_000),
+            2300 if gaps => rec.time_unix_nano = Some(30_000_000_000),
+            2400 if gaps => {
+                rec.event_name = Some("reading".into());
+                rec.attributes.insert("v".into(), json!("bad"));
+            }
+            _ => (),
+        }
+        let row = rec.to_row(Some(&def));
+        let out = live.advance(t);
+        transitions.extend(out.transitions);
+        intervals.extend(out.intervals);
+        live.push(
+            Signal::Log,
+            EvalContext {
+                event_time: row.ts_ms,
+                receive_time: t,
+                evaluation_time: t,
+            },
+            &row,
+            rec.event_name.as_deref(),
+            None,
+        );
+        records.push(rec);
+    }
+    let out = live.advance(60000);
+    transitions.extend(out.transitions);
+    intervals.extend(out.intervals);
+    assert!(!transitions.is_empty() && !intervals.is_empty());
+    // Reverse file order so prefiltering cannot apply gaps during the scan.
+    for rec in records.iter().rev() {
+        store.write(rec, Some(&def)).unwrap();
+    }
+    drop(store);
+    for budget in ["1 MiB", "32 MiB"] {
+        let replay = replay_stream(&dir, "stream", budget, if gaps { 3 } else { 0 });
+        assert_eq!(replay["transitions"], json!(transitions));
+        assert_eq!(replay["intervals"], json!(intervals));
+        assert_eq!(replay["health"], json!(live.health("reading")));
+        assert_eq!(replay["health"]["gaps"], if gaps { 4 } else { 0 });
+    }
+}

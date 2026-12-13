@@ -142,12 +142,20 @@ independent. Offline replay distinguishes `recompute` (default) from opt-in
 `decision_replay`; restart warm-up and evidence gaps must freeze established
 firing state and never fabricate recovery.
 
+Recompute accepts readable signal directories owned by another user and
+rejects symlinks, non-directories, and inaccessible paths. Log and span
+replay may discard unselected payloads before sorting, while preserving
+receive-order clock advancement, timestamp checks, population counts, and
+predicate errors exactly as in live evaluation.
+
 - Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::hysteresis_restart_loss_and_cooldown`
 - Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::silence_skew_lateness_and_limits`
 - Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::rule_check_and_recompute_match_virtual_clock`
 - Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::durable_decisions_are_read_without_signal_history`
 - Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::pilot_ergonomics_kebab_range_replay_dir_and_schema`
 - Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::pilot_replay_dir_isolated_and_unrecognized_extra_logs_partial`
+- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::replay_read_only_directory_and_invalid_paths`
+- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::replay_select_preserves_clock_gaps_and_intervals`
 
 ### req-c7n3z8: Pre-storage conditional span retention separation
 

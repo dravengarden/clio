@@ -627,7 +627,7 @@ pub fn replay(args: &Replay) -> Result<()> {
     } else {
         args.dir.clone().unwrap_or_else(|| root.join(source))
     };
-    if !clio_fs::fs_security::validate_dir_read_only(&check_dir).unwrap_or(false) {
+    if !clio_fs::fs_security::readable_replay_dir(&check_dir) {
         println!(
             "{}",
             json!({"limits":pace.limits,"throttled_ms":pace.throttled_ms(),"mode":args.mode,"rule":rule.id,"coverage":Coverage::Unavailable,"sources_tried":[source],"reasons":["missing or inaccessible signal directory"],"transitions":[]})
@@ -734,11 +734,12 @@ pub fn replay(args: &Replay) -> Result<()> {
                 {
                     return;
                 }
-                let cost = 512 + serde_json::to_vec(row).unwrap().len() * 4;
+                let input = engine.project_replay(signal, row, event);
+                let cost = input.sort_bytes();
                 budget = budget
                     .checked_sub(cost)
                     .unwrap_or_else(|| unavailable("replay sort budget exceeded, narrow --since"));
-                rows.push((received, row.clone(), event.map(str::to_owned)));
+                rows.push((received, row.ts_ms, input));
             })
             .unwrap_or_else(|e| unavailable(e));
             reasons.extend(issues);
@@ -746,35 +747,31 @@ pub fn replay(args: &Replay) -> Result<()> {
         if !reasons.is_empty() {
             engine.gap(signal, end);
         }
-        rows.sort_by_key(|(t, row, _)| (*t, row.ts_ms));
+        rows.sort_by_key(|(t, event_time, _)| (*t, *event_time));
         let mut clock = start;
-        'batches: for batch in rows.chunks(256) {
-            if !pace.batch(0) {
+        'batches: for (i, (received, event_time, input)) in rows.into_iter().enumerate() {
+            if i % 256 == 0 && !pace.batch(0) {
                 break;
             }
-            for (received, row, event) in batch {
-                let received = *received;
-                while received - clock > rule.step_ms * 1024 {
-                    if !pace.batch(0) {
-                        break 'batches;
-                    }
-                    clock += rule.step_ms * 1024;
-                    advance(&mut engine, clock);
+
+            while received - clock > rule.step_ms * 1024 {
+                if !pace.batch(0) {
+                    break 'batches;
                 }
-                advance(&mut engine, received);
-                clock = received;
-                engine.push(
-                    signal,
-                    EvalContext {
-                        event_time: row.ts_ms,
-                        receive_time: received,
-                        evaluation_time: received,
-                    },
-                    row,
-                    event.as_deref(),
-                    None,
-                );
+                clock += rule.step_ms * 1024;
+                advance(&mut engine, clock);
             }
+            advance(&mut engine, received);
+            clock = received;
+            engine.push_replay(
+                signal,
+                EvalContext {
+                    event_time,
+                    receive_time: received,
+                    evaluation_time: received,
+                },
+                input,
+            );
         }
         while end - clock > rule.step_ms * 1024 && pace.batch(0) {
             clock += rule.step_ms * 1024;

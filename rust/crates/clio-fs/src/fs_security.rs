@@ -38,6 +38,27 @@ impl XorFold for u64 {
     }
 }
 
+/// Offline replay only needs read access, including through a service ACL.
+/// Daemon preflight must still use `validate_dir_read_only` for ownership.
+#[must_use]
+pub fn readable_replay_dir(path: &Path) -> bool {
+    // A trailing slash would otherwise cause lstat to follow the final symlink.
+    let path = path.components().as_path();
+    fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+        && fs::read_dir(path).is_ok()
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn replay_accepts_readable_foreign_directory() {
+    use std::os::unix::fs::MetadataExt;
+    let root = Path::new("/");
+    if root.metadata().unwrap().uid() != unsafe { libc::geteuid() } {
+        assert!(readable_replay_dir(root));
+        assert!(validate_dir_read_only(root).is_err());
+    }
+}
+
 /// Read-only validator shared between `clio config check` and runtime startup.
 ///
 /// Returns `Ok(true)` if `path` exists as a real (non-symlink) directory owned

@@ -389,6 +389,203 @@ impl Retention {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Selection {
+    Selected,
+    Excluded,
+    Unknown,
+}
+
+struct SelectedFields {
+    slots: RowSlots,
+    missing_mask: u64,
+}
+
+/// Single-rule replay keeps the clock and health effects of non-matches,
+/// but only selected inputs need field values after sorting.
+pub struct ReplayInput {
+    selection: Selection,
+    missing: u8,
+    invalid: u8,
+    values: Option<Box<SelectedFields>>,
+}
+impl ReplayInput {
+    /// Include vector growth and stable sort scratch, plus projected scalar storage.
+    #[must_use]
+    pub fn sort_bytes(&self) -> usize {
+        2 * size_of::<(u64, u64, Self)>()
+            + self.values.as_ref().map_or(0, |v| {
+                64 + v
+                    .slots
+                    .0
+                    .iter()
+                    .map(|s| {
+                        size_of::<S>()
+                            + match s {
+                                S::String(t) | S::Bytes(t) => 32 + t.len(),
+                                _ => 0,
+                            }
+                    })
+                    .sum::<usize>()
+            })
+    }
+}
+
+impl Graph {
+    fn reset_row(&mut self) {
+        for field in &mut self.fields {
+            field.fresh = false;
+        }
+        for expr in &mut self.expressions {
+            expr.value = None;
+        }
+    }
+}
+
+impl Expression {
+    fn eval(&mut self, slots: &RowSlots, regs: &mut Registers, missing: u64) -> S {
+        self.value
+            .get_or_insert_with(|| self.program.eval_bound(slots, regs, missing))
+            .clone()
+    }
+}
+
+impl Family {
+    fn admit_time(&mut self, ctx: EvalContext) -> bool {
+        let r = &self.decisions[0].spec;
+        let h = &mut self.history;
+        let t = ctx.event_time;
+        if t > ctx.receive_time || ctx.receive_time > ctx.evaluation_time {
+            h.health.future += 1;
+            h.gap(ctx.evaluation_time);
+            return false;
+        }
+        let start = t - t % r.step_ms;
+        if start < h.watermark
+            || start
+                .saturating_add(r.step_ms)
+                .saturating_add(r.lateness_ms)
+                <= ctx.receive_time
+        {
+            h.health.late += 1;
+            h.gap(ctx.evaluation_time);
+            return false;
+        }
+
+        true
+    }
+
+    fn project(
+        &self,
+        fields: &mut [Field],
+        expressions: &mut [Expression],
+        slots: &mut RowSlots,
+        regs: &mut Registers,
+        row: &Row,
+        event: Option<&str>,
+    ) -> (Selection, u64, u8) {
+        let mut invalid = 0;
+        let mut missing = 0;
+        slots.0.clear();
+        for (i, &index) in self.fields.iter().enumerate() {
+            let field = &mut fields[index];
+            slots.0.push(field.get(row, event));
+            if field.missing {
+                missing |= 1 << i;
+            }
+            invalid += u8::from(field.invalid);
+        }
+
+        if let Some(p) = self.predicate {
+            match expressions[p].eval(slots, regs, missing) {
+                S::Bool(true) => (),
+                S::Bool(false) | S::Excluded => return (Selection::Excluded, missing, invalid),
+                _ => return (Selection::Unknown, missing, invalid),
+            }
+        }
+        let selection = if slots.0.contains(&S::Excluded) {
+            Selection::Excluded
+        } else if slots.0.iter().any(|s| s.ty().is_none()) {
+            Selection::Unknown
+        } else {
+            Selection::Selected
+        };
+        (selection, missing, invalid)
+    }
+
+    fn selected(&mut self, now: u64, selection: Selection, missing: u8, invalid: u8) -> bool {
+        let h = &mut self.history;
+        h.health.missing += u64::from(missing);
+        h.health.invalid += u64::from(invalid);
+        match selection {
+            Selection::Selected => return true,
+            Selection::Excluded => h.health.population.observe(&S::Excluded),
+            Selection::Unknown => h.unknown(now),
+        }
+        false
+    }
+
+    fn record_selected(
+        &mut self,
+        ctx: EvalContext,
+        expressions: &mut [Expression],
+        slots: &mut RowSlots,
+        regs: &mut Registers,
+        missing: u64,
+    ) {
+        let t = ctx.event_time;
+        if self.track.is_some() {
+            self.expire(t, expressions, regs);
+            let r = &self.decisions[0].spec;
+            let h = &mut self.history;
+            match h
+                .tracker
+                .observe(self.track.as_ref().unwrap(), t, slots, missing, regs)
+            {
+                Ok(false) => return,
+                Err(e) => {
+                    h.health.track_loss += 1;
+                    if e == "track max_keys exceeded" {
+                        // Reject only the new key. Preserve previously admitted keys,
+                        // but freeze decisions over any affected evidence window.
+                        h.health.overflow += 1;
+                        let admitted = std::mem::take(&mut h.tracker);
+                        h.unknown(ctx.evaluation_time);
+                        h.tracker = admitted;
+                    } else {
+                        h.unknown(ctx.evaluation_time);
+                    }
+                    return;
+                }
+                Ok(true) => (),
+            }
+            h.record(
+                r,
+                self.key,
+                self.buckets,
+                &self.reducers,
+                slots,
+                t,
+                ctx.evaluation_time,
+                |i| expressions[i].program.eval_bound(slots, regs, missing),
+            );
+        } else {
+            let r = &self.decisions[0].spec;
+            let h = &mut self.history;
+            h.record(
+                r,
+                self.key,
+                self.buckets,
+                &self.reducers,
+                slots,
+                t,
+                ctx.evaluation_time,
+                |i| expressions[i].eval(slots, regs, missing),
+            );
+        }
+    }
+}
+
 impl Live {
     /// Construct from the admitted CEL compiler output.
     #[must_use]
@@ -563,12 +760,7 @@ impl Live {
         kind: Option<Temporality>,
     ) {
         let graph = &mut self.graphs[signal as usize];
-        for field in &mut graph.fields {
-            field.fresh = false;
-        }
-        for expr in &mut graph.expressions {
-            expr.value = None;
-        }
+        graph.reset_row();
         for family in &mut graph.families {
             let r = &family.decisions[0].spec;
             if r.service.as_ref().is_some_and(|s| s != &row.service)
@@ -577,120 +769,92 @@ impl Live {
             {
                 continue;
             }
-            let h = &mut family.history;
-            let t = ctx.event_time;
-            if t > ctx.receive_time || ctx.receive_time > ctx.evaluation_time {
-                h.health.future += 1;
-                h.gap(ctx.evaluation_time);
+
+            if !family.admit_time(ctx) {
                 continue;
             }
-            let start = t - t % r.step_ms;
-            if start < h.watermark
-                || start
-                    .saturating_add(r.step_ms)
-                    .saturating_add(r.lateness_ms)
-                    <= ctx.receive_time
-            {
-                h.health.late += 1;
-                h.gap(ctx.evaluation_time);
-                continue;
-            }
-            let mut missing = 0;
-            self.slots.0.clear();
-            for (i, &index) in family.fields.iter().enumerate() {
-                let field = &mut graph.fields[index];
-                self.slots.0.push(field.get(row, event));
-                if field.missing {
-                    missing |= 1 << i;
-                    h.health.missing += 1;
-                }
-                h.health.invalid += u64::from(field.invalid);
-            }
-            let mut eval = |i: usize| {
-                let e = &mut graph.expressions[i];
-                e.value
-                    .get_or_insert_with(|| {
-                        e.program.eval_bound(&self.slots, &mut self.regs, missing)
-                    })
-                    .clone()
-            };
-            if let Some(p) = family.predicate {
-                match eval(p) {
-                    S::Bool(true) => (),
-                    S::Bool(false) | S::Excluded => {
-                        h.health.population.observe(&S::Excluded);
-                        continue;
-                    }
-                    _ => {
-                        h.unknown(ctx.evaluation_time);
-                        continue;
-                    }
-                }
-            }
-            if self.slots.0.contains(&S::Excluded) {
-                h.health.population.observe(&S::Excluded);
-                continue;
-            }
-            if self.slots.0.iter().any(|s| s.ty().is_none()) {
-                h.unknown(ctx.evaluation_time);
-                continue;
-            }
-            if family.track.is_some() {
-                family.expire(t, &graph.expressions, &mut self.regs);
-                let r = &family.decisions[0].spec;
-                let h = &mut family.history;
-                match h.tracker.observe(
-                    family.track.as_ref().unwrap(),
-                    t,
+            let (selection, missing, invalid) = family.project(
+                &mut graph.fields,
+                &mut graph.expressions,
+                &mut self.slots,
+                &mut self.regs,
+                row,
+                event,
+            );
+            if family.selected(
+                ctx.evaluation_time,
+                selection,
+                missing.count_ones() as u8,
+                invalid,
+            ) {
+                family.record_selected(
+                    ctx,
+                    &mut graph.expressions,
                     &mut self.slots,
-                    missing,
                     &mut self.regs,
-                ) {
-                    Ok(false) => continue,
-                    Err(e) => {
-                        h.health.track_loss += 1;
-                        if e == "track max_keys exceeded" {
-                            // Reject only the new key. Preserve previously admitted keys,
-                            // but freeze decisions over any affected evidence window.
-                            h.health.overflow += 1;
-                            let admitted = std::mem::take(&mut h.tracker);
-                            h.unknown(ctx.evaluation_time);
-                            h.tracker = admitted;
-                        } else {
-                            h.unknown(ctx.evaluation_time);
-                        }
-                        continue;
-                    }
-                    Ok(true) => (),
-                }
-                h.record(
-                    r,
-                    family.key,
-                    family.buckets,
-                    &family.reducers,
-                    &self.slots,
-                    t,
-                    ctx.evaluation_time,
-                    |i| {
-                        graph.expressions[i].program.eval_bound(
-                            &self.slots,
-                            &mut self.regs,
-                            missing,
-                        )
-                    },
-                );
-            } else {
-                h.record(
-                    r,
-                    family.key,
-                    family.buckets,
-                    &family.reducers,
-                    &self.slots,
-                    t,
-                    ctx.evaluation_time,
-                    eval,
+                    missing,
                 );
             }
+        }
+    }
+
+    /// Project a service-matched log or span for a single-rule replay.
+    /// No history changes until the caller advances to its receive time.
+    pub fn project_replay(
+        &mut self,
+        signal: Signal,
+        row: &Row,
+        event: Option<&str>,
+    ) -> ReplayInput {
+        let graph = &mut self.graphs[signal as usize];
+        graph.reset_row();
+        let [family] = graph.families.as_slice() else {
+            panic!("replay requires one rule family")
+        };
+        let (selection, missing, invalid) = family.project(
+            &mut graph.fields,
+            &mut graph.expressions,
+            &mut self.slots,
+            &mut self.regs,
+            row,
+            event,
+        );
+        ReplayInput {
+            selection,
+            missing: missing.count_ones() as u8,
+            invalid,
+            values: matches!(selection, Selection::Selected).then(|| {
+                Box::new(SelectedFields {
+                    slots: self.slots.clone(),
+                    missing_mask: missing,
+                })
+            }),
+        }
+    }
+
+    /// Apply a projection in receive order, checking timestamps before selection.
+    pub fn push_replay(&mut self, signal: Signal, ctx: EvalContext, input: ReplayInput) {
+        let graph = &mut self.graphs[signal as usize];
+        let family = &mut graph.families[0];
+        if family.admit_time(ctx)
+            && family.selected(
+                ctx.evaluation_time,
+                input.selection,
+                input.missing,
+                input.invalid,
+            )
+        {
+            let mut fields = input.values.expect("selected replay fields");
+            for expr in &mut graph.expressions {
+                expr.value = None;
+            }
+            family.record_selected(
+                ctx,
+                &mut graph.expressions,
+                &mut fields.slots,
+                &mut self.regs,
+                fields.missing_mask,
+            );
         }
     }
     pub fn advance(&mut self, now: u64) -> Decisions {
