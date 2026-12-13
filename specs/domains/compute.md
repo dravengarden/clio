@@ -86,8 +86,14 @@ distributions, missing counts, bounded cardinality estimates, and suggested
 `fields` bindings; raw values of arbitrary attributes are omitted by default,
 while bounded top-N values for strictly structural low-cardinality metadata
 fields (`service`, `event_name`, `level`) are emitted when obtainable without
-extra full-scan overhead.
+extra full-scan overhead. Schema discovery and plan execution accept inclusive
+`--from` and `--to` bounds, `--service`, `--contains` and minimum `--level`.
+Directory scans retain structural event names. With `--sources`, both commands
+pass explicit filters to the paced source chain in fanout or fallback mode
+and expose the compatibility row code as `event_name`. A plan binding this
+field reports missing codes when encountered in the sample.
 
+- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::source_filters_events_and_schema`
 - Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::discover_and_run`
 - Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::structural_event_and_resource_precedence`
 - Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::pilot_ergonomics_kebab_range_replay_dir_and_schema`
@@ -101,6 +107,7 @@ invalid/missing required bindings, cardinality overflow, or dropped live
 compute batches must degrade reported coverage or finality explicitly rather
 than presenting partial evidence as complete.
 
+- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::victoria_schema_pushes_filters_and_preserves_unverified_coverage`
 - Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::predicate_gaps_only_degrade_affected_windows`
 - Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::metric_temporality_and_queue_loss`
 - Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::pilot_replay_dir_isolated_and_unrecognized_extra_logs_partial`
@@ -172,5 +179,6 @@ Compute execution supports configurable performance ceilings in `clio.toml`
 - `clio capabilities`, `plan explain`, and execution results report active
   ceilings and observed `throttled_ms`.
 
+- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::source_byte_budget_and_truncation`
 - Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::profiles_wall_sources_and_decision_history`
 - Verified-by: `test:rust/crates/clio-sources/src/lib.rs::fanout_reclaims_budget_and_truncates_victoria_response_cleanly`

@@ -9,7 +9,7 @@ use super::{
 pub use catalog::Catalog;
 use clio_compute::{Engine, Output, PhysicalPlan};
 pub use clio_compute::{Limits, Pacer};
-use clio_core::Row;
+use clio_core::{QuerySpec, Row};
 use std::io::Read;
 use std::{
     io::{self, BufReader},
@@ -95,7 +95,61 @@ fn ordered<T: Send + Sync, R: Send>(
         }
     });
 }
+impl Catalog {
+    /// Source chains expose the compatibility code as the event name.
+    pub fn observe_source(&mut self, row: &Row) {
+        self.observe(row, row.code.as_deref());
+    }
+}
+
+fn has_filters(spec: &QuerySpec) -> bool {
+    spec.service.is_some()
+        || spec.contains.is_some()
+        || spec.min_level.is_some()
+        || spec.code.is_some()
+        || !spec.field_equals.is_empty()
+        || spec.filter.is_some()
+}
+
+pub fn filtered_scan(
+    dir: &Path,
+    p: &PhysicalPlan,
+    pace: &Pacer,
+    spec: &QuerySpec,
+) -> Result<Output, FsError> {
+    if !has_filters(spec) {
+        return limited_scan_range(dir, p, pace, spec.from_ms, spec.to_ms);
+    }
+    let mut engine = Engine::new(p);
+    let mut slots = p.row();
+    let lower = spec.from_ms.unwrap_or(0).max(from(p));
+    let mut issues = history(dir, lower, pace, |row, event, _| {
+        if spec.matches(row) {
+            slots.project(p, row, event);
+            engine.push(row.ts_ms, &mut slots);
+        }
+    })?;
+    pace.report(&mut issues);
+    Ok(engine.finish(issues))
+}
+
 pub fn schema(dir: &Path, pace: &Pacer) -> Result<(Catalog, Vec<String>), FsError> {
+    filtered_schema(dir, pace, &QuerySpec::default())
+}
+
+pub fn filtered_schema(
+    dir: &Path,
+    pace: &Pacer,
+    spec: &QuerySpec,
+) -> Result<(Catalog, Vec<String>), FsError> {
+    let lower = spec.from_ms.unwrap_or(0);
+    let upper = spec.to_ms.unwrap_or(u64::MAX);
+    let time_only = !has_filters(spec);
+    let observe = |catalog: &mut Catalog, row: &Row, event: Option<&str>| {
+        if spec.matches(row) {
+            catalog.observe(row, event);
+        }
+    };
     dir.read_dir()?;
     let listing = layout::list_paced(dir, Some(pace))?;
     let mut unreadable = listing.unreadable;
@@ -111,13 +165,22 @@ pub fn schema(dir: &Path, pace: &Pacer) -> Result<(Catalog, Vec<String>), FsErro
         ordered(
             chunk,
             |(path, m)| {
-                if let Some(c) = Catalog::load(path, m, pace)
+                if (m.max_ts_ms < lower || m.min_ts_ms > upper) && verified(path, m, pace) {
+                    return (Catalog::default(), true);
+                }
+                // Whole-segment catalogs cannot describe a subset of rows.
+                if time_only
+                    && lower <= m.min_ts_ms
+                    && m.max_ts_ms <= upper
+                    && let Some(c) = Catalog::load(path, m, pace)
                     && verified(path, m, pace)
                 {
                     return (c, true);
                 }
                 let mut c = Catalog::default();
-                let ok = decode_file(path, Some(m), pace, |r, e, _| c.observe(&r, e.as_deref()));
+                let ok = decode_file(path, Some(m), pace, |r, e, _| {
+                    observe(&mut c, &r, e.as_deref());
+                });
                 (c, ok)
             },
             |(c, ok)| {
@@ -131,11 +194,11 @@ pub fn schema(dir: &Path, pace: &Pacer) -> Result<(Catalog, Vec<String>), FsErro
             break;
         }
         let ok = decode_file(&path, None, pace, |r, e, _| {
-            fields.observe(&r, e.as_deref());
+            observe(&mut fields, &r, e.as_deref());
         });
         unreadable += usize::from(!ok && !pace.expired());
     }
-    Ok((fields, reasons(dir, unreadable, 0)))
+    Ok((fields, reasons(dir, unreadable, lower)))
 }
 pub fn history(
     dir: &Path,

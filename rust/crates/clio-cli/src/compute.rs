@@ -1,7 +1,7 @@
 use anyhow::Result;
 use clap::{Args, Subcommand};
 use clio_compute::{Diagnostic, MAX_CODE, MAX_PLAN, MAX_STATE, MAX_TEXT, PlanV1};
-use clio_core::Coverage;
+use clio_core::{Coverage, QueryResult, QuerySpec, Severity};
 use serde_json::json;
 use std::{
     collections::BTreeMap,
@@ -25,20 +25,104 @@ pub enum Action {
     Run {
         #[command(flatten)]
         input: Input,
-        #[arg(long, default_value = ".")]
-        dir: PathBuf,
-        #[arg(long)]
-        sources: Option<PathBuf>,
-        #[arg(long,default_value="fanout",value_parser=["fanout","fallback"])]
-        mode: String,
-        /// Inclusive start bound (epoch ms, RFC 3339, or relative duration like 30m, 1h).
-        #[arg(long)]
-        from: Option<String>,
-        /// Inclusive end bound (epoch ms, RFC 3339, or relative duration like 5m).
-        #[arg(long)]
-        to: Option<String>,
+        #[command(flatten)]
+        scan: Scan,
     },
 }
+#[derive(Args)]
+pub struct Scan {
+    #[arg(long, default_value = ".")]
+    dir: PathBuf,
+    #[arg(long)]
+    sources: Option<PathBuf>,
+    #[arg(long,default_value="fanout",value_parser=["fanout","fallback"])]
+    mode: String,
+    /// Inclusive start bound (epoch ms, RFC 3339, or relative duration like 30m, 1h).
+    #[arg(long)]
+    from: Option<String>,
+    /// Inclusive end bound (epoch ms, RFC 3339, or relative duration like 5m).
+    #[arg(long)]
+    to: Option<String>,
+
+    /// Match a service name with or without its systemd .service suffix.
+    #[arg(long)]
+    service: Option<String>,
+    /// Match text in the message, code or string fields.
+    #[arg(long)]
+    contains: Option<String>,
+    /// Minimum severity.
+    #[arg(long, value_parser = parse_level)]
+    level: Option<Severity>,
+}
+
+fn parse_level(value: &str) -> Result<Severity, String> {
+    Severity::parse(value).ok_or_else(|| format!("unknown severity `{value}`"))
+}
+
+impl Scan {
+    fn filters(&self) -> QuerySpec {
+        let now = clio_fs::now_epoch_ms();
+        let to_ms = self.to.as_deref().map(|s| parse_time_arg(s, now, "to"));
+        let from_ms = self
+            .from
+            .as_deref()
+            .map(|s| parse_time_arg(s, to_ms.unwrap_or(now), "from"));
+        if let (Some(lo), Some(hi)) = (from_ms, to_ms)
+            && lo > hi
+        {
+            fail(&Diagnostic {
+                code: "PLAN_TIME",
+                path: "from".into(),
+                span: [0, 0],
+                suggestion: "--from must not be after --to".into(),
+            });
+        }
+
+        QuerySpec {
+            from_ms,
+            to_ms,
+            service: self.service.clone(),
+            contains: self.contains.clone(),
+            min_level: self.level,
+            ..Default::default()
+        }
+    }
+
+    fn query(
+        &self,
+        path: &Path,
+        mut spec: QuerySpec,
+        pace: &Pacer,
+        room: usize,
+    ) -> Result<QueryResult> {
+        use clio_sources::{ChainMode, SourcesConfig};
+        if room < 65536 {
+            invalid_limit("reserve memory for source rows")
+        }
+        let chain = SourcesConfig::load(path)?.build_chain()?;
+        spec.limit = (room / 2048).min(100_000);
+        // Leave half for decoding, sorting and source buffers.
+        spec.max_bytes = room / 2;
+        let mode = if self.mode == "fanout" {
+            ChainMode::FanOut
+        } else {
+            ChainMode::Fallback
+        };
+        let mut q = chain.query_paced(&spec, Some(pace), mode);
+        if q.truncated {
+            q.coverage = q.coverage.max(Coverage::Partial);
+        }
+        if q.coverage != Coverage::Complete {
+            q.reasons.push(format!(
+                "source coverage {:?}, truncated={}",
+                q.coverage, q.truncated
+            ));
+        }
+
+        Ok(q)
+    }
+}
+
 use clio_compute::{Limits, Pacer, Size};
 #[derive(Args, Default)]
 pub struct Options {
@@ -293,69 +377,24 @@ pub fn plan(action: Action) -> Result<()> {
             v["throttled_ms"] = json!(0);
             println!("{v}");
         }
-        Action::Run {
-            dir,
-            sources,
-            mode,
-            from,
-            to,
-            ..
-        } => {
-            let now = clio_fs::now_epoch_ms();
-            let to_ms = to.as_deref().map(|s| parse_time_arg(s, now, "to"));
-            let from_ms = from
-                .as_deref()
-                .map(|s| parse_time_arg(s, to_ms.unwrap_or(now), "from"));
-            if let (Some(lo), Some(hi)) = (from_ms, to_ms)
-                && lo > hi
-            {
-                fail(&Diagnostic {
-                    code: "PLAN_TIME",
-                    path: "from".into(),
-                    span: [0, 0],
-                    suggestion: "--from must not be after --to".into(),
-                });
-            }
+        Action::Run { scan, .. } => {
+            let spec = scan.filters();
             let mut attempts = None;
-            let result = if let Some(path) = sources {
-                use clio_sources::{ChainMode, SourcesConfig};
-                let chain = SourcesConfig::load(&path)?.build_chain()?;
+            let result = if let Some(path) = &scan.sources {
                 let room = pace.limits.max_memory_bytes - checked.logical.state_bytes;
-                if room < 65536 {
-                    invalid_limit("reserve memory for source rows")
-                }
-                let spec = clio_core::QuerySpec {
-                    from_ms,
-                    to_ms,
-                    limit: (room / 2048).min(100_000),
-                    max_bytes: room / 8,
-                    ..Default::default()
-                };
-                let mut q = chain.query_paced(
-                    &spec,
-                    Some(&pace),
-                    if mode == "fanout" {
-                        ChainMode::FanOut
-                    } else {
-                        ChainMode::Fallback
-                    },
-                );
+                let mut q = scan.query(path, spec, &pace, room)?;
                 let mut engine = clio_compute::Engine::new(&checked);
                 let mut slots = checked.row();
-                if q.truncated || q.coverage != Coverage::Complete {
-                    q.reasons.push(format!(
-                        "source coverage {:?}, truncated={}",
-                        q.coverage, q.truncated
-                    ));
-                }
                 if checked
                     .logical
                     .plan
                     .fields
                     .values()
                     .any(|b| b.attr == "event_name")
+                    && q.records.iter().any(|r| r.code.is_none())
                 {
-                    q.reasons.push("sources omit structural event_name".into());
+                    q.reasons
+                        .push("some source rows lack code for event_name".into());
                 }
                 q.records.sort_by_key(|r| r.ts_ms);
                 for rows in q.records.chunks(256) {
@@ -363,7 +402,7 @@ pub fn plan(action: Action) -> Result<()> {
                         break;
                     }
                     for row in rows {
-                        slots.project(&checked, row, None);
+                        slots.project(&checked, row, row.code.as_deref());
                         engine.push(row.ts_ms, &mut slots);
                     }
                 }
@@ -377,7 +416,7 @@ pub fn plan(action: Action) -> Result<()> {
                 attempts = Some(q.sources_tried);
                 out
             } else {
-                clio_fs::compute::limited_scan_range(&dir, &checked, &pace, from_ms, to_ms)
+                clio_fs::compute::filtered_scan(&scan.dir, &checked, &pace, &spec)
                     .unwrap_or_else(|e| unavailable(e))
             };
             let mut result = result;
@@ -407,13 +446,39 @@ pub fn plan(action: Action) -> Result<()> {
     Ok(())
 }
 
-pub fn schema(dir: &Path, options: &Offline) -> ! {
+pub fn schema(scan: &Scan, options: &Offline) -> Result<()> {
     let pace = options.pacer();
     if pace.limits.max_memory_bytes < 4 << 20 {
         invalid_limit("reserve at least 4 MiB for schema discovery")
     }
-    let (catalog, mut reasons) =
-        clio_fs::compute::schema(dir, &pace).unwrap_or_else(|e| unavailable(e));
+    let spec = scan.filters();
+    let (catalog, mut reasons, sources_tried, source_coverage) = if let Some(path) = &scan.sources {
+        let q = scan.query(
+            path,
+            spec,
+            &pace,
+            pace.limits.max_memory_bytes.saturating_sub(4 << 20),
+        )?;
+        let mut catalog = clio_fs::compute::Catalog::default();
+        for batch in q.records.chunks(256) {
+            if !pace.batch(0) {
+                break;
+            }
+            for row in batch {
+                catalog.observe_source(row);
+            }
+        }
+        (catalog, q.reasons, json!(q.sources_tried), q.coverage)
+    } else {
+        let (catalog, reasons) = clio_fs::compute::filtered_schema(&scan.dir, &pace, &spec)
+            .unwrap_or_else(|e| unavailable(e));
+        let coverage = if reasons.is_empty() {
+            Coverage::Complete
+        } else {
+            Coverage::Partial
+        };
+        (catalog, reasons, json!(["log_fs"]), coverage)
+    };
     pace.report(&mut reasons);
     let total = catalog.total;
     let fields = catalog.fields;
@@ -421,10 +486,10 @@ pub fn schema(dir: &Path, options: &Offline) -> ! {
     if capped {
         reasons.push("field catalog limit reached".into());
     }
-    let coverage = if reasons.is_empty() {
-        Coverage::Complete
-    } else {
+    let coverage = if pace.expired() || capped {
         Coverage::Partial
+    } else {
+        source_coverage
     };
     let mut observed = BTreeMap::new();
     let mut suggestions = BTreeMap::new();
@@ -450,7 +515,7 @@ pub fn schema(dir: &Path, options: &Offline) -> ! {
     }
     println!(
         "{}",
-        json!({"limits":pace.limits,"throttled_ms":pace.throttled_ms(),"records":total,"paths":observed,"fields":suggestions,"coverage":coverage,"reasons":reasons,"sources_tried":["log_fs"]})
+        json!({"limits":pace.limits,"throttled_ms":pace.throttled_ms(),"records":total,"paths":observed,"fields":suggestions,"coverage":coverage,"reasons":reasons,"sources_tried":sources_tried})
     );
     std::process::exit(coverage.exit_code())
 }

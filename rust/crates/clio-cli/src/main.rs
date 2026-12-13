@@ -75,12 +75,12 @@ enum ConfigCommand {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Discover local log fields without sampling attribute values.
+    /// Discover local or configured source log fields without sampling attribute values.
     Schema {
         #[command(flatten)]
         offline: compute::Offline,
-        #[arg(long, default_value = ".")]
-        dir: PathBuf,
+        #[command(flatten)]
+        scan: compute::Scan,
         #[arg(long)]
         json: bool,
     },
@@ -384,7 +384,7 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let now_ms = now_epoch_ms();
     match cli.command {
-        Commands::Schema { dir, offline, .. } => compute::schema(&dir, &offline),
+        Commands::Schema { scan, offline, .. } => compute::schema(&scan, &offline)?,
         Commands::Capabilities { offline, .. } => compute::capabilities(&offline),
         Commands::Rule { action } => compute::rule(action),
         Commands::Replay(args) => compute::replay(&args)?,

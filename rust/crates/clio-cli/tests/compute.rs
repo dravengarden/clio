@@ -700,6 +700,8 @@ fn catalog_ranges_cohorts_and_parallel_differential() {
     drop(store);
     let schema = dir.run(&["schema", "--profile", "performance"], 0);
     assert_eq!(schema["paths"]["attributes.v"]["types"]["int"], 4);
+    let window = dir.run(&["schema", "--from", "2", "--to", "3"], 0);
+    assert_eq!(window["paths"]["attributes.v"]["types"]["int"], 2);
     let mut spec = json!({"version":1,"fields":{"v":{"attr":"attributes.v","type":"int"}},"populations":{"low":"v <= 1","high":"v > 1"},"reduce":{"n":{"op":"count"}},"post":{"change":"high_n - low_n"}});
     let result = dir.compare(&plan(spec.clone()));
     assert_eq!(result["results"][0]["values"]["change"]["value"], 2);
@@ -1150,4 +1152,187 @@ fn pilot_replay_dir_isolated_and_unrecognized_extra_logs_partial() {
     );
     assert_eq!(out["coverage"], "partial");
     assert_eq!(out["results"][0]["values"]["n"]["value"], 10);
+}
+
+#[test]
+fn source_filters_events_and_schema() {
+    let dir = Temp::new("source-filters");
+    fs::create_dir(dir.0.join("logs")).unwrap();
+    fs::write(dir.0.join("logs/active.jsonl"),r#"{"ts_ms":1000,"service":"api.service","level":"error","code":"seen","msg":"Timeout","fields":{"ms":42}}
+{"ts_ms":1100,"service":"other","level":"error","code":"seen","msg":"Timeout"}
+{"ts_ms":1200,"service":"api.service","level":"info","code":"seen","msg":"Timeout"}
+{"ts_ms":1300,"service":"api.service","level":"error","code":"seen","msg":"retry"}
+{"ts_ms":2000,"service":"api.service","level":"error","msg":"Timeout","fields":{"late":true}}
+"#).unwrap();
+    fs::write(dir.0.join("sources.json"),r#"{"version":1,"sources":[{"name":"one","kind":"log_fs","path":"logs"},{"name":"two","kind":"log_fs","path":"logs"}]}"#).unwrap();
+    fs::write(dir.0.join("plan.json"),json!({"version":1,"fields":{"event":{"attr":"event_name","type":"string"}},"select":"event == 'seen'","reduce":{"n":{"op":"count"}}}).to_string()).unwrap();
+    for input in [
+        &["--dir", "logs"][..],
+        &["--sources", "sources.json", "--mode", "fallback"],
+    ] {
+        let filters = [
+            "--service",
+            "api",
+            "--from",
+            "1s",
+            "--to",
+            "2000",
+            "--level",
+            "err",
+            "--contains",
+            "timeout",
+        ];
+        let schema = dir.run(&[&["schema"][..], input, &filters].concat(), 0);
+        assert_eq!(schema["records"], 2);
+        assert_eq!(schema["paths"]["attributes.ms"]["types"], json!({"int":1}));
+        assert_eq!(schema["fields"]["ms"]["attr"], "attributes.ms");
+        assert_eq!(schema["paths"]["event_name"]["top"], json!([["seen", 1]]));
+        assert_eq!(
+            schema["paths"]["service"]["top"],
+            json!([["api.service", 2]])
+        );
+        assert_eq!(schema["paths"]["level"]["top"], json!([["error", 2]]));
+        assert_eq!(schema["sources_tried"].as_array().unwrap().len(), 1);
+        assert!(schema["limits"].is_object() && schema["throttled_ms"].is_number());
+        let run = dir.run(
+            &[
+                &["plan", "run", "--file", "plan.json"][..],
+                input,
+                &filters[..4],
+                &["--to", "1999"],
+                &filters[6..],
+            ]
+            .concat(),
+            0,
+        );
+        assert_eq!(run["results"][0]["values"]["n"]["value"], 1);
+        assert_eq!(run["reasons"], json!([]));
+    }
+    let schema = dir.run(
+        &[
+            "schema",
+            "--sources",
+            "sources.json",
+            "--from",
+            "1200",
+            "--to",
+            "1300",
+            "--service",
+            "api",
+        ],
+        0,
+    );
+    assert_eq!(schema["sources_tried"].as_array().unwrap().len(), 2);
+    assert_eq!(schema["records"], 4);
+    assert!(schema["paths"]["attributes.late"].is_null());
+    let missing = dir.run(
+        &[
+            "plan",
+            "run",
+            "--file",
+            "plan.json",
+            "--sources",
+            "sources.json",
+            "--from",
+            "2000",
+        ],
+        3,
+    );
+    assert!(missing["reasons"].to_string().contains("event_name"));
+    assert_eq!(
+        dir.run(&["schema", "--from", "2", "--to", "1"], 2)["diagnostics"][0]["code"],
+        "PLAN_TIME"
+    );
+    fs::remove_dir_all(dir.0.join("logs")).unwrap();
+    let unavailable = dir.run(&["schema", "--sources", "sources.json"], 1);
+    assert_eq!(unavailable["coverage"], "unavailable");
+    assert_eq!(unavailable["sources_tried"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn source_byte_budget_and_truncation() {
+    let dir = Temp::new("source-budget");
+    fs::write(
+        dir.0.join("sources.json"),
+        r#"{"version":1,"sources":[{"name":"one","kind":"log_fs","path":"."}]}"#,
+    )
+    .unwrap();
+    fs::write(dir.0.join("plan.toml"), "version=1\n[reduce.n]\nop='count'").unwrap();
+    let row = json!({"ts_ms":1,"level":"error","service":"api","msg":"x".repeat(12000)});
+    fs::write(dir.0.join("active.jsonl"), format!("{row}\n").repeat(100)).unwrap();
+    let args = [
+        "--sources",
+        "sources.json",
+        "--service",
+        "api.service",
+        "--max-memory-bytes",
+        "8 MiB",
+    ];
+    let run = dir.run(
+        &[&["plan", "run", "--file", "plan.toml"][..], &args].concat(),
+        0,
+    );
+    assert_eq!(run["results"][0]["values"]["n"]["value"], 100);
+    let schema = dir.run(&[&["schema"][..], &args].concat(), 0);
+    assert_eq!(schema["records"], 100);
+    fs::write(dir.0.join("active.jsonl"), format!("{row}\n").repeat(200)).unwrap();
+    let capped = dir.run(&[&["schema"][..], &args].concat(), 3);
+    assert_eq!(capped["coverage"], "partial");
+    assert_eq!(capped["sources_tried"][0]["truncated"], true);
+}
+
+#[test]
+fn victoria_schema_pushes_filters_and_preserves_unverified_coverage() {
+    use std::io::{Read, Write};
+    let dir = Temp::new("victoria-schema");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let config = json!({"version":1,"sources":[{"kind":"victoria_logs","name":"remote","endpoint":endpoint}]});
+    fs::write(dir.0.join("sources.json"), config.to_string()).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut request = String::new();
+        let mut buffer = [0; 4096];
+        while !request.contains("limit=") {
+            let n = stream.read(&mut buffer).unwrap();
+            assert_ne!(n, 0);
+            request.push_str(&String::from_utf8_lossy(&buffer[..n]));
+        }
+        let body = r#"{"ts_ms":1234,"_SYSTEMD_UNIT":"api.service","PRIORITY":"3","_msg":"timeout","code":"slow"}
+{"ts_ms":1235,"_SYSTEMD_UNIT":"api.service","PRIORITY":"6","_msg":"timeout","code":"info"}
+"#;
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        request
+    });
+    let schema = dir.run(
+        &[
+            "schema",
+            "--sources",
+            "sources.json",
+            "--service",
+            "api",
+            "--contains",
+            "timeout",
+            "--level",
+            "error",
+        ],
+        3,
+    );
+    let request = server.join().unwrap();
+    assert!(
+        request.contains("_SYSTEMD_UNIT")
+            && request.contains("api.service")
+            && request.contains("timeout")
+    );
+    assert_eq!(schema["coverage"], "unverified");
+    assert_eq!(schema["records"], 1);
+    assert_eq!(schema["paths"]["event_name"]["top"], json!([["slow", 1]]));
 }

@@ -110,7 +110,8 @@ comparisons, bounded `Track` trajectories (`consecutive` / `without` /
 ```bash
 # 1. Discover engine limits, supported CEL functions, and real stream schema
 clio capabilities --json
-clio schema --dir /var/lib/clio/logs/api --json
+clio schema --dir /var/lib/clio/logs/api --from 1h --to 5m --json
+clio schema --sources /etc/clio/sources.json --service api --from 30m --json
 
 # 2. Validate, inspect cost/pushdowns, and run an offline PlanV1 (JSON or TOML)
 clio plan check --file plan.toml --json
@@ -118,13 +119,20 @@ clio plan explain --file plan.toml --json
 clio plan run --file plan.toml --dir /var/lib/clio/logs/api --from 1h --json
 
 # 3. Cross-source plan run with explicit time window
-clio plan run --file plan.toml --sources /etc/clio/sources.json --from 30m --mode fallback --json
+clio plan run --file plan.toml --sources /etc/clio/sources.json --service api --from 30m \
+  --contains timeout --level error --mode fallback --json
 
 # 4. Validate live [[compute.rules]] and replay against retained history
 clio rule check --config /etc/clio/clio.toml --json
 clio replay --config /etc/clio/clio.toml --rule api-high-error-rate --since 24h --json
 clio replay --config /etc/clio/clio.toml --rule api-high-error-rate --dir /var/lib/service/logs --since 24h --json
 ```
+
+Use the same filters for discovery and execution. Both commands accept inclusive
+time bounds and service, text and minimum severity filters with either input.
+For shared sources, pass `--service` explicitly (`api` also matches `api.service`).
+Fanout is the default. Fallback stops at the first source with matching rows.
+Source results are bounded samples. Check coverage and attempts before drawing conclusions.
 
 ### Performance ceilings (protect constrained hosts by default)
 
