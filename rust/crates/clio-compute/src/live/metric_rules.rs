@@ -18,7 +18,7 @@ impl Live {
     ) {
         self.hash = digest(&serde_json::to_vec(config).unwrap());
         let mut history = History {
-            clean_since: start,
+            clean_since: start.saturating_sub(spec.lateness_ms),
             watermark: start.saturating_sub(spec.lateness_ms) / spec.step_ms * spec.step_ms,
             ..History::default()
         };
@@ -60,8 +60,21 @@ impl Live {
             .iter_mut()
             .find(|f| f.decisions[0].spec.id == id && f.decisions[0].spec.raw_metric())
         {
-            f.history.watermark = f.history.watermark.max(end);
+            let step = f.decisions[0].spec.step_ms;
+            f.history.watermark = f.history.watermark.max(end / step * step);
             f.history.gap(end);
+        }
+    }
+
+    /// Match checkpoint restore at a known offline restart boundary.
+    pub fn metric_restart(&mut self, id: &str, end: u64) {
+        self.metric_gap(id, end);
+        if let Some(f) = self.graphs[Signal::Metric as usize]
+            .families
+            .iter_mut()
+            .find(|f| f.decisions[0].spec.id == id && f.decisions[0].spec.raw_metric())
+        {
+            f.history.last_restart = Some(end);
         }
     }
 
@@ -86,6 +99,14 @@ impl Live {
         if !contiguous || step.quality.coverage != Coverage::Complete {
             h.gap(h.watermark);
             return Err("incomplete metric evidence");
+        }
+        // A retained pre-restart observation must never resolve an
+        // established firing episode during warm-up.
+        if h.last_restart
+            .is_some_and(|at| end.saturating_sub(at) < horizon)
+        {
+            h.health.warming = true;
+            return Err("metric history warming");
         }
         // Validate the entire vector before changing any timer. Projecting
         // multiple rows onto a single label is ambiguous, never a reduction.

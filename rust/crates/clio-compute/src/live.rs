@@ -274,6 +274,8 @@ struct History {
     overflow: Group,
     health: Health,
     clean_since: u64,
+    #[serde(skip)]
+    last_restart: Option<u64>,
     watermark: u64,
 }
 struct Decision {
@@ -995,7 +997,13 @@ impl Live {
             .flat_map(|g| &mut g.families)
             .zip(data)
         {
-            h.gap(now);
+            let rule = &f.decisions[0].spec;
+            h.gap(if rule.raw_metric() {
+                now.saturating_sub(rule.lateness_ms)
+            } else {
+                now
+            });
+            h.last_restart = rule.raw_metric().then_some(h.clean_since);
             h.watermark = h.watermark.max(f.history.watermark);
             f.history = h;
         }

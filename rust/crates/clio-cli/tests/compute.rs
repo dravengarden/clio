@@ -2109,3 +2109,38 @@ fn metric_expected_keys_require_verified_membership() {
         [(base + 400, true, true), (base + 600, false, false)]
     );
 }
+
+#[test]
+fn metric_restart_warms_before_resolution() {
+    let dir = Temp::new("metric-warm");
+    let base = 400_000;
+    metric_fixture(
+        &dir,
+        base,
+        &[(100, 120, 10), (200, 220, 10), (300, 320, 1), (500, 520, 1)],
+        None,
+    );
+    let mut cfg = metric_config(&dir).compute;
+    cfg.rules[0].metric_query = Some("last_over_time(pressure[300ms])".into());
+    cfg.rules[0].clear_ms = 0;
+    let pace = clio_compute::Pacer::new(cfg.limits.resolve().unwrap(), true);
+    let (mut live, queries) = clio_server::metric_rules::compile(&cfg, base + 20).unwrap();
+    let mut out = clio_compute::Decisions::default();
+    queries[0].advance(&dir.0, &mut live, base + 220, &pace, &mut out);
+    let bytes = live.checkpoint().unwrap();
+    assert!(live.restore(&bytes, base + 220));
+    let evidence = queries[0].advance(&dir.0, &mut live, base + 520, &pace, &mut out);
+    assert!(evidence.reasons.contains("metric history warming"));
+    assert_eq!(
+        out.transitions
+            .iter()
+            .map(|t| (t.evaluation_time, t.firing))
+            .collect::<Vec<_>>(),
+        [(base + 220, true), (base + 520, false)]
+    );
+    let (mut replay, mut drivers) = clio_server::metric_rules::compile(&cfg, base + 20).unwrap();
+    drivers[0].set_restarts(vec![(base + 220, base + 220)]);
+    let mut recomputed = clio_compute::Decisions::default();
+    drivers[0].advance(&dir.0, &mut replay, base + 520, &pace, &mut recomputed);
+    assert_eq!(out.transitions, recomputed.transitions);
+}

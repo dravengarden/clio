@@ -265,10 +265,7 @@ impl Query {
                 }
                 result.coverage = result.coverage.max(Coverage::Partial);
                 result.reasons.insert("metric evaluator restart".into());
-                live.metric_gap(
-                    &self.id,
-                    restart.saturating_sub(self.lag) / self.step * self.step,
-                );
+                live.metric_restart(&self.id, restart.saturating_sub(self.lag));
                 restarts.next();
             }
             if live.metric_watermark(&self.id).is_some_and(|w| w >= t) {
