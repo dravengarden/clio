@@ -11,6 +11,7 @@ version=$(scripts/release-version)
 expected_crates="clio-core-$version.crate
 clio-compute-$version.crate
 clio-cel-$version.crate
+clio-promql-$version.crate
 clio-otlp-$version.crate
 clio-fs-$version.crate
 clio-sources-$version.crate
