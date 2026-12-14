@@ -39,12 +39,14 @@ pub struct Grid {
 }
 #[derive(Default, Debug, Clone, Copy, Serialize)]
 pub struct Bounds {
+    pub workspace_bytes: u64,
     pub samples: u64,
     pub decoded_bytes: u64,
     pub frame_bytes: u64,
 }
 #[derive(Debug, Serialize)]
 pub struct Cost {
+    pub bytes_read: u64,
     pub grid: Grid,
     pub steps: u64,
     pub lookbehind_ms: u64,
@@ -118,6 +120,7 @@ impl Checked {
             .decoded_bytes
             .saturating_mul(5)
             .saturating_add(b.frame_bytes)
+            .saturating_add(b.workspace_bytes)
             .saturating_add(b.samples.saturating_mul(1024));
         let check = |i: usize, code, x: u64, max: u64| {
             if x > max || x == u64::MAX {
@@ -227,6 +230,7 @@ impl Checked {
             l.max_intermediate_bytes,
         )?;
         Ok(Cost {
+            bytes_read: 0,
             grid: g,
             steps,
             lookbehind_ms: self.lookbehind(),

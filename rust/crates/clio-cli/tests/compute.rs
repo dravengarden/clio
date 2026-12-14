@@ -1742,6 +1742,28 @@ fn raw_metric_cli_diagnostics_plans_and_privacy() {
         })
     });
     w.append(rows, [], budget).unwrap();
+    let cases = ["schema", "cardinality", "targets", "gaps"].map(|cmd| {
+        let args = [
+            "metrics",
+            cmd,
+            "--from",
+            "395000",
+            "--to",
+            "400000",
+            "--selector",
+            r#"used{__service__="prometheus",job="sensitive-value"}"#,
+        ];
+        (args, dir.run(&args, 3))
+    });
+    w.compact(budget).unwrap();
+    for (args, oracle) in cases {
+        for profile in ["constrained", "performance"] {
+            let indexed = dir.run(&[&args[..], &["--profile", profile]].concat(), 3);
+            for key in ["results", "coverage", "reasons", "sources_tried"] {
+                assert_eq!(indexed[key], oracle[key]);
+            }
+        }
+    }
     drop(w);
     for cmd in ["schema", "cardinality", "targets", "gaps"] {
         let result = dir.run(&["metrics", cmd, "--from", "395000", "--to", "400000"], 3);

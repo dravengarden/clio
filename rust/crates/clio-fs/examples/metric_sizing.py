@@ -1,7 +1,9 @@
 """Linux process benchmark. Pass a release clio executable. No external services."""
 import collections
+import concurrent.futures
 import grp
 import gzip
+import hashlib
 import http.client
 import http.server
 import json
@@ -44,8 +46,15 @@ class Exporter(http.server.BaseHTTPRequestHandler):
 
 
 def manifest(root):
-    generation, _ = json.loads((root / "CURRENT").read_bytes())
-    return json.loads((root / f"manifest-{generation}").read_bytes())
+    for _ in range(3):
+        generation, digest = json.loads((root / "CURRENT").read_bytes())
+        try:
+            data = (root / f"manifest-{generation}").read_bytes()
+        except FileNotFoundError:
+            continue
+        assert list(hashlib.sha256(data).digest()) == digest
+        return json.loads(data)
+    raise RuntimeError("manifest changed repeatedly")
 
 
 def quantile(samples):
@@ -81,22 +90,28 @@ def post(sock, ns, name, count, start=0, target=None):
     assert res.status == 200 and b"partialSuccess" not in body, (res.status, body)
 
 
-def retention_preflight():
-    """Conservative lower bound for this workload and v1 writer/codec."""
-    # Exclude synthetic points and churn, making the test optimistic.
-    samples = 30*86400*(sum(2000/period for period in TARGETS.values()) + 500/15)
-    # Stage compaction reads at most 2 MiB of previous blocks. Each JSON
-    # timestamp tuple alone needs >=50 bytes with two 19-digit timestamps.
-    # WAL maintenance triggers at 1 MiB decoded. Allow 100 bytes per
-    # uncompressed WAL record and the entire final 500-point batch.
-    max_rows = (2 << 20)//50 + (1 << 20)//100 + 500
-    # Even an all-zero digest and single-digit metadata need 195 bytes.
-    min_manifest = math.ceil(samples/max_rows)*195
-    print("30d samples before markers", int(samples), "minimum manifest bytes",
-          min_manifest, "limit", 4 << 20, "fits", min_manifest <= 4 << 20)
+def query(root, profile, ns):
+    before = time.perf_counter_ns()
+    result = subprocess.run(
+        [BIN, "metrics", "query", "--dir", str(root.parent),
+         "--expr", "avg(cgroup_usage)", "--profile", profile,
+         "--max-memory-bytes", "32MiB", "--to", str(ns//10**6+1), "--lookback", "1s"],
+        capture_output=True, env=dict(os.environ, CLIO_METRIC_SIZING="1"))
+    ms = (time.perf_counter_ns()-before)/10**6
+    assert result.returncode == 0, (result.stdout[:500], result.stderr)
+    answer = json.loads(result.stdout)
+    assert answer["coverage"] == "complete" and not answer["truncated"]
+    step, = answer["steps"]
+    row, = step["rows"]
+    point, = row["samples"]
+    expected = sum((SEED*i+ns//10**9)%1000 for i in range(500))/500
+    assert math.isclose(point["value"], expected, abs_tol=1e-9)
+    stats = json.loads(result.stderr)
+    assert 0 < stats["charged"] <= 32 << 20 and stats["read"] > 0
+    return ms, stats["charged"], stats["read"]
 
 
-def benchmark(base, children):
+def benchmark(base, children, pool):
     sock = base / "run/sock"
     root = base / "data/raw-metrics-v1"
     servers = []
@@ -145,39 +160,39 @@ timeout_ms=10000
                 post(sock, now-(day*86400+85800-index*30)*10**9,
                      name+"_usage", 500, offset, name)
     print("preload samples/s", 300000/(time.monotonic()-start), flush=True)
-    initial = manifest(root)["high"]
+    snapshot = manifest(root)
+    initial = snapshot["high"]
+    assert initial == 300000
+    first_ms = time.time_ns()//10**6
     launch("pull")
     rss = collections.defaultdict(list)
     latency = collections.defaultdict(list)
     peak_disk = 0
     start = time.monotonic()
     next_push = 0
-    last_query = 0
+    next_query = 32
+    next_rss = 0
     while (elapsed := time.monotonic()-start) < 92:
         if elapsed >= next_push:
             ns = time.time_ns()
             post(sock, ns, "cgroup_usage", 500)
             next_push += 15
-        for name, child in children.items():
-            status = Path(f"/proc/{child.pid}/status").read_text()
-            assert child.poll() is None
-            rss[name].append((elapsed, int(status.split("VmRSS:")[1].split()[0]),
-                              int(status.split("VmHWM:")[1].split()[0])))
+        if elapsed >= next_rss:
+            assert elapsed < next_rss+1
+            next_rss += 1
+            for name, child in children.items():
+                status = Path(f"/proc/{child.pid}/status").read_text()
+                assert child.poll() is None
+                rss[name].append((elapsed, int(status.split("VmRSS:")[1].split()[0]),
+                                  int(status.split("VmHWM:")[1].split()[0])))
         try:
             peak_disk = max(peak_disk, sum(f.stat().st_size for f in root.iterdir()))
         except FileNotFoundError:
             pass  # Reclamation raced the sample.
-        if elapsed >= 32 and elapsed-last_query >= 2:
-            last_query = elapsed
+        if elapsed >= next_query:
+            next_query += 2
             for profile in ["constrained", "performance"]:
-                before = time.perf_counter_ns()
-                result = subprocess.run([BIN, "metrics", "query", "--dir", str(root.parent),
-                                         "--expr", "avg(cgroup_usage)", "--profile", profile,
-                                         "--max-memory-bytes", "64MiB", "--to", str(ns//10**6+1), "--lookback", "1s"],
-                                        capture_output=True)
-                latency[profile].append((time.perf_counter_ns()-before)/10**6)
-                assert result.returncode == 0, (result.stdout[:500], result.stderr)
-                assert json.loads(result.stdout)["steps"][0]["rows"]
+                latency[profile].append(pool.submit(query, root, profile, ns))
         time.sleep(.1)
     # Stop between scrapes so the final manifest and membership are stable.
     for _ in range(100):
@@ -186,20 +201,39 @@ timeout_ms=10000
         if all(not state["gaps"] and state["next_ms"]>time.time()*1000+300 for state in states):
             break
         time.sleep(.1)
+    else:
+        raise RuntimeError("scrapes did not settle")
     children["pull"].terminate()
     children["pull"].wait()
     for name, readings in rss.items():
         print(name, "steady p95 KiB", quantile([r for t,r,_ in readings if t>=32]),
               "peak KiB", max(p for _,_,p in readings))
-    for name, times in latency.items():
-        print(name, len(times), "query p95 ms", quantile(times))
+    assert next_push == 105 and next_rss == 92 and next_query == 92
+    assert quantile([r for t,r,_ in rss["serve"] if t>=32]) <= 40*1024
+    for name, futures in latency.items():
+        times, charged, reads = zip(*(f.result() for f in futures))
+        print(name, len(times), "query p95 ms", quantile(times),
+              "charged peak", max(charged), "read p95", quantile(reads), "read peak", max(reads))
     print("scrapes", dict(runs))
     for name in TARGETS:
         state = json.loads((base / f"state/prometheus-{name}").read_bytes()[32:])[1]
+        interval = TARGETS[name]*1000
+        phase = int.from_bytes(hashlib.sha256(name.encode()).digest()[:8], "big") % interval
+        first = first_ms + (phase-first_ms) % interval
+        assert state["next_ms"] == first + runs[name]*interval, (name, runs, state["next_ms"], first)
         assert state["active"] and not state["missed"] and not state["gaps"], name
     m = manifest(root)
     assert m["high"] == initial + 3500 + sum(2010*n + 10*(n-1)+1 for n in runs.values()), m["high"]
     assert not m["losses"] and not m["pruned"] and not m["damaged"], m["losses"]
+    high = 0
+    for frame in sorted(m["frames"], key=lambda f: f["first"]):
+        assert frame["first"] == high + 1 and frame["last"] == high + frame["count"]
+        high = frame["last"]
+    assert high == m["high"]
+    promoted = [f for f in m["frames"] if (f.get("level") or 0) > 0
+                and f["generation"] > snapshot["generation"]]
+    assert promoted, "no concurrent L1 or L2 publication"
+    print("new promoted frames", len(promoted))
     sizes = collections.Counter()
     for path in root.iterdir():
         sizes[path.name.split("-")[0]] += path.stat().st_size
@@ -211,11 +245,18 @@ timeout_ms=10000
         server.shutdown()
 
 
-retention_preflight()
-with tempfile.TemporaryDirectory() as tmp:
+if not __debug__:
+    raise RuntimeError("enable Python assertions")
+density = subprocess.run(["cargo", "test", "--release", "-p", "clio-fs", "--lib",
+                "raw::writer::density::full_density", "--", "--exact", "--ignored", "--nocapture"],
+               cwd=Path(__file__).resolve().parents[3], check=True, stdout=subprocess.PIPE,
+               env={k: v for k, v in os.environ.items() if k != "CLIO_DENSITY_DAY"})
+print(density.stdout.decode(), flush=True)
+assert b"base 1296000000 extras" in density.stdout
+with tempfile.TemporaryDirectory() as tmp, concurrent.futures.ThreadPoolExecutor(12) as pool:
     processes = {}
     try:
-        benchmark(Path(tmp), processes)
+        benchmark(Path(tmp), processes, pool)
     finally:
         for child in reversed(processes.values()):
             child.terminate()

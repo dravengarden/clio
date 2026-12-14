@@ -1,3 +1,5 @@
+#[cfg(test)]
+pub(super) mod density;
 mod merge;
 use super::{
     BTreeMap, BTreeSet, Deserialize, Digest, EvidenceAccess, File, Frame, Hash, Loss, MAX_FRAME,
@@ -620,6 +622,8 @@ impl Writer {
         Ok(live.saturating_add(serde_json::to_vec(&self.m)?.len() as u64 + 256) > b.retained())
     }
     fn room(&self, peak: u64, extra: usize) -> io::Result<()> {
+        #[cfg(test)]
+        density::reserve(extra as u64);
         if self.bytes()?.saturating_add(extra as u64) > peak {
             return Err(io::Error::new(
                 io::ErrorKind::StorageFull,

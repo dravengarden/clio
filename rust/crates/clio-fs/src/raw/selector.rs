@@ -1,0 +1,100 @@
+//! Resolve the OR against exact dictionary identities first. Each possible
+//! ID needs only one matching conjunction, regardless of the plan's width.
+use super::{Hash, block::label};
+use clio_core::raw::Series;
+
+struct Branch<'a> {
+    terms: Vec<(&'a str, &'a str)>,
+    keys: Vec<Hash>,
+}
+pub(super) struct Filter<'a> {
+    branches: Vec<Branch<'a>>,
+    slug: Option<&'a str>,
+    evidence: bool,
+    pub memory: usize,
+}
+#[derive(Clone, Copy)]
+pub(super) enum Candidate {
+    Skip,
+    Keep,
+    Intersect(usize, usize),
+}
+impl<'a> Filter<'a> {
+    pub fn new(terms: Vec<Vec<(&'a str, &'a str)>>, slug: Option<&'a str>, evidence: bool) -> Self {
+        let branches = terms
+            .into_iter()
+            .map(|terms| {
+                let mut keys: Vec<_> = terms
+                    .iter()
+                    .map(|&(k, v)| match k {
+                        "__name__" => label(0, &[], v.as_bytes()),
+                        "__service__" => label(1, &[], v.as_bytes()),
+                        _ => label(2, k.as_bytes(), &serde_json::to_vec(v).expect("string")),
+                    })
+                    .collect();
+                keys.sort_unstable();
+                keys.dedup();
+                Branch { terms, keys }
+            })
+            .collect();
+        Self {
+            branches,
+            slug,
+            evidence,
+            memory: 16 << 20,
+        }
+    }
+    pub fn candidate(&self, s: &Series) -> Candidate {
+        if self
+            .slug
+            .is_some_and(|slug| clio_core::sanitize_service_slug(&s.service) != slug)
+        {
+            return Candidate::Skip;
+        }
+        // Scrape evidence is a separate input to coverage and diagnostics.
+        if self.branches.is_empty()
+            || self.evidence
+                && s.scope == "clio.pull"
+                && &*s.service == "prometheus"
+                && s.labels.contains_key("target_id")
+                && (&*s.name == "up" || s.name.starts_with("scrape_"))
+        {
+            return Candidate::Keep;
+        }
+        for (i, b) in self.branches.iter().enumerate() {
+            let mut coerced = false;
+            if b.terms.iter().all(|&(k, v)| match k {
+                "__name__" => s.name.as_ref() == v,
+                "__service__" => s.service.as_ref() == v,
+                _ => s.labels.get(k).is_some_and(|x| {
+                    if let Some(text) = x.as_str() {
+                        text == v
+                    } else {
+                        coerced = true;
+                        x.to_string().as_str() == v
+                    }
+                }),
+            }) {
+                return if coerced || b.keys.is_empty() {
+                    Candidate::Keep
+                } else {
+                    Candidate::Intersect(i, b.keys.len())
+                };
+            }
+        }
+        Candidate::Skip
+    }
+    pub fn posting(&self, c: &mut Candidate, key: &Hash) {
+        if let Candidate::Intersect(i, left) = c
+            && self.branches[*i].keys.binary_search(key).is_ok()
+        {
+            *left -= 1;
+            if *left == 0 {
+                *c = Candidate::Keep;
+            }
+        }
+    }
+    pub fn matches(&self, s: &Series) -> bool {
+        !matches!(self.candidate(s), Candidate::Skip)
+    }
+}

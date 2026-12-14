@@ -371,21 +371,29 @@ impl Writer {
         }
         w.m.frames.retain(|f| f.block);
         for (i, rows) in parts.into_values().enumerate() {
-            let space = w.space(b)?;
-            let f = block::write(
-                &w.root,
-                w.access,
-                w.m.generation,
-                i as u64 + 1,
-                0,
-                space,
-                sort(rows)?.into_iter().map(Ok),
-            )?
-            .ok_or_else(invalid)?;
+            let f = w.seal_partition(b, i as u64 + 1, sort(rows)?.into_iter().map(Ok))?;
             w.m.frames.push(f);
         }
         boundary("compacted")?;
         w.prune(b, over_cap)
+    }
+
+    pub(super) fn seal_partition(
+        &self,
+        b: Budget,
+        file: u64,
+        rows: impl Iterator<Item = io::Result<Record>>,
+    ) -> io::Result<Frame> {
+        block::write(
+            &self.root,
+            self.access,
+            self.m.generation,
+            file,
+            0,
+            self.space(b)?,
+            rows,
+        )?
+        .ok_or_else(invalid)
     }
 
     fn space(&self, b: Budget) -> io::Result<u64> {

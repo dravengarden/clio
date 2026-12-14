@@ -1,5 +1,6 @@
 //! Immutable CLB2 blocks. Group data is independent of the footer stream.
 mod spill;
+use super::selector::{Candidate, Filter};
 use super::{
     Digest, File, Frame, Hash, MAX_FRAME, Path, Record, Sha256,
     codec::{binary, compatible, get, put},
@@ -59,7 +60,11 @@ fn string(r: &mut impl Read) -> io::Result<Vec<u8>> {
     r.read_exact(&mut bytes)?;
     Ok(bytes)
 }
-fn label(domain: u8, key: &[u8], value: &[u8]) -> Hash {
+pub(super) fn label(domain: u8, key: &[u8], value: &[u8]) -> Hash {
+    #[cfg(test)]
+    if COLLIDE.get() {
+        return [0; 32];
+    }
     let mut b = vec![domain];
     for s in [key, value] {
         put(s.len() as u64, &mut b);
@@ -100,6 +105,7 @@ struct Group {
     len: u64,
     decoded: u64,
     digest: Hash,
+    excluded: bool,
     lo: u64,
     hi: u64,
     min: u64,
@@ -133,6 +139,7 @@ impl Group {
             len: number(r)?,
             decoded: number(r)?,
             digest: fixed(r)?,
+            excluded: false,
             lo: number(r)?,
             hi: number(r)?,
             min: number(r)?,
@@ -243,11 +250,25 @@ fn run_hash(h: &mut Sha256, gap: u64, len: u64) {
     h.update(len.to_le_bytes());
 }
 
-type Footer = io::BufReader<io::Take<zstd::Decoder<'static, io::BufReader<io::Take<File>>>>>;
+struct Positioned(File, u64);
+impl Read for Positioned {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        #[cfg(unix)]
+        let n = std::os::unix::fs::FileExt::read_at(&self.0, b, self.1)?;
+        #[cfg(not(unix))]
+        let n = {
+            use io::{Seek, SeekFrom};
+            self.0.seek(SeekFrom::Start(self.1))?;
+            self.0.read(b)?
+        };
+        self.1 += n as u64;
+        super::account_read(n);
+        Ok(n)
+    }
+}
+type Footer = io::BufReader<io::Take<zstd::Decoder<'static, io::BufReader<io::Take<Positioned>>>>>;
 fn footer(file: &File, offset: u64, len: u64, decoded: u64) -> io::Result<Footer> {
-    use io::{Seek, SeekFrom};
-    let mut input = file.try_clone()?;
-    input.seek(SeekFrom::Start(offset))?;
+    let input = Positioned(file.try_clone()?, offset);
     let mut z = zstd::Decoder::new(input.take(len))?.single_frame();
     z.window_log_max(20)?;
     Ok(io::BufReader::new(
@@ -265,17 +286,31 @@ fn index(
     f: &Frame,
     offset: u64,
     size: u64,
+    filter: Option<&Filter>,
     mut span: impl FnMut(u64, u64) -> io::Result<()>,
-) -> io::Result<(Vec<Group>, Hash)> {
+) -> io::Result<(Vec<Group>, Hash, usize)> {
     for x in bounds(f) {
         check(number(r)? == x)?;
     }
     let n = number(r)?;
     check(n > 0 && n <= f.count && n <= 1 << 32)?;
+    let mut candidates = vec![];
+    if let Some(hints) = filter {
+        let count = usize_of(n)?;
+        if count > hints.memory / size_of::<Candidate>() {
+            return Err(io::ErrorKind::OutOfMemory.into());
+        }
+        candidates
+            .try_reserve_exact(count)
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+    }
     let mut expected = Commitment::default();
     let mut prev = None;
     for id in 0..n {
         let (s, bytes) = identity(r)?;
+        if let Some(hints) = filter {
+            candidates.push(hints.candidate(&s));
+        }
         let key = (s.name.clone(), s.service.clone(), bytes);
         check(prev.as_ref().is_none_or(|p| p < &key))?;
         prev = Some(key);
@@ -298,14 +333,22 @@ fn index(
             id = id.checked_add(delta).ok_or_else(invalid)?;
             check(id < n)?;
             actual.add(key, id);
+            if let Some(hints) = filter {
+                hints.posting(&mut candidates[id as usize], &key);
+            }
         }
     }
-    check(expected == actual)?;
+    check(
+        expected == actual
+            && !candidates
+                .iter()
+                .any(|c| matches!(c, Candidate::Intersect(..))),
+    )?;
     let (mut pos, mut decoded, mut rows, mut hi, mut min, mut max) =
         (8, size, 0u64, 0, u64::MAX, 0);
     let mut groups = vec![];
     for _ in 0..number(r)? {
-        let g = Group::read(r)?;
+        let mut g = Group::read(r)?;
         check(
             g.offset == pos
                 && g.len > 0
@@ -317,9 +360,14 @@ fn index(
                 && g.lo <= hi + u64::from(rows != 0)
                 && g.lo <= g.hi
                 && g.hi < n
-                && g.count > 0
+                && g.count > g.hi - g.lo
+                && g.count <= g.decoded / 4
                 && g.min <= g.max,
         )?;
+        g.excluded = filter.is_some()
+            && !candidates[g.lo as usize..=g.hi as usize]
+                .iter()
+                .any(|c| matches!(c, Candidate::Keep));
         hi = g.hi;
         min = min.min(g.min);
         max = max.max(g.max);
@@ -360,9 +408,13 @@ fn index(
     check(end == f.last && total == f.count && r.read(&mut [0])? == 0 && r.get_ref().limit() == 1)?;
     let src = r.get_ref().get_ref().get_ref();
     check(src.buffer().is_empty() && src.get_ref().limit() == 0)?;
-    Ok((groups, digest.finalize().into()))
+    Ok((
+        groups,
+        digest.finalize().into(),
+        candidates.capacity() * size_of::<Candidate>(),
+    ))
 }
-type Selection = (u64, u64, Vec<(u64, u64)>);
+type Selection = (Vec<Group>, Vec<(u64, u64)>);
 pub(super) struct Cursor {
     file: File,
     dict: Footer,
@@ -391,12 +443,14 @@ struct Index {
     len: u64,
     size: u64,
     groups: Vec<Group>,
+    scratch: usize,
     runs: Hash,
 }
 impl Index {
     fn read(
         file: &File,
         f: &Frame,
+        filter: Option<&Filter>,
         span: impl FnMut(u64, u64) -> io::Result<()>,
     ) -> io::Result<Self> {
         check(file.metadata()?.len() == f.len && f.len >= 32)?;
@@ -418,12 +472,20 @@ impl Index {
         }
         h.update(trailer);
         check(Hash::from(h.finalize()) == f.digest)?;
-        let (groups, runs) = index(&mut footer(file, offset, len, size)?, f, offset, size, span)?;
+        let (groups, runs, scratch) = index(
+            &mut footer(file, offset, len, size)?,
+            f,
+            offset,
+            size,
+            filter,
+            span,
+        )?;
         Ok(Self {
             offset,
             len,
             size,
             groups,
+            scratch,
             runs,
         })
     }
@@ -431,27 +493,26 @@ impl Index {
 
 #[cfg(test)]
 thread_local! {
+    pub(super) static COLLIDE:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
     pub(super) static READ_GROUPS:std::cell::RefCell<Vec<(u64,u64)>>=const{std::cell::RefCell::new(Vec::new())};
 }
 
 pub(super) struct View {
     file: File,
-    pin: super::Pin,
+
     index: Index,
     spans: Vec<(u64, u64)>,
 }
 impl View {
     pub fn open(
-        root: &Path,
+        file: File,
         f: &Frame,
         collect: bool,
+        filter: Option<&Filter>,
         mut visit: impl FnMut(u64, u64),
     ) -> io::Result<Self> {
-        let path = root.join(f.name());
-        let pin = super::Pin::new(&path);
-        let file = secure::open_regular_file_read(&path)?;
         let mut spans = vec![];
-        let index = Index::read(&file, f, |start, end| {
+        let index = Index::read(&file, f, filter, |start, end| {
             visit(start, end);
             if collect && spans.len() <= 1024 {
                 spans.push((start, end));
@@ -462,27 +523,32 @@ impl View {
             // Verify against the streamed footer at the end of each bitmap pass.
             spans = Vec::new();
         }
-        Ok(Self {
-            file,
-            pin,
-            index,
-            spans,
-        })
+        Ok(Self { file, index, spans })
     }
     pub fn revisit(&self, f: &Frame, mut visit: impl FnMut(u64, u64)) -> io::Result<()> {
-        Index::read(&self.file, f, |start, end| {
+        Index::read(&self.file, f, None, |start, end| {
             visit(start, end);
             Ok(())
         })?;
         Ok(())
     }
+    pub fn memory(&self) -> (usize, usize) {
+        let directory = self.index.groups.capacity() * size_of::<Group>();
+        let held = directory + self.spans.capacity() * 16;
+        // Footer and dictionary decoders run sequentially. A partial cursor
+        // can retain another copy of the directory for bitmap passes.
+        (
+            held,
+            directory + self.index.scratch + (256 << 10) + self.index.size.min(1 << 20) as usize,
+        )
+    }
     pub fn index_bytes(&self) -> u64 {
         self.index.len.saturating_mul(2).saturating_add(32)
     }
-    pub fn bounds(&self, from: u64, to: u64) -> super::Bounds {
+    pub fn bounds(&self, from: u64, to: u64, full: bool) -> super::Bounds {
         let mut bounds = super::Bounds::default();
         for g in &self.index.groups {
-            if g.min <= to && g.max >= from {
+            if full || !g.excluded && g.min <= to && g.max >= from {
                 bounds.samples += g.count;
                 bounds.decoded_bytes += g.decoded;
                 bounds.frame_bytes += g.len;
@@ -495,25 +561,24 @@ impl View {
         f: &Frame,
         from: u64,
         to: u64,
+        full: bool,
     ) -> io::Result<impl Iterator<Item = io::Result<Record>> + use<>> {
         let all = self.index.groups.len();
-        self.index.groups.retain(|g| g.min <= to && g.max >= from);
-        let partial = self.index.groups.len() != all;
+        self.index
+            .groups
+            .retain(|g| full || !g.excluded && g.min <= to && g.max >= from);
+        let selected = (self.index.groups.len() != all).then(|| self.index.groups.clone());
         let mut cursor = Cursor::indexed(self.file, f, self.index)?;
-        if partial {
-            cursor.selection = Some((from, to, self.spans));
+        if let Some(groups) = selected {
+            cursor.selection = Some((groups, self.spans));
         }
-        let pin = self.pin;
-        Ok(std::iter::from_fn(move || {
-            let _hold = &pin;
-            cursor.next().transpose()
-        }))
+        Ok(std::iter::from_fn(move || cursor.next().transpose()))
     }
 }
 
 impl Cursor {
     pub(super) fn open(file: File, f: &Frame) -> io::Result<Self> {
-        let index = Index::read(&file, f, |_, _| Ok(()))?;
+        let index = Index::read(&file, f, None, |_, _| Ok(()))?;
         Self::indexed(file, f, index)
     }
     fn indexed(file: File, f: &Frame, index: Index) -> io::Result<Self> {
@@ -523,6 +588,7 @@ impl Cursor {
             size,
             groups,
             runs,
+            ..
         } = index;
         let mut dict = footer(&file, offset, len, size)?;
         for _ in 0..6 {
@@ -605,10 +671,10 @@ impl Cursor {
             if self
                 .selection
                 .as_ref()
-                .is_some_and(|(_, _, runs)| runs.is_empty())
+                .is_some_and(|(_, runs)| runs.is_empty())
             {
                 let mut ids = self.seen.ids().peekable();
-                Index::read(&self.file, &self.frame, |start, end| {
+                Index::read(&self.file, &self.frame, None, |start, end| {
                     while let Some(id) = ids.next_if(|&id| id <= end) {
                         check(id >= start)?;
                     }
@@ -626,10 +692,10 @@ impl Cursor {
             let low = self.next_page;
             self.seen.0.clear();
             let file = self.file.try_clone()?;
-            let mut index = Index::read(&file, &self.frame, |_, _| Ok(()))?;
+            let mut index = Index::read(&file, &self.frame, None, |_, _| Ok(()))?;
             let selection = self.selection.take();
-            if let Some((from, to, _)) = &selection {
-                index.groups.retain(|g| g.min <= *to && g.max >= *from);
+            if let Some((groups, _)) = &selection {
+                index.groups.clone_from(groups);
             }
             *self = Self::indexed(file, &self.frame, index)?;
             self.selection = selection;
@@ -691,7 +757,7 @@ impl Cursor {
         let row = self.rows.next().ok_or_else(invalid)?;
         check(self.last.is_none_or(|k| k < row.key()))?;
         self.last = Some(row.key());
-        if let Some((_, _, runs)) = &self.selection
+        if let Some((_, runs)) = &self.selection
             && !runs.is_empty()
         {
             let i = runs.partition_point(|&(_, end)| end < row.sequence);
@@ -734,6 +800,8 @@ impl Write for Sink<'_> {
             .checked_sub(b.len() as u64)
             .ok_or_else(|| io::Error::new(io::ErrorKind::StorageFull, "raw metric disk budget"))?;
         boundary("block_write")?;
+        #[cfg(test)]
+        super::writer::density::reserve(b.len() as u64);
         self.file.write_all(b)?;
         boundary("block_written")?;
         self.left.store(remaining, Ordering::Relaxed);

@@ -230,6 +230,15 @@ fn run(
     } else {
         let (snap, cost) =
             metric_snapshot(&common.dir, c, grid, &pace, explain).unwrap_or_else(|e| fail(e));
+        // Optional sizing counters stay off the diagnostic JSON stream.
+        if std::env::var_os("CLIO_METRIC_SIZING").is_some()
+            && let Some(c) = &cost
+        {
+            eprintln!(
+                "{}",
+                json!({"charged":c.intermediate_bytes,"read":c.bytes_read})
+            );
+        }
         if snap.coverage == Coverage::Unavailable {
             println!(
                 "{}",

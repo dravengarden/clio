@@ -1092,6 +1092,21 @@ fn corrupt_group_trailer_header_and_reauthenticated_footer() {
     let original = fs::read(&path).unwrap();
     let trailer = original.len() - 24;
     let offset = u64::from_le_bytes(original[trailer..trailer + 8].try_into().unwrap()) as usize;
+    let damaged = |name: &str| {
+        let snap = scoped(&dir.0, 10, 11, &[name.into()], None);
+        assert_eq!(snap.coverage, Coverage::Partial);
+        assert!(snap.records.is_empty());
+        assert!(
+            snap.reasons
+                .iter()
+                .any(|r| r == "missing or damaged raw frame")
+        );
+        assert_eq!(snap.sources_tried, [ROOT]);
+    };
+    for end in [0, 7, offset, trailer, original.len() - 1] {
+        fs::write(&path, &original[..end]).unwrap();
+        damaged("excluded");
+    }
     for i in [
         0,
         4,
@@ -1106,6 +1121,7 @@ fn corrupt_group_trailer_header_and_reauthenticated_footer() {
         let mut bad = original.clone();
         bad[i] ^= 1;
         fs::write(&path, bad).unwrap();
+        damaged("requests");
         let view = dir.read();
         assert_eq!(view.coverage, Coverage::Partial);
         assert!(view.records.is_empty());
@@ -1117,7 +1133,17 @@ fn corrupt_group_trailer_header_and_reauthenticated_footer() {
     }
     let series_len = codec::get(&mut r).unwrap() as usize;
     let first_hash = data.len() - r.len() + series_len + 1;
-    for i in [4, first_hash, first_hash + 33, data.len() - 1] {
+    // Two 32-byte hashes, each with a one-element posting. Skip
+    // directory count and group offset to reach its compressed length.
+    let group_len = first_hash + 2 * 34 + 2;
+    for i in [
+        4,
+        first_hash,
+        first_hash + 33,
+        group_len,
+        group_len + 1,
+        data.len() - 1,
+    ] {
         let mut footer = data.clone();
         footer[i] ^= 1;
         let mut bytes = original[..offset].to_vec();
@@ -1134,6 +1160,10 @@ fn corrupt_group_trailer_header_and_reauthenticated_footer() {
             .finalize()
             .into();
         fs::write(&path, bytes).unwrap();
+        let mut manifest = dir.manifest();
+        manifest.frames[0] = forged.clone();
+        install_manifest(&root, &manifest);
+        damaged("excluded");
         assert!(
             forged
                 .rows(&root)
@@ -1966,4 +1996,242 @@ fn out_of_window_v1_frames_are_not_charged_or_read() {
     assert!(view.records.iter().map(|r| r.sequence).eq(11..=12));
     // Full-range read still intersects and detects the corrupted legacy v1 block.
     assert_eq!(dir.read().coverage, Coverage::Partial);
+}
+
+#[test]
+fn indexed_mixed_store_matches_scan_and_skips_payload_ranges() {
+    use clio_compute::{
+        Limits as ComputeLimits,
+        metric::{Matcher, MetricPlanV1, Node},
+    };
+    let dir = Temp::new();
+    let root = dir.0.join(ROOT);
+    let mut w = dir.writer();
+    append(&mut w, vec![point(2_000_000)]);
+    w.compact(B).unwrap();
+    append(&mut w, vec![point(3_000_000)]);
+    drop(w);
+    let mut m = dir.manifest();
+    let f = &mut m.frames[0];
+    let data = codec::block(&[Record {
+        sequence: 1,
+        sample: point(2_000_000),
+    }])
+    .unwrap();
+    let bytes = zstd::bulk::compress(&data, 1).unwrap();
+    f.format = 1;
+    f.level = None;
+    f.decoded = data.len();
+    f.len = bytes.len() as u64;
+    f.digest = hash(&bytes);
+    fs::write(root.join(f.name()), bytes).unwrap();
+
+    // Every hash collides, including across domains. Even/odd runs alternate
+    // between files, so both membership and skipped counts matter.
+    block::COLLIDE.set(true);
+    let mut seed = 731u64;
+    for file in 3..=4 {
+        let mut rows = vec![];
+        for i in 0..60 {
+            let mut s = point(4_000_000);
+            let series = Arc::make_mut(&mut s.series);
+            series.name = format!("metric_{}", i / 20).into();
+            series.service = format!("svc_{}", i / 10 % 2).into();
+            series.labels.insert("id".into(), format!("{i:02}").into());
+            if i % 2 == 1 {
+                series.labels.insert("zone".into(), (i % 3).into());
+            }
+            for j in 0..400 {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                s.event_ns += 100_000 + seed % 1000;
+                s.value = V::Double((seed >> 12) | (1023 << 52));
+                rows.push(Record {
+                    sequence: file + 2 * (i * 400 + j),
+                    sample: s.clone(),
+                });
+            }
+        }
+        m.frames.push(
+            block::write(
+                &root,
+                EvidenceAccess::Private,
+                1,
+                file,
+                2,
+                B.peak,
+                rows.into_iter().map(Ok),
+            )
+            .unwrap()
+            .unwrap(),
+        );
+    }
+    m.high = 48_002;
+    publish_fixture(&root, &m);
+    block::READ_GROUPS.with_borrow_mut(Vec::clear);
+    let mut oracle = dir.read();
+    oracle.records.retain(|r| r.sample.event_ns <= 10_000_000);
+    assert_eq!(oracle.coverage, Coverage::Complete);
+    let ranges = block::READ_GROUPS.take();
+    assert!(ranges.len() >= 4);
+    let grid = Grid {
+        from_ms: 10,
+        to_ms: 10,
+        step_ms: 1,
+    };
+    let select = |terms: &[(&str, &str, &str)]| Node {
+        op: "select".into(),
+        matchers: terms
+            .iter()
+            .map(|&(k, o, v)| Matcher {
+                key: k.into(),
+                op: o.into(),
+                value: v.into(),
+            })
+            .collect(),
+        ..Node::default()
+    };
+    let exact = select(&[
+        ("__name__", "=", "metric_2"),
+        ("__service__", "=", "svc_1"),
+        ("id", "=", "59"),
+    ]);
+    let typed = select(&[("zone", "=", "1"), ("id", "=~", "0[1-9]")]);
+    let absent = select(&[
+        ("zone", "=", ""),
+        ("__name__", "=", "metric_0"),
+        ("id", "!=", "02"),
+    ]);
+    let union = Node {
+        op: "or".into(),
+        args: vec![0, 1],
+        ..Node::default()
+    };
+    for nodes in [
+        vec![exact.clone()],
+        vec![typed.clone()],
+        vec![absent.clone()],
+        vec![exact.clone(), typed, union.clone()],
+        vec![
+            absent,
+            select(&[("__name__", "=~", "requests|metric_2"), ("id", "!~", ".+")]),
+            union,
+        ],
+    ] {
+        let mut plan = MetricPlanV1::new(nodes);
+        plan.lookback_ms = 9;
+        let checked = plan.check().unwrap();
+        let exhaustive = Pacer::new(
+            ComputeLimits {
+                profile: Some("performance".into()),
+                ..ComputeLimits::default()
+            }
+            .resolve()
+            .unwrap(),
+            true,
+        );
+        let evaluate = |snap: &Snapshot, pace: &Pacer| {
+            let mut data = snap.evidence();
+            let samples = || snap.records.iter().map(|r| r.sample.clone());
+            data.catalog(&checked, samples(), pace).unwrap();
+            assert!(!data.exhausted);
+            let counts = data
+                .series
+                .iter()
+                .map(|(k, v)| (k.clone(), v.len()))
+                .collect::<BTreeMap<_, _>>();
+            let mut data = snap.evidence();
+            data.load(&checked, samples(), pace).unwrap();
+            let mut result = checked.run(grid, &data, pace).unwrap();
+            assert!(!result.truncated);
+            result.throttled_ms = 0;
+            (counts, serde_json::to_value(result).unwrap())
+        };
+        let expected = evaluate(&oracle, &exhaustive);
+        for profile in ["constrained", "performance"] {
+            let pace = Pacer::new(
+                ComputeLimits {
+                    profile: Some(profile.into()),
+                    ..ComputeLimits::default()
+                }
+                .resolve()
+                .unwrap(),
+                true,
+            );
+            block::READ_GROUPS.with_borrow_mut(Vec::clear);
+            let (snap, cost) = metric_snapshot(&dir.0, &checked, grid, &pace, false).unwrap();
+            assert_eq!(snap.coverage, oracle.coverage);
+            assert_eq!(snap.reasons, oracle.reasons);
+            assert_eq!(evaluate(&snap, &pace), expected);
+            if checked.plan.nodes == [exact.clone()] {
+                let reads = block::READ_GROUPS.take();
+                assert_eq!(reads.len(), 2);
+                assert!(reads.iter().all(|r| r.0 > 8 && ranges.contains(r)));
+                assert_eq!(snap.records.len(), 118);
+                assert!(cost.unwrap().bounds.samples < m.high);
+            }
+        }
+    }
+    let mut plan = MetricPlanV1::new(vec![exact]);
+    plan.lookback_ms = 9;
+    let checked = plan.check().unwrap();
+    let pace = Pacer::new(
+        ComputeLimits {
+            profile: Some("performance".into()),
+            ..ComputeLimits::default()
+        }
+        .resolve()
+        .unwrap(),
+        true,
+    );
+    let read = || {
+        metric_snapshot(&dir.0, &checked, grid, &pace, false)
+            .unwrap()
+            .0
+    };
+    let path = root.join(m.frames[2].name());
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[8] ^= 1;
+    fs::write(&path, &bytes).unwrap();
+    assert_eq!(read().coverage, Coverage::Complete);
+    assert_eq!(dir.read().coverage, Coverage::Partial);
+    bytes[8] ^= 1;
+    fs::write(&path, &bytes).unwrap();
+    // A duplicate outside the predicate still forces payload verification.
+    for (file, t) in [(5, 2_000_000), (6, 3_000_000)] {
+        let record = Record {
+            sequence: 1,
+            sample: point(t),
+        };
+        m.frames.push(
+            block::write(
+                &root,
+                EvidenceAccess::Private,
+                1,
+                file,
+                0,
+                B.peak,
+                [Ok(record)].into_iter(),
+            )
+            .unwrap()
+            .unwrap(),
+        );
+        install_manifest(&root, &m);
+        let snap = read();
+        assert_eq!(
+            snap.coverage,
+            if file == 5 {
+                Coverage::Complete
+            } else {
+                Coverage::Partial
+            }
+        );
+        if file == 6 {
+            assert!(snap.reasons.iter().any(|r| r == "conflicting raw sequence"));
+        }
+        m.frames.pop();
+    }
+    m.high += 1;
+    install_manifest(&root, &m);
+    assert_eq!(read().coverage, Coverage::Partial);
+    block::COLLIDE.set(false);
 }

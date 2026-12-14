@@ -1314,22 +1314,13 @@ pub fn read_metrics(dir: &Path, q: &MetricsQuery) -> Result<MetricsReport, FsErr
         .as_deref()
         .and_then(|name| name.strip_prefix("otlp-"));
     let raw = if (q.emitter.is_none() || slug.is_some()) && raw_evidence_exists(data)? {
-        let mut snapshot = crate::raw::read_raw(
+        let snapshot = crate::raw::scoped(
             data,
             q.from_ms.saturating_mul(1_000_000).saturating_add(1),
             q.to_ms.saturating_mul(1_000_000),
+            &q.names,
+            slug,
         );
-        if let Some(slug) = slug {
-            snapshot
-                .records
-                .retain(|r| clio_core::sanitize_service_slug(&r.sample.series.service) == slug);
-        }
-        if !q.names.is_empty() {
-            snapshot
-                .records
-                .retain(|r| q.names.iter().any(|n| n == r.sample.series.name.as_ref()));
-        }
-
         Some(snapshot)
     } else {
         None

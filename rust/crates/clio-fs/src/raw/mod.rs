@@ -4,6 +4,8 @@
 mod block;
 mod codec;
 mod read_plan;
+mod selector;
+use selector::Filter;
 mod writer;
 use crate::{EvidenceAccess, fs_security as secure};
 use clio_compute::{
@@ -178,13 +180,16 @@ impl Frame {
         }
         let _pin = Pin::new(&root.join(self.name()));
         let file = secure::open_regular_file_read(&root.join(self.name()))?;
+        self.read_file(&file)
+    }
+    fn read_file(&self, file: &File) -> io::Result<Vec<Record>> {
         if self.decoded > MAX_FRAME
             || self.len > MAX_FRAME as u64
             || self.block && file.metadata()?.len() != self.len
         {
             return Err(invalid());
         }
-        let buf = pread(&file, self.offset, self.len as usize)?;
+        let buf = pread(file, self.offset, self.len as usize)?;
         if hash(&buf) != self.digest {
             return Err(invalid());
         }
@@ -309,7 +314,12 @@ fn small(path: &Path, max: usize) -> io::Result<Vec<u8>> {
     }
     pread(&file, 0, n as usize)
 }
+thread_local! {static IO_BYTES:std::cell::Cell<u64>=const{std::cell::Cell::new(0)};}
+fn account_read(n: usize) {
+    IO_BYTES.set(IO_BYTES.get().saturating_add(n as u64));
+}
 fn pread(file: &File, offset: u64, n: usize) -> io::Result<Vec<u8>> {
+    account_read(n);
     let mut data = vec![0; n];
     #[cfg(unix)]
     std::os::unix::fs::FileExt::read_exact_at(file, &mut data, offset)?;
@@ -399,7 +409,26 @@ impl Snapshot {
 /// Inclusive event-time bounds. Keep interval evidence separate, even across cutover.
 #[must_use]
 pub fn read_raw(data_dir: &Path, from_ns: u64, through_ns: u64) -> Snapshot {
-    scan(data_dir, from_ns, through_ns, None)
+    scoped(data_dir, from_ns, through_ns, &[], None)
+}
+pub(crate) fn scoped(
+    data_dir: &Path,
+    from_ns: u64,
+    through_ns: u64,
+    names: &[String],
+    slug: Option<&str>,
+) -> Snapshot {
+    let filter = (!names.is_empty() || slug.is_some()).then(|| {
+        Filter::new(
+            names
+                .iter()
+                .map(|n| vec![("__name__", n.as_str())])
+                .collect(),
+            slug,
+            false,
+        )
+    });
+    scan(data_dir, from_ns, through_ns, None, filter.as_ref())
         .expect("no admission without plan")
         .0
 }
@@ -413,17 +442,28 @@ pub fn metric_snapshot(
     explain: bool,
 ) -> Result<(Snapshot, Option<Cost>), Error> {
     plan.admit(grid, Bounds::default(), pace.limits.max_memory_bytes)?;
-    scan(
+    let mut filter = Filter::new(plan.equalities(), None, true);
+    filter.memory = pace
+        .limits
+        .max_memory_bytes
+        .min(usize::try_from(plan.plan.limits.max_intermediate_bytes).unwrap_or(usize::MAX));
+    let before = IO_BYTES.get();
+    let (snapshot, mut cost) = scan(
         data_dir,
         grid.from_ms.saturating_sub(plan.lookbehind()) * 1_000_000,
         grid.to_ms * 1_000_000,
         Some((plan, grid, pace, explain)),
-    )
+        Some(&filter),
+    )?;
+    if let Some(c) = &mut cost {
+        c.bytes_read = IO_BYTES.get() - before;
+    }
+    Ok((snapshot, cost))
 }
-// CLB2 streams out-of-window rows without retaining them. The initial
+// CLB2 streams excluded rows without retaining them. The initial
 // whole-frame admission checks scan, byte and execution limits. If only
 // intermediate memory fails, find the maximum materialized row count
-// before opening any file. Keep the full compressed and decoded charges.
+// before reading payloads. Keep the full compressed and decoded charges.
 struct WindowBudget {
     scan: Bounds,
     limit: u64,
@@ -470,6 +510,7 @@ fn scan(
     from_ns: u64,
     through_ns: u64,
     query: Option<(&Checked, Grid, &Pacer, bool)>,
+    filter: Option<&Filter>,
 ) -> Result<(Snapshot, Option<Cost>), Error> {
     let mut cost = None;
     let root = data_dir.join(ROOT);
@@ -500,12 +541,14 @@ fn scan(
             mut reads,
             duplicates,
             union,
+            workspace_bytes,
         }) = read_plan::Plan::prepare(
             &root,
             &m.frames,
             from_ns,
             through_ns,
             query.map(|(_, _, p, _)| p),
+            filter,
         )
         else {
             view.gap(EXHAUSTED);
@@ -518,9 +561,12 @@ fn scan(
             damaged = true;
         }
         let mut window = None;
-        let partial = |f: &Frame| f.format == 2 && (f.min_ns < from_ns || f.max_ns > through_ns);
+        let partial = |f: &Frame| f.format == 2;
         if let Some((plan, grid, pace, _)) = query {
-            let mut b = Bounds::default();
+            let mut b = Bounds {
+                workspace_bytes,
+                ..Bounds::default()
+            };
             let mut live = 0u64;
             let memory = pace.limits.max_memory_bytes;
             for (lo, hi) in read_plan::batches(&duplicates) {
@@ -594,11 +640,12 @@ fn scan(
                     view.gap(EXHAUSTED);
                     return Ok((view, cost));
                 }
+                let read_start = IO_BYTES.get();
                 let start = view.records.len();
                 let before = retained;
                 retained += u128::from(f.count - read.bounds.samples);
                 let result = (|| -> io::Result<()> {
-                    for row in read.rows(&root, f, from_ns, through_ns)? {
+                    for row in read.rows(f, from_ns, through_ns)? {
                         let row = row?;
 
                         let repeated = duplicates
@@ -621,7 +668,9 @@ fn scan(
                         if repeated {
                             seen.insert(row.sequence, row.fingerprint()?);
                         }
-                        if (from_ns..=through_ns).contains(&row.sample.event_ns) {
+                        if (from_ns..=through_ns).contains(&row.sample.event_ns)
+                            && filter.is_none_or(|h| h.matches(&row.sample.series))
+                        {
                             if let Some(budget) = &mut window
                                 && partial(f)
                             {
@@ -637,6 +686,13 @@ fn scan(
                     }
                     Ok(())
                 })();
+                let extra = (IO_BYTES.get() - read_start).saturating_sub(read.bounds.frame_bytes);
+                if query.is_some_and(|(_, _, p, _)| !p.batch(extra as usize)) {
+                    view.records.truncate(start);
+                    view.records.retain(|r| !conflicts.contains(&r.sequence));
+                    view.gap(EXHAUSTED);
+                    return Ok((view, cost));
+                }
                 if window
                     .as_ref()
                     .is_some_and(|budget| budget.live > budget.limit)

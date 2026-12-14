@@ -424,3 +424,28 @@ impl Quality {
         self.reasons.insert(r.into());
     }
 }
+
+impl Checked {
+    /// Disjunction of necessary conjunctions. An empty conjunction permits
+    /// every identity. Reserved metadata other than name/service has no posting.
+    #[must_use]
+    pub fn equalities(&self) -> Vec<Vec<(&str, &str)>> {
+        self.plan
+            .nodes
+            .iter()
+            .filter(|n| n.op == "select")
+            .map(|n| {
+                n.matchers
+                    .iter()
+                    .filter(|m| {
+                        m.op == "="
+                            && !m.value.is_empty()
+                            && (!m.key.starts_with("__")
+                                || matches!(m.key.as_str(), "__name__" | "__service__"))
+                    })
+                    .map(|m| (m.key.as_str(), m.value.as_str()))
+                    .collect()
+            })
+            .collect()
+    }
+}

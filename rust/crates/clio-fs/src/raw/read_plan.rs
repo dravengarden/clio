@@ -38,6 +38,7 @@ pub(super) struct Read {
     pub broken: bool,
     candidate: bool,
     binary: Option<block::View>,
+    pinned: Option<(super::File, super::Pin)>,
 }
 
 impl Read {
@@ -46,7 +47,6 @@ impl Read {
     }
     pub fn rows(
         &mut self,
-        root: &Path,
         f: &Frame,
         from: u64,
         to: u64,
@@ -55,10 +55,15 @@ impl Read {
             return Err(invalid());
         }
         if let Some(index) = self.binary.take() {
-            let (start, end) = if self.full { (0, u64::MAX) } else { (from, to) };
-            Ok(Box::new(index.rows(f, start, end)?))
+            Ok(Box::new(index.rows(f, from, to, self.full)?))
         } else {
-            f.rows(root)
+            let (file, _) = self.pinned.as_ref().ok_or_else(invalid)?;
+            if f.format == 2 {
+                let mut cur = block::Cursor::open(file.try_clone()?, f)?;
+                Ok(Box::new(std::iter::from_fn(move || cur.next().transpose())))
+            } else {
+                Ok(Box::new(f.read_file(file)?.into_iter().map(Ok)))
+            }
         }
     }
 }
@@ -67,6 +72,7 @@ pub(super) struct Plan {
     pub reads: Vec<Read>,
     pub duplicates: BTreeMap<u64, u64>,
     pub union: u128,
+    pub workspace_bytes: u64,
 }
 impl Plan {
     pub fn prepare(
@@ -75,8 +81,15 @@ impl Plan {
         from: u64,
         to: u64,
         pace: Option<&Pacer>,
+        filter: Option<&super::selector::Filter>,
     ) -> Option<Self> {
+        let mut held = frames.len() * (size_of::<Frame>() + size_of::<Read>());
+        let limit = filter.map_or(usize::MAX, |h| h.memory);
+        if held > limit {
+            return None;
+        }
         let mut reads = Vec::with_capacity(frames.len());
+        let mut scratch = 0;
         let mut high = 0;
         let mut union = 0u128;
         let mut spans = Spans::default();
@@ -89,7 +102,22 @@ impl Plan {
             if !candidate {
                 union += u128::from(f.count);
             }
+            // Open the snapshot as a unit before any paced footer scans.
+            // A concurrent promotion can immediately retire a WAL or seal.
+            let needed =
+                f.format == 2 || !f.block || candidate || (f.min_ns <= to && f.max_ns >= from);
+            let pinned = if needed {
+                let path = root.join(f.name());
+                let pin = super::Pin::new(&path);
+                super::secure::open_regular_file_read(&path)
+                    .ok()
+                    .map(|file| (file, pin))
+            } else {
+                None
+            };
             reads.push(Read {
+                broken: needed && pinned.is_none(),
+                pinned,
                 candidate,
                 ..Read::default()
             });
@@ -101,7 +129,8 @@ impl Plan {
                 }
                 if f.format == 2 {
                     let intersects = f.min_ns <= to && f.max_ns >= from;
-                    let partial = intersects && (f.min_ns < from || f.max_ns > to);
+                    let partial =
+                        intersects && (filter.is_some() || f.min_ns < from || f.max_ns > to);
                     let visit = |a, b| {
                         if read.candidate {
                             spans.add((a, b, i));
@@ -115,15 +144,28 @@ impl Plan {
                             return None;
                         }
                     } else {
-                        match block::View::open(root, f, partial, visit) {
+                        match block::View::open(
+                            read.pinned.as_ref()?.0.try_clone().ok()?,
+                            f,
+                            partial,
+                            filter.filter(|_| intersects),
+                            visit,
+                        ) {
                             Ok(index) => {
                                 if pace.is_some_and(|p| !p.batch(index.index_bytes() as usize)) {
                                     return None;
                                 }
+                                let (resident, work) = index.memory();
+                                scratch = scratch.max(work + resident);
                                 if intersects || read.candidate {
+                                    held += resident;
+                                    if held > limit {
+                                        return None;
+                                    }
                                     read.binary = Some(index);
                                 }
                             }
+                            Err(e) if e.kind() == io::ErrorKind::OutOfMemory => return None,
                             Err(_) => read.broken = true,
                         }
                     }
@@ -133,7 +175,7 @@ impl Plan {
                         if pace.is_some_and(|p| !p.batch(f.len as usize)) {
                             return None;
                         }
-                        match f.read(root) {
+                        match f.read_file(&read.pinned.as_ref()?.0) {
                             Ok(rows) => {
                                 for r in rows {
                                     spans.add((r.sequence, r.sequence, i));
@@ -146,6 +188,7 @@ impl Plan {
                     }
                 }
             }
+            scratch = scratch.max(spans.batch.capacity() * size_of::<Span>());
             for (a, b, i) in std::mem::take(&mut spans.batch).into_sorted_vec() {
                 spans.after = (a, b, i);
                 if reads[i].broken {
@@ -178,22 +221,25 @@ impl Plan {
         }
         for (read, f) in reads.iter_mut().zip(frames) {
             if let Some(index) = &read.binary {
-                read.bounds = if read.full {
-                    index.bounds(0, u64::MAX)
-                } else {
-                    index.bounds(from, to)
-                };
+                read.bounds = index.bounds(from, to, read.full);
             } else if f.format == 1
                 && (!f.block || read.full || (f.min_ns <= to && f.max_ns >= from))
             {
                 read.bounds = Bounds {
+                    workspace_bytes: 0,
                     samples: f.count,
                     decoded_bytes: f.decoded as u64,
                     frame_bytes: f.len,
                 };
             }
         }
+        held += duplicates.len() * 64;
+        let repeated = duplicates
+            .iter()
+            .fold(0u64, |n, (a, b)| n.saturating_add(b - a + 1));
+        held += repeated.min(8192) as usize * 128;
         Some(Self {
+            workspace_bytes: (held + scratch) as u64,
             reads,
             duplicates,
             union,
