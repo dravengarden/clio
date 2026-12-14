@@ -77,7 +77,7 @@ enum ConfigCommand {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Acquire the local journal over a restricted Clio Unix socket.
+    /// Send local journal entries and Prometheus scrapes over a restricted Clio Unix socket.
     #[cfg(target_os = "linux")]
     Pull(pull::Args),
     /// Discover local or configured source log fields without sampling attribute values.

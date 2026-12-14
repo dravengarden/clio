@@ -1,5 +1,7 @@
-//! One local journal per private state directory. No collector configuration.
+//! Independent journal and Prometheus adapters sharing a private state directory.
+mod exposition;
 mod journal;
+mod prometheus;
 mod transport;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -10,6 +12,26 @@ use sha2::{Digest, Sha256};
 use std::{io::Read, path::PathBuf, time::Duration};
 
 #[derive(clap::Args)]
+#[command(after_long_help = r#"Prometheus-only pull.toml example
+
+socket = "/run/clio/pull.sock"
+state_dir = "/var/lib/clio-pull"
+
+[[prometheus]]
+id = "node"
+url = "http://127.0.0.1:9100/metrics"
+interval_ms = 15000
+timeout_ms = 5000
+
+Append up to 16 target tables after any journal settings. Each target has one
+worker. Use a literal IP or localhost and an explicit port. Non-loopback IPs
+require allow_non_loopback = true. Redirects and proxies are disabled.
+
+Per-target defaults are max_wire_bytes = 1048576, max_expanded_bytes = 4194304,
+max_samples = 10000, max_series = 10000, max_labels = 32 and max_label_bytes = 1024.
+The target_id label and the up and scrape_* metrics are reserved. Run under a
+separate account with private state and delegated socket access. Journal access
+is needed only with source, pull_unit and serve_unit configured."#)]
 pub struct Args {
     #[arg(long, global = true)]
     config: Option<PathBuf>,
@@ -31,12 +53,14 @@ enum Action {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
-    source: String,
+    source: Option<String>,
+    #[serde(default)]
+    prometheus: Vec<prometheus::Target>,
     socket: PathBuf,
     state_dir: PathBuf,
     journalctl: Option<PathBuf>,
-    pull_unit: String,
-    serve_unit: String,
+    pull_unit: Option<String>,
+    serve_unit: Option<String>,
     child_timeout_ms: Option<u64>,
 }
 
@@ -80,7 +104,7 @@ impl Config {
             let (digest, data) = bytes.split_at_checked(32).context("short checkpoint")?;
             ensure!(digest == &Sha256::digest(data)[..], "checkpoint checksum");
             let (source, state): (String, State) = serde_json::from_slice(data)?;
-            ensure!(source == self.source, "checkpoint source mismatch");
+            ensure!(Some(source) == self.source, "checkpoint source mismatch");
             Ok(state)
         };
         parse().unwrap_or_else(|_| {
@@ -164,36 +188,66 @@ pub fn run(args: Args) -> Result<()> {
             && cfg.journalctl.as_ref().is_none_or(|p| p.is_absolute()),
         "absolute paths required"
     );
-    ensure!(
-        !cfg.source.is_empty()
-            && cfg.source.len() <= 128
-            && cfg
-                .source
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
-        "invalid source"
-    );
-    for unit in [&cfg.pull_unit, &cfg.serve_unit] {
+    prometheus::validate(&cfg.prometheus)?;
+    if let Some(source) = &cfg.source {
+        ensure!(prometheus::valid_id(source), "invalid source");
+        let pull = cfg.pull_unit.as_ref().context("missing pull_unit")?;
+        let serve = cfg.serve_unit.as_ref().context("missing serve_unit")?;
+        for unit in [pull, serve] {
+            ensure!(
+                unit.len() <= 255
+                    && unit.len() > 8
+                    && unit.ends_with(".service")
+                    && !unit.contains(['/', ' ', '\n']),
+                "invalid unit"
+            );
+        }
         ensure!(
-            unit.len() <= 255
-                && unit.len() > 8
-                && unit.ends_with(".service")
-                && !unit.contains(['/', ' ', '\n']),
-            "invalid unit"
+            cfg.pull_unit != cfg.serve_unit
+                && (1..=30000).contains(&cfg.child_timeout_ms.unwrap_or(5000)),
+            "invalid units or child timeout"
+        );
+    } else {
+        ensure!(!cfg.prometheus.is_empty(), "no pull adapters");
+        ensure!(
+            cfg.journalctl.is_none()
+                && cfg.pull_unit.is_none()
+                && cfg.serve_unit.is_none()
+                && cfg.child_timeout_ms.is_none(),
+            "journal fields require source"
         );
     }
-    ensure!(
-        cfg.pull_unit != cfg.serve_unit
-            && (1..=30000).contains(&cfg.child_timeout_ms.unwrap_or(5000)),
-        "invalid units or child timeout"
-    );
     match &args.action {
         Some(Action::Check) => return Ok(()),
-        Some(Action::Rebase { source }) => ensure!(*source == cfg.source, "unknown source"),
+        Some(Action::Rebase { source }) => {
+            ensure!(Some(source) == cfg.source.as_ref(), "unknown source");
+        }
         None => {}
     }
-    tokio::runtime::Builder::new_current_thread()
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .build()?
-        .block_on(cfg.acquire(args.action.is_some()))
+        .build()?;
+    if cfg.prometheus.is_empty() || args.action.is_some() {
+        return runtime.block_on(cfg.acquire(args.action.is_some()));
+    }
+    fs_security::ensure_private_dir(&cfg.state_dir)?;
+    let lock = fs_security::open_private_file_rw(&cfg.state_dir.join("prometheus.lock"), true)?;
+    lock.try_lock().context("prometheus state already locked")?;
+    // Dedicated workers isolate synchronous HTTP, decompression and checkpoint sync.
+    std::thread::scope(|scope| {
+        for target in &cfg.prometheus {
+            scope.spawn(|| {
+                if let Err(error) = target.run(&cfg) {
+                    eprintln!("prometheus {} stopped: {error}", target.id);
+                }
+            });
+        }
+        if cfg.source.is_some()
+            && let Err(error) = runtime.block_on(cfg.acquire(false))
+        {
+            eprintln!("journal stopped: {error}");
+            return Err(error);
+        }
+        bail!("all pull adapters stopped")
+    })
 }

@@ -180,6 +180,7 @@ dependencies = [
  "clio-otlp",
  "clio-server",
  "clio-sources",
+ "flate2",
  "httparse",
  "httpdate",
  "libc",
@@ -188,6 +189,7 @@ dependencies = [
  "sha2",
  "tokio",
  "toml",
+ "ureq",
  "zstd",
 ]
 

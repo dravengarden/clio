@@ -182,6 +182,9 @@ fn journal_reboot_vacuum_rebase_and_offline_coverage() {
 }
 
 fn receive(listener: &UnixListener, method: &str) -> UnixStream {
+    request(listener, method).0
+}
+fn request(listener: &UnixListener, method: &str) -> (UnixStream, Vec<u8>) {
     let deadline = Instant::now() + Duration::from_secs(6);
     let mut s = loop {
         if let Ok((s, _)) = listener.accept() {
@@ -208,15 +211,15 @@ fn receive(listener: &UnixListener, method: &str) -> UnixStream {
     }
     let mut bytes = vec![0; len];
     input.read_exact(&mut bytes).unwrap();
-    if method.starts_with("POST") {
-        let body = String::from_utf8(bytes).unwrap();
+    if method.starts_with("POST") && !method.contains("metrics") {
+        let body = std::str::from_utf8(&bytes).unwrap();
         assert!(
             body.contains("1700000000000123000")
                 && body.contains("journal.cursor")
                 && body.contains("journald")
         );
     }
-    s
+    (s, bytes)
 }
 fn reply(mut s: UnixStream, status: u16, headers: &str, body: &str) {
     write!(
@@ -317,4 +320,342 @@ fn bounded_filtered_prefix_and_pending_gap_need_durable_evidence() {
         self_entry.replace("one", "two")
     ));
     f.failed("boot mismatch");
+}
+
+use SampleValue::{Int, Stale};
+use clio_core::raw::{Kind, SampleValue, Temporality};
+use std::net::{TcpListener, TcpStream};
+
+impl Fixture {
+    fn target(&self, limits: &str) -> TcpListener {
+        let http = TcpListener::bind("127.0.0.1:0").unwrap();
+        http.set_nonblocking(true).unwrap();
+        let base = self.0.display();
+        fs::write(self.0.join("pull.toml"),format!("socket='{base}/run/sock'\nstate_dir='{base}/state'\n[[prometheus]]\nid='test'\nurl='http://{}/metrics'\ninterval_ms=300\ntimeout_ms=200\n{limits}",http.local_addr().unwrap())).unwrap();
+        http
+    }
+}
+
+fn scrape(http: &TcpListener) -> TcpStream {
+    let start = Instant::now();
+    let mut stream = loop {
+        if let Ok((s, _)) = http.accept() {
+            break s;
+        }
+        assert!(start.elapsed() < Duration::from_secs(6), "missing scrape");
+        sleep(Duration::from_millis(5));
+    };
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut reader = BufReader::new(&mut stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert!(line.starts_with("GET /metrics "));
+    loop {
+        line.clear();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        if line == "\r\n" {
+            break;
+        }
+    }
+    stream
+}
+
+fn expose(http: &TcpListener, body: &str) {
+    let mut stream = scrape(http);
+    let mime = if body.contains("# EOF") {
+        "application/openmetrics-text"
+    } else {
+        "text/plain"
+    };
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+}
+
+#[test]
+fn scrape_restart_disappearance_and_failure_offline() {
+    let f = Fixture::new("metrics");
+    let http = f.target("");
+    expect_ok(&f.pull(&["check"]).output().unwrap());
+    let srv = f.start();
+    let pull = Running(f.pull(&[]).spawn().unwrap());
+    expose(
+        &http,
+        r#"# TYPE jobs counter
+jobs_total{queue="a"} 9007199254740993
+# TYPE depth gauge
+depth 3
+# TYPE latency histogram
+latency_bucket{le="1",queue="a"} 2
+latency_bucket{queue="a",le="2"} 5
+latency_bucket{le="+Inf",queue="a"} 6
+latency_sum{queue="a"} 9.5
+latency_count{queue="a"} 6
+# EOF
+"#,
+    );
+    let pending = scrape(&http);
+    drop(pull);
+    drop(pending);
+    drop(srv);
+    let srv = f.start();
+    let pull = Running(f.pull(&[]).spawn().unwrap());
+    expose(&http, "# TYPE depth gauge\ndepth 2\n");
+    write!(
+        scrape(&http),
+        "HTTP/1.1 500 Error\r\nContent-Length: 0\r\n\r\n"
+    )
+    .unwrap();
+    let _pending = scrape(&http);
+    drop(pull);
+    drop(srv);
+    let snapshot = clio_fs::raw::read_raw(&f.0.join("data"), 0, u64::MAX);
+    let rows = snapshot
+        .records
+        .iter()
+        .map(|r| &r.sample)
+        .collect::<Vec<_>>();
+    let values = |name: &str| {
+        rows.iter()
+            .filter(|r| r.series.name.as_ref() == name)
+            .map(|r| r.value.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(values("up"), [Int(1), Int(1), Int(0)]);
+    assert_eq!(values("scrape_complete"), [Int(1), Int(1), Int(0)]);
+    assert_eq!(values("scrape_samples_scraped"), [Int(7), Int(1), Int(0)]);
+    assert_eq!(values("scrape_series_added"), [Int(3), Int(0), Int(0)]);
+    assert_eq!(values("depth"), [Int(3), Int(2), Stale]);
+    assert_eq!(values("jobs_total"), [Int(9_007_199_254_740_993), Stale]);
+    assert!(rows.iter().any(|r| r.series.name.as_ref() == "jobs_total"
+        && r.series.kind
+            == Kind::Sum {
+                temporality: Temporality::Cumulative,
+                monotonic: true
+            }
+        && r.series.labels["queue"] == "a"));
+    assert!(
+        matches!(values("latency").as_slice(),[SampleValue::Explicit(h),Stale] if h.bounds==[1.,2.] && h.bucket_counts==[2,3,1] && h.sum==Some(9.5))
+    );
+    assert!(rows.iter().all(|s| s.series.labels["target_id"] == "test"));
+}
+
+#[test]
+fn scrape_caps_deadline_and_recovery() {
+    let f = Fixture::new("scrape-caps");
+    let http = f.target("max_wire_bytes=100\nmax_expanded_bytes=60\nmax_samples=1");
+    let srv = f.start();
+    let pull = Running(f.pull(&[]).spawn().unwrap());
+    expose(&http, "a 1\nb 2\n");
+    expose(&http, &" ".repeat(120));
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(&[b' '; 200]).unwrap();
+    let gzip = encoder.finish().unwrap();
+    let mut stream = scrape(&http);
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+        gzip.len()
+    )
+    .unwrap();
+    stream.write_all(&gzip).unwrap();
+    let mut hung = scrape(&http);
+    write!(hung, "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\na ").unwrap();
+    expose(&http, "ok 1\n");
+    let _pending = scrape(&http);
+    drop(pull);
+    drop(srv);
+    let records = clio_fs::raw::read_raw(&f.0.join("data"), 0, u64::MAX).records;
+    let up = records
+        .iter()
+        .filter(|r| r.sample.series.name.as_ref() == "up")
+        .map(|r| r.sample.value.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(up, [0, 0, 0, 0, 1].map(SampleValue::Int));
+    for (name, expected) in [
+        ("scrape_body_rejections", 2),
+        ("scrape_sample_rejections", 1),
+        ("scrape_target_errors", 1),
+    ] {
+        assert_eq!(
+            records
+                .iter()
+                .filter(|r| r.sample.series.name.as_ref() == name && r.sample.value == Int(1))
+                .count(),
+            expected
+        );
+    }
+    assert!(!records.iter().any(|r| r.sample.series.name.as_ref() == "a"));
+}
+
+#[test]
+fn prometheus_preflight() {
+    let f = Fixture::new("preflight");
+    let path = f.0.join("pull.toml");
+    let journal = fs::read_to_string(&path).unwrap();
+    let _http = f.target("");
+    let valid = fs::read_to_string(&path).unwrap();
+    let target = &valid[valid.find("[[prometheus]]").unwrap()..];
+    fs::write(&path, format!("{journal}\n{target}")).unwrap();
+    expect_ok(&f.pull(&["check"]).output().unwrap());
+    for bad in [
+        valid.replace("200", "300"),
+        valid.replace("127.0.0.1", "192.0.2.1"),
+        valid.replace("/metrics", "/stats"),
+        format!("{valid}{target}"),
+        format!("{valid}secret='bad'"),
+        format!("{valid}max_labels=0"),
+        format!("{valid}max_series=9999999"),
+    ] {
+        fs::write(&path, bad).unwrap();
+        assert!(!f.pull(&["check"]).output().unwrap().status.success());
+    }
+    assert!(!f.0.join("state").exists());
+}
+
+#[test]
+fn metric_retry_after_then_partial_does_not_commit_membership() {
+    let f = Fixture::new("metric-retry");
+    let http = f.target("");
+    let l = f.listener();
+    let pull = Running(f.pull(&[]).spawn().unwrap());
+    expose(&http, "depth 1\n");
+    let post = "POST /v1/metrics";
+    let stream = receive(&l, post);
+    let start = Instant::now();
+    reply(stream, 503, "Retry-After: 1\r\n", "{}");
+    let epoch = EPOCH.repeat(2);
+    reply(
+        receive(&l, post),
+        200,
+        &format!("Clio-Metric-Position: {epoch}:10\r\n"),
+        "{}",
+    );
+    assert!(start.elapsed() >= Duration::from_secs(1));
+    for seq in [9, 10] {
+        reply(
+            receive(&l, "GET /stats"),
+            200,
+            "",
+            &json!({"storage":{"raw_synced_through":{"epoch":epoch,"sequence":seq}}}).to_string(),
+        );
+    }
+    reply(
+        receive(&l, post),
+        200,
+        "",
+        r#"{"partialSuccess":{"rejectedDataPoints":"1"}}"#,
+    );
+    let _pending = scrape(&http);
+    drop(pull);
+    assert!(l.accept().is_err());
+    let data = fs::read(f.0.join("state/prometheus-test")).unwrap();
+    let state: Value = serde_json::from_slice(&data[32..]).unwrap();
+    assert_eq!(state[1]["members"], json!([]));
+    assert!(state[1]["missed"].as_u64().unwrap() >= 3);
+}
+
+#[test]
+fn interrupted_split_and_socket_outage_persist_gaps_without_replay() {
+    use std::fmt::Write as _;
+    let f = Fixture::new("split");
+    let http = f.target("max_series=12000\nmax_samples=12000");
+    let l = f.listener();
+    let pull = Running(f.pull(&[]).spawn().unwrap());
+    let mut body = String::new();
+    for i in 0..11000 {
+        writeln!(body, "load{{idx=\"{i}\"}} 1").unwrap();
+    }
+    expose(&http, &body);
+    let epoch = EPOCH.repeat(2);
+    let post = "POST /v1/metrics";
+    for sequence in [12, 6012] {
+        let (s, bytes) = request(&l, post);
+        let json: Value = serde_json::from_slice(&bytes).unwrap();
+        let n = json["resourceMetrics"][0]["scopeMetrics"][0]["metrics"]
+            .as_array()
+            .unwrap()
+            .len();
+        assert!(bytes.len() <= 1 << 20 && (1..=10000).contains(&n));
+        reply(
+            s,
+            200,
+            &format!("Clio-Metric-Position: {epoch}:{sequence}\r\n"),
+            "{}",
+        );
+        reply(
+            receive(&l, "GET /stats"),
+            200,
+            "",
+            &json!({"storage":{"raw_synced_through":{"epoch":epoch,"sequence":sequence}}})
+                .to_string(),
+        );
+    }
+    let (pending, bytes) = request(&l, post);
+    assert!(std::str::from_utf8(&bytes).unwrap().contains("\"load\""));
+    drop(pull);
+    drop(pending);
+    drop(l);
+    fs::remove_file(f.0.join("run/sock")).unwrap();
+    fs::remove_dir(f.0.join("run")).unwrap();
+    let pull = Running(f.pull(&[]).spawn().unwrap());
+    expose(&http, "up 1\n");
+    let _pending = scrape(&http);
+    drop(pull);
+    let srv = f.start();
+    let pull = Running(f.pull(&[]).spawn().unwrap());
+    expose(&http, "recovered 1\n");
+    let _next = scrape(&http);
+    drop(pull);
+    drop(srv);
+    let records = clio_fs::raw::read_raw(&f.0.join("data"), 0, u64::MAX).records;
+    assert!(
+        records
+            .iter()
+            .any(|r| r.sample.series.name.as_ref() == "scrape_gaps"
+                && matches!(r.sample.value,Int(n) if n>=2))
+    );
+    assert!(records.iter().any(
+        |r| r.sample.series.name.as_ref() == "scrape_target_errors" && r.sample.value == Int(1)
+    ));
+    assert!(
+        !records
+            .iter()
+            .any(|r| r.sample.series.name.as_ref() == "load")
+    );
+}
+
+#[test]
+fn hung_target_does_not_block_other_targets_or_journal() {
+    let f = Fixture::new("isolation");
+    let path = f.0.join("pull.toml");
+    let journal = fs::read_to_string(&path).unwrap();
+    let fast = f.target("");
+    let config = fs::read_to_string(&path).unwrap();
+    let target = &config[config.find("[[prometheus]]").unwrap()..];
+    let slow = TcpListener::bind("127.0.0.1:0").unwrap();
+    slow.set_nonblocking(true).unwrap();
+    // Start slow first and leave its response body open.
+    fs::write(path,format!("{journal}\n[[prometheus]]\nid='slow'\nurl='http://{}/metrics'\ninterval_ms=1000\ntimeout_ms=900\n{target}",slow.local_addr().unwrap())).unwrap();
+    let srv = f.start();
+    let pull = Running(f.pull(&[]).spawn().unwrap());
+    let _hung = scrape(&slow);
+    // Drain requests which might have timed out before the slow tick.
+    while fast.accept().is_ok() {}
+    expose(&fast, "live 7\n");
+    let _next = scrape(&fast);
+    assert!(f.state().contains("\"cursor\":\"a\""));
+    drop(pull);
+    drop(srv);
+    assert!(
+        clio_fs::raw::read_raw(&f.0.join("data"), 0, u64::MAX)
+            .records
+            .iter()
+            .any(|r| r.sample.series.name.as_ref() == "live" && r.sample.value == Int(7))
+    );
 }

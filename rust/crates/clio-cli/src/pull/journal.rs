@@ -32,7 +32,7 @@ fn record(cfg: &Config, row: &Value, pos: &Position) -> Result<Option<Value>> {
     ];
     if row.get("_SYSTEMD_UNIT").is_some() {
         let unit = field(row, "_SYSTEMD_UNIT")?;
-        if unit == cfg.pull_unit || unit == cfg.serve_unit {
+        if Some(unit) == cfg.pull_unit.as_deref() || Some(unit) == cfg.serve_unit.as_deref() {
             return Ok(None);
         }
         attrs.push(json!({"key":"systemd.unit","value":{"stringValue":unit}}));
