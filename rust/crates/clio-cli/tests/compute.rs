@@ -2166,3 +2166,115 @@ fn metric_restart_warms_before_resolution() {
     drivers[0].advance(&dir.0, &mut replay, base + 520, &pace, &mut recomputed);
     assert_eq!(out.transitions, recomputed.transitions);
 }
+
+#[test]
+fn repeated_series_across_thirty_blocks_and_dotted_otlp_selectors() {
+    use clio_core::raw::{Kind, Sample, SampleValue, Series};
+    use clio_fs::{
+        EvidenceAccess,
+        raw::{Budget, Limits, Writer},
+    };
+    let dir = Temp::new("series-bounds");
+    let mut writer = Writer::open(&dir.0, EvidenceAccess::Private, Limits::default(), 1).unwrap();
+    let budget = Budget {
+        peak: 128 << 20,
+        cap: 128 << 20,
+        now_ns: 2_400_000_000_000,
+        cutoff_ns: 1,
+        max_services: 10,
+    };
+    let series: Vec<_> = (0..512)
+        .map(|i| {
+            Arc::new(Series {
+                service: "test".into(),
+                scope: String::new(),
+                scope_version: String::new(),
+                scope_schema: String::new(),
+                scope_labels: std::collections::BTreeMap::new(),
+                resource: Arc::default(),
+                resource_schema: "".into(),
+                name: "cgroup.cpu.usage".into(),
+                unit: "1".into(),
+                kind: Kind::Gauge,
+                labels: [
+                    ("service.name".into(), json!("spool")),
+                    ("host.id".into(), json!(i.to_string())),
+                ]
+                .into(),
+            })
+        })
+        .collect();
+    for block in 0..30 {
+        let samples = (1..=10).flat_map(|tick| {
+            let at = 600_000_000_000 + (block * 10 + tick) * 6_000_000_000;
+            series.iter().map(move |id| {
+                Ok(Sample {
+                    series: id.clone(),
+                    event_ns: at,
+                    received_ns: at,
+                    start_ns: 0,
+                    explicit_time: true,
+                    flags: 0,
+                    value: SampleValue::Int(7),
+                })
+            })
+        });
+        assert_eq!(
+            writer.append(samples, [], budget).unwrap().accepted.len(),
+            5120
+        );
+        writer.compact(budget).unwrap();
+    }
+    let time = [
+        "--from",
+        "606000",
+        "--to",
+        "2400000",
+        "--profile",
+        "performance",
+    ];
+    for cmd in ["schema", "cardinality", "gaps"] {
+        let result = dir.run(&[&["metrics", cmd][..], &time].concat(), 0);
+        assert_eq!(result["coverage"], "complete");
+        if cmd == "gaps" {
+            assert_eq!(result["results"], json!([]));
+        } else {
+            let metric = &result["results"][0];
+            assert_eq!(metric["series"], 512);
+            assert_eq!(metric["samples"], 153_600);
+            assert_eq!(metric["median_interval_ns"], 6_000_000_000u64);
+        }
+    }
+    let query = [
+        "metrics",
+        "query",
+        "--expr",
+        r#"count({"cgroup.cpu.usage"})"#,
+        "--step",
+        "299s",
+    ];
+    let args = [&query[..], &time].concat();
+    let explain = dir.run(&[&args[..], &["--explain"]].concat(), 0);
+    assert_eq!(explain["cost"]["selected_series"], 512);
+    assert_eq!(explain["cost"]["bounds"]["samples"], 153_600);
+    let result = dir.run(&args, 0);
+    assert_eq!(result["coverage"], "complete");
+    assert_eq!(result["steps"][0]["rows"][0]["samples"][0]["value"], 512.);
+    let expr = r#"{__name__="cgroup.cpu.usage","service.name"="spool","host.id"="42"}"#;
+    let dotted = dir.run(
+        &[
+            "metrics",
+            "query",
+            "--expr",
+            expr,
+            "--to",
+            "2400000",
+            "--profile",
+            "performance",
+        ],
+        0,
+    );
+    let row = &dotted["steps"][0]["rows"][0];
+    assert_eq!(row["labels"]["host.id"], "42");
+    assert_eq!(row["samples"][0]["value"], 7.);
+}

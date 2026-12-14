@@ -2,12 +2,14 @@
 //! sequence intervals. An event-time exclusion never hides a duplicate.
 use super::{Bounds, Frame, Path, Record, block, invalid, io};
 use clio_compute::Pacer;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::{BTreeMap, BinaryHeap, HashSet};
 
 // Retain the earliest runs across all candidate frames. If they don't fit,
 // resume strictly after the last tuple in the next authenticated index pass.
 type Span = (u64, u64, usize);
 const MAX_SPANS: usize = 65536;
+// SHA-256 plus hash table control bytes, spare capacity and growth.
+const ID_BYTES: usize = 96;
 #[derive(Default)]
 struct Spans {
     after: Span,
@@ -72,6 +74,7 @@ pub(super) struct Plan {
     pub reads: Vec<Read>,
     pub duplicates: BTreeMap<u64, u64>,
     pub union: u128,
+    pub series: u64,
     pub workspace_bytes: u64,
 }
 impl Plan {
@@ -82,6 +85,7 @@ impl Plan {
         to: u64,
         pace: Option<&Pacer>,
         filter: Option<&super::selector::Filter>,
+        max_series: Option<u64>,
     ) -> Option<Self> {
         let mut held = frames.len() * (size_of::<Frame>() + size_of::<Read>());
         let limit = filter.map_or(usize::MAX, |h| h.memory);
@@ -90,6 +94,7 @@ impl Plan {
         }
         let mut reads = Vec::with_capacity(frames.len());
         let mut scratch = 0;
+        let mut identities = HashSet::new();
         let mut high = 0;
         let mut union = 0u128;
         let mut spans = Spans::default();
@@ -151,7 +156,22 @@ impl Plan {
                             filter.filter(|_| intersects),
                             visit,
                         ) {
-                            Ok(index) => {
+                            Ok(mut index) => {
+                                let mut exhausted = false;
+                                index.collect_series(from, to, |id| {
+                                    if max_series.is_none_or(|max| identities.len() as u64 > max) {
+                                        return false;
+                                    }
+                                    if identities.len() >= limit / ID_BYTES {
+                                        exhausted = true;
+                                        return false;
+                                    }
+                                    identities.insert(id);
+                                    true
+                                });
+                                if exhausted {
+                                    return None;
+                                }
                                 if pace.is_some_and(|p| !p.batch(index.index_bytes() as usize)) {
                                     return None;
                                 }
@@ -219,13 +239,19 @@ impl Plan {
                 break;
             }
         }
+        let mut series = identities.len() as u64;
         for (read, f) in reads.iter_mut().zip(frames) {
             if let Some(index) = &read.binary {
                 read.bounds = index.bounds(from, to, read.full);
             } else if f.format == 1
                 && (!f.block || read.full || (f.min_ns <= to && f.max_ns >= from))
             {
+                // Legacy frames have no authenticated series directory.
+                if f.min_ns <= to && f.max_ns >= from {
+                    series = series.saturating_add(f.count);
+                }
                 read.bounds = Bounds {
+                    series: f.count,
                     workspace_bytes: 0,
                     samples: f.count,
                     decoded_bytes: f.decoded as u64,
@@ -239,7 +265,8 @@ impl Plan {
             .fold(0u64, |n, (a, b)| n.saturating_add(b - a + 1));
         held += repeated.min(8192) as usize * 128;
         Some(Self {
-            workspace_bytes: (held + scratch) as u64,
+            series,
+            workspace_bytes: (held + scratch + identities.len() * ID_BYTES) as u64,
             reads,
             duplicates,
             union,

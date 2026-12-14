@@ -347,6 +347,7 @@ fn cost_dimensions_and_runtime_exhaustion() {
     };
     let bounds = Bounds {
         workspace_bytes: 0,
+        series: 3,
         samples: 10,
         decoded_bytes: 1024,
         frame_bytes: 128,
@@ -702,5 +703,51 @@ fn captured_pressure_and_gap_oracle_v1() {
             }
         );
         assert!((step.rows[0].samples[0].value - reference).abs() <= 1e-9 * reference);
+    }
+}
+
+#[test]
+fn quoted_otlp_names_lower_to_checked_matchers() {
+    let forms = [
+        r#"{__name__="http.server.duration","service.name"="spool","host.id"="42"}"#,
+        r#"{"http.server.duration","service.name"="spool","host.id"="42"}"#,
+    ];
+    let mut sample = point("http.server.duration", "a", 4, 1);
+    let s = Arc::make_mut(&mut sample.series);
+    s.labels.insert("service.name".into(), json!("spool"));
+    s.labels.insert("host.id".into(), json!("42"));
+    Arc::make_mut(&mut s.resource).insert("host.id".into(), json!("resource-host"));
+    let labels = clio_compute::metric::labels(s);
+    let projected =
+        compile(r#"{"http.server.duration","resource.host.id"="resource-host"}"#).unwrap();
+    assert!(projected.matches(0, &labels));
+    assert_eq!(
+        projected.equalities(),
+        vec![vec![("__name__", "http.server.duration")]]
+    );
+    for expr in forms {
+        let plan = compile(expr).unwrap().plan;
+        let checked = serde_json::from_value::<MetricPlanV1>(json!(plan))
+            .unwrap()
+            .check()
+            .unwrap();
+        assert!(checked.matches(0, &labels));
+        assert_eq!(
+            checked.equalities(),
+            vec![vec![
+                ("__name__", "http.server.duration"),
+                ("service.name", "spool"),
+                ("host.id", "42")
+            ]]
+        );
+    }
+    for expr in [
+        r#"{"a","b"}"#,
+        r#"x{"b"}"#,
+        r#"{""}"#,
+        r#"{"a..b"="v"}"#,
+        "http.server.duration",
+    ] {
+        assert!(compile(expr).is_err(), "{expr}");
     }
 }

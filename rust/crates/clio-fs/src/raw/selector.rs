@@ -11,6 +11,7 @@ pub(super) struct Filter<'a> {
     branches: Vec<Branch<'a>>,
     slug: Option<&'a str>,
     evidence: bool,
+    pub evidence_only: bool,
     pub memory: usize,
 }
 #[derive(Clone, Copy)]
@@ -41,6 +42,7 @@ impl<'a> Filter<'a> {
             branches,
             slug,
             evidence,
+            evidence_only: false,
             memory: 16 << 20,
         }
     }
@@ -60,6 +62,9 @@ impl<'a> Filter<'a> {
                 && (&*s.name == "up" || s.name.starts_with("scrape_"))
         {
             return Candidate::Keep;
+        }
+        if self.evidence_only {
+            return Candidate::Skip;
         }
         for (i, b) in self.branches.iter().enumerate() {
             let mut coerced = false;

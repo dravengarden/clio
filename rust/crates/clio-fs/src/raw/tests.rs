@@ -2235,3 +2235,58 @@ fn indexed_mixed_store_matches_scan_and_skips_payload_ranges() {
     assert_eq!(read().coverage, Coverage::Partial);
     block::COLLIDE.set(false);
 }
+
+#[test]
+fn distinct_series_limit_unions_overlapping_dictionaries() {
+    use clio_compute::{Limits as ComputeLimits, metric::MetricPlanV1};
+    let dir = Temp::new();
+    let mut writer = dir.writer();
+    let mut plan: MetricPlanV1 = serde_json::from_str(r#"{"version":1,"nodes":[{"op":"select","matchers":[{"key":"__name__","op":"=","value":"requests"}]}]}"#).unwrap();
+    plan.limits.max_selected_series = 50;
+    let checked = plan.check().unwrap();
+    let pace = Pacer::new(ComputeLimits::default().resolve().unwrap(), false);
+    let grid = Grid {
+        from_ms: 1,
+        to_ms: 1,
+        step_ms: 1,
+    };
+    for start in 0..=1 {
+        let rows = (start..start + 50)
+            .map(|i| {
+                let mut row = point(100 + start);
+                Arc::make_mut(&mut row.series)
+                    .labels
+                    .insert("host.id".into(), i.to_string().into());
+                row
+            })
+            .collect();
+        append(&mut writer, rows);
+        writer.compact(B).unwrap();
+        let result = metric_snapshot(&dir.0, &checked, grid, &pace, true);
+        if start == 0 {
+            assert_eq!(result.unwrap().1.unwrap().selected_series, 50);
+        } else {
+            let err = result.unwrap_err();
+            assert_eq!(err.code, "max_selected_series");
+            assert_eq!((err.estimate, err.limit), (Some(51), Some(50)));
+        }
+    }
+
+    // No scrape evidence is present. Gap inspection can authenticate the
+    // directories and run union without touching a single sample group.
+    block::READ_GROUPS.with_borrow_mut(Vec::clear);
+    let gaps = visit_diagnostic(&dir.0, &checked, grid, &pace, true, |_, _| unreachable!())
+        .unwrap()
+        .unwrap();
+    assert_eq!(gaps.coverage, Coverage::Complete);
+    assert!(block::READ_GROUPS.take().is_empty());
+    let mut plan = checked.plan;
+    plan.limits.max_selected_series = 51;
+    plan.limits.max_scanned_samples = 99;
+    assert_eq!(
+        metric_snapshot(&dir.0, &plan.check().unwrap(), grid, &pace, false)
+            .unwrap_err()
+            .code,
+        "max_scanned_samples"
+    );
+}

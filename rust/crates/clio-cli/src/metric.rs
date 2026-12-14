@@ -7,7 +7,7 @@ use clio_compute::{
 };
 use clio_core::{
     Coverage,
-    raw::{Kind, SampleValue as V, Temporality},
+    raw::{Kind, Sample, SampleValue as V, Temporality},
 };
 use clio_fs::raw::{ROOT, metric_snapshot};
 use serde_json::{Value, json};
@@ -50,11 +50,12 @@ pub struct Common {
     #[arg(long)]
     pub(crate) json: bool,
 }
+const ALL_METRICS: &str = r#"{__name__=~".+"}"#;
 #[derive(Args)]
 pub struct Inspect {
     #[command(flatten)]
     common: Common,
-    #[arg(long, alias = "name", default_value = "{__name__=~\".+\"}")]
+    #[arg(long, alias = "name", default_value = ALL_METRICS)]
     selector: String,
     #[arg(long, default_value_t = 100)]
     limit: usize,
@@ -210,6 +211,35 @@ fn run(
     diag: Option<(&Action, usize)>,
 ) -> ! {
     let pace = common.offline.pacer();
+    if let Some((action, limit)) = diag {
+        let evidence_only = matches!(action, Action::Gaps(x) | Action::Targets(x)
+            if x.selector == ALL_METRICS);
+        let mut summary = Summary::default();
+        if let Some(view) = clio_fs::raw::visit_diagnostic(
+            &common.dir,
+            c,
+            grid,
+            &pace,
+            evidence_only,
+            |sample, available| summary.push(sample, c, grid, available),
+        )
+        .unwrap_or_else(|e| fail(e))
+            && view.coverage != Coverage::Unavailable
+        {
+            let mut data = view.evidence();
+            data.targets = summary.evidence.targets;
+            data.finish_ticks();
+            inspect(
+                action,
+                limit,
+                &data,
+                &pace,
+                grid,
+                summary.stats,
+                &target_ids(summary.last.keys()),
+            )
+        }
+    }
     let constant = !c.plan.nodes.iter().any(|n| n.op == "select");
     let mut data = Dataset::default();
     if constant {
@@ -258,7 +288,27 @@ fn run(
         if let Some((action, limit)) = diag {
             let rows = rows.filter(|s| s.event_ns >= grid.from_ms * 1_000_000);
             data.catalog(c, rows, &pace).unwrap_or_else(|e| fail(e));
-            inspect(action, limit, &data, &pace, grid)
+            let mut stats = Metrics::new();
+            for (labels, points) in &data.series {
+                for (i, point) in points.iter().enumerate() {
+                    observe(
+                        &mut stats,
+                        labels,
+                        point,
+                        i.checked_sub(1).map(|j| &points[j]),
+                        grid,
+                    );
+                }
+            }
+            inspect(
+                action,
+                limit,
+                &data,
+                &pace,
+                grid,
+                stats,
+                &target_ids(data.series.keys()),
+            )
         }
         data.load(c, rows, &pace).unwrap_or_else(|e| fail(e));
     }
@@ -281,7 +331,7 @@ struct Stats {
     stale: usize,
     samples: usize,
     resets: usize,
-    intervals: Vec<u64>,
+    intervals: BTreeMap<u64, usize>,
     last: u64,
     layouts: BTreeSet<String>,
 }
@@ -300,18 +350,160 @@ fn reset(a: &V, b: &V) -> bool {
         _ => false,
     }
 }
+type Metrics = BTreeMap<(String, String, String), Stats>;
+
+fn target_ids<'a>(keys: impl Iterator<Item = &'a metric::LabelSet>) -> BTreeSet<String> {
+    keys.filter_map(|l| l.get("target_id"))
+        .map(|id| metric::opaque(id))
+        .collect()
+}
+
+#[derive(Default)]
+struct Summary {
+    last: BTreeMap<metric::LabelSet, Sample>,
+    evidence: Dataset,
+    regex_work: u64,
+    buckets: u64,
+    stats: Metrics,
+    bytes: usize,
+}
+impl Summary {
+    fn push(&mut self, s: Sample, c: &Checked, grid: Grid, available: usize) -> bool {
+        let labels = metric::labels(&s.series);
+        if self.evidence.observe_tick(&s, &labels) {
+            self.bytes = self.bytes.saturating_add(512);
+        }
+        let buckets = match &s.value {
+            V::Explicit(h) => h.bucket_counts.len(),
+            V::Exponential(h) => {
+                1 + h.positive.bucket_counts.len() + h.negative.bucket_counts.len()
+            }
+            _ => 0,
+        };
+        self.buckets = self.buckets.saturating_add(buckets as u64);
+        if self.buckets > c.plan.limits.max_histogram_buckets {
+            return false;
+        }
+        self.bytes = self.bytes.saturating_add(buckets * 48);
+        let previous = self.last.get(&labels);
+        if previous.is_none() {
+            for m in c.plan.nodes[0]
+                .matchers
+                .iter()
+                .filter(|m| m.op.ends_with('~'))
+            {
+                self.regex_work = self.regex_work.saturating_add(
+                    (labels.get(&m.key).map_or(0, String::len) + 1) as u64
+                        * (m.value.len() + 1) as u64,
+                );
+            }
+            if self.regex_work > c.plan.limits.max_regex_work {
+                return false;
+            }
+        }
+        if previous.is_some() || c.matches(0, &labels) {
+            if let Some(old) = previous {
+                // A sorted snapshot resolves late arrivals and last-sequence ties.
+                if old.event_ns >= s.event_ns || old.series != s.series {
+                    return false;
+                }
+            } else {
+                self.bytes = self.bytes.saturating_add(
+                    768 + labels
+                        .iter()
+                        .map(|(k, v)| 128 + k.len() + v.len())
+                        .sum::<usize>(),
+                );
+            }
+            self.bytes =
+                self.bytes
+                    .saturating_add(observe(&mut self.stats, &labels, &s, previous, grid));
+            self.last.insert(labels, s);
+        }
+        self.bytes <= available
+    }
+}
+
+fn active(s: &Sample, grid: Grid) -> usize {
+    usize::from(
+        !matches!(s.value, V::Stale) && grid.to_ms * 1_000_000 - s.event_ns <= 300_000_000_000,
+    )
+}
+
+// Keep one predecessor per identity and an exact frequency table for cadence.
+fn observe(
+    stats: &mut Metrics,
+    labels: &metric::LabelSet,
+    row: &Sample,
+    previous: Option<&Sample>,
+    grid: Grid,
+) -> usize {
+    let s = &row.series;
+    let x = stats
+        .entry((
+            s.name.to_string(),
+            s.unit.to_string(),
+            format!("{:?}", s.kind),
+        ))
+        .or_default();
+    let mut bytes = 0;
+    x.kind = Some(s.kind);
+    x.samples += 1;
+    x.last = x.last.max(row.event_ns);
+    x.active += active(row, grid);
+    if let Some(a) = previous {
+        x.active -= active(a, grid);
+        let count = x.intervals.entry(row.event_ns - a.event_ns).or_default();
+        if *count == 0 {
+            bytes += 64;
+        }
+        *count += 1;
+        if matches!(
+            s.kind,
+            Kind::Sum {
+                temporality: Temporality::Cumulative,
+                monotonic: true
+            } | Kind::Explicit(Temporality::Cumulative)
+                | Kind::Exponential(Temporality::Cumulative)
+        ) && (reset(&a.value, &row.value)
+            || row.start_ns != a.start_ns && row.start_ns >= a.event_ns)
+        {
+            x.resets += 1;
+        }
+    } else {
+        x.series += 1;
+        x.keys
+            .extend(labels.keys().filter(|k| !k.starts_with("__")).cloned());
+        x.started += usize::from(row.event_ns > grid.from_ms * 1_000_000);
+    }
+    match &row.value {
+        V::Stale => x.stale += 1,
+        V::Explicit(h) => {
+            x.layouts.insert(format!("{:?}", h.bounds));
+        }
+        V::Exponential(h) => {
+            x.layouts
+                .insert(format!("{}/{}", h.scale, h.zero_threshold));
+        }
+        _ => {}
+    }
+    bytes
+}
+
 #[allow(clippy::many_single_char_names)]
-fn inspect(action: &Action, limit: usize, d: &Dataset, pace: &Pacer, g: Grid) -> ! {
+fn inspect(
+    action: &Action,
+    limit: usize,
+    d: &Dataset,
+    pace: &Pacer,
+    g: Grid,
+    stats: Metrics,
+    targets: &BTreeSet<String>,
+) -> ! {
     let mut results = vec![];
     let mut reasons = BTreeSet::new();
     let from = g.from_ms * 1_000_000;
     let to = g.to_ms * 1_000_000;
-    let targets: BTreeSet<_> = d
-        .series
-        .keys()
-        .filter_map(|l| l.get("target_id"))
-        .map(|id| metric::opaque(id))
-        .collect();
     let mut gaps: Vec<_> = d
         .gaps
         .iter()
@@ -354,55 +546,16 @@ fn inspect(action: &Action, limit: usize, d: &Dataset, pace: &Pacer, g: Grid) ->
         }
     }
     if matches!(action, Action::Schema(_) | Action::Cardinality(_)) {
-        let mut stats = BTreeMap::new();
-        for (labels, rows) in &d.series {
-            let s = &rows[0].series;
-            let x: &mut Stats = stats
-                .entry((s.name.clone(), s.unit.clone(), format!("{:?}", s.kind)))
-                .or_default();
-            x.kind = Some(s.kind);
-            x.series += 1;
-            x.samples += rows.len();
-            x.keys
-                .extend(labels.keys().filter(|k| !k.starts_with("__")).cloned());
-            let last = rows.last().unwrap();
-            x.last = x.last.max(last.event_ns);
-            x.active += usize::from(
-                !matches!(last.value, V::Stale) && to - last.event_ns <= 300_000_000_000,
-            );
-            x.started += usize::from(rows[0].event_ns > from);
-            for r in rows {
-                match &r.value {
-                    V::Stale => x.stale += 1,
-                    V::Explicit(h) => {
-                        x.layouts.insert(format!("{:?}", h.bounds));
-                    }
-                    V::Exponential(h) => {
-                        x.layouts
-                            .insert(format!("{}/{}", h.scale, h.zero_threshold));
-                    }
-                    _ => {}
+        for ((name, unit, _), x) in stats {
+            let intervals = x.samples - x.series;
+            let mut n = intervals / 2;
+            let median = x.intervals.iter().find_map(|(delta, count)| {
+                if n < *count {
+                    return Some(*delta);
                 }
-            }
-            for pair in rows.windows(2) {
-                let (a, b) = (&pair[0], &pair[1]);
-                x.intervals.push(b.event_ns - a.event_ns);
-                if matches!(
-                    s.kind,
-                    Kind::Sum {
-                        temporality: Temporality::Cumulative,
-                        monotonic: true
-                    } | Kind::Explicit(Temporality::Cumulative)
-                        | Kind::Exponential(Temporality::Cumulative)
-                ) && (reset(&a.value, &b.value)
-                    || b.start_ns != a.start_ns && b.start_ns >= a.event_ns)
-                {
-                    x.resets += 1;
-                }
-            }
-        }
-        for ((name, unit, _), mut x) in stats {
-            x.intervals.sort_unstable();
+                n -= count;
+                None
+            });
             let temporality = match x.kind.unwrap() {
                 Kind::Gauge => None,
                 Kind::Sum { temporality, .. }
@@ -412,8 +565,8 @@ fn inspect(action: &Action, limit: usize, d: &Dataset, pace: &Pacer, g: Grid) ->
             results.push(json!({
                 "name":name,"unit":unit,"kind":x.kind,"temporality":temporality,"series":x.series,"active":x.active,"samples":x.samples,
                 "churn":{"first_seen_after_start":x.started,"stale_markers":x.stale},"estimate_error":0,"label_keys":x.keys,
-                "median_interval_ns":x.intervals.get(x.intervals.len()/2),"freshness_ns":to-x.last,"resets":x.resets,
-                "reset_frequency":x.resets as f64/x.intervals.len().max(1) as f64,
+                "median_interval_ns":median,"freshness_ns":to-x.last,"resets":x.resets,
+                "reset_frequency":x.resets as f64/intervals.max(1) as f64,
                 "histogram_compatible":(!x.layouts.is_empty()).then_some(x.layouts.len()==1)}));
         }
         if matches!(action, Action::Cardinality(_)) {

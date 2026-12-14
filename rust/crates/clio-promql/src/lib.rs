@@ -324,7 +324,24 @@ impl Parser<'_> {
                 direct = true;
                 if self.take("{") {
                     while !self.take("}") {
-                        let key = self.word();
+                        let quoted = self.rest().starts_with('"');
+                        let key = if quoted { self.string()? } else { self.word() };
+                        if quoted
+                            && n.matchers.is_empty()
+                            && !key.is_empty()
+                            && self.rest().starts_with([',', '}'])
+                        {
+                            n.matchers.push(Matcher {
+                                key: "__name__".into(),
+                                op: "=".into(),
+                                value: key,
+                            });
+                            if self.take(",") {
+                                continue;
+                            }
+                            self.need("}")?;
+                            break;
+                        }
                         let op = ["=~", "!~", "!=", "="]
                             .into_iter()
                             .find(|s| self.take(s))

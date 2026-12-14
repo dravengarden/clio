@@ -428,7 +428,7 @@ pub(crate) fn scoped(
             false,
         )
     });
-    scan(data_dir, from_ns, through_ns, None, filter.as_ref())
+    scan(data_dir, from_ns, through_ns, None, filter.as_ref(), None)
         .expect("no admission without plan")
         .0
 }
@@ -454,12 +454,45 @@ pub fn metric_snapshot(
         grid.to_ms * 1_000_000,
         Some((plan, grid, pace, explain)),
         Some(&filter),
+        None,
     )?;
     if let Some(c) = &mut cost {
         c.bytes_read = IO_BYTES.get() - before;
     }
     Ok((snapshot, cost))
 }
+/// Fold a diagnostic window without materializing its observations. The
+/// callback's state is provisional until the entire scan succeeds. Discard
+/// it on None and use the sorted snapshot path for late or overlapping rows.
+pub fn visit_diagnostic(
+    data_dir: &Path,
+    plan: &Checked,
+    grid: Grid,
+    pace: &Pacer,
+    evidence_only: bool,
+    mut visit: impl FnMut(Sample, usize) -> bool,
+) -> Result<Option<Snapshot>, Error> {
+    let mut filter = Filter::new(plan.equalities(), None, true);
+    filter.memory = pace
+        .limits
+        .max_memory_bytes
+        .min(plan.plan.limits.max_intermediate_bytes as usize);
+    filter.evidence_only = evidence_only;
+    plan.admit(grid, Bounds::default(), filter.memory)?;
+    match scan(
+        data_dir,
+        grid.from_ms * 1_000_000,
+        grid.to_ms * 1_000_000,
+        Some((plan, grid, pace, false)),
+        Some(&filter),
+        Some(&mut visit),
+    ) {
+        Ok((view, _)) => Ok(Some(view)),
+        Err(e) if e.code == "METRIC_REORDER" => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 // CLB2 streams excluded rows without retaining them. The initial
 // whole-frame admission checks scan, byte and execution limits. If only
 // intermediate memory fails, find the maximum materialized row count
@@ -511,6 +544,7 @@ fn scan(
     through_ns: u64,
     query: Option<(&Checked, Grid, &Pacer, bool)>,
     filter: Option<&Filter>,
+    mut visit: Option<&mut dyn FnMut(Sample, usize) -> bool>,
 ) -> Result<(Snapshot, Option<Cost>), Error> {
     let mut cost = None;
     let root = data_dir.join(ROOT);
@@ -541,6 +575,7 @@ fn scan(
             mut reads,
             duplicates,
             union,
+            series,
             workspace_bytes,
         }) = read_plan::Plan::prepare(
             &root,
@@ -549,6 +584,7 @@ fn scan(
             through_ns,
             query.map(|(_, _, p, _)| p),
             filter,
+            query.map(|(c, ..)| c.plan.limits.max_selected_series),
         )
         else {
             view.gap(EXHAUSTED);
@@ -560,41 +596,75 @@ fn scan(
             view.gap("missing raw sequences");
             damaged = true;
         }
+        let reorder =
+            || clio_compute::metric::error("METRIC_REORDER", [0, 0], "use sorted snapshot");
+        if visit.is_some() && (overlap || damaged) {
+            return Err(reorder());
+        }
+        let mut available = 0;
         let mut window = None;
         let partial = |f: &Frame| f.format == 2;
         if let Some((plan, grid, pace, _)) = query {
             let mut b = Bounds {
+                series,
                 workspace_bytes,
                 ..Bounds::default()
             };
-            let mut live = 0u64;
-            let memory = pace.limits.max_memory_bytes;
-            for (lo, hi) in read_plan::batches(&duplicates) {
-                for (f, read) in m.frames.iter().zip(&reads) {
-                    if !read.in_batch(f, lo, hi) {
-                        continue;
-                    }
-                    b.samples = b.samples.saturating_add(read.bounds.samples);
-                    b.decoded_bytes = b.decoded_bytes.saturating_add(read.bounds.decoded_bytes);
-                    b.frame_bytes = b.frame_bytes.max(read.bounds.frame_bytes);
-                    if !partial(f) {
-                        live = live.saturating_add(read.bounds.samples);
+            let memory = pace
+                .limits
+                .max_memory_bytes
+                .min(plan.plan.limits.max_intermediate_bytes as usize);
+            if visit.is_some() {
+                // A diagnostic scan admits one frame at a time. Keep the
+                // shared directory and series budget across the entire fold.
+                let mut decoder = 0;
+                for (read, f) in reads.iter().zip(&m.frames) {
+                    let r = read.bounds;
+                    plan.check_scan(r)?;
+                    if f.format == 2 {
+                        decoder = decoder.max(r.workspace_bytes);
+                    } else {
+                        b.samples = b.samples.max(r.samples);
+                        b.decoded_bytes = b.decoded_bytes.max(r.decoded_bytes);
+                        b.frame_bytes = b.frame_bytes.max(r.frame_bytes);
                     }
                 }
-                // Reject a large repeated range as soon as a pass exceeds the limits.
-                if hi != u64::MAX {
-                    plan.admit(grid, b, memory)?;
+                b.workspace_bytes = b.workspace_bytes.saturating_add(decoder);
+                let charge = plan.admit(grid, b, memory)?;
+                // The fold stores summaries in place of evaluation/output vectors.
+                available = memory.saturating_sub(b.input_bytes() as usize);
+                cost = Some(charge);
+            } else {
+                let mut live = 0u64;
+                for (lo, hi) in read_plan::batches(&duplicates) {
+                    for (f, read) in m.frames.iter().zip(&reads) {
+                        if !read.in_batch(f, lo, hi) {
+                            continue;
+                        }
+                        b.samples = b.samples.saturating_add(read.bounds.samples);
+                        b.decoded_bytes = b.decoded_bytes.saturating_add(read.bounds.decoded_bytes);
+                        b.frame_bytes = b.frame_bytes.max(read.bounds.frame_bytes);
+                        if !partial(f) {
+                            live = live.saturating_add(read.bounds.samples);
+                        }
+                    }
+                    // Reject a large repeated range as soon as a pass exceeds the limits.
+                    if hi != u64::MAX {
+                        plan.admit(grid, b, memory)?;
+                    }
                 }
+                cost = Some(match plan.admit(grid, b, memory) {
+                    Ok(cost) => cost,
+                    Err(e)
+                        if e.code == "max_intermediate_bytes" && !overlap && live < b.samples =>
+                    {
+                        let (budget, cost) = WindowBudget::reserve(plan, grid, b, live, memory, e)?;
+                        window = Some(budget);
+                        cost
+                    }
+                    Err(e) => return Err(e),
+                });
             }
-            cost = Some(match plan.admit(grid, b, memory) {
-                Ok(cost) => cost,
-                Err(e) if e.code == "max_intermediate_bytes" && !overlap && live < b.samples => {
-                    let (budget, cost) = WindowBudget::reserve(plan, grid, b, live, memory, e)?;
-                    window = Some(budget);
-                    cost
-                }
-                Err(e) => return Err(e),
-            });
         }
         if from_ns < m.cutover_ns {
             view.gap("raw history before cutover unavailable");
@@ -644,6 +714,7 @@ fn scan(
                 let start = view.records.len();
                 let before = retained;
                 retained += u128::from(f.count - read.bounds.samples);
+                let mut ordered = true;
                 let result = (|| -> io::Result<()> {
                     for row in read.rows(f, from_ns, through_ns)? {
                         let row = row?;
@@ -679,13 +750,21 @@ fn scan(
                                     return Ok(());
                                 }
                             }
-                            if !explain {
+                            if let Some(fold) = &mut visit {
+                                if !fold(row.sample, available) {
+                                    ordered = false;
+                                    return Ok(());
+                                }
+                            } else if !explain {
                                 view.records.push(row);
                             }
                         }
                     }
                     Ok(())
                 })();
+                if !ordered || (result.is_err() && visit.is_some()) {
+                    return Err(reorder());
+                }
                 let extra = (IO_BYTES.get() - read_start).saturating_sub(read.bounds.frame_bytes);
                 if query.is_some_and(|(_, _, p, _)| !p.batch(extra as usize)) {
                     view.records.truncate(start);

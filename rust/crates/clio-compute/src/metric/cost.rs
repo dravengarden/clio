@@ -40,9 +40,22 @@ pub struct Grid {
 #[derive(Default, Debug, Clone, Copy, Serialize)]
 pub struct Bounds {
     pub workspace_bytes: u64,
+    /// Distinct candidate identities across all selected frames.
+    pub series: u64,
     pub samples: u64,
     pub decoded_bytes: u64,
     pub frame_bytes: u64,
+}
+impl Bounds {
+    /// Resident input charge before allocating evaluation and output vectors.
+    #[must_use]
+    pub fn input_bytes(self) -> u64 {
+        self.decoded_bytes
+            .saturating_mul(5)
+            .saturating_add(self.frame_bytes)
+            .saturating_add(self.workspace_bytes)
+            .saturating_add(self.samples.saturating_mul(1024))
+    }
 }
 #[derive(Debug, Serialize)]
 pub struct Cost {
@@ -88,6 +101,24 @@ impl Checked {
         }
         *spans.last().unwrap()
     }
+    /// Validate work independently of the number of rows kept in memory.
+    pub fn check_scan(&self, b: Bounds) -> Result<()> {
+        let l = &self.plan.limits;
+        for (code, count, limit) in [
+            ("max_scanned_samples", b.samples, l.max_scanned_samples),
+            ("max_decoded_bytes", b.decoded_bytes, l.max_decoded_bytes),
+        ] {
+            if count > limit || count == u64::MAX {
+                return Err(exceeded(
+                    code,
+                    self.plan.nodes.last().unwrap().span,
+                    count,
+                    limit,
+                ));
+            }
+        }
+        Ok(())
+    }
     pub fn admit(&self, g: Grid, b: Bounds, memory: usize) -> Result<Cost> {
         if g.step_ms == 0 || g.from_ms > g.to_ms || g.to_ms > MAX_MS {
             return Err(error(
@@ -100,8 +131,6 @@ impl Checked {
         let mut l = self.plan.limits.clone();
         l.max_intermediate_bytes = l.max_intermediate_bytes.min(memory as u64);
         let last = self.plan.nodes.len() - 1;
-        // W1 stores counts per frame, not distinct cardinalities. One identity
-        // per observation is the conservative bound before opening a block.
         let mut predecessor = vec![false; last + 1];
         for n in &self.plan.nodes {
             if COUNTER.contains(&n.op.as_str()) {
@@ -116,12 +145,7 @@ impl Checked {
         let mut regex = 0u64;
         let mut widths: Vec<u64> = vec![];
         let mut nodes = vec![0; last + 1];
-        let mut bytes = b
-            .decoded_bytes
-            .saturating_mul(5)
-            .saturating_add(b.frame_bytes)
-            .saturating_add(b.workspace_bytes)
-            .saturating_add(b.samples.saturating_mul(1024));
+        let mut bytes = b.input_bytes();
         let check = |i: usize, code, x: u64, max: u64| {
             if x > max || x == u64::MAX {
                 Err(exceeded(code, self.plan.nodes[i].span, x, max))
@@ -129,24 +153,8 @@ impl Checked {
                 Ok(())
             }
         };
-        check(
-            last,
-            "max_scanned_samples",
-            b.samples,
-            l.max_scanned_samples,
-        )?;
-        check(
-            last,
-            "max_decoded_bytes",
-            b.decoded_bytes,
-            l.max_decoded_bytes,
-        )?;
-        check(
-            last,
-            "max_selected_series",
-            b.samples,
-            l.max_selected_series,
-        )?;
+        self.check_scan(b)?;
+        check(last, "max_selected_series", b.series, l.max_selected_series)?;
         for (i, n) in self.plan.nodes.iter().enumerate() {
             let op = n.op.as_str();
             let width = if self.types[i].shape == Shape::Scalar
@@ -154,7 +162,7 @@ impl Checked {
             {
                 1
             } else if op == "select" {
-                b.samples.max(1)
+                b.series.max(1)
             } else if op == "or" {
                 widths[n.args[0]].saturating_add(widths[n.args[1]])
             } else {
@@ -177,7 +185,13 @@ impl Checked {
             work = work.saturating_add(nodes[i]);
             check(i, "max_evaluation_steps", work, l.max_evaluation_steps)?;
             if self.types[i].shape == Shape::RangeVector {
-                window = window.max(width.saturating_mul(mult));
+                // A raw range can contain many observations per series.
+                let points = if n.op == "select" {
+                    b.samples
+                } else {
+                    width.saturating_mul(mult)
+                };
+                window = window.max(points);
                 check(i, "max_window_samples", window, l.max_window_samples)?;
             }
             if BINARY.contains(&n.op.as_str())
@@ -235,7 +249,7 @@ impl Checked {
             steps,
             lookbehind_ms: self.lookbehind(),
             bounds: b,
-            selected_series: b.samples,
+            selected_series: b.series,
             evaluation_steps: work,
             window_samples: window,
             join_entries: joins,

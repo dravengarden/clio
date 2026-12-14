@@ -180,24 +180,7 @@ impl Dataset {
                 self.exhausted = true;
                 break;
             }
-            if s.series.scope == "clio.pull"
-                && s.series.service.as_ref() == "prometheus"
-                && let Some(id) = l.get("target_id")
-            {
-                let ticks = self.targets.entry(id.clone()).or_default();
-                if s.series.name.as_ref() == "up" || s.series.name.starts_with("scrape_") {
-                    let tick = ticks.entry(s.event_ns).or_default();
-                    tick.at_ns = s.event_ns;
-                    tick.field(
-                        &s.series.name,
-                        match s.value {
-                            V::Int(x) => x as f64,
-                            V::Double(x) => f64::from_bits(x),
-                            _ => 0.,
-                        },
-                    );
-                }
-            }
+            self.observe_tick(&s, &l);
             if !self.series.contains_key(&l) {
                 let mut keep = false;
                 for (i, n) in c
@@ -263,6 +246,37 @@ impl Dataset {
             points.push(s);
         }
         self.retained_bytes = bytes as u64;
+        self.finish_ticks();
+        c.infer(&catalog)
+    }
+    /// Returns true when a new scheduled tick was allocated.
+    pub fn observe_tick(&mut self, s: &Sample, l: &LabelSet) -> bool {
+        let mut added = false;
+        if s.series.scope == "clio.pull"
+            && s.series.service.as_ref() == "prometheus"
+            && let Some(id) = l.get("target_id")
+        {
+            let ticks = self.targets.entry(id.clone()).or_default();
+            if s.series.name.as_ref() == "up" || s.series.name.starts_with("scrape_") {
+                let tick = ticks.entry(s.event_ns).or_insert_with(|| {
+                    added = true;
+                    Tick::default()
+                });
+                tick.at_ns = s.event_ns;
+                tick.field(
+                    &s.series.name,
+                    match s.value {
+                        V::Int(x) => x as f64,
+                        V::Double(x) => f64::from_bits(x),
+                        _ => 0.,
+                    },
+                );
+            }
+        }
+        added
+    }
+    /// Derive gaps once all fields of each scrape have arrived.
+    pub fn finish_ticks(&mut self) {
         for (id, ticks) in &self.targets {
             let mut next = None;
             for t in ticks.values() {
@@ -297,7 +311,6 @@ impl Dataset {
                 next = Some(expected.saturating_add(t.interval_ms));
             }
         }
-        c.infer(&catalog)
     }
     #[allow(clippy::too_many_arguments)]
     pub(super) fn evidence(
@@ -440,6 +453,8 @@ impl Checked {
                     .filter(|m| {
                         m.op == "="
                             && !m.value.is_empty()
+                            // These namespaces are projected by labels(), not raw point postings.
+                            && !["resource.", "scope.", "point."].iter().any(|p| m.key.starts_with(p))
                             && (!m.key.starts_with("__")
                                 || matches!(m.key.as_str(), "__name__" | "__service__"))
                     })

@@ -288,18 +288,22 @@ fn index(
     size: u64,
     filter: Option<&Filter>,
     mut span: impl FnMut(u64, u64) -> io::Result<()>,
-) -> io::Result<(Vec<Group>, Hash, usize)> {
+) -> io::Result<(Vec<Group>, Hash, Vec<Option<Hash>>)> {
     for x in bounds(f) {
         check(number(r)? == x)?;
     }
     let n = number(r)?;
     check(n > 0 && n <= f.count && n <= 1 << 32)?;
     let mut candidates = vec![];
+    let mut identities = vec![];
     if let Some(hints) = filter {
         let count = usize_of(n)?;
-        if count > hints.memory / size_of::<Candidate>() {
+        if count > hints.memory / (size_of::<Candidate>() + size_of::<Option<Hash>>()) {
             return Err(io::ErrorKind::OutOfMemory.into());
         }
+        identities
+            .try_reserve_exact(count)
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
         candidates
             .try_reserve_exact(count)
             .map_err(|_| io::ErrorKind::OutOfMemory)?;
@@ -309,7 +313,9 @@ fn index(
     for id in 0..n {
         let (s, bytes) = identity(r)?;
         if let Some(hints) = filter {
-            candidates.push(hints.candidate(&s));
+            let candidate = hints.candidate(&s);
+            identities.push((!matches!(candidate, Candidate::Skip)).then(|| hash(&bytes)));
+            candidates.push(candidate);
         }
         let key = (s.name.clone(), s.service.clone(), bytes);
         check(prev.as_ref().is_none_or(|p| p < &key))?;
@@ -408,11 +414,7 @@ fn index(
     check(end == f.last && total == f.count && r.read(&mut [0])? == 0 && r.get_ref().limit() == 1)?;
     let src = r.get_ref().get_ref().get_ref();
     check(src.buffer().is_empty() && src.get_ref().limit() == 0)?;
-    Ok((
-        groups,
-        digest.finalize().into(),
-        candidates.capacity() * size_of::<Candidate>(),
-    ))
+    Ok((groups, digest.finalize().into(), identities))
 }
 type Selection = (Vec<Group>, Vec<(u64, u64)>);
 pub(super) struct Cursor {
@@ -444,6 +446,7 @@ struct Index {
     size: u64,
     groups: Vec<Group>,
     scratch: usize,
+    identities: Vec<Option<Hash>>,
     runs: Hash,
 }
 impl Index {
@@ -472,7 +475,7 @@ impl Index {
         }
         h.update(trailer);
         check(Hash::from(h.finalize()) == f.digest)?;
-        let (groups, runs, scratch) = index(
+        let (groups, runs, identities) = index(
             &mut footer(file, offset, len, size)?,
             f,
             offset,
@@ -485,7 +488,8 @@ impl Index {
             len,
             size,
             groups,
-            scratch,
+            scratch: identities.capacity() * (size_of::<Candidate>() + size_of::<Option<Hash>>()),
+            identities,
             runs,
         })
     }
@@ -525,6 +529,23 @@ impl View {
         }
         Ok(Self { file, index, spans })
     }
+    // Only contribute authenticated candidates from time-intersecting groups.
+    // Drop block-local IDs immediately, even when overlap checks pin this view.
+    pub fn collect_series(&mut self, from: u64, to: u64, mut add: impl FnMut(Hash) -> bool) {
+        let ids = std::mem::take(&mut self.index.identities);
+        if ids.is_empty() {
+            return;
+        }
+        for g in &self.index.groups {
+            if !g.excluded && g.min <= to && g.max >= from {
+                for id in ids[g.lo as usize..=g.hi as usize].iter().flatten() {
+                    if !add(*id) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
     pub fn revisit(&self, f: &Frame, mut visit: impl FnMut(u64, u64)) -> io::Result<()> {
         Index::read(&self.file, f, None, |start, end| {
             visit(start, end);
@@ -549,6 +570,8 @@ impl View {
         let mut bounds = super::Bounds::default();
         for g in &self.index.groups {
             if full || !g.excluded && g.min <= to && g.max >= from {
+                // Streaming diagnostics retain at most one decoded group.
+                bounds.workspace_bytes = bounds.workspace_bytes.max(g.decoded * 5 + g.len);
                 bounds.samples += g.count;
                 bounds.decoded_bytes += g.decoded;
                 bounds.frame_bytes += g.len;

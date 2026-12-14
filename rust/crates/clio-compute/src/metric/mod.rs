@@ -305,7 +305,7 @@ impl MetricPlanV1 {
             if selector {
                 let mut bounded = false;
                 for (j, m) in n.matchers.iter().enumerate() {
-                    if !label(&m.key) || m.value.len() > 1024 {
+                    if m.key.len() > 255 || !m.key.split('.').all(label) || m.value.len() > 1024 {
                         return Err(bad());
                     }
                     bounded |= match m.op.as_str() {
