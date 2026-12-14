@@ -19,22 +19,31 @@ invalid items while preserving valid siblings.
 
 ### req-k9v2m6: Signals
 
-Decode logs into records with resource/scope definitions. Metrics decode
-gauges and delta or cumulative sums, explicit and exponential histograms
-to raw samples in both encodings. Preserve integer precision and
-`NO_RECORDED_VALUE` as a stale marker. Reject missing or invalid required
-temporality per point and identify supported kinds in diagnostics.
-Unsupported summaries are rejected. Trace spans preserve
-correlation IDs, with retention controlled by trace mode: off, errors_slow,
-summary or full. Off (default) discards by policy; errors_slow keeps
-error/slow spans and roots of qualifying traces within the request.
-Summary storage omits full span detail and full mode retains events and links.
+Decode logs into records with resource/scope definitions, normalizing OTLP
+`exception.*` log attributes into Clio's unified error diagnostic fields under
+the same subordinate size caps and pre-persistence scrubbing rules as span
+diagnostics. Metrics decode gauges and delta or cumulative sums, explicit and
+exponential histograms to raw samples in both encodings. Preserve integer
+precision and `NO_RECORDED_VALUE` as a stale marker. Reject missing or invalid
+required temporality per point and identify supported kinds in diagnostics.
+Unsupported summaries are rejected. Trace spans preserve correlation IDs and
+`Span.flags` provenance, with retention controlled by trace mode: `off`,
+`errors_slow`, `summary`, or `full`. `off` (default) discards by policy;
+`errors_slow` retains qualifying spans and linked same-batch or pending-ancestor
+LRU ancestors using `Diagnostic` projection for failing/exception spans and
+`Summary` projection for non-failing context spans. When opt-in `red_metrics`
+is enabled (requiring `signals.metrics.enabled = true` and
+`signals.traces.mode != "off"`), aggregate valid spans into bounded
+low-cardinality RED raw metrics asynchronously before policy drop without
+altering `/v1/traces` HTTP acknowledgment semantics. `summary` retains all
+spans in semantic-priority summary form and `full` retains events and links.
 
 - Verified-by: `test:rust/crates/clio-otlp/src/tests.rs::round_trips_logs_and_metrics_protobuf_preserving_types`
 - Verified-by: `test:rust/crates/clio-otlp/src/tests.rs::json_summary_rejected_and_malformed_datapoints_fail`
 - Verified-by: `test:rust/crates/clio-otlp/src/tests.rs::decodes_traces_json_preserving_events_links_in_full_mode`
 - Verified-by: `test:rust/crates/clio-otlp/src/tests.rs::native_metric_vector_json_protobuf_and_invalid_temporality`
 - Verified-by: `test:rust/crates/clio-server/src/store_manager.rs::unsupported_metric_diagnostic_lists_supported_histograms`
+- Verified-by: manual:Add JSON/Protobuf parity tests for unified OTLP exception log and span-event decoding, `Span.flags` decoding, and decoupled asynchronous RED metric flushing.
 
 ### req-2f8h5s: Bounded ingestion
 
