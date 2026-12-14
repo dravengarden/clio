@@ -43,7 +43,8 @@ spans in semantic-priority summary form and `full` retains events and links.
 - Verified-by: `test:rust/crates/clio-otlp/src/tests.rs::decodes_traces_json_preserving_events_links_in_full_mode`
 - Verified-by: `test:rust/crates/clio-otlp/src/tests.rs::native_metric_vector_json_protobuf_and_invalid_temporality`
 - Verified-by: `test:rust/crates/clio-server/src/store_manager.rs::unsupported_metric_diagnostic_lists_supported_histograms`
-- Verified-by: manual:Add JSON/Protobuf parity tests for unified OTLP exception log and span-event decoding, `Span.flags` decoding, and decoupled asynchronous RED metric flushing.
+- Verified-by: `test:rust/crates/clio-otlp/src/tests.rs::projection_flags_exception_json_protobuf_parity`
+- Verified-by: `test:rust/crates/clio-server/src/server.rs::red_timer_overflow_ack_and_shutdown_flush`
 
 ### req-2f8h5s: Bounded ingestion
 

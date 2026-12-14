@@ -26,7 +26,9 @@ retains all spans in summary form; `full` retains all valid spans in full form,
 subject to storage admission and retention limits.
 
 - Verified-by: `test:rust/crates/clio-server/src/server.rs::otlp_http_ingests_protobuf_json_gzip_and_metrics_are_readable_offline`
-- Verified-by: manual:Add unit and integration tests covering fast healthy root drop preservation, `Unset` status with `exception` event or `error.type`, OTLP `Span.flags` remote vs local vs unknown parent provenance, same-batch 4-hop ancestor recovery, cross-batch `(trace_id, service_hash, parent_span_id)` pending-ancestor LRU without sibling retention, per-kind slow thresholds, and additive `keep_if`.
+- Verified-by: `test:rust/crates/clio-server/src/ancestors.rs::pending_capacity_expiry_refresh_and_eviction`
+- Verified-by: `test:rust/crates/clio-server/src/store_manager.rs::errors_slow_exact_ancestors_boundaries_and_predicates`
+- Verified-by: `test:rust/crates/clio-server/src/store_manager.rs::trace_http_retry_commits_ancestors_and_red_once`
 
 ### req-b20011: Span projection
 
@@ -53,7 +55,9 @@ applies to every persisted copy of covered fields across `Summary`,
 `Diagnostic`, and `Full` projections.
 
 - Verified-by: `test:rust/crates/clio-otlp/src/tests.rs::decodes_traces_json_preserving_events_links_in_full_mode`
-- Verified-by: manual:Add JSON/Protobuf parity tests verifying semantic-convention attribute priority, 16 KiB `Diagnostic` payload and subordinate truncation order, parent provenance flags, and complete on-disk scrubbing across normalized fields and raw `Full`/`Diagnostic` event copies.
+- Verified-by: `test:rust/crates/clio-otlp/src/tests.rs::projection_flags_exception_json_protobuf_parity`
+- Verified-by: `test:rust/crates/clio-otlp/src/tests.rs::semantic_summary_and_diagnostic_serialized_budgets`
+- Verified-by: `test:rust/crates/clio-server/src/store_manager.rs::disk_scrubs_full_diagnostic_and_independent_logs`
 
 ### req-b20012: Offline correlation
 
@@ -84,7 +88,9 @@ unresolved known-local parents exist, zero truncation occurred, and the scan
 covers non-selective local trace retention.
 
 - Verified-by: `test:rust/crates/clio-cli/src/trace.rs::correlates_spans_and_logs_even_among_many_unrelated_rows`
-- Verified-by: manual:Add CLI tests validating the orthogonal `coverage` vs `trace_completeness` decision table across complete-with-truncation (`exit 0`), unresolved known-local parent, known-remote boundary, log-only/legacy (`unverified`), and admission-capped (`coverage: "partial"`, `exit 3`) cases.
+- Verified-by: `test:rust/crates/clio-cli/tests/errors.rs::trace_coverage_and_completeness_decision_table`
+- Verified-by: `test:rust/crates/clio-cli/tests/errors.rs::resolved_local_parent_and_retention_gap_while_writer_is_open`
+- Verified-by: `test:rust/crates/clio-cli/tests/errors.rs::configured_unverified_source_preserves_coverage_and_exit`
 
 ### req-b20014: Cross-machine hints
 
@@ -129,7 +135,12 @@ PII/secret scrubbing to every persisted copy of exception messages, stack
 paths, status messages, log bodies, attributes, and breadcrumbs before
 serialization.
 
-- Verified-by: manual:Add unit, golden-vector (`spec/vectors/error-grouping-v1.json`), and on-disk storage tests verifying `v1` grouping determinism, override precedence, handled-vs-failure precedence table, minified-script fallback, and complete on-disk PII/secret scrubbing across every persisted copy.
+- Verified-by: `test:rust/crates/clio-core/src/diagnostics/mod.rs::failure_precedence_and_recursive_scrubbing`
+- Verified-by: `test:rust/crates/clio-core/src/diagnostics/mod.rs::exception_log_limits_and_truncation_order`
+- Verified-by: `test:rust/crates/clio-core/src/diagnostics/mod.rs::scrub_preserves_symbols_and_redacts_addresses_and_jwts`
+- Verified-by: `test:rust/crates/clio-core/src/diagnostics/mod.rs::service_slugs_keep_legacy_redaction_rules`
+- Verified-by: `test:rust/crates/clio-server/src/store_manager.rs::grouping_v1_golden_vectors`
+- Verified-by: `test:rust/crates/clio-server/src/store_manager.rs::error_logs_keep_body_and_plain_attributes_on_disk`
 
 ### req-e1d002: Pre-drop low-cardinality span RED metrics
 
@@ -154,7 +165,11 @@ recent failing `[u8; 16]` `trace_id` exemplar per admitted failing tuple) caps
 prior to allocation. Record overflow drops and flush failures in `/stats` and
 the raw-metrics loss ledger without altering `/v1/traces` HTTP acknowledgment.
 
-- Verified-by: manual:Add server and raw-metrics tests confirming dropped healthy spans increment `clio_span_calls_total` and `clio_span_duration_seconds`, synthetic resource/scope prevents instance-ID explosion, upfront overflow reservation holds configured caps strictly, restart reset and monotonic flush timestamps yield deterministic `rate()` and histogram quantile evaluation, and `/v1/traces` acknowledgment remains isolated from RED flush failures.
+- Verified-by: `test:rust/crates/clio-server/src/red.rs::red_preserves_http_operations_and_folds_raw_urls`
+- Verified-by: `test:rust/crates/clio-server/src/red.rs::red_storm_reserves_pairs_and_bounds_services_and_exemplars`
+- Verified-by: `test:rust/crates/clio-server/src/red.rs::red_rate_and_histogram_quantile_across_reset`
+- Verified-by: `test:rust/crates/clio-server/src/server.rs::red_timer_overflow_ack_and_shutdown_flush`
+- Verified-by: `test:rust/crates/clio-server/src/store_manager.rs::red_pre_drop_raw_identity_monotonic_restart_and_fault`
 
 ### req-e1d003: Offline error diagnostics CLI and AI incident packets
 
@@ -174,4 +189,12 @@ with bounded frames and breadcrumbs, correlated trace timeline and surrounding
 same-trace logs, optional RED baseline delta, untrusted-telemetry framing
 metadata, and orthogonal `coverage` and `trace_completeness` fields.
 
-- Verified-by: manual:Add CLI contract and integration tests covering `clio errors top`, `clio errors show`, `clio errors compare`, versioned JSON schema validation in `contracts/`, bounded group/release admission partial-coverage signaling under error storms, and orthogonal `coverage` / `trace_completeness` exit codes.
+- Verified-by: `test:rust/crates/clio-cli/src/errors.rs::representative_bounds_versioned_frames_and_recent_breadcrumbs`
+- Verified-by: `test:rust/crates/clio-cli/tests/errors.rs::top_and_show_validate_schema_and_scrub_correlated_evidence`
+- Verified-by: `test:rust/crates/clio-cli/tests/errors.rs::storm_admission_keeps_counting_and_exits_partial`
+- Verified-by: `test:rust/crates/clio-cli/tests/errors.rs::compare_retained_release_counts_and_top_limit`
+- Verified-by: `test:rust/crates/clio-cli/tests/errors.rs::unavailable_and_usage_exits`
+- Verified-by: `test:rust/crates/clio-cli/tests/errors.rs::show_reads_raw_red_rate_ratio_and_latency_deltas`
+- Verified-by: `test:rust/crates/clio-cli/tests/errors.rs::show_first_error_after_observation_preserves_scan_and_ratio_jump`
+- Verified-by: `test:rust/crates/clio-cli/tests/errors.rs::show_red_loss_and_silence_are_local_to_enrichment`
+- Verified-by: `test:rust/crates/clio-cli/tests/errors.rs::mixed_sources_fallback_counts_once_and_correlates_only_the_winner`

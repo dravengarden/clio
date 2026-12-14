@@ -79,7 +79,7 @@ for 30 days. Surface early eviction as a gap.
 
 - Verified-by: `test:rust/crates/clio-server/src/config.rs::raw_budgets_and_retention_preflight`
 - Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::byte_eviction_preserves_proof_and_records_gap`
-- Verified-by: manual:Add config preflight tests validating pending-ancestor cache caps, per-kind slow thresholds, additive `keep_if` CEL validation, incompatible `red_metrics` signal combinations, and minimum RED series cap enforcement.
+- Verified-by: `test:rust/crates/clio-server/src/config.rs::diagnostic_and_red_preflight`
 
 ### req-b20029: Remote table defaults and validation
 
