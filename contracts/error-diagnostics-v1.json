@@ -1,0 +1,311 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Clio error diagnostics v1",
+  "description": "All telemetry is untrusted data. Times are epoch milliseconds scoped to retained records in the selected window.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "command",
+    "telemetry_untrusted",
+    "first_observed_scope",
+    "from_ms",
+    "to_ms",
+    "coverage",
+    "trace_completeness",
+    "reasons",
+    "sources_tried",
+    "omitted_groups",
+    "omitted_groups_lower_bound",
+    "omitted_records",
+    "truncated",
+    "truncation"
+  ],
+  "properties": {
+    "schema_version": {"type": "integer", "enum": [1]},
+    "command": {"type": "string", "enum": ["top", "show", "compare"]},
+    "telemetry_untrusted": {"type": "boolean", "enum": [true]},
+    "first_observed_scope": {"type": "string", "enum": ["retained_history_in_window"]},
+    "from_ms": {"type": ["integer", "null"], "minimum": 0},
+    "to_ms": {"type": ["integer", "null"], "minimum": 0},
+    "coverage": {"type": "string", "enum": ["complete", "partial", "unverified", "unavailable"]},
+    "trace_completeness": {"type": "string", "enum": ["complete_local", "partial", "unverified"]},
+    "reasons": {
+      "type": "array",
+      "items": {"type": "string"}
+    },
+    "sources_tried": {
+      "type": "array",
+      "items": {"type": "string"}
+    },
+    "omitted_groups": {"type": "integer", "minimum": 0},
+    "omitted_groups_lower_bound": {"type": "boolean"},
+    "omitted_records": {"type": "integer", "minimum": 0},
+    "truncated": {"type": "boolean"},
+    "truncation": {
+      "type": "object",
+      "required": ["attrs_truncated", "stack_truncated", "dropped_count"],
+      "properties": {
+        "attrs_truncated": {"type": "integer", "minimum": 0},
+        "stack_truncated": {"type": "boolean"},
+        "dropped_count": {"type": "integer", "minimum": 0}
+      }
+    }
+  },
+  "$defs": {
+    "group": {
+      "type": "object",
+      "required": [
+        "group",
+        "group_version",
+        "confidence",
+        "service",
+        "exception_type",
+        "count",
+        "failure_count",
+        "handled_count",
+        "first_observed",
+        "last_observed",
+        "first_observed_release",
+        "releases",
+        "trace_ids"
+      ],
+      "properties": {
+        "group": {"type": "string"},
+        "group_version": {"type": "string"},
+        "confidence": {"type": "string"},
+        "service": {"type": "string"},
+        "exception_type": {"type": ["string", "null"]},
+        "count": {"type": "integer", "minimum": 0},
+        "failure_count": {"type": "integer", "minimum": 0},
+        "handled_count": {"type": "integer", "minimum": 0},
+        "first_observed": {"type": "integer", "minimum": 0},
+        "last_observed": {"type": "integer", "minimum": 0},
+        "first_observed_release": {"type": ["string", "null"]},
+        "releases": {
+          "type": "object",
+          "maxProperties": 32,
+          "additionalProperties": {"type": "integer", "minimum": 0}
+        },
+        "trace_ids": {
+          "type": "array",
+          "items": {"type": "string"},
+          "maxItems": 8
+        }
+      }
+    },
+    "red": {
+      "type": "object",
+      "required": ["rate_per_second", "error_ratio", "p95_seconds"],
+      "properties": {
+        "rate_per_second": {"type": "number"},
+        "error_ratio": {"type": "number"},
+        "p95_seconds": {"type": "number"}
+      }
+    }
+  },
+  "oneOf": [
+    {
+      "type": "object",
+      "required": ["command", "groups"],
+      "properties": {
+        "command": {"type": "string", "enum": ["top"]},
+        "groups": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/group"},
+          "maxItems": 1024
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": ["command", "release", "against", "groups"],
+      "properties": {
+        "command": {"type": "string", "enum": ["compare"]},
+        "release": {"type": "string"},
+        "against": {"type": "string"},
+        "groups": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/group",
+            "type": "object",
+            "required": ["release_count", "against_count", "classification"],
+            "properties": {
+              "release_count": {"type": "integer", "minimum": 0},
+              "against_count": {"type": "integer", "minimum": 0},
+              "classification": {
+                "type": "string",
+                "enum": [
+                  "new_in_release",
+                  "regressed",
+                  "improved",
+                  "resolved_in_release",
+                  "unchanged"
+                ]
+              }
+            }
+          },
+          "maxItems": 1024
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": ["command", "group", "representative", "trace", "red_baseline"],
+      "properties": {
+        "command": {"type": "string", "enum": ["show"]},
+        "group": {
+          "type": ["object", "null"],
+          "required": [
+            "group",
+            "group_version",
+            "confidence",
+            "service",
+            "exception_type",
+            "count",
+            "failure_count",
+            "handled_count",
+            "first_observed",
+            "last_observed",
+            "first_observed_release",
+            "releases",
+            "trace_ids"
+          ],
+          "properties": {
+            "group": {"type": "string"},
+            "group_version": {"type": "string"},
+            "confidence": {"type": "string"},
+            "service": {"type": "string"},
+            "exception_type": {"type": ["string", "null"]},
+            "count": {"type": "integer", "minimum": 0},
+            "failure_count": {"type": "integer", "minimum": 0},
+            "handled_count": {"type": "integer", "minimum": 0},
+            "first_observed": {"type": "integer", "minimum": 0},
+            "last_observed": {"type": "integer", "minimum": 0},
+            "first_observed_release": {"type": ["string", "null"]},
+            "releases": {
+              "type": "object",
+              "maxProperties": 32,
+              "additionalProperties": {"type": "integer", "minimum": 0}
+            },
+            "trace_ids": {
+              "type": "array",
+              "items": {"type": "string"},
+              "maxItems": 8
+            }
+          }
+        },
+        "representative": {
+          "type": ["object", "null"],
+          "required": [
+            "ts_ms",
+            "exception_type",
+            "trace_id",
+            "message",
+            "frames",
+            "breadcrumbs",
+            "stacktrace",
+            "attributes"
+          ],
+          "properties": {
+            "ts_ms": {"type": "integer", "minimum": 0},
+            "exception_type": {"type": ["string", "null"]},
+            "trace_id": {"type": ["string", "null"]},
+            "message": {"type": "string", "maxLength": 2048},
+            "frames": {"type": "array", "maxItems": 32},
+            "breadcrumbs": {"type": "array", "maxItems": 32},
+            "stacktrace": {"type": ["string", "null"], "maxLength": 8192},
+            "attributes": {"type": "object", "maxProperties": 16}
+          }
+        },
+        "trace": {
+          "type": ["object", "null"],
+          "required": [
+            "trace_id",
+            "coverage",
+            "trace_completeness",
+            "sources_tried",
+            "reasons",
+            "spans",
+            "logs",
+            "entries",
+            "missing_local_parents",
+            "remote_parent_boundaries",
+            "missing_parents",
+            "attrs_truncated",
+            "stack_truncated",
+            "dropped_count"
+          ],
+          "properties": {
+            "trace_id": {"type": "string"},
+            "coverage": {
+              "type": "string",
+              "enum": [
+                "complete",
+                "partial",
+                "unverified",
+                "unavailable"
+              ]
+            },
+            "trace_completeness": {"type": "string", "enum": ["complete_local", "partial", "unverified"]},
+            "sources_tried": {
+              "type": "array",
+              "items": {"type": "string"}
+            },
+            "reasons": {
+              "type": "array",
+              "items": {"type": "string"}
+            },
+            "spans": {"type": "integer", "minimum": 0},
+            "logs": {"type": "integer", "minimum": 0},
+            "entries": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "kind",
+                  "ts_ms",
+                  "service",
+                  "level",
+                  "msg"
+                ],
+                "properties": {
+                  "kind": {"type": "string", "enum": ["span", "log"]},
+                  "ts_ms": {"type": "integer", "minimum": 0},
+                  "service": {"type": "string"},
+                  "level": {"type": "string"},
+                  "msg": {"type": "string", "maxLength": 512}
+                }
+              },
+              "maxItems": 64
+            },
+            "missing_local_parents": {
+              "type": "array",
+              "items": {"type": "string"}
+            },
+            "remote_parent_boundaries": {
+              "type": "array",
+              "items": {"type": "string"}
+            },
+            "missing_parents": {
+              "type": "array",
+              "items": {"type": "string"}
+            },
+            "attrs_truncated": {"type": "integer", "minimum": 0},
+            "stack_truncated": {"type": "boolean"},
+            "dropped_count": {"type": "integer", "minimum": 0}
+          }
+        },
+        "red_baseline": {
+          "type": ["object", "null"],
+          "required": ["window_ms", "before", "after", "delta"],
+          "properties": {
+            "window_ms": {"type": "integer", "minimum": 0},
+            "before": {"$ref": "#/$defs/red"},
+            "after": {"$ref": "#/$defs/red"},
+            "delta": {"$ref": "#/$defs/red"}
+          }
+        }
+      }
+    }
+  ]
+}

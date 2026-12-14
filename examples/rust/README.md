@@ -47,3 +47,21 @@ tracing::info!(http.route = "/v1/orders", latency_ms = 18, "request served");
 tracing::error!(http.route = "/v1/orders", "upstream timeout");
 let _ = provider.shutdown();
 ```
+
+
+## Correlate a failure
+
+In a chained `std::panic::set_hook`, emit a bounded `tracing::error!`
+with `exception.type` set to `panic` and a sanitized message. Invoke the
+previous hook. Avoid network calls or flushing inside the hook.
+
+Set `service.version` on the resource. Use the OpenTelemetry W3C
+propagator for `traceparent`. A server can return
+`Server-Timing: traceparent;desc="00-..."` using its active span context.
+Keep OTLP/HTTP export bounded with a finite queue, small batches and a
+short timeout. Omit secrets, locals and request bodies. For unsampled
+traces, log `exception.type` and `exception.message` with the trace ID.
+
+Run `clio errors top --from 1h --json`, then `clio errors show <group> --json`.
+Use `clio errors compare --release 1.4.0 --against 1.3.0 --json` for
+release counts. See [trace settings and diagnostics](../../docs/integration.md).

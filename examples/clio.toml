@@ -29,8 +29,24 @@ max_bytes = "256 MiB"
 # off | errors_slow | summary | full
 mode = "off"
 slow_threshold_ms = 1000
+diagnostic_max_bytes = "16 KiB"
+pending_ancestor_max_entries = 64000
+pending_ancestor_ttl = "60s"
+# Optional thresholds by span kind, in milliseconds.
+# slow_threshold_by_kind = { server = 500, client = 250 }
+# Additional CEL qualification for a service in errors_slow mode.
+# keep_if = { fields = { svc = { attr = "service", type = "string" } }, select = "svc == 'checkout'" }
 max_age = "24h"
 max_bytes_per_stream = "128 MiB"
+
+[signals.traces.red_metrics]
+# To enable, also set traces.mode to errors_slow, summary or full and keep metrics enabled.
+enabled = false
+flush_interval = "15s"
+max_series_per_service = 2000
+max_global_series = 16000
+max_services = 64
+max_memory_bytes = "4 MiB"
 
 # --- Optional Remote Sinks (all disabled unless explicitly configured) ---
 #

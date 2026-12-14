@@ -12,6 +12,7 @@ OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 \
 
 ## 2. Edge Workers / Browser (Zero-Dependency OTLP/HTTP JSON)
 
+Use a trusted application relay with authentication and rate limits. Keep Clio local.
 Where the full Node SDK is unavailable, send a standard OTLP/HTTP JSON
 `ExportLogsServiceRequest` directly via `fetch`:
 
@@ -23,8 +24,10 @@ export async function emitOtlpLog(
   severityNumber = 17, // ERROR (21 = FATAL)
 ): Promise<void> {
   const nowNs = `${BigInt(Date.now()) * 1_000_000n}`;
+  if (service.length > 128 || new TextEncoder().encode(body).length > 2048) return;
   await fetch(`${endpoint}/v1/logs`, {
     method: "POST",
+    signal: AbortSignal.timeout(1500),
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       resourceLogs: [
@@ -122,3 +125,23 @@ export function verifyAndParseClioWebhook(
 ```
 
 Verify your implementation against `spec/vectors/webhook-signed.json`.
+
+
+## Correlate a failure
+
+Check zero-code coverage before adding a hook. In an async request
+handler, call `span.recordException(error)` and
+`span.setStatus({ code: SpanStatusCode.ERROR })` for a failed operation,
+then rethrow. In Node, `uncaughtExceptionMonitor` can observe crashes
+without changing the default exit behavior.
+
+Set `service.version` on the resource. Use the OpenTelemetry W3C
+propagator for `traceparent`. A server can return
+`Server-Timing: traceparent;desc="00-..."` using its active span context.
+Keep OTLP/HTTP export bounded with a finite queue, small batches and a
+short timeout. Omit secrets, locals and request bodies. For unsampled
+traces, log `exception.type` and `exception.message` with the trace ID.
+
+Run `clio errors top --from 1h --json`, then `clio errors show <group> --json`.
+Use `clio errors compare --release 1.4.0 --against 1.3.0 --json` for
+release counts. See [trace settings and diagnostics](../../docs/integration.md).

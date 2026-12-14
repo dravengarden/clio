@@ -18,6 +18,7 @@ use std::io::Read;
 use std::path::PathBuf;
 
 mod compute;
+mod errors;
 mod ingest;
 mod metric;
 #[cfg(target_os = "linux")]
@@ -260,6 +261,11 @@ enum Commands {
         #[arg(long, env = "CLIO_CONFIG")]
         config: PathBuf,
     },
+    /// Group and compare retained error evidence offline.
+    Errors {
+        #[command(subcommand)]
+        command: errors::Command,
+    },
     /// Correlate spans and logs for a single `trace_id` into one chronological timeline.
     Trace {
         /// 32-hex OpenTelemetry trace ID.
@@ -345,6 +351,16 @@ fn parse_ts_bound(raw: Option<&str>, now_ms: u64) -> Result<Option<u64>> {
         return Ok(Some(epoch_ms));
     }
     Ok(Some(now_ms.saturating_sub(parse_duration_ms(trimmed)?)))
+}
+
+fn diagnostic_window(from: Option<&str>, to: Option<&str>, now: u64) -> (Option<u64>, Option<u64>) {
+    match (parse_ts_bound(from, now), parse_ts_bound(to, now)) {
+        (Ok(start), Ok(end)) if start.zip(end).is_none_or(|(a, b)| a <= b) => (start, end),
+        _ => {
+            eprintln!("invalid diagnostic time window");
+            std::process::exit(2)
+        }
+    }
 }
 
 fn discover_default_sources() -> Option<PathBuf> {
@@ -760,6 +776,7 @@ fn main() -> Result<()> {
             rt.shutdown_timeout(std::time::Duration::from_secs(2));
             serve_res?;
         }
+        Commands::Errors { command } => errors::run(&command, now_ms)?,
         Commands::Trace {
             trace_id,
             data_dir,
@@ -770,8 +787,7 @@ fn main() -> Result<()> {
             limit,
             json,
         } => {
-            let from_ms = parse_ts_bound(from.as_deref(), now_ms)?;
-            let to_ms = parse_ts_bound(to.as_deref(), now_ms)?;
+            let (from_ms, to_ms) = diagnostic_window(from.as_deref(), to.as_deref(), now_ms);
             let report = trace::run_trace(
                 &trace_id,
                 &data_dir,
@@ -785,8 +801,12 @@ fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 println!(
-                    "trace_id={} coverage={} spans={} logs={}",
-                    report.trace_id, report.coverage, report.spans, report.logs
+                    "trace_id={} coverage={} spans={} logs={} trace_completeness={}",
+                    report.trace_id,
+                    report.coverage,
+                    report.spans,
+                    report.logs,
+                    report.integrity.trace_completeness
                 );
                 for entry in &report.entries {
                     let dur = entry

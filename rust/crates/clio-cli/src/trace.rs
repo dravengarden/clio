@@ -4,8 +4,9 @@
 
 use clio_core::{Coverage, Filter, QuerySpec, Row};
 use clio_fs::query_dir_report;
-use clio_sources::{ChainMode, SourcesConfig};
+use clio_sources::{ChainMode, SourceChain, SourcesConfig};
 use serde::Serialize;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Serialize)]
@@ -35,8 +36,11 @@ pub struct TraceReport {
     pub sources_tried: Vec<String>,
     pub spans: usize,
     pub logs: usize,
-    /// `parent_span_id` values referenced locally that have no matching `span_id` on this host,
-    /// indicating an upstream caller on another machine.
+    pub telemetry_untrusted: bool,
+    #[serde(flatten)]
+    pub integrity: Integrity,
+    /// Compatibility list of all unresolved IDs regardless of provenance.
+    pub missing_parents: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_parent_span_ids: Vec<String>,
     /// Redacted remote peer services/hosts observed in matched span/log attributes to guide
@@ -47,6 +51,95 @@ pub struct TraceReport {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub linked_trace_ids: Vec<String>,
     pub entries: Vec<TraceTimelineEntry>,
+}
+
+fn canonical(row: &Row) -> bool {
+    row.fields
+        .get("otel.span")
+        .is_some_and(|v| v["projection"].is_string() && v["parent_provenance"].is_string())
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Truncation {
+    pub attrs_truncated: u64,
+    pub stack_truncated: bool,
+    pub dropped_count: u64,
+}
+impl Truncation {
+    pub fn observe(&mut self, meta: &serde_json::Value) {
+        let attrs = &meta["attrs_truncated"];
+        self.attrs_truncated = self
+            .attrs_truncated
+            .saturating_add(attrs.as_u64().unwrap_or_else(|| u64::from(attrs == true)));
+        self.stack_truncated |= meta["stack_truncated"] == true;
+        self.dropped_count = self
+            .dropped_count
+            .saturating_add(meta["dropped_count"].as_u64().unwrap_or_default());
+    }
+    pub fn any(&self) -> bool {
+        self.attrs_truncated > 0 || self.stack_truncated || self.dropped_count > 0
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct Integrity {
+    pub trace_completeness: &'static str,
+    pub missing_local_parents: BTreeSet<String>,
+    pub remote_parent_boundaries: BTreeSet<String>,
+    #[serde(flatten)]
+    pub truncation: Truncation,
+}
+impl Integrity {
+    fn assess(
+        entries: &[TraceTimelineEntry],
+        missing: &BTreeSet<String>,
+        coverage: &str,
+        dropped: bool,
+    ) -> Self {
+        let mut result = Self {
+            trace_completeness: "unverified",
+            missing_local_parents: BTreeSet::new(),
+            remote_parent_boundaries: BTreeSet::new(),
+            truncation: Truncation::default(),
+        };
+        let mut root = false;
+        let mut verified = coverage == "complete";
+        for entry in entries {
+            if entry.kind != "span" {
+                if let Some(meta) = entry.fields.get("clio.diagnostic") {
+                    result.truncation.observe(meta);
+                }
+                continue;
+            }
+            let Some(meta) = entry.fields.get("otel.span") else {
+                verified = false;
+                continue;
+            };
+            result.truncation.observe(meta);
+            verified &= meta["projection"] == "full";
+            let parent = entry.parent_span_id.as_deref().and_then(validated_span_id);
+            match (meta["parent_provenance"].as_str(), parent) {
+                (Some("root"), None) => root = true,
+                (Some("remote"), Some(id)) => {
+                    root = true;
+                    result.remote_parent_boundaries.insert(id);
+                }
+                (Some("local"), Some(id)) => {
+                    if missing.contains(&id) {
+                        result.missing_local_parents.insert(id);
+                    }
+                }
+                (Some("unknown"), Some(id)) if !missing.contains(&id) => {}
+                _ => verified = false,
+            }
+        }
+        if dropped || result.truncation.any() || !result.missing_local_parents.is_empty() {
+            result.trace_completeness = "partial";
+        } else if verified && root {
+            result.trace_completeness = "complete_local";
+        }
+        result
+    }
 }
 
 /// Scan `<data_dir>/traces/*/` and `<data_dir>/logs/*/` (plus any extra stream
@@ -64,27 +157,49 @@ pub fn run_trace(
 ) -> TraceReport {
     let target = trace_id.trim().to_ascii_lowercase();
     let effective_limit = limit.max(1);
+    let mut streams = discover(Some(data_dir), extra_dirs);
+    if let Some(path) = sources_path {
+        streams.load(path);
+    }
+    correlate(&target, streams, from_ms, to_ms, effective_limit)
+}
+
+#[derive(Clone, Default)]
+pub struct Streams {
+    pub dirs: Vec<(PathBuf, bool)>,
+    pub config: Option<(String, SourcesConfig)>,
+    pub sources_tried: Vec<String>,
+    pub reasons: Vec<String>,
+}
+impl Streams {
+    pub fn load(&mut self, path: &Path) {
+        let label = format!("sources:{}", path.display());
+        match SourcesConfig::load(path) {
+            Ok(cfg) => self.config = Some((label, cfg)),
+            Err(e) => {
+                self.reasons.push(format!("{label}: {e}"));
+                self.sources_tried.push(label);
+            }
+        }
+    }
+}
+pub fn discover(data_dir: Option<&Path>, extra_dirs: &[PathBuf]) -> Streams {
     let mut dirs: Vec<(PathBuf, bool)> = Vec::new();
     let mut sources_tried = Vec::new();
     let mut reasons = Vec::new();
-    let mut partial = false;
-    let mut succeeded_sources = 0_usize;
-    let mut failed_sources = 0_usize;
 
     for (sub, is_trace_dir) in [("traces", true), ("logs", false)] {
-        let base = data_dir.join(sub);
+        let Some(base) = data_dir.map(|d| d.join(sub)) else {
+            break;
+        };
         match std::fs::symlink_metadata(&base) {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(err) => {
-                partial = true;
-                failed_sources += 1;
                 sources_tried.push(base.display().to_string());
                 reasons.push(format!("{}: {err}", base.display()));
                 continue;
             }
             Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
-                partial = true;
-                failed_sources += 1;
                 sources_tried.push(base.display().to_string());
                 reasons.push(format!("{}: not a regular directory", base.display()));
                 continue;
@@ -100,8 +215,6 @@ pub fn run_trace(
                             let p = entry.path();
                             match entry.file_type() {
                                 Ok(ft) if ft.is_symlink() => {
-                                    partial = true;
-                                    failed_sources += 1;
                                     sources_tried.push(p.display().to_string());
                                     reasons.push(format!(
                                         "{}: symlink directory refused",
@@ -111,16 +224,12 @@ pub fn run_trace(
                                 Ok(ft) if ft.is_dir() => subdirs.push(p),
                                 Ok(_) => {}
                                 Err(err) => {
-                                    partial = true;
-                                    failed_sources += 1;
                                     sources_tried.push(p.display().to_string());
                                     reasons.push(format!("{}: {err}", p.display()));
                                 }
                             }
                         }
                         Err(err) => {
-                            partial = true;
-                            failed_sources += 1;
                             sources_tried.push(base.display().to_string());
                             reasons
                                 .push(format!("{}: read_dir entry error: {err}", base.display()));
@@ -134,8 +243,6 @@ pub fn run_trace(
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => {
-                partial = true;
-                failed_sources += 1;
                 sources_tried.push(base.display().to_string());
                 reasons.push(format!("{}: {err}", base.display()));
             }
@@ -161,26 +268,20 @@ pub fn run_trace(
         match std::fs::symlink_metadata(d) {
             Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {
                 if record_dir_identity(d) {
-                    dirs.push((d.clone(), false));
+                    dirs.push((d.clone(), is_trace_stream(d)));
                 }
             }
             Ok(meta) if meta.file_type().is_symlink() => {
-                partial = true;
-                failed_sources += 1;
                 let label = d.display().to_string();
                 sources_tried.push(label.clone());
                 reasons.push(format!("{label}: symlink directory refused"));
             }
             Ok(_) => {
-                partial = true;
-                failed_sources += 1;
                 let label = d.display().to_string();
                 sources_tried.push(label.clone());
                 reasons.push(format!("{label}: directory not found or not a directory"));
             }
             Err(err) => {
-                partial = true;
-                failed_sources += 1;
                 let label = d.display().to_string();
                 sources_tried.push(label.clone());
                 reasons.push(format!("{label}: {err}"));
@@ -188,8 +289,53 @@ pub fn run_trace(
         }
     }
 
+    Streams {
+        dirs,
+        sources_tried,
+        reasons,
+        config: None,
+    }
+}
+fn is_trace_stream(d: &Path) -> bool {
+    d.parent()
+        .and_then(Path::file_name)
+        .is_some_and(|n| n == "traces")
+}
+
+/// Keep configured adapters under the same time and memory limits for
+/// aggregation and for the representative trace lookup.
+pub fn configured_query(chain: &SourceChain, spec: &QuerySpec) -> clio_core::QueryResult {
+    let limits = clio_compute::Limits::default()
+        .resolve()
+        .expect("valid default limits");
+    let pace = clio_compute::Pacer::new(limits, false);
+    let mut result = chain.query_paced(spec, Some(&pace), ChainMode::Fallback);
+    if pace.expired() {
+        result.truncated = true;
+        pace.report(&mut result.reasons);
+    }
+    result
+}
+
+pub fn correlate(
+    target: &str,
+    streams: Streams,
+    from_ms: Option<u64>,
+    to_ms: Option<u64>,
+    effective_limit: usize,
+) -> TraceReport {
+    let Streams {
+        dirs,
+        mut sources_tried,
+        mut reasons,
+        config,
+    } = streams;
+    let mut partial = !reasons.is_empty();
+    let mut unverified = false;
+    let mut dropped = false;
+    let mut succeeded_sources = 0;
     // Push trace_id matching directly into QuerySpec so per-stream limits apply ONLY to matching rows.
-    let filter_expr = format!("trace_id = \"{}\"", escape_filter_literal(&target));
+    let filter_expr = format!("trace_id = \"{}\"", escape_filter_literal(target));
     let filter = Filter::parse(&filter_expr).ok();
     let spec = QuerySpec {
         from_ms,
@@ -205,12 +351,12 @@ pub fn run_trace(
         .map(|(d, _)| d.clone())
         .collect();
     let mut matched: Vec<(bool, Row)> = Vec::new();
-    let mut local_span_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut local_span_ids: BTreeSet<String> = BTreeSet::new();
     let mut fanin_truncated = false;
     let push_matched = |is_span: bool,
                         row: Row,
                         matched: &mut Vec<(bool, Row)>,
-                        local_span_ids: &mut std::collections::BTreeSet<String>,
+                        local_span_ids: &mut BTreeSet<String>,
                         fanin_truncated: &mut bool| {
         if is_span
             && local_span_ids.len() < MAX_LOCAL_SPAN_IDS
@@ -239,6 +385,7 @@ pub fn run_trace(
         match query_dir_report(&dir, &spec) {
             Ok(report) => {
                 succeeded_sources += 1;
+                dropped |= report.truncated || report.retention_gap;
                 if report.incomplete() || report.truncated {
                     partial = true;
                     reasons.push(format!(
@@ -250,10 +397,15 @@ pub fn run_trace(
                     if row
                         .trace_id
                         .as_deref()
-                        .is_some_and(|t| t.eq_ignore_ascii_case(&target))
+                        .is_some_and(|t| t.eq_ignore_ascii_case(target))
                     {
                         push_matched(
-                            is_trace_dir,
+                            is_trace_dir
+                                || (dir
+                                    .parent()
+                                    .and_then(Path::file_name)
+                                    .is_none_or(|n| n != "logs")
+                                    && canonical(&row)),
                             row,
                             &mut matched,
                             &mut local_span_ids,
@@ -264,21 +416,20 @@ pub fn run_trace(
             }
             Err(err) => {
                 partial = true;
-                failed_sources += 1;
                 reasons.push(format!("{label}: {err}"));
             }
         }
     }
 
     // Optional `sources.json` fan-out / fallback (e.g. journald or VictoriaLogs).
-    if let Some(src_path) = sources_path {
-        let label = format!("sources:{}", src_path.display());
-        match SourcesConfig::load(src_path).and_then(|cfg| cfg.build_chain()) {
+    if let Some((label, cfg)) = config {
+        match cfg.build_chain() {
             Ok(chain) => {
-                let res = chain.query(&spec, ChainMode::Fallback);
+                let res = configured_query(&chain, &spec);
                 for attempt in &res.sources_tried {
                     sources_tried.push(format!("{} ({:?})", attempt.name, attempt.status));
                     if attempt.truncated {
+                        dropped = true;
                         partial = true;
                         reasons.push(format!(
                             "{label}: source `{}` hit its scan truncation cap",
@@ -287,9 +438,11 @@ pub fn run_trace(
                     }
                 }
                 for reason in &res.reasons {
+                    dropped |= reason.contains("requested range overlaps pruned data");
                     reasons.push(reason.clone());
                 }
                 if res.truncated {
+                    dropped = true;
                     partial = true;
                     reasons.push(format!("{label}: configured source results were truncated"));
                 }
@@ -297,13 +450,16 @@ pub fn run_trace(
                     Coverage::Complete => {
                         succeeded_sources += 1;
                     }
-                    Coverage::Partial | Coverage::Unverified => {
+                    Coverage::Unverified => {
+                        succeeded_sources += 1;
+                        unverified = true;
+                    }
+                    Coverage::Partial => {
                         succeeded_sources += 1;
                         partial = true;
                     }
                     Coverage::Unavailable => {
                         partial = true;
-                        failed_sources += 1;
                         if res.reasons.is_empty() {
                             reasons.push(format!("{label}: all configured sources unavailable"));
                         }
@@ -313,10 +469,10 @@ pub fn run_trace(
                     if row
                         .trace_id
                         .as_deref()
-                        .is_some_and(|t| t.eq_ignore_ascii_case(&target))
+                        .is_some_and(|t| t.eq_ignore_ascii_case(target))
                     {
                         push_matched(
-                            false,
+                            canonical(&row),
                             row,
                             &mut matched,
                             &mut local_span_ids,
@@ -328,7 +484,6 @@ pub fn run_trace(
             Err(err) => {
                 sources_tried.push(label.clone());
                 partial = true;
-                failed_sources += 1;
                 reasons.push(format!("{label}: {err}"));
             }
         }
@@ -412,17 +567,22 @@ pub fn run_trace(
         })
         .collect();
 
-    let coverage = if sources_tried.is_empty() || (succeeded_sources == 0 && failed_sources > 0) {
+    let coverage = if succeeded_sources == 0 {
+        if reasons.is_empty() {
+            reasons.push("no sources answered".into());
+        }
         "unavailable"
     } else if partial {
         "partial"
+    } else if unverified {
+        "unverified"
     } else {
         "complete"
     };
 
-    let mut missing_parents = std::collections::BTreeSet::new();
-    let mut remote_peers = std::collections::BTreeSet::new();
-    let mut linked_traces = std::collections::BTreeSet::new();
+    let mut missing_parents = BTreeSet::new();
+    let mut remote_peers = BTreeSet::new();
+    let mut linked_traces = BTreeSet::new();
     for entry in &entries {
         let is_span = entry.kind == "span";
         if is_span
@@ -434,7 +594,7 @@ pub fn run_trace(
         collect_cross_machine_hints(
             is_span,
             &entry.fields,
-            &target,
+            target,
             &mut remote_peers,
             &mut linked_traces,
         );
@@ -446,7 +606,7 @@ pub fn run_trace(
         const MAX_PARENT_PROBES: usize = 32;
         const MAX_TOTAL_PROBE_LINES: usize = 200_000;
         let all_candidates: Vec<String> = missing_parents.iter().cloned().collect();
-        let mut probed: std::collections::BTreeSet<String> = all_candidates
+        let mut probed: BTreeSet<String> = all_candidates
             .iter()
             .take(MAX_PARENT_PROBES)
             .cloned()
@@ -469,7 +629,7 @@ pub fn run_trace(
             }
             match clio_fs::probe_matching_span_ids(
                 tdir,
-                &target,
+                target,
                 &probed,
                 from_ms,
                 to_ms,
@@ -522,8 +682,17 @@ pub fn run_trace(
         .map(|s| scrub_text_with_urls(&s))
         .collect();
 
+    let integrity = Integrity::assess(
+        &entries,
+        &missing_parents,
+        coverage,
+        dropped || fanin_truncated,
+    );
     TraceReport {
-        trace_id: sanitize_report_id(&target, 32),
+        telemetry_untrusted: true,
+        integrity,
+        missing_parents: missing_parents.iter().cloned().collect(),
+        trace_id: sanitize_report_id(target, 32),
         coverage,
         reasons: safe_reasons,
         sources_tried: safe_sources_tried,
@@ -551,7 +720,7 @@ fn validated_span_id(raw: &str) -> Option<String> {
     validated_hex_id(raw, 16)
 }
 
-fn validated_trace_id(raw: &str) -> Option<String> {
+pub fn validated_trace_id(raw: &str) -> Option<String> {
     validated_hex_id(raw, 32)
 }
 
@@ -629,7 +798,7 @@ fn scrub_text_with_urls(val: &str) -> String {
 
 /// Apply key-aware JSON redaction when `msg` carries a serialized structured JSON body
 /// (including OTLP `kvlistValue` structures) before falling back to text redaction (R16#13).
-fn scrub_structured_or_text_msg(val: &str) -> String {
+pub fn scrub_structured_or_text_msg(val: &str) -> String {
     let trimmed = val.trim();
     let looks_json = (trimmed.starts_with('{') && trimmed.ends_with('}'))
         || (trimmed.starts_with('[') && trimmed.ends_with(']'));
@@ -741,7 +910,7 @@ fn scrub_report_urls_only(key_hint: Option<&str>, val: &mut serde_json::Value) {
 
 /// Recursively scrub credentials and scheme-less/schemeful URL userinfo across top-level fields,
 /// projected `resource.*` attributes, and nested OTLP span `events`/`links` collections (R12#20, R14#14, R14#15).
-fn scrub_report_peer_fields(
+pub fn scrub_report_peer_fields(
     mut fields: std::collections::BTreeMap<String, serde_json::Value>,
 ) -> std::collections::BTreeMap<String, serde_json::Value> {
     for (k, v) in &mut fields {
@@ -754,8 +923,8 @@ fn collect_cross_machine_hints(
     is_span: bool,
     fields: &std::collections::BTreeMap<String, serde_json::Value>,
     self_trace_id: &str,
-    remote_peers: &mut std::collections::BTreeSet<String>,
-    linked_traces: &mut std::collections::BTreeSet<String>,
+    remote_peers: &mut BTreeSet<String>,
+    linked_traces: &mut BTreeSet<String>,
 ) {
     let mut record_peer = |raw: &str| {
         if remote_peers.len() < 32
