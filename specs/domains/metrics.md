@@ -182,7 +182,11 @@ before publication and retry stale work. On uncertain publication stop
 mutation until recovery validates CURRENT. Recover only that generation,
 ignore abandoned outputs and clean orphans after validation.
 
-- Verified-by: manual:Interrupt both compaction levels at each publication boundary and compare recovered sequences and loss ledgers.
+- Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::restart_at_each_publication_operation`
+- Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::threshold_spill_daily_reopen_and_prune`
+- Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::force_straddling_partition_then_split_at_midnight`
+- Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::promotion_yields_across_wal_commits_and_restart`
+- Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::promotions_back_off_without_blocking_or_rebuilding_on_append`
 - Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::interrupted_wal_manifest_seal_and_reclamation_preserve_prefix`
 - Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::compaction_faults_preserve_late_sequence_ledger`
 - Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::pruning_publishes_gaps_and_never_reuses_sequences`
@@ -234,7 +238,12 @@ Report exhaustion as incomplete. Preserve coverage, reasons, sources
 tried, privacy defaults and exits 0 complete, 3 partial or unverified,
 1 unavailable and 2 usage.
 
-- Verified-by: manual:Compare indexed reads and coverage against full scans and check positional read ranges.
+- Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::indexed_mixed_store_matches_scan_and_skips_payload_ranges`
+- Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::daily_time_admission_reads_only_intersecting_groups`
+- Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::interleaved_index_passes_preserve_group_exclusions`
+- Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::repeated_block_fingerprints_cross_batch_boundary`
+- Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::corrupt_group_trailer_header_and_reauthenticated_footer`
+- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::raw_metric_cli_diagnostics_plans_and_privacy`
 - Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::concurrent_readers_only_observe_committed_prefixes`
 - Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::damage_tails_and_unpublished_files_are_not_commit_proof`
 - Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::identical_overlap_conflict_and_missing_ranges`

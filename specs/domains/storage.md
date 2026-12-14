@@ -1,10 +1,10 @@
 ---
 type: domain
 status: accepted
-description: Single-owner segmented file storage, recovery, indexing and retention.
+description: Single-owner log, span and raw metric storage, recovery, indexing and retention.
 ---
 
-# Log and span file storage
+# Log, span and raw metric storage
 
 ### req-5v9k2h: Exclusive ownership and independent reads
 
@@ -189,4 +189,8 @@ unknown tags, trailing data and inconsistent lengths.
    sample validity, exact row counts and bitwise fidelity including
    signed zero, NaN payloads and stale flags.
 
-- Verified-by: manual:Round-trip mixed binary vectors and reject mutated headers, lengths, group hashes and footer entries.
+- Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::golden_mixed_store_and_pinned_reclamation`
+- Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::golden_histogram_payloads_preserve_nan_and_signed_zero`
+- Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::exact_columns_flags_predictors_and_decimal`
+- Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::corrupt_group_trailer_header_and_reauthenticated_footer`
+- Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::manifest_rejects_invalid_format_level_and_offsets`
