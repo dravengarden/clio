@@ -159,7 +159,7 @@ timeout_ms=10000
                 before = time.perf_counter_ns()
                 result = subprocess.run([BIN, "metrics", "query", "--dir", str(root.parent),
                                          "--expr", "avg(cgroup_usage)", "--profile", profile,
-                                         "--to", str(ns//10**6+1), "--lookback", "1s"],
+                                         "--max-memory-bytes", "64MiB", "--to", str(ns//10**6+1), "--lookback", "1s"],
                                         capture_output=True)
                 latency[profile].append((time.perf_counter_ns()-before)/10**6)
                 assert result.returncode == 0, (result.stdout[:500], result.stderr)
