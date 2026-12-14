@@ -414,20 +414,34 @@ pub async fn start_server(
         let active_m = Arc::clone(&active_requests);
         let drained_m = Arc::clone(&requests_drained);
         accept_tasks.push(tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_mins(1));
-            interval.tick().await;
+            let mut next_sweep = tokio::time::Instant::now() + Duration::from_mins(1);
+            let mut slices = tokio::time::interval(Duration::from_millis(500));
+            slices.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut deferred = false;
             while !*rx.borrow() {
-                interval.tick().await;
+                let now = slices.tick().await;
+                let sweep = now >= next_sweep;
+                if sweep {
+                    next_sweep = now + Duration::from_mins(1);
+                } else if deferred {
+                    continue;
+                }
                 if *rx.borrow() {
                     break;
                 }
                 let m = Arc::clone(&mgr);
                 let guard = CounterGuard::enter(&active_m, &drained_m);
-                let _ = tokio::task::spawn_blocking(move || {
+                deferred = !tokio::task::spawn_blocking(move || {
                     let _guard = guard;
-                    m.enforce_global_cap()
+                    if sweep {
+                        m.enforce_global_cap();
+                        true
+                    } else {
+                        m.drain_raw_slice()
+                    }
                 })
-                .await;
+                .await
+                .unwrap_or(false);
             }
         }));
     }

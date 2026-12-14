@@ -4751,6 +4751,19 @@ impl StreamManager {
         ))
     }
 
+    /// Give an idle owner time to drain pending daily work between WAL
+    /// commits, releasing the writer and disk reservation after each slice.
+    pub(crate) fn drain_raw_slice(&self) -> bool {
+        if !self
+            .raw
+            .try_lock()
+            .is_ok_and(|w| w.pending_promotion(now_epoch_ms().saturating_mul(1_000_000)))
+        {
+            return true;
+        }
+        self.with_raw_budget(|w, b| Ok(w.maintain(b)?)).is_ok()
+    }
+
     pub fn enforce_global_cap(&self) -> bool {
         if self.with_raw_budget(|w, b| Ok(w.maintain(b)?)).is_err() {
             self.write_errors.fetch_add(1, Ordering::Relaxed);

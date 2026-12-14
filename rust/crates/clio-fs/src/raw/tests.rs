@@ -1177,7 +1177,7 @@ fn exact_columns_flags_predictors_and_decimal() {
         }
         assert_eq!(bytes[14], tag);
         let mut b = &data[1..];
-        let decoded = codec::binary::decode_chunk(&mut b, &rows[0].sample.series).unwrap();
+        let decoded = codec::binary::decode_chunk(&mut b, &rows[0].sample.series, 3).unwrap();
         assert!(b.is_empty());
         assert_eq!(
             serde_json::to_vec(&rows).unwrap(),
@@ -1276,4 +1276,261 @@ fn legacy_crossing_windows_are_published_together() {
         [(Some(1), 1), (Some(0), 1), (Some(0), 1)]
     );
     assert_eq!(dir.read().records.len(), 3);
+}
+
+#[test]
+fn promotion_yields_across_wal_commits_and_restart() {
+    let dir = Temp::new();
+    let root = dir.0.join(ROOT);
+    let mut w = dir.writer();
+    append(&mut w, vec![point(11)]);
+    drop(w);
+    let mut m = dir.manifest();
+    m.frames.clear();
+    for i in 0..8 {
+        let p = point(11);
+        let rows = (1..=10000).map(|j| {
+            Ok(Record {
+                sequence: i * 10000 + j,
+                sample: p.clone(),
+            })
+        });
+        m.frames.push(
+            block::write(
+                &root,
+                EvidenceAccess::Private,
+                m.generation,
+                i + 1,
+                0,
+                B.peak,
+                rows,
+            )
+            .unwrap()
+            .unwrap(),
+        );
+    }
+    m.high = 80000;
+    let data = serde_json::to_vec(&m).unwrap();
+    secure::atomic_write_private(&root.join(m.name()), &data).unwrap();
+    secure::atomic_write_private(
+        &root.join("CURRENT"),
+        &serde_json::to_vec(&(m.generation, hash(&data))).unwrap(),
+    )
+    .unwrap();
+    let mut w = dir.writer();
+    w.maintain(B).unwrap();
+    assert_eq!(dir.manifest().generation, m.generation);
+    assert_eq!(
+        append(&mut w, vec![point(12)]).position.unwrap().sequence,
+        80001
+    );
+    assert_eq!(dir.manifest().frames.len(), 9);
+    drop(w);
+    // A staged run from a previous incarnation is never a committed input.
+    let mut w = dir.writer();
+    let mut sequence = 80001;
+    for _ in 0..10 {
+        sequence += 1;
+        assert_eq!(
+            append(&mut w, vec![point(13)]).position.unwrap().sequence,
+            sequence
+        );
+        if dir.manifest().frames.iter().any(|f| f.level == Some(1)) {
+            break;
+        }
+    }
+    let m = dir.manifest();
+    assert_eq!(m.frames.iter().filter(|f| f.block).count(), 1);
+    assert_eq!(m.frames[0].count, 80000);
+    let view = dir.read();
+    assert_eq!(view.coverage, Coverage::Complete);
+    assert!(view.records.iter().map(|r| r.sequence).eq(1..=sequence));
+}
+
+#[test]
+fn streamed_time_window_keeps_scan_limits_and_bounds_retained_rows() {
+    use clio_compute::{Limits as ComputeLimits, metric::MetricPlanV1};
+    let d = Temp::new();
+    let mut w = d.writer();
+    let mut samples = vec![point(10); 1000];
+    samples.push(point(50_000_000));
+    samples.push(point(60_000_000));
+    assert_eq!(append(&mut w, samples).accepted.len(), 1002);
+    w.compact(B).unwrap();
+    let mut plan:MetricPlanV1=serde_json::from_str(r#"{"version":1,"lookback_ms":1,"nodes":[{"op":"select","matchers":[{"key":"__name__","op":"=","value":"requests"}]}]}"#).unwrap();
+    plan.limits.max_intermediate_bytes = 1 << 20;
+    let grid = Grid {
+        from_ms: 50,
+        to_ms: 50,
+        step_ms: 1,
+    };
+    let pace = Pacer::new(ComputeLimits::default().resolve().unwrap(), false);
+    let checked = plan.clone().check().unwrap();
+    for explain in [true, false] {
+        let (snap, cost) = metric_snapshot(&d.0, &checked, grid, &pace, explain).unwrap();
+        let cost = cost.unwrap();
+        assert_eq!(cost.bounds.samples, 1002);
+        assert_eq!(
+            cost.bounds.decoded_bytes,
+            d.manifest().frames[0].decoded as u64
+        );
+        assert_eq!(cost.selected_series, 1);
+        assert!(cost.intermediate_bytes <= 1 << 20);
+        assert_eq!(snap.records.len(), usize::from(!explain));
+    }
+    let many = Grid {
+        from_ms: 1,
+        to_ms: 1,
+        ..grid
+    };
+    assert_eq!(
+        metric_snapshot(&d.0, &checked, many, &pace, false)
+            .unwrap_err()
+            .code,
+        "max_intermediate_bytes"
+    );
+    plan.limits.max_scanned_samples = 1000;
+    assert_eq!(
+        metric_snapshot(&d.0, &plan.check().unwrap(), grid, &pace, false)
+            .unwrap_err()
+            .code,
+        "max_scanned_samples"
+    );
+}
+
+#[test]
+fn golden_histogram_payloads_preserve_nan_and_signed_zero() {
+    let nan = f64::from_bits(0x7ff8_0000_0000_0042);
+    let mut exp = sample(
+        10,
+        V::Exponential(clio_core::ExpHistogram {
+            count: 5,
+            scale: -2,
+            zero_count: 1,
+            zero_threshold: 0.125,
+            sum: nan,
+            min: -0.,
+            max: 1.,
+            positive: clio_core::Buckets {
+                offset: -7,
+                bucket_counts: vec![1, 2],
+            },
+            negative: clio_core::Buckets {
+                offset: 2,
+                bucket_counts: vec![1],
+            },
+        }),
+    );
+    Arc::make_mut(&mut exp.series).kind = Kind::Exponential(Temporality::Delta);
+    let mut explicit = sample(
+        10,
+        V::Explicit(clio_core::ExplicitHistogram {
+            count: 2,
+            sum: Some(-0.),
+            min: None,
+            max: Some(1.),
+            bounds: vec![0.5],
+            bucket_counts: vec![1, 1],
+        }),
+    );
+    Arc::make_mut(&mut explicit.series).kind = Kind::Explicit(Temporality::Cumulative);
+    for (sample, payload) in [
+        (
+            exp,
+            vec![
+                4, 3, 5, 66, 0, 0, 0, 0, 0, 248, 127, 0, 0, 0, 0, 0, 0, 0, 128, 0, 0, 0, 0, 0, 0,
+                240, 63, 1, 0, 0, 0, 0, 0, 0, 192, 63, 13, 2, 1, 2, 4, 1, 1,
+            ],
+        ),
+        (
+            explicit,
+            vec![
+                4, 2, 1, 0, 0, 0, 0, 0, 0, 0, 128, 0, 1, 0, 0, 0, 0, 0, 0, 240, 63, 1, 0, 0, 0, 0,
+                0, 0, 224, 63, 2, 1, 1,
+            ],
+        ),
+    ] {
+        let mut row = Record {
+            sequence: 1,
+            sample,
+        };
+        row.sample.received_ns = 10;
+        let series = row.sample.series.clone();
+        let bytes = codec::binary::chunk(0, &[row]);
+        assert_eq!(&bytes[..8], &[0, 1, 1, 10, 10, 1, 1, 0]);
+        assert_eq!(bytes[8..], payload);
+        let mut data = &bytes[1..];
+        let rows = codec::binary::decode_chunk(&mut data, &series, 1).unwrap();
+        assert!(data.is_empty());
+        assert_eq!(codec::binary::chunk(0, &rows), bytes);
+        let mut bad = bytes.clone();
+        bad[6] = 3;
+        assert!(codec::binary::decode_chunk(&mut &bad[1..], &series, 1).is_err());
+        bad[6] = 1;
+        bad[8] = 5;
+        assert!(codec::binary::decode_chunk(&mut &bad[1..], &series, 1).is_err());
+    }
+}
+
+#[test]
+fn expired_partition_is_pruned_before_promotion_and_frees_catalog() {
+    let dir = Temp::new();
+    let mut w = Writer::open(
+        &dir.0,
+        EvidenceAccess::Private,
+        Limits {
+            max_series: 1,
+            ..Limits::default()
+        },
+        10,
+    )
+    .unwrap();
+    append(&mut w, vec![point(10)]);
+    w.compact(B).unwrap();
+    let b = Budget {
+        now_ns: HOUR,
+        cutoff_ns: 11,
+        ..B
+    };
+    w.maintain(b).unwrap();
+    let m = dir.manifest();
+    assert!(m.frames.is_empty());
+    assert_eq!(m.pruned_through, Some(10));
+    let mut next = point(HOUR);
+    Arc::make_mut(&mut next.series).name = "replacement".into();
+    assert_eq!(w.append([Ok(next)], [], b).unwrap().accepted, [0]);
+}
+
+#[test]
+fn manifest_rejects_invalid_format_level_and_offsets() {
+    let dir = Temp::new();
+    let mut w = dir.writer();
+    append(&mut w, vec![point(10)]);
+    w.compact(B).unwrap();
+    append(&mut w, vec![point(11)]);
+    let orig = dir.manifest();
+    drop(w);
+    let root = dir.0.join(ROOT);
+    for (index, format, level, offset) in [
+        (0, 3, Some(0), 0),
+        (0, 2, None, 0),
+        (0, 2, Some(3), 0),
+        (0, 2, Some(0), 1),
+        (1, 2, Some(0), 0),
+        (1, 1, None, u64::MAX),
+    ] {
+        let mut m = orig.clone();
+        let frame = &mut m.frames[index];
+        frame.format = format;
+        frame.level = level;
+        frame.offset = offset;
+        let data = serde_json::to_vec(&m).unwrap();
+        secure::atomic_write_private(&root.join(m.name()), &data).unwrap();
+        secure::atomic_write_private(
+            &root.join("CURRENT"),
+            &serde_json::to_vec(&(m.generation, hash(&data))).unwrap(),
+        )
+        .unwrap();
+        assert!(Manifest::load(&root).is_err());
+    }
 }

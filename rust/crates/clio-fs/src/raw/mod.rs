@@ -102,7 +102,7 @@ pub struct Loss {
     pub count: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct Frame {
     #[serde(default = "legacy")]
     format: u8,
@@ -156,7 +156,7 @@ impl Frame {
             format!("wal-{}", self.file)
         }
     }
-    fn rows(&self, root: &Path) -> io::Result<Box<dyn Iterator<Item = io::Result<Record>>>> {
+    fn rows(&self, root: &Path) -> io::Result<Box<dyn Iterator<Item = io::Result<Record>> + Send>> {
         if self.format == 2 {
             let pin = Pin::new(&root.join(self.name()));
             let mut cur = block::Cursor::open(
@@ -419,6 +419,51 @@ pub fn metric_snapshot(
         Some((plan, grid, pace, explain)),
     )
 }
+// CLB2 streams out-of-window rows without retaining them. The initial
+// whole-frame admission checks scan, byte and execution limits. If only
+// intermediate memory fails, find the maximum materialized row count
+// before opening any file. Keep the full compressed and decoded charges.
+struct WindowBudget {
+    scan: Bounds,
+    limit: u64,
+    live: u64,
+    rejected: Error,
+}
+impl WindowBudget {
+    fn reserve(
+        plan: &Checked,
+        grid: Grid,
+        scan: Bounds,
+        live: u64,
+        memory: usize,
+        rejected: Error,
+    ) -> Result<(Self, Cost), Error> {
+        let admit = |samples| plan.admit(grid, Bounds { samples, ..scan }, memory);
+        let Ok(mut cost) = admit(live) else {
+            return Err(rejected);
+        };
+        let (mut lo, mut hi) = (live, scan.samples);
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if let Ok(next) = admit(mid) {
+                cost = next;
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        cost.bounds = scan;
+        Ok((
+            Self {
+                scan,
+                limit: lo,
+                live,
+                rejected,
+            },
+            cost,
+        ))
+    }
+}
 fn scan(
     data_dir: &Path,
     from_ns: u64,
@@ -449,16 +494,43 @@ fn scan(
             synced_through: (m.high > 0).then(|| m.position()),
             losses: vec![],
         };
+        m.frames.sort_unstable_by_key(|f| f.first);
+        let overlap = m.frames.iter().map(|f| u128::from(f.count)).sum::<u128>()
+            > u128::from(m.retained().unwrap());
+        let mut window = None;
+        let partial = |f: &Frame| f.format == 2 && (f.min_ns < from_ns || f.max_ns > through_ns);
         if let Some((plan, grid, pace, _)) = query {
             let mut b = Bounds::default();
+            let mut live = 0u64;
+            let mut previous = 0;
+            let mut disjoint = true;
             for f in &m.frames {
-                if f.max_ns >= from_ns && f.min_ns <= through_ns {
+                if overlap || f.max_ns >= from_ns && f.min_ns <= through_ns {
                     b.samples = b.samples.saturating_add(f.count);
                     b.decoded_bytes = b.decoded_bytes.saturating_add(f.decoded as u64);
                     b.frame_bytes = b.frame_bytes.max(f.len);
+                    if !partial(f) {
+                        live = live.saturating_add(f.count);
+                    }
+                    disjoint &= previous < f.first;
+                    previous = previous.max(f.last);
                 }
             }
-            cost = Some(plan.admit(grid, b, pace.limits.max_memory_bytes)?);
+            let memory = pace.limits.max_memory_bytes;
+            cost = Some(match plan.admit(grid, b, memory) {
+                Ok(cost) => cost,
+                Err(e)
+                    if e.code == "max_intermediate_bytes"
+                        && disjoint
+                        && !overlap
+                        && live < b.samples =>
+                {
+                    let (budget, cost) = WindowBudget::reserve(plan, grid, b, live, memory, e)?;
+                    window = Some(budget);
+                    cost
+                }
+                Err(e) => return Err(e),
+            });
         }
         if from_ns < m.cutover_ns {
             view.gap("raw history before cutover unavailable");
@@ -481,16 +553,14 @@ fn scan(
                 view.losses.push(l.clone());
             }
         }
-        if query.is_some_and(|(_, _, _, explain)| explain) {
+        let explain = query.is_some_and(|(_, _, _, explain)| explain);
+        if explain && window.is_none() {
             return Ok((view, cost));
         }
         // Drop sequence hashes as soon as subsequent frames cannot overlap.
         // A narrow query need not retain the entire store's sequence history.
-        m.frames.sort_unstable_by_key(|f| f.first);
         let mut seen = BTreeMap::new();
         let mut retained = 0u128;
-        let overlap = m.frames.iter().map(|f| u128::from(f.count)).sum::<u128>()
-            > u128::from(m.retained().unwrap());
         let mut damaged = false;
         for (i, f) in m.frames.iter().enumerate() {
             seen = seen.split_off(&f.first);
@@ -519,15 +589,31 @@ fn scan(
                         continue;
                     }
                     retained += 1;
-                    if next.is_some_and(|n| row.sequence >= n.first) {
+                    if window.is_none() && next.is_some_and(|n| row.sequence >= n.first) {
                         seen.insert(row.sequence, row.fingerprint()?);
                     }
                     if (from_ns..=through_ns).contains(&row.sample.event_ns) {
-                        view.records.push(row);
+                        if let Some(budget) = &mut window
+                            && partial(f)
+                        {
+                            budget.live += 1;
+                            if budget.live > budget.limit {
+                                return Ok(());
+                            }
+                        }
+                        if !explain {
+                            view.records.push(row);
+                        }
                     }
                 }
                 Ok(())
             })();
+            if window
+                .as_ref()
+                .is_some_and(|budget| budget.live > budget.limit)
+            {
+                return Err(window.unwrap().rejected);
+            }
             if result.is_err() {
                 view.records.truncate(start);
                 retained = before;
@@ -547,6 +633,18 @@ fn scan(
         if Some(retained) != m.retained().map(u128::from) {
             view.gap("missing raw sequences");
             damaged = true;
+        }
+        if let (Some(budget), Some((plan, grid, pace, _))) = (window, query) {
+            let mut actual = plan.admit(
+                grid,
+                Bounds {
+                    samples: budget.live,
+                    ..budget.scan
+                },
+                pace.limits.max_memory_bytes,
+            )?;
+            actual.bounds = budget.scan;
+            cost = Some(actual);
         }
         view.records.sort_unstable_by_key(Record::key);
         if !damaged {

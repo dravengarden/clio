@@ -10,7 +10,11 @@ use clio_core::raw::Series;
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    task::Poll,
 };
 
 const TARGET: usize = 128 << 10;
@@ -414,13 +418,17 @@ impl Cursor {
         check(self.data.len() as u64 == g.decoded)?;
         let mut b = self.data.as_slice();
         self.chunks = get(&mut b)?;
-        check(self.chunks > 0)?;
+        check(self.chunks > 0 && self.chunks <= g.count && g.count <= g.decoded / 4)?;
         self.pos = self.data.len() - b.len();
         self.actual = Group::default();
         self.expected = g;
         Ok(())
     }
     pub(super) fn next(&mut self) -> io::Result<Option<Record>> {
+        let allowance = Allowance::default();
+        allowance.complete(self.read_row(&allowance))
+    }
+    pub(super) async fn read_row(&mut self, allowance: &Allowance) -> io::Result<Option<Record>> {
         if self.done {
             return Ok(None);
         }
@@ -443,7 +451,13 @@ impl Cursor {
             self.seen.0.clear();
             *self = Self::open(self.file.try_clone()?, &self.frame)?;
             self.low_page = low;
-            while self.advance()?.is_some() {}
+            let mut scanned = 0u64;
+            while self.advance()?.is_some() {
+                scanned += 1;
+                if scanned.is_multiple_of(2048) {
+                    allowance.checkpoint().await;
+                }
+            }
         }
         let (first, last, prev) = state;
         check(first > 0)?;
@@ -477,7 +491,15 @@ impl Cursor {
                 self.id = id;
                 self.last = None;
             }
-            self.rows = binary::decode_chunk(&mut b, self.series.as_ref().unwrap())?.into_iter();
+            self.rows = binary::decode_chunk(
+                &mut b,
+                self.series.as_ref().unwrap(),
+                self.expected
+                    .count
+                    .checked_sub(self.actual.count)
+                    .ok_or_else(invalid)?,
+            )?
+            .into_iter();
             self.pos = self.data.len() - b.len();
             self.chunks -= 1;
         }
@@ -499,15 +521,12 @@ impl Cursor {
 // All staged files draw from the same reservation, including index scratch.
 struct Sink<'a> {
     file: &'a mut File,
-    left: &'a std::cell::Cell<u64>,
+    left: &'a AtomicU64,
     hash: Sha256,
     written: u64,
 }
 impl<'a> Sink<'a> {
-    fn new(
-        tmp: &'a mut secure::PinnedTempFile,
-        left: &'a std::cell::Cell<u64>,
-    ) -> io::Result<Self> {
+    fn new(tmp: &'a mut secure::PinnedTempFile, left: &'a AtomicU64) -> io::Result<Self> {
         Ok(Self {
             file: tmp.file_mut()?,
             left,
@@ -518,14 +537,15 @@ impl<'a> Sink<'a> {
 }
 impl Write for Sink<'_> {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-        let remaining =
-            self.left.get().checked_sub(b.len() as u64).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::StorageFull, "raw metric disk budget")
-            })?;
+        let remaining = self
+            .left
+            .load(Ordering::Relaxed)
+            .checked_sub(b.len() as u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::StorageFull, "raw metric disk budget"))?;
         boundary("block_write")?;
         self.file.write_all(b)?;
         boundary("block_written")?;
-        self.left.set(remaining);
+        self.left.store(remaining, Ordering::Relaxed);
         self.hash.update(b);
         self.written += b.len() as u64;
         Ok(b.len())
@@ -555,7 +575,7 @@ struct Postings {
     runs: Vec<secure::PinnedTempFile>,
 }
 impl Postings {
-    fn spill(&mut self, root: &Path, left: &std::cell::Cell<u64>) -> io::Result<()> {
+    fn spill(&mut self, root: &Path, left: &AtomicU64) -> io::Result<()> {
         if self.pending.is_empty() {
             return Ok(());
         }
@@ -715,6 +735,55 @@ impl Builder<'_> {
     }
 }
 
+// No runtime or spawned task. The owner polls a promotion once per slice,
+// retaining open cursors and unpublished output between WAL transactions.
+#[derive(Default)]
+pub(super) struct Allowance {
+    pub space: AtomicU64,
+    work: AtomicU64,
+}
+impl Allowance {
+    pub fn start(&self, available: u64) {
+        self.space.store(available, Ordering::Relaxed);
+        self.work.store(0, Ordering::Relaxed);
+    }
+    fn complete<T>(&self, task: impl Future<Output = T>) -> T {
+        let mut task = std::pin::pin!(task);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        loop {
+            match task.as_mut().poll(&mut cx) {
+                Poll::Ready(result) => return result,
+                Poll::Pending => self.work.store(0, Ordering::Relaxed),
+            }
+        }
+    }
+    async fn checkpoint(&self) {
+        if self.work.fetch_add(1, Ordering::Relaxed) >= 31 {
+            std::future::poll_fn(|_| {
+                if self.work.load(Ordering::Relaxed) == 0 {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+        }
+    }
+}
+
+pub(super) struct Slice {
+    pub allowance: Arc<Allowance>,
+    pub range: std::ops::RangeInclusive<u64>,
+}
+impl Slice {
+    pub fn new(allowance: Arc<Allowance>) -> Self {
+        Self {
+            allowance,
+            range: 0..=u64::MAX,
+        }
+    }
+}
+// WAL seals have their own bounded threshold. Finish them in this transaction.
 pub(super) fn write(
     root: &Path,
     access: super::EvidenceAccess,
@@ -723,6 +792,29 @@ pub(super) fn write(
     level: u8,
     space: u64,
     rows: impl Iterator<Item = io::Result<Record>>,
+) -> io::Result<Option<Frame>> {
+    let slice = Slice::new(Arc::default());
+    slice.allowance.start(space);
+    slice
+        .allowance
+        .complete(stream(root, access, generation, file, level, &slice, rows))
+}
+pub(super) trait Rows {
+    async fn read_row(&mut self, allowance: &Allowance) -> io::Result<Option<Record>>;
+}
+impl<I: Iterator<Item = io::Result<Record>>> Rows for I {
+    async fn read_row(&mut self, _: &Allowance) -> io::Result<Option<Record>> {
+        self.next().transpose()
+    }
+}
+pub(super) async fn stream(
+    root: &Path,
+    access: super::EvidenceAccess,
+    generation: u64,
+    file: u64,
+    level: u8,
+    slice: &Slice,
+    mut rows: impl Rows,
 ) -> io::Result<Option<Frame>> {
     let f = Frame {
         format: 2,
@@ -742,17 +834,17 @@ pub(super) fn write(
     };
     let path = root.join(f.name());
     check(!path.try_exists()?)?;
-    let left = std::cell::Cell::new(space);
+    let left = &slice.allowance.space;
     boundary("block")?;
     let mut temp = secure::create_pinned_evidence_temp_file(&path, access)?;
     let mut dict = secure::create_pinned_evidence_temp_file(
         &root.join("dictionary"),
         super::EvidenceAccess::Private,
     )?;
-    let mut dictionary = io::BufWriter::new(Sink::new(&mut dict, &left)?);
+    let mut dictionary = io::BufWriter::new(Sink::new(&mut dict, left)?);
     let mut posts = Postings::default();
     let head = header(level);
-    let mut output = Sink::new(&mut temp, &left)?;
+    let mut output = Sink::new(&mut temp, left)?;
     output.write_all(&head)?;
     let mut builder = Builder {
         f,
@@ -768,8 +860,16 @@ pub(super) fn write(
     let mut previous = None;
     let mut n = 0u64;
     let mut last_series: Option<Arc<Series>> = None;
-    for row in rows {
-        let r = row?;
+    let mut index = 0u64;
+    while let Some(r) = rows.read_row(&slice.allowance).await? {
+        if index.is_multiple_of(2048) {
+            dictionary.flush()?;
+            slice.allowance.checkpoint().await;
+        }
+        index += 1;
+        if !slice.range.contains(&r.sample.event_ns) {
+            continue;
+        }
         let s = &r.sample.series;
         if last_series.as_ref().is_none_or(|a| !Arc::ptr_eq(a, s)) {
             let key = (s.name.clone(), s.service.clone(), serde_json::to_vec(s)?);
@@ -788,7 +888,7 @@ pub(super) fn write(
                         .copy_from_slice(&u32::try_from(n).map_err(|_| invalid())?.to_be_bytes());
                     posts.pending.push(pair);
                     if posts.pending.len() >= 16384 {
-                        posts.spill(root, &left)?;
+                        posts.spill(root, left)?;
                     }
                 }
                 n += 1;
@@ -806,6 +906,7 @@ pub(super) fn write(
         }
         chunk.push(r);
     }
+    drop(rows);
     if n == 0 {
         return Ok(None);
     }
@@ -813,7 +914,7 @@ pub(super) fn write(
     drop(chunk);
     dictionary.flush()?;
     drop(dictionary);
-    posts.spill(root, &left)?;
+    posts.spill(root, left)?;
     let f = builder.finish(head, n, &dict.path, &posts)?;
     boundary("block_sync")?;
     if let secure::AtomicWriteOutcome::PublishedUnsynced(e) = temp.sync_and_publish(&path)? {
@@ -821,6 +922,12 @@ pub(super) fn write(
     }
     boundary("block_synced")?;
     let mut cursor = Cursor::open(secure::open_regular_file_read(&path)?, &f)?;
-    while cursor.next()?.is_some() {}
+    let mut verified = 0u64;
+    while cursor.read_row(&slice.allowance).await?.is_some() {
+        verified += 1;
+        if verified.is_multiple_of(2048) {
+            slice.allowance.checkpoint().await;
+        }
+    }
     Ok(Some(f))
 }

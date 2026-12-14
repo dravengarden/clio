@@ -4,7 +4,9 @@ use crate::raw::block;
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BinaryHeap},
+    path::PathBuf,
     sync::Arc,
+    task::{Context, Poll, Waker},
 };
 
 pub(super) const DAY: u64 = 86_400_000_000_000;
@@ -88,46 +90,41 @@ fn sort(rows: Vec<Record>) -> io::Result<Vec<Record>> {
     Ok(keyed.into_iter().map(|(_, r)| r).collect())
 }
 type HeapEntry = Reverse<(Key, (u64, u64), usize)>;
-type Rows = Box<dyn Iterator<Item = io::Result<Record>>>;
+enum Input {
+    Legacy(std::vec::IntoIter<Record>),
+    Binary(Box<block::Cursor>),
+}
+impl Input {
+    async fn read(&mut self, allowance: &block::Allowance) -> io::Result<Option<Record>> {
+        match self {
+            Self::Legacy(rows) => Ok(rows.next()),
+            Self::Binary(cursor) => cursor.read_row(allowance).await,
+        }
+    }
+}
 #[derive(Default)]
 struct Merge {
-    inputs: Vec<Rows>,
+    inputs: Vec<Input>,
     heads: Vec<Option<Record>>,
     heap: BinaryHeap<HeapEntry>,
 }
 impl Merge {
-    fn push(&mut self, rows: Rows) -> io::Result<()> {
+    async fn push(&mut self, rows: Input, allowance: &block::Allowance) -> io::Result<()> {
         let i = self.inputs.len();
         self.inputs.push(rows);
         self.heads.push(None);
-        if let Some(r) = self.inputs[i].next().transpose()? {
+        if let Some(r) = self.inputs[i].read(allowance).await? {
             self.heap.push(Reverse((key(&r)?, r.key(), i)));
             self.heads[i] = Some(r);
         }
         Ok(())
     }
-    fn unique_head(&mut self) -> io::Result<Option<Record>> {
-        let Some(head) = self.pop()? else {
-            return Ok(None);
-        };
-        while self
-            .heap
-            .peek()
-            .is_some_and(|Reverse((_, k, _))| *k == head.key())
-        {
-            let copy = self.pop()?.ok_or_else(invalid)?;
-            if copy.fingerprint()? != head.fingerprint()? {
-                return Err(invalid());
-            }
-        }
-        Ok(Some(head))
-    }
-    fn pop(&mut self) -> io::Result<Option<Record>> {
+    async fn pop(&mut self, allowance: &block::Allowance) -> io::Result<Option<Record>> {
         let Some(Reverse((mut series, _, i))) = self.heap.pop() else {
             return Ok(None);
         };
         let head = self.heads[i].take().ok_or_else(invalid)?;
-        if let Some(r) = self.inputs[i].next().transpose()? {
+        if let Some(r) = self.inputs[i].read(allowance).await? {
             if !Arc::ptr_eq(&head.sample.series, &r.sample.series) {
                 series = key(&r)?;
             }
@@ -137,63 +134,57 @@ impl Merge {
         Ok(Some(head))
     }
 }
-impl Iterator for Merge {
-    type Item = io::Result<Record>;
-    fn next(&mut self) -> Option<Self::Item> {
-        self.unique_head().transpose()
+impl block::Rows for Merge {
+    async fn read_row(&mut self, allowance: &block::Allowance) -> io::Result<Option<Record>> {
+        let Some(head) = self.pop(allowance).await? else {
+            return Ok(None);
+        };
+        while self
+            .heap
+            .peek()
+            .is_some_and(|Reverse((_, k, _))| *k == head.key())
+        {
+            let copy = self.pop(allowance).await?.ok_or_else(invalid)?;
+            if copy.fingerprint()? != head.fingerprint()? {
+                return Err(invalid());
+            }
+        }
+        Ok(Some(head))
     }
 }
 
-struct Stage<'a> {
-    owner: &'a mut Writer,
-    peak: u64,
+// High file ordinals are disjoint from concurrent seals in the same
+// generation. Intermediate runs never enter a published manifest.
+const FIRST_RUN: u64 = 1 << 63;
+struct Stage {
+    root: PathBuf,
+    access: super::EvidenceAccess,
+    generation: u64,
     serial: u64,
+    width: u64,
+    memory: usize,
+    catalog: usize,
+    slice: block::Slice,
 }
-impl Stage<'_> {
-    fn write(
-        &mut self,
-        rows: impl Iterator<Item = io::Result<Record>>,
-        level: u8,
-    ) -> io::Result<Frame> {
+impl Stage {
+    async fn write(&mut self, rows: impl block::Rows, level: u8) -> io::Result<Frame> {
         self.serial += 1;
-        let w = &self.owner;
-        let space = self
-            .peak
-            .saturating_sub(w.bytes()?)
-            .saturating_sub(serde_json::to_vec(&w.m)?.len() as u64 + 768);
-        block::write(
-            &w.root,
-            w.access,
-            w.m.generation,
+        block::stream(
+            &self.root,
+            self.access,
+            self.generation,
             self.serial,
             level,
-            space,
+            &self.slice,
             rows,
-        )?
+        )
+        .await?
         .ok_or_else(invalid)
     }
-    fn seal(&mut self) -> io::Result<()> {
-        let w = &mut *self.owner;
-        let mut parts = BTreeMap::<u64, Vec<Record>>::new();
-        for f in w.m.frames.iter().filter(|f| !f.block) {
-            for r in f.read(&w.root)? {
-                parts
-                    .entry(r.sample.event_ns / w.m.width_ns)
-                    .or_default()
-                    .push(r);
-            }
-        }
-        w.m.frames.retain(|f| f.block);
-        for rows in parts.into_values() {
-            let f = self.write(sort(rows)?.into_iter().map(Ok), 0)?;
-            self.owner.m.frames.push(f);
-        }
-        Ok(())
-    }
-    fn merge(&mut self, inputs: &[Frame], job: Job) -> io::Result<Frame> {
+    async fn merge(&mut self, inputs: &[Frame], job: Job) -> io::Result<Frame> {
         // Account for legacy whole-frame decoders separately. CLB2
         // cursors retain a group, a footer decoder and sequence pages.
-        let mut estimate = self.owner.catalog.bytes().saturating_add(6 << 20);
+        let mut estimate = self.catalog.saturating_add(6 << 20);
         for f in inputs {
             let charge = if f.format == 1 {
                 f.decoded.saturating_mul(4)
@@ -203,39 +194,31 @@ impl Stage<'_> {
             };
             estimate = estimate.saturating_add(charge);
         }
-        if estimate > self.owner.limits.resident_bytes {
+        if estimate > self.memory {
             return Err(io::Error::new(
                 io::ErrorKind::OutOfMemory,
                 "raw merge workspace limit",
             ));
         }
+        self.slice.range = job.start..=job.end;
         let mut merge = Merge::default();
         for f in inputs {
-            let rows: Rows = if f.format == 1 {
-                Box::new(sort(f.read(&self.owner.root)?)?.into_iter().map(Ok))
+            let rows = if f.format == 1 {
+                Input::Legacy(sort(f.read(&self.root)?)?.into_iter())
             } else {
-                f.rows(&self.owner.root)?
+                let file = super::secure::open_regular_file_read(&self.root.join(f.name()))?;
+                Input::Binary(Box::new(block::Cursor::open(file, f)?))
             };
-            merge.push(Box::new(rows.filter(move |r| {
-                r.as_ref()
-                    .ok()
-                    .is_none_or(|r| (job.start..=job.end).contains(&r.sample.event_ns))
-            })))?;
+            merge.push(rows, &self.slice.allowance).await?;
         }
-        let output = self.write(merge, job.level)?;
-        for f in inputs
-            .iter()
-            .filter(|f| f.generation == self.owner.m.generation)
-        {
-            fs::remove_file(self.owner.root.join(f.name()))?;
+        let output = self.write(merge, job.level).await?;
+        for f in inputs.iter().filter(|f| f.generation == self.generation) {
+            fs::remove_file(self.root.join(f.name()))?;
         }
         Ok(output)
     }
-    fn promote(&mut self, job: Job) -> io::Result<()> {
-        let (mut inputs, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.owner.m.frames)
-            .into_iter()
-            .partition(|f| job.includes(f));
-        self.owner.m.frames = rest;
+    async fn promote(mut self, job: Job, mut inputs: Vec<Frame>) -> io::Result<Vec<Frame>> {
+        let mut outputs = Vec::new();
         for f in &inputs {
             // The oldest eligible window cannot have a prefix. Preserve its suffix
             // at the original level, including legacy data crossing many windows.
@@ -245,17 +228,18 @@ impl Stage<'_> {
             if f.max_ns > job.end && f.format == 1 {
                 // Legacy files may span more than two width partitions.
                 let mut suffixes = BTreeMap::<u64, Vec<Record>>::new();
-                for r in f.read(&self.owner.root)? {
+                for r in f.read(&self.root)? {
                     if r.sample.event_ns > job.end {
                         suffixes
-                            .entry(r.sample.event_ns / self.owner.m.width_ns)
+                            .entry(r.sample.event_ns / self.width)
                             .or_default()
                             .push(r);
                     }
                 }
                 for rows in suffixes.into_values() {
-                    let suffix = self.write(sort(rows)?.into_iter().map(Ok), 0)?;
-                    self.owner.m.frames.push(suffix);
+                    self.slice.range = 0..=u64::MAX;
+                    let suffix = self.write(sort(rows)?.into_iter().map(Ok), 0).await?;
+                    outputs.push(suffix);
                 }
             } else if f.max_ns > job.end {
                 let suffix = Job {
@@ -263,8 +247,8 @@ impl Stage<'_> {
                     end: u64::MAX,
                     level: f.level.unwrap_or(0),
                 };
-                let remainder = self.merge(std::slice::from_ref(f), suffix)?;
-                self.owner.m.frames.push(remainder);
+                let remainder = self.merge(std::slice::from_ref(f), suffix).await?;
+                outputs.push(remainder);
             }
         }
         while inputs.len() > FAN_IN {
@@ -273,19 +257,79 @@ impl Stage<'_> {
                 if batch.len() == 1 {
                     runs.push(batch[0].clone());
                 } else {
-                    runs.push(self.merge(batch, job)?);
+                    runs.push(self.merge(batch, job).await?);
                 }
             }
             inputs = runs;
         }
-        let f = self.merge(&inputs, job)?;
-        self.owner.m.frames.push(f);
-        Ok(())
+        let f = self.merge(&inputs, job).await?;
+        outputs.push(f);
+        Ok(outputs)
+    }
+}
+
+type Work = std::pin::Pin<Box<dyn Future<Output = io::Result<Vec<Frame>>> + Send>>;
+pub(super) struct Promotion {
+    generation: u64,
+    inputs: Vec<Frame>,
+    slice: Arc<block::Allowance>,
+    work: std::panic::AssertUnwindSafe<Work>,
+}
+impl Promotion {
+    fn new(owner: &Writer, job: Job) -> io::Result<Self> {
+        let generation = owner.m.generation.checked_add(1).ok_or_else(invalid)?;
+        let inputs: Vec<_> = owner
+            .m
+            .frames
+            .iter()
+            .filter(|f| job.includes(f))
+            .cloned()
+            .collect();
+        let slice = Arc::new(block::Allowance::default());
+        let stage = Stage {
+            root: owner.root.clone(),
+            access: owner.access,
+            generation,
+            serial: FIRST_RUN,
+            width: owner.m.width_ns,
+            memory: owner.limits.resident_bytes,
+            catalog: owner.catalog.bytes(),
+            slice: block::Slice::new(slice.clone()),
+        };
+        // The future owns only unpublished files. Unwinding drops the
+        // staging state, leaving the owner to reload CURRENT as usual.
+        let work: Work = Box::pin(stage.promote(job, inputs.clone()));
+        Ok(Self {
+            generation,
+            inputs,
+            slice,
+            work: std::panic::AssertUnwindSafe(work),
+        })
+    }
+    pub(super) fn owns(&self, name: &str) -> bool {
+        if [".block-", ".sequence.", ".dictionary.", ".posting."]
+            .iter()
+            .any(|stem| name.starts_with(stem))
+            && name.strip_suffix(".tmp").is_some()
+        {
+            return true;
+        }
+        name.strip_prefix("block-")
+            .and_then(|s| s.split_once('-'))
+            .is_some_and(|(gen_id, file)| {
+                gen_id.parse::<u64>() == Ok(self.generation)
+                    && file.parse::<u64>().is_ok_and(|n| n > FIRST_RUN)
+            })
     }
 }
 impl Writer {
     pub(super) fn job(&self, now: u64) -> Option<Job> {
         self.m.job(now, self.limits.late_window_ms * 1_000_000)
+    }
+    /// True when another bounded owner slice can advance compaction.
+    #[must_use]
+    pub fn pending_promotion(&self, now: u64) -> bool {
+        self.promotion.is_some() || self.job(now).is_some()
     }
     #[must_use]
     pub fn workspace(&self, now: u64) -> u64 {
@@ -300,27 +344,90 @@ impl Writer {
                 n.saturating_add((f.decoded as u64).saturating_mul(4))
             })
     }
-    pub(super) fn stage_compaction(
-        &mut self,
-        b: Budget,
-        over_cap: bool,
-        job: Option<Job>,
-    ) -> io::Result<()> {
-        let mut stage = Stage {
-            owner: self,
-            peak: b.peak.min(b.cap),
-            serial: 0,
-        };
-        if let Some(job) = job {
-            stage.promote(job)?;
-        } else {
-            stage.seal()?;
+    pub(super) fn seal(&mut self, b: Budget, over_cap: bool) -> io::Result<()> {
+        let w = self;
+        let mut parts = BTreeMap::<u64, Vec<Record>>::new();
+        for f in w.m.frames.iter().filter(|f| !f.block) {
+            for r in f.read(&w.root)? {
+                parts
+                    .entry(r.sample.event_ns / w.m.width_ns)
+                    .or_default()
+                    .push(r);
+            }
+        }
+        w.m.frames.retain(|f| f.block);
+        for (i, rows) in parts.into_values().enumerate() {
+            let space = w.space(b)?;
+            let f = block::write(
+                &w.root,
+                w.access,
+                w.m.generation,
+                i as u64 + 1,
+                0,
+                space,
+                sort(rows)?.into_iter().map(Ok),
+            )?
+            .ok_or_else(invalid)?;
+            w.m.frames.push(f);
         }
         boundary("compacted")?;
-        self.prune(b, over_cap)
+        w.prune(b, over_cap)
+    }
+
+    fn space(&self, b: Budget) -> io::Result<u64> {
+        Ok(b.peak
+            .min(b.cap)
+            .saturating_sub(self.bytes()?)
+            .saturating_sub(serde_json::to_vec(&self.m)?.len() as u64 + 768))
+    }
+    pub(super) fn promote(&mut self, b: Budget, job: Job) -> io::Result<()> {
+        let mut active = match self.promotion.take() {
+            Some(work) => work,
+            None => Promotion::new(self, job)?,
+        };
+        // Only the owner polls. A WAL commit can change the generation
+        // between polls. Rebase on it only while all pinned inputs survive.
+        if !active
+            .inputs
+            .iter()
+            .all(|input| self.m.frames.contains(input))
+        {
+            drop(active);
+            return self.reclaim();
+        }
+        active.slice.start(self.space(b)?);
+        let mut cx = Context::from_waker(Waker::noop());
+        let outputs = match active.work.0.as_mut().poll(&mut cx) {
+            Poll::Pending => {
+                self.promotion = Some(active);
+                return Ok(());
+            }
+            Poll::Ready(Err(error)) => {
+                drop(active);
+                self.reclaim()?;
+                return Err(error);
+            }
+            Poll::Ready(Ok(outputs)) => outputs,
+        };
+        let inputs = active.inputs;
+        let result = self.transaction(b, |w| {
+            w.m.frames.retain(|f| !inputs.contains(f));
+            w.m.frames.extend(outputs);
+            boundary("compacted")?;
+            w.prune(b, false)
+        });
+        match result {
+            Ok(()) => Ok(()),
+            Err(super::WriteError::Retryable(e)) => {
+                if !self.needs_reload {
+                    self.reclaim()?;
+                }
+                Err(e)
+            }
+            Err(super::WriteError::Visible(e)) => Err(io::Error::other(e)),
+        }
     }
 }
-
 impl Writer {
     // Overlapping legacy publications are exceptional. Validate identical
     // copies in bounded passes before reclaiming any part of their union.

@@ -2,11 +2,11 @@
 //! Sorted partial runs use exactly the footer gap/length representation.
 use super::{Sequences, Sink, check, invalid, io, number, secure, var};
 use std::{
-    cell::Cell,
     cmp::Reverse,
     collections::BinaryHeap,
     io::{BufRead, BufReader, BufWriter, Write},
     path::Path,
+    sync::atomic::AtomicU64,
 };
 
 #[derive(Default)]
@@ -15,14 +15,14 @@ pub(super) struct Runs {
     files: Vec<secure::PinnedTempFile>,
 }
 impl Runs {
-    pub(super) fn insert(&mut self, n: u64, root: &Path, left: &Cell<u64>) -> io::Result<()> {
+    pub(super) fn insert(&mut self, n: u64, root: &Path, left: &AtomicU64) -> io::Result<()> {
         self.pending.insert(n)?;
         if self.pending.0.len() >= 4096 {
             self.flush(root, left)?;
         }
         Ok(())
     }
-    fn flush(&mut self, root: &Path, left: &Cell<u64>) -> io::Result<()> {
+    fn flush(&mut self, root: &Path, left: &AtomicU64) -> io::Result<()> {
         if self.pending.0.is_empty() {
             return Ok(());
         }
@@ -89,7 +89,7 @@ impl Runs {
         &mut self,
         w: &mut impl Write,
         root: &Path,
-        left: &Cell<u64>,
+        left: &AtomicU64,
     ) -> io::Result<()> {
         if self.files.is_empty() {
             var(w, self.pending.runs(|_, _| Ok(()))?)?;

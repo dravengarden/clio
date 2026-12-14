@@ -22,9 +22,13 @@ fn optional(b: &mut &[u8]) -> io::Result<Option<f64>> {
 fn signed(b: &mut &[u8]) -> io::Result<i32> {
     i32::try_from(unzig(get(b)?)).map_err(|_| invalid())
 }
-fn list<T>(b: &mut &[u8], read: fn(&mut &[u8]) -> io::Result<T>) -> io::Result<Vec<T>> {
+fn list<T>(
+    b: &mut &[u8],
+    limit: usize,
+    read: fn(&mut &[u8]) -> io::Result<T>,
+) -> io::Result<Vec<T>> {
     let n = get(b)?;
-    if n > b.len() as u64 {
+    if n > limit as u64 || n > b.len() as u64 {
         return Err(invalid());
     }
     (0..n).map(|_| read(b)).collect()
@@ -32,7 +36,7 @@ fn list<T>(b: &mut &[u8], read: fn(&mut &[u8]) -> io::Result<T>) -> io::Result<V
 fn buckets(b: &mut &[u8]) -> io::Result<Buckets> {
     Ok(Buckets {
         offset: signed(b)?,
-        bucket_counts: list(b, get)?,
+        bucket_counts: list(b, clio_core::MAX_EXPONENTIAL_HISTOGRAM_BUCKETS * 2, get)?,
     })
 }
 fn histogram(b: &mut &[u8], kind: Kind) -> io::Result<V> {
@@ -42,8 +46,8 @@ fn histogram(b: &mut &[u8], kind: Kind) -> io::Result<V> {
             sum: optional(b)?,
             min: optional(b)?,
             max: optional(b)?,
-            bounds: list(b, float)?,
-            bucket_counts: list(b, get)?,
+            bounds: list(b, clio_core::MAX_EXPLICIT_HISTOGRAM_BOUNDS, float)?,
+            bucket_counts: list(b, clio_core::MAX_EXPLICIT_HISTOGRAM_BOUNDS + 1, get)?,
         }),
         Kind::Exponential(_) => V::Exponential(ExpHistogram {
             scale: signed(b)?,
@@ -221,9 +225,10 @@ fn column(b: &mut &[u8], n: usize) -> io::Result<Vec<u64>> {
 pub(in crate::raw) fn decode_chunk(
     b: &mut &[u8],
     series: &super::Arc<super::Series>,
+    remaining: u64,
 ) -> io::Result<Vec<Record>> {
     let n = usize::try_from(get(b)?).map_err(|_| invalid())?;
-    if n == 0 || n > b.len() / 4 {
+    if n == 0 || n as u64 > remaining || n > b.len() / 4 {
         return Err(invalid());
     }
     let sequence = column(b, n)?;

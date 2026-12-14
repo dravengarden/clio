@@ -135,6 +135,7 @@ impl Catalog {
 pub struct Writer {
     root: PathBuf,
     access: EvidenceAccess,
+    promotion: Option<merge::Promotion>,
     _owner: File,
     m: Manifest,
     limits: Limits,
@@ -237,6 +238,7 @@ impl Writer {
         let mut w = Self {
             root,
             access,
+            promotion: None,
             _owner: owner,
             m,
             limits,
@@ -260,6 +262,7 @@ impl Writer {
     // Reconcile the pointer under the original owner lock. A failed directory
     // sync must be retried before advancing proof or unlinking old files.
     fn reload(&mut self, now_ns: u64) -> io::Result<()> {
+        self.promotion = None;
         self.m = if self.root.join("CURRENT").try_exists()? {
             Manifest::load(&self.root)?
         } else if self.watermark.get().is_none() && !self.root.join("ESTABLISHED").try_exists()? {
@@ -423,6 +426,9 @@ impl Writer {
             let entry = entry?;
             let name = entry.file_name();
             let name = name.to_string_lossy();
+            if self.promotion.as_ref().is_some_and(|p| p.owns(&name)) {
+                continue;
+            }
             let generated = ["wal-", "block-", "manifest-"].iter().any(|p| {
                 name.strip_prefix(p)
                     .is_some_and(|n| n.split('-').all(|s| s.parse::<u64>().is_ok()))
@@ -551,6 +557,16 @@ impl Budget {
 impl Writer {
     pub fn bytes(&self) -> io::Result<u64> {
         fs::read_dir(&self.root)?.try_fold(0u64, |n, e| Ok(n.saturating_add(e?.metadata()?.len())))
+    }
+    fn under_pressure(&self, b: Budget) -> io::Result<bool> {
+        // Unpublished scratch and pinned files consume real peak space but
+        // cannot justify eviction of otherwise retained observations.
+        let live = self
+            .m
+            .frames
+            .iter()
+            .fold(0u64, |n, f| n.saturating_add(f.len));
+        Ok(live.saturating_add(serde_json::to_vec(&self.m)?.len() as u64 + 256) > b.retained())
     }
     fn room(&self, peak: u64, extra: usize) -> io::Result<()> {
         if self.bytes()?.saturating_add(extra as u64) > peak {
@@ -727,14 +743,22 @@ impl Writer {
         }
         // A maintenance error cannot have published the caller's new batch.
         let previous = self.m.pruned;
-        let over_cap = self.bytes()? > b.retained();
+        let over_cap = self.under_pressure(b)?;
         let seal = self.m.frames.iter().any(|f| !f.block);
-        let job = if seal || over_cap {
+        let expired = self.m.frames.iter().any(|f| f.max_ns < b.cutoff_ns);
+        let job = if seal || over_cap || expired {
             None
         } else {
             self.job(b.now_ns)
         };
-        self.transaction(b, |w| w.stage_compaction(b, over_cap, job))
+        if let Some(job) = job {
+            return self.promote(b, job);
+        }
+        if over_cap || expired {
+            self.promotion = None;
+            self.reclaim()?;
+        }
+        self.transaction(b, |w| w.seal(b, over_cap))
             .map_err(io::Error::other)?;
         if previous == self.m.pruned {
             if seal {
@@ -809,7 +833,7 @@ impl Writer {
         }) || self.m.wal_bytes() >= self.limits.resident_bytes.min(4 << 20) / 4
             || self.m.wal_bytes() as u64 > b.cap / 16
             || self.m.frames.iter().filter(|f| !f.block).count() >= 64
-            || self.bytes()? > b.retained();
+            || self.under_pressure(b)?;
         if seal {
             self.compact(b)?;
         } else if let Some(job) = self.job(b.now_ns) {
@@ -818,11 +842,7 @@ impl Writer {
                 peak: b.peak.min(b.cap).saturating_sub(reserved),
                 ..b
             };
-            self.transaction(stage, |w| w.stage_compaction(stage, false, Some(job)))
-                .map_err(|e| match e {
-                    WriteError::Retryable(e) => e,
-                    WriteError::Visible(e) => io::Error::other(e),
-                })?;
+            self.promote(stage, job)?;
         } else if self.m.losses.iter().any(|l| l.through_ns < b.cutoff_ns) {
             // Expiring loss metadata alone must not clear pending overlaps.
             self.transaction(b, |w| {
