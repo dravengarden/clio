@@ -13,15 +13,25 @@ use std::{
 pub struct Input {
     #[command(flatten)]
     offline: Offline,
+    #[arg(long, required_unless_present = "expr", conflicts_with = "expr")]
+    file: Option<PathBuf>,
+    /// Strict `PromQL` subset.
     #[arg(long)]
-    file: PathBuf,
+    expr: Option<String>,
+    #[arg(long, default_value = "1m")]
+    step: String,
     #[arg(long)]
     json: bool,
 }
 #[derive(Subcommand)]
 pub enum Action {
     Check(Input),
-    Explain(Input),
+    Explain {
+        #[command(flatten)]
+        input: Input,
+        #[command(flatten)]
+        scan: Scan,
+    },
     Run {
         #[command(flatten)]
         input: Input,
@@ -183,7 +193,7 @@ pub struct Offline {
     config: Option<PathBuf>,
 }
 impl Offline {
-    fn pacer(&self) -> Pacer {
+    pub(crate) fn pacer(&self) -> Pacer {
         let base = self.config.as_ref().map(|path| {
             #[derive(serde::Deserialize, Default)]
             struct File {
@@ -217,6 +227,7 @@ pub fn capabilities(options: &Offline) {
         .unwrap()
         .extend(json!(pace.limits).as_object().unwrap().clone());
     let profile = json!({
+        "metrics":crate::metric::capabilities(&pace),
         "rules":"contracts/rule-v1.json","replay":["recompute","decision"],"track":["sequence","consecutive","without"],"populations":true,"profiles":["constrained","standard","performance"],"throttled_ms":0,"active_limits":pace.limits,"version":1,"profile":"cel-v1","source":"log_fs","schema":"contracts/plan-v1.json",
         "types":["bool","int","double","string","bytes","duration","timestamp"],
         "functions":["size","contains","startsWith","endsWith","double","bytes","duration","timestamp"],
@@ -236,11 +247,7 @@ fn fail(error: &Diagnostic) -> ! {
     println!("{}", json!({"ok":false,"diagnostics":[error]}));
     std::process::exit(2)
 }
-fn load(file: &Path) -> Result<PlanV1> {
-    let mut src = String::new();
-    std::fs::File::open(file)?
-        .take(MAX_PLAN as u64 + 1)
-        .read_to_string(&mut src)?;
+fn decode_row(file: &Path, src: &str) -> PlanV1 {
     let invalid = |span, suggestion| {
         fail(&Diagnostic {
             code: "PLAN_DECODE",
@@ -253,12 +260,12 @@ fn load(file: &Path) -> Result<PlanV1> {
         invalid([MAX_PLAN, src.len()], "reduce plan to 65536 bytes".into());
     }
     if file.extension().is_some_and(|s| s == "toml") || !src.trim_start().starts_with('{') {
-        Ok(toml::from_str(&src).unwrap_or_else(|e| {
+        toml::from_str(src).unwrap_or_else(|e| {
             let span = e.span().unwrap_or_default();
             invalid([span.start, span.end], e.message().into())
-        }))
+        })
     } else {
-        Ok(serde_json::from_str(&src).unwrap_or_else(|e| {
+        serde_json::from_str(src).unwrap_or_else(|e| {
             let offset = src
                 .split_inclusive('\n')
                 .take(e.line().saturating_sub(1))
@@ -266,7 +273,7 @@ fn load(file: &Path) -> Result<PlanV1> {
                 .sum::<usize>()
                 + e.column().saturating_sub(1);
             invalid([offset, offset + 1], e.to_string())
-        }))
+        })
     }
 }
 #[derive(serde::Serialize)]
@@ -276,7 +283,7 @@ struct RunOutput<'a> {
     limits: &'a clio_compute::Budget,
     throttled_ms: u64,
 }
-fn parse_time_arg(raw: &str, now_ms: u64, field: &str) -> u64 {
+pub(crate) fn parse_time_arg(raw: &str, now_ms: u64, field: &str) -> u64 {
     if let Ok(t) = raw.parse::<u64>() {
         return t;
     }
@@ -365,16 +372,71 @@ fn suggest_binding_name(path: &str, used: &BTreeMap<String, serde_json::Value>) 
 
 pub fn plan(action: Action) -> Result<()> {
     let input = match &action {
-        Action::Check(i) | Action::Explain(i) | Action::Run { input: i, .. } => i,
+        Action::Check(i) | Action::Explain { input: i, .. } | Action::Run { input: i, .. } => i,
     };
-    let checked = clio_cel::check(load(&input.file)?).unwrap_or_else(|e| fail(&e));
+    let mut src = String::new();
+    if let Some(path) = &input.file {
+        std::fs::File::open(path)?
+            .take(MAX_PLAN as u64 + 1)
+            .read_to_string(&mut src)?;
+    }
+    let metric = input.expr.is_some()
+        || input
+            .file
+            .as_ref()
+            .is_some_and(|p| p.extension().is_some_and(|s| s == "promql"))
+        || if src.trim_start().starts_with('{') {
+            serde_json::from_str::<serde_json::Value>(&src).is_ok_and(|v| v.get("nodes").is_some())
+        } else {
+            toml::from_str::<toml::Value>(&src).is_ok_and(|v| v.get("nodes").is_some())
+        };
+    if metric {
+        let check = matches!(action, Action::Check(_));
+        let explain = matches!(action, Action::Explain { .. });
+        let (input, dir, from, to) = match action {
+            Action::Check(i) => (i, PathBuf::from("."), None, None),
+            Action::Explain { input, scan } | Action::Run { input, scan } => {
+                if scan.sources.is_some()
+                    || scan.level.is_some()
+                    || scan.service.is_some()
+                    || scan.contains.is_some()
+                {
+                    invalid_limit("use metric label selectors for raw queries")
+                }
+                (input, scan.data_dir.unwrap_or(scan.dir), scan.from, scan.to)
+            }
+        };
+        let plan = if let Some(expr) = input.expr {
+            clio_promql::parse(&expr).unwrap_or_else(|e| {
+                println!("{}", json!({"ok":false,"diagnostics":[e]}));
+                std::process::exit(2)
+            })
+        } else {
+            crate::metric::decode(input.file.as_ref().unwrap(), &src)
+        };
+        crate::metric::plan_query(
+            plan,
+            &crate::metric::Common {
+                offline: input.offline,
+                dir,
+                from,
+                to,
+                json: input.json,
+            },
+            check,
+            explain,
+            &input.step,
+        )
+    }
+    let checked = clio_cel::check(decode_row(input.file.as_ref().unwrap(), &src))
+        .unwrap_or_else(|e| fail(&e));
     let pace = input.offline.pacer();
     if checked.logical.state_bytes > pace.limits.max_memory_bytes {
         invalid_limit("plan exceeds max_memory_bytes")
     }
     match action {
         Action::Check(_) => println!("{}", json!({"ok":true,"diagnostics":checked.logical.lints})),
-        Action::Explain(_) => {
+        Action::Explain { .. } => {
             let mut v = json!(checked);
             v["limits"] = json!(pace.limits);
             v["throttled_ms"] = json!(0);

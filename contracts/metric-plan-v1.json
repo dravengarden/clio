@@ -1,0 +1,366 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/dravengarden/clio/contracts/metric-plan-v1.json",
+  "title": "Clio MetricPlanV1",
+  "description": "Topological DAG with zero-based references to earlier nodes. The final node is the result. Use clio plan check for arity, shapes and bounds. Selectors may declare kind and unit, verified against raw data before evaluation. String arguments follow expression arguments. All durations are milliseconds.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "nodes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "op": {
+            "enum": [
+              "literal",
+              "select",
+              "subquery",
+              "sum",
+              "avg",
+              "min",
+              "max",
+              "group",
+              "count",
+              "topk",
+              "bottomk",
+              "stddev",
+              "stdvar",
+              "quantile",
+              "+",
+              "-",
+              "*",
+              "/",
+              "%",
+              "^",
+              "==",
+              "!=",
+              ">",
+              "<",
+              ">=",
+              "<=",
+              "and",
+              "or",
+              "unless",
+              "rate",
+              "irate",
+              "increase",
+              "resets",
+              "delta",
+              "idelta",
+              "deriv",
+              "predict_linear",
+              "changes",
+              "sum_over_time",
+              "avg_over_time",
+              "min_over_time",
+              "max_over_time",
+              "last_over_time",
+              "count_over_time",
+              "present_over_time",
+              "stddev_over_time",
+              "stdvar_over_time",
+              "quantile_over_time",
+              "absent_over_time",
+              "absent",
+              "abs",
+              "ceil",
+              "floor",
+              "round",
+              "time",
+              "timestamp",
+              "vector",
+              "scalar",
+              "clamp",
+              "clamp_min",
+              "clamp_max",
+              "label_replace",
+              "label_join",
+              "histogram_count",
+              "histogram_sum",
+              "histogram_fraction",
+              "histogram_quantile"
+            ]
+          },
+          "args": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 127
+            },
+            "maxItems": 3
+          },
+          "number": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "matchers": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "key": {
+                  "type": "string",
+                  "pattern": "^[a-zA-Z_][a-zA-Z_0-9]{0,254}$"
+                },
+                "op": {
+                  "enum": [
+                    "=",
+                    "!=",
+                    "=~",
+                    "!~"
+                  ]
+                },
+                "value": {
+                  "type": "string",
+                  "maxLength": 1024
+                }
+              },
+              "required": [
+                "key",
+                "op",
+                "value"
+              ]
+            }
+          },
+          "strings": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 1024
+            }
+          },
+          "grouping": {
+            "enum": [
+              "on",
+              "ignoring",
+              "by",
+              "without",
+              null
+            ]
+          },
+          "labels": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[a-zA-Z_][a-zA-Z_0-9]{0,254}$"
+            },
+            "uniqueItems": true
+          },
+          "side": {
+            "enum": [
+              "group_left",
+              "group_right",
+              null
+            ]
+          },
+          "include": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[a-zA-Z_][a-zA-Z_0-9]{0,254}$"
+            },
+            "uniqueItems": true
+          },
+          "boolean": {
+            "type": "boolean"
+          },
+          "window_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 31622400000
+          },
+          "resolution_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 31622400000
+          },
+          "offset_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 31622400000
+          },
+          "kind": {
+            "oneOf": [
+              {
+                "enum": [
+                  "Gauge"
+                ]
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "Sum": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "monotonic": {
+                        "type": "boolean"
+                      },
+                      "temporality": {
+                        "enum": [
+                          "Delta",
+                          "Cumulative"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "monotonic",
+                      "temporality"
+                    ]
+                  }
+                },
+                "required": [
+                  "Sum"
+                ]
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "Explicit": {
+                    "enum": [
+                      "Delta",
+                      "Cumulative"
+                    ]
+                  }
+                },
+                "required": [
+                  "Explicit"
+                ]
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "Exponential": {
+                    "enum": [
+                      "Delta",
+                      "Cumulative"
+                    ]
+                  }
+                },
+                "required": [
+                  "Exponential"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "unit": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "op"
+        ]
+      },
+      "minItems": 1,
+      "maxItems": 128
+    },
+    "lookback_ms": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 31622400000,
+      "default": 300000
+    },
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "max_selected_series": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "max_scanned_samples": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "max_decoded_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "max_output_samples": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "max_evaluation_steps": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "max_window_samples": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "max_join_entries": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "max_histogram_buckets": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "max_regex_work": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "max_intermediate_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        }
+      }
+    }
+  },
+  "required": [
+    "version",
+    "nodes"
+  ],
+  "examples": [
+    {
+      "version": 1,
+      "nodes": [
+        {
+          "op": "select",
+          "matchers": [
+            {
+              "key": "__name__",
+              "op": "=",
+              "value": "requests_total"
+            }
+          ],
+          "window_ms": 60000
+        },
+        {
+          "op": "rate",
+          "args": [
+            0
+          ]
+        }
+      ]
+    }
+  ]
+}

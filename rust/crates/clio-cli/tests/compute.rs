@@ -1686,3 +1686,117 @@ fn data_dir_flat_precedence_and_conflicts() {
         }
     }
 }
+
+#[test]
+fn raw_metric_cli_diagnostics_plans_and_privacy() {
+    use clio_core::raw::{Kind, Sample, SampleValue, Series};
+    use clio_fs::{
+        EvidenceAccess,
+        raw::{Budget, Limits, Writer},
+    };
+    let dir = Temp::new("raw-metric");
+    assert_eq!(
+        dir.run(&["metrics", "schema"], 1)["coverage"],
+        "unavailable"
+    );
+    let mut w = Writer::open(&dir.0, EvidenceAccess::Private, Limits::default(), 1).unwrap();
+    let budget = Budget {
+        peak: 64 << 20,
+        cap: 64 << 20,
+        now_ns: 400_000_000_000,
+        cutoff_ns: 1,
+        max_services: 10,
+    };
+    let rows = [
+        ("scrape_interval_ms", 5000),
+        ("scrape_expected_ms", 400_000),
+        ("up", 0),
+        ("scrape_complete", 0),
+        ("used", 8),
+    ]
+    .map(|(name, v)| {
+        Ok(Sample {
+            series: Arc::new(Series {
+                service: "prometheus".into(),
+                scope: "clio.pull".into(),
+                scope_schema: String::new(),
+                scope_version: String::new(),
+                scope_labels: std::collections::BTreeMap::default(),
+                resource: Arc::default(),
+                resource_schema: "".into(),
+                unit: "1".into(),
+                kind: Kind::Gauge,
+                name: name.into(),
+                labels: [
+                    ("target_id".into(), json!("sensitive-id")),
+                    ("job".into(), json!("sensitive-value")),
+                ]
+                .into(),
+            }),
+            event_ns: budget.now_ns,
+            received_ns: budget.now_ns,
+            start_ns: 0,
+            flags: 0,
+            explicit_time: true,
+            value: SampleValue::Int(v),
+        })
+    });
+    w.append(rows, [], budget).unwrap();
+    drop(w);
+    for cmd in ["schema", "cardinality", "targets", "gaps"] {
+        let result = dir.run(&["metrics", cmd, "--from", "395000", "--to", "400000"], 3);
+        assert!(!result.to_string().contains("sensitive"));
+        assert!(
+            !result["results"].as_array().unwrap().is_empty(),
+            "{result}"
+        );
+        assert_eq!(result["coverage"], "partial");
+    }
+    assert_eq!(
+        dir.run(&["metrics", "schema", "--limit", "1", "--to", "400000"], 3)["truncated"],
+        true
+    );
+    let query = dir.run(
+        &[
+            "metrics",
+            "query",
+            "--expr",
+            "absent(missing)",
+            "--to",
+            "400000",
+        ],
+        3,
+    );
+    assert_eq!(query["steps"][0]["rows"], json!([]));
+    let plan = dir.run(&["plan", "check", "--expr", "used + 1"], 0);
+    fs::write(dir.0.join("m.json"), plan["plan"].to_string()).unwrap();
+    let explain = dir.run(
+        &["plan", "explain", "--file", "m.json", "--to", "400000"],
+        0,
+    );
+    assert_eq!(explain["cost"]["bounds"]["samples"], 5);
+    let evaluated = dir.run(&["plan", "run", "--file", "m.json", "--to", "400000"], 3);
+    assert_eq!(evaluated["steps"][0]["rows"][0]["samples"][0]["value"], 9.);
+    fs::write(dir.0.join("m.toml"), "version=1\n[[nodes]]\nop='time'").unwrap();
+    assert_eq!(
+        dir.run(
+            &[
+                "metrics", "query", "--file", "m.toml", "--from", "1000", "--to", "3000", "--step",
+                "1s"
+            ],
+            0
+        )["steps"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(
+        dir.run(&["metrics", "query", "--expr", "unknown(x)"], 2)["diagnostics"][0]["code"],
+        "METRIC_UNSUPPORTED"
+    );
+    assert_eq!(
+        dir.run(&["capabilities"], 0)["metrics"]["schema"],
+        "contracts/metric-plan-v1.json"
+    );
+}

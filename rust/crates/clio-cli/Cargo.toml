@@ -19,6 +19,7 @@ path = "src/main.rs"
 [dependencies]
 clio-cel.workspace = true
 clio-compute.workspace = true
+clio-promql.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 clio-core.workspace = true

@@ -1,4 +1,5 @@
 //! Deterministic compute. All time bounds are supplied by the author.
+pub mod metric;
 mod track;
 pub use track::*;
 mod limits;

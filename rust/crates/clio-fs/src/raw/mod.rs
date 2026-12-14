@@ -4,6 +4,10 @@
 mod codec;
 mod writer;
 use crate::{EvidenceAccess, fs_security as secure};
+use clio_compute::{
+    EXHAUSTED, Pacer,
+    metric::{Bounds, Checked, Cost, Error, Grid},
+};
 use clio_core::{Coverage, raw::Sample};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -269,6 +273,34 @@ impl Snapshot {
 /// Inclusive event-time bounds. Keep interval evidence separate, even across cutover.
 #[must_use]
 pub fn read_raw(data_dir: &Path, from_ns: u64, through_ns: u64) -> Snapshot {
+    scan(data_dir, from_ns, through_ns, None)
+        .expect("no admission without plan")
+        .0
+}
+
+/// Admission and execution share the same authenticated manifest, including on retries.
+pub fn metric_snapshot(
+    data_dir: &Path,
+    plan: &Checked,
+    grid: Grid,
+    pace: &Pacer,
+    explain: bool,
+) -> Result<(Snapshot, Option<Cost>), Error> {
+    plan.admit(grid, Bounds::default(), pace.limits.max_memory_bytes)?;
+    scan(
+        data_dir,
+        grid.from_ms.saturating_sub(plan.lookbehind()) * 1_000_000,
+        grid.to_ms * 1_000_000,
+        Some((plan, grid, pace, explain)),
+    )
+}
+fn scan(
+    data_dir: &Path,
+    from_ns: u64,
+    through_ns: u64,
+    query: Option<(&Checked, Grid, &Pacer, bool)>,
+) -> Result<(Snapshot, Option<Cost>), Error> {
+    let mut cost = None;
     let root = data_dir.join(ROOT);
     let mut answer = Snapshot {
         records: vec![],
@@ -292,17 +324,40 @@ pub fn read_raw(data_dir: &Path, from_ns: u64, through_ns: u64) -> Snapshot {
             synced_through: (m.high > 0).then(|| m.position()),
             losses: vec![],
         };
+        if let Some((plan, grid, pace, _)) = query {
+            let mut b = Bounds::default();
+            for f in &m.frames {
+                if f.max_ns >= from_ns && f.min_ns <= through_ns {
+                    b.samples = b.samples.saturating_add(f.count);
+                    b.decoded_bytes = b.decoded_bytes.saturating_add(f.decoded as u64);
+                    b.frame_bytes = b.frame_bytes.max(f.len);
+                }
+            }
+            cost = Some(plan.admit(grid, b, pace.limits.max_memory_bytes)?);
+        }
         if from_ns < m.cutover_ns {
             view.gap("raw history before cutover unavailable");
         }
         if m.pruned_through.is_some_and(|t| from_ns <= t) {
             view.gap("raw history pruned");
+            if query.is_some() {
+                view.losses.push(Loss {
+                    source: "*".into(),
+                    cause: "raw history pruned".into(),
+                    from_ns: 0,
+                    through_ns: m.pruned_through.unwrap(),
+                    count: m.pruned,
+                });
+            }
         }
         for l in &m.losses {
             if l.from_ns <= through_ns && l.through_ns >= from_ns {
                 view.gap(&l.cause);
                 view.losses.push(l.clone());
             }
+        }
+        if query.is_some_and(|(_, _, _, explain)| explain) {
+            return Ok((view, cost));
         }
         // Drop sequence hashes as soon as subsequent frames cannot overlap.
         // A narrow query need not retain the entire store's sequence history.
@@ -319,9 +374,22 @@ pub fn read_raw(data_dir: &Path, from_ns: u64, through_ns: u64) -> Snapshot {
                 retained += u128::from(f.count);
                 continue;
             }
+            if query.is_some_and(|(_, _, pace, _)| !pace.batch(f.len as usize)) {
+                view.gap(EXHAUSTED);
+                return Ok((view, cost));
+            }
             let Ok(rows) = f.read(&root) else {
                 damaged = true;
                 view.gap("missing or damaged raw frame");
+                if query.is_some() {
+                    view.losses.push(Loss {
+                        source: "*".into(),
+                        cause: "missing or damaged raw frame".into(),
+                        from_ns: f.min_ns,
+                        through_ns: f.max_ns,
+                        count: f.count,
+                    });
+                }
                 continue;
             };
             for row in rows {
@@ -350,12 +418,12 @@ pub fn read_raw(data_dir: &Path, from_ns: u64, through_ns: u64) -> Snapshot {
         }
         view.records.sort_unstable_by_key(Record::key);
         if !damaged {
-            return view;
+            return Ok((view, cost));
         }
         view.synced_through = None;
         answer = view;
     }
-    answer
+    Ok((answer, cost))
 }
 
 #[cfg(test)]

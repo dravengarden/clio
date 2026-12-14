@@ -19,6 +19,7 @@ use std::path::PathBuf;
 
 mod compute;
 mod ingest;
+mod metric;
 #[cfg(target_os = "linux")]
 mod pull;
 mod trace;
@@ -197,10 +198,13 @@ enum Commands {
         max_points: usize,
     },
     /// Read metric interval files and report totals per series.
+    #[command(subcommand_negates_reqs = true)]
     Metrics {
+        #[command(subcommand)]
+        action: Option<metric::Action>,
         /// Clio data directory or `metrics/` directory written by `clio serve` / `clio agg --emit-metrics`.
         #[arg(long, alias = "data-dir")]
-        dir: PathBuf,
+        dir: Option<PathBuf>,
         #[arg(long)]
         emitter: Option<String>,
         /// Metric names to keep (repeatable).
@@ -885,6 +889,11 @@ fn main() -> Result<()> {
             }
         },
         Commands::Metrics {
+            action: Some(action),
+            ..
+        } => metric::execute(&action),
+        Commands::Metrics {
+            action: None,
             dir,
             emitter,
             name,
@@ -894,7 +903,7 @@ fn main() -> Result<()> {
             json,
         } => {
             let report = read_metrics(
-                &dir,
+                &dir.context("metrics requires --dir")?,
                 &MetricsQuery {
                     emitter,
                     names: name,

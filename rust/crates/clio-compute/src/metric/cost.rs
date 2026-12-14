@@ -1,0 +1,246 @@
+use super::{BINARY, COUNTER, Checked, Error, MAX_MS, Result, Shape, error};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MetricLimits {
+    pub max_selected_series: u64,
+    pub max_scanned_samples: u64,
+    pub max_decoded_bytes: u64,
+    pub max_output_samples: u64,
+    pub max_evaluation_steps: u64,
+    pub max_window_samples: u64,
+    pub max_join_entries: u64,
+    pub max_histogram_buckets: u64,
+    pub max_regex_work: u64,
+    pub max_intermediate_bytes: u64,
+}
+impl Default for MetricLimits {
+    fn default() -> Self {
+        Self {
+            max_selected_series: 100_000,
+            max_scanned_samples: 2_000_000,
+            max_decoded_bytes: 256 << 20,
+            max_output_samples: 1_000_000,
+            max_evaluation_steps: 10_000_000,
+            max_window_samples: 1_000_000,
+            max_join_entries: 200_000,
+            max_histogram_buckets: 1_000_000,
+            max_regex_work: 64 << 20,
+            max_intermediate_bytes: 256 << 20,
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Grid {
+    pub from_ms: u64,
+    pub to_ms: u64,
+    pub step_ms: u64,
+}
+#[derive(Default, Debug, Clone, Copy, Serialize)]
+pub struct Bounds {
+    pub samples: u64,
+    pub decoded_bytes: u64,
+    pub frame_bytes: u64,
+}
+#[derive(Debug, Serialize)]
+pub struct Cost {
+    pub grid: Grid,
+    pub steps: u64,
+    pub lookbehind_ms: u64,
+    pub bounds: Bounds,
+    pub selected_series: u64,
+    pub evaluation_steps: u64,
+    pub window_samples: u64,
+    pub join_entries: u64,
+    pub output_samples: u64,
+    pub regex_work: u64,
+    pub histogram_buckets: u64,
+    pub intermediate_bytes: u64,
+    pub nodes: Vec<u64>,
+    pub limits: MetricLimits,
+}
+pub(super) fn exceeded(code: &'static str, span: [usize; 2], estimate: u64, limit: u64) -> Error {
+    Error {
+        estimate: Some(estimate),
+        limit: Some(limit),
+        ..error(
+            code,
+            span,
+            "narrow selector, shorten window or increase step",
+        )
+    }
+}
+impl Checked {
+    #[must_use]
+    pub fn lookbehind(&self) -> u64 {
+        let mut spans: Vec<u64> = vec![];
+        for n in &self.plan.nodes {
+            let mut ms = n.args.iter().map(|j| spans[*j]).max().unwrap_or_default()
+                + n.offset_ms
+                + n.window_ms;
+            if n.op == "select" && n.window_ms == 0 || COUNTER.contains(&n.op.as_str()) {
+                ms += self.plan.lookback_ms;
+            }
+            spans.push(ms);
+        }
+        *spans.last().unwrap()
+    }
+    pub fn admit(&self, g: Grid, b: Bounds, memory: usize) -> Result<Cost> {
+        if g.step_ms == 0 || g.from_ms > g.to_ms || g.to_ms > MAX_MS {
+            return Err(error(
+                "METRIC_GRID",
+                [0, 0],
+                "use ordered epoch milliseconds and a positive step",
+            ));
+        }
+        let steps = (g.to_ms - g.from_ms) / g.step_ms + 1;
+        let mut l = self.plan.limits.clone();
+        l.max_intermediate_bytes = l.max_intermediate_bytes.min(memory as u64);
+        let last = self.plan.nodes.len() - 1;
+        // W1 stores counts per frame, not distinct cardinalities. One identity
+        // per observation is the conservative bound before opening a block.
+        let mut predecessor = vec![false; last + 1];
+        for n in &self.plan.nodes {
+            if COUNTER.contains(&n.op.as_str()) {
+                predecessor[n.args[0]] = true;
+            }
+        }
+        let mut visits = vec![0u64; last + 1];
+        visits[last] = steps;
+        let mut window = 0;
+        let mut joins = 0;
+        let mut work = 0u64;
+        let mut regex = 0u64;
+        let mut widths: Vec<u64> = vec![];
+        let mut nodes = vec![0; last + 1];
+        let mut bytes = b
+            .decoded_bytes
+            .saturating_mul(5)
+            .saturating_add(b.frame_bytes)
+            .saturating_add(b.samples.saturating_mul(1024));
+        let check = |i: usize, code, x: u64, max: u64| {
+            if x > max || x == u64::MAX {
+                Err(exceeded(code, self.plan.nodes[i].span, x, max))
+            } else {
+                Ok(())
+            }
+        };
+        check(
+            last,
+            "max_scanned_samples",
+            b.samples,
+            l.max_scanned_samples,
+        )?;
+        check(
+            last,
+            "max_decoded_bytes",
+            b.decoded_bytes,
+            l.max_decoded_bytes,
+        )?;
+        check(
+            last,
+            "max_selected_series",
+            b.samples,
+            l.max_selected_series,
+        )?;
+        for (i, n) in self.plan.nodes.iter().enumerate() {
+            let op = n.op.as_str();
+            let width = if self.types[i].shape == Shape::Scalar
+                || matches!(op, "vector" | "absent" | "absent_over_time")
+            {
+                1
+            } else if op == "select" {
+                b.samples.max(1)
+            } else if op == "or" {
+                widths[n.args[0]].saturating_add(widths[n.args[1]])
+            } else {
+                n.args.iter().map(|a| widths[*a]).max().unwrap_or(1)
+            };
+            widths.push(width);
+        }
+        for (i, n) in self.plan.nodes.iter().enumerate().rev() {
+            let count = visits[i];
+            let width = widths[i];
+            let mult = if n.resolution_ms == 0 {
+                1
+            } else {
+                n.window_ms.div_ceil(n.resolution_ms) + u64::from(predecessor[i])
+            };
+            for a in &n.args {
+                visits[*a] = visits[*a].saturating_add(count.saturating_mul(mult));
+            }
+            nodes[i] = count.saturating_mul(width);
+            work = work.saturating_add(nodes[i]);
+            check(i, "max_evaluation_steps", work, l.max_evaluation_steps)?;
+            if self.types[i].shape == Shape::RangeVector {
+                window = window.max(width.saturating_mul(mult));
+                check(i, "max_window_samples", window, l.max_window_samples)?;
+            }
+            if BINARY.contains(&n.op.as_str())
+                && n.args
+                    .iter()
+                    .all(|a| self.types[*a].shape == Shape::InstantVector)
+            {
+                joins = joins.max(widths[n.args[0]].saturating_add(widths[n.args[1]]));
+                check(i, "max_join_entries", joins, l.max_join_entries)?;
+            }
+            let patterns = n.matchers.iter().filter(|m| m.op.ends_with('~')).count() as u64
+                + u64::from(n.op == "label_replace");
+            regex = regex.saturating_add(patterns.saturating_mul(nodes[i]));
+            check(i, "max_regex_work", regex, l.max_regex_work)?;
+            bytes = bytes
+                .saturating_add(width.saturating_mul(mult).saturating_mul(384))
+                .saturating_add(patterns.saturating_mul(131_072));
+        }
+        // Each encoded numeric bucket consumes at least one JSON digit.
+        // A classic bucket consumes a whole sample. Recheck actual decoded
+        // counts at runtime, including histogram-valued selectors.
+        let histogram_buckets = if self.plan.nodes.iter().any(|n| {
+            n.op.starts_with("histogram_")
+                || matches!(
+                    n.kind,
+                    Some(super::Kind::Explicit(_) | super::Kind::Exponential(_))
+                )
+        }) {
+            b.decoded_bytes.max(b.samples)
+        } else {
+            0
+        };
+        check(
+            last,
+            "max_histogram_buckets",
+            histogram_buckets,
+            l.max_histogram_buckets,
+        )?;
+        let output = if self.types[last].shape == Shape::RangeVector {
+            steps.saturating_mul(window)
+        } else {
+            nodes[last]
+        };
+        check(last, "max_output_samples", output, l.max_output_samples)?;
+        bytes = bytes.saturating_add(output.saturating_mul(384));
+        check(
+            last,
+            "max_intermediate_bytes",
+            bytes,
+            l.max_intermediate_bytes,
+        )?;
+        Ok(Cost {
+            grid: g,
+            steps,
+            lookbehind_ms: self.lookbehind(),
+            bounds: b,
+            selected_series: b.samples,
+            evaluation_steps: work,
+            window_samples: window,
+            join_entries: joins,
+            output_samples: output,
+            regex_work: regex,
+            histogram_buckets,
+            intermediate_bytes: bytes,
+            nodes,
+            limits: l,
+        })
+    }
+}

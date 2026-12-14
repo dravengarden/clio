@@ -738,3 +738,45 @@ fn stale_ends_minute_group_without_gap() {
     );
     assert_eq!(values, [serde_json::json!(7)]);
 }
+
+#[test]
+fn metric_admission_precedes_decode_while_owner_is_live() {
+    use clio_compute::{Limits as ComputeLimits, metric::MetricPlanV1};
+    let d = Temp::new();
+    let mut w = d.writer();
+    append(&mut w, vec![point(100), point(200)]);
+    let pace = Pacer::new(ComputeLimits::default().resolve().unwrap(), false);
+    let mut plan:MetricPlanV1=serde_json::from_str(r#"{"version":1,"nodes":[{"op":"select","matchers":[{"key":"__name__","op":"=","value":"requests"}]}]}"#).unwrap();
+    let grid = Grid {
+        from_ms: 1,
+        to_ms: 1,
+        step_ms: 1,
+    };
+    let checked = plan.clone().check().unwrap();
+    let (snap, cost) = metric_snapshot(&d.0, &checked, grid, &pace, true).unwrap();
+    assert_eq!(cost.unwrap().bounds.samples, 2);
+    assert!(snap.records.is_empty());
+    assert_eq!(
+        metric_snapshot(&d.0, &checked, grid, &pace, false)
+            .unwrap()
+            .0
+            .records
+            .len(),
+        2
+    );
+    fs::remove_file(d.0.join(ROOT).join(d.manifest().frames[0].name())).unwrap();
+    plan.limits.max_scanned_samples = 1;
+    assert_eq!(
+        metric_snapshot(&d.0, &plan.check().unwrap(), grid, &pace, false)
+            .unwrap_err()
+            .code,
+        "max_scanned_samples"
+    );
+    let (damaged, _) = metric_snapshot(&d.0, &checked, grid, &pace, false).unwrap();
+    assert!(
+        damaged
+            .losses
+            .iter()
+            .any(|g| g.from_ns == 100 && g.through_ns == 200)
+    );
+}

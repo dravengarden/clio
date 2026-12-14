@@ -178,6 +178,7 @@ dependencies = [
  "clio-core",
  "clio-fs",
  "clio-otlp",
+ "clio-promql",
  "clio-server",
  "clio-sources",
  "flate2",
@@ -199,6 +200,7 @@ version = "0.3.0"
 dependencies = [
  "clio-core",
  "libc",
+ "regex",
  "serde",
  "serde_json",
  "sha2",
@@ -237,6 +239,15 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "clio-promql"
+version = "0.3.0"
+dependencies = [
+ "clio-compute",
+ "clio-core",
+ "serde_json",
 ]
 
 [[package]]

@@ -5,7 +5,7 @@ export default defineSpecConfig({
   visibility: "public",
   areas: {
     compute: {
-      paths: ["rust/crates/clio-compute/**"],
+      paths: ["rust/crates/clio-compute/**", "rust/crates/clio-promql/**"],
       specs: ["specs/architecture/system.md", "specs/domains/compute.md"],
       requireSpec: true,
     },

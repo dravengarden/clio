@@ -1,0 +1,472 @@
+//! Offline raw diagnostics and typed queries. No collector initialization.
+use crate::compute::{Offline, parse_time_arg};
+use clap::{Args, Subcommand};
+use clio_compute::{
+    EXHAUSTED, MAX_PLAN, Pacer,
+    metric::{self, Checked, Dataset, Error, Gap, Grid, MetricLimits, MetricPlanV1, error},
+};
+use clio_core::{
+    Coverage,
+    raw::{Kind, SampleValue as V, Temporality},
+};
+use clio_fs::raw::{ROOT, metric_snapshot};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Read,
+    path::{Path, PathBuf},
+};
+pub fn capabilities(pace: &Pacer) -> Value {
+    json!({
+        "schema":"contracts/metric-plan-v1.json","version":1,"source":ROOT,"frontend":"promql-subset","commands":["schema","cardinality","targets","gaps","query"],"modes":["check","explain","run"],
+        "aggregations":metric::AGG,"binary":metric::BINARY,"functions":metric::FUNCTIONS,"counters":metric::COUNTER,"gauges":metric::GAUGE,"rollups":metric::ROLLUP,
+        "limits":MetricLimits{max_intermediate_bytes:pace.limits.max_memory_bytes as u64,..MetricLimits::default()},
+        "max_depth":metric::MAX_DEPTH,"max_nodes":metric::MAX_NODES,"expression_bytes":16384,"plan_bytes":MAX_PLAN,"lookback_ms":300_000,
+        "counter_semantics":"observed elapsed time with predecessor, no extrapolation"})
+}
+#[derive(Subcommand)]
+pub enum Action {
+    /// Inspect metric kinds, units, labels and sample cadence.
+    Schema(Inspect),
+    /// Count retained and active series by metric.
+    Cardinality(Inspect),
+    /// Inspect opaque scrape targets and health.
+    Targets(Inspect),
+    /// Inspect retained loss and schedule gaps.
+    Gaps(Inspect),
+    /// Evaluate a `PromQL` subset expression or JSON/TOML `MetricPlanV1`.
+    Query(Query),
+}
+#[derive(Args)]
+pub struct Common {
+    #[command(flatten)]
+    pub(crate) offline: Offline,
+    #[arg(long, alias = "data-dir", default_value = ".")]
+    pub(crate) dir: PathBuf,
+    #[arg(long)]
+    pub(crate) from: Option<String>,
+    #[arg(long)]
+    pub(crate) to: Option<String>,
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+#[derive(Args)]
+pub struct Inspect {
+    #[command(flatten)]
+    common: Common,
+    #[arg(long, alias = "name", default_value = "{__name__=~\".+\"}")]
+    selector: String,
+    #[arg(long, default_value_t = 100)]
+    limit: usize,
+}
+#[derive(Args)]
+pub struct Query {
+    #[command(flatten)]
+    common: Common,
+    #[arg(long, required_unless_present = "file", conflicts_with = "file")]
+    expr: Option<String>,
+    #[arg(long)]
+    file: Option<PathBuf>,
+    #[arg(long, default_value = "1m")]
+    step: String,
+    #[arg(long)]
+    lookback: Option<String>,
+    #[arg(long, conflicts_with = "explain")]
+    check: bool,
+    #[arg(long)]
+    explain: bool,
+}
+#[allow(clippy::needless_pass_by_value)]
+fn fail(e: Error) -> ! {
+    println!("{}", json!({"ok":false,"diagnostics":[e]}));
+    std::process::exit(2)
+}
+fn duration(s: &str) -> u64 {
+    s.parse()
+        .ok()
+        .or_else(|| crate::parse_duration_ms(s).ok())
+        .filter(|v| *v > 0)
+        .unwrap_or_else(|| {
+            fail(error(
+                "METRIC_DURATION",
+                [0, s.len()],
+                "use positive milliseconds or a duration",
+            ))
+        })
+}
+fn decode_error() -> Error {
+    error(
+        "METRIC_DECODE",
+        [0, 0],
+        "use a readable JSON/TOML MetricPlanV1 up to 64 KiB or a .promql file",
+    )
+}
+fn read(path: &Path) -> MetricPlanV1 {
+    let mut text = String::new();
+    if std::fs::File::open(path)
+        .and_then(|f| f.take(MAX_PLAN as u64 + 1).read_to_string(&mut text))
+        .is_err()
+        || text.len() > MAX_PLAN
+    {
+        fail(decode_error())
+    }
+    decode(path, &text)
+}
+pub fn decode(path: &Path, text: &str) -> MetricPlanV1 {
+    if text.len() > MAX_PLAN {
+        fail(decode_error())
+    }
+    if path.extension().is_some_and(|s| s == "promql") {
+        clio_promql::parse(text).unwrap_or_else(|e| fail(e))
+    } else if text.trim_start().starts_with('{') {
+        serde_json::from_str(text).unwrap_or_else(|_| fail(decode_error()))
+    } else {
+        toml::from_str(text).unwrap_or_else(|_| fail(decode_error()))
+    }
+}
+pub fn execute(action: &Action) -> ! {
+    let (common, selector) = match action {
+        Action::Query(q) => {
+            let mut plan = q.file.as_deref().map_or_else(
+                || clio_promql::parse(q.expr.as_deref().unwrap()).unwrap_or_else(|e| fail(e)),
+                read,
+            );
+            if let Some(s) = &q.lookback {
+                plan.lookback_ms = duration(s);
+            }
+            let common = &q.common;
+            plan_query(plan, common, q.check, q.explain, &q.step)
+        }
+        Action::Schema(x) | Action::Cardinality(x) | Action::Targets(x) | Action::Gaps(x) => {
+            (&x.common, x)
+        }
+    };
+    let c = clio_promql::compile(&selector.selector).unwrap_or_else(|e| fail(e));
+    if c.plan.nodes.len() != 1
+        || c.plan.nodes[0].op != "select"
+        || c.plan.nodes[0].window_ms + c.plan.nodes[0].offset_ms > 0
+    {
+        fail(error(
+            "METRIC_SELECTOR",
+            [0, 0],
+            "use an instant metric selector",
+        ))
+    }
+    let to = common.end();
+    let from = common.from.as_deref().map_or_else(
+        || to.saturating_sub(3_600_000),
+        |s| parse_time_arg(s, to, "from"),
+    );
+    let grid = Grid {
+        from_ms: from,
+        to_ms: to,
+        step_ms: to.saturating_sub(from).saturating_add(1),
+    };
+    run(&c, common, grid, false, Some((action, selector.limit)))
+}
+impl Common {
+    fn end(&self) -> u64 {
+        let now = clio_fs::now_epoch_ms();
+        self.to
+            .as_deref()
+            .map_or(now, |s| parse_time_arg(s, now, "to"))
+    }
+}
+pub fn plan_query(
+    plan: MetricPlanV1,
+    common: &Common,
+    check: bool,
+    explain: bool,
+    step: &str,
+) -> ! {
+    let c = plan.check().unwrap_or_else(|e| fail(e));
+    let to = common.end();
+    let from = common
+        .from
+        .as_deref()
+        .map_or(to, |s| parse_time_arg(s, to, "from"));
+    let grid = Grid {
+        from_ms: from,
+        to_ms: to,
+        step_ms: duration(step),
+    };
+    if check {
+        c.admit(
+            grid,
+            metric::Bounds::default(),
+            common.offline.pacer().limits.max_memory_bytes,
+        )
+        .unwrap_or_else(|e| fail(e));
+        println!("{}", json!({"ok":true,"plan":c.plan,"types":c.types}));
+        std::process::exit(0)
+    }
+    run(&c, common, grid, explain, None)
+}
+fn run(
+    c: &Checked,
+    common: &Common,
+    grid: Grid,
+    explain: bool,
+    diag: Option<(&Action, usize)>,
+) -> ! {
+    let pace = common.offline.pacer();
+    let constant = !c.plan.nodes.iter().any(|n| n.op == "select");
+    let mut data = Dataset::default();
+    if constant {
+        let cost = c
+            .admit(
+                grid,
+                metric::Bounds::default(),
+                pace.limits.max_memory_bytes,
+            )
+            .unwrap_or_else(|e| fail(e));
+        if explain {
+            println!(
+                "{}",
+                json!({"ok":true,"plan":c.plan,"types":c.types,"cost":cost,"active_limits":pace.limits})
+            );
+            std::process::exit(0)
+        }
+    } else {
+        let (snap, cost) =
+            metric_snapshot(&common.dir, c, grid, &pace, explain).unwrap_or_else(|e| fail(e));
+        if snap.coverage == Coverage::Unavailable {
+            println!(
+                "{}",
+                json!({"coverage":snap.coverage,"reasons":["raw_unavailable"],"sources_tried":[ROOT],"limits":pace.limits,"truncated":false,"results":[]})
+            );
+            std::process::exit(1)
+        }
+        if explain {
+            println!(
+                "{}",
+                json!({"ok":true,"plan":c.plan,"types":c.types,"cost":cost,"active_limits":pace.limits,"coverage":snap.coverage,"reasons":snap.reasons,"sources_tried":[ROOT]})
+            );
+            std::process::exit(snap.coverage.exit_code())
+        }
+        data.sources_tried = snap.sources_tried;
+        for loss in snap.losses {
+            data.gaps.push(Gap {
+                source: loss.source,
+                from_ns: loss.from_ns,
+                through_ns: loss.through_ns,
+                cause: loss.cause,
+                count: loss.count,
+            });
+        }
+        if let Some(cut) = snap.cutover_ns
+            && cut > 0
+        {
+            data.gaps.push(Gap {
+                source: ROOT.into(),
+                cause: "raw history before cutover unavailable".into(),
+                from_ns: 0,
+                through_ns: cut - 1,
+                count: 0,
+            });
+        }
+        for reason in snap.reasons {
+            if reason == EXHAUSTED {
+                data.exhausted = true;
+            }
+            if !(data.gaps.iter().any(|g| g.cause == reason)
+                || (reason == "missing raw sequences"
+                    && data
+                        .gaps
+                        .iter()
+                        .any(|g| g.cause == "missing or damaged raw frame")))
+            {
+                data.gaps.push(Gap {
+                    source: ROOT.into(),
+                    cause: reason,
+                    from_ns: 0,
+                    through_ns: u64::MAX,
+                    count: 0,
+                });
+            }
+        }
+        let rows = snap.records.into_iter().map(|r| r.sample);
+        if let Some((action, limit)) = diag {
+            let rows = rows.filter(|s| s.event_ns >= grid.from_ms * 1_000_000);
+            data.catalog(c, rows, &pace).unwrap_or_else(|e| fail(e));
+            inspect(action, limit, &data, &pace, grid)
+        }
+        data.load(c, rows, &pace).unwrap_or_else(|e| fail(e));
+    }
+    let out = c.run(grid, &data, &pace).unwrap_or_else(|e| fail(e));
+    let mut stdout = std::io::stdout().lock();
+    if serde_json::to_writer(&mut stdout, &out).is_err() {
+        std::process::exit(1)
+    }
+    drop(stdout);
+    println!();
+    std::process::exit(out.coverage.exit_code())
+}
+#[derive(Default)]
+struct Stats {
+    kind: Option<Kind>,
+    keys: BTreeSet<String>,
+    series: usize,
+    active: usize,
+    started: usize,
+    stale: usize,
+    samples: usize,
+    resets: usize,
+    intervals: Vec<u64>,
+    last: u64,
+    layouts: BTreeSet<String>,
+}
+fn reset(a: &V, b: &V) -> bool {
+    match (a, b) {
+        (V::Int(x), V::Int(y)) => x > y,
+        (V::Double(x), V::Double(y)) => f64::from_bits(*x) > f64::from_bits(*y),
+        (V::Explicit(x), V::Explicit(y)) => {
+            x.count > y.count
+                || x.bucket_counts
+                    .iter()
+                    .zip(&y.bucket_counts)
+                    .any(|(a, b)| a > b)
+        }
+        (V::Exponential(x), V::Exponential(y)) => x.count > y.count || x.zero_count > y.zero_count,
+        _ => false,
+    }
+}
+#[allow(clippy::many_single_char_names)]
+fn inspect(action: &Action, limit: usize, d: &Dataset, pace: &Pacer, g: Grid) -> ! {
+    let mut results = vec![];
+    let mut reasons = BTreeSet::new();
+    let from = g.from_ms * 1_000_000;
+    let to = g.to_ms * 1_000_000;
+    let targets: BTreeSet<_> = d
+        .series
+        .keys()
+        .filter_map(|l| l.get("target_id"))
+        .map(|id| metric::opaque(id))
+        .collect();
+    let mut gaps: Vec<_> = d
+        .gaps
+        .iter()
+        .filter(|v| {
+            v.through_ns >= from
+                && v.from_ns <= to
+                && (!v.cause.starts_with("scrape_") || targets.contains(&v.source))
+        })
+        .cloned()
+        .collect();
+    for (id, ticks) in &d.targets {
+        let opaque = metric::opaque(id);
+        if !targets.contains(&opaque) {
+            continue;
+        }
+        let Some((_, t)) = ticks.last_key_value() else {
+            continue;
+        };
+        let next = t
+            .expected_ms
+            .unwrap_or(t.at_ns / 1_000_000)
+            .saturating_add(t.interval_ms);
+        if t.interval_ms > 0 && next <= g.to_ms {
+            gaps.push(Gap {
+                source: opaque.clone(),
+                cause: "scrape_overdue".into(),
+                from_ns: next * 1_000_000,
+                through_ns: to,
+                count: (g.to_ms - next) / t.interval_ms + 1,
+            });
+        }
+        if matches!(action, Action::Targets(_)) {
+            results.push(json!({"target_id":opaque,"interval_ms":t.interval_ms,"expected_ms":t.expected_ms,"last_success_ns":ticks.values().rev().find(|r|r.healthy()).map(|r|r.at_ns),"healthy":t.healthy()&&next>g.to_ms,"duration_seconds":t.duration_seconds,"samples":t.samples,"missed":ticks.values().fold(0u64,|n,r|n.saturating_add(r.missed)),"freshness_ns":to.saturating_sub(t.at_ns)}));
+        }
+    }
+    for gap in gaps {
+        reasons.insert(gap.cause.clone());
+        if matches!(action, Action::Gaps(_)) {
+            results.push(json!(gap));
+        }
+    }
+    if matches!(action, Action::Schema(_) | Action::Cardinality(_)) {
+        let mut stats = BTreeMap::new();
+        for (labels, rows) in &d.series {
+            let s = &rows[0].series;
+            let x: &mut Stats = stats
+                .entry((s.name.clone(), s.unit.clone(), format!("{:?}", s.kind)))
+                .or_default();
+            x.kind = Some(s.kind);
+            x.series += 1;
+            x.samples += rows.len();
+            x.keys
+                .extend(labels.keys().filter(|k| !k.starts_with("__")).cloned());
+            let last = rows.last().unwrap();
+            x.last = x.last.max(last.event_ns);
+            x.active += usize::from(
+                !matches!(last.value, V::Stale) && to - last.event_ns <= 300_000_000_000,
+            );
+            x.started += usize::from(rows[0].event_ns > from);
+            for r in rows {
+                match &r.value {
+                    V::Stale => x.stale += 1,
+                    V::Explicit(h) => {
+                        x.layouts.insert(format!("{:?}", h.bounds));
+                    }
+                    V::Exponential(h) => {
+                        x.layouts
+                            .insert(format!("{}/{}", h.scale, h.zero_threshold));
+                    }
+                    _ => {}
+                }
+            }
+            for pair in rows.windows(2) {
+                let (a, b) = (&pair[0], &pair[1]);
+                x.intervals.push(b.event_ns - a.event_ns);
+                if matches!(
+                    s.kind,
+                    Kind::Sum {
+                        temporality: Temporality::Cumulative,
+                        monotonic: true
+                    } | Kind::Explicit(Temporality::Cumulative)
+                        | Kind::Exponential(Temporality::Cumulative)
+                ) && (reset(&a.value, &b.value)
+                    || b.start_ns != a.start_ns && b.start_ns >= a.event_ns)
+                {
+                    x.resets += 1;
+                }
+            }
+        }
+        for ((name, unit, _), mut x) in stats {
+            x.intervals.sort_unstable();
+            let temporality = match x.kind.unwrap() {
+                Kind::Gauge => None,
+                Kind::Sum { temporality, .. }
+                | Kind::Explicit(temporality)
+                | Kind::Exponential(temporality) => Some(temporality),
+            };
+            results.push(json!({
+                "name":name,"unit":unit,"kind":x.kind,"temporality":temporality,"series":x.series,"active":x.active,"samples":x.samples,
+                "churn":{"first_seen_after_start":x.started,"stale_markers":x.stale},"estimate_error":0,"label_keys":x.keys,
+                "median_interval_ns":x.intervals.get(x.intervals.len()/2),"freshness_ns":to-x.last,"resets":x.resets,
+                "reset_frequency":x.resets as f64/x.intervals.len().max(1) as f64,
+                "histogram_compatible":(!x.layouts.is_empty()).then_some(x.layouts.len()==1)}));
+        }
+        if matches!(action, Action::Cardinality(_)) {
+            results.sort_by_key(|v| std::cmp::Reverse(v["series"].as_u64()));
+        }
+    }
+    let truncated = !pace.batch(0) || results.len() > limit || d.exhausted;
+    if results.len() > limit {
+        reasons.insert("result_limit".into());
+    }
+    if d.exhausted || pace.expired() {
+        reasons.insert(EXHAUSTED.into());
+    }
+    results.truncate(limit);
+    let coverage = if reasons.is_empty() {
+        Coverage::Complete
+    } else {
+        Coverage::Partial
+    };
+    println!(
+        "{}",
+        json!({"results":results,"coverage":coverage,"reasons":reasons,"sources_tried":d.sources_tried,"from_ns":from,"through_ns":to,"limits":pace.limits,"limit":limit,"truncated":truncated,"throttled_ms":pace.throttled_ms()})
+    );
+    std::process::exit(coverage.exit_code())
+}
