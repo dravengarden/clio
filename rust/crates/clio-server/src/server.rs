@@ -406,6 +406,32 @@ pub async fn start_server(
     #[cfg(not(unix))]
     let bound_unix: Option<PathBuf> = None;
 
+    if cfg.signals.traces.red_metrics.enabled {
+        let period = Duration::from_millis(crate::parse_duration_ms(
+            &cfg.signals.traces.red_metrics.flush_interval,
+        )?);
+        let mgr = manager.clone();
+        let active = active_requests.clone();
+        let drained = requests_drained.clone();
+        let rx = shutdown_rx.clone();
+        accept_tasks.push(tokio::spawn(async move {
+            let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticks.tick().await;
+                if *rx.borrow() {
+                    break;
+                }
+                let m = mgr.clone();
+                let guard = CounterGuard::enter(&active, &drained);
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _guard = guard;
+                    m.flush_red();
+                })
+                .await;
+            }
+        }));
+    }
     // Periodic global disk-cap and metric-retention enforcement task, tracked by the
     // active-request drain counter so shutdown waits for in-flight blocking maintenance (R9#11).
     {
@@ -1971,6 +1997,69 @@ mod tests {
     use flate2::write::GzEncoder;
     use std::io::Write;
 
+    #[test]
+    fn red_timer_overflow_ack_and_shutdown_flush() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(format!("clio-red-http-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut cfg: ClioConfig = toml::from_str(
+                r"
+                machine='example'
+                [server]
+                http_listen='127.0.0.1:0'
+                [signals.traces]
+                mode='errors_slow'
+                [signals.traces.red_metrics]
+                enabled=true
+                flush_interval='50ms'
+                max_series_per_service=32
+            ",
+            )
+            .unwrap();
+            cfg.storage.data_dir = dir.clone();
+            let srv = start_server(&cfg, None).await.unwrap();
+            let url = format!("http://{}/v1/traces", srv.http_addr.unwrap());
+            let spans = (0..18)
+                .map(|i| {
+                    serde_json::json!({
+                        "traceId":"01".repeat(16),"spanId":format!("{:016x}",i+1),
+                        "name":"call","kind":i/3,"status":{"code":i%3}
+                    })
+                })
+                .collect::<Vec<_>>();
+            let body =
+                serde_json::json!({"resourceSpans":[{"scopeSpans":[{"spans":spans}]}]}).to_string();
+            let send = || {
+                let r = ureq::post(&url)
+                    .header("Content-Type", "application/json")
+                    .send(body.as_str())
+                    .unwrap();
+                assert_eq!(r.status(), 200);
+                assert!(!r.headers().contains_key("retry-after"));
+            };
+            send();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while srv.manager.stats().ingest.metrics_dropped < 2 {
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            send();
+            assert!(srv.shutdown().await.drained_cleanly);
+            let snap = clio_fs::raw::read_raw(&dir, 0, u64::MAX);
+            assert!(snap.losses.iter().any(|l| l.cause.contains("RED")));
+            assert!(
+                snap.records
+                    .iter()
+                    .any(|r| r.sample.value == clio_core::raw::SampleValue::Int(2))
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+        });
+    }
     #[test]
     fn metric_http_retryability_matches_publication_state() {
         for visible in [false, true] {

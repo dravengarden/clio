@@ -1074,3 +1074,129 @@ fn native_metric_vector_json_protobuf_and_invalid_temporality() {
     assert_eq!(rejected.rejected, 4);
     assert_eq!(rejected.points.len(), 3);
 }
+
+#[test]
+fn projection_flags_exception_json_protobuf_parity() {
+    use serde_json::json;
+    fn ld(tag: u32, data: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![];
+        prost::encoding::bytes::encode(tag, &data.to_vec(), &mut bytes);
+        bytes
+    }
+    let kv = [ld(1, b"exception.type"), ld(2, &ld(1, b"Timeout"))].concat();
+    let event = [ld(2, b"exception"), ld(3, &kv)].concat();
+    for (flags, expected) in [
+        (0, "unknown"),
+        (0x200, "unknown"),
+        (0x100, "local"),
+        (0x301, "remote"),
+    ] {
+        let mut span = [
+            ld(1, &[1; 16]),
+            ld(2, &[2; 8]),
+            ld(4, &[3; 8]),
+            ld(11, &event),
+        ]
+        .concat();
+        prost::encoding::fixed32::encode(16, &flags, &mut span);
+        let wire = ld(1, &ld(2, &ld(2, &span)));
+        let pb = decode_traces_protobuf(&wire, RECEIVED).unwrap();
+        let json = json!({"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"01".repeat(16),"spanId":"02".repeat(8),"parentSpanId":"03".repeat(8),"flags":flags,"events":[{"name":"exception","attributes":[{"key":"exception.type","value":{"stringValue":"Timeout"}}]}]}]}]}]});
+        let dec = decode_traces_json(&json.to_string(), RECEIVED).unwrap();
+        for tier in [
+            SpanProjection::Full,
+            SpanProjection::Summary,
+            SpanProjection::Diagnostic,
+        ] {
+            let record = pb.spans[0].1.to_log_record(tier);
+            assert_eq!(record, dec.spans[0].1.to_log_record(tier));
+            assert_eq!(
+                record.attributes["otel.span"]["parent_provenance"],
+                expected
+            );
+            if tier != SpanProjection::Summary {
+                assert_eq!(record.attributes["exception.type"], "Timeout");
+                assert_eq!(record.attributes["clio.error.is_failure"], false);
+            }
+        }
+    }
+    let decoded = decode(
+        r#"{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"severityNumber":17,"attributes":[{"key":"exception.type","value":{"stringValue":"Timeout"}}]}]}]}]}"#,
+    );
+    let encoded = encode_logs_protobuf(&decoded.records);
+    let pb = decode_logs_protobuf(&encoded, RECEIVED).unwrap();
+    let normalize = |mut r: LogRecord| {
+        let sev = r.severity_number.unwrap();
+        clio_core::diagnostics::project(
+            &mut r,
+            clio_core::diagnostics::Signal::Log(sev),
+            SpanProjection::Diagnostic,
+            None,
+            16384,
+        );
+        r
+    };
+    let mut log = decoded.records[0].1.clone();
+    let sev = log.severity_number.unwrap();
+    clio_core::diagnostics::project(
+        &mut log,
+        clio_core::diagnostics::Signal::Log(sev),
+        SpanProjection::Diagnostic,
+        None,
+        16384,
+    );
+    assert_eq!(log, normalize(pb.records[0].1.clone()));
+    assert_eq!(log.attributes["clio.error.is_failure"], true);
+}
+
+#[test]
+fn semantic_summary_and_diagnostic_serialized_budgets() {
+    use serde_json::json;
+    let raw = r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"01010101010101010101010101010101","spanId":"0202020202020202","events":[{"name":"exception"}]}]}]}]}"#;
+    let mut s = decode_traces_json(raw, RECEIVED)
+        .unwrap()
+        .spans
+        .pop()
+        .unwrap()
+        .1;
+    for i in 0..30 {
+        s.attributes.insert(format!("a{i}"), "a".repeat(180).into());
+    }
+    for k in [
+        "http.route",
+        "error.type",
+        "db.system",
+        "server.address",
+        "code.function",
+    ] {
+        s.attributes.insert(k.into(), "test".into());
+    }
+    let mut a = s.to_log_record(SpanProjection::Summary).attributes;
+    let meta = a.remove("otel.span").unwrap();
+    assert!(a.len() <= 16 && serde_json::to_vec(&a).unwrap().len() <= 2048);
+    assert_eq!(meta["attrs_truncated"], true);
+    assert_eq!(meta["parent_provenance"], "root");
+    assert!(!meta.as_object().unwrap().contains_key("events"));
+    assert_eq!(a["code.function"], "test");
+    s.events[0]
+        .attributes
+        .insert("exception.stacktrace".into(), json!("a\n".repeat(9000)));
+    s.events = vec![s.events[0].clone(); 3];
+    s.attributes
+        .insert("clio.breadcrumbs".into(), json!(vec!["x".repeat(95); 50]));
+    s.status_message = Some("x".repeat(4000));
+    let r = s.to_log_record(SpanProjection::Diagnostic);
+    assert!(serde_json::to_vec(&r).unwrap().len() <= 16384);
+    let a = r.attributes;
+    let meta = &a["otel.span"];
+    assert_eq!(meta["events"].as_array().unwrap().len(), 2);
+    assert_eq!(meta["stack_truncated"], true);
+    assert_eq!(meta["projection"], "diagnostic");
+    assert!(
+        serde_json::to_vec(&a["exception.stacktrace"])
+            .unwrap()
+            .len()
+            <= 8192
+    );
+    assert!(serde_json::to_vec(&a["clio.breadcrumbs"]).unwrap().len() <= 3072);
+}

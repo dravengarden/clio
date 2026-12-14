@@ -5,6 +5,7 @@ use crate::bounded_json::{MAX_JSON_DEPTH, parse_json_bounded};
 use crate::{
     DecodeError, MAX_DEFINITION_BYTES, MAX_LINE_BYTES, decode_kvs, decode_resource, decode_scope,
 };
+pub use clio_core::diagnostics::Projection as SpanProjection;
 use clio_core::{Buckets, Definition, ExpHistogram, LogRecord, Number};
 use clio_core::{ExplicitHistogram, MAX_EXPLICIT_HISTOGRAM_BOUNDS};
 use serde_json::{Map, Value};
@@ -174,21 +175,35 @@ impl OtlpSpan {
     }
 
     /// Project this span into a Clio `LogRecord` (`event_name = "otel.span"`).
-    /// When `summary_only` is true, events/links are omitted and attributes are
-    /// bounded; when false (`full` mode), events, links, `trace_state`, and drop
-    /// counts are preserved.
     #[must_use]
-    pub fn to_log_record(&self, summary_only: bool) -> LogRecord {
-        let mut attrs = if summary_only {
-            let mut bounded = Map::new();
-            for (k, v) in self.attributes.iter().take(16) {
-                bounded.insert(k.clone(), v.clone());
-            }
-            bounded
-        } else {
-            self.attributes.clone()
-        };
+    pub fn to_log_record(&self, projection: impl Into<SpanProjection>) -> LogRecord {
+        self.project(projection.into(), None, 16384)
+    }
+    #[must_use]
+    pub fn parent_provenance(&self) -> &'static str {
+        if self.parent_span_id.as_deref().is_none_or(str::is_empty) {
+            return "root";
+        }
+        match self.flags & 0x300 {
+            0x300 => "remote",
+            0x100 => "local",
+            _ => "unknown",
+        }
+    }
+    #[must_use]
+    pub fn is_failure(&self) -> bool {
+        clio_core::diagnostics::Signal::Span(self.status_code.as_str()).failure(&self.attributes)
+    }
+    #[must_use]
+    pub fn project(
+        &self,
+        tier: SpanProjection,
+        context: Option<(&Definition, clio_core::diagnostics::Sha256Digest)>,
+        limit: usize,
+    ) -> LogRecord {
+        let mut attrs = self.attributes.clone();
         let mut canonical = Map::new();
+        canonical.insert("parent_provenance".into(), self.parent_provenance().into());
         canonical.insert("kind".into(), Value::from(self.kind.as_str()));
         canonical.insert("status".into(), Value::from(self.status_code.as_str()));
         canonical.insert("duration_ms".into(), Value::from(self.duration_ms()));
@@ -210,8 +225,9 @@ impl OtlpSpan {
         {
             canonical.insert("status_message".into(), Value::from(msg.as_str()));
         }
-        if !summary_only {
-            if let Some(ts) = &self.trace_state
+        if tier != SpanProjection::Summary {
+            if tier == SpanProjection::Full
+                && let Some(ts) = &self.trace_state
                 && !ts.is_empty()
             {
                 canonical.insert("trace_state".into(), Value::from(ts.as_str()));
@@ -237,7 +253,7 @@ impl OtlpSpan {
                     Value::from(self.dropped_events_count),
                 );
             }
-            if !self.links.is_empty() {
+            if tier == SpanProjection::Full && !self.links.is_empty() {
                 let lks: Vec<Value> = self
                     .links
                     .iter()
@@ -268,7 +284,7 @@ impl OtlpSpan {
             SpanStatusCode::Error => 17,
             SpanStatusCode::Unset | SpanStatusCode::Ok => 9,
         };
-        LogRecord {
+        let mut record = LogRecord {
             time_unix_nano: (self.start_time_unix_nano > 0).then_some(self.start_time_unix_nano),
             observed_time_unix_nano: (self.end_time_unix_nano > 0)
                 .then_some(self.end_time_unix_nano),
@@ -291,7 +307,15 @@ impl OtlpSpan {
             trace_id: (!self.trace_id.is_empty()).then(|| self.trace_id.clone()),
             span_id: (!self.span_id.is_empty()).then(|| self.span_id.clone()),
             event_name: Some("otel.span".into()),
-        }
+        };
+        clio_core::diagnostics::project(
+            &mut record,
+            clio_core::diagnostics::Signal::Span(self.status_code.as_str()),
+            tier,
+            context,
+            limit,
+        );
+        record
     }
 }
 
@@ -386,6 +410,29 @@ impl Default for MetricStreamIdentity {
 }
 
 impl MetricStreamIdentity {
+    /// Synthetic resource with only service.name and a name/version scope.
+    /// Compute the same fingerprint as a decoded OTLP stream.
+    #[must_use]
+    pub fn scoped_service(name: &str, version: &str) -> (Self, Arc<str>) {
+        let scope = Map::from_iter([
+            ("name".into(), Value::from(name)),
+            ("version".into(), Value::from(version)),
+        ]);
+        let fingerprint = finish_metric_stream_fingerprint(
+            hash_resource_fingerprint_seed(None, ""),
+            Some(&scope),
+            "",
+        );
+        (
+            Self {
+                scope_name: name.into(),
+                scope_version: version.into(),
+                ..Self::default()
+            },
+            fingerprint.into(),
+        )
+    }
+
     #[must_use]
     pub fn resource_attrs_from_map(
         resource: Option<&Map<String, Value>>,

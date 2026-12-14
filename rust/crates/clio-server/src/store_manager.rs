@@ -16,7 +16,7 @@ use clio_fs::{
     try_lock_stream_dir, valid_interval, validate_otlp_job_record,
 };
 use clio_fs::{fs_security, raw};
-use clio_otlp::{OtlpMetricPoint, OtlpSpan, SpanStatusCode, service_name_from_def};
+use clio_otlp::{OtlpMetricPoint, OtlpSpan, SpanProjection, service_name_from_def};
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use serde_json::Value;
@@ -771,6 +771,33 @@ fn unknown_decode_loss(count: u64, received_ns: u64, max_age_ms: u64) -> raw::Lo
         count,
     }
 }
+fn sha256(input: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(input).into()
+}
+
+// Preserve sharing within a request without changing producer-owned definitions.
+type ServiceCache = HashMap<usize, (Arc<str>, Arc<str>)>;
+fn scrub_definitions<T>(batch: &mut [(Arc<Definition>, T)]) -> ServiceCache {
+    let mut services = ServiceCache::new();
+    let mut cache = HashMap::new();
+    for (d, _) in batch {
+        let clean = cache.entry(Arc::as_ptr(d)).or_insert_with(|| {
+            let mut clean = (**d).clone();
+            clio_core::diagnostics::scrub_definition(&mut clean);
+            let clean = Arc::new(clean);
+            let slug = sanitize_service_slug(&service_name_from_def(d));
+            services.insert(
+                Arc::as_ptr(&clean) as usize,
+                (service_name_from_def(&clean).into(), slug.into()),
+            );
+            clean
+        });
+        *d = Arc::clone(clean);
+    }
+    services
+}
+
 pub struct StreamManager {
     raw: Mutex<raw::Writer>,
     raw_watermark: raw::Watermark,
@@ -785,7 +812,11 @@ pub struct StreamManager {
     metrics_max_age_ms: u64,
     metrics_max_bytes: u64,
     traces_mode: TraceMode,
-    slow_threshold_ms: f64,
+    traces: crate::config::TracesSignalConfig,
+    diagnostic_limit: usize,
+    pending: Option<Mutex<crate::ancestors::Pending>>,
+    keep_if: Option<clio_compute::Program>,
+    red: Option<crate::red::Worker>,
     logs_policy: Policy,
     traces_policy: Policy,
     started_at: Instant,
@@ -996,6 +1027,8 @@ impl StreamManager {
         cfg: &ClioConfig,
         observer: Option<Arc<dyn IngestObserver>>,
     ) -> Result<Self, String> {
+        let traces = &cfg.signals.traces;
+        traces.validate_limits(cfg.signals.metrics.enabled)?;
         cfg.validate_secret_isolation()?;
         let evidence_access = cfg.resolve_evidence_access()?;
         let data_dir = cfg.storage.data_dir.clone();
@@ -1121,7 +1154,24 @@ impl StreamManager {
             metrics_max_age_ms,
             metrics_max_bytes,
             traces_mode: cfg.signals.traces.mode,
-            slow_threshold_ms: cfg.signals.traces.slow_threshold_ms as f64,
+            traces: traces.clone(),
+            // Leave room for the writer's resource ID and overflow selector.
+            diagnostic_limit: parse_byte_size(&traces.diagnostic_max_bytes)? as usize - 72,
+            pending: if traces.mode == TraceMode::ErrorsSlow {
+                Some(Mutex::new(crate::ancestors::Pending::new(
+                    traces.pending_ancestor_max_entries,
+                    parse_duration_ms(&traces.pending_ancestor_ttl)?,
+                )))
+            } else {
+                None
+            },
+            keep_if: traces
+                .keep_if
+                .as_ref()
+                .map(clio_cel::retention)
+                .transpose()
+                .map_err(|d| d.suggestion)?,
+            red: crate::red::Worker::start(&traces.red_metrics)?,
             logs_policy,
             traces_policy,
             started_at: Instant::now(),
@@ -1642,23 +1692,6 @@ impl StreamManager {
         Ok((dest_key, rec_bytes))
     }
 
-    /// Resolve and validate service name + slug once per shared `Arc<Definition>` pointer
-    /// so batches sharing one large `service.name` never multiply allocations by record count.
-    fn resolve_def_service(
-        cache: &mut HashMap<usize, (Arc<str>, Arc<str>)>,
-        def: &Arc<Definition>,
-    ) -> (Arc<str>, Arc<str>) {
-        let ptr = Arc::as_ptr(def) as usize;
-        if let Some((svc, slug)) = cache.get(&ptr) {
-            return (Arc::clone(svc), Arc::clone(slug));
-        }
-        let svc_str = service_name_from_def(def);
-        let slug_str = sanitize_service_slug(&svc_str);
-        let pair = (Arc::<str>::from(svc_str), Arc::<str>::from(slug_str));
-        cache.insert(ptr, (Arc::clone(&pair.0), Arc::clone(&pair.1)));
-        pair
-    }
-
     /// Synchronously ingest decoded OTLP log records into per-service local streams,
     /// returning exact append outcomes so OTLP never acknowledges failed disk writes.
     /// Charge OTLP decoder rejections into `/stats` independently of subsequent storage outcomes (R14#51).
@@ -1708,7 +1741,6 @@ impl StreamManager {
         let max_record_bytes = WriterOptions::default().max_record_bytes;
         let max_def_bytes = max_record_bytes as u64;
         let seg_bytes = self.logs_policy.segment_bytes.max(1);
-        let mut def_cache: HashMap<usize, (Arc<str>, Arc<str>)> = HashMap::new();
         let mut dest_cache: HashMap<Arc<str>, Arc<str>> = HashMap::new();
         let mut provisional_slugs: Vec<String> = Vec::new();
         let mut def_len_cache: HashMap<usize, (u64, u64)> = HashMap::new();
@@ -1719,7 +1751,18 @@ impl StreamManager {
         let mut exact_growth = 0_u64;
         let mut eligible_count = 0_u64;
 
+        let mut batch = batch;
+        let def_cache = scrub_definitions(&mut batch);
         for (def, mut record) in batch {
+            let signal =
+                clio_core::diagnostics::Signal::Log(record.severity_number.unwrap_or_default());
+            clio_core::diagnostics::project(
+                &mut record,
+                signal,
+                SpanProjection::Diagnostic,
+                Some((&def, sha256)),
+                self.diagnostic_limit,
+            );
             let def_ptr = Arc::as_ptr(&def) as usize;
             let (bare_def_bytes, def_bytes) = *def_len_cache.entry(def_ptr).or_insert_with(|| {
                 let bare = serde_json::to_vec(def.as_ref()).map_or(u64::MAX, |v| v.len() as u64);
@@ -1731,7 +1774,7 @@ impl StreamManager {
                 outcome.set_error("log resource/scope definition exceeded writer size limit");
                 continue;
             }
-            let (service, slug) = Self::resolve_def_service(&mut def_cache, &def);
+            let (service, slug) = def_cache[&def_ptr].clone();
             match self.prepare_stream_record(
                 &self.log_streams,
                 &mut dest_cache,
@@ -2005,24 +2048,58 @@ impl StreamManager {
             return outcome;
         }
 
-        let qualifying_traces: HashSet<String> = if self.traces_mode == TraceMode::ErrorsSlow {
-            spans
-                .iter()
-                .filter(|(_, s)| {
-                    s.status_code == SpanStatusCode::Error
-                        || s.duration_ms() >= self.slow_threshold_ms
-                })
-                .map(|(_, s)| s.trace_id.clone())
-                .collect()
-        } else {
-            HashSet::new()
-        };
-
-        let summary_only = self.traces_mode != TraceMode::Full;
+        let mut spans = spans;
+        let def_cache = scrub_definitions(&mut spans);
+        let batch_size = spans.len();
+        let mut keep = Vec::with_capacity(batch_size);
+        let mut tiers = Vec::with_capacity(batch_size);
+        for (def, s) in &spans {
+            if let Some(red) = &self.red {
+                red.offer(def, s);
+            }
+            let diagnostic = s.is_failure()
+                || s.events.iter().any(|e| e.name == "exception")
+                || s.attributes
+                    .get("error.type")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|v| !v.trim().is_empty());
+            let threshold = self
+                .traces
+                .slow_threshold_by_kind
+                .get(s.kind.as_str())
+                .unwrap_or(&self.traces.slow_threshold_ms);
+            keep.push(
+                self.pending.is_none()
+                    || diagnostic
+                    || s.duration_ms() >= *threshold as f64
+                    || self
+                        .traces
+                        .keep_if
+                        .as_ref()
+                        .zip(self.keep_if.as_ref())
+                        .is_some_and(|(spec, p)| {
+                            let mut full = s.to_log_record(SpanProjection::Full);
+                            full.attributes
+                                .insert("batch.span_count".into(), batch_size.into());
+                            spec.matches(p, &full.to_row(Some(def)), full.event_name.as_deref())
+                        }),
+            );
+            tiers.push(match self.traces_mode {
+                TraceMode::Full => SpanProjection::Full,
+                TraceMode::ErrorsSlow if diagnostic => SpanProjection::Diagnostic,
+                _ => SpanProjection::Summary,
+            });
+        }
+        if let Some(pending) = &self.pending {
+            pending.lock().unwrap().recover(
+                &spans,
+                &mut keep,
+                self.started_at.elapsed().as_millis() as u64,
+            );
+        }
         let max_record_bytes = WriterOptions::default().max_record_bytes;
         let max_def_bytes = max_record_bytes as u64;
         let seg_bytes = self.traces_policy.segment_bytes.max(1);
-        let mut def_cache: HashMap<usize, (Arc<str>, Arc<str>)> = HashMap::new();
         let mut dest_cache: HashMap<Arc<str>, Arc<str>> = HashMap::new();
         let mut provisional_slugs: Vec<String> = Vec::new();
         let mut def_len_cache: HashMap<usize, (u64, u64)> = HashMap::new();
@@ -2033,21 +2110,10 @@ impl StreamManager {
         let mut kept_count = 0_u64;
         let mut exact_growth = 0_u64;
 
-        let batch_size = spans.len();
-        for (def, span) in spans {
-            let keep = match self.traces_mode {
-                TraceMode::Off => false,
-                TraceMode::ErrorsSlow => {
-                    span.status_code == SpanStatusCode::Error
-                        || span.duration_ms() >= self.slow_threshold_ms
-                        || (span.parent_span_id.is_none()
-                            && qualifying_traces.contains(&span.trace_id))
-                }
-                TraceMode::Summary | TraceMode::Full => true,
-            };
+        for (((def, span), keep), tier) in spans.into_iter().zip(keep).zip(tiers) {
             if !keep
                 || self.retention.as_ref().is_some_and(|(spec, p)| {
-                    let mut full = span.to_log_record(false);
+                    let mut full = span.to_log_record(SpanProjection::Full);
                     full.attributes
                         .insert("batch.span_count".into(), batch_size.into());
                     !spec.matches(p, &full.to_row(Some(&def)), full.event_name.as_deref())
@@ -2075,8 +2141,8 @@ impl StreamManager {
                 outcome.set_error("span resource/scope definition exceeded writer size limit");
                 continue;
             }
-            let mut record = span.to_log_record(summary_only);
-            let (_, slug) = Self::resolve_def_service(&mut def_cache, &def);
+            let mut record = span.project(tier, Some((&def, sha256)), self.diagnostic_limit);
+            let (_, slug) = def_cache[&def_ptr].clone();
             match self.prepare_stream_record(
                 &self.trace_streams,
                 &mut dest_cache,
@@ -2402,7 +2468,19 @@ impl StreamManager {
         drop(reservation);
         result
     }
-    fn ingest_raw(&self, points: Vec<OtlpMetricPoint>, losses: Vec<raw::Loss>) -> IngestOutcome {
+    pub(crate) fn count_red_drops(&self, n: u64) {
+        self.metrics_dropped.fetch_add(n, Ordering::Relaxed);
+    }
+    pub(crate) fn flush_red(&self) {
+        if let Some(r) = &self.red {
+            r.flush(self);
+        }
+    }
+    pub(crate) fn ingest_raw(
+        &self,
+        points: Vec<OtlpMetricPoint>,
+        losses: Vec<raw::Loss>,
+    ) -> IngestOutcome {
         let mut out = IngestOutcome::default();
         if !self.metrics_enabled || (points.is_empty() && losses.is_empty()) {
             out.dropped_by_policy = points.len() as u64;
@@ -4661,6 +4739,7 @@ impl StreamManager {
 
     /// Flush all open log and trace writers to disk (used in tests and graceful shutdown).
     pub fn flush_all(&self) {
+        self.flush_red();
         if let Ok(guard) = self.log_streams.lock() {
             for writer in guard.open.values() {
                 writer.flush();
@@ -6983,6 +7062,272 @@ mod tests {
         }
     }
 
+    fn diagnostic_span(n: u64, parent: u64) -> (Arc<Definition>, OtlpSpan) {
+        let raw = r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"01010101010101010101010101010101","spanId":"0202020202020202","name":"call","kind":2}]}]}]}"#;
+        let mut s = clio_otlp::decode_traces_json(raw, now_epoch_ms() * 1_000_000)
+            .unwrap()
+            .spans
+            .pop()
+            .unwrap()
+            .1;
+        s.span_id = format!("{n:016x}");
+        s.flags = 0x100;
+        s.parent_span_id = (parent != 0).then(|| format!("{parent:016x}"));
+        s.start_time_unix_nano = s.received_unix_nano - 5_000_000;
+        s.end_time_unix_nano = s.received_unix_nano;
+        (Arc::new(Definition::service("shop")), s)
+    }
+
+    #[test]
+    fn grouping_v1_golden_vectors() {
+        let vectors: Vec<Value> = serde_json::from_str(include_str!(
+            "../../../../spec/vectors/error-grouping-v1.json"
+        ))
+        .unwrap();
+        for case in vectors {
+            let mut attrs = case["attributes"].as_object().unwrap().clone();
+            for release in ["a", "b"] {
+                attrs.insert("service.version".into(), release.into());
+                let (g, c) = clio_core::diagnostics::group(
+                    case["service"].as_str().unwrap(),
+                    &attrs,
+                    case["operation"].as_str().unwrap(),
+                    case["message"].as_str().unwrap(),
+                    sha256,
+                );
+                assert_eq!(case["group"], g, "{case}");
+                assert_eq!(case["confidence"], c);
+            }
+        }
+    }
+
+    #[test]
+    fn errors_slow_exact_ancestors_boundaries_and_predicates() {
+        let dir = std::env::temp_dir().join(format!("clio-chain-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut cfg = test_cfg(&dir);
+        cfg.signals.traces.mode = TraceMode::ErrorsSlow;
+        let mgr = StreamManager::open(&cfg, None).unwrap();
+        let mut leaf = diagnostic_span(6, 5);
+        leaf.1
+            .attributes
+            .insert("error.type".into(), "Fault".into());
+        let mut batch = (1..6)
+            .map(|i| diagnostic_span(i, i - 1))
+            .collect::<Vec<_>>();
+        batch.push(leaf.clone());
+        batch.push(diagnostic_span(7, 5));
+        let out = mgr.ingest_traces(batch);
+        assert_eq!((out.accepted, out.dropped_by_policy), (5, 2));
+        assert_eq!(mgr.ingest_traces(vec![leaf.clone()]).accepted, 1);
+        let (_, other) = diagnostic_span(5, 4);
+        assert_eq!(
+            mgr.ingest_traces(vec![
+                (Arc::new(Definition::service("other")), other),
+                diagnostic_span(7, 5)
+            ])
+            .accepted,
+            0
+        );
+        for i in (1..=5).rev() {
+            assert_eq!(
+                mgr.ingest_traces(vec![diagnostic_span(i, i - 1)]).accepted,
+                u64::from(i > 1)
+            );
+        }
+        for flags in [0, 0x300] {
+            leaf.1.flags = flags;
+            assert_eq!(mgr.ingest_traces(vec![leaf.clone()]).accepted, 1);
+            assert_eq!(mgr.ingest_traces(vec![diagnostic_span(5, 4)]).accepted, 0);
+        }
+        assert_eq!(
+            mgr.ingest_traces(vec![leaf, diagnostic_span(5, 4)])
+                .accepted,
+            1
+        );
+        drop(mgr);
+        cfg.signals
+            .traces
+            .slow_threshold_by_kind
+            .insert("server".into(), 5);
+        let mgr = StreamManager::open(&cfg, None).unwrap();
+        assert_eq!(mgr.ingest_traces(vec![diagnostic_span(1, 0)]).accepted, 1);
+        drop(mgr);
+        cfg.signals.traces.slow_threshold_by_kind.clear();
+        let predicate = |select: &str| {
+            Some(clio_compute::Retention {
+                select: select.into(),
+                fields: BTreeMap::new(),
+            })
+        };
+        cfg.signals.traces.keep_if = predicate("true");
+        let mgr = StreamManager::open(&cfg, None).unwrap();
+        assert_eq!(mgr.ingest_traces(vec![diagnostic_span(1, 0)]).accepted, 1);
+        drop(mgr);
+        cfg.signals.traces.retain_if = predicate("false");
+        let mgr = StreamManager::open(&cfg, None).unwrap();
+        assert_eq!(mgr.ingest_traces(vec![diagnostic_span(1, 0)]).accepted, 0);
+        drop(mgr);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn disk_scrubs_full_diagnostic_and_independent_logs() {
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!("clio-scrub-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut cfg = test_cfg(&dir);
+        let secret = "Bearer LEAK 192.0.2.22 eyJLEAK.ab.cd AKIA0000000000000000 /?key=LEAK";
+        let mut def = Definition::service("shop");
+        def.resource.as_mut().unwrap()["attributes"]["service.version"] = json!("v3");
+        def.resource.as_mut().unwrap()["attributes"]["cookie"] = json!("LEAK");
+        let def = Arc::new(def);
+        let attrs=json!({"exception.type":"Timeout","exception.message":secret,"exception.stacktrace":secret,"clio.breadcrumbs":[{"message":secret,"locals":"LEAK"}],"http.request.body":"LEAK","authorization":"LEAK","http.response.body":"LEAK","proxy-authorization":"LEAK"}).as_object().unwrap().clone();
+        let mgr = StreamManager::open(&cfg, None).unwrap();
+        assert_eq!(
+            mgr.ingest_logs(vec![(
+                def.clone(),
+                LogRecord {
+                    attributes: attrs.clone(),
+                    body: Some(secret.into()),
+                    received_unix_nano: now_epoch_ms() * 1_000_000,
+                    severity_number: Some(17),
+                    ..LogRecord::default()
+                }
+            )])
+            .accepted,
+            1
+        );
+        mgr.flush_all();
+        drop(mgr);
+        for mode in [TraceMode::ErrorsSlow, TraceMode::Full] {
+            cfg.signals.traces.mode = mode;
+            let mgr = StreamManager::open(&cfg, None).unwrap();
+            let (_, mut span) = diagnostic_span(1, 0);
+            span.status_message = Some(secret.into());
+            span.events.push(clio_otlp::SpanEvent {
+                name: "exception".into(),
+                attributes: attrs.clone(),
+                time_unix_nano: span.received_unix_nano,
+                dropped_attributes_count: 0,
+            });
+            span.attributes.insert("sample".into(), secret.into());
+            assert_eq!(mgr.ingest_traces(vec![(def.clone(), span)]).accepted, 1);
+            mgr.flush_all();
+        }
+        for signal in ["logs", "traces"] {
+            let mut content = String::new();
+            for f in fs::read_dir(dir.join(signal).join("shop"))
+                .unwrap()
+                .flatten()
+            {
+                if f.path().extension().is_some_and(|e| e == "jsonl") {
+                    content.push_str(&fs::read_to_string(f.path()).unwrap());
+                }
+            }
+            let stream = dir.join(signal).join("shop");
+            assert!(
+                clio_fs::maintain_dir(&stream, None, now_epoch_ms(), true)
+                    .unwrap()
+                    .rotated
+            );
+            let rows = clio_fs::tail_dir(&stream, 10).unwrap();
+            assert_eq!(rows.len(), if signal == "logs" { 1 } else { 2 });
+            let compressed = serde_json::to_string(&rows).unwrap();
+            assert!(compressed.contains("Timeout"));
+            content.push_str(&compressed);
+            for forbidden in ["LEAK", "192.0.2", "AKIA", "eyJ"] {
+                assert!(!content.contains(forbidden), "{content}");
+            }
+            assert!(
+                content.contains("clio.error.group")
+                    && content.contains("Timeout")
+                    && content.contains("v3"),
+                "{content}"
+            );
+            if signal == "traces" {
+                for expected in [
+                    "diagnostic",
+                    "full",
+                    "events",
+                    "\"clio.error.is_failure\":false",
+                ] {
+                    assert!(content.contains(expected), "{content}");
+                }
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn red_pre_drop_raw_identity_monotonic_restart_and_fault() {
+        use clio_core::raw::SampleValue;
+        let dir = std::env::temp_dir().join(format!("clio-red-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut cfg = test_cfg(&dir);
+        cfg.signals.traces.mode = TraceMode::ErrorsSlow;
+        cfg.signals.traces.red_metrics.enabled = true;
+        for run in 0..2 {
+            let mgr = StreamManager::open(&cfg, None).unwrap();
+            for n in 1..=2 {
+                let (mut def, s) = diagnostic_span(n, 0);
+                Arc::make_mut(&mut def).resource.as_mut().unwrap()["attributes"]["service.instance.id"] =
+                    n.into();
+                let out = mgr.ingest_traces(vec![(def, s)]);
+                assert_eq!((out.dropped_by_policy, out.storage_failed), (1, 0));
+                mgr.flush_red();
+            }
+            if run == 1 {
+                let available = write_admission_cap(mgr.global_max_bytes)
+                    - mgr.disk_acct.lock().unwrap().total_bytes;
+                let hold = mgr.try_reserve_disk_fast(available).unwrap();
+                let out = mgr.ingest_traces(vec![diagnostic_span(3, 0)]);
+                mgr.flush_red();
+                assert_eq!((out.storage_failed, out.rejected), (0, 0));
+                assert!(mgr.stats().storage.write_errors > 0);
+                drop(hold);
+                mgr.flush_red();
+            }
+        }
+        let snap = raw::read_raw(&dir, 0, u64::MAX);
+        assert!(
+            snap.losses.iter().any(|l| l.cause.contains("RED")),
+            "{snap:?}"
+        );
+        let mut calls = vec![];
+        for r in &snap.records {
+            let s = &r.sample;
+            assert!(s.series.resource.is_empty());
+            assert_eq!(s.series.scope, "clio.span_red");
+            assert_eq!(s.series.scope_version, "1");
+            assert_eq!(
+                s.series
+                    .labels
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                ["kind", "service", "span_name", "status"]
+            );
+            match &s.value {
+                SampleValue::Int(n) => calls.push((s.event_ns, s.start_ns, *n)),
+                SampleValue::Explicit(h) => {
+                    assert_eq!(h.bounds.len(), 11);
+                    assert_eq!(h.bucket_counts[0], h.count);
+                    assert!(h.quantile(0.95).unwrap() <= 0.005);
+                }
+                _ => panic!("unexpected sample"),
+            }
+        }
+        calls.sort_unstable();
+        assert_eq!(
+            calls.iter().map(|v| v.2).collect::<Vec<_>>(),
+            [1, 2, 1, 2, 3]
+        );
+        assert!(calls.windows(2).all(|w| w[0].0 < w[1].0));
+        assert_eq!(calls[0].1, calls[1].1);
+        assert!(calls[2].1 > calls[1].1);
+        fs::remove_dir_all(dir).unwrap();
+    }
     fn raw_batch() -> Vec<OtlpMetricPoint> {
         let json = r#"{"resourceMetrics":[{"scopeMetrics":[{"metrics":[
             {"name":"temperature","gauge":{"dataPoints":[{"asInt":"7"}]}}

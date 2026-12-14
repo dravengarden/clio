@@ -5,6 +5,7 @@
 //! cleanly to `wasm32-unknown-unknown`.
 
 mod attr;
+pub mod diagnostics;
 mod filter;
 mod metrics;
 pub mod raw;
@@ -1173,7 +1174,7 @@ pub fn sanitize_service_slug(raw: &str) -> String {
     }
 
     // Never embed credential-bearing service names into on-disk directory slugs (#5).
-    if redact_str(raw) != raw {
+    if diagnostics::scrub_text(raw) != raw {
         return format!("_enc-redacted-{hash:016x}");
     }
 

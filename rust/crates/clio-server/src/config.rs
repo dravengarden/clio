@@ -344,8 +344,98 @@ pub enum TraceMode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
+pub struct RedMetricsConfig {
+    pub enabled: bool,
+    pub flush_interval: String,
+    pub max_series_per_service: usize,
+    pub max_global_series: usize,
+    pub max_services: usize,
+    pub max_memory_bytes: String,
+}
+impl Default for RedMetricsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            flush_interval: "15s".into(),
+            max_series_per_service: 2000,
+            max_global_series: 16000,
+            max_services: 64,
+            max_memory_bytes: "4 MiB".into(),
+        }
+    }
+}
+
+fn keep_predicate<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<clio_compute::Retention>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Input {
+        Expression(String),
+        Bound(clio_compute::Retention),
+    }
+    Ok(Some(match Input::deserialize(d)? {
+        Input::Expression(select) => clio_compute::Retention {
+            select,
+            fields: BTreeMap::new(),
+        },
+        Input::Bound(r) => r,
+    }))
+}
+
+impl TracesSignalConfig {
+    pub(crate) fn validate_limits(&self, metrics: bool) -> Result<(), String> {
+        let red = &self.red_metrics;
+        if red.enabled && (!metrics || self.mode == TraceMode::Off) {
+            return Err("red_metrics requires enabled metrics and an active trace mode".into());
+        }
+        if red.max_series_per_service < 32
+            || red.max_global_series < 32
+            || red.max_services == 0
+            || !(16384..=4_194_304).contains(&parse_byte_size(&red.max_memory_bytes)?)
+            || !(1..=86_400_000).contains(&parse_duration_ms(&red.flush_interval)?)
+        {
+            return Err("invalid red_metrics limits (minimum 32 series, 16 KiB to 4 MiB, interval up to one day)".into());
+        }
+        if !crate::ancestors::valid_capacity(self.pending_ancestor_max_entries)
+            || parse_duration_ms(&self.pending_ancestor_ttl)? == 0
+        {
+            return Err("pending ancestors require a positive TTL and at most 4 MiB".into());
+        }
+        if !(2048..=16384).contains(&parse_byte_size(&self.diagnostic_max_bytes)?) {
+            return Err(
+                "diagnostic_max_bytes must fit metadata and identifiers (2 to 16 KiB)".into(),
+            );
+        }
+        for (kind, threshold) in &self.slow_threshold_by_kind {
+            if !matches!(
+                kind.as_str(),
+                "internal" | "server" | "client" | "producer" | "consumer" | "unspecified"
+            ) || *threshold == 0
+            {
+                return Err(
+                    "expected lowercase span kind and positive millisecond threshold".into(),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct TracesSignalConfig {
+    pub diagnostic_max_bytes: String,
+    pub pending_ancestor_max_entries: usize,
+    pub pending_ancestor_ttl: String,
+    pub slow_threshold_by_kind: BTreeMap<String, u64>,
+    #[serde(
+        default,
+        deserialize_with = "keep_predicate",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub keep_if: Option<clio_compute::Retention>,
+    pub red_metrics: RedMetricsConfig,
     #[serde(default)]
     pub retain_if: Option<clio_compute::Retention>,
     #[serde(default)]
@@ -363,6 +453,12 @@ impl Default for TracesSignalConfig {
         Self {
             mode: TraceMode::Off,
             retain_if: None,
+            diagnostic_max_bytes: "16 KiB".into(),
+            pending_ancestor_max_entries: 64000,
+            pending_ancestor_ttl: "60s".into(),
+            slow_threshold_by_kind: BTreeMap::new(),
+            keep_if: None,
+            red_metrics: RedMetricsConfig::default(),
             slow_threshold_ms: default_slow_threshold_ms(),
             max_age: default_traces_max_age(),
             max_bytes_per_stream: default_traces_max_bytes(),
@@ -724,6 +820,18 @@ fn validate_config_and_load_secrets(
 ) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
     if let Err(d) = crate::metric_rules::compile(&cfg.compute, 0) {
         report.compute_error("compute", d);
+    }
+    if let Err(msg) = cfg
+        .signals
+        .traces
+        .validate_limits(cfg.signals.metrics.enabled)
+    {
+        report.error("signals.traces", "invalid_trace_limits", msg, None);
+    }
+    if let Some(spec) = &cfg.signals.traces.keep_if
+        && let Err(d) = clio_cel::retention(spec)
+    {
+        report.compute_error("signals.traces.keep_if", d);
     }
     if let Some(retain) = &cfg.signals.traces.retain_if
         && let Err(d) = clio_cel::retention(retain)
@@ -2612,5 +2720,39 @@ reader_group = "staff"
             rep.diagnostics
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[test]
+fn diagnostic_and_red_preflight() {
+    let validate = |settings: &str| {
+        let mut cfg: ClioConfig =
+            toml::from_str(&format!("machine='example'\n[signals.traces]\n{settings}")).unwrap();
+        cfg.storage.data_dir = std::env::temp_dir().join("clio-trace-config");
+        let mut report = ConfigCheckReport {
+            path: String::new(),
+            ok: true,
+            diagnostics: vec![],
+        };
+        validate_config(&cfg, &mut report);
+        report.ok
+    };
+    assert!(validate(""));
+    assert!(validate(
+        "mode='errors_slow'\nkeep_if='true'\nslow_threshold_by_kind.server=20\nred_metrics.enabled=true"
+    ));
+    for invalid in [
+        "red_metrics.enabled=true",
+        "mode='full'\nred_metrics.enabled=true\n[signals.metrics]\nenabled=false",
+        "red_metrics.max_series_per_service=31",
+        "red_metrics.max_memory_bytes='5 MiB'",
+        "red_metrics.flush_interval='0s'",
+        "keep_if='missing()'",
+        "pending_ancestor_max_entries=80000",
+        "pending_ancestor_ttl='0ms'",
+        "diagnostic_max_bytes='17 KiB'",
+        "slow_threshold_by_kind.invalid=1",
+    ] {
+        assert!(!validate(invalid), "{invalid}");
     }
 }

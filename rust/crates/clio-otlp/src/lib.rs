@@ -21,9 +21,9 @@ pub use proto::{
 pub use signals::{
     AggregationTemporality, DecodedMetrics, DecodedSpans, MAX_DECODED_BYTES, MAX_ITEMS_PER_REQUEST,
     MetricStreamIdentity, OtlpMetricData, OtlpMetricPoint, OtlpSpan, SpanEvent, SpanKind, SpanLink,
-    SpanStatusCode, decode_metrics_json, decode_metrics_json_with_budget, decode_traces_json,
-    decode_traces_json_with_budget, estimate_map_bytes, estimate_metric_point_bytes,
-    estimate_value_bytes, service_name_from_def,
+    SpanProjection, SpanStatusCode, decode_metrics_json, decode_metrics_json_with_budget,
+    decode_traces_json, decode_traces_json_with_budget, estimate_map_bytes,
+    estimate_metric_point_bytes, estimate_value_bytes, service_name_from_def,
 };
 
 use clio_core::{Definition, LogRecord};

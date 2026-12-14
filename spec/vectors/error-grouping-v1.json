@@ -1,0 +1,115 @@
+[
+  {
+    "service": "shop",
+    "attributes": {
+      "error.fingerprint": "  manual ",
+      "clio.episode_key": "ignore"
+    },
+    "operation": "",
+    "message": "",
+    "group": "v1:b1d29421a02688a3",
+    "confidence": "override"
+  },
+  {
+    "service": "shop",
+    "attributes": {
+      "error.fingerprint": "ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+      "clio.episode_key": " normal "
+    },
+    "operation": "",
+    "message": "",
+    "group": "v1:0c76fc01b2e74d20",
+    "confidence": "override"
+  },
+  {
+    "service": "",
+    "attributes": {},
+    "operation": "",
+    "message": "",
+    "group": "v1:b9c26d198ced9817",
+    "confidence": "low"
+  },
+  {
+    "service": "shop",
+    "attributes": {
+      "exception.type": "Timeout",
+      "clio.exception.frames": [
+        {
+          "in_app": false,
+          "module": "other",
+          "function": "ignore"
+        },
+        {
+          "in_app": true,
+          "path": "Web/App-deadbeef.js:31:7",
+          "function": "request 0x4444"
+        }
+      ]
+    },
+    "operation": "",
+    "message": "",
+    "group": "v1:92136a7497ba9613",
+    "confidence": "high"
+  },
+  {
+    "service": "shop",
+    "attributes": {
+      "clio.exception.frames": [
+        {
+          "in_app": true,
+          "module": "SRC",
+          "function": "one"
+        },
+        {
+          "in_app": true,
+          "module": "SRC",
+          "function": "two"
+        },
+        {
+          "in_app": true,
+          "module": "SRC",
+          "function": "three"
+        },
+        {
+          "in_app": true,
+          "module": "SRC",
+          "function": "four"
+        }
+      ]
+    },
+    "operation": "",
+    "message": "",
+    "group": "v1:53982dfb4e776f0e",
+    "confidence": "high"
+  },
+  {
+    "service": "shop",
+    "attributes": {
+      "exception.type": "TypeError",
+      "clio.exception.frames": [
+        {
+          "in_app": true,
+          "filename": "bundle.345abcde.min.js",
+          "function": "a"
+        }
+      ]
+    },
+    "operation": "GET /items/123",
+    "message": "bad \"thing\"  'abc' -3.14 +4 0xff 0123abcd\n 123e4567-e89b-12d3-a456-426614174000",
+    "group": "v1:99e1b5e4c96ed264",
+    "confidence": "low"
+  },
+  {
+    "service": "shop",
+    "attributes": {
+      "http.route": "/checkout",
+      "service.version": "v3",
+      "deployment.environment.name": "stage",
+      "error.type": "timeout"
+    },
+    "operation": "",
+    "message": "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+    "group": "v1:8ce960118c4fd990",
+    "confidence": "low"
+  }
+]
