@@ -209,9 +209,64 @@ pruning bounds and losses. Preserve the whole root for recovery. File
 lengths and orphan blocks cannot establish commitment. Readers check
 frame integrity and pin a consistent snapshot without an owner lock.
 
-Upgrade readers and serve before starting scrapes. Retain historical
-`metrics/otlp-*` intervals through expiry. Raw queries report a gap before
-cutover and cannot reconstruct samples from interval totals. For downgrade
-stop pull, drain and sync serve, preserve the raw root for a compatible
-reader, remove new settings and record the discontinuity before resuming
-interval writes.
+### Blocks and indexes
+
+Manifest version 1 supports both generations of blocks. A missing
+`format` or `format: 1` denotes a legacy block or WAL prefix. WAL framing
+is unchanged. A `format: 2` frame names a complete immutable CLB2 file at
+offset zero, with its level, exact length, decoded size, sequence and
+event extrema, sample count and digest. The manifest still has a 4 MiB
+limit. See [the wire contract](../specs/domains/storage.md#req-p2b004-compact-raw-metric-block-wire-format)
+for field encodings and codec tags.
+
+| Region in file order | Contents |
+| --- | --- |
+| Header | Four ASCII bytes `CLB2`, level byte, three zero bytes |
+| Chunk groups | Independent zstd frames targeting 128 KiB decoded, ordered by series ID, event time and sequence |
+| Footer | Independent zstd frame with bounds, canonical series dictionary, inverted postings, group directory and maximal sequence runs |
+| Trailer | Three little-endian u64 values for footer offset, compressed size and decoded size |
+
+Each group holds columnar chunks with predictive sequence and time
+columns, packed flags, and lossless values including staleness. The
+manifest SHA-256 covers the header, compressed footer and trailer. Each
+directory entry authenticates its compressed group separately.
+
+Readers validate footer postings against the dictionary before using them.
+Exact name, service and point-label predicates narrow the series IDs.
+The group must intersect both those IDs and the requested time including
+lookback and offsets. Readers also fetch scrape evidence and verify any
+overlap across the entire snapshot, including excluded times. Repeated
+sequences must agree before filtering. A successful selective read checks
+only the payloads it touches. A full scan checks every group and rebuilds
+the sequence runs. Treat partial coverage as a gap.
+
+### Compaction and retention
+
+The owner seals committed WAL prefixes into L0 by event partition.
+Eight seals or a closed partition trigger L1, combining the seals with
+any existing L1 for that window. The configured one- or two-hour width
+stays fixed. After midnight UTC plus lateness, maintenance merges the
+day into L2, splitting windows that cross midnight. Accepted backfill
+can reopen a day. Maintenance yields between batches and can defer work
+when there is too little memory or temporary disk space.
+
+Replacements become visible together through a synced manifest and
+atomic `CURRENT` swap. Old files are reclaimed afterwards. Age retention
+prunes whole blocks by maximum event time, so the oldest daily block
+can keep nearly one additional day. Byte pressure can evict older blocks
+earlier. Check reported pruning bounds and losses before interpreting
+missing series.
+
+### Upgrade and rollback
+
+Stop acquisition, drain and sync the owner and take a consistent offline
+snapshot of the data directory. Upgrade every offline reader before
+starting the new owner. Existing v1 blocks stay readable alongside CLB2
+and convert during ordinary compaction. Keep historical `metrics/otlp-*`
+intervals through expiry. Raw queries report a gap before cutover and
+cannot reconstruct samples from interval totals.
+
+Older binaries cannot read CLB2. To roll back, stop acquisition and the
+owner, save the current store separately, and restore the entire pre-upgrade
+snapshot offline. Account for writes since that snapshot before resuming.
+Never edit format tags, reset the epoch or mix files from two snapshots.

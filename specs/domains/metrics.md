@@ -132,14 +132,57 @@ time then write sequence. Keep timestamp ties distinct in storage.
 
 Append checksummed WAL records with strictly increasing store-wide write
 sequences. Persist the high-water mark through restart and pruning.
-Sync WAL data before publishing a checksummed committed prefix. Seal
-immutable 1–2 hour partitions with adaptive chunks and sorted varint
-postings. Compact overlaps preserving sequence identity. Sync new blocks,
+Sync WAL data before publishing a checksummed committed prefix. Use
+CLB2 for new immutable blocks as specified by req-p2b004.
+Sync new blocks,
 indexes, versioned manifest with exact block and WAL ranges, and required
 directory entries before atomic `CURRENT` replacement. Sync its parent
 before acknowledgment or reclamation. Publish pruning bounds in the
 replacement before deleting files. Ignore unpublished files and
 uncommitted tails on recovery. Never infer commitment from file size.
+
+Only the owner schedules maintenance. Seal committed WAL at the existing
+bounded threshold or partition rollover into L0 by event partition,
+without reading historical blocks. Keep manifest `width_ns` fixed at
+the configured 1–2 hours for admission, late accounting and L1. Use
+half-open Unix epoch windows. Schedule L1 when eight L0 inputs accumulate
+or the partition ends with pending L0 data. Merge all its seals and existing L1 into one L1
+even for strictly in-order input. Promote a lone closed seal too. Treat
+legacy blocks as L0 and split crossing inputs atomically.
+
+Once a UTC day ends plus configured lateness according to maintenance
+time, combine its L1 data into one 24-hour L2. Split non-dividing L1
+windows at midnight and publish any remainder with the replacement.
+Force L1 processing for a straddling partition before closing the day.
+Include existing L2 when accepted late or backfilled rows reopen a day.
+Do not change per-series late admission. Drain eligible work oldest
+first with bounded slices between WAL commits. Prune whole blocks by
+actual max event time below cutoff or oldest first under byte pressure.
+Allow less than one extra day at the age boundary for daily blocks.
+Record exact unique losses and bounds once even across overlap.
+
+Stream sorted cursors with a bounded fan-in heap, remap IDs by canonical
+identity and spill sorted runs for additional passes, postings and
+sequence validation. Stream footer construction. Bound resident input,
+output, codec, catalog and scratch buffers together. Never materialize
+whole L1 or L2 blocks. Count live files, pinned retired bytes, scratch,
+worst-case compressed output and publication metadata against both
+metric and global caps before writing. Reserve incrementally with hard
+limits, preserving WAL headroom. On insufficient space or memory discard
+unpublished work and defer with a reason. Never exceed 4 MiB per manifest.
+If admission cannot proceed, report durable loss. Preserve epoch, high
+water, all loss and pruning ledgers, ties and stale markers. Collapse
+only identical sequence copies. Abort on conflict or corrupt input.
+
+Fsync staged outputs, rename to fresh immutable names, sync the parent,
+then write, fsync, rename and directory-sync the versioned manifest.
+Fsync a temporary CURRENT, atomically replace CURRENT and sync its parent
+before reclaim() removes superseded files. Recheck the pinned generation
+before publication and retry stale work. On uncertain publication stop
+mutation until recovery validates CURRENT. Recover only that generation,
+ignore abandoned outputs and clean orphans after validation.
+
+- Verified-by: manual:Interrupt both compaction levels at each publication boundary and compare recovered sequences and loss ledgers.
 - Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::interrupted_wal_manifest_seal_and_reclamation_preserve_prefix`
 - Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::compaction_faults_preserve_late_sequence_ledger`
 - Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::pruning_publishes_gaps_and_never_reuses_sequences`
@@ -157,6 +200,41 @@ short reads, corruption and pruning yield explicit gaps. If no snapshot
 answers, report unavailable. Use bounded `pread` first. Correctness
 must never require `mmap`. Only `performance` may optimize sealed blocks
 with mappings where truncation-induced `SIGBUS` is precluded.
+
+Push safe necessary equalities on metric_name, service and exact labels
+from each MetricPlanV1 selector, CLI read and applicable diagnostic into
+storage. Include all lookback and offset windows. Intersect postings
+within conjunctions and union alternatives. Keep candidates when missing
+labels can match or coercion, negation or regex prevents exact lookup.
+Check actual dictionary identities and reapply full predicates to rows.
+
+For each CLB2 file check regular file size against manifest, bound trailer
+ranges then pread header, trailer and footer. Verify digest before bounded
+decompression and validate the directory, postings and runs before any
+exclusion. Stream large indexes in bounded passes. Read only groups whose
+ID and event ranges intersect candidates, except for overlap verification.
+Verify every touched SHA-256 before decoding, check decoded lengths,
+order, counts, IDs, sequence membership and extrema before emitting.
+Validate full v1 frames and committed WAL prefixes with existing checks.
+No selective result certifies untouched payloads. Full scans verify every
+group and reconstruct runs. Report mismatch, short read or corruption as
+a bounded gap with reason and source, never as an empty complete answer.
+
+Merge authenticated run streams, WAL intervals and validated v1 sequence
+sets across the entire snapshot, including excluded times. Count skipped
+groups via authenticated counts reconciled to block runs. Count each
+sequence once and require union size equal to retained = high minus
+pruned minus damaged, with all IDs in 1..=high. For actual intersections
+decode all potentially contributing groups even outside the selector.
+Compare full canonical records bitwise per repeated sequence before
+filtering. Suppress conflicts with explicit gaps. Bound overlap state
+by processing sequence ranges in passes. Charge index, I/O, decoding,
+deduplication, evaluation and output against plan limits in both profiles.
+Report exhaustion as incomplete. Preserve coverage, reasons, sources
+tried, privacy defaults and exits 0 complete, 3 partial or unverified,
+1 unavailable and 2 usage.
+
+- Verified-by: manual:Compare indexed reads and coverage against full scans and check positional read ranges.
 - Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::concurrent_readers_only_observe_committed_prefixes`
 - Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::damage_tails_and_unpublished_files_are_not_commit_proof`
 - Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::identical_overlap_conflict_and_missing_ranges`

@@ -110,3 +110,83 @@ of incomplete input.
 
 See [storage ADR](../decisions/adr-0001-plain-file-storage.md) for the
 durability trade-off.
+
+### req-p2b004: Compact raw metric block wire format
+
+Within `raw-metrics-v1/`, keep manifest `version: 1` and existing names.
+Optional frame `format` defaults to 1 (legacy block or WAL). Only blocks
+may use 2. Require offset zero and frame field `level` equal to 0, 1 or 2 for format 2. Reject
+unknown formats or inconsistent magic. Keep v1 frame limits. For v2,
+`len` is exact file length and `decoded` sums raw group and footer sizes.
+Check all arithmetic before seeking, allocating or converting to host sizes.
+
+Use little-endian fixed integers. V denotes shortest unsigned LEB128
+through u64, S denotes ZigZag i64 as V. Prefix variable bytes and lists
+with V byte length and V element count respectively. Use UTF-8 strings,
+one-byte tags and booleans (0 or 1), 32 raw bytes per SHA-256 and raw
+IEEE binary64 bits for floats. Reject overflow, noncanonical encodings,
+unknown tags, trailing data and inconsistent lengths.
+
+1. Write ASCII `CLB2`, level byte and three zero bytes, then contiguous
+   groups, compressed footer and a fixed trailer of three u64s (footer
+   offset, compressed bytes, decoded bytes). Each group and the footer
+   is one independent zstd frame without external dictionary. Limit
+   zstd windows to 1 MiB. Manifest `digest` is SHA-256 over the eight
+   header bytes, compressed footer and trailer in that order. Require
+   matching header and frame levels and pin exact
+   sequence extrema `first`, `last`, event extrema `min_ns`, `max_ns` and
+   unique sequence `count` in the checksummed manifest. This detects
+   corruption assuming trusted publication of the root pointer.
+2. Footer order is those five fields as V, series list, posting list,
+   group directory list and sequence run list. Encode each distinct
+   Series once as length-prefixed compact v1 serde_json Series bytes
+   (declaration order, recursively byte-sorted map keys, no whitespace).
+   Sort by metric name, service then canonical bytes, all bytewise.
+   Assign dense zero-based u32 IDs by position. Preserve resource and
+   scope schemas, typed labels, kind, unit, monotonicity and temporality.
+3. For each name, service and point label, hash a domain byte (0, 1,
+   2 respectively), length-prefixed key (empty for name and service)
+   and length-prefixed value (raw name or service, canonical JSON for
+   typed labels) with SHA-256. Store each distinct label_hash in byte
+   order followed by a list of sorted unique IDs as V first ID then
+   positive V deltas. Union collisions. Verify postings against the
+   dictionary before trusting negative matches.
+4. Directory entries in physical order hold V `offset`, `len`, `decoded`,
+   SHA-256 of compressed group bytes, then V `min_series_id`,
+   `max_series_id`, `min_ns`, `max_ns`, `count`. Require nonempty,
+   ordered ID intervals (one ID may span groups), exact contiguous
+   byte coverage between header and footer, in-range IDs, matching
+   aggregate counts and extrema. Encode maximal sorted disjoint sequence
+   runs as V gap after previous inclusive end (initial end zero), V
+   positive length. Check extrema and total against the frame. Generate
+   runs from actual rows and verify uniqueness before publishing.
+5. Groups contain a list of chunks sorted by ID, then event time and
+   sequence within each series. Target 128 KiB decoded, normally
+   64–256 KiB. Split at row boundaries before 256 KiB, allowing small
+   tails and a single oversized row within the legacy 32 MiB limit.
+   Each chunk holds V ID, V positive row count, four columns in order
+   (sequence, event_ns, received_ns, start_ns), explicit_time bitmap,
+   flags width byte (0–32), packed u32 flags then one Values tag and
+   payload. Pack least significant bit first with zero final padding
+   per bitmap or packed column. For each time or sequence column write
+   first V absolute, second S difference, remaining S differences of
+   differences. Restart at every chunk. Use wrapping 64-bit differences
+   and their exact inverse for all predictive columns.
+6. Split chunks at type, stale or histogram schema changes. Use v1
+   codec selection with binary payloads. Tag 0 Constant carries a byte
+   (0 stale, 1 Int, 2 Double) followed by nothing, S or binary64
+   respectively. Require bit-identical constants. Tag 1 Integer uses S
+   second differences from zero value and delta. Tag 2 Decimal uses V
+   power-of-ten factor from 1 through one million and S scaled integer
+   deltas from zero only if division restores every bit. Tag 3 Xor uses
+   V XOR of successive double bits from zero. Tag 4 Histograms writes
+   one histogram per row according to Series kind. Explicit writes V
+   count, optional sum, min and max (presence byte then float if set),
+   float bounds list and V bucket counts list. Exponential writes S
+   scale, V count, float sum, min, max, V zero count, float zero
+   threshold then positive and negative buckets (S offset and V counts
+   list each). Enforce i32 ranges for scale and offsets, schema and
+   sample validity, exact row counts and bitwise fidelity including
+   signed zero, NaN payloads and stale flags.
+
+- Verified-by: manual:Round-trip mixed binary vectors and reject mutated headers, lengths, group hashes and footer entries.
