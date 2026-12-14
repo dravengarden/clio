@@ -22,8 +22,9 @@ pub use remote::{
 };
 pub use server::{RunningServer, ServerShutdownReport, start_server};
 pub use store_manager::{
-    HealthResponse, IngestObserver, IngestOutcome, IngestStats, RemoteSinkStats, StatsResponse,
-    StorageStats, StreamManager, sanitize_service_slug,
+    HEADER_LOG_POSITION, HealthResponse, IngestObserver, IngestOutcome, IngestStats,
+    RemoteSinkStats, StatsResponse, StorageStats, StreamManager, StreamSyncPosition,
+    sanitize_service_slug,
 };
 pub use webhook::{
     HEADER_DELIVERY_ID, HEADER_SIGNATURE, HEADER_TIMESTAMP, VerifyError, sign_webhook,

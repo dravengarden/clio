@@ -44,6 +44,23 @@ paths:
               schema:
                 $ref: "#/components/schemas/StatsResponse"
 
+  /v1/logs:
+    post:
+      operationId: ingestOtlpLogs
+      summary: Standard OTLP/HTTP log ingest with additive Unix pull socket receipt header
+      description: |
+        Accepts standard OpenTelemetry OTLP/HTTP `ExportLogsServiceRequest` payloads
+        (`application/x-protobuf` or `application/json`, optionally `Content-Encoding: gzip`)
+        and preserves standard OTLP/HTTP response bodies. When a fully accepted
+        single-stream non-overflow batch arrives over the Unix pull socket, the HTTP 200
+        response includes the additive `Clio-Log-Position` header.
+      responses:
+        "200":
+          description: Standard OTLP/HTTP ExportLogsServiceResponse (empty protobuf or `{}` on full success; `partialSuccess` on partial rejection).
+          headers:
+            Clio-Log-Position:
+              $ref: "#/components/headers/ClioLogPosition"
+
 webhooks:
   clioAlert:
     post:
@@ -110,6 +127,18 @@ webhooks:
           description: Receiver failure; Clio retries with capped backoff.
 
 components:
+  headers:
+    ClioLogPosition:
+      description: |
+        Additive append position receipt emitted ONLY on HTTP 200 responses for fully accepted
+        single-stream `POST /v1/logs` batches arriving over the Unix pull socket, bound under
+        writer serialization. Withheld on TCP listeners, overflow (`_other`) routing, multi-stream
+        batches, partial success, rejections, empty batches, or uncertain appends.
+      required: false
+      schema:
+        type: string
+        pattern: "^stream=[a-z0-9._-]{1,128}; epoch=[0-9a-f]{16,64}; generation=[1-9][0-9]*; end_byte=[1-9][0-9]*$"
+
   schemas:
     HealthResponse:
       type: object
@@ -208,6 +237,36 @@ components:
         write_errors:
           type: integer
           minimum: 0
+        synced_through:
+          type: array
+          maxItems: 1024
+          description: Per-stream durable log sync watermarks, bounded by stream admission and containing no log contents.
+          items:
+            $ref: "#/components/schemas/StreamSyncPosition"
+
+    StreamSyncPosition:
+      type: object
+      additionalProperties: false
+      required:
+        - stream
+        - epoch
+        - generation
+        - end_byte
+      properties:
+        stream:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: "^[a-z0-9._-]{1,128}$"
+        epoch:
+          type: string
+          pattern: "^[0-9a-f]{16,64}$"
+        generation:
+          type: integer
+          minimum: 1
+        end_byte:
+          type: integer
+          minimum: 1
 
     RemoteSinkStats:
       type: object

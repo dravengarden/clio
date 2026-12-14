@@ -9,15 +9,16 @@ use crate::config::{ClioConfig, TraceMode, parse_byte_size, parse_duration_ms};
 use clio_core::{DataPoint, Definition, LogRecord, Number, PointValue};
 use clio_fs::fs_security;
 use clio_fs::{
-    AsyncLogWriter, Coverage, DiskBudgetGuard, DiskBudgetHook, FsError, INTERVAL_SCHEMA_V2,
-    IntervalFile, IntervalStatus, JobRecord, METRICS_LOSS_FILE, OTLP_INGEST_JOB_HASH, Policy,
-    SegmentMeta, WriteOutcome, WriterOptions, ensure_otlp_job_record_locked_checked,
-    evict_oldest_raw_with_delta_and_lock, evict_oldest_segment_with_delta_and_lock,
+    AsyncLogWriter, Coverage, DiskBudgetGuard, DiskBudgetHook, EvidenceAccess, FsError,
+    INTERVAL_SCHEMA_V2, IntervalFile, IntervalStatus, JobRecord, LogPosition, METRICS_LOSS_FILE,
+    OTLP_INGEST_JOB_HASH, Policy, SegmentMeta, WriteOutcome, WriterOptions,
+    evict_oldest_raw_with_delta_and_lock_access, evict_oldest_segment_with_delta_and_lock_access,
     has_committed_stream_data, is_legacy_stream_dir, is_otlp_emitter_dir,
-    list_evictable_segments_dir, lock_metrics_emitter, normalize_legacy_otlp_point, now_epoch_ms,
+    list_evictable_segments_dir, normalize_legacy_otlp_point, now_epoch_ms,
     oldest_evictable_raw_dir, read_metric_loss_ledger, reclaimable_stream_bytes,
-    reconcile_dormant_indexless_segments, retain_unopened_age_only, stream_has_watermark,
-    stream_watermark_covers, try_lock_stream_dir, valid_interval, validate_otlp_job_record,
+    reconcile_dormant_indexless_segments, retain_unopened_age_only_with_access,
+    stream_has_watermark, stream_watermark_covers, try_lock_stream_dir, valid_interval,
+    validate_otlp_job_record,
 };
 use clio_otlp::{
     AggregationTemporality, OtlpMetricData, OtlpMetricPoint, OtlpSpan, SpanStatusCode,
@@ -79,6 +80,97 @@ pub struct IngestStats {
     pub traces_dropped_overflow: u64,
 }
 
+/// Additive HTTP response header carrying the bound append position for a fully accepted
+/// single-stream log batch arriving over the Unix pull socket.
+pub const HEADER_LOG_POSITION: &str = "Clio-Log-Position";
+
+/// Durable log sync watermark or append receipt for one admitted stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamSyncPosition {
+    pub stream: String,
+    pub epoch: String,
+    pub generation: u64,
+    pub end_byte: u64,
+}
+
+impl StreamSyncPosition {
+    /// Return `true` iff `self` (a durable `synced_through` watermark) proves durability of
+    /// `receipt` (matching `stream` and `epoch`, and `(generation, end_byte)` at or beyond
+    /// `receipt`). Never compares across streams or epochs.
+    #[must_use]
+    pub fn covers(&self, receipt: &Self) -> bool {
+        self.stream == receipt.stream
+            && self.epoch == receipt.epoch
+            && (self.generation, self.end_byte) >= (receipt.generation, receipt.end_byte)
+    }
+
+    /// Format as the canonical `Clio-Log-Position` HTTP header value.
+    #[must_use]
+    pub fn to_header_value(&self) -> String {
+        format!(
+            "stream={}; epoch={}; generation={}; end_byte={}",
+            self.stream, self.epoch, self.generation, self.end_byte
+        )
+    }
+
+    /// Strictly parse a `Clio-Log-Position` HTTP header value.
+    pub fn parse_header_value(raw: &str) -> Result<Self, String> {
+        let parts: Vec<&str> = raw.split("; ").collect();
+        if parts.len() != 4 {
+            return Err("expected 4 semicolon-delimited fields in Clio-Log-Position".into());
+        }
+        let stream = parts[0]
+            .strip_prefix("stream=")
+            .ok_or_else(|| "missing stream field".to_owned())?;
+        let epoch = parts[1]
+            .strip_prefix("epoch=")
+            .ok_or_else(|| "missing epoch field".to_owned())?;
+        let gen_s = parts[2]
+            .strip_prefix("generation=")
+            .ok_or_else(|| "missing generation field".to_owned())?;
+        let end_s = parts[3]
+            .strip_prefix("end_byte=")
+            .ok_or_else(|| "missing end_byte field".to_owned())?;
+        if stream.is_empty()
+            || stream.len() > 128
+            || stream == "_other"
+            || !stream.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+            })
+        {
+            return Err("invalid stream identifier in Clio-Log-Position".into());
+        }
+        if !(16..=64).contains(&epoch.len())
+            || !epoch
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err("invalid epoch identifier in Clio-Log-Position".into());
+        }
+        if gen_s.starts_with('0') || !gen_s.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("invalid generation integer in Clio-Log-Position".into());
+        }
+        if end_s.starts_with('0') || !end_s.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("invalid end_byte integer in Clio-Log-Position".into());
+        }
+        let generation: u64 = gen_s
+            .parse()
+            .map_err(|_| "generation overflows u64".to_owned())?;
+        let end_byte: u64 = end_s
+            .parse()
+            .map_err(|_| "end_byte overflows u64".to_owned())?;
+        if generation == 0 || end_byte == 0 {
+            return Err("generation and end_byte must be >= 1".into());
+        }
+        Ok(Self {
+            stream: stream.to_owned(),
+            epoch: epoch.to_owned(),
+            generation,
+            end_byte,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StorageStats {
     pub streams: usize,
@@ -86,6 +178,8 @@ pub struct StorageStats {
     pub oldest_record_unix_ms: Option<u64>,
     pub actual_retention_hours: Option<f64>,
     pub write_errors: u64,
+    #[serde(default)]
+    pub synced_through: Vec<StreamSyncPosition>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,6 +215,9 @@ pub struct IngestOutcome {
     /// AFTER at least one update from this request became visible on disk (prevents retry
     /// double-counting of committed sums/histograms, R11#1).
     pub nonretryable_storage_failure: bool,
+    /// Bound log append receipt populated ONLY when a single dedicated log stream
+    /// accepted the entire batch without overflow routing, partial success, or errors.
+    pub log_position: Option<StreamSyncPosition>,
     pub error_message: Option<String>,
 }
 
@@ -649,6 +746,7 @@ pub struct StreamManager {
     compute: Option<crate::live::Worker>,
     retention: Option<(clio_compute::Retention, clio_compute::Program)>,
     data_dir: PathBuf,
+    evidence_access: EvidenceAccess,
     global_max_bytes: u64,
     max_streams: usize,
     logs_enabled: bool,
@@ -859,14 +957,22 @@ impl StreamManager {
         cfg: &ClioConfig,
         observer: Option<Arc<dyn IngestObserver>>,
     ) -> Result<Self, String> {
+        let evidence_access = cfg.resolve_evidence_access()?;
         let data_dir = cfg.storage.data_dir.clone();
-        ensure_private_dir(&data_dir)?;
+        if matches!(evidence_access, EvidenceAccess::ReaderGroup(_))
+            && std::fs::symlink_metadata(&data_dir).is_ok()
+        {
+            fs_security::audit_existing_tree_read_only(&data_dir, evidence_access).map_err(
+                |e| format!("audit existing storage tree `{}`: {e}", data_dir.display()),
+            )?;
+        }
+        ensure_evidence_dir(&data_dir, evidence_access)?;
         let logs_root = data_dir.join("logs");
         let traces_root = data_dir.join("traces");
         let metrics_root = data_dir.join("metrics");
-        ensure_private_dir(&logs_root)?;
-        ensure_private_dir(&traces_root)?;
-        ensure_private_dir(&metrics_root)?;
+        ensure_evidence_dir(&logs_root, evidence_access)?;
+        ensure_evidence_dir(&traces_root, evidence_access)?;
+        ensure_evidence_dir(&metrics_root, evidence_access)?;
 
         // Acquire an exclusive process lock on the metrics root so concurrent `clio serve`
         // processes cannot clobber interval files.
@@ -926,7 +1032,7 @@ impl StreamManager {
 
         // Reap leftover crash-debris temp files and orphan sidecars under owner locks BEFORE
         // measuring baseline disk usage or building the metrics retention index (R15#15).
-        reap_crash_debris(&logs_root, &traces_root, &metrics_root);
+        reap_crash_debris(&logs_root, &traces_root, &metrics_root, evidence_access);
 
         let (init_total, init_needs_reconcile) = match dir_bytes(&data_dir) {
             Ok(bytes) => (bytes, false),
@@ -950,6 +1056,7 @@ impl StreamManager {
             retention,
             compute: None,
             data_dir,
+            evidence_access,
             global_max_bytes,
             max_streams: cfg.storage.max_streams,
             logs_enabled: cfg.signals.logs.enabled,
@@ -1693,6 +1800,20 @@ impl StreamManager {
             return outcome;
         };
 
+        let single_dedicated_dest: Option<String> = if grouped.len() == 1
+            && outcome.rejected == 0
+            && outcome.storage_failed == 0
+            && outcome.dropped_by_policy == 0
+        {
+            grouped
+                .keys()
+                .next()
+                .filter(|k| k.as_ref() != "_other")
+                .map(|k| k.as_ref().to_owned())
+        } else {
+            None
+        };
+
         let mut observer_events: Vec<(Arc<str>, PathBuf, Arc<Definition>, LogRecord)> = Vec::new();
         for (dest_key, group) in grouped {
             let stream_res = per_stream_reserved.get(&dest_key).copied().unwrap_or(0);
@@ -1701,14 +1822,16 @@ impl StreamManager {
                 .map(|(_, d, r)| (Arc::clone(d), r.clone()))
                 .collect();
             let commit = CommitGuard::enter(&self.disk_acct);
-            if let Ok((stream_dir, outcomes, written_bytes, open_freed)) = self.write_batch_to_pool(
-                &self.log_streams,
-                "logs",
-                &dest_key,
-                &self.logs_policy,
-                &items,
-                pinned_writers.remove(&dest_key),
-            ) {
+            if let Ok((stream_dir, outcomes, written_bytes, open_freed, log_pos)) = self
+                .write_batch_to_pool(
+                    &self.log_streams,
+                    "logs",
+                    &dest_key,
+                    &self.logs_policy,
+                    &items,
+                    pinned_writers.remove(&dest_key),
+                )
+            {
                 // Atomically transfer committed stream bytes (and any recovery deletions) (R9#9, R17#14).
                 commit.commit_delta_releasing(
                     written_bytes,
@@ -1716,6 +1839,7 @@ impl StreamManager {
                     stream_res.max(written_bytes),
                     &mut disk_guard,
                 );
+                let mut all_group_accepted = true;
                 for ((service, def, record), item_out) in group.into_iter().zip(outcomes) {
                     match item_out {
                         WriteOutcome::Accepted => {
@@ -1728,6 +1852,7 @@ impl StreamManager {
                             }
                         }
                         WriteOutcome::TooLarge | WriteOutcome::Invalid => {
+                            all_group_accepted = false;
                             self.logs_dropped.fetch_add(1, Ordering::Relaxed);
                             outcome.rejected += 1;
                             outcome.set_error("log record exceeded writer size or validity limits");
@@ -1735,11 +1860,24 @@ impl StreamManager {
                         WriteOutcome::QueueFull
                         | WriteOutcome::WriteError
                         | WriteOutcome::Closed => {
+                            all_group_accepted = false;
                             self.logs_dropped.fetch_add(1, Ordering::Relaxed);
                             outcome.storage_failed += 1;
                             outcome.set_error("local log append failed or writer queue full");
                         }
                     }
+                }
+                if all_group_accepted
+                    && let Some(ref stream) = single_dedicated_dest
+                    && stream == dest_key.as_ref()
+                    && let Some(pos) = log_pos
+                {
+                    outcome.log_position = Some(StreamSyncPosition {
+                        stream: stream.clone(),
+                        epoch: pos.epoch,
+                        generation: pos.generation,
+                        end_byte: pos.end_byte,
+                    });
                 }
             } else {
                 drop(commit);
@@ -2011,7 +2149,7 @@ impl StreamManager {
         for (dest_key, items) in grouped {
             let stream_res = per_stream_reserved.get(&dest_key).copied().unwrap_or(0);
             let commit = CommitGuard::enter(&self.disk_acct);
-            if let Ok((_, outcomes, written_bytes, open_freed)) = self.write_batch_to_pool(
+            if let Ok((_, outcomes, written_bytes, open_freed, _)) = self.write_batch_to_pool(
                 &self.trace_streams,
                 "traces",
                 &dest_key,
@@ -2642,7 +2780,7 @@ impl StreamManager {
                         }
                         break 'bucket;
                     }
-                    match lock_metrics_emitter(&dir) {
+                    match lock_metrics_emitter_with_access(&dir, self.evidence_access) {
                         Ok(guard) => Some(guard),
                         Err(err) => {
                             let n = bucket.len() as u64;
@@ -3137,11 +3275,15 @@ impl StreamManager {
                             fs::symlink_metadata(&dir),
                             Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
                         );
-                        if let Err(err) = ensure_private_dir(&dir).and_then(|()| {
-                            fs_security::sync_dir(&self.data_dir.join("metrics")).map_err(|e| {
-                                format!("sync metrics root after creating emitter `{emitter}`: {e}")
+                        if let Err(err) =
+                            ensure_evidence_dir(&dir, self.evidence_access).and_then(|()| {
+                                fs_security::sync_dir(&self.data_dir.join("metrics")).map_err(|e| {
+                                    format!(
+                                        "sync metrics root after creating emitter `{emitter}`: {e}"
+                                    )
+                                })
                             })
-                        }) {
+                        {
                             let n = bucket_accepted.len() as u64;
                             self.write_errors.fetch_add(1, Ordering::Relaxed);
                             self.metrics_dropped
@@ -3155,7 +3297,7 @@ impl StreamManager {
                         if !existed_before_create {
                             state.created_dirs.insert(emitter.clone());
                         }
-                        match lock_metrics_emitter(&dir) {
+                        match lock_metrics_emitter_with_access(&dir, self.evidence_access) {
                             Ok(guard) => {
                                 emitter_lock = Some(guard);
                             }
@@ -3317,10 +3459,11 @@ impl StreamManager {
 
                     let mut extra_job_bytes = 0_u64;
                     if !job_exists {
-                        match ensure_otlp_job_record_locked_checked(
+                        match ensure_otlp_job_record_locked_with_access(
                             &dir,
                             &emitter,
                             METRIC_INTERVAL_MS,
+                            self.evidence_access,
                         ) {
                             Ok(fs_security::AtomicWriteOutcome::Synced) => {
                                 extra_job_bytes = job_path.metadata().map_or(0, |m| m.len());
@@ -3416,7 +3559,11 @@ impl StreamManager {
                         tentative_loss_published = true;
                     }
 
-                    match fs_security::atomic_write_private_checked(&path, &encoded) {
+                    match fs_security::atomic_write_evidence_checked(
+                        &path,
+                        &encoded,
+                        self.evidence_access,
+                    ) {
                         Ok(fs_security::AtomicWriteOutcome::Synced) => {
                             bucket_synced = true;
                             bucket_wrote = true;
@@ -3730,7 +3877,7 @@ impl StreamManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let metrics_root = self.data_dir.join("metrics");
-        ensure_private_dir(&metrics_root)?;
+        ensure_evidence_dir(&metrics_root, self.evidence_access)?;
         let wm_path = metrics_root.join(METRICS_PRUNED_FILE);
         let cached = self.synced_metrics_pruned_wm.load(Ordering::Acquire);
         let on_disk = self.read_metrics_pruned_watermark()?;
@@ -3762,7 +3909,7 @@ impl StreamManager {
                 "metrics pruned watermark workspace exceeds global_max_bytes".to_string()
             })?;
         let commit = CommitGuard::enter(&self.disk_acct);
-        match fs_security::atomic_write_private_checked(&wm_path, &bytes) {
+        match fs_security::atomic_write_evidence_checked(&wm_path, &bytes, self.evidence_access) {
             Ok(fs_security::AtomicWriteOutcome::Synced) => {
                 commit.commit_replace_releasing(new_len, old_len, 0, Some(&mut wm_res));
                 self.synced_metrics_pruned_wm
@@ -3920,7 +4067,7 @@ impl StreamManager {
             };
             local_res = Some(res);
         }
-        ensure_private_dir(&metrics_root).inspect_err(|_| {
+        ensure_evidence_dir(&metrics_root, self.evidence_access).inspect_err(|_| {
             self.write_errors.fetch_add(1, Ordering::Relaxed);
         })?;
         let commit = CommitGuard::enter(&self.disk_acct);
@@ -3949,7 +4096,8 @@ impl StreamManager {
             }
             commit.commit_replace_releasing(new_len, old_len, 0, local.as_mut());
         };
-        match fs_security::atomic_write_private_checked(&loss_path, &encoded) {
+        match fs_security::atomic_write_evidence_checked(&loss_path, &encoded, self.evidence_access)
+        {
             Ok(fs_security::AtomicWriteOutcome::Synced) => {
                 state_guard.loss_ledger_sync_dirty = false;
                 release_res(commit, pre_res, local_res);
@@ -3999,7 +4147,8 @@ impl StreamManager {
             if locked_dest_dir == Some(victim_dir) || held_emitter_locks.contains_key(victim_dir) {
                 None
             } else {
-                let Ok(lock) = lock_metrics_emitter(victim_dir) else {
+                let Ok(lock) = lock_metrics_emitter_with_access(victim_dir, self.evidence_access)
+                else {
                     return MetricVictimUnlink::Skipped;
                 };
                 Some(lock)
@@ -4139,7 +4288,7 @@ impl StreamManager {
                 continue;
             };
             if locked_dest_dir != Some(vdir) && !held_locks.contains_key(vdir) {
-                let Ok(lock) = lock_metrics_emitter(vdir) else {
+                let Ok(lock) = lock_metrics_emitter_with_access(vdir, self.evidence_access) else {
                     continue;
                 };
                 held_locks.insert(vdir.to_path_buf(), lock);
@@ -4377,7 +4526,12 @@ impl StreamManager {
             let (dir, retain_secs) = &candidates[(start + step) % total];
             visited += 1;
             let commit = CommitGuard::enter(&self.disk_acct);
-            if let Ok((_, added, freed)) = retain_unopened_age_only(dir, *retain_secs, now_ms) {
+            if let Ok((_, added, freed)) = retain_unopened_age_only_with_access(
+                dir,
+                *retain_secs,
+                now_ms,
+                self.evidence_access,
+            ) {
                 commit.commit_delta(added, freed);
             } else {
                 drop(commit);
@@ -4797,12 +4951,18 @@ impl StreamManager {
                 }
                 EvictVictim::UnopenedStream(_, dir, filename) => {
                     let res = if let Some(lock) = held_stream_locks.get(&dir) {
-                        Some(evict_oldest_segment_with_delta_and_lock(
-                            &dir, &filename, lock,
+                        Some(evict_oldest_segment_with_delta_and_lock_access(
+                            &dir,
+                            &filename,
+                            lock,
+                            self.evidence_access,
                         ))
                     } else if let Ok(lock) = try_lock_stream_dir(&dir) {
-                        Some(evict_oldest_segment_with_delta_and_lock(
-                            &dir, &filename, &lock,
+                        Some(evict_oldest_segment_with_delta_and_lock_access(
+                            &dir,
+                            &filename,
+                            &lock,
+                            self.evidence_access,
                         ))
                     } else {
                         None
@@ -5084,7 +5244,7 @@ impl StreamManager {
                 continue;
             }
             if locked_dest_dir != Some(edir) && !held_emitter_locks.contains_key(edir) {
-                if let Ok(lock) = lock_metrics_emitter(edir) {
+                if let Ok(lock) = lock_metrics_emitter_with_access(edir, self.evidence_access) {
                     held_emitter_locks.insert(edir.to_path_buf(), lock);
                 } else {
                     busy_emitters.insert(edir.to_path_buf());
@@ -5183,10 +5343,20 @@ impl StreamManager {
                 RawCandidate::Unopened(dir, filename) => {
                     let commit = CommitGuard::enter(&self.disk_acct);
                     let res = if let Some(lock) = held_stream_locks.get(&dir) {
-                        evict_oldest_raw_with_delta_and_lock(&dir, &filename, lock)
+                        evict_oldest_raw_with_delta_and_lock_access(
+                            &dir,
+                            &filename,
+                            lock,
+                            self.evidence_access,
+                        )
                     } else {
                         try_lock_stream_dir(&dir).and_then(|lock| {
-                            evict_oldest_raw_with_delta_and_lock(&dir, &filename, &lock)
+                            evict_oldest_raw_with_delta_and_lock_access(
+                                &dir,
+                                &filename,
+                                &lock,
+                                self.evidence_access,
+                            )
                         })
                     };
                     match res {
@@ -5411,20 +5581,75 @@ impl StreamManager {
         }
     }
 
+    /// Snapshot per-stream durable `synced_through` watermarks for open admitted log streams,
+    /// excluding `_other`, sorted deterministically by stream slug and bounded by `max_streams`.
+    #[must_use]
+    pub fn synced_through_snapshot(&self) -> Vec<StreamSyncPosition> {
+        let Ok(guard) = self.log_streams.lock() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (stream, writer) in &guard.open {
+            if stream == "_other" {
+                continue;
+            }
+            if let Some(pos) = writer.synced_through() {
+                out.push(StreamSyncPosition {
+                    stream: stream.clone(),
+                    epoch: pos.epoch,
+                    generation: pos.generation,
+                    end_byte: pos.end_byte,
+                });
+            }
+            if out.len() >= self.max_streams {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Force an ordered durability sync (`data -> len -> dir`) on all currently open log streams.
+    pub fn sync_all_logs(&self) -> Result<(), String> {
+        let writers: Vec<Arc<AsyncLogWriter>> = self
+            .log_streams
+            .lock()
+            .map(|g| g.open.values().cloned().collect())
+            .unwrap_or_default();
+        for w in writers {
+            w.sync_now()
+                .map_err(|e| format!("sync log stream `{}`: {e}", w.dir().display()))?;
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn stats(&self) -> StatsResponse {
         let mut streams = 0_usize;
         let mut writer_errors = self.write_errors.load(Ordering::Relaxed);
+        let mut synced_through = Vec::new();
         if let Ok(guard) = self.log_streams.lock() {
             streams += guard.known.len() + usize::from(guard.open.contains_key("_other"));
-            for w in guard.open.values() {
+            for (stream, w) in &guard.open {
                 writer_errors += w.stats().dropped_write_error.load(Ordering::Relaxed);
+                writer_errors += w.stats().sync_errors.load(Ordering::Relaxed);
+                if stream != "_other"
+                    && synced_through.len() < self.max_streams
+                    && let Some(pos) = w.synced_through()
+                {
+                    synced_through.push(StreamSyncPosition {
+                        stream: stream.clone(),
+                        epoch: pos.epoch,
+                        generation: pos.generation,
+                        end_byte: pos.end_byte,
+                    });
+                }
             }
         }
         if let Ok(guard) = self.trace_streams.lock() {
             streams += guard.known.len() + usize::from(guard.open.contains_key("_other"));
             for w in guard.open.values() {
                 writer_errors += w.stats().dropped_write_error.load(Ordering::Relaxed);
+                writer_errors += w.stats().sync_errors.load(Ordering::Relaxed);
             }
         }
         let total_bytes = dir_bytes(&self.data_dir).unwrap_or_else(|_| {
@@ -5454,6 +5679,7 @@ impl StreamManager {
                 oldest_record_unix_ms: oldest,
                 actual_retention_hours: retention_hours,
                 write_errors: writer_errors,
+                synced_through,
             },
             remote_sinks: self
                 .observer
@@ -5473,6 +5699,7 @@ impl StreamManager {
             // Server writers use synchronous batches; a small channel avoids hundreds of MiB
             // of permanent idle queue allocation across 64 streams (R14#18).
             channel_capacity: 64,
+            evidence_access: self.evidence_access,
             disk_budget: Some(Arc::new(ManagerDiskHook {
                 acct: Arc::clone(&self.disk_acct),
                 global_max_bytes: self.global_max_bytes,
@@ -5676,7 +5903,7 @@ impl StreamManager {
         policy: &Policy,
         items: &[(Arc<Definition>, LogRecord)],
         pinned_writer: Option<(Arc<AsyncLogWriter>, bool)>,
-    ) -> Result<(PathBuf, Vec<WriteOutcome>, u64, u64), ()> {
+    ) -> Result<PoolBatchWriteResult, ()> {
         let mut open_added = 0_u64;
         let mut open_freed = 0_u64;
         let (writer, opened_fresh) = if let Some((w, was_fresh)) = pinned_writer {
@@ -5714,7 +5941,7 @@ impl StreamManager {
                             self.write_errors.fetch_add(1, Ordering::Relaxed);
                             return Err(());
                         }
-                        if ensure_private_dir(&dir).is_err() {
+                        if ensure_evidence_dir(&dir, self.evidence_access).is_err() {
                             self.write_errors.fetch_add(1, Ordering::Relaxed);
                             return Err(());
                         }
@@ -5753,7 +5980,7 @@ impl StreamManager {
             (writer, fresh)
         };
         let stream_dir = writer.dir().to_path_buf();
-        let (outcomes, written_bytes) = writer.write_batch_sync(items);
+        let (outcomes, written_bytes, log_pos) = writer.write_batch_sync_with_position(items);
         let mut uncommitted: Option<Arc<AsyncLogWriter>> = None;
         {
             let mut pool = pool_mutex
@@ -5781,9 +6008,12 @@ impl StreamManager {
             outcomes,
             written_bytes.saturating_add(open_added),
             open_freed,
+            log_pos,
         ))
     }
 }
+
+type PoolBatchWriteResult = (PathBuf, Vec<WriteOutcome>, u64, u64, Option<LogPosition>);
 
 enum RecordPrepError {
     Rejected,
@@ -6007,9 +6237,65 @@ fn open_writer(
     AsyncLogWriter::open(dir, Some(policy.clone()), opts)
 }
 
-fn ensure_private_dir(path: &Path) -> Result<(), String> {
-    fs_security::ensure_private_dir(path)
+fn ensure_evidence_dir(path: &Path, access: EvidenceAccess) -> Result<(), String> {
+    fs_security::ensure_dir_with_access(path, access)
         .map_err(|e| format!("prepare storage directory `{}`: {e}", path.display()))
+}
+
+fn lock_metrics_emitter_with_access(
+    emitter_dir: &Path,
+    access: EvidenceAccess,
+) -> Result<File, FsError> {
+    fs_security::ensure_dir_with_access(emitter_dir, access)?;
+    // `owner.lock` ALWAYS remains strictly private (`0600`).
+    let lock = fs_security::open_private_file_rw(&emitter_dir.join("owner.lock"), true)?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(fs::TryLockError::WouldBlock) => Err(FsError::StreamBusy),
+        Err(fs::TryLockError::Error(err)) => Err(err.into()),
+    }
+}
+
+fn ensure_otlp_job_record_locked_with_access(
+    emitter_dir: &Path,
+    emitter: &str,
+    interval_ms: u64,
+    access: EvidenceAccess,
+) -> Result<fs_security::AtomicWriteOutcome, FsError> {
+    if !emitter.starts_with("otlp-") {
+        return Err(FsError::InvalidJob(format!(
+            "OTLP metric emitter `{emitter}` must start with `otlp-`"
+        )));
+    }
+    if interval_ms < 10_000 {
+        return Err(FsError::InvalidJob("interval must be at least 10s".into()));
+    }
+    let path = emitter_dir.join("job.json");
+    let record = JobRecord {
+        emitter: emitter.to_owned(),
+        job_hash: OTLP_INGEST_JOB_HASH.to_owned(),
+        interval_ms,
+    };
+    let encoded = serde_json::to_vec_pretty(&record)?;
+    match fs_security::write_new_evidence_excl_checked(&path, &encoded, access) {
+        Ok(outcome) => Ok(outcome),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let existing: JobRecord =
+                serde_json::from_slice(&fs_security::read_private_file(&path)?)?;
+            if existing.emitter == emitter
+                && existing.job_hash == OTLP_INGEST_JOB_HASH
+                && existing.interval_ms == interval_ms
+            {
+                Ok(fs_security::AtomicWriteOutcome::Synced)
+            } else {
+                Err(FsError::InvalidJob(format!(
+                    "emitter `{emitter}` already has a conflicting job.json (job_hash={}, interval_ms={})",
+                    existing.job_hash, existing.interval_ms
+                )))
+            }
+        }
+        Err(err) => Err(err.into()),
+    }
 }
 
 /// Reuse `clio_fs::has_committed_stream_data` so dual-slot checksummed `.len` sidecars and
@@ -6221,7 +6507,12 @@ fn reap_dir_tmp_files(dir: &Path) -> bool {
 
 /// Reap leftover `.tmp*` crash-debris files and orphan `.len`/`.idx.json` sidecars under owner
 /// locks at startup so abandoned temp files never permanently consume `global_max_bytes` (R15#15).
-fn reap_crash_debris(logs_root: &Path, traces_root: &Path, metrics_root: &Path) {
+fn reap_crash_debris(
+    logs_root: &Path,
+    traces_root: &Path,
+    metrics_root: &Path,
+    access: EvidenceAccess,
+) {
     if reap_dir_tmp_files(metrics_root) {
         let _ = fs_security::sync_dir(metrics_root);
     }
@@ -6237,7 +6528,7 @@ fn reap_crash_debris(logs_root: &Path, traces_root: &Path, metrics_root: &Path) 
                 continue;
             }
             let edir = entry.path();
-            let Ok(_lock) = lock_metrics_emitter(&edir) else {
+            let Ok(_lock) = lock_metrics_emitter_with_access(&edir, access) else {
                 continue;
             };
             if reap_dir_tmp_files(&edir) {
@@ -7378,6 +7669,7 @@ max_bytes = "256KiB"
                 data_dir: dir.clone(),
                 global_max_bytes: "24 KiB".into(),
                 max_streams: 16,
+                reader_group: None,
             },
             signals: crate::config::SignalsConfig {
                 logs: crate::config::LogsSignalConfig {

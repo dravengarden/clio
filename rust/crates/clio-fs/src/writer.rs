@@ -5,9 +5,11 @@
 //! applies retention at low impact. If the queue is full, records are dropped and
 //! counted — logging never slows the application.
 
+use crate::fs_security::EvidenceAccess;
 use crate::store::{
-    DefCharge, DefRef, Pending, StreamCore, compress_with_delta_budgeted,
-    evict_segment_if_oldest_with_delta, oldest_evictable_segment, pending_raw, retain_with_delta,
+    DefCharge, DefRef, LogPosition, Pending, StreamCore, compress_with_delta_budgeted_with_access,
+    evict_segment_if_oldest_with_delta_access, oldest_evictable_segment, pending_raw,
+    retain_with_delta_with_access,
 };
 use crate::{FsError, Policy, now_epoch_ms};
 use clio_core::{Attr, AttrMap, Definition, LogEvent, Resource, Severity, severity_number};
@@ -45,6 +47,8 @@ pub trait DiskBudgetHook: Send + Sync {
 pub struct WriterOptions {
     /// Longest time a queued record waits before it is appended.
     pub flush_interval: Duration,
+    /// Bounded timer for grouped durability syncs (`data -> len -> dir`), even when idle.
+    pub sync_interval: Duration,
     /// Approximate memory bound for queued records; beyond it records are dropped.
     pub max_queued_bytes: u64,
     /// Largest single record accepted (serialized bytes).
@@ -58,19 +62,25 @@ pub struct WriterOptions {
     /// Bounded queue slot count for the writer channel (default 65,536 for embedded async apps;
     /// servers using synchronous batches should set a small value like 64 to avoid idle RAM bloat, R14#18).
     pub channel_capacity: usize,
+    /// Evidence permission policy (`Private` `0700`/`0600` default or opt-in `ReaderGroup(gid)`).
+    pub evidence_access: EvidenceAccess,
+    #[cfg(test)]
+    pub(crate) sync_hook: Option<crate::store::SyncHook>,
 }
 
 impl std::fmt::Debug for WriterOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WriterOptions")
             .field("flush_interval", &self.flush_interval)
+            .field("sync_interval", &self.sync_interval)
             .field("max_queued_bytes", &self.max_queued_bytes)
             .field("max_record_bytes", &self.max_record_bytes)
             .field("maintain_interval", &self.maintain_interval)
             .field("compress_bytes_per_sec", &self.compress_bytes_per_sec)
             .field("has_disk_budget", &self.disk_budget.is_some())
             .field("channel_capacity", &self.channel_capacity)
-            .finish()
+            .field("evidence_access", &self.evidence_access)
+            .finish_non_exhaustive()
     }
 }
 
@@ -78,12 +88,16 @@ impl Default for WriterOptions {
     fn default() -> Self {
         Self {
             flush_interval: Duration::from_secs(1),
+            sync_interval: Duration::from_millis(250),
             max_queued_bytes: 32 * 1024 * 1024,
             max_record_bytes: 1024 * 1024,
             maintain_interval: Duration::from_mins(1),
             compress_bytes_per_sec: 32 * 1024 * 1024,
             disk_budget: None,
             channel_capacity: 65_536,
+            evidence_access: EvidenceAccess::Private,
+            #[cfg(test)]
+            sync_hook: None,
         }
     }
 }
@@ -96,12 +110,21 @@ pub struct WriterStats {
     pub dropped_too_large: AtomicU64,
     pub dropped_closed: AtomicU64,
     pub dropped_write_error: AtomicU64,
+    /// Failed durability sync barriers (`data -> len -> dir`).
+    pub sync_errors: AtomicU64,
     /// Calls rejected for invalid input (empty service or event name, arrays
     /// nested deeper than [`clio_core::MAX_ATTR_DEPTH`]).
     pub dropped_invalid: AtomicU64,
     pub queued_bytes: AtomicU64,
     closed: AtomicBool,
     halted: AtomicBool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct SyncState {
+    epoch: String,
+    synced_through: Option<LogPosition>,
+    last_sync_error: Option<String>,
 }
 
 /// Per-record admission and append outcome for synchronous OTLP batch ingestion.
@@ -116,11 +139,14 @@ pub enum WriteOutcome {
 }
 
 type ForceRotateAck = Result<Option<(u64, i32, Vec<u64>)>, FsError>;
+type SyncBatchAck = (usize, u64, Option<LogPosition>);
+type SyncNowAck = Result<Option<LogPosition>, FsError>;
 
 enum Msg {
     Line(Pending),
-    SyncBatch(Vec<Pending>, u64, SyncSender<(usize, u64)>),
+    SyncBatch(Vec<Pending>, u64, SyncSender<SyncBatchAck>),
     Flush(SyncSender<()>),
+    SyncNow(SyncSender<SyncNowAck>),
     ForceRotate(SyncSender<ForceRotateAck>),
     SealedRawGens(SyncSender<Vec<u64>>),
     Shutdown,
@@ -428,9 +454,11 @@ impl Logger {
 /// Owns a stream directory and its writer and background threads.
 pub struct AsyncLogWriter {
     dir: PathBuf,
+    evidence_access: EvidenceAccess,
     open_added_bytes: u64,
     open_freed_bytes: u64,
     handle: LogHandle,
+    sync_state: Arc<Mutex<SyncState>>,
     retain_lock: Arc<Mutex<()>>,
     disk_budget: Option<Arc<dyn DiskBudgetHook>>,
     writer: Option<JoinHandle<StreamCore>>,
@@ -446,28 +474,51 @@ impl AsyncLogWriter {
         policy: Option<Policy>,
         options: &WriterOptions,
     ) -> Result<Self, FsError> {
-        let core = StreamCore::open(dir.as_ref(), policy)?;
+        #[allow(unused_mut)]
+        let mut core = StreamCore::open_with_access(dir.as_ref(), policy, options.evidence_access)?;
+        #[cfg(test)]
+        if let Some(hook) = &options.sync_hook {
+            core.set_sync_hook(Some(Arc::clone(hook)));
+        }
         let open_added_bytes = core.open_added_bytes;
         let open_freed_bytes = core.open_freed_bytes;
         let stats = Arc::new(WriterStats::default());
         if core.is_halted() {
             stats.halted.store(true, Ordering::Release);
         }
+        let sync_state = Arc::new(Mutex::new(SyncState {
+            epoch: core.epoch().to_owned(),
+            synced_through: core.synced_through(),
+            last_sync_error: None,
+        }));
         // Why a count bound as well: it caps per-message overhead for tiny records.
         let (tx, rx) = mpsc::sync_channel::<Msg>(options.channel_capacity.max(1));
         let (bg_tx, bg_rx) = mpsc::channel::<u64>();
         let dir: PathBuf = core.dir().to_path_buf();
         let policy = core.policy().clone();
         let w_stats = Arc::clone(&stats);
+        let w_sync_state = Arc::clone(&sync_state);
         let flush_interval = options.flush_interval;
+        let sync_interval = options.sync_interval.max(Duration::from_millis(10));
         let writer = std::thread::Builder::new()
             .name("clio-writer".into())
-            .spawn(move || writer_loop(core, &rx, &bg_tx, &w_stats, flush_interval))?;
+            .spawn(move || {
+                writer_loop(
+                    core,
+                    &rx,
+                    &bg_tx,
+                    &w_stats,
+                    &w_sync_state,
+                    flush_interval,
+                    sync_interval,
+                )
+            })?;
         let stop_background = Arc::new(AtomicBool::new(false));
         let retain_lock = Arc::new(Mutex::new(()));
         let bg = Background {
             dir: dir.clone(),
             policy,
+            evidence_access: options.evidence_access,
             interval: options.maintain_interval,
             rate: options.compress_bytes_per_sec.max(1),
             queue_limit: options.max_queued_bytes,
@@ -484,6 +535,7 @@ impl AsyncLogWriter {
             .min(crate::MAX_RECORD_LINE_BYTES.saturating_sub(64));
         Ok(Self {
             dir,
+            evidence_access: options.evidence_access,
             open_added_bytes,
             open_freed_bytes,
             handle: LogHandle {
@@ -492,6 +544,7 @@ impl AsyncLogWriter {
                 max_queued_bytes: options.max_queued_bytes,
                 max_record_bytes,
             },
+            sync_state,
             retain_lock,
             disk_budget: options.disk_budget.clone(),
             writer: Some(writer),
@@ -553,6 +606,53 @@ impl AsyncLogWriter {
             && !self.dir.join(crate::layout::HALTED_FILE).exists()
     }
 
+    /// Current writer epoch identifier (rotates on open, restart, rollback, or recreation).
+    #[must_use]
+    pub fn epoch(&self) -> String {
+        self.sync_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .epoch
+            .clone()
+    }
+
+    /// Durable watermark proven after ordered `data -> len -> dir` `fsync` in the current epoch.
+    #[must_use]
+    pub fn synced_through(&self) -> Option<LogPosition> {
+        self.sync_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .synced_through
+            .clone()
+    }
+
+    /// Last durability sync error surfaced by this writer, if any.
+    #[must_use]
+    pub fn last_sync_error(&self) -> Option<String> {
+        self.sync_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .last_sync_error
+            .clone()
+    }
+
+    /// Trigger an immediate ordered durability sync (`data -> len -> dir`) on the writer thread.
+    pub fn sync_now(&self) -> Result<Option<LogPosition>, FsError> {
+        if self.handle.stats.closed.load(Ordering::Acquire) {
+            return Ok(self.synced_through());
+        }
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        if self.handle.tx.send(Msg::SyncNow(ack_tx)).is_err() {
+            return Err(FsError::Io(std::io::Error::other(
+                "writer thread exited during sync",
+            )));
+        }
+        self.wake_writer();
+        ack_rx
+            .recv()
+            .map_err(|_| FsError::Io(std::io::Error::other("writer thread exited during sync")))?
+    }
+
     /// Synchronously validate, enqueue, and append a batch of OTLP records, returning per-item
     /// outcomes (distinguishing permanent `TooLarge`/`Invalid` from transient `QueueFull`/`WriteError`)
     /// and total serialized bytes written on success.
@@ -561,6 +661,18 @@ impl AsyncLogWriter {
         &self,
         items: &[(Arc<Definition>, clio_core::LogRecord)],
     ) -> (Vec<WriteOutcome>, u64) {
+        let (outcomes, bytes, _) = self.write_batch_sync_with_position(items);
+        (outcomes, bytes)
+    }
+
+    /// Synchronously validate, enqueue, and append a batch of OTLP records, returning per-item
+    /// outcomes, total serialized bytes written, and — ONLY when every item in `items` was
+    /// cleanly accepted and appended — the bound writer-serialized [`LogPosition`] receipt.
+    #[must_use]
+    pub fn write_batch_sync_with_position(
+        &self,
+        items: &[(Arc<Definition>, clio_core::LogRecord)],
+    ) -> (Vec<WriteOutcome>, u64, Option<LogPosition>) {
         let stats = &self.handle.stats;
         let mut outcomes = vec![WriteOutcome::QueueFull; items.len()];
         if stats.closed.load(Ordering::Acquire) {
@@ -568,7 +680,7 @@ impl AsyncLogWriter {
                 .dropped_closed
                 .fetch_add(items.len() as u64, Ordering::Relaxed);
             outcomes.fill(WriteOutcome::Closed);
-            return (outcomes, 0);
+            return (outcomes, 0, None);
         }
 
         // Deduplicate definition byte accounting across records sharing the same Arc<Definition>.
@@ -643,9 +755,10 @@ impl AsyncLogWriter {
         drop(def_charges);
 
         if pending.is_empty() {
-            return (outcomes, 0);
+            return (outcomes, 0, None);
         }
 
+        let all_admitted = pending_indices.len() == items.len();
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
         match self
             .handle
@@ -657,7 +770,7 @@ impl AsyncLogWriter {
                     .enqueued
                     .fetch_add(pending_indices.len() as u64, Ordering::Relaxed);
                 self.wake_writer();
-                if let Ok((committed, written_bytes)) = ack_rx.recv() {
+                if let Ok((committed, written_bytes, pos)) = ack_rx.recv() {
                     let committed = committed.min(pending_indices.len());
                     for &idx in &pending_indices[..committed] {
                         outcomes[idx] = WriteOutcome::Accepted;
@@ -665,12 +778,17 @@ impl AsyncLogWriter {
                     for &idx in &pending_indices[committed..] {
                         outcomes[idx] = WriteOutcome::WriteError;
                     }
-                    (outcomes, written_bytes)
+                    let receipt = if all_admitted && committed == pending_indices.len() {
+                        pos
+                    } else {
+                        None
+                    };
+                    (outcomes, written_bytes, receipt)
                 } else {
                     for idx in pending_indices {
                         outcomes[idx] = WriteOutcome::Closed;
                     }
-                    (outcomes, 0)
+                    (outcomes, 0, None)
                 }
             }
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
@@ -683,7 +801,7 @@ impl AsyncLogWriter {
                 for idx in pending_indices {
                     outcomes[idx] = WriteOutcome::QueueFull;
                 }
-                (outcomes, 0)
+                (outcomes, 0, None)
             }
         }
     }
@@ -726,7 +844,7 @@ impl AsyncLogWriter {
             .retain_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        evict_segment_if_oldest_with_delta(&self.dir, expected_name)
+        evict_segment_if_oldest_with_delta_access(&self.dir, expected_name, self.evidence_access)
     }
 
     /// Evict the oldest finalized segment in this stream under owner coordination only if its
@@ -755,15 +873,25 @@ impl AsyncLogWriter {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Always reserve a checked upper bound for both compressed payload and index sidecar
         // BEFORE creating temporary files, even on forced rotation under cap pressure (R11#8).
-        if compress_with_delta_budgeted(&self.dir, n, zstd_level, self.disk_budget.as_deref())
-            .is_ok_and(|did| did)
+        if compress_with_delta_budgeted_with_access(
+            &self.dir,
+            n,
+            zstd_level,
+            self.disk_budget.as_deref(),
+            self.evidence_access,
+        )
+        .is_ok_and(|did| did)
         {
             return true;
         }
         // If compression was deferred or failed (tight global cap / ENOSPC), directly evict only
         // from the writer-pinned sealed generations (never a newer active generation, R7#2, R11#8).
-        crate::store::evict_oldest_sealed_raw_in_with_delta(&self.dir, &sealed_gens)
-            .is_ok_and(|(_, freed)| freed > 0)
+        crate::store::evict_oldest_sealed_raw_in_with_delta_access(
+            &self.dir,
+            &sealed_gens,
+            self.evidence_access,
+        )
+        .is_ok_and(|(_, freed)| freed > 0)
     }
 
     /// Force-rotate the active file and either compress it (accounting via `disk_budget`) or
@@ -795,13 +923,21 @@ impl AsyncLogWriter {
             .retain_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let compress_res =
-            compress_with_delta_budgeted(&self.dir, n, zstd_level, self.disk_budget.as_deref());
+        let compress_res = compress_with_delta_budgeted_with_access(
+            &self.dir,
+            n,
+            zstd_level,
+            self.disk_budget.as_deref(),
+            self.evidence_access,
+        );
         if matches!(compress_res, Ok(true)) {
             return Ok((true, (0, 0)));
         }
-        let evict_res =
-            crate::store::evict_oldest_sealed_raw_in_with_delta(&self.dir, &sealed_gens);
+        let evict_res = crate::store::evict_oldest_sealed_raw_in_with_delta_access(
+            &self.dir,
+            &sealed_gens,
+            self.evidence_access,
+        );
         match (evict_res, compress_res) {
             (Ok(delta), _) if delta.1 > 0 => Ok((false, delta)),
             (Err(err), _) | (Ok(_), Err(err)) => Err(err),
@@ -860,10 +996,11 @@ impl AsyncLogWriter {
             .retain_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::store::evict_sealed_raw_if_oldest_in_with_delta(
+        crate::store::evict_sealed_raw_if_oldest_in_with_delta_access(
             &self.dir,
             &sealed_gens,
             Some(expected_name),
+            self.evidence_access,
         )
     }
 
@@ -886,7 +1023,11 @@ impl AsyncLogWriter {
             .retain_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::store::evict_oldest_sealed_raw_in_with_delta(&self.dir, &sealed_gens)
+        crate::store::evict_oldest_sealed_raw_in_with_delta_access(
+            &self.dir,
+            &sealed_gens,
+            self.evidence_access,
+        )
     }
 
     pub fn evict_oldest_sealed_raw(&self) -> Result<u64, FsError> {
@@ -931,17 +1072,53 @@ impl Drop for AsyncLogWriter {
 /// Cap for one batch so a sustained burst is still appended in bounded steps.
 const MAX_BATCH_BYTES: usize = 1024 * 1024;
 
+enum SyncErrorUpdate {
+    Keep,
+    Clear,
+    Set(String),
+}
+
+fn publish_sync_state(sync_state: &Mutex<SyncState>, core: &StreamCore, sync_err: SyncErrorUpdate) {
+    let mut g = sync_state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    core.epoch().clone_into(&mut g.epoch);
+    g.synced_through = core.synced_through();
+    match sync_err {
+        SyncErrorUpdate::Keep => {}
+        SyncErrorUpdate::Clear => g.last_sync_error = None,
+        SyncErrorUpdate::Set(msg) => g.last_sync_error = Some(msg),
+    }
+}
+
 fn writer_loop(
     mut core: StreamCore,
     rx: &Receiver<Msg>,
     bg_tx: &mpsc::Sender<u64>,
     stats: &WriterStats,
+    sync_state: &Mutex<SyncState>,
     flush_interval: Duration,
+    sync_interval: Duration,
 ) -> StreamCore {
     let mut buf: Vec<Pending> = Vec::with_capacity(1024);
     let mut buf_bytes = 0_usize;
     let mut deadline = Instant::now() + flush_interval;
-    let flush = |core: &mut StreamCore, buf: &mut Vec<Pending>, buf_bytes: &mut usize| {
+    let mut sync_deadline: Option<Instant> = None;
+
+    let arm_sync_deadline = |core: &StreamCore, sync_deadline: &mut Option<Instant>| {
+        if core.has_unsynced_data() {
+            if sync_deadline.is_none() {
+                *sync_deadline = Some(Instant::now() + sync_interval);
+            }
+        } else {
+            *sync_deadline = None;
+        }
+    };
+
+    let flush = |core: &mut StreamCore,
+                 buf: &mut Vec<Pending>,
+                 buf_bytes: &mut usize,
+                 sync_deadline: &mut Option<Instant>| {
         let now_ms = now_epoch_ms();
         if !buf.is_empty() {
             if core.append_records(buf, now_ms).is_err() {
@@ -949,6 +1126,7 @@ fn writer_loop(
                 stats
                     .dropped_write_error
                     .fetch_add(buf.len() as u64, Ordering::Relaxed);
+                publish_sync_state(sync_state, core, SyncErrorUpdate::Keep);
             }
             if core.is_halted() {
                 stats.halted.store(true, Ordering::Release);
@@ -959,20 +1137,54 @@ fn writer_loop(
             buf.clear();
             *buf_bytes = 0;
         }
-        if core.rotation_due(now_ms)
-            && let Ok(Some(n)) = core.rotate()
-        {
-            let _ = bg_tx.send(n);
+        if core.rotation_due(now_ms) {
+            match core.rotate() {
+                Ok(Some(n)) => {
+                    publish_sync_state(sync_state, core, SyncErrorUpdate::Clear);
+                    let _ = bg_tx.send(n);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    stats.sync_errors.fetch_add(1, Ordering::Relaxed);
+                    publish_sync_state(sync_state, core, SyncErrorUpdate::Set(err.to_string()));
+                }
+            }
         }
         if core.is_halted() {
             stats.halted.store(true, Ordering::Release);
         }
+        arm_sync_deadline(core, sync_deadline);
     };
+
+    let run_grouped_sync = |core: &mut StreamCore,
+                            sync_deadline: &mut Option<Instant>|
+     -> Result<Option<LogPosition>, FsError> {
+        match core.sync_active() {
+            Ok(pos) => {
+                publish_sync_state(sync_state, core, SyncErrorUpdate::Clear);
+                *sync_deadline = None;
+                Ok(pos)
+            }
+            Err(err) => {
+                stats.sync_errors.fetch_add(1, Ordering::Relaxed);
+                publish_sync_state(sync_state, core, SyncErrorUpdate::Set(err.to_string()));
+                *sync_deadline = if core.has_unsynced_data() {
+                    Some(Instant::now() + sync_interval)
+                } else {
+                    None
+                };
+                Err(err)
+            }
+        }
+    };
+
     // Why poll instead of blocking on the channel: a receiver blocked in
     // `recv` makes every `log` call wake it (a futex syscall and a context
     // switch per record). Parked between polls, the writer is woken only by
     // `flush` and shutdown, and producers never make a syscall.
-    let poll = flush_interval.min(Duration::from_millis(50));
+    let poll = flush_interval
+        .min(sync_interval)
+        .min(Duration::from_millis(50));
     loop {
         loop {
             match rx.try_recv() {
@@ -983,18 +1195,21 @@ fn writer_loop(
                     if buf_bytes >= MAX_BATCH_BYTES
                         || (buf.len().is_multiple_of(256) && Instant::now() >= deadline)
                     {
-                        flush(&mut core, &mut buf, &mut buf_bytes);
+                        flush(&mut core, &mut buf, &mut buf_bytes, &mut sync_deadline);
                         deadline = Instant::now() + flush_interval;
                     }
                 }
                 Ok(Msg::SyncBatch(batch, batch_bytes, ack)) => {
-                    flush(&mut core, &mut buf, &mut buf_bytes);
+                    flush(&mut core, &mut buf, &mut buf_bytes, &mut sync_deadline);
                     let now_ms = now_epoch_ms();
                     let total_batch = batch.len();
-                    let (committed, written_bytes, _res) =
-                        core.append_records_counted(&batch, now_ms);
+                    let (committed, written_bytes, pos, res) =
+                        core.append_records_counted_with_pos(&batch, now_ms);
                     if core.is_halted() {
                         stats.halted.store(true, Ordering::Release);
+                    }
+                    if res.is_err() {
+                        publish_sync_state(sync_state, &core, SyncErrorUpdate::Keep);
                     }
                     let failed = total_batch.saturating_sub(committed);
                     if failed > 0 {
@@ -1004,26 +1219,57 @@ fn writer_loop(
                     }
                     stats.queued_bytes.fetch_sub(batch_bytes, Ordering::AcqRel);
                     drop(batch);
-                    if core.rotation_due(now_ms)
-                        && let Ok(Some(n)) = core.rotate()
-                    {
-                        let _ = bg_tx.send(n);
+                    if core.rotation_due(now_ms) {
+                        match core.rotate() {
+                            Ok(Some(n)) => {
+                                publish_sync_state(sync_state, &core, SyncErrorUpdate::Clear);
+                                let _ = bg_tx.send(n);
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                stats.sync_errors.fetch_add(1, Ordering::Relaxed);
+                                publish_sync_state(
+                                    sync_state,
+                                    &core,
+                                    SyncErrorUpdate::Set(err.to_string()),
+                                );
+                            }
+                        }
                     }
-                    let _ = ack.send((committed, written_bytes));
+                    arm_sync_deadline(&core, &mut sync_deadline);
+                    let _ = ack.send((committed, written_bytes, pos));
                 }
                 Ok(Msg::Flush(ack)) => {
-                    flush(&mut core, &mut buf, &mut buf_bytes);
+                    flush(&mut core, &mut buf, &mut buf_bytes, &mut sync_deadline);
                     let _ = ack.send(());
                 }
+                Ok(Msg::SyncNow(ack)) => {
+                    flush(&mut core, &mut buf, &mut buf_bytes, &mut sync_deadline);
+                    let res = run_grouped_sync(&mut core, &mut sync_deadline);
+                    let _ = ack.send(res);
+                }
                 Ok(Msg::ForceRotate(ack)) => {
-                    flush(&mut core, &mut buf, &mut buf_bytes);
+                    flush(&mut core, &mut buf, &mut buf_bytes, &mut sync_deadline);
                     let zstd_level = core.policy().zstd_level;
-                    let rotated = core.rotate().map(|opt| {
-                        opt.map(|n| {
-                            let sealed = core.sealed_raw_gens();
-                            (n, zstd_level, sealed)
-                        })
-                    });
+                    let rotated = match core.rotate() {
+                        Ok(opt) => {
+                            publish_sync_state(sync_state, &core, SyncErrorUpdate::Clear);
+                            arm_sync_deadline(&core, &mut sync_deadline);
+                            Ok(opt.map(|n| {
+                                let sealed = core.sealed_raw_gens();
+                                (n, zstd_level, sealed)
+                            }))
+                        }
+                        Err(err) => {
+                            stats.sync_errors.fetch_add(1, Ordering::Relaxed);
+                            publish_sync_state(
+                                sync_state,
+                                &core,
+                                SyncErrorUpdate::Set(err.to_string()),
+                            );
+                            Err(err)
+                        }
+                    };
                     if core.is_halted() {
                         stats.halted.store(true, Ordering::Release);
                     }
@@ -1042,11 +1288,14 @@ fn writer_loop(
                                 buf.push(rec);
                             }
                             Msg::SyncBatch(batch, batch_bytes, ack) => {
-                                flush(&mut core, &mut buf, &mut buf_bytes);
+                                flush(&mut core, &mut buf, &mut buf_bytes, &mut sync_deadline);
                                 let now_ms = now_epoch_ms();
                                 let total_batch = batch.len();
-                                let (committed, written_bytes, _res) =
-                                    core.append_records_counted(&batch, now_ms);
+                                let (committed, written_bytes, pos, res) =
+                                    core.append_records_counted_with_pos(&batch, now_ms);
+                                if res.is_err() {
+                                    publish_sync_state(sync_state, &core, SyncErrorUpdate::Keep);
+                                }
                                 let failed = total_batch.saturating_sub(committed);
                                 if failed > 0 {
                                     stats
@@ -1055,14 +1304,20 @@ fn writer_loop(
                                 }
                                 stats.queued_bytes.fetch_sub(batch_bytes, Ordering::AcqRel);
                                 drop(batch);
-                                let _ = ack.send((committed, written_bytes));
+                                arm_sync_deadline(&core, &mut sync_deadline);
+                                let _ = ack.send((committed, written_bytes, pos));
                             }
                             Msg::Flush(ack) => {
-                                flush(&mut core, &mut buf, &mut buf_bytes);
+                                flush(&mut core, &mut buf, &mut buf_bytes, &mut sync_deadline);
                                 let _ = ack.send(());
                             }
+                            Msg::SyncNow(ack) => {
+                                flush(&mut core, &mut buf, &mut buf_bytes, &mut sync_deadline);
+                                let res = run_grouped_sync(&mut core, &mut sync_deadline);
+                                let _ = ack.send(res);
+                            }
                             Msg::ForceRotate(ack) => {
-                                flush(&mut core, &mut buf, &mut buf_bytes);
+                                flush(&mut core, &mut buf, &mut buf_bytes, &mut sync_deadline);
                                 let _ = ack.send(Ok(None));
                             }
                             Msg::SealedRawGens(ack) => {
@@ -1071,22 +1326,34 @@ fn writer_loop(
                             Msg::Shutdown => {}
                         }
                     }
-                    flush(&mut core, &mut buf, &mut buf_bytes);
+                    flush(&mut core, &mut buf, &mut buf_bytes, &mut sync_deadline);
+                    let _ = run_grouped_sync(&mut core, &mut sync_deadline);
                     return core;
                 }
             }
         }
-        if Instant::now() >= deadline {
-            flush(&mut core, &mut buf, &mut buf_bytes);
+        let now = Instant::now();
+        if now >= deadline {
+            flush(&mut core, &mut buf, &mut buf_bytes, &mut sync_deadline);
             deadline = Instant::now() + flush_interval;
         }
-        std::thread::park_timeout(poll.min(deadline.saturating_duration_since(Instant::now())));
+        if let Some(sd) = sync_deadline
+            && Instant::now() >= sd
+        {
+            let _ = run_grouped_sync(&mut core, &mut sync_deadline);
+        }
+        let mut wait = poll.min(deadline.saturating_duration_since(Instant::now()));
+        if let Some(sd) = sync_deadline {
+            wait = wait.min(sd.saturating_duration_since(Instant::now()));
+        }
+        std::thread::park_timeout(wait);
     }
 }
 
 struct Background {
     dir: PathBuf,
     policy: Policy,
+    evidence_access: EvidenceAccess,
     interval: Duration,
     rate: u64,
     queue_limit: u64,
@@ -1112,7 +1379,12 @@ impl Background {
         } else {
             None
         };
-        match retain_with_delta(&self.dir, &self.policy, now_epoch_ms()) {
+        match retain_with_delta_with_access(
+            &self.dir,
+            &self.policy,
+            now_epoch_ms(),
+            self.evidence_access,
+        ) {
             Ok((_, _, added, removed)) => {
                 if let Some(g) = mut_guard {
                     g.settle(added, removed);
@@ -1154,11 +1426,12 @@ impl Background {
                 .retain_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let _ = compress_with_delta_budgeted(
+            let _ = compress_with_delta_budgeted_with_access(
                 &self.dir,
                 n,
                 self.policy.zstd_level,
                 self.disk_budget.as_deref(),
+                self.evidence_access,
             );
             self.run_retain();
         }

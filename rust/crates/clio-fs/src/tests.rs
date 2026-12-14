@@ -1,10 +1,12 @@
 use super::*;
 use crate::layout::{active_name, idx_name, seg_name};
-use clio_core::LocalSink;
+use clio_core::{Definition, LocalSink};
 use serde_json::json;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 struct TempDir(PathBuf);
@@ -2602,5 +2604,287 @@ fn v6_suffix_retains_conservative_truncation_and_equal_time_order() {
             .filter_map(|r| r.id.as_deref())
             .collect::<Vec<_>>(),
         ["rec-2", "rec-3"]
+    );
+}
+
+fn sample_log_record(body: &str, ts_ms: u64) -> clio_core::LogRecord {
+    clio_core::LogRecord {
+        time_unix_nano: Some(ts_ms.saturating_mul(1_000_000)),
+        observed_time_unix_nano: None,
+        received_unix_nano: ts_ms.saturating_mul(1_000_000),
+        res: None,
+        clio_service_id: None,
+        severity_number: Some(9),
+        severity_text: Some("INFO".into()),
+        body: Some(json!(body)),
+        attributes: serde_json::Map::new(),
+        dropped_attributes_count: 0,
+        trace_id: None,
+        span_id: None,
+        flags: 0,
+        event_name: None,
+    }
+}
+
+#[test]
+fn grouped_sync_enforces_order_and_retains_proven_prefix_on_injected_faults() {
+    use crate::store::SyncStage;
+    use std::sync::Mutex;
+
+    let tmp = TempDir::new("grouped-sync-faults");
+    let stages: Arc<Mutex<Vec<SyncStage>>> = Arc::new(Mutex::new(Vec::new()));
+    let fail_stage: Arc<Mutex<Option<SyncStage>>> = Arc::new(Mutex::new(None));
+
+    let stages_cb = Arc::clone(&stages);
+    let fail_cb = Arc::clone(&fail_stage);
+    let opts = WriterOptions {
+        flush_interval: Duration::from_millis(50),
+        sync_interval: Duration::from_millis(40),
+        sync_hook: Some(Arc::new(move |stage| {
+            stages_cb.lock().unwrap().push(stage);
+            if *fail_cb.lock().unwrap() == Some(stage) {
+                return Err(std::io::Error::other(format!("injected {stage:?} failure")));
+            }
+            Ok(())
+        })),
+        ..WriterOptions::default()
+    };
+
+    let writer = AsyncLogWriter::open(&tmp.0, Some(small_policy()), &opts).unwrap();
+    let def = Arc::new(Definition::service("journal"));
+
+    // 1. Ordinary append does NOT advance synced_through until grouped sync runs,
+    //    and the bounded idle timer advances it without any further writes.
+    let (out1, _, pos1) =
+        writer.write_batch_sync_with_position(&[(Arc::clone(&def), sample_log_record("m1", T0))]);
+    assert_eq!(out1, vec![WriteOutcome::Accepted]);
+    let pos1 = pos1.expect("receipt for accepted batch 1");
+    assert_eq!(pos1.generation, 1);
+    assert!(pos1.end_byte > 0);
+    assert!(
+        writer.synced_through().is_none(),
+        "ordinary append must not fsync inline"
+    );
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while writer.synced_through().is_none() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let synced1 = writer
+        .synced_through()
+        .expect("idle grouped timer must advance synced_through");
+    assert!(synced1.covers(&pos1));
+    assert_eq!(
+        &stages.lock().unwrap()[..3],
+        &[SyncStage::Data, SyncStage::Len, SyncStage::Dir],
+        "sync barrier must run Data -> Len -> Dir in strict order"
+    );
+
+    // 2. Inject failure at each stage (Data, Len, Dir): synced_through MUST retain only
+    //    previously proven `synced1` and surface the sync error.
+    for (idx, bad_stage) in [SyncStage::Data, SyncStage::Len, SyncStage::Dir]
+        .into_iter()
+        .enumerate()
+    {
+        *fail_stage.lock().unwrap() = Some(bad_stage);
+        let (_, _, pos_next) = writer.write_batch_sync_with_position(&[(
+            Arc::clone(&def),
+            sample_log_record(&format!("fault-{idx}"), T0 + 1000 * (idx as u64 + 1)),
+        )]);
+        let pos_next = pos_next.expect("append succeeds before sync");
+        assert!(pos_next.end_byte > synced1.end_byte);
+        assert!(
+            writer.sync_now().is_err(),
+            "sync_now must surface injected {bad_stage:?} error"
+        );
+        assert_eq!(
+            writer.synced_through().as_ref(),
+            Some(&synced1),
+            "failed {bad_stage:?} sync must retain only previously proven progress"
+        );
+        assert!(writer.stats().sync_errors.load(Ordering::Relaxed) >= (idx as u64 + 1));
+        assert!(writer.last_sync_error().is_some());
+    }
+
+    // 3. Clear injected fault: next sync succeeds and advances over the full contiguous prefix.
+    *fail_stage.lock().unwrap() = None;
+    let (_, _, pos_final) = writer.write_batch_sync_with_position(&[(
+        Arc::clone(&def),
+        sample_log_record("recovered", T0 + 9000),
+    )]);
+    let pos_final = pos_final.expect("final append receipt");
+    let synced_final = writer
+        .sync_now()
+        .expect("sync succeeds after fault clears")
+        .expect("synced watermark");
+    assert!(synced_final.covers(&pos_final));
+    assert!(writer.last_sync_error().is_none());
+}
+
+#[test]
+fn proven_prefix_survives_len_slot_reuse_generation_replacement_and_epoch_changes() {
+    let tmp = TempDir::new("sync-slot-reuse-epoch");
+    let def = Arc::new(Definition::service("journal"));
+    let policy = Policy {
+        segment_bytes: 64 * 1024,
+        max_bytes: 1024 * 1024,
+        ..small_policy()
+    };
+    let opts = WriterOptions {
+        flush_interval: Duration::from_mins(1),
+        sync_interval: Duration::from_mins(1),
+        ..WriterOptions::default()
+    };
+
+    let writer = AsyncLogWriter::open(&tmp.0, Some(policy.clone()), &opts).unwrap();
+    let epoch1 = writer.epoch();
+
+    // Batch 1 synced -> pins `end1` in `synced_slot`.
+    let (_, _, pos1) =
+        writer.write_batch_sync_with_position(&[(Arc::clone(&def), sample_log_record("b1", T0))]);
+    let pos1 = pos1.expect("pos1");
+    let synced1 = writer.sync_now().unwrap().expect("synced1");
+    assert_eq!(synced1, pos1);
+
+    // Multiple subsequent unsynced batches reuse only the opposite `.len` slot; the proven
+    // `synced1.end_byte` slot on disk must remain completely untouched until the next sync.
+    let mut last_pos = pos1.clone();
+    for i in 2..=5 {
+        let (_, _, pos_i) = writer.write_batch_sync_with_position(&[(
+            Arc::clone(&def),
+            sample_log_record(&format!("unsynced-{i}"), T0 + i * 1000),
+        )]);
+        last_pos = pos_i.expect("pos_i");
+        assert!(last_pos.end_byte > synced1.end_byte);
+        let len_bytes = fs::read(layout::committed_len_path(&tmp.0.join(active_name(1)))).unwrap();
+        assert_eq!(len_bytes.len(), layout::LEN_FILE_BYTES);
+        let s0 = layout::parse_committed_len_slot(&len_bytes[..layout::LEN_SLOT_BYTES]).unwrap();
+        let s1 = layout::parse_committed_len_slot(&len_bytes[layout::LEN_SLOT_BYTES..]).unwrap();
+        assert!(
+            s0 == synced1.end_byte || s1 == synced1.end_byte,
+            "pinned proven prefix {} must survive unsynced slot reuse (slots: {s0}, {s1})",
+            synced1.end_byte
+        );
+        assert_eq!(s0.max(s1), last_pos.end_byte);
+    }
+
+    // Force rotation + compression (generation replacement: active-1 -> seg-1.jsonl.zst + idx).
+    assert!(writer.force_rotate_and_compress());
+    assert!(tmp.0.join(seg_name(1)).exists());
+    assert!(tmp.0.join(idx_name(1)).exists());
+    assert!(!tmp.0.join(active_name(1)).exists());
+    let synced_after_rot = writer.synced_through().expect("preserved through rotation");
+    assert!(synced_after_rot.covers(&last_pos));
+    assert_eq!(synced_after_rot.epoch, epoch1);
+    assert_eq!(synced_after_rot.generation, 1);
+
+    // Append to generation 2 and sync -> advances monotonically to generation 2.
+    let (_, _, pos_gen2) = writer.write_batch_sync_with_position(&[(
+        Arc::clone(&def),
+        sample_log_record("gen2", T0 + 10_000),
+    )]);
+    let pos_gen2 = pos_gen2.expect("pos_gen2");
+    assert_eq!(pos_gen2.generation, 2);
+    assert_eq!(pos_gen2.epoch, epoch1);
+    let synced_gen2 = writer.sync_now().unwrap().expect("synced_gen2");
+    assert!(synced_gen2.covers(&pos_gen2));
+    assert!(synced_gen2.covers(&pos1));
+
+    // Restart writer -> brand-new epoch; old receipts MUST NOT compare across epochs.
+    drop(writer);
+    let writer2 = AsyncLogWriter::open(&tmp.0, Some(policy), &opts).unwrap();
+    let epoch2 = writer2.epoch();
+    assert_ne!(epoch2, epoch1, "restart must allocate a fresh writer epoch");
+    assert!(writer2.synced_through().is_none());
+    let (_, _, pos_restarted) = writer2.write_batch_sync_with_position(&[(
+        Arc::clone(&def),
+        sample_log_record("after-restart", T0 + 20_000),
+    )]);
+    let pos_restarted = pos_restarted.expect("pos_restarted");
+    assert_eq!(pos_restarted.epoch, epoch2);
+    let synced_restarted = writer2.sync_now().unwrap().expect("synced_restarted");
+    assert!(synced_restarted.covers(&pos_restarted));
+    assert!(
+        !synced_restarted.covers(&pos1),
+        "must never compare watermarks across different epochs"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn reader_group_applies_0750_0640_across_lifecycle_keeping_owner_lock_private() {
+    use std::os::unix::fs::MetadataExt;
+
+    let tmp = TempDir::new("reader-group-lifecycle");
+    let stream_dir = tmp.0.join("logs-stream");
+    let gid = unsafe { libc::getegid() };
+    let access = crate::EvidenceAccess::ReaderGroup(gid);
+    let policy = Policy {
+        retain_seconds: 3600,
+        rotate_seconds: 3600,
+        segment_bytes: 4096,
+        max_bytes: 8192,
+        zstd_level: 1,
+    };
+    let opts = WriterOptions {
+        evidence_access: access,
+        flush_interval: Duration::from_millis(50),
+        sync_interval: Duration::from_millis(50),
+        maintain_interval: Duration::from_millis(50),
+        ..WriterOptions::default()
+    };
+
+    let writer = AsyncLogWriter::open(&stream_dir, Some(policy), &opts).unwrap();
+    let def = Arc::new(Definition::service("svc"));
+    let payload = "x".repeat(512);
+    for i in 0..40_u64 {
+        let (out, _) = writer.write_batch_sync(&[(
+            Arc::clone(&def),
+            sample_log_record(&format!("{payload}-{i}"), now_epoch_ms()),
+        )]);
+        assert_eq!(out, vec![WriteOutcome::Accepted]);
+    }
+    assert!(writer.force_rotate_and_compress());
+    // Trigger retention eviction so `pruned.json` is written too.
+    if let Some((_, _, oldest)) = writer.oldest_evictable_segment() {
+        let _ = writer.evict_segment_if_oldest(&oldest).unwrap();
+    }
+    let _ = writer.sync_now().unwrap();
+
+    let dmeta = fs::symlink_metadata(&stream_dir).unwrap();
+    assert_eq!(dmeta.mode() & 0o777, 0o750);
+    assert_eq!(dmeta.gid(), gid);
+
+    let mut saw_evidence = 0usize;
+    let mut saw_lock = false;
+    for entry in fs::read_dir(&stream_dir).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().into_string().unwrap();
+        let meta = fs::symlink_metadata(entry.path()).unwrap();
+        if name == "owner.lock" {
+            assert_eq!(
+                meta.mode() & 0o777,
+                0o600,
+                "owner.lock must remain strictly private 0600"
+            );
+            saw_lock = true;
+        } else {
+            assert_eq!(
+                meta.mode() & 0o777,
+                0o640,
+                "evidence file `{name}` must have 0640 mode"
+            );
+            assert_eq!(
+                meta.gid(),
+                gid,
+                "evidence file `{name}` must be owned by reader_group gid"
+            );
+            saw_evidence += 1;
+        }
+    }
+    assert!(saw_lock, "owner.lock must exist");
+    assert!(
+        saw_evidence >= 3,
+        "expected policy, segment/active, and sidecar evidence files"
     );
 }

@@ -47,6 +47,12 @@ const RPC_DEADLINE_EXCEEDED: i32 = 4;
 const RPC_INTERNAL: i32 = 13;
 const RPC_UNAVAILABLE: i32 = 14;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IngressTransport {
+    Tcp,
+    UnixSocket,
+}
+
 #[cfg(unix)]
 #[derive(Clone, Copy)]
 struct UnixSocketIdentity {
@@ -232,6 +238,16 @@ pub async fn start_server(
     let max_request_bytes =
         usize::try_from(parse_byte_size(&cfg.server.max_request_bytes)?).unwrap_or(4 * 1024 * 1024);
 
+    // Fail closed on invalid group delegation or missing listener before binding any socket,
+    // ensuring Unix socket delegation errors NEVER fall back to TCP (req-b20026, req-b20027).
+    let _evidence_access = cfg.resolve_evidence_access()?;
+    let unix_socket_group = cfg.resolve_unix_socket_group()?;
+    if cfg.server.effective_http_listen().is_none() && cfg.server.unix_socket.is_none() {
+        return Err(
+            "at least one of server.http_listen or server.unix_socket must be configured".into(),
+        );
+    }
+
     // Bind ALL configured listeners before spawning any tasks so partial startup failures
     // never leak background loops or sockets.
     let tcp_bound: Option<(TcpListener, SocketAddr)> = if let Some(listen) =
@@ -259,10 +275,12 @@ pub async fn start_server(
     #[cfg(unix)]
     let unix_bound: Option<(tokio::net::UnixListener, PathBuf, UnixSocketIdentity)> =
         if let Some(sock) = &cfg.server.unix_socket {
-            Some(bind_unix_socket_safely(sock).await?)
+            Some(bind_unix_socket_safely(sock, unix_socket_group).await?)
         } else {
             None
         };
+    #[cfg(not(unix))]
+    let _ = unix_socket_group;
 
     let manager = match StreamManager::open(cfg, observer) {
         Ok(m) => Arc::new(m),
@@ -336,7 +354,13 @@ pub async fn start_server(
                 tokio::spawn(async move {
                     let _permit = permit;
                     let _conn_guard = conn_guard;
-                    serve_connection_bounded(TokioIo::new(stream), st, conn_rx).await;
+                    serve_connection_bounded(
+                        TokioIo::new(stream),
+                        st,
+                        IngressTransport::Tcp,
+                        conn_rx,
+                    )
+                    .await;
                 });
             }
         }));
@@ -364,7 +388,13 @@ pub async fn start_server(
                 tokio::spawn(async move {
                     let _permit = permit;
                     let _conn_guard = conn_guard;
-                    serve_connection_bounded(TokioIo::new(stream), st, conn_rx).await;
+                    serve_connection_bounded(
+                        TokioIo::new(stream),
+                        st,
+                        IngressTransport::UnixSocket,
+                        conn_rx,
+                    )
+                    .await;
                 });
             }
         }));
@@ -422,6 +452,7 @@ pub async fn start_server(
 async fn serve_connection_bounded<I>(
     io: I,
     state: Arc<AppState>,
+    transport: IngressTransport,
     mut shutdown_rx: watch::Receiver<bool>,
 ) where
     I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
@@ -433,7 +464,7 @@ async fn serve_connection_bounded<I>(
         let act = Arc::clone(&act);
         async move {
             act.store(now_epoch_ms(), Ordering::Relaxed);
-            let resp = handle_request(st, req).await;
+            let resp = handle_request(st, transport, req).await;
             act.store(now_epoch_ms(), Ordering::Relaxed);
             Ok::<_, std::convert::Infallible>(resp)
         }
@@ -655,6 +686,7 @@ fn fstatat_nofollow(
 #[cfg(unix)]
 async fn bind_unix_socket_safely(
     sock: &Path,
+    socket_group_gid: Option<u32>,
 ) -> Result<(tokio::net::UnixListener, PathBuf, UnixSocketIdentity), String> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
@@ -674,7 +706,21 @@ async fn bind_unix_socket_safely(
     let lock_c = CString::new(lock_os.as_bytes())
         .map_err(|_| "unix socket lock filename contains NUL byte".to_owned())?;
 
-    let parent_fd = pin_trusted_socket_parent(parent_dir, true)?;
+    let parent_fd = if let Some(gid) = socket_group_gid {
+        clio_fs::fs_security::ensure_dir_with_access_fd(
+            parent_dir,
+            clio_fs::EvidenceAccess::ReaderGroup(gid),
+            true,
+        )
+        .map_err(|e| {
+            format!(
+                "verify delegated unix socket parent `{}`: {e}",
+                parent_dir.display()
+            )
+        })?
+    } else {
+        pin_trusted_socket_parent(parent_dir, true)?
+    };
     // SAFETY: `geteuid` has no preconditions.
     let euid = unsafe { libc::geteuid() };
 
@@ -812,11 +858,35 @@ async fn bind_unix_socket_safely(
         }
     };
 
-    if unsafe { libc::fchmodat(parent_fd.as_raw_fd(), sock_c.as_ptr(), 0o660, 0) } != 0 {
+    let target_mode: libc::mode_t = if let Some(gid) = socket_group_gid {
+        if unsafe {
+            libc::fchownat(
+                parent_fd.as_raw_fd(),
+                sock_c.as_ptr(),
+                libc::uid_t::MAX,
+                gid as libc::gid_t,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            let err = std::io::Error::last_os_error();
+            unlink_pinned_if_owned(ident);
+            return Err(format!(
+                "set group gid {gid} on unix socket `{}`: {err}",
+                sock.display()
+            ));
+        }
+        0o660
+    } else {
+        0o600
+    };
+
+    if unsafe { libc::fchmodat(parent_fd.as_raw_fd(), sock_c.as_ptr(), target_mode, 0) } != 0 {
         let err = std::io::Error::last_os_error();
         unlink_pinned_if_owned(ident);
         return Err(format!(
-            "set permissions 0660 on unix socket `{}`: {err}",
+            "set permissions {:04o} on unix socket `{}`: {err}",
+            target_mode,
             sock.display()
         ));
     }
@@ -825,15 +895,22 @@ async fn bind_unix_socket_safely(
         unlink_pinned_if_owned(ident);
         format!("re-stat bound unix socket `{}`: {e}", sock.display())
     })?;
+    let gid_ok = socket_group_gid.is_none_or(|gid| post.st_gid == gid);
     #[allow(clippy::unnecessary_cast)]
     if (post.st_mode & libc::S_IFMT) != libc::S_IFSOCK
         || post.st_uid != euid
+        || !gid_ok
+        || (post.st_mode & 0o7777) != target_mode
         || (post.st_dev as u64) != ident.dev
         || (post.st_ino as u64) != ident.ino
     {
+        unlink_pinned_if_owned(ident);
         return Err(format!(
-            "unix socket `{}` changed identity during permission setup",
-            sock.display()
+            "unix socket `{}` failed ownership/mode verification before accept (uid={}, gid={}, mode={:04o})",
+            sock.display(),
+            post.st_uid,
+            post.st_gid,
+            post.st_mode & 0o7777
         ));
     }
     drop(lock_file);
@@ -912,7 +989,11 @@ fn remove_unix_socket_if_owned(sock: &Path, expected: UnixSocketIdentity) {
     drop(lock_file);
 }
 
-async fn handle_request(state: Arc<AppState>, req: Request<Incoming>) -> Response<Full<Bytes>> {
+async fn handle_request(
+    state: Arc<AppState>,
+    transport: IngressTransport,
+    req: Request<Incoming>,
+) -> Response<Full<Bytes>> {
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
     if !state.accepting.load(Ordering::Acquire) {
@@ -941,12 +1022,14 @@ async fn handle_request(state: Arc<AppState>, req: Request<Incoming>) -> Respons
     match (method, path.as_str()) {
         (Method::GET, "/healthz") => json_response(StatusCode::OK, &state.manager.health()),
         (Method::GET, "/stats") => handle_stats(&state).await,
-        (Method::POST, "/v1/logs") => handle_otlp(&state, req, SignalPath::Logs, req_guard).await,
+        (Method::POST, "/v1/logs") => {
+            handle_otlp(&state, transport, req, SignalPath::Logs, req_guard).await
+        }
         (Method::POST, "/v1/metrics") => {
-            handle_otlp(&state, req, SignalPath::Metrics, req_guard).await
+            handle_otlp(&state, transport, req, SignalPath::Metrics, req_guard).await
         }
         (Method::POST, "/v1/traces") => {
-            handle_otlp(&state, req, SignalPath::Traces, req_guard).await
+            handle_otlp(&state, transport, req, SignalPath::Traces, req_guard).await
         }
         _ => plain_response(StatusCode::NOT_FOUND, "not found"),
     }
@@ -954,6 +1037,7 @@ async fn handle_request(state: Arc<AppState>, req: Request<Incoming>) -> Respons
 
 /// Serve `/stats` from a short-TTL singleflight cache owned by a detached refresh task
 /// so cancelling an HTTP request never cancels the in-flight scan or spawns duplicates (#17).
+/// Always refreshes in-memory `storage.synced_through` watermarks live without extra disk I/O.
 async fn handle_stats(state: &AppState) -> Response<Full<Bytes>> {
     let mut rx = {
         let mut guard = state
@@ -963,7 +1047,9 @@ async fn handle_stats(state: &AppState) -> Response<Full<Bytes>> {
         if let Some((captured_at, ref snapshot)) = guard.cached
             && captured_at.elapsed() < STATS_CACHE_TTL
         {
-            return json_response(StatusCode::OK, snapshot);
+            let mut fresh = snapshot.clone();
+            fresh.storage.synced_through = state.manager.synced_through_snapshot();
+            return json_response(StatusCode::OK, &fresh);
         }
         if let Some(existing) = &guard.in_flight {
             existing.clone()
@@ -1019,6 +1105,7 @@ impl SignalPath {
 #[allow(clippy::too_many_lines)]
 async fn handle_otlp(
     state: &AppState,
+    transport: IngressTransport,
     req: Request<Incoming>,
     signal: SignalPath,
     req_guard: CounterGuard,
@@ -1287,11 +1374,12 @@ async fn handle_otlp(
         }
     };
 
-    build_otlp_response(signal, is_json, decode_rejected, &outcome)
+    build_otlp_response(signal, transport, is_json, decode_rejected, &outcome)
 }
 
 fn build_otlp_response(
     signal: SignalPath,
+    transport: IngressTransport,
     is_json: bool,
     decode_rejected: u64,
     outcome: &IngestOutcome,
@@ -1362,7 +1450,7 @@ fn build_otlp_response(
         return resp;
     }
 
-    if is_json {
+    let mut resp = if is_json {
         let mut resp = Response::new(Full::new(Bytes::from_static(b"{}")));
         resp.headers_mut().insert(
             header::CONTENT_TYPE,
@@ -1376,7 +1464,20 @@ fn build_otlp_response(
             HeaderValue::from_static("application/x-protobuf"),
         );
         resp
+    };
+    // Emit additive `Clio-Log-Position` header ONLY for fully accepted, single-stream,
+    // non-overflow log batches arriving via the Unix pull socket (req-7m3q6v).
+    if matches!(signal, SignalPath::Logs)
+        && transport == IngressTransport::UnixSocket
+        && outcome.accepted > 0
+        && outcome.dropped_by_policy == 0
+        && let Some(ref pos) = outcome.log_position
+        && let Ok(val) = HeaderValue::from_str(&pos.to_header_value())
+    {
+        resp.headers_mut()
+            .insert(header::HeaderName::from_static("clio-log-position"), val);
     }
+    resp
 }
 
 /// Emit a compliant OTLP/HTTP `google.rpc.Status` error response in the request's encoding (#25).
@@ -1529,12 +1630,14 @@ mod tests {
                     http_listen: Some("127.0.0.1:0".into()),
                     allow_non_loopback: false,
                     unix_socket: None,
+                    unix_socket_group: None,
                     max_request_bytes: "1 MiB".into(),
                 },
                 storage: StorageConfig {
                     data_dir: dir.clone(),
                     global_max_bytes: "64 MiB".into(),
                     max_streams: 16,
+                    reader_group: None,
                 },
                 signals: SignalsConfig {
                     traces: TracesSignalConfig {
@@ -2015,6 +2118,12 @@ has_explicit_time: true,
                 oldest_record_unix_ms: Some(1_796_000_000_000),
                 actual_retention_hours: Some(1.5),
                 write_errors: 0,
+                synced_through: vec![crate::store_manager::StreamSyncPosition {
+                    stream: "journal".into(),
+                    epoch: "0123456789abcdef0123456789abcdef".into(),
+                    generation: 1,
+                    end_byte: 4096,
+                }],
             },
             remote_sinks: vec![
                 crate::store_manager::RemoteSinkStats {
@@ -2065,12 +2174,14 @@ has_explicit_time: true,
                     http_listen: Some("127.0.0.1:0".into()),
                     allow_non_loopback: false,
                     unix_socket: None,
+                    unix_socket_group: None,
                     max_request_bytes: "1 MiB".into(),
                 },
                 storage: StorageConfig {
                     data_dir: dir.clone(),
                     global_max_bytes: "64 MiB".into(),
                     max_streams: 16,
+                    reader_group: None,
                 },
                 signals: SignalsConfig::default(),
                 remote: crate::config::RemoteConfig::default(),
@@ -2115,5 +2226,531 @@ has_explicit_time: true,
             srv.shutdown().await;
             let _ = std::fs::remove_dir_all(&dir);
         });
+    }
+
+    #[cfg(unix)]
+    async fn unix_http_request(
+        sock: &Path,
+        method: &str,
+        path: &str,
+        content_type: Option<&str>,
+        body: &[u8],
+    ) -> (u16, std::collections::BTreeMap<String, String>, Vec<u8>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::UnixStream::connect(sock)
+            .await
+            .expect("connect unix socket");
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n",
+            body.len()
+        );
+        if let Some(ct) = content_type {
+            req.push_str("Content-Type: ");
+            req.push_str(ct);
+            req.push_str("\r\n");
+        }
+        req.push_str("\r\n");
+        stream.write_all(req.as_bytes()).await.unwrap();
+        if !body.is_empty() {
+            stream.write_all(body).await.unwrap();
+        }
+        stream.flush().await.unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        let sep = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("http header separator");
+        let head = std::str::from_utf8(&raw[..sep]).unwrap();
+        let body_bytes = raw[sep + 4..].to_vec();
+        let mut lines = head.lines();
+        let status_line = lines.next().expect("status line");
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .expect("status code")
+            .parse()
+            .unwrap();
+        let mut headers = std::collections::BTreeMap::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+            }
+        }
+        (status, headers, body_bytes)
+    }
+
+    #[cfg(unix)]
+    fn test_assignable_groups() -> Vec<(u32, String)> {
+        use std::ffi::CStr;
+        let mut gids = vec![unsafe { libc::getegid() }];
+        let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+        if count > 0 {
+            let mut extra = vec![0 as libc::gid_t; count as usize];
+            let actual = unsafe { libc::getgroups(count, extra.as_mut_ptr()) };
+            if actual > 0 {
+                for g in &extra[..actual as usize] {
+                    if !gids.contains(g) {
+                        gids.push(*g);
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for gid in gids {
+            let mut grp: libc::group = unsafe { std::mem::zeroed() };
+            let mut buf = vec![0u8; 4096];
+            let mut res: *mut libc::group = std::ptr::null_mut();
+            let rc = unsafe {
+                libc::getgrgid_r(
+                    gid,
+                    &raw mut grp,
+                    buf.as_mut_ptr().cast::<libc::c_char>(),
+                    buf.len(),
+                    &raw mut res,
+                )
+            };
+            if rc == 0
+                && !res.is_null()
+                && !grp.gr_name.is_null()
+                && let Ok(name) = unsafe { CStr::from_ptr(grp.gr_name) }.to_str()
+            {
+                out.push((gid, name.to_owned()));
+            }
+        }
+        out
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pull_unix_socket_emits_log_position_receipt_and_stats_synced_through() {
+        use crate::store_manager::{HEADER_LOG_POSITION, StreamSyncPosition};
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let groups = test_assignable_groups();
+            assert!(!groups.is_empty());
+            let (sock_gid, sock_group_name) = groups[0].clone();
+            let reader_group_pair = groups.get(1).cloned();
+
+            let base = std::env::temp_dir().join(format!(
+                "clio-pull-sock-{}-{}",
+                std::process::id(),
+                now_epoch_ms()
+            ));
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir_all(&base).unwrap();
+            std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+            // 1. Private Unix socket default uses 0600 mode (no group access).
+            let priv_sock = base.join("priv-run/otlp.sock");
+            let priv_cfg = ClioConfig {
+                compute: clio_compute::ComputeConfig::default(),
+                machine: "test-host".into(),
+                server: ServerConfig {
+                    http_listen: None,
+                    allow_non_loopback: false,
+                    unix_socket: Some(priv_sock.clone()),
+                    unix_socket_group: None,
+                    max_request_bytes: "1 MiB".into(),
+                },
+                storage: StorageConfig {
+                    data_dir: base.join("priv-data"),
+                    global_max_bytes: "64 MiB".into(),
+                    max_streams: 4,
+                    reader_group: None,
+                },
+                signals: SignalsConfig::default(),
+                remote: crate::config::RemoteConfig::default(),
+            };
+            let priv_srv = start_server(&priv_cfg, None).await.expect("start private unix");
+            assert!(priv_srv.http_addr.is_none(), "unix-only disables TCP");
+            let pmeta = std::fs::symlink_metadata(&priv_sock).unwrap();
+            assert_eq!(
+                pmeta.mode() & 0o777,
+                0o600,
+                "private Unix socket default must be 0600"
+            );
+            priv_srv.shutdown().await;
+
+            // 2. Delegated pull Unix socket + TCP listener: verify permissions, receipt header
+            //    emission/withholding rules, idle grouped sync, and epoch rotation on restart.
+            let pull_sock = base.join("pull-run/otlp.sock");
+            let data_dir = base.join("pull-data");
+            let cfg = ClioConfig {
+                compute: clio_compute::ComputeConfig::default(),
+                machine: "test-host".into(),
+                server: ServerConfig {
+                    http_listen: Some("127.0.0.1:0".into()),
+                    allow_non_loopback: false,
+                    unix_socket: Some(pull_sock.clone()),
+                    unix_socket_group: Some(sock_group_name),
+                    max_request_bytes: "1 MiB".into(),
+                },
+                storage: StorageConfig {
+                    data_dir: data_dir.clone(),
+                    global_max_bytes: "64 MiB".into(),
+                    max_streams: 1,
+                    reader_group: reader_group_pair.as_ref().map(|(_, n)| n.clone()),
+                },
+                signals: SignalsConfig::default(),
+                remote: crate::config::RemoteConfig::default(),
+            };
+            let srv = start_server(&cfg, None).await.expect("start delegated pull server");
+            let tcp_addr = srv.http_addr.expect("tcp addr");
+
+            let smeta = std::fs::symlink_metadata(&pull_sock).unwrap();
+            assert_eq!(smeta.mode() & 0o777, 0o660);
+            assert_eq!(smeta.gid(), sock_gid);
+            let pdir_meta = std::fs::symlink_metadata(pull_sock.parent().unwrap()).unwrap();
+            assert_eq!(pdir_meta.mode() & 0o777, 0o750);
+            assert_eq!(pdir_meta.gid(), sock_gid);
+            let lock_meta =
+                std::fs::symlink_metadata(pull_sock.with_file_name("otlp.sock.lock")).unwrap();
+            assert_eq!(lock_meta.mode() & 0o777, 0o600, "socket lock must stay 0600");
+
+            let hdr_key = HEADER_LOG_POSITION.to_ascii_lowercase();
+
+            // 2a. Single-stream JSON log batch on TCP MUST NOT emit Clio-Log-Position.
+            let single_json = r#"{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"journal"}}]},"scopeLogs":[{"logRecords":[{"body":{"stringValue":"from-tcp"}}]}]}]}"#;
+            let tcp_resp = ureq::post(&format!("http://{tcp_addr}/v1/logs"))
+                .header("content-type", "application/json")
+                .send(single_json)
+                .expect("tcp post");
+            assert_eq!(tcp_resp.status(), 200);
+            assert!(
+                tcp_resp.headers().get(HEADER_LOG_POSITION).is_none(),
+                "TCP listener must withhold Clio-Log-Position"
+            );
+
+            // 2b. Single-stream JSON batch on pull Unix socket emits Clio-Log-Position & preserves `{}`.
+            let (st1, h1, b1) = unix_http_request(
+                &pull_sock,
+                "POST",
+                "/v1/logs",
+                Some("application/json"),
+                single_json.as_bytes(),
+            )
+            .await;
+            assert_eq!(st1, 200);
+            assert_eq!(b1, b"{}");
+            let raw_pos1 = h1
+                .get(&hdr_key)
+                .expect("pull socket must emit Clio-Log-Position on full single-stream accept");
+            let pos1 = StreamSyncPosition::parse_header_value(raw_pos1).expect("parse pos1");
+            assert_eq!(pos1.stream, "journal");
+            assert_eq!(pos1.generation, 1);
+            assert!(pos1.end_byte > 0);
+
+            // 2c. Single-stream Protobuf batch on pull Unix socket advances end_byte & preserves empty body.
+            let def = Arc::new(Definition::service("journal"));
+            let rec = LogRecord {
+                time_unix_nano: Some(1_700_000_000_000_000_000),
+                observed_time_unix_nano: None,
+                received_unix_nano: 1_700_000_000_000_000_000,
+                res: None,
+                clio_service_id: None,
+                severity_number: Some(9),
+                severity_text: Some("INFO".into()),
+                body: Some(serde_json::json!("secret-journal-line-never-in-stats")),
+                attributes: serde_json::Map::new(),
+                dropped_attributes_count: 0,
+                trace_id: None,
+                span_id: None,
+                flags: 0,
+                event_name: None,
+            };
+            let pb = encode_logs_protobuf(&[(def, rec)]);
+            let (st2, h2, b2) = unix_http_request(
+                &pull_sock,
+                "POST",
+                "/v1/logs",
+                Some("application/x-protobuf"),
+                &pb,
+            )
+            .await;
+            assert_eq!(st2, 200);
+            assert!(b2.is_empty(), "protobuf full success body must stay empty");
+            let pos2 = StreamSyncPosition::parse_header_value(
+                h2.get(&hdr_key).expect("protobuf receipt"),
+            )
+            .expect("parse pos2");
+            assert_eq!(pos2.stream, "journal");
+            assert_eq!(pos2.epoch, pos1.epoch);
+            assert_eq!(pos2.generation, pos1.generation);
+            assert!(pos2.end_byte > pos1.end_byte);
+
+            // 2d. Empty batch `{}` on pull socket must withhold receipt.
+            let (st_empty, h_empty, _) = unix_http_request(
+                &pull_sock,
+                "POST",
+                "/v1/logs",
+                Some("application/json"),
+                b"{}",
+            )
+            .await;
+            assert_eq!(st_empty, 200);
+            assert!(!h_empty.contains_key(&hdr_key), "empty batch must withhold receipt");
+
+            // 2e. Partial success (decode reject) on pull socket must withhold receipt.
+            let partial_json = r#"{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"journal"}}]},"scopeLogs":[{"logRecords":[{"body":{"stringValue":"ok"}},{"severityNumber":"bad"}]}]}]}"#;
+            let (st_part, h_part, _) = unix_http_request(
+                &pull_sock,
+                "POST",
+                "/v1/logs",
+                Some("application/json"),
+                partial_json.as_bytes(),
+            )
+            .await;
+            assert_eq!(st_part, 200);
+            assert!(
+                !h_part.contains_key(&hdr_key),
+                "partial success must withhold receipt"
+            );
+
+            // 2f. Overflow routing (`max_streams = 1`, `journal` already occupies slot -> `overflow-svc` routes to `_other`) must withhold receipt.
+            let overflow_json = r#"{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"overflow-svc"}}]},"scopeLogs":[{"logRecords":[{"body":{"stringValue":"overflowed"}}]}]}]}"#;
+            let (st_ovf, h_ovf, _) = unix_http_request(
+                &pull_sock,
+                "POST",
+                "/v1/logs",
+                Some("application/json"),
+                overflow_json.as_bytes(),
+            )
+            .await;
+            assert_eq!(st_ovf, 200);
+            assert!(
+                !h_ovf.contains_key(&hdr_key),
+                "overflow routing to _other must withhold receipt"
+            );
+
+            // 2g. Multi-stream batch on pull socket must withhold receipt.
+            let multi_json = r#"{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"journal"}}]},"scopeLogs":[{"logRecords":[{"body":{"stringValue":"a"}}]}]},{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"other-svc"}}]},"scopeLogs":[{"logRecords":[{"body":{"stringValue":"b"}}]}]}]}"#;
+            let (st_multi, h_multi, _) = unix_http_request(
+                &pull_sock,
+                "POST",
+                "/v1/logs",
+                Some("application/json"),
+                multi_json.as_bytes(),
+            )
+            .await;
+            assert_eq!(st_multi, 200);
+            assert!(
+                !h_multi.contains_key(&hdr_key),
+                "multi-stream batch must withhold receipt"
+            );
+
+            // 2h. Poll GET /stats over the Unix socket until idle grouped sync covers `pos2`.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            let mut covered = false;
+            while tokio::time::Instant::now() < deadline {
+                let (st_s, _, body_s) =
+                    unix_http_request(&pull_sock, "GET", "/stats", None, &[]).await;
+                assert_eq!(st_s, 200);
+                let body_text = std::str::from_utf8(&body_s).unwrap();
+                assert!(
+                    !body_text.contains("secret-journal-line-never-in-stats"),
+                    "/stats must never contain log contents"
+                );
+                let stats: StatsResponse = serde_json::from_slice(&body_s).unwrap();
+                assert!(
+                    stats.storage.synced_through.iter().all(|s| s.stream != "_other"),
+                    "_other overflow stream must never appear in synced_through"
+                );
+                if stats.storage.synced_through.iter().any(|wm| wm.covers(&pos2)) {
+                    covered = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(covered, "idle grouped sync must cover pos2 in GET /stats");
+
+            // Check reader_group permissions on data_dir if a second distinct group was available.
+            if let Some((rgid, _)) = reader_group_pair {
+                let stream_dir = data_dir.join("logs/journal");
+                let dmeta = std::fs::symlink_metadata(&stream_dir).unwrap();
+                assert_eq!(dmeta.mode() & 0o777, 0o750);
+                assert_eq!(dmeta.gid(), rgid);
+                let lmeta = std::fs::symlink_metadata(stream_dir.join("owner.lock")).unwrap();
+                assert_eq!(lmeta.mode() & 0o777, 0o600);
+            }
+
+            // 2i. Restart server -> epoch changes; old receipt is NOT covered by new epoch.
+            srv.shutdown().await;
+            let srv2 = start_server(&cfg, None).await.expect("restart server");
+            let (st3, h3, _) = unix_http_request(
+                &pull_sock,
+                "POST",
+                "/v1/logs",
+                Some("application/json"),
+                single_json.as_bytes(),
+            )
+            .await;
+            assert_eq!(st3, 200);
+            let pos3 = StreamSyncPosition::parse_header_value(
+                h3.get(&hdr_key).expect("receipt after restart"),
+            )
+            .unwrap();
+            assert_ne!(
+                pos3.epoch, pos2.epoch,
+                "restart must change writer epoch"
+            );
+            srv2.manager.sync_all_logs().unwrap();
+            let stats2 = srv2.manager.stats();
+            let wm3 = stats2
+                .storage
+                .synced_through
+                .iter()
+                .find(|s| s.stream == "journal")
+                .expect("synced watermark after restart");
+            assert!(wm3.covers(&pos3));
+            assert!(!wm3.covers(&pos2), "new epoch watermark must never cover old epoch receipt");
+
+            srv2.shutdown().await;
+            let _ = std::fs::remove_dir_all(&base);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delegated_unix_socket_fails_closed_without_tcp_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let groups = test_assignable_groups();
+            let (_, g1) = groups[0].clone();
+            let base = std::env::temp_dir().join(format!(
+                "clio-sock-failclosed-{}-{}",
+                std::process::id(),
+                now_epoch_ms()
+            ));
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir_all(&base).unwrap();
+            std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+            // 1. World-accessible socket parent (0755) must fail closed without falling back to TCP.
+            let bad_parent = base.join("bad-run");
+            std::fs::create_dir(&bad_parent).unwrap();
+            std::fs::set_permissions(&bad_parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let cfg_bad_parent = ClioConfig {
+                compute: clio_compute::ComputeConfig::default(),
+                machine: "test-host".into(),
+                server: ServerConfig {
+                    http_listen: Some("127.0.0.1:0".into()),
+                    allow_non_loopback: false,
+                    unix_socket: Some(bad_parent.join("otlp.sock")),
+                    unix_socket_group: Some(g1.clone()),
+                    max_request_bytes: "1 MiB".into(),
+                },
+                storage: StorageConfig {
+                    data_dir: base.join("data-1"),
+                    global_max_bytes: "64 MiB".into(),
+                    max_streams: 4,
+                    reader_group: None,
+                },
+                signals: SignalsConfig::default(),
+                remote: crate::config::RemoteConfig::default(),
+            };
+            assert!(
+                start_server(&cfg_bad_parent, None).await.is_err(),
+                "unsafe socket parent must fail closed without TCP fallback"
+            );
+
+            // 2. Identical reader_group and unix_socket_group must fail closed at startup too.
+            let good_parent = base.join("good-run");
+            std::fs::create_dir(&good_parent).unwrap();
+            std::fs::set_permissions(&good_parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let cfg_same_group = ClioConfig {
+                compute: clio_compute::ComputeConfig::default(),
+                machine: "test-host".into(),
+                server: ServerConfig {
+                    http_listen: Some("127.0.0.1:0".into()),
+                    allow_non_loopback: false,
+                    unix_socket: Some(good_parent.join("otlp.sock")),
+                    unix_socket_group: Some(g1.clone()),
+                    max_request_bytes: "1 MiB".into(),
+                },
+                storage: StorageConfig {
+                    data_dir: base.join("data-2"),
+                    global_max_bytes: "64 MiB".into(),
+                    max_streams: 4,
+                    reader_group: Some(g1),
+                },
+                signals: SignalsConfig::default(),
+                remote: crate::config::RemoteConfig::default(),
+            };
+            assert!(
+                start_server(&cfg_same_group, None).await.is_err(),
+                "unix_socket_group == reader_group must fail closed without TCP fallback"
+            );
+
+            let _ = std::fs::remove_dir_all(&base);
+        });
+    }
+
+    #[test]
+    fn log_sync_receipt_vector_matches_openapi_and_parser() {
+        use crate::store_manager::StreamSyncPosition;
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let spec = std::fs::read_to_string(root.join("spec/openapi.yaml")).expect("read openapi");
+        let schemas = parse_openapi_schemas(&spec);
+        let vec_raw = std::fs::read_to_string(root.join("spec/vectors/log-sync-receipt.json"))
+            .expect("read log-sync-receipt vector");
+        let vec_val: serde_json::Value = serde_json::from_str(&vec_raw).expect("parse vector");
+
+        let hdr_val = vec_val["receipt_header_value"].as_str().unwrap();
+        let expected: StreamSyncPosition =
+            serde_json::from_value(vec_val["parsed_receipt"].clone()).unwrap();
+        let parsed = StreamSyncPosition::parse_header_value(hdr_val).expect("parse valid header");
+        assert_eq!(parsed, expected);
+        assert_eq!(parsed.to_header_value(), hdr_val);
+
+        let stats_val = &vec_val["stats_covering_receipt"];
+        let stats: StatsResponse =
+            serde_json::from_value(stats_val.clone()).expect("deserialize stats vector");
+        let root_schema = schemas.get("StatsResponse").expect("StatsResponse schema");
+        assert_json_matches_schema(&schemas, root_schema, stats_val, "StatsResponse");
+        assert!(
+            stats
+                .storage
+                .synced_through
+                .iter()
+                .any(|wm| wm.covers(&parsed))
+        );
+
+        for wm_val in vec_val["covering_watermarks"].as_array().unwrap() {
+            let wm: StreamSyncPosition = serde_json::from_value(wm_val.clone()).unwrap();
+            assert!(
+                wm.covers(&parsed),
+                "expected watermark {wm:?} to cover {parsed:?}"
+            );
+        }
+        for entry in vec_val["non_covering_watermarks"].as_array().unwrap() {
+            let wm: StreamSyncPosition =
+                serde_json::from_value(entry["watermark"].clone()).unwrap();
+            assert!(
+                !wm.covers(&parsed),
+                "expected watermark {wm:?} ({}) NOT to cover {parsed:?}",
+                entry["reason"]
+            );
+        }
+        for bad in vec_val["invalid_receipt_headers"].as_array().unwrap() {
+            let raw = bad.as_str().unwrap();
+            assert!(
+                StreamSyncPosition::parse_header_value(raw).is_err(),
+                "invalid receipt header `{raw}` must be rejected"
+            );
+        }
     }
 }

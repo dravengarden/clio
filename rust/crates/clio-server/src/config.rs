@@ -64,6 +64,39 @@ impl ClioConfig {
         policy.validate().map_err(|e| e.to_string())?;
         Ok(policy)
     }
+
+    /// Build and validate the runtime `clio_fs::EvidenceAccess` from `storage.reader_group`.
+    pub fn resolve_evidence_access(&self) -> Result<clio_fs::EvidenceAccess, String> {
+        match self.storage.reader_group.as_deref() {
+            None => Ok(clio_fs::EvidenceAccess::Private),
+            Some(group) => clio_fs::fs_security::resolve_assignable_group(group)
+                .map(clio_fs::EvidenceAccess::ReaderGroup)
+                .map_err(|e| format!("storage.reader_group `{group}`: {e}")),
+        }
+    }
+
+    /// Resolve and validate `server.unix_socket_group`, enforcing distinctness from
+    /// `storage.reader_group` and requiring `server.unix_socket` to be configured.
+    pub fn resolve_unix_socket_group(&self) -> Result<Option<u32>, String> {
+        let Some(group) = self.server.unix_socket_group.as_deref() else {
+            return Ok(None);
+        };
+        if self.server.unix_socket.is_none() {
+            return Err(
+                "server.unix_socket_group requires server.unix_socket to be configured".into(),
+            );
+        }
+        let sock_gid = clio_fs::fs_security::resolve_assignable_group(group)
+            .map_err(|e| format!("server.unix_socket_group `{group}`: {e}"))?;
+        if let clio_fs::EvidenceAccess::ReaderGroup(reader_gid) = self.resolve_evidence_access()?
+            && sock_gid == reader_gid
+        {
+            return Err(
+                "server.unix_socket_group must be distinct from storage.reader_group".into(),
+            );
+        }
+        Ok(Some(sock_gid))
+    }
 }
 
 /// A validated `ClioConfig` paired with secret file contents read during the same load.
@@ -88,6 +121,10 @@ pub struct ServerConfig {
     pub allow_non_loopback: bool,
     #[serde(default)]
     pub unix_socket: Option<PathBuf>,
+    /// Optional dedicated local group granted connect access to `unix_socket` for pull ingress.
+    /// Must be distinct from `storage.reader_group`. Defaults to `None` (private `0600` socket).
+    #[serde(default)]
+    pub unix_socket_group: Option<String>,
     #[serde(default = "default_max_request_bytes")]
     pub max_request_bytes: String,
 }
@@ -98,6 +135,7 @@ impl Default for ServerConfig {
             http_listen: None,
             allow_non_loopback: false,
             unix_socket: None,
+            unix_socket_group: None,
             max_request_bytes: default_max_request_bytes(),
         }
     }
@@ -136,6 +174,10 @@ pub struct StorageConfig {
     pub global_max_bytes: String,
     #[serde(default = "default_max_streams")]
     pub max_streams: usize,
+    /// Optional local Unix group granted read-only (`0750`/`0640`) access to retained evidence.
+    /// Writer-only state (`owner.lock`, credentials) remains strictly private (`0600`).
+    #[serde(default)]
+    pub reader_group: Option<String>,
 }
 
 impl Default for StorageConfig {
@@ -144,6 +186,7 @@ impl Default for StorageConfig {
             data_dir: default_data_dir(),
             global_max_bytes: default_global_max_bytes(),
             max_streams: default_max_streams(),
+            reader_group: None,
         }
     }
 }
@@ -698,6 +741,45 @@ fn validate_config_and_load_secrets(
             }
         }
     }
+    // Group delegation checks (`storage.reader_group` and `server.unix_socket_group`).
+    let reader_group_gid = check_delegated_group(
+        "storage.reader_group",
+        cfg.storage.reader_group.as_deref(),
+        "invalid_reader_group",
+        "unassignable_reader_group",
+        report,
+    );
+    let socket_group_gid = if cfg.server.unix_socket_group.is_some() {
+        if cfg.server.unix_socket.is_none() {
+            report.error(
+                "server.unix_socket_group",
+                "unix_socket_group_without_socket",
+                "server.unix_socket_group requires server.unix_socket to be configured",
+                Some("set `server.unix_socket = \"/run/clio/otlp.sock\"` or remove `unix_socket_group`"),
+            );
+        }
+        let sgid = check_delegated_group(
+            "server.unix_socket_group",
+            cfg.server.unix_socket_group.as_deref(),
+            "invalid_unix_socket_group",
+            "unassignable_unix_socket_group",
+            report,
+        );
+        if let (Some(rg), Some(sg)) = (reader_group_gid, sgid)
+            && rg == sg
+        {
+            report.error(
+                "server.unix_socket_group",
+                "socket_group_matches_reader_group",
+                "server.unix_socket_group must be distinct from storage.reader_group",
+                Some("use a dedicated pull ingress group separate from offline diagnostic reader access"),
+            );
+        }
+        sgid
+    } else {
+        None
+    };
+
     if let Some(sock) = &cfg.server.unix_socket {
         if sock.as_os_str().is_empty() {
             report.error(
@@ -707,7 +789,7 @@ fn validate_config_and_load_secrets(
                 Some("set `unix_socket = \"/run/clio/otlp.sock\"` or omit it"),
             );
         } else {
-            check_unix_socket_path("server.unix_socket", sock, report);
+            check_unix_socket_path("server.unix_socket", sock, socket_group_gid, report);
         }
     }
     check_size_field(
@@ -719,6 +801,10 @@ fn validate_config_and_load_secrets(
     );
 
     // Storage checks.
+    let evidence_access = reader_group_gid.map_or(
+        clio_fs::EvidenceAccess::Private,
+        clio_fs::EvidenceAccess::ReaderGroup,
+    );
     if cfg.storage.data_dir.as_os_str().is_empty() {
         report.error(
             "storage.data_dir",
@@ -727,14 +813,39 @@ fn validate_config_and_load_secrets(
             Some("set `data_dir = \"/var/lib/clio\"`"),
         );
     } else {
-        check_writable_dir("storage.data_dir", &cfg.storage.data_dir, report);
+        check_writable_dir(
+            "storage.data_dir",
+            &cfg.storage.data_dir,
+            evidence_access,
+            false,
+            report,
+        );
         let resolved_data = resolve_against_cwd(&cfg.storage.data_dir);
         if clio_fs::fs_security::validate_dir_read_only(&resolved_data).is_ok_and(|exists| exists) {
             for sub in ["logs", "traces", "metrics"] {
                 let sub_path = resolved_data.join(sub);
                 if std::fs::symlink_metadata(&sub_path).is_ok() {
-                    check_writable_dir(&format!("storage.data_dir/{sub}"), &sub_path, report);
+                    check_writable_dir(
+                        &format!("storage.data_dir/{sub}"),
+                        &sub_path,
+                        evidence_access,
+                        false,
+                        report,
+                    );
                 }
+            }
+            if matches!(evidence_access, clio_fs::EvidenceAccess::ReaderGroup(_))
+                && let Err(err) = clio_fs::fs_security::audit_existing_tree_read_only(
+                    &resolved_data,
+                    evidence_access,
+                )
+            {
+                report.error(
+                    "storage.data_dir",
+                    "unsafe_existing_storage_tree",
+                    err.to_string(),
+                    Some("audit existing storage ownership, modes, and POSIX ACLs offline before enabling storage.reader_group"),
+                );
             }
         }
     }
@@ -1106,17 +1217,71 @@ fn resolve_against_cwd(path: &Path) -> PathBuf {
     }
 }
 
-fn check_writable_dir(field: &str, path: &Path, report: &mut ConfigCheckReport) {
+fn check_delegated_group(
+    field: &str,
+    group_name: Option<&str>,
+    invalid_code: &str,
+    unassignable_code: &str,
+    report: &mut ConfigCheckReport,
+) -> Option<u32> {
+    let name = group_name?;
+    let gid = match clio_fs::fs_security::resolve_local_group(name) {
+        Ok(gid) => gid,
+        Err(err) => {
+            report.error(
+                field,
+                invalid_code,
+                format!("{field} could not be resolved: {err}"),
+                Some("specify an existing local Unix group name"),
+            );
+            return None;
+        }
+    };
+    match clio_fs::fs_security::can_assign_group(gid) {
+        Ok(true) => Some(gid),
+        Ok(false) => {
+            report.error(
+                field,
+                unassignable_code,
+                format!("{field} resolved to gid {gid}, which the current process cannot assign"),
+                Some("add the clio service user to the configured group"),
+            );
+            None
+        }
+        Err(err) => {
+            report.error(
+                field,
+                unassignable_code,
+                format!("unable to verify group assignability for {field}: {err}"),
+                None,
+            );
+            None
+        }
+    }
+}
+
+fn check_writable_dir(
+    field: &str,
+    path: &Path,
+    access: clio_fs::EvidenceAccess,
+    allow_traverse_only_group: bool,
+    report: &mut ConfigCheckReport,
+) {
     let resolved = resolve_against_cwd(path);
     let path = resolved.as_path();
     // Share the runtime non-mutating `O_NOFOLLOW` descriptor walk across every ancestor so
-    // `config check` rejects symlinks and untrusted/group-writable parents identically to `serve` (R17#42).
-    match clio_fs::fs_security::validate_ancestor_chain_read_only(path, true) {
+    // `config check` rejects symlinks, untrusted/group-writable parents, and incompatible ACLs
+    // identically to `serve` (R17#42, req-b20026, req-b20027).
+    match clio_fs::fs_security::validate_ancestor_chain_with_access_read_only(
+        path,
+        Some(access),
+        allow_traverse_only_group,
+    ) {
         Ok((existing_dir, true)) => {
-            probe_dir_writable(field, &existing_dir, report);
+            probe_dir_writable(field, &existing_dir, access.group_gid(), report);
         }
         Ok((nearest_anc, false)) => {
-            probe_dir_writable(field, &nearest_anc, report);
+            probe_dir_writable(field, &nearest_anc, access.group_gid(), report);
             if Some(nearest_anc.as_path()) != path.parent() {
                 report.warning(
                     field,
@@ -1134,20 +1299,25 @@ fn check_writable_dir(field: &str, path: &Path, report: &mut ConfigCheckReport) 
                 field,
                 "invalid_storage_directory",
                 err.to_string(),
-                Some("storage and socket directories must have real, trusted, non-group-writable ancestors owned by root or the clio daemon user"),
+                Some("storage and socket directories must have real, trusted, non-group-writable ancestors and compatible permissions/ACLs"),
             );
         }
     }
 }
 
-fn check_unix_socket_path(field: &str, sock: &Path, report: &mut ConfigCheckReport) {
+fn check_unix_socket_path(
+    field: &str,
+    sock: &Path,
+    socket_group_gid: Option<u32>,
+    report: &mut ConfigCheckReport,
+) {
     let resolved = resolve_against_cwd(sock);
     let sock = resolved.as_path();
     if let Ok(meta) = std::fs::symlink_metadata(sock) {
         #[cfg(unix)]
         {
-            use std::os::unix::fs::FileTypeExt;
-            if !meta.file_type().is_socket() {
+            use std::os::unix::fs::{FileTypeExt, MetadataExt};
+            if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
                 report.error(
                     field,
                     "unix_socket_not_a_socket",
@@ -1159,6 +1329,20 @@ fn check_unix_socket_path(field: &str, sock: &Path, report: &mut ConfigCheckRepo
                 );
                 return;
             }
+            let euid = unsafe { libc::geteuid() };
+            if meta.uid() != euid {
+                report.error(
+                    field,
+                    "unix_socket_wrong_owner",
+                    format!(
+                        "`{}` is owned by uid {}, expected {euid}",
+                        sock.display(),
+                        meta.uid()
+                    ),
+                    Some("remove the foreign socket or choose a dedicated socket directory"),
+                );
+                return;
+            }
         }
         #[cfg(not(unix))]
         let _ = meta;
@@ -1166,22 +1350,48 @@ fn check_unix_socket_path(field: &str, sock: &Path, report: &mut ConfigCheckRepo
     if let Some(parent) = sock.parent()
         && !parent.as_os_str().is_empty()
     {
-        check_writable_dir(field, parent, report);
+        let access = socket_group_gid.map_or(
+            clio_fs::EvidenceAccess::Private,
+            clio_fs::EvidenceAccess::ReaderGroup,
+        );
+        check_writable_dir(field, parent, access, true, report);
     }
 }
 
-fn probe_dir_writable(field: &str, dir: &Path, report: &mut ConfigCheckReport) {
+fn probe_dir_writable(
+    field: &str,
+    dir: &Path,
+    expected_gid: Option<u32>,
+    report: &mut ConfigCheckReport,
+) {
     let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
     let probe = dir.join(format!(
         ".clio-preflight-probe-{}-{seq}.tmp",
         std::process::id()
     ));
-    match std::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&probe)
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
     {
-        Ok(_) => {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    match opts.open(&probe) {
+        Ok(file) => {
+            if let Some(gid) = expected_gid
+                && let Err(err) = clio_fs::fs_security::fchown_group_fd(&file, gid)
+            {
+                report.error(
+                    field,
+                    "group_not_assignable_on_filesystem",
+                    format!(
+                        "cannot assign gid {gid} inside `{}`: {err}",
+                        dir.display()
+                    ),
+                    Some("ensure the target filesystem and process credentials allow assigning the configured group"),
+                );
+            }
+            drop(file);
             let _ = std::fs::remove_file(&probe);
         }
         Err(err) => {
@@ -1649,5 +1859,252 @@ logs = {{ allow_attributes = ["code"] }}
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    fn assignable_group_names() -> Vec<String> {
+        use std::ffi::CStr;
+        let mut gids = vec![unsafe { libc::getegid() }];
+        let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+        if count > 0 {
+            let mut extra = vec![0 as libc::gid_t; count as usize];
+            let actual = unsafe { libc::getgroups(count, extra.as_mut_ptr()) };
+            if actual > 0 {
+                for g in &extra[..actual as usize] {
+                    if !gids.contains(g) {
+                        gids.push(*g);
+                    }
+                }
+            }
+        }
+        let mut names = Vec::new();
+        for gid in gids {
+            let mut grp: libc::group = unsafe { std::mem::zeroed() };
+            let mut buf = vec![0u8; 4096];
+            let mut res: *mut libc::group = std::ptr::null_mut();
+            let rc = unsafe {
+                libc::getgrgid_r(
+                    gid,
+                    &raw mut grp,
+                    buf.as_mut_ptr().cast::<libc::c_char>(),
+                    buf.len(),
+                    &raw mut res,
+                )
+            };
+            if rc == 0
+                && !res.is_null()
+                && !grp.gr_name.is_null()
+                && let Ok(name) = unsafe { CStr::from_ptr(grp.gr_name) }.to_str()
+            {
+                names.push(name.to_owned());
+            }
+        }
+        names
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reader_group_and_unix_socket_group_preflight_validation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let groups = assignable_group_names();
+        assert!(
+            !groups.is_empty(),
+            "process must have at least one resolvable group"
+        );
+        let g1 = &groups[0];
+
+        let base = std::env::temp_dir().join(format!(
+            "clio-cfg-groups-{}-{}",
+            std::process::id(),
+            PROBE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // 1. Unknown reader_group and unix_socket_group fail closed.
+        let p_bad_groups = base.join("bad-groups.toml");
+        std::fs::write(
+            &p_bad_groups,
+            format!(
+                r#"
+machine = "node-1"
+[server]
+unix_socket = "{}"
+unix_socket_group = "clio-nonexistent-group-xyz-99999"
+[storage]
+data_dir = "{}"
+reader_group = "clio-nonexistent-reader-xyz-99999"
+"#,
+                base.join("run/otlp.sock").display(),
+                base.join("data").display(),
+            ),
+        )
+        .unwrap();
+        let rep = check_config_file(&p_bad_groups);
+        assert!(!rep.ok);
+        let codes: HashSet<&str> = rep.diagnostics.iter().map(|d| d.code.as_str()).collect();
+        assert!(codes.contains("invalid_reader_group"), "{codes:?}");
+        assert!(codes.contains("invalid_unix_socket_group"), "{codes:?}");
+
+        // 2. unix_socket_group without unix_socket fails closed.
+        let p_no_sock = base.join("no-sock.toml");
+        std::fs::write(
+            &p_no_sock,
+            format!(
+                r#"
+machine = "node-1"
+[server]
+unix_socket_group = "{g1}"
+[storage]
+data_dir = "{}"
+"#,
+                base.join("data-nosock").display(),
+            ),
+        )
+        .unwrap();
+        let rep = check_config_file(&p_no_sock);
+        assert!(!rep.ok);
+        assert!(
+            rep.diagnostics
+                .iter()
+                .any(|d| d.code == "unix_socket_group_without_socket"),
+            "{:?}",
+            rep.diagnostics
+        );
+
+        // 3. unix_socket_group == storage.reader_group MUST fail closed.
+        let p_same = base.join("same-group.toml");
+        std::fs::write(
+            &p_same,
+            format!(
+                r#"
+machine = "node-1"
+[server]
+unix_socket = "{}"
+unix_socket_group = "{g1}"
+[storage]
+data_dir = "{}"
+reader_group = "{g1}"
+"#,
+                base.join("run-same/otlp.sock").display(),
+                base.join("data-same").display(),
+            ),
+        )
+        .unwrap();
+        let rep = check_config_file(&p_same);
+        assert!(!rep.ok);
+        assert!(
+            rep.diagnostics
+                .iter()
+                .any(|d| d.code == "socket_group_matches_reader_group"),
+            "{:?}",
+            rep.diagnostics
+        );
+
+        // 4. Unsafe existing world-accessible (0755) data_dir and socket parent fail closed.
+        let unsafe_data = base.join("unsafe-data");
+        std::fs::create_dir(&unsafe_data).unwrap();
+        std::fs::set_permissions(&unsafe_data, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let unsafe_run = base.join("unsafe-run");
+        std::fs::create_dir(&unsafe_run).unwrap();
+        std::fs::set_permissions(&unsafe_run, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let p_unsafe_data = base.join("unsafe-data.toml");
+        std::fs::write(
+            &p_unsafe_data,
+            format!(
+                r#"
+machine = "node-1"
+[storage]
+data_dir = "{}"
+reader_group = "{g1}"
+"#,
+                unsafe_data.display(),
+            ),
+        )
+        .unwrap();
+        let rep = check_config_file(&p_unsafe_data);
+        assert!(
+            !rep.ok,
+            "world-accessible data_dir must fail reader_group preflight"
+        );
+
+        let p_unsafe_sock = base.join("unsafe-sock.toml");
+        std::fs::write(
+            &p_unsafe_sock,
+            format!(
+                r#"
+machine = "node-1"
+[server]
+unix_socket = "{}"
+unix_socket_group = "{g1}"
+[storage]
+data_dir = "{}"
+"#,
+                unsafe_run.join("otlp.sock").display(),
+                base.join("safe-data-priv").display(),
+            ),
+        )
+        .unwrap();
+        let rep = check_config_file(&p_unsafe_sock);
+        assert!(
+            !rep.ok,
+            "world-accessible socket parent must fail unix_socket_group preflight"
+        );
+
+        // 5. Valid reader_group on private (0700) existing dir passes preflight.
+        let good_data = base.join("good-data");
+        std::fs::create_dir(&good_data).unwrap();
+        std::fs::set_permissions(&good_data, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let p_good_reader = base.join("good-reader.toml");
+        std::fs::write(
+            &p_good_reader,
+            format!(
+                r#"
+machine = "node-1"
+[storage]
+data_dir = "{}"
+reader_group = "{g1}"
+"#,
+                good_data.display(),
+            ),
+        )
+        .unwrap();
+        let rep = check_config_file(&p_good_reader);
+        assert!(rep.ok, "unexpected preflight errors: {:?}", rep.diagnostics);
+
+        // 6. Distinct assignable reader_group + unix_socket_group pass preflight when >= 2 groups exist.
+        if let Some(g2) = groups.get(1) {
+            let good_run = base.join("good-run");
+            std::fs::create_dir(&good_run).unwrap();
+            std::fs::set_permissions(&good_run, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let p_distinct = base.join("good-distinct.toml");
+            std::fs::write(
+                &p_distinct,
+                format!(
+                    r#"
+machine = "node-1"
+[server]
+unix_socket = "{}"
+unix_socket_group = "{g2}"
+[storage]
+data_dir = "{}"
+reader_group = "{g1}"
+"#,
+                    good_run.join("otlp.sock").display(),
+                    good_data.display(),
+                ),
+            )
+            .unwrap();
+            let rep = check_config_file(&p_distinct);
+            assert!(
+                rep.ok,
+                "distinct assignable groups must pass preflight: {:?}",
+                rep.diagnostics
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -19,6 +19,7 @@ mod store;
 mod writer;
 
 pub use bloom::BloomIndex;
+pub use fs_security::EvidenceAccess;
 pub use layout::{Listing, Source, list as list_dir};
 pub use metrics::{
     Coverage, EmitReport, HistogramSummary, INTERVAL_SCHEMA_V2, IntervalFile, IntervalState,
@@ -31,13 +32,15 @@ pub use metrics::{
 };
 pub use store::LogFsStore;
 pub use store::{
-    MAX_RECORD_LINE_BYTES, evict_oldest_raw_locked, evict_oldest_raw_with_delta_and_lock,
+    LogPosition, MAX_RECORD_LINE_BYTES, evict_oldest_raw_locked,
+    evict_oldest_raw_with_delta_and_lock, evict_oldest_raw_with_delta_and_lock_access,
     evict_oldest_raw_with_lock, evict_oldest_segment_locked,
-    evict_oldest_segment_with_delta_and_lock, evict_oldest_segment_with_lock,
-    has_committed_stream_data, is_legacy_stream_dir, list_evictable_segments_dir,
-    oldest_evictable_raw_dir, oldest_evictable_segment_dir, reclaimable_stream_bytes,
-    reconcile_dormant_indexless_segments, retain_unopened_age_only, stream_has_watermark,
-    stream_watermark_covers, try_lock_stream_dir,
+    evict_oldest_segment_with_delta_and_lock, evict_oldest_segment_with_delta_and_lock_access,
+    evict_oldest_segment_with_lock, has_committed_stream_data, is_legacy_stream_dir,
+    list_evictable_segments_dir, oldest_evictable_raw_dir, oldest_evictable_segment_dir,
+    reclaimable_stream_bytes, reconcile_dormant_indexless_segments, retain_unopened_age_only,
+    retain_unopened_age_only_with_access, stream_has_watermark, stream_watermark_covers,
+    try_lock_stream_dir,
 };
 pub use writer::{
     AsyncLogWriter, DiskBudgetGuard, DiskBudgetHook, Logger, WriteOutcome, WriterOptions,
@@ -1816,8 +1819,16 @@ pub(crate) fn dir_health(dir: &Path) -> Result<SinkHealth, FsError> {
 }
 
 pub(crate) fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), FsError> {
+    atomic_write_json_with_access(path, value, fs_security::EvidenceAccess::Private)
+}
+
+pub(crate) fn atomic_write_json_with_access<T: Serialize>(
+    path: &Path,
+    value: &T,
+    access: fs_security::EvidenceAccess,
+) -> Result<(), FsError> {
     let bytes = serde_json::to_vec_pretty(value)?;
-    fs_security::atomic_write_private(path, &bytes)?;
+    fs_security::atomic_write_evidence(path, &bytes, access)?;
     Ok(())
 }
 

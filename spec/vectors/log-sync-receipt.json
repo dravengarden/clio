@@ -1,0 +1,107 @@
+{
+  "description": "Deterministic Clio-Log-Position receipt header and GET /stats storage.synced_through proof vectors matching spec/openapi.yaml.",
+  "receipt_header_name": "Clio-Log-Position",
+  "receipt_header_value": "stream=journal; epoch=0123456789abcdef0123456789abcdef; generation=2; end_byte=8192",
+  "parsed_receipt": {
+    "stream": "journal",
+    "epoch": "0123456789abcdef0123456789abcdef",
+    "generation": 2,
+    "end_byte": 8192
+  },
+  "stats_covering_receipt": {
+    "uptime_seconds": 120,
+    "ingest": {
+      "logs_accepted": 40,
+      "logs_dropped": 0,
+      "metrics_accepted": 0,
+      "metrics_dropped": 0,
+      "traces_accepted": 0,
+      "traces_dropped_by_policy": 0,
+      "traces_dropped_overflow": 0
+    },
+    "storage": {
+      "streams": 1,
+      "total_bytes": 16384,
+      "oldest_record_unix_ms": 1796000000000,
+      "actual_retention_hours": 0.5,
+      "write_errors": 0,
+      "synced_through": [
+        {
+          "stream": "journal",
+          "epoch": "0123456789abcdef0123456789abcdef",
+          "generation": 2,
+          "end_byte": 8192
+        }
+      ]
+    },
+    "remote_sinks": []
+  },
+  "covering_watermarks": [
+    {
+      "stream": "journal",
+      "epoch": "0123456789abcdef0123456789abcdef",
+      "generation": 2,
+      "end_byte": 8192
+    },
+    {
+      "stream": "journal",
+      "epoch": "0123456789abcdef0123456789abcdef",
+      "generation": 2,
+      "end_byte": 12288
+    },
+    {
+      "stream": "journal",
+      "epoch": "0123456789abcdef0123456789abcdef",
+      "generation": 3,
+      "end_byte": 128
+    }
+  ],
+  "non_covering_watermarks": [
+    {
+      "reason": "stale_end_byte_same_generation",
+      "watermark": {
+        "stream": "journal",
+        "epoch": "0123456789abcdef0123456789abcdef",
+        "generation": 2,
+        "end_byte": 8191
+      }
+    },
+    {
+      "reason": "stale_generation",
+      "watermark": {
+        "stream": "journal",
+        "epoch": "0123456789abcdef0123456789abcdef",
+        "generation": 1,
+        "end_byte": 999999
+      }
+    },
+    {
+      "reason": "incomparable_epoch",
+      "watermark": {
+        "stream": "journal",
+        "epoch": "fedcba9876543210fedcba9876543210",
+        "generation": 5,
+        "end_byte": 65536
+      }
+    },
+    {
+      "reason": "different_stream",
+      "watermark": {
+        "stream": "api",
+        "epoch": "0123456789abcdef0123456789abcdef",
+        "generation": 5,
+        "end_byte": 65536
+      }
+    }
+  ],
+  "invalid_receipt_headers": [
+    "",
+    "stream=_other; epoch=0123456789abcdef0123456789abcdef; generation=1; end_byte=128",
+    "stream=journal; epoch=0123456789abcdef0123456789abcdef; generation=0; end_byte=128",
+    "stream=journal; epoch=0123456789abcdef0123456789abcdef; generation=1; end_byte=0",
+    "stream=journal; epoch=NOTHEX0123456789abcdef0123456789; generation=1; end_byte=128",
+    "stream=journal; epoch=0123456789abcdef0123456789abcdef; generation=01; end_byte=128",
+    "stream=journal; epoch=short; generation=1; end_byte=128",
+    "epoch=0123456789abcdef0123456789abcdef; stream=journal; generation=1; end_byte=128"
+  ]
+}

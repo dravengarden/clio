@@ -23,13 +23,82 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 pub const MAX_RECORD_LINE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RES_SUFFIX_BYTES: usize = 32;
 
+/// Durable or committed append position within a single stream and writer epoch.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LogPosition {
+    pub epoch: String,
+    pub generation: u64,
+    pub end_byte: u64,
+}
+
+impl LogPosition {
+    /// Return `true` iff `self` (a synced watermark) proves durability of `receipt`
+    /// within the same writer epoch. Never compares across epochs.
+    #[must_use]
+    pub fn covers(&self, receipt: &Self) -> bool {
+        self.epoch == receipt.epoch
+            && (self.generation, self.end_byte) >= (receipt.generation, receipt.end_byte)
+    }
+}
+
+static WRITER_EPOCH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub(crate) fn generate_writer_epoch() -> String {
+    let seq = WRITER_EPOCH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = u64::from(std::process::id());
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let mut rand_bytes = [0u8; 16];
+    #[cfg(target_os = "linux")]
+    {
+        let _ = unsafe {
+            libc::getrandom(
+                rand_bytes.as_mut_ptr().cast::<libc::c_void>(),
+                rand_bytes.len(),
+                0,
+            )
+        };
+    }
+    let r0 = u64::from_le_bytes(rand_bytes[..8].try_into().expect("8 bytes"));
+    let r1 = u64::from_le_bytes(rand_bytes[8..16].try_into().expect("8 bytes"));
+    let mix = |mut x: u64| -> u64 {
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    };
+    let hi = mix(r0 ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ nanos);
+    let lo = mix(r1 ^ pid.wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ seq.rotate_left(17));
+    format!("{hi:016x}{lo:016x}")
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SyncStage {
+    Data,
+    Len,
+    Dir,
+}
+
+#[cfg(test)]
+pub(crate) type SyncHook = Arc<dyn Fn(SyncStage) -> io::Result<()> + Send + Sync>;
+
 /// Owner state of one stream directory. Holds the `owner.lock` for its lifetime.
 pub(crate) struct StreamCore {
     dir: PathBuf,
     policy: Policy,
+    access: fs_security::EvidenceAccess,
     _lock: File,
     active: Option<Active>,
     next_n: Option<u64>,
+    /// Unique writer epoch; rotates on open, restart, rollback, or stream recreation.
+    epoch: String,
+    /// Monotonic durable `(generation, end_byte)` proven after `data -> len -> dir` sync in `epoch`.
+    synced_through: Option<(u64, u64)>,
+    /// True whenever committed bytes exist in the current `active` file beyond `synced_through`.
+    dirty_since_sync: bool,
+    #[cfg(test)]
+    sync_hook: Option<SyncHook>,
     /// Finished active files (rotated, or left by a crashed owner) awaiting compression.
     pub(crate) finished: Vec<u64>,
     /// Definition ids by canonical definition JSON.
@@ -91,24 +160,34 @@ struct Active {
     file: File,
     len_file: File,
     len_slot: u8,
+    /// Slot holding the last durably fsynced committed length (`synced_len`).
+    /// Never overwritten until a newer length is durably synced in the opposite slot.
+    synced_slot: u8,
+    synced_len: u64,
     bytes: u64,
     opened_ms: u64,
 }
 
 impl Active {
     fn persist_committed_len(&mut self, new_len: u64) -> io::Result<()> {
-        let next_slot = 1 - self.len_slot;
-        let offset = u64::from(next_slot) * (layout::LEN_SLOT_BYTES as u64);
+        // Always write unsynced updates into the slot opposite `synced_slot` so the
+        // durably synced boundary in `synced_slot` is preserved across repeated unsynced
+        // appends and slot reuse.
+        let target_slot = 1 - self.synced_slot;
+        let offset = u64::from(target_slot) * (layout::LEN_SLOT_BYTES as u64);
         let slot = layout::encode_committed_len_slot(new_len);
         std::io::Seek::seek(&mut self.len_file, std::io::SeekFrom::Start(offset))?;
         self.len_file.write_all(&slot)?;
-        self.len_slot = next_slot;
+        self.len_slot = target_slot;
         Ok(())
     }
 }
 
-pub(crate) fn create_private_dir(dir: &Path) -> io::Result<()> {
-    fs_security::ensure_private_dir(dir)
+pub(crate) fn create_dir_with_access(
+    dir: &Path,
+    access: fs_security::EvidenceAccess,
+) -> io::Result<()> {
+    fs_security::ensure_dir_with_access(dir, access)
 }
 
 pub(crate) fn sync_dir_checked(dir: &Path) -> Result<(), FsError> {
@@ -137,12 +216,16 @@ fn is_legacy_dir(dir: &Path) -> Result<bool, FsError> {
     Ok(false)
 }
 
-fn load_or_store_policy(dir: &Path, policy: Option<Policy>) -> Result<Policy, FsError> {
+fn load_or_store_policy(
+    dir: &Path,
+    policy: Option<Policy>,
+    access: fs_security::EvidenceAccess,
+) -> Result<Policy, FsError> {
     let path = dir.join(POLICY_FILE);
     match policy {
         Some(p) => {
             p.validate()?;
-            crate::atomic_write_json(&path, &p)?;
+            crate::atomic_write_json_with_access(&path, &p, access)?;
             Ok(p)
         }
         None if path.exists() => {
@@ -152,15 +235,25 @@ fn load_or_store_policy(dir: &Path, policy: Option<Policy>) -> Result<Policy, Fs
         }
         None => {
             let p = Policy::default();
-            crate::atomic_write_json(&path, &p)?;
+            crate::atomic_write_json_with_access(&path, &p, access)?;
             Ok(p)
         }
     }
 }
 
 impl StreamCore {
-    /// Become the owner of `dir` and run startup recovery.
+    /// Become the owner of `dir` and run startup recovery (private `0700`/`0600` default).
+    #[cfg(test)]
     pub(crate) fn open(dir: &Path, policy: Option<Policy>) -> Result<Self, FsError> {
+        Self::open_with_access(dir, policy, fs_security::EvidenceAccess::Private)
+    }
+
+    /// Become the owner of `dir` with the specified [`fs_security::EvidenceAccess`] policy.
+    pub(crate) fn open_with_access(
+        dir: &Path,
+        policy: Option<Policy>,
+        access: fs_security::EvidenceAccess,
+    ) -> Result<Self, FsError> {
         // Inspect existing directories read-only BEFORE permission tightening or lock creation
         // so read-only legacy 0.1 stream directories are never modified (R15#24).
         match fs::symlink_metadata(dir) {
@@ -169,7 +262,8 @@ impl StreamCore {
             }
             Ok(_) | Err(_) => {}
         }
-        create_private_dir(dir)?;
+        create_dir_with_access(dir, access)?;
+        // Writer lock ALWAYS remains strictly private (`0600`).
         let lock = fs_security::open_private_file_rw(&dir.join(LOCK_FILE), true)?;
         match lock.try_lock() {
             Ok(()) => {}
@@ -180,14 +274,20 @@ impl StreamCore {
             return Err(FsError::LegacyLayout);
         }
         let old_policy_len = fs::symlink_metadata(dir.join(POLICY_FILE)).map_or(0, |m| m.len());
-        let policy = load_or_store_policy(dir, policy)?;
+        let policy = load_or_store_policy(dir, policy, access)?;
         let new_policy_len = fs::symlink_metadata(dir.join(POLICY_FILE)).map_or(0, |m| m.len());
         let mut core = Self {
             dir: dir.to_path_buf(),
             policy,
+            access,
             _lock: lock,
             active: None,
             next_n: Some(1),
+            epoch: generate_writer_epoch(),
+            synced_through: None,
+            dirty_since_sync: false,
+            #[cfg(test)]
+            sync_hook: None,
             finished: Vec::new(),
             def_ids: HashMap::new(),
             def_key_bytes: 0,
@@ -201,6 +301,92 @@ impl StreamCore {
         };
         core.recover()?;
         Ok(core)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_sync_hook(&mut self, hook: Option<SyncHook>) {
+        self.sync_hook = hook;
+    }
+
+    #[must_use]
+    pub(crate) fn epoch(&self) -> &str {
+        &self.epoch
+    }
+
+    #[must_use]
+    pub(crate) fn synced_through(&self) -> Option<LogPosition> {
+        self.synced_through
+            .map(|(generation, end_byte)| LogPosition {
+                epoch: self.epoch.clone(),
+                generation,
+                end_byte,
+            })
+    }
+
+    #[must_use]
+    pub(crate) fn current_position(&self) -> Option<LogPosition> {
+        self.active
+            .as_ref()
+            .filter(|a| a.bytes > 0)
+            .map(|a| LogPosition {
+                epoch: self.epoch.clone(),
+                generation: a.n,
+                end_byte: a.bytes,
+            })
+    }
+
+    #[must_use]
+    pub(crate) fn has_unsynced_data(&self) -> bool {
+        self.dirty_since_sync && self.active.as_ref().is_some_and(|a| a.bytes > 0)
+    }
+
+    /// Rotate writer epoch on rollback / torn-active recovery so reused offsets can never
+    /// confirm lost writes from a previous epoch.
+    fn rotate_epoch(&mut self) {
+        self.epoch = generate_writer_epoch();
+        self.synced_through = None;
+    }
+
+    fn run_sync_barrier(&self, active: &Active) -> Result<(), FsError> {
+        #[cfg(test)]
+        if let Some(hook) = &self.sync_hook {
+            hook(SyncStage::Data)?;
+        }
+        active.file.sync_all()?;
+        #[cfg(test)]
+        if let Some(hook) = &self.sync_hook {
+            hook(SyncStage::Len)?;
+        }
+        active.len_file.sync_all()?;
+        #[cfg(test)]
+        if let Some(hook) = &self.sync_hook {
+            hook(SyncStage::Dir)?;
+        }
+        fs_security::sync_dir(&self.dir)?;
+        Ok(())
+    }
+
+    /// Perform the ordered grouped durability barrier (`data -> len -> dir`) for the current
+    /// active file and advance `synced_through` ONLY after all three succeed.
+    pub(crate) fn sync_active(&mut self) -> Result<Option<LogPosition>, FsError> {
+        let Some(active) = self.active.as_ref() else {
+            self.dirty_since_sync = false;
+            return Ok(self.synced_through());
+        };
+        if !self.dirty_since_sync || active.bytes == 0 {
+            return Ok(self.synced_through());
+        }
+        self.run_sync_barrier(active)?;
+        let active = self.active.as_mut().expect("active checked above");
+        active.synced_slot = active.len_slot;
+        active.synced_len = active.bytes;
+        let pos = (active.n, active.bytes);
+        self.dirty_since_sync = false;
+        self.synced_through = Some(match self.synced_through {
+            Some(prev) if prev > pos => prev,
+            _ => pos,
+        });
+        Ok(self.synced_through())
     }
 
     pub(crate) fn dir(&self) -> &Path {
@@ -378,7 +564,7 @@ impl StreamCore {
             }
             Ok(_) | Err(_) => {
                 let pair = layout::encode_committed_len_pair(len);
-                fs_security::atomic_write_private(&len_path, &pair).ok()?;
+                fs_security::atomic_write_evidence(&len_path, &pair, self.access).ok()?;
                 (
                     0,
                     (layout::LEN_FILE_BYTES as u64).saturating_sub(old_sidecar_len),
@@ -448,8 +634,8 @@ impl StreamCore {
             return None;
         }
         let next_def_id = u64::from(max_def_id) + 1;
-        let len_file = fs_security::open_private_file_rw(&len_path, false).ok()?;
-        let file = fs_security::open_private_file_append(&path, false).ok()?;
+        let len_file = fs_security::open_evidence_file_rw(&len_path, false, self.access).ok()?;
+        let file = fs_security::open_evidence_file_append(&path, false, self.access).ok()?;
         self.def_ids = restored_def_ids;
         self.def_key_bytes = restored_def_key_bytes;
         self.file_defs = restored_file_defs;
@@ -460,6 +646,8 @@ impl StreamCore {
                 file,
                 len_file,
                 len_slot,
+                synced_slot: len_slot,
+                synced_len: len,
                 bytes: len,
                 opened_ms,
             },
@@ -472,6 +660,22 @@ impl StreamCore {
     pub(crate) fn append_records(&mut self, recs: &[Pending], now_ms: u64) -> Result<(), FsError> {
         let (_, _, outcome) = self.append_records_counted(recs, now_ms);
         outcome
+    }
+
+    /// Append records and return `(committed_prefix_count, bytes_written, receipt_pos, result)`.
+    /// `receipt_pos` is `Some(...)` ONLY when all `recs` committed cleanly in writer order.
+    pub(crate) fn append_records_counted_with_pos(
+        &mut self,
+        recs: &[Pending],
+        now_ms: u64,
+    ) -> (usize, u64, Option<LogPosition>, Result<(), FsError>) {
+        let (committed, written, outcome) = self.append_records_counted(recs, now_ms);
+        let pos = if outcome.is_ok() && !recs.is_empty() && committed == recs.len() {
+            self.current_position()
+        } else {
+            None
+        };
+        (committed, written, pos, outcome)
     }
 
     /// Append records and return `(committed_prefix_count, bytes_written, result)`.
@@ -654,7 +858,7 @@ impl StreamCore {
             // Exclusively create & durably sync the 2-slot `.len` boundary BEFORE creating
             // `active-<n>.jsonl` so generation collisions fail closed without truncating any
             // existing boundary sidecar (R7#3, R17#22).
-            let mut len_file = fs_security::open_private_file_rw_excl(&len_path)?;
+            let mut len_file = fs_security::open_evidence_file_rw_excl(&len_path, self.access)?;
             if let Err(err) = (|| -> io::Result<()> {
                 len_file.set_len(0)?;
                 len_file.write_all(&layout::encode_committed_len_pair(0))?;
@@ -665,7 +869,8 @@ impl StreamCore {
                 let _ = fs::remove_file(&len_path);
                 return Err(err.into());
             }
-            let file = match fs_security::open_private_file_append(&active_path, true) {
+            let file = match fs_security::open_evidence_file_append(&active_path, true, self.access)
+            {
                 Ok(f) => f,
                 Err(err) => {
                     drop(len_file);
@@ -685,6 +890,8 @@ impl StreamCore {
                 file,
                 len_file,
                 len_slot: 0,
+                synced_slot: 0,
+                synced_len: 0,
                 bytes: 0,
                 opened_ms: now_ms,
             });
@@ -695,6 +902,8 @@ impl StreamCore {
     }
 
     fn seal_or_quarantine_torn(&mut self, torn: Active, start_len: u64) {
+        self.rotate_epoch();
+        self.dirty_since_sync = false;
         self.file_defs.clear();
         let torn_n = torn.n;
         drop(torn.file);
@@ -716,7 +925,8 @@ impl StreamCore {
         let quarantine = self.dir.join(layout::quarantine_name(torn_n));
         let _ = fs::rename(&torn_path, &quarantine);
         let _ = fs_security::sync_dir(&self.dir);
-        let _ = fs_security::atomic_write_private(&self.dir.join(HALTED_FILE), b"1\n");
+        let _ =
+            fs_security::atomic_write_evidence(&self.dir.join(HALTED_FILE), b"1\n", self.access);
         self.halted = true;
     }
 
@@ -740,6 +950,7 @@ impl StreamCore {
         if let Err(err) = active.file.write_all(lines) {
             if active.file.set_len(start_len).is_ok() {
                 self.file_defs.clone_from(saved_file_defs);
+                self.rotate_epoch();
             } else if let Some(torn) = self.active.take() {
                 self.seal_or_quarantine_torn(torn, start_len);
             }
@@ -747,14 +958,19 @@ impl StreamCore {
         }
         let new_len = start_len + lines.len() as u64;
         if let Err(err) = active.persist_committed_len(new_len) {
-            if active.file.set_len(start_len).is_ok() {
+            let restored = active.file.set_len(start_len).is_ok()
+                && (start_len == active.synced_len
+                    || active.persist_committed_len(start_len).is_ok());
+            if restored {
                 self.file_defs.clone_from(saved_file_defs);
+                self.rotate_epoch();
             } else if let Some(torn) = self.active.take() {
                 self.seal_or_quarantine_torn(torn, start_len);
             }
             return Err(err.into());
         }
         active.bytes = new_len;
+        self.dirty_since_sync = true;
         Ok(sidecar_bytes)
     }
 
@@ -766,18 +982,26 @@ impl StreamCore {
         })
     }
 
-    /// Close the active file (after `fsync`) and queue it for compression.
-    /// Syncs both data and `.len` boundary BEFORE clearing `self.active` / `self.file_defs`
-    /// so a transient barrier failure retains the live generation for retry (R17#20).
+    /// Close the active file (after ordered `data -> len -> dir` `fsync`) and queue it for compression.
+    /// Syncs data, `.len` boundary, and directory BEFORE clearing `self.active` / `self.file_defs`
+    /// or advancing `synced_through`, so a transient barrier failure retains the live generation
+    /// and only proven progress (R17#20, req-8n5r3x).
     pub(crate) fn rotate(&mut self) -> Result<Option<u64>, FsError> {
         {
             let Some(active) = self.active.as_ref() else {
                 return Ok(None);
             };
-            active.file.sync_all()?;
-            active.len_file.sync_all()?;
+            self.run_sync_barrier(active)?;
         }
         let active = self.active.take().expect("active checked above");
+        if active.bytes > 0 {
+            let pos = (active.n, active.bytes);
+            self.synced_through = Some(match self.synced_through {
+                Some(prev) if prev > pos => prev,
+                _ => pos,
+            });
+        }
+        self.dirty_since_sync = false;
         self.file_defs.clear();
         drop(active.file);
         drop(active.len_file);
@@ -1162,11 +1386,28 @@ fn remove_active_and_sidecar(path: &Path) -> io::Result<u64> {
 /// Compress `active-<n>.jsonl` into `seg-<n>.jsonl.zst` + `seg-<n>.idx.json`, reserving a
 /// checked upper bound for BOTH outputs BEFORE creating any temporary file when a global
 /// [`crate::DiskBudgetHook`] is attached (R10#19, R11#7, R11#8).
+#[cfg(test)]
 pub(crate) fn compress_with_delta_budgeted(
     dir: &Path,
     n: u64,
     zstd_level: i32,
     disk_budget: Option<&dyn crate::DiskBudgetHook>,
+) -> Result<bool, FsError> {
+    compress_with_delta_budgeted_with_access(
+        dir,
+        n,
+        zstd_level,
+        disk_budget,
+        fs_security::EvidenceAccess::Private,
+    )
+}
+
+pub(crate) fn compress_with_delta_budgeted_with_access(
+    dir: &Path,
+    n: u64,
+    zstd_level: i32,
+    disk_budget: Option<&dyn crate::DiskBudgetHook>,
+    access: fs_security::EvidenceAccess,
 ) -> Result<bool, FsError> {
     let active = dir.join(active_name(n));
     let (prefix_len, mut meta) = match summarize_active_file_checked(&active) {
@@ -1217,7 +1458,7 @@ pub(crate) fn compress_with_delta_budgeted(
 
     let res = (|| -> Result<(u64, u64), FsError> {
         let seg = dir.join(seg_name(n));
-        let (tmp, out) = fs_security::create_private_temp_file(dir, &seg_name(n))?;
+        let (tmp, out) = fs_security::create_evidence_temp_file(dir, &seg_name(n), access)?;
         let written = (|| -> io::Result<()> {
             let src = fs_security::open_private_file_read(&active)?;
             let mut limited = src.take(prefix_len);
@@ -1241,10 +1482,13 @@ pub(crate) fn compress_with_delta_budgeted(
             let _ = fs::remove_file(&tmp);
             return Err(FsError::Io(io::Error::other("compressed segment mismatch")));
         }
-        fs::rename(&tmp, &seg)?;
+        match fs_security::publish_temp_file_checked(&tmp, &seg)? {
+            fs_security::AtomicWriteOutcome::Synced => {}
+            fs_security::AtomicWriteOutcome::PublishedUnsynced(err) => return Err(err.into()),
+        }
         meta.seal_for_segment(&seg)?;
         let idx = dir.join(idx_name(n));
-        if let Err(err) = crate::atomic_write_json(&idx, &meta) {
+        if let Err(err) = crate::atomic_write_json_with_access(&idx, &meta, access) {
             let _ = fs::remove_file(&seg);
             return Err(err);
         }
@@ -1270,8 +1514,18 @@ pub(crate) fn compress_with_delta_budgeted(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn compress(dir: &Path, n: u64, zstd_level: i32) -> Result<bool, FsError> {
     compress_with_delta_budgeted(dir, n, zstd_level, None)
+}
+
+pub(crate) fn compress_with_access(
+    dir: &Path,
+    n: u64,
+    zstd_level: i32,
+    access: fs_security::EvidenceAccess,
+) -> Result<bool, FsError> {
+    compress_with_delta_budgeted_with_access(dir, n, zstd_level, None, access)
 }
 
 /// Summarize complete lines of a raw file using the unified typed `DecodedLine` classifier,
@@ -1342,14 +1596,35 @@ fn remove_segment_checked(dir: &Path, payload: &Path) -> Result<u64, FsError> {
 /// Delete the oldest segments past `retain_seconds` or while over `max_bytes`.
 /// Durably publishes and syncs `pruned.json` before removing any segment or raw file,
 /// and propagates directory sync and unlink failures.
+#[cfg(test)]
 pub(crate) fn retain(dir: &Path, policy: &Policy, now_ms: u64) -> Result<(usize, usize), FsError> {
     retain_with_delta(dir, policy, now_ms).map(|(age, bytes, _, _)| (age, bytes))
 }
 
+pub(crate) fn retain_with_access(
+    dir: &Path,
+    policy: &Policy,
+    now_ms: u64,
+    access: fs_security::EvidenceAccess,
+) -> Result<(usize, usize), FsError> {
+    retain_with_delta_with_access(dir, policy, now_ms, access)
+        .map(|(age, bytes, _, _)| (age, bytes))
+}
+
+#[cfg(test)]
 pub(crate) fn retain_with_delta(
     dir: &Path,
     policy: &Policy,
     now_ms: u64,
+) -> Result<(usize, usize, u64, u64), FsError> {
+    retain_with_delta_with_access(dir, policy, now_ms, fs_security::EvidenceAccess::Private)
+}
+
+pub(crate) fn retain_with_delta_with_access(
+    dir: &Path,
+    policy: &Policy,
+    now_ms: u64,
+    access: fs_security::EvidenceAccess,
 ) -> Result<(usize, usize, u64, u64), FsError> {
     let listing = layout::list(dir)?;
     let cutoff = now_ms.saturating_sub(policy.retain_seconds.saturating_mul(1000));
@@ -1447,7 +1722,7 @@ pub(crate) fn retain_with_delta(
     if let Some(max) = pruned_max {
         let pruned_path = dir.join(PRUNED_FILE);
         let old_len = fs::symlink_metadata(&pruned_path).map_or(0, |m| m.len());
-        record_pruned(dir, max)?;
+        record_pruned_with_access(dir, max, access)?;
         sync_dir_checked(dir)?;
         let new_len = fs::symlink_metadata(&pruned_path).map_or(0, |m| m.len());
         if new_len >= old_len {
@@ -1854,18 +2129,23 @@ pub(crate) fn oldest_evictable_segment(dir: &Path) -> Result<Option<(u64, u64, S
 
 /// Advance `pruned.json` and return `(added_bytes, freed_bytes)` delta of the watermark file.
 /// Performs zero disk writes when the existing durable watermark already covers `max` (R17#9).
-fn record_pruned_with_delta(dir: &Path, max: u64) -> Result<(u64, u64), FsError> {
+fn record_pruned_with_delta_with_access(
+    dir: &Path,
+    max: u64,
+    access: fs_security::EvidenceAccess,
+) -> Result<(u64, u64), FsError> {
     let current = read_pruned_checked(dir)?;
     if current.is_some_and(|cur| cur >= max) {
         return Ok((0, 0));
     }
     let pruned_path = dir.join(PRUNED_FILE);
     let old_len = fs::symlink_metadata(&pruned_path).map_or(0, |m| m.len());
-    crate::atomic_write_json(
+    crate::atomic_write_json_with_access(
         &pruned_path,
         &Pruned {
             pruned_effective_max_ms: max,
         },
+        access,
     )?;
     sync_dir_checked(dir)?;
     let new_len = fs::symlink_metadata(&pruned_path).map_or(0, |m| m.len());
@@ -1896,6 +2176,18 @@ pub(crate) fn evict_segment_if_oldest_with_delta(
     dir: &Path,
     expected_name: &str,
 ) -> Result<(u64, u64), FsError> {
+    evict_segment_if_oldest_with_delta_access(
+        dir,
+        expected_name,
+        fs_security::EvidenceAccess::Private,
+    )
+}
+
+pub(crate) fn evict_segment_if_oldest_with_delta_access(
+    dir: &Path,
+    expected_name: &str,
+    access: fs_security::EvidenceAccess,
+) -> Result<(u64, u64), FsError> {
     let Some((_, _, path, name)) = pick_oldest_validated_segment(dir)? else {
         return Ok((0, 0));
     };
@@ -1912,7 +2204,7 @@ pub(crate) fn evict_segment_if_oldest_with_delta(
     let Some(max_ts) = validated_segment_max_ts(&path, &fresh_meta) else {
         return Ok((0, 0));
     };
-    let (added, wm_freed) = record_pruned_with_delta(dir, max_ts)?;
+    let (added, wm_freed) = record_pruned_with_delta_with_access(dir, max_ts, access)?;
     let freed = remove_segment_checked(dir, &path)?;
     sync_dir_checked(dir)?;
     Ok((added, freed.saturating_add(wm_freed)))
@@ -1975,13 +2267,27 @@ pub(crate) fn evict_raw_if_oldest_with_delta(
     expected_name: &str,
     include_newest: bool,
 ) -> Result<(u64, u64), FsError> {
+    evict_raw_if_oldest_with_delta_access(
+        dir,
+        expected_name,
+        include_newest,
+        fs_security::EvidenceAccess::Private,
+    )
+}
+
+pub(crate) fn evict_raw_if_oldest_with_delta_access(
+    dir: &Path,
+    expected_name: &str,
+    include_newest: bool,
+    access: fs_security::EvidenceAccess,
+) -> Result<(u64, u64), FsError> {
     let Some((eff_max, _, name)) = oldest_evictable_raw_dir(dir, include_newest)? else {
         return Ok((0, 0));
     };
     if name != expected_name {
         return Ok((0, 0));
     }
-    let (added, wm_freed) = record_pruned_with_delta(dir, eff_max)?;
+    let (added, wm_freed) = record_pruned_with_delta_with_access(dir, eff_max, access)?;
     let freed = remove_active_and_sidecar(&dir.join(&name))?;
     sync_dir_checked(dir)?;
     Ok((added, freed.saturating_add(wm_freed)))
@@ -2060,10 +2366,11 @@ pub fn reconcile_dormant_indexless_segments(dir: &Path, _lock: &File) -> bool {
     removed_any
 }
 
-pub(crate) fn evict_sealed_raw_if_oldest_in_with_delta(
+pub(crate) fn evict_sealed_raw_if_oldest_in_with_delta_access(
     dir: &Path,
     allowed_sealed_gens: &[u64],
     expected_name: Option<&str>,
+    access: fs_security::EvidenceAccess,
 ) -> Result<(u64, u64), FsError> {
     let Some((eff_max, name)) = oldest_evictable_sealed_raw_in(dir, allowed_sealed_gens) else {
         return Ok((0, 0));
@@ -2074,17 +2381,18 @@ pub(crate) fn evict_sealed_raw_if_oldest_in_with_delta(
         return Ok((0, 0));
     }
     let path = dir.join(&name);
-    let (added, wm_freed) = record_pruned_with_delta(dir, eff_max)?;
+    let (added, wm_freed) = record_pruned_with_delta_with_access(dir, eff_max, access)?;
     let freed = remove_active_and_sidecar(&path)?;
     sync_dir_checked(dir)?;
     Ok((added, freed.saturating_add(wm_freed)))
 }
 
-pub(crate) fn evict_oldest_sealed_raw_in_with_delta(
+pub(crate) fn evict_oldest_sealed_raw_in_with_delta_access(
     dir: &Path,
     allowed_sealed_gens: &[u64],
+    access: fs_security::EvidenceAccess,
 ) -> Result<(u64, u64), FsError> {
-    evict_sealed_raw_if_oldest_in_with_delta(dir, allowed_sealed_gens, None)
+    evict_sealed_raw_if_oldest_in_with_delta_access(dir, allowed_sealed_gens, None, access)
 }
 
 /// Non-blockingly validate and acquire the exclusive `owner.lock` for a writable v2 stream directory.
@@ -2110,6 +2418,16 @@ pub fn evict_oldest_raw_with_delta_and_lock(
     _lock: &File,
 ) -> Result<(u64, u64), FsError> {
     evict_raw_if_oldest_with_delta(dir, expected_name, true)
+}
+
+/// Evict `expected_name` raw file under `owner.lock` while preserving `access` on `pruned.json`.
+pub fn evict_oldest_raw_with_delta_and_lock_access(
+    dir: &Path,
+    expected_name: &str,
+    _lock: &File,
+    access: fs_security::EvidenceAccess,
+) -> Result<(u64, u64), FsError> {
+    evict_raw_if_oldest_with_delta_access(dir, expected_name, true, access)
 }
 
 /// Evict `expected_name` raw file when the caller already holds the stream's `owner.lock`.
@@ -2187,6 +2505,16 @@ pub fn evict_oldest_segment_with_delta_and_lock(
     evict_segment_if_oldest_with_delta(dir, expected_name)
 }
 
+/// Evict `expected_name` finalized segment under `owner.lock` while preserving `access` on `pruned.json`.
+pub fn evict_oldest_segment_with_delta_and_lock_access(
+    dir: &Path,
+    expected_name: &str,
+    _lock: &File,
+    access: fs_security::EvidenceAccess,
+) -> Result<(u64, u64), FsError> {
+    evict_segment_if_oldest_with_delta_access(dir, expected_name, access)
+}
+
 /// Evict `expected_name` finalized segment when the caller already holds the stream's `owner.lock`.
 pub fn evict_oldest_segment_with_lock(
     dir: &Path,
@@ -2210,6 +2538,20 @@ pub fn retain_unopened_age_only(
     dir: &Path,
     retain_seconds: u64,
     now_ms: u64,
+) -> Result<(usize, u64, u64), FsError> {
+    retain_unopened_age_only_with_access(
+        dir,
+        retain_seconds,
+        now_ms,
+        fs_security::EvidenceAccess::Private,
+    )
+}
+
+pub fn retain_unopened_age_only_with_access(
+    dir: &Path,
+    retain_seconds: u64,
+    now_ms: u64,
+    access: fs_security::EvidenceAccess,
 ) -> Result<(usize, u64, u64), FsError> {
     if is_legacy_dir(dir)? {
         return Ok((0, 0, 0));
@@ -2237,7 +2579,8 @@ pub fn retain_unopened_age_only(
         max_bytes: u64::MAX,
         ..Policy::default()
     };
-    let (mut by_age, _, mut added, mut freed) = retain_with_delta(dir, &policy, now_ms)?;
+    let (mut by_age, _, mut added, mut freed) =
+        retain_with_delta_with_access(dir, &policy, now_ms, access)?;
 
     // Also age-prune dormant v2 raw active files whose validated max_ts < cutoff (R15#29).
     let cutoff = now_ms.saturating_sub(retain_seconds.saturating_mul(1000));
@@ -2258,7 +2601,8 @@ pub fn retain_unopened_age_only(
             }
             if max_ts < cutoff {
                 // Always complete a durable watermark barrier before unlinking dormant raw files (R16#9).
-                let (wm_added, wm_freed) = record_pruned_with_delta(dir, max_ts)?;
+                let (wm_added, wm_freed) =
+                    record_pruned_with_delta_with_access(dir, max_ts, access)?;
                 added = added.saturating_add(wm_added);
                 freed = freed.saturating_add(wm_freed);
                 freed = freed.saturating_add(remove_active_and_sidecar(&raw_path)?);
@@ -2317,14 +2661,19 @@ pub(crate) fn read_pruned(dir: &Path) -> Option<u64> {
 
 /// Persist a monotonic `pruned.json` watermark. Distinguishes absence from read/parse corruption
 /// and refuses destructive eviction whenever an existing watermark cannot be read (R14#34).
-fn record_pruned(dir: &Path, max: u64) -> Result<(), FsError> {
+fn record_pruned_with_access(
+    dir: &Path,
+    max: u64,
+    access: fs_security::EvidenceAccess,
+) -> Result<(), FsError> {
     let current = read_pruned_checked(dir)?;
     if current.is_none_or(|cur| max > cur) {
-        crate::atomic_write_json(
+        crate::atomic_write_json_with_access(
             &dir.join(PRUNED_FILE),
             &Pruned {
                 pruned_effective_max_ms: max,
             },
+            access,
         )?;
     }
     Ok(())
@@ -2349,8 +2698,17 @@ impl LogFsStore {
     /// Become the owner of `dir`. Fails with [`FsError::StreamBusy`] if another
     /// process owns it.
     pub fn open(dir: impl AsRef<Path>, policy: Option<Policy>) -> Result<Self, FsError> {
+        Self::open_with_access(dir, policy, fs_security::EvidenceAccess::Private)
+    }
+
+    /// Become the owner of `dir` with the specified [`fs_security::EvidenceAccess`] policy.
+    pub fn open_with_access(
+        dir: impl AsRef<Path>,
+        policy: Option<Policy>,
+        access: fs_security::EvidenceAccess,
+    ) -> Result<Self, FsError> {
         Ok(Self {
-            core: StreamCore::open(dir.as_ref(), policy)?,
+            core: StreamCore::open_with_access(dir.as_ref(), policy, access)?,
             buffer: Vec::new(),
             buffered_bytes: 0,
             written_records: 0,
@@ -2449,9 +2807,10 @@ impl LogFsStore {
     /// file stays queued for the next attempt.
     fn compress_finished(&mut self) {
         let level = self.core.policy().zstd_level;
+        let access = self.core.access;
         let mut retry = Vec::new();
         for n in std::mem::take(&mut self.core.finished) {
-            if compress(self.core.dir(), n, level).is_err() {
+            if compress_with_access(self.core.dir(), n, level, access).is_err() {
                 self.store_errors += 1;
                 retry.push(n);
             }
@@ -2472,9 +2831,10 @@ impl LogFsStore {
         };
         // Free space first so a full disk cannot block compression, then compress,
         // then apply retention to the new segments.
-        let (a1, b1) = retain(self.core.dir(), self.core.policy(), now_ms)?;
+        let access = self.core.access;
+        let (a1, b1) = retain_with_access(self.core.dir(), self.core.policy(), now_ms, access)?;
         self.compress_finished();
-        let (a2, b2) = retain(self.core.dir(), self.core.policy(), now_ms)?;
+        let (a2, b2) = retain_with_access(self.core.dir(), self.core.policy(), now_ms, access)?;
         let (pruned_by_age, pruned_by_bytes) = (a1 + a2, b1 + b2);
         Ok(MaintainReport {
             rotated,
