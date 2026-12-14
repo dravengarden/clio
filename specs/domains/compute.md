@@ -41,8 +41,7 @@ surfaced in result metadata.
 
 ### req-c7m5s6: Minimal orthogonal computation primitives
 
-All alerting, monitoring, performance, and Layer-1 deterministic evaluation
-workloads compose from seven generic primitives: `Project`, `Select`, `Key`,
+Row-based workloads compose from seven generic primitives: `Project`, `Select`, `Key`,
 `Reduce` (`count`, `count_if`, `sum`, `min`, `max`, `first`, `last`,
 `histogram` with deterministic tie-breaking), `Window` (aligned windows,
 offsets, multi-window comparisons), `Track` (bounded per-key finite automata
@@ -126,11 +125,19 @@ caps on global memory, per-rule state, groups, buckets, key lengths, and
 per-record evaluation work so cardinality spikes never exhaust host memory or
 block local OTLP ingress:
 
-- Aggregate dimension overflow folds into an explicit overflow bucket with
+- Row aggregate dimension overflow folds into an explicit overflow bucket with
   deterministic admission order across parallel scans.
 - `Track` correlation state must never merge distinct correlation keys into an
   overflow bucket; excess keys are rejected or evicted with explicit
   evidence-loss accounting.
+- For metric plans estimate candidate series × inclusive steps per node
+  under `[compute.limits]` before sample reads. Include subquery expansion,
+  join output, lookbehind, sample counts and working bytes. Reject unknown,
+  overflowing or over-limit bounds with code, span, estimate, limit and
+  repair (narrow selector, shorten window or increase step). Bound syntax
+  bytes, depth, nodes, regex work, series, samples and steps. Enforce
+  actual costs and existing pacing at runtime. Stop with partial coverage
+  and `compute_budget_exceeded` on exhaustion. Never fold metric identities.
 - Active firing episodes preserve admitted identities under pressure.
 
 - Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::deterministic_bounded_groups`
@@ -148,6 +155,14 @@ keep `for`, `clear_when`, `clear_for`, `cooldown`, and `episode_key`
 independent. Offline replay distinguishes `recompute` (default) from opt-in
 `decision_replay`; restart warm-up and evidence gaps must freeze established
 firing state and never fabricate recovery.
+
+Metric `RuleV1` feeds each labelled result to the same `Decide` machine.
+Recompute from a pinned snapshot in receive-time then write-sequence
+order, evaluating event-time windows with only evidence visible by each
+tick. Process arrivals tied with a tick before that tick. Replay silence,
+late arrivals and restart gaps under the same live lateness policy.
+Decision replay reads durable recorded transitions without re-evaluation
+or fallback. Report missing history explicitly in either mode.
 
 Recompute accepts readable signal directories owned by another user and
 rejects symlinks, non-directories, and inaccessible paths. Log and span
@@ -198,3 +213,73 @@ Compute execution supports configurable performance ceilings in `clio.toml`
 - Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::source_byte_budget_and_truncation`
 - Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::profiles_wall_sources_and_decision_history`
 - Verified-by: `test:rust/crates/clio-sources/src/lib.rs::fanout_reclaims_budget_and_truncates_victoria_response_cleanly`
+
+### req-p2e001: Typed metric plans and strict frontend
+
+Accept versioned JSON/TOML `MetricPlanV1` and lower the same published
+subset through a hand-written `clio-promql` parser with zero proc-macros.
+Validate an acyclic typed DAG over `Scalar`, `InstantVector<T>`,
+`RangeVector<T>`, `Histogram` and canonical `LabelSet`. Reject unknown
+syntax, cycles, unsafe regexes and invalid types before evaluation with
+stable code, span and suggested repair. Expose check, explain and run.
+
+Support instant and inclusive range evaluation at `from + n * step <= to`,
+positive steps, bounded lookback, latest non-stale instant selection
+(last sequence wins ties), left-open right-closed range selectors and
+nested `[d:s]` subqueries on epoch-aligned positive steps. The required operators follow.
+
+- Exact, negative and anchored regex label matchers, `label_replace`,
+  `label_join`, scalar/vector arithmetic, comparisons filtering by default
+  or returning 0/1 with `bool`, and `and`, `or`, `unless` by membership.
+- Match labels excluding metric name by default. Support `on`, `ignoring`,
+  `group_left` and `group_right`. Require uniqueness on the one side,
+  reject ambiguous arithmetic/comparison joins and duplicate output keys.
+  Permit many-to-many membership only for set operations.
+- `by` and `without` grouping, `sum`, `count`, `avg`, `min`, `max`, `topk`,
+  `bottomk`, `quantile`, population `stddev` and `stdvar`. Break rank ties
+  by canonical labels. Support `sum_over_time`, `count_over_time`,
+  `avg_over_time`, `min_over_time`, `max_over_time`, `last_over_time`,
+  `present_over_time`, `quantile_over_time`, `stddev_over_time` and
+  `stdvar_over_time` with equal observation weights.
+
+- Verified-by: manual:Compare structured and parsed plans on every operator, nested grids and ties. Reject malformed, ill-typed, ambiguous and over-budget cases.
+
+### req-p2e002: Observed counter and distribution semantics
+
+For cumulative counters in `(start,end]` include the latest predecessor
+at or before start within bounded lookbehind. Sum observed increments,
+adding the new value on a decrease or confirmed counter restart. Compute integer differences and totals
+in checked wide arithmetic before conversion. `increase` returns that
+sum and `rate` divides by actual elapsed seconds, without extrapolation
+(VictoriaMetrics-aligned). Require two distinct usable times. Collapse
+equal-time ties by last sequence for evaluation. Never bridge stale
+boundaries. Report lost predecessors and arithmetic overflow explicitly.
+Count value transitions with `changes` and counter restarts with `resets`.
+Use least-squares gauge regression over actual timestamps for
+`predict_linear`, requiring two distinct times.
+
+Support `histogram_quantile` over classic cumulative bucket vectors,
+assembled explicit and exponential histograms, including per-bucket
+counter rates before aggregation. Detect a reset across the distribution
+before differencing. Use linear interpolation for finite explicit and
+zero buckets and logarithmic interpolation for signed exponential
+buckets away from zero. Cap a classic final infinite bucket at its
+finite lower bound. Empty or incompatible distributions yield no estimate
+with a reason. Never silently discard incompatible contributions.
+
+- Verified-by: manual:For 10 at second 9 and 16 at 12 over (10,15], require increase 6 and rate 2/s. Check resets, stale boundaries, zero buckets and schema changes.
+
+### req-p2e003: Evidence-aware absence
+
+Propagate `Coverage`, population, quality, reasons and `sources_tried`
+through each step, join, reduction and decision, including empty results.
+Union relevant dependency gaps including lookbehind and both operands
+of set differences. Report partial for known loss, unverified for
+unproven completeness and unavailable when no source answers. Preserve
+unaffected windows. `absent` and `absent_over_time` yield 1 only for
+verified empty selections covering all expected targets and relevant
+ticks. A complete scrape can prove disappearance. A stale marker alone,
+push silence or failed scrape cannot. Unknown evidence cannot advance
+pending or clearing timers or resolve a firing episode.
+
+- Verified-by: manual:Contrast complete empty runs with stale-only, failed, late, pruned and skipped runs. Check absence, set difference and firing state at each tick.

@@ -20,8 +20,11 @@ invalid items while preserving valid siblings.
 ### req-k9v2m6: Signals
 
 Decode logs into records with resource/scope definitions. Metrics decode
-gauge, sum, explicit and exponential histogram points into local metric
-intervals; unsupported summaries are rejected. Trace spans preserve
+gauges and delta or cumulative sums, explicit and exponential histograms
+to raw samples in both encodings. Preserve integer precision and
+`NO_RECORDED_VALUE` as a stale marker. Reject missing or invalid required
+temporality per point and identify supported kinds in diagnostics.
+Unsupported summaries are rejected. Trace spans preserve
 correlation IDs, with retention controlled by trace mode: off, errors_slow,
 summary or full. Off (default) discards by policy; errors_slow keeps
 error/slow spans and roots of qualifying traces within the request.
@@ -63,6 +66,10 @@ has become visible, the explicit nonretryable storage failure path returns
 500 INTERNAL rather than retryable 503, avoiding replay of committed metric
 deltas. This is not an exactly-once guarantee or per-request fsync guarantee.
 
+For raw metrics wait for durable committed prefix publication before
+acknowledging accepted points. Allow bounded group sync. Classify
+uncertain publication as nonretryable. Keep log sync proof separate.
+
 For a fully accepted single-stream log batch on the pull socket return
 an additive `Clio-Log-Position` HTTP header carrying stream, epoch,
 generation and exclusive end byte. Bind it to that append under writer
@@ -84,3 +91,27 @@ sync. Retention can still expire previously durable data.
 - Verified-by: `test:rust/crates/clio-server/src/server.rs::log_sync_receipt_vector_matches_openapi_and_parser`
 - Verified-by: `test:rust/crates/clio-server/src/store_manager.rs::stream_sync_position_validates_deserialization_and_covers`
 - Verified-by: `test:rust/crates/clio-cli/src/pull/transport.rs::ambiguous_http_responses_never_confirm_acceptance`
+
+### req-p2d001: Scrape translation and evidence
+
+Use stable target labels and identify each run by scrape timestamp.
+Never create a label value per run. Reject reserved synthetic
+collisions. Map counters to monotonic cumulative sums and gauges to
+gauges. Group classic `_bucket{le}` by family, timestamp and remaining
+labels. Require unique increasing bounds, nondecreasing cumulative
+integer counts and terminal `+Inf` equal to `_count`. Difference adjacent
+counts from zero, retain matching `_sum` when present and emit one
+cumulative explicit histogram. Reject inconsistent families atomically.
+
+Emit per-run `up` (1 on successful scrape, 0 on failure),
+`scrape_duration_seconds`, `scrape_samples_scraped` (before assembly)
+and `scrape_series_added` (new identities since last complete run).
+Send stale markers for disappeared series on success and all prior
+active series on failure. Bound and checkpoint membership privately.
+Record expected ticks and terminal run outcome via standard metric
+points. Establish complete membership only after all data and marker
+batches succeed and the completion point commits. Missing completion,
+lost state, partial acceptance, cap hits and skipped runs are gaps.
+Keep observed target failure queryable even when payload coverage fails.
+
+- Verified-by: manual:Compare both exposition formats through offline reads for valid, missing and decreasing buckets, disappearance, outage, partial delivery and recovery.

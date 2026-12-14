@@ -63,6 +63,14 @@ cap, 8 MiB segments and one-hour rotation. Metrics retain seven days with 256 Mi
 Traces default to off, with 1,000 ms slow threshold, 24-hour age and 128 MiB per-stream
 cap.
 
+Include raw WAL, blocks, indexes, loss metadata and compaction headroom
+in metric and global byte limits. Validate finite positive caps for
+active series, unique labels, resident bytes, overlap chunks and late
+window plus a block width of 1–2 hours. Reject inconsistent budgets.
+Require explicit sizing for 30 days. Surface early eviction as a gap.
+
+- Verified-by: manual:Check defaults, invalid widths and ceilings, then force byte eviction before age expiry.
+
 ### req-b20029: Remote table defaults and validation
 
 Remote sinks are opt-in arrays: remote.otlp, remote.webhook and remote.command. Names

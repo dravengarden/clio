@@ -1,10 +1,10 @@
 ---
 type: living
 status: current
-description: Distinguish recomputable log metrics from collector delta ingestion and offline aggregation.
+description: Define raw sample publication, lock-free diagnostics and recomputable metric intervals.
 ---
 
-# Metric intervals and aggregation
+# Metric samples, intervals and aggregation
 
 ### req-b20001: Log-derived job identity
 
@@ -42,27 +42,27 @@ retention.
 
 ### req-b20004: Collector metric ingest
 
-The collector stores OTLP gauges and delta sums, explicit histograms and exponential
-histograms in 60-second interval files under `metrics/otlp-<service-slug>/` (or the
-bounded `otlp-_other` overflow emitter). It merges received points into existing
-intervals; it does not recompute them from logs. Cumulative sums and histograms are
-rejected; the unsupported-semantics diagnostic lists all four supported
-point kinds, including explicit-bucket delta histograms. Expired points are rejected without creating emitter directories; future
-interval-end skew is bounded to five minutes and request bucket fan-out to 128 distinct
-emitter/interval buckets.
+Store admitted OTLP gauges, delta and cumulative sums and both histogram
+kinds as individual raw samples. Retain start, event and receive times,
+monotonicity, temporality, flags and exact signed `i64` or double type.
+Reject expired samples before allocation, future skew over five minutes
+and fan-out beyond 128 service/time partitions per request. Preserve
+explicit staleness separately from zero and numeric NaN. Keep existing
+explicit and exponential validation limits. Cut chunks on explicit
+schema, exponential scale or zero-threshold change. Preserve signed
+bucket regions, zero count, optional fields and exact counts.
 
-- Verified-by: `test:rust/crates/clio-server/src/store_manager.rs::expired_metric_points_are_rejected_without_creating_emitter_dir`
-- Verified-by: `test:rust/crates/clio-server/src/store_manager.rs::metric_future_skew_and_bucket_fanout_are_bounded`
-- Verified-by: `test:rust/crates/clio-server/src/store_manager.rs::round15_histogram_ingest_crash_debris_and_gauge_replay_safety`
-- Verified-by: `test:rust/crates/clio-server/src/store_manager.rs::unsupported_metric_diagnostic_lists_supported_histograms`
+- Verified-by: manual:Round-trip adjacent integers above 2^53, signed extremes, stale points and schema changes through seal and restart. Exercise all three admission boundaries.
 
 ### req-b20005: Collector loss and replay
 
-Attributable OTLP metric losses are recorded for offline interval coverage. The loss
+Persist bounded OTLP rejection counts by cause, affected source and
+time range for offline coverage, including decode and late losses.
+Coalesce ranges conservatively under pressure. If loss recording fails,
+fail closed and flag uncertain coverage on recovery. The loss
 ledger applies only to OTLP jobs, not independent log-derived emitters. A
-replay-sensitive visible delta must not be treated as a safe whole-request retry; gauges
-use latest timestamp with deterministic numeric tie-breaking. See
-[ingest acknowledgments](../decisions/adr-0003-ingest-acknowledgments.md).
+visible delta makes whole-request retries unsafe (ADR-0003). Interval
+gauges use latest timestamp with deterministic numeric tie-breaking. Storage sequence identity cannot deduplicate producer retries.
 
 - Verified-by: `test:rust/crates/clio-server/src/store_manager.rs::decode_rejects_mark_metric_interval_partial_and_legacy_v1_normalizes`
 - Verified-by: `test:rust/crates/clio-fs/src/tests.rs::round8_reopen_len_sidecar_halted_unreadable_compaction_and_metrics_loss_isolation`
@@ -95,8 +95,8 @@ exponential relative-error bounds for explicit histograms.
 
 ### req-b20008: Offline metric coverage
 
-Read only intervals fully contained in the requested window without taking an owner
-lock. Report missing, stale, partial or invalid intervals separately from complete
+For interval queries read only intervals fully contained in the requested
+window without taking an owner lock. Report missing, stale, partial or invalid intervals separately from complete
 intervals, including applicable loss-ledger or interval metadata failures. Available
 points from incomplete intervals are still useful, but do not imply complete coverage.
 
@@ -105,8 +105,8 @@ points from incomplete intervals are still useful, but do not imply complete cov
 
 ### req-b20009: Aggregation identity and precision
 
-Partition series by emitter unless explicitly combining emitters, metric name, value
-kind, point attributes, stream metadata and histogram compatibility key (zero threshold
+For interval aggregation partition by emitter (unless explicitly
+combining emitters), metric name, value kind, point attributes, stream metadata and histogram compatibility key (zero threshold
 or explicit bounds hash). Add delta sums, choose latest gauges with deterministic
 equal-time ties, and merge compatible histograms. Report lossy numeric accumulation or
 unmerged histogram contributions as incomplete rather than silently claiming exact
@@ -115,8 +115,52 @@ aggregation.
 - Verified-by: `test:rust/crates/clio-fs/src/tests.rs::offline_metric_aggregation_marks_precision_loss_as_partial`
 - Verified-by: `test:rust/crates/clio-server/src/store_manager.rs::round16_gauge_equal_ts_commutativity_corrupt_otlp_job_and_dormant_zst_reconcile`
 
-## Non-normative notes
+### req-p2b001: Durable sample publication and retention
 
-The collector rejection diagnostic in `store_manager.rs` still names only gauges, delta
-sums and exponential histograms, although explicit delta histograms are accepted. Its
-wording is not the supported-type contract.
+Identify series by canonical resource, scope, metric name, unit, point
+labels, kind, monotonicity and temporality. Reserve memory and cardinality
+before interning labels or extending heads, indexes or overlap buffers.
+Reject excess raw series with durable loss accounting. Never merge into
+`__overflow__`. Bound out-of-order writes by lateness, bytes and overlap
+chunk count per partition. Reject excess with a reason. Sort by event
+time then write sequence. Keep timestamp ties distinct in storage.
+
+Append checksummed WAL records with strictly increasing store-wide write
+sequences. Persist the high-water mark through restart and pruning.
+Sync WAL data before publishing a checksummed committed prefix. Seal
+immutable 1–2 hour partitions with adaptive chunks and sorted varint
+postings. Compact overlaps preserving sequence identity. Sync new blocks,
+indexes, versioned manifest with exact block and WAL ranges, and required
+directory entries before atomic `CURRENT` replacement. Sync its parent
+before acknowledgment or reclamation. Publish pruning bounds in the
+replacement before deleting files. Ignore unpublished files and
+uncommitted tails on recovery. Never infer commitment from file size.
+
+- Verified-by: manual:Compare retained sequences with an append ledger across late overlaps, cap rejection, seal, compaction, expiry and restart.
+
+### req-p2b002: Lock-free raw snapshot
+
+Pin one manifest and open its blocks and bounded WAL prefixes without
+a writer or lock. Retry discovery as a unit within a finite budget on
+reclamation races. Validate lengths, checksums and index integrity
+before trusting exclusions. Return each retained committed sequence
+once across WAL and block overlap. Conflicting copies, missing ranges,
+short reads, corruption and pruning yield explicit gaps. If no snapshot
+answers, report unavailable. Use bounded `pread` first. Correctness
+must never require `mmap`. Only `performance` may optimize sealed blocks
+with mappings where truncation-induced `SIGBUS` is precluded.
+
+- Verified-by: manual:Race readers with publication and unlink, truncate each input and repeat offline with mappings disabled. Require equal healthy answers and explicit faults without signals.
+
+### req-p2b003: Offline metric diagnostics
+
+Offer bounded time and selector filters and stable JSON for
+`clio metrics schema` (names, kinds, units, temporality, label keys),
+`clio metrics cardinality` (active counts, churn, top contributors and
+estimate error), `clio metrics targets` (opaque ID, schedule, last success,
+health, duration, sample and missed counts) and `clio metrics gaps`
+(source, bounds, cause and loss count). Omit arbitrary raw label values,
+URLs and secrets by default, including errors. Report limits, truncation,
+coverage, reasons and source attempts with standard diagnostic exits.
+
+- Verified-by: manual:Snapshot all four JSON outputs with serve stopped, planted sensitive labels, a failed target, truncated results and a pruned range.

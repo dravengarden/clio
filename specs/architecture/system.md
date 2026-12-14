@@ -7,7 +7,7 @@ description: Clio collector, local stores, and independent diagnostics.
 # System architecture
 
 Clio ships one Rust binary for local OTLP/HTTP collection, optional
-standalone Linux journal acquisition and offline diagnostics.
+standalone journal and Prometheus acquisition and offline diagnostics.
 The canonical HTTP contract is [OpenAPI](../../spec/openapi.yaml).
 
 ### req-6jx4ha: Native telemetry boundary
@@ -63,10 +63,11 @@ unknown bounds. Never infer journal completeness from an empty read.
 ### req-r3m8vk: Local storage ownership
 
 The server's stream manager controls per-service stores under the log and
-trace roots and separate metric interval storage. `clio-fs` owns segmented
+trace roots, metric intervals and a separate raw sample store. `clio-fs` owns segmented
 file I/O, rotation, compression, retention and read-side scans. A stream has
 one writer at a time; explicit maintenance or ingestion must acquire
 ownership too. Readers do not acquire the writer lock.
+Apply reader-group and safe publication rules to raw evidence too.
 
 - Verified-by: `test:rust/crates/clio-fs/src/tests.rs::second_owner_is_refused_and_maintain_reports_busy`
 - Verified-by: `test:rust/crates/clio-fs/src/tests.rs::records_are_readable_before_and_after_compression_exactly_once`
@@ -96,12 +97,34 @@ Clio owns generic telemetry computation primitives only and must not introduce
 product-specific rule types or business KPIs into its public schema. Execution
 lives in `clio-compute` (pure deterministic kernel depending primarily on
 `clio-core` with virtual-clock testability) and expression compilation lives in
-`clio-cel` (bounded frontend lowering to `clio-compute`), keeping parsing
+`clio-cel` for row expressions and `clio-promql` for metrics, keeping parsing
 dependencies isolated from runtime execution and preserving lock-free offline
 diagnostics and isolated collector queues.
 
 - Verified-by: `check:check-spec`
 - Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::published_examples_and_materialized_stale`
+
+### req-p2a001: Bounded Prometheus acquisition
+
+Run opt-in `prometheus` in standalone `clio pull` under a separate UID
+with target access, private state and restricted Unix socket access only.
+Deny store writes, owner lock and sink credentials. Keep journal grants
+adapter-specific. Validate strict independent configuration, unique
+target IDs, positive timeout below interval and finite limits on targets,
+concurrency, wire and expanded bytes, samples, labels, label lengths,
+series, pending bytes and retries. Apply one deadline through HTTP body
+read. Stagger by stable target-ID jitter. Allow one outstanding run per
+target. Count skipped ticks durably without catch-up bursts.
+
+GET configured `/metrics` endpoints as Prometheus text or OpenMetrics.
+POST standard OTLP/HTTP `/v1/metrics` to serve over the delegated socket
+only. Split within ingress limits, including the 10,000-item ceiling.
+Never retry partial or ambiguous batches wholesale. Persist bounded
+pending gap evidence across outages and restarts for later delivery.
+Defer pull `command`. Its only future role is bounded OpenMetrics stdout
+transport through this parser. Read-only query sources remain independent.
+
+- Verified-by: manual:Run isolated identities with slow, oversized, malformed and concurrent targets, then interrupt socket delivery across a split scrape and restart.
 
 ## Crate boundaries
 
@@ -110,6 +133,7 @@ diagnostics and isolated collector queues.
   windows, bounded track automata, performance ceilings, and episode machine.
 - `clio-cel`: bounded standard CEL (`cel-v1`) parser, type checker, and lowering
   frontend targeting `clio-compute`.
+- `clio-promql`: strict metric expression frontend targeting `clio-compute`.
 - `clio-otlp`: OTLP JSON and Protobuf codecs independent of HTTP serving.
 - `clio-fs`: single-owner storage and lock-free readers.
 - `clio-server`: configuration, HTTP handling, service routing, budgets and
