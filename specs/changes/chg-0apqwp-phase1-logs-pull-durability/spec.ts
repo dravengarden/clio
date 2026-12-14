@@ -14,4 +14,10 @@ export default defineSpecChange({
     "specs/domains/query.md",
   ],
   created: "2026-12-14T04:50:57.131Z",
+  approved: {
+    digest: "sha256:6dc18f4b5f5a1575887e80eaa424cf11840078adcc76c8dbf8302d50265035e1",
+    blob: "1537cdff66e581a4dcf3caa007ab6c83a1480eca",
+    at: "2026-12-14T04:58:07.270Z",
+    by: "draven <dravengarden@gmail.com>",
+  },
 });
