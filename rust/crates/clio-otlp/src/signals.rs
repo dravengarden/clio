@@ -539,6 +539,8 @@ pub struct OtlpMetricPoint {
     /// True iff the incoming OTLP datapoint supplied an explicit positive `time_unix_nano`
     /// rather than falling back to server receive wall-clock time (R16#6).
     pub has_explicit_time: bool,
+    pub received_unix_nano: u64,
+    pub flags: u32,
     pub attributes: BTreeMap<String, Value>,
     pub data: OtlpMetricData,
 }
@@ -552,7 +554,8 @@ pub struct DecodedMetrics {
     pub rejected_meta: Vec<(Arc<str>, u64)>,
     /// True if attributable decode rejections exceeded the bounded `rejected_meta` table (#17).
     pub rejected_meta_overflow: bool,
-    rejected_seen: std::collections::HashSet<(usize, u64)>,
+    pub rejected_counts: Vec<u64>,
+    rejected_seen: std::collections::HashMap<(usize, u64), usize>,
 }
 
 /// Approximate heap cost of one deduplicated rejection entry across `rejected_seen`
@@ -574,7 +577,8 @@ impl DecodedMetrics {
         let svc_id = Arc::as_ptr(service).cast::<u8>() as usize;
         let bucket_k = ts_ns.saturating_sub(1) / 60_000_000_000;
         let key = (svc_id, bucket_k);
-        if self.rejected_seen.contains(&key) {
+        if let Some(&i) = self.rejected_seen.get(&key) {
+            self.rejected_counts[i] += 1;
             return;
         }
         if self.rejected_meta.len() >= MAX_ITEMS_PER_REQUEST
@@ -584,7 +588,8 @@ impl DecodedMetrics {
             return;
         }
         *decoded_bytes = decoded_bytes.saturating_add(REJECTED_META_ENTRY_BYTES);
-        self.rejected_seen.insert(key);
+        self.rejected_seen.insert(key, self.rejected_meta.len());
+        self.rejected_counts.push(1);
         self.rejected_meta.push((Arc::clone(service), ts_ns));
     }
 }
@@ -1688,7 +1693,7 @@ fn decode_json_explicit_histogram_points(
                 continue;
             }
         };
-        if flags & 1 != 0 {
+        if temporality == AggregationTemporality::Unspecified {
             out.record_reject(service, ts_ns, decoded_bytes, budget);
             continue;
         }
@@ -1809,6 +1814,8 @@ fn decode_json_explicit_histogram_points(
             start_time_unix_nano: start_ns,
             time_unix_nano: ts_ns,
             has_explicit_time,
+            flags,
+            received_unix_nano,
             data: OtlpMetricData::Histogram {
                 histogram,
                 temporality,
@@ -1867,7 +1874,11 @@ fn decode_json_number_points(
             out.record_reject(service, ts_ns, decoded_bytes, budget);
             continue;
         };
-        if flags_opt.unwrap_or(0) & 1 != 0 {
+        let Ok(flags) = u32::try_from(flags_opt.unwrap_or_default()) else {
+            out.record_reject(service, ts_ns, decoded_bytes, budget);
+            continue;
+        };
+        if sum_temporality == Some(AggregationTemporality::Unspecified) {
             out.record_reject(service, ts_ns, decoded_bytes, budget);
             continue;
         }
@@ -1880,14 +1891,24 @@ fn decode_json_number_points(
         if int_field.is_some() && dbl_field.is_some() {
             return Err(DecodeError::Malformed);
         }
-        let num = if let Some(v) = int_field {
+        let num = if flags & 1 != 0 {
+            Number {
+                as_int: None,
+                as_double: None,
+            }
+        } else if let Some(v) = int_field {
             let Some(i) = json_i64(v) else {
                 out.record_reject(service, ts_ns, decoded_bytes, budget);
                 continue;
             };
             Number::int(i)
         } else if let Some(v) = dbl_field {
-            let Some(f) = json_f64(v) else {
+            let Some(f) = (match v.as_str() {
+                Some("NaN") => Some(f64::NAN),
+                Some("Infinity") => Some(f64::INFINITY),
+                Some("-Infinity") => Some(f64::NEG_INFINITY),
+                _ => json_f64(v),
+            }) else {
                 out.record_reject(service, ts_ns, decoded_bytes, budget);
                 continue;
             };
@@ -1927,6 +1948,8 @@ fn decode_json_number_points(
             start_time_unix_nano: start_ns_opt.unwrap_or(0),
             time_unix_nano: ts_ns,
             has_explicit_time,
+            flags,
+            received_unix_nano,
             attributes: attrs_map.into_iter().collect(),
             data,
         });
@@ -1983,7 +2006,11 @@ fn decode_json_exp_hist_points(
             out.record_reject(service, ts_ns, decoded_bytes, budget);
             continue;
         };
-        if flags_opt.unwrap_or(0) & 1 != 0 {
+        let Ok(flags) = u32::try_from(flags_opt.unwrap_or_default()) else {
+            out.record_reject(service, ts_ns, decoded_bytes, budget);
+            continue;
+        };
+        if temporality == AggregationTemporality::Unspecified {
             out.record_reject(service, ts_ns, decoded_bytes, budget);
             continue;
         }
@@ -2083,6 +2110,8 @@ fn decode_json_exp_hist_points(
             start_time_unix_nano: start_ns_opt.unwrap_or(0),
             time_unix_nano: ts_ns,
             has_explicit_time,
+            flags,
+            received_unix_nano,
             attributes: attrs_map.into_iter().collect(),
             data: OtlpMetricData::ExpHistogram {
                 histogram: hist,
@@ -2122,4 +2151,76 @@ fn decode_json_buckets(v: Option<&Value>) -> Result<Buckets, ()> {
         offset,
         bucket_counts,
     })
+}
+
+impl OtlpMetricPoint {
+    /// Preserve the native type and identity. A stale marker carries no numeric value.
+    #[must_use]
+    pub fn raw_sample(&self) -> Option<clio_core::raw::Sample> {
+        use clio_core::raw::{
+            FLAG_NO_RECORDED_VALUE, Kind, Sample, SampleValue, Series, Temporality,
+        };
+        let stale = self.flags & FLAG_NO_RECORDED_VALUE != 0;
+        let temp = |t: &AggregationTemporality| match t {
+            AggregationTemporality::Delta => Some(Temporality::Delta),
+            AggregationTemporality::Cumulative => Some(Temporality::Cumulative),
+            AggregationTemporality::Unspecified => None,
+        };
+        let number = |n: &Number| match (n.as_int, n.as_double) {
+            _ if stale => Some(SampleValue::Stale),
+            (Some(i), None) => Some(SampleValue::Int(i)),
+            (None, Some(d)) => Some(SampleValue::Double(d.to_bits())),
+            _ => None,
+        };
+        let (kind, value) = match &self.data {
+            OtlpMetricData::Gauge(n) => (Kind::Gauge, number(n)?),
+            OtlpMetricData::Sum {
+                temporality,
+                is_monotonic,
+                value,
+            } => (
+                Kind::Sum {
+                    temporality: temp(temporality)?,
+                    monotonic: *is_monotonic,
+                },
+                number(value)?,
+            ),
+            OtlpMetricData::Histogram {
+                temporality,
+                histogram,
+            } => (
+                Kind::Explicit(temp(temporality)?),
+                SampleValue::Explicit(histogram.clone()),
+            ),
+            OtlpMetricData::ExpHistogram {
+                temporality,
+                histogram,
+            } => (
+                Kind::Exponential(temp(temporality)?),
+                SampleValue::Exponential(histogram.clone()),
+            ),
+        };
+        let id = &self.stream_identity;
+        Some(Sample {
+            series: Arc::new(Series {
+                service: self.service.clone(),
+                resource: id.resource_attributes.clone(),
+                resource_schema: id.resource_schema_url.clone(),
+                scope: id.scope_name.clone(),
+                scope_version: id.scope_version.clone(),
+                scope_labels: id.scope_attributes.clone(),
+                scope_schema: id.scope_schema_url.clone(),
+                name: self.name.clone(),
+                unit: self.unit.clone(),
+                labels: self.attributes.clone(),
+                kind,
+            }),
+            start_ns: self.start_time_unix_nano,
+            event_ns: self.time_unix_nano,
+            received_ns: self.received_unix_nano,
+            explicit_time: self.has_explicit_time,
+            flags: self.flags,
+            value: if stale { SampleValue::Stale } else { value },
+        })
+    }
 }

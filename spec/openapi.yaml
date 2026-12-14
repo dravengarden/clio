@@ -61,6 +61,27 @@ paths:
             Clio-Log-Position:
               $ref: "#/components/headers/ClioLogPosition"
 
+  /v1/metrics:
+    post:
+      operationId: ingestOtlpMetrics
+      summary: Publish a durable raw OTLP metric prefix
+      description: |
+        Accepts OTLP/HTTP Protobuf and JSON gauges, delta and cumulative sums,
+        explicit and exponential histograms. Retains signed integers and stale
+        markers. Missing or invalid temporality and summaries are rejected per
+        point. Producer retries can duplicate observations.
+      responses:
+        "200":
+          description: |
+            Standard OTLP ExportMetricsServiceResponse after durable local
+            publication. Partial success includes rejectedDataPoints (a decimal
+            string in JSON) and errorMessage. Do not replay partial batches.
+          headers:
+            Clio-Metric-Position:
+              $ref: "#/components/headers/ClioMetricPosition"
+        "500":
+          description: Nonretryable INTERNAL on uncertain publication.
+
 webhooks:
   clioAlert:
     post:
@@ -128,6 +149,16 @@ webhooks:
 
 components:
   headers:
+    ClioMetricPosition:
+      description: |
+        Epoch and inclusive write sequence of a fully accepted nonempty
+        metric batch. Withheld on partial acceptance and uncertainty.
+        Compare only to storage.raw_synced_through in the same epoch.
+      required: false
+      schema:
+        type: string
+        pattern: "^[0-9a-f]{32}:[1-9][0-9]{0,19}$"
+
     ClioLogPosition:
       description: |
         Additive append position receipt emitted ONLY on HTTP 200 responses for fully accepted
@@ -237,12 +268,30 @@ components:
         write_errors:
           type: integer
           minimum: 0
+        raw_synced_through:
+          $ref: "#/components/schemas/RawMetricPosition"
         synced_through:
           type: array
           maxItems: 1024
           description: Per-stream durable log sync watermarks, bounded by stream admission and containing no log contents.
           items:
             $ref: "#/components/schemas/StreamSyncPosition"
+
+    RawMetricPosition:
+      type: object
+      additionalProperties: false
+      description: Durable raw metric prefix independent of log positions and retention.
+      required:
+        - epoch
+        - sequence
+      properties:
+        epoch:
+          type: string
+          pattern: "^[0-9a-f]{32}$"
+        sequence:
+          type: integer
+          minimum: 1
+          maximum: 18446744073709551615
 
     StreamSyncPosition:
       type: object

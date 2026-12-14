@@ -889,6 +889,35 @@ def validate_spec_contract(spec: str, vec_bytes: bytes) -> None:
     validate_value(schemas, stats_schema, stats_fixture, "paths./stats.200")
 
 
+def check_raw_metric_contract(root: pathlib.Path, spec: str) -> None:
+    doc = parse_yaml_document(spec)
+    schemas = doc["components"]["schemas"]
+    response = get_nested(doc, ["paths", "/v1/metrics", "post", "responses"])
+    assert "500" in response
+    assert response["200"]["headers"]["Clio-Metric-Position"] == {
+        "$ref": "#/components/headers/ClioMetricPosition"
+    }
+    header = get_nested(doc, ["components", "headers", "ClioMetricPosition", "schema"])
+    vec = json.loads((root / "spec/vectors/raw-metrics.json").read_text(encoding="utf-8"))
+    validate_value(schemas, header, vec["receipt"], "Clio-Metric-Position")
+    position = schemas["StorageStats"]["properties"]["raw_synced_through"]
+    assert position == {"$ref": "#/components/schemas/RawMetricPosition"}
+    wm = vec["raw_synced_through"]
+    validate_value(schemas, position, wm, "storage.raw_synced_through")
+    epoch, sequence = vec["receipt"].split(":")
+    metrics = vec["request"]["resourceMetrics"][0]["scopeMetrics"][0]["metrics"]
+    assert epoch == wm["epoch"] and int(sequence) <= wm["sequence"]
+    assert int(sequence) == sum(len(v["dataPoints"]) for m in metrics
+                                for v in m.values() if isinstance(v, dict))
+    assert vec["partial_response"]["partialSuccess"]["rejectedDataPoints"] == "3"
+    for bad in vec["invalid_receipts"]:
+        try:
+            validate_value(schemas, header, bad, "Clio-Metric-Position")
+        except AssertionError:
+            continue
+        raise AssertionError(f"accepted invalid metric receipt {bad!r}")
+
+
 def check_log_sync_receipt_contract(root: pathlib.Path, spec: str) -> None:
     doc = parse_yaml_document(spec)
     schemas = get_nested(doc, ["components", "schemas"])
@@ -1018,6 +1047,7 @@ def main() -> int:
     validate_spec_contract(spec, vec_bytes)
     check_evidence_ref_contract(root, spec, vec_bytes)
     check_log_sync_receipt_contract(root, spec)
+    check_raw_metric_contract(root, spec)
     return 0
 
 

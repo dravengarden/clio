@@ -1,0 +1,350 @@
+//! Single-owner raw metrics. CURRENT authenticates one immutable manifest.
+//! Each WAL frame is addressed by offset, length and digest. A reader never
+//! follows EOF or directory listings to discover committed data.
+mod codec;
+mod writer;
+use crate::{EvidenceAccess, fs_security as secure};
+use clio_core::{Coverage, raw::Sample};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File},
+    io::{self, Read},
+    path::{Path, PathBuf},
+};
+#[cfg(test)]
+pub(crate) use writer::boundary;
+pub use writer::{Budget, Limits, Outcome, Writer};
+
+pub const ROOT: &str = "raw-metrics-v1";
+type Hash = [u8; 32];
+const MAX_FRAME: usize = 32 << 20;
+const MAX_MANIFEST: usize = 4 << 20;
+fn hash(b: &[u8]) -> Hash {
+    Sha256::digest(b).into()
+}
+fn invalid() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid raw metric evidence")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Record {
+    pub sequence: u64,
+    pub sample: Sample,
+}
+impl Record {
+    fn key(&self) -> (u64, u64) {
+        (self.sample.event_ns, self.sequence)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Position {
+    pub epoch: String,
+    pub sequence: u64,
+}
+impl std::fmt::Display for Position {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.epoch, self.sequence)
+    }
+}
+impl std::str::FromStr for Position {
+    type Err = io::Error;
+    fn from_str(s: &str) -> io::Result<Self> {
+        let (epoch, n) = s.split_once(':').ok_or_else(invalid)?;
+        let pos = Self {
+            epoch: epoch.into(),
+            sequence: n.parse().map_err(|_| invalid())?,
+        };
+        if !pos.covers(&pos) || pos.to_string() != s {
+            return Err(invalid());
+        }
+        Ok(pos)
+    }
+}
+impl Position {
+    #[must_use]
+    pub fn covers(&self, other: &Self) -> bool {
+        self.epoch.len() == 32
+            && self
+                .epoch
+                .bytes()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+            && self.epoch == other.epoch
+            && other.sequence > 0
+            && self.sequence >= other.sequence
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Loss {
+    pub source: String,
+    pub cause: String,
+    pub from_ns: u64,
+    pub through_ns: u64,
+    pub count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Frame {
+    // A block has its own file. WAL frames share the generation's file.
+    block: bool,
+    generation: u64,
+    file: u64,
+    offset: u64,
+    len: u64,
+    decoded: usize,
+    digest: Hash,
+    first: u64,
+    last: u64,
+    count: u64,
+    min_ns: u64,
+    max_ns: u64,
+}
+impl Frame {
+    fn name(&self) -> String {
+        if self.block {
+            format!("block-{}-{}", self.generation, self.file)
+        } else {
+            format!("wal-{}", self.file)
+        }
+    }
+    fn read(&self, root: &Path) -> io::Result<Vec<Record>> {
+        let file = secure::open_regular_file_read(&root.join(self.name()))?;
+        if self.decoded > MAX_FRAME
+            || self.len > MAX_FRAME as u64
+            || self.block && file.metadata()?.len() != self.len
+        {
+            return Err(invalid());
+        }
+        let buf = pread(&file, self.offset, self.len as usize)?;
+        if hash(&buf) != self.digest {
+            return Err(invalid());
+        }
+        let mut decoder = zstd::stream::read::Decoder::new(buf.as_slice())?;
+        decoder.window_log_max(25)?;
+        let mut data = Vec::new();
+        decoder
+            .take(self.decoded as u64 + 1)
+            .read_to_end(&mut data)?;
+        if data.len() != self.decoded {
+            return Err(invalid());
+        }
+        let rows: Vec<Record> = if self.block {
+            codec::unpack(&data)?
+        } else {
+            serde_json::from_slice(&data)?
+        };
+        if rows.len() as u64 != self.count
+            || rows.iter().any(|r| !r.sample.valid())
+            || self.block
+                && rows
+                    .iter()
+                    .map(|r| r.sequence)
+                    .collect::<BTreeSet<_>>()
+                    .len()
+                    != rows.len()
+            || rows.iter().map(|r| r.sequence).min() != Some(self.first)
+            || rows.iter().map(|r| r.sequence).max() != Some(self.last)
+            || rows.iter().map(|r| r.sample.event_ns).min() != Some(self.min_ns)
+            || rows.iter().map(|r| r.sample.event_ns).max() != Some(self.max_ns)
+            || (!self.block
+                && !rows
+                    .windows(2)
+                    .all(|p| p[0].sequence.checked_add(1) == Some(p[1].sequence)))
+        {
+            return Err(invalid());
+        }
+        Ok(rows)
+    }
+}
+
+#[derive(Default, Clone, Serialize, Deserialize)]
+struct Manifest {
+    version: u32,
+    epoch: String,
+    generation: u64,
+    high: u64,
+    cutover_ns: u64,
+    width_ns: u64,
+    pruned: u64,
+    pruned_through: Option<u64>,
+    losses: Vec<Loss>,
+    frames: Vec<Frame>,
+}
+impl Manifest {
+    fn name(&self) -> String {
+        format!("manifest-{}", self.generation)
+    }
+    fn position(&self) -> Position {
+        Position {
+            epoch: self.epoch.clone(),
+            sequence: self.high,
+        }
+    }
+    fn load(root: &Path) -> io::Result<Self> {
+        let pointer = small(&root.join("CURRENT"), 512)?;
+        let (generation, digest): (u64, Hash) = serde_json::from_slice(&pointer)?;
+        let data = small(&root.join(format!("manifest-{generation}")), MAX_MANIFEST)?;
+        if hash(&data) != digest {
+            return Err(invalid());
+        }
+        let m: Self = serde_json::from_slice(&data)?;
+        if m.version != 1
+            || m.generation != generation
+            || m.pruned > m.high
+            || !(3_600_000_000_000..=7_200_000_000_000).contains(&m.width_ns)
+            || m.epoch.len() != 32
+            || !m
+                .epoch
+                .bytes()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+            || m.pruned > 0 && m.pruned_through.is_none()
+            || m.frames.iter().any(|f| {
+                f.first == 0
+                    || f.last > m.high
+                    || f.first > f.last
+                    || f.count == 0
+                    || f.min_ns > f.max_ns
+            })
+        {
+            return Err(invalid());
+        }
+        Ok(m)
+    }
+}
+fn small(path: &Path, max: usize) -> io::Result<Vec<u8>> {
+    let file = secure::open_regular_file_read(path)?;
+    let n = file.metadata()?.len();
+    if n > max as u64 {
+        return Err(invalid());
+    }
+    pread(&file, 0, n as usize)
+}
+fn pread(file: &File, offset: u64, n: usize) -> io::Result<Vec<u8>> {
+    let mut data = vec![0; n];
+    #[cfg(unix)]
+    std::os::unix::fs::FileExt::read_exact_at(file, &mut data, offset)?;
+    #[cfg(not(unix))]
+    {
+        use std::io::Seek;
+        let mut f = file.try_clone()?;
+        f.seek(io::SeekFrom::Start(offset))?;
+        f.read_exact(&mut data)?;
+    }
+    Ok(data)
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Snapshot {
+    pub records: Vec<Record>,
+    pub coverage: Coverage,
+    pub reasons: Vec<String>,
+    pub sources_tried: Vec<String>,
+    pub cutover_ns: Option<u64>,
+    pub synced_through: Option<Position>,
+    pub losses: Vec<Loss>,
+}
+impl Snapshot {
+    fn gap(&mut self, reason: &str) {
+        self.coverage = Coverage::Partial;
+        if !self.reasons.iter().any(|r| r == reason) {
+            self.reasons.push(reason.to_owned());
+        }
+    }
+}
+
+/// Inclusive event-time bounds. Keep interval evidence separate, even across cutover.
+#[must_use]
+pub fn read_raw(data_dir: &Path, from_ns: u64, through_ns: u64) -> Snapshot {
+    let root = data_dir.join(ROOT);
+    let mut answer = Snapshot {
+        records: vec![],
+        coverage: Coverage::Unavailable,
+        reasons: vec!["no valid raw manifest".into()],
+        sources_tried: vec![ROOT.into()],
+        cutover_ns: None,
+        synced_through: None,
+        losses: vec![],
+    };
+    for _ in 0..3 {
+        let Ok(mut m) = Manifest::load(&root) else {
+            continue;
+        };
+        let mut view = Snapshot {
+            records: vec![],
+            coverage: Coverage::Complete,
+            reasons: vec![],
+            sources_tried: vec![ROOT.into()],
+            cutover_ns: Some(m.cutover_ns),
+            synced_through: (m.high > 0).then(|| m.position()),
+            losses: vec![],
+        };
+        if from_ns < m.cutover_ns {
+            view.gap("raw history before cutover unavailable");
+        }
+        if m.pruned_through.is_some_and(|t| from_ns <= t) {
+            view.gap("raw history pruned");
+        }
+        if root.join("UNCERTAIN").try_exists().unwrap_or(true) {
+            view.gap("uncertain raw publication");
+            view.synced_through = None;
+        }
+        for l in &m.losses {
+            if l.from_ns <= through_ns && l.through_ns >= from_ns {
+                view.gap(&l.cause);
+                view.losses.push(l.clone());
+            }
+        }
+        // Drop sequence hashes as soon as subsequent frames cannot overlap.
+        // A narrow query need not retain the entire store's sequence history.
+        m.frames.sort_unstable_by_key(|f| f.first);
+        let mut seen = BTreeMap::new();
+        let mut retained = 0u64;
+        let mut damaged = false;
+        for (i, f) in m.frames.iter().enumerate() {
+            seen = seen.split_off(&f.first);
+            let next = m.frames.get(i + 1);
+            let Ok(rows) = f.read(&root) else {
+                damaged = true;
+                view.gap("missing or damaged raw frame");
+                continue;
+            };
+            for row in rows {
+                if let Some(old) = seen.get(&row.sequence) {
+                    if *old != hash(&serde_json::to_vec(&row).expect("serializable sample")) {
+                        damaged = true;
+                        view.gap("conflicting raw sequence");
+                    }
+                    continue;
+                }
+                retained += 1;
+                if next.is_some_and(|n| row.sequence >= n.first) {
+                    seen.insert(
+                        row.sequence,
+                        hash(&serde_json::to_vec(&row).expect("serializable sample")),
+                    );
+                }
+                if (from_ns..=through_ns).contains(&row.sample.event_ns) {
+                    view.records.push(row);
+                }
+            }
+        }
+        if retained != m.high - m.pruned {
+            view.gap("missing raw sequences");
+            damaged = true;
+        }
+        view.records.sort_unstable_by_key(Record::key);
+        if !damaged {
+            return view;
+        }
+        view.synced_through = None;
+        answer = view;
+    }
+    answer
+}
+
+#[cfg(test)]
+mod tests;

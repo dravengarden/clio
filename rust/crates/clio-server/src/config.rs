@@ -312,6 +312,8 @@ impl Default for LogsSignalConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MetricsSignalConfig {
+    #[serde(default)]
+    pub raw: clio_fs::raw::Limits,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default = "default_metrics_max_age")]
@@ -325,6 +327,7 @@ impl Default for MetricsSignalConfig {
         Self {
             enabled: true,
             max_age: default_metrics_max_age(),
+            raw: clio_fs::raw::Limits::default(),
             max_bytes: default_metrics_max_bytes(),
         }
     }
@@ -902,7 +905,7 @@ fn validate_config_and_load_secrets(
         );
         let resolved_data = resolve_against_cwd(&cfg.storage.data_dir);
         if clio_fs::fs_security::validate_dir_read_only(&resolved_data).is_ok_and(|exists| exists) {
-            for sub in ["logs", "traces", "metrics"] {
+            for sub in ["logs", "traces", "metrics", clio_fs::raw::ROOT] {
                 let sub_path = resolved_data.join(sub);
                 if std::fs::symlink_metadata(&sub_path).is_ok() {
                     check_writable_dir(
@@ -998,6 +1001,27 @@ fn validate_config_and_load_secrets(
         );
     }
 
+    let metrics = &cfg.signals.metrics;
+    if metrics.raw.validate().is_err() {
+        report.error(
+            "signals.metrics.raw",
+            "invalid_raw_limits",
+            "require positive raw limits, consistent resident and overlap budgets, and 1–2 hour blocks",
+            None,
+        );
+    }
+    if parse_duration_ms(&metrics.max_age).is_ok_and(|ms| ms >= 2_592_000_000)
+        && (parse_byte_size(&metrics.max_bytes).ok()
+            <= parse_byte_size(&default_metrics_max_bytes()).ok()
+            || parse_byte_size(&metrics.max_bytes).ok() > global_max)
+    {
+        report.error(
+            "signals.metrics.max_bytes",
+            "raw_retention_sizing",
+            "explicitly size metric and global byte limits for 30-day retention",
+            None,
+        );
+    }
     check_duration_field(
         "signals.metrics.max_age",
         &cfg.signals.metrics.max_age,
@@ -1734,6 +1758,54 @@ mod tests {
         assert_eq!(parse_duration_ms("72h").unwrap(), 72 * 3_600_000);
         assert_eq!(parse_duration_ms("7d").unwrap(), 7 * 86_400_000);
         assert!(parse_duration_ms("7w").is_err());
+    }
+
+    #[test]
+    fn raw_budgets_and_retention_preflight() {
+        let data = std::env::temp_dir().join(format!("clio-raw-config-{}", std::process::id()));
+        let validate = |settings: &str| {
+            let mut cfg: ClioConfig =
+                toml::from_str(&format!("machine='example'\n[signals.metrics]\n{settings}"))
+                    .unwrap();
+            cfg.storage.data_dir.clone_from(&data);
+            let mut report = ConfigCheckReport {
+                path: String::new(),
+                ok: true,
+                diagnostics: vec![],
+            };
+            validate_config(&cfg, &mut report);
+            report
+        };
+        for invalid in [
+            "max_labels=0",
+            "max_series=0",
+            "overlap_chunks=0",
+            "overlap_bytes=0",
+            "late_window_ms=0",
+            "resident_bytes=1024",
+            "block_width_ms=3599999",
+            "block_width_ms=7200001",
+        ] {
+            let result = validate(&format!("[signals.metrics.raw]\n{invalid}"));
+            assert!(
+                result
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "invalid_raw_limits"),
+                "{invalid}"
+            );
+        }
+        assert!(
+            validate("max_age='30d'")
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "raw_retention_sizing")
+        );
+        let good = validate(
+            "max_age='30d'\nmax_bytes='1 GiB'\n[signals.metrics.raw]\nblock_width_ms=7200000",
+        );
+        assert!(good.ok, "{good:?}");
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[test]

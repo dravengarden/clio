@@ -681,6 +681,9 @@ pub struct MetricsReport {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reasons: Vec<String>,
     pub series: Vec<SeriesSummary>,
+    /// Independent raw evidence for unscoped reads across the OTLP cutover.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw: Option<crate::raw::Snapshot>,
 }
 
 /// (emitter unless combined, metric name, point kind, canonical attributes JSON,
@@ -1305,12 +1308,29 @@ pub fn read_metrics(dir: &Path, q: &MetricsQuery) -> Result<MetricsReport, FsErr
             incomplete.push(whole(&em, IntervalStatus::Partial, &reason));
         }
     }
+    let data = root.parent().unwrap_or(dir);
+    let raw = if q.emitter.is_none() && raw_evidence_exists(data)? {
+        let mut snapshot = crate::raw::read_raw(
+            data,
+            q.from_ms.saturating_mul(1_000_000).saturating_add(1),
+            q.to_ms.saturating_mul(1_000_000),
+        );
+        if !q.names.is_empty() {
+            snapshot
+                .records
+                .retain(|r| q.names.iter().any(|n| n == r.sample.series.name.as_ref()));
+        }
+
+        Some(snapshot)
+    } else {
+        None
+    };
     if let Some(only) = &q.emitter {
         if !emitters.contains(only) {
             incomplete.push(whole(only, IntervalStatus::Missing, "no such emitter"));
         }
         emitters.retain(|e| e == only);
-    } else if emitters.is_empty() && incomplete.is_empty() {
+    } else if emitters.is_empty() && incomplete.is_empty() && raw.is_none() {
         incomplete.push(whole("*", IntervalStatus::Missing, "no emitters"));
     }
     let loss_ledger_state = read_metric_loss_ledger(&root);
@@ -1352,6 +1372,16 @@ pub fn read_metrics(dir: &Path, q: &MetricsQuery) -> Result<MetricsReport, FsErr
             let file = match read_interval_checked(&edir, k) {
                 Ok(Some(f)) => f,
                 Ok(None) => {
+                    // After cutover an absent OTLP interval is expected. Still read any
+                    // real file in full, including a minute straddling the transition.
+                    if job.job_hash == OTLP_INGEST_JOB_HASH
+                        && raw
+                            .as_ref()
+                            .and_then(|r| r.cutover_ns)
+                            .is_some_and(|t| (k * width).saturating_mul(1_000_000) >= t)
+                    {
+                        continue;
+                    }
                     incomplete.push(state(IntervalStatus::Missing, None));
                     continue;
                 }
@@ -1582,8 +1612,12 @@ pub fn read_metrics(dir: &Path, q: &MetricsQuery) -> Result<MetricsReport, FsErr
             }
         })
         .collect();
+    if let Some(snapshot) = &raw {
+        reasons.extend(snapshot.reasons.iter().cloned());
+    }
     let complete_cov = incomplete.is_empty() && reasons.is_empty();
     Ok(MetricsReport {
+        raw,
         coverage: if complete_cov { "complete" } else { "partial" },
         intervals_complete: complete,
         intervals_incomplete: incomplete,
@@ -1810,6 +1844,93 @@ pub fn metric_minute_paced(
                 kind,
             );
         }
+    }
+    complete &= visit_raw_minute(root, end, visit)?;
+    Ok(complete)
+}
+fn raw_evidence_exists(data: &Path) -> std::io::Result<bool> {
+    let root = data.join(crate::raw::ROOT);
+    Ok(root.join("CURRENT").try_exists()?
+        || root.join("ESTABLISHED").try_exists()?
+        || root.join("UNCERTAIN").try_exists()?)
+}
+
+/// Compatibility projection for the original minute consumer. This never
+/// persists a second copy or interprets a cumulative value as a delta.
+fn visit_raw_minute(
+    root: &Path,
+    end: u64,
+    mut visit: impl FnMut(clio_core::Row, String, clio_compute::Temporality),
+) -> Result<bool, FsError> {
+    use clio_core::raw::{Kind, SampleValue, Temporality};
+    if !raw_evidence_exists(root)? {
+        return Ok(true);
+    }
+    let view = crate::raw::read_raw(
+        root,
+        (end - 60_000) * 1_000_000 + 1,
+        end.saturating_mul(1_000_000),
+    );
+    // Pre-cutover minutes are supplied by the independent interval reader.
+    let mut complete = view
+        .reasons
+        .iter()
+        .all(|r| r == "raw history before cutover unavailable");
+    let mut groups = BTreeMap::new();
+    for row in view.records {
+        let s = row.sample;
+        let kind = match s.series.kind {
+            Kind::Gauge => clio_compute::Temporality::Gauge,
+            Kind::Sum {
+                temporality: Temporality::Delta,
+                ..
+            } => clio_compute::Temporality::Delta,
+            _ => continue,
+        };
+        let key = serde_json::to_vec(&s.series)?;
+        let n = match s.value {
+            SampleValue::Int(i) => Number::int(i),
+            SampleValue::Double(bits) if f64::from_bits(bits).is_finite() => {
+                Number::double(f64::from_bits(bits))
+            }
+            _ => {
+                groups.remove(&key);
+                complete = false;
+                continue;
+            }
+        };
+        let (at, last, _, _) = groups
+            .entry(key)
+            .or_insert_with(|| (0, Number::int(0), s.series, kind));
+        if kind == clio_compute::Temporality::Delta {
+            if let Ok(sum) = clio_core::raw::add_numbers_exact(*last, n) {
+                *last = sum;
+            } else {
+                complete = false;
+            }
+        } else if s.event_ns > *at || clio_core::compare_numbers_total(*last, n).is_lt() {
+            *last = n;
+        }
+        *at = s.event_ns;
+    }
+    for (at, n, series, kind) in groups.into_values() {
+        let mut fields = series.labels.clone();
+        fields.insert("metric.value".into(), number_value(n));
+        visit(
+            clio_core::Row {
+                ts_ms: at.saturating_sub(1) / 1_000_000,
+                service: series.service.to_string(),
+                level: Severity::Info,
+                id: None,
+                code: None,
+                trace_id: None,
+                msg: String::new(),
+                clio_service_id: None,
+                fields,
+            },
+            series.name.to_string(),
+            kind,
+        );
     }
     Ok(complete)
 }

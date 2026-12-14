@@ -1,43 +1,49 @@
 //! Multi-service local storage manager for `clio serve`.
 //!
 //! Owns per-service `AsyncLogWriter` streams for logs and traces, writes
-//! incoming OTLP metrics into `<data_dir>/metrics/otlp-<service>/` interval
-//! files readable by `clio metrics`, enforces `storage.max_streams`,
+//! incoming OTLP metrics to the versioned raw store, enforces `storage.max_streams`,
 //! `signals.metrics.*`, and `storage.global_max_bytes`, and tracks `/stats`.
 
 use crate::config::{ClioConfig, TraceMode, parse_byte_size, parse_duration_ms};
-use clio_core::{DataPoint, Definition, LogRecord, Number, PointValue};
-use clio_fs::fs_security;
+use clio_core::{Definition, LogRecord};
 use clio_fs::{
-    AsyncLogWriter, Coverage, DiskBudgetGuard, DiskBudgetHook, EvidenceAccess, FsError,
-    INTERVAL_SCHEMA_V2, IntervalFile, IntervalStatus, JobRecord, LogPosition, METRICS_LOSS_FILE,
-    OTLP_INGEST_JOB_HASH, Policy, SegmentMeta, WriteOutcome, WriterOptions,
+    AsyncLogWriter, DiskBudgetGuard, DiskBudgetHook, EvidenceAccess, FsError, IntervalFile,
+    JobRecord, LogPosition, OTLP_INGEST_JOB_HASH, Policy, SegmentMeta, WriteOutcome, WriterOptions,
     evict_oldest_raw_with_delta_and_lock_access, evict_oldest_segment_with_delta_and_lock_access,
-    has_committed_stream_data, is_legacy_stream_dir, is_otlp_emitter_dir,
-    list_evictable_segments_dir, normalize_legacy_otlp_point, now_epoch_ms,
-    oldest_evictable_raw_dir, read_metric_loss_ledger, reclaimable_stream_bytes,
-    reconcile_dormant_indexless_segments, retain_unopened_age_only_with_access,
-    stream_has_watermark, stream_watermark_covers, try_lock_stream_dir, valid_interval,
-    validate_otlp_job_record,
+    has_committed_stream_data, is_legacy_stream_dir, list_evictable_segments_dir, now_epoch_ms,
+    oldest_evictable_raw_dir, reclaimable_stream_bytes, reconcile_dormant_indexless_segments,
+    retain_unopened_age_only_with_access, stream_has_watermark, stream_watermark_covers,
+    try_lock_stream_dir, valid_interval, validate_otlp_job_record,
 };
-use clio_otlp::{
-    AggregationTemporality, OtlpMetricData, OtlpMetricPoint, OtlpSpan, SpanStatusCode,
-    service_name_from_def,
-};
+use clio_fs::{fs_security, raw};
+use clio_otlp::{OtlpMetricPoint, OtlpSpan, SpanStatusCode, service_name_from_def};
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+use clio_core::{DataPoint, Number, PointValue};
+#[cfg(test)]
+use clio_fs::{
+    Coverage, INTERVAL_SCHEMA_V2, IntervalStatus, METRICS_LOSS_FILE, is_otlp_emitter_dir,
+    normalize_legacy_otlp_point, read_metric_loss_ledger,
+};
+#[cfg(test)]
+use clio_otlp::{AggregationTemporality, OtlpMetricData};
+#[cfg(test)]
+use std::sync::Weak;
 const METRIC_INTERVAL_MS: u64 = 60_000;
 /// Bounded headroom held back from regular write admission so background retention's `pruned.json`
 /// replacement never exceeds `global_max_bytes` at a full cap (R13#14).
 const RETENTION_WATERMARK_RESERVE: u64 = 1024;
+#[cfg(test)]
 const MAX_POINTS_PER_INTERVAL: usize = 2_000;
 /// Temporary watermark file workspace reserved during stream segment/raw evictions (R16#23).
 const STREAM_WM_TEMP_BYTES: u64 = 1024;
@@ -46,11 +52,17 @@ const STREAM_WM_TEMP_BYTES: u64 = 1024;
 const RECLAMATION_WM_BUDGET: u64 = 16 * 1024;
 
 const MAX_INTERVAL_FILE_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(test)]
 const MAX_METRIC_NAME_BYTES: usize = 256;
+#[cfg(test)]
 const MAX_METRIC_UNIT_BYTES: usize = 64;
+#[cfg(test)]
 const MAX_SERVICE_NAME_BYTES: usize = 128;
-const MAX_F64_EXACT_INT_ABS: u64 = 1_u64 << 53;
+#[cfg(test)]
+use clio_core::raw::add_numbers_exact;
+#[cfg(test)]
 const MAX_METRIC_BUCKETS_PER_REQUEST: usize = 128;
+#[cfg(test)]
 const MAX_METRIC_FUTURE_SKEW_MS: u64 = 300_000;
 const METRICS_PRUNED_FILE: &str = "pruned_metrics.json";
 
@@ -225,6 +237,8 @@ pub struct StorageStats {
     pub write_errors: u64,
     #[serde(default)]
     pub synced_through: Vec<StreamSyncPosition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_synced_through: Option<raw::Position>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -263,6 +277,7 @@ pub struct IngestOutcome {
     /// Bound log append receipt populated ONLY when a single dedicated log stream
     /// accepted the entire batch without overflow routing, partial success, or errors.
     pub log_position: Option<StreamSyncPosition>,
+    pub metric_position: Option<raw::Position>,
     pub error_message: Option<String>,
 }
 
@@ -401,6 +416,7 @@ impl DiskReservation {
     }
 
     /// Split `amount` reserved bytes into a separate reservation guard without touching `disk_acct` (R15#1).
+    #[cfg(test)]
     fn split(&mut self, amount: u64) -> DiskReservation {
         let take = amount.min(self.bytes);
         self.bytes -= take;
@@ -521,7 +537,7 @@ impl<'a> CommitGuard<'a> {
             finished: false,
         }
     }
-
+    #[cfg(test)]
     fn commit_add(mut self, written_bytes: u64) {
         let mut g = self
             .acct
@@ -787,7 +803,27 @@ fn write_admission_cap(global_max_bytes: u64) -> u64 {
     }
 }
 
+fn decode_loss(service: &str, ts: u64, count: u64) -> raw::Loss {
+    let from = ts.saturating_sub(1) / 60_000_000_000 * 60_000_000_000;
+    raw::Loss {
+        cause: "OTLP decode rejection".into(),
+        source: sanitize_service_slug(service),
+        from_ns: from,
+        through_ns: from.saturating_add(60_000_000_000),
+        count,
+    }
+}
+fn unknown_decode_loss(count: u64) -> raw::Loss {
+    raw::Loss {
+        cause: "unattributed OTLP decode rejection".into(),
+        source: "*".into(),
+        from_ns: 0,
+        through_ns: u64::MAX,
+        count,
+    }
+}
 pub struct StreamManager {
+    raw: Mutex<raw::Writer>,
     compute: Option<crate::live::Worker>,
     retention: Option<(clio_compute::Retention, clio_compute::Program)>,
     data_dir: PathBuf,
@@ -807,6 +843,7 @@ pub struct StreamManager {
     /// (`log_streams`, `trace_streams`, `metrics_state`). Never hold two Level 2 locks at once (#1).
     /// In-process per-emitter serialization for OTLP metric ingestion so concurrent requests
     /// to the same emitter wait cleanly while external `owner.lock` holders fail fast (R7#6).
+    #[cfg(test)]
     metric_emitter_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
     evict_lock: Mutex<()>,
     log_streams: Mutex<StreamPool>,
@@ -890,24 +927,28 @@ impl MetricsRetentionIndex {
             self.total_bytes = self.total_bytes.saturating_sub(prev.len);
         }
     }
-
+    #[cfg(test)]
     fn oldest_end_ms(&self) -> Option<u64> {
         self.by_end.first().map(|(end_ms, _)| *end_ms)
     }
 }
 
 struct MetricsState {
+    #[cfg(test)]
     emitters: BTreeSet<String>,
     /// In-flight requests referencing emitters not yet committed on disk (`job.json`) (R9#14).
+    #[cfg(test)]
     provisional_refs: HashMap<String, usize>,
     /// Emitters whose directory was freshly created from `NotFound` by this daemon before first commit (R17#1).
+    #[cfg(test)]
     created_dirs: HashSet<String>,
     index: MetricsRetentionIndex,
     /// Set when `metrics_loss.json` was renamed into place but parent directory sync failed (R15#6).
+    #[cfg(test)]
     loss_ledger_sync_dirty: bool,
-    /// Active in-flight `ingest_metrics` destination interval paths protected against concurrent eviction (R15#5).
+    /// Active in-flight `legacy_ingest_metrics` destination interval paths protected against concurrent eviction (R15#5).
     active_pending_paths: HashMap<PathBuf, usize>,
-    /// Active in-flight `ingest_metrics` earliest interval end timestamps (`end_ms`) (R15#5).
+    /// Active in-flight `legacy_ingest_metrics` earliest interval end timestamps (`end_ms`) (R15#5).
     active_pending_cutoffs: BTreeMap<u64, usize>,
 }
 
@@ -927,12 +968,14 @@ impl MetricsState {
     }
 }
 
+#[cfg(test)]
 struct PendingMetricsGuard<'a> {
     state: &'a Mutex<MetricsState>,
     paths: Vec<PathBuf>,
     cutoff_ms: Option<u64>,
 }
 
+#[cfg(test)]
 impl<'a> PendingMetricsGuard<'a> {
     fn register(
         state: &'a Mutex<MetricsState>,
@@ -972,6 +1015,7 @@ impl<'a> PendingMetricsGuard<'a> {
     }
 }
 
+#[cfg(test)]
 impl Drop for PendingMetricsGuard<'_> {
     fn drop(&mut self) {
         let mut g = self
@@ -1052,7 +1096,9 @@ impl StreamManager {
         let known_logs = seed_stream_names(&logs_root);
         let known_traces = seed_stream_names(&traces_root);
 
+        #[cfg(test)]
         let mut existing_emitters = BTreeSet::new();
+        #[cfg(test)]
         if let Ok(entries) = fs::read_dir(&metrics_root) {
             for entry in entries.flatten() {
                 if entry.file_type().ok().is_some_and(|ft| ft.is_dir())
@@ -1086,6 +1132,13 @@ impl StreamManager {
             evidence_access,
         );
 
+        let raw = raw::Writer::open(
+            &data_dir,
+            evidence_access,
+            cfg.signals.metrics.raw.clone(),
+            now_epoch_ms().saturating_mul(1_000_000),
+        )
+        .map_err(|e| format!("open raw metrics: {e}"))?;
         let (init_total, init_needs_reconcile) = match dir_bytes(&data_dir) {
             Ok(bytes) => (bytes, false),
             Err(_) => (global_max_bytes, true),
@@ -1105,6 +1158,7 @@ impl StreamManager {
             })
             .transpose()?;
         let mut mgr = Self {
+            raw: Mutex::new(raw),
             retention,
             compute: None,
             data_dir,
@@ -1120,6 +1174,7 @@ impl StreamManager {
             logs_policy,
             traces_policy,
             started_at: Instant::now(),
+            #[cfg(test)]
             metric_emitter_locks: Mutex::new(HashMap::new()),
             log_streams: Mutex::new(StreamPool {
                 open: BTreeMap::new(),
@@ -1138,10 +1193,14 @@ impl StreamManager {
                 closed: false,
             }),
             metrics_state: Mutex::new(MetricsState {
+                #[cfg(test)]
                 emitters: existing_emitters,
+                #[cfg(test)]
                 provisional_refs: HashMap::new(),
+                #[cfg(test)]
                 created_dirs: HashSet::new(),
                 index: init_metric_index,
+                #[cfg(test)]
                 loss_ledger_sync_dirty: metrics_root.join(METRICS_LOSS_FILE).exists()
                     && fs_security::sync_dir(&metrics_root).is_err(),
                 active_pending_paths: HashMap::new(),
@@ -1242,6 +1301,7 @@ impl StreamManager {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         drop(metrics_sync);
         drop(evict_guard);
+        drop(self.raw.lock());
         drop(log_writers);
         drop(trace_writers);
     }
@@ -1408,6 +1468,7 @@ impl StreamManager {
 
     /// Atomically top up an existing `DiskReservation` by `shortfall` bytes without double-reserving
     /// already-held space (R13#10).
+    #[cfg(test)]
     fn try_top_up_reservation_fast(&self, res: &mut DiskReservation, shortfall: u64) -> bool {
         if shortfall == 0 {
             return true;
@@ -2269,21 +2330,191 @@ impl StreamManager {
         outcome
     }
 
-    /// Ingest decoded OTLP metric points into `clio metrics`-compatible delta interval files.
     pub fn ingest_metrics(&self, points: Vec<OtlpMetricPoint>) -> IngestOutcome {
-        self.ingest_metrics_with_rejects(points, Vec::new())
+        self.ingest_raw(points, vec![])
+    }
+    pub fn ingest_metrics_with_rejects(
+        &self,
+        points: Vec<OtlpMetricPoint>,
+        rejects: Vec<(Arc<str>, u64)>,
+    ) -> IngestOutcome {
+        self.ingest_metrics_with_rejects_full(points, rejects, false)
+    }
+    pub fn ingest_metrics_with_rejects_full(
+        &self,
+        points: Vec<OtlpMetricPoint>,
+        rejects: Vec<(Arc<str>, u64)>,
+        overflow: bool,
+    ) -> IngestOutcome {
+        let mut losses = rejects
+            .into_iter()
+            .map(|(service, ts)| decode_loss(&service, ts, 1))
+            .collect::<Vec<_>>();
+        if overflow {
+            losses.push(unknown_decode_loss(0));
+        }
+        self.ingest_raw(points, losses)
+    }
+    pub(crate) fn ingest_decoded_metrics(
+        &self,
+        decoded: clio_otlp::DecodedMetrics,
+    ) -> IngestOutcome {
+        let mut missing = decoded.rejected;
+        let mut losses = Vec::new();
+        for ((service, ts), count) in decoded
+            .rejected_meta
+            .into_iter()
+            .zip(decoded.rejected_counts)
+        {
+            missing = missing.saturating_sub(count);
+            losses.push(decode_loss(&service, ts, count));
+        }
+        if missing > 0 || decoded.rejected_meta_overflow {
+            losses.push(unknown_decode_loss(missing));
+        }
+        self.ingest_raw(decoded.points, losses)
+    }
+
+    pub fn raw_position(&self) -> Option<raw::Position> {
+        self.raw.try_lock().ok()?.position()
+    }
+
+    // Reserve publication workspace before mutating any file. The global
+    // reservation includes the old generation until CURRENT is durable.
+    fn with_raw_budget<T>(
+        &self,
+        work: impl FnOnce(&mut raw::Writer, raw::Budget) -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
+        let mut writer = self
+            .raw
+            .lock()
+            .map_err(|_| std::io::Error::other("raw writer unavailable"))?;
+        let before = writer.bytes()?;
+        let legacy = dir_bytes(&self.data_dir.join("metrics"))?;
+        let cap = self.metrics_max_bytes.saturating_sub(legacy);
+        let mut space = cap.saturating_sub(before).min(32 << 20);
+        let reservation = loop {
+            if let Some(r) = self.try_reserve_disk_fast(space) {
+                break r;
+            }
+            if space <= 65536 {
+                break self
+                    .try_reserve_disk_for_writers(space)
+                    .ok_or_else(|| std::io::Error::other("raw storage full"))?;
+            }
+            space /= 2;
+        };
+        let guard = CommitGuard::enter(&self.disk_acct);
+        let now = now_epoch_ms();
+        let result = work(
+            &mut writer,
+            raw::Budget {
+                peak: before.saturating_add(space).min(cap),
+                max_services: self.max_streams,
+                now_ns: now.saturating_mul(1_000_000),
+                cutoff_ns: now
+                    .saturating_sub(self.metrics_max_age_ms)
+                    .saturating_mul(1_000_000),
+            },
+        );
+        let after = writer.bytes()?;
+        guard.commit_delta(after, before);
+        drop(reservation);
+        result
+    }
+    fn ingest_raw(&self, points: Vec<OtlpMetricPoint>, losses: Vec<raw::Loss>) -> IngestOutcome {
+        let mut out = IngestOutcome::default();
+        if !self.metrics_enabled || (points.is_empty() && losses.is_empty()) {
+            out.dropped_by_policy = points.len() as u64;
+            return out;
+        }
+        if self.writers_closed.load(Ordering::Acquire) {
+            out.storage_failed = (points.len() as u64).max(1);
+            out.retryable_storage_failure = true;
+            return out;
+        }
+        let result = self.with_raw_budget(|writer, budget| {
+            let input = points.iter().map(|point| {
+                let time = point.time_unix_nano;
+                let reject = |cause: &str| raw::Loss {
+                    cause: cause.into(),
+                    source: sanitize_service_slug(&point.service),
+                    from_ns: time,
+                    through_ns: time,
+                    count: 1,
+                };
+                if time < budget.cutoff_ns {
+                    return Err(reject("expired raw metric"));
+                }
+                if time > budget.now_ns.saturating_add(300_000_000_000) {
+                    return Err(reject("future raw metric"));
+                }
+                point.raw_sample().ok_or_else(|| {
+                    reject("expected gauge, delta or cumulative sum, explicit or exponential histogram")
+                })
+            });
+            writer.append(input, losses, budget)
+        });
+        if let Ok(r) = result {
+            out.accepted = r.accepted.len() as u64;
+            out.rejected = r.rejected;
+            out.error_message = r.reason;
+            out.metric_position = r.position;
+            self.metrics_accepted
+                .fetch_add(out.accepted, Ordering::Relaxed);
+            self.metrics_dropped
+                .fetch_add(out.rejected, Ordering::Relaxed);
+            if let Some(worker) = &self.compute {
+                for &i in &r.accepted {
+                    worker.metric_committed(
+                        points[i].time_unix_nano.div_ceil(60_000_000_000) * 60_000,
+                    );
+                }
+            }
+            if let Some(observer) = &self.observer {
+                let _gate = self
+                    .observer_gate
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if self.observer_closed.load(Ordering::Acquire) {
+                    return out;
+                }
+                let mut accepted = r.accepted.into_iter().peekable();
+                for (i, p) in points.into_iter().enumerate() {
+                    if accepted.next_if_eq(&i).is_some() {
+                        observer.on_metric(&Arc::new(p));
+                    }
+                }
+            }
+        } else {
+            self.write_errors.fetch_add(1, Ordering::Relaxed);
+            self.metrics_dropped
+                .fetch_add(points.len() as u64, Ordering::Relaxed);
+            out.storage_failed = (points.len() as u64).max(1);
+            out.nonretryable_storage_failure = true;
+            out.set_error("raw metric publication uncertain");
+        }
+        out
+    }
+
+    /// Pre-cutover fixture. Ingest decoded OTLP metric points into `clio metrics`-compatible delta interval files.
+    #[cfg(test)]
+    pub fn legacy_ingest_metrics(&self, points: Vec<OtlpMetricPoint>) -> IngestOutcome {
+        self.legacy_ingest_metrics_with_rejects(points, Vec::new())
     }
 
     /// Ingest decoded OTLP metric points along with attributable decode rejections `(service, time_unix_nano)`
     /// so any interval with decode-time losses persists `IntervalStatus::Partial` (#22).
-    pub fn ingest_metrics_with_rejects(
+    #[cfg(test)]
+    pub fn legacy_ingest_metrics_with_rejects(
         &self,
         points: Vec<OtlpMetricPoint>,
         decode_rejects: Vec<(Arc<str>, u64)>,
     ) -> IngestOutcome {
-        self.ingest_metrics_with_rejects_full(points, decode_rejects, false)
+        self.legacy_ingest_metrics_with_rejects_full(points, decode_rejects, false)
     }
 
+    #[cfg(test)]
     fn release_provisional_metric_emitters(&self, provisional: &HashSet<String>) {
         if provisional.is_empty() {
             return;
@@ -2315,7 +2546,8 @@ impl StreamManager {
 
     /// Ingest decoded OTLP metric points with decode rejection attribution and overflow flag (#17, #18).
     #[allow(clippy::too_many_lines)]
-    pub fn ingest_metrics_with_rejects_full(
+    #[cfg(test)]
+    pub fn legacy_ingest_metrics_with_rejects_full(
         &self,
         points: Vec<OtlpMetricPoint>,
         decode_rejects: Vec<(Arc<str>, u64)>,
@@ -3897,6 +4129,7 @@ impl StreamManager {
     /// eligible victims cannot cover the shortfall (#15, #21).
     /// Weak-referenced per-emitter in-process lock cache so failed admissions cannot grow
     /// heap memory independently of `max_streams` (R10#10).
+    #[cfg(test)]
     fn emitter_inproc_lock(&self, emitter: &str) -> Arc<Mutex<()>> {
         let mut map = self
             .metric_emitter_locks
@@ -3998,6 +4231,7 @@ impl StreamManager {
 
     /// Persist `metrics_loss.json` with bounded disk reservation and checked publication
     /// accounting (visible bytes are always charged even when dir sync fails, R9#15, R10#17).
+    #[cfg(test)]
     fn record_metric_loss(
         &self,
         dropped_buckets: &[(String, u64)],
@@ -4061,6 +4295,7 @@ impl StreamManager {
     }
 
     /// Same as [`Self::record_metric_loss`] when the caller already holds `metrics_state` (R13#1).
+    #[cfg(test)]
     fn record_metric_loss_locked(
         &self,
         state_guard: &mut MetricsState,
@@ -4186,6 +4421,7 @@ impl StreamManager {
         }
     }
 
+    #[cfg(test)]
     fn metric_loss_affects(&self, emitter: &str, k: u64, start_ms: u64, end_ms: u64) -> bool {
         let metrics_root = self.data_dir.join("metrics");
         match read_metric_loss_ledger(&metrics_root) {
@@ -4241,6 +4477,7 @@ impl StreamManager {
         MetricVictimUnlink::Reclaimed(actual_len)
     }
 
+    #[cfg(test)]
     fn plan_metric_headroom_locked(
         &self,
         state: &mut MetricsState,
@@ -4534,6 +4771,9 @@ impl StreamManager {
     }
 
     pub fn enforce_global_cap(&self) -> bool {
+        if self.with_raw_budget(raw::Writer::maintain).is_err() {
+            self.write_errors.fetch_add(1, Ordering::Relaxed);
+        }
         let _evict_guard = self
             .evict_lock
             .lock()
@@ -5751,6 +5991,7 @@ impl StreamManager {
                 actual_retention_hours: retention_hours,
                 write_errors: writer_errors,
                 synced_through,
+                raw_synced_through: self.raw_position(),
             },
             remote_sinks: self
                 .observer
@@ -6107,6 +6348,7 @@ enum RecordPrepError {
     Closed,
 }
 
+#[cfg(test)]
 type PlannedMetricHeadroom = (Vec<(u64, PathBuf, u64)>, HashMap<PathBuf, File>);
 
 enum MetricVictimUnlink {
@@ -6219,8 +6461,10 @@ fn exact_record_disk_bytes(rec: &LogRecord, max_record_bytes: usize) -> Result<u
 }
 
 /// (name, kind, canonical attributes JSON, canonical `stream_meta` JSON, histogram `zero_threshold` bits)
+#[cfg(test)]
 type SeriesMergeKey = (String, &'static str, String, String, u64);
 
+#[cfg(test)]
 fn series_merge_key(dp: &DataPoint) -> SeriesMergeKey {
     let (kind, thresh) = match &dp.value {
         PointValue::Sum(_) => ("sum", 0),
@@ -6233,6 +6477,7 @@ fn series_merge_key(dp: &DataPoint) -> SeriesMergeKey {
     (dp.name.clone(), kind, attrs, meta, thresh)
 }
 
+#[cfg(test)]
 fn merge_data_point(
     map: &mut BTreeMap<SeriesMergeKey, DataPoint>,
     key: SeriesMergeKey,
@@ -6284,38 +6529,6 @@ fn merge_data_point(
     }
 }
 
-fn add_numbers_exact(a: Number, b: Number) -> Result<Number, &'static str> {
-    if let (Some(ia), None, Some(ib), None) = (a.as_int, a.as_double, b.as_int, b.as_double) {
-        return ia
-            .checked_add(ib)
-            .map(Number::int)
-            .ok_or("integer sum overflow");
-    }
-    if let Some(i) = a.as_int
-        && i.unsigned_abs() > MAX_F64_EXACT_INT_ABS
-    {
-        return Err("cannot mix large integer sum with double without precision loss");
-    }
-    if let Some(i) = b.as_int
-        && i.unsigned_abs() > MAX_F64_EXACT_INT_ABS
-    {
-        return Err("cannot mix large integer sum with double without precision loss");
-    }
-    let fa = a
-        .as_double
-        .or_else(|| a.as_int.map(|i| i as f64))
-        .unwrap_or(0.0);
-    let fb = b
-        .as_double
-        .or_else(|| b.as_int.map(|i| i as f64))
-        .unwrap_or(0.0);
-    let sum = fa + fb;
-    if !sum.is_finite() {
-        return Err("non-finite floating sum");
-    }
-    Ok(Number::double(sum))
-}
-
 fn open_writer(
     dir: &Path,
     policy: &Policy,
@@ -6343,6 +6556,7 @@ fn lock_metrics_emitter_with_access(
     }
 }
 
+#[cfg(test)]
 fn ensure_otlp_job_record_locked_with_access(
     emitter_dir: &Path,
     emitter: &str,
@@ -6393,6 +6607,7 @@ fn dir_has_committed_stream_data(dir: &Path) -> bool {
 
 /// Return `true` only when an OTLP metric emitter directory has a valid `job.json` AND at least
 /// one regular file containing a valid committed `IntervalFile` (R11#14, R14#32).
+#[cfg(test)]
 fn dir_has_committed_metric_data(dir: &Path) -> bool {
     let Some(emitter) = dir.file_name().and_then(|n| n.to_str()) else {
         return false;
@@ -6714,6 +6929,7 @@ fn dir_bytes(path: &Path) -> std::io::Result<u64> {
 }
 
 /// Read a private regular file with a hard byte bound BEFORE JSON deserialization (R14#36).
+#[cfg(test)]
 fn read_private_file_bounded(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
     use std::io::Read as _;
     let file = fs_security::open_private_file_read(path)?;
@@ -6806,7 +7022,7 @@ mod tests {
         let cfg = test_cfg(&dir);
         let mgr = StreamManager::open(&cfg, None).unwrap();
         let ts_ns = now_epoch_ms() * 1_000_000;
-        let out = mgr.ingest_metrics(vec![OtlpMetricPoint {
+        let out = mgr.legacy_ingest_metrics(vec![OtlpMetricPoint {
             service: Arc::from("svc"),
             stream_fingerprint: Arc::from(""),
             stream_identity: Arc::default(),
@@ -6815,6 +7031,8 @@ mod tests {
             attributes: BTreeMap::new(),
             start_time_unix_nano: ts_ns - 1_000_000,
             has_explicit_time: true,
+            flags: 0,
+            received_unix_nano: 0,
             time_unix_nano: ts_ns,
             data: OtlpMetricData::Histogram {
                 histogram: clio_core::ExplicitHistogram {
@@ -6860,10 +7078,12 @@ mod tests {
             attributes: BTreeMap::new(),
             start_time_unix_nano: 0,
             has_explicit_time: true,
+            flags: 0,
+            received_unix_nano: 0,
             time_unix_nano: 1_700_000_000_000_000_000, // years old
             data: OtlpMetricData::Gauge(Number::int(1)),
         };
-        let out = mgr.ingest_metrics(vec![expired_pt]);
+        let out = mgr.legacy_ingest_metrics(vec![expired_pt]);
         assert_eq!(out.accepted, 0);
         assert_eq!(out.rejected, 1);
         assert!(
@@ -6933,6 +7153,8 @@ mod tests {
             attributes: BTreeMap::from([("route".into(), Value::String("/pay".into()))]),
             start_time_unix_nano: start_ns,
             has_explicit_time: true,
+            flags: 0,
+            received_unix_nano: 0,
             time_unix_nano: ts_ns + 1_000_000_000,
             data: OtlpMetricData::Sum {
                 value: Number::int(5),
@@ -6940,7 +7162,8 @@ mod tests {
                 is_monotonic: true,
             },
         };
-        let out = mgr.ingest_metrics_with_rejects(vec![pt], vec![(Arc::from("billing"), ts_ns)]);
+        let out =
+            mgr.legacy_ingest_metrics_with_rejects(vec![pt], vec![(Arc::from("billing"), ts_ns)]);
         assert_eq!(out.accepted, 1);
 
         let updated: IntervalFile =
@@ -6953,6 +7176,32 @@ mod tests {
             "legacy v1 and v2 must merge into 1 series"
         );
         assert_eq!(updated.points[0].value, PointValue::Sum(Number::int(15)));
+        // Cut over without mutating the legacy interval or manufacturing samples.
+        let before = fs::read(&path).unwrap();
+        let mut newer=clio_otlp::decode_metrics_json(r#"{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"new","gauge":{"dataPoints":[{"asInt":"22"}]}}]}]}]}"#,ts_ns).unwrap();
+        let accepted = mgr.ingest_metrics(std::mem::take(&mut newer.points));
+        assert_eq!(accepted.accepted, 1);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let report = clio_fs::read_metrics(
+            &dir,
+            &clio_fs::MetricsQuery {
+                from_ms: k * METRIC_INTERVAL_MS,
+                to_ms: (k + 1) * METRIC_INTERVAL_MS,
+                emitter: None,
+                names: vec![],
+                combine_emitters: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(report.series.len(), 1);
+        assert_eq!(report.series[0].value, Some(Value::from(15)));
+        let raw = report.raw.unwrap();
+        assert_eq!(raw.records.len(), 1);
+        assert_eq!(raw.coverage, clio_core::Coverage::Partial);
+        assert!(raw.reasons.iter().any(|reason| reason.contains("cutover")));
+        drop(mgr);
+        let reopened = StreamManager::open(&cfg, None).unwrap();
+        assert_eq!(reopened.raw_position(), accepted.metric_position);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -7037,10 +7286,12 @@ mod tests {
                     attributes: BTreeMap::new(),
                     start_time_unix_nano: now_ns,
                     has_explicit_time: true,
+                    flags: 0,
+                    received_unix_nano: 0,
                     time_unix_nano: now_ns + i * 60_000_000_000,
                     data: OtlpMetricData::Gauge(Number::int(i.cast_signed())),
                 };
-                let _ = m1.ingest_metrics(vec![pt]);
+                let _ = m1.legacy_ingest_metrics(vec![pt]);
             }
         });
         let t2 = std::thread::spawn(move || {
@@ -7078,10 +7329,12 @@ mod tests {
             attributes: std::collections::BTreeMap::new(),
             start_time_unix_nano: 0,
             has_explicit_time: true,
+            flags: 0,
+            received_unix_nano: 0,
             time_unix_nano: (now_ms + 3_600_000) * 1_000_000,
             data: OtlpMetricData::Gauge(clio_core::Number::int(1)),
         };
-        let out_future = mgr.ingest_metrics(vec![future_pt]);
+        let out_future = mgr.legacy_ingest_metrics(vec![future_pt]);
         assert_eq!(out_future.accepted, 0);
         assert_eq!(out_future.rejected, 1);
         assert!(!dir.join("metrics").join("otlp-future-svc").exists());
@@ -7099,11 +7352,13 @@ mod tests {
                 attributes: std::collections::BTreeMap::new(),
                 start_time_unix_nano: 0,
                 has_explicit_time: true,
+                flags: 0,
+                received_unix_nano: 0,
                 time_unix_nano: ts_ms * 1_000_000,
                 data: OtlpMetricData::Gauge(clio_core::Number::int(i64::try_from(i).unwrap())),
             });
         }
-        let out_fanout = mgr.ingest_metrics(pts);
+        let out_fanout = mgr.legacy_ingest_metrics(pts);
         assert_eq!(out_fanout.accepted as usize, MAX_METRIC_BUCKETS_PER_REQUEST);
         assert_eq!(out_fanout.rejected, 10);
 
@@ -7140,7 +7395,7 @@ max_bytes = "256KiB"
         std::fs::create_dir_all(&orphan_dir).unwrap();
         let orphan_path = orphan_dir.join(format!("{k:020}.json"));
         std::fs::write(&orphan_path, br#"{"preserved":"orphan"}"#).unwrap();
-        let out_orphan = mgr.ingest_metrics(vec![OtlpMetricPoint {
+        let out_orphan = mgr.legacy_ingest_metrics(vec![OtlpMetricPoint {
             service: Arc::from("orphan-svc"),
             stream_fingerprint: Arc::from(""),
             stream_identity: Arc::default(),
@@ -7149,6 +7404,8 @@ max_bytes = "256KiB"
             attributes: std::collections::BTreeMap::new(),
             start_time_unix_nano: 0,
             has_explicit_time: true,
+            flags: 0,
+            received_unix_nano: 0,
             time_unix_nano: (k * METRIC_INTERVAL_MS + 1000) * 1_000_000,
             data: OtlpMetricData::Gauge(clio_core::Number::int(7)),
         }]);
@@ -7162,7 +7419,7 @@ max_bytes = "256KiB"
         // 2. Complete interval affected by fan-out drop is reported Partial via metrics_loss.json (R7#12).
         let base_k =
             (now_ms / METRIC_INTERVAL_MS).saturating_sub(MAX_METRIC_BUCKETS_PER_REQUEST as u64 + 5);
-        let first_out = mgr.ingest_metrics(vec![OtlpMetricPoint {
+        let first_out = mgr.legacy_ingest_metrics(vec![OtlpMetricPoint {
             service: Arc::from("loss-svc"),
             stream_fingerprint: Arc::from(""),
             stream_identity: Arc::default(),
@@ -7171,6 +7428,8 @@ max_bytes = "256KiB"
             attributes: std::collections::BTreeMap::new(),
             start_time_unix_nano: 0,
             has_explicit_time: true,
+            flags: 0,
+            received_unix_nano: 0,
             time_unix_nano: (base_k * METRIC_INTERVAL_MS + 1000) * 1_000_000,
             data: OtlpMetricData::Gauge(clio_core::Number::int(1)),
         }]);
@@ -7187,11 +7446,13 @@ max_bytes = "256KiB"
                 attributes: std::collections::BTreeMap::new(),
                 start_time_unix_nano: 0,
                 has_explicit_time: true,
+                flags: 0,
+                received_unix_nano: 0,
                 time_unix_nano: (bk * METRIC_INTERVAL_MS + 2000) * 1_000_000,
                 data: OtlpMetricData::Gauge(clio_core::Number::int(2)),
             });
         }
-        let _ = mgr.ingest_metrics(fanout_pts);
+        let _ = mgr.legacy_ingest_metrics(fanout_pts);
         let report = clio_fs::read_metrics(
             &dir,
             &clio_fs::MetricsQuery {
@@ -7287,11 +7548,13 @@ max_bytes = "256KiB"
             attributes: BTreeMap::new(),
             start_time_unix_nano: k * METRIC_INTERVAL_MS * 1_000_000,
             has_explicit_time: true,
+            flags: 0,
+            received_unix_nano: 0,
             time_unix_nano: ts_ns,
             data: OtlpMetricData::Gauge(Number::int(1)),
         };
-        assert_eq!(mgr.ingest_metrics(vec![pt]).accepted, 1);
-        let ov = mgr.ingest_metrics_with_rejects_full(Vec::new(), Vec::new(), true);
+        assert_eq!(mgr.legacy_ingest_metrics(vec![pt]).accepted, 1);
+        let ov = mgr.legacy_ingest_metrics_with_rejects_full(Vec::new(), Vec::new(), true);
         assert_eq!(ov.storage_failed, 0);
         let mrep = clio_fs::read_metrics(
             &dir,
@@ -7320,7 +7583,8 @@ max_bytes = "256KiB"
         );
 
         // R8#15: decode-rejection-only for brand-new emitter must not create phantom emitter dir.
-        let _ = mgr.ingest_metrics_with_rejects(Vec::new(), vec![(Arc::from("brand-new"), ts_ns)]);
+        let _ = mgr
+            .legacy_ingest_metrics_with_rejects(Vec::new(), vec![(Arc::from("brand-new"), ts_ns)]);
         assert!(
             !dir.join("metrics").join("otlp-brand-new").exists(),
             "brand-new rejected emitter must not create phantom dir"
@@ -7374,7 +7638,7 @@ max_bytes = "256KiB"
         // `max_streams` slot and must record a conservative time-range loss marker that affects
         // future writes even if the service later overflows into `otlp-_other`.
         let rej_only =
-            mgr.ingest_metrics_with_rejects(vec![], vec![(Arc::from("ghost-svc"), ts_ns)]);
+            mgr.legacy_ingest_metrics_with_rejects(vec![], vec![(Arc::from("ghost-svc"), ts_ns)]);
         assert_eq!(rej_only.accepted, 0);
         assert_eq!(rej_only.storage_failed, 0);
         assert!(
@@ -7382,7 +7646,7 @@ max_bytes = "256KiB"
             "rejection-only request must not create emitter dir"
         );
         // Real service "real-a" can still claim the sole dedicated max_streams=1 slot.
-        let ok_a = mgr.ingest_metrics(vec![OtlpMetricPoint {
+        let ok_a = mgr.legacy_ingest_metrics(vec![OtlpMetricPoint {
             service: Arc::from("real-a"),
             stream_fingerprint: Arc::from(""),
             stream_identity: Arc::default(),
@@ -7391,6 +7655,8 @@ max_bytes = "256KiB"
             attributes: BTreeMap::new(),
             start_time_unix_nano: 0,
             has_explicit_time: true,
+            flags: 0,
+            received_unix_nano: 0,
             time_unix_nano: ts_ns,
             data: OtlpMetricData::Gauge(Number::int(1)),
         }]);
@@ -7402,7 +7668,7 @@ max_bytes = "256KiB"
                 .exists()
         );
         // Now "ghost-svc" overflows to `otlp-_other` and inherits Partial from the range marker!
-        let ok_ghost = mgr.ingest_metrics(vec![OtlpMetricPoint {
+        let ok_ghost = mgr.legacy_ingest_metrics(vec![OtlpMetricPoint {
             service: Arc::from("ghost-svc"),
             stream_fingerprint: Arc::from(""),
             stream_identity: Arc::default(),
@@ -7411,6 +7677,8 @@ max_bytes = "256KiB"
             attributes: BTreeMap::new(),
             start_time_unix_nano: 0,
             has_explicit_time: true,
+            flags: 0,
+            received_unix_nano: 0,
             time_unix_nano: ts_ns,
             data: OtlpMetricData::Gauge(Number::int(2)),
         }]);
@@ -7479,7 +7747,7 @@ max_bytes = "256KiB"
         );
         let prev_k = cur_k - 1;
         let prev_ts_ns = prev_k * METRIC_INTERVAL_MS * 1_000_000 + 5_000_000;
-        let ok_prev = mgr.ingest_metrics(vec![OtlpMetricPoint {
+        let ok_prev = mgr.legacy_ingest_metrics(vec![OtlpMetricPoint {
             service: Arc::from("real-a"),
             stream_fingerprint: Arc::from(""),
             stream_identity: Arc::default(),
@@ -7488,6 +7756,8 @@ max_bytes = "256KiB"
             attributes: BTreeMap::new(),
             start_time_unix_nano: 0,
             has_explicit_time: true,
+            flags: 0,
+            received_unix_nano: 0,
             time_unix_nano: prev_ts_ns,
             data: OtlpMetricData::Gauge(Number::int(3)),
         }]);
@@ -7509,7 +7779,7 @@ max_bytes = "256KiB"
 
         // R9#4 & R9#11: after close_writers, metric ingestion returns retryable_storage_failure.
         mgr.close_writers();
-        let closed_out = mgr.ingest_metrics(vec![OtlpMetricPoint {
+        let closed_out = mgr.legacy_ingest_metrics(vec![OtlpMetricPoint {
             service: Arc::from("real-a"),
             stream_fingerprint: Arc::from(""),
             stream_identity: Arc::default(),
@@ -7518,6 +7788,8 @@ max_bytes = "256KiB"
             attributes: BTreeMap::new(),
             start_time_unix_nano: 0,
             has_explicit_time: true,
+            flags: 0,
+            received_unix_nano: 0,
             time_unix_nano: ts_ns,
             data: OtlpMetricData::Gauge(Number::int(9)),
         }]);
@@ -7602,7 +7874,7 @@ max_bytes = "256KiB"
             "blob".to_string(),
             Value::String("x".repeat(MAX_INTERVAL_FILE_BYTES + 1024)),
         );
-        let bad_out = mgr.ingest_metrics(vec![OtlpMetricPoint {
+        let bad_out = mgr.legacy_ingest_metrics(vec![OtlpMetricPoint {
             service: Arc::from("ghost-svc"),
             stream_fingerprint: Arc::from(""),
             stream_identity: Arc::default(),
@@ -7611,6 +7883,8 @@ max_bytes = "256KiB"
             attributes: huge_attrs,
             start_time_unix_nano: 0,
             has_explicit_time: true,
+            flags: 0,
+            received_unix_nano: 0,
             time_unix_nano: ts_ns,
             data: OtlpMetricData::Gauge(Number::int(1)),
         }]);
@@ -7622,7 +7896,7 @@ max_bytes = "256KiB"
                 .exists(),
             "zero-accepted uncommitted emitter must not write job.json"
         );
-        let good_out = mgr.ingest_metrics(vec![OtlpMetricPoint {
+        let good_out = mgr.legacy_ingest_metrics(vec![OtlpMetricPoint {
             service: Arc::from("real-metric-svc"),
             stream_fingerprint: Arc::from(""),
             stream_identity: Arc::default(),
@@ -7631,6 +7905,8 @@ max_bytes = "256KiB"
             attributes: BTreeMap::new(),
             start_time_unix_nano: 0,
             has_explicit_time: true,
+            flags: 0,
+            received_unix_nano: 0,
             time_unix_nano: ts_ns,
             data: OtlpMetricData::Gauge(Number::int(42)),
         }]);
@@ -7699,7 +7975,7 @@ max_bytes = "256KiB"
                 "blob".to_string(),
                 Value::String("x".repeat(MAX_INTERVAL_FILE_BYTES + 1024)),
             );
-            let m_out = mgr.ingest_metrics(vec![
+            let m_out = mgr.legacy_ingest_metrics(vec![
                 OtlpMetricPoint {
                     service: Arc::from("provisional-svc"),
                     stream_fingerprint: Arc::from(""),
@@ -7709,6 +7985,8 @@ max_bytes = "256KiB"
                     attributes: BTreeMap::new(),
                     start_time_unix_nano: 0,
                     has_explicit_time: true,
+                    flags: 0,
+                    received_unix_nano: 0,
                     time_unix_nano: ts_ns,
                     data: OtlpMetricData::Gauge(Number::int(1)),
                 },
@@ -7721,6 +7999,8 @@ max_bytes = "256KiB"
                     attributes: BTreeMap::new(),
                     start_time_unix_nano: 0,
                     has_explicit_time: true,
+                    flags: 0,
+                    received_unix_nano: 0,
                     time_unix_nano: ts_ns,
                     data: OtlpMetricData::Gauge(Number::int(2)),
                 },
@@ -7733,6 +8013,8 @@ max_bytes = "256KiB"
                     attributes: huge_attrs,
                     start_time_unix_nano: 0,
                     has_explicit_time: true,
+                    flags: 0,
+                    received_unix_nano: 0,
                     time_unix_nano: ts_ns,
                     data: OtlpMetricData::Gauge(Number::int(3)),
                 },
@@ -7782,7 +8064,7 @@ max_bytes = "256KiB"
 
         // R14#35: invalid empty / NaN Number on Gauge and Sum is rejected at admission.
         let now_ns = now_epoch_ms().saturating_mul(1_000_000);
-        let bad_num_out = mgr.ingest_metrics(vec![
+        let bad_num_out = mgr.legacy_ingest_metrics(vec![
             OtlpMetricPoint {
                 service: Arc::from("num-svc"),
                 stream_fingerprint: Arc::from(""),
@@ -7792,6 +8074,8 @@ max_bytes = "256KiB"
                 attributes: BTreeMap::new(),
                 start_time_unix_nano: 0,
                 has_explicit_time: true,
+                flags: 0,
+                received_unix_nano: 0,
                 time_unix_nano: now_ns,
                 data: OtlpMetricData::Gauge(Number {
                     as_int: None,
@@ -7807,6 +8091,8 @@ max_bytes = "256KiB"
                 attributes: BTreeMap::new(),
                 start_time_unix_nano: 0,
                 has_explicit_time: true,
+                flags: 0,
+                received_unix_nano: 0,
                 time_unix_nano: now_ns,
                 data: OtlpMetricData::Sum {
                     value: Number {
@@ -7964,7 +8250,7 @@ max_bytes = "256KiB"
             min: Some(25.0),
             max: Some(60.0),
         };
-        let out = mgr.ingest_metrics(vec![
+        let out = mgr.legacy_ingest_metrics(vec![
             OtlpMetricPoint {
                 service: Arc::from("hist-app"),
                 stream_fingerprint: Arc::from(""),
@@ -7974,6 +8260,8 @@ max_bytes = "256KiB"
                 attributes: BTreeMap::new(),
                 start_time_unix_nano: ts_ns.saturating_sub(1_000_000),
                 has_explicit_time: true,
+                flags: 0,
+                received_unix_nano: 0,
                 time_unix_nano: ts_ns,
                 data: OtlpMetricData::Histogram {
                     histogram: h1,
@@ -7989,6 +8277,8 @@ max_bytes = "256KiB"
                 attributes: BTreeMap::new(),
                 start_time_unix_nano: ts_ns.saturating_sub(500_000),
                 has_explicit_time: true,
+                flags: 0,
+                received_unix_nano: 0,
                 time_unix_nano: ts_ns + 1_000,
                 data: OtlpMetricData::Histogram {
                     histogram: h2,
@@ -8028,7 +8318,7 @@ max_bytes = "256KiB"
         let b1_dir = dir.join("metrics/otlp-gauge-b1");
         fs::create_dir_all(&b1_dir).unwrap();
         let b1_lock = clio_fs::lock_metrics_emitter(&b1_dir).expect("external lock on b1");
-        let gauge_out = mgr.ingest_metrics(vec![
+        let gauge_out = mgr.legacy_ingest_metrics(vec![
             OtlpMetricPoint {
                 service: Arc::from("gauge-b0"),
                 stream_fingerprint: Arc::from(""),
@@ -8038,6 +8328,8 @@ max_bytes = "256KiB"
                 attributes: BTreeMap::new(),
                 start_time_unix_nano: 0,
                 has_explicit_time: true,
+                flags: 0,
+                received_unix_nano: 0,
                 time_unix_nano: ts_ns,
                 data: OtlpMetricData::Gauge(Number::int(42)),
             },
@@ -8050,6 +8342,8 @@ max_bytes = "256KiB"
                 attributes: BTreeMap::new(),
                 start_time_unix_nano: 0,
                 has_explicit_time: true,
+                flags: 0,
+                received_unix_nano: 0,
                 time_unix_nano: ts_ns,
                 data: OtlpMetricData::Gauge(Number::int(43)),
             },
@@ -8062,6 +8356,8 @@ max_bytes = "256KiB"
                 attributes: BTreeMap::new(),
                 start_time_unix_nano: 0,
                 has_explicit_time: true,
+                flags: 0,
+                received_unix_nano: 0,
                 time_unix_nano: ts_ns,
                 data: OtlpMetricData::Gauge(Number::int(44)),
             },

@@ -25,8 +25,8 @@ clio-compute = { path = "crates/clio-compute", version = "=0.3.0" }
 clio-cel = { path = "crates/clio-cel", version = "=0.3.0" }
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
 thiserror = "2"
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode"] }
 bytes = "1"

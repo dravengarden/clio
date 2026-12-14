@@ -2797,7 +2797,11 @@ fn decode_number_container_pb(
                 let avail = budget_limit.saturating_sub(*decoded_bytes);
                 let mut item_budget = DecodeBudget::new(avail);
                 match decode_number_dp_pb(dp, received_unix_nano, &mut item_budget) {
-                    Ok(Some((start_ns, time_ns, has_explicit_time, attrs, val))) => {
+                    Ok(Some((start_ns, time_ns, has_explicit_time, flags, attrs, val))) => {
+                        if is_sum && temporality == AggregationTemporality::Unspecified {
+                            out.record_reject(service, time_ns, decoded_bytes, budget_limit);
+                            continue;
+                        }
                         let cost = item_budget.spent(avail).max(96);
                         if decoded_bytes.saturating_add(cost) > budget_limit {
                             out.record_reject(service, time_ns, decoded_bytes, budget_limit);
@@ -2822,6 +2826,8 @@ fn decode_number_container_pb(
                             start_time_unix_nano: start_ns,
                             time_unix_nano: time_ns,
                             has_explicit_time,
+                            flags,
+                            received_unix_nano,
                             attributes: attrs,
                             data,
                         });
@@ -2841,7 +2847,7 @@ fn decode_number_container_pb(
     Ok(())
 }
 
-type NumberDp = (u64, u64, bool, BTreeMap<String, Value>, Number);
+type NumberDp = (u64, u64, bool, u32, BTreeMap<String, Value>, Number);
 
 fn decode_number_dp_pb(
     mut dp: &[u8],
@@ -2864,8 +2870,8 @@ fn decode_number_dp_pb(
                 let mut f = 0.0_f64;
                 encoding::double::merge(dwire, &mut f, &mut dp, ctx.clone())?;
                 // Proto3 oneof last-arm wins: a final nonfinite `as_double` supersedes any
-                // earlier `as_int` or finite double so the datapoint is rejected (R12#18).
-                num = f.is_finite().then(|| Number::double(f));
+                // earlier `as_int` or finite double, including for a numeric NaN.
+                num = Some(Number::double(f));
             }
             5 => {
                 if dwire != WireType::LengthDelimited {
@@ -2890,7 +2896,10 @@ fn decode_number_dp_pb(
         }
     }
     if flags & 1 != 0 {
-        return Ok(None);
+        num = Some(Number {
+            as_int: None,
+            as_double: None,
+        });
     }
     let has_explicit_time = raw_time_ns > 0;
     let time_ns = if has_explicit_time {
@@ -2898,7 +2907,7 @@ fn decode_number_dp_pb(
     } else {
         received_unix_nano
     };
-    Ok(num.map(|val| (start_ns, time_ns, has_explicit_time, attrs, val)))
+    Ok(num.map(|val| (start_ns, time_ns, has_explicit_time, flags, attrs, val)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2950,7 +2959,11 @@ fn decode_explicit_hist_container_pb(
                 let avail = budget_limit.saturating_sub(*decoded_bytes);
                 let mut item_budget = DecodeBudget::new(avail);
                 match decode_explicit_hist_dp_pb(dp_buf, received_unix_nano, &mut item_budget) {
-                    Ok(Some((start_ns, ts_ns, has_explicit_time, attrs, histogram))) => {
+                    Ok(Some((start_ns, ts_ns, has_explicit_time, flags, attrs, histogram))) => {
+                        if temporality == AggregationTemporality::Unspecified {
+                            out.record_reject(service, ts_ns, decoded_bytes, budget_limit);
+                            continue;
+                        }
                         let pt = OtlpMetricPoint {
                             service: Arc::clone(service),
                             stream_fingerprint: Arc::clone(stream_fp),
@@ -2961,6 +2974,8 @@ fn decode_explicit_hist_container_pb(
                             start_time_unix_nano: start_ns,
                             time_unix_nano: ts_ns,
                             has_explicit_time,
+                            flags,
+                            received_unix_nano,
                             data: OtlpMetricData::Histogram {
                                 histogram,
                                 temporality,
@@ -2993,7 +3008,17 @@ fn decode_explicit_hist_dp_pb(
     mut buf: &[u8],
     received_unix_nano: u64,
     budget: &mut DecodeBudget,
-) -> Result<Option<(u64, u64, bool, BTreeMap<String, Value>, ExplicitHistogram)>, ProtoErr> {
+) -> Result<
+    Option<(
+        u64,
+        u64,
+        bool,
+        u32,
+        BTreeMap<String, Value>,
+        ExplicitHistogram,
+    )>,
+    ProtoErr,
+> {
     let ctx = DecodeContext::default();
     let mut attrs = BTreeMap::new();
     let mut start_ns = 0_u64;
@@ -3125,7 +3150,6 @@ fn decode_explicit_hist_dp_pb(
         }
     }
     if invalid
-        || (flags & 1 != 0)
         || !sum.is_none_or(f64::is_finite)
         || !min.is_none_or(f64::is_finite)
         || !max.is_none_or(f64::is_finite)
@@ -3156,6 +3180,7 @@ fn decode_explicit_hist_dp_pb(
         start_ns,
         eff_ts,
         has_explicit_time,
+        flags,
         attrs,
         histogram,
     )))
@@ -3218,7 +3243,11 @@ fn decode_exp_hist_container_pb(
                 let avail = budget_limit.saturating_sub(*decoded_bytes);
                 let mut item_budget = DecodeBudget::new(avail);
                 match decode_exp_hist_dp_pb(dp, received_unix_nano, &mut item_budget) {
-                    Ok(Some((start_ns, time_ns, has_explicit_time, attrs, hist))) => {
+                    Ok(Some((start_ns, time_ns, has_explicit_time, flags, attrs, hist))) => {
+                        if temporality == AggregationTemporality::Unspecified {
+                            out.record_reject(service, time_ns, decoded_bytes, budget_limit);
+                            continue;
+                        }
                         let cost = item_budget.spent(avail).max(128);
                         if decoded_bytes.saturating_add(cost) > budget_limit {
                             out.record_reject(service, time_ns, decoded_bytes, budget_limit);
@@ -3234,6 +3263,8 @@ fn decode_exp_hist_container_pb(
                             start_time_unix_nano: start_ns,
                             time_unix_nano: time_ns,
                             has_explicit_time,
+                            flags,
+                            received_unix_nano,
                             attributes: attrs,
                             data: OtlpMetricData::ExpHistogram {
                                 histogram: hist,
@@ -3256,7 +3287,7 @@ fn decode_exp_hist_container_pb(
     Ok(())
 }
 
-type ExpHistDp = (u64, u64, bool, BTreeMap<String, Value>, ExpHistogram);
+type ExpHistDp = (u64, u64, bool, u32, BTreeMap<String, Value>, ExpHistogram);
 
 fn decode_exp_hist_dp_pb(
     mut dp: &[u8],
@@ -3339,7 +3370,7 @@ fn decode_exp_hist_dp_pb(
             _ => encoding::skip_field(dwire, dtag, &mut dp, ctx.clone())?,
         }
     }
-    if flags & 1 != 0 || zero_threshold_invalid {
+    if zero_threshold_invalid {
         return Ok(None);
     }
     let has_explicit_time = raw_time_ns > 0;
@@ -3352,6 +3383,7 @@ fn decode_exp_hist_dp_pb(
         start_ns,
         time_ns,
         has_explicit_time,
+        flags,
         attrs,
         ExpHistogram {
             count,
@@ -3634,7 +3666,10 @@ pub fn encode_logs_protobuf(items: &[(Arc<Definition>, LogRecord)]) -> Vec<u8> {
 }
 
 fn encode_number_dp(pt: &OtlpMetricPoint, num: &Number) -> Vec<u8> {
-    let mut dp = Vec::new();
+    let mut dp = Vec::<u8>::new();
+    if pt.flags != 0 {
+        encoding::uint32::encode(8, &pt.flags, &mut dp);
+    }
     if pt.start_time_unix_nano > 0 {
         encoding::fixed64::encode(2, &pt.start_time_unix_nano, &mut dp);
     }
@@ -3698,7 +3733,10 @@ pub fn encode_metrics_protobuf(points: &[OtlpMetricPoint]) -> Vec<u8> {
                 histogram,
                 temporality,
             } => {
-                let mut dp = Vec::new();
+                let mut dp = Vec::<u8>::new();
+                if pt.flags != 0 {
+                    encoding::uint32::encode(10, &pt.flags, &mut dp);
+                }
                 for (k, v) in &pt.attributes {
                     encode_kv(k, v, 1, &mut dp);
                 }
@@ -3743,7 +3781,10 @@ pub fn encode_metrics_protobuf(points: &[OtlpMetricPoint]) -> Vec<u8> {
                 histogram,
                 temporality,
             } => {
-                let mut dp = Vec::new();
+                let mut dp = Vec::<u8>::new();
+                if pt.flags != 0 {
+                    encoding::uint32::encode(10, &pt.flags, &mut dp);
+                }
                 for (k, v) in &pt.attributes {
                     encode_kv(k, v, 9, &mut dp);
                 }

@@ -7,6 +7,7 @@
 mod attr;
 mod filter;
 mod metrics;
+pub mod raw;
 mod record;
 mod webhook;
 

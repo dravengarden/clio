@@ -15,6 +15,7 @@ pub use discovery::{check_log_root, visit_log_streams};
 pub mod fs_security;
 mod layout;
 mod metrics;
+pub mod raw;
 mod store;
 mod writer;
 

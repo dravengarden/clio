@@ -183,6 +183,8 @@ fn round_trips_logs_and_metrics_protobuf_preserving_types() {
         unit: std::sync::Arc::from("1"),
         start_time_unix_nano: 1_795_999_940_000_000_000,
         has_explicit_time: true,
+        flags: 0,
+        received_unix_nano: 0,
         time_unix_nano: 1_796_000_000_000_000_000,
         attributes: [("route".into(), serde_json::json!("/charge"))]
             .into_iter()
@@ -312,6 +314,8 @@ fn outbound_metrics_protobuf_preserves_resource_and_scope_identity() {
         unit: Arc::from("1"),
         start_time_unix_nano: 10,
         has_explicit_time: true,
+        flags: 0,
+        received_unix_nano: 0,
         time_unix_nano: 20,
         attributes: std::collections::BTreeMap::new(),
         data: OtlpMetricData::Gauge(clio_core::Number::int(7)),
@@ -392,6 +396,8 @@ fn unnamed_json_metric_attributes_each_point_timestamp_and_bounds_rejected_meta(
             attributes: std::collections::BTreeMap::new(),
             start_time_unix_nano: 0,
             has_explicit_time: true,
+            flags: 0,
+            received_unix_nano: 0,
             time_unix_nano: 1_796_000_060_000_000_000 + i * 60_000_000_000,
             data: OtlpMetricData::Gauge(clio_core::Number::int(1)),
         })
@@ -422,6 +428,8 @@ fn round8_pb_metrics_budget_charges_first_resource_metadata_and_validates_skippe
         attributes: std::collections::BTreeMap::new(),
         start_time_unix_nano: 0,
         has_explicit_time: true,
+        flags: 0,
+        received_unix_nano: 0,
         time_unix_nano: recv,
         data: OtlpMetricData::Gauge(clio_core::Number::int(7)),
     }];
@@ -623,7 +631,7 @@ fn round10_pb_merges_repeated_resource_validates_nested_kv_and_ignores_overwritt
     assert_eq!(rep_dec.points.len(), 1);
     assert_eq!(rep_dec.points[0].service.as_ref(), "svc-kept");
 
-    // R12#18: final nonfinite as_double after valid as_int must clear the earlier value and reject.
+    // R12#18: final nonfinite as_double after valid as_int must clear the earlier value.
     let mut nan_dp = make_dp(recv, 42);
     nan_dp.push((4 << 3) | 1); // tag 4 fixed64 as_double
     nan_dp.extend_from_slice(&f64::NAN.to_le_bytes());
@@ -634,10 +642,12 @@ fn round10_pb_merges_repeated_resource_validates_nested_kv_and_ignores_overwritt
     let nan_dec = decode_metrics_protobuf(&nan_req, recv).expect("decode nan override");
     assert_eq!(
         nan_dec.points.len(),
-        0,
+        1,
         "final NaN arm must supersede earlier as_int"
     );
-    assert_eq!(nan_dec.rejected, 1);
+    assert!(
+        matches!(&nan_dec.points[0].data,OtlpMetricData::Gauge(n) if n.as_double.is_some_and(f64::is_nan))
+    );
 
     // R11#22: overwritten Gauge arm + empty surviving Sum arm must NOT invent a rejected datapoint.
     let mut empty_surv_metric = Vec::new();
@@ -926,7 +936,7 @@ fn round16_json_strictness_explicit_time_and_no_recorded_value_histogram() {
     assert_eq!(dec_bad.rejected, 1);
 
     // R16#6 + R16#38: omitted timeUnixNano sets has_explicit_time=false; NO_RECORDED_VALUE
-    // explicit histogram datapoint is rejected.
+    // explicit histogram datapoint is retained.
     let mjson = r#"{
         "resourceMetrics":[{
             "resource":{"attributes":[{"key":"service.name","value":{"stringValue":"svc"}}]},
@@ -948,14 +958,15 @@ fn round16_json_strictness_explicit_time_and_no_recorded_value_histogram() {
         }]
     }"#;
     let mdec = decode_metrics_json(mjson, 1_700_000_000_000_000_000).expect("decode metrics");
-    assert_eq!(mdec.points.len(), 1);
+    assert_eq!(mdec.points.len(), 2);
+    assert_eq!(mdec.points[1].flags, 1);
     assert!(
         !mdec.points[0].has_explicit_time,
         "omitted timestamp must set has_explicit_time=false"
     );
     assert_eq!(
-        mdec.rejected, 1,
-        "NO_RECORDED_VALUE explicit histogram must be rejected"
+        mdec.rejected, 0,
+        "NO_RECORDED_VALUE explicit histogram must be retained"
     );
 }
 
@@ -1001,4 +1012,65 @@ fn round17_exact_json_lexemes_strict_enums_and_anyvalue_extensions() {
     let mdec = decode_metrics_json(hjson, 1_700_000_000_000_000_000).expect("decode hist");
     assert_eq!(mdec.points.len(), 1);
     assert_eq!(mdec.rejected, 0);
+}
+
+#[test]
+fn native_metric_vector_json_protobuf_and_invalid_temporality() {
+    use clio_core::raw::{Kind, SampleValue, Temporality};
+    let vector: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../spec/vectors/raw-metrics.json")).unwrap();
+    let received = vector["received_ns"].as_u64().unwrap();
+    let decoded = decode_metrics_json(&vector["request"].to_string(), received).unwrap();
+    assert_eq!(decoded.points.len(), 7);
+    assert_eq!(decoded.rejected, 0);
+    let wire = encode_metrics_protobuf(&decoded.points);
+    let back = decode_metrics_protobuf(&wire, received).unwrap();
+    assert_eq!(back.points.len(), 7);
+    for (a, b) in decoded.points.iter().zip(&back.points) {
+        let mut sample = a.raw_sample().unwrap();
+        assert!(sample.valid());
+        sample.explicit_time = true; // The forwarder supplies the effective timestamp.
+        assert_eq!(
+            serde_json::to_vec(&sample).unwrap(),
+            serde_json::to_vec(&b.raw_sample().unwrap()).unwrap()
+        );
+    }
+    assert!(
+        matches!(back.points[1].raw_sample().unwrap().value,SampleValue::Double(bits) if f64::from_bits(bits).is_nan())
+    );
+    assert_eq!(
+        back.points[2].raw_sample().unwrap().value,
+        SampleValue::Stale
+    );
+    let sum = back.points[3].raw_sample().unwrap();
+    assert_eq!(
+        sum.series.kind,
+        Kind::Sum {
+            temporality: Temporality::Cumulative,
+            monotonic: true
+        }
+    );
+    assert_eq!(sum.value, SampleValue::Int(i64::MAX));
+    assert_eq!(sum.start_ns, 100);
+    assert_eq!(
+        back.points[4].raw_sample().unwrap().value,
+        SampleValue::Int(i64::MIN)
+    );
+    let rejected = decode_metrics_json(&vector["partial_request"].to_string(), received).unwrap();
+    assert_eq!(rejected.rejected, 3);
+    assert!(rejected.points.is_empty());
+    let mut invalid = back.points;
+    for p in &mut invalid {
+        match &mut p.data {
+            OtlpMetricData::Gauge(_) => (),
+            OtlpMetricData::Sum { temporality, .. }
+            | OtlpMetricData::Histogram { temporality, .. }
+            | OtlpMetricData::ExpHistogram { temporality, .. } => {
+                *temporality = AggregationTemporality::Unspecified;
+            }
+        }
+    }
+    let rejected = decode_metrics_protobuf(&encode_metrics_protobuf(&invalid), received).unwrap();
+    assert_eq!(rejected.rejected, 4);
+    assert_eq!(rejected.points.len(), 3);
 }

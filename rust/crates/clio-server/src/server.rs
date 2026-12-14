@@ -1355,6 +1355,7 @@ async fn handle_stats(state: &AppState) -> Response<Full<Bytes>> {
             && captured_at.elapsed() < STATS_CACHE_TTL
         {
             let mut fresh = snapshot.clone();
+            fresh.storage.raw_synced_through = state.manager.raw_position();
             fresh.storage.synced_through = state.manager.synced_through_snapshot();
             return json_response(StatusCode::OK, &fresh);
         }
@@ -1623,30 +1624,27 @@ async fn handle_otlp(
                 ))
             }
             SignalPath::Metrics => {
-                let decoded = if is_json {
-                    let s = std::str::from_utf8(&payload).map_err(|_| {
-                        (
-                            StatusCode::BAD_REQUEST,
-                            RPC_INVALID_ARGUMENT,
-                            "invalid UTF-8".to_owned(),
-                        )
-                    })?;
-                    decode_metrics_json_with_budget(s, received_ns, decoded_cap)
-                        .map_err(map_decode_err)?
+                let result = if is_json {
+                    std::str::from_utf8(&payload)
+                        .map_err(|_| DecodeError::Malformed)
+                        .and_then(|s| decode_metrics_json_with_budget(s, received_ns, decoded_cap))
                 } else {
                     decode_metrics_protobuf_with_budget(&payload, received_ns, decoded_cap)
-                        .map_err(map_decode_err)?
+                };
+                let decoded = match result {
+                    Ok(decoded) => decoded,
+                    Err(error) => {
+                        // No trustworthy point count or service can be extracted.
+                        let loss = mgr.ingest_metrics_with_rejects_full(vec![], vec![], true);
+                        if loss.nonretryable_storage_failure {
+                            return Ok((0, loss));
+                        }
+                        return Err(map_decode_err(error));
+                    }
                 };
                 drop(payload);
                 mgr.record_metric_decode_rejections(decoded.rejected);
-                Ok((
-                    decoded.rejected,
-                    mgr.ingest_metrics_with_rejects_full(
-                        decoded.points,
-                        decoded.rejected_meta,
-                        decoded.rejected_meta_overflow,
-                    ),
-                ))
+                Ok((decoded.rejected, mgr.ingest_decoded_metrics(decoded)))
             }
             SignalPath::Traces => {
                 let decoded = if is_json {
@@ -1675,6 +1673,15 @@ async fn handle_otlp(
         Ok(Ok(pair)) => pair,
         Ok(Err((status, rpc_code, msg))) => {
             return otlp_error_response(is_json, status, rpc_code, &msg, false);
+        }
+        Err(_) if matches!(signal, SignalPath::Metrics) => {
+            return otlp_error_response(
+                is_json,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                RPC_INTERNAL,
+                "uncertain metric publication",
+                false,
+            );
         }
         Err(_) => {
             return otlp_error_response(
@@ -1740,7 +1747,11 @@ fn build_otlp_response(
             .error_message
             .as_deref()
             .unwrap_or(if decode_rejected > 0 {
-                "some items were rejected during OTLP decoding"
+                if matches!(signal, SignalPath::Metrics) {
+                    "expected gauge, delta or cumulative sum, explicit or exponential histogram"
+                } else {
+                    "some items were rejected during OTLP decoding"
+                }
             } else {
                 "some items could not be ingested"
             });
@@ -1778,6 +1789,13 @@ fn build_otlp_response(
         );
         resp
     };
+    if matches!(signal, SignalPath::Metrics)
+        && outcome.accepted > 0
+        && let Some(p) = &outcome.metric_position
+        && let Ok(header) = HeaderValue::from_str(&p.to_string())
+    {
+        resp.headers_mut().insert("clio-metric-position", header);
+    }
     // Emit additive `Clio-Log-Position` header ONLY for fully accepted, single-stream,
     // non-overflow log batches arriving via the Unix pull socket (req-7m3q6v).
     if matches!(signal, SignalPath::Logs)
@@ -1917,7 +1935,7 @@ mod tests {
     };
     use crate::store_manager::{HealthResponse, StatsResponse};
     use clio_core::{Definition, LogRecord, Number, QuerySpec};
-    use clio_fs::{MetricsQuery, read_metrics};
+
     use clio_otlp::{
         AggregationTemporality, OtlpMetricData, OtlpMetricPoint, encode_logs_protobuf,
         encode_metrics_protobuf,
@@ -2009,7 +2027,7 @@ mod tests {
                 .expect("post logs");
             assert_eq!(r.status(), 200);
 
-            // 3. Delta Sum & Gauge metrics -> verify offline `clio_fs::read_metrics` reads them back!
+            // 3. Delta Sum & Gauge metrics -> verify the durable raw prefix offline.
             let ts_base = (now_epoch_ms() / 60_000) * 60_000 * 1_000_000 + 10_000_000_000;
             let pts = vec![
                 OtlpMetricPoint {
@@ -2020,7 +2038,9 @@ mod tests {
                     unit: Arc::from("1"),
                     attributes: std::collections::BTreeMap::new(),
                     start_time_unix_nano: ts_base - 1_000_000_000,
-has_explicit_time: true,
+                    has_explicit_time: true,
+                    flags: 0,
+                    received_unix_nano: 0,
                     time_unix_nano: ts_base,
                     data: OtlpMetricData::Sum {
                         value: Number::int(42),
@@ -2036,7 +2056,9 @@ has_explicit_time: true,
                     unit: Arc::from("1"),
                     attributes: std::collections::BTreeMap::new(),
                     start_time_unix_nano: ts_base,
-has_explicit_time: true,
+                    has_explicit_time: true,
+                    flags: 0,
+                    received_unix_nano: 0,
                     time_unix_nano: ts_base + 5_000_000_000,
                     data: OtlpMetricData::Gauge(Number::int(7)),
                 },
@@ -2048,7 +2070,9 @@ has_explicit_time: true,
                     unit: Arc::from("1"),
                     attributes: std::collections::BTreeMap::new(),
                     start_time_unix_nano: ts_base,
-has_explicit_time: true,
+                    has_explicit_time: true,
+                    flags: 0,
+                    received_unix_nano: 0,
                     time_unix_nano: ts_base + 1_000_000_000,
                     data: OtlpMetricData::Gauge(Number::int(99)),
                 },
@@ -2059,6 +2083,7 @@ has_explicit_time: true,
                 .send(&mpb[..])
                 .expect("post metrics");
             assert_eq!(rm.status(), 200);
+            let receipt=rm.headers()["clio-metric-position"].to_str().unwrap();
 
             // 4. JSON traces: one slow child + its fast root (both kept!), plus one unrelated fast span (dropped).
             let traces_json = r#"{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"payments"}}]},"scopeSpans":[{"spans":[
@@ -2105,38 +2130,12 @@ has_explicit_time: true,
                 .expect("query traces");
             assert_eq!(trows.len(), 2);
 
-            // Verify offline `clio_fs::read_metrics` reads back OTLP metrics with exact gauge ordering!
-            let k = ts_base.saturating_sub(1) / (60_000 * 1_000_000);
-            let report = read_metrics(
-                &dir,
-                &MetricsQuery {
-                    from_ms: k * 60_000,
-                    to_ms: (k + 1) * 60_000,
-                    emitter: None,
-                    names: Vec::new(),
-                    combine_emitters: false,
-                },
-            )
-            .expect("read_metrics");
-            assert_eq!(report.intervals_complete, 1, "report: {report:?}");
-            assert!(
-                report.intervals_incomplete.is_empty(),
-                "incomplete: {:?}",
-                report.intervals_incomplete
-            );
-            let req_series = report
-                .series
-                .iter()
-                .find(|s| s.name == "http.requests")
-                .expect("http.requests series");
-            assert_eq!(req_series.value, Some(serde_json::json!(42)));
-            let gauge_series = report
-                .series
-                .iter()
-                .find(|s| s.name == "queue.depth")
-                .expect("queue.depth series");
-            assert_eq!(gauge_series.value, Some(serde_json::json!(7)));
-
+            let snapshot = clio_fs::raw::read_raw(&dir, 0, u64::MAX);
+            assert_eq!(snapshot.records.len(), 3, "{snapshot:?}");
+            assert!(snapshot.records.iter().any(|r| r.sample.series.name.as_ref() == "http.requests"
+                && r.sample.value == clio_core::raw::SampleValue::Int(42)));
+            assert_eq!(snapshot.synced_through.unwrap().sequence, 3);
+            assert!(!dir.join("metrics/otlp-payments").exists());
             // Verify /stats
             let st: StatsResponse = ureq::get(&format!("{base}/stats"))
                 .call()
@@ -2146,6 +2145,21 @@ has_explicit_time: true,
                 .expect("stats json");
             assert_eq!(st.ingest.logs_accepted, 1);
             assert_eq!(st.ingest.metrics_accepted, 3);
+            let wm = st.storage.raw_synced_through.unwrap();
+            assert_eq!(receipt, format!("{}:{}", wm.epoch, wm.sequence));
+            let vector: serde_json::Value = serde_json::from_str(
+                include_str!("../../../../spec/vectors/raw-metrics.json")
+            ).unwrap();
+            let partial = ureq::post(&format!("{base}/v1/metrics"))
+                .header("Content-Type", "application/json")
+                .send(vector["partial_request"].to_string().as_str()).unwrap();
+            assert_eq!(partial.status(), 200);
+            assert!(!partial.headers().contains_key("clio-metric-position"));
+            let body: serde_json::Value = partial.into_body().read_json().unwrap();
+            assert_eq!(body, vector["partial_response"]);
+            let raw = clio_fs::raw::read_raw(&dir, 0, u64::MAX);
+            assert_eq!(raw.losses.iter().map(|l| l.count).sum::<u64>(), 3);
+            assert_eq!(raw.synced_through, Some(wm));
             assert_eq!(st.ingest.traces_accepted, 2);
             assert_eq!(st.ingest.traces_dropped_by_policy, 1);
 
@@ -2431,6 +2445,7 @@ has_explicit_time: true,
                 oldest_record_unix_ms: Some(1_796_000_000_000),
                 actual_retention_hours: Some(1.5),
                 write_errors: 0,
+                raw_synced_through: None,
                 synced_through: vec![crate::store_manager::StreamSyncPosition {
                     stream: "journal".into(),
                     epoch: "0123456789abcdef0123456789abcdef".into(),

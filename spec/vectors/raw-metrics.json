@@ -1,0 +1,21 @@
+{
+  "received_ns": 1700000000000000010,
+  "request": {
+    "resourceMetrics": [{
+      "scopeMetrics": [{
+        "metrics": [
+          {"name":"pending","gauge":{"dataPoints":[{"asInt":"9007199254740993"},{"asDouble":"NaN"},{"flags":1}]}},
+          {"name":"events","sum":{"aggregationTemporality":2,"isMonotonic":true,"dataPoints":[{"startTimeUnixNano":"100","asInt":"9223372036854775807"}]}},
+          {"name":"change","sum":{"aggregationTemporality":1,"dataPoints":[{"asInt":"-9223372036854775808"}]}},
+          {"name":"duration","histogram":{"aggregationTemporality":2,"dataPoints":[{"count":"3","bucketCounts":["1","2"],"explicitBounds":[0.25],"sum":2.0}]}},
+          {"name":"size","exponentialHistogram":{"aggregationTemporality":1,"dataPoints":[{"count":"6","scale":-1,"zeroThreshold":0.125,"zeroCount":"1","negative":{"offset":-3,"bucketCounts":["2"]},"positive":{"offset":2,"bucketCounts":["3"]}}]}}
+        ]
+      }]
+    }]
+  },
+  "receipt": "0123456789abcdef0123456789abcdef:7",
+  "raw_synced_through": {"epoch":"0123456789abcdef0123456789abcdef","sequence":9},
+  "invalid_receipts": ["", "short:7", "0123456789abcdef0123456789abcdef:0", "0123456789abcdef0123456789abcdef:01"],
+  "partial_request": {"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"missing","sum":{"dataPoints":[{"asInt":"1"}]}},{"name":"bad","histogram":{"aggregationTemporality":3,"dataPoints":[{}]}},{"name":"unsupported","summary":{"dataPoints":[{}]}}]}]}]},
+  "partial_response": {"partialSuccess":{"rejectedDataPoints":"3","errorMessage":"expected gauge, delta or cumulative sum, explicit or exponential histogram"}}
+}

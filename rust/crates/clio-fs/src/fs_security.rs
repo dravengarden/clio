@@ -3780,6 +3780,12 @@ pub fn atomic_write_evidence_checked(
             let _ = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), tmp_c.as_ptr(), 0) };
             return Err(err);
         }
+        #[cfg(test)]
+        if stem == "CURRENT"
+            && let Err(e) = crate::raw::boundary("current_dir_sync")
+        {
+            return Ok(AtomicWriteOutcome::PublishedUnsynced(e));
+        }
         match parent_fd.sync_all() {
             Ok(()) => Ok(AtomicWriteOutcome::Synced),
             Err(err) => Ok(AtomicWriteOutcome::PublishedUnsynced(err)),

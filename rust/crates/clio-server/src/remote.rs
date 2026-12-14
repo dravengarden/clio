@@ -3672,6 +3672,8 @@ mod tests {
             ]),
             start_time_unix_nano: 0,
             has_explicit_time: true,
+            flags: 0,
+            received_unix_nano: 0,
             time_unix_nano: 1,
             data: clio_otlp::OtlpMetricData::Gauge(clio_core::Number::int(1)),
         };
@@ -3943,6 +3945,8 @@ mod tests {
             attributes: std::collections::BTreeMap::new(),
             start_time_unix_nano: 0,
             has_explicit_time: true,
+            flags: 0,
+            received_unix_nano: 0,
             time_unix_nano: 1_796_000_000_000_000_000,
             data: clio_otlp::OtlpMetricData::Gauge(clio_core::Number::int(1)),
         };
