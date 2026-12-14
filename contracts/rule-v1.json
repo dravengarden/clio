@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/dravengarden/clio/contracts/rule-v1.json",
   "title": "Clio RuleV1",
-  "description": "One [[compute.rules]] entry. All durations in milliseconds. Window variables use window_reducer names. Check resource and CEL constraints with clio rule check.",
+  "description": "One [[compute.rules]] entry. All durations in milliseconds. Window variables use window_reducer names. Check resource and CEL constraints with clio rule check. Raw metric rules use metric_query or metric_plan. Each numeric result binds value (double). group_by selects a unique output label. Without it the full label set identifies the episode.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -10,8 +10,6 @@
     "id",
     "input",
     "step_ms",
-    "windows",
-    "reduce",
     "when"
   ],
   "properties": {
@@ -460,6 +458,14 @@
           }
         }
       ]
+    },
+    "metric_query": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 16384
+    },
+    "metric_plan": {
+      "$ref": "metric-plan-v1.json"
     }
   },
   "if": {
@@ -599,29 +605,52 @@
       },
       "step_ms": 1000,
       "when": "w_peak > 500"
+    },
+    {
+      "version": 1,
+      "id": "saturation",
+      "input": "metric",
+      "metric_query": "avg by (target_id) (cpu_usage)",
+      "step_ms": 15000,
+      "group_by": "target_id",
+      "when": "value > 90.0",
+      "clear_when": "value < 80.0"
     }
   ],
   "allOf": [
     {
       "if": {
+        "anyOf": [
+          {
+            "required": [
+              "metric_query"
+            ]
+          },
+          {
+            "required": [
+              "metric_plan"
+            ]
+          }
+        ]
+      },
+      "then": {
         "properties": {
           "input": {
             "const": "metric"
           }
-        }
-      },
-      "then": {
-        "required": [
-          "metric_name",
-          "temporality"
-        ],
-        "properties": {
-          "step_ms": {
-            "multipleOf": 60000
+        },
+        "oneOf": [
+          {
+            "required": [
+              "metric_query"
+            ]
+          },
+          {
+            "required": [
+              "metric_plan"
+            ]
           }
-        }
-      },
-      "else": {
+        ],
         "not": {
           "anyOf": [
             {
@@ -633,9 +662,84 @@
               "required": [
                 "temporality"
               ]
+            },
+            {
+              "required": [
+                "service"
+              ]
+            },
+            {
+              "required": [
+                "emit_metric"
+              ]
+            },
+            {
+              "required": [
+                "track"
+              ]
+            },
+            {
+              "required": [
+                "select"
+              ]
+            },
+            {
+              "required": [
+                "windows"
+              ]
+            },
+            {
+              "required": [
+                "reduce"
+              ]
+            },
+            {
+              "required": [
+                "fields"
+              ]
             }
           ]
         }
+      },
+      "else": {
+        "if": {
+          "properties": {
+            "input": {
+              "const": "metric"
+            }
+          }
+        },
+        "then": {
+          "required": [
+            "metric_name",
+            "temporality"
+          ],
+          "properties": {
+            "step_ms": {
+              "multipleOf": 60000
+            }
+          }
+        },
+        "else": {
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "metric_name"
+                ]
+              },
+              {
+                "required": [
+                  "temporality"
+                ]
+              }
+            ]
+          }
+        },
+        "required": [
+          "windows",
+          "reduce"
+        ]
       }
     },
     {

@@ -16,6 +16,7 @@ description = "Clio local OTLP/HTTP server, TOML configuration validation, and s
 clio-core.workspace = true
 clio-compute.workspace = true
 clio-cel.workspace = true
+clio-promql.workspace = true
 clio-fs.workspace = true
 bytes.workspace = true
 clio-otlp.workspace = true

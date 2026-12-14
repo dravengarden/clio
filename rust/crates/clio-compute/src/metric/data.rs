@@ -108,6 +108,20 @@ pub struct Dataset {
     pub(super) retained_bytes: u64,
 }
 impl Dataset {
+    /// A populated vector can still be missing an expected group.
+    /// A push sibling cannot prove the absent group was scraped.
+    #[must_use]
+    pub fn proves_membership(&self, target: Option<&str>) -> bool {
+        !self.targets.is_empty()
+            && target.is_none_or(|id| self.targets.contains_key(id))
+            && self.series.keys().all(|l| {
+                l.get("__scope__").is_some_and(|s| s == "clio.pull")
+                    && l.get("__service__").is_some_and(|s| s == "prometheus")
+                    && l.get("target_id")
+                        .is_some_and(|id| self.targets.contains_key(id))
+            })
+    }
+
     /// Input must be ordered by (event time, committed sequence).
     pub fn load(
         &mut self,

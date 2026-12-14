@@ -244,47 +244,7 @@ fn run(
             );
             std::process::exit(snap.coverage.exit_code())
         }
-        data.sources_tried = snap.sources_tried;
-        for loss in snap.losses {
-            data.gaps.push(Gap {
-                source: loss.source,
-                from_ns: loss.from_ns,
-                through_ns: loss.through_ns,
-                cause: loss.cause,
-                count: loss.count,
-            });
-        }
-        if let Some(cut) = snap.cutover_ns
-            && cut > 0
-        {
-            data.gaps.push(Gap {
-                source: ROOT.into(),
-                cause: "raw history before cutover unavailable".into(),
-                from_ns: 0,
-                through_ns: cut - 1,
-                count: 0,
-            });
-        }
-        for reason in snap.reasons {
-            if reason == EXHAUSTED {
-                data.exhausted = true;
-            }
-            if !(data.gaps.iter().any(|g| g.cause == reason)
-                || (reason == "missing raw sequences"
-                    && data
-                        .gaps
-                        .iter()
-                        .any(|g| g.cause == "missing or damaged raw frame")))
-            {
-                data.gaps.push(Gap {
-                    source: ROOT.into(),
-                    cause: reason,
-                    from_ns: 0,
-                    through_ns: u64::MAX,
-                    count: 0,
-                });
-            }
-        }
+        data = snap.evidence();
         let rows = snap.records.into_iter().map(|r| r.sample);
         if let Some((action, limit)) = diag {
             let rows = rows.filter(|s| s.event_ns >= grid.from_ms * 1_000_000);

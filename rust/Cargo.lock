@@ -260,6 +260,7 @@ dependencies = [
  "clio-core",
  "clio-fs",
  "clio-otlp",
+ "clio-promql",
  "flate2",
  "hmac",
  "http",

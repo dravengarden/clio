@@ -78,14 +78,14 @@ pub fn error(code: &'static str, span: [usize; 2], suggestion: &'static str) -> 
         limit: None,
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Matcher {
     pub key: String,
     pub op: String,
     pub value: String,
 }
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Node {
     pub op: String,
@@ -106,7 +106,7 @@ pub struct Node {
     #[serde(skip)]
     pub span: [usize; 2],
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MetricPlanV1 {
     pub version: u8,

@@ -45,6 +45,10 @@ pub struct RuleV1 {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metric_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub metric_query: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metric_plan: Option<crate::metric::MetricPlanV1>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub temporality: Option<Temporality>,
     #[serde(default)]
     pub fields: BTreeMap<String, Binding>,
@@ -54,7 +58,9 @@ pub struct RuleV1 {
     pub track: Option<crate::Track>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group_by: Option<String>,
+    #[serde(default)]
     pub reduce: BTreeMap<String, Reducer>,
+    #[serde(default)]
     pub windows: BTreeMap<String, Window>,
     pub step_ms: u64,
     #[serde(default)]
@@ -85,6 +91,13 @@ pub struct RuleV1 {
     #[serde(default = "budget")]
     pub memory_bytes: usize,
 }
+impl RuleV1 {
+    #[must_use]
+    pub fn raw_metric(&self) -> bool {
+        self.metric_query.is_some() || self.metric_plan.is_some()
+    }
+}
+
 fn severity() -> AlertSeverity {
     AlertSeverity::Error
 }
@@ -758,6 +771,14 @@ impl Live {
             f.history.gap(t);
         }
     }
+    /// Legacy minute loss is independent of raw snapshot coverage.
+    pub fn interval_gap(&mut self, t: u64) {
+        for family in &mut self.graphs[Signal::Metric as usize].families {
+            if !family.decisions[0].spec.raw_metric() {
+                family.history.gap(t);
+            }
+        }
+    }
     /// Push before advancing past this record's closing watermark.
     pub fn push(
         &mut self,
@@ -771,7 +792,8 @@ impl Live {
         graph.reset_row();
         for family in &mut graph.families {
             let r = &family.decisions[0].spec;
-            if r.service.as_ref().is_some_and(|s| s != &row.service)
+            if r.raw_metric()
+                || r.service.as_ref().is_some_and(|s| s != &row.service)
                 || r.metric_name.as_deref().is_some_and(|n| Some(n) != event)
                 || r.temporality != kind
             {
@@ -882,6 +904,9 @@ impl Live {
         let mut output_left = self.limit / 8;
         for graph in &mut self.graphs {
             for f in &mut graph.families {
+                if f.decisions[0].spec.raw_metric() {
+                    continue;
+                }
                 let step = f.decisions[0].spec.step_ms;
                 let lag = f.decisions[0].spec.lateness_ms;
                 let end = now.saturating_sub(lag) / step * step;
@@ -1085,46 +1110,16 @@ impl Family {
                     timer.freeze();
                     continue;
                 }
-                let S::Bool(breach) = d.when.eval(slots, regs) else {
-                    timer.freeze();
-                    h.health.population.observe(&S::Error);
-                    continue;
-                };
-                let clear = if let Some(p) = &d.clear {
-                    let S::Bool(v) = p.eval(slots, regs) else {
-                        timer.freeze();
-                        h.health.population.observe(&S::Error);
-                        continue;
-                    };
-                    v
-                } else {
-                    !breach
-                };
-                if let Some((firing, deliver)) = timer.update(r, end, breach, clear && !breach) {
-                    let episode_key = format!(
-                        "{}:{}:{}",
-                        r.id,
-                        r.episode_key.as_deref().unwrap_or("default"),
-                        &digest(key.as_bytes())[..24]
-                    );
-                    let evaluation_time = end + r.lateness_ms;
-                    let transition_id =
-                        digest(format!("{episode_key}:{evaluation_time}:{firing}").as_bytes());
-                    out.transitions.push(Transition {
-                        rule: r.id.clone(),
-                        episode_key,
-                        transition_id,
-                        evaluation_time,
-                        evidence_from_ms: end.saturating_sub(horizon).saturating_sub(if firing {
-                            r.for_ms
-                        } else {
-                            r.clear_ms
-                        }),
-                        evidence_to_ms: end,
-                        firing,
-                        deliver,
-                    });
-                }
+                d.decide(
+                    key,
+                    timer,
+                    end,
+                    horizon,
+                    slots,
+                    regs,
+                    &mut h.health.population,
+                    out,
+                );
             }
             if d.emit.is_some() {
                 out.intervals.push(interval);
@@ -1216,3 +1211,61 @@ impl Family {
         }
     }
 }
+
+impl Decision {
+    #[allow(clippy::too_many_arguments)]
+    fn decide(
+        &self,
+        key: &str,
+        timer: &mut Timer,
+        end: u64,
+        horizon: u64,
+        slots: &RowSlots,
+        regs: &mut Registers,
+        population: &mut Population,
+        out: &mut Decisions,
+    ) {
+        let r = &self.spec;
+        let S::Bool(breach) = self.when.eval(slots, regs) else {
+            timer.freeze();
+            population.observe(&S::Error);
+            return;
+        };
+        let clear = if let Some(p) = &self.clear {
+            let S::Bool(v) = p.eval(slots, regs) else {
+                timer.freeze();
+                population.observe(&S::Error);
+                return;
+            };
+            v
+        } else {
+            !breach
+        };
+        if let Some((firing, deliver)) = timer.update(r, end, breach, clear && !breach) {
+            let episode_key = format!(
+                "{}:{}:{}",
+                r.id,
+                r.episode_key.as_deref().unwrap_or("default"),
+                &digest(key.as_bytes())[..24]
+            );
+            let evaluation_time = end + r.lateness_ms;
+            let transition_id =
+                digest(format!("{episode_key}:{evaluation_time}:{firing}").as_bytes());
+            out.transitions.push(Transition {
+                rule: r.id.clone(),
+                episode_key,
+                transition_id,
+                evaluation_time,
+                evidence_from_ms: end.saturating_sub(horizon).saturating_sub(if firing {
+                    r.for_ms
+                } else {
+                    r.clear_ms
+                }),
+                evidence_to_ms: end,
+                firing,
+                deliver,
+            });
+        }
+    }
+}
+mod metric_rules;

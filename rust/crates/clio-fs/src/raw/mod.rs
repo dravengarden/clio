@@ -129,10 +129,11 @@ impl Frame {
         }
         let mut decoder = zstd::stream::read::Decoder::new(buf.as_slice())?;
         decoder.window_log_max(25)?;
-        let mut data = Vec::new();
+        let mut data = Vec::with_capacity(self.decoded + 1);
         decoder
             .take(self.decoded as u64 + 1)
             .read_to_end(&mut data)?;
+        drop(buf);
         if data.len() != self.decoded {
             return Err(invalid());
         }
@@ -262,6 +263,57 @@ pub struct Snapshot {
     pub losses: Vec<Loss>,
 }
 impl Snapshot {
+    /// Preserve localized gaps when evaluating multiple ticks on one snapshot.
+    #[must_use]
+    pub fn evidence(&self) -> clio_compute::metric::Dataset {
+        use clio_compute::metric::{Dataset, Gap};
+        let mut data = Dataset::default();
+        data.unavailable = self.coverage == Coverage::Unavailable;
+        data.sources_tried.clone_from(&self.sources_tried);
+        for loss in &self.losses {
+            data.gaps.push(Gap {
+                source: loss.source.clone(),
+                from_ns: loss.from_ns,
+                through_ns: loss.through_ns,
+                cause: loss.cause.clone(),
+                count: loss.count,
+            });
+        }
+        if let Some(cut) = self.cutover_ns
+            && cut > 0
+        {
+            data.gaps.push(Gap {
+                source: ROOT.into(),
+                cause: "raw history before cutover unavailable".into(),
+                from_ns: 0,
+                through_ns: cut - 1,
+                count: 0,
+            });
+        }
+        for reason in self.reasons.iter().cloned() {
+            if reason == EXHAUSTED {
+                data.exhausted = true;
+            }
+            if !(data.gaps.iter().any(|g| g.cause == reason)
+                || (reason == "missing raw sequences"
+                    && data
+                        .gaps
+                        .iter()
+                        .any(|g| g.cause == "missing or damaged raw frame")))
+            {
+                data.gaps.push(Gap {
+                    source: ROOT.into(),
+                    cause: reason,
+                    from_ns: 0,
+                    through_ns: u64::MAX,
+                    count: 0,
+                });
+            }
+        }
+
+        data
+    }
+
     fn gap(&mut self, reason: &str) {
         self.coverage = Coverage::Partial;
         if !self.reasons.iter().any(|r| r == reason) {

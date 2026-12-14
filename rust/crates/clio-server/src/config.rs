@@ -722,7 +722,7 @@ fn validate_config_and_load_secrets(
     cfg: &ClioConfig,
     report: &mut ConfigCheckReport,
 ) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
-    if let Err(d) = clio_cel::live(&cfg.compute, 0) {
+    if let Err(d) = crate::metric_rules::compile(&cfg.compute, 0) {
         report.compute_error("compute", d);
     }
     if let Some(retain) = &cfg.signals.traces.retain_if

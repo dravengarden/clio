@@ -780,3 +780,62 @@ fn metric_admission_precedes_decode_while_owner_is_live() {
             .any(|g| g.from_ns == 100 && g.through_ns == 200)
     );
 }
+
+#[test]
+fn compaction_faults_preserve_late_sequence_ledger() {
+    for stage in [
+        "block",
+        "block_synced",
+        "compacted",
+        "manifest",
+        "manifest_synced",
+        "current_dir_sync",
+        "current_synced",
+        "reclaim",
+        "reclaimed",
+    ] {
+        let dir = Temp::new();
+        let mut writer = dir.writer();
+        append(&mut writer, vec![point(20), point(40)]);
+        writer.compact(B).unwrap();
+        append(&mut writer, vec![point(30), point(40)]);
+        writer::CRASH.set(stage);
+        let crash = std::panic::catch_unwind(move || writer.compact(B).unwrap());
+        writer::CRASH.set("");
+        assert!(crash.is_err(), "{stage}");
+        let mut reopened = dir.writer();
+        reopened.compact(B).unwrap();
+        drop(reopened);
+        let view = dir.read();
+        assert_eq!(
+            view.records.iter().map(Record::key).collect::<Vec<_>>(),
+            [(20, 1), (30, 3), (40, 2), (40, 4)],
+            "{stage}"
+        );
+        assert_eq!(view.synced_through.unwrap().sequence, 4);
+    }
+}
+
+#[test]
+fn in_order_seals_keep_disjoint_blocks_immutable() {
+    let dir = Temp::new();
+    let mut writer = dir.writer();
+    append(&mut writer, vec![point(100)]);
+    writer.compact(B).unwrap();
+    let sealed = dir.manifest().frames[0].name();
+    append(&mut writer, vec![point(200)]);
+    writer.compact(B).unwrap();
+    assert_eq!(dir.manifest().frames[0].name(), sealed);
+    append(&mut writer, vec![point(150)]);
+    writer.compact(B).unwrap();
+    assert_eq!(dir.manifest().frames.len(), 2);
+    assert_eq!(dir.manifest().frames[0].name(), sealed);
+    assert_eq!(
+        dir.read()
+            .records
+            .iter()
+            .map(Record::key)
+            .collect::<Vec<_>>(),
+        [(100, 1), (150, 3), (200, 2)]
+    );
+}

@@ -578,6 +578,7 @@ impl Writer {
         }
         boundary("reclaim")?;
         self.reclaim()?;
+        boundary("reclaimed")?;
         fs::remove_file(self.root.join("UNCERTAIN"))?;
         secure::sync_dir(&self.root)?;
         self.needs_reload = false;
@@ -649,12 +650,24 @@ impl Writer {
             secure::sync_dir(&self.root)?;
             boundary("wal_synced")?;
         }
+        // Release the write buffers before reading back the durable frame.
+        drop(data);
+        drop(bytes);
         let mut actual = f.read(&self.root)?;
         actual.sort_unstable_by_key(Record::key);
         let mut expected: Vec<_> = rows.iter().collect();
         expected.sort_unstable_by_key(|r| r.key());
-        if serde_json::to_vec(&actual)? != serde_json::to_vec(&expected)? {
-            return Err(invalid());
+        // f.read already validated the row count. Compare the canonical
+        // encoding one record at a time, preserving signed zero in histograms.
+        let (mut read, mut written) = (Vec::new(), Vec::new());
+        for (row, source) in actual.iter().zip(expected) {
+            read.clear();
+            written.clear();
+            serde_json::to_writer(&mut read, row)?;
+            serde_json::to_writer(&mut written, source)?;
+            if read != written {
+                return Err(invalid());
+            }
         }
         self.m.frames.push(f);
         Ok(())
@@ -691,8 +704,15 @@ impl Writer {
         let available = b.peak.saturating_sub(self.bytes()?);
         let mut workspace = (self.limits.resident_bytes.min(4 << 20) / 2)
             .min(usize::try_from(available / 2).unwrap_or(usize::MAX));
+        // In-order WAL tails do not overlap earlier immutable blocks.
+        // Avoid decoding and rewriting unrelated history at every seal.
+        let earliest: BTreeMap<_, _> = partitions
+            .iter()
+            .map(|(&part, rows)| (part, rows.iter().map(|r| r.sample.event_ns).min().unwrap()))
+            .collect();
         for f in old.into_iter().filter(|f| f.block) {
             if let Some(group) = partitions.get_mut(&(f.min_ns / width))
+                && f.max_ns >= earliest[&(f.min_ns / width)]
                 && f.decoded <= workspace
             {
                 workspace -= f.decoded;

@@ -663,8 +663,11 @@ pub fn replay(args: &Replay) -> Result<()> {
         .compute
         .max_memory_bytes
         .min(pace.limits.max_memory_bytes);
-    let mut engine = clio_cel::live(&cfg.compute, start).unwrap_or_else(|d| fail(&d));
-    if start >= end || end > u64::MAX / 1_000_000 || (end - start) / rule.step_ms > 1_000_000 {
+    if rule.step_ms == 0
+        || start >= end
+        || end > u64::MAX / 1_000_000
+        || (end - start) / rule.step_ms > 1_000_000
+    {
         fail(&Diagnostic {
             code: "RULE_RANGE",
             path: "since".into(),
@@ -688,10 +691,13 @@ pub fn replay(args: &Replay) -> Result<()> {
         );
         std::process::exit(coverage.exit_code());
     }
+    let (mut engine, mut queries) =
+        clio_server::metric_rules::compile(&cfg.compute, start).unwrap_or_else(|d| fail(&d));
     let signal = rule.input;
     let source = match signal {
         Signal::Log => "logs",
         Signal::Span => "traces",
+        Signal::Metric if rule.raw_metric() => clio_fs::raw::ROOT,
         Signal::Metric => "metrics",
     };
     let check_dir = if signal == Signal::Metric {
@@ -736,7 +742,25 @@ pub fn replay(args: &Replay) -> Result<()> {
         transitions.extend(out.transitions);
         intervals.extend(out.intervals);
     };
-    if signal == Signal::Metric {
+    let mut sources = vec![source];
+    let mut metric_coverage = None;
+    if let Some(query) = queries.first_mut() {
+        if cfg.compute.decision_journal {
+            sources.push("decision_journal");
+            let journal = clio_server::journal::clock(root, &epoch, start, end, &pace);
+            if journal.incomplete_clock {
+                reasons.push("metric restart history incomplete".into());
+            }
+            query.set_restarts(journal.restarts);
+        } else {
+            limits.push("evaluator restart times unavailable without decision_journal");
+        }
+        let mut out = clio_compute::Decisions::default();
+        let evidence = query.advance(root, &mut engine, end, &pace, &mut out);
+        metric_coverage = Some(evidence.coverage);
+        reasons.extend(evidence.reasons);
+        transitions.extend(out.transitions);
+    } else if signal == Signal::Metric {
         limits.push("OTLP intervals use retained minute deltas and latest gauges, original arrival order unavailable");
         for minute in start / 60000 + 1..=end / 60000 {
             if !pace.batch(0) {
@@ -869,7 +893,9 @@ pub fn replay(args: &Replay) -> Result<()> {
     if !health.complete() && reasons.is_empty() {
         reasons.push("unknown decision input".into());
     }
-    let coverage = if reasons.is_empty() {
+    let coverage = if let Some(c) = metric_coverage.filter(|c| *c != Coverage::Complete) {
+        c
+    } else if reasons.is_empty() {
         Coverage::Complete
     } else {
         Coverage::Partial
@@ -881,7 +907,7 @@ pub fn replay(args: &Replay) -> Result<()> {
     };
     println!(
         "{}",
-        json!({"limits":pace.limits,"throttled_ms":pace.throttled_ms(),"mode":args.mode,"rule":rule.id,"coverage":coverage,"reasons":reasons,"population":health.population,"quality":quality,"health":health,"sources_tried":[source],"limitations":limits,"transitions":transitions,"intervals":intervals})
+        json!({"limits":pace.limits,"throttled_ms":pace.throttled_ms(),"mode":args.mode,"rule":rule.id,"coverage":coverage,"reasons":reasons,"population":health.population,"quality":quality,"health":health,"sources_tried":sources,"limitations":limits,"transitions":transitions,"intervals":intervals})
     );
     std::process::exit(coverage.exit_code())
 }

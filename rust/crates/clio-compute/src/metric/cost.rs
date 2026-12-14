@@ -1,7 +1,7 @@
 use super::{BINARY, COUNTER, Checked, Error, MAX_MS, Result, Shape, error};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MetricLimits {
     pub max_selected_series: u64,

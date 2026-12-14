@@ -4,6 +4,7 @@
 pub mod config;
 pub mod journal;
 mod live;
+pub mod metric_rules;
 pub mod remote;
 pub mod server;
 pub mod store_manager;

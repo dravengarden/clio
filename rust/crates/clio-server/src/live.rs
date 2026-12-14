@@ -51,7 +51,8 @@ impl Worker {
             active[r.input as usize] = true;
         }
         let start = now_epoch_ms();
-        let mut engine = clio_cel::live(&config, start).map_err(|d| d.suggestion)?;
+        let (mut engine, queries) =
+            crate::metric_rules::compile(&config, start).map_err(|d| d.suggestion)?;
         let root = cfg.storage.data_dir.clone();
         let path = root.join("compute.checkpoint");
         let retain = parse_duration_ms(&cfg.signals.metrics.max_age)?;
@@ -59,7 +60,7 @@ impl Worker {
         let metric_lag = config
             .rules
             .iter()
-            .filter(|r| r.input == Signal::Metric)
+            .filter(|r| r.input == Signal::Metric && !r.raw_metric())
             .map(|r| r.lateness_ms)
             .min();
         let (tx, rx) = mpsc::sync_channel::<Job>((limit as usize / 512).min(1024));
@@ -133,7 +134,7 @@ impl Worker {
                     {
                         if now.saturating_sub(lag) / 60000 - minute > 1 {
                             gap_detected = true;
-                            engine.gap(Signal::Metric, now);
+                            engine.interval_gap(now);
                         }
                         minute = now.saturating_sub(lag) / 60000;
                         let end = minute * 60000;
@@ -162,12 +163,12 @@ impl Worker {
                         .unwrap_or(false)
                         {
                             gap_detected = true;
-                            engine.gap(Signal::Metric, now);
+                            engine.interval_gap(now);
                         }
                     }
                     if state.metric_gap.swap(false, Ordering::AcqRel) {
                         gap_detected = true;
-                        engine.gap(Signal::Metric, now);
+                        engine.interval_gap(now);
                     }
                     let mut lost = 0;
                     for signal in [Signal::Log, Signal::Span] {
@@ -186,7 +187,11 @@ impl Worker {
                         }
                         gap_detected = true;
                     }
-                    let output = engine.advance(now);
+                    let mut output = engine.advance(now);
+                    for query in &queries {
+                        let evidence = query.advance(&root, &mut engine, now, &pace, &mut output);
+                        gap_detected |= evidence.coverage != clio_core::Coverage::Complete;
+                    }
                     if let Some(j) = &mut journal {
                         j.tick(
                             &root,
@@ -196,10 +201,15 @@ impl Worker {
                             gap_detected
                                 || lost > 0
                                 || !drained
-                                || config
-                                    .rules
-                                    .iter()
-                                    .any(|r| engine.health(&r.id).is_none_or(|h| !h.complete())),
+                                || config.rules.iter().any(|r| {
+                                    engine.health(&r.id).is_none_or(|h| {
+                                        if r.raw_metric() {
+                                            h.warming
+                                        } else {
+                                            !h.complete()
+                                        }
+                                    })
+                                }),
                         );
                         gap_detected = false;
                     }

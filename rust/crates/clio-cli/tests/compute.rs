@@ -427,7 +427,7 @@ fn published_examples_and_materialized_stale() {
     let schema: Value =
         serde_json::from_str(include_str!("../../../../contracts/rule-v1.json")).unwrap();
     let cfg: ComputeConfig = serde_json::from_value(json!({"rules":schema["examples"]})).unwrap();
-    let mut live = clio_cel::live(&cfg, 0).unwrap();
+    let (mut live, _) = clio_server::metric_rules::compile(&cfg, 0).unwrap();
     let mut out = live.advance(60000).intervals;
     let mut interval = out
         .drain(..)
@@ -1798,5 +1798,314 @@ fn raw_metric_cli_diagnostics_plans_and_privacy() {
     assert_eq!(
         dir.run(&["capabilities"], 0)["metrics"]["schema"],
         "contracts/metric-plan-v1.json"
+    );
+}
+
+fn metric_fixture(dir: &Temp, base: u64, arrivals: &[(u64, u64, i64)], gap_ms: Option<u64>) {
+    use clio_core::raw::{Kind, Sample, SampleValue, Series};
+    use clio_fs::{
+        EvidenceAccess,
+        raw::{Budget, Limits, Loss, Writer},
+    };
+    let mut writer = Writer::open(&dir.0, EvidenceAccess::Private, Limits::default(), 1).unwrap();
+    let budget = Budget {
+        peak: 64 << 20,
+        cap: 64 << 20,
+        now_ns: (base + 10000) * 1_000_000,
+        cutoff_ns: 1,
+        max_services: 4,
+    };
+    let series = Arc::new(Series {
+        service: "test".into(),
+        scope: String::new(),
+        scope_version: String::new(),
+        scope_schema: String::new(),
+        scope_labels: std::collections::BTreeMap::default(),
+        resource: Arc::default(),
+        resource_schema: "".into(),
+        name: "pressure".into(),
+        unit: "1".into(),
+        kind: Kind::Gauge,
+        labels: [("id".into(), json!("a"))].into(),
+    });
+    let samples = arrivals.iter().map(|&(event, receive, v)| {
+        Ok(Sample {
+            series: series.clone(),
+            event_ns: (base + event) * 1_000_000,
+            received_ns: (base + receive) * 1_000_000,
+            start_ns: 0,
+            explicit_time: true,
+            flags: 0,
+            value: SampleValue::Int(v),
+        })
+    });
+    let loss = gap_ms.map(|ms| Loss {
+        source: "test".into(),
+        cause: "damaged".into(),
+        from_ns: (base + ms) * 1_000_000,
+        through_ns: (base + ms) * 1_000_000,
+        count: 1,
+    });
+    assert_eq!(
+        writer.append(samples, loss, budget).unwrap().accepted.len(),
+        arrivals.len()
+    );
+    writer.compact(budget).unwrap();
+}
+
+fn metric_config(dir: &Temp) -> clio_server::ClioConfig {
+    let text = format!(
+        r"machine='example'
+[storage]
+data_dir='{}'
+[compute]
+decision_journal=true
+[[compute.rules]]
+version=1
+id='pressure'
+input='metric'
+metric_query='last_over_time(pressure[100ms])'
+group_by='id'
+step_ms=100
+lateness_ms=20
+when='value > 8.0'
+clear_when='value < 3.0'
+for=100
+clear_for=100
+cooldown=600",
+        dir.0.display()
+    );
+    fs::write(dir.0.join("metrics.toml"), &text).unwrap();
+    toml::from_str(&text).unwrap()
+}
+
+#[test]
+fn metric_receive_order_and_episode_oracle() {
+    use clio_compute::{Decisions, Pacer};
+    let dir = Temp::new("metric-oracle");
+    let base = 400_000;
+    // An arrival one millisecond after close cannot rewrite that decision.
+    let stream = [
+        (100, 120, 9),
+        (200, 220, 9),
+        (300, 320, 1),
+        (400, 420, 1),
+        (400, 421, 10),
+        (500, 520, 1),
+        (600, 620, 1),
+        (700, 720, 1),
+        (800, 820, 9),
+        (900, 920, 9),
+        (250, 950, 10),
+    ];
+    metric_fixture(&dir, base, &stream, Some(500));
+    let mut cfg = metric_config(&dir);
+    let pace = Pacer::new(cfg.compute.limits.resolve().unwrap(), false);
+    let (mut engine, queries) =
+        clio_server::metric_rules::compile(&cfg.compute, base + 20).unwrap();
+    let mut out = Decisions::default();
+    // Independent two-successive-observation oracle, scanning the complete
+    // input afresh at each tick. Unknown observations break a run.
+    let (mut active, mut pending, mut delivery) = (false, false, 0);
+    let mut expected = vec![];
+    for tick in (100..=900).step_by(100) {
+        let at = base + tick + 20;
+        let visible = stream
+            .iter()
+            .enumerate()
+            .filter(|&(_, &(e, recv, _))| e > tick - 100 && e <= tick && recv <= tick + 20)
+            .max_by_key(|&(index, &(e, _, _))| (e, index));
+        let change = tick != 500
+            && visible.is_some_and(|(_, &(_, _, v))| if active { v < 3 } else { v > 8 });
+        if change && pending {
+            active = !active;
+            let send = at - delivery >= 600;
+            if send {
+                delivery = at;
+            }
+            expected.push((at, active, send));
+        }
+        pending = change && !pending;
+        let result = queries[0].advance(&dir.0, &mut engine, at, &pace, &mut out);
+        assert_eq!(result.ticks, 1);
+        assert_eq!(
+            result.coverage,
+            if tick == 500 {
+                Coverage::Partial
+            } else {
+                Coverage::Complete
+            }
+        );
+        if tick == 500 {
+            assert_eq!(result.reasons, ["damaged".to_owned()].into());
+        }
+        if tick == 200 {
+            let checkpoint = engine.checkpoint().unwrap();
+            engine = clio_server::metric_rules::compile(&cfg.compute, at)
+                .unwrap()
+                .0;
+            assert!(engine.restore(&checkpoint, at));
+        }
+    }
+    assert_eq!(
+        out.transitions
+            .iter()
+            .map(|t| (t.evaluation_time, t.firing, t.deliver))
+            .collect::<Vec<_>>(),
+        expected
+    );
+    let args = [
+        "replay",
+        "--rule",
+        "pressure",
+        "--config",
+        "metrics.toml",
+        "--since",
+        "400020",
+        "--until",
+        "400920",
+    ];
+    let result = dir.run(&args, 3);
+    assert_eq!(result["transitions"], json!(out.transitions));
+    assert_eq!(result["coverage"], "partial");
+    let rule = &mut cfg.compute.rules[0];
+    rule.metric_plan = Some(clio_promql::parse(&rule.metric_query.take().unwrap()).unwrap());
+    fs::write(dir.0.join("metrics.toml"), toml::to_string(&cfg).unwrap()).unwrap();
+    assert_eq!(dir.run(&args, 3)["transitions"], result["transitions"]);
+    cfg.compute.rules[0].metric_query = Some("pressure".into());
+    assert!(clio_server::metric_rules::compile(&cfg.compute, 0).is_err());
+}
+
+#[test]
+fn metric_journal_live_restart_and_recompute() {
+    let dir = Temp::new("metric-journal");
+    let base = clio_fs::now_epoch_ms() / 100 * 100 + 500;
+    let stream = (1..=16)
+        .map(|i| (i * 100, i * 100, if i < 10 { 10 } else { 1 }))
+        .collect::<Vec<_>>();
+    metric_fixture(&dir, base, &stream, None);
+    let config = metric_config(&dir);
+    for end in [base + 350, base + 1450] {
+        let manager = clio_server::StreamManager::open(&config, None).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(
+            end.saturating_sub(clio_fs::now_epoch_ms()),
+        ));
+        manager.close_observer();
+    }
+    let args = [
+        "replay",
+        "--rule",
+        "pressure",
+        "--config",
+        "metrics.toml",
+        "--since",
+        &(base + 20).to_string(),
+        "--until",
+        &(base + 1420).to_string(),
+        "--mode",
+        "decision",
+    ];
+    let recorded = dir.run(&args, 3);
+    assert_eq!(
+        recorded["transitions"].as_array().unwrap().len(),
+        2,
+        "{recorded}"
+    );
+    assert_eq!(recorded["transitions"][0]["evaluation_time"], base + 220);
+    assert_eq!(recorded["transitions"][1]["evaluation_time"], base + 1120);
+    let rerun = dir.run(&args[..9], 3);
+    assert!(rerun["reasons"].to_string().contains("restart"));
+    assert_eq!(rerun["transitions"], recorded["transitions"]);
+    fs::remove_dir_all(dir.0.join(clio_fs::raw::ROOT)).unwrap();
+    assert_eq!(dir.run(&args, 3)["transitions"], recorded["transitions"]);
+    assert_eq!(dir.run(&args[..9], 1)["coverage"], "unavailable");
+}
+
+#[test]
+fn metric_expected_keys_require_verified_membership() {
+    use clio_compute::{Decisions, Pacer};
+    use clio_core::raw::{Kind, Sample, SampleValue, Series};
+    use clio_fs::{
+        EvidenceAccess,
+        raw::{Budget, Limits, Writer},
+    };
+    let dir = Temp::new("metric-membership");
+    let base = 400_000;
+    let mut config = metric_config(&dir).compute;
+    let rule = &mut config.rules[0];
+    rule.expected_keys = vec!["a".into()];
+    rule.group_by = Some("target_id".into());
+    rule.when = "missing".into();
+    rule.clear_when = None;
+    rule.missing_for = Some(100);
+    rule.lateness_ms = 0;
+    rule.for_ms = 100;
+    rule.metric_query = Some("last_over_time(pressure{target_id=\"a\"}[100ms])".into());
+    let mut writer = Writer::open(&dir.0, EvidenceAccess::Private, Limits::default(), 1).unwrap();
+    let budget = Budget {
+        peak: 64 << 20,
+        cap: 64 << 20,
+        now_ns: (base + 1000) * 1_000_000,
+        cutoff_ns: 1,
+        max_services: 4,
+    };
+    let (mut engine, queries) = clio_server::metric_rules::compile(&config, base).unwrap();
+    let pace = Pacer::new(config.limits.resolve().unwrap(), true);
+    let mut out = Decisions::default();
+    for tick in 1..=7 {
+        let ms = base + tick * 100;
+        let mut entries = vec![
+            ("scrape_interval_ms", 100),
+            ("scrape_expected_ms", ms),
+            ("up", 1),
+        ];
+        if tick != 2 {
+            entries.push(("scrape_complete", 1));
+        }
+        if tick >= 5 {
+            entries.push(("pressure", 10));
+        }
+        let points = entries.into_iter().map(|(name, v)| {
+            Ok(Sample {
+                series: Arc::new(Series {
+                    service: "prometheus".into(),
+                    scope: "clio.pull".into(),
+                    scope_schema: String::new(),
+                    scope_version: String::new(),
+                    scope_labels: std::collections::BTreeMap::default(),
+                    resource: Arc::default(),
+                    resource_schema: "".into(),
+                    unit: "1".into(),
+                    kind: Kind::Gauge,
+                    name: name.into(),
+                    labels: [("target_id".into(), json!("a"))].into(),
+                }),
+                event_ns: ms * 1_000_000,
+                received_ns: ms * 1_000_000,
+                start_ns: 0,
+                flags: 0,
+                explicit_time: true,
+                value: SampleValue::Int(v.cast_signed()),
+            })
+        });
+        writer.append(points, [], budget).unwrap();
+        let quality = queries[0].advance(&dir.0, &mut engine, ms, &pace, &mut out);
+        assert_eq!(
+            quality.coverage,
+            if tick == 2 {
+                Coverage::Partial
+            } else {
+                Coverage::Complete
+            },
+            "{:?}",
+            quality.reasons
+        );
+    }
+    assert_eq!(
+        out.transitions
+            .iter()
+            .map(|t| (t.evaluation_time, t.firing, t.deliver))
+            .collect::<Vec<_>>(),
+        [(base + 400, true, true), (base + 600, false, false)]
     );
 }

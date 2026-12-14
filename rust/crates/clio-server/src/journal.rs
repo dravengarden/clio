@@ -136,6 +136,9 @@ pub struct Replay {
     pub transitions: Vec<Value>,
     pub intervals: Vec<Value>,
     pub ticks: usize,
+    pub incomplete_clock: bool,
+    /// Evaluation clock discontinuities, independent of recorded decisions.
+    pub restarts: Vec<(u64, u64)>,
 }
 fn frame(reader: &mut impl Read, pace: &Pacer) -> Option<(usize, Value)> {
     let mut prefix = [0; 4];
@@ -166,11 +169,29 @@ pub fn read(
     end: u64,
     pace: &Pacer,
 ) -> Replay {
+    scan(root, epoch, Some(rule), start, end, pace)
+}
+
+/// Recover evaluation-clock boundaries only. Recompute must never consume
+/// a recorded result, or use its delivery state to seed a new decision.
+#[must_use]
+pub fn clock(root: &Path, epoch: &str, start: u64, end: u64, pace: &Pacer) -> Replay {
+    scan(root, epoch, None, start, end, pace)
+}
+fn scan(
+    root: &Path,
+    epoch: &str,
+    rule: Option<&clio_compute::RuleV1>,
+    start: u64,
+    end: u64,
+    pace: &Pacer,
+) -> Replay {
     let mut result = Replay::default();
     let Ok(mut f) = fs_security::open_private_file_read(&root.join(NAME)) else {
         result
             .reasons
             .insert("decision journal absent or inaccessible".into());
+        result.incomplete_clock = true;
         return result;
     };
     let mut remaining = f.metadata().map_or(0, |m| m.len().min(MAX)) as usize;
@@ -182,6 +203,7 @@ pub fn read(
             result
                 .reasons
                 .insert("decision journal damaged, truncated or over budget".into());
+            result.incomplete_clock = true;
             break;
         };
         remaining = remaining.saturating_sub(n);
@@ -191,6 +213,7 @@ pub fn read(
             continue;
         }
         if v["epoch"] != epoch {
+            result.incomplete_clock = true;
             result
                 .reasons
                 .insert("decision journal configuration epoch mismatch".into());
@@ -198,7 +221,16 @@ pub fn read(
         }
         let session = v["session"].as_u64().unwrap_or(0);
         let seq = v["seq"].as_u64().unwrap_or(0);
-        if from > through || tick < from || previous.is_some_and(|p| p != (session, seq, from)) {
+        let discontinuity =
+            from > through || tick < from || previous.is_some_and(|p| p != (session, seq, from));
+        if previous.is_some_and(|(prior, _, _)| prior != session)
+            || session > start && previous.is_none()
+        {
+            result.restarts.push((through, session));
+        } else if discontinuity {
+            result.incomplete_clock = true;
+        }
+        if discontinuity {
             result
                 .reasons
                 .insert("decision journal discontinuity or restart".into());
@@ -211,6 +243,7 @@ pub fn read(
                 .insert("decision journal evidence loss".into());
         }
         result.ticks += 1;
+        let Some(rule) = rule else { continue };
         for (kind, time, dst) in [
             ("transitions", "evaluation_time", &mut result.transitions),
             ("intervals", "end_ms", &mut result.intervals),
@@ -242,6 +275,7 @@ pub fn read(
         }
     }
     if through < end {
+        result.incomplete_clock = true;
         result
             .reasons
             .insert("decision journal does not cover requested range".into());

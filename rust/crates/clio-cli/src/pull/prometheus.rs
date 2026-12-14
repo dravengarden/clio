@@ -409,8 +409,11 @@ async fn send(
             PREFIX.len() + bytes.len() + END.len() <= BATCH_BYTES,
             "oversize metric"
         );
+        // Serve bounds the decoded JSON tree by twice the wire length
+        // with a 256 KiB floor. Small, label-heavy points expand far more
+        // than 2x. Keep normal batches inside that floor.
         if count == clio_otlp::MAX_ITEMS_PER_REQUEST
-            || body.len() + 1 + bytes.len() + END.len() > BATCH_BYTES
+            || count > 0 && body.len() + 1 + bytes.len() + END.len() > 24 * 1024
         {
             body.extend(END);
             delivery.submit(cfg, &body).await?;

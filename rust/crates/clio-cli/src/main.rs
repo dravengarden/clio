@@ -197,7 +197,7 @@ enum Commands {
         #[arg(long, default_value_t = 2000)]
         max_points: usize,
     },
-    /// Read metric interval files and report totals per series.
+    /// Query raw samples, inspect scrape coverage, or report interval totals.
     #[command(subcommand_negates_reqs = true)]
     Metrics {
         #[command(subcommand)]

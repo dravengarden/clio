@@ -442,3 +442,264 @@ fn classic_reset_is_shared_before_aggregation() {
         &[("histogram_quantile(.25,sum by(le)(rate(h_bucket[5s])))", 1.)],
     );
 }
+
+// Reference v1: seconds, 5s left-open windows ending at 15s, bounded
+// predecessor, no endpoint extrapolation. Deliberately scan every input
+// for each timestamp. No plan nodes, data indexes or evaluator helpers.
+fn oracle_value(expr: &str, input: &[Sample], expected: f64, labels: &[(&str, &str)]) {
+    let output = execute(expr, input).unwrap();
+    assert_eq!(output.coverage, Coverage::Complete, "{expr}: {output:?}");
+    assert!(output.reasons.is_empty());
+    let [step] = output.steps.as_slice() else {
+        panic!("{expr}")
+    };
+    assert_eq!(step.at_ms, 15000);
+    let [row] = step.rows.as_slice() else {
+        panic!("{expr}: {step:?}")
+    };
+    assert_eq!(
+        row.labels,
+        labels
+            .iter()
+            .map(|&(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+        "{expr}"
+    );
+    let [sample] = row.samples.as_slice() else {
+        panic!("{expr}")
+    };
+    assert_eq!(sample.at_ns, 15_000_000_000);
+    assert!(
+        (sample.value - expected).abs() <= 1e-9 * expected.abs().max(1.),
+        "{expr}: {sample:?} vs {expected}"
+    );
+}
+
+#[test]
+fn brute_force_observations_and_grids_v1() {
+    let labels = [("__service__", "test"), ("id", "a")];
+    for seed in 1..=12 {
+        let mut stream = vec![(8, 10), (9, 10), (12, 16)];
+        if seed != 1 {
+            stream.extend([(12, seed * 7), (13, seed % 4), (15, seed + 1)]);
+        }
+        let latest = |at| stream.iter().rev().find(|&&(t, _)| t <= at).unwrap().1;
+        let counter: Vec<_> = stream.iter().map(|&(t, v)| point("c", "a", t, v)).collect();
+        let mut total = 0;
+        let mut resets = 0;
+        let mut previous = latest(10);
+        let mut last = 9;
+        for tick in 11..=15 {
+            if stream.iter().any(|&(t, _)| t == tick) {
+                let value = latest(tick);
+                if value < previous {
+                    resets += 1;
+                    total += value;
+                } else {
+                    total += value - previous;
+                }
+                previous = value;
+                last = tick;
+            }
+        }
+        for (expr, value) in [
+            ("increase(c[5s])", total as f64),
+            ("rate(c[5s])", total as f64 / (last - 9) as f64),
+            ("resets(c[5s])", f64::from(resets)),
+        ] {
+            oracle_value(expr, &counter, value, &labels);
+        }
+        let gauges: Vec<_> = stream
+            .iter()
+            .map(|&(t, v)| point("psi", "a", t, v))
+            .collect();
+        let values: Vec<_> = (11..=15)
+            .filter(|&t| stream.iter().any(|&(s, _)| s == t))
+            .map(|t| latest(t) as f64)
+            .collect();
+        let n = values.len() as f64;
+        let sum = values.iter().sum::<f64>();
+        let variance = values.iter().map(|v| v * v).sum::<f64>() / n - (sum / n).powi(2);
+        for (name, value) in [
+            ("sum", sum),
+            ("avg", sum / n),
+            ("count", n),
+            ("present", 1.),
+            ("stddev", variance.sqrt()),
+            ("stdvar", variance),
+            (
+                "max",
+                values.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+            ),
+            ("min", values.iter().copied().fold(f64::INFINITY, f64::min)),
+            ("last", latest(15) as f64),
+        ] {
+            oracle_value(
+                &format!("{name}_over_time(psi[5s])"),
+                &gauges,
+                value,
+                &labels,
+            );
+        }
+        let subquery = (11..=15)
+            .filter(|t| t % 2 == 0)
+            .map(|t| latest(t) as f64 + 1.)
+            .sum();
+        oracle_value("sum_over_time((psi+1)[5s:2s])", &gauges, subquery, &labels);
+        assert_eq!(
+            execute("psi", &gauges).unwrap().steps[0].rows[0].samples[0].integer,
+            Some(latest(15))
+        );
+    }
+}
+
+#[test]
+fn brute_force_distributions_and_host_signals_v1() {
+    let labels = [("__service__", "test"), ("id", "a")];
+    for (signal, used, capacity) in [
+        ("cpu", 13, 16),
+        ("swap", 3, 64),
+        ("memory", 57, 64),
+        ("disk", 999, 1000),
+        ("db_connections", 99, 100),
+        ("http_errors", 2, 500),
+    ] {
+        let points = [
+            point(signal, "a", 15, used),
+            point("capacity", "b", 15, 77),
+            point("capacity", "a", 15, capacity),
+        ];
+        oracle_value(
+            &format!("{signal} / on(id) capacity"),
+            &points,
+            used as f64 / capacity as f64,
+            &[("id", "a")],
+        );
+    }
+    let states = [1, 1, 0, 1, 0];
+    let points: Vec<_> = states
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| point("systemd_active", "a", 11 + i as u64, v))
+        .collect();
+    oracle_value(
+        "changes(systemd_active[5s])",
+        &points,
+        states.windows(2).filter(|w| w[0] != w[1]).count() as f64,
+        &labels,
+    );
+    let disk: Vec<_> = [11, 12, 15]
+        .map(|t| point("free", "a", t, 50 - 2 * t.cast_signed()))
+        .into();
+    oracle_value(
+        "predict_linear(free[5s],10)",
+        &disk,
+        50. - 2. * 25.,
+        &labels,
+    );
+
+    let buckets: Vec<_> = [("1", 3), ("4", 8), ("+Inf", 10)]
+        .into_iter()
+        .map(|(le, n)| {
+            let mut p = point("latency_bucket", "a", 15, n);
+            Arc::make_mut(&mut p.series)
+                .labels
+                .insert("le".into(), json!(le));
+            p
+        })
+        .collect();
+    let mut distribution = point("latency", "a", 15, 0);
+    Arc::make_mut(&mut distribution.series).kind = Kind::Exponential(Temporality::Cumulative);
+    let mut hist = ExpHistogram {
+        count: 10,
+        scale: 0,
+        ..Default::default()
+    };
+    hist.positive.bucket_counts = vec![3, 5, 2];
+    distribution.value = V::Exponential(hist);
+    for rank in 1..=10 {
+        let q = f64::from(rank) / 10.;
+        let (lower, upper, fraction) = if rank <= 3 {
+            (1., 2., f64::from(rank) / 3.)
+        } else if rank <= 8 {
+            (2., 4., f64::from(rank - 3) / 5.)
+        } else {
+            (4., 8., f64::from(rank - 8) / 2.)
+        };
+        let classic = if rank <= 3 {
+            fraction
+        } else if rank <= 8 {
+            1. + 3. * fraction
+        } else {
+            4.
+        };
+        oracle_value(
+            &format!("histogram_quantile({q},latency_bucket)"),
+            &buckets,
+            classic,
+            &labels,
+        );
+        oracle_value(
+            &format!("histogram_quantile({q},latency)"),
+            std::slice::from_ref(&distribution),
+            lower * f64::powf(upper / lower, fraction),
+            &labels,
+        );
+    }
+}
+
+#[test]
+fn captured_pressure_and_gap_oracle_v1() {
+    // Sanitized Linux CPU PSI averages (10, 60 and 300 seconds), in
+    // hundredths of a percent. Synthetic tick times and a single loss.
+    let input = [87, 68, 130];
+    let plan = compile("avg_over_time(psi[2s])").unwrap();
+    let pace = Pacer::new(Limits::default().resolve().unwrap(), true);
+    let mut data = Dataset::default();
+    let samples = input
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| point("psi", "a", 11 + i as u64, v));
+    data.load(&plan, samples, &pace).unwrap();
+    data.gaps.push(clio_compute::metric::Gap {
+        source: "test".into(),
+        cause: "loss".into(),
+        from_ns: 11_000_000_000,
+        through_ns: 11_000_000_000,
+        count: 1,
+    });
+    let output = plan
+        .run(
+            Grid {
+                from_ms: 11000,
+                to_ms: 13000,
+                step_ms: 1000,
+            },
+            &data,
+            &pace,
+        )
+        .unwrap();
+    assert_eq!(output.steps.len(), 3);
+    for (i, step) in output.steps.iter().enumerate() {
+        let window = &input[i.saturating_sub(1)..=i];
+        let reference = window.iter().sum::<i64>() as f64 / window.len() as f64;
+        assert_eq!(step.at_ms, 11000 + i as u64 * 1000);
+        assert_eq!(
+            step.quality.coverage,
+            if i < 2 {
+                Coverage::Partial
+            } else {
+                Coverage::Complete
+            }
+        );
+        assert_eq!(
+            step.quality.reasons,
+            if i < 2 {
+                ["loss".into()].into()
+            } else {
+                std::collections::BTreeSet::new()
+            }
+        );
+        assert!((step.rows[0].samples[0].value - reference).abs() <= 1e-9 * reference);
+    }
+}
