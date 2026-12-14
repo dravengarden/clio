@@ -71,6 +71,8 @@ Apply reader-group and safe publication rules to raw evidence too.
 
 - Verified-by: `test:rust/crates/clio-fs/src/tests.rs::second_owner_is_refused_and_maintain_reports_busy`
 - Verified-by: `test:rust/crates/clio-fs/src/tests.rs::records_are_readable_before_and_after_compression_exactly_once`
+- Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::native_values_ties_schema_and_staleness_survive_restart`
+- Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::concurrent_readers_only_observe_committed_prefixes`
 
 ### req-4z8q2n: Independent diagnostics
 
@@ -103,6 +105,7 @@ diagnostics and isolated collector queues.
 
 - Verified-by: `check:check-spec`
 - Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::published_examples_and_materialized_stale`
+- Verified-by: `test:rust/crates/clio-promql/tests/operators.rs::strict_syntax_types_and_arity`
 
 ### req-p2a001: Bounded Prometheus acquisition
 
@@ -123,8 +126,10 @@ Never retry partial or ambiguous batches wholesale. Persist bounded
 pending gap evidence across outages and restarts for later delivery.
 Defer pull `command`. Its only future role is bounded OpenMetrics stdout
 transport through this parser. Read-only query sources remain independent.
-
-- Verified-by: manual:Run isolated identities with slow, oversized, malformed and concurrent targets, then interrupt socket delivery across a split scrape and restart.
+- Verified-by: `test:rust/crates/clio-cli/tests/pull.rs::prometheus_preflight`
+- Verified-by: `test:rust/crates/clio-cli/tests/pull.rs::scrape_caps_deadline_and_recovery`
+- Verified-by: `test:rust/crates/clio-cli/tests/pull.rs::interrupted_split_and_socket_outage_persist_gaps_without_replay`
+- Verified-by: `test:rust/crates/clio-cli/tests/pull.rs::hung_target_does_not_block_other_targets_or_journal`
 
 ## Crate boundaries
 

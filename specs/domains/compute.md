@@ -143,6 +143,8 @@ block local OTLP ingress:
 - Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::deterministic_bounded_groups`
 - Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::shared_multiwindow_and_overflow_preserve_firing`
 - Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::track_patterns_virtual_clock_and_isolation`
+- Verified-by: `test:rust/crates/clio-promql/tests/operators.rs::cost_dimensions_and_runtime_exhaustion`
+- Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::metric_admission_precedes_decode_while_owner_is_live`
 
 ### req-c7n2y4: Deterministic clocks, episode lifecycle, and replay parity
 
@@ -179,6 +181,10 @@ during long periods without a match.
 - Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::pilot_replay_dir_isolated_and_unrecognized_extra_logs_partial`
 - Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::replay_read_only_directory_and_invalid_paths`
 - Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::replay_select_preserves_clock_gaps_and_intervals`
+- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::metric_receive_order_and_episode_oracle`
+- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::metric_journal_live_restart_and_recompute`
+- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::metric_restart_warms_before_resolution`
+- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::metric_expected_keys_require_verified_membership`
 
 ### req-c7n3z8: Pre-storage conditional span retention separation
 
@@ -241,8 +247,9 @@ nested `[d:s]` subqueries on epoch-aligned positive steps. The required operator
   `avg_over_time`, `min_over_time`, `max_over_time`, `last_over_time`,
   `present_over_time`, `quantile_over_time`, `stddev_over_time` and
   `stdvar_over_time` with equal observation weights.
-
-- Verified-by: manual:Compare structured and parsed plans on every operator, nested grids and ties. Reject malformed, ill-typed, ambiguous and over-budget cases.
+- Verified-by: `test:rust/crates/clio-promql/tests/operators.rs::strict_syntax_types_and_arity`
+- Verified-by: `test:rust/crates/clio-promql/tests/operators.rs::grouping_membership_matching_and_labels`
+- Verified-by: `test:rust/crates/clio-promql/tests/operators.rs::gauge_rollups_and_grids`
 
 ### req-p2e002: Observed counter and distribution semantics
 
@@ -266,8 +273,10 @@ zero buckets and logarithmic interpolation for signed exponential
 buckets away from zero. Cap a classic final infinite bucket at its
 finite lower bound. Empty or incompatible distributions yield no estimate
 with a reason. Never silently discard incompatible contributions.
-
-- Verified-by: manual:For 10 at second 9 and 16 at 12 over (10,15], require increase 6 and rate 2/s. Check resets, stale boundaries, zero buckets and schema changes.
+- Verified-by: `test:rust/crates/clio-promql/tests/operators.rs::brute_force_observations_and_grids_v1`
+- Verified-by: `test:rust/crates/clio-promql/tests/operators.rs::brute_force_distributions_and_host_signals_v1`
+- Verified-by: `test:rust/crates/clio-promql/tests/operators.rs::distributions_and_schema_changes`
+- Verified-by: `test:rust/crates/clio-promql/tests/operators.rs::classic_reset_is_shared_before_aggregation`
 
 ### req-p2e003: Evidence-aware absence
 
@@ -281,5 +290,7 @@ verified empty selections covering all expected targets and relevant
 ticks. A complete scrape can prove disappearance. A stale marker alone,
 push silence or failed scrape cannot. Unknown evidence cannot advance
 pending or clearing timers or resolve a firing episode.
-
-- Verified-by: manual:Contrast complete empty runs with stale-only, failed, late, pruned and skipped runs. Check absence, set difference and firing state at each tick.
+- Verified-by: `test:rust/crates/clio-promql/tests/operators.rs::absence_needs_complete_ticks`
+- Verified-by: `test:rust/crates/clio-promql/tests/operators.rs::stale_push_and_dependency_gaps_do_not_prove_absence`
+- Verified-by: `test:rust/crates/clio-promql/tests/operators.rs::captured_pressure_and_gap_oracle_v1`
+- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::metric_expected_keys_require_verified_membership`

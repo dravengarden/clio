@@ -68,8 +68,8 @@ in metric and global byte limits. Validate finite positive caps for
 active series, unique labels, resident bytes, overlap chunks and late
 window plus a block width of 1–2 hours. Reject inconsistent budgets.
 Require explicit sizing for 30 days. Surface early eviction as a gap.
-
-- Verified-by: manual:Check defaults, invalid widths and ceilings, then force byte eviction before age expiry.
+- Verified-by: `test:rust/crates/clio-server/src/config.rs::raw_budgets_and_retention_preflight`
+- Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::byte_eviction_preserves_proof_and_records_gap`
 
 ### req-b20029: Remote table defaults and validation
 

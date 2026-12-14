@@ -33,6 +33,8 @@ Summary storage omits full span detail and full mode retains events and links.
 - Verified-by: `test:rust/crates/clio-otlp/src/tests.rs::round_trips_logs_and_metrics_protobuf_preserving_types`
 - Verified-by: `test:rust/crates/clio-otlp/src/tests.rs::json_summary_rejected_and_malformed_datapoints_fail`
 - Verified-by: `test:rust/crates/clio-otlp/src/tests.rs::decodes_traces_json_preserving_events_links_in_full_mode`
+- Verified-by: `test:rust/crates/clio-otlp/src/tests.rs::native_metric_vector_json_protobuf_and_invalid_temporality`
+- Verified-by: `test:rust/crates/clio-server/src/store_manager.rs::unsupported_metric_diagnostic_lists_supported_histograms`
 
 ### req-2f8h5s: Bounded ingestion
 
@@ -85,12 +87,14 @@ stale or incomparable proof blocks retirement. Poll with bounded
 backoff and deadline. Neither HTTP 200 alone nor remote delivery proves
 sync. Retention can still expire previously durable data.
 
-- Verified-by: manual:Interleave two producers, delay sync, restart the writer and verify that partial replies and unrelated positions never release upstream data.
+
 - Verified-by: `test:rust/crates/clio-server/src/server.rs::round14_empty_logs_json_string_partial_success_and_decode_drop_stats`
 - Verified-by: `test:rust/crates/clio-server/src/server.rs::pull_unix_socket_emits_log_position_receipt_and_stats_synced_through`
 - Verified-by: `test:rust/crates/clio-server/src/server.rs::log_sync_receipt_vector_matches_openapi_and_parser`
 - Verified-by: `test:rust/crates/clio-server/src/store_manager.rs::stream_sync_position_validates_deserialization_and_covers`
 - Verified-by: `test:rust/crates/clio-cli/src/pull/transport.rs::ambiguous_http_responses_never_confirm_acceptance`
+- Verified-by: `test:rust/crates/clio-server/src/server.rs::metric_http_retryability_matches_publication_state`
+- Verified-by: `test:rust/crates/clio-cli/tests/pull.rs::retry_then_wait_for_same_epoch_and_crash_before_checkpoint`
 
 ### req-p2d001: Scrape translation and evidence
 
@@ -113,5 +117,7 @@ points. Establish complete membership only after all data and marker
 batches succeed and the completion point commits. Missing completion,
 lost state, partial acceptance, cap hits and skipped runs are gaps.
 Keep observed target failure queryable even when payload coverage fails.
-
-- Verified-by: manual:Compare both exposition formats through offline reads for valid, missing and decreasing buckets, disappearance, outage, partial delivery and recovery.
+- Verified-by: `test:rust/crates/clio-cli/src/pull/exposition.rs::malformed_or_incomplete_families_fail_the_scrape`
+- Verified-by: `test:rust/crates/clio-cli/src/pull/exposition.rs::interleaved_histograms_group_by_timestamp_and_labels`
+- Verified-by: `test:rust/crates/clio-cli/tests/pull.rs::scrape_restart_disappearance_and_failure_offline`
+- Verified-by: `test:rust/crates/clio-cli/tests/pull.rs::metric_retry_after_then_partial_does_not_commit_membership`

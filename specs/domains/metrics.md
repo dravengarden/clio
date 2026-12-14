@@ -51,8 +51,10 @@ explicit staleness separately from zero and numeric NaN. Keep existing
 explicit and exponential validation limits. Cut chunks on explicit
 schema, exponential scale or zero-threshold change. Preserve signed
 bucket regions, zero count, optional fields and exact counts.
-
-- Verified-by: manual:Round-trip adjacent integers above 2^53, signed extremes, stale points and schema changes through seal and restart. Exercise all three admission boundaries.
+- Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::native_values_ties_schema_and_staleness_survive_restart`
+- Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::fanout_labels_resident_and_overlap_bytes_are_independent`
+- Verified-by: `test:rust/crates/clio-server/src/store_manager.rs::expired_metric_points_are_rejected_without_creating_emitter_dir`
+- Verified-by: `test:rust/crates/clio-server/src/store_manager.rs::metric_future_skew_and_bucket_fanout_are_bounded`
 
 ### req-b20005: Collector loss and replay
 
@@ -67,6 +69,9 @@ gauges use latest timestamp with deterministic numeric tie-breaking. Storage seq
 - Verified-by: `test:rust/crates/clio-server/src/store_manager.rs::decode_rejects_mark_metric_interval_partial_and_legacy_v1_normalizes`
 - Verified-by: `test:rust/crates/clio-fs/src/tests.rs::round8_reopen_len_sidecar_halted_unreadable_compaction_and_metrics_loss_isolation`
 - Verified-by: `test:rust/crates/clio-server/src/store_manager.rs::round16_gauge_equal_ts_commutativity_corrupt_otlp_job_and_dormant_zst_reconcile`
+- Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::full_disk_and_bounded_loss_ledger_are_visible_offline`
+- Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::recovery_uncertainty_is_published_bounded_and_expires`
+- Verified-by: `test:rust/crates/clio-server/src/store_manager.rs::malformed_metric_loss_has_finite_receive_window`
 
 ### req-b20006: Exponential histogram
 
@@ -135,8 +140,11 @@ directory entries before atomic `CURRENT` replacement. Sync its parent
 before acknowledgment or reclamation. Publish pruning bounds in the
 replacement before deleting files. Ignore unpublished files and
 uncommitted tails on recovery. Never infer commitment from file size.
-
-- Verified-by: manual:Compare retained sequences with an append ledger across late overlaps, cap rejection, seal, compaction, expiry and restart.
+- Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::interrupted_wal_manifest_seal_and_reclamation_preserve_prefix`
+- Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::compaction_faults_preserve_late_sequence_ledger`
+- Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::pruning_publishes_gaps_and_never_reuses_sequences`
+- Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::bounded_admission_and_recovery_do_not_fold_identities`
+- Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::in_order_seals_keep_disjoint_blocks_immutable`
 
 ### req-p2b002: Lock-free raw snapshot
 
@@ -149,8 +157,9 @@ short reads, corruption and pruning yield explicit gaps. If no snapshot
 answers, report unavailable. Use bounded `pread` first. Correctness
 must never require `mmap`. Only `performance` may optimize sealed blocks
 with mappings where truncation-induced `SIGBUS` is precluded.
-
-- Verified-by: manual:Race readers with publication and unlink, truncate each input and repeat offline with mappings disabled. Require equal healthy answers and explicit faults without signals.
+- Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::concurrent_readers_only_observe_committed_prefixes`
+- Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::damage_tails_and_unpublished_files_are_not_commit_proof`
+- Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::identical_overlap_conflict_and_missing_ranges`
 
 ### req-p2b003: Offline metric diagnostics
 
@@ -162,5 +171,4 @@ health, duration, sample and missed counts) and `clio metrics gaps`
 (source, bounds, cause and loss count). Omit arbitrary raw label values,
 URLs and secrets by default, including errors. Report limits, truncation,
 coverage, reasons and source attempts with standard diagnostic exits.
-
-- Verified-by: manual:Snapshot all four JSON outputs with serve stopped, planted sensitive labels, a failed target, truncated results and a pruned range.
+- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::raw_metric_cli_diagnostics_plans_and_privacy`
