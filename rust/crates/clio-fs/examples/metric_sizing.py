@@ -52,12 +52,24 @@ def quantile(samples):
     return sorted(samples)[math.ceil(len(samples)*.95)-1]
 
 
-def post(sock, ns, name, count):
+def post(sock, ns, name, count, start=0, target=None):
     points = [{"timeUnixNano": str(ns), "asInt": str((SEED*i+ns//10**9)%1000),
                "attributes": [{"key": "slot", "value": {"stringValue": str(i)}}]}
-              for i in range(count)]
+              for i in range(start, start+count)]
+    if target:
+        # Reuse live label sets instead of interning a second, unrelated
+        # population of historical series in the writer catalog.
+        for i, point in enumerate(points, start):
+            for key, value in dict(target_id=target, instance="node", zone="a",
+                                   pool=str(i%16), generation="0").items():
+                point["attributes"].append({"key": key, "value": {"stringValue": value}})
     metric = {"name": name, "gauge": {"dataPoints": points}}
     data = {"resourceMetrics": [{"scopeMetrics": [{"metrics": [metric]}]}]}
+    if target:
+        resource = data["resourceMetrics"][0]
+        resource["resource"] = {"attributes": [{"key": "service.name",
+                                               "value": {"stringValue": "prometheus"}}]}
+        resource["scopeMetrics"][0]["scope"] = {"name": "clio.pull"}
     conn = http.client.HTTPConnection("localhost", timeout=20)
     conn.sock = socket.socket(socket.AF_UNIX)
     conn.sock.settimeout(20)
@@ -129,7 +141,9 @@ timeout_ms=10000
     start = time.monotonic()
     for day in reversed(range(30)):
         for index, name in enumerate(TARGETS):
-            post(sock, now-(day*86400+85800-index*30)*10**9, name+"_usage", 2000)
+            for offset in range(0, 2000, 500):
+                post(sock, now-(day*86400+85800-index*30)*10**9,
+                     name+"_usage", 500, offset, name)
     print("preload samples/s", 300000/(time.monotonic()-start), flush=True)
     initial = manifest(root)["high"]
     launch("pull")
