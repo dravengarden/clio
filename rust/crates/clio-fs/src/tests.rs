@@ -282,6 +282,7 @@ fn legacy_layout_stays_readable_and_sidecar_file_field_is_not_trusted() {
         trace_bloom: None,
         span_bloom: None,
         code_bloom: None,
+        search: None,
         payload_tag: None,
         meta_checksum: None,
         catalog: None,
@@ -2308,4 +2309,298 @@ fn ordinary_aggregation_bounds_groups_and_reports_omitted_records() {
     assert_eq!(complete.coverage, clio_core::Coverage::Complete);
     assert!(complete.truncated);
     assert_eq!(complete.dropped_group_records, 0);
+}
+
+fn search_segment(dir: &Path, n: u64, raw: &[u8]) -> SegmentMeta {
+    fs::create_dir_all(dir).unwrap();
+    let path = dir.join(seg_name(n));
+    fs::write(&path, zstd::encode_all(raw, 1).unwrap()).unwrap();
+    let meta = store::tests_summarize(raw, &path);
+    atomic_write_json(&dir.join(idx_name(n)), &meta).unwrap();
+    meta
+}
+
+fn contains(needle: &str) -> QuerySpec {
+    QuerySpec {
+        contains: Some(needle.into()),
+        ..QuerySpec::default()
+    }
+}
+
+fn unit(value: &str) -> QuerySpec {
+    QuerySpec {
+        field_equals: BTreeMap::from([("systemd.unit".into(), value.into())]),
+        ..QuerySpec::default()
+    }
+}
+
+// With no hints, filtered_history decodes every row and the caller applies
+// exactly the same row predicate. Count visits separately to verify pruning.
+fn search_history(dir: &Path, spec: &QuerySpec, force: bool) -> (Vec<Row>, Vec<String>, usize) {
+    let pace = compute::Pacer::new(compute::Limits::default().resolve().unwrap(), false);
+    let full = QuerySpec::default();
+    let mut visits = 0;
+    let mut rows = vec![];
+    let mut issues = compute::filtered_history(
+        dir,
+        0,
+        &pace,
+        if force { &full } else { spec },
+        |row, _, _| {
+            visits += 1;
+            if spec.matches(row) {
+                rows.push(row.clone());
+            }
+        },
+    )
+    .unwrap();
+    pace.report(&mut issues);
+    (rows, issues, visits)
+}
+
+#[test]
+fn v6_search_matches_full_scan_with_v5_missing_filters_and_raw() {
+    let tmp = TempDir::new("v6-mixed");
+    let dir = &tmp.0;
+    for n in [1, 2, 3, 4, 5] {
+        let mut row = rec(n, T0);
+        row.msg = "shared prefix".into();
+        row.fields
+            .insert("systemd.unit".into(), json!("worker.service"));
+        let raw = format!("{}\n", serde_json::to_string(&row).unwrap());
+        if n == 5 {
+            fs::write(dir.join(active_name(n)), raw).unwrap();
+            continue;
+        }
+        if n == 3 {
+            continue;
+        }
+        let mut meta = search_segment(dir, n, raw.as_bytes());
+        if n <= 2 {
+            if n == 1 {
+                meta.version = 5;
+            }
+            meta.search = None;
+            meta.seal_for_segment(&dir.join(seg_name(n))).unwrap();
+            atomic_write_json(&dir.join(idx_name(n)), &meta).unwrap();
+            assert!(meta.is_trusted_for(&dir.join(seg_name(n))));
+        }
+    }
+    let raw = format!(
+        r#"{{"clio_def":"res","id":1,"resource":{{"attributes":{{"zone":"WestRegion"}}}},"scope":{{"name":"QueueScope"}}}}
+{{"res":1,"received_unix_nano":{},"body":"shared Pre\u0046ix-SuFfix\n\"Quoted\" Éclair","event_name":"EventCode","attributes":{{"custom":"One\\Two","systemd.unit":"Worker.service"}}}}
+{{"received_unix_nano":{},"body":"second","attributes":{{"systemd.unit":42}}}}
+"#,
+        (T0 + 3000) * 1_000_000,
+        (T0 + 3000) * 1_000_000
+    );
+    let meta = search_segment(dir, 3, raw.as_bytes());
+    assert_eq!(meta.version, 6);
+    let search = meta.search.as_ref().unwrap();
+    assert!(search.tokens.as_ref().unwrap().might_contain(b"prefix"));
+    assert!(search.fragments.as_ref().unwrap().might_contain(b"efi"));
+    for spec in [contains("missing"), unit("other.service")] {
+        assert!(!meta.matches_query(&spec));
+        assert_eq!(search_history(dir, &spec, false).2, 3);
+    }
+    for needle in ["", "xx", "--", "Åmissing", "xy-zz"] {
+        assert_eq!(search_history(dir, &contains(needle), false).2, 6);
+    }
+    // Find a real positive collision on a trigram absent from all decoded values.
+    let collision = (0..1000)
+        .map(|i| format!("{i:03}"))
+        .find(|s| meta.matches_query(&contains(s)))
+        .unwrap();
+    assert!(
+        search_history(dir, &contains(&collision), true)
+            .0
+            .is_empty()
+    );
+    let specs = [
+        "shared",
+        "efi",
+        "FiX-sUF",
+        "fix\n\"qu",
+        "Éclair",
+        "Écl",
+        "streg",
+        "uesco",
+        "ntcod",
+        "e\\tw",
+        "x-",
+        "a",
+        "@",
+        "absent",
+        &collision,
+    ]
+    .into_iter()
+    .map(contains)
+    .chain([
+        unit("worker.service"),
+        unit("Worker.service"),
+        unit("42"),
+        unit("worker"),
+        unit("absent"),
+    ]);
+    for spec in specs {
+        let (expected, issues, visited) = search_history(dir, &spec, true);
+        assert!(issues.is_empty());
+        assert_eq!(visited, 6);
+        let (rows, actual, _) = search_history(dir, &spec, false);
+        assert_eq!(actual, issues);
+        assert_eq!(rows, expected, "{spec:?}");
+        let report = query_dir_report(dir, &spec).unwrap();
+        assert!(!report.incomplete() && !report.truncated);
+        assert_eq!(report.records, expected, "{spec:?}");
+    }
+    let mut spec = contains("shared");
+    spec.limit = 2;
+    let suffix = query_dir_report(dir, &spec).unwrap();
+    assert!(suffix.truncated);
+    assert_eq!(
+        suffix.records.iter().map(|r| r.ts_ms).collect::<Vec<_>>(),
+        [T0 + 4000, T0 + 5000]
+    );
+}
+
+#[test]
+fn v6_overflow_never_publishes_partial_search_sets() {
+    use std::fmt::Write as _;
+    let tmp = TempDir::new("v6-overflow");
+    let mut row = rec(1, T0);
+    row.msg.clear();
+    for n in 0..13_000 {
+        write!(
+            row.msg,
+            "{}{}{} ",
+            char::from(b'a' + (n / 676) as u8),
+            char::from(b'a' + (n / 26 % 26) as u8),
+            char::from(b'a' + (n % 26) as u8)
+        )
+        .unwrap();
+    }
+    row.msg.push_str("postoverflow");
+    row.fields.insert("systemd.unit".into(), json!("worker"));
+    let raw = format!("{}\n", serde_json::to_string(&row).unwrap());
+    let meta = search_segment(&tmp.0, 1, raw.as_bytes());
+    let search = meta.search.as_ref().unwrap();
+    assert!(search.fragments.is_none() && search.tokens.is_none() && search.units.is_some());
+    let spec = contains("overflow");
+    assert!(meta.matches_query(&spec));
+    assert_eq!(query_dir_report(&tmp.0, &spec).unwrap().records, [row]);
+    assert_eq!(
+        search_history(&tmp.0, &spec, false),
+        search_history(&tmp.0, &spec, true)
+    );
+}
+
+#[test]
+fn v6_corruption_is_reported_even_on_negative_probes() {
+    let tmp = TempDir::new("v6-damage");
+    let dir = &tmp.0;
+    let mut row = rec(1, T0);
+    row.msg = "recoverable".into();
+    row.fields.insert("systemd.unit".into(), json!("alpha"));
+    let raw = format!("{}\n", serde_json::to_string(&row).unwrap());
+    let meta = search_segment(dir, 1, raw.as_bytes());
+    let path = dir.join(idx_name(1));
+    let seg = dir.join(seg_name(1));
+    let miss = contains("absent");
+    assert!(!meta.matches_query(&miss));
+    let check = |needle: &str| {
+        let hit = contains(needle);
+        for spec in [&hit, &miss] {
+            let report = query_dir_report(dir, spec).unwrap();
+            assert_eq!(report.unreadable, 1);
+            assert_eq!(
+                report.records.len(),
+                usize::from(spec.contains == hit.contains)
+            );
+            let (rows, issues, visits) = search_history(dir, spec, false);
+            assert_eq!(rows, report.records);
+            assert_eq!(visits, 1);
+            assert_eq!(issues, ["1 unreadable or damaged files"]);
+        }
+    };
+    for (pointer, value) in [
+        ("/search/tokenizer", json!(2)),
+        ("/search/width", json!(4)),
+        ("/search/tokens/k", json!(8)),
+        ("/search/units/bits", json!(0)),
+        ("/search/fragments/data", json!("A".repeat(100_000))),
+        (
+            "/search/fragments",
+            serde_json::to_value(BloomIndex::from_keys(["xxx"], 1)).unwrap(),
+        ),
+        ("/search", json!(null)),
+    ] {
+        let mut bad = serde_json::to_value(&meta).unwrap();
+        *bad.pointer_mut(pointer).unwrap() = value;
+        atomic_write_json(&path, &bad).unwrap();
+        check("recoverable");
+    }
+    // Replace only the payload with a different valid frame. Its recovered
+    // row must remain visible even though the original filter excludes it.
+    atomic_write_json(&path, &meta).unwrap();
+    assert!(!meta.matches_query(&contains("replacement")));
+    fs::write(
+        &seg,
+        zstd::encode_all(raw.replace("recoverable", "replacement").as_bytes(), 1).unwrap(),
+    )
+    .unwrap();
+    check("replacement");
+}
+
+#[test]
+fn sealed_v5_still_requires_both_integrity_fields() {
+    let tmp = TempDir::new("v5-damage");
+    let dir = &tmp.0;
+    let seg = dir.join(seg_name(1));
+    let idx = dir.join(idx_name(1));
+    let raw = format!("{}\n", serde_json::to_string(&rec(1, T0)).unwrap());
+    let mut meta = search_segment(dir, 1, raw.as_bytes());
+    meta.version = 5;
+    meta.search = None;
+    meta.seal_for_segment(&seg).unwrap();
+    assert!(meta.is_trusted_for(&seg));
+    let mut damaged = meta.clone();
+    damaged.meta_checksum = None;
+    damaged.payload_tag = None;
+    assert_eq!(damaged.trust_for(&seg), MetaTrust::IntegrityMismatch);
+    damaged = meta.clone();
+    damaged.min_ts_ms += 1;
+    assert_eq!(damaged.trust_for(&seg), MetaTrust::IntegrityMismatch);
+    atomic_write_json(&idx, &meta).unwrap();
+    let new_raw = format!("{}\n", serde_json::to_string(&rec(2, T0)).unwrap());
+    fs::write(&seg, zstd::encode_all(new_raw.as_bytes(), 1).unwrap()).unwrap();
+    let report = query_dir_report(dir, &QuerySpec::default()).unwrap();
+    assert_eq!(report.unreadable, 1);
+    assert_eq!(report.records, [rec(2, T0)]);
+}
+
+#[test]
+fn v6_suffix_retains_conservative_truncation_and_equal_time_order() {
+    let tmp = TempDir::new("v6-suffix");
+    for n in 1..=3 {
+        let mut row = rec(n, T0);
+        row.ts_ms = T0;
+        row.msg = if n == 1 { "unrelated" } else { "shared" }.into();
+        let raw = format!("{}\n", serde_json::to_string(&row).unwrap());
+        search_segment(&tmp.0, n, raw.as_bytes());
+    }
+    let spec = QuerySpec {
+        limit: 2,
+        ..contains("shared")
+    };
+    let report = query_dir_report(&tmp.0, &spec).unwrap();
+    assert!(report.truncated);
+    assert!(!report.incomplete());
+    assert_eq!(
+        report
+            .records
+            .iter()
+            .filter_map(|r| r.id.as_deref())
+            .collect::<Vec<_>>(),
+        ["rec-2", "rec-3"]
+    );
 }

@@ -918,6 +918,7 @@ const MAX_INDEX_SERVICES_COUNT: usize = 256;
 #[allow(clippy::struct_excessive_bools)]
 struct SegmentSummaryBuilder {
     meta: SegmentMeta,
+    search: crate::bloom::SearchBuilder,
     services: BTreeSet<String>,
     services_bytes: usize,
     services_overflow: bool,
@@ -933,6 +934,7 @@ struct SegmentSummaryBuilder {
 impl SegmentSummaryBuilder {
     fn new(raw_bytes: u64) -> Self {
         Self {
+            search: crate::bloom::SearchBuilder::default(),
             meta: SegmentMeta {
                 version: crate::CURRENT_INDEX_VERSION,
                 file: String::new(),
@@ -949,6 +951,7 @@ impl SegmentSummaryBuilder {
                 trace_bloom: None,
                 span_bloom: None,
                 code_bloom: None,
+                search: None,
                 payload_tag: None,
                 meta_checksum: None,
                 catalog: Some(crate::compute::Catalog::default()),
@@ -987,6 +990,7 @@ impl SegmentSummaryBuilder {
             c.observe(&rec, event.as_deref());
         }
 
+        self.search.observe(&rec);
         self.meta.min_ts_ms = self.meta.min_ts_ms.min(rec.ts_ms);
         self.meta.max_ts_ms = self.meta.max_ts_ms.max(rec.ts_ms);
         self.meta.record_count += 1;
@@ -1059,6 +1063,7 @@ impl SegmentSummaryBuilder {
         if self.meta.record_count == 0 {
             self.meta.min_ts_ms = 0;
         }
+        self.meta.search = self.search.finish();
         self.meta.services = if self.services_overflow {
             Vec::new()
         } else {
@@ -1353,7 +1358,7 @@ pub(crate) fn retain_with_delta(
     let mut pruned_max = None::<u64>;
 
     for (path, meta) in listing.segments {
-        // Trust sidecar `max_ts_ms` only when the full v5 index checksum + payload tag verify;
+        // Trust sidecar `max_ts_ms` only when the full index checksum + payload tag verify;
         // otherwise always stream-validate the payload (R13#12, R14#10, R14#17).
         let trusted = meta.is_trusted_for(&path);
         let should_check_age = !trusted || meta.max_ts_ms < cutoff;

@@ -260,7 +260,10 @@ pub(crate) fn list_paced(
                     Ok((_, None)) => fs::symlink_metadata(&active_path).ok().map(|m| m.len()),
                     Err(_) => None,
                 };
-                let trusted = meta.is_trusted_for(&seg_path);
+                let trusted = pace.map_or_else(
+                    || meta.is_trusted_for(&seg_path),
+                    |p| crate::compute::verified(&seg_path, &meta, p),
+                );
                 if !trusted || raw_len != Some(meta.raw_bytes) {
                     listing.unreadable += 1;
                 }

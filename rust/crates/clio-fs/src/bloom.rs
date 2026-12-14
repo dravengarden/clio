@@ -1,6 +1,6 @@
 //! Compact, dependency-free Bloom filter serialized as compact base64 inside
 //! `seg-<n>.idx.json` for O(1) cold-segment pruning on `trace_id`, `span_id`,
-//! and `code` / `event_name` queries.
+//! `code` / `event_name`, exact unit and substring queries.
 //!
 //! Safety invariant: **zero false negatives**. Corrupt or invalid serialized
 //! bitsets fail open (`might_contain` returns `true`) so queries never skip
@@ -27,10 +27,28 @@ pub struct BloomIndex {
     /// Number of bits (`bits == decoded_bytes.len() * 8`).
     pub bits: u32,
     /// Canonical standard base64-encoded bitset.
+    #[serde(deserialize_with = "bounded_data")]
     pub data: String,
     /// 64-bit integrity digest over `(k, bits, raw_bytes)` so tampered metadata or flipped bits
     /// fail open instead of silently pruning matching rows (R11#6).
     pub checksum: u64,
+}
+
+fn bounded_data<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    struct Data;
+    impl serde::de::Visitor<'_> for Data {
+        type Value = String;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a bounded base64 Bloom bitset")
+        }
+        fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<String, E> {
+            if s.len() > MAX_BLOOM_BYTES.div_ceil(3) * 4 {
+                return Err(E::custom("oversized Bloom bitset"));
+            }
+            Ok(s.to_owned())
+        }
+    }
+    d.deserialize_str(Data)
 }
 
 impl BloomIndex {
@@ -90,6 +108,7 @@ impl BloomIndex {
             || self.bits == 0
             || !self.bits.is_multiple_of(8)
             || (self.bits as usize) > MAX_BLOOM_BYTES * 8
+            || self.data.len() != (self.bits as usize / 8).div_ceil(3) * 4
         {
             return None;
         }
@@ -116,8 +135,11 @@ impl BloomIndex {
         let Some(bytes) = self.decode_verified() else {
             return true;
         };
+        self.probe(&bytes, double_hash(key))
+    }
+
+    fn probe(&self, bytes: &[u8], (h1, h2): (u64, u64)) -> bool {
         let num_bits = u64::from(self.bits);
-        let (h1, h2) = double_hash(key);
         for i in 0..u64::from(self.k) {
             let pos = (h1.wrapping_add(i.wrapping_mul(h2)) % num_bits) as usize;
             if (bytes[pos >> 3] & (1_u8 << (pos & 7))) == 0 {
@@ -125,6 +147,150 @@ impl BloomIndex {
             }
         }
         true
+    }
+}
+
+// Three independent filters, each at most 16 KiB decoded. Limit construction
+// to 15 KiB each so even base64 plus JSON framing fits within 64 KiB.
+const SEARCH_BITS: usize = 15 * 1024 * 8;
+const SEARCH_KEYS: usize = SEARCH_BITS / 10;
+const TOKENIZER: u8 = 1;
+const WIDTH: u8 = 3;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchIndex {
+    pub tokenizer: u8,
+    pub width: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub units: Option<BloomIndex>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<BloomIndex>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fragments: Option<BloomIndex>,
+}
+
+fn runs(s: &str) -> impl Iterator<Item = &[u8]> {
+    s.as_bytes()
+        .split(|b| !b.is_ascii_alphanumeric())
+        .filter(|r| !r.is_empty())
+}
+
+impl SearchIndex {
+    pub(crate) fn filters(&self) -> [&Option<BloomIndex>; 3] {
+        [&self.units, &self.tokens, &self.fragments]
+    }
+
+    pub(crate) fn valid(&self) -> bool {
+        self.tokenizer == TOKENIZER
+            && self.width == WIDTH
+            && self
+                .filters()
+                .into_iter()
+                .flatten()
+                .all(|b| b.bits as usize <= SEARCH_BITS && b.is_valid())
+    }
+
+    pub(crate) fn candidate(&self, spec: &clio_core::QuerySpec) -> bool {
+        if self.tokenizer != TOKENIZER || self.width != WIDTH {
+            return true;
+        }
+        if let Some(unit) = spec.field_equals.get("systemd.unit")
+            && let Some(filter) = &self.units
+            && !filter.might_contain(unit.as_bytes())
+        {
+            return false;
+        }
+        // Even a complete needle token may be an infix in the haystack.
+        // Decode once per segment, then probe only necessary byte windows.
+        if let Some(needle) = spec.contains.as_deref()
+            && needle.is_ascii()
+            && let Some(filter) = &self.fragments
+            && let Some(bits) = filter.decode_verified()
+        {
+            return runs(needle)
+                .flat_map(|r| r.windows(usize::from(WIDTH)))
+                .all(|w| filter.probe(&bits, double_hash_ascii_lower(w)));
+        }
+        true
+    }
+}
+
+#[derive(Default)]
+struct Keys {
+    hashes: std::collections::HashSet<(u64, u64)>,
+    overflow: bool,
+}
+
+impl Keys {
+    fn insert(&mut self, hash: (u64, u64)) {
+        if !self.overflow && self.hashes.insert(hash) && self.hashes.len() > SEARCH_KEYS {
+            self.omit();
+        }
+    }
+    fn omit(&mut self) {
+        self.overflow = true;
+        self.hashes.clear();
+    }
+    fn finish(self) -> Option<BloomIndex> {
+        let count = self.hashes.len();
+        BloomIndex::from_hashes(self.hashes, count)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct SearchBuilder {
+    units: Keys,
+    tokens: Keys,
+    fragments: Keys,
+}
+
+impl SearchBuilder {
+    pub(crate) fn observe(&mut self, row: &clio_core::Row) {
+        if let Some(unit) = row.fields.get("systemd.unit") {
+            // QuerySpec compares non-strings using their JSON representation.
+            if let Some(s) = unit.as_str() {
+                self.units.insert(double_hash(s.as_bytes()));
+            } else {
+                let mut hash = KeyHash::new();
+                if serde_json::to_writer(&mut hash, unit).is_ok() {
+                    self.units.insert(hash.finish());
+                } else {
+                    self.units.omit();
+                }
+            }
+        }
+        let values = std::iter::once(row.msg.as_str())
+            .chain(row.code.as_deref())
+            .chain(row.fields.values().filter_map(serde_json::Value::as_str));
+        for run in values.flat_map(runs) {
+            if self.tokens.overflow && self.fragments.overflow {
+                break;
+            }
+            if !self.tokens.overflow {
+                self.tokens.insert(double_hash_ascii_lower(run));
+            }
+            for window in run.windows(usize::from(WIDTH)) {
+                if self.fragments.overflow {
+                    break;
+                }
+                self.fragments.insert(double_hash_ascii_lower(window));
+            }
+        }
+    }
+
+    pub(crate) fn finish(self) -> Option<Box<SearchIndex>> {
+        let index = SearchIndex {
+            tokenizer: TOKENIZER,
+            width: WIDTH,
+            units: self.units.finish(),
+            tokens: self.tokens.finish(),
+            fragments: self.fragments.finish(),
+        };
+        index
+            .filters()
+            .iter()
+            .any(|f| f.is_some())
+            .then(|| Box::new(index))
     }
 }
 
@@ -151,10 +317,38 @@ fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
+// Stream serialized JSON equality keys without allocating a second copy.
+struct KeyHash(u64, u64);
+
+impl KeyHash {
+    fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325, 0x8422_2325_cbf2_9ce4)
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        self.0 = fnv1a64(bytes, self.0);
+        self.1 = fnv1a64(bytes, self.1);
+    }
+
+    fn finish(self) -> (u64, u64) {
+        (splitmix64(self.0), splitmix64(self.1) | 1)
+    }
+}
+
+impl std::io::Write for KeyHash {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.update(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 pub(crate) fn double_hash(bytes: &[u8]) -> (u64, u64) {
-    let h1 = splitmix64(fnv1a64(bytes, 0xcbf2_9ce4_8422_2325));
-    let h2 = splitmix64(fnv1a64(bytes, 0x8422_2325_cbf2_9ce4)) | 1;
-    (h1, h2)
+    let mut hash = KeyHash::new();
+    hash.update(bytes);
+    hash.finish()
 }
 
 /// Compute `double_hash` over ASCII-lowercased bytes without allocating a temporary `String` (R17#17).
@@ -250,6 +444,27 @@ fn b64_decode(input: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_budget_bounds_even_pretty_json_and_omits_overflow() {
+        let mut keys = Keys::default();
+        for n in 0..SEARCH_KEYS {
+            keys.insert(double_hash(&n.to_le_bytes()));
+        }
+        let full = BloomIndex::from_hashes(keys.hashes.iter().copied(), SEARCH_KEYS).unwrap();
+        let index = SearchIndex {
+            tokenizer: TOKENIZER,
+            width: WIDTH,
+            units: Some(full.clone()),
+            tokens: Some(full.clone()),
+            fragments: Some(full),
+        };
+        assert!(index.valid());
+        assert!(serde_json::to_vec_pretty(&index).unwrap().len() < 64 * 1024);
+        keys.insert(double_hash(b"overflow"));
+        keys.insert(double_hash(b"late"));
+        assert!(keys.finish().is_none());
+    }
 
     #[test]
     fn bloom_has_zero_false_negatives_and_low_fpr() {

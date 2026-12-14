@@ -432,7 +432,7 @@ fn scan(
         lines(Meter(file, pace, true), true, len, visit)
     }
 }
-fn verified(path: &Path, m: &super::SegmentMeta, pace: &Pacer) -> bool {
+pub(super) fn verified(path: &Path, m: &super::SegmentMeta, pace: &Pacer) -> bool {
     m.trust_with(path, || {
         let mut file = TaggedFile::open(path)?;
         let mut block = vec![0; 65536];

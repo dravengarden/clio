@@ -127,7 +127,7 @@ impl Policy {
 
 /// Segment index version with strict unresolved-definition validation, checksummed Bloom indexes,
 /// and empty-string presence compatibility across `trace_id`/`span_id`/`code`/`event_name` (R9#19, R10#25, R12#12).
-pub(crate) const CURRENT_INDEX_VERSION: u8 = 5;
+pub(crate) const CURRENT_INDEX_VERSION: u8 = 6;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SegmentMeta {
@@ -173,6 +173,8 @@ pub struct SegmentMeta {
         skip_serializing_if = "Option::is_none"
     )]
     pub code_bloom: Option<BloomIndex>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search: Option<Box<bloom::SearchIndex>>,
     /// 128-bit digest binding this index to its `.jsonl.zst` payload's length and full contents (R14#10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload_tag: Option<String>,
@@ -182,7 +184,7 @@ pub struct SegmentMeta {
     pub meta_checksum: Option<u64>,
 }
 
-/// Stream the complete v5 compressed payload through the same tag function
+/// Stream the complete compressed payload through the same tag function
 /// for pre-pruning verification and for fused decompression.
 struct TaggedFile {
     file: std::fs::File,
@@ -297,7 +299,18 @@ impl SegmentMeta {
                 u8::from(self.has_codes),
             ],
         );
-        for b in [&self.trace_bloom, &self.span_bloom, &self.code_bloom] {
+        // Preserve the exact v5 byte sequence, including absence of any extension marker.
+        if self.version == 6 {
+            match self.search.as_deref() {
+                Some(index) => feed(&mut h, &[1, index.tokenizer, index.width]),
+                None => feed(&mut h, &[0]),
+            }
+        }
+        let search = self.search.iter().flat_map(|s| s.filters());
+        for b in [&self.trace_bloom, &self.span_bloom, &self.code_bloom]
+            .into_iter()
+            .chain(search)
+        {
             match b {
                 Some(bl) => {
                     feed(&mut h, &[1]);
@@ -320,7 +333,7 @@ impl SegmentMeta {
     }
 
     /// Seal `payload_tag` and `meta_checksum` against the finalized compressed file `seg_path`.
-    pub(crate) fn seal_for_segment(&mut self, seg_path: &Path) -> io::Result<()> {
+    pub fn seal_for_segment(&mut self, seg_path: &Path) -> io::Result<()> {
         let (len, tag) = compute_payload_tag(seg_path)?;
         self.compressed_bytes = len;
         self.payload_tag = Some(tag);
@@ -342,13 +355,15 @@ impl SegmentMeta {
         seg_path: &Path,
         tag: impl FnOnce() -> io::Result<(u64, String)>,
     ) -> MetaTrust {
-        if self.version < CURRENT_INDEX_VERSION
-            && self.meta_checksum.is_none()
-            && self.payload_tag.is_none()
-        {
+        if self.version < 5 && self.meta_checksum.is_none() && self.payload_tag.is_none() {
             return MetaTrust::LegacyUnsealed;
         }
-        if self.version != CURRENT_INDEX_VERSION {
+        if !matches!(self.version, 5 | CURRENT_INDEX_VERSION) {
+            return MetaTrust::IntegrityMismatch;
+        }
+        if let Some(search) = &self.search
+            && (self.version != 6 || !search.valid())
+        {
             return MetaTrust::IntegrityMismatch;
         }
         if seg_path.file_name().and_then(|n| n.to_str()) != Some(self.file.as_str()) {
@@ -370,7 +385,7 @@ impl SegmentMeta {
         }
     }
 
-    /// Return `true` only when this sidecar matches the exact current index version, generation
+    /// Return `true` only when this sidecar matches the supported sealed index version, generation
     /// filename, full metadata integrity checksum, and observed compressed payload tag (R14#10).
     #[must_use]
     pub(crate) fn is_trusted_for(&self, seg_path: &Path) -> bool {
@@ -378,8 +393,20 @@ impl SegmentMeta {
     }
 
     fn matches_query(&self, spec: &QuerySpec) -> bool {
+        self.matches_base(spec) && self.matches_search(spec)
+    }
+
+    fn matches_search(&self, spec: &QuerySpec) -> bool {
+        self.version != 6
+            || self
+                .search
+                .as_ref()
+                .is_none_or(|index| index.candidate(spec))
+    }
+
+    fn matches_base(&self, spec: &QuerySpec) -> bool {
         // Never prune pre-upgrade or unknown future index versions (R9#19, R10#25, R14#10).
-        if self.version != CURRENT_INDEX_VERSION {
+        if !matches!(self.version, 5 | CURRENT_INDEX_VERSION) {
             return true;
         }
         if let Some(from) = spec.from_ms
@@ -500,6 +527,7 @@ impl SegmentMeta {
             trace_bloom: None,
             span_bloom: None,
             code_bloom: None,
+            search: None,
             payload_tag: None,
             meta_checksum: None,
             catalog: None,
@@ -1088,13 +1116,18 @@ pub fn query_dir_report(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<Query
         if let Some(meta) = &file.meta
             && validated_v4
         {
-            if !meta.matches_query(spec) {
+            if !meta.matches_base(spec) {
                 continue;
             }
             if discarded_max_rank.is_some_and(|cut| meta.max_ts_ms <= cut.ts_ms)
                 || (newest.len() >= limit && meta.max_ts_ms <= newest[newest.len() - limit].0.ts_ms)
             {
                 truncated = true;
+                continue;
+            }
+            // Keep v5 suffix truncation accounting even when v6 could
+            // exclude an older generation without decoding it.
+            if !meta.matches_search(spec) {
                 continue;
             }
         }
