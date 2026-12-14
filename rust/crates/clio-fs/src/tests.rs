@@ -2824,7 +2824,7 @@ fn proven_prefix_survives_len_slot_reuse_generation_replacement_and_epoch_change
     );
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn reader_group_applies_0750_0640_across_lifecycle_keeping_owner_lock_private() {
     use std::os::unix::fs::MetadataExt;
@@ -3141,7 +3141,7 @@ fn continuous_ingestion_does_not_starve_grouped_sync_deadline() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn maintain_dir_locks_before_touching_permissions_and_preserves_reader_group() {
     use std::os::unix::fs::MetadataExt;
@@ -3208,4 +3208,128 @@ fn maintain_dir_locks_before_touching_permissions_and_preserves_reader_group() {
             assert_eq!(meta.gid(), gid);
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn maintain_dir_rejects_mixed_0750_dir_with_private_0600_active_files() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let tmp = TempDir::new("maintain-mixed-0750-0600");
+    let stream_dir = tmp.0.join("logs-stream");
+    let gid = unsafe { libc::getegid() };
+
+    // Create a private stream (`0700` dir, `0600` active + policy), then widen ONLY the
+    // directory to `0750` (leaving `active-1.jsonl` strictly private `0600`).
+    let now_ms = now_epoch_ms();
+    {
+        let mut st = LogFsStore::open(&stream_dir, Some(small_policy())).unwrap();
+        let def = Arc::new(Definition::service("svc"));
+        st.write(&sample_log_record("private-secret", now_ms), Some(&def))
+            .unwrap();
+    }
+    fs::set_permissions(&stream_dir, fs::Permissions::from_mode(0o750)).unwrap();
+
+    // Both detection and `maintain_dir` MUST fail closed on mixed private/delegated evidence
+    // without promoting `0600` evidence to `0640` segments (#1 / #7).
+    assert!(
+        fs_security::detect_existing_dir_evidence_access(&stream_dir).is_err(),
+        "mixed 0750 dir with 0600 evidence must fail detection"
+    );
+    assert!(
+        maintain_dir(&stream_dir, None, now_ms + 2000, true).is_err(),
+        "maintain_dir must fail closed on mixed 0750/0600 stream"
+    );
+    assert!(
+        !stream_dir.join(seg_name(1)).exists(),
+        "must not publish 0640 compressed segment from mixed private active file"
+    );
+    let act_meta = fs::symlink_metadata(stream_dir.join(active_name(1))).unwrap();
+    assert_eq!(act_meta.mode() & 0o777, 0o600);
+    assert_eq!(fs::symlink_metadata(&stream_dir).unwrap().gid(), gid);
+}
+
+#[test]
+fn reopen_sync_fault_surfaces_in_writer_stats_and_last_sync_error() {
+    use crate::store::{DefRef, Pending, StreamCore, SyncStage};
+
+    let tmp = TempDir::new("reopen-sync-error-surface");
+    let make_pending = |msg: &str, ts: u64| Pending {
+        def: DefRef::Def(Arc::new(Definition::service("journal"))),
+        line: serde_json::to_vec(&sample_log_record(msg, ts)).unwrap(),
+        _def_charge: None,
+    };
+
+    // Simulate crash leaving an unsynced tail on generation 1.
+    {
+        let mut core = StreamCore::open_with_access(
+            &tmp.0,
+            Some(small_policy()),
+            crate::EvidenceAccess::Private,
+        )
+        .unwrap();
+        core.append_records_counted_with_pos(&[make_pending("b1", T0)], T0)
+            .3
+            .unwrap();
+        core.sync_active().unwrap();
+        core.append_records_counted_with_pos(&[make_pending("b2-unsynced", T0 + 1000)], T0 + 1000)
+            .3
+            .unwrap();
+    }
+
+    // Reopen via `AsyncLogWriter` with Data sync failing during reopen barrier: the writer
+    // MUST surface the reopen sync error in `stats().sync_errors` AND `last_sync_error()`
+    // while safely allocating fresh generation 2 on the next append (#6 / #2).
+    let opts = WriterOptions {
+        flush_interval: Duration::from_mins(1),
+        sync_interval: Duration::from_mins(1),
+        sync_hook: Some(Arc::new(|stage| {
+            if stage == SyncStage::Data {
+                Err(std::io::Error::other("injected reopen data sync fault"))
+            } else {
+                Ok(())
+            }
+        })),
+        ..WriterOptions::default()
+    };
+    let writer = AsyncLogWriter::open(&tmp.0, Some(small_policy()), &opts).unwrap();
+    assert!(
+        writer.stats().sync_errors.load(Ordering::Relaxed) >= 1,
+        "failed reopen durability barrier must increment writer sync_errors"
+    );
+    let err_msg = writer
+        .last_sync_error()
+        .expect("failed reopen durability barrier must populate last_sync_error");
+    assert!(
+        err_msg.contains("reopen durability sync failed"),
+        "unexpected reopen sync diagnostic: {err_msg}"
+    );
+    let def = Arc::new(Definition::service("journal"));
+    let (_, _, pos) = writer.write_batch_sync_with_position(&[(
+        Arc::clone(&def),
+        sample_log_record("after-reopen-fault", T0 + 2000),
+    )]);
+    assert_eq!(pos.unwrap().generation, 2);
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+#[test]
+fn non_linux_unix_rejects_reader_group_with_unsupported() {
+    let tmp = TempDir::new("nonlinux-reader-group-refuse");
+    let gid = unsafe { libc::getegid() };
+    // Private mode succeeds.
+    let priv_opts = WriterOptions::default();
+    let _priv_w = AsyncLogWriter::open(&tmp.0.join("priv"), Some(small_policy()), &priv_opts)
+        .expect("private writer succeeds on non-Linux Unix");
+    // Delegated ReaderGroup fails closed with Unsupported (#8 / #10).
+    let del_opts = WriterOptions {
+        evidence_access: crate::EvidenceAccess::ReaderGroup(gid),
+        ..WriterOptions::default()
+    };
+    let err = AsyncLogWriter::open(&tmp.0.join("delegated"), Some(small_policy()), &del_opts)
+        .expect_err("non-Linux Unix must refuse delegated ReaderGroup");
+    assert!(matches!(
+        err,
+        FsError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::Unsupported
+    ));
 }

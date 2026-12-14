@@ -1077,8 +1077,14 @@ impl StreamManager {
         traces_policy.segment_bytes = traces_policy.segment_bytes.min(max_active_seg);
 
         // Reap leftover crash-debris temp files and orphan sidecars under owner locks BEFORE
-        // measuring baseline disk usage or building the metrics retention index (R15#15).
-        reap_crash_debris(&logs_root, &traces_root, &metrics_root, evidence_access);
+        // measuring baseline disk usage or building the metrics retention index (R15#15, #3/#9).
+        reap_crash_debris(
+            &data_dir,
+            &logs_root,
+            &traces_root,
+            &metrics_root,
+            evidence_access,
+        );
 
         let (init_total, init_needs_reconcile) = match dir_bytes(&data_dir) {
             Ok(bytes) => (bytes, false),
@@ -6560,11 +6566,20 @@ fn reap_dir_tmp_files(dir: &Path) -> bool {
 /// Reap leftover `.tmp*` crash-debris files and orphan `.len`/`.idx.json` sidecars under owner
 /// locks at startup so abandoned temp files never permanently consume `global_max_bytes` (R15#15).
 fn reap_crash_debris(
+    data_dir: &Path,
     logs_root: &Path,
     traces_root: &Path,
     metrics_root: &Path,
     access: EvidenceAccess,
 ) {
+    if reap_dir_tmp_files(data_dir) {
+        let _ = fs_security::sync_dir(data_dir);
+    }
+    for root in [logs_root, traces_root] {
+        if reap_dir_tmp_files(root) {
+            let _ = fs_security::sync_dir(root);
+        }
+    }
     if reap_dir_tmp_files(metrics_root) {
         let _ = fs_security::sync_dir(metrics_root);
     }
@@ -8356,5 +8371,90 @@ max_bytes = "256KiB"
                 "invalid position {bad:?} must never cover even itself"
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reader_group_audit_and_startup_reap_private_crash_remnants() {
+        use std::ffi::CStr;
+        use std::os::unix::fs::PermissionsExt;
+
+        let gid = unsafe { libc::getegid() };
+        let mut grp: libc::group = unsafe { std::mem::zeroed() };
+        let mut buf = vec![0u8; 4096];
+        let mut res: *mut libc::group = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                libc::getgrgid_r(
+                    gid,
+                    &raw mut grp,
+                    buf.as_mut_ptr().cast::<libc::c_char>(),
+                    buf.len(),
+                    &raw mut res,
+                )
+            },
+            0
+        );
+        assert!(!res.is_null());
+        let group_name = unsafe { CStr::from_ptr(grp.gr_name) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+
+        let dir = std::env::temp_dir().join(format!(
+            "clio-reader-crash-remnants-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let access = EvidenceAccess::ReaderGroup(gid);
+        fs_security::ensure_dir_with_access(&dir, access).unwrap();
+        for sub in ["logs", "traces", "metrics"] {
+            fs_security::ensure_dir_with_access(&dir.join(sub), access).unwrap();
+        }
+
+        // Simulate private 0600 crash remnants from atomic compute writes and preflight probes (#3/#9).
+        let remnants = [
+            dir.join(".compute.checkpoint.0123456789abcdef.tmp"),
+            dir.join(".compute.decisions.fedcba9876543210.tmp"),
+            dir.join(".clio-preflight-probe-4242-7.tmp"),
+        ];
+        for p in &remnants {
+            fs_security::atomic_write_private(p, b"remnant\n").unwrap();
+        }
+
+        // Read-only audit accepts those exact private 0600 crash remnants...
+        fs_security::audit_existing_tree_read_only(&dir, access)
+            .expect("private compute/probe crash remnants must pass reader_group audit");
+
+        // ...while rejecting an unknown 0600 file!
+        let unknown_tmp = dir.join(".rogue-other.0123456789abcdef.tmp");
+        fs_security::atomic_write_private(&unknown_tmp, b"rogue\n").unwrap();
+        assert!(
+            fs_security::audit_existing_tree_read_only(&dir, access).is_err(),
+            "unknown 0600 temp file must still fail reader_group audit"
+        );
+        fs::remove_file(&unknown_tmp).unwrap();
+
+        // Startup under reader_group succeeds and cleans all 3 private crash remnants under lock.
+        let mut cfg = test_cfg(&dir);
+        cfg.storage.reader_group = Some(group_name);
+        let mgr = StreamManager::open(&cfg, None)
+            .expect("startup with reader_group succeeds despite private crash remnants");
+        for p in &remnants {
+            assert!(
+                !p.exists(),
+                "startup crash-debris reap must remove private remnant `{}`",
+                p.display()
+            );
+        }
+        // Keep a private compute.checkpoint at 0600 and ensure restart still passes audit.
+        let cp = dir.join("compute.checkpoint");
+        fs_security::atomic_write_private(&cp, b"{}\n").unwrap();
+        fs::set_permissions(&cp, fs::Permissions::from_mode(0o600)).unwrap();
+        fs_security::audit_existing_tree_read_only(&dir, access).unwrap();
+
+        mgr.close_writers();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

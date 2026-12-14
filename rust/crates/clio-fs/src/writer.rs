@@ -475,24 +475,28 @@ impl AsyncLogWriter {
         options: &WriterOptions,
     ) -> Result<Self, FsError> {
         #[cfg(test)]
-        let core = StreamCore::open_with_access_and_hook(
+        let mut core = StreamCore::open_with_access_and_hook(
             dir.as_ref(),
             policy,
             options.evidence_access,
             options.sync_hook.clone(),
         )?;
         #[cfg(not(test))]
-        let core = StreamCore::open_with_access(dir.as_ref(), policy, options.evidence_access)?;
+        let mut core = StreamCore::open_with_access(dir.as_ref(), policy, options.evidence_access)?;
         let open_added_bytes = core.open_added_bytes;
         let open_freed_bytes = core.open_freed_bytes;
+        let open_sync_error = core.open_sync_error.take();
         let stats = Arc::new(WriterStats::default());
         if core.is_halted() {
             stats.halted.store(true, Ordering::Release);
         }
+        if open_sync_error.is_some() {
+            stats.sync_errors.fetch_add(1, Ordering::Relaxed);
+        }
         let sync_state = Arc::new(Mutex::new(SyncState {
             epoch: core.epoch().to_owned(),
             synced_through: core.synced_through(),
-            last_sync_error: None,
+            last_sync_error: open_sync_error,
         }));
         // Why a count bound as well: it caps per-message overhead for tiny records.
         let (tx, rx) = mpsc::sync_channel::<Msg>(options.channel_capacity.max(1));

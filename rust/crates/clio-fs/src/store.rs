@@ -118,6 +118,8 @@ pub(crate) struct StreamCore {
     pub(crate) open_added_bytes: u64,
     /// Bytes freed during `open` recovery (e.g. crash temps, duplicate raw copies, R17#14).
     pub(crate) open_freed_bytes: u64,
+    /// Diagnostic error recorded if the startup reopen durability sync barrier failed (#6 / #2).
+    pub(crate) open_sync_error: Option<String>,
 }
 
 /// Which resource/scope a pending record belongs to.
@@ -341,6 +343,7 @@ impl StreamCore {
             halted: false,
             open_added_bytes: new_policy_len.saturating_sub(old_policy_len),
             open_freed_bytes: old_policy_len.saturating_sub(new_policy_len),
+            open_sync_error: None,
         };
         core.recover()?;
         Ok(core)
@@ -708,9 +711,12 @@ impl StreamCore {
         let file = fs_security::open_evidence_file_append(&path, false, self.access).ok()?;
         // Durably sync recovered data + selected `.len` boundary + directory BEFORE pinning
         // `synced_slot = len_slot`, so later appends reusing the opposite `.len` slot can never
-        // overwrite the only durably synced pre-crash boundary (#2). If sync fails, do not reuse
-        // this generation.
-        if self.run_sync_barrier_fds(&file, &len_file).is_err() {
+        // overwrite the only durably synced pre-crash boundary (#2). If sync fails, record and
+        // surface the sync error in startup diagnostics/stats and refuse to reuse this generation (#6).
+        if let Err(err) = self.run_sync_barrier_fds(&file, &len_file) {
+            self.open_sync_error = Some(format!(
+                "reopen durability sync failed for generation {n}: {err}"
+            ));
             return None;
         }
         self.def_ids = restored_def_ids;
@@ -2807,13 +2813,15 @@ impl LogFsStore {
         policy: Option<Policy>,
         access: fs_security::EvidenceAccess,
     ) -> Result<Self, FsError> {
+        let core = StreamCore::open_with_access(dir.as_ref(), policy, access)?;
+        let initial_errors = u64::from(core.open_sync_error.is_some());
         Ok(Self {
-            core: StreamCore::open_with_access(dir.as_ref(), policy, access)?,
+            core,
             buffer: Vec::new(),
             buffered_bytes: 0,
             written_records: 0,
             dropped_records: 0,
-            store_errors: 0,
+            store_errors: initial_errors,
         })
     }
 
