@@ -3544,7 +3544,11 @@ impl PinnedTempFile {
     /// parent directory, verifying both temporary inode identity and target no-follow safety.
     pub fn sync_and_publish(mut self, target_path: &Path) -> io::Result<AtomicWriteOutcome> {
         if let Some(f) = self.file.take() {
+            #[cfg(test)]
+            crate::raw::boundary("temp_sync")?;
             f.sync_all()?;
+            #[cfg(test)]
+            crate::raw::boundary("temp_synced")?;
         }
         #[cfg(unix)]
         {
@@ -3609,6 +3613,8 @@ impl PinnedTempFile {
                 target_path,
                 expected_existing,
             )?;
+            #[cfg(test)]
+            crate::raw::boundary("temp_rename")?;
             if unsafe {
                 libc::renameat(
                     self.parent_fd.as_raw_fd(),
@@ -3621,6 +3627,8 @@ impl PinnedTempFile {
                 return Err(io::Error::last_os_error());
             }
             self.published = true;
+            #[cfg(test)]
+            crate::raw::boundary("temp_renamed")?;
             match self.parent_fd.sync_all() {
                 Ok(()) => Ok(AtomicWriteOutcome::Synced),
                 Err(err) => Ok(AtomicWriteOutcome::PublishedUnsynced(err)),
@@ -3739,8 +3747,16 @@ pub fn atomic_write_evidence_checked(
             create_temp_in_pinned_parent(&parent_fd, parent, stem, access)?;
         let prep_and_write = (|| -> io::Result<()> {
             reconcile_replacement_temp_acl(&tmp_file, &tmp_path, existing.as_ref(), access)?;
+            #[cfg(test)]
+            crate::raw::boundary("atomic_write")?;
             tmp_file.write_all(bytes)?;
+            #[cfg(test)]
+            crate::raw::boundary("atomic_written")?;
+
             tmp_file.sync_all()?;
+            #[cfg(test)]
+            crate::raw::boundary("atomic_synced")?;
+
             Ok(())
         })();
         drop(tmp_file);
@@ -3767,6 +3783,8 @@ pub fn atomic_write_evidence_checked(
             let _ = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), tmp_c.as_ptr(), 0) };
             return Err(err);
         }
+        #[cfg(test)]
+        crate::raw::boundary("atomic_rename")?;
         if unsafe {
             libc::renameat(
                 parent_fd.as_raw_fd(),
@@ -3786,8 +3804,14 @@ pub fn atomic_write_evidence_checked(
         {
             return Ok(AtomicWriteOutcome::PublishedUnsynced(e));
         }
+        #[cfg(test)]
+        crate::raw::boundary("atomic_renamed")?;
         match parent_fd.sync_all() {
-            Ok(()) => Ok(AtomicWriteOutcome::Synced),
+            Ok(()) => {
+                #[cfg(test)]
+                crate::raw::boundary("atomic_dir_synced")?;
+                Ok(AtomicWriteOutcome::Synced)
+            }
             Err(err) => Ok(AtomicWriteOutcome::PublishedUnsynced(err)),
         }
     }

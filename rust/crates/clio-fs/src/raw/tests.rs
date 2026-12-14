@@ -353,7 +353,7 @@ fn pruning_publishes_gaps_and_never_reuses_sequences() {
     w.compact(B).unwrap();
     append(&mut w, vec![point(18)]);
     w.compact(B).unwrap();
-    assert_eq!(d.manifest().frames.len(), 1);
+    assert_eq!(d.manifest().frames.len(), 2);
     assert_eq!(
         d.read()
             .records
@@ -828,7 +828,7 @@ fn in_order_seals_keep_disjoint_blocks_immutable() {
     assert_eq!(dir.manifest().frames[0].name(), sealed);
     append(&mut writer, vec![point(150)]);
     writer.compact(B).unwrap();
-    assert_eq!(dir.manifest().frames.len(), 2);
+    assert_eq!(dir.manifest().frames.len(), 3);
     assert_eq!(dir.manifest().frames[0].name(), sealed);
     assert_eq!(
         dir.read()
@@ -838,4 +838,442 @@ fn in_order_seals_keep_disjoint_blocks_immutable() {
             .collect::<Vec<_>>(),
         [(100, 1), (150, 3), (200, 2)]
     );
+}
+
+const HOUR: u64 = 3_600_000_000_000;
+const DAY: u64 = 24 * HOUR;
+#[test]
+fn threshold_spill_daily_reopen_and_prune() {
+    let dir = Temp::new();
+    let mut w = dir.writer();
+    for i in 0..8 {
+        let mut s = point(10 + i);
+        Arc::make_mut(&mut s.series).scope = "x".repeat(4096);
+        append(&mut w, vec![s]);
+        w.compact(B).unwrap();
+    }
+    assert_eq!(dir.manifest().frames.len(), 8);
+    let old = dir.manifest().generation;
+    let tight = Budget {
+        peak: w.bytes().unwrap() + serde_json::to_vec(&dir.manifest()).unwrap().len() as u64 + 260,
+        ..B
+    };
+    assert!(
+        w.maintain(Budget {
+            peak: tight.peak + (2 << 20),
+            ..tight
+        })
+        .is_err()
+    );
+    assert_eq!(dir.manifest().generation, old);
+    w.maintain(B).unwrap();
+    let m = dir.manifest();
+    assert_eq!(m.frames.len(), 1);
+    assert_eq!(m.frames[0].level, Some(1));
+    let closed = Budget {
+        now_ns: DAY + HOUR,
+        ..B
+    };
+    w.maintain(Budget {
+        now_ns: closed.now_ns - 1,
+        ..B
+    })
+    .unwrap();
+    assert_eq!(dir.manifest().generation, m.generation);
+    w.maintain(closed).unwrap();
+    assert_eq!(dir.manifest().frames[0].level, Some(2));
+    w.append([Ok(point(16))], [], closed).unwrap();
+    for _ in 0..3 {
+        w.maintain(closed).unwrap();
+    }
+    let m = dir.manifest();
+    assert_eq!(m.frames.len(), 1);
+    assert_eq!(m.frames[0].level, Some(2));
+    assert_eq!(dir.read().records.len(), 9);
+    w.maintain(Budget {
+        cutoff_ns: 18,
+        ..closed
+    })
+    .unwrap();
+    let m = dir.manifest();
+    assert_eq!((m.pruned, m.pruned_through, m.high), (9, Some(17), 9));
+}
+
+#[test]
+fn force_straddling_partition_then_split_at_midnight() {
+    let dir = Temp::new();
+    let limits = Limits {
+        block_width_ms: 5_000_000,
+        late_window_ms: 1,
+        ..Limits::default()
+    };
+    let mut w = Writer::open(&dir.0, EvidenceAccess::Private, limits, 10).unwrap();
+    let b = Budget {
+        now_ns: DAY + 1_000_000,
+        ..B
+    };
+    w.append([Ok(point(DAY - 1)), Ok(point(DAY))], [], b)
+        .unwrap();
+    w.maintain(b).unwrap();
+    w.maintain(b).unwrap();
+    assert_eq!(dir.manifest().frames[0].level, Some(1));
+    w.maintain(b).unwrap();
+    let m = dir.manifest();
+    assert_eq!(m.frames.len(), 2);
+    assert_eq!((m.frames[0].level, m.frames[0].max_ns), (Some(2), DAY - 1));
+    assert_eq!((m.frames[1].level, m.frames[1].min_ns), (Some(1), DAY));
+    assert_eq!(dir.read().records.len(), 2);
+}
+
+#[test]
+fn restart_at_each_publication_operation() {
+    for level in 0..=2 {
+        for stop in 1..100 {
+            let d = Temp::new();
+            let mut w = d.writer();
+            append(
+                &mut w,
+                vec![
+                    point(11),
+                    point(10),
+                    point(11),
+                    point(B.now_ns + 300_000_000_001),
+                ],
+            );
+            let b = Budget {
+                now_ns: DAY + HOUR,
+                ..B
+            };
+            for _ in 0..level {
+                w.compact(b).unwrap();
+            }
+            let generation = d.manifest().generation;
+            writer::STOP.set(stop);
+            let crash = std::panic::catch_unwind(move || w.compact(b));
+            writer::STOP.set(0);
+            if let Ok(result) = crash {
+                result.unwrap();
+                assert!(stop > 25);
+                break;
+            }
+            assert!(stop < 99);
+            let m = d.manifest();
+            assert!(m.generation == generation || m.generation == generation + 1);
+            let mut recovered = d.writer();
+            let view = d.read();
+            assert_eq!(
+                view.records.iter().map(Record::key).collect::<Vec<_>>(),
+                [(10, 2), (11, 1), (11, 3)]
+            );
+            assert_eq!(view.losses.iter().map(|l| l.count).sum::<u64>(), 1);
+            assert_eq!(
+                append(&mut recovered, vec![point(12)])
+                    .position
+                    .unwrap()
+                    .sequence,
+                4
+            );
+        }
+    }
+}
+
+fn publish_fixture(root: &Path, m: &Manifest) {
+    let mut json = serde_json::to_value(m).unwrap();
+    json["frames"][0].as_object_mut().unwrap().remove("format");
+    let data = serde_json::to_vec(&json).unwrap();
+    secure::atomic_write_private(&root.join(m.name()), &data).unwrap();
+    secure::atomic_write_private(
+        &root.join("CURRENT"),
+        &serde_json::to_vec(&(m.generation, hash(&data))).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn golden_mixed_store_and_pinned_reclamation() {
+    let d = Temp::new();
+    let root = d.0.join(ROOT);
+    let mut w = d.writer();
+    for t in 10..=13 {
+        append(&mut w, vec![point(t)]);
+        if t < 13 {
+            w.compact(B).unwrap();
+        }
+    }
+    drop(w);
+    let mut m = d.manifest();
+    let epoch = m.epoch.clone();
+    let mut golden = Sha256::new();
+    for (i, f) in m.frames.iter_mut().enumerate() {
+        let path = root.join(f.name());
+        if i < 2 {
+            let rows = f
+                .rows(&root)
+                .unwrap()
+                .collect::<io::Result<Vec<_>>>()
+                .unwrap();
+            let data = codec::block(&rows).unwrap();
+            let bytes = zstd::bulk::compress(&data, 1).unwrap();
+            f.format = 1;
+            f.level = None;
+            f.digest = hash(&bytes);
+            f.len = bytes.len() as u64;
+            f.decoded = data.len();
+            secure::atomic_write_private(&path, &bytes).unwrap();
+        }
+        golden.update(fs::read(path).unwrap());
+    }
+    publish_fixture(&root, &m);
+    assert_eq!(d.read().coverage, Coverage::Complete);
+    let mut w = d.writer();
+    let b = Budget {
+        now_ns: DAY + HOUR,
+        ..B
+    };
+    let mut pinned = m
+        .frames
+        .iter()
+        .map(|f| f.rows(&root).unwrap())
+        .collect::<Vec<_>>();
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            for _ in 0..3 {
+                w.maintain(b).unwrap();
+            }
+        });
+    });
+    let old = pinned
+        .iter_mut()
+        .flatten()
+        .map(|r| r.unwrap().sequence)
+        .collect::<Vec<_>>();
+    assert_eq!(old, [1, 2, 3, 4]);
+    let retired = root.join(m.frames[2].name());
+    assert!(retired.exists());
+    drop(pinned);
+    drop(d.writer());
+    assert!(!retired.exists());
+    assert_eq!(d.manifest().frames.len(), 1);
+    assert_eq!(d.manifest().epoch, epoch);
+    assert_eq!(
+        d.read()
+            .records
+            .iter()
+            .map(|r| r.sequence)
+            .collect::<Vec<_>>(),
+        old
+    );
+    assert_eq!(
+        format!("{:x}", golden.finalize()),
+        "7fd0ed80cfe962852d7194774b09cde01f33b0097fc0b3429142081b7c8d76a5"
+    );
+}
+
+#[test]
+fn corrupt_group_trailer_header_and_reauthenticated_footer() {
+    let dir = Temp::new();
+    let mut w = dir.writer();
+    append(&mut w, vec![point(10), point(11)]);
+    w.compact(B).unwrap();
+    drop(w);
+    let root = dir.0.join(ROOT);
+    let f = dir.manifest().frames.remove(0);
+    let path = root.join(f.name());
+    let original = fs::read(&path).unwrap();
+    let trailer = original.len() - 24;
+    let offset = u64::from_le_bytes(original[trailer..trailer + 8].try_into().unwrap()) as usize;
+    for i in [
+        0,
+        4,
+        6,
+        8,
+        offset - 1,
+        offset,
+        trailer,
+        trailer + 8,
+        trailer + 16,
+    ] {
+        let mut bad = original.clone();
+        bad[i] ^= 1;
+        fs::write(&path, bad).unwrap();
+        let view = dir.read();
+        assert_eq!(view.coverage, Coverage::Partial);
+        assert!(view.records.is_empty());
+    }
+    let data = zstd::bulk::decompress(&original[offset..trailer], MAX_FRAME).unwrap();
+    let mut r = data.as_slice();
+    for _ in 0..6 {
+        codec::get(&mut r).unwrap();
+    }
+    let series_len = codec::get(&mut r).unwrap() as usize;
+    let first_hash = data.len() - r.len() + series_len + 1;
+    for i in [4, first_hash, first_hash + 33, data.len() - 1] {
+        let mut footer = data.clone();
+        footer[i] ^= 1;
+        let mut bytes = original[..offset].to_vec();
+        let z = zstd::bulk::compress(&footer, 1).unwrap();
+        bytes.extend(&z);
+        for x in [offset, z.len(), footer.len()] {
+            bytes.extend((x as u64).to_le_bytes());
+        }
+        let mut forged = f.clone();
+        forged.len = bytes.len() as u64;
+        forged.digest = Sha256::new()
+            .chain_update(&bytes[..8])
+            .chain_update(&bytes[offset..])
+            .finalize()
+            .into();
+        fs::write(&path, bytes).unwrap();
+        assert!(
+            forged
+                .rows(&root)
+                .and_then(|mut rows| rows.try_for_each(|row| row.map(drop)))
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn exact_columns_flags_predictors_and_decimal() {
+    for (values, tag) in [
+        (vec![V::Int(i64::MIN), V::Int(i64::MAX), V::Int(0)], 1),
+        (
+            vec![
+                V::Double(0.01f64.to_bits()),
+                V::Double(0.02f64.to_bits()),
+                V::Double(0.03f64.to_bits()),
+            ],
+            2,
+        ),
+        (
+            vec![
+                V::Double(0x7ff8_0000_0000_0042),
+                V::Double(1 << 63),
+                V::Double(0),
+            ],
+            3,
+        ),
+        (vec![V::Stale; 3], 0),
+    ] {
+        let rows = values
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let mut s = sample([0, 1, u64::MAX][i], v);
+                s.flags |= 0xffff_fffe;
+                s.explicit_time = i == 1;
+                s.received_ns = [u64::MAX, 0, 1][i];
+                s.start_ns = s.received_ns;
+                Record {
+                    sequence: [u64::MAX, 1, 2][i],
+                    sample: s,
+                }
+            })
+            .collect::<Vec<_>>();
+        let data = codec::binary::chunk(0, &rows);
+        let mut bytes = data.as_slice();
+        for _ in 0..14 {
+            codec::get(&mut bytes).unwrap();
+        }
+        assert_eq!(bytes[14], tag);
+        let mut b = &data[1..];
+        let decoded = codec::binary::decode_chunk(&mut b, &rows[0].sample.series).unwrap();
+        assert!(b.is_empty());
+        assert_eq!(
+            serde_json::to_vec(&rows).unwrap(),
+            serde_json::to_vec(&decoded).unwrap()
+        );
+    }
+    assert!(codec::get(&mut &[128, 0][..]).is_err());
+}
+
+#[test]
+fn sparse_sequence_spill_and_multiple_groups() {
+    let dir = Temp::new();
+    let w = dir.writer();
+    let root = dir.0.join(ROOT);
+    let rows = (1u64..=40000).map(|i| {
+        Ok(Record {
+            sequence: i * 4096,
+            sample: sample(i, V::Double(i.wrapping_mul(0x9e37_79b9_7f4a_7c15))),
+        })
+    });
+    let frame = block::write(&root, EvidenceAccess::Private, 1, 1, 2, B.peak, rows)
+        .unwrap()
+        .unwrap();
+    assert!(frame.decoded > 256 << 10);
+    let mut it = frame.rows(&root).unwrap();
+    for i in 1..=40000 {
+        assert_eq!(it.next().unwrap().unwrap().sequence, i * 4096);
+    }
+    assert!(it.next().is_none());
+    drop(w);
+}
+
+#[test]
+fn overlapping_copies_pruned_once() {
+    let dir = Temp::new();
+    let root = dir.0.join(ROOT);
+    let mut w = dir.writer();
+    append(&mut w, vec![point(10), point(11)]);
+    w.compact(B).unwrap();
+    drop(w);
+    let mut m = dir.manifest();
+    let mut f = m.frames[0].clone();
+    let bytes = fs::read(root.join(f.name())).unwrap();
+    f.file += 1;
+    secure::atomic_write_private(&root.join(f.name()), &bytes).unwrap();
+    m.frames.push(f);
+    let data = serde_json::to_vec(&m).unwrap();
+    secure::atomic_write_private(&root.join(m.name()), &data).unwrap();
+    secure::atomic_write_private(
+        &root.join("CURRENT"),
+        &serde_json::to_vec(&(m.generation, hash(&data))).unwrap(),
+    )
+    .unwrap();
+    let mut w = dir.writer();
+    assert_eq!(dir.read().records.len(), 2);
+    w.maintain(Budget { cutoff_ns: 12, ..B }).unwrap();
+    assert_eq!(dir.manifest().pruned, 2);
+    assert_eq!(
+        append(&mut w, vec![point(12)]).position.unwrap().sequence,
+        3
+    );
+}
+
+#[test]
+fn legacy_crossing_windows_are_published_together() {
+    let dir = Temp::new();
+    let root = dir.0.join(ROOT);
+    let mut w = dir.writer();
+    let b = Budget {
+        now_ns: 2 * HOUR + 10,
+        ..B
+    };
+    w.append([Ok(point(10)), Ok(point(HOUR)), Ok(point(2 * HOUR))], [], b)
+        .unwrap();
+    drop(w);
+    let mut m = dir.manifest();
+    let f = &mut m.frames[0];
+    let bytes = codec::block(&f.read(&root).unwrap()).unwrap();
+    f.decoded = bytes.len();
+    f.block = true;
+    let compressed = zstd::bulk::compress(&bytes, 1).unwrap();
+    f.len = compressed.len() as u64;
+    f.digest = hash(&compressed);
+    secure::atomic_write_private(&root.join(f.name()), &compressed).unwrap();
+    publish_fixture(&root, &m);
+    let mut w = dir.writer();
+    w.maintain(b).unwrap();
+    let after = dir.manifest();
+    assert_eq!(after.generation, m.generation + 1);
+    assert_eq!(
+        after
+            .frames
+            .iter()
+            .map(|f| (f.level, f.count))
+            .collect::<Vec<_>>(),
+        [(Some(1), 1), (Some(0), 1), (Some(0), 1)]
+    );
+    assert_eq!(dir.read().records.len(), 3);
 }

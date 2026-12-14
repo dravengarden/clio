@@ -1,0 +1,826 @@
+//! Immutable CLB2 blocks. Group data is independent of the footer stream.
+mod spill;
+use super::{
+    Digest, File, Frame, Hash, MAX_FRAME, Path, Record, Sha256,
+    codec::{binary, compatible, get, put},
+    hash, invalid, io, pread, secure,
+    writer::boundary,
+};
+use clio_core::raw::Series;
+use std::{
+    collections::BTreeMap,
+    io::{Read, Write},
+    sync::Arc,
+};
+
+const TARGET: usize = 128 << 10;
+const MAX_GROUP: usize = 256 << 10;
+
+fn check(ok: bool) -> io::Result<()> {
+    if ok { Ok(()) } else { Err(invalid()) }
+}
+fn usize_of(x: u64) -> io::Result<usize> {
+    usize::try_from(x).map_err(|_| invalid())
+}
+fn var(out: &mut impl Write, mut n: u64) -> io::Result<()> {
+    let mut buf = [0; 10];
+    let mut pos = 0;
+    while n >= 128 {
+        buf[pos] = n as u8 | 128;
+        n >>= 7;
+        pos += 1;
+    }
+    buf[pos] = n as u8;
+    out.write_all(&buf[..=pos])
+}
+fn fixed<const N: usize>(r: &mut impl Read) -> io::Result<[u8; N]> {
+    let mut a = [0; N];
+    r.read_exact(&mut a)?;
+    Ok(a)
+}
+fn number(r: &mut impl Read) -> io::Result<u64> {
+    let mut a = [0; 10];
+    for i in 0..10 {
+        a[i] = fixed::<1>(r)?[0];
+        if a[i] < 128 {
+            return get(&mut &a[..=i]);
+        }
+    }
+    Err(invalid())
+}
+fn string(r: &mut impl Read) -> io::Result<Vec<u8>> {
+    let n = usize_of(number(r)?)?;
+    check(n <= MAX_FRAME)?;
+    let mut bytes = vec![0; n];
+    r.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+fn label(domain: u8, key: &[u8], value: &[u8]) -> Hash {
+    let mut b = vec![domain];
+    for s in [key, value] {
+        put(s.len() as u64, &mut b);
+        b.extend(s);
+    }
+    hash(&b)
+}
+fn labels(s: &Series) -> io::Result<Vec<Hash>> {
+    let mut keys = vec![
+        label(0, &[], s.name.as_bytes()),
+        label(1, &[], s.service.as_bytes()),
+    ];
+    for (k, v) in &s.labels {
+        keys.push(label(2, k.as_bytes(), &serde_json::to_vec(v)?));
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    Ok(keys)
+}
+// A commutative commitment to (hash, id) pairs lets validation stream
+// dictionary order and inverted order with constant posting memory.
+#[derive(Default, PartialEq)]
+struct Commitment([u64; 4]);
+impl Commitment {
+    fn add(&mut self, key: Hash, id: u64) {
+        let digest = Sha256::new()
+            .chain_update(key)
+            .chain_update(id.to_le_bytes())
+            .finalize();
+        for (word, b) in self.0.iter_mut().zip(digest.chunks_exact(8)) {
+            *word = word.wrapping_add(u64::from_le_bytes(b.try_into().unwrap()));
+        }
+    }
+}
+#[derive(Clone, Default)]
+struct Group {
+    offset: u64,
+    len: u64,
+    decoded: u64,
+    digest: Hash,
+    lo: u64,
+    hi: u64,
+    min: u64,
+    max: u64,
+    count: u64,
+}
+impl Group {
+    fn add(&mut self, id: u64, r: &Record) {
+        if self.count == 0 {
+            self.lo = id;
+            self.min = u64::MAX;
+        }
+        self.hi = id;
+        self.count += 1;
+        self.min = self.min.min(r.sample.event_ns);
+        self.max = self.max.max(r.sample.event_ns);
+    }
+    fn write(&self, w: &mut impl Write) -> io::Result<()> {
+        for x in [self.offset, self.len, self.decoded] {
+            var(w, x)?;
+        }
+        w.write_all(&self.digest)?;
+        for x in [self.lo, self.hi, self.min, self.max, self.count] {
+            var(w, x)?;
+        }
+        Ok(())
+    }
+    fn read(r: &mut impl Read) -> io::Result<Self> {
+        Ok(Self {
+            offset: number(r)?,
+            len: number(r)?,
+            decoded: number(r)?,
+            digest: fixed(r)?,
+            lo: number(r)?,
+            hi: number(r)?,
+            min: number(r)?,
+            max: number(r)?,
+            count: number(r)?,
+        })
+    }
+}
+fn bounds(f: &Frame) -> [u64; 5] {
+    [f.first, f.last, f.min_ns, f.max_ns, f.count]
+}
+fn header(level: u8) -> [u8; 8] {
+    [67, 76, 66, 50, level, 0, 0, 0]
+}
+
+// Sparse pages avoid allocating the entire first..last interval on backfill.
+// Full pages collapse to a sentinel as soon as all bits are set.
+#[derive(Default)]
+struct Sequences(BTreeMap<u64, Page>);
+#[derive(Default)]
+struct Page {
+    words: Option<Box<[u64; 64]>>,
+    count: u16,
+}
+impl Sequences {
+    fn insert(&mut self, n: u64) -> io::Result<()> {
+        check(n > 0)?;
+        let page = self.0.entry(n / 4096).or_default();
+        check(page.count < 4096)?;
+        let word = &mut page.words.get_or_insert_with(|| Box::new([0; 64]))[(n as usize / 64) % 64];
+        let bit = 1 << (n % 64);
+        check(*word & bit == 0)?;
+        *word |= bit;
+        page.count += 1;
+        if page.count == 4096 {
+            page.words = None;
+        }
+        Ok(())
+    }
+    fn runs(&self, mut visit: impl FnMut(u64, u64) -> io::Result<()>) -> io::Result<u64> {
+        let mut count = 0;
+        let mut state = (0, 0, 0);
+        self.visit(&mut state, |gap, len| {
+            count += 1;
+            visit(gap, len)
+        })?;
+        let (first, last, prev) = state;
+        check(first != 0)?;
+        visit(first - prev - 1, last - first + 1)?;
+        Ok(count + 1)
+    }
+    fn visit(
+        &self,
+        state: &mut (u64, u64, u64),
+        mut visit: impl FnMut(u64, u64) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let (mut first, mut last, mut prev) = *state;
+        for (&page, p) in &self.0 {
+            let mut add = |start: u64, end: u64| -> io::Result<()> {
+                if first != 0 && start != last + 1 {
+                    visit(first - prev - 1, last - first + 1)?;
+
+                    prev = last;
+                    first = 0;
+                }
+                if first == 0 {
+                    first = start;
+                }
+                last = end;
+                Ok(())
+            };
+            let base = page * 4096;
+            if let Some(words) = &p.words {
+                for (i, &word) in words.iter().enumerate() {
+                    let mut w = word;
+                    while w != 0 {
+                        let n = base + i as u64 * 64 + u64::from(w.trailing_zeros());
+                        add(n, n)?;
+                        w &= w - 1;
+                    }
+                }
+            } else {
+                add(base, base + 4095)?;
+            }
+        }
+        *state = (first, last, prev);
+        Ok(())
+    }
+}
+fn run_hash(h: &mut Sha256, gap: u64, len: u64) {
+    h.update(gap.to_le_bytes());
+    h.update(len.to_le_bytes());
+}
+
+type Footer = io::BufReader<io::Take<zstd::Decoder<'static, io::BufReader<io::Take<File>>>>>;
+fn footer(file: &File, offset: u64, len: u64, decoded: u64) -> io::Result<Footer> {
+    use io::{Seek, SeekFrom};
+    let mut input = file.try_clone()?;
+    input.seek(SeekFrom::Start(offset))?;
+    let mut z = zstd::Decoder::new(input.take(len))?.single_frame();
+    z.window_log_max(20)?;
+    Ok(io::BufReader::new(
+        z.take(decoded.checked_add(1).ok_or_else(invalid)?),
+    ))
+}
+fn identity(r: &mut Footer) -> io::Result<(Arc<Series>, Vec<u8>)> {
+    let bytes = string(r)?;
+    let s: Series = serde_json::from_slice(&bytes)?;
+    check(serde_json::to_vec(&s)? == bytes)?;
+    Ok((Arc::new(s), bytes))
+}
+fn index(r: &mut Footer, f: &Frame, offset: u64, size: u64) -> io::Result<(Vec<Group>, Hash)> {
+    for x in bounds(f) {
+        check(number(r)? == x)?;
+    }
+    let n = number(r)?;
+    check(n > 0 && n <= f.count && n <= 1 << 32)?;
+    let mut expected = Commitment::default();
+    let mut prev = None;
+    for id in 0..n {
+        let (s, bytes) = identity(r)?;
+        let key = (s.name.clone(), s.service.clone(), bytes);
+        check(prev.as_ref().is_none_or(|p| p < &key))?;
+        prev = Some(key);
+        for h in labels(&s)? {
+            expected.add(h, id);
+        }
+    }
+    let mut actual = Commitment::default();
+    let mut last = None;
+    for _ in 0..number(r)? {
+        let key = fixed(r)?;
+        check(last.is_none_or(|p| p < key))?;
+        last = Some(key);
+        let count = number(r)?;
+        check(count > 0 && count <= n)?;
+        let mut id = 0u64;
+        for i in 0..count {
+            let delta = number(r)?;
+            check(i == 0 || delta > 0)?;
+            id = id.checked_add(delta).ok_or_else(invalid)?;
+            check(id < n)?;
+            actual.add(key, id);
+        }
+    }
+    check(expected == actual)?;
+    let (mut pos, mut decoded, mut rows, mut hi, mut min, mut max) =
+        (8, size, 0u64, 0, u64::MAX, 0);
+    let mut groups = vec![];
+    for _ in 0..number(r)? {
+        let g = Group::read(r)?;
+        check(
+            g.offset == pos
+                && g.len > 0
+                && g.len <= zstd::zstd_safe::compress_bound(MAX_FRAME) as u64
+                && g.decoded > 0
+                && g.decoded <= MAX_FRAME as u64
+                && (g.decoded <= MAX_GROUP as u64 || g.count == 1)
+                && g.lo >= hi
+                && g.lo <= hi + u64::from(rows != 0)
+                && g.lo <= g.hi
+                && g.hi < n
+                && g.count > 0
+                && g.min <= g.max,
+        )?;
+        hi = g.hi;
+        min = min.min(g.min);
+        max = max.max(g.max);
+        rows = rows.checked_add(g.count).ok_or_else(invalid)?;
+        decoded = decoded.checked_add(g.decoded).ok_or_else(invalid)?;
+        pos = pos.checked_add(g.len).ok_or_else(invalid)?;
+        check(pos <= offset)?;
+        if groups.len() >= 16384 {
+            return Err(io::Error::other("raw directory workspace limit"));
+        }
+        groups.push(g);
+    }
+    check(
+        pos == offset
+            && hi + 1 == n
+            && rows == f.count
+            && min == f.min_ns
+            && max == f.max_ns
+            && decoded == f.decoded as u64,
+    )?;
+    let mut digest = Sha256::new();
+    let (mut end, mut total) = (0u64, 0u64);
+    for i in 0..number(r)? {
+        let gap = number(r)?;
+        let len = number(r)?;
+        check(len > 0 && if i == 0 { gap == f.first - 1 } else { gap > 0 })?;
+        end = end
+            .checked_add(gap)
+            .and_then(|x| x.checked_add(len))
+            .ok_or_else(invalid)?;
+        total = total.checked_add(len).ok_or_else(invalid)?;
+        run_hash(&mut digest, gap, len);
+    }
+    check(end == f.last && total == f.count && r.read(&mut [0])? == 0 && r.get_ref().limit() == 1)?;
+    let src = r.get_ref().get_ref().get_ref();
+    check(src.buffer().is_empty() && src.get_ref().limit() == 0)?;
+    Ok((groups, digest.finalize().into()))
+}
+pub(super) struct Cursor {
+    file: File,
+    dict: Footer,
+    groups: std::vec::IntoIter<Group>,
+    expected: Group,
+    actual: Group,
+    data: Vec<u8>,
+    pos: usize,
+    chunks: u64,
+    rows: std::vec::IntoIter<Record>,
+    series: Option<Arc<Series>>,
+    id: u64,
+    last: Option<(u64, u64)>,
+    seen: Sequences,
+    runs: Hash,
+    done: bool,
+    frame: Frame,
+    low_page: u64,
+    next_page: u64,
+}
+impl Cursor {
+    pub(super) fn open(file: File, f: &Frame) -> io::Result<Self> {
+        check(file.metadata()?.len() == f.len && f.len >= 32)?;
+        let head = pread(&file, 0, 8)?;
+        check(head == header(f.level.ok_or_else(invalid)?))?;
+        let trailer = pread(&file, f.len - 24, 24)?;
+        let field = |i| u64::from_le_bytes(trailer[i..i + 8].try_into().unwrap());
+        let (offset, len, size) = (field(0), field(8), field(16));
+        check(
+            offset > 8 && offset.checked_add(len) == Some(f.len - 24) && size <= f.decoded as u64,
+        )?;
+        let mut h = Sha256::new();
+        h.update(head);
+        let mut at = offset;
+        while at < f.len - 24 {
+            let n = (f.len - 24 - at).min(65536);
+            h.update(pread(&file, at, n as usize)?);
+            at += n;
+        }
+        h.update(trailer);
+        check(Hash::from(h.finalize()) == f.digest)?;
+        let (groups, runs) = index(&mut footer(&file, offset, len, size)?, f, offset, size)?;
+        let mut dict = footer(&file, offset, len, size)?;
+        for _ in 0..6 {
+            number(&mut dict)?;
+        }
+        Ok(Self {
+            file,
+            dict,
+            groups: groups.into_iter(),
+            expected: Group::default(),
+            actual: Group::default(),
+            data: vec![],
+            pos: 0,
+            chunks: 0,
+            rows: vec![].into_iter(),
+            series: None,
+            id: 0,
+            last: None,
+            seen: Sequences::default(),
+            runs,
+            done: false,
+            frame: f.clone(),
+            low_page: 0,
+            next_page: u64::MAX,
+        })
+    }
+    fn load(&mut self, g: Group) -> io::Result<()> {
+        let bytes = pread(&self.file, g.offset, usize_of(g.len)?)?;
+        check(
+            hash(&bytes) == g.digest
+                && zstd::zstd_safe::find_frame_compressed_size(&bytes) == Ok(bytes.len()),
+        )?;
+        let mut d = zstd::Decoder::new(bytes.as_slice())?;
+        d.window_log_max(20)?;
+        self.data.clear();
+        d.take(g.decoded + 1)
+            .read_to_end(&mut self.data)
+            .map_err(|_| invalid())?;
+        check(self.data.len() as u64 == g.decoded)?;
+        let mut b = self.data.as_slice();
+        self.chunks = get(&mut b)?;
+        check(self.chunks > 0)?;
+        self.pos = self.data.len() - b.len();
+        self.actual = Group::default();
+        self.expected = g;
+        Ok(())
+    }
+    pub(super) fn next(&mut self) -> io::Result<Option<Record>> {
+        if self.done {
+            return Ok(None);
+        }
+        if let Some(row) = self.advance()? {
+            return Ok(Some(row));
+        }
+        // Readers cannot write scratch. For large, sparse blocks use another
+        // bounded pass over the same pinned inode, carrying a run across pages.
+        let mut h = Sha256::new();
+        let mut state = (0, 0, 0);
+        loop {
+            self.seen.visit(&mut state, |gap, len| {
+                run_hash(&mut h, gap, len);
+                Ok(())
+            })?;
+            if self.next_page == u64::MAX {
+                break;
+            }
+            let low = self.next_page;
+            self.seen.0.clear();
+            *self = Self::open(self.file.try_clone()?, &self.frame)?;
+            self.low_page = low;
+            while self.advance()?.is_some() {}
+        }
+        let (first, last, prev) = state;
+        check(first > 0)?;
+        run_hash(&mut h, first - prev - 1, last - first + 1);
+        check(Hash::from(h.finalize()) == self.runs)?;
+        Ok(None)
+    }
+    fn advance(&mut self) -> io::Result<Option<Record>> {
+        if self.done {
+            return Ok(None);
+        }
+        if self.rows.len() == 0 {
+            if self.chunks == 0 {
+                let (a, e) = (&self.actual, &self.expected);
+                check(
+                    self.pos == self.data.len()
+                        && (a.lo, a.hi, a.min, a.max, a.count)
+                            == (e.lo, e.hi, e.min, e.max, e.count),
+                )?;
+                let Some(g) = self.groups.next() else {
+                    self.done = true;
+                    return Ok(None);
+                };
+                self.load(g)?;
+            }
+            let mut b = &self.data[self.pos..];
+            let id = get(&mut b)?;
+            if self.series.is_none() || id != self.id {
+                check(id == self.id + u64::from(self.series.is_some()) && id <= self.expected.hi)?;
+                self.series = Some(identity(&mut self.dict)?.0);
+                self.id = id;
+                self.last = None;
+            }
+            self.rows = binary::decode_chunk(&mut b, self.series.as_ref().unwrap())?.into_iter();
+            self.pos = self.data.len() - b.len();
+            self.chunks -= 1;
+        }
+        let row = self.rows.next().ok_or_else(invalid)?;
+        check(self.last.is_none_or(|k| k < row.key()))?;
+        self.last = Some(row.key());
+        self.actual.add(self.id, &row);
+        let page = row.sequence / 4096;
+        if (self.low_page..self.next_page).contains(&page) {
+            self.seen.insert(row.sequence)?;
+            if self.seen.0.len() > 8192 {
+                self.next_page = self.seen.0.pop_last().unwrap().0;
+            }
+        }
+        Ok(Some(row))
+    }
+}
+
+// All staged files draw from the same reservation, including index scratch.
+struct Sink<'a> {
+    file: &'a mut File,
+    left: &'a std::cell::Cell<u64>,
+    hash: Sha256,
+    written: u64,
+}
+impl<'a> Sink<'a> {
+    fn new(
+        tmp: &'a mut secure::PinnedTempFile,
+        left: &'a std::cell::Cell<u64>,
+    ) -> io::Result<Self> {
+        Ok(Self {
+            file: tmp.file_mut()?,
+            left,
+            hash: Sha256::new(),
+            written: 0,
+        })
+    }
+}
+impl Write for Sink<'_> {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        let remaining =
+            self.left.get().checked_sub(b.len() as u64).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::StorageFull, "raw metric disk budget")
+            })?;
+        boundary("block_write")?;
+        self.file.write_all(b)?;
+        boundary("block_written")?;
+        self.left.set(remaining);
+        self.hash.update(b);
+        self.written += b.len() as u64;
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+struct Count<W> {
+    inner: W,
+    n: usize,
+}
+impl<W: Write> Write for Count<W> {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.inner.write_all(b)?;
+        self.n = self.n.checked_add(b.len()).ok_or_else(invalid)?;
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+#[derive(Default)]
+struct Postings {
+    pending: Vec<[u8; 36]>,
+    runs: Vec<secure::PinnedTempFile>,
+}
+impl Postings {
+    fn spill(&mut self, root: &Path, left: &std::cell::Cell<u64>) -> io::Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        if self.runs.len() >= 128 {
+            return Err(io::Error::other("raw posting scratch limit"));
+        }
+        self.pending.sort_unstable();
+        let mut temp = secure::create_pinned_evidence_temp_file(
+            &root.join("posting"),
+            super::EvidenceAccess::Private,
+        )?;
+        Sink::new(&mut temp, left)?.write_all(self.pending.as_flattened())?;
+        self.runs.push(temp);
+        self.pending.clear();
+        Ok(())
+    }
+    fn sorted(&self, mut visit: impl FnMut(Hash, u64) -> io::Result<()>) -> io::Result<()> {
+        let mut readers = vec![];
+        let mut heap = std::collections::BinaryHeap::new();
+        for (i, t) in self.runs.iter().enumerate() {
+            let mut r = io::BufReader::new(secure::open_regular_file_read(&t.path)?);
+            heap.push(std::cmp::Reverse((fixed::<36>(&mut r)?, i)));
+            readers.push(r);
+        }
+        while let Some(std::cmp::Reverse((pair, i))) = heap.pop() {
+            visit(
+                pair[..32].try_into().unwrap(),
+                u32::from_be_bytes(pair[32..].try_into().unwrap()).into(),
+            )?;
+            if !io::BufRead::fill_buf(&mut readers[i])?.is_empty() {
+                heap.push(std::cmp::Reverse((fixed(&mut readers[i])?, i)));
+            }
+        }
+        Ok(())
+    }
+    fn write(&self, w: &mut impl Write) -> io::Result<()> {
+        let mut counts = vec![];
+        let mut last = None;
+        self.sorted(|key, _| {
+            if last != Some(key) {
+                counts.push(0u64);
+                last = Some(key);
+            }
+            *counts.last_mut().unwrap() += 1;
+            Ok(())
+        })?;
+        var(w, counts.len() as u64)?;
+        let mut counts = counts.into_iter();
+        last = None;
+        let mut prev = 0;
+        self.sorted(|key, id| {
+            if last != Some(key) {
+                w.write_all(&key)?;
+                var(w, counts.next().ok_or_else(invalid)?)?;
+                prev = 0;
+                last = Some(key);
+            }
+            var(w, id.checked_sub(prev).ok_or_else(invalid)?)?;
+            prev = id;
+            Ok(())
+        })
+    }
+}
+
+struct Builder<'a> {
+    f: Frame,
+    output: Sink<'a>,
+    groups: Vec<Group>,
+    group: Group,
+    bytes: Vec<u8>,
+    chunks: u64,
+    seen: spill::Runs,
+    root: &'a Path,
+}
+impl Builder<'_> {
+    fn flush(&mut self) -> io::Result<()> {
+        if self.chunks == 0 {
+            return Ok(());
+        }
+        let mut data = vec![];
+        put(self.chunks, &mut data);
+        data.append(&mut self.bytes);
+        check(data.len() <= MAX_FRAME)?;
+        self.chunks = 0;
+        let compressed = zstd::bulk::compress(&data, 1)?;
+        let mut g = std::mem::take(&mut self.group);
+        g.offset = self.output.written;
+        g.len = compressed.len() as u64;
+        g.decoded = data.len() as u64;
+        g.digest = hash(&compressed);
+        self.f.decoded = self.f.decoded.checked_add(data.len()).ok_or_else(invalid)?;
+        self.output.write_all(&compressed)?;
+        if self.groups.len() >= 16384 {
+            return Err(io::Error::other("raw directory workspace limit"));
+        }
+        self.groups.push(g);
+        Ok(())
+    }
+    fn chunk(&mut self, id: u64, rows: &[Record]) -> io::Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let bytes = binary::chunk(id, rows);
+        if bytes.len() + 10 > MAX_GROUP && rows.len() > 1 {
+            let (a, b) = rows.split_at(rows.len() / 2);
+            self.chunk(id, a)?;
+            return self.chunk(id, b);
+        }
+        if self.bytes.len() + bytes.len() + 10 > MAX_GROUP {
+            self.flush()?;
+        }
+        for r in rows {
+            self.seen.insert(r.sequence, self.root, self.output.left)?;
+            self.group.add(id, r);
+            let f = &mut self.f;
+            f.first = f.first.min(r.sequence);
+            f.last = f.last.max(r.sequence);
+            f.min_ns = f.min_ns.min(r.sample.event_ns);
+            f.max_ns = f.max_ns.max(r.sample.event_ns);
+            f.count += 1;
+        }
+        self.bytes.extend(bytes);
+        self.chunks += 1;
+        if self.bytes.len() >= TARGET {
+            self.flush()?;
+        }
+        Ok(())
+    }
+    fn finish(mut self, head: [u8; 8], n: u64, dict: &Path, posts: &Postings) -> io::Result<Frame> {
+        self.flush()?;
+        let offset = self.output.written;
+        self.output.hash = Sha256::new().chain_update(head);
+        let left = self.output.left;
+        let mut z = zstd::Encoder::new(&mut self.output, 1)?;
+        z.window_log(20)?;
+        let mut out = Count { inner: z, n: 0 };
+        for x in bounds(&self.f) {
+            var(&mut out, x)?;
+        }
+        var(&mut out, n)?;
+        io::copy(&mut secure::open_regular_file_read(dict)?, &mut out)?;
+        posts.write(&mut out)?;
+        var(&mut out, self.groups.len() as u64)?;
+        for g in self.groups {
+            g.write(&mut out)?;
+        }
+        self.seen.write(&mut out, self.root, left)?;
+        let size = out.n;
+        out.inner.finish()?;
+        for x in [offset, self.output.written - offset, size as u64] {
+            self.output.write_all(&x.to_le_bytes())?;
+        }
+        self.f.digest = self.output.hash.finalize().into();
+        self.f.len = self.output.written;
+        self.f.decoded = self.f.decoded.checked_add(size).ok_or_else(invalid)?;
+        Ok(self.f)
+    }
+}
+
+pub(super) fn write(
+    root: &Path,
+    access: super::EvidenceAccess,
+    generation: u64,
+    file: u64,
+    level: u8,
+    space: u64,
+    rows: impl Iterator<Item = io::Result<Record>>,
+) -> io::Result<Option<Frame>> {
+    let f = Frame {
+        format: 2,
+        level: Some(level),
+        block: true,
+        generation,
+        file,
+        offset: 0,
+        len: 0,
+        decoded: 0,
+        digest: [0; 32],
+        first: u64::MAX,
+        last: 0,
+        count: 0,
+        min_ns: u64::MAX,
+        max_ns: 0,
+    };
+    let path = root.join(f.name());
+    check(!path.try_exists()?)?;
+    let left = std::cell::Cell::new(space);
+    boundary("block")?;
+    let mut temp = secure::create_pinned_evidence_temp_file(&path, access)?;
+    let mut dict = secure::create_pinned_evidence_temp_file(
+        &root.join("dictionary"),
+        super::EvidenceAccess::Private,
+    )?;
+    let mut dictionary = io::BufWriter::new(Sink::new(&mut dict, &left)?);
+    let mut posts = Postings::default();
+    let head = header(level);
+    let mut output = Sink::new(&mut temp, &left)?;
+    output.write_all(&head)?;
+    let mut builder = Builder {
+        f,
+        output,
+        groups: vec![],
+        group: Group::default(),
+        bytes: vec![],
+        chunks: 0,
+        seen: spill::Runs::default(),
+        root,
+    };
+    let mut chunk: Vec<Record> = vec![];
+    let mut previous = None;
+    let mut n = 0u64;
+    let mut last_series: Option<Arc<Series>> = None;
+    for row in rows {
+        let r = row?;
+        let s = &r.sample.series;
+        if last_series.as_ref().is_none_or(|a| !Arc::ptr_eq(a, s)) {
+            let key = (s.name.clone(), s.service.clone(), serde_json::to_vec(s)?);
+            if previous.as_ref() != Some(&key) {
+                check(previous.as_ref().is_none_or(|p| p < &key))?;
+                if !chunk.is_empty() {
+                    builder.chunk(n - 1, &chunk)?;
+                    chunk.clear();
+                }
+                var(&mut dictionary, key.2.len() as u64)?;
+                dictionary.write_all(&key.2)?;
+                for h in labels(s)? {
+                    let mut pair = [0; 36];
+                    pair[..32].copy_from_slice(&h);
+                    pair[32..]
+                        .copy_from_slice(&u32::try_from(n).map_err(|_| invalid())?.to_be_bytes());
+                    posts.pending.push(pair);
+                    if posts.pending.len() >= 16384 {
+                        posts.spill(root, &left)?;
+                    }
+                }
+                n += 1;
+                previous = Some(key);
+            }
+            last_series = Some(s.clone());
+        }
+        if chunk.len() >= 256
+            || chunk
+                .first()
+                .is_some_and(|p| !compatible(&p.sample.value, &r.sample.value))
+        {
+            builder.chunk(n - 1, &chunk)?;
+            chunk.clear();
+        }
+        chunk.push(r);
+    }
+    if n == 0 {
+        return Ok(None);
+    }
+    builder.chunk(n - 1, &chunk)?;
+    drop(chunk);
+    dictionary.flush()?;
+    drop(dictionary);
+    posts.spill(root, &left)?;
+    let f = builder.finish(head, n, &dict.path, &posts)?;
+    boundary("block_sync")?;
+    if let secure::AtomicWriteOutcome::PublishedUnsynced(e) = temp.sync_and_publish(&path)? {
+        return Err(e);
+    }
+    boundary("block_synced")?;
+    let mut cursor = Cursor::open(secure::open_regular_file_read(&path)?, &f)?;
+    while cursor.next()?.is_some() {}
+    Ok(Some(f))
+}

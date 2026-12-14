@@ -2359,7 +2359,9 @@ impl StreamManager {
         let before = writer.bytes()?;
         let legacy = dir_bytes(&self.data_dir.join("metrics"))?;
         let cap = self.metrics_max_bytes.saturating_sub(legacy);
-        let mut space = cap.saturating_sub(before).min(32 << 20);
+        let mut space = cap
+            .saturating_sub(before)
+            .min(writer.workspace(now_epoch_ms().saturating_mul(1_000_000)));
         let reservation = loop {
             if let Some(r) = self.try_reserve_disk_fast(space) {
                 break r;

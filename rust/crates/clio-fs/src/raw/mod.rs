@@ -1,6 +1,7 @@
 //! Single-owner raw metrics. CURRENT authenticates one immutable manifest.
 //! Each WAL frame is addressed by offset, length and digest. A reader never
 //! follows EOF or directory listings to discover committed data.
+mod block;
 mod codec;
 mod writer;
 use crate::{EvidenceAccess, fs_security as secure};
@@ -38,6 +39,16 @@ pub struct Record {
     pub sample: Sample,
 }
 impl Record {
+    fn fingerprint(&self) -> io::Result<Hash> {
+        let mut h = Sha256::new().chain_update(serde_json::to_vec(self)?);
+        // Legacy serde maps nonfinite exponential statistics to null.
+        if let clio_core::raw::SampleValue::Exponential(x) = &self.sample.value {
+            for value in [x.sum, x.min, x.max] {
+                h.update(value.to_le_bytes());
+            }
+        }
+        Ok(h.finalize().into())
+    }
     fn key(&self) -> (u64, u64) {
         (self.sample.event_ns, self.sequence)
     }
@@ -93,6 +104,10 @@ pub struct Loss {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Frame {
+    #[serde(default = "legacy")]
+    format: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    level: Option<u8>,
     // A block has its own file. WAL frames share the generation's file.
     block: bool,
     generation: u64,
@@ -107,6 +122,32 @@ struct Frame {
     min_ns: u64,
     max_ns: u64,
 }
+// Keep retired in-process evidence visible to directory byte accounting
+// until its last cursor closes. Collisions only postpone reclamation.
+struct Pin(&'static std::sync::atomic::AtomicUsize);
+impl Pin {
+    fn slot(path: &Path) -> &'static std::sync::atomic::AtomicUsize {
+        use std::hash::{DefaultHasher, Hash as _, Hasher};
+        use std::sync::atomic::AtomicUsize;
+        static ACTIVE: [AtomicUsize; 4096] = [const { AtomicUsize::new(0) }; 4096];
+        let mut h = DefaultHasher::new();
+        path.hash(&mut h);
+        &ACTIVE[h.finish() as usize % ACTIVE.len()]
+    }
+    fn new(path: &Path) -> Self {
+        let slot = Self::slot(path);
+        slot.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(slot)
+    }
+}
+impl Drop for Pin {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+fn legacy() -> u8 {
+    1
+}
 impl Frame {
     fn name(&self) -> String {
         if self.block {
@@ -115,7 +156,26 @@ impl Frame {
             format!("wal-{}", self.file)
         }
     }
+    fn rows(&self, root: &Path) -> io::Result<Box<dyn Iterator<Item = io::Result<Record>>>> {
+        if self.format == 2 {
+            let pin = Pin::new(&root.join(self.name()));
+            let mut cur = block::Cursor::open(
+                secure::open_regular_file_read(&root.join(self.name()))?,
+                self,
+            )?;
+            Ok(Box::new(std::iter::from_fn(move || {
+                let _hold = &pin;
+                cur.next().transpose()
+            })))
+        } else {
+            Ok(Box::new(self.read(root)?.into_iter().map(Ok)))
+        }
+    }
     fn read(&self, root: &Path) -> io::Result<Vec<Record>> {
+        if self.format != 1 {
+            return Err(invalid());
+        }
+        let _pin = Pin::new(&root.join(self.name()));
         let file = secure::open_regular_file_read(&root.join(self.name()))?;
         if self.decoded > MAX_FRAME
             || self.len > MAX_FRAME as u64
@@ -217,6 +277,16 @@ impl Manifest {
             || m.pruned > 0 && m.pruned_through.is_none()
             || m.frames.iter().any(|f| {
                 f.first == 0
+                    || match f.format {
+                        1 => {
+                            f.level.is_some()
+                                || f.len > MAX_FRAME as u64
+                                || f.decoded > MAX_FRAME
+                                || f.offset.checked_add(f.len).is_none()
+                        }
+                        2 => !f.block || f.offset != 0 || !matches!(f.level, Some(0..=2)),
+                        _ => true,
+                    }
                     || f.last > m.high
                     || f.first > f.last
                     || f.count == 0
@@ -246,8 +316,11 @@ fn pread(file: &File, offset: u64, n: usize) -> io::Result<Vec<u8>> {
     {
         use std::io::Seek;
         let mut f = file.try_clone()?;
+        let saved = f.stream_position()?;
         f.seek(io::SeekFrom::Start(offset))?;
-        f.read_exact(&mut data)?;
+        let result = f.read_exact(&mut data);
+        f.seek(io::SeekFrom::Start(saved))?;
+        result?;
     }
     Ok(data)
 }
@@ -416,13 +489,15 @@ fn scan(
         m.frames.sort_unstable_by_key(|f| f.first);
         let mut seen = BTreeMap::new();
         let mut retained = 0u128;
+        let overlap = m.frames.iter().map(|f| u128::from(f.count)).sum::<u128>()
+            > u128::from(m.retained().unwrap());
         let mut damaged = false;
         for (i, f) in m.frames.iter().enumerate() {
             seen = seen.split_off(&f.first);
             let next = m.frames.get(i + 1);
             // The checksummed manifest authenticates the bounds and counts.
             // Integrity of the actual data and postings is checked on access.
-            if f.max_ns < from_ns || f.min_ns > through_ns {
+            if !overlap && (f.max_ns < from_ns || f.min_ns > through_ns) {
                 retained += u128::from(f.count);
                 continue;
             }
@@ -430,7 +505,32 @@ fn scan(
                 view.gap(EXHAUSTED);
                 return Ok((view, cost));
             }
-            let Ok(rows) = f.read(&root) else {
+            let start = view.records.len();
+            let before = retained;
+            let result = (|| -> io::Result<()> {
+                for row in f.rows(&root)? {
+                    let row = row?;
+
+                    if let Some(old) = seen.get(&row.sequence) {
+                        if *old != row.fingerprint()? {
+                            damaged = true;
+                            view.gap("conflicting raw sequence");
+                        }
+                        continue;
+                    }
+                    retained += 1;
+                    if next.is_some_and(|n| row.sequence >= n.first) {
+                        seen.insert(row.sequence, row.fingerprint()?);
+                    }
+                    if (from_ns..=through_ns).contains(&row.sample.event_ns) {
+                        view.records.push(row);
+                    }
+                }
+                Ok(())
+            })();
+            if result.is_err() {
+                view.records.truncate(start);
+                retained = before;
                 damaged = true;
                 view.gap("missing or damaged raw frame");
                 if query.is_some() {
@@ -441,26 +541,6 @@ fn scan(
                         through_ns: f.max_ns,
                         count: f.count,
                     });
-                }
-                continue;
-            };
-            for row in rows {
-                if let Some(old) = seen.get(&row.sequence) {
-                    if *old != hash(&serde_json::to_vec(&row).expect("serializable sample")) {
-                        damaged = true;
-                        view.gap("conflicting raw sequence");
-                    }
-                    continue;
-                }
-                retained += 1;
-                if next.is_some_and(|n| row.sequence >= n.first) {
-                    seen.insert(
-                        row.sequence,
-                        hash(&serde_json::to_vec(&row).expect("serializable sample")),
-                    );
-                }
-                if (from_ns..=through_ns).contains(&row.sample.event_ns) {
-                    view.records.push(row);
                 }
             }
         }

@@ -1,3 +1,4 @@
+mod merge;
 use super::{
     BTreeMap, BTreeSet, Deserialize, Digest, EvidenceAccess, File, Frame, Hash, Loss, MAX_FRAME,
     MAX_MANIFEST, Manifest, Path, PathBuf, Position, ROOT, Record, Sample, Serialize, Sha256,
@@ -144,11 +145,18 @@ pub struct Writer {
 
 #[cfg(test)]
 thread_local! {
+ pub(super) static STOP:std::cell::Cell<usize>=const {std::cell::Cell::new(0)};
+
     pub(super) static FAIL: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
     pub(super) static CRASH: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
 }
 #[cfg_attr(not(test), allow(clippy::unnecessary_wraps, unused_variables))]
 pub(crate) fn boundary(point: &str) -> io::Result<()> {
+    #[cfg(test)]
+    if STOP.get() > 0 {
+        STOP.set(STOP.get() - 1);
+        assert_ne!(STOP.get(), 0, "interrupted at {point}");
+    }
     #[cfg(test)]
     assert_ne!(CRASH.get(), point, "simulated interruption");
     #[cfg(test)]
@@ -324,8 +332,51 @@ impl Writer {
         let mut count = 0u64;
         let mut damaged = false;
         for f in std::mem::take(&mut self.m.frames) {
-            let rows = match f.read(&self.root) {
-                Ok(rows) => rows,
+            let result = (|| -> io::Result<()> {
+                let mut cached: Option<(Arc<clio_core::raw::Series>, Hash)> = None;
+                for r in f.rows(&self.root)? {
+                    let r = r?;
+
+                    let s = &r.sample;
+                    let key = if let Some((series, h)) = &cached
+                        && Arc::ptr_eq(series, &s.series)
+                    {
+                        *h
+                    } else {
+                        let h = hash(&serde_json::to_vec(&s.series)?);
+                        cached = Some((s.series.clone(), h));
+                        h
+                    };
+                    if !c.heads.contains_key(&key) {
+                        if c.saturated {
+                            continue;
+                        }
+                        let labels = codec::labels(&s.series)?;
+                        let extra = labels.difference(&c.labels).count();
+                        if c.heads.len() >= self.limits.max_series
+                            || c.labels.len() + extra > self.limits.max_labels
+                            || c.bytes() + 384 + extra * 80 > self.limits.resident_bytes
+                        {
+                            // Lowering limits never invalidates published history. Keep a
+                            // bounded subset of heads and freeze cardinality until pruning.
+                            c.saturated = true;
+                            continue;
+                        }
+                        c.services.insert(hash(s.series.service.as_bytes()));
+                        c.labels.extend(labels);
+                    }
+                    let last = c.heads.entry(key).or_default();
+                    if s.event_ns < *last && !f.block {
+                        let late = c.late.entry(s.event_ns / self.m.width_ns).or_default();
+                        late.0 += 1;
+                        late.1 += charge(s)?;
+                    }
+                    *last = (*last).max(s.event_ns);
+                }
+                Ok(())
+            })();
+            match result {
+                Ok(()) => (),
                 Err(e)
                     if matches!(
                         e.kind(),
@@ -346,41 +397,22 @@ impl Writer {
                     continue;
                 }
                 Err(e) => return Err(e),
-            };
+            }
             self.m.frames.push(f.clone());
             count = count.checked_add(f.count).ok_or_else(invalid)?;
-            for r in rows {
-                let s = &r.sample;
-                let key = hash(&serde_json::to_vec(&s.series)?);
-                if !c.heads.contains_key(&key) {
-                    if c.saturated {
-                        continue;
-                    }
-                    let labels = codec::labels(&s.series)?;
-                    let extra = labels.difference(&c.labels).count();
-                    if c.heads.len() >= self.limits.max_series
-                        || c.labels.len() + extra > self.limits.max_labels
-                        || c.bytes() + 384 + extra * 80 > self.limits.resident_bytes
-                    {
-                        // Lowering limits never invalidates published history. Keep a
-                        // bounded subset of heads and freeze cardinality until pruning.
-                        c.saturated = true;
-                        continue;
-                    }
-                    c.services.insert(hash(s.series.service.as_bytes()));
-                    c.labels.extend(labels);
-                }
-                let last = c.heads.entry(key).or_default();
-                if s.event_ns < *last && !f.block {
-                    let late = c.late.entry(s.event_ns / self.m.width_ns).or_default();
-                    late.0 += 1;
-                    late.1 += charge(s)?;
-                }
-                *last = (*last).max(s.event_ns);
-            }
+        }
+        if count > self.m.retained().ok_or_else(invalid)? {
+            count = self.unique(&[])?.0;
         }
         if Some(count) != self.m.retained() {
             return Err(invalid());
+        }
+        if damaged {
+            // A streaming cursor can discover damage after yielding a prefix.
+            // Reconstruct heads from the remaining complete frames only.
+            drop(c);
+            self.rebuild()?;
+            return Ok(true);
         }
         self.catalog = c;
         Ok(damaged)
@@ -398,7 +430,15 @@ impl Writer {
             if generated && name != self.m.name() && !live.contains(name.as_ref())
                 || name.starts_with('.') && name.ends_with(".tmp")
             {
+                if generated
+                    && super::Pin::slot(&entry.path()).load(std::sync::atomic::Ordering::SeqCst)
+                        != 0
+                {
+                    continue;
+                }
+                boundary("unlink")?;
                 fs::remove_file(entry.path())?;
+                boundary("unlinked")?;
             }
         }
         if let Some(f) = self.m.frames.iter().rev().find(|f| !f.block) {
@@ -409,6 +449,7 @@ impl Writer {
                 wal.sync_all()?;
             }
         }
+        boundary("reclaim_sync")?;
         secure::sync_dir(&self.root)
     }
     fn admit(
@@ -513,7 +554,10 @@ impl Writer {
     }
     fn room(&self, peak: u64, extra: usize) -> io::Result<()> {
         if self.bytes()?.saturating_add(extra as u64) > peak {
-            return Err(io::Error::other("raw metric disk budget"));
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "raw metric disk budget",
+            ));
         }
         Ok(())
     }
@@ -525,6 +569,10 @@ impl Writer {
         if self.needs_reload {
             self.reload(b.now_ns)?;
         }
+        let b = Budget {
+            peak: b.peak.min(b.cap),
+            ..b
+        };
         // The stable retention cap is never substituted for the actual
         // reservation. Leave the old pointer untouched on insufficient room.
         self.room(
@@ -536,6 +584,9 @@ impl Writer {
         self.needs_reload = true;
         self.m.generation = generation;
         let result = stage(self).map_err(WriteError::from).and_then(|value| {
+            if generation > 1 && Manifest::load(&self.root)?.generation != generation - 1 {
+                return Err(invalid().into());
+            }
             self.publish(b.peak)?;
             Ok(value)
         });
@@ -579,32 +630,31 @@ impl Writer {
         boundary("reclaim")?;
         self.reclaim()?;
         boundary("reclaimed")?;
+        boundary("marker_remove")?;
         fs::remove_file(self.root.join("UNCERTAIN"))?;
+        boundary("marker_removed")?;
         secure::sync_dir(&self.root)?;
         self.needs_reload = false;
         Ok(())
     }
-    fn write_frame(&mut self, rows: &[Record], block: bool, peak: u64) -> io::Result<()> {
+    fn write_frame(&mut self, rows: &[Record], peak: u64) -> io::Result<()> {
         let first = rows.iter().map(|r| r.sequence).min().ok_or_else(invalid)?;
         let last = rows.iter().map(|r| r.sequence).max().ok_or_else(invalid)?;
-        let (file, offset) = if block {
-            (first, 0)
-        } else {
-            self.m
-                .frames
-                .iter()
-                .rev()
-                .find(|f| !f.block)
-                .map_or((self.m.generation, 0), |f| (f.file, f.offset + f.len))
-        };
-        let data = if block {
-            codec::block(rows)?
-        } else {
-            serde_json::to_vec(rows)?
-        };
+        let (file, offset) = self
+            .m
+            .frames
+            .iter()
+            .rev()
+            .find(|f| !f.block)
+            .map_or(Ok((self.m.generation, 0)), |f| {
+                Ok::<_, io::Error>((f.file, f.offset.checked_add(f.len).ok_or_else(invalid)?))
+            })?;
+        let data = serde_json::to_vec(rows)?;
         let bytes = zstd::bulk::compress(&data, 1)?;
         let f = Frame {
-            block,
+            block: false,
+            format: 1,
+            level: None,
             generation: self.m.generation,
             file,
             offset,
@@ -630,11 +680,7 @@ impl Writer {
         // Earlier frames of this transaction are included in bytes().
         let metadata = serde_json::to_vec(&self.m)?.len() + serde_json::to_vec(&f)?.len() + 256;
         self.room(peak, bytes.len() + metadata)?;
-        if block {
-            boundary("block")?;
-            secure::atomic_write_evidence(&path, &bytes, self.access)?;
-            boundary("block_synced")?;
-        } else {
+        {
             let mut wal = secure::open_evidence_file_rw(&path, true, self.access)?;
             if wal.metadata()?.len() != offset {
                 return Err(invalid());
@@ -647,6 +693,7 @@ impl Writer {
             wal.write_all(tail)?;
             boundary("wal_written")?;
             wal.sync_all()?;
+            boundary("wal_file_synced")?;
             secure::sync_dir(&self.root)?;
             boundary("wal_synced")?;
         }
@@ -675,13 +722,24 @@ impl Writer {
 
     /// Seal pending WAL frames and merge bounded overlaps into fresh immutable blocks.
     pub fn compact(&mut self, b: Budget) -> io::Result<()> {
+        if self.needs_reload {
+            self.reload(b.now_ns)?;
+        }
         // A maintenance error cannot have published the caller's new batch.
         let previous = self.m.pruned;
         let over_cap = self.bytes()? > b.retained();
-        self.transaction(b, |w| w.stage_compaction(b, over_cap))
+        let seal = self.m.frames.iter().any(|f| !f.block);
+        let job = if seal || over_cap {
+            None
+        } else {
+            self.job(b.now_ns)
+        };
+        self.transaction(b, |w| w.stage_compaction(b, over_cap, job))
             .map_err(io::Error::other)?;
         if previous == self.m.pruned {
-            self.catalog.late.clear();
+            if seal {
+                self.catalog.late.clear();
+            }
         } else {
             self.needs_reload = true;
             self.reload(b.now_ns)?;
@@ -689,64 +747,51 @@ impl Writer {
         Ok(())
     }
 
-    fn stage_compaction(&mut self, b: Budget, over_cap: bool) -> io::Result<()> {
-        let mut partitions = BTreeMap::<u64, Vec<Record>>::new();
-        let width = self.m.width_ns;
-        let old = std::mem::take(&mut self.m.frames);
-        for f in old.iter().filter(|f| !f.block) {
-            for r in f.read(&self.root)? {
-                partitions
-                    .entry(r.sample.event_ns / width)
-                    .or_default()
-                    .push(r);
-            }
-        }
-        let available = b.peak.saturating_sub(self.bytes()?);
-        let mut workspace = (self.limits.resident_bytes.min(4 << 20) / 2)
-            .min(usize::try_from(available / 2).unwrap_or(usize::MAX));
-        // In-order WAL tails do not overlap earlier immutable blocks.
-        // Avoid decoding and rewriting unrelated history at every seal.
-        let earliest: BTreeMap<_, _> = partitions
-            .iter()
-            .map(|(&part, rows)| (part, rows.iter().map(|r| r.sample.event_ns).min().unwrap()))
-            .collect();
-        for f in old.into_iter().filter(|f| f.block) {
-            if let Some(group) = partitions.get_mut(&(f.min_ns / width))
-                && f.max_ns >= earliest[&(f.min_ns / width)]
-                && f.decoded <= workspace
-            {
-                workspace -= f.decoded;
-                group.extend(f.read(&self.root)?);
-            } else {
-                self.m.frames.push(f);
-            }
-        }
-        for mut group in partitions.into_values() {
-            group.sort_unstable_by_key(Record::key);
-            self.write_frame(&group, true, b.peak)?;
-        }
-        boundary("compacted")?;
-        self.prune(b, over_cap);
-        Ok(())
-    }
-
-    fn prune(&mut self, b: Budget, over_cap: bool) {
-        self.m.frames.sort_by_key(|f| f.max_ns);
+    fn prune(&mut self, b: Budget, over_cap: bool) -> io::Result<()> {
+        self.m
+            .frames
+            .sort_by_key(|f| (!f.block, if f.block { f.max_ns } else { f.first }));
         let mut used = self.m.frames.iter().map(|f| f.len).sum::<u64>()
             + serde_json::to_vec(&self.m).map_or(u64::MAX / 2, |buf| buf.len() as u64)
             + 256;
+        let mut removed = vec![];
+        let overlap = self
+            .m
+            .frames
+            .iter()
+            .map(|f| u128::from(f.count))
+            .sum::<u128>()
+            > u128::from(self.m.retained().ok_or_else(invalid)?);
         self.m.frames.retain(|f| {
             if f.block && (f.max_ns < b.cutoff_ns || over_cap && used > b.retained()) {
                 used -= f.len;
-                self.m.pruned += f.count;
-                self.m.pruned_through =
-                    Some(self.m.pruned_through.unwrap_or_default().max(f.max_ns));
+                removed.push(f.clone());
                 false
             } else {
                 true
             }
         });
+        if !removed.is_empty() {
+            let (lost, through) = if overlap {
+                let (total, lost, through) = self.unique(&removed)?;
+                if Some(total) != self.m.retained() {
+                    return Err(invalid());
+                }
+                (lost, through)
+            } else {
+                (
+                    removed.iter().map(|f| f.count).sum(),
+                    removed.iter().map(|f| f.max_ns).max().unwrap(),
+                )
+            };
+            if lost > 0 {
+                self.m.pruned = self.m.pruned.checked_add(lost).ok_or_else(invalid)?;
+                self.m.pruned_through =
+                    Some(self.m.pruned_through.unwrap_or_default().max(through));
+            }
+        }
         self.m.losses.retain(|l| l.through_ns >= b.cutoff_ns);
+        Ok(())
     }
 
     pub fn maintain(&mut self, b: Budget) -> io::Result<()> {
@@ -755,13 +800,29 @@ impl Writer {
         }
         let seal = self.m.frames.iter().any(|f| {
             f.max_ns < b.cutoff_ns
-                || (!f.block && f.min_ns / self.m.width_ns < b.now_ns / self.m.width_ns)
+                || (!f.block
+                    && (f.min_ns / self.m.width_ns < b.now_ns / self.m.width_ns
+                        || f.min_ns / merge::DAY
+                            < b.now_ns
+                                .saturating_sub(self.limits.late_window_ms * 1_000_000)
+                                / merge::DAY))
         }) || self.m.wal_bytes() >= self.limits.resident_bytes.min(4 << 20) / 4
             || self.m.wal_bytes() as u64 > b.cap / 16
             || self.m.frames.iter().filter(|f| !f.block).count() >= 64
             || self.bytes()? > b.retained();
         if seal {
             self.compact(b)?;
+        } else if let Some(job) = self.job(b.now_ns) {
+            let reserved = b.cap.div_ceil(16).min(2 << 20);
+            let stage = Budget {
+                peak: b.peak.min(b.cap).saturating_sub(reserved),
+                ..b
+            };
+            self.transaction(stage, |w| w.stage_compaction(stage, false, Some(job)))
+                .map_err(|e| match e {
+                    WriteError::Retryable(e) => e,
+                    WriteError::Visible(e) => io::Error::other(e),
+                })?;
         } else if self.m.losses.iter().any(|l| l.through_ns < b.cutoff_ns) {
             // Expiring loss metadata alone must not clear pending overlaps.
             self.transaction(b, |w| {
@@ -780,7 +841,17 @@ impl Writer {
         losses: impl IntoIterator<Item = Loss>,
         b: Budget,
     ) -> Result<Outcome, WriteError> {
-        self.maintain(b)?;
+        // A deferred promotion must not consume the WAL reservation or
+        // make ingestion unavailable while the current WAL still has room.
+        if let Err(e) = self.maintain(b)
+            && (self.needs_reload
+                || !matches!(
+                    e.kind(),
+                    io::ErrorKind::StorageFull | io::ErrorKind::OutOfMemory
+                ))
+        {
+            return Err(e.into());
+        }
         self.transaction(b, |w| w.stage_append(points, losses, b))
     }
 
@@ -835,7 +906,7 @@ impl Writer {
             self.m.loss(loss);
         }
         if !rows.is_empty() {
-            self.write_frame(&rows, false, b.peak)?;
+            self.write_frame(&rows, b.peak.min(b.cap))?;
             result.position = Some(self.m.position());
         }
         Ok(result)

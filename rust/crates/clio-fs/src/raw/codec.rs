@@ -1,17 +1,18 @@
 //! Each chunk has one identity, numeric type and histogram schema. Integers
 //! use modular arithmetic so even transitions between signed extremes invert.
+pub(super) mod binary;
 use super::{BTreeMap, BTreeSet, Deserialize, Hash, Record, Sample, Serialize, hash, invalid, io};
 use clio_core::raw::{SampleValue as V, Series};
 use std::sync::Arc;
 
-fn put(mut n: u64, out: &mut Vec<u8>) {
+pub(super) fn put(mut n: u64, out: &mut Vec<u8>) {
     while n >= 128 {
         out.push(n as u8 | 128);
         n >>= 7;
     }
     out.push(n as u8);
 }
-fn get(bytes: &mut &[u8]) -> io::Result<u64> {
+pub(super) fn get(bytes: &mut &[u8]) -> io::Result<u64> {
     let mut n = 0;
     for shift in (0..64).step_by(7) {
         let (&b, rest) = bytes.split_first().ok_or_else(invalid)?;
@@ -21,6 +22,9 @@ fn get(bytes: &mut &[u8]) -> io::Result<u64> {
         }
         n |= u64::from(b & 127) << shift;
         if b < 128 {
+            if shift != 0 && b == 0 {
+                return Err(invalid());
+            }
             return Ok(n);
         }
     }
@@ -133,7 +137,7 @@ impl Values {
         Ok(out)
     }
 }
-fn compatible(a: &V, b: &V) -> bool {
+pub(super) fn compatible(a: &V, b: &V) -> bool {
     match (a, b) {
         (V::Explicit(x), V::Explicit(y)) => x
             .bounds
@@ -200,6 +204,7 @@ fn postings(chunks: &[Chunk]) -> io::Result<Vec<u8>> {
     }
     Ok(out)
 }
+#[cfg(test)]
 pub(super) fn block(rows: &[Record]) -> io::Result<Vec<u8>> {
     let mut groups = BTreeMap::<Vec<u8>, Vec<&Record>>::new();
     for r in rows {
