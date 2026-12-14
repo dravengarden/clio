@@ -32,8 +32,6 @@ impl Label {
             || s.len() > 128
             || s.contains(['\0', '?', '#'])
             || s.contains("://")
-            || s.starts_with('/')
-            || s.contains(" /")
             || scrub_text(s) != s
         {
             OTHER
@@ -49,7 +47,7 @@ impl Label {
     }
 }
 
-struct Update {
+pub(crate) struct Update {
     service: Label,
     name: Label,
     kind: &'static str,
@@ -58,7 +56,7 @@ struct Update {
     exemplar: Option<[u8; 16]>,
 }
 impl Update {
-    fn new(def: &Definition, s: &OtlpSpan) -> Self {
+    pub(crate) fn new(def: &Definition, s: &OtlpSpan) -> Self {
         Self {
             service: Label::new(def.service_name().unwrap_or("unknown")),
             name: Label::new(&s.name),
@@ -331,8 +329,8 @@ impl Worker {
             }),
         }))
     }
-    pub(crate) fn offer(&self, def: &Definition, s: &OtlpSpan) {
-        if self.tx.try_send(Command::Add(Update::new(def, s))).is_err() {
+    pub(crate) fn offer(&self, update: Update) {
+        if self.tx.try_send(Command::Add(update)).is_err() {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -368,6 +366,33 @@ impl Worker {
             state.from = time;
         }
         state.last = time;
+    }
+}
+
+#[test]
+fn red_preserves_http_operations_and_folds_raw_urls() {
+    for (name, expected) in [
+        ("GET /checkout", "GET /checkout"),
+        ("POST /users/{id}", "POST /users/{id}"),
+        ("/health", "/health"),
+        ("https://host/a?token=x", OTHER),
+        ("GET /checkout?customer=3", OTHER),
+        ("/health#fragment", OTHER),
+        ("GET /192.0.2.1", OTHER),
+    ] {
+        let mut acc = Accumulator::new(&RedMetricsConfig::default(), 16384);
+        acc.add(&Update {
+            service: Label::new("shop"),
+            name: Label::new(name),
+            kind: "server",
+            status: "ok",
+            duration: 0.01,
+            exemplar: None,
+        })
+        .unwrap();
+        for p in acc.points(&acc.tuples[0], 1, 2) {
+            assert_eq!(p.attributes["span_name"], expected);
+        }
     }
 }
 

@@ -1174,7 +1174,7 @@ pub fn sanitize_service_slug(raw: &str) -> String {
     }
 
     // Never embed credential-bearing service names into on-disk directory slugs (#5).
-    if diagnostics::scrub_text(raw) != raw {
+    if redact_str(raw) != raw {
         return format!("_enc-redacted-{hash:016x}");
     }
 

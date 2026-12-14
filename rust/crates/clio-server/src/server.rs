@@ -1777,7 +1777,7 @@ fn build_otlp_response(
 
     // Full local storage failure with zero visible updates — OR a pre-commit loss-marker
     // failure before any bucket mutated disk — returns retryable 503 google.rpc.Status (R9#4, R11#1).
-    if (outcome.storage_failed > 0 && outcome.accepted == 0) || outcome.retryable_storage_failure {
+    if outcome.should_retry() {
         let msg = outcome
             .error_message
             .as_deref()

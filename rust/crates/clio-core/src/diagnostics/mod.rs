@@ -40,7 +40,8 @@ static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static SECRET: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r#"(?i)\bbearer\s+[^\s"',;]+|eyJ[\w.=-]+|"#,
+        r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*|",
+        r#"(?i)\bbearer\s+[^\s"',;]+|"#,
         r"(?:AKIA|ASIA|AIDA|AROA|ABIA|ACCA|AGPA|AIPA|ANPA|ANVA|ASCA)[A-Z0-9]{12,}|AIza[\w-]{30,}|",
         r"(?:cookie|authorization|locals|local[. _-]?(?:vars|variables|dump)|vars|",
         r#"(?:request|response)[. _-]?(?:body|payload|data))["']?\s*[:=].*|"#,
@@ -52,18 +53,29 @@ static SECRET: LazyLock<Regex> = LazyLock::new(|| {
 
 #[must_use]
 pub fn scrub_text(s: &str) -> String {
-    // Validate candidates to avoid corrupting Rust symbols, line:column
-    // suffixes and timestamps that happen to contain multiple colons.
-    static IPV6: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)[a-f0-9:]*:[a-f0-9:]*:[a-f0-9:.]*").unwrap());
+    // Only consider entire tokens. A parser alone accepts fragments of
+    // namespaced identifiers such as the d:: in std::io.
+    static IPV6: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)[a-f0-9:]*:[a-f0-9:]*:[a-f0-9:]*(?:\.\d+){0,3}").unwrap()
+    });
     let clean = crate::redact_str(s);
     let clean = if clean.contains(':') {
         IPV6.replace_all(&clean, |c: &Captures<'_>| {
-            let token = c[0].trim_end_matches('.');
-            if token.parse::<std::net::Ipv6Addr>().is_ok() && token != "::" {
+            let m = c.get(0).unwrap();
+            let token = m.as_str();
+            let identifier = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b':');
+            let bytes = clean.as_bytes();
+            let embedded = bytes[..m.start()].last().is_some_and(identifier)
+                || bytes.get(m.end()).is_some_and(identifier);
+            // A::B, d:: and ::e are ambiguous. Require a digit, a
+            // multi-character group, or three or more explicit groups.
+            let address_like = token.bytes().any(|b| b.is_ascii_digit())
+                || token.split(':').any(|group| group.len() > 1)
+                || token.split(':').filter(|g| !g.is_empty()).count() >= 3;
+            if !embedded && address_like && token.parse::<std::net::Ipv6Addr>().is_ok() {
                 "[REDACTED]".to_owned()
             } else {
-                c[0].to_owned()
+                token.to_owned()
             }
         })
     } else {
@@ -271,13 +283,63 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
+    fn scrub_preserves_symbols_and_redacts_addresses_and_jwts() {
+        for symbol in [
+            "std::io::Error",
+            "std::bad_alloc",
+            "ActiveRecord::RecordNotFound",
+            "core::fmt::write",
+            "A::B",
+            "d::",
+            "::e",
+            "e::f",
+            "keyJson",
+            "surveyJS",
+            "eyjhbGciOiJIUzI1NiJ9.payload.sig",
+            "eyJnotatoken",
+            "keyJhbGciOiJIUzI1NiJ9.payload.sig",
+        ] {
+            assert_eq!(scrub_text(symbol), symbol);
+        }
+        for address in [
+            "192.0.2.10",
+            "2001:db8::1",
+            "::1",
+            "fe80::1ff:fe23:4567:890a",
+            "2001:db8:0:1:2:3:4:5",
+            "::ffff:192.0.2.10",
+        ] {
+            assert_eq!(
+                scrub_text(&format!("peer={address}, [{address}]")),
+                "peer=[REDACTED], [[REDACTED]]"
+            );
+        }
+        assert_eq!(
+            scrub_text("JWT eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig"),
+            "JWT [REDACTED]"
+        );
+        assert_eq!(
+            scrub_text("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0."),
+            "[REDACTED]"
+        );
+    }
+
+    #[test]
+    fn service_slugs_keep_legacy_redaction_rules() {
+        for name in ["surveyjs", "keyjson", "192.0.2.10"] {
+            assert_eq!(crate::sanitize_service_slug(name), name);
+        }
+        assert!(crate::sanitize_service_slug("Bearer example_token").starts_with("_enc-redacted-"));
+    }
+
+    #[test]
     fn failure_precedence_and_recursive_scrubbing() {
         let mut attrs = json!({
             "error.type":"Timeout","exception.type":"Fault",
             "http.request.header.proxy-authorization":"leak",
             "nested":[{"response":{"body":"leak"},"locals":{"x":"leak"},"set-cookie":"leak"}],
             "url":"https://example.org/?password=leak",
-            "stack":"Bearer leak 192.0.2.10 2001:db8::1 eyJleak.x.y AKIA0000000000000000"
+            "stack":"Bearer leak 192.0.2.10 2001:db8::1 eyJhbGciOiJIUzI1NiJ9.leak.sig AKIA0000000000000000"
         })
         .as_object()
         .unwrap()

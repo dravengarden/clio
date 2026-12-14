@@ -295,10 +295,10 @@ pub fn project(
         _ => vec![],
     };
     let event = events.iter().find(|e| e["name"] == "exception");
-    let evidence = failure
-        || event.is_some()
+    let has_exception = event.is_some()
         || attrs.keys().any(|k| exception(k))
         || !text(&attrs, "error.type").trim().is_empty();
+    let evidence = failure || has_exception;
     if !span && !evidence {
         r.attributes = attrs;
         return;
@@ -381,6 +381,12 @@ pub fn project(
             }
         }
     }
+    // Severity alone qualifies logs for grouping, never for trace budgets.
+    if !span && !has_exception {
+        attrs.extend(canonical);
+        r.attributes = attrs;
+        return;
+    }
     if span {
         meta.insert(
             "projection".into(),
@@ -442,6 +448,9 @@ pub fn project(
         // Measure the canonical metadata separately from the exception
         // block. Reserve space for growth in the final drop counter.
         d.mark(&mut meta);
+        // The span body holds its operation name. A log body is governed by
+        // the writer record limit, independent of the diagnostic payload.
+        let log_body = if span { None } else { r.body.take() };
         let mut status = meta.remove("status_message");
         let mut room = 1024usize.saturating_sub(size(&meta) + size(&canonical) + 48);
         let status_budget = room.saturating_sub(r.body.as_ref().map_or(0, |v| size(v).min(128)));
@@ -547,6 +556,9 @@ pub fn project(
             d.mark(&mut meta);
             r.attributes.insert(key.into(), meta.into());
             break;
+        }
+        if !span {
+            r.body = log_body;
         }
         return;
     }

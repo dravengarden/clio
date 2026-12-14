@@ -282,6 +282,13 @@ pub struct IngestOutcome {
 }
 
 impl IngestOutcome {
+    /// Shared with the OTLP response path so retryable batches never publish
+    /// trace side effects that would be replayed by the exporter.
+    pub(crate) fn should_retry(&self) -> bool {
+        !self.nonretryable_storage_failure
+            && (self.retryable_storage_failure || (self.storage_failed > 0 && self.accepted == 0))
+    }
+
     fn set_error(&mut self, msg: impl Into<String>) {
         if self.error_message.is_none() {
             self.error_message = Some(msg.into());
@@ -2053,9 +2060,10 @@ impl StreamManager {
         let batch_size = spans.len();
         let mut keep = Vec::with_capacity(batch_size);
         let mut tiers = Vec::with_capacity(batch_size);
+        let mut updates = self.red.as_ref().map(|_| Vec::with_capacity(batch_size));
         for (def, s) in &spans {
-            if let Some(red) = &self.red {
-                red.offer(def, s);
+            if let Some(batch) = &mut updates {
+                batch.push(crate::red::Update::new(def, s));
             }
             let diagnostic = s.is_failure()
                 || s.events.iter().any(|e| e.name == "exception")
@@ -2090,13 +2098,37 @@ impl StreamManager {
                 _ => SpanProjection::Summary,
             });
         }
-        if let Some(pending) = &self.pending {
-            pending.lock().unwrap().recover(
-                &spans,
-                &mut keep,
-                self.started_at.elapsed().as_millis() as u64,
-            );
+        let elapsed_ms = || self.started_at.elapsed().as_millis() as u64;
+        let plan = self.pending.as_ref().map(|pending| {
+            let changes = pending
+                .lock()
+                .unwrap()
+                .plan(&spans, &mut keep, elapsed_ms());
+            (pending, changes)
+        });
+        let outcome = self.store_trace_batch(spans, &def_cache, keep, tiers);
+        if !outcome.should_retry() {
+            if let Some((pending, changes)) = plan {
+                pending.lock().unwrap().commit(changes, elapsed_ms());
+            }
+            if let (Some(red), Some(updates)) = (&self.red, updates) {
+                for update in updates {
+                    red.offer(update);
+                }
+            }
         }
+        outcome
+    }
+
+    fn store_trace_batch(
+        &self,
+        spans: Vec<(Arc<Definition>, OtlpSpan)>,
+        def_cache: &ServiceCache,
+        keep: Vec<bool>,
+        tiers: Vec<SpanProjection>,
+    ) -> IngestOutcome {
+        let mut outcome = IngestOutcome::default();
+        let batch_size = spans.len();
         let max_record_bytes = WriterOptions::default().max_record_bytes;
         let max_def_bytes = max_record_bytes as u64;
         let seg_bytes = self.traces_policy.segment_bytes.max(1);
@@ -7079,6 +7111,142 @@ mod tests {
     }
 
     #[test]
+    fn error_logs_keep_body_and_plain_attributes_on_disk() {
+        let dir = std::env::temp_dir().join(format!("clio-log-budgets-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mgr = StreamManager::open(&test_cfg(&dir), None).unwrap();
+        let def = Arc::new(Definition::service("shop"));
+        let records = [
+            (17, 4096, None),
+            (21, 4096, None),
+            (17, 20000, Some("exception.type")),
+            (17, 4096, Some("error.type")),
+        ];
+        for (severity, len, exception) in records {
+            let mut r = LogRecord {
+                received_unix_nano: now_epoch_ms() * 1_000_000,
+                severity_number: Some(severity),
+                body: Some("x".repeat(len).into()),
+                ..Default::default()
+            };
+            for i in 0..20 {
+                r.attributes
+                    .insert(format!("field.{i}"), "value".repeat(30).into());
+            }
+            r.attributes.insert("authorization".into(), "secret".into());
+            if let Some(key) = exception {
+                r.attributes.insert(key.into(), "Fault".into());
+            }
+            assert_eq!(mgr.ingest_logs(vec![(def.clone(), r)]).accepted, 1);
+        }
+        mgr.flush_all();
+        let rows = clio_fs::tail_dir(dir.join("logs/shop"), 10).unwrap();
+        assert_eq!(rows.len(), records.len());
+        for row in rows {
+            let a = row.fields;
+            assert_eq!(a["clio.error.is_failure"], true);
+            assert_eq!(a["clio.error.group_version"], "v1");
+            assert!(!a.contains_key("authorization"));
+            assert_eq!(
+                row.msg,
+                "x".repeat(if a.contains_key("exception.type") {
+                    20000
+                } else {
+                    4096
+                })
+            );
+            if a.contains_key("exception.type") || a.contains_key("error.type") {
+                assert_eq!(a["clio.diagnostic"]["attrs_truncated"], true);
+                assert!(a.keys().filter(|k| k.starts_with("field.")).count() <= 16);
+            } else {
+                assert!(!a.contains_key("clio.diagnostic"));
+                for i in 0..20 {
+                    assert_eq!(a[&format!("field.{i}")], "value".repeat(30));
+                }
+            }
+        }
+        drop(mgr);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn trace_http_retry_commits_ancestors_and_red_once() {
+        use clio_core::raw::SampleValue;
+        use serde_json::json;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("clio-trace-retry-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut cfg = test_cfg(&dir);
+        cfg.server.http_listen = Some("127.0.0.1:0".into());
+        cfg.signals.traces.mode = TraceMode::ErrorsSlow;
+        cfg.signals.traces.red_metrics.enabled = true;
+        cfg.signals.traces.red_metrics.flush_interval = "1h".into();
+        let srv = rt.block_on(crate::start_server(&cfg, None)).unwrap();
+        let url = format!("http://{}/v1/traces", srv.http_addr.unwrap());
+        let mgr = &srv.manager;
+        let post = |spans: &Value| {
+            let body = json!({"resourceSpans":[{
+                "resource":{"attributes":[{"key":"service.name","value":{"stringValue":"shop"}}]},
+                "scopeSpans":[{"spans":spans}]
+            }]});
+            ureq::post(&url)
+                .header("Content-Type", "application/json")
+                .send(body.to_string().as_str())
+        };
+        let trace = "01".repeat(16);
+        let leaf = json!([{
+            "traceId":trace, "spanId":"03".repeat(8), "parentSpanId":"02".repeat(8),
+            "name":"leaf", "status":{"code":2}, "flags":256
+        }]);
+        let retry = json!([
+            {"traceId":trace,"spanId":"02".repeat(8),"parentSpanId":"01".repeat(8),
+                "name":"GET /checkout","flags":256},
+            {"traceId":trace,"spanId":"04".repeat(8),"name":"sibling"}
+        ]);
+        assert_eq!(post(&leaf).unwrap().status(), 200);
+        // Force a genuine pre-append storage failure without closing the writer.
+        let available =
+            write_admission_cap(mgr.global_max_bytes) - mgr.disk_acct.lock().unwrap().total_bytes;
+        let hold = mgr.try_reserve_disk_fast(available).unwrap();
+        assert!(matches!(post(&retry), Err(ureq::Error::StatusCode(503))));
+        drop(hold);
+        // The failed attempt must not publish a pending grandparent either.
+        let root = |name: &str| json!([{"traceId":trace,"spanId":"01".repeat(8),"name":name}]);
+        assert_eq!(post(&root("probe")).unwrap().status(), 200);
+        assert_eq!(mgr.stats().ingest.traces_accepted, 1);
+        assert_eq!(post(&retry).unwrap().status(), 200);
+        assert_eq!(post(&root("root")).unwrap().status(), 200);
+        assert!(rt.block_on(srv.shutdown()).drained_cleanly);
+        let rows = clio_fs::tail_dir(dir.join("traces/shop"), 10).unwrap();
+        assert_eq!(rows.len(), 3);
+        for name in ["leaf", "GET /checkout", "root"] {
+            assert!(rows.iter().any(|r| r.msg == name));
+        }
+        let snap = raw::read_raw(&dir, 0, u64::MAX);
+        assert_eq!(snap.records.len(), 10);
+        for name in ["leaf", "GET /checkout", "sibling", "root", "probe"] {
+            let samples: Vec<_> = snap
+                .records
+                .iter()
+                .map(|r| &r.sample)
+                .filter(|s| s.series.labels["span_name"] == name)
+                .collect();
+            assert_eq!(samples.len(), 2, "{name}");
+            assert!(samples.iter().any(|s| s.value == SampleValue::Int(1)));
+            assert!(
+                samples
+                    .iter()
+                    .any(|s| { matches!(&s.value, SampleValue::Explicit(h) if h.count==1) })
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn grouping_v1_golden_vectors() {
         let vectors: Vec<Value> = serde_json::from_str(include_str!(
             "../../../../spec/vectors/error-grouping-v1.json"
@@ -7177,7 +7345,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("clio-scrub-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let mut cfg = test_cfg(&dir);
-        let secret = "Bearer LEAK 192.0.2.22 eyJLEAK.ab.cd AKIA0000000000000000 /?key=LEAK";
+        let secret =
+            "Bearer LEAK 192.0.2.22 eyJhbGciOiJIUzI1NiJ9.LEAK.sig AKIA0000000000000000 /?key=LEAK";
         let mut def = Definition::service("shop");
         def.resource.as_mut().unwrap()["attributes"]["service.version"] = json!("v3");
         def.resource.as_mut().unwrap()["attributes"]["cookie"] = json!("LEAK");
