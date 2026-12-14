@@ -200,3 +200,18 @@ v6 journal warm 386998 10234564 28 8740 2421 3226293
 v6 missing cold 386998 10234564 0 3700 279 305209
 v6 missing warm 386998 10234564 0 3700 290 305209
 ```
+
+## Raw metric samples
+
+The store at `raw-metrics-v1/` has a single owner. `CURRENT` authenticates
+one versioned manifest with the committed WAL ranges, sealed blocks,
+pruning bounds and losses. Preserve the whole root for recovery. File
+lengths and orphan blocks cannot establish commitment. Readers check
+frame integrity and pin a consistent snapshot without an owner lock.
+
+Upgrade readers and serve before starting scrapes. Retain historical
+`metrics/otlp-*` intervals through expiry. Raw queries report a gap before
+cutover and cannot reconstruct samples from interval totals. For downgrade
+stop pull, drain and sync serve, preserve the raw root for a compatible
+reader, remove new settings and record the discontinuity before resuming
+interval writes.

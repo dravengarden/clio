@@ -14,10 +14,11 @@ Clio is a single Rust binary combining a local OTLP/HTTP telemetry blackbox
 flowchart LR
     Apps["Any App (Official OTel SDKs)"] -->|"OTLP/HTTP (Protobuf/JSON)
 127.0.0.1:4318 or Unix socket"| S["clio serve"]
+    E["Prometheus or OpenMetrics endpoint"] --> P
     J["journalctl"] --> P["clio pull (Linux)"]
     P -->|"Unix OTLP and sync polling"| S
     S --> FS[("clio-fs
-logs/<svc>/, traces/<svc>/, metrics/")]
+logs/<svc>/, traces/<svc>/, metrics/, raw-metrics-v1/")]
     S -.->|"Isolated Bounded Queues"| R["RemotePipeline (RemoteSink)"]
     FS --> Q["clio query / trace / agg / metrics"]
     EXT["journald / VictoriaLogs / NDJSON / command"] --> Q
@@ -29,8 +30,11 @@ logs/<svc>/, traces/<svc>/, metrics/")]
 | Crate | Role |
 | --- | --- |
 | `clio-core` | OTel `LogRecord`, `Attr`, `Filter`, histograms, `QueryResult`/`Coverage`, `EpisodeBudget`, `redact`, OpenAPI `WebhookEvent`/`EvidenceRef`. Compiles to `wasm32`. |
+| `clio-compute` | Bounded row and metric plans, evaluation clocks, coverage and episode state |
+| `clio-cel` | Typed CEL expressions for rows and decisions |
+| `clio-promql` | Strict PromQL subset compiled to MetricPlanV1 |
 | `clio-otlp` | Zero-macro OTLP v1 Protobuf and JSON codecs for logs, metrics, and traces. |
-| `clio-fs` | Single-owner plain-file store (`active-<n>.jsonl`, `seg-<n>.jsonl.zst`, `.idx.json`), zstd compression, retention, query/agg scans, metric interval files. |
+| `clio-fs` | Single-owner plain-file store (`active-<n>.jsonl`, `seg-<n>.jsonl.zst`, `.idx.json`), zstd compression, retention, query/agg scans, metric intervals and raw sample storage. |
 | `clio-sources` | Multi-source fallback and fan-out (`log_fs`, `ndjson_file`, `journald`, `victoria_logs`, `command`). |
 | `clio-server` | `clio.toml` validation (`config check`), HMAC-SHA256 webhook signing/verification, per-service `StreamManager`, OTLP/HTTP loopback/Unix-socket server, and `RemoteSink` pipeline. |
 | `clio-cli` | The `clio` binary. |
@@ -45,14 +49,15 @@ logs/<svc>/, traces/<svc>/, metrics/")]
    routes logs/traces by sanitized `service.name` (capped at `max_streams`,
    overflow `_other`) into per-service `clio-fs` `AsyncLogWriter`s.
 3. Traces obey `signals.traces.mode` (`off` by default, `errors_slow`,
-   `summary`, or `full`). Metrics write bounded 60-second `IntervalFile`s
-   under `<data_dir>/metrics/otlp-<service>/`.
+   `summary`, or `full`). Metric acceptance waits for durable WAL
+   prefix publication under `<data_dir>/raw-metrics-v1/`. The independent
+   compute worker evaluates raw queries on aligned clocks, including silence.
 4. Local `clio-fs` writers append batches, group syncs on a timer and at rotation, compress cold
    segments with rate-limited zstd, and enforce both per-stream and
    `storage.global_max_bytes` caps.
 
 The [standalone pull process](runbook.md#journal-acquisition-on-linux)
-holds journal permissions and its own checkpoint. Only serve writes the
+holds its own checkpoints and only needs journal permissions for journal acquisition. Only serve writes the
 stream. A log append receipt identifies the stream, writer epoch,
 generation and exclusive end byte. Pull waits for a covering watermark
 on that same stream and epoch before retiring the group.

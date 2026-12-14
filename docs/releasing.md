@@ -27,7 +27,7 @@ Normative design: [design/release.md](design/release.md) §1, §3, §5.
 | Registry | Artifacts (publication order) |
 |---|---|
 | GitHub Release | `clio-VERSION-{x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,aarch64-apple-darwin}.tar.gz` |
-| crates.io | `clio-core`, `clio-otlp`, `clio-fs`, `clio-sources`, `clio-server`, `clio-cli` (dependency order) |
+| crates.io | `clio-core`, `clio-compute`, `clio-cel`, `clio-promql`, `clio-otlp`, `clio-fs`, `clio-sources`, `clio-server`, `clio-cli` (dependency order) |
 | npm | the three `@dravengarden/clio-<platform>` packages, then the `@dravengarden/clio` launcher |
 | PyPI | three `clio-logs` platform wheels |
 
@@ -189,7 +189,7 @@ Do this once, before the first release, with the owner's accounts.
    trusted publishing can be configured. Keep the repository variable
    `CARGO_TRUSTED_PUBLISHING_ENABLED` unset, `cargo login`, run
    `scripts/publish-crates DIST VERSION` from the verified release directory,
-   then `cargo logout`. Configure trusted publishing for each of the six
+   then `cargo logout`. Configure trusted publishing for each of the nine
    crates (owner `dravengarden`, repository `clio`, workflow
    `publish-cargo.yml`, environment `release`) and set
    `CARGO_TRUSTED_PUBLISHING_ENABLED=true`.

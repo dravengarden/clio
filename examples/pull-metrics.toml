@@ -1,0 +1,8 @@
+socket = "/run/clio/pull.sock"
+state_dir = "/var/lib/clio-pull"
+
+[[prometheus]]
+id = "node"
+url = "http://127.0.0.1:9100/metrics"
+interval_ms = 15000
+timeout_ms = 5000

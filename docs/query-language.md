@@ -334,3 +334,29 @@ only when every interval of every selected emitter is complete; otherwise
 
 `clio tail --dir DIR [-n 50] [--json]` prints the newest `n` records of one
 stream, oldest first. It applies no filters and reports no coverage.
+
+## Raw metric queries
+
+Use the data root for raw queries. Omit `--from` for an instant result.
+A range includes both endpoints when the final step lands on `--to`.
+The five-minute default lookback can be shortened with `--lookback`.
+
+```bash
+clio metrics schema --dir /var/lib/clio --from 5m --json
+clio metrics cardinality --dir /var/lib/clio --from 5m --limit 20 --json
+clio metrics targets --dir /var/lib/clio --from 5m --json
+clio metrics gaps --dir /var/lib/clio --from 5m --json
+clio metrics query --expr 'sum by (target_id) (rate(requests_total[1m]))' --check
+clio metrics query --dir /var/lib/clio --expr 'rate(requests_total[1m])' --from 5m --step 15s --explain
+clio metrics query --dir /var/lib/clio --expr 'rate(requests_total[1m])' --from 5m --step 15s --json
+```
+
+Use `--file` for a JSON or TOML [MetricPlanV1](../contracts/metric-plan-v1.json).
+`clio capabilities` lists supported functions and limits. The evaluator
+uses the last write at a timestamp, left-open range windows and epoch-aligned
+subqueries. For counters it includes a bounded predecessor, counts observed
+increments across resets and divides by actual elapsed seconds for `rate`.
+A move from 10 at second 9 to 16 at second 12 over (10,15] gives increase
+6 and rate 2/s. There is no endpoint extrapolation. Check step coverage
+and reasons, especially before interpreting `absent` or `unless`. Query
+results include labels that diagnostics hide. Treat them as local evidence.

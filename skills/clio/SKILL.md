@@ -97,8 +97,19 @@ clio agg --dir /var/lib/clio/logs/api --from 1h --group-by service --metric-fiel
 ### Read local OTLP or emitted metrics
 
 ```bash
+clio metrics schema --dir /var/lib/clio --from 5m --json
+clio metrics targets --dir /var/lib/clio --from 5m --json
+clio metrics gaps --dir /var/lib/clio --from 5m --json
+clio metrics query --dir /var/lib/clio --expr 'rate(requests_total[1m])' --json
 clio metrics --dir /var/lib/clio --from 1h --json
 ```
+
+Use `cardinality` to investigate churn. Check raw query cost with `--explain`.
+The final command reads interval totals. Preserve cutover and pruning gaps.
+Never infer zero from push silence or an incomplete scrape. For a metric
+rule check `metric_query` or `metric_plan`, the output labels, `step_ms` and
+`lateness_ms`. Compare `clio replay --mode recompute` with `--mode decision`
+only over the same configuration and bounds. Report missing history.
 
 ## 4. Bounded Compute Engine (`capabilities`, `schema`, `plan`, `rule`, `replay`)
 

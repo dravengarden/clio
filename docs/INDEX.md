@@ -22,7 +22,7 @@ operations, and design records.
 3. [`design/otel-blackbox.md`](design/otel-blackbox.md) — 0.3.0 architecture, local OTLP blackbox, `RemoteSink`, and OpenAPI 3.1 contract
 3. [`architecture.md`](architecture.md) — Components, write and read paths, source chain, metrics, events, failure behaviour
 4. [`query-language.md`](query-language.md) — Filters, sources, output, coverage, and exit codes
-5. [`runbook.md`](runbook.md) — Linux journal acquisition, operating streams, retention, full disk, owner busy, legacy cutover, metric intervals
+5. [`runbook.md`](runbook.md) — Prometheus acquisition, metric rules and sizing, Linux journal acquisition, operating streams, retention, full disk, owner busy, legacy cutover, metric intervals
 
 ## Documents
 

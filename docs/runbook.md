@@ -321,3 +321,97 @@ clio ingest --stream /var/lib/otel/logs --format otlp-json /var/log/otel/logs.js
 | `1` with `unavailable` | No source answered | Inspect `sources_tried[].error`; check paths, `journalctl`, endpoints |
 | `1` otherwise | Invalid filter or configuration | Fix the message shown; `clio validate --kind sources --file FILE` |
 | `2` | Invalid command line | `clio <command> --help` |
+
+## Prometheus acquisition and metric rules
+
+Configure a Unix socket and dedicated socket group in serve. Run pull
+under a separate UID with access to the target and socket and a private
+state directory. Keep the store, owner lock and sink secrets inaccessible.
+Only the journal adapter needs journal access. Validate both configurations
+before starting acquisition.
+
+```bash
+clio pull check --config examples/pull-metrics.toml
+clio rule check --config examples/metric-rule.toml
+clio pull --config examples/pull-metrics.toml
+```
+
+The [pull example](../examples/pull-metrics.toml) expects a loopback
+exporter and a configured serve socket. Use a stable, unique target ID.
+Scrapes are staggered. Each target has one outstanding run at most.
+Review `clio metrics targets` and `clio metrics gaps` after an outage.
+Only a complete scrape establishes membership. Failed, skipped or
+interrupted runs and stale markers alone cannot prove disappearance.
+
+Merge the [example rule](../examples/metric-rule.toml) into the collector
+configuration, adjusting the selector and thresholds to the metric's
+units. A [RuleV1](../contracts/rule-v1.json) with `input = "metric"`
+accepts either `metric_query` (PromQL subset) or `metric_plan` (structured
+MetricPlanV1). Use a numeric instant result. Each label set has its own
+episode. Optional `group_by` selects a unique output label. Aggregate in
+the query first to avoid duplicate keys. Evaluate `when` and `clear_when`
+over the double `value`. For absence use `expected_keys` with `group_by`,
+positive `missing_for` and `when = "missing"`. Times are milliseconds.
+Incomplete evidence breaks pending or clearing streaks and preserves firing.
+
+```bash
+clio replay --config examples/metric-rule.toml --rule cpu-pressure --since 5m --json
+clio replay --config examples/metric-rule.toml --rule cpu-pressure --since 5m --mode decision --json
+```
+
+Recompute uses a pinned raw snapshot, event-time windows and observations
+received through each aligned step plus lateness. It starts with fresh
+episodes. Include enough history for lookback and timers. When enabled,
+the private journal supplies restart times. Decision mode reads recorded
+transitions only. Missing history yields incomplete coverage. Neither
+mode delivers actions. The older `metric_name` and `temporality` rules
+continue to use minute windows.
+
+### Reproduce the Linux sizing run
+
+From the repository root on a Linux host with CPU PSI enabled, run the
+following in a private workspace with a temporary directory on local disk.
+
+```bash
+nix develop -c bash -c 'cd rust && cargo build --release -p clio-cli && python3 crates/clio-fs/examples/metric_sizing.py target/release/clio'
+```
+
+The harness runs separate serve and pull processes under the benchmark
+account. It uses two Tokio workers, one glibc arena, 64 KiB trim and mmap
+thresholds, default raw limits and 128 GiB metric and 160 GiB global caps.
+Seed 731 generates 10,000 series with six labels including target ID, ten
+rotating identities per target, numeric CPU PSI captures and 500 OTLP
+cgroup series. Host, network and cgroup observations arrive every 15 s.
+Unit, database and disk observations arrive every 30 s. Thirty daily
+cohorts preload 300,000 points. During the 92 s live run, the last minute
+samples steady RSS and times concurrent one-second-lookback
+`avg(cgroup_usage)` queries including CLI startup. Both profiles use a
+64 MiB memory ceiling because a 32 MiB ceiling rejected some frames.
+Latency is the nearest-rank p95.
+
+**Capacity limit.** Full cadence would require 1,296,000,000 points in
+30 days before markers. The v1 manifest cannot represent that workload
+even with the provisioned disk. The harness computes an optimistic lower
+bound of 4,774,965 manifest bytes against a 4,194,304-byte ceiling from
+the WAL seal threshold, bounded overlap workspace and minimum record
+sizes. The sparse preload cannot establish full-density retention or
+peak temporary space at that density. Do not size a 30-day deployment
+from this measurement or extrapolate to one million series.
+
+On a Linux x86-64 Intel Core Ultra 7 270K Plus host with 98,200,548 KiB
+RAM and NVMe storage, the reference run recorded 21 scrapes, no missed
+ticks and no drops. Preload including JSON generation and gzip ran at
+19,113.9733 points/s. Live ingestion averaged 498.5025 points/s.
+The store held 345,875 unique samples in 189 frames, using 14,308,811
+bytes (41.36989 bytes/sample). Blocks including indexes took 14,209,188
+bytes, WAL 40,572 and metadata 59,051. Sampled peak disk use was
+14,308,811 bytes. Sampling can miss brief compaction peaks.
+
+| Process | Steady p95 RSS (KiB) | Peak RSS (KiB) |
+| --- | ---: | ---: |
+| serve | 37,908 | 40,448 |
+| pull | 23,812 | 23,812 |
+
+Across 30 queries per profile, constrained p95 was 104.479638 ms and
+performance p95 was 27.915037 ms. Repeat on representative hosts before
+choosing limits.

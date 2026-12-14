@@ -19,8 +19,11 @@ Operating rules for coding agents and humans working in this repository.
   | Directory | Contents |
   | --- | --- |
   | `rust/crates/clio-core` | OTel `LogRecord`, `Attr`, `Filter`, metrics/histograms, `QueryResult`/`Coverage`, `EpisodeBudget`, `redact`, OpenAPI `WebhookEvent`/`EvidenceRef` (WASM-compatible) |
+  | `rust/crates/clio-compute` | Bounded row and metric plans, evaluation clocks, coverage and episode state |
+  | `rust/crates/clio-cel` | Typed CEL expressions for rows and decisions |
+  | `rust/crates/clio-promql` | Strict PromQL subset compiled to MetricPlanV1 |
   | `rust/crates/clio-otlp` | Zero-macro OTLP v1 Protobuf (`prost::encoding`) & JSON codecs for logs, metrics, and traces |
-  | `rust/crates/clio-fs` | Single-owner plain-file store (`active-<n>.jsonl`, `seg-<n>.jsonl.zst`, `.idx.json`, `pruned.json`), zstd compression, retention, query/agg scans, metric intervals |
+  | `rust/crates/clio-fs` | Single-owner plain-file store (`active-<n>.jsonl`, `seg-<n>.jsonl.zst`, `.idx.json`, `pruned.json`), zstd compression, retention, query/agg scans, intervals and raw metric WAL, blocks and manifests |
   | `rust/crates/clio-sources` | `log_fs`, `ndjson_file`, `journald`, `victoria_logs`, and `command` sources; fallback and fan-out |
   | `rust/crates/clio-server` | Strict `clio.toml` parser & `config check`, HMAC-SHA256 webhook signing/verification, multi-service `StreamManager`, OTLP/HTTP server (`clio serve`), and decoupled `RemoteSink` pipeline (`otlp_http`, `webhook`, `command`) |
   | `rust/crates/clio-cli` | The `clio` binary |

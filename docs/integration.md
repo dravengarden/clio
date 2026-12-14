@@ -25,7 +25,7 @@ OTLP/HTTP (`application/x-protobuf` or `application/json`, optional
 `Content-Encoding: gzip`) on:
 
 - `POST /v1/logs` — enabled by default; stored under `<data_dir>/logs/<service>/`
-- `POST /v1/metrics` — enabled by default; stored under `<data_dir>/metrics/otlp-<service>/`
+- `POST /v1/metrics` — enabled by default; stored under `<data_dir>/raw-metrics-v1/`
 - `POST /v1/traces` — `mode = "off"` by default (`off | errors_slow | summary | full`); stored under `<data_dir>/traces/<service>/`
 - `GET /healthz`, `GET /stats` — local loopback liveness and self-observability
 
@@ -126,3 +126,15 @@ Every outbound webhook follows `webhooks.clioAlert` in
 ```bash
 clio webhook test --config /etc/clio/clio.toml --sink critical-alerts
 ```
+
+## Metrics from applications and exporters
+
+Send gauges, sums and explicit or exponential histograms over OTLP/HTTP.
+Set delta or cumulative temporality for sums and histograms. Preserve start
+timestamps across a counter lifetime and use `NO_RECORDED_VALUE` for stale
+points. Summaries are unsupported. Inspect partial success counts before
+retrying. Resending a visible delta can count it twice.
+
+For a Prometheus text or OpenMetrics endpoint use [standalone pull](runbook.md#prometheus-acquisition-and-metric-rules).
+Keep target credentials and journal permissions separate from the store.
+Use [metric queries](query-language.md#raw-metric-queries) to inspect samples.

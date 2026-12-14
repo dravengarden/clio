@@ -1,0 +1,21 @@
+machine = "node-1"
+
+[storage]
+data_dir = "./clio-data"
+
+[compute]
+decision_journal = true
+
+[[compute.rules]]
+version = 1
+id = "cpu-pressure"
+input = "metric"
+metric_query = "avg by (target_id) (cpu_usage)"
+group_by = "target_id"
+step_ms = 15000
+lateness_ms = 5000
+when = "value > 90.0"
+for = 60000
+clear_when = "value < 80.0"
+clear_for = 30000
+cooldown = 300000
