@@ -79,8 +79,30 @@ paths:
           headers:
             Clio-Metric-Position:
               $ref: "#/components/headers/ClioMetricPosition"
+        "400":
+          description: Malformed OTLP payload or invalid compression.
+          x-retryable: false
+        "408":
+          description: Request body read timed out before ingestion.
+          x-retryable: false
+        "413":
+          description: Request or decoded payload exceeds the configured limit.
+          x-retryable: false
+        "415":
+          description: Unsupported content type or content encoding.
+          x-retryable: false
         "500":
           description: Nonretryable INTERNAL on uncertain publication.
+          x-retryable: false
+        "503":
+          description: Admission or storage unavailable before publication. Retry with backoff.
+          x-retryable: true
+          headers:
+            Retry-After:
+              description: Minimum delay in seconds before retrying.
+              schema:
+                type: integer
+                minimum: 1
 
 webhooks:
   clioAlert:

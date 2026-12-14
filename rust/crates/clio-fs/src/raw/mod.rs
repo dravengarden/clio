@@ -15,7 +15,7 @@ use std::{
 };
 #[cfg(test)]
 pub(crate) use writer::boundary;
-pub use writer::{Budget, Limits, Outcome, Writer};
+pub use writer::{Budget, Limits, Outcome, Watermark, WriteError, Writer};
 
 pub const ROOT: &str = "raw-metrics-v1";
 type Hash = [u8; 32];
@@ -170,11 +170,19 @@ struct Manifest {
     cutover_ns: u64,
     width_ns: u64,
     pruned: u64,
+    // Damaged ranges have their own bounded loss entries, not a time prefix.
+    #[serde(default)]
+    damaged: u64,
     pruned_through: Option<u64>,
     losses: Vec<Loss>,
     frames: Vec<Frame>,
 }
 impl Manifest {
+    fn retained(&self) -> Option<u64> {
+        self.high
+            .checked_sub(self.pruned)?
+            .checked_sub(self.damaged)
+    }
     fn name(&self) -> String {
         format!("manifest-{}", self.generation)
     }
@@ -194,7 +202,7 @@ impl Manifest {
         let m: Self = serde_json::from_slice(&data)?;
         if m.version != 1
             || m.generation != generation
-            || m.pruned > m.high
+            || m.retained().is_none()
             || !(3_600_000_000_000..=7_200_000_000_000).contains(&m.width_ns)
             || m.epoch.len() != 32
             || !m
@@ -207,6 +215,8 @@ impl Manifest {
                     || f.last > m.high
                     || f.first > f.last
                     || f.count == 0
+                    || f.count > f.last - f.first + 1
+                    || !f.block && f.count != f.last - f.first + 1
                     || f.min_ns > f.max_ns
             })
         {
@@ -288,10 +298,6 @@ pub fn read_raw(data_dir: &Path, from_ns: u64, through_ns: u64) -> Snapshot {
         if m.pruned_through.is_some_and(|t| from_ns <= t) {
             view.gap("raw history pruned");
         }
-        if root.join("UNCERTAIN").try_exists().unwrap_or(true) {
-            view.gap("uncertain raw publication");
-            view.synced_through = None;
-        }
         for l in &m.losses {
             if l.from_ns <= through_ns && l.through_ns >= from_ns {
                 view.gap(&l.cause);
@@ -302,11 +308,17 @@ pub fn read_raw(data_dir: &Path, from_ns: u64, through_ns: u64) -> Snapshot {
         // A narrow query need not retain the entire store's sequence history.
         m.frames.sort_unstable_by_key(|f| f.first);
         let mut seen = BTreeMap::new();
-        let mut retained = 0u64;
+        let mut retained = 0u128;
         let mut damaged = false;
         for (i, f) in m.frames.iter().enumerate() {
             seen = seen.split_off(&f.first);
             let next = m.frames.get(i + 1);
+            // The checksummed manifest authenticates the bounds and counts.
+            // Integrity of the actual data and postings is checked on access.
+            if f.max_ns < from_ns || f.min_ns > through_ns {
+                retained += u128::from(f.count);
+                continue;
+            }
             let Ok(rows) = f.read(&root) else {
                 damaged = true;
                 view.gap("missing or damaged raw frame");
@@ -332,7 +344,7 @@ pub fn read_raw(data_dir: &Path, from_ns: u64, through_ns: u64) -> Snapshot {
                 }
             }
         }
-        if retained != m.high - m.pruned {
+        if Some(retained) != m.retained().map(u128::from) {
             view.gap("missing raw sequences");
             damaged = true;
         }

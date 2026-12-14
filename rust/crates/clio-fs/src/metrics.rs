@@ -1309,12 +1309,21 @@ pub fn read_metrics(dir: &Path, q: &MetricsQuery) -> Result<MetricsReport, FsErr
         }
     }
     let data = root.parent().unwrap_or(dir);
-    let raw = if q.emitter.is_none() && raw_evidence_exists(data)? {
+    let slug = q
+        .emitter
+        .as_deref()
+        .and_then(|name| name.strip_prefix("otlp-"));
+    let raw = if (q.emitter.is_none() || slug.is_some()) && raw_evidence_exists(data)? {
         let mut snapshot = crate::raw::read_raw(
             data,
             q.from_ms.saturating_mul(1_000_000).saturating_add(1),
             q.to_ms.saturating_mul(1_000_000),
         );
+        if let Some(slug) = slug {
+            snapshot
+                .records
+                .retain(|r| clio_core::sanitize_service_slug(&r.sample.series.service) == slug);
+        }
         if !q.names.is_empty() {
             snapshot
                 .records
@@ -1326,7 +1335,7 @@ pub fn read_metrics(dir: &Path, q: &MetricsQuery) -> Result<MetricsReport, FsErr
         None
     };
     if let Some(only) = &q.emitter {
-        if !emitters.contains(only) {
+        if !emitters.contains(only) && raw.is_none() {
             incomplete.push(whole(only, IntervalStatus::Missing, "no such emitter"));
         }
         emitters.retain(|e| e == only);
@@ -1850,9 +1859,7 @@ pub fn metric_minute_paced(
 }
 fn raw_evidence_exists(data: &Path) -> std::io::Result<bool> {
     let root = data.join(crate::raw::ROOT);
-    Ok(root.join("CURRENT").try_exists()?
-        || root.join("ESTABLISHED").try_exists()?
-        || root.join("UNCERTAIN").try_exists()?)
+    Ok(root.join("CURRENT").try_exists()? || root.join("ESTABLISHED").try_exists()?)
 }
 
 /// Compatibility projection for the original minute consumer. This never
@@ -1889,6 +1896,10 @@ fn visit_raw_minute(
         };
         let key = serde_json::to_vec(&s.series)?;
         let n = match s.value {
+            SampleValue::Stale => {
+                groups.remove(&key);
+                continue;
+            }
             SampleValue::Int(i) => Number::int(i),
             SampleValue::Double(bits) if f64::from_bits(bits).is_finite() => {
                 Number::double(f64::from_bits(bits))

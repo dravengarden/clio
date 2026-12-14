@@ -35,6 +35,7 @@ const B: Budget = Budget {
     now_ns: 100_000_000,
     cutoff_ns: 10,
     peak: 64 << 20,
+    cap: 64 << 20,
     max_services: 512,
 };
 fn sample(t: u64, value: V) -> Sample {
@@ -253,16 +254,18 @@ fn interrupted_wal_manifest_seal_and_reclamation_preserve_prefix() {
         let d = Temp::new();
         let mut w = d.writer();
         append(&mut w, vec![point(10)]);
-        writer::FAIL.set(stage);
-        let failed = if stage.starts_with("block") || stage == "compacted" {
-            w.compact(B).is_err()
-        } else {
-            w.append([Ok(point(11))], [], B).is_err()
-        };
-        writer::FAIL.set("");
-        assert!(failed, "{stage}");
-        assert!(w.position().is_none());
-        drop(w);
+        // Drop the writer without running in-process error recovery.
+        writer::CRASH.set(stage);
+        let interrupted = std::panic::catch_unwind(move || {
+            if stage.starts_with("block") || stage == "compacted" {
+                w.compact(B).unwrap();
+            } else {
+                w.append([Ok(point(11))], [], B).unwrap();
+            }
+        });
+        writer::CRASH.set("");
+        assert!(interrupted.is_err(), "{stage}");
+        assert!(d.0.join(ROOT).join("UNCERTAIN").exists());
         let count = if matches!(stage, "current_dir_sync" | "current_synced" | "reclaim") {
             2
         } else {
@@ -277,6 +280,7 @@ fn interrupted_wal_manifest_seal_and_reclamation_preserve_prefix() {
         let snap = d.read();
         assert_eq!(snap.records.len(), count + 1);
         assert_eq!(snap.coverage, Coverage::Partial);
+        assert!(snap.reasons.iter().any(|r| r.contains("uncertain")));
     }
 }
 
@@ -326,7 +330,18 @@ fn damage_tails_and_unpublished_files_are_not_commit_proof() {
             }
         );
         assert!(!view.reasons.is_empty());
-        assert!(Writer::open(&d.0, EvidenceAccess::Private, Limits::default(), 12).is_err());
+        let reopened = Writer::open(&d.0, EvidenceAccess::Private, Limits::default(), 12);
+        if matches!(target, "wal" | "block") {
+            let mut w = reopened.unwrap();
+            assert_eq!(d.read().coverage, Coverage::Partial);
+            assert_eq!(
+                append(&mut w, vec![point(13)]).position.unwrap().sequence,
+                2
+            );
+            assert_eq!(read_raw(&d.0, 13, 13).coverage, Coverage::Complete);
+        } else {
+            assert!(reopened.is_err());
+        }
     }
 }
 
@@ -455,7 +470,12 @@ fn byte_eviction_preserves_proof_and_records_gap() {
     let receipt = append(&mut w, vec![s]).position.unwrap();
     w.compact(B).unwrap();
     let peak = w.bytes().unwrap() + 2048;
-    w.maintain(Budget { peak, ..B }).unwrap();
+    w.maintain(Budget {
+        peak,
+        cap: peak,
+        ..B
+    })
+    .unwrap();
     assert!(w.bytes().unwrap() <= peak);
     assert!(d.read().records.is_empty());
     assert_eq!(d.read().coverage, Coverage::Partial);
@@ -499,14 +519,222 @@ fn full_disk_and_bounded_loss_ledger_are_visible_offline() {
         peak: w.bytes().unwrap(),
         ..B
     };
-    assert!(w.append([Ok(point(22))], [], full).is_err());
-    assert!(w.position().is_none());
-    assert!(w.append([Ok(point(22))], [], B).is_err());
-    drop(w);
-    let mut w = d.writer();
+    assert!(matches!(
+        w.append([Ok(point(22))], [], full),
+        Err(WriteError::Retryable(_))
+    ));
+    assert_eq!(w.position().unwrap().sequence, 1);
+    assert!(!d.0.join(ROOT).join("UNCERTAIN").exists());
     assert_eq!(
         append(&mut w, vec![point(23)]).position.unwrap().sequence,
         2
     );
-    assert!(d.read().reasons.iter().any(|s| s.contains("uncertain")));
+    assert!(!d.read().reasons.iter().any(|s| s.contains("uncertain")));
+}
+
+#[test]
+fn write_failures_recover_in_process_and_classify_visibility() {
+    let d = Temp::new();
+    let mut w = d.writer();
+    let mut high = 0;
+    for stage in [
+        "short_wal",
+        "wal_synced",
+        "manifest",
+        "manifest_synced",
+        "current_dir_sync",
+        "current_synced",
+        "reclaim",
+    ] {
+        writer::FAIL.set(stage);
+        let failure = w.append([Ok(point(20))], [], B);
+        writer::FAIL.set("");
+        if matches!(stage, "current_dir_sync" | "current_synced" | "reclaim") {
+            assert!(matches!(failure, Err(WriteError::Visible(_))), "{stage}");
+            high += 1;
+        } else {
+            assert!(matches!(failure, Err(WriteError::Retryable(_))), "{stage}");
+        }
+        assert_eq!(d.read().records.len() as u64, high);
+        high += 1;
+        assert_eq!(
+            append(&mut w, vec![point(21)]).position.unwrap().sequence,
+            high
+        );
+        writer::FAIL.set("block_synced");
+        assert!(w.compact(B).is_err());
+        writer::FAIL.set("");
+        w.compact(B).unwrap();
+        assert_eq!(d.read().records.len() as u64, high);
+        assert_eq!(d.read().coverage, Coverage::Complete);
+    }
+}
+
+#[test]
+fn transient_headroom_does_not_evict_history() {
+    let d = Temp::new();
+    let mut w = d.writer();
+    let mut s = point(20);
+    let mut label = String::new();
+    for i in 0..4000 {
+        write!(label, "{:x}", Sha256::digest(i.to_string())).unwrap();
+    }
+    Arc::make_mut(&mut s.series)
+        .labels
+        .insert("id".into(), label.into());
+    append(&mut w, vec![s]);
+    w.compact(B).unwrap();
+    let old = d.manifest().frames[0].name();
+    for t in 21..26 {
+        let tight = Budget {
+            peak: w.bytes().unwrap() + 65536,
+            ..B
+        };
+        w.maintain(tight).unwrap();
+        w.append([Ok(point(t))], [], tight).unwrap();
+        w.compact(tight).unwrap();
+        assert_eq!(d.manifest().pruned, 0);
+        assert!(d.0.join(ROOT).join(&old).exists());
+    }
+    assert_eq!(d.read().records.len(), 6);
+}
+
+#[test]
+fn recovery_uncertainty_is_published_bounded_and_expires() {
+    let d = Temp::new();
+    append(&mut d.writer(), vec![point(20)]);
+    secure::atomic_write_private(&d.0.join(ROOT).join("UNCERTAIN"), b"1").unwrap();
+    let mut w = Writer::open(&d.0, EvidenceAccess::Private, Limits::default(), 100).unwrap();
+    let end = 300_000_000_100;
+    let m = d.manifest();
+    assert_eq!(m.losses.len(), 1);
+    assert_eq!((m.losses[0].from_ns, m.losses[0].through_ns), (20, end));
+    assert_eq!(read_raw(&d.0, 10, 19).coverage, Coverage::Complete);
+    assert_eq!(read_raw(&d.0, 20, end).coverage, Coverage::Partial);
+    assert_eq!(
+        read_raw(&d.0, end + 1, end + 2).coverage,
+        Coverage::Complete
+    );
+    w.maintain(Budget {
+        now_ns: end + 10,
+        cutoff_ns: end + 1,
+        ..B
+    })
+    .unwrap();
+    assert!(d.manifest().losses.is_empty());
+}
+
+#[test]
+fn inflight_marker_keeps_committed_snapshot_complete() {
+    let d = Temp::new();
+    let mut w = d.writer();
+    let proof = append(&mut w, vec![point(10)]).position;
+    let input = std::iter::once_with(|| {
+        assert!(d.0.join(ROOT).join("UNCERTAIN").exists());
+        let snap = d.read();
+        assert_eq!(snap.coverage, Coverage::Complete);
+        assert_eq!(snap.synced_through, proof);
+        assert_eq!(snap.records.len(), 1);
+        Ok(point(11))
+    });
+    w.append(input, [], B).unwrap();
+    assert_eq!(d.read().records.len(), 2);
+}
+
+#[test]
+fn narrow_reads_skip_nonintersecting_blocks_and_wal_frames() {
+    let d = Temp::new();
+    let mut w = d.writer();
+    append(&mut w, vec![point(10)]);
+    w.compact(B).unwrap();
+    append(&mut w, vec![point(20)]);
+    append(&mut w, vec![point(30)]);
+    let m = d.manifest();
+    let root = d.0.join(ROOT);
+    // Destroy just the excluded data. Even opening the missing block or
+    // decoding the damaged last WAL frame would produce a partial answer.
+    fs::remove_file(root.join(m.frames[0].name())).unwrap();
+    let last = &m.frames[2];
+    File::options()
+        .write(true)
+        .open(root.join(last.name()))
+        .unwrap()
+        .set_len(last.offset)
+        .unwrap();
+    let view = read_raw(&d.0, 20, 20);
+    assert_eq!(view.coverage, Coverage::Complete);
+    assert_eq!(view.records.len(), 1);
+    assert_eq!(view.records[0].sequence, 2);
+    assert_eq!(d.read().coverage, Coverage::Partial);
+}
+
+#[test]
+fn lowered_limits_preserve_history_and_reject_new_series() {
+    let d = Temp::new();
+    let named = |i| {
+        let mut s = point(10);
+        Arc::make_mut(&mut s.series).name = format!("metric-{i}").into();
+        s
+    };
+    append(&mut d.writer(), (0..40).map(named).collect());
+    let limits = Limits {
+        resident_bytes: 4096,
+        max_series: 4,
+        max_labels: 4,
+        overlap_bytes: 512,
+        ..Limits::default()
+    };
+    let mut w = Writer::open(&d.0, EvidenceAccess::Private, limits, 30).unwrap();
+    let result = append(&mut w, vec![named(0), named(42)]);
+    assert_eq!(result.accepted, [0]);
+    assert_eq!(result.rejected, 1);
+    assert_eq!(d.read().records.len(), 41);
+    assert_eq!(d.read().losses[0].count, 1);
+}
+
+#[test]
+fn scoped_otlp_reads_match_service_slug_across_cutover() {
+    let d = Temp::new();
+    let mut w = d.writer();
+    let mut other = point(65_000_000_000);
+    Arc::make_mut(&mut other.series).service = "Mixed Case".into();
+    append(&mut w, vec![point(65_000_000_000), other]);
+    let legacy = d.0.join("metrics/otlp-example");
+    secure::ensure_private_dir(&legacy).unwrap();
+    crate::ensure_otlp_job_record(&legacy, "otlp-example", 60_000).unwrap();
+    for svc in ["example", "Mixed Case"] {
+        let view = crate::read_metrics(
+            &d.0,
+            &crate::MetricsQuery {
+                from_ms: 60_000,
+                to_ms: 120_000,
+                emitter: Some(format!("otlp-{}", clio_core::sanitize_service_slug(svc))),
+                names: vec![],
+                combine_emitters: false,
+            },
+        )
+        .unwrap();
+        assert!(view.intervals_incomplete.is_empty(), "{view:?}");
+        assert_eq!(view.coverage, "complete");
+        let rows = view.raw.unwrap().records;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(&*rows[0].sample.series.service, svc);
+    }
+}
+
+#[test]
+fn stale_ends_minute_group_without_gap() {
+    let d = Temp::new();
+    secure::ensure_private_dir(&d.0.join("metrics")).unwrap();
+    let mut w = d.writer();
+    append(&mut w, vec![point(20), sample(21, V::Stale)]);
+    assert!(crate::metric_minute(&d.0, 60_000, |_, _, _| panic!("stale series emitted")).unwrap());
+    append(&mut w, vec![sample(22, V::Int(7))]);
+    let mut values = vec![];
+    assert!(
+        crate::metric_minute(&d.0, 60_000, |r, _, _| values
+            .push(r.fields["metric.value"].clone()))
+        .unwrap()
+    );
+    assert_eq!(values, [serde_json::json!(7)]);
 }

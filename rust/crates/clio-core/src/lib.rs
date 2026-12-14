@@ -1152,6 +1152,59 @@ pub fn parse_rfc3339_ms(raw: &str) -> Option<u64> {
     )
 }
 
+/// Sanitize a `service.name` into a collision-resistant, disjoint single-component slug.
+///
+/// Only raw, untrimmed lowercase ASCII names (matching `[a-z0-9._-]`, `<= 64` bytes,
+/// not starting with `_` or `.`, not ending with `.`) pass through unchanged. Any name
+/// with surrounding whitespace, uppercase, punctuation, or leading `_` is encoded under
+/// the strictly disjoint `_enc-<prefix>-<16-hex-fnv1a64>` namespace using the raw bytes.
+#[must_use]
+pub fn sanitize_service_slug(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "unknown".into();
+    }
+
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in raw.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+
+    // Never embed credential-bearing service names into on-disk directory slugs (#5).
+    if redact_str(raw) != raw {
+        return format!("_enc-redacted-{hash:016x}");
+    }
+
+    let clean_direct = raw.len() <= 64
+        && !raw.starts_with('_')
+        && !raw.starts_with('.')
+        && !raw.ends_with('.')
+        && raw.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        });
+    if clean_direct {
+        return raw.to_owned();
+    }
+
+    let mut prefix = String::with_capacity(42);
+    for ch in trimmed.chars() {
+        if prefix.len() >= 42 {
+            break;
+        }
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() || lower.is_ascii_digit() || matches!(lower, '.' | '_' | '-')
+        {
+            prefix.push(lower);
+        } else {
+            prefix.push('_');
+        }
+    }
+    let clean = prefix.trim_matches(|c| c == '.' || c == '_');
+    let base = if clean.is_empty() { "svc" } else { clean };
+    format!("_enc-{base}-{hash:016x}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

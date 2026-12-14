@@ -310,58 +310,7 @@ pub trait IngestObserver: Send + Sync {
     fn sink_stats(&self) -> Vec<RemoteSinkStats>;
 }
 
-/// Sanitize a `service.name` into a collision-resistant, disjoint single-component slug.
-///
-/// Only raw, untrimmed lowercase ASCII names (matching `[a-z0-9._-]`, `<= 64` bytes,
-/// not starting with `_` or `.`, not ending with `.`) pass through unchanged. Any name
-/// with surrounding whitespace, uppercase, punctuation, or leading `_` is encoded under
-/// the strictly disjoint `_enc-<prefix>-<16-hex-fnv1a64>` namespace using the raw bytes.
-#[must_use]
-pub fn sanitize_service_slug(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return "unknown".into();
-    }
-
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in raw.as_bytes() {
-        hash ^= u64::from(*b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-
-    // Never embed credential-bearing service names into on-disk directory slugs (#5).
-    if clio_core::redact_str(raw) != raw {
-        return format!("_enc-redacted-{hash:016x}");
-    }
-
-    let clean_direct = raw.len() <= 64
-        && !raw.starts_with('_')
-        && !raw.starts_with('.')
-        && !raw.ends_with('.')
-        && raw.bytes().all(|b| {
-            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
-        });
-    if clean_direct {
-        return raw.to_owned();
-    }
-
-    let mut prefix = String::with_capacity(42);
-    for ch in trimmed.chars() {
-        if prefix.len() >= 42 {
-            break;
-        }
-        let lower = ch.to_ascii_lowercase();
-        if lower.is_ascii_lowercase() || lower.is_ascii_digit() || matches!(lower, '.' | '_' | '-')
-        {
-            prefix.push(lower);
-        } else {
-            prefix.push('_');
-        }
-    }
-    let clean = prefix.trim_matches(|c| c == '.' || c == '_');
-    let base = if clean.is_empty() { "svc" } else { clean };
-    format!("_enc-{base}-{hash:016x}")
-}
+pub use clio_core::sanitize_service_slug;
 
 struct StreamPool {
     open: BTreeMap<String, Arc<AsyncLogWriter>>,
@@ -813,17 +762,18 @@ fn decode_loss(service: &str, ts: u64, count: u64) -> raw::Loss {
         count,
     }
 }
-fn unknown_decode_loss(count: u64) -> raw::Loss {
+fn unknown_decode_loss(count: u64, received_ns: u64, max_age_ms: u64) -> raw::Loss {
     raw::Loss {
         cause: "unattributed OTLP decode rejection".into(),
         source: "*".into(),
-        from_ns: 0,
-        through_ns: u64::MAX,
+        from_ns: received_ns.saturating_sub(max_age_ms.saturating_mul(1_000_000)),
+        through_ns: received_ns.saturating_add(300_000_000_000),
         count,
     }
 }
 pub struct StreamManager {
     raw: Mutex<raw::Writer>,
+    raw_watermark: raw::Watermark,
     compute: Option<crate::live::Worker>,
     retention: Option<(clio_compute::Retention, clio_compute::Program)>,
     data_dir: PathBuf,
@@ -1158,6 +1108,7 @@ impl StreamManager {
             })
             .transpose()?;
         let mut mgr = Self {
+            raw_watermark: raw.watermark(),
             raw: Mutex::new(raw),
             retention,
             compute: None,
@@ -2351,13 +2302,25 @@ impl StreamManager {
             .map(|(service, ts)| decode_loss(&service, ts, 1))
             .collect::<Vec<_>>();
         if overflow {
-            losses.push(unknown_decode_loss(0));
+            losses.push(unknown_decode_loss(
+                0,
+                now_epoch_ms().saturating_mul(1_000_000),
+                self.metrics_max_age_ms,
+            ));
         }
         self.ingest_raw(points, losses)
     }
+    pub(crate) fn record_malformed_metrics(&self, received_ns: u64) -> IngestOutcome {
+        self.ingest_raw(
+            vec![],
+            vec![unknown_decode_loss(0, received_ns, self.metrics_max_age_ms)],
+        )
+    }
+
     pub(crate) fn ingest_decoded_metrics(
         &self,
         decoded: clio_otlp::DecodedMetrics,
+        received_ns: u64,
     ) -> IngestOutcome {
         let mut missing = decoded.rejected;
         let mut losses = Vec::new();
@@ -2370,21 +2333,25 @@ impl StreamManager {
             losses.push(decode_loss(&service, ts, count));
         }
         if missing > 0 || decoded.rejected_meta_overflow {
-            losses.push(unknown_decode_loss(missing));
+            losses.push(unknown_decode_loss(
+                missing,
+                received_ns,
+                self.metrics_max_age_ms,
+            ));
         }
         self.ingest_raw(decoded.points, losses)
     }
 
     pub fn raw_position(&self) -> Option<raw::Position> {
-        self.raw.try_lock().ok()?.position()
+        self.raw_watermark.get()
     }
 
     // Reserve publication workspace before mutating any file. The global
     // reservation includes the old generation until CURRENT is durable.
     fn with_raw_budget<T>(
         &self,
-        work: impl FnOnce(&mut raw::Writer, raw::Budget) -> std::io::Result<T>,
-    ) -> std::io::Result<T> {
+        work: impl FnOnce(&mut raw::Writer, raw::Budget) -> Result<T, raw::WriteError>,
+    ) -> Result<T, raw::WriteError> {
         let mut writer = self
             .raw
             .lock()
@@ -2409,6 +2376,7 @@ impl StreamManager {
         let result = work(
             &mut writer,
             raw::Budget {
+                cap,
                 peak: before.saturating_add(space).min(cap),
                 max_services: self.max_streams,
                 now_ns: now.saturating_mul(1_000_000),
@@ -2417,7 +2385,13 @@ impl StreamManager {
                     .saturating_mul(1_000_000),
             },
         );
-        let after = writer.bytes()?;
+        let after = match writer.bytes() {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.mark_disk_acct_dirty();
+                return result.and(Err(raw::WriteError::Visible(error)));
+            }
+        };
         guard.commit_delta(after, before);
         drop(reservation);
         result
@@ -2491,8 +2465,13 @@ impl StreamManager {
             self.metrics_dropped
                 .fetch_add(points.len() as u64, Ordering::Relaxed);
             out.storage_failed = (points.len() as u64).max(1);
-            out.nonretryable_storage_failure = true;
-            out.set_error("raw metric publication uncertain");
+            if matches!(result, Err(raw::WriteError::Visible(_))) {
+                out.nonretryable_storage_failure = true;
+                out.set_error("raw metric publication uncertain");
+            } else {
+                out.retryable_storage_failure = true;
+                out.set_error("raw metric storage unavailable");
+            }
         }
         out
     }
@@ -4771,7 +4750,7 @@ impl StreamManager {
     }
 
     pub fn enforce_global_cap(&self) -> bool {
-        if self.with_raw_budget(raw::Writer::maintain).is_err() {
+        if self.with_raw_budget(|w, b| Ok(w.maintain(b)?)).is_err() {
             self.write_errors.fetch_add(1, Ordering::Relaxed);
         }
         let _evict_guard = self
@@ -6979,6 +6958,122 @@ mod tests {
             signals: crate::config::SignalsConfig::default(),
             remote: crate::config::RemoteConfig::default(),
         }
+    }
+
+    fn raw_batch() -> Vec<OtlpMetricPoint> {
+        let json = r#"{"resourceMetrics":[{"scopeMetrics":[{"metrics":[
+            {"name":"temperature","gauge":{"dataPoints":[{"asInt":"7"}]}}
+        ]}]}]}"#;
+        clio_otlp::decode_metrics_json(json, now_epoch_ms() * 1_000_000)
+            .unwrap()
+            .points
+    }
+
+    #[test]
+    fn raw_reservation_failure_is_retryable() {
+        let dir = std::env::temp_dir().join(format!("clio-raw-space-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cfg = test_cfg(&dir);
+        let mgr = StreamManager::open(&cfg, None).unwrap();
+        let available =
+            write_admission_cap(mgr.global_max_bytes) - mgr.disk_acct.lock().unwrap().total_bytes;
+        let hold = mgr.try_reserve_disk_fast(available).unwrap();
+        let result = mgr.ingest_metrics(raw_batch());
+        assert!(result.retryable_storage_failure);
+        assert!(!result.nonretryable_storage_failure);
+        assert!(!dir.join(raw::ROOT).join("UNCERTAIN").exists());
+        drop(hold);
+        assert_eq!(mgr.ingest_metrics(raw_batch()).accepted, 1);
+        drop(mgr);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn malformed_metric_loss_has_finite_receive_window() {
+        let dir = std::env::temp_dir().join(format!("clio-raw-malformed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cfg = test_cfg(&dir);
+        let mgr = StreamManager::open(&cfg, None).unwrap();
+        let received = now_epoch_ms() * 1_000_000;
+        let end = received + 300_000_000_000;
+        assert_eq!(mgr.record_malformed_metrics(received).storage_failed, 0);
+        let view = raw::read_raw(&dir, received, end);
+        assert_eq!(view.coverage, clio_core::Coverage::Partial);
+        assert_eq!(
+            view.losses[0].from_ns,
+            received - mgr.metrics_max_age_ms * 1_000_000
+        );
+        assert_eq!(view.losses[0].through_ns, end);
+        assert_eq!(
+            raw::read_raw(&dir, end + 1, end + 10).coverage,
+            clio_core::Coverage::Complete
+        );
+        drop(mgr);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn missing_raw_frame_keeps_log_and_metric_ingest_available() {
+        let dir = std::env::temp_dir().join(format!("clio-raw-missing-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cfg = test_cfg(&dir);
+        let mgr = StreamManager::open(&cfg, None).unwrap();
+        let receipt = mgr.ingest_metrics(raw_batch()).metric_position.unwrap();
+        drop(mgr);
+        let root = dir.join(raw::ROOT);
+        let wal = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .find(|e| e.file_name().to_string_lossy().starts_with("wal-"))
+            .unwrap();
+        fs::remove_file(wal.path()).unwrap();
+        let mgr = StreamManager::open(&cfg, None).unwrap();
+        let now = now_epoch_ms() * 1_000_000;
+        let log = LogRecord {
+            time_unix_nano: Some(now),
+            received_unix_nano: now,
+            body: Some("ok".into()),
+            ..LogRecord::default()
+        };
+        let def = Arc::new(clio_core::Resource::service("example").definition());
+        assert_eq!(mgr.ingest_logs(vec![(def, log)]).accepted, 1);
+        assert_eq!(
+            mgr.ingest_metrics(raw_batch())
+                .metric_position
+                .unwrap()
+                .sequence,
+            receipt.sequence + 1
+        );
+        drop(mgr);
+        let view = raw::read_raw(&dir, 0, u64::MAX);
+        assert_eq!(view.records.len(), 1);
+        assert!(
+            view.losses
+                .iter()
+                .any(|l| l.cause == "damaged raw frame" && l.count == 1)
+        );
+        let mgr = StreamManager::open(&cfg, None).unwrap();
+        assert_eq!(mgr.raw_position().unwrap().sequence, 2);
+        drop(mgr);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stats_keep_durable_position_while_writer_is_locked() {
+        let dir = std::env::temp_dir().join(format!("clio-raw-stats-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cfg = test_cfg(&dir);
+        let mgr = StreamManager::open(&cfg, None).unwrap();
+        let receipt = mgr.ingest_metrics(raw_batch()).metric_position.unwrap();
+        let lock = mgr.raw.lock().unwrap();
+        assert_eq!(
+            mgr.stats().storage.raw_synced_through.as_ref(),
+            Some(&receipt)
+        );
+        assert_eq!(mgr.raw_position(), Some(receipt));
+        drop(lock);
+        drop(mgr);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

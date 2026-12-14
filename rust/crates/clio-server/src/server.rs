@@ -1635,8 +1635,8 @@ async fn handle_otlp(
                     Ok(decoded) => decoded,
                     Err(error) => {
                         // No trustworthy point count or service can be extracted.
-                        let loss = mgr.ingest_metrics_with_rejects_full(vec![], vec![], true);
-                        if loss.nonretryable_storage_failure {
+                        let loss = mgr.record_malformed_metrics(received_ns);
+                        if loss.nonretryable_storage_failure || loss.retryable_storage_failure {
                             return Ok((0, loss));
                         }
                         return Err(map_decode_err(error));
@@ -1644,7 +1644,10 @@ async fn handle_otlp(
                 };
                 drop(payload);
                 mgr.record_metric_decode_rejections(decoded.rejected);
-                Ok((decoded.rejected, mgr.ingest_decoded_metrics(decoded)))
+                Ok((
+                    decoded.rejected,
+                    mgr.ingest_decoded_metrics(decoded, received_ns),
+                ))
             }
             SignalPath::Traces => {
                 let decoded = if is_json {
@@ -1943,6 +1946,33 @@ mod tests {
     use flate2::Compression;
     use flate2::write::GzEncoder;
     use std::io::Write;
+
+    #[test]
+    fn metric_http_retryability_matches_publication_state() {
+        for visible in [false, true] {
+            let outcome = IngestOutcome {
+                storage_failed: 1,
+                retryable_storage_failure: !visible,
+                nonretryable_storage_failure: visible,
+                ..IngestOutcome::default()
+            };
+            for json in [true, false] {
+                let response = build_otlp_response(
+                    SignalPath::Metrics,
+                    IngressTransport::Tcp,
+                    json,
+                    0,
+                    &outcome,
+                );
+                assert_eq!(response.status(), if visible { 500 } else { 503 });
+                assert_eq!(
+                    response.headers().contains_key(header::RETRY_AFTER),
+                    !visible
+                );
+                assert!(!response.headers().contains_key("clio-metric-position"));
+            }
+        }
+    }
 
     #[test]
     fn otlp_http_ingests_protobuf_json_gzip_and_metrics_are_readable_offline() {

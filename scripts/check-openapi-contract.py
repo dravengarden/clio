@@ -893,7 +893,9 @@ def check_raw_metric_contract(root: pathlib.Path, spec: str) -> None:
     doc = parse_yaml_document(spec)
     schemas = doc["components"]["schemas"]
     response = get_nested(doc, ["paths", "/v1/metrics", "post", "responses"])
-    assert "500" in response
+    for code in ("400", "408", "413", "415", "500", "503"):
+        assert response[code]["x-retryable"] is (code == "503"), f"metric retryability drift for {code}"
+    assert response["503"]["headers"]["Retry-After"]["schema"]["minimum"] == 1
     assert response["200"]["headers"]["Clio-Metric-Position"] == {
         "$ref": "#/components/headers/ClioMetricPosition"
     }
