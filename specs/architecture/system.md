@@ -6,9 +6,9 @@ description: Clio collector, local stores, and independent diagnostics.
 
 # System architecture
 
-Clio v0.3.0 is a single Rust binary with two roles: a local OTLP/HTTP
-collector and an offline diagnostic CLI. It is not the former library-only
-logging system. The canonical HTTP contract is [OpenAPI](../../spec/openapi.yaml).
+Clio ships one Rust binary for local OTLP/HTTP collection, optional
+standalone Linux journal acquisition and offline diagnostics.
+The canonical HTTP contract is [OpenAPI](../../spec/openapi.yaml).
 
 ### req-6jx4ha: Native telemetry boundary
 
@@ -19,6 +19,46 @@ local storage; it exposes health and statistics independently of query
 execution.
 
 - Verified-by: `test:rust/crates/clio-server/src/server.rs::otlp_http_ingests_protobuf_json_gzip_and_metrics_are_readable_offline`
+
+### req-p1a5c7: Privilege-separated journal acquisition
+
+Run standalone Linux `clio pull` only by explicit invocation under its
+own UID with journal read, socket connect and private checkpoint access.
+Use independent strict configuration without collector secrets. Grant
+no Clio store writes, owner lock, webhook or sink credentials. Never
+spawn pull from serve or require either process for offline queries.
+
+Invoke `journalctl` with fixed argv without a shell or mandatory
+`libsystemd`. Bound child lifetime, stdout/stderr, entry bytes, records,
+batch bytes, retry rate and memory. Allow one outstanding group per
+source. Pause on backpressure, reap stalled children and surface cap
+failures without skipping entries. Exclude pull and serve units by
+trusted journal metadata before forwarding to prevent feedback loops.
+Use a fixed service and one stream, with trusted `_SYSTEMD_UNIT` mapped
+to indexed `systemd.unit`. Preserve event time and cursor identity.
+POST standard OTLP/HTTP `/v1/logs` over the restricted Unix socket only.
+
+Serialize checkpoint writers per source. Save source identity, last
+contiguous cursor and `boot_id` together by syncing a private temporary
+file, renaming and syncing the directory after all forwarded records in
+the group have sync proof. Deliberately filtered entries may advance
+with that prefix. Honor Retry-After with bounded backoff for retryable
+failures. Stop and report ambiguous or rejected groups without advancing
+or replaying a partial success wholesale. Restart may duplicate records.
+
+Validate the saved entry and boot before resuming exclusively after it.
+Allow a verified transition to a new boot. Detect vacuum, nearest-entry
+fallback, cursor mismatch and damaged state. Stop with an observable
+gap and require explicit rebase to resume. Persist gap evidence in the
+stream via the same durable route before rebase. Offline scans overlapping
+the gap report partial coverage and a reason, conservatively widening
+unknown bounds. Never infer journal completeness from an empty read.
+
+- Verified-by: manual:Exercise reboot, vacuum, crash before checkpoint, self-logs, hung child and socket outage with separate service identities.
+- Verified-by: `test:rust/crates/clio-cli/tests/pull.rs::journal_reboot_vacuum_rebase_and_offline_coverage`
+- Verified-by: `test:rust/crates/clio-cli/tests/pull.rs::bounded_filtered_prefix_and_pending_gap_need_durable_evidence`
+- Verified-by: `test:rust/crates/clio-cli/tests/pull.rs::retry_then_wait_for_same_epoch_and_crash_before_checkpoint`
+- Verified-by: `test:rust/crates/clio-cli/tests/pull.rs::outage_hung_child_caps_and_strict_config`
 
 ### req-r3m8vk: Local storage ownership
 

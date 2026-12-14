@@ -39,11 +39,25 @@ publication use sync boundaries. Logical file-granularity consistency is
 not transactional database durability: a sudden power loss can lose the
 unsynced active tail, including acknowledged records.
 
+For tracked log appends, order positions by generation and committed end
+byte within a unique stream and writer epoch. Group pending syncs on a
+bounded timer even when idle, and at rotation. Advance `synced_through`
+only over a contiguous prefix after data, covering length metadata and
+required directory entries are synced in that order. Preserve the proven
+prefix through later length-slot reuse and generation replacement.
+On any failed sync retain only proven progress and surface the error.
+Never compare across epochs. Change epoch on restart, rollback or stream
+recreation to prevent reused offsets from confirming lost writes.
+
+- Verified-by: manual:Inject data, length and directory sync faults and crash across slot reuse, idle flush and rotation.
 - Verified-by: `test:rust/crates/clio-fs/src/tests.rs::len_sidecar_bounds_committed_prefix_and_prevents_reopen`
+- Verified-by: `test:rust/crates/clio-fs/src/tests.rs::grouped_sync_enforces_order_and_retains_proven_prefix_on_injected_faults`
+- Verified-by: `test:rust/crates/clio-fs/src/tests.rs::continuous_ingestion_does_not_starve_grouped_sync_deadline`
+- Verified-by: `test:rust/crates/clio-fs/src/tests.rs::reopen_unsynced_tail_syncs_before_slot_reuse_and_refuses_reuse_on_sync_fault`
 
-### req-3h6v9k: Version 5 segment indexes
+### req-3h6v9k: Version 6 segment indexes
 
-Current segment index format is version 5. Metadata contains generation
+New segment indexes use version 6. Metadata contains generation
 filename, min/max effective timestamps, record/byte counts, severity counts,
 services, ID/code presence and optional Bloom filters for trace IDs, span
 IDs and code/event name. Integrity includes a metadata checksum and a
@@ -52,8 +66,19 @@ Indexes may eliminate impossible matches only when trusted; invalid
 Bloom data must not silently exclude matches. Integrity mismatches are
 reported as unreadable even if some payload rows can be recovered.
 
+Retain v5 decoding and integrity checks. Cover optional v6 per-token
+Bloom data, tokenizer version and parameters with the metadata checksum.
+Cap added filters at 64 KiB total per segment and bound decode allocations
+before use. Index exact unit values and ASCII-folded searchable tokens
+with all overlapping three-byte fragments within each token. Stream
+construction with bounded scratch space. Omit unusable or incomplete
+filters entirely. Never publish a truncated set as complete.
+
+- Verified-by: manual:Mix v5 and v6, exceed the filter budget and corrupt metadata and payload independently.
 - Verified-by: `test:rust/crates/clio-fs/src/tests.rs::round15_full_digest_len_zero_recovery_corrupt_pruned_reopen_and_stats`
 - Verified-by: `test:rust/crates/clio-fs/src/tests.rs::round16_meta_integrity_mismatch_orphan_idx_and_duplicate_ledger_keys`
+- Verified-by: `test:rust/crates/clio-fs/src/tests.rs::v6_overflow_never_publishes_partial_search_sets`
+- Verified-by: `test:rust/crates/clio-fs/src/tests.rs::v6_corruption_is_reported_even_on_negative_probes`
 
 ### req-6p2t8d: Interrupted publication and recovery
 

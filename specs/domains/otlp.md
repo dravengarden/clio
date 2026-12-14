@@ -63,4 +63,24 @@ has become visible, the explicit nonretryable storage failure path returns
 500 INTERNAL rather than retryable 503, avoiding replay of committed metric
 deltas. This is not an exactly-once guarantee or per-request fsync guarantee.
 
+For a fully accepted single-stream log batch on the pull socket return
+an additive `Clio-Log-Position` HTTP header carrying stream, epoch,
+generation and exclusive end byte. Bind it to that append under writer
+serialization. Preserve standard response bodies. Withhold receipts on
+overflow routing, partial success, rejection or uncertain append.
+
+Expose per-stream `synced_through` positions in GET `/stats` under
+`storage`, bounded by stream admission and without journal contents.
+A puller or fetcher may advance a checkpoint or retire an upstream
+object only after full acceptance and a matching stream and epoch
+watermark at or beyond every associated receipt. Missing, malformed,
+stale or incomparable proof blocks retirement. Poll with bounded
+backoff and deadline. Neither HTTP 200 alone nor remote delivery proves
+sync. Retention can still expire previously durable data.
+
+- Verified-by: manual:Interleave two producers, delay sync, restart the writer and verify that partial replies and unrelated positions never release upstream data.
 - Verified-by: `test:rust/crates/clio-server/src/server.rs::round14_empty_logs_json_string_partial_success_and_decode_drop_stats`
+- Verified-by: `test:rust/crates/clio-server/src/server.rs::pull_unix_socket_emits_log_position_receipt_and_stats_synced_through`
+- Verified-by: `test:rust/crates/clio-server/src/server.rs::log_sync_receipt_vector_matches_openapi_and_parser`
+- Verified-by: `test:rust/crates/clio-server/src/store_manager.rs::stream_sync_position_validates_deserialization_and_covers`
+- Verified-by: `test:rust/crates/clio-cli/src/pull/transport.rs::ambiguous_http_responses_never_confirm_acceptance`

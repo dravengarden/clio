@@ -13,9 +13,27 @@ in clio.toml. Reject unknown fields throughout. Numeric capacities use integer f
 byte sizes and durations use parsed strings. Preflight rejects invalid storage or signal
 policies and unsupported outbound options.
 
+Optional `storage.reader_group` names a local group. Default to private
+0700 directories and 0600 files. Validate group resolution, ability to
+assign the group and safe path ownership at preflight and startup.
+When enabled, use that group and 0750 directories and 0640 evidence
+files including sidecars across creation, rotation, replacement and
+maintenance. Keep credentials and writer-only state private. Use
+descriptor-relative no-follow checks before publication.
+
+Avoid unconditional chmod on ACL-bearing paths. Check effective owning
+group access, named entries, access and default ACL masks. Preserve
+compatible ACLs without changing masks or expanding unrelated grants.
+Fail closed on conflicting inheritance, unverifiable ACLs, unexpected
+write access or unsafe existing paths. Never silently widen a mask.
+
+- Verified-by: manual:Test restrictive umask, inherited ACLs, masked named writers, symlinks and reader access after rotation without write or lock privileges.
 - Verified-by: `test:rust/crates/clio-server/src/config.rs::parses_byte_sizes_and_durations`
 - Verified-by: `test:rust/crates/clio-server/src/config.rs::rejects_unknown_fields_and_missing_remote_allowlist`
 - Verified-by: `test:rust/crates/clio-server/src/config.rs::rejects_invalid_log_policy_and_unsupported_remote_options`
+- Verified-by: `test:rust/crates/clio-server/src/config.rs::reader_group_and_unix_socket_group_preflight_validation`
+- Verified-by: `test:rust/crates/clio-fs/src/fs_security.rs::evidence_access_enforces_modes_symlinks_and_live_acls`
+- Verified-by: `test:rust/crates/clio-fs/src/fs_security.rs::atomic_replace_preserves_compatible_per_file_acl_and_rejects_broadening`
 
 ### req-b20027: Listener defaults
 
@@ -24,8 +42,18 @@ explicit TCP address disables the default TCP listener; an empty TCP address exp
 disables TCP. Require at least one listener, a literal TCP socket address, and explicit
 opt-in for a non-loopback bind (which produces a warning). Default request cap is 4 MiB.
 
+Keep the private Unix socket default. For pull, explicitly delegate
+socket access to a dedicated ingress group distinct from reader access.
+Restrict parent traversal and socket connect to intended identities,
+deny untrusted parent writes and verify ownership and modes before
+accepting connections. Fail closed without falling back to TCP.
+
+- Verified-by: manual:Check pull can connect while a reader-only identity and unrelated peers cannot.
 - Verified-by: `test:rust/crates/clio-server/src/config.rs::unix_socket_only_disables_default_tcp_listener`
 - Verified-by: `test:rust/crates/clio-server/src/config.rs::non_loopback_http_listen_requires_explicit_opt_in`
+- Verified-by: `test:rust/crates/clio-server/src/server.rs::delegated_unix_socket_fails_closed_without_tcp_fallback`
+- Verified-by: `test:rust/crates/clio-server/src/server.rs::delegated_unix_socket_validates_acl_inheritance_and_never_widens_mask`
+- Verified-by: `test:rust/crates/clio-server/src/server.rs::delegated_unix_socket_rejects_named_parent_traversal_and_stages_privately`
 
 ### req-b20028: Storage and signals defaults
 

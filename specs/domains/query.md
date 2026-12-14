@@ -14,8 +14,20 @@ substring in message/code/string fields, and field equality (string value
 or serialized JSON). Combine simple predicates and any Boolean filter
 conjunctively.
 
+For `--contains`, use only necessary fragments from ASCII alphanumeric
+runs of at least three bytes in the folded needle. Index those same
+runs over every decoded searchable value. A whole-token miss cannot
+exclude an infix match. Skip only on a trusted negative for a required
+fragment or exact unit equality. Scan candidates normally on positives,
+short or unsupported needles, missing filters, v5 and raw generations.
+Preserve corruption reporting, suffix order and coverage. Charge index
+and payload reads to active compute limits where applicable.
+
+- Verified-by: manual:Compare optimized and forced scans for infixes, punctuation, JSON escapes, mixed case, Unicode, unit filters and Bloom false positives.
 - Verified-by: `test:rust/crates/clio-fs/src/tests.rs::service_filter_matches_the_same_records_before_and_after_compression`
 - Verified-by: `test:rust/crates/clio-core/src/lib.rs::rfc3339_and_service_matching_work`
+- Verified-by: `test:rust/crates/clio-fs/src/tests.rs::v6_search_matches_full_scan_with_v5_missing_filters_and_raw`
+- Verified-by: `test:rust/crates/clio-fs/src/tests.rs::v6_suffix_retains_conservative_truncation_and_equal_time_order`
 
 ### req-4c8n6p: Boolean filter language
 
