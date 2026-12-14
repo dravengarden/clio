@@ -6,8 +6,97 @@ description: Provides operational procedures for streams, retention, metric inte
 
 Operating procedures for Clio streams, metric intervals, and queries. Paths
 below are examples (`/var/lib/myapp/logs`); use your own. The normative
-guarantees are in [product-contract.md](product-contract.md) and the file
+guarantees are in [Living Specs](../specs/README.md) and the file
 layout in [storage.md](storage.md).
+
+## Journal acquisition on Linux
+
+Upgrade `clio serve` first. Earlier collectors cannot prove sync. Keep
+existing v5 segments in place. New seals use v6. Reserve a stream slot for
+`journald`, enable logs, and configure the collector, for example with
+these settings in the corresponding tables of `clio.toml`.
+
+```toml
+[server]
+unix_socket = "/run/clio-ingress/otlp.sock"
+unix_socket_group = "clio-ingress"
+
+[storage]
+data_dir = "/var/lib/clio"
+# Optional, separate from ingress
+# reader_group = "clio-readers"
+```
+
+With just the socket configured, the default TCP listener is disabled.
+Specify `http_listen = "127.0.0.1:4318"` under `[server]` as well if
+applications need it. Use a dedicated socket parent. Grant the collector
+the ability to assign the ingress group. Restrict parent traversal (0750)
+and socket connect (0660) to intended identities. Only the collector
+should write the parent. Run `clio config check --file /etc/clio/clio.toml`
+before starting serve.
+
+Private storage uses 0700 directories and 0600 files. Reader group members
+can read **unredacted** evidence. Before enabling the optional group, stop
+writers, provision existing evidence offline with that group and 0750
+directories and 0640 files, and audit ownership, symlinks, named ACLs,
+inheritance and masks. Keep writer state, credentials and locks private.
+Avoid recursive permission changes that widen ACL grants. On rollback,
+stop both units, revoke existing group and ACL grants explicitly, restore
+private modes and remove new settings before downgrading.
+
+Run pull as its own UID with journal read access, ingress membership and
+a private writable state directory. Keep storage, reader membership and
+collector secrets out of that account. Use a separate file such as
+`/etc/clio/pull.toml` with one source per state directory. Set both
+unit names to their actual systemd names to prevent feedback.
+
+```toml
+source = "local"
+socket = "/run/clio-ingress/otlp.sock"
+state_dir = "/var/lib/clio-pull"
+pull_unit = "clio-pull.service"
+serve_unit = "clio.service"
+# Optional absolute executable path, otherwise journalctl on PATH
+# journalctl = "/usr/bin/journalctl"
+child_timeout_ms = 5000
+```
+
+```bash
+clio pull check --config /etc/clio/pull.toml
+clio pull --config /etc/clio/pull.toml
+```
+
+Check validates configuration only. The second command runs continuously,
+starting at the oldest available entry on first use. It excludes both
+units using trusted `_SYSTEMD_UNIT`, preserves event time and cursor, and
+maps the unit to `systemd.unit`. Query stored data with
+`clio query --data-dir /var/lib/clio --service journald --json`.
+The read-only journald query source has no checkpoint.
+
+Each invocation of journalctl reads a prefix of up to 64 new entries
+(128 KiB per line, 8 KiB stderr). One OTLP group up to 1 MiB is in
+flight at a time. Pull honors Retry-After within a 15-second delivery
+deadline. It advances only after full acceptance and a covering
+`GET /stats` watermark on the same socket, or for excluded entries.
+On cap failure, ambiguous delivery, partial rejection or timeout, inspect
+the error and collector state before restarting. Restart can duplicate
+accepted records. Avoid automatic restart loops.
+
+If the saved entry or boot cannot be verified, pull records
+`clio.pull.gap` and stops. Restore socket access if evidence is pending.
+After investigating the missing interval, explicitly acknowledge the gap
+and then restart acquisition.
+
+```bash
+clio pull rebase --config /etc/clio/pull.toml --source local
+clio pull --config /etc/clio/pull.toml
+```
+
+Rebase requires synced gap evidence. It resets the starting point to the
+oldest available entry and can replay retained records. The collector
+keeps a `pull.gap` marker even after retention. Unknown time bounds make
+all scans of this stream partial, including after rebase. An empty journal
+read proves no completeness.
 
 ## Inspect a stream
 
@@ -134,9 +223,8 @@ opening one as owner fails with "legacy (0.1) directory".
 
 1. Stop the legacy writer and its maintenance timer (the old
    `clio maintain --dir OLD` would now fail).
-2. Start the new writer on a **new** directory. Go applications replace
-   `OpenAppendWriter` with `clio.Open` and `sink.Logger`; other languages use
-   their `Sink` or the Rust `AsyncLogWriter::logger`.
+2. Start `clio serve` on a new data directory and point official
+   OpenTelemetry exporters at its OTLP/HTTP listener.
 3. Query both directories during the transition with a fan-out sources file:
 
    ```json
@@ -223,15 +311,6 @@ To import Collector output once:
 ```bash
 clio ingest --stream /var/lib/otel/logs --format otlp-json /var/log/otel/logs.json
 ```
-
-Ingest-client problems:
-
-| Symptom | Check |
-| --- | --- |
-| Client fails to start | `clio --version` must print 0.2.0 or newer, and `clio` must be on `PATH` (or pass the binary option) |
-| `batches_failed` rising | Child stderr; usually owner busy, legacy layout, or disk full |
-| `batches_unknown` / `restarts` rising | The child is exiting; the client restarts it at most three times per minute and drops records meanwhile |
-| `dropped` rising | Producer outpaces the pipe or records exceed the size limit (256 KiB default) |
 
 ## Queries that do not exit 0
 

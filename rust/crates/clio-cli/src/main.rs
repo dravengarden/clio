@@ -19,6 +19,8 @@ use std::path::PathBuf;
 
 mod compute;
 mod ingest;
+#[cfg(target_os = "linux")]
+mod pull;
 mod trace;
 
 #[derive(Parser)]
@@ -75,6 +77,9 @@ enum ConfigCommand {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Acquire the local journal over a restricted Clio Unix socket.
+    #[cfg(target_os = "linux")]
+    Pull(pull::Args),
     /// Discover local or configured source log fields without sampling attribute values.
     Schema {
         #[command(flatten)]
@@ -388,6 +393,9 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let now_ms = now_epoch_ms();
     match cli.command {
+        #[cfg(target_os = "linux")]
+        Commands::Pull(args) => pull::run(args)?,
+
         Commands::Schema { scan, offline, .. } => compute::schema(&scan, &offline)?,
         Commands::Capabilities { offline, .. } => compute::capabilities(&offline),
         Commands::Rule { action } => compute::rule(action),

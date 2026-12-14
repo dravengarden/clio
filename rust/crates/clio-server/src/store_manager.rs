@@ -1672,6 +1672,14 @@ impl StreamManager {
     }
 
     pub fn ingest_logs(&self, batch: Vec<(Arc<Definition>, LogRecord)>) -> IngestOutcome {
+        self.ingest_transport_logs(batch, false)
+    }
+
+    pub(crate) fn ingest_transport_logs(
+        &self,
+        batch: Vec<(Arc<Definition>, LogRecord)>,
+        unix: bool,
+    ) -> IngestOutcome {
         let mut outcome = IngestOutcome::default();
         if !self.logs_enabled || batch.is_empty() {
             outcome.dropped_by_policy = batch.len() as u64;
@@ -1880,6 +1888,10 @@ impl StreamManager {
                     "logs",
                     &dest_key,
                     &self.logs_policy,
+                    unix && dest_key.as_ref() == "journald"
+                        && items
+                            .iter()
+                            .any(|(_, r)| r.event_name.as_deref() == Some("clio.pull.gap")),
                     &items,
                     pinned_writers.remove(&dest_key),
                 )
@@ -2209,6 +2221,7 @@ impl StreamManager {
                 "traces",
                 &dest_key,
                 &self.traces_policy,
+                false,
                 &items,
                 pinned_writers.remove(&dest_key),
             ) {
@@ -5953,12 +5966,14 @@ impl StreamManager {
         res
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write_batch_to_pool(
         &self,
         pool_mutex: &Mutex<StreamPool>,
         kind: &str,
         dest_key: &str,
         policy: &Policy,
+        pull_gap: bool,
         items: &[(Arc<Definition>, LogRecord)],
         pinned_writer: Option<(Arc<AsyncLogWriter>, bool)>,
     ) -> Result<PoolBatchWriteResult, ()> {
@@ -6038,7 +6053,21 @@ impl StreamManager {
             (writer, fresh)
         };
         let stream_dir = writer.dir().to_path_buf();
-        let (outcomes, written_bytes, log_pos) = writer.write_batch_sync_with_position(items);
+        // Publish before the row can become visible. An interrupted append may
+        // leave a conservative warning, never an unwarned gap. No time bound
+        // can be trusted after vacuum or loss of the original cursor.
+        let (outcomes, written_bytes, log_pos) = if pull_gap
+            && fs_security::atomic_write_evidence(
+                &stream_dir.join(clio_fs::PULL_GAP_FILE),
+                b"",
+                self.evidence_access,
+            )
+            .is_err()
+        {
+            (vec![WriteOutcome::WriteError; items.len()], 0, None)
+        } else {
+            writer.write_batch_sync_with_position(items)
+        };
         let mut uncommitted: Option<Arc<AsyncLogWriter>> = None;
         {
             let mut pool = pool_mutex

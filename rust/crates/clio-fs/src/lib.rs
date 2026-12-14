@@ -1019,6 +1019,7 @@ pub struct QueryReport {
     pub unreadable: usize,
     /// The window reaches back into time already removed by retention.
     pub retention_gap: bool,
+    pub pull_gap: bool,
     /// Highest timestamp (ms) among matching rows discarded due to `limit` or `max_bytes` (R9#21).
     pub discarded_max_ts: Option<u64>,
 }
@@ -1027,8 +1028,15 @@ impl QueryReport {
     /// Some matching records may be missing (unreadable input or retention).
     #[must_use]
     pub fn incomplete(&self) -> bool {
-        self.unreadable > 0 || self.retention_gap
+        self.unreadable > 0 || self.retention_gap || self.pull_gap
     }
+}
+
+/// Sticky stream marker independent of event-time and segment pruning.
+pub const PULL_GAP_FILE: &str = "pull.gap";
+pub const PULL_GAP_REASON: &str = "journal pull gap (unknown time bounds)";
+fn has_pull_gap(dir: &Path) -> bool {
+    !matches!(dir.join(PULL_GAP_FILE).symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Newest effective time (ms) ever removed by retention, distinguishing absence from corruption (R15#13).
@@ -1232,6 +1240,7 @@ pub fn query_dir_report(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<Query
         truncated,
         unreadable,
         retention_gap,
+        pull_gap: has_pull_gap(dir),
         discarded_max_ts: discarded_max_rank.map(|r| r.ts_ms),
     })
 }
@@ -1602,6 +1611,9 @@ pub fn aggregate_dir(
     }
     if counts.unreadable > 0 {
         reasons.push(format!("{} unreadable files", counts.unreadable));
+    }
+    if has_pull_gap(dir.as_ref()) {
+        reasons.push(PULL_GAP_REASON.into());
     }
     match pruned_watermark_checked(dir.as_ref()) {
         Ok(Some(pruned)) if spec.filter.from_ms.is_none_or(|from| from <= pruned) => {

@@ -5,11 +5,11 @@ description: Describes the stream and metric directory formats, recovery, and re
 # Storage format
 
 This document describes the on-disk layout of a Clio stream directory as
-written by Clio 0.2 (`clio-fs`), and how the read-only legacy layout of Clio
+written by Clio (`clio-fs`), and how the read-only legacy layout of Clio
 0.1 is handled. The design rationale is in
 [design/storage.md](design/storage.md).
 
-Everything is plain NDJSON or zstd-compressed NDJSON, readable without Clio:
+Log payloads are plain NDJSON or zstd-compressed NDJSON, readable without Clio:
 
 ```bash
 rg 'timeout' /var/lib/myapp/logs/active-*.jsonl
@@ -19,9 +19,10 @@ zstdcat /var/lib/myapp/logs/seg-*.jsonl.zst | jq -c 'select(.severity_number >= 
 ## Layout
 
 ```text
-<stream>/                           # mode 0700, owned by the writing user
+<stream>/                           # private by default, optional reader group
   owner.lock                        # flock held by the single owner
   policy.json                       # rotation and retention settings
+  pull.gap                          # persistent warning for unknown journal loss
   pruned.json                       # newest effective time ever removed by retention
   active-<n>.jsonl                  # current or not-yet-compressed file (plain NDJSON)
   seg-<n>.jsonl.zst                 # finished file, zstd with content checksum, immutable
@@ -71,12 +72,12 @@ it. Field semantics are in [otel-mapping.md](otel-mapping.md).
 
 ### Index (`seg-<n>.idx.json`)
 
-```json
-{"version":2,"file":"seg-00000000000000000001.jsonl.zst","min_ts_ms":1796051950164,"max_ts_ms":1796051950167,"record_count":2,"raw_bytes":397,"compressed_bytes":168,"level_counts":{"info":1,"warning":1},"services":["cli"]}
-```
-
-Times are effective times in milliseconds. Queries use the time range,
-severity counts, and services to skip a segment without decompressing it.
+New seals write v6. Keep v5 segments in place. Both verify metadata
+and the entire compressed payload before excluding candidates. Alongside
+time, severity, service, ID and event hints, v6 adds optional bounded Bloom
+filters for exact units and ASCII-folded tokens and their three-byte
+fragments. Positive probes require a normal scan. Short needles or
+omitted filters fall back to scanning.
 
 ### `pruned.json`
 
@@ -86,11 +87,12 @@ or metric interval whose window starts at or before it is reported as
 
 ## Write lifecycle
 
-1. **Append.** The owner appends batches to `active-<n>.jsonl` (about once
-   per second for the embedded writer; every second or at each batch end for
-   `clio ingest`). No `fsync`.
-2. **Write error.** The batch is dropped and counted and the active file is
-   sealed; readers stop at its last newline. The next batch opens a new file.
+1. **Append.** The owner publishes the committed active prefix via
+   checksummed length slots. A log append acknowledgment can precede
+   durable storage. Group sync covers data, length and directory entries
+   in order on a timer and at rotation.
+2. **Write error.** A failed append can leave a committed prefix. Check
+   rejections and sync errors before deciding whether to resume.
 3. **Rotate.** At `segment_bytes` or `rotate_seconds`, `fsync` and close the
    active file and open `active-<n+1>.jsonl`.
 4. **Compress.** Write `seg-<n>.jsonl.zst.tmp` (ignoring a trailing partial
@@ -117,7 +119,7 @@ Opening a stream as owner only removes incomplete work:
 ## Reading
 
 Readers take no locks. For each file number they read the complete segment
-if its index exists, otherwise the active file up to its last newline. If an
+if its index exists, otherwise the committed active prefix where length metadata is available. If an
 active file disappears mid-scan, the segment with the same number is read
 instead. A segment that fails to decompress or fails its checksum is skipped
 and counted, and the result becomes `partial`.
@@ -166,3 +168,35 @@ with legacy rows such as
 
 Legacy rows are shown like `record` lines; see
 [otel-mapping.md](otel-mapping.md#legacy-rows).
+
+
+## Search measurement
+
+Run `cargo run --release -p clio-fs --example search` from `rust/` on
+Linux. This sample uses 2,016,000 journal rows over 14 days with the
+constrained profile and 20 samples per case. Cold runs request page
+eviction. Warm runs repeat immediately. The benchmark checks ordered
+matches and coverage. Costs vary with the host. The full payload check
+explains why read volume stays high even when few segments decompress.
+
+```text
+mode needle cache index_B read_B segments peak_KiB p95_throttle_ms p95_us
+forced checkpoint cold 386998 10234564 28 8740 2580 3451277
+forced checkpoint warm 386998 10234564 28 8740 2558 3411340
+forced journal cold 386998 10234564 28 8740 2434 3255893
+forced journal warm 386998 10234564 28 8740 2439 3251646
+forced missing cold 386998 10234564 28 8740 2590 3463309
+forced missing warm 386998 10234564 28 8740 2647 3530743
+v5 checkpoint cold 285334 10132900 28 6280 2571 3437710
+v5 checkpoint warm 285334 10132900 28 6280 2533 3377181
+v5 journal cold 285334 10132900 28 6280 2432 3251997
+v5 journal warm 285334 10132900 28 6280 2414 3216724
+v5 missing cold 285334 10132900 28 6280 2602 3484011
+v5 missing warm 285334 10132900 28 6280 2568 3425427
+v6 checkpoint cold 386998 10234564 1 6368 271 329995
+v6 checkpoint warm 386998 10234564 1 6368 282 328559
+v6 journal cold 386998 10234564 28 8740 2430 3251311
+v6 journal warm 386998 10234564 28 8740 2421 3226293
+v6 missing cold 386998 10234564 0 3700 279 305209
+v6 missing warm 386998 10234564 0 3700 290 305209
+```

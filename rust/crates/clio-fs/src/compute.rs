@@ -19,6 +19,9 @@ use std::{
 
 fn reasons(dir: &Path, unreadable: usize, from: u64) -> Vec<String> {
     let mut issues = vec![];
+    if super::has_pull_gap(dir) {
+        issues.push(super::PULL_GAP_REASON.into());
+    }
     if unreadable > 0 {
         issues.push(format!("{unreadable} unreadable or damaged files"));
     }

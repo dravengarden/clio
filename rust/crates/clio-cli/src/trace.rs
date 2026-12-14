@@ -239,11 +239,11 @@ pub fn run_trace(
         match query_dir_report(&dir, &spec) {
             Ok(report) => {
                 succeeded_sources += 1;
-                if report.unreadable > 0 || report.retention_gap || report.truncated {
+                if report.incomplete() || report.truncated {
                     partial = true;
                     reasons.push(format!(
-                        "{label}: incomplete scan (unreadable={}, retention_gap={}, truncated={})",
-                        report.unreadable, report.retention_gap, report.truncated
+                        "{label}: incomplete scan (unreadable={}, retention_gap={}, pull_gap={}, truncated={})",
+                        report.unreadable, report.retention_gap, report.pull_gap, report.truncated
                     ));
                 }
                 for row in report.records {

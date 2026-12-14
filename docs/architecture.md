@@ -14,6 +14,8 @@ Clio is a single Rust binary combining a local OTLP/HTTP telemetry blackbox
 flowchart LR
     Apps["Any App (Official OTel SDKs)"] -->|"OTLP/HTTP (Protobuf/JSON)
 127.0.0.1:4318 or Unix socket"| S["clio serve"]
+    J["journalctl"] --> P["clio pull (Linux)"]
+    P -->|"Unix OTLP and sync polling"| S
     S --> FS[("clio-fs
 logs/<svc>/, traces/<svc>/, metrics/")]
     S -.->|"Isolated Bounded Queues"| R["RemotePipeline (RemoteSink)"]
@@ -45,9 +47,15 @@ logs/<svc>/, traces/<svc>/, metrics/")]
 3. Traces obey `signals.traces.mode` (`off` by default, `errors_slow`,
    `summary`, or `full`). Metrics write bounded 60-second `IntervalFile`s
    under `<data_dir>/metrics/otlp-<service>/`.
-4. Local `clio-fs` batches append ~1/s, `fsync` on rotation, compress cold
+4. Local `clio-fs` writers append batches, group syncs on a timer and at rotation, compress cold
    segments with rate-limited zstd, and enforce both per-stream and
    `storage.global_max_bytes` caps.
+
+The [standalone pull process](runbook.md#journal-acquisition-on-linux)
+holds journal permissions and its own checkpoint. Only serve writes the
+stream. A log append receipt identifies the stream, writer epoch,
+generation and exclusive end byte. Pull waits for a covering watermark
+on that same stream and epoch before retiring the group.
 
 ## Remote Pipeline (`RemoteSink`)
 

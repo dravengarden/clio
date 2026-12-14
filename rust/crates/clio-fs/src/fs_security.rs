@@ -4049,6 +4049,7 @@ fn is_clio_atomic_target_stem(stem: &str) -> bool {
         stem,
         "policy.json"
             | "pruned.json"
+            | "pull.gap"
             | "pruned_metrics.json"
             | "job.json"
             | "metrics_loss.json"

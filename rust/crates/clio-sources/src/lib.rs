@@ -105,6 +105,9 @@ impl LogFsSource {
             if report.unreadable > 0 {
                 gaps.push(format!("{} unreadable or damaged files", report.unreadable));
             }
+            if report.pull_gap {
+                gaps.push(clio_fs::PULL_GAP_REASON.into());
+            }
             if report.retention_gap {
                 gaps.push("requested range overlaps pruned data".into());
             }
@@ -757,7 +760,8 @@ fn journald_correlation_ids(v: &serde_json::Value, msg: &str) -> (Option<String>
     (trace_id, span_id)
 }
 
-fn journald_message(v: &serde_json::Value) -> String {
+#[must_use]
+pub fn journald_message(v: &serde_json::Value) -> String {
     match v.get("MESSAGE") {
         Some(serde_json::Value::String(s)) => s.clone(),
         Some(serde_json::Value::Array(arr)) => {

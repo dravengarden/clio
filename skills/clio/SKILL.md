@@ -70,9 +70,9 @@ clio query --sources /etc/clio/sources.json --service api --from 1h \
 clio trace <32-hex-trace-id> --data-dir /var/lib/clio --from 2h --json
 ```
 
-Clio stores cold segments compressed with zstd and v4 per-segment Bloom indexes
-(`trace_id`, `span_id`, `code`/`event_name`) plus raw-line byte prefiltering, so
-local trace lookups skip non-matching cold segments with near-zero CPU/memory overhead.
+Clio checks compressed payload integrity before using segment indexes.
+v5 supports trace, span and event lookups. v6 adds optional exact unit
+and substring pruning. Expect full scans for short needles.
 
 **Cross-Machine Trace Playbook (zero centralized trace backend required):**
 1. Start from the `trace_id`, `machine`, and `from`/`to` window in an alert's `evidence_ref` (or any error log).
@@ -166,3 +166,17 @@ and [`../../contracts/rule-v1.md`](../../contracts/rule-v1.md).
 Never claim "no errors found" from an exit `3` or `1` result without stating
 the coverage caveat. Check `truncated` and narrow the time window or filter
 instead of raising `--limit` blindly.
+
+## Journal acquisition on Linux
+
+Use the [runbook](../../docs/runbook.md#journal-acquisition-on-linux)
+to set up `clio pull` as a separate UID with journal read, restricted
+socket access and a private checkpoint. Validate with
+`clio pull check --config /etc/clio/pull.toml`. Upgrade serve first.
+Keep reader grants separate because local evidence is unredacted.
+
+Query stored logs with `--service journald` and inspect `systemd.unit`.
+The live journald source is read-only and unverified. Confirm sync by
+matching the receipt against `storage.synced_through` on the Unix socket.
+Report partial coverage for a journal gap. Investigate before explicit
+rebase, which can replay entries and leaves the historical gap visible.

@@ -84,9 +84,14 @@ literal := "string" | 'string' | number | true | false | null | bare-word
 Keywords (`and`, `or`, `not`, `exists`, `in`) are case-insensitive.
 
 Equality and `in` predicates on `trace_id`, `span_id`, `code`/`event_name`,
-`service`, and `level` lower bounds are automatically pushed down to v4
+`service`, and `level` lower bounds are eligible for pruning with
 per-segment Bloom indexes (`seg-<n>.idx.json`) and raw-line byte prefiltering
 on validated compressed segments.
+
+New v6 segments can also rule out exact `systemd.unit` matches and
+impossible `--contains` substrings. They check required three-byte
+fragments within ASCII alphanumeric runs. A recorded journal gap has
+unknown bounds and remains visible even if every segment is skipped.
 
 ### Paths
 

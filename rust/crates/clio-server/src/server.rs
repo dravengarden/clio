@@ -1614,7 +1614,13 @@ async fn handle_otlp(
                 };
                 drop(payload);
                 mgr.record_log_decode_rejections(decoded.rejected);
-                Ok((decoded.rejected, mgr.ingest_logs(decoded.records)))
+                Ok((
+                    decoded.rejected,
+                    mgr.ingest_transport_logs(
+                        decoded.records,
+                        transport == IngressTransport::UnixSocket,
+                    ),
+                ))
             }
             SignalPath::Metrics => {
                 let decoded = if is_json {
