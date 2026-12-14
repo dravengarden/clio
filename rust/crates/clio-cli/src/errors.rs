@@ -2,6 +2,7 @@
 use crate::trace::{self, Streams, Truncation};
 use clap::{Args, Subcommand};
 use clio_core::{Coverage, QuerySpec, Row, diagnostics::scrub_text};
+use clio_sources::{SourceEntryConfig, SourcesConfig};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
@@ -78,52 +79,42 @@ impl Input {
             (self.dirs.is_empty() && self.sources.is_none()).then(|| Path::new("/var/lib/clio"))
         })
     }
+}
 
-    fn streams(&self) -> Streams {
-        let Some(path) = &self.sources else {
-            return trace::discover(self.root(), &self.dirs);
-        };
-        let mut streams = Streams::default();
-        streams.load(path);
-        // Stream LogFs inputs directly so ordinary query output caps cannot
-        // hide a storm. Preserve configured priority and path order.
-        if let Some((label, mut cfg)) = streams.config.take() {
-            cfg.sources.sort_by_key(|s| s.priority);
-            let mut dirs = vec![];
-            cfg.sources.retain(|entry| {
-                if entry.kind != "log_fs" {
-                    return true;
-                }
-                streams.sources_tried.push(entry.name.clone());
-                let root = Path::new(entry.path.as_deref().unwrap_or_default());
-                if root.join("traces").symlink_metadata().is_ok()
-                    && root.symlink_metadata().is_ok_and(|m| m.is_dir())
-                {
-                    let data = trace::discover(Some(root), &[]);
-                    dirs.extend(data.dirs.into_iter().map(|(dir, _)| dir));
-                    streams.reasons.extend(data.reasons);
-                    streams.sources_tried.extend(data.sources_tried);
-                    return false;
-                }
-                match clio_fs::visit_log_streams(root, None, |d| {
-                    dirs.push(d.to_owned());
-                    Ok(vec![])
-                }) {
-                    Ok(issues) => streams.reasons.extend(issues),
-                    Err(e) => streams.reasons.push(format!("{}: {e}", entry.name)),
-                }
-                false
-            });
-            let discovered = trace::discover(None, &dirs);
-            streams.dirs = discovered.dirs;
-            streams.sources_tried.extend(discovered.sources_tried);
-            streams.reasons.extend(discovered.reasons);
-            if !cfg.sources.is_empty() {
-                streams.config = Some((label, cfg));
-            }
-        }
-        streams
+// Discover only the current candidate. A lower-priority source may be
+// expensive, unreachable or a replica of the same records.
+fn candidate(label: &str, entry: SourceEntryConfig) -> Result<Streams, String> {
+    if entry.kind != "log_fs" {
+        return Ok(Streams {
+            config: Some((
+                label.to_owned(),
+                SourcesConfig {
+                    version: 1,
+                    sources: vec![entry],
+                },
+            )),
+            ..Streams::default()
+        });
     }
+    let root = Path::new(entry.path.as_deref().expect("validated log_fs path"));
+    let mut streams = if clio_fs::check_log_root(root).is_ok()
+        && root.join("traces").symlink_metadata().is_ok()
+    {
+        trace::discover(Some(root), &[])
+    } else {
+        let mut dirs = vec![];
+        let issues = clio_fs::visit_log_streams(root, None, |d| {
+            dirs.push(d.to_owned());
+            Ok(vec![])
+        });
+        let mut streams = trace::discover(None, &dirs);
+        streams
+            .reasons
+            .extend(issues.map_err(|e| format!("{}: {e}", entry.name))?);
+        streams
+    };
+    streams.sources_tried.insert(0, entry.name);
+    Ok(streams)
 }
 
 #[derive(Default, Serialize)]
@@ -306,11 +297,40 @@ struct Scan {
     sources: Vec<String>,
 }
 
-fn scan(streams: &Streams, spec: &QuerySpec, mut accept: impl FnMut(&Row)) -> Scan {
+fn scan_one(streams: &Streams, spec: &QuerySpec, mut accept: impl FnMut(&Row)) -> Scan {
+    if let Some((label, cfg)) = &streams.config {
+        let chain = match cfg.build_chain() {
+            Ok(chain) => chain,
+            Err(e) => {
+                return Scan {
+                    coverage: Coverage::Unavailable,
+                    reasons: vec![format!("{label}: {e}")],
+                    sources: vec![label.clone()],
+                };
+            }
+        };
+        let result = trace::configured_query(&chain, spec);
+        let mut coverage = result.coverage;
+        let mut reasons = result.reasons;
+        if result.truncated || result.sources_tried.iter().any(|s| s.truncated) {
+            coverage = coverage.max(Coverage::Partial);
+            reasons.push("source_truncated".into());
+        }
+        for row in &result.records {
+            accept(row);
+        }
+        return Scan {
+            coverage,
+            reasons,
+            sources: result.sources_tried.into_iter().map(|s| s.name).collect(),
+        };
+    }
+
     let mut sources = streams.sources_tried.clone();
     let mut reasons = streams.reasons.clone();
     let mut answered = false;
-    let mut unverified = false;
+    // Stream all matching rows, even when an ordinary query would hit
+    // its result-size limit before the end of an error storm.
     for (dir, _) in &streams.dirs {
         let label = dir.display().to_string();
         sources.push(label.clone());
@@ -326,40 +346,13 @@ fn scan(streams: &Streams, spec: &QuerySpec, mut accept: impl FnMut(&Row)) -> Sc
             Err(e) => reasons.push(format!("{label}: {e}")),
         }
     }
-    let mut partial = !reasons.is_empty();
-    if let Some((label, cfg)) = &streams.config {
-        match cfg.build_chain() {
-            Ok(chain) => {
-                let result = trace::configured_query(&chain, spec);
-                answered |= result.coverage != Coverage::Unavailable;
-                unverified = result.coverage == Coverage::Unverified;
-                partial |= matches!(result.coverage, Coverage::Partial | Coverage::Unavailable)
-                    || result.truncated;
-                sources.extend(result.sources_tried.iter().map(|s| s.name.clone()));
-                reasons.extend(result.reasons);
-                if result.truncated || result.sources_tried.iter().any(|s| s.truncated) {
-                    partial = true;
-                    reasons.push("source_truncated".into());
-                }
-                for row in &result.records {
-                    accept(row);
-                }
-            }
-            Err(e) => {
-                partial = true;
-                reasons.push(format!("{label}: {e}"));
-            }
-        }
-    }
     let coverage = if !answered {
         if reasons.is_empty() {
             reasons.push("no sources answered".into());
         }
         Coverage::Unavailable
-    } else if partial {
+    } else if !reasons.is_empty() {
         Coverage::Partial
-    } else if unverified {
-        Coverage::Unverified
     } else {
         Coverage::Complete
     };
@@ -370,6 +363,77 @@ fn scan(streams: &Streams, spec: &QuerySpec, mut accept: impl FnMut(&Row)) -> Sc
     }
 }
 
+fn scan(input: &Input, spec: &QuerySpec, mut accept: impl FnMut(&Row)) -> (Scan, Streams) {
+    let Some(path) = &input.sources else {
+        let streams = trace::discover(input.root(), &input.dirs);
+        return (scan_one(&streams, spec, accept), streams);
+    };
+    let mut streams = Streams::default();
+    streams.load(path);
+    let Some((label, mut cfg)) = streams.config.take() else {
+        return (scan_one(&streams, spec, accept), streams);
+    };
+    cfg.sources.sort_by_key(|entry| entry.priority);
+    let mut scan = Scan {
+        coverage: Coverage::Unavailable,
+        reasons: vec![],
+        sources: vec![],
+    };
+    for entry in cfg.sources {
+        let name = entry.name.clone();
+        let source = match candidate(&label, entry) {
+            Ok(source) => source,
+            Err(reason) => {
+                scan.sources.push(name);
+                scan.reasons.push(reason);
+                continue;
+            }
+        };
+        let mut matched = false;
+        let attempt = if source.config.is_none() && source.dirs.is_empty() {
+            // Opening an empty collection is a successful empty answer.
+            Scan {
+                coverage: if source.reasons.is_empty() {
+                    Coverage::Complete
+                } else {
+                    Coverage::Partial
+                },
+                sources: source.sources_tried.clone(),
+                reasons: source.reasons.clone(),
+            }
+        } else {
+            scan_one(&source, spec, |row| {
+                // Fallback selects on QuerySpec records, before grouping.
+                matched = true;
+                accept(row);
+            })
+        };
+        scan.sources.extend(attempt.sources);
+        scan.reasons.extend(attempt.reasons);
+        if matched {
+            // Earlier incomplete empty scans may hide primary records.
+            // Unavailable or unverified empty sources do not taint a winner.
+            scan.coverage = if scan.coverage == Coverage::Partial {
+                Coverage::Partial
+            } else {
+                attempt.coverage
+            };
+            return (scan, source);
+        }
+        if attempt.coverage != Coverage::Unavailable {
+            scan.coverage = if scan.coverage == Coverage::Unavailable {
+                attempt.coverage
+            } else {
+                scan.coverage.max(attempt.coverage)
+            };
+        }
+    }
+    if scan.sources.is_empty() {
+        scan.reasons.push("no sources are configured".into());
+    }
+    (scan, streams)
+}
+
 pub fn run(cmd: &Command, now: u64) -> anyhow::Result<()> {
     let (input, service, command) = match cmd {
         Command::Top { input, service, .. } => (input, service.clone(), "top"),
@@ -378,7 +442,6 @@ pub fn run(cmd: &Command, now: u64) -> anyhow::Result<()> {
     };
     let (from_ms, to_ms) =
         crate::diagnostic_window(input.from.as_deref(), input.to.as_deref(), now);
-    let streams = input.streams();
     let spec = QuerySpec {
         from_ms,
         to_ms,
@@ -388,7 +451,7 @@ pub fn run(cmd: &Command, now: u64) -> anyhow::Result<()> {
         ..Default::default()
     };
     let mut agg = Aggregate::default();
-    let mut result = scan(&streams, &spec, |row| agg.observe(cmd, row));
+    let (mut result, streams) = scan(input, &spec, |row| agg.observe(cmd, row));
     if !agg.rejected.is_empty() || agg.lower_bound {
         result.reasons.insert(0, "group_admission_limit".into());
     }
@@ -462,7 +525,7 @@ pub fn run(cmd: &Command, now: u64) -> anyhow::Result<()> {
             if let Some(g) = group
                 && let Some(root) = metrics_dir.as_deref().or_else(|| input.root())
             {
-                packet["red_baseline"] = red::baseline(root, g, &mut result).unwrap_or(Value::Null);
+                packet["red_baseline"] = red::baseline(root, g).unwrap_or(Value::Null);
             }
             if let Some(id) = agg.representative.as_ref().and_then(trace_id) {
                 let mut report = trace::correlate(&id, streams, from_ms, to_ms, 64);

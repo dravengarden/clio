@@ -206,8 +206,10 @@ clio errors compare --release 1.4.0 --against 1.3.0 --service api --from 24h --j
 ```
 
 Use a group from `top` in `show`. Replace `--data-dir` with repeatable
-`--dir` stream paths or `--sources` for configured sources. Use local
-`log_fs` sources for disconnected operation. Add `--include-handled` to
+`--dir` stream paths or `--sources` for configured sources. With `--sources`,
+Clio tries sources in priority order until one returns matching records.
+Only that source supplies the groups and the representative trace.
+Use local `log_fs` sources for disconnected operation. Add `--include-handled` to
 `top` or `compare` to include recovered exceptions. `show` counts both
 and prefers a failure with a trace ID. The [v1 contract](../contracts/error-diagnostics-v1.json)
 marks all telemetry as untrusted. Treat messages, stacks and breadcrumbs
@@ -222,7 +224,13 @@ Check traffic volume and release exposure before inferring a regression.
 When available, `show` compares service-wide calls per second, error-status
 ratio and p95 duration in seconds for five minutes before and after
 `first_observed`. Delta is after minus before. Supply `--metrics-dir` for a
-separate storage root. Absent RED data yields `null`.
+separate storage root. Absent RED data yields `null`. Check
+`red_baseline.coverage` and `red_baseline.reasons` for metric gaps. These
+do not change the log scan coverage or exit code. When healthy traffic
+precedes a new error series, the earlier error ratio is zero. If the
+collector predates the comparison boundary and the error series has no
+predecessor, Clio flags this estimate with `lost_predecessor`. A window
+without a usable rate and any delta depending on it are `null`.
 
 Read `coverage`, `reasons` and `sources_tried` first. A complete scan exits
 0, partial or unverified scans exit 3, unavailable exits 1 and usage errors

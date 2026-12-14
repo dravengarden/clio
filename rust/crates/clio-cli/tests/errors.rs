@@ -4,7 +4,7 @@ use clio_core::{
 };
 use clio_fs::{
     LogFsStore,
-    raw::{Budget, Limits, Writer},
+    raw::{Budget, Limits, Loss, Writer},
 };
 use serde_json::{Value, json};
 use std::{
@@ -338,73 +338,70 @@ fn unavailable_and_usage_exits() {
     }
 }
 
-#[test]
-fn show_reads_raw_red_rate_ratio_and_latency_deltas() {
+fn show_with_red(observations: &[(u64, &str, i64, u64)], losses: Vec<Loss>) -> Value {
     let d = Fixture::new();
     d.write("logs/api", [failure(GROUP, "A")]);
     let mut w = Writer::open(&d.0, clio_fs::EvidenceAccess::Private, Limits::default(), 1).unwrap();
     let mut rows = vec![];
-    for (time, ok, errors) in [(600, 0, 1), (900, 300, 1), (910, 310, 1), (1200, 600, 301)] {
-        for (status, count) in [("ok", ok), ("error", errors)] {
-            let series = Series {
-                service: "api".into(),
-                resource: Arc::default(),
-                resource_schema: "".into(),
-                scope: "clio.span_red".into(),
-                scope_version: "1".into(),
-                scope_schema: String::new(),
-                scope_labels: std::collections::BTreeMap::new(),
-                name: "clio_span_calls_total".into(),
-                unit: "1".into(),
-                labels: [
-                    ("status".into(), json!(status)),
-                    ("service".into(), json!("api")),
-                    ("span_name".into(), json!("op")),
-                    ("kind".into(), json!("server")),
-                ]
-                .into(),
-                kind: Kind::Sum {
-                    temporality: Cumulative,
-                    monotonic: true,
+    for &(time, status, count, start_ns) in observations {
+        let series = Series {
+            service: "api".into(),
+            resource: Arc::default(),
+            resource_schema: "".into(),
+            scope: "clio.span_red".into(),
+            scope_version: "1".into(),
+            scope_schema: String::new(),
+            scope_labels: std::collections::BTreeMap::new(),
+            name: "clio_span_calls_total".into(),
+            unit: "1".into(),
+            labels: [
+                ("status".into(), json!(status)),
+                ("service".into(), json!("api")),
+                ("span_name".into(), json!("op")),
+                ("kind".into(), json!("server")),
+            ]
+            .into(),
+            kind: Kind::Sum {
+                temporality: Cumulative,
+                monotonic: true,
+            },
+        };
+        let sample = Sample {
+            series: Arc::new(series.clone()),
+            start_ns,
+            event_ns: time * 1_000_000_000,
+            received_ns: time * 1_000_000_000,
+            explicit_time: true,
+            flags: 0,
+            value: SampleValue::Int(count),
+        };
+        rows.push(sample.clone());
+        let n = count.unsigned_abs();
+        rows.push(Sample {
+            series: Arc::new(Series {
+                name: "clio_span_duration_seconds".into(),
+                unit: "s".into(),
+                kind: Kind::Explicit(Cumulative),
+                ..series
+            }),
+            value: SampleValue::Explicit(ExplicitHistogram {
+                count: n,
+                sum: None,
+                min: None,
+                max: None,
+                bounds: vec![0.1, 1.],
+                bucket_counts: if status == "ok" {
+                    vec![n, 0, 0]
+                } else {
+                    vec![0, n, 0]
                 },
-            };
-            let sample = Sample {
-                series: Arc::new(series.clone()),
-                start_ns: 1,
-                event_ns: time * 1_000_000_000,
-                received_ns: time * 1_000_000_000,
-                explicit_time: true,
-                flags: 0,
-                value: SampleValue::Int(count),
-            };
-            rows.push(sample.clone());
-            let n = count.unsigned_abs();
-            rows.push(Sample {
-                series: Arc::new(Series {
-                    name: "clio_span_duration_seconds".into(),
-                    unit: "s".into(),
-                    kind: Kind::Explicit(Cumulative),
-                    ..series
-                }),
-                value: SampleValue::Explicit(ExplicitHistogram {
-                    count: n,
-                    sum: None,
-                    min: None,
-                    max: None,
-                    bounds: vec![0.1, 1.],
-                    bucket_counts: if status == "ok" {
-                        vec![n, 0, 0]
-                    } else {
-                        vec![0, n, 0]
-                    },
-                }),
-                ..sample
-            });
-        }
+            }),
+            ..sample
+        });
     }
     w.append(
         rows.into_iter().map(Ok),
-        [],
+        losses,
         Budget {
             now_ns: 1_200_000_000_000,
             cutoff_ns: 1,
@@ -414,7 +411,7 @@ fn show_reads_raw_red_rate_ratio_and_latency_deltas() {
         },
     )
     .unwrap();
-    let r = d.run(
+    d.run(
         &[
             "errors",
             "show",
@@ -423,7 +420,26 @@ fn show_reads_raw_red_rate_ratio_and_latency_deltas() {
             d.0.to_str().unwrap(),
         ],
         0,
+    )
+}
+
+#[test]
+fn show_reads_raw_red_rate_ratio_and_latency_deltas() {
+    let r = show_with_red(
+        &[
+            (600, "ok", 0, 1),
+            (600, "error", 1, 1),
+            (900, "ok", 300, 1),
+            (900, "error", 1, 1),
+            (910, "ok", 310, 1),
+            (910, "error", 1, 1),
+            (1200, "ok", 600, 1),
+            (1200, "error", 301, 1),
+        ],
+        vec![],
     );
+    assert_eq!(r["red_baseline"]["coverage"], "complete");
+    assert_eq!(r["red_baseline"]["reasons"], json!([]));
     let delta = &r["red_baseline"]["delta"];
     assert!(
         delta["rate_per_second"].as_f64().is_some_and(|x| x > 0.9),
@@ -482,5 +498,124 @@ fn configured_unverified_source_preserves_coverage_and_exit() {
         assert_eq!(r["coverage"], "unverified");
         assert_eq!(r["trace_completeness"], "unverified");
         assert!(!r["reasons"].as_array().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn show_first_error_after_observation_preserves_scan_and_ratio_jump() {
+    // A newly created tuple may have only one flush. Its start can
+    // reflect a new collector or an older collector's process epoch.
+    for start in [910_000_000_000, 1] {
+        let r = show_with_red(
+            &[
+                (600, "ok", 0, 1),
+                (900, "ok", 300, 1),
+                (1200, "ok", 600, 1),
+                (1200, "error", 100, start),
+            ],
+            vec![],
+        );
+        assert_eq!(r["coverage"], "complete", "{r}");
+        assert_eq!(r["reasons"], json!([]));
+        let red = &r["red_baseline"];
+        assert_eq!(red["before"]["error_ratio"], json!(0.0), "{r}");
+        assert_eq!(red["after"]["error_ratio"], json!(0.25), "{r}");
+        assert_eq!(red["delta"]["error_ratio"], json!(0.25));
+        assert!(red["delta"]["p95_seconds"].as_f64().unwrap() > 0.5);
+        if start == 1 {
+            assert_eq!(red["coverage"], "partial");
+            assert_eq!(red["reasons"], json!(["lost_predecessor"]));
+        } else {
+            assert_eq!(red["coverage"], "complete", "{r}");
+        }
+    }
+}
+
+#[test]
+fn show_red_loss_and_silence_are_local_to_enrichment() {
+    let loss = Loss {
+        source: "api".into(),
+        cause: "red_overflow".into(),
+        from_ns: 910_000_000_000,
+        through_ns: 930_000_000_000,
+        count: 1,
+    };
+    let r = show_with_red(
+        &[(600, "ok", 0, 1), (900, "ok", 300, 1), (1200, "ok", 600, 1)],
+        vec![loss],
+    );
+    assert_eq!(r["coverage"], "complete");
+    assert_eq!(r["reasons"], json!([]));
+    assert_eq!(r["red_baseline"]["coverage"], "partial", "{r}");
+    assert!(
+        r["red_baseline"]["reasons"]
+            .to_string()
+            .contains("red_overflow")
+    );
+    assert_eq!(r["red_baseline"]["after"]["rate_per_second"], json!(1.0));
+
+    let r = show_with_red(&[(1200, "error", 30, 910_000_000_000)], vec![]);
+    assert_eq!(r["coverage"], "complete");
+    assert_eq!(r["red_baseline"]["coverage"], "unverified", "{r}");
+    assert!(
+        r["red_baseline"]["reasons"]
+            .to_string()
+            .contains("push_silence")
+    );
+    assert!(r["red_baseline"]["before"].is_null());
+    assert_eq!(r["red_baseline"]["after"]["error_ratio"], json!(1.0));
+}
+
+#[test]
+fn mixed_sources_fallback_counts_once_and_correlates_only_the_winner() {
+    let d = Fixture::new();
+    let mut row = failure(GROUP, "A");
+    row.trace_id = Some(TRACE.into());
+    let file = d.0.join("replica.ndjson");
+    let path = d.0.join("sources.json");
+    let config = path.to_str().unwrap();
+    let replica = serde_json::to_string(&row.to_row(Some(&Definition::service("api")))).unwrap();
+    d.write("logs/api", [row]);
+    std::fs::write(&file, format!("{replica}\n")).unwrap();
+    let local = json!({"name":"primary","kind":"log_fs","priority":1,"path":d.0.join("logs/api")});
+    let mut other = json!({"name":"replica","kind":"ndjson_file","priority":2,"path":file});
+    // Deliberately list the lower priority entry first.
+    for (priority, winner, shadowed) in [(2, "primary", "replica"), (0, "replica", "primary")] {
+        other["priority"] = json!(priority);
+        std::fs::write(
+            &path,
+            json!({"version":1,"sources":[other,local]}).to_string(),
+        )
+        .unwrap();
+        let top = d.run(&["errors", "top", "--sources", config], 0);
+        let show = d.run(&["errors", "show", GROUP, "--sources", config], 0);
+        for (packet, g) in [(&top, &top["groups"][0]), (&show, &show["group"])] {
+            assert_eq!(packet["coverage"], "complete", "{packet}");
+            assert_eq!(g["count"], 1);
+            assert_eq!(g["failure_count"], 1);
+            assert_eq!(g["releases"]["A"], 1);
+            let tried = packet["sources_tried"].to_string();
+            assert!(
+                tried.contains(winner) && !tried.contains(shadowed),
+                "{tried}"
+            );
+        }
+        assert_eq!(show["trace"]["logs"], 1, "{show}");
+        assert!(
+            !show["trace"]["sources_tried"]
+                .to_string()
+                .contains(shadowed)
+        );
+    }
+    // Empty sources fall through. Damage in an earlier empty source
+    // remains a scan gap even if a later source supplies the record.
+    for (content, exit) in [("", 0), ("invalid\n", 3)] {
+        std::fs::write(&file, content).unwrap();
+        let show = d.run(&["errors", "show", GROUP, "--sources", config], exit);
+        assert_eq!(show["group"]["count"], 1);
+        assert_eq!(show["trace"]["coverage"], "complete");
+        assert_eq!(show["trace"]["logs"], 1);
+        assert_eq!(show["sources_tried"][0], "replica");
+        assert_eq!(show["sources_tried"][1], "primary");
     }
 }

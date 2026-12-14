@@ -94,12 +94,12 @@
       }
     },
     "red": {
-      "type": "object",
+      "type": ["object", "null"],
       "required": ["rate_per_second", "error_ratio", "p95_seconds"],
       "properties": {
         "rate_per_second": {"type": "number"},
         "error_ratio": {"type": "number"},
-        "p95_seconds": {"type": "number"}
+        "p95_seconds": {"type": ["number", "null"]}
       }
     }
   },
@@ -297,8 +297,10 @@
         },
         "red_baseline": {
           "type": ["object", "null"],
-          "required": ["window_ms", "before", "after", "delta"],
+          "required": ["coverage", "reasons", "window_ms", "before", "after", "delta"],
           "properties": {
+            "coverage": {"type": "string", "enum": ["complete", "partial", "unverified", "unavailable"]},
+            "reasons": {"type": "array", "items": {"type": "string"}},
             "window_ms": {"type": "integer", "minimum": 0},
             "before": {"$ref": "#/$defs/red"},
             "after": {"$ref": "#/$defs/red"},
