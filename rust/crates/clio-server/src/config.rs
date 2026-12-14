@@ -2051,7 +2051,7 @@ logs = {{ allow_attributes = ["code"] }}
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     fn assignable_group_names() -> Vec<String> {
         use std::ffi::CStr;
         let mut gids = vec![unsafe { libc::getegid() }];

@@ -1562,7 +1562,7 @@ pub(crate) fn compress_with_delta_budgeted_with_access(
 
     let res = (|| -> Result<(u64, u64), FsError> {
         let seg = dir.join(seg_name(n));
-        let mut pinned = fs_security::create_pinned_evidence_temp_file(dir, &seg_name(n), access)?;
+        let mut pinned = fs_security::create_pinned_evidence_temp_file(&seg, access)?;
         let out = pinned
             .file
             .take()

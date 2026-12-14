@@ -692,7 +692,7 @@ struct SocketStageDirGuard<'a> {
     parent_fd: &'a std::fs::File,
     stage_fd: &'a std::fs::File,
     stage_c: &'a std::ffi::CString,
-    sock_c: &'a std::ffi::CString,
+    stage_sock_c: &'a std::ffi::CStr,
     active: bool,
 }
 
@@ -701,7 +701,8 @@ impl Drop for SocketStageDirGuard<'_> {
     fn drop(&mut self) {
         use std::os::unix::io::AsRawFd;
         if self.active {
-            let _ = unsafe { libc::unlinkat(self.stage_fd.as_raw_fd(), self.sock_c.as_ptr(), 0) };
+            let _ =
+                unsafe { libc::unlinkat(self.stage_fd.as_raw_fd(), self.stage_sock_c.as_ptr(), 0) };
             let _ = unsafe {
                 libc::unlinkat(
                     self.parent_fd.as_raw_fd(),
@@ -710,6 +711,75 @@ impl Drop for SocketStageDirGuard<'_> {
                 )
             };
         }
+    }
+}
+
+/// Exclusive no-replace publication via `linkat` + `unlinkat` of the staged name; never
+/// overwrites an existing entry at `final_sock_c` (`EEXIST`) and fails closed if unsupported (#3).
+#[cfg(unix)]
+fn publish_staged_socket_via_linkat(
+    stage_fd: std::os::unix::io::RawFd,
+    stage_sock_c: &std::ffi::CStr,
+    parent_fd: std::os::unix::io::RawFd,
+    final_sock_c: &std::ffi::CStr,
+) -> std::io::Result<()> {
+    if unsafe {
+        libc::linkat(
+            stage_fd,
+            stage_sock_c.as_ptr(),
+            parent_fd,
+            final_sock_c.as_ptr(),
+            0,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    let _ = unsafe { libc::unlinkat(stage_fd, stage_sock_c.as_ptr(), 0) };
+    Ok(())
+}
+
+/// Atomically expose a staged listening socket at `final_sock_c` inside `parent_fd` without
+/// replacing any concurrently-created destination entry (#3).
+#[cfg(unix)]
+fn publish_staged_socket_noreplace(
+    stage_fd: std::os::unix::io::RawFd,
+    stage_sock_c: &std::ffi::CStr,
+    parent_fd: std::os::unix::io::RawFd,
+    final_sock_c: &std::ffi::CStr,
+) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                stage_fd,
+                stage_sock_c.as_ptr(),
+                parent_fd,
+                final_sock_c.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
+        ) {
+            return publish_staged_socket_via_linkat(
+                stage_fd,
+                stage_sock_c,
+                parent_fd,
+                final_sock_c,
+            );
+        }
+        Err(err)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        publish_staged_socket_via_linkat(stage_fd, stage_sock_c, parent_fd, final_sock_c)
     }
 }
 
@@ -953,24 +1023,30 @@ async fn bind_unix_socket_safely(
         )
     })?;
 
+    // Bind a short fixed basename `"s"` inside the private staging directory so long configured
+    // socket basenames never exceed `sockaddr_un` limits during staging (#4).
+    let stage_sock_c = c"s";
     let mut stage_guard = SocketStageDirGuard {
         parent_fd: &parent_fd,
         stage_fd: &stage_fd,
         stage_c: &stage_c,
-        sock_c: &sock_c,
+        stage_sock_c,
         active: true,
     };
 
     clio_fs::fs_security::verify_socket_staging_dir_fd(&stage_fd, &stage_path, socket_group_gid)
         .map_err(|e| format!("verify socket staging dir for `{}`: {e}", sock.display()))?;
 
-    let stage_sock_fallback = stage_path.join(sock_name);
-    let anchored_bind =
-        anchored_unix_socket_path(stage_fd.as_raw_fd(), sock_name, &stage_sock_fallback);
+    let stage_sock_fallback = stage_path.join("s");
+    let anchored_bind = anchored_unix_socket_path(
+        stage_fd.as_raw_fd(),
+        std::ffi::OsStr::new("s"),
+        &stage_sock_fallback,
+    );
     let listener = tokio::net::UnixListener::bind(&anchored_bind)
         .map_err(|e| format!("bind unix socket `{}`: {e}", sock.display()))?;
 
-    let pre = fstatat_nofollow(stage_fd.as_raw_fd(), &sock_c)
+    let pre = fstatat_nofollow(stage_fd.as_raw_fd(), stage_sock_c)
         .map_err(|e| format!("stat staged unix socket `{}`: {e}", sock.display()))?;
     if (pre.st_mode & libc::S_IFMT) != libc::S_IFSOCK || pre.st_uid != euid {
         return Err(format!(
@@ -994,7 +1070,7 @@ async fn bind_unix_socket_safely(
             let path_raw = unsafe {
                 libc::openat(
                     stage_fd.as_raw_fd(),
-                    sock_c.as_ptr(),
+                    stage_sock_c.as_ptr(),
                     libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
                 )
             };
@@ -1043,7 +1119,7 @@ async fn bind_unix_socket_safely(
         && unsafe {
             libc::fchownat(
                 stage_fd.as_raw_fd(),
-                sock_c.as_ptr(),
+                stage_sock_c.as_ptr(),
                 libc::uid_t::MAX,
                 gid as libc::gid_t,
                 libc::AT_SYMLINK_NOFOLLOW,
@@ -1060,7 +1136,7 @@ async fn bind_unix_socket_safely(
     if initial_acl.is_some() {
         // NEVER call `fchmodat` on an ACL-bearing socket (which would raise ACL_MASK and could
         // activate masked named writers). Verify effective ACL as-is before publishing (#1).
-        let post = fstatat_nofollow(stage_fd.as_raw_fd(), &sock_c)
+        let post = fstatat_nofollow(stage_fd.as_raw_fd(), stage_sock_c)
             .map_err(|e| format!("re-stat ACL-bearing unix socket `{}`: {e}", sock.display()))?;
         let Some(post_acl) = read_staged_socket_acl()? else {
             return Err(format!(
@@ -1093,7 +1169,9 @@ async fn bind_unix_socket_safely(
         } else {
             0o600
         };
-        if unsafe { libc::fchmodat(stage_fd.as_raw_fd(), sock_c.as_ptr(), target_mode, 0) } != 0 {
+        if unsafe { libc::fchmodat(stage_fd.as_raw_fd(), stage_sock_c.as_ptr(), target_mode, 0) }
+            != 0
+        {
             let err = std::io::Error::last_os_error();
             return Err(format!(
                 "set permissions {:04o} on staged unix socket `{}`: {err}",
@@ -1101,7 +1179,7 @@ async fn bind_unix_socket_safely(
                 sock.display()
             ));
         }
-        let post = fstatat_nofollow(stage_fd.as_raw_fd(), &sock_c)
+        let post = fstatat_nofollow(stage_fd.as_raw_fd(), stage_sock_c)
             .map_err(|e| format!("re-stat staged unix socket `{}`: {e}", sock.display()))?;
         if read_staged_socket_acl()?.is_some() {
             return Err(format!(
@@ -1129,66 +1207,14 @@ async fn bind_unix_socket_safely(
     }
 
     // Atomically expose the already-configured, already-verified listening socket at its final
-    // path inside `parent_fd`, refusing to clobber any concurrently-created entry.
-    let published = {
-        #[cfg(target_os = "linux")]
-        {
-            let rc = unsafe {
-                libc::syscall(
-                    libc::SYS_renameat2,
-                    stage_fd.as_raw_fd(),
-                    sock_c.as_ptr(),
-                    parent_fd.as_raw_fd(),
-                    sock_c.as_ptr(),
-                    libc::RENAME_NOREPLACE,
-                )
-            };
-            if rc == 0 {
-                Ok(())
-            } else {
-                let err = std::io::Error::last_os_error();
-                if matches!(
-                    err.raw_os_error(),
-                    Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
-                ) {
-                    if unsafe {
-                        libc::renameat(
-                            stage_fd.as_raw_fd(),
-                            sock_c.as_ptr(),
-                            parent_fd.as_raw_fd(),
-                            sock_c.as_ptr(),
-                        )
-                    } == 0
-                    {
-                        Ok(())
-                    } else {
-                        Err(std::io::Error::last_os_error())
-                    }
-                } else {
-                    Err(err)
-                }
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            if unsafe {
-                libc::renameat(
-                    stage_fd.as_raw_fd(),
-                    sock_c.as_ptr(),
-                    parent_fd.as_raw_fd(),
-                    sock_c.as_ptr(),
-                )
-            } == 0
-            {
-                Ok(())
-            } else {
-                Err(std::io::Error::last_os_error())
-            }
-        }
-    };
-    if let Err(err) = published {
-        return Err(format!("publish unix socket `{}`: {err}", sock.display()));
-    }
+    // configured basename inside `parent_fd`, never replacing an existing entry (#3, #4).
+    publish_staged_socket_noreplace(
+        stage_fd.as_raw_fd(),
+        stage_sock_c,
+        parent_fd.as_raw_fd(),
+        &sock_c,
+    )
+    .map_err(|err| format!("publish unix socket `{}`: {err}", sock.display()))?;
     let _ = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), stage_c.as_ptr(), libc::AT_REMOVEDIR) };
     stage_guard.active = false;
     drop(stage_guard);
@@ -2561,7 +2587,7 @@ has_explicit_time: true,
         (status, headers, body_bytes)
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     fn test_assignable_groups() -> Vec<(u32, String)> {
         use std::ffi::CStr;
         let mut gids = vec![unsafe { libc::getegid() }];
@@ -3465,6 +3491,132 @@ has_explicit_time: true,
                 start_server(&cfg, None).await.is_err(),
                 "non-Linux Unix startup must fail closed for delegated groups"
             );
+            let _ = std::fs::remove_dir_all(&base);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_noreplace_publication_refuses_existing_destination() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::io::AsRawFd;
+
+        let base = std::env::temp_dir().join(format!(
+            "clio-sock-noreplace-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let parent = base.join("run");
+        let stage = parent.join(".cs-test");
+        std::fs::create_dir_all(&stage).unwrap();
+        let parent_fd = std::fs::File::open(&parent).unwrap();
+        let stage_fd = std::fs::File::open(&stage).unwrap();
+
+        let staged_sock = stage.join("s");
+        let _listener = std::os::unix::net::UnixListener::bind(&staged_sock).unwrap();
+
+        // Pre-existing destination must NOT be overwritten by either `publish_staged_socket_noreplace`
+        // or the `linkat` fallback `publish_staged_socket_via_linkat` (#3).
+        let dest = parent.join("otlp.sock");
+        std::fs::write(&dest, b"keep-existing").unwrap();
+
+        let err1 = publish_staged_socket_noreplace(
+            stage_fd.as_raw_fd(),
+            c"s",
+            parent_fd.as_raw_fd(),
+            c"otlp.sock",
+        )
+        .expect_err("noreplace publish must fail when destination already exists");
+        assert_eq!(err1.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"keep-existing");
+        assert!(staged_sock.exists(), "staged socket untouched on EEXIST");
+
+        let err2 = publish_staged_socket_via_linkat(
+            stage_fd.as_raw_fd(),
+            c"s",
+            parent_fd.as_raw_fd(),
+            c"otlp.sock",
+        )
+        .expect_err("linkat fallback must fail with EEXIST without replacing destination");
+        assert_eq!(err2.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"keep-existing");
+
+        // Once destination is absent, `linkat` fallback publishes cleanly and unlinks staged `"s"`.
+        std::fs::remove_file(&dest).unwrap();
+        publish_staged_socket_via_linkat(
+            stage_fd.as_raw_fd(),
+            c"s",
+            parent_fd.as_raw_fd(),
+            c"otlp.sock",
+        )
+        .expect("linkat fallback publishes when destination is absent");
+        assert!(dest.exists());
+        assert!(!staged_sock.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_staging_supports_long_basename_near_sun_path_limit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // Use a short base directory + a long ~82-byte socket basename so repeating
+            // `.cs-XXXXXXXX/<basename>` would exceed `sockaddr_un` limits while binding
+            // short fixed `"s"` inside staging succeeds cleanly (#4).
+            let base = std::env::temp_dir().join(format!("cs{}", std::process::id() % 10000));
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir_all(&base).unwrap();
+            std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+            let base_len = base.as_os_str().len();
+            let target_total = 98_usize;
+            let name_len = target_total.saturating_sub(base_len + 1).max(32);
+            let long_name = format!("{}.sock", "a".repeat(name_len.saturating_sub(5)));
+            let long_sock = base.join(&long_name);
+            assert!(
+                long_sock.as_os_str().len() <= 103,
+                "test socket path {} must itself fit sockaddr_un",
+                long_sock.display()
+            );
+
+            let cfg = ClioConfig {
+                compute: clio_compute::ComputeConfig::default(),
+                machine: "test-host".into(),
+                server: ServerConfig {
+                    http_listen: None,
+                    allow_non_loopback: false,
+                    unix_socket: Some(long_sock.clone()),
+                    unix_socket_group: None,
+                    max_request_bytes: "1 MiB".into(),
+                },
+                storage: StorageConfig {
+                    data_dir: base.join("d"),
+                    global_max_bytes: "32 MiB".into(),
+                    max_streams: 4,
+                    reader_group: None,
+                },
+                signals: SignalsConfig::default(),
+                remote: crate::config::RemoteConfig::default(),
+            };
+            let srv = start_server(&cfg, None)
+                .await
+                .expect("short staged basename must allow long final unix socket basename");
+            assert!(long_sock.exists());
+            let (st, _, _) = unix_http_request(&long_sock, "GET", "/healthz", None, b"").await;
+            assert_eq!(st, 200);
+            srv.shutdown().await;
+            assert!(!long_sock.exists());
+
             let _ = std::fs::remove_dir_all(&base);
         });
     }

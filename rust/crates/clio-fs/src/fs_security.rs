@@ -3524,6 +3524,8 @@ pub struct PinnedTempFile {
     dev: u64,
     #[cfg(unix)]
     ino: u64,
+    #[cfg(unix)]
+    existing_ident: Option<(u64, u64)>,
     pub path: PathBuf,
     pub file: Option<File>,
     access: EvidenceAccess,
@@ -3598,11 +3600,14 @@ impl PinnedTempFile {
                 reconcile_replacement_temp_acl(&tmp_f, &self.path, Some(ex), self.access)?;
                 tmp_f.sync_all()?;
             }
+            let expected_existing = self
+                .existing_ident
+                .or_else(|| existing.as_ref().map(|e| (e.dev, e.ino)));
             check_publish_target_nofollow(
                 self.parent_fd.as_raw_fd(),
                 &target_c,
                 target_path,
-                existing.as_ref().map(|e| (e.dev, e.ino)),
+                expected_existing,
             )?;
             if unsafe {
                 libc::renameat(
@@ -3658,19 +3663,30 @@ impl Drop for PinnedTempFile {
     }
 }
 
-/// Create a temporary evidence file pinned to a validated `O_NOFOLLOW` parent directory descriptor.
+/// Create a temporary evidence file pinned to `target_path`'s validated `O_NOFOLLOW` parent
+/// directory descriptor, reconciling the existing target & temp ACL BEFORE any payload bytes
+/// are written so broadening or conflicting inheritance fails closed with zero bytes exposed (#2/#6).
 pub fn create_pinned_evidence_temp_file(
-    dir: &Path,
-    prefix: &str,
+    target_path: &Path,
     access: EvidenceAccess,
 ) -> io::Result<PinnedTempFile> {
+    let parent = match target_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let stem = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("clio");
     #[cfg(unix)]
     {
         use std::os::unix::io::AsRawFd;
-        let parent_fd = open_dir_nofollow_walk(dir)?;
+        let (parent_fd, target_c) = open_pinned_parent_and_name(target_path)?;
+        let existing =
+            inspect_existing_publish_target(parent_fd.as_raw_fd(), &target_c, target_path, access)?;
         let (tmp_name, path, file, dev, ino) =
-            create_temp_in_pinned_parent(&parent_fd, dir, prefix, access)?;
-        if let Err(err) = verify_evidence_file_fd(&file, &path, access, true, true) {
+            create_temp_in_pinned_parent(&parent_fd, parent, stem, access)?;
+        if let Err(err) = reconcile_replacement_temp_acl(&file, &path, existing.as_ref(), access) {
             drop(file);
             let _ = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), tmp_name.as_ptr(), 0) };
             return Err(err);
@@ -3680,6 +3696,7 @@ pub fn create_pinned_evidence_temp_file(
             tmp_name,
             dev,
             ino,
+            existing_ident: existing.as_ref().map(|e| (e.dev, e.ino)),
             path,
             file: Some(file),
             access,
@@ -3688,7 +3705,7 @@ pub fn create_pinned_evidence_temp_file(
     }
     #[cfg(not(unix))]
     {
-        let (path, file) = create_evidence_temp_file(dir, prefix, access)?;
+        let (path, file) = create_evidence_temp_file(parent, stem, access)?;
         Ok(PinnedTempFile {
             path,
             file: Some(file),
@@ -4608,7 +4625,7 @@ mod acl_and_access_tests {
         let target = real_dir.join("seg-00000000000000000001.jsonl.zst");
         atomic_write_private(&target, b"original").unwrap();
         let mut pinned =
-            create_pinned_evidence_temp_file(&real_dir, "seg", EvidenceAccess::Private).unwrap();
+            create_pinned_evidence_temp_file(&target, EvidenceAccess::Private).unwrap();
         pinned.file_mut().unwrap().write_all(b"legit").unwrap();
         let tmp_path = pinned.path.clone();
         // Replace the temp filename with a different inode at the same path.
@@ -4716,11 +4733,20 @@ mod acl_and_access_tests {
         };
         drop(dfd);
         if rc == 0 {
-            let mut pinned = create_pinned_evidence_temp_file(&dir, "seg", access).unwrap();
-            pinned.file_mut().unwrap().write_all(b"broadened").unwrap();
+            // Creating `PinnedTempFile` for `target` MUST reconcile ACLs and fail closed BEFORE
+            // any payload bytes can be written to an exposed temp inode (#2 / #6).
             assert!(
-                pinned.sync_and_publish(&target).is_err(),
-                "PinnedTempFile::sync_and_publish must reject broadening ACL over plain target"
+                create_pinned_evidence_temp_file(&target, access).is_err(),
+                "create_pinned_evidence_temp_file must reject broadening ACL before any bytes are written"
+            );
+            let leftover_tmps: Vec<_> = fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+                .collect();
+            assert!(
+                leftover_tmps.is_empty(),
+                "rejected temp inode must be unlinked immediately with zero bytes written"
             );
             assert_eq!(fs::read(&target).unwrap(), b"original-plain");
         }

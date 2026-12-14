@@ -3326,8 +3326,11 @@ fn non_linux_unix_rejects_reader_group_with_unsupported() {
         evidence_access: crate::EvidenceAccess::ReaderGroup(gid),
         ..WriterOptions::default()
     };
-    let err = AsyncLogWriter::open(&tmp.0.join("delegated"), Some(small_policy()), &del_opts)
-        .expect_err("non-Linux Unix must refuse delegated ReaderGroup");
+    let err = match AsyncLogWriter::open(&tmp.0.join("delegated"), Some(small_policy()), &del_opts)
+    {
+        Ok(_) => panic!("non-Linux Unix must refuse delegated ReaderGroup"),
+        Err(err) => err,
+    };
     assert!(matches!(
         err,
         FsError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::Unsupported
