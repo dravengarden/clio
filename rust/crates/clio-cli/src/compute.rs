@@ -33,6 +33,9 @@ pub enum Action {
 pub struct Scan {
     #[arg(long, default_value = ".")]
     dir: PathBuf,
+    /// Discover all service streams under a clio serve data directory.
+    #[arg(long, conflicts_with_all=["dir","sources"])]
+    data_dir: Option<PathBuf>,
     #[arg(long)]
     sources: Option<PathBuf>,
     #[arg(long,default_value="fanout",value_parser=["fanout","fallback"])]
@@ -415,6 +418,9 @@ pub fn plan(action: Action) -> Result<()> {
                 }
                 attempts = Some(q.sources_tried);
                 out
+            } else if let Some(root) = &scan.data_dir {
+                clio_fs::compute::data_scan(root, &checked, &pace, &spec)
+                    .unwrap_or_else(|e| unavailable(e))
             } else {
                 clio_fs::compute::filtered_scan(&scan.dir, &checked, &pace, &spec)
                     .unwrap_or_else(|e| unavailable(e))
@@ -470,8 +476,12 @@ pub fn schema(scan: &Scan, options: &Offline) -> Result<()> {
         }
         (catalog, q.reasons, json!(q.sources_tried), q.coverage)
     } else {
-        let (catalog, reasons) = clio_fs::compute::filtered_schema(&scan.dir, &pace, &spec)
-            .unwrap_or_else(|e| unavailable(e));
+        let (catalog, reasons) = if let Some(root) = &scan.data_dir {
+            clio_fs::compute::data_schema(root, &pace, &spec)
+        } else {
+            clio_fs::compute::filtered_schema(&scan.dir, &pace, &spec)
+        }
+        .unwrap_or_else(|e| unavailable(e));
         let coverage = if reasons.is_empty() {
             Coverage::Complete
         } else {

@@ -58,28 +58,105 @@ impl LogFsSource {
     /// Records, output truncation, and whether input was incomplete (unreadable
     /// files or a window reaching into data already removed by retention).
     pub fn query_ex(&self, spec: &QuerySpec) -> Result<(Vec<Row>, bool, bool), SourceError> {
-        self.query_ex_with_discard(spec)
+        self.query_streams(spec, None, &mut vec![])
             .map(|(recs, trunc, inc, _)| (recs, trunc, inc))
     }
 
-    fn query_ex_with_discard(
+    fn query_streams(
         &self,
         spec: &QuerySpec,
+        pace: Option<&Pacer>,
+        reasons: &mut Vec<String>,
     ) -> Result<(Vec<Row>, bool, bool, Option<u64>), SourceError> {
-        if !self.dir.exists() {
-            return Err(SourceError::Unavailable(format!(
-                "directory not found: {}",
-                self.dir.display()
-            )));
-        }
-        let report = clio_fs::query_dir_report(&self.dir, spec)?;
-        let incomplete = report.incomplete();
+        let mut suffix = LogSuffix::default();
+        let mut truncated = false;
+        let issues = clio_fs::visit_log_streams(&self.dir, pace, |dir| {
+            if let Some(pace) = pace {
+                return clio_fs::compute::filtered_history(
+                    dir,
+                    spec.from_ms.unwrap_or(0),
+                    pace,
+                    spec,
+                    |row, _, _| {
+                        if spec.matches(row) {
+                            suffix.push(row.clone(), spec);
+                        }
+                    },
+                );
+            }
+            let report = clio_fs::query_dir_report(dir, spec)?;
+            truncated |= report.truncated;
+            if let Some(t) = report.discarded_max_ts {
+                // This stream follows all previous ones at equal timestamps.
+                // Remove previous ties before inserting its own retained ties.
+                while suffix
+                    .rows
+                    .first_key_value()
+                    .is_some_and(|((ts, _), _)| *ts <= t)
+                {
+                    suffix.drop_first();
+                }
+                suffix.discard = Some(t.max(suffix.discard.unwrap_or(0)));
+            }
+            for row in report.records {
+                suffix.push(row, spec);
+            }
+            let mut gaps = vec![];
+            if report.unreadable > 0 {
+                gaps.push(format!("{} unreadable or damaged files", report.unreadable));
+            }
+            if report.retention_gap {
+                gaps.push("requested range overlaps pruned data".into());
+            }
+            Ok(gaps)
+        })
+        .map_err(|e| SourceError::Unavailable(format!("{}: {e}", self.dir.display())))?;
+        let incomplete = !issues.is_empty();
+        reasons.extend(
+            issues
+                .into_iter()
+                .map(|issue| format!("source `{}`: {issue}", self.name)),
+        );
         Ok((
-            report.records,
-            report.truncated,
+            suffix.rows.into_values().map(|(r, _)| r).collect(),
+            truncated || suffix.discard.is_some(),
             incomplete,
-            report.discarded_max_ts,
+            suffix.discard,
         ))
+    }
+}
+
+#[derive(Default)]
+struct LogSuffix {
+    rows: BTreeMap<(u64, u64), (Row, usize)>,
+    used: usize,
+    ordinal: u64,
+    discard: Option<u64>,
+}
+impl LogSuffix {
+    fn drop_first(&mut self) {
+        let ((t, _), (_, cost)) = self.rows.pop_first().unwrap();
+        self.used -= cost;
+        self.discard = Some(t);
+    }
+
+    fn push(&mut self, row: Row, spec: &QuerySpec) {
+        if self.discard.is_some_and(|t| row.ts_ms < t) {
+            return;
+        }
+        self.ordinal += 1;
+        let size = json_byte_len(&row) + 2;
+        self.used += size;
+        self.rows.insert((row.ts_ms, self.ordinal), (row, size));
+        let limit = if spec.limit == 0 { 200 } else { spec.limit };
+        let bytes = if spec.max_bytes == 0 {
+            256 * 1024
+        } else {
+            spec.max_bytes
+        };
+        while self.rows.len() > limit || self.used > bytes {
+            self.drop_first();
+        }
     }
 }
 
@@ -92,12 +169,6 @@ impl LogSource for LogFsSource {
         "log_fs"
     }
     fn query(&self, spec: &QuerySpec) -> Result<(Vec<Row>, bool), Self::Error> {
-        if !self.dir.exists() {
-            return Err(SourceError::Unavailable(format!(
-                "directory not found: {}",
-                self.dir.display()
-            )));
-        }
         let (records, truncated, _) = self.query_ex(spec)?;
         Ok((records, truncated))
     }
@@ -882,6 +953,7 @@ impl AnySource {
         spec: &QuerySpec,
         pace: Option<&Pacer>,
         file: Option<&Path>,
+        reasons: &mut Vec<String>,
     ) -> Result<(Vec<Row>, bool, bool, Option<u64>), SourceError> {
         if let Some(pace) = pace {
             match self {
@@ -896,39 +968,7 @@ impl AnySource {
                     }
                     return src.query_ex_with_discard(spec);
                 }
-                Self::LogFs(src) => {
-                    // Keep a count- and byte-bounded newest suffix even on unsorted
-                    // input. Remember the discarded boundary for cross-source ties.
-                    let mut rows = BTreeMap::new();
-                    let mut used = 0;
-                    let mut ordinal = 0_u64;
-                    let mut discard = None::<u64>;
-                    let issues = clio_fs::compute::history(
-                        &src.dir,
-                        spec.from_ms.unwrap_or(0),
-                        pace,
-                        |row, _, _| {
-                            if !spec.matches(row) || discard.is_some_and(|t| row.ts_ms < t) {
-                                return;
-                            }
-                            ordinal += 1;
-                            let size = serde_json::to_vec(row).unwrap().len() + 2;
-                            used += size;
-                            rows.insert((row.ts_ms, ordinal), (row.clone(), size));
-                            while rows.len() > spec.limit || used > spec.max_bytes {
-                                let ((t, _), (_, cost)) = rows.pop_first().unwrap();
-                                used -= cost;
-                                discard = Some(t);
-                            }
-                        },
-                    )?;
-                    return Ok((
-                        rows.into_values().map(|(r, _)| r).collect(),
-                        discard.is_some(),
-                        !issues.is_empty(),
-                        discard,
-                    ));
-                }
+                Self::LogFs(src) => return src.query_streams(spec, Some(pace), reasons),
                 Self::VictoriaLogs(src) => {
                     return src
                         .snapshot(spec, Some(pace))
@@ -946,7 +986,7 @@ impl AnySource {
             }
         }
         match self {
-            Self::LogFs(s) => s.query_ex_with_discard(spec),
+            Self::LogFs(s) => s.query_streams(spec, None, reasons),
             Self::NdjsonFile(s) => s.query_ex_with_discard(spec),
             _ => self.query_ex(spec).map(|(r, t, inc)| (r, t, inc, None)),
         }
@@ -1166,15 +1206,18 @@ impl SourceChain {
         } else {
             spec.max_bytes
         };
-        let accessible: Vec<bool> = self
-            .sources
-            .iter()
-            .map(|src| match src {
-                AnySource::LogFs(s) => std::fs::read_dir(&s.dir).is_ok(),
-                AnySource::NdjsonFile(s) => s.is_accessible(),
-                _ => true,
-            })
-            .collect();
+        let accessible: Vec<bool> = if pace.is_some() && mode == ChainMode::FanOut {
+            self.sources
+                .iter()
+                .map(|src| match src {
+                    AnySource::LogFs(s) => clio_fs::check_log_root(&s.dir).is_ok(),
+                    AnySource::NdjsonFile(s) => s.is_accessible(),
+                    _ => true,
+                })
+                .collect()
+        } else {
+            vec![]
+        };
         for (index, src) in self.sources.iter().enumerate() {
             if pace.is_some_and(Pacer::expired) {
                 break;
@@ -1185,7 +1228,12 @@ impl SourceChain {
                 local.limit = (remaining_limit / rem_sources).max(1);
                 local.max_bytes = (remaining_bytes / rem_sources).max(1);
             }
-            match src.query_chain_ex(&local, pace, self.files.get(&index).map(PathBuf::as_path)) {
+            match src.query_chain_ex(
+                &local,
+                pace,
+                self.files.get(&index).map(PathBuf::as_path),
+                &mut reasons,
+            ) {
                 Ok((recs, trunc, incomplete, disc_ts)) => {
                     if pace.is_some() && mode == ChainMode::FanOut {
                         let used_bytes: usize = recs.iter().map(json_byte_len).sum();

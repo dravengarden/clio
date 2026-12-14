@@ -39,6 +39,14 @@ row rather than fill the budget with it when a newer matching row cannot
 fit; an oversized newest row can yield an empty truncated result.
 Do not assume file arrival order is effective-time order.
 
+For `query --data-dir`, use [log stream discovery](sources.md) and apply
+the suffix budgets across all streams. Rank equal timestamps by stream
+directory name before file and line order. Verified service metadata may
+exclude segments. Always check rows when a stream may contain multiple
+services. Explicit `--dir` and `--sources` conflict with `--data-dir`.
+
+- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::data_dir_query_and_sources`
+- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::data_dir_flat_precedence_and_conflicts`
 - Verified-by: `test:rust/crates/clio-fs/src/tests.rs::query_limit_returns_the_newest_matches`
 - Verified-by: `test:rust/crates/clio-fs/src/tests.rs::a_late_old_record_in_the_active_file_does_not_hide_newer_segments`
 - Verified-by: `test:rust/crates/clio-fs/src/tests.rs::query_dir_report_enforces_max_bytes_on_first_row_and_legacy_overflow_migrates_service`

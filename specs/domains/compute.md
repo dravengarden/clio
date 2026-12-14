@@ -93,6 +93,13 @@ pass explicit filters to the paced source chain in fanout or fallback mode
 and expose the compatibility row code as `event_name`. A plan binding this
 field reports missing codes when encountered in the sample.
 
+With `--data-dir`, schema discovery and plan execution stream all discovered
+log streams through a shared catalog or reduction state under one set of
+compute limits. The source-chain row cap does not apply. Preserve structural
+event names, report child gaps as partial and keep empty collections complete.
+
+- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::data_dir_streaming_compute`
+- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::data_dir_query_and_sources`
 - Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::source_filters_events_and_schema`
 - Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::discover_and_run`
 - Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::structural_event_and_resource_precedence`

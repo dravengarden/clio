@@ -1519,3 +1519,170 @@ fn compare_select_replay(gaps: bool) {
         assert_eq!(replay["health"]["gaps"], if gaps { 6 } else { 0 });
     }
 }
+
+#[test]
+fn data_dir_streaming_compute() {
+    let dir = Temp::new("data-compute");
+    fs::create_dir_all(dir.0.join("data/logs")).unwrap();
+    fs::write(
+        dir.0.join("p.toml"),
+        "version=1\n[reduce.total]\nop='count'",
+    )
+    .unwrap();
+    let schema = ["schema", "--data-dir", "data", "--max-cpu-ratio", "1"];
+    let plan = [
+        "plan",
+        "run",
+        "--file",
+        "p.toml",
+        "--data-dir",
+        "data",
+        "--max-cpu-ratio",
+        "1",
+    ];
+    assert_eq!(dir.run(&schema, 0)["records"], 0);
+    assert_eq!(dir.run(&plan, 0)["coverage"], "complete");
+    for service in ["a", "b"] {
+        let path = dir.0.join("data/logs").join(service);
+        fs::create_dir(&path).unwrap();
+        fs::write(
+            path.join("active.jsonl"),
+            format!(
+                "{{\"ts_ms\":1,\"service\":\"{service}\",\"level\":\"info\",\"msg\":\"ok\"}}\n"
+            )
+            .repeat(50_001),
+        )
+        .unwrap();
+    }
+    assert_eq!(dir.run(&schema, 0)["records"], 100_002);
+    assert_eq!(
+        dir.run(&plan, 0)["results"][0]["values"]["total"]["value"],
+        100_002
+    );
+    let limited = dir.run(&[&schema[..], &["--max-wall-ms", "1"]].concat(), 3);
+    assert!(
+        limited["reasons"]
+            .to_string()
+            .contains("compute_budget_exceeded")
+    );
+}
+
+#[test]
+fn data_dir_query_and_sources() {
+    let dir = Temp::new("data-query");
+    fs::create_dir_all(dir.0.join("data/logs")).unwrap();
+    let query = ["query", "--data-dir", "data/logs"];
+    assert_eq!(dir.run(&query, 0)["records"], json!([]));
+    for (name, service) in [("z", "api.service"), ("a", "api")] {
+        let path = dir.0.join("data/logs").join(name);
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("active.jsonl"),format!("{{\"ts_ms\":2,\"service\":\"{service}\",\"level\":\"info\",\"msg\":\"{name}\"}}\n{{\"ts_ms\":1,\"service\":\"other\",\"level\":\"info\",\"msg\":\"other\"}}\n")).unwrap();
+    }
+    let one = dir.run(&[&query[..], &["--limit", "1"]].concat(), 0);
+    assert_eq!(one["records"][0]["msg"], "z");
+    assert_eq!(one["truncated"], true);
+    fs::write(
+        dir.0.join("p.toml"),
+        "version=1\n[reduce.total]\nop='count'",
+    )
+    .unwrap();
+    for path in ["data", "data/logs"] {
+        fs::write(
+            dir.0.join("s.json"),
+            json!({"version":1,"sources":[{"name":"all","kind":"log_fs","path":path}]}).to_string(),
+        )
+        .unwrap();
+        for input in [["--data-dir", path], ["--sources", "s.json"]] {
+            let args = [&input[..], &["--service", "api"]].concat();
+            let q = dir.run(&[&["query"][..], &args].concat(), 0);
+            assert_eq!(q["records"].as_array().unwrap().len(), 2);
+            assert_eq!(q["sources_tried"].as_array().unwrap().len(), 1);
+            assert_eq!(dir.run(&[&["schema"][..], &args].concat(), 0)["records"], 2);
+            assert_eq!(
+                dir.run(
+                    &[&["plan", "run", "--file", "p.toml"][..], &args].concat(),
+                    0
+                )["results"][0]["values"]["total"]["value"],
+                2
+            );
+        }
+    }
+    fs::write(dir.0.join("data/logs/z/active.jsonl"), "bad\n").unwrap();
+    for input in [["--data-dir", "data"], ["--sources", "s.json"]] {
+        for cmd in [
+            &["schema"][..],
+            &["query"],
+            &["plan", "run", "--file", "p.toml"],
+        ] {
+            let result = dir.run(&[cmd, &input].concat(), 3);
+            assert_eq!(result["coverage"], "partial");
+            assert!(result["reasons"].to_string().contains("damaged"));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn data_dir_refuses_symlinks() {
+    use std::os::unix::fs::symlink;
+    let dir = Temp::new("data-links");
+    fs::create_dir_all(dir.0.join("logs/api")).unwrap();
+    fs::write(
+        dir.0.join("logs/api/active.jsonl"),
+        "{\"ts_ms\":1,\"service\":\"api\",\"level\":\"info\",\"msg\":\"one\"}\n",
+    )
+    .unwrap();
+    symlink("api", dir.0.join("logs/link")).unwrap();
+    symlink("logs", dir.0.join("alias")).unwrap();
+    let q = dir.run(&["query", "--data-dir", "."], 3);
+    assert_eq!(q["records"].as_array().unwrap().len(), 1);
+    assert!(q["reasons"].to_string().contains("symlink"));
+    assert_eq!(dir.run(&["schema", "--data-dir", "logs"], 3)["records"], 1);
+    for path in ["alias/", "alias/api"] {
+        assert_eq!(
+            dir.run(&["schema", "--data-dir", path], 1)["coverage"],
+            "unavailable"
+        );
+    }
+    assert!(!dir.0.join("logs/api/owner.lock").exists());
+}
+
+#[test]
+fn data_dir_flat_precedence_and_conflicts() {
+    let dir = Temp::new("data-flat");
+    fs::create_dir_all(dir.0.join("group/api")).unwrap();
+    let mut store = LogFsStore::open(dir.0.join("group/api"), None).unwrap();
+    let def = Arc::new(Definition::service("API/v2"));
+    store
+        .write(
+            &LogRecord {
+                received_unix_nano: 11_000_000,
+                ..Default::default()
+            },
+            Some(&def),
+        )
+        .unwrap();
+    assert!(store.rotate_now(11).unwrap());
+    assert_eq!(
+        dir.run(&["schema", "--data-dir", "group", "--service", "API/v2"], 0)["records"],
+        1
+    );
+    fs::write(dir.0.join("group/policy.json"), "{}").unwrap();
+    assert_eq!(dir.run(&["schema", "--data-dir", "group"], 0)["records"], 0);
+    for command in [
+        &["query"][..],
+        &["plan", "run", "--file", "p.toml"],
+        &["schema"],
+    ] {
+        for flag in ["--dir", "--sources"] {
+            let out = Command::new(env!("CARGO_BIN_EXE_clio"))
+                .args(command)
+                .args(["--data-dir", "group", flag, "group"])
+                .current_dir(&dir.0)
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(2));
+            assert!(String::from_utf8_lossy(&out.stderr).contains("cannot be used with"));
+        }
+    }
+}

@@ -20,7 +20,7 @@ Support these five read-only source kinds:
 
 | Kind | Input | Coverage potential |
 | --- | --- | --- |
-| log_fs | Local Clio stream path | complete |
+| log_fs | Stream, service collection or server data directory | complete |
 | ndjson_file | NDJSON path, optional field map | complete |
 | victoria_logs | HTTP endpoint, LogsQL query | unverified |
 | journald | Journal, optional unit | unverified |
@@ -28,6 +28,16 @@ Support these five read-only source kinds:
 
 A command source reads JSON rows from stdout and reports execution failure;
 the chain does not require a collector to perform diagnostics.
+
+A version 1 `log_fs` entry represents one source attempt. Prefer a flat
+stream with policy, active or segment files. Otherwise read direct service
+directories under `logs/`, or stream children of a supplied collection,
+in directory name order. Readers require only read access and take no
+owner lock. An empty logs directory is complete. Report unreadable, damaged
+or symlink-skipped children as partial and keep readable evidence.
+
+- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::data_dir_query_and_sources`
+- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::data_dir_refuses_symlinks`
 
 ### req-3z7h9n: Foreign NDJSON
 

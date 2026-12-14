@@ -110,12 +110,16 @@ comparisons, bounded `Track` trajectories (`consecutive` / `without` /
 ```bash
 # 1. Discover engine limits, supported CEL functions, and real stream schema
 clio capabilities --json
+# Scan all local services directly under one compute budget
+clio schema --data-dir /var/lib/clio --from 1h --json
+clio query --data-dir /var/lib/clio --service api --json
 clio schema --dir /var/lib/clio/logs/api --from 1h --to 5m --json
 clio schema --sources /etc/clio/sources.json --service api --from 30m --json
 
 # 2. Validate, inspect cost/pushdowns, and run an offline PlanV1 (JSON or TOML)
 clio plan check --file plan.toml --json
 clio plan explain --file plan.toml --json
+clio plan run --file plan.toml --data-dir /var/lib/clio --json
 clio plan run --file plan.toml --dir /var/lib/clio/logs/api --from 1h --json
 
 # 3. Cross-source plan run with explicit time window

@@ -10,6 +10,8 @@
 
 pub mod bloom;
 pub mod compute;
+mod discovery;
+pub use discovery::{check_log_root, visit_log_streams};
 pub mod fs_security;
 mod layout;
 mod metrics;

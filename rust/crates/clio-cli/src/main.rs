@@ -107,6 +107,9 @@ enum Commands {
     Query {
         #[arg(long)]
         dir: Option<PathBuf>,
+        /// Discover all service streams under a clio serve data directory.
+        #[arg(long, conflicts_with_all=["dir","sources","files"])]
+        data_dir: Option<PathBuf>,
         /// Query NDJSON files directly (read-only; `.zst` supported). Repeatable.
         #[arg(long = "file")]
         files: Vec<PathBuf>,
@@ -116,7 +119,8 @@ enum Commands {
         /// Boolean filter, e.g. `level >= warning and attributes.http.route =~ '^/v1'`.
         #[arg(long)]
         filter: Option<String>,
-        #[arg(long, env = "CLIO_SOURCES")]
+        /// Source configuration (defaults to `CLIO_SOURCES` unless --data-dir is explicit).
+        #[arg(long)]
         sources: Option<PathBuf>,
         #[arg(long)]
         journald_fallback: bool,
@@ -391,6 +395,7 @@ fn main() -> Result<()> {
         Commands::Plan { action } => compute::plan(action)?,
         Commands::Query {
             dir,
+            data_dir,
             files,
             map,
             filter,
@@ -424,6 +429,11 @@ fn main() -> Result<()> {
                 limit,
                 max_bytes,
             };
+            let sources = if data_dir.is_none() {
+                sources.or_else(|| std::env::var_os("CLIO_SOURCES").map(PathBuf::from))
+            } else {
+                None
+            };
             let chain = if !files.is_empty() {
                 let mut c = SourceChain::new();
                 let field_map = map.as_deref().map(FieldMap::parse).transpose()?;
@@ -435,7 +445,7 @@ fn main() -> Result<()> {
                 c
             } else if let Some(cfg) = sources {
                 SourcesConfig::load(&cfg)?.build_chain()?
-            } else if let Some(d) = dir {
+            } else if let Some(d) = data_dir.or(dir) {
                 let mut c = SourceChain::new();
                 c.push(AnySource::LogFs(LogFsSource::new("local-fs", d)));
                 if journald_fallback {

@@ -226,7 +226,7 @@ pub(crate) fn list_paced(
     let complete: std::collections::BTreeSet<u64> = indexes
         .iter()
         .copied()
-        .filter(|n| dir.join(seg_name(*n)).exists())
+        .filter(|n| dir.join(seg_name(*n)).symlink_metadata().is_ok())
         .collect();
     let indexes_set: std::collections::BTreeSet<u64> = indexes.iter().copied().collect();
     // Orphan `seg-<n>.idx.json` whose `.jsonl.zst` payload is missing and uncovered by an
@@ -283,7 +283,7 @@ pub(crate) fn list_paced(
     }
     for (meta_name, payload) in legacy_metas {
         let payload_path = dir.join(&payload);
-        if !payload_path.exists() {
+        if payload_path.symlink_metadata().is_err() {
             listing.unreadable += 1;
             continue;
         }
@@ -316,7 +316,8 @@ pub(crate) fn segment_for_active(active: &Path) -> Option<PathBuf> {
     };
     let dir = active.parent()?;
     dir.join(idx_name(n))
-        .exists()
+        .symlink_metadata()
+        .is_ok()
         .then(|| dir.join(seg_name(n)))
 }
 

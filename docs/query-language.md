@@ -4,7 +4,16 @@ description: Explains query inputs, filters, source selection, coverage, and dia
 
 # Query language and query contract
 
-This document specifies how `clio query`, `clio agg`, `clio tail`, and
+This document specifies how `clio query`, Use `clio query --data-dir ./data --service api --json` to select a service
+or omit `--service` for all services. A single `log_fs` path can point to
+`./data`, `./data/logs` or one stream. Empty collections are complete.
+Skipped symlinks and damaged streams produce partial coverage.
+
+For full scans use `clio schema --data-dir ./data --json` or
+`clio plan run --file plan.toml --data-dir ./data --json`. These share
+compute limits across streams and avoid the source-chain sample cap.
+
+`clio agg`, `clio tail`, and
 `clio metrics` select records, which sources they read, and how they report
 coverage and exit codes. `clio <command> --help` is the authoritative flag
 list; this document must match it.
@@ -18,6 +27,7 @@ precedence:
 | --- | --- | --- |
 | Files | `--file FILE` (repeatable) | Read-only; `.zst` decompressed on the fly; `--map` for foreign JSON |
 | Sources config | `--sources FILE` or `CLIO_SOURCES` | Chain of sources, see [Sources](#sources) |
+| Server data directory | `--data-dir DIR` | Discover `logs/<service>/` across services. Overrides `CLIO_SOURCES` and conflicts with explicit `--sources`, `--dir` or `--file` |
 | Stream directory | `--dir DIR` | `log_fs` source; add `--journald-fallback` to fall back to journald |
 | Discovered config | — | First of `$XDG_CONFIG_HOME/clio/sources.json`, `~/.config/clio/sources.json`, `/etc/clio/sources.json` |
 | Default | — | journald (with `--service` as the unit) |
@@ -191,7 +201,7 @@ A sources file selects and orders sources:
 
 | Kind | Required | Coverage it can report |
 | --- | --- | --- |
-| `log_fs` | `path` (store or legacy stream) | `complete` or `partial` |
+| `log_fs` | `path` (server data directory, logs root or stream) | `complete` or `partial` |
 | `ndjson_file` | `path`; optional `map` | `complete` or `partial` |
 | `victoria_logs` | `endpoint` | `unverified`, or `partial` when its row cap was hit |
 | `journald` | optional `unit` (else `--service`) | `unverified`, or `partial` when its row cap was hit |

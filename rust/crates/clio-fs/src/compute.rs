@@ -117,20 +117,59 @@ pub fn filtered_scan(
     pace: &Pacer,
     spec: &QuerySpec,
 ) -> Result<Output, FsError> {
-    if !has_filters(spec) {
-        return limited_scan_range(dir, p, pace, spec.from_ms, spec.to_ms);
-    }
     let mut engine = Engine::new(p);
+    let mut issues = scan_into(dir, p, pace, spec, &mut engine)?;
+    pace.report(&mut issues);
+    Ok(engine.finish(issues))
+}
+
+/// Share one reduction state, including Track and group admission, across services.
+pub fn data_scan(
+    dir: &Path,
+    p: &PhysicalPlan,
+    pace: &Pacer,
+    spec: &QuerySpec,
+) -> Result<Output, FsError> {
+    let mut engine = Engine::new(p);
+    let mut issues = super::visit_log_streams(dir, Some(pace), |path| {
+        scan_into(path, p, pace, spec, &mut engine)
+    })?;
+    pace.report(&mut issues);
+    Ok(engine.finish(issues))
+}
+
+fn scan_into<'a>(
+    dir: &Path,
+    p: &'a PhysicalPlan,
+    pace: &Pacer,
+    spec: &QuerySpec,
+    engine: &mut Engine<'a>,
+) -> Result<Vec<String>, FsError> {
+    if !has_filters(spec) {
+        return project_into(dir, p, pace, spec.from_ms, spec.to_ms, engine);
+    }
     let mut slots = p.row();
     let lower = spec.from_ms.unwrap_or(0).max(from(p));
-    let mut issues = history(dir, lower, pace, |row, event, _| {
+    filtered_history(dir, lower, pace, spec, |row, event, _| {
         if spec.matches(row) {
             slots.project(p, row, event);
             engine.push(row.ts_ms, &mut slots);
         }
+    })
+}
+
+pub fn data_schema(
+    dir: &Path,
+    pace: &Pacer,
+    spec: &QuerySpec,
+) -> Result<(Catalog, Vec<String>), FsError> {
+    let mut fields = Catalog::default();
+    let issues = super::visit_log_streams(dir, Some(pace), |path| {
+        let (catalog, issues) = filtered_schema(path, pace, spec)?;
+        fields.merge(catalog);
+        Ok(issues)
     })?;
-    pace.report(&mut issues);
-    Ok(engine.finish(issues))
+    Ok((fields, issues))
 }
 
 pub fn schema(dir: &Path, pace: &Pacer) -> Result<(Catalog, Vec<String>), FsError> {
@@ -165,7 +204,7 @@ pub fn filtered_schema(
         ordered(
             chunk,
             |(path, m)| {
-                if (m.max_ts_ms < lower || m.min_ts_ms > upper) && verified(path, m, pace) {
+                if !m.matches_query(spec) && verified(path, m, pace) {
                     return (Catalog::default(), true);
                 }
                 // Whole-segment catalogs cannot describe a subset of rows.
@@ -204,10 +243,25 @@ pub fn history(
     dir: &Path,
     lower: u64,
     pace: &Pacer,
+    visit: impl FnMut(&Row, Option<&str>, u64),
+) -> Result<Vec<String>, FsError> {
+    filtered_history(dir, lower, pace, &QuerySpec::default(), visit)
+}
+
+/// Directory slugs cannot exclude mixed-service streams. Prune sealed
+/// segments only on verified metadata, leaving active records to the caller.
+pub fn filtered_history(
+    dir: &Path,
+    lower: u64,
+    pace: &Pacer,
+    spec: &QuerySpec,
     mut visit: impl FnMut(&Row, Option<&str>, u64),
 ) -> Result<Vec<String>, FsError> {
     dir.read_dir()?;
-    let listing = layout::list_paced(dir, Some(pace))?;
+    let mut listing = layout::list_paced(dir, Some(pace))?;
+    listing
+        .segments
+        .retain(|(path, m)| !pace.expired() && (m.matches_query(spec) || !verified(path, m, pace)));
     let mut unreadable = listing.unreadable;
     let workers = pace
         .limits
@@ -444,9 +498,22 @@ pub fn limited_scan_range(
     from_ms: Option<u64>,
     to_ms: Option<u64>,
 ) -> Result<Output, FsError> {
+    let mut engine = Engine::new(p);
+    let mut issues = project_into(dir, p, pace, from_ms, to_ms, &mut engine)?;
+    pace.report(&mut issues);
+    Ok(engine.finish(issues))
+}
+
+fn project_into<'a>(
+    dir: &Path,
+    p: &'a PhysicalPlan,
+    pace: &Pacer,
+    from_ms: Option<u64>,
+    to_ms: Option<u64>,
+    engine: &mut Engine<'a>,
+) -> Result<Vec<String>, FsError> {
     dir.read_dir()?;
     let listing = layout::list_paced(dir, Some(pace))?;
-    let mut engine = Engine::new(p);
     let mut damaged = listing.unreadable;
     let local = engine.mergeable();
     let workers = pace.limits.max_threads.min(
@@ -567,7 +634,5 @@ pub fn limited_scan_range(
         }
     }
     let lower = from_ms.map_or_else(|| from(p), |lo| lo.max(from(p)));
-    let mut issues = reasons(dir, damaged, lower);
-    pace.report(&mut issues);
-    Ok(engine.finish(issues))
+    Ok(reasons(dir, damaged, lower))
 }
