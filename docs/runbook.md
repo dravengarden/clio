@@ -367,51 +367,104 @@ transitions only. Missing history yields incomplete coverage. Neither
 mode delivers actions. The older `metric_name` and `temporality` rules
 continue to use minute windows.
 
+### Upgrade or roll back raw metric storage
+
+Pause acquisition, drain and stop the owner, and save a consistent offline
+snapshot. Upgrade offline readers first, then start the CLB2 writer.
+Keep the existing block width and store epoch. Legacy v1 blocks and the
+unchanged WAL remain readable, and routine compaction converts older
+blocks. Verify coverage with `clio metrics gaps` after restart.
+
+Older readers cannot interpret CLB2. For rollback, stop acquisition and
+the owner, preserve later evidence separately, restore the whole snapshot
+offline and account for intervening writes. See [raw metric storage](storage.md#raw-metric-samples)
+for publication and retention details.
+
 ### Reproduce the Linux sizing run
 
-From the repository root on a Linux host with CPU PSI enabled, run the
-following in a private workspace with a temporary directory on local disk.
+Use a private temporary directory on local disk and a Linux host with
+CPU PSI enabled. Run both stages from the repository root.
 
 ```bash
-nix develop -c bash -c 'cd rust && cargo build --release -p clio-cli && python3 crates/clio-fs/examples/metric_sizing.py target/release/clio'
+nix develop -c bash -c 'cd rust && cargo build --release -p clio-cli && python3 -u crates/clio-fs/examples/metric_sizing.py target/release/clio'
 ```
 
-The harness runs separate serve and pull processes under the benchmark
-account. It uses two Tokio workers, one glibc arena, 64 KiB trim and mmap
-thresholds, default raw limits and 128 GiB metric and 160 GiB global caps.
-Seed 731 generates 10,000 series with six labels including target ID, ten
-rotating identities per target, numeric CPU PSI captures and 500 OTLP
-cgroup series. Host, network and cgroup observations arrive every 15 s.
-Unit, database and disk observations arrive every 30 s. Thirty daily
-cohorts preload 300,000 points. During the 92 s live run, the last minute
-samples steady RSS and times concurrent one-second-lookback
-`avg(cgroup_usage)` queries including CLI startup. Both profiles use a
-64 MiB memory ceiling because a 32 MiB ceiling rejected some frames.
-Latency is the nearest-rank p95.
+The reference host used Linux x86-64, an Intel Core Ultra 7 270K Plus,
+98,200,548 KiB RAM and NVMe storage. The harness sets two Tokio workers,
+one glibc arena per process and 64 KiB trim and mmap thresholds. It uses
+the default one-hour window, 128 GiB for metrics and 160 GiB globally.
 
-**Capacity limit.** Full cadence would require 1,296,000,000 points in
-30 days before markers. The v1 manifest cannot represent that workload
-even with the provisioned disk. The harness computes an optimistic lower
-bound of 4,774,965 manifest bytes against a 4,194,304-byte ceiling from
-the WAL seal threshold, bounded overlap workspace and minimum record
-sizes. The sparse preload cannot establish full-density retention or
-peak temporary space at that density. Do not size a 30-day deployment
-from this measurement or extrapolate to one million series.
+#### Dense retention
 
-On a Linux x86-64 Intel Core Ultra 7 270K Plus host with 98,200,548 KiB
-RAM and NVMe storage, the reference run recorded 21 scrapes, no missed
-ticks and no drops. Preload including JSON generation and gzip ran at
-19,113.9733 points/s. Live ingestion averaged 498.5025 points/s.
-The store held 345,875 unique samples in 189 frames, using 14,308,811
-bytes (41.36989 bytes/sample). Blocks including indexes took 14,209,188
-bytes, WAL 40,572 and metadata 59,051. Sampled peak disk use was
-14,308,811 bytes. Sampling can miss brief compaction peaks.
+Seed 731 generates 10,500 active series with six labels. Host and network
+each have 2,000 series and cgroup has 500, all sampled every 15 seconds.
+Unit, database and disk each have 2,000 sampled every 30 seconds. Ten
+identities per pull target rotate each tick, emitting stale markers for
+the previous identities.
+
+The release helper streams series-ordered hourly backfills into the
+production L0 seal encoder. It runs owner maintenance on independent UTC
+days in parallel, checks contiguous sequence ranges, then publishes one
+30-day inventory with 29 daily L2 blocks, 23 hourly L1 blocks, one live
+L0 and a 500-point WAL tail. It serializes a second copy with maximum-width
+generation and file numbers for the projection. The helper tracks
+scratch writes, output writes, WAL and publication reservations at allocation. The peak
+bounds sum each worker's high water plus final publication, crediting
+released space at maintenance slice boundaries.
+
+| 30-day measurement | Result | Gate |
+| --- | ---: | ---: |
+| Base observations | 1,296,000,000 | Exact |
+| Additional stale markers | 6,047,950 | Exact |
+| Retained sequences | 1,302,047,950 | No loss |
+| Current frames including WAL | 54 | ≤ 64 |
+| Projected manifest bytes | 20,650 | < 131,072 |
+| Published manifest bytes | 18,624 | < 131,072 |
+| Blocks with indexes, bytes | 250,151,983 | |
+| WAL bytes | 4,574 | |
+| Metadata bytes | 18,745 | |
+| Live raw bytes | 250,175,302 | |
+| Live bytes per retained sample | 0.19213985322122737 | ≤ 6 |
+| Peak temporary bytes, upper bound | 647,541,817 | |
+| Peak total bytes, upper bound | 939,212,052 | ≤ both caps |
+
+These periodic synthetic series compress particularly well. The density
+stage measures storage after sorted backfill. It bypasses HTTP and most
+WAL traffic. Repeat with representative values, jitter and churn before
+setting production retention.
+
+#### Live ingestion and indexed reads
+
+The second stage uses separate `clio serve` and `clio pull` processes,
+loopback exporters with numeric CPU PSI captures and OTLP cgroup pushes.
+It preloads 300,000 points in 30 sparse daily cohorts at 20,356.82803801664
+points/s. During 92 seconds it recorded 22 scrapes (6 host,
+6 network, 3 unit, 3 database and 4 disk), seven pushes
+and 31 newly promoted frames still current at the end. Scheduled ticks
+and admissions reconciled with zero misses or drops.
+
+The live stage admitted 47,895 samples at 520.441799309542 samples/s. The
+sparse store ended with 347,895 samples in 63 frames and 5,912,218
+bytes (5,857,158 blocks and indexes, 33,634 WAL, 21,426
+metadata, including a 21,306-byte manifest). Sampled peak disk use was 20,243,481 bytes. Use the dense
+stage above for 30-day storage sizing.
+
+RSS was sampled once per second in the final minute. The serve p95
+limit is 40,960 KiB. Peak RSS includes preload.
 
 | Process | Steady p95 RSS (KiB) | Peak RSS (KiB) |
 | --- | ---: | ---: |
-| serve | 37,908 | 40,448 |
-| pull | 23,812 | 23,812 |
+| serve | 19,876 | 21,376 |
+| pull | 24,032 | 24,316 |
 
-Across 30 queries per profile, constrained p95 was 104.479638 ms and
-performance p95 was 27.915037 ms. Repeat on representative hosts before
-choosing limits.
+Every two seconds during the final minute, both profiles ran
+`avg(cgroup_usage)` with `--lookback 1s --max-memory-bytes 32MiB`.
+Each result had complete coverage and matched the expected 500-point
+mean. Latency includes process startup. Percentiles use nearest rank.
+Charged bytes are the admission estimate. Read bytes include repeated
+positional reads of indexes and payloads.
+
+| Profile | Queries | p95 ms | Peak charged bytes | p95 bytes read | Peak bytes read |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| constrained | 30 | 3116.476809 | 30,715,420 | 8,086,262 | 8,086,262 |
+| performance | 30 | 757.535299 | 30,715,420 | 8,086,262 | 8,086,262 |
