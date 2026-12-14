@@ -11,7 +11,7 @@ use std::{
 
 pub(super) const DAY: u64 = 86_400_000_000_000;
 const FAN_IN: usize = 4;
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Job {
     start: u64,
     end: u64,
@@ -269,7 +269,19 @@ impl Stage {
 }
 
 type Work = std::pin::Pin<Box<dyn Future<Output = io::Result<Vec<Frame>>> + Send>>;
+#[derive(Debug)]
+pub struct Deferral {
+    pub level: u8,
+    pub start_ns: u64,
+    pub through_ns: u64,
+    pub reason: io::ErrorKind,
+    pub retry_after_ns: u64,
+    space: u64,
+    memory: usize,
+}
+
 pub(super) struct Promotion {
+    job: Job,
     generation: u64,
     inputs: Vec<Frame>,
     slice: Arc<block::Allowance>,
@@ -300,6 +312,7 @@ impl Promotion {
         // staging state, leaving the owner to reload CURRENT as usual.
         let work: Work = Box::pin(stage.promote(job, inputs.clone()));
         Ok(Self {
+            job,
             generation,
             inputs,
             slice,
@@ -326,6 +339,7 @@ impl Writer {
     pub(super) fn job(&self, now: u64) -> Option<Job> {
         self.m.job(now, self.limits.late_window_ms * 1_000_000)
     }
+    pub const WAL_WORKSPACE: u64 = 32 << 20;
     /// True when another bounded owner slice can advance compaction.
     #[must_use]
     pub fn pending_promotion(&self, now: u64) -> bool {
@@ -334,13 +348,13 @@ impl Writer {
     #[must_use]
     pub fn workspace(&self, now: u64) -> u64 {
         let Some(job) = self.job(now) else {
-            return 32 << 20;
+            return Self::WAL_WORKSPACE;
         };
         self.m
             .frames
             .iter()
             .filter(|f| job.includes(f))
-            .fold(32u64 << 20, |n, f| {
+            .fold(Self::WAL_WORKSPACE, |n, f| {
                 n.saturating_add((f.decoded as u64).saturating_mul(4))
             })
     }
@@ -380,7 +394,50 @@ impl Writer {
             .saturating_sub(self.bytes()?)
             .saturating_sub(serde_json::to_vec(&self.m)?.len() as u64 + 768))
     }
+    #[must_use]
+    pub fn compaction_deferral(&self) -> Option<&Deferral> {
+        self.deferred.as_ref()
+    }
+
     pub(super) fn promote(&mut self, b: Budget, job: Job) -> io::Result<()> {
+        let job = self.promotion.as_ref().map_or(job, |p| p.job);
+        let memory = self
+            .limits
+            .resident_bytes
+            .saturating_sub(self.catalog.bytes());
+        if let Some(d) = &self.deferred
+            && (d.level, d.start_ns, d.through_ns) == (job.level, job.start, job.end)
+            && b.now_ns < d.retry_after_ns
+            && match d.reason {
+                io::ErrorKind::StorageFull => self.space(b)? <= d.space,
+                io::ErrorKind::OutOfMemory => memory <= d.memory,
+                _ => false,
+            }
+        {
+            return Ok(());
+        }
+        self.deferred = None;
+        let result = self.advance(b, job);
+        if let Err(e) = &result
+            && !self.needs_reload
+            && matches!(
+                e.kind(),
+                io::ErrorKind::StorageFull | io::ErrorKind::OutOfMemory
+            )
+        {
+            self.deferred = Some(Deferral {
+                level: job.level,
+                start_ns: job.start,
+                through_ns: job.end,
+                reason: e.kind(),
+                retry_after_ns: b.now_ns.saturating_add(60_000_000_000),
+                space: self.space(b)?,
+                memory,
+            });
+        }
+        result
+    }
+    fn advance(&mut self, b: Budget, job: Job) -> io::Result<()> {
         let mut active = match self.promotion.take() {
             Some(work) => work,
             None => Promotion::new(self, job)?,
@@ -424,7 +481,7 @@ impl Writer {
                 }
                 Err(e)
             }
-            Err(super::WriteError::Visible(e)) => Err(io::Error::other(e)),
+            Err(super::WriteError::Visible(e)) => Err(e),
         }
     }
 }

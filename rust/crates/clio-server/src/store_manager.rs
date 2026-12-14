@@ -2350,6 +2350,7 @@ impl StreamManager {
     // reservation includes the old generation until CURRENT is durable.
     fn with_raw_budget<T>(
         &self,
+        promotion: bool,
         work: impl FnOnce(&mut raw::Writer, raw::Budget) -> Result<T, raw::WriteError>,
     ) -> Result<T, raw::WriteError> {
         let mut writer = self
@@ -2359,17 +2360,20 @@ impl StreamManager {
         let before = writer.bytes()?;
         let legacy = dir_bytes(&self.data_dir.join("metrics"))?;
         let cap = self.metrics_max_bytes.saturating_sub(legacy);
-        let mut space = cap
-            .saturating_sub(before)
-            .min(writer.workspace(now_epoch_ms().saturating_mul(1_000_000)));
+        let workspace = if promotion {
+            writer.workspace(now_epoch_ms().saturating_mul(1_000_000))
+        } else {
+            raw::Writer::WAL_WORKSPACE
+        };
+        let mut space = cap.saturating_sub(before).min(workspace);
         let reservation = loop {
             if let Some(r) = self.try_reserve_disk_fast(space) {
                 break r;
             }
             if space <= 65536 {
-                break self
-                    .try_reserve_disk_for_writers(space)
-                    .ok_or_else(|| std::io::Error::other("raw storage full"))?;
+                break self.try_reserve_disk_for_writers(space).ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::StorageFull, "raw storage full")
+                })?;
             }
             space /= 2;
         };
@@ -2409,7 +2413,7 @@ impl StreamManager {
             out.retryable_storage_failure = true;
             return out;
         }
-        let result = self.with_raw_budget(|writer, budget| {
+        let result = self.with_raw_budget(false, |writer, budget| {
             let input = points.iter().map(|point| {
                 let time = point.time_unix_nano;
                 let reject = |cause: &str| raw::Loss {
@@ -4761,11 +4765,15 @@ impl StreamManager {
         {
             return true;
         }
-        self.with_raw_budget(|w, b| Ok(w.maintain(b)?)).is_ok()
+        self.with_raw_budget(true, |w, b| Ok(w.maintain(b)?))
+            .is_ok()
     }
 
     pub fn enforce_global_cap(&self) -> bool {
-        if self.with_raw_budget(|w, b| Ok(w.maintain(b)?)).is_err() {
+        if self
+            .with_raw_budget(true, |w, b| Ok(w.maintain(b)?))
+            .is_err()
+        {
             self.write_errors.fetch_add(1, Ordering::Relaxed);
         }
         let _evict_guard = self

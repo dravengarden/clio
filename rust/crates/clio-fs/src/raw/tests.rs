@@ -3,9 +3,9 @@ use clio_core::raw::{Kind, SampleValue as V, Series, Temporality};
 use std::fmt::Write as _;
 use std::io::Write;
 use std::sync::Arc;
-struct Temp(PathBuf);
+pub(super) struct Temp(pub(super) PathBuf);
 impl Temp {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         static ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!(
             "clio-raw-{}-{}",
@@ -441,7 +441,7 @@ fn identical_overlap_conflict_and_missing_ranges() {
         )
         .unwrap();
         let view = d.read();
-        assert_eq!(view.records.len(), 1);
+        assert_eq!(view.records.len(), usize::from(value == 1));
         assert_eq!(
             view.coverage,
             if value == 1 {
@@ -642,7 +642,7 @@ fn inflight_marker_keeps_committed_snapshot_complete() {
 }
 
 #[test]
-fn narrow_reads_skip_nonintersecting_blocks_and_wal_frames() {
+fn narrow_reads_require_authenticated_indexes_and_committed_wal() {
     let d = Temp::new();
     let mut w = d.writer();
     append(&mut w, vec![point(10)]);
@@ -651,9 +651,19 @@ fn narrow_reads_skip_nonintersecting_blocks_and_wal_frames() {
     append(&mut w, vec![point(30)]);
     let m = d.manifest();
     let root = d.0.join(ROOT);
-    // Destroy just the excluded data. Even opening the missing block or
-    // decoding the damaged last WAL frame would produce a partial answer.
-    fs::remove_file(root.join(m.frames[0].name())).unwrap();
+    // The excluded group's payload is not touched. Its authenticated
+    // directory and the committed WAL prefix still establish membership.
+    let path = root.join(m.frames[0].name());
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[8] ^= 1;
+    fs::write(&path, &bytes).unwrap();
+    assert_eq!(read_raw(&d.0, 20, 20).coverage, Coverage::Complete);
+    assert_eq!(d.read().coverage, Coverage::Partial);
+    bytes[0] ^= 1;
+    fs::write(&path, &bytes).unwrap();
+    assert_eq!(read_raw(&d.0, 20, 20).coverage, Coverage::Partial);
+    bytes[0] ^= 1;
+    fs::write(&path, &bytes).unwrap();
     let last = &m.frames[2];
     File::options()
         .write(true)
@@ -662,7 +672,7 @@ fn narrow_reads_skip_nonintersecting_blocks_and_wal_frames() {
         .set_len(last.offset)
         .unwrap();
     let view = read_raw(&d.0, 20, 20);
-    assert_eq!(view.coverage, Coverage::Complete);
+    assert_eq!(view.coverage, Coverage::Partial);
     assert_eq!(view.records.len(), 1);
     assert_eq!(view.records[0].sequence, 2);
     assert_eq!(d.read().coverage, Coverage::Partial);
@@ -1335,6 +1345,15 @@ fn promotion_yields_across_wal_commits_and_restart() {
             append(&mut w, vec![point(13)]).position.unwrap().sequence,
             sequence
         );
+        assert_eq!(
+            dir.manifest()
+                .frames
+                .iter()
+                .filter(|f| f.level == Some(0))
+                .count(),
+            8
+        );
+        w.maintain(B).unwrap();
         if dir.manifest().frames.iter().any(|f| f.level == Some(1)) {
             break;
         }
@@ -1345,6 +1364,27 @@ fn promotion_yields_across_wal_commits_and_restart() {
     let view = dir.read();
     assert_eq!(view.coverage, Coverage::Complete);
     assert!(view.records.iter().map(|r| r.sequence).eq(1..=sequence));
+    let closed = Budget {
+        now_ns: DAY + HOUR,
+        ..B
+    };
+    for _ in 0..16 {
+        w.maintain(closed).unwrap();
+        if dir.manifest().frames.iter().any(|f| f.level == Some(2)) {
+            break;
+        }
+        sequence += 1;
+        assert_eq!(
+            w.append([Ok(point(closed.now_ns))], [], closed)
+                .unwrap()
+                .position
+                .unwrap()
+                .sequence,
+            sequence
+        );
+    }
+    assert_eq!(dir.manifest().frames[0].level, Some(2));
+    assert_eq!(dir.read().records.len() as u64, sequence);
 }
 
 #[test]
@@ -1370,10 +1410,10 @@ fn streamed_time_window_keeps_scan_limits_and_bounds_retained_rows() {
         let (snap, cost) = metric_snapshot(&d.0, &checked, grid, &pace, explain).unwrap();
         let cost = cost.unwrap();
         assert_eq!(cost.bounds.samples, 1002);
-        assert_eq!(
-            cost.bounds.decoded_bytes,
-            d.manifest().frames[0].decoded as u64
-        );
+        let f = &d.manifest().frames[0];
+        let bytes = fs::read(d.0.join(ROOT).join(f.name())).unwrap();
+        let footer = u64::from_le_bytes(bytes[bytes.len() - 8..].try_into().unwrap());
+        assert_eq!(cost.bounds.decoded_bytes, f.decoded as u64 - footer);
         assert_eq!(cost.selected_series, 1);
         assert!(cost.intermediate_bytes <= 1 << 20);
         assert_eq!(snap.records.len(), usize::from(!explain));
@@ -1533,4 +1573,318 @@ fn manifest_rejects_invalid_format_level_and_offsets() {
         .unwrap();
         assert!(Manifest::load(&root).is_err());
     }
+}
+
+#[test]
+fn promotions_back_off_without_blocking_or_rebuilding_on_append() {
+    for reason in [io::ErrorKind::StorageFull, io::ErrorKind::OutOfMemory] {
+        let d = Temp::new();
+        let limits = if reason == io::ErrorKind::OutOfMemory {
+            Limits {
+                max_series: 10,
+                max_labels: 100,
+                resident_bytes: 1 << 20,
+                overlap_bytes: 4096,
+                ..Limits::default()
+            }
+        } else {
+            Limits::default()
+        };
+        let mut w = Writer::open(&d.0, EvidenceAccess::Private, limits, 10).unwrap();
+        for i in 0..8 {
+            append(&mut w, vec![point(10 + i)]);
+            w.compact(B).unwrap();
+        }
+        let tight = if reason == io::ErrorKind::StorageFull {
+            Budget {
+                peak: w.bytes().unwrap() + (1 << 20),
+                ..B
+            }
+        } else {
+            B
+        };
+        writer::CRASH.set("catalog_rebuild");
+        assert_eq!(w.maintain(tight).unwrap_err().kind(), reason);
+        let deferred = w.compaction_deferral().unwrap();
+        assert_eq!(
+            (deferred.level, deferred.start_ns, deferred.reason),
+            (1, 0, reason)
+        );
+        let after = deferred.retry_after_ns;
+        assert!(after > B.now_ns);
+        for n in 9..=12 {
+            assert_eq!(
+                w.append([Ok(point(20))], [], tight)
+                    .unwrap()
+                    .position
+                    .unwrap()
+                    .sequence,
+                n
+            );
+            w.maintain(Budget {
+                now_ns: after - 1,
+                ..tight
+            })
+            .unwrap();
+            assert_eq!(w.compaction_deferral().unwrap().retry_after_ns, after);
+        }
+        if reason == io::ErrorKind::StorageFull {
+            w.maintain(B).unwrap();
+            assert!(w.compaction_deferral().is_none());
+            assert_eq!(d.manifest().frames[0].level, Some(1));
+        } else {
+            assert_eq!(
+                w.maintain(Budget {
+                    now_ns: after,
+                    ..tight
+                })
+                .unwrap_err()
+                .kind(),
+                reason
+            );
+            assert!(w.compaction_deferral().unwrap().retry_after_ns > after);
+        }
+        writer::CRASH.set("");
+        assert_eq!(d.read().records.len(), 12);
+    }
+}
+
+#[test]
+fn retryable_rollback_restores_catalog_and_manifest_without_rebuild() {
+    let d = Temp::new();
+    let limits = Limits {
+        max_series: 2,
+        overlap_chunks: 1,
+        ..Limits::default()
+    };
+    let mut w = Writer::open(&d.0, EvidenceAccess::Private, limits, 10).unwrap();
+    append(&mut w, vec![point(20)]);
+    let before = w.bytes().unwrap();
+    writer::CRASH.set("catalog_rebuild");
+    writer::FAIL.set("manifest_synced");
+    let mut other = point(25);
+    Arc::make_mut(&mut other.series).name = "discarded".into();
+    assert!(matches!(
+        w.append([Ok(point(100)), Ok(point(90)), Ok(other)], [], B),
+        Err(WriteError::Retryable(_))
+    ));
+    assert_eq!(w.bytes().unwrap(), before);
+    assert!(w.compact(B).is_err());
+    assert_eq!(w.bytes().unwrap(), before);
+    writer::FAIL.set("");
+    let mut accepted = point(30);
+    Arc::make_mut(&mut accepted.series).name = "accepted".into();
+    let outcome = append(&mut w, vec![point(21), point(19), accepted]);
+    assert_eq!(outcome.accepted, [0, 1, 2]);
+    assert_eq!(outcome.position.unwrap().sequence, 4);
+    writer::CRASH.set("");
+    assert_eq!(d.read().coverage, Coverage::Complete);
+}
+
+fn install_manifest(root: &Path, m: &Manifest) {
+    let data = serde_json::to_vec(m).unwrap();
+    secure::atomic_write_private(&root.join(m.name()), &data).unwrap();
+    secure::atomic_write_private(
+        &root.join("CURRENT"),
+        &serde_json::to_vec(&(m.generation, hash(&data))).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn daily_time_admission_reads_only_intersecting_groups() {
+    use clio_compute::{Limits as ComputeLimits, metric::MetricPlanV1};
+    let dir = Temp::new();
+    let root = dir.0.join(ROOT);
+    append(&mut dir.writer(), vec![point(10)]);
+    let mut m = dir.manifest();
+    // One observation per half-second. Distinct identities force the
+    // selective cursor to advance past dictionary entries in skipped groups.
+    m.high = 150_000;
+    let mut s = point(10);
+    let rows = (1..=m.high).map(|sequence| {
+        if sequence % 1000 == 1 {
+            Arc::make_mut(&mut s.series)
+                .labels
+                .insert("slot".into(), format!("{:04}", sequence / 1000).into());
+        }
+        s.event_ns = sequence * 500_000_000;
+        Ok(Record {
+            sequence,
+            sample: s.clone(),
+        })
+    });
+    let f = block::write(
+        &root,
+        EvidenceAccess::Private,
+        m.generation,
+        1,
+        2,
+        B.peak,
+        rows,
+    )
+    .unwrap()
+    .unwrap();
+    m.frames = vec![f.clone()];
+    install_manifest(&root, &m);
+    let mut plan:MetricPlanV1=serde_json::from_str(r#"{"version":1,"lookback_ms":300000,"nodes":[{"op":"select","matchers":[{"key":"__name__","op":"=","value":"requests"}]}]}"#).unwrap();
+    plan.limits.max_scanned_samples = 40_000;
+    plan.limits.max_decoded_bytes = 256 << 10;
+    let grid = Grid {
+        from_ms: 75_000_000,
+        to_ms: 75_000_000,
+        step_ms: 1,
+    };
+    let checked = plan.check().unwrap();
+    let pace = Pacer::new(ComputeLimits::default().resolve().unwrap(), true);
+    let path = root.join(f.name());
+    let mut bytes = fs::read(&path).unwrap();
+    let trailer = bytes.len() - 24;
+    let offset = u64::from_le_bytes(bytes[trailer..trailer + 8].try_into().unwrap()) as usize;
+    let mut at = 8;
+    let mut last = (0, 0, 0);
+    while at < offset {
+        let len = zstd::zstd_safe::find_frame_compressed_size(&bytes[at..offset]).unwrap();
+        let group = zstd::bulk::decompress(&bytes[at..at + len], 256 << 10).unwrap();
+        last = (at, len, group.len());
+        at += len;
+    }
+    assert!(last.0 > 8);
+    bytes[8] ^= 1;
+    fs::write(&path, &bytes).unwrap();
+    block::READ_GROUPS.with_borrow_mut(Vec::clear);
+    let (view, cost) = metric_snapshot(&dir.0, &checked, grid, &pace, false).unwrap();
+    let bounds = cost.unwrap().bounds;
+    assert!(bounds.samples < 40_000 && bounds.samples >= 601);
+    assert_eq!(bounds.decoded_bytes, last.2 as u64);
+    assert_eq!(view.coverage, Coverage::Complete);
+    assert!(
+        view.records
+            .iter()
+            .map(|r| r.sequence)
+            .eq(149_400..=150_000)
+    );
+    block::READ_GROUPS.with_borrow(|reads| assert_eq!(reads, &[(last.0 as u64, last.1 as u64)]));
+    assert_eq!(dir.read().coverage, Coverage::Partial);
+    bytes[last.0] ^= 1;
+    fs::write(path, bytes).unwrap();
+    let damaged = metric_snapshot(&dir.0, &checked, grid, &pace, false)
+        .unwrap()
+        .0;
+    assert_eq!(damaged.coverage, Coverage::Partial);
+    assert!(damaged.records.is_empty());
+}
+
+#[test]
+fn excluded_interleaved_runs_and_overlaps_are_verified() {
+    let d = Temp::new();
+    let root = d.0.join(ROOT);
+    append(&mut d.writer(), vec![point(10)]);
+    let mut m = d.manifest();
+    let make = |id, items: &[(u64, u64)]| {
+        let rows = items.iter().map(|&(sequence, t)| {
+            Ok(Record {
+                sequence,
+                sample: point(t),
+            })
+        });
+        block::write(&root, EvidenceAccess::Private, 1, id, 1, B.peak, rows)
+            .unwrap()
+            .unwrap()
+    };
+    m.high = 4;
+    m.frames = vec![make(1, &[(1, 10), (3, 11)]), make(2, &[(2, 20), (4, 21)])];
+    install_manifest(&root, &m);
+    block::READ_GROUPS.with_borrow_mut(Vec::clear);
+    let view = read_raw(&d.0, 20, 21);
+    assert_eq!(view.coverage, Coverage::Complete);
+    assert_eq!(view.records.len(), 2);
+    block::READ_GROUPS.with_borrow(|reads| assert_eq!(reads.len(), 1));
+    m.frames.push(make(3, &[(1, 10)]));
+    install_manifest(&root, &m);
+    block::READ_GROUPS.with_borrow_mut(Vec::clear);
+    assert_eq!(read_raw(&d.0, 20, 21).coverage, Coverage::Complete);
+    block::READ_GROUPS.with_borrow(|reads| assert_eq!(reads.len(), 3));
+    m.frames[2] = make(4, &[(1, 25)]);
+    install_manifest(&root, &m);
+    assert_eq!(read_raw(&d.0, 20, 21).coverage, Coverage::Partial);
+    // Total frame count matches high, but one ID appears twice and one is absent.
+    m.frames[2] = make(5, &[(1, 10)]);
+    m.high = 5;
+    install_manifest(&root, &m);
+    assert_eq!(read_raw(&d.0, 20, 21).coverage, Coverage::Partial);
+}
+
+#[test]
+fn repeated_block_fingerprints_cross_batch_boundary() {
+    let dir = Temp::new();
+    let root = dir.0.join(ROOT);
+    append(&mut dir.writer(), vec![point(10)]);
+    let mut m = dir.manifest();
+    m.high = 8200;
+    m.frames = (1..=2)
+        .map(|file| {
+            let rows = (1..=m.high).map(|sequence| {
+                Ok(Record {
+                    sequence,
+                    sample: point(10 + sequence * 2 + u64::from(file == 2 && sequence == 8193)),
+                })
+            });
+            block::write(
+                &root,
+                EvidenceAccess::Private,
+                m.generation,
+                file,
+                1,
+                B.peak,
+                rows,
+            )
+            .unwrap()
+            .unwrap()
+        })
+        .collect();
+    install_manifest(&root, &m);
+    let view = dir.read();
+    assert_eq!(view.coverage, Coverage::Partial);
+    assert_eq!(view.records.len(), 8199);
+    assert!(view.records.iter().all(|r| r.sequence != 8193));
+    assert!(view.reasons.iter().any(|s| s == "conflicting raw sequence"));
+}
+
+#[test]
+fn interleaved_index_passes_preserve_group_exclusions() {
+    let d = Temp::new();
+    let root = d.0.join(ROOT);
+    append(&mut d.writer(), vec![point(10)]);
+    let mut m = d.manifest();
+    m.high = 80_000;
+    m.frames = (1..=2)
+        .map(|file| {
+            let mut sample = point(10);
+            let rows = (file..=m.high).step_by(2).map(|sequence| {
+                sample.event_ns = 10 + sequence;
+                Ok(Record {
+                    sequence,
+                    sample: sample.clone(),
+                })
+            });
+            block::write(
+                &root,
+                EvidenceAccess::Private,
+                m.generation,
+                file,
+                1,
+                B.peak,
+                rows,
+            )
+            .unwrap()
+            .unwrap()
+        })
+        .collect();
+    install_manifest(&root, &m);
+    block::READ_GROUPS.with_borrow_mut(Vec::clear);
+    let view = read_raw(&d.0, 80_009, 80_010);
+    assert_eq!(view.coverage, Coverage::Complete);
+    assert!(view.records.iter().map(|r| r.sequence).eq(79_999..=80_000));
+    block::READ_GROUPS.with_borrow(|reads| assert_eq!(reads.len(), 2));
 }

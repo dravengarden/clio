@@ -3,6 +3,7 @@
 //! follows EOF or directory listings to discover committed data.
 mod block;
 mod codec;
+mod read_plan;
 mod writer;
 use crate::{EvidenceAccess, fs_security as secure};
 use clio_compute::{
@@ -20,7 +21,7 @@ use std::{
 };
 #[cfg(test)]
 pub(crate) use writer::boundary;
-pub use writer::{Budget, Limits, Outcome, Watermark, WriteError, Writer};
+pub use writer::{Budget, Deferral, Limits, Outcome, Watermark, WriteError, Writer};
 
 pub const ROOT: &str = "raw-metrics-v1";
 type Hash = [u8; 32];
@@ -495,36 +496,53 @@ fn scan(
             losses: vec![],
         };
         m.frames.sort_unstable_by_key(|f| f.first);
-        let overlap = m.frames.iter().map(|f| u128::from(f.count)).sum::<u128>()
-            > u128::from(m.retained().unwrap());
+        let Some(read_plan::Plan {
+            mut reads,
+            duplicates,
+            union,
+        }) = read_plan::Plan::prepare(
+            &root,
+            &m.frames,
+            from_ns,
+            through_ns,
+            query.map(|(_, _, p, _)| p),
+        )
+        else {
+            view.gap(EXHAUSTED);
+            return Ok((view, None));
+        };
+        let overlap = !duplicates.is_empty();
+        let mut damaged = reads.iter().any(|r| r.broken);
+        if Some(union) != m.retained().map(u128::from) {
+            view.gap("missing raw sequences");
+            damaged = true;
+        }
         let mut window = None;
         let partial = |f: &Frame| f.format == 2 && (f.min_ns < from_ns || f.max_ns > through_ns);
         if let Some((plan, grid, pace, _)) = query {
             let mut b = Bounds::default();
             let mut live = 0u64;
-            let mut previous = 0;
-            let mut disjoint = true;
-            for f in &m.frames {
-                if overlap || f.max_ns >= from_ns && f.min_ns <= through_ns {
-                    b.samples = b.samples.saturating_add(f.count);
-                    b.decoded_bytes = b.decoded_bytes.saturating_add(f.decoded as u64);
-                    b.frame_bytes = b.frame_bytes.max(f.len);
-                    if !partial(f) {
-                        live = live.saturating_add(f.count);
+            let memory = pace.limits.max_memory_bytes;
+            for (lo, hi) in read_plan::batches(&duplicates) {
+                for (f, read) in m.frames.iter().zip(&reads) {
+                    if !read.in_batch(f, lo, hi) {
+                        continue;
                     }
-                    disjoint &= previous < f.first;
-                    previous = previous.max(f.last);
+                    b.samples = b.samples.saturating_add(read.bounds.samples);
+                    b.decoded_bytes = b.decoded_bytes.saturating_add(read.bounds.decoded_bytes);
+                    b.frame_bytes = b.frame_bytes.max(read.bounds.frame_bytes);
+                    if !partial(f) {
+                        live = live.saturating_add(read.bounds.samples);
+                    }
+                }
+                // Reject a large repeated range as soon as a pass exceeds the limits.
+                if hi != u64::MAX {
+                    plan.admit(grid, b, memory)?;
                 }
             }
-            let memory = pace.limits.max_memory_bytes;
             cost = Some(match plan.admit(grid, b, memory) {
                 Ok(cost) => cost,
-                Err(e)
-                    if e.code == "max_intermediate_bytes"
-                        && disjoint
-                        && !overlap
-                        && live < b.samples =>
-                {
+                Err(e) if e.code == "max_intermediate_bytes" && !overlap && live < b.samples => {
                     let (budget, cost) = WindowBudget::reserve(plan, grid, b, live, memory, e)?;
                     window = Some(budget);
                     cost
@@ -554,80 +572,95 @@ fn scan(
             }
         }
         let explain = query.is_some_and(|(_, _, _, explain)| explain);
-        if explain && window.is_none() {
+        if explain && window.is_none() && !damaged && !overlap {
             return Ok((view, cost));
         }
-        // Drop sequence hashes as soon as subsequent frames cannot overlap.
-        // A narrow query need not retain the entire store's sequence history.
-        let mut seen = BTreeMap::new();
         let mut retained = 0u128;
-        let mut damaged = false;
-        for (i, f) in m.frames.iter().enumerate() {
-            seen = seen.split_off(&f.first);
-            let next = m.frames.get(i + 1);
-            // The checksummed manifest authenticates the bounds and counts.
-            // Integrity of the actual data and postings is checked on access.
-            if !overlap && (f.max_ns < from_ns || f.min_ns > through_ns) {
-                retained += u128::from(f.count);
-                continue;
-            }
-            if query.is_some_and(|(_, _, pace, _)| !pace.batch(f.len as usize)) {
-                view.gap(EXHAUSTED);
-                return Ok((view, cost));
-            }
-            let start = view.records.len();
-            let before = retained;
-            let result = (|| -> io::Result<()> {
-                for row in f.rows(&root)? {
-                    let row = row?;
+        for (lo, hi) in read_plan::batches(&duplicates) {
+            let mut seen = BTreeMap::new();
+            let mut conflicts = BTreeSet::new();
+            for (read, f) in reads.iter_mut().zip(&m.frames) {
+                if !read.in_batch(f, lo, hi) {
+                    continue;
+                }
+                if !read.broken && read.bounds.samples == 0 {
+                    retained += u128::from(f.count);
+                    continue;
+                }
+                if query
+                    .is_some_and(|(_, _, pace, _)| !pace.batch(read.bounds.frame_bytes as usize))
+                {
+                    view.records.retain(|r| !conflicts.contains(&r.sequence));
+                    view.gap(EXHAUSTED);
+                    return Ok((view, cost));
+                }
+                let start = view.records.len();
+                let before = retained;
+                retained += u128::from(f.count - read.bounds.samples);
+                let result = (|| -> io::Result<()> {
+                    for row in read.rows(&root, f, from_ns, through_ns)? {
+                        let row = row?;
 
-                    if let Some(old) = seen.get(&row.sequence) {
-                        if *old != row.fingerprint()? {
-                            damaged = true;
-                            view.gap("conflicting raw sequence");
-                        }
-                        continue;
-                    }
-                    retained += 1;
-                    if window.is_none() && next.is_some_and(|n| row.sequence >= n.first) {
-                        seen.insert(row.sequence, row.fingerprint()?);
-                    }
-                    if (from_ns..=through_ns).contains(&row.sample.event_ns) {
-                        if let Some(budget) = &mut window
-                            && partial(f)
+                        let repeated = duplicates
+                            .range(..=row.sequence)
+                            .next_back()
+                            .is_some_and(|(_, end)| row.sequence <= *end);
+                        if (repeated && !(lo..=hi).contains(&row.sequence)) || (!repeated && lo > 1)
                         {
-                            budget.live += 1;
-                            if budget.live > budget.limit {
-                                return Ok(());
+                            continue;
+                        }
+                        if let Some(old) = seen.get(&row.sequence) {
+                            if *old != row.fingerprint()? {
+                                damaged = true;
+                                conflicts.insert(row.sequence);
+                                view.gap("conflicting raw sequence");
+                            }
+                            continue;
+                        }
+                        retained += 1;
+                        if repeated {
+                            seen.insert(row.sequence, row.fingerprint()?);
+                        }
+                        if (from_ns..=through_ns).contains(&row.sample.event_ns) {
+                            if let Some(budget) = &mut window
+                                && partial(f)
+                            {
+                                budget.live += 1;
+                                if budget.live > budget.limit {
+                                    return Ok(());
+                                }
+                            }
+                            if !explain {
+                                view.records.push(row);
                             }
                         }
-                        if !explain {
-                            view.records.push(row);
-                        }
+                    }
+                    Ok(())
+                })();
+                if window
+                    .as_ref()
+                    .is_some_and(|budget| budget.live > budget.limit)
+                {
+                    return Err(window.unwrap().rejected);
+                }
+                if result.is_err() {
+                    view.records.truncate(start);
+                    retained = before;
+                    damaged = true;
+                    view.gap("missing or damaged raw frame");
+                    if query.is_some() {
+                        view.losses.push(Loss {
+                            source: "*".into(),
+                            cause: "missing or damaged raw frame".into(),
+                            from_ns: f.min_ns,
+                            through_ns: f.max_ns,
+                            count: f.count,
+                        });
                     }
                 }
-                Ok(())
-            })();
-            if window
-                .as_ref()
-                .is_some_and(|budget| budget.live > budget.limit)
-            {
-                return Err(window.unwrap().rejected);
             }
-            if result.is_err() {
-                view.records.truncate(start);
-                retained = before;
-                damaged = true;
-                view.gap("missing or damaged raw frame");
-                if query.is_some() {
-                    view.losses.push(Loss {
-                        source: "*".into(),
-                        cause: "missing or damaged raw frame".into(),
-                        from_ns: f.min_ns,
-                        through_ns: f.max_ns,
-                        count: f.count,
-                    });
-                }
+            if !conflicts.is_empty() {
+                view.records.retain(|r| !conflicts.contains(&r.sequence));
             }
         }
         if Some(retained) != m.retained().map(u128::from) {
@@ -646,6 +679,7 @@ fn scan(
             actual.bounds = budget.scan;
             cost = Some(actual);
         }
+
         view.records.sort_unstable_by_key(Record::key);
         if !damaged {
             return Ok((view, cost));

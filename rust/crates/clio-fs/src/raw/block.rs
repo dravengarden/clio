@@ -158,6 +158,22 @@ struct Page {
     count: u16,
 }
 impl Sequences {
+    // In sequence order, regardless of the event order in a selected group.
+    fn ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.0.iter().flat_map(|(&page, p)| {
+            (0..64).flat_map(move |i| {
+                let mut bits = p.words.as_ref().map_or(u64::MAX, |words| words[i]);
+                std::iter::from_fn(move || {
+                    if bits == 0 {
+                        return None;
+                    }
+                    let id = page * 4096 + (i as u64) * 64 + u64::from(bits.trailing_zeros());
+                    bits &= bits - 1;
+                    Some(id)
+                })
+            })
+        })
+    }
     fn insert(&mut self, n: u64) -> io::Result<()> {
         check(n > 0)?;
         let page = self.0.entry(n / 4096).or_default();
@@ -244,7 +260,13 @@ fn identity(r: &mut Footer) -> io::Result<(Arc<Series>, Vec<u8>)> {
     check(serde_json::to_vec(&s)? == bytes)?;
     Ok((Arc::new(s), bytes))
 }
-fn index(r: &mut Footer, f: &Frame, offset: u64, size: u64) -> io::Result<(Vec<Group>, Hash)> {
+fn index(
+    r: &mut Footer,
+    f: &Frame,
+    offset: u64,
+    size: u64,
+    mut span: impl FnMut(u64, u64) -> io::Result<()>,
+) -> io::Result<(Vec<Group>, Hash)> {
     for x in bounds(f) {
         check(number(r)? == x)?;
     }
@@ -306,7 +328,10 @@ fn index(r: &mut Footer, f: &Frame, offset: u64, size: u64) -> io::Result<(Vec<G
         pos = pos.checked_add(g.len).ok_or_else(invalid)?;
         check(pos <= offset)?;
         if groups.len() >= 16384 {
-            return Err(io::Error::other("raw directory workspace limit"));
+            return Err(io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                "raw directory workspace limit",
+            ));
         }
         groups.push(g);
     }
@@ -329,6 +354,7 @@ fn index(r: &mut Footer, f: &Frame, offset: u64, size: u64) -> io::Result<(Vec<G
             .and_then(|x| x.checked_add(len))
             .ok_or_else(invalid)?;
         total = total.checked_add(len).ok_or_else(invalid)?;
+        span(end - len + 1, end)?;
         run_hash(&mut digest, gap, len);
     }
     check(end == f.last && total == f.count && r.read(&mut [0])? == 0 && r.get_ref().limit() == 1)?;
@@ -336,6 +362,7 @@ fn index(r: &mut Footer, f: &Frame, offset: u64, size: u64) -> io::Result<(Vec<G
     check(src.buffer().is_empty() && src.get_ref().limit() == 0)?;
     Ok((groups, digest.finalize().into()))
 }
+type Selection = (u64, u64, Vec<(u64, u64)>);
 pub(super) struct Cursor {
     file: File,
     dict: Footer,
@@ -355,13 +382,27 @@ pub(super) struct Cursor {
     frame: Frame,
     low_page: u64,
     next_page: u64,
+    selection: Option<Selection>,
 }
-impl Cursor {
-    pub(super) fn open(file: File, f: &Frame) -> io::Result<Self> {
+// Authenticate the directory and sequence runs before using time exclusions.
+// The same pinned descriptor supplies both the index and the payloads.
+struct Index {
+    offset: u64,
+    len: u64,
+    size: u64,
+    groups: Vec<Group>,
+    runs: Hash,
+}
+impl Index {
+    fn read(
+        file: &File,
+        f: &Frame,
+        span: impl FnMut(u64, u64) -> io::Result<()>,
+    ) -> io::Result<Self> {
         check(file.metadata()?.len() == f.len && f.len >= 32)?;
-        let head = pread(&file, 0, 8)?;
+        let head = pread(file, 0, 8)?;
         check(head == header(f.level.ok_or_else(invalid)?))?;
-        let trailer = pread(&file, f.len - 24, 24)?;
+        let trailer = pread(file, f.len - 24, 24)?;
         let field = |i| u64::from_le_bytes(trailer[i..i + 8].try_into().unwrap());
         let (offset, len, size) = (field(0), field(8), field(16));
         check(
@@ -372,12 +413,117 @@ impl Cursor {
         let mut at = offset;
         while at < f.len - 24 {
             let n = (f.len - 24 - at).min(65536);
-            h.update(pread(&file, at, n as usize)?);
+            h.update(pread(file, at, n as usize)?);
             at += n;
         }
         h.update(trailer);
         check(Hash::from(h.finalize()) == f.digest)?;
-        let (groups, runs) = index(&mut footer(&file, offset, len, size)?, f, offset, size)?;
+        let (groups, runs) = index(&mut footer(file, offset, len, size)?, f, offset, size, span)?;
+        Ok(Self {
+            offset,
+            len,
+            size,
+            groups,
+            runs,
+        })
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static READ_GROUPS:std::cell::RefCell<Vec<(u64,u64)>>=const{std::cell::RefCell::new(Vec::new())};
+}
+
+pub(super) struct View {
+    file: File,
+    pin: super::Pin,
+    index: Index,
+    spans: Vec<(u64, u64)>,
+}
+impl View {
+    pub fn open(
+        root: &Path,
+        f: &Frame,
+        collect: bool,
+        mut visit: impl FnMut(u64, u64),
+    ) -> io::Result<Self> {
+        let path = root.join(f.name());
+        let pin = super::Pin::new(&path);
+        let file = secure::open_regular_file_read(&path)?;
+        let mut spans = vec![];
+        let index = Index::read(&file, f, |start, end| {
+            visit(start, end);
+            if collect && spans.len() <= 1024 {
+                spans.push((start, end));
+            }
+            Ok(())
+        })?;
+        if spans.len() > 1024 {
+            // Verify against the streamed footer at the end of each bitmap pass.
+            spans = Vec::new();
+        }
+        Ok(Self {
+            file,
+            pin,
+            index,
+            spans,
+        })
+    }
+    pub fn revisit(&self, f: &Frame, mut visit: impl FnMut(u64, u64)) -> io::Result<()> {
+        Index::read(&self.file, f, |start, end| {
+            visit(start, end);
+            Ok(())
+        })?;
+        Ok(())
+    }
+    pub fn index_bytes(&self) -> u64 {
+        self.index.len.saturating_mul(2).saturating_add(32)
+    }
+    pub fn bounds(&self, from: u64, to: u64) -> super::Bounds {
+        let mut bounds = super::Bounds::default();
+        for g in &self.index.groups {
+            if g.min <= to && g.max >= from {
+                bounds.samples += g.count;
+                bounds.decoded_bytes += g.decoded;
+                bounds.frame_bytes += g.len;
+            }
+        }
+        bounds
+    }
+    pub fn rows(
+        mut self,
+        f: &Frame,
+        from: u64,
+        to: u64,
+    ) -> io::Result<impl Iterator<Item = io::Result<Record>> + use<>> {
+        let all = self.index.groups.len();
+        self.index.groups.retain(|g| g.min <= to && g.max >= from);
+        let partial = self.index.groups.len() != all;
+        let mut cursor = Cursor::indexed(self.file, f, self.index)?;
+        if partial {
+            cursor.selection = Some((from, to, self.spans));
+        }
+        let pin = self.pin;
+        Ok(std::iter::from_fn(move || {
+            let _hold = &pin;
+            cursor.next().transpose()
+        }))
+    }
+}
+
+impl Cursor {
+    pub(super) fn open(file: File, f: &Frame) -> io::Result<Self> {
+        let index = Index::read(&file, f, |_, _| Ok(()))?;
+        Self::indexed(file, f, index)
+    }
+    fn indexed(file: File, f: &Frame, index: Index) -> io::Result<Self> {
+        let Index {
+            offset,
+            len,
+            size,
+            groups,
+            runs,
+        } = index;
         let mut dict = footer(&file, offset, len, size)?;
         for _ in 0..6 {
             number(&mut dict)?;
@@ -401,10 +547,26 @@ impl Cursor {
             frame: f.clone(),
             low_page: 0,
             next_page: u64::MAX,
+            selection: None,
         })
     }
     fn load(&mut self, g: Group) -> io::Result<()> {
+        #[cfg(test)]
+        READ_GROUPS.with_borrow_mut(|reads| reads.push((g.offset, g.len)));
         let bytes = pread(&self.file, g.offset, usize_of(g.len)?)?;
+        // Dictionary entries are dense. Groups skipped by time may contain
+        // whole series. Advance to the first ID of the next selected group.
+        let mut next = self.id + u64::from(self.series.is_some());
+        if next < g.lo {
+            check(self.selection.is_some())?;
+            while next < g.lo {
+                string(&mut self.dict)?;
+                next += 1;
+            }
+            self.id = g.lo;
+            self.series = None;
+            self.last = None;
+        }
         check(
             hash(&bytes) == g.digest
                 && zstd::zstd_safe::find_frame_compressed_size(&bytes) == Ok(bytes.len()),
@@ -440,6 +602,20 @@ impl Cursor {
         let mut h = Sha256::new();
         let mut state = (0, 0, 0);
         loop {
+            if self
+                .selection
+                .as_ref()
+                .is_some_and(|(_, _, runs)| runs.is_empty())
+            {
+                let mut ids = self.seen.ids().peekable();
+                Index::read(&self.file, &self.frame, |start, end| {
+                    while let Some(id) = ids.next_if(|&id| id <= end) {
+                        check(id >= start)?;
+                    }
+                    Ok(())
+                })?;
+                check(ids.next().is_none())?;
+            }
             self.seen.visit(&mut state, |gap, len| {
                 run_hash(&mut h, gap, len);
                 Ok(())
@@ -449,7 +625,14 @@ impl Cursor {
             }
             let low = self.next_page;
             self.seen.0.clear();
-            *self = Self::open(self.file.try_clone()?, &self.frame)?;
+            let file = self.file.try_clone()?;
+            let mut index = Index::read(&file, &self.frame, |_, _| Ok(()))?;
+            let selection = self.selection.take();
+            if let Some((from, to, _)) = &selection {
+                index.groups.retain(|g| g.min <= *to && g.max >= *from);
+            }
+            *self = Self::indexed(file, &self.frame, index)?;
+            self.selection = selection;
             self.low_page = low;
             let mut scanned = 0u64;
             while self.advance()?.is_some() {
@@ -462,7 +645,9 @@ impl Cursor {
         let (first, last, prev) = state;
         check(first > 0)?;
         run_hash(&mut h, first - prev - 1, last - first + 1);
-        check(Hash::from(h.finalize()) == self.runs)?;
+        if self.selection.is_none() {
+            check(Hash::from(h.finalize()) == self.runs)?;
+        }
         Ok(None)
     }
     fn advance(&mut self) -> io::Result<Option<Record>> {
@@ -506,6 +691,12 @@ impl Cursor {
         let row = self.rows.next().ok_or_else(invalid)?;
         check(self.last.is_none_or(|k| k < row.key()))?;
         self.last = Some(row.key());
+        if let Some((_, _, runs)) = &self.selection
+            && !runs.is_empty()
+        {
+            let i = runs.partition_point(|&(_, end)| end < row.sequence);
+            check(runs.get(i).is_some_and(|&(start, _)| start <= row.sequence))?;
+        }
         self.actual.add(self.id, &row);
         let page = row.sequence / 4096;
         if (self.low_page..self.next_page).contains(&page) {
@@ -572,15 +763,12 @@ impl<W: Write> Write for Count<W> {
 #[derive(Default)]
 struct Postings {
     pending: Vec<[u8; 36]>,
-    runs: Vec<secure::PinnedTempFile>,
+    runs: spill::Files,
 }
 impl Postings {
     fn spill(&mut self, root: &Path, left: &AtomicU64) -> io::Result<()> {
         if self.pending.is_empty() {
             return Ok(());
-        }
-        if self.runs.len() >= 128 {
-            return Err(io::Error::other("raw posting scratch limit"));
         }
         self.pending.sort_unstable();
         let mut temp = secure::create_pinned_evidence_temp_file(
@@ -588,14 +776,22 @@ impl Postings {
             super::EvidenceAccess::Private,
         )?;
         Sink::new(&mut temp, left)?.write_all(self.pending.as_flattened())?;
-        self.runs.push(temp);
+        self.runs.push(temp, root, "posting", left, |files, out| {
+            Self::sorted(files, |hash, id| {
+                out.write_all(&hash)?;
+                out.write_all(&u32::try_from(id).map_err(|_| invalid())?.to_be_bytes())
+            })
+        })?;
         self.pending.clear();
         Ok(())
     }
-    fn sorted(&self, mut visit: impl FnMut(Hash, u64) -> io::Result<()>) -> io::Result<()> {
+    fn sorted(
+        files: &[secure::PinnedTempFile],
+        mut visit: impl FnMut(Hash, u64) -> io::Result<()>,
+    ) -> io::Result<()> {
         let mut readers = vec![];
         let mut heap = std::collections::BinaryHeap::new();
-        for (i, t) in self.runs.iter().enumerate() {
+        for (i, t) in files.iter().enumerate() {
             let mut r = io::BufReader::new(secure::open_regular_file_read(&t.path)?);
             heap.push(std::cmp::Reverse((fixed::<36>(&mut r)?, i)));
             readers.push(r);
@@ -611,25 +807,41 @@ impl Postings {
         }
         Ok(())
     }
-    fn write(&self, w: &mut impl Write) -> io::Result<()> {
-        let mut counts = vec![];
-        let mut last = None;
-        self.sorted(|key, _| {
+    fn write(&self, w: &mut impl Write, root: &Path, left: &AtomicU64) -> io::Result<()> {
+        // Counts are in hash order too. Spool them instead of retaining
+        // one counter for each distinct label in a high-cardinality block.
+        let mut tmp = secure::create_pinned_evidence_temp_file(
+            &root.join("posting"),
+            super::EvidenceAccess::Private,
+        )?;
+        let mut counts = io::BufWriter::new(Sink::new(&mut tmp, left)?);
+        let (mut distinct, mut count, mut last) = (0, 0, None);
+        Self::sorted(&self.runs.files, |key, _| {
             if last != Some(key) {
-                counts.push(0u64);
+                if count > 0 {
+                    var(&mut counts, count)?;
+                }
+                distinct += 1;
                 last = Some(key);
+                count = 0;
             }
-            *counts.last_mut().unwrap() += 1;
+            count += 1;
             Ok(())
         })?;
-        var(w, counts.len() as u64)?;
-        let mut counts = counts.into_iter();
+        check(count > 0)?;
+        var(&mut counts, count)?;
+        counts.flush()?;
+        drop(counts);
+        var(w, distinct)?;
+        let mut counts = io::BufReader::new(secure::open_regular_file_read(&tmp.path)?);
         last = None;
         let mut prev = 0;
-        self.sorted(|key, id| {
-            if last != Some(key) {
+        Self::sorted(&self.runs.files, |key, id| {
+            if last == Some(key) {
+                check(id > prev)?;
+            } else {
                 w.write_all(&key)?;
-                var(w, counts.next().ok_or_else(invalid)?)?;
+                var(w, number(&mut counts)?)?;
                 prev = 0;
                 last = Some(key);
             }
@@ -669,7 +881,10 @@ impl Builder<'_> {
         self.f.decoded = self.f.decoded.checked_add(data.len()).ok_or_else(invalid)?;
         self.output.write_all(&compressed)?;
         if self.groups.len() >= 16384 {
-            return Err(io::Error::other("raw directory workspace limit"));
+            return Err(io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                "raw directory workspace limit",
+            ));
         }
         self.groups.push(g);
         Ok(())
@@ -717,7 +932,7 @@ impl Builder<'_> {
         }
         var(&mut out, n)?;
         io::copy(&mut secure::open_regular_file_read(dict)?, &mut out)?;
-        posts.write(&mut out)?;
+        posts.write(&mut out, self.root, left)?;
         var(&mut out, self.groups.len() as u64)?;
         for g in self.groups {
             g.write(&mut out)?;
@@ -930,4 +1145,54 @@ pub(super) async fn stream(
         }
     }
     Ok(Some(f))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn interleaved_runs_and_postings_pass_the_old_file_ceiling() {
+        let temp = crate::raw::tests::Temp::new();
+        let root = &temp.0;
+        let left = AtomicU64::new(64 << 20);
+        let mut runs = spill::Runs::default();
+        let mut postings = Postings::default();
+        // Series-major input, one sample per sequence page per series.
+        // 160 sequence spills, and 160 posting spills in reverse ID order.
+        let pages = 4097u64;
+        for series in 1..=160u64 {
+            for page in 0..pages {
+                runs.insert(page * 4096 + series, root, &left).unwrap();
+                let mut pair = [0; 36];
+                pair[..8].copy_from_slice(&(pages - page).to_be_bytes());
+                pair[32..].copy_from_slice(&((160 - series) as u32).to_be_bytes());
+                postings.pending.push(pair);
+            }
+            postings.spill(root, &left).unwrap();
+        }
+        let mut encoded = vec![];
+        runs.write(&mut encoded, root, &left).unwrap();
+        let mut bytes = encoded.as_slice();
+        assert_eq!(get(&mut bytes).unwrap(), pages);
+        for i in 0..pages {
+            assert_eq!(
+                get(&mut bytes).unwrap(),
+                if i == 0 { 0 } else { 4096 - 160 }
+            );
+            assert_eq!(get(&mut bytes).unwrap(), 160);
+        }
+        assert!(bytes.is_empty());
+        encoded.clear();
+        postings.write(&mut encoded, root, &left).unwrap();
+        let mut bytes = encoded.as_slice();
+        assert_eq!(get(&mut bytes).unwrap(), pages);
+        for i in 1..=pages {
+            assert_eq!(fixed::<8>(&mut bytes).unwrap(), i.to_be_bytes());
+            assert_eq!(fixed::<24>(&mut bytes).unwrap(), [0; 24]);
+            assert_eq!(get(&mut bytes).unwrap(), 160);
+            assert_eq!(get(&mut bytes).unwrap(), 0);
+            assert_eq!(fixed::<159>(&mut bytes).unwrap(), [1; 159]);
+        }
+        assert!(bytes.is_empty());
+    }
 }

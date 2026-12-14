@@ -4,6 +4,7 @@ use super::{
     MAX_MANIFEST, Manifest, Path, PathBuf, Position, ROOT, Record, Sample, Serialize, Sha256,
     codec, fs, hash, invalid, io, secure, small,
 };
+pub use merge::Deferral;
 use std::hash::BuildHasher;
 use std::sync::{Arc, RwLock};
 
@@ -132,10 +133,46 @@ impl Catalog {
     }
 }
 
+// Record the old values only for keys changed by this WAL transaction.
+// Seals and promotions never mutate the catalog before publication.
+#[derive(Default)]
+struct Undo {
+    heads: BTreeMap<Hash, Option<u64>>,
+    late: BTreeMap<u64, Option<(usize, usize)>>,
+    labels: Vec<Hash>,
+    services: Vec<Hash>,
+}
+impl Undo {
+    fn restore(self, c: &mut Catalog) {
+        for (key, old) in self.heads {
+            if let Some(t) = old {
+                c.heads.insert(key, t);
+            } else {
+                c.heads.remove(&key);
+            }
+        }
+        for (key, old) in self.late {
+            if let Some(value) = old {
+                c.late.insert(key, value);
+            } else {
+                c.late.remove(&key);
+            }
+        }
+        for key in self.labels {
+            c.labels.remove(&key);
+        }
+        for key in self.services {
+            c.services.remove(&key);
+        }
+    }
+}
+
 pub struct Writer {
     root: PathBuf,
     access: EvidenceAccess,
     promotion: Option<merge::Promotion>,
+    deferred: Option<Deferral>,
+    undo: Undo,
     _owner: File,
     m: Manifest,
     limits: Limits,
@@ -239,6 +276,8 @@ impl Writer {
             root,
             access,
             promotion: None,
+            deferred: None,
+            undo: Undo::default(),
             _owner: owner,
             m,
             limits,
@@ -331,6 +370,7 @@ impl Writer {
     }
 
     fn rebuild(&mut self) -> io::Result<bool> {
+        boundary("catalog_rebuild")?;
         let mut c = Catalog::default();
         let mut count = 0u64;
         let mut damaged = false;
@@ -521,10 +561,21 @@ impl Writer {
             if n >= limits.overlap_chunks || b + bytes > limits.overlap_bytes {
                 return Err("raw overlap limit");
             }
+            self.undo
+                .late
+                .entry(partition)
+                .or_insert_with(|| catalog.late.get(&partition).copied());
             catalog.late.insert(partition, (n + 1, b + bytes));
         }
-        catalog.labels.extend(labels);
-        catalog.services.insert(service);
+        self.undo.heads.entry(id).or_insert(last.copied());
+        for key in labels {
+            if catalog.labels.insert(key) {
+                self.undo.labels.push(key);
+            }
+        }
+        if catalog.services.insert(service) {
+            self.undo.services.push(service);
+        }
         parts.insert((service, partition));
         let head = catalog.heads.entry(id).or_default();
         *head = (*head).max(sample.event_ns);
@@ -597,6 +648,7 @@ impl Writer {
         )?;
         let generation = self.m.generation.checked_add(1).ok_or_else(invalid)?;
         secure::atomic_write_evidence(&self.root.join("UNCERTAIN"), b"1", self.access)?;
+        let pinned = self.m.clone();
         self.needs_reload = true;
         self.m.generation = generation;
         let result = stage(self).map_err(WriteError::from).and_then(|value| {
@@ -606,17 +658,46 @@ impl Writer {
             self.publish(b.peak)?;
             Ok(value)
         });
-        if result.is_err() {
-            // Preserve the original visibility classification. If recovery
-            // itself encounters an I/O failure, retry it on the next call.
-            let _ = self.reload(b.now_ns);
+        let undo = std::mem::take(&mut self.undo);
+        match &result {
+            Ok(_) => {}
+            Err(WriteError::Retryable(_)) => {
+                self.m = pinned;
+                undo.restore(&mut self.catalog);
+                // Only unlink if CURRENT still points at the pinned generation.
+                // Failed cleanup leaves needs_reload set for recovery.
+                if self.rollback().is_ok() {
+                    self.needs_reload = false;
+                }
+            }
+            Err(WriteError::Visible(_)) => {
+                let _ = self.reload(b.now_ns);
+            }
         }
         result
+    }
+    fn rollback(&self) -> io::Result<()> {
+        let current = self.root.join("CURRENT");
+        if self.m.generation == 0 {
+            if current.try_exists()? {
+                return Err(invalid());
+            }
+        } else {
+            let m = Manifest::load(&self.root)?;
+            if m.generation != self.m.generation || m.epoch != self.m.epoch {
+                return Err(invalid());
+            }
+        }
+        self.reclaim()?;
+        fs::remove_file(self.root.join("UNCERTAIN"))?;
+        secure::sync_dir(&self.root)
     }
     fn publish(&mut self, peak: u64) -> Result<(), WriteError> {
         let data = serde_json::to_vec(&self.m).map_err(io::Error::from)?;
         if data.len() > MAX_MANIFEST {
-            return Err(invalid().into());
+            return Err(
+                io::Error::new(io::ErrorKind::StorageFull, "raw manifest size limit").into(),
+            );
         }
         let pointer =
             serde_json::to_vec(&(self.m.generation, hash(&data))).map_err(io::Error::from)?;
@@ -736,7 +817,7 @@ impl Writer {
         Ok(())
     }
 
-    /// Seal pending WAL frames and merge bounded overlaps into fresh immutable blocks.
+    /// Seal a pending WAL or advance one owner promotion slice.
     pub fn compact(&mut self, b: Budget) -> io::Result<()> {
         if self.needs_reload {
             self.reload(b.now_ns)?;
@@ -759,7 +840,7 @@ impl Writer {
             self.reclaim()?;
         }
         self.transaction(b, |w| w.seal(b, over_cap))
-            .map_err(io::Error::other)?;
+            .map_err(maintenance_error)?;
         if previous == self.m.pruned {
             if seal {
                 self.catalog.late.clear();
@@ -818,7 +899,7 @@ impl Writer {
         Ok(())
     }
 
-    pub fn maintain(&mut self, b: Budget) -> io::Result<()> {
+    fn maintain_wal(&mut self, b: Budget) -> io::Result<bool> {
         if self.needs_reload {
             self.reload(b.now_ns)?;
         }
@@ -836,7 +917,15 @@ impl Writer {
             || self.under_pressure(b)?;
         if seal {
             self.compact(b)?;
-        } else if let Some(job) = self.job(b.now_ns) {
+        }
+        Ok(seal)
+    }
+
+    pub fn maintain(&mut self, b: Budget) -> io::Result<()> {
+        if self.maintain_wal(b)? {
+            return Ok(());
+        }
+        if let Some(job) = self.job(b.now_ns) {
             let reserved = b.cap.div_ceil(16).min(2 << 20);
             let stage = Budget {
                 peak: b.peak.min(b.cap).saturating_sub(reserved),
@@ -849,7 +938,7 @@ impl Writer {
                 w.m.losses.retain(|l| l.through_ns >= b.cutoff_ns);
                 Ok(())
             })
-            .map_err(io::Error::other)?;
+            .map_err(maintenance_error)?;
         }
         Ok(())
     }
@@ -861,9 +950,8 @@ impl Writer {
         losses: impl IntoIterator<Item = Loss>,
         b: Budget,
     ) -> Result<Outcome, WriteError> {
-        // A deferred promotion must not consume the WAL reservation or
-        // make ingestion unavailable while the current WAL still has room.
-        if let Err(e) = self.maintain(b)
+        // Never open promotion inputs or poll a paused merge on the ingest path.
+        if let Err(e) = self.maintain_wal(b)
             && (self.needs_reload
                 || !matches!(
                     e.kind(),
@@ -930,5 +1018,11 @@ impl Writer {
             result.position = Some(self.m.position());
         }
         Ok(result)
+    }
+}
+
+fn maintenance_error(e: WriteError) -> io::Error {
+    match e {
+        WriteError::Visible(e) | WriteError::Retryable(e) => e,
     }
 }
