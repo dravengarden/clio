@@ -1888,3 +1888,82 @@ fn interleaved_index_passes_preserve_group_exclusions() {
     assert!(view.records.iter().map(|r| r.sequence).eq(79_999..=80_000));
     block::READ_GROUPS.with_borrow(|reads| assert_eq!(reads.len(), 2));
 }
+
+#[test]
+fn out_of_window_v1_frames_are_not_charged_or_read() {
+    use clio_compute::{Limits as ComputeLimits, metric::MetricPlanV1};
+    let dir = Temp::new();
+    let root = dir.0.join(ROOT);
+    append(&mut dir.writer(), vec![point(1_000_000)]);
+    let mut m = dir.manifest();
+    // Legacy v1 block at t=1_000_000..=1_000_009 (10 samples, disjoint sequences 1..=10).
+    let legacy_rows: Vec<Record> = (1..=10)
+        .map(|sequence| Record {
+            sequence,
+            sample: point(1_000_000 + sequence - 1),
+        })
+        .collect();
+    let legacy_data = codec::block(&legacy_rows).unwrap();
+    let legacy_bytes = zstd::bulk::compress(&legacy_data, 1).unwrap();
+    let legacy = Frame {
+        block: true,
+        format: 1,
+        level: None,
+        generation: m.generation,
+        file: 1,
+        offset: 0,
+        len: legacy_bytes.len() as u64,
+        decoded: legacy_data.len(),
+        digest: hash(&legacy_bytes),
+        first: 1,
+        last: 10,
+        count: 10,
+        min_ns: 1_000_000,
+        max_ns: 1_000_009,
+    };
+    fs::write(root.join(legacy.name()), &legacy_bytes).unwrap();
+    // Intersecting CLB2 block at t=9_999_000_000..=9_999_000_001 (2 samples, sequences 11..=12).
+    let clb2_rows = (11..=12).map(|sequence| {
+        Ok(Record {
+            sequence,
+            sample: point(9_999_000_000 + sequence - 11),
+        })
+    });
+    let clb2 = block::write(
+        &root,
+        EvidenceAccess::Private,
+        m.generation,
+        11,
+        1,
+        B.peak,
+        clb2_rows,
+    )
+    .unwrap()
+    .unwrap();
+    m.high = 12;
+    m.frames = vec![legacy.clone(), clb2];
+    install_manifest(&root, &m);
+
+    // Corrupt the out-of-window legacy v1 block to prove narrow query never opens/decodes it.
+    fs::write(root.join(legacy.name()), b"corrupt").unwrap();
+
+    let mut plan: MetricPlanV1 = serde_json::from_str(
+        r#"{"version":1,"lookback_ms":1000,"nodes":[{"op":"select","matchers":[{"key":"__name__","op":"=","value":"requests"}]}]}"#,
+    )
+    .unwrap();
+    plan.limits.max_scanned_samples = 4;
+    let grid = Grid {
+        from_ms: 10_000,
+        to_ms: 10_000,
+        step_ms: 1_000,
+    };
+    let checked = plan.check().unwrap();
+    let pace = Pacer::new(ComputeLimits::default().resolve().unwrap(), true);
+    let (view, cost) = metric_snapshot(&dir.0, &checked, grid, &pace, false).unwrap();
+    let bounds = cost.unwrap().bounds;
+    assert_eq!(bounds.samples, 2);
+    assert_eq!(view.coverage, Coverage::Complete);
+    assert!(view.records.iter().map(|r| r.sequence).eq(11..=12));
+    // Full-range read still intersects and detects the corrupted legacy v1 block.
+    assert_eq!(dir.read().coverage, Coverage::Partial);
+}

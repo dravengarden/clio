@@ -183,7 +183,9 @@ impl Plan {
                 } else {
                     index.bounds(from, to)
                 };
-            } else if f.format == 1 {
+            } else if f.format == 1
+                && (!f.block || read.full || (f.min_ns <= to && f.max_ns >= from))
+            {
                 read.bounds = Bounds {
                     samples: f.count,
                     decoded_bytes: f.decoded as u64,
