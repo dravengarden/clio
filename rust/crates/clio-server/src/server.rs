@@ -1501,9 +1501,19 @@ async fn handle_otlp(
         .max_request_bytes
         .saturating_mul(4)
         .min(16 * 1024 * 1024);
-    let decoded_cap = if is_gzip { expand_cap } else { wire_cap }
-        .saturating_mul(2)
-        .clamp(256 * 1024, MAX_DECODED_BYTES);
+    let decoded_cap = if is_gzip {
+        expand_cap.saturating_mul(2)
+    } else if is_json {
+        // Bounded JSON parsing charges per-Value heap overhead (~10-11x wire bytes on
+        // dense OTLP attribute wrappers); scale uncompressed JSON up to 12x wire_cap while
+        // staying within the pre-budgeted per-request ceiling (`expand_cap * 2`, max 16 MiB).
+        wire_cap
+            .saturating_mul(12)
+            .min(expand_cap.saturating_mul(2))
+    } else {
+        wire_cap.saturating_mul(2)
+    }
+    .clamp(256 * 1024, MAX_DECODED_BYTES);
     // Account for overlapping live buffers (#12):
     // - Multi-frame collection can hold chunks + contiguous wire bytes (`wire_cap * 2`).
     // - JSON decoding retains the bounded JSON tree alongside the decoded output (`decoded_cap * 2`).
@@ -3683,6 +3693,102 @@ mod tests {
             assert!(!long_sock.exists());
 
             let _ = std::fs::remove_dir_all(&base);
+        });
+    }
+
+    #[test]
+    fn uncompressed_json_otlp_batch_above_128k_does_not_false_413() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(format!("clio-json413-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let sock = dir.join("ingest.sock");
+            let cfg = ClioConfig {
+                compute: clio_compute::ComputeConfig::default(),
+                machine: "test-host".into(),
+                server: ServerConfig {
+                    http_listen: None,
+                    allow_non_loopback: false,
+                    unix_socket: Some(sock.clone()),
+                    unix_socket_group: None,
+                    max_request_bytes: "4 MiB".into(),
+                },
+                storage: StorageConfig {
+                    data_dir: dir.join("data"),
+                    global_max_bytes: "32 MiB".into(),
+                    max_streams: 4,
+                    reader_group: None,
+                },
+                signals: SignalsConfig::default(),
+                remote: crate::config::RemoteConfig::default(),
+            };
+            let srv = start_server(&cfg, None).await.unwrap();
+
+            // Build a >200 KiB uncompressed OTLP JSON batch with dense attribute wrappers
+            // matching `clio pull` journald batches, where BoundedParser charges ~5x wire size.
+            let mut records = Vec::with_capacity(300);
+            for i in 0..300_u64 {
+                records.push(serde_json::json!({
+                    "timeUnixNano": (1_700_000_000_000_000_000_u64 + i * 1_000_000).to_string(),
+                    "attributes": [
+                        {"key": "journal.cursor", "value": {"stringValue": format!("s=0123456789abcdef;i={i:x};b=fedcba9876543210;m={i:x};t=600000;x=1234")}},
+                        {"key": "journal.boot_id", "value": {"stringValue": "0123456789abcdef0123456789abcdef"}},
+                        {"key": "journal.source", "value": {"stringValue": "test-journald"}},
+                        {"key": "systemd.unit", "value": {"stringValue": "example-worker.service"}},
+                        {"key": "a", "value": {"stringValue": "1"}},
+                        {"key": "b", "value": {"stringValue": "2"}},
+                        {"key": "c", "value": {"stringValue": "3"}},
+                        {"key": "d", "value": {"stringValue": "4"}},
+                        {"key": "e", "value": {"stringValue": "5"}},
+                        {"key": "f", "value": {"stringValue": "6"}}
+                    ],
+                    "body": {"stringValue": format!("journald event line #{i}")}
+                }));
+            }
+            let payload = serde_json::to_vec(&serde_json::json!({
+                "resourceLogs": [{
+                    "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "journald"}}]},
+                    "scopeLogs": [{"logRecords": records}]
+                }]
+            }))
+            .unwrap();
+            assert!(
+                payload.len() > 160 * 1024,
+                "payload {} bytes should exceed 160 KiB so decoded_cap scales from wire_cap",
+                payload.len()
+            );
+
+            let (status, headers, body) = unix_http_request(
+                &sock,
+                "POST",
+                "/v1/logs",
+                Some("application/json"),
+                &payload,
+            )
+            .await;
+            assert_eq!(
+                status,
+                200,
+                "valid uncompressed OTLP JSON batch should not return 413: {}",
+                String::from_utf8_lossy(&body)
+            );
+            assert!(
+                headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("clio-log-position")),
+                "accepted pull socket batch must emit Clio-Log-Position header"
+            );
+
+            srv.shutdown().await;
+            let _ = std::fs::remove_dir_all(&dir);
         });
     }
 }
