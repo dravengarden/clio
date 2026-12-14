@@ -19,6 +19,10 @@ operational guidance and historical design records remain in
 - [ADR 0002: Native OTLP integration](decisions/adr-0002-otlp-native-integration.md) — Replace proprietary client SDKs with official OpenTelemetry integrations.
 - [ADR 0003 — Truthful ingest acknowledgments](decisions/adr-0003-ingest-acknowledgments.md) — Record synchronous stream append and delta-metric retry decisions.
 - [ADR 0004 — Conservative offline coverage](decisions/adr-0004-offline-coverage.md) — Record retained-suffix consistency and trace coverage semantics.
+- [ADR 0005 — Pull acquisition and privilege separation](decisions/adr-0005-pull-acquisition-and-privilege-separation.md) — Isolate journal and scrape permissions from the storage owner.
+- [ADR 0006 — Raw time-series sample store](decisions/adr-0006-raw-timeseries-sample-store.md) — Preserve raw metric samples across block publication and offline reads.
+- [ADR 0007 — Metric compute IR and semantics](decisions/adr-0007-metric-compute-ir-and-semantics.md) — Define typed metric plans and lookbehind counter semantics for replay.
+- [ADR 0008 — Export delivery tiers](decisions/adr-0008-export-delivery-tiers.md) — Separate local retention, selective notification and full export guarantees.
 
 ## specs/domains
 
