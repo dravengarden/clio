@@ -796,6 +796,7 @@ def validate_spec_contract(spec: str, vec_bytes: bytes) -> None:
         "StatsResponse",
         "IngestStats",
         "StorageStats",
+        "StreamSyncPosition",
         "RemoteSinkStats",
         "WebhookEvent",
         "EvidenceRef",
@@ -888,6 +889,63 @@ def validate_spec_contract(spec: str, vec_bytes: bytes) -> None:
     validate_value(schemas, stats_schema, stats_fixture, "paths./stats.200")
 
 
+def check_log_sync_receipt_contract(root: pathlib.Path, spec: str) -> None:
+    doc = parse_yaml_document(spec)
+    schemas = get_nested(doc, ["components", "schemas"])
+    headers = get_nested(doc, ["components", "headers"])
+    assert isinstance(schemas, dict) and isinstance(headers, dict)
+
+    logs_hdr_ref = get_nested(
+        doc, ["paths", "/v1/logs", "post", "responses", "200", "headers", "Clio-Log-Position"]
+    )
+    assert logs_hdr_ref == {"$ref": "#/components/headers/ClioLogPosition"}, (
+        f"paths./v1/logs.post.responses.200.headers.Clio-Log-Position must ref ClioLogPosition, got {logs_hdr_ref!r}"
+    )
+    hdr_schema = get_nested(headers, ["ClioLogPosition", "schema"])
+    assert isinstance(hdr_schema, dict), "components.headers.ClioLogPosition.schema missing"
+    stats_schema = get_nested(
+        doc, ["paths", "/stats", "get", "responses", "200", "content", "application/json", "schema"]
+    )
+    pos_schema = {"$ref": "#/components/schemas/StreamSyncPosition"}
+
+    vec = json.loads((root / "spec/vectors/log-sync-receipt.json").read_text(encoding="utf-8"))
+    assert vec["receipt_header_name"] == "Clio-Log-Position"
+    validate_value(schemas, hdr_schema, vec["receipt_header_value"], "Clio-Log-Position")
+    validate_value(schemas, pos_schema, vec["parsed_receipt"], "parsed_receipt")
+    validate_value(schemas, stats_schema, vec["stats_covering_receipt"], "stats_covering_receipt")
+    for idx, wm in enumerate(vec["covering_watermarks"]):
+        validate_value(schemas, pos_schema, wm, f"covering_watermarks[{idx}]")
+    for idx, item in enumerate(vec["non_covering_watermarks"]):
+        validate_value(schemas, pos_schema, item["watermark"], f"non_covering_watermarks[{idx}]")
+
+    for bad_hdr in vec["invalid_receipt_headers"]:
+        rejected = False
+        try:
+            validate_value(schemas, hdr_schema, bad_hdr, "Clio-Log-Position")
+        except AssertionError:
+            rejected = True
+        assert rejected, f"ClioLogPosition OpenAPI schema accepted invalid header {bad_hdr!r}"
+
+    base_pos = vec["parsed_receipt"]
+    neg_positions = [
+        {**base_pos, "stream": "_other"},
+        {**base_pos, "stream": ""},
+        {**base_pos, "stream": "UPPER"},
+        {**base_pos, "epoch": "short"},
+        {**base_pos, "epoch": "NOTHEX0123456789abcdef0123456789"},
+        {**base_pos, "generation": 0},
+        {**base_pos, "end_byte": 0},
+        {**base_pos, "unexpected": True},
+    ]
+    for bad_pos in neg_positions:
+        rejected = False
+        try:
+            validate_value(schemas, pos_schema, bad_pos, "StreamSyncPosition")
+        except AssertionError:
+            rejected = True
+        assert rejected, f"StreamSyncPosition OpenAPI schema accepted invalid value {bad_pos!r}"
+
+
 def check_evidence_ref_contract(root: pathlib.Path, spec: str, vec_bytes: bytes) -> None:
     schemas = parse_openapi_schemas(spec)
     expected = json.loads(json.dumps(schemas["EvidenceRef"]))
@@ -959,6 +1017,7 @@ def main() -> int:
         raise AssertionError(f"RuleV1 accepted {change}")
     validate_spec_contract(spec, vec_bytes)
     check_evidence_ref_contract(root, spec, vec_bytes)
+    check_log_sync_receipt_contract(root, spec)
     return 0
 
 

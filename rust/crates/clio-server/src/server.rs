@@ -238,10 +238,11 @@ pub async fn start_server(
     let max_request_bytes =
         usize::try_from(parse_byte_size(&cfg.server.max_request_bytes)?).unwrap_or(4 * 1024 * 1024);
 
-    // Fail closed on invalid group delegation or missing listener before binding any socket,
-    // ensuring Unix socket delegation errors NEVER fall back to TCP (req-b20026, req-b20027).
+    // Fail closed on invalid group delegation, overlapping secrets, or missing listener BEFORE
+    // binding any socket or widening any directory (req-b20026, req-b20027, #8).
     let _evidence_access = cfg.resolve_evidence_access()?;
     let unix_socket_group = cfg.resolve_unix_socket_group()?;
+    cfg.validate_secret_isolation()?;
     if cfg.server.effective_http_listen().is_none() && cfg.server.unix_socket.is_none() {
         return Err(
             "at least one of server.http_listen or server.unix_socket must be configured".into(),
@@ -706,31 +707,59 @@ async fn bind_unix_socket_safely(
     let lock_c = CString::new(lock_os.as_bytes())
         .map_err(|_| "unix socket lock filename contains NUL byte".to_owned())?;
 
-    let parent_fd = if let Some(gid) = socket_group_gid {
-        clio_fs::fs_security::ensure_dir_with_access_fd(
-            parent_dir,
-            clio_fs::EvidenceAccess::ReaderGroup(gid),
-            true,
-        )
-        .map_err(|e| {
-            format!(
-                "verify delegated unix socket parent `{}`: {e}",
-                parent_dir.display()
-            )
-        })?
-    } else {
-        pin_trusted_socket_parent(parent_dir, true)?
-    };
+    let parent_fd =
+        if socket_group_gid.is_some() {
+            clio_fs::fs_security::ensure_socket_parent_dir_fd(parent_dir, socket_group_gid)
+                .map_err(|e| {
+                    format!(
+                        "verify delegated unix socket parent `{}`: {e}",
+                        parent_dir.display()
+                    )
+                })?
+        } else {
+            let pfd = pin_trusted_socket_parent(parent_dir, true)?;
+            clio_fs::fs_security::verify_socket_parent_default_acl_fd(&pfd, parent_dir, None)
+                .map_err(|e| {
+                    format!(
+                        "verify private unix socket parent default ACL `{}`: {e}",
+                        parent_dir.display()
+                    )
+                })?;
+            pfd
+        };
     // SAFETY: `geteuid` has no preconditions.
     let euid = unsafe { libc::geteuid() };
 
-    let lock_raw_fd = unsafe {
-        libc::openat(
-            parent_fd.as_raw_fd(),
-            lock_c.as_ptr(),
-            libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o600 as libc::c_uint,
-        )
+    let lock_path = parent_dir.join(&lock_os);
+    let mut lock_created_here = false;
+    let lock_raw_fd = {
+        let excl = unsafe {
+            libc::openat(
+                parent_fd.as_raw_fd(),
+                lock_c.as_ptr(),
+                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if excl >= 0 {
+            lock_created_here = true;
+            excl
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EEXIST) {
+                return Err(format!(
+                    "open unix socket lock for `{}`: {err}",
+                    sock.display()
+                ));
+            }
+            unsafe {
+                libc::openat(
+                    parent_fd.as_raw_fd(),
+                    lock_c.as_ptr(),
+                    libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            }
+        }
     };
     if lock_raw_fd < 0 {
         return Err(format!(
@@ -741,6 +770,23 @@ async fn bind_unix_socket_safely(
     }
     // SAFETY: `lock_raw_fd` is a newly opened owned descriptor.
     let lock_file = unsafe { std::fs::File::from_raw_fd(lock_raw_fd) };
+    // Verify lock descriptor type, owner, mode (`0600`), and POSIX ACL BEFORE `try_lock` (#12).
+    if let Err(err) = clio_fs::fs_security::verify_evidence_file_fd(
+        &lock_file,
+        &lock_path,
+        clio_fs::EvidenceAccess::Private,
+        lock_created_here,
+        lock_created_here,
+    ) {
+        drop(lock_file);
+        if lock_created_here {
+            let _ = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), lock_c.as_ptr(), 0) };
+        }
+        return Err(format!(
+            "verify unix socket lock `{}`: {err}",
+            lock_path.display()
+        ));
+    }
     match lock_file.try_lock() {
         Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => {
@@ -858,8 +904,69 @@ async fn bind_unix_socket_safely(
         }
     };
 
-    let target_mode: libc::mode_t = if let Some(gid) = socket_group_gid {
-        if unsafe {
+    let sock_access = socket_group_gid.map_or(
+        clio_fs::EvidenceAccess::Private,
+        clio_fs::EvidenceAccess::ReaderGroup,
+    );
+    let read_bound_socket_acl = || -> Result<Option<clio_fs::fs_security::PosixAcl>, String> {
+        #[cfg(target_os = "linux")]
+        {
+            let path_raw = unsafe {
+                libc::openat(
+                    parent_fd.as_raw_fd(),
+                    sock_c.as_ptr(),
+                    libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if path_raw < 0 {
+                return Err(format!(
+                    "open O_PATH descriptor for unix socket `{}`: {}",
+                    sock.display(),
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let path_fd = unsafe { std::fs::File::from_raw_fd(path_raw) };
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(path_fd.as_raw_fd(), &raw mut st) } != 0 {
+                return Err(format!(
+                    "fstat O_PATH unix socket `{}`: {}",
+                    sock.display(),
+                    std::io::Error::last_os_error()
+                ));
+            }
+            #[allow(clippy::unnecessary_cast)]
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFSOCK
+                || st.st_uid != euid
+                || (st.st_dev as u64) != ident.dev
+                || (st.st_ino as u64) != ident.ino
+            {
+                return Err(format!(
+                    "unix socket `{}` changed identity before ACL verification",
+                    sock.display()
+                ));
+            }
+            clio_fs::fs_security::read_path_fd_posix_acl_access(path_fd.as_raw_fd(), sock_access)
+                .map_err(|e| format!("read POSIX ACL on unix socket `{}`: {e}", sock.display()))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            clio_fs::fs_security::enforce_acl_verification_support(false, sock_access).map_err(
+                |e| format!("verify POSIX ACL on unix socket `{}`: {e}", sock.display()),
+            )?;
+            Ok(None)
+        }
+    };
+
+    let initial_acl = match read_bound_socket_acl() {
+        Ok(acl) => acl,
+        Err(err) => {
+            unlink_pinned_if_owned(ident);
+            return Err(err);
+        }
+    };
+
+    if let Some(gid) = socket_group_gid
+        && unsafe {
             libc::fchownat(
                 parent_fd.as_raw_fd(),
                 sock_c.as_ptr(),
@@ -868,50 +975,108 @@ async fn bind_unix_socket_safely(
                 libc::AT_SYMLINK_NOFOLLOW,
             )
         } != 0
-        {
-            let err = std::io::Error::last_os_error();
-            unlink_pinned_if_owned(ident);
-            return Err(format!(
-                "set group gid {gid} on unix socket `{}`: {err}",
-                sock.display()
-            ));
-        }
-        0o660
-    } else {
-        0o600
-    };
-
-    if unsafe { libc::fchmodat(parent_fd.as_raw_fd(), sock_c.as_ptr(), target_mode, 0) } != 0 {
+    {
         let err = std::io::Error::last_os_error();
         unlink_pinned_if_owned(ident);
         return Err(format!(
-            "set permissions {:04o} on unix socket `{}`: {err}",
-            target_mode,
+            "set group gid {gid} on unix socket `{}`: {err}",
             sock.display()
         ));
     }
 
-    let post = fstatat_nofollow(parent_fd.as_raw_fd(), &sock_c).map_err(|e| {
-        unlink_pinned_if_owned(ident);
-        format!("re-stat bound unix socket `{}`: {e}", sock.display())
-    })?;
-    let gid_ok = socket_group_gid.is_none_or(|gid| post.st_gid == gid);
-    #[allow(clippy::unnecessary_cast)]
-    if (post.st_mode & libc::S_IFMT) != libc::S_IFSOCK
-        || post.st_uid != euid
-        || !gid_ok
-        || (post.st_mode & 0o7777) != target_mode
-        || (post.st_dev as u64) != ident.dev
-        || (post.st_ino as u64) != ident.ino
-    {
-        unlink_pinned_if_owned(ident);
-        return Err(format!(
-            "unix socket `{}` failed ownership/mode verification before accept (uid={}, gid={}, mode={:04o})",
-            sock.display(),
-            post.st_uid,
+    if initial_acl.is_some() {
+        // NEVER call `fchmodat` on an ACL-bearing socket (which would raise ACL_MASK and could
+        // activate masked named writers). Verify effective ACL as-is before accepting (#1).
+        let post = fstatat_nofollow(parent_fd.as_raw_fd(), &sock_c).map_err(|e| {
+            unlink_pinned_if_owned(ident);
+            format!("re-stat ACL-bearing unix socket `{}`: {e}", sock.display())
+        })?;
+        let post_acl = match read_bound_socket_acl() {
+            Ok(Some(acl)) => acl,
+            Ok(None) => {
+                unlink_pinned_if_owned(ident);
+                return Err(format!(
+                    "unix socket `{}` ACL disappeared during verification",
+                    sock.display()
+                ));
+            }
+            Err(err) => {
+                unlink_pinned_if_owned(ident);
+                return Err(err);
+            }
+        };
+        #[allow(clippy::unnecessary_cast)]
+        if (post.st_mode & libc::S_IFMT) != libc::S_IFSOCK
+            || post.st_uid != euid
+            || (post.st_dev as u64) != ident.dev
+            || (post.st_ino as u64) != ident.ino
+        {
+            unlink_pinned_if_owned(ident);
+            return Err(format!(
+                "ACL-bearing unix socket `{}` failed identity verification before accept",
+                sock.display()
+            ));
+        }
+        if let Err(msg) = clio_fs::fs_security::validate_socket_access_acl(
+            &post_acl,
+            euid,
             post.st_gid,
-            post.st_mode & 0o7777
-        ));
+            socket_group_gid,
+        ) {
+            unlink_pinned_if_owned(ident);
+            return Err(format!("unix socket `{}`: {msg}", sock.display()));
+        }
+    } else {
+        let target_mode: libc::mode_t = if socket_group_gid.is_some() {
+            0o660
+        } else {
+            0o600
+        };
+        if unsafe { libc::fchmodat(parent_fd.as_raw_fd(), sock_c.as_ptr(), target_mode, 0) } != 0 {
+            let err = std::io::Error::last_os_error();
+            unlink_pinned_if_owned(ident);
+            return Err(format!(
+                "set permissions {:04o} on unix socket `{}`: {err}",
+                target_mode,
+                sock.display()
+            ));
+        }
+        let post = fstatat_nofollow(parent_fd.as_raw_fd(), &sock_c).map_err(|e| {
+            unlink_pinned_if_owned(ident);
+            format!("re-stat bound unix socket `{}`: {e}", sock.display())
+        })?;
+        match read_bound_socket_acl() {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                unlink_pinned_if_owned(ident);
+                return Err(format!(
+                    "unix socket `{}` acquired unexpected POSIX ACL during setup",
+                    sock.display()
+                ));
+            }
+            Err(err) => {
+                unlink_pinned_if_owned(ident);
+                return Err(err);
+            }
+        }
+        let gid_ok = socket_group_gid.is_none_or(|gid| post.st_gid == gid);
+        #[allow(clippy::unnecessary_cast)]
+        if (post.st_mode & libc::S_IFMT) != libc::S_IFSOCK
+            || post.st_uid != euid
+            || !gid_ok
+            || (post.st_mode & 0o7777) != target_mode
+            || (post.st_dev as u64) != ident.dev
+            || (post.st_ino as u64) != ident.ino
+        {
+            unlink_pinned_if_owned(ident);
+            return Err(format!(
+                "unix socket `{}` failed ownership/mode verification before accept (uid={}, gid={}, mode={:04o})",
+                sock.display(),
+                post.st_uid,
+                post.st_gid,
+                post.st_mode & 0o7777
+            ));
+        }
     }
     drop(lock_file);
     Ok((listener, sock.to_path_buf(), ident))
@@ -2752,5 +2917,270 @@ has_explicit_time: true,
                 "invalid receipt header `{raw}` must be rejected"
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn delegated_unix_socket_validates_acl_inheritance_and_never_widens_mask() {
+        use clio_fs::fs_security::{
+            PosixAcl, encode_linux_posix_acl, validate_socket_access_acl,
+            validate_socket_default_acl,
+        };
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::io::AsRawFd;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let euid = unsafe { libc::geteuid() };
+            let groups = test_assignable_groups();
+            assert!(!groups.is_empty());
+            let (sock_gid, sock_group_name) = groups[0].clone();
+
+            // 1. Policy checks: reject masked/unmasked named peers and read-only owning group,
+            //    accept owning-group `rw` with zero unintended peer access (#1).
+            let compat_sock_acl = PosixAcl {
+                user_obj: 0o6,
+                group_obj: 0o6,
+                other: 0o0,
+                mask: Some(0o6),
+                named_users: vec![(65534, 0o0)],
+                named_groups: vec![],
+            };
+            validate_socket_access_acl(&compat_sock_acl, euid, sock_gid, Some(sock_gid))
+                .expect("compatible socket ACL with owning-group rw must pass");
+            assert!(
+                validate_socket_access_acl(
+                    &PosixAcl {
+                        named_users: vec![(65534, 0o6)],
+                        ..compat_sock_acl.clone()
+                    },
+                    euid,
+                    sock_gid,
+                    Some(sock_gid),
+                )
+                .is_err(),
+                "unmasked named peer on socket ACL must be rejected"
+            );
+            assert!(
+                validate_socket_access_acl(
+                    &PosixAcl {
+                        group_obj: 0o5,
+                        ..compat_sock_acl.clone()
+                    },
+                    euid,
+                    sock_gid,
+                    Some(sock_gid),
+                )
+                .is_err(),
+                "owning-group r-x (blocking connect) must be rejected"
+            );
+            assert!(
+                validate_socket_default_acl(
+                    &PosixAcl {
+                        user_obj: 0o7,
+                        group_obj: 0o5,
+                        other: 0o0,
+                        mask: Some(0o5),
+                        named_users: vec![(65534, 0o6)],
+                        named_groups: vec![],
+                    },
+                    euid,
+                    Some(sock_gid),
+                )
+                .is_err(),
+                "incompatible default ACL with masked named writer / missing group write must be rejected"
+            );
+
+            let base = std::env::temp_dir().join(format!(
+                "clio-sock-acl-test-{}-{}",
+                std::process::id(),
+                now_epoch_ms()
+            ));
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir_all(&base).unwrap();
+            std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+            let set_def_acl = |dir: &Path, acl: &PosixAcl| -> bool {
+                let f = std::fs::OpenOptions::new().read(true).open(dir).unwrap();
+                let raw = encode_linux_posix_acl(acl);
+                unsafe {
+                    libc::fsetxattr(
+                        f.as_raw_fd(),
+                        c"system.posix_acl_default".as_ptr(),
+                        raw.as_ptr().cast::<libc::c_void>(),
+                        raw.len(),
+                        0,
+                    ) == 0
+                }
+            };
+
+            // 2. Live Linux test: parent with default ACL `g::r-x, m::r-x, u:65534:rw-` MUST fail
+            //    closed BEFORE binding (no socket created, no TCP fallback) (#1).
+            let ro_dir = base.join("ro-def-acl");
+            clio_fs::fs_security::ensure_dir_with_access(
+                &ro_dir,
+                clio_fs::EvidenceAccess::ReaderGroup(sock_gid),
+            )
+            .unwrap();
+            let ro_def = PosixAcl {
+                user_obj: 0o7,
+                group_obj: 0o5,
+                other: 0o0,
+                mask: Some(0o5),
+                named_users: vec![(65534, 0o6)],
+                named_groups: vec![],
+            };
+            if set_def_acl(&ro_dir, &ro_def) {
+                let bad_sock = ro_dir.join("otlp.sock");
+                let bad_cfg = ClioConfig {
+                    compute: clio_compute::ComputeConfig::default(),
+                    machine: "test-host".into(),
+                    server: ServerConfig {
+                        http_listen: Some("127.0.0.1:0".into()),
+                        allow_non_loopback: false,
+                        unix_socket: Some(bad_sock.clone()),
+                        unix_socket_group: Some(sock_group_name.clone()),
+                        max_request_bytes: "1 MiB".into(),
+                    },
+                    storage: StorageConfig {
+                        data_dir: base.join("data-ro"),
+                        global_max_bytes: "32 MiB".into(),
+                        max_streams: 4,
+                        reader_group: None,
+                    },
+                    signals: SignalsConfig::default(),
+                    remote: crate::config::RemoteConfig::default(),
+                };
+                assert!(
+                    start_server(&bad_cfg, None).await.is_err(),
+                    "incompatible socket default ACL must fail closed before binding without TCP fallback"
+                );
+                assert!(!bad_sock.exists(), "must not leave bound socket on ACL failure");
+
+                // 3. Live Linux test: parent with default ACL `g::rw-, m::rw-, u:65534:rw-` where
+                //    `u:65534` would gain write access MUST fail closed without widening mask (#1).
+                let masked_dir = base.join("masked-writer-def-acl");
+                clio_fs::fs_security::ensure_dir_with_access(
+                    &masked_dir,
+                    clio_fs::EvidenceAccess::ReaderGroup(sock_gid),
+                )
+                .unwrap();
+                let masked_def = PosixAcl {
+                    user_obj: 0o7,
+                    group_obj: 0o6,
+                    other: 0o0,
+                    mask: Some(0o4),
+                    named_users: vec![(65534, 0o6)],
+                    named_groups: vec![],
+                };
+                assert!(set_def_acl(&masked_dir, &masked_def));
+                let masked_sock = masked_dir.join("otlp.sock");
+                let masked_cfg = ClioConfig {
+                    compute: clio_compute::ComputeConfig::default(),
+                    machine: "test-host".into(),
+                    server: ServerConfig {
+                        http_listen: None,
+                        allow_non_loopback: false,
+                        unix_socket: Some(masked_sock.clone()),
+                        unix_socket_group: Some(sock_group_name),
+                        max_request_bytes: "1 MiB".into(),
+                    },
+                    storage: StorageConfig {
+                        data_dir: base.join("data-masked"),
+                        global_max_bytes: "32 MiB".into(),
+                        max_streams: 4,
+                        reader_group: None,
+                    },
+                    signals: SignalsConfig::default(),
+                    remote: crate::config::RemoteConfig::default(),
+                };
+                assert!(
+                    start_server(&masked_cfg, None).await.is_err(),
+                    "masked named writer default ACL must fail closed instead of fchmodat(0660) unmasking it"
+                );
+                assert!(!masked_sock.exists());
+            }
+
+            let _ = std::fs::remove_dir_all(&base);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_bind_rejects_insecure_existing_lock_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let groups = test_assignable_groups();
+            assert!(!groups.is_empty());
+            let (sock_gid, sock_group_name) = groups[0].clone();
+
+            let base = std::env::temp_dir().join(format!(
+                "clio-sock-lock-check-{}-{}",
+                std::process::id(),
+                now_epoch_ms()
+            ));
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir_all(&base).unwrap();
+            std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+            let run_dir = base.join("run");
+            clio_fs::fs_security::ensure_dir_with_access(
+                &run_dir,
+                clio_fs::EvidenceAccess::ReaderGroup(sock_gid),
+            )
+            .unwrap();
+            let sock = run_dir.join("otlp.sock");
+            let lock = run_dir.join("otlp.sock.lock");
+
+            // Pre-existing group-readable 0640 lock file must be rejected BEFORE try_lock (#12).
+            std::fs::write(&lock, b"").unwrap();
+            std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+            let cfg = ClioConfig {
+                compute: clio_compute::ComputeConfig::default(),
+                machine: "test-host".into(),
+                server: ServerConfig {
+                    http_listen: Some("127.0.0.1:0".into()),
+                    allow_non_loopback: false,
+                    unix_socket: Some(sock.clone()),
+                    unix_socket_group: Some(sock_group_name),
+                    max_request_bytes: "1 MiB".into(),
+                },
+                storage: StorageConfig {
+                    data_dir: base.join("data"),
+                    global_max_bytes: "32 MiB".into(),
+                    max_streams: 4,
+                    reader_group: None,
+                },
+                signals: SignalsConfig::default(),
+                remote: crate::config::RemoteConfig::default(),
+            };
+            assert!(
+                start_server(&cfg, None).await.is_err(),
+                "insecure existing 0640 socket lock file must fail closed before try_lock"
+            );
+            assert!(!sock.exists(), "socket must not be bound on lock failure");
+
+            // Symlink at lock file path must also fail closed (#12).
+            std::fs::remove_file(&lock).unwrap();
+            let decoy = base.join("decoy.lock");
+            std::fs::write(&decoy, b"").unwrap();
+            std::os::unix::fs::symlink(&decoy, &lock).unwrap();
+            assert!(
+                start_server(&cfg, None).await.is_err(),
+                "symlink socket lock file must fail closed"
+            );
+            assert!(!sock.exists());
+
+            let _ = std::fs::remove_dir_all(&base);
+        });
     }
 }

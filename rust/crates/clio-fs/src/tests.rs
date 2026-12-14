@@ -2680,33 +2680,46 @@ fn grouped_sync_enforces_order_and_retains_proven_prefix_on_injected_faults() {
         "sync barrier must run Data -> Len -> Dir in strict order"
     );
 
-    // 2. Inject failure at each stage (Data, Len, Dir): synced_through MUST retain only
-    //    previously proven `synced1` and surface the sync error.
+    // 2. Inject failure at each stage (Data, Len, Dir) on a fresh synced baseline:
+    //    `synced_through` MUST retain only previously proven progress and surface the sync error.
     for (idx, bad_stage) in [SyncStage::Data, SyncStage::Len, SyncStage::Dir]
         .into_iter()
         .enumerate()
     {
+        *fail_stage.lock().unwrap() = None;
+        let (_, _, base_pos) = writer.write_batch_sync_with_position(&[(
+            Arc::clone(&def),
+            sample_log_record(&format!("base-{idx}"), T0 + 1000 * (idx as u64 + 1)),
+        )]);
+        let base_pos = base_pos.expect("base append succeeds");
+        let proven_before_fault = writer
+            .sync_now()
+            .expect("baseline sync succeeds")
+            .expect("proven baseline watermark");
+        assert!(proven_before_fault.covers(&base_pos));
+
         *fail_stage.lock().unwrap() = Some(bad_stage);
         let (_, _, pos_next) = writer.write_batch_sync_with_position(&[(
             Arc::clone(&def),
-            sample_log_record(&format!("fault-{idx}"), T0 + 1000 * (idx as u64 + 1)),
+            sample_log_record(&format!("fault-{idx}"), T0 + 1000 * (idx as u64 + 1) + 500),
         )]);
         let pos_next = pos_next.expect("append succeeds before sync");
-        assert!(pos_next.end_byte > synced1.end_byte);
+        assert!(pos_next.end_byte > proven_before_fault.end_byte);
         assert!(
             writer.sync_now().is_err(),
             "sync_now must surface injected {bad_stage:?} error"
         );
         assert_eq!(
             writer.synced_through().as_ref(),
-            Some(&synced1),
+            Some(&proven_before_fault),
             "failed {bad_stage:?} sync must retain only previously proven progress"
         );
         assert!(writer.stats().sync_errors.load(Ordering::Relaxed) >= (idx as u64 + 1));
         assert!(writer.last_sync_error().is_some());
     }
 
-    // 3. Clear injected fault: next sync succeeds and advances over the full contiguous prefix.
+    // 3. Clear injected fault and write a fresh batch (retiring the poisoned generation into a
+    //    new epoch): next sync succeeds and proves only the new epoch's contiguous prefix.
     *fail_stage.lock().unwrap() = None;
     let (_, _, pos_final) = writer.write_batch_sync_with_position(&[(
         Arc::clone(&def),
@@ -2715,9 +2728,10 @@ fn grouped_sync_enforces_order_and_retains_proven_prefix_on_injected_faults() {
     let pos_final = pos_final.expect("final append receipt");
     let synced_final = writer
         .sync_now()
-        .expect("sync succeeds after fault clears")
+        .expect("sync succeeds after fault clears on fresh generation")
         .expect("synced watermark");
     assert!(synced_final.covers(&pos_final));
+    assert!(!synced_final.covers(&pos1));
     assert!(writer.last_sync_error().is_none());
 }
 
@@ -2887,4 +2901,311 @@ fn reader_group_applies_0750_0640_across_lifecycle_keeping_owner_lock_private() 
         saw_evidence >= 3,
         "expected policy, segment/active, and sidecar evidence files"
     );
+}
+
+#[test]
+fn reopen_unsynced_tail_syncs_before_slot_reuse_and_refuses_reuse_on_sync_fault() {
+    use crate::store::{DefRef, Pending, StreamCore, SyncStage};
+    use std::sync::Mutex;
+
+    let tmp = TempDir::new("reopen-unsynced-tail");
+    let make_pending = |msg: &str, ts: u64| Pending {
+        def: DefRef::Def(Arc::new(Definition::service("journal"))),
+        line: serde_json::to_vec(&sample_log_record(msg, ts)).unwrap(),
+        _def_charge: None,
+    };
+
+    // Simulate crash: batch 1 synced into slot 0, batch 2 appended unsynced into slot 1, then drop.
+    let (end1, end2) = {
+        let mut core = StreamCore::open_with_access(
+            &tmp.0,
+            Some(small_policy()),
+            crate::EvidenceAccess::Private,
+        )
+        .unwrap();
+        let (_, _, p1, res1) = core.append_records_counted_with_pos(&[make_pending("b1", T0)], T0);
+        res1.unwrap();
+        let end1 = p1.unwrap().end_byte;
+        core.sync_active().unwrap();
+        let (_, _, p2, res2) = core
+            .append_records_counted_with_pos(&[make_pending("b2-unsynced", T0 + 1000)], T0 + 1000);
+        res2.unwrap();
+        let end2 = p2.unwrap().end_byte;
+        assert!(end2 > end1);
+        (end1, end2)
+    };
+
+    let read_slots = || {
+        let bytes = fs::read(layout::committed_len_path(&tmp.0.join(active_name(1)))).unwrap();
+        let s0 = layout::parse_committed_len_slot(&bytes[..layout::LEN_SLOT_BYTES]).unwrap();
+        let s1 = layout::parse_committed_len_slot(&bytes[layout::LEN_SLOT_BYTES..]).unwrap();
+        (s0, s1)
+    };
+    let slots_before = read_slots();
+    assert!(slots_before == (end1, end2) || slots_before == (end2, end1));
+
+    // 1. If reopen durability sync fails, `try_reopen_active` MUST refuse reuse of gen 1 so
+    //    neither `.len` slot is overwritten (#2).
+    {
+        let mut core = StreamCore::open_with_access_and_hook(
+            &tmp.0,
+            Some(small_policy()),
+            crate::EvidenceAccess::Private,
+            Some(Arc::new(|stage| {
+                if stage == SyncStage::Data {
+                    Err(std::io::Error::other("reopen data sync failed"))
+                } else {
+                    Ok(())
+                }
+            })),
+        )
+        .unwrap();
+        assert_eq!(
+            core.active_gen(),
+            None,
+            "must not reuse unsynced active on sync fault"
+        );
+        let (_, _, p3, res3) = core
+            .append_records_counted_with_pos(&[make_pending("b3-fresh-gen", T0 + 2000)], T0 + 2000);
+        res3.unwrap();
+        assert_eq!(p3.unwrap().generation, 2, "must allocate fresh generation");
+        assert_eq!(
+            read_slots(),
+            slots_before,
+            "both gen-1 .len slots must remain completely untouched"
+        );
+    }
+
+    // 2. On clean reopen of an unsynced tail, Data -> Len -> Dir sync MUST run during reopen
+    //    BEFORE protecting the selected slot (#2).
+    let tmp2 = TempDir::new("reopen-unsynced-tail-clean");
+    {
+        let mut core = StreamCore::open_with_access(
+            &tmp2.0,
+            Some(small_policy()),
+            crate::EvidenceAccess::Private,
+        )
+        .unwrap();
+        core.append_records_counted_with_pos(&[make_pending("c1", T0)], T0)
+            .3
+            .unwrap();
+        core.sync_active().unwrap();
+        core.append_records_counted_with_pos(&[make_pending("c2-unsynced", T0 + 1000)], T0 + 1000)
+            .3
+            .unwrap();
+    }
+    let reopen_stages: Arc<Mutex<Vec<SyncStage>>> = Arc::new(Mutex::new(Vec::new()));
+    let st_cb = Arc::clone(&reopen_stages);
+    let core2 = StreamCore::open_with_access_and_hook(
+        &tmp2.0,
+        Some(small_policy()),
+        crate::EvidenceAccess::Private,
+        Some(Arc::new(move |stage| {
+            st_cb.lock().unwrap().push(stage);
+            Ok(())
+        })),
+    )
+    .unwrap();
+    assert_eq!(core2.active_gen(), Some(1));
+    assert_eq!(
+        *reopen_stages.lock().unwrap(),
+        vec![SyncStage::Data, SyncStage::Len, SyncStage::Dir],
+        "reopen must durably sync Data -> Len -> Dir before protecting recovered .len slot"
+    );
+}
+
+#[test]
+fn failed_sync_poisons_active_generation_until_epoch_rotation() {
+    use crate::store::SyncStage;
+    use std::sync::Mutex;
+
+    let tmp = TempDir::new("sync-poison-gen");
+    let fail_data = Arc::new(Mutex::new(false));
+    let fail_cb = Arc::clone(&fail_data);
+    let opts = WriterOptions {
+        flush_interval: Duration::from_mins(1),
+        sync_interval: Duration::from_mins(1),
+        sync_hook: Some(Arc::new(move |stage| {
+            if stage == SyncStage::Data && *fail_cb.lock().unwrap() {
+                return Err(std::io::Error::other("simulated writeback EIO"));
+            }
+            Ok(())
+        })),
+        ..WriterOptions::default()
+    };
+
+    let writer = AsyncLogWriter::open(&tmp.0, Some(small_policy()), &opts).unwrap();
+    let def = Arc::new(Definition::service("journal"));
+    let epoch1 = writer.epoch();
+
+    let (_, _, pos1) =
+        writer.write_batch_sync_with_position(&[(Arc::clone(&def), sample_log_record("b1", T0))]);
+    let pos1 = pos1.unwrap();
+    let synced1 = writer.sync_now().unwrap().unwrap();
+    assert_eq!(synced1, pos1);
+
+    // Append batch 2 and fail Data sync (simulating Linux writeback discarding dirty pages).
+    let (_, _, pos2) = writer.write_batch_sync_with_position(&[(
+        Arc::clone(&def),
+        sample_log_record("b2-lost-writeback", T0 + 1000),
+    )]);
+    let pos2 = pos2.unwrap();
+    *fail_data.lock().unwrap() = true;
+    assert!(writer.sync_now().is_err());
+    assert_eq!(writer.synced_through().as_ref(), Some(&synced1));
+
+    // Even after the fault clears (as Linux errseq_t does on second fsync!), retrying `sync_now`
+    // MUST STILL FAIL and MUST NOT falsely certify `pos2` (#3).
+    *fail_data.lock().unwrap() = false;
+    assert!(
+        writer.sync_now().is_err(),
+        "poisoned generation must refuse retry certification"
+    );
+    assert_eq!(
+        writer.synced_through().as_ref(),
+        Some(&synced1),
+        "poisoned retry must not advance synced_through over uncertain tail"
+    );
+
+    // Appending a new batch retires the poisoned generation and rotates the writer epoch so
+    // `pos2` from `epoch1` can never be certified by subsequent writes in `epoch2`.
+    let (_, _, pos3) = writer.write_batch_sync_with_position(&[(
+        Arc::clone(&def),
+        sample_log_record("b3-new-epoch", T0 + 2000),
+    )]);
+    let pos3 = pos3.unwrap();
+    assert_ne!(
+        pos3.epoch, epoch1,
+        "recovery from poisoned generation must rotate epoch"
+    );
+    assert_eq!(pos3.generation, 2);
+    let synced3 = writer.sync_now().unwrap().unwrap();
+    assert!(synced3.covers(&pos3));
+    assert!(
+        !synced3.covers(&pos2),
+        "new epoch watermark must never certify poisoned receipt from prior epoch"
+    );
+}
+
+#[test]
+fn continuous_ingestion_does_not_starve_grouped_sync_deadline() {
+    use std::sync::atomic::AtomicBool;
+
+    let tmp = TempDir::new("continuous-sync-no-starve");
+    let opts = WriterOptions {
+        flush_interval: Duration::from_millis(15),
+        sync_interval: Duration::from_millis(40),
+        ..WriterOptions::default()
+    };
+    let writer = Arc::new(AsyncLogWriter::open(&tmp.0, Some(small_policy()), &opts).unwrap());
+    let stop = Arc::new(AtomicBool::new(false));
+    let w_bg = Arc::clone(&writer);
+    let stop_bg = Arc::clone(&stop);
+    let def = Arc::new(Definition::service("journal"));
+
+    // Hammer the writer continuously with zero idle gaps while waiting for grouped sync.
+    let producer = std::thread::spawn(move || {
+        let mut seq = 0_u64;
+        while !stop_bg.load(Ordering::Relaxed) {
+            let _ = w_bg.write_batch_sync_with_position(&[(
+                Arc::clone(&def),
+                sample_log_record(&format!("burst-{seq}"), T0 + seq),
+            )]);
+            seq += 1;
+        }
+    });
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut first_synced = None;
+    let mut advanced_synced = None;
+    while std::time::Instant::now() < deadline {
+        if let Some(pos) = writer.synced_through() {
+            if first_synced.is_none() {
+                first_synced = Some(pos);
+            } else if first_synced
+                .as_ref()
+                .is_some_and(|p| pos.end_byte > p.end_byte || pos.generation > p.generation)
+            {
+                advanced_synced = Some(pos);
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    stop.store(true, Ordering::Relaxed);
+    producer.join().unwrap();
+
+    assert!(
+        first_synced.is_some() && advanced_synced.is_some(),
+        "grouped sync must keep advancing under continuous ingestion without starving sync_deadline (first={first_synced:?}, second={advanced_synced:?})"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn maintain_dir_locks_before_touching_permissions_and_preserves_reader_group() {
+    use std::os::unix::fs::MetadataExt;
+
+    let tmp = TempDir::new("maintain-reader-group");
+    let stream_dir = tmp.0.join("logs-stream");
+    let gid = unsafe { libc::getegid() };
+    let access = crate::EvidenceAccess::ReaderGroup(gid);
+    let policy = Policy {
+        retain_seconds: 3600,
+        rotate_seconds: 3600,
+        segment_bytes: 4096,
+        max_bytes: 64 * 1024,
+        zstd_level: 1,
+    };
+    let opts = WriterOptions {
+        evidence_access: access,
+        flush_interval: Duration::from_millis(20),
+        sync_interval: Duration::from_millis(20),
+        ..WriterOptions::default()
+    };
+
+    let now_ms = now_epoch_ms();
+    let writer = AsyncLogWriter::open(&stream_dir, Some(policy), &opts).unwrap();
+    let def = Arc::new(Definition::service("svc"));
+    let _ = writer.write_batch_sync(&[(Arc::clone(&def), sample_log_record("live-row", now_ms))]);
+    let _ = writer.sync_now().unwrap();
+
+    // 1. While live owner holds `owner.lock`, `maintain_dir` must return `owner_busy` WITHOUT
+    //    revoking `0750` on the live directory or `0640` on evidence files (#7).
+    let busy = maintain_dir(&stream_dir, None, now_ms + 1000, true).unwrap();
+    assert!(busy.owner_busy, "live owner must cause owner_busy");
+    let live_meta = fs::symlink_metadata(&stream_dir).unwrap();
+    assert_eq!(
+        live_meta.mode() & 0o777,
+        0o750,
+        "owner_busy maintain_dir must never revoke reader_group 0750 on live stream"
+    );
+
+    // 2. Once owner stops, `maintain_dir` succeeds and preserves 0750/0640 + gid on newly
+    //    published segments and sidecars while keeping owner.lock at 0600 (#7).
+    drop(writer);
+    let rep = maintain_dir(&stream_dir, None, now_ms + 2000, true).unwrap();
+    assert!(!rep.owner_busy);
+    assert!(rep.rotated);
+    assert!(stream_dir.join(seg_name(1)).exists());
+    assert!(stream_dir.join(idx_name(1)).exists());
+    assert_eq!(
+        fs::symlink_metadata(&stream_dir).unwrap().mode() & 0o777,
+        0o750
+    );
+    for entry in fs::read_dir(&stream_dir).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().into_string().unwrap();
+        let meta = fs::symlink_metadata(entry.path()).unwrap();
+        if name == "owner.lock" {
+            assert_eq!(meta.mode() & 0o777, 0o600);
+        } else {
+            assert_eq!(
+                meta.mode() & 0o777,
+                0o640,
+                "maintained evidence file `{name}` must stay 0640"
+            );
+            assert_eq!(meta.gid(), gid);
+        }
+    }
 }

@@ -975,6 +975,8 @@ pub fn stats_dir(dir: impl AsRef<Path>) -> Result<StoreStats, FsError> {
 
 /// Run recovery, compression, and retention as the owner. If another process owns
 /// the stream, it maintains it itself: report `owner_busy` and change nothing.
+/// Preserves an existing stream's `reader_group` access policy without modifying
+/// permissions before acquiring `owner.lock`.
 pub fn maintain_dir(
     dir: impl AsRef<Path>,
     policy: Option<Policy>,
@@ -982,7 +984,20 @@ pub fn maintain_dir(
     force_rotate: bool,
 ) -> Result<MaintainReport, FsError> {
     let dir = dir.as_ref();
-    match LogFsStore::open(dir, policy) {
+    let access = fs_security::detect_existing_dir_evidence_access(dir)?;
+    maintain_dir_with_access(dir, policy, now_ms, force_rotate, access)
+}
+
+/// Run recovery, compression, and retention as the owner with an explicit [`EvidenceAccess`].
+pub fn maintain_dir_with_access(
+    dir: impl AsRef<Path>,
+    policy: Option<Policy>,
+    now_ms: u64,
+    force_rotate: bool,
+    access: EvidenceAccess,
+) -> Result<MaintainReport, FsError> {
+    let dir = dir.as_ref();
+    match LogFsStore::open_with_access(dir, policy, access) {
         Ok(mut store) => store.maintain_report(now_ms, force_rotate),
         Err(FsError::StreamBusy) => Ok(MaintainReport {
             rotated: false,

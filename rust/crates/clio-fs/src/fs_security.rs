@@ -228,8 +228,8 @@ pub fn parse_linux_posix_acl(raw: &[u8]) -> io::Result<PosixAcl> {
     })
 }
 
-/// Encode a [`PosixAcl`] in Linux `posix_acl_xattr` canonical order (for testing).
-#[cfg(test)]
+/// Encode a [`PosixAcl`] in Linux `posix_acl_xattr` canonical order.
+#[cfg(any(test, target_os = "linux"))]
 #[must_use]
 pub fn encode_linux_posix_acl(acl: &PosixAcl) -> Vec<u8> {
     let mut out = Vec::new();
@@ -420,6 +420,173 @@ pub fn validate_default_acl(
     Ok(())
 }
 
+/// Controls how a directory's `system.posix_acl_default` is validated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirDefaultAclMode {
+    /// Storage/evidence directory: children must inherit read-only `EvidenceAccess`.
+    Evidence,
+    /// Unix socket parent directory: newly bound sockets inherit connect (`rw`) access for the
+    /// delegated ingress group only (or owner-only when private), never activating masked writers.
+    UnixSocketParent,
+}
+
+/// Evaluate a Unix socket parent directory's default ACL (`system.posix_acl_default`) before
+/// binding a socket so incompatible inheritance fails closed before socket creation.
+pub fn validate_socket_default_acl(
+    acl: &PosixAcl,
+    euid: u32,
+    socket_group_gid: Option<u32>,
+) -> Result<(), String> {
+    if (acl.user_obj & 0o6) != 0o6 {
+        return Err(format!(
+            "socket parent default ACL owner entry {:o} must grant rw",
+            acl.user_obj
+        ));
+    }
+    if acl.other != 0 {
+        return Err(format!(
+            "socket parent default ACL inherits world access (other={:o})",
+            acl.other
+        ));
+    }
+    let mask = acl.mask.unwrap_or(0o7);
+    for &(uid, perm) in &acl.named_users {
+        if uid == euid {
+            continue;
+        }
+        let eff = perm & mask;
+        if eff != 0 {
+            return Err(format!(
+                "socket parent default ACL inherits access for named user uid {uid} (effective {eff:o})"
+            ));
+        }
+    }
+    for &(gid, perm) in &acl.named_groups {
+        let eff = perm & mask;
+        if socket_group_gid != Some(gid) && eff != 0 {
+            return Err(format!(
+                "socket parent default ACL inherits access for named group gid {gid} (effective {eff:o})"
+            ));
+        }
+    }
+    let eff_group = acl.group_obj & mask;
+    match socket_group_gid {
+        None => {
+            if eff_group != 0 {
+                return Err(format!(
+                    "socket parent default ACL conflicts with private socket mode (effective owning group {eff_group:o})"
+                ));
+            }
+        }
+        Some(_) => {
+            if (eff_group & 0o6) != 0o6 {
+                return Err(format!(
+                    "socket parent default ACL leaves owning group effective perms {eff_group:o} (missing rw for ingress group without widening ACL mask)"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Evaluate a bound Unix socket's extended access ACL (`system.posix_acl_access`) before accepting
+/// connections, without ever widening its ACL mask.
+pub fn validate_socket_access_acl(
+    acl: &PosixAcl,
+    euid: u32,
+    st_gid: u32,
+    socket_group_gid: Option<u32>,
+) -> Result<(), String> {
+    if (acl.user_obj & 0o6) != 0o6 {
+        return Err(format!(
+            "socket ACL owner entry {:o} must grant rw",
+            acl.user_obj
+        ));
+    }
+    if acl.other != 0 {
+        return Err(format!(
+            "socket ACL grants world access (other={:o})",
+            acl.other
+        ));
+    }
+    let mask = acl
+        .mask
+        .ok_or_else(|| "extended socket ACL missing ACL_MASK".to_owned())?;
+    for &(uid, perm) in &acl.named_users {
+        if uid == euid {
+            continue;
+        }
+        let eff = perm & mask;
+        if eff != 0 {
+            return Err(format!(
+                "socket ACL grants unexpected access to named user uid {uid} (effective {eff:o})"
+            ));
+        }
+    }
+    for &(gid, perm) in &acl.named_groups {
+        let eff = perm & mask;
+        if socket_group_gid != Some(gid) && eff != 0 {
+            return Err(format!(
+                "socket ACL grants unexpected access to named group gid {gid} (effective {eff:o})"
+            ));
+        }
+    }
+    let eff_group = acl.group_obj & mask;
+    match socket_group_gid {
+        None => {
+            if eff_group != 0 {
+                return Err(format!(
+                    "private socket ACL grants access to owning group gid {st_gid} (effective {eff_group:o})"
+                ));
+            }
+        }
+        Some(target_gid) => {
+            if st_gid != target_gid {
+                return Err(format!(
+                    "ACL-bearing socket is owned by gid {st_gid}, expected {target_gid}"
+                ));
+            }
+            if (eff_group & 0o6) != 0o6 {
+                return Err(format!(
+                    "socket ACL effective owning group permissions ({eff_group:o}) do not grant rw for ingress group gid {target_gid}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Returns `true` iff native POSIX ACL xattr verification is implemented on this platform.
+#[must_use]
+pub const fn supports_native_posix_acl_verification() -> bool {
+    cfg!(target_os = "linux")
+}
+
+/// Fail closed when delegated group access is requested on a platform where native POSIX ACL
+/// verification is unimplemented.
+pub fn enforce_acl_verification_support(
+    native_supported: bool,
+    access: EvidenceAccess,
+) -> io::Result<()> {
+    if !native_supported && access != EvidenceAccess::Private {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "delegated group access requires native POSIX ACL verification, which is only implemented on Linux",
+        ));
+    }
+    Ok(())
+}
+
+/// Fail closed if the current platform cannot verify POSIX ACLs natively.
+pub fn require_native_posix_acl_verification() -> io::Result<()> {
+    if !supports_native_posix_acl_verification() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "delegated group access requires native POSIX ACL verification, which is only implemented on Linux",
+        ));
+    }
+    Ok(())
+}
 /// Resolve a local Unix group name to its numeric GID via `getgrnam_r`.
 pub fn resolve_local_group(name: &str) -> io::Result<u32> {
     let trimmed = name.trim();
@@ -510,8 +677,10 @@ pub fn can_assign_group(gid: u32) -> io::Result<bool> {
     }
 }
 
-/// Resolve a local group name and verify that the current process is allowed to assign it.
+/// Resolve a local group name and verify that native POSIX ACL verification is available
+/// and the current process is allowed to assign the group.
 pub fn resolve_assignable_group(name: &str) -> io::Result<u32> {
+    require_native_posix_acl_verification()?;
     let gid = resolve_local_group(name)?;
     if !can_assign_group(gid)? {
         return Err(io::Error::new(
@@ -615,7 +784,124 @@ fn read_fd_posix_acls(
     _fd: std::os::unix::io::RawFd,
     _is_dir: bool,
 ) -> io::Result<(Option<PosixAcl>, Option<PosixAcl>)> {
-    Ok((None, None))
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "native POSIX ACL verification is not implemented on this platform",
+    ))
+}
+
+#[cfg(unix)]
+fn read_fd_posix_acls_checked(
+    fd: std::os::unix::io::RawFd,
+    is_dir: bool,
+    access: EvidenceAccess,
+) -> io::Result<(Option<PosixAcl>, Option<PosixAcl>)> {
+    enforce_acl_verification_support(supports_native_posix_acl_verification(), access)?;
+    match read_fd_posix_acls(fd, is_dir) {
+        Ok(acls) => Ok(acls),
+        Err(err)
+            if err.kind() == io::ErrorKind::Unsupported
+                && !supports_native_posix_acl_verification()
+                && access == EvidenceAccess::Private =>
+        {
+            Ok((None, None))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Read an extended POSIX access ACL from an `O_PATH` descriptor (used for Unix domain sockets
+/// which cannot be opened `O_RDONLY` on Linux).
+#[cfg(unix)]
+pub fn read_path_fd_posix_acl_access(
+    path_fd: std::os::unix::io::RawFd,
+    access: EvidenceAccess,
+) -> io::Result<Option<PosixAcl>> {
+    enforce_acl_verification_support(supports_native_posix_acl_verification(), access)?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+        let proc_path = CString::new(format!("/proc/self/fd/{path_fd}")).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "NUL in /proc/self/fd path")
+        })?;
+        let mut buf = vec![0u8; 256];
+        loop {
+            let rc = unsafe {
+                libc::getxattr(
+                    proc_path.as_ptr(),
+                    c"system.posix_acl_access".as_ptr(),
+                    buf.as_mut_ptr().cast::<libc::c_void>(),
+                    buf.len(),
+                )
+            };
+            if rc >= 0 {
+                let len = usize::try_from(rc).unwrap_or(0);
+                let acl = parse_linux_posix_acl(&buf[..len])?;
+                return Ok(acl.is_extended().then_some(acl));
+            }
+            let err = io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::ENODATA | libc::EOPNOTSUPP) => return Ok(None),
+                Some(libc::ERANGE) => {
+                    let needed_rc = unsafe {
+                        libc::getxattr(
+                            proc_path.as_ptr(),
+                            c"system.posix_acl_access".as_ptr(),
+                            std::ptr::null_mut(),
+                            0,
+                        )
+                    };
+                    if needed_rc < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    let needed = usize::try_from(needed_rc).unwrap_or(0);
+                    if needed > 64 * 1024 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("POSIX ACL xattr too large ({needed} bytes)"),
+                        ));
+                    }
+                    buf.resize(needed.max(1), 0);
+                }
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("unable to verify socket POSIX ACL xattr: {err}"),
+                    ));
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path_fd;
+        if access == EvidenceAccess::Private {
+            Ok(None)
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "native POSIX ACL verification is not implemented on this platform",
+            ))
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn set_fd_posix_acl_access(fd: std::os::unix::io::RawFd, acl: &PosixAcl) -> io::Result<()> {
+    let encoded = encode_linux_posix_acl(acl);
+    if unsafe {
+        libc::fsetxattr(
+            fd,
+            c"system.posix_acl_access".as_ptr(),
+            encoded.as_ptr().cast::<libc::c_void>(),
+            encoded.len(),
+            0,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Offline replay only needs read access, including through a service ACL.
@@ -718,7 +1004,8 @@ fn verify_ancestor_dir_fd(fd: &fs::File, path: &Path, euid: u32) -> io::Result<(
         ));
     }
     if !is_root_sticky {
-        let (access_acl, _) = read_fd_posix_acls(fd.as_raw_fd(), false)?;
+        let (access_acl, _) =
+            read_fd_posix_acls_checked(fd.as_raw_fd(), false, EvidenceAccess::Private)?;
         if let Some(acl) = access_acl {
             let mask = acl.mask.unwrap_or(0o7);
             if ((acl.group_obj & mask) & 0o2) != 0 || (acl.other & 0o2) != 0 {
@@ -758,11 +1045,30 @@ fn verify_ancestor_dir_fd(fd: &fs::File, path: &Path, euid: u32) -> io::Result<(
 }
 
 #[cfg(unix)]
+fn validate_dir_default_acl_for_mode(
+    def: &PosixAcl,
+    euid: u32,
+    access: EvidenceAccess,
+    allow_traverse_only_group: bool,
+    mode: DirDefaultAclMode,
+) -> Result<(), String> {
+    match mode {
+        DirDefaultAclMode::Evidence => {
+            validate_default_acl(def, euid, access, allow_traverse_only_group)
+        }
+        DirDefaultAclMode::UnixSocketParent => {
+            validate_socket_default_acl(def, euid, access.group_gid())
+        }
+    }
+}
+
+#[cfg(unix)]
 fn verify_dir_fd_read_only(
     fd: &fs::File,
     path: &Path,
     access: EvidenceAccess,
     allow_traverse_only_group: bool,
+    default_acl_mode: DirDefaultAclMode,
 ) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     use std::os::unix::io::AsRawFd;
@@ -806,9 +1112,16 @@ fn verify_dir_fd_read_only(
             ),
         ));
     }
-    let (access_acl, default_acl) = read_fd_posix_acls(fd.as_raw_fd(), true)?;
+    let (access_acl, default_acl) = read_fd_posix_acls_checked(fd.as_raw_fd(), true, access)?;
     if let Some(def) = default_acl.as_ref() {
-        validate_default_acl(def, euid, access, allow_traverse_only_group).map_err(|msg| {
+        validate_dir_default_acl_for_mode(
+            def,
+            euid,
+            access,
+            allow_traverse_only_group,
+            default_acl_mode,
+        )
+        .map_err(|msg| {
             io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!("directory `{}`: {msg}", path.display()),
@@ -853,14 +1166,21 @@ fn verify_dir_fd_read_only(
                 ),
             ));
         }
-        if (mode & 0o070) != 0 && meta.gid() != target_gid {
+        let perm = mode & 0o777;
+        let perm_ok = perm == 0o750 || (allow_traverse_only_group && perm == 0o710);
+        if meta.gid() != target_gid || !perm_ok {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!(
-                    "directory `{}` grants group mode {:04o} to gid {}, expected {target_gid}",
+                    "existing directory `{}` (gid {}, mode {:04o}) must already grant compatible {} access to gid {target_gid} before enabling group delegation",
                     path.display(),
-                    mode,
-                    meta.gid()
+                    meta.gid(),
+                    perm,
+                    if allow_traverse_only_group {
+                        "0750/0710"
+                    } else {
+                        "0750"
+                    }
                 ),
             ));
         }
@@ -875,6 +1195,7 @@ fn apply_and_verify_dir_fd(
     access: EvidenceAccess,
     created_here: bool,
     allow_traverse_only_group: bool,
+    default_acl_mode: DirDefaultAclMode,
 ) -> io::Result<()> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::os::unix::io::AsRawFd;
@@ -918,9 +1239,16 @@ fn apply_and_verify_dir_fd(
             ),
         ));
     }
-    let (access_acl, default_acl) = read_fd_posix_acls(fd.as_raw_fd(), true)?;
+    let (access_acl, default_acl) = read_fd_posix_acls_checked(fd.as_raw_fd(), true, access)?;
     if let Some(def) = default_acl.as_ref() {
-        validate_default_acl(def, euid, access, allow_traverse_only_group).map_err(|msg| {
+        validate_dir_default_acl_for_mode(
+            def,
+            euid,
+            access,
+            allow_traverse_only_group,
+            default_acl_mode,
+        )
+        .map_err(|msg| {
             io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!("directory `{}`: {msg}", path.display()),
@@ -943,7 +1271,7 @@ fn apply_and_verify_dir_fd(
                 ));
             }
             if meta.gid() != target_gid {
-                if !created_here && (acl.group_obj & mask) != 0 {
+                if !created_here {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
                         format!(
@@ -957,9 +1285,16 @@ fn apply_and_verify_dir_fd(
             }
         }
         let post = fd.metadata()?;
-        let (post_acl, post_def) = read_fd_posix_acls(fd.as_raw_fd(), true)?;
+        let (post_acl, post_def) = read_fd_posix_acls_checked(fd.as_raw_fd(), true, access)?;
         if let Some(def) = post_def.as_ref() {
-            validate_default_acl(def, euid, access, allow_traverse_only_group).map_err(|msg| {
+            validate_dir_default_acl_for_mode(
+                def,
+                euid,
+                access,
+                allow_traverse_only_group,
+                default_acl_mode,
+            )
+            .map_err(|msg| {
                 io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     format!("directory `{}`: {msg}", path.display()),
@@ -1010,7 +1345,15 @@ fn apply_and_verify_dir_fd(
             }
         }
         EvidenceAccess::ReaderGroup(target_gid) => {
-            if !created_here {
+            if created_here {
+                if meta.gid() != target_gid {
+                    fchown_group_fd(fd, target_gid)?;
+                }
+                let desired = 0o750;
+                if (mode & 0o7777) != desired {
+                    fd.set_permissions(fs::Permissions::from_mode(desired))?;
+                }
+            } else {
                 if (mode & 0o007) != 0 {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
@@ -1021,35 +1364,24 @@ fn apply_and_verify_dir_fd(
                         ),
                     ));
                 }
-                if (mode & 0o070) != 0 && meta.gid() != target_gid {
+                let perm = mode & 0o777;
+                let perm_ok = perm == 0o750 || (allow_traverse_only_group && perm == 0o710);
+                if meta.gid() != target_gid || !perm_ok {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
                         format!(
-                            "directory `{}` grants group mode {:04o} to gid {}, expected {target_gid}",
+                            "existing directory `{}` (gid {}, mode {:04o}) must already be provisioned for gid {target_gid} ({}) before enabling group delegation",
                             path.display(),
-                            mode,
-                            meta.gid()
+                            meta.gid(),
+                            perm,
+                            if allow_traverse_only_group {
+                                "0750/0710"
+                            } else {
+                                "0750"
+                            }
                         ),
                     ));
                 }
-            }
-            if meta.gid() != target_gid {
-                fchown_group_fd(fd, target_gid)?;
-            }
-            let keep_setgid = if !created_here && meta.gid() == target_gid {
-                mode & 0o2000
-            } else {
-                0
-            };
-            let target_perm =
-                if !created_here && allow_traverse_only_group && (mode & 0o777) == 0o710 {
-                    0o710
-                } else {
-                    0o750
-                };
-            let desired = keep_setgid | target_perm;
-            if (mode & 0o7777) != desired {
-                fd.set_permissions(fs::Permissions::from_mode(desired))?;
             }
             let post = fd.metadata()?;
             let post_perm = post.mode() & 0o777;
@@ -1115,6 +1447,35 @@ pub fn validate_ancestor_chain_with_access_read_only(
     path: &Path,
     leaf_access: Option<EvidenceAccess>,
     allow_traverse_only_group: bool,
+) -> io::Result<(PathBuf, bool)> {
+    validate_ancestor_chain_with_mode_read_only(
+        path,
+        leaf_access,
+        allow_traverse_only_group,
+        DirDefaultAclMode::Evidence,
+    )
+}
+
+/// Non-mutating descriptor walk for a Unix socket parent directory, validating its default ACL
+/// against socket inheritance rules (`validate_socket_default_acl`).
+pub fn validate_socket_parent_chain_read_only(
+    path: &Path,
+    socket_group_gid: Option<u32>,
+) -> io::Result<(PathBuf, bool)> {
+    let leaf_access = socket_group_gid.map_or(EvidenceAccess::Private, EvidenceAccess::ReaderGroup);
+    validate_ancestor_chain_with_mode_read_only(
+        path,
+        Some(leaf_access),
+        socket_group_gid.is_some(),
+        DirDefaultAclMode::UnixSocketParent,
+    )
+}
+
+fn validate_ancestor_chain_with_mode_read_only(
+    path: &Path,
+    leaf_access: Option<EvidenceAccess>,
+    allow_traverse_only_group: bool,
+    default_acl_mode: DirDefaultAclMode,
 ) -> io::Result<(PathBuf, bool)> {
     let path = normalize_macos_os_prefix(path);
     let path = path.as_ref();
@@ -1183,14 +1544,18 @@ pub fn validate_ancestor_chain_with_access_read_only(
                                 // When the target does not exist yet, verify the nearest existing
                                 // parent's default ACL won't conflict with `leaf_access` inheritance.
                                 if let Some(access) = leaf_access {
-                                    let (_, def_acl) =
-                                        read_fd_posix_acls(cur_fd.as_raw_fd(), true)?;
+                                    let (_, def_acl) = read_fd_posix_acls_checked(
+                                        cur_fd.as_raw_fd(),
+                                        true,
+                                        access,
+                                    )?;
                                     if let Some(def) = def_acl.as_ref() {
-                                        validate_default_acl(
+                                        validate_dir_default_acl_for_mode(
                                             def,
                                             euid,
                                             access,
                                             allow_traverse_only_group,
+                                            default_acl_mode,
                                         )
                                         .map_err(
                                             |msg| {
@@ -1229,7 +1594,13 @@ pub fn validate_ancestor_chain_with_access_read_only(
                     let next_fd = unsafe { fs::File::from_raw_fd(next_raw) };
                     cur_path.push(name);
                     if is_last && let Some(access) = leaf_access {
-                        verify_dir_fd_read_only(&next_fd, path, access, allow_traverse_only_group)?;
+                        verify_dir_fd_read_only(
+                            &next_fd,
+                            path,
+                            access,
+                            allow_traverse_only_group,
+                            default_acl_mode,
+                        )?;
                     } else {
                         verify_ancestor_dir_fd(&next_fd, path, euid)?;
                     }
@@ -1241,7 +1612,7 @@ pub fn validate_ancestor_chain_with_access_read_only(
     }
     #[cfg(not(unix))]
     {
-        let _ = (leaf_access, allow_traverse_only_group);
+        let _ = (leaf_access, allow_traverse_only_group, default_acl_mode);
         if path.exists() {
             Ok((path.to_path_buf(), true))
         } else {
@@ -1252,6 +1623,119 @@ pub fn validate_ancestor_chain_with_access_read_only(
                 false,
             ))
         }
+    }
+}
+
+/// Normalize a path lexically (resolving `.` and `..`) without touching the filesystem.
+fn lexical_normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
+    };
+    let mut out = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let _ = out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Resolve a path by canonicalizing its deepest existing ancestor and re-appending remaining
+/// components so symlinks and `..` cannot hide directory overlap.
+fn resolve_with_canonical_prefix(path: &Path) -> PathBuf {
+    let norm = lexical_normalize(path);
+    let mut probe = norm.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(canon) = fs::canonicalize(probe) {
+            let mut out = canon;
+            for part in tail.into_iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        let Some(name) = probe.file_name() else {
+            return norm;
+        };
+        tail.push(name.to_os_string());
+        match probe.parent() {
+            Some(p) if !p.as_os_str().is_empty() => probe = p,
+            _ => return norm,
+        }
+    }
+}
+
+/// Return `true` iff `candidate` is located inside (or equal to) `tree_root` either lexically
+/// or after resolving existing symlinks on either path.
+#[must_use]
+pub fn path_overlaps_tree(candidate: &Path, tree_root: &Path) -> bool {
+    let lex_cand = lexical_normalize(candidate);
+    let lex_root = lexical_normalize(tree_root);
+    if lex_cand.starts_with(&lex_root) {
+        return true;
+    }
+    let res_cand = resolve_with_canonical_prefix(candidate);
+    let res_root = resolve_with_canonical_prefix(tree_root);
+    res_cand.starts_with(&res_root)
+}
+
+/// Detect the effective [`EvidenceAccess`] already provisioned on an existing stream directory
+/// without mutating permissions or taking locks. Returns [`EvidenceAccess::Private`] if the
+/// directory does not exist yet or is private.
+pub fn detect_existing_dir_evidence_access(dir: &Path) -> io::Result<EvidenceAccess> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+
+        let norm = normalize_macos_os_prefix(dir);
+        let cpath = CString::new(norm.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in directory path"))?;
+        let raw = unsafe {
+            libc::open(
+                cpath.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::NotFound {
+                return Ok(EvidenceAccess::Private);
+            }
+            return Err(err);
+        }
+        let fd = unsafe { File::from_raw_fd(raw) };
+        let meta = fd.metadata()?;
+        let mode = meta.mode() & 0o777;
+        let (access_acl, _) =
+            read_fd_posix_acls_checked(fd.as_raw_fd(), true, EvidenceAccess::Private)?;
+        if let Some(acl) = access_acl {
+            let mask = acl.mask.unwrap_or(0o7);
+            let eff_group = acl.group_obj & mask;
+            if eff_group == 0o5 {
+                return Ok(EvidenceAccess::ReaderGroup(meta.gid()));
+            }
+            return Ok(EvidenceAccess::Private);
+        }
+        if mode == 0o750 {
+            Ok(EvidenceAccess::ReaderGroup(meta.gid()))
+        } else {
+            Ok(EvidenceAccess::Private)
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(EvidenceAccess::Private)
     }
 }
 
@@ -1272,7 +1756,7 @@ pub fn audit_existing_tree_read_only(root: &Path, access: EvidenceAccess) -> io:
             access: EvidenceAccess,
             depth: usize,
         ) -> io::Result<()> {
-            verify_dir_fd_read_only(dir_fd, dir_path, access, false)?;
+            verify_dir_fd_read_only(dir_fd, dir_path, access, false, DirDefaultAclMode::Evidence)?;
             if depth == 0 {
                 return Ok(());
             }
@@ -1346,9 +1830,11 @@ pub fn audit_existing_tree_read_only(root: &Path, access: EvidenceAccess) -> io:
                             ),
                         ));
                     }
-                    let file_access = if name == "owner.lock"
-                        || name == "compute.checkpoint"
-                        || name == "compute.decisions"
+                    let name_str = name.to_string_lossy();
+                    let file_access = if name_str == "owner.lock"
+                        || name_str.ends_with(".lock")
+                        || name_str == "compute.checkpoint"
+                        || name_str == "compute.decisions"
                     {
                         EvidenceAccess::Private
                     } else {
@@ -1377,7 +1863,7 @@ pub fn audit_existing_tree_read_only(root: &Path, access: EvidenceAccess) -> io:
             return Err(err);
         }
         let root_fd = unsafe { fs::File::from_raw_fd(raw) };
-        audit_dir_fd(&root_fd, root.as_ref(), access, 3)
+        audit_dir_fd(&root_fd, root.as_ref(), access, 8)
     }
     #[cfg(not(unix))]
     {
@@ -1408,6 +1894,55 @@ pub fn ensure_dir_with_access_fd(
     path: &Path,
     access: EvidenceAccess,
     allow_traverse_only_group: bool,
+) -> io::Result<File> {
+    ensure_dir_with_mode_fd(
+        path,
+        access,
+        allow_traverse_only_group,
+        DirDefaultAclMode::Evidence,
+    )
+}
+
+/// Ensure a Unix socket parent directory exists with pinned descriptor, validating any default
+/// ACL against socket inheritance rules (`validate_socket_default_acl`) before binding.
+pub fn ensure_socket_parent_dir_fd(path: &Path, socket_group_gid: Option<u32>) -> io::Result<File> {
+    let access = socket_group_gid.map_or(EvidenceAccess::Private, EvidenceAccess::ReaderGroup);
+    ensure_dir_with_mode_fd(
+        path,
+        access,
+        socket_group_gid.is_some(),
+        DirDefaultAclMode::UnixSocketParent,
+    )
+}
+
+/// Verify an already-pinned socket parent directory descriptor's `system.posix_acl_default`
+/// against socket inheritance rules without mutating the directory.
+#[cfg(unix)]
+pub fn verify_socket_parent_default_acl_fd(
+    parent_fd: &File,
+    parent_dir: &Path,
+    socket_group_gid: Option<u32>,
+) -> io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let euid = unsafe { libc::geteuid() };
+    let access = socket_group_gid.map_or(EvidenceAccess::Private, EvidenceAccess::ReaderGroup);
+    let (_, default_acl) = read_fd_posix_acls_checked(parent_fd.as_raw_fd(), true, access)?;
+    if let Some(def) = default_acl.as_ref() {
+        validate_socket_default_acl(def, euid, socket_group_gid).map_err(|msg| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("socket parent directory `{}`: {msg}", parent_dir.display()),
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn ensure_dir_with_mode_fd(
+    path: &Path,
+    access: EvidenceAccess,
+    allow_traverse_only_group: bool,
+    default_acl_mode: DirDefaultAclMode,
 ) -> io::Result<File> {
     let path = normalize_macos_os_prefix(path);
     let path = path.as_ref();
@@ -1542,6 +2077,7 @@ pub fn ensure_dir_with_access_fd(
                                 access,
                                 true,
                                 allow_traverse_only_group,
+                                DirDefaultAclMode::Evidence,
                             ) {
                                 drop(next_fd);
                                 let _ = unsafe {
@@ -1562,6 +2098,7 @@ pub fn ensure_dir_with_access_fd(
                         access,
                         created_here,
                         allow_traverse_only_group,
+                        default_acl_mode,
                     ) {
                         drop(next_fd);
                         if created_here {
@@ -1589,7 +2126,14 @@ pub fn ensure_dir_with_access_fd(
             }
         }
         if !saw_component {
-            apply_and_verify_dir_fd(&cur_fd, path, access, false, allow_traverse_only_group)?;
+            apply_and_verify_dir_fd(
+                &cur_fd,
+                path,
+                access,
+                false,
+                allow_traverse_only_group,
+                default_acl_mode,
+            )?;
         }
         for anc in &owned_ancestors {
             anc.sync_all()?;
@@ -1649,7 +2193,7 @@ fn verify_file_fd_read_only(file: &File, path: &Path, access: EvidenceAccess) ->
             ),
         ));
     }
-    let (access_acl, _) = read_fd_posix_acls(file.as_raw_fd(), false)?;
+    let (access_acl, _) = read_fd_posix_acls_checked(file.as_raw_fd(), false, access)?;
     if let Some(acl) = access_acl.as_ref() {
         validate_access_acl(acl, false, euid, meta.gid(), access, false).map_err(|msg| {
             io::Error::new(
@@ -1673,6 +2217,7 @@ fn verify_file_fd_read_only(file: &File, path: &Path, access: EvidenceAccess) ->
             }
         }
         EvidenceAccess::ReaderGroup(target_gid) => {
+            let perm = mode & 0o777;
             if (mode & 0o027) != 0 || (mode & 0o111) != 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -1683,14 +2228,14 @@ fn verify_file_fd_read_only(file: &File, path: &Path, access: EvidenceAccess) ->
                     ),
                 ));
             }
-            if (mode & 0o070) != 0 && meta.gid() != target_gid {
+            if meta.gid() != target_gid || perm != 0o640 {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     format!(
-                        "evidence file `{}` grants group mode {:04o} to gid {}, expected {target_gid}",
+                        "existing evidence file `{}` (gid {}, mode {:04o}) must already grant 0640 read access to gid {target_gid} before enabling reader_group",
                         path.display(),
-                        mode,
-                        meta.gid()
+                        meta.gid(),
+                        perm
                     ),
                 ));
             }
@@ -1743,7 +2288,7 @@ pub fn verify_evidence_file_fd(
                 ),
             ));
         }
-        let (access_acl, _) = read_fd_posix_acls(file.as_raw_fd(), false)?;
+        let (access_acl, _) = read_fd_posix_acls_checked(file.as_raw_fd(), false, access)?;
         if let Some(acl) = access_acl.as_ref() {
             // Never call fchmod on ACL-bearing files.
             if let EvidenceAccess::ReaderGroup(target_gid) = access {
@@ -1758,7 +2303,7 @@ pub fn verify_evidence_file_fd(
                     ));
                 }
                 if meta.gid() != target_gid {
-                    if !created_here && (acl.group_obj & mask) != 0 {
+                    if !created_here {
                         return Err(io::Error::new(
                             io::ErrorKind::PermissionDenied,
                             format!(
@@ -1772,7 +2317,7 @@ pub fn verify_evidence_file_fd(
                 }
             }
             let post = file.metadata()?;
-            let (post_acl, _) = read_fd_posix_acls(file.as_raw_fd(), false)?;
+            let (post_acl, _) = read_fd_posix_acls_checked(file.as_raw_fd(), false, access)?;
             let Some(post_acl) = post_acl else {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -1811,7 +2356,15 @@ pub fn verify_evidence_file_fd(
                 }
             }
             EvidenceAccess::ReaderGroup(target_gid) => {
-                if !created_here {
+                if created_here {
+                    if meta.gid() != target_gid {
+                        fchown_group_fd(file, target_gid)?;
+                    }
+                    if (mode & 0o777) != 0o640 {
+                        file.set_permissions(fs::Permissions::from_mode(0o640))?;
+                    }
+                } else {
+                    let perm = mode & 0o777;
                     if (mode & 0o027) != 0 || (mode & 0o111) != 0 {
                         return Err(io::Error::new(
                             io::ErrorKind::PermissionDenied,
@@ -1822,31 +2375,14 @@ pub fn verify_evidence_file_fd(
                             ),
                         ));
                     }
-                    if (mode & 0o070) != 0 && meta.gid() != target_gid {
+                    if meta.gid() != target_gid || perm != 0o640 {
                         return Err(io::Error::new(
                             io::ErrorKind::PermissionDenied,
                             format!(
-                                "evidence file `{}` grants group mode {:04o} to gid {}, expected {target_gid}",
+                                "existing evidence file `{}` (gid {}, mode {:04o}) must already grant 0640 read access to gid {target_gid}",
                                 path.display(),
-                                mode,
-                                meta.gid()
-                            ),
-                        ));
-                    }
-                }
-                if meta.gid() != target_gid {
-                    fchown_group_fd(file, target_gid)?;
-                }
-                if (mode & 0o777) != 0o640 {
-                    if enforce_mode || created_here {
-                        file.set_permissions(fs::Permissions::from_mode(0o640))?;
-                    } else {
-                        return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            format!(
-                                "evidence file `{}` mode {:04o} does not match 0640",
-                                path.display(),
-                                mode
+                                meta.gid(),
+                                perm
                             ),
                         ));
                     }
@@ -1881,11 +2417,84 @@ pub fn verify_private_file_fd(file: &File, path: &Path, enforce_mode: bool) -> i
 }
 
 #[cfg(unix)]
+fn open_dir_nofollow_walk(dir: &Path) -> io::Result<File> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    use std::path::Component;
+
+    let norm = normalize_macos_os_prefix(dir);
+    let open_root = |root: &str| -> io::Result<File> {
+        let c = CString::new(root)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in root path"))?;
+        let fd = unsafe {
+            libc::open(
+                c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(unsafe { File::from_raw_fd(fd) })
+        }
+    };
+
+    let mut cur_fd = if norm.is_absolute() {
+        open_root("/")?
+    } else {
+        open_root(".")?
+    };
+
+    for comp in norm.components() {
+        match comp {
+            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+            Component::ParentDir => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("refusing `..` traversal in `{}`", dir.display()),
+                ));
+            }
+            Component::Normal(part) => {
+                let cname = CString::new(part.as_bytes()).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "NUL in path component")
+                })?;
+                let next_raw = unsafe {
+                    libc::openat(
+                        cur_fd.as_raw_fd(),
+                        cname.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if next_raw < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::ELOOP) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!("refusing symlink component in `{}`", dir.display()),
+                        ));
+                    }
+                    return Err(err);
+                }
+                cur_fd = unsafe { File::from_raw_fd(next_raw) };
+            }
+        }
+    }
+    Ok(cur_fd)
+}
+
+#[cfg(unix)]
 fn open_pinned_parent_and_name(path: &Path) -> io::Result<(File, std::ffi::CString)> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::io::FromRawFd;
+    use std::path::Component;
 
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing `..` traversal in `{}`", path.display()),
+        ));
+    }
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -1896,21 +2505,10 @@ fn open_pinned_parent_and_name(path: &Path) -> io::Result<(File, std::ffi::CStri
             format!("path `{}` has no filename", path.display()),
         )
     })?;
-    let parent = normalize_macos_os_prefix(parent);
-    let parent_c = CString::new(parent.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in parent path"))?;
     let name_c = CString::new(name.as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in filename"))?;
-    let raw = unsafe {
-        libc::open(
-            parent_c.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if raw < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok((unsafe { File::from_raw_fd(raw) }, name_c))
+    let parent_fd = open_dir_nofollow_walk(parent)?;
+    Ok((parent_fd, name_c))
 }
 
 /// Open (or create) an evidence read/write file descriptor-relatively without following symlinks.
@@ -2274,10 +2872,119 @@ pub enum AtomicWriteOutcome {
 }
 
 #[cfg(unix)]
+struct ExistingTargetSnapshot {
+    dev: u64,
+    ino: u64,
+    gid: u32,
+    access_acl: Option<PosixAcl>,
+}
+
+/// Inspect an existing publication target through a no-follow descriptor on `parent_fd`,
+/// verifying it is a regular file owned by `euid` and reading/validating any existing POSIX ACL.
+#[cfg(unix)]
+fn inspect_existing_publish_target(
+    parent_fd: std::os::unix::io::RawFd,
+    target_c: &std::ffi::CStr,
+    target_path: &Path,
+    access: EvidenceAccess,
+) -> io::Result<Option<ExistingTargetSnapshot>> {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    let euid = unsafe { libc::geteuid() };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe {
+        libc::fstatat(
+            parent_fd,
+            target_c.as_ptr(),
+            &raw mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::NotFound {
+            return Ok(None);
+        }
+        return Err(err);
+    }
+    let ftype = st.st_mode & libc::S_IFMT;
+    if ftype == libc::S_IFLNK {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to publish over symlink `{}`",
+                target_path.display()
+            ),
+        ));
+    }
+    if ftype != libc::S_IFREG {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to publish over non-regular file `{}`",
+                target_path.display()
+            ),
+        ));
+    }
+    if st.st_uid != euid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to publish over file `{}` owned by uid {}, expected {euid}",
+                target_path.display(),
+                st.st_uid
+            ),
+        ));
+    }
+    let raw = unsafe {
+        libc::openat(
+            parent_fd,
+            target_c.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::NotFound {
+            return Ok(None);
+        }
+        return Err(err);
+    }
+    let file = unsafe { File::from_raw_fd(raw) };
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.uid() != euid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "existing target `{}` changed ownership or type during inspection",
+                target_path.display()
+            ),
+        ));
+    }
+    let (access_acl, _) = read_fd_posix_acls_checked(file.as_raw_fd(), false, access)?;
+    if let Some(acl) = access_acl.as_ref() {
+        validate_access_acl(acl, false, euid, meta.gid(), access, false).map_err(|msg| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("existing target `{}`: {msg}", target_path.display()),
+            )
+        })?;
+    }
+    Ok(Some(ExistingTargetSnapshot {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        gid: meta.gid(),
+        access_acl,
+    }))
+}
+
+#[cfg(unix)]
 fn check_publish_target_nofollow(
     parent_fd: std::os::unix::io::RawFd,
     target_c: &std::ffi::CStr,
     target_path: &Path,
+    expected_existing: Option<(u64, u64)>,
 ) -> io::Result<()> {
     let euid = unsafe { libc::geteuid() };
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -2325,7 +3032,364 @@ fn check_publish_target_nofollow(
             ),
         ));
     }
+    #[allow(clippy::unnecessary_cast)]
+    if let Some((dev, ino)) = expected_existing
+        && ((st.st_dev as u64) != dev || (st.st_ino as u64) != ino)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "publication target `{}` changed inode concurrently; refusing replace",
+                target_path.display()
+            ),
+        ));
+    }
     Ok(())
+}
+
+#[cfg(unix)]
+fn verify_temp_inode_before_publish(
+    parent_fd: std::os::unix::io::RawFd,
+    tmp_c: &std::ffi::CStr,
+    tmp_path: &Path,
+    expected_dev: u64,
+    expected_ino: u64,
+) -> io::Result<()> {
+    let euid = unsafe { libc::geteuid() };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe {
+        libc::fstatat(
+            parent_fd,
+            tmp_c.as_ptr(),
+            &raw mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    #[allow(clippy::unnecessary_cast)]
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG
+        || st.st_uid != euid
+        || (st.st_dev as u64) != expected_dev
+        || (st.st_ino as u64) != expected_ino
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "temporary file `{}` changed identity or type before publication",
+                tmp_path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Apply/reconcile ACL inheritance on a newly created replacement temporary file descriptor so:
+/// 1. Compatible per-file ACLs on an existing target are preserved (including exact mask) even
+///    when the parent lacks an equivalent default ACL.
+/// 2. Conflicting or broadening inherited ACLs on replacement fail closed.
+#[cfg(unix)]
+fn reconcile_replacement_temp_acl(
+    tmp_file: &File,
+    tmp_path: &Path,
+    existing: Option<&ExistingTargetSnapshot>,
+    access: EvidenceAccess,
+) -> io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+
+    let euid = unsafe { libc::geteuid() };
+    let (tmp_acl, _) = read_fd_posix_acls_checked(tmp_file.as_raw_fd(), false, access)?;
+    if let Some(ex) = existing {
+        match (&ex.access_acl, &tmp_acl) {
+            (Some(ex_acl), Some(inh_acl)) => {
+                if ex_acl != inh_acl {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "replacement temp file `{}` inherited ACL conflicting with existing target ACL",
+                            tmp_path.display()
+                        ),
+                    ));
+                }
+                if let EvidenceAccess::ReaderGroup(target_gid) = access {
+                    fchown_group_fd(tmp_file, target_gid)?;
+                }
+            }
+            (Some(ex_acl), None) => {
+                #[cfg(target_os = "linux")]
+                {
+                    if let EvidenceAccess::ReaderGroup(target_gid) = access {
+                        fchown_group_fd(tmp_file, target_gid)?;
+                    } else if ex.gid != unsafe { libc::getegid() } {
+                        let _ = fchown_group_fd(tmp_file, ex.gid);
+                    }
+                    set_fd_posix_acl_access(tmp_file.as_raw_fd(), ex_acl)?;
+                    let (recheck, _) =
+                        read_fd_posix_acls_checked(tmp_file.as_raw_fd(), false, access)?;
+                    if recheck.as_ref() != Some(ex_acl) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!(
+                                "failed to preserve existing target ACL on `{}`",
+                                tmp_path.display()
+                            ),
+                        ));
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = (ex_acl, ex.gid);
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "cannot preserve existing target ACL on this platform",
+                    ));
+                }
+            }
+            (None, Some(inh_acl)) => {
+                // Existing target had no extended ACL; reject if parent default ACL would
+                // silently broaden grants (e.g. adding effective named user/group entries).
+                let mask = inh_acl.mask.unwrap_or(0o7);
+                let extra_named_user = inh_acl
+                    .named_users
+                    .iter()
+                    .any(|&(uid, perm)| uid != euid && (perm & mask) != 0);
+                let extra_named_group = inh_acl
+                    .named_groups
+                    .iter()
+                    .any(|&(_, perm)| (perm & mask) != 0);
+                if extra_named_user || extra_named_group {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "replacement temp file `{}` inherited broadening named ACL entries absent from existing target",
+                            tmp_path.display()
+                        ),
+                    ));
+                }
+            }
+            (None, None) => {}
+        }
+    }
+    verify_evidence_file_fd(tmp_file, tmp_path, access, true, true)
+}
+
+#[cfg(unix)]
+fn create_temp_in_pinned_parent(
+    parent_fd: &File,
+    parent_dir: &Path,
+    prefix: &str,
+    access: EvidenceAccess,
+) -> io::Result<(std::ffi::CString, PathBuf, File, u64, u64)> {
+    use std::ffi::CString;
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    for _ in 0..32 {
+        let name = format!(".{prefix}.{:016x}.tmp", temp_nonce());
+        let name_c = CString::new(name.as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in temp filename"))?;
+        let raw = unsafe {
+            libc::openat(
+                parent_fd.as_raw_fd(),
+                name_c.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                access.file_mode() as libc::c_uint,
+            )
+        };
+        if raw >= 0 {
+            let file = unsafe { File::from_raw_fd(raw) };
+            let meta = file.metadata()?;
+            return Ok((name_c, parent_dir.join(name), file, meta.dev(), meta.ino()));
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::AlreadyExists {
+            return Err(err);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!(
+            "failed to allocate unique temp file in `{}`",
+            parent_dir.display()
+        ),
+    ))
+}
+
+/// Temporary file pinned to its validated parent directory descriptor and inode identity
+/// (`st_dev`, `st_ino`) for race-free descriptor-relative publication.
+pub struct PinnedTempFile {
+    #[cfg(unix)]
+    parent_fd: File,
+    #[cfg(unix)]
+    tmp_name: std::ffi::CString,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    pub path: PathBuf,
+    pub file: Option<File>,
+    access: EvidenceAccess,
+    published: bool,
+}
+
+impl PinnedTempFile {
+    /// Borrow the writable temporary file handle before syncing/publishing.
+    pub fn file_mut(&mut self) -> io::Result<&mut File> {
+        self.file
+            .as_mut()
+            .ok_or_else(|| io::Error::other("temporary file handle already closed"))
+    }
+
+    /// Sync and atomically publish this temporary file to `target_path` inside the SAME pinned
+    /// parent directory, verifying both temporary inode identity and target no-follow safety.
+    pub fn sync_and_publish(mut self, target_path: &Path) -> io::Result<AtomicWriteOutcome> {
+        if let Some(f) = self.file.take() {
+            f.sync_all()?;
+        }
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            use std::os::unix::io::{AsRawFd, FromRawFd};
+
+            let target_name = target_path.file_name().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("target path `{}` has no filename", target_path.display()),
+                )
+            })?;
+            let target_c = CString::new(target_name.as_bytes()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "NUL in target filename")
+            })?;
+            verify_temp_inode_before_publish(
+                self.parent_fd.as_raw_fd(),
+                &self.tmp_name,
+                &self.path,
+                self.dev,
+                self.ino,
+            )?;
+            let existing = inspect_existing_publish_target(
+                self.parent_fd.as_raw_fd(),
+                &target_c,
+                target_path,
+                self.access,
+            )?;
+            if let Some(ex) = existing.as_ref()
+                && ex.access_acl.is_some()
+            {
+                let tmp_rd = unsafe {
+                    libc::openat(
+                        self.parent_fd.as_raw_fd(),
+                        self.tmp_name.as_ptr(),
+                        libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if tmp_rd < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let tmp_f = unsafe { File::from_raw_fd(tmp_rd) };
+                reconcile_replacement_temp_acl(&tmp_f, &self.path, Some(ex), self.access)?;
+                tmp_f.sync_all()?;
+            }
+            check_publish_target_nofollow(
+                self.parent_fd.as_raw_fd(),
+                &target_c,
+                target_path,
+                existing.as_ref().map(|e| (e.dev, e.ino)),
+            )?;
+            if unsafe {
+                libc::renameat(
+                    self.parent_fd.as_raw_fd(),
+                    self.tmp_name.as_ptr(),
+                    self.parent_fd.as_raw_fd(),
+                    target_c.as_ptr(),
+                )
+            } != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            self.published = true;
+            match self.parent_fd.sync_all() {
+                Ok(()) => Ok(AtomicWriteOutcome::Synced),
+                Err(err) => Ok(AtomicWriteOutcome::PublishedUnsynced(err)),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let parent = target_path.parent().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("path `{}` has no parent directory", target_path.display()),
+                )
+            })?;
+            fs::rename(&self.path, target_path)?;
+            self.published = true;
+            match sync_dir(parent) {
+                Ok(()) => Ok(AtomicWriteOutcome::Synced),
+                Err(err) => Ok(AtomicWriteOutcome::PublishedUnsynced(err)),
+            }
+        }
+    }
+}
+
+impl Drop for PinnedTempFile {
+    fn drop(&mut self) {
+        self.file = None;
+        if !self.published {
+            #[cfg(unix)]
+            {
+                use std::os::unix::io::AsRawFd;
+                let _ = unsafe {
+                    libc::unlinkat(self.parent_fd.as_raw_fd(), self.tmp_name.as_ptr(), 0)
+                };
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
+    }
+}
+
+/// Create a temporary evidence file pinned to a validated `O_NOFOLLOW` parent directory descriptor.
+pub fn create_pinned_evidence_temp_file(
+    dir: &Path,
+    prefix: &str,
+    access: EvidenceAccess,
+) -> io::Result<PinnedTempFile> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let parent_fd = open_dir_nofollow_walk(dir)?;
+        let (tmp_name, path, file, dev, ino) =
+            create_temp_in_pinned_parent(&parent_fd, dir, prefix, access)?;
+        if let Err(err) = verify_evidence_file_fd(&file, &path, access, true, true) {
+            drop(file);
+            let _ = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), tmp_name.as_ptr(), 0) };
+            return Err(err);
+        }
+        Ok(PinnedTempFile {
+            parent_fd,
+            tmp_name,
+            dev,
+            ino,
+            path,
+            file: Some(file),
+            access,
+            published: false,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let (path, file) = create_evidence_temp_file(dir, prefix, access)?;
+        Ok(PinnedTempFile {
+            path,
+            file: Some(file),
+            access,
+            published: false,
+        })
+    }
 }
 
 /// Publish an already-synced temporary file at `tmp_path` to `target_path` inside the same
@@ -2340,6 +3404,12 @@ pub fn publish_temp_file_checked(
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::io::AsRawFd;
 
+        if tmp_path.parent() != target_path.parent() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "temp file and target must share the same parent directory",
+            ));
+        }
         let (parent_fd, target_c) = open_pinned_parent_and_name(target_path)?;
         let tmp_name = tmp_path.file_name().ok_or_else(|| {
             io::Error::new(
@@ -2349,8 +3419,30 @@ pub fn publish_temp_file_checked(
         })?;
         let tmp_c = CString::new(tmp_name.as_bytes())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in temp filename"))?;
+        let euid = unsafe { libc::geteuid() };
+        let mut tmp_st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe {
+            libc::fstatat(
+                parent_fd.as_raw_fd(),
+                tmp_c.as_ptr(),
+                &raw mut tmp_st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if (tmp_st.st_mode & libc::S_IFMT) != libc::S_IFREG || tmp_st.st_uid != euid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to publish non-regular or foreign temp file `{}`",
+                    tmp_path.display()
+                ),
+            ));
+        }
         if let Err(err) =
-            check_publish_target_nofollow(parent_fd.as_raw_fd(), &target_c, target_path)
+            check_publish_target_nofollow(parent_fd.as_raw_fd(), &target_c, target_path, None)
         {
             let _ = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), tmp_c.as_ptr(), 0) };
             return Err(err);
@@ -2392,33 +3484,98 @@ pub fn publish_temp_file_checked(
     }
 }
 
-/// Atomically write `bytes` to `path` with `access` via an unpredictable temporary file,
-/// descriptor-relative no-follow checks, `fsync` of the file, `renameat`, and `fsync` of
-/// the parent directory.
+/// Atomically write `bytes` to `path` with `access` via a single retained `O_NOFOLLOW` parent
+/// directory descriptor, preserving compatible per-file ACLs on replacement, verifying temp
+/// inode identity and target no-follow safety, syncing file + renameat + syncing parent dir.
 pub fn atomic_write_evidence_checked(
     path: &Path,
     bytes: &[u8],
     access: EvidenceAccess,
 ) -> io::Result<AtomicWriteOutcome> {
-    let parent = path.parent().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("path `{}` has no parent directory", path.display()),
-        )
-    })?;
-    let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("clio");
-    let (tmp_path, mut file) = create_evidence_temp_file(parent, stem, access)?;
-    let write_res = (|| -> io::Result<()> {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    drop(file);
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("clio");
+        let (parent_fd, target_c) = open_pinned_parent_and_name(path)?;
+        let existing =
+            inspect_existing_publish_target(parent_fd.as_raw_fd(), &target_c, path, access)?;
+        let (tmp_c, tmp_path, mut tmp_file, tmp_dev, tmp_ino) =
+            create_temp_in_pinned_parent(&parent_fd, parent, stem, access)?;
+        let prep_and_write = (|| -> io::Result<()> {
+            reconcile_replacement_temp_acl(&tmp_file, &tmp_path, existing.as_ref(), access)?;
+            tmp_file.write_all(bytes)?;
+            tmp_file.sync_all()?;
+            Ok(())
+        })();
+        drop(tmp_file);
+        if let Err(err) = prep_and_write {
+            let _ = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), tmp_c.as_ptr(), 0) };
+            return Err(err);
+        }
+        if let Err(err) = verify_temp_inode_before_publish(
+            parent_fd.as_raw_fd(),
+            &tmp_c,
+            &tmp_path,
+            tmp_dev,
+            tmp_ino,
+        ) {
+            let _ = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), tmp_c.as_ptr(), 0) };
+            return Err(err);
+        }
+        if let Err(err) = check_publish_target_nofollow(
+            parent_fd.as_raw_fd(),
+            &target_c,
+            path,
+            existing.as_ref().map(|e| (e.dev, e.ino)),
+        ) {
+            let _ = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), tmp_c.as_ptr(), 0) };
+            return Err(err);
+        }
+        if unsafe {
+            libc::renameat(
+                parent_fd.as_raw_fd(),
+                tmp_c.as_ptr(),
+                parent_fd.as_raw_fd(),
+                target_c.as_ptr(),
+            )
+        } != 0
+        {
+            let err = io::Error::last_os_error();
+            let _ = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), tmp_c.as_ptr(), 0) };
+            return Err(err);
+        }
+        match parent_fd.sync_all() {
+            Ok(()) => Ok(AtomicWriteOutcome::Synced),
+            Err(err) => Ok(AtomicWriteOutcome::PublishedUnsynced(err)),
+        }
     }
-    publish_temp_file_checked(&tmp_path, path)
+    #[cfg(not(unix))]
+    {
+        let parent = path.parent().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("path `{}` has no parent directory", path.display()),
+            )
+        })?;
+        let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("clio");
+        let (tmp_path, mut file) = create_evidence_temp_file(parent, stem, access)?;
+        let write_res = (|| -> io::Result<()> {
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        drop(file);
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        publish_temp_file_checked(&tmp_path, path)
+    }
 }
 
 /// Atomically write `bytes` to `path` with `access`, returning `Err` if any step including
@@ -2449,36 +3606,39 @@ pub fn write_new_evidence_excl_checked(
     bytes: &[u8],
     access: EvidenceAccess,
 ) -> io::Result<AtomicWriteOutcome> {
-    let parent = path.parent().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("path `{}` has no parent directory", path.display()),
-        )
-    })?;
-    let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("clio");
-    let (tmp_path, mut file) = create_evidence_temp_file(parent, stem, access)?;
-    let write_res = (|| -> io::Result<()> {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    drop(file);
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
     #[cfg(unix)]
     {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
         use std::os::unix::io::AsRawFd;
 
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("clio");
         let (parent_fd, target_c) = open_pinned_parent_and_name(path)?;
-        let tmp_name = tmp_path.file_name().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "temp path has no filename")
-        })?;
-        let tmp_c = CString::new(tmp_name.as_bytes())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in temp filename"))?;
+        let (tmp_c, tmp_path, mut tmp_file, tmp_dev, tmp_ino) =
+            create_temp_in_pinned_parent(&parent_fd, parent, stem, access)?;
+        let write_res = (|| -> io::Result<()> {
+            verify_evidence_file_fd(&tmp_file, &tmp_path, access, true, true)?;
+            tmp_file.write_all(bytes)?;
+            tmp_file.sync_all()?;
+            Ok(())
+        })();
+        drop(tmp_file);
+        if let Err(err) = write_res {
+            let _ = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), tmp_c.as_ptr(), 0) };
+            return Err(err);
+        }
+        if let Err(err) = verify_temp_inode_before_publish(
+            parent_fd.as_raw_fd(),
+            &tmp_c,
+            &tmp_path,
+            tmp_dev,
+            tmp_ino,
+        ) {
+            let _ = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), tmp_c.as_ptr(), 0) };
+            return Err(err);
+        }
         let link_rc = unsafe {
             libc::linkat(
                 parent_fd.as_raw_fd(),
@@ -2525,6 +3685,24 @@ pub fn write_new_evidence_excl_checked(
     }
     #[cfg(not(unix))]
     {
+        let parent = path.parent().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("path `{}` has no parent directory", path.display()),
+            )
+        })?;
+        let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("clio");
+        let (tmp_path, mut file) = create_evidence_temp_file(parent, stem, access)?;
+        let write_res = (|| -> io::Result<()> {
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        drop(file);
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
         match fs::hard_link(&tmp_path, path) {
             Ok(()) => {
                 let _ = fs::remove_file(&tmp_path);
@@ -2959,6 +4137,234 @@ mod acl_and_access_tests {
                 );
             }
         }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn atomic_replace_preserves_compatible_per_file_acl_and_rejects_broadening() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::io::AsRawFd;
+
+        let gid = unsafe { libc::getegid() };
+        let access = EvidenceAccess::ReaderGroup(gid);
+        let base = std::env::temp_dir().join(format!(
+            "clio-fs-acl-replace-{}-{}",
+            std::process::id(),
+            temp_nonce()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // 1. Directory with NO default ACL; target has a compatible per-file ACL with masked
+        //    named writer (`u:65534:rw-`, `m::r--`). Atomic replacement MUST preserve that exact
+        //    ACL and mask instead of stripping or widening it (#6).
+        let dir_no_def = base.join("no-default");
+        ensure_dir_with_access(&dir_no_def, access).unwrap();
+        let target = dir_no_def.join("policy.json");
+        atomic_write_evidence(&target, b"{\"v\":1}\n", access).unwrap();
+        let file_acl = PosixAcl {
+            user_obj: 0o6,
+            group_obj: 0o4,
+            other: 0o0,
+            mask: Some(0o4),
+            named_users: vec![(65534, 0o6)],
+            named_groups: vec![],
+        };
+        let tfd = OpenOptions::new().read(true).open(&target).unwrap();
+        let raw_acl = encode_linux_posix_acl(&file_acl);
+        let rc = unsafe {
+            libc::fsetxattr(
+                tfd.as_raw_fd(),
+                c"system.posix_acl_access".as_ptr(),
+                raw_acl.as_ptr().cast::<libc::c_void>(),
+                raw_acl.len(),
+                0,
+            )
+        };
+        drop(tfd);
+        if rc == 0 {
+            atomic_write_evidence(&target, b"{\"v\":2}\n", access)
+                .expect("atomic replacement preserves compatible per-file ACL");
+            assert_eq!(fs::read(&target).unwrap(), b"{\"v\":2}\n");
+            let post_fd = OpenOptions::new().read(true).open(&target).unwrap();
+            let (post_acl, _) = read_fd_posix_acls(post_fd.as_raw_fd(), false).unwrap();
+            assert_eq!(
+                post_acl.as_ref(),
+                Some(&file_acl),
+                "per-file ACL and mask must be preserved identically across atomic replacement"
+            );
+
+            // 2. Existing non-ACL file inside a directory that gains a broadening default ACL
+            //    (effective named reader `u:65534:r--`) must fail closed on replacement (#6).
+            let dir_broad = base.join("broad-default");
+            ensure_dir_with_access(&dir_broad, access).unwrap();
+            let plain_target = dir_broad.join("pruned.json");
+            atomic_write_evidence(&plain_target, b"{\"ts\":1}\n", access).unwrap();
+            let dfd = OpenOptions::new().read(true).open(&dir_broad).unwrap();
+            let broad_def = PosixAcl {
+                user_obj: 0o7,
+                group_obj: 0o5,
+                other: 0o0,
+                mask: Some(0o5),
+                named_users: vec![(65534, 0o4)],
+                named_groups: vec![],
+            };
+            let raw_broad = encode_linux_posix_acl(&broad_def);
+            assert_eq!(
+                unsafe {
+                    libc::fsetxattr(
+                        dfd.as_raw_fd(),
+                        c"system.posix_acl_default".as_ptr(),
+                        raw_broad.as_ptr().cast::<libc::c_void>(),
+                        raw_broad.len(),
+                        0,
+                    )
+                },
+                0
+            );
+            assert!(
+                atomic_write_evidence(&plain_target, b"{\"ts\":2}\n", access).is_err(),
+                "replacement must reject broadening default ACL inheritance"
+            );
+            assert_eq!(fs::read(&plain_target).unwrap(), b"{\"ts\":1}\n");
+
+            // 3. Existing ACL-bearing file inside a directory with a DIFFERENT default ACL
+            //    must also fail closed on conflicting inheritance (#6).
+            let conflict_target = dir_broad.join("conflict.json");
+            let cfd = create_evidence_file_excl(&conflict_target, access).unwrap();
+            let diff_acl = PosixAcl {
+                user_obj: 0o6,
+                group_obj: 0o4,
+                other: 0o0,
+                mask: Some(0o4),
+                named_users: vec![(65533, 0o6)],
+                named_groups: vec![],
+            };
+            let raw_diff = encode_linux_posix_acl(&diff_acl);
+            assert_eq!(
+                unsafe {
+                    libc::fsetxattr(
+                        cfd.as_raw_fd(),
+                        c"system.posix_acl_access".as_ptr(),
+                        raw_diff.as_ptr().cast::<libc::c_void>(),
+                        raw_diff.len(),
+                        0,
+                    )
+                },
+                0
+            );
+            drop(cfd);
+            assert!(
+                atomic_write_evidence(&conflict_target, b"new\n", access).is_err(),
+                "replacement must reject conflicting inherited ACL"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reader_group_audit_and_open_reject_existing_private_0700_0600_trees() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let gid = unsafe { libc::getegid() };
+        let access = EvidenceAccess::ReaderGroup(gid);
+        let base = std::env::temp_dir().join(format!(
+            "clio-fs-private-tree-reject-{}-{}",
+            std::process::id(),
+            temp_nonce()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Pre-existing private 0700 data_dir + 0600 dormant stream evidence file.
+        let data_dir = base.join("data");
+        let stream_dir = data_dir.join("logs/dormant");
+        ensure_private_dir(&stream_dir).unwrap();
+        let active = stream_dir.join("active-00000000000000000001.jsonl");
+        atomic_write_private(&active, b"{\"msg\":\"old\"}\n").unwrap();
+
+        // Audit, ensure_dir, and open_evidence_file_rw must all fail closed on 0700/0600 (#9).
+        assert!(audit_existing_tree_read_only(&data_dir, access).is_err());
+        assert!(ensure_dir_with_access(&data_dir, access).is_err());
+        assert!(open_evidence_file_rw(&active, false, access).is_err());
+
+        // Provisioning dirs to 0750 while leaving the dormant evidence file at 0600 still fails.
+        for d in [&data_dir, &data_dir.join("logs"), &stream_dir] {
+            fs::set_permissions(d, fs::Permissions::from_mode(0o750)).unwrap();
+        }
+        assert!(
+            audit_existing_tree_read_only(&data_dir, access).is_err(),
+            "dormant 0600 evidence file must fail reader_group audit"
+        );
+
+        // Once offline provisioning sets the dormant evidence file to 0640, audit passes.
+        fs::set_permissions(&active, fs::Permissions::from_mode(0o640)).unwrap();
+        audit_existing_tree_read_only(&data_dir, access)
+            .expect("provisioned 0750/0640 tree passes reader_group audit");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn delegated_access_fails_closed_when_native_acl_verification_unavailable() {
+        // Simulates non-Linux Unix platforms where native ACL verification is unimplemented (#10).
+        let err = enforce_acl_verification_support(false, EvidenceAccess::ReaderGroup(1000))
+            .expect_err("delegated access must fail closed without native ACL verification");
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        enforce_acl_verification_support(false, EvidenceAccess::Private)
+            .expect("private mode remains allowed");
+        enforce_acl_verification_support(true, EvidenceAccess::ReaderGroup(1000))
+            .expect("delegated access allowed when native ACL verification is supported");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pinned_publish_rejects_intermediate_symlink_and_swapped_temp_inode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "clio-fs-pinned-publish-{}-{}",
+            std::process::id(),
+            temp_nonce()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let real_dir = base.join("real");
+        ensure_private_dir(&real_dir).unwrap();
+        let sym_parent = base.join("sym-parent");
+        std::os::unix::fs::symlink(&real_dir, &sym_parent).unwrap();
+
+        // 1. Intermediate symlink in parent component must be rejected by component-by-component
+        //    O_NOFOLLOW walk (#11).
+        let via_sym = sym_parent.join("policy.json");
+        assert!(atomic_write_private(&via_sym, b"bad").is_err());
+        assert!(write_new_evidence_excl(&via_sym, b"bad", EvidenceAccess::Private).is_err());
+        assert!(!real_dir.join("policy.json").exists());
+
+        // 2. Swapping the temp file inode before publication must be detected via (dev, ino)
+        //    and rejected without replacing target (#11).
+        let target = real_dir.join("seg-00000000000000000001.jsonl.zst");
+        atomic_write_private(&target, b"original").unwrap();
+        let mut pinned =
+            create_pinned_evidence_temp_file(&real_dir, "seg", EvidenceAccess::Private).unwrap();
+        pinned.file_mut().unwrap().write_all(b"legit").unwrap();
+        let tmp_path = pinned.path.clone();
+        // Replace the temp filename with a different inode at the same path.
+        fs::remove_file(&tmp_path).unwrap();
+        fs::write(&tmp_path, b"rogue-swap").unwrap();
+        assert!(
+            pinned.sync_and_publish(&target).is_err(),
+            "swapped temp inode must fail closed before renameat"
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"original");
 
         let _ = fs::remove_dir_all(&base);
     }

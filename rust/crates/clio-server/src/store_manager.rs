@@ -85,7 +85,7 @@ pub struct IngestStats {
 pub const HEADER_LOG_POSITION: &str = "Clio-Log-Position";
 
 /// Durable log sync watermark or append receipt for one admitted stream.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StreamSyncPosition {
     pub stream: String,
     pub epoch: String,
@@ -93,13 +93,67 @@ pub struct StreamSyncPosition {
     pub end_byte: u64,
 }
 
+impl<'de> Deserialize<'de> for StreamSyncPosition {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RawStreamSyncPosition {
+            stream: String,
+            epoch: String,
+            generation: u64,
+            end_byte: u64,
+        }
+        let raw = RawStreamSyncPosition::deserialize(deserializer)?;
+        let pos = Self {
+            stream: raw.stream,
+            epoch: raw.epoch,
+            generation: raw.generation,
+            end_byte: raw.end_byte,
+        };
+        pos.validate().map_err(serde::de::Error::custom)?;
+        Ok(pos)
+    }
+}
+
 impl StreamSyncPosition {
-    /// Return `true` iff `self` (a durable `synced_through` watermark) proves durability of
-    /// `receipt` (matching `stream` and `epoch`, and `(generation, end_byte)` at or beyond
-    /// `receipt`). Never compares across streams or epochs.
+    /// Enforce the exact `OpenAPI` / wire contract schema invariants (`stream`, `epoch`,
+    /// `generation >= 1`, `end_byte >= 1`, excluding `_other`).
+    pub fn validate(&self) -> Result<(), String> {
+        if self.stream.is_empty()
+            || self.stream.len() > 128
+            || self.stream == "_other"
+            || !self.stream.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+            })
+        {
+            return Err("invalid stream identifier in StreamSyncPosition".into());
+        }
+        if !(16..=64).contains(&self.epoch.len())
+            || !self
+                .epoch
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err("invalid epoch identifier in StreamSyncPosition".into());
+        }
+        if self.generation == 0 || self.end_byte == 0 {
+            return Err("generation and end_byte must be >= 1".into());
+        }
+        Ok(())
+    }
+
+    /// Return `true` iff both `self` and `receipt` satisfy schema constraints AND `self`
+    /// (a durable `synced_through` watermark) proves durability of `receipt` (matching `stream`
+    /// and `epoch`, and `(generation, end_byte)` at or beyond `receipt`). Never compares invalid
+    /// positions or across streams/epochs.
     #[must_use]
     pub fn covers(&self, receipt: &Self) -> bool {
-        self.stream == receipt.stream
+        self.validate().is_ok()
+            && receipt.validate().is_ok()
+            && self.stream == receipt.stream
             && self.epoch == receipt.epoch
             && (self.generation, self.end_byte) >= (receipt.generation, receipt.end_byte)
     }
@@ -131,22 +185,6 @@ impl StreamSyncPosition {
         let end_s = parts[3]
             .strip_prefix("end_byte=")
             .ok_or_else(|| "missing end_byte field".to_owned())?;
-        if stream.is_empty()
-            || stream.len() > 128
-            || stream == "_other"
-            || !stream.bytes().all(|b| {
-                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
-            })
-        {
-            return Err("invalid stream identifier in Clio-Log-Position".into());
-        }
-        if !(16..=64).contains(&epoch.len())
-            || !epoch
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
-            return Err("invalid epoch identifier in Clio-Log-Position".into());
-        }
         if gen_s.starts_with('0') || !gen_s.bytes().all(|b| b.is_ascii_digit()) {
             return Err("invalid generation integer in Clio-Log-Position".into());
         }
@@ -159,16 +197,23 @@ impl StreamSyncPosition {
         let end_byte: u64 = end_s
             .parse()
             .map_err(|_| "end_byte overflows u64".to_owned())?;
-        if generation == 0 || end_byte == 0 {
-            return Err("generation and end_byte must be >= 1".into());
-        }
-        Ok(Self {
+        let pos = Self {
             stream: stream.to_owned(),
             epoch: epoch.to_owned(),
             generation,
             end_byte,
-        })
+        };
+        pos.validate()?;
+        Ok(pos)
     }
+}
+
+/// Deterministic proof-set membership for `storage.synced_through` and `Clio-Log-Position`:
+/// excludes `_other` and caps membership to the first `max_streams` admitted streams in
+/// deterministic `BTreeSet` order so lowering `max_streams` below existing streams on disk
+/// never issues receipts for streams truncated out of `GET /stats` (#5).
+fn stream_in_bounded_proof_set(known: &BTreeSet<String>, stream: &str, max_streams: usize) -> bool {
+    stream != "_other" && known.iter().take(max_streams).any(|s| s == stream)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -957,6 +1002,7 @@ impl StreamManager {
         cfg: &ClioConfig,
         observer: Option<Arc<dyn IngestObserver>>,
     ) -> Result<Self, String> {
+        cfg.validate_secret_isolation()?;
         let evidence_access = cfg.resolve_evidence_access()?;
         let data_dir = cfg.storage.data_dir.clone();
         if matches!(evidence_access, EvidenceAccess::ReaderGroup(_))
@@ -1871,6 +1917,9 @@ impl StreamManager {
                     && let Some(ref stream) = single_dedicated_dest
                     && stream == dest_key.as_ref()
                     && let Some(pos) = log_pos
+                    && self.log_streams.lock().ok().is_some_and(|pool| {
+                        stream_in_bounded_proof_set(&pool.known, stream, self.max_streams)
+                    })
                 {
                     outcome.log_position = Some(StreamSyncPosition {
                         stream: stream.clone(),
@@ -5581,28 +5630,27 @@ impl StreamManager {
         }
     }
 
-    /// Snapshot per-stream durable `synced_through` watermarks for open admitted log streams,
-    /// excluding `_other`, sorted deterministically by stream slug and bounded by `max_streams`.
+    /// Snapshot per-stream durable `synced_through` watermarks for open admitted log streams
+    /// within the deterministic `max_streams` proof set (excluding `_other`).
     #[must_use]
     pub fn synced_through_snapshot(&self) -> Vec<StreamSyncPosition> {
         let Ok(guard) = self.log_streams.lock() else {
             return Vec::new();
         };
         let mut out = Vec::new();
-        for (stream, writer) in &guard.open {
+        for stream in guard.known.iter().take(self.max_streams) {
             if stream == "_other" {
                 continue;
             }
-            if let Some(pos) = writer.synced_through() {
+            if let Some(writer) = guard.open.get(stream)
+                && let Some(pos) = writer.synced_through()
+            {
                 out.push(StreamSyncPosition {
                     stream: stream.clone(),
                     epoch: pos.epoch,
                     generation: pos.generation,
                     end_byte: pos.end_byte,
                 });
-            }
-            if out.len() >= self.max_streams {
-                break;
             }
         }
         out
@@ -5629,11 +5677,15 @@ impl StreamManager {
         let mut synced_through = Vec::new();
         if let Ok(guard) = self.log_streams.lock() {
             streams += guard.known.len() + usize::from(guard.open.contains_key("_other"));
-            for (stream, w) in &guard.open {
+            for w in guard.open.values() {
                 writer_errors += w.stats().dropped_write_error.load(Ordering::Relaxed);
                 writer_errors += w.stats().sync_errors.load(Ordering::Relaxed);
-                if stream != "_other"
-                    && synced_through.len() < self.max_streams
+            }
+            for stream in guard.known.iter().take(self.max_streams) {
+                if stream == "_other" {
+                    continue;
+                }
+                if let Some(w) = guard.open.get(stream)
                     && let Some(pos) = w.synced_through()
                 {
                     synced_through.push(StreamSyncPosition {
@@ -8158,5 +8210,151 @@ max_bytes = "256KiB"
         );
         drop(mgr2);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lowered_max_streams_withholds_receipts_for_streams_outside_proof_set() {
+        let dir = std::env::temp_dir().join(format!(
+            "clio-lowered-max-streams-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        // Phase 1: seed 3 dedicated streams (`alpha`, `beta`, `gamma`) with max_streams = 3.
+        let mut cfg = test_cfg(&dir);
+        cfg.storage.max_streams = 3;
+        {
+            let mgr = StreamManager::open(&cfg, None).expect("open phase 1");
+            for svc in ["alpha", "beta", "gamma"] {
+                let def = Arc::new(Definition::service(svc));
+                let rec = LogRecord {
+                    body: Some(serde_json::json!(format!("seed-{svc}"))),
+                    ..Default::default()
+                };
+                let out = mgr.ingest_logs(vec![(def, rec)]);
+                assert_eq!(out.accepted, 1);
+                assert!(out.log_position.is_some());
+            }
+            mgr.sync_all_logs().unwrap();
+            mgr.flush_all();
+            mgr.close_writers();
+        }
+
+        // Phase 2: restart with lowered `max_streams = 2`. Only the deterministic first 2 streams
+        // (`alpha`, `beta`) may receive `Clio-Log-Position` receipts; `gamma` MUST have its
+        // receipt withheld so no stream ever receives a receipt omitted from `/stats` (#5).
+        cfg.storage.max_streams = 2;
+        let mgr2 = StreamManager::open(&cfg, None).expect("open phase 2");
+        let ingest_one = |svc: &str| {
+            let def = Arc::new(Definition::service(svc));
+            let rec = LogRecord {
+                body: Some(serde_json::json!(format!("phase2-{svc}"))),
+                ..Default::default()
+            };
+            mgr2.ingest_logs(vec![(def, rec)])
+        };
+
+        let out_gamma = ingest_one("gamma");
+        assert_eq!(out_gamma.accepted, 1);
+        assert!(
+            out_gamma.log_position.is_none(),
+            "stream outside bounded max_streams proof set must withhold Clio-Log-Position receipt"
+        );
+        let out_alpha = ingest_one("alpha");
+        let out_beta = ingest_one("beta");
+        let pos_alpha = out_alpha
+            .log_position
+            .expect("alpha inside bounded proof set gets receipt");
+        let pos_beta = out_beta
+            .log_position
+            .expect("beta inside bounded proof set gets receipt");
+        mgr2.sync_all_logs().unwrap();
+
+        let snap = mgr2.synced_through_snapshot();
+        let stats = mgr2.stats();
+        assert_eq!(snap.len(), 2);
+        assert_eq!(stats.storage.synced_through.len(), 2);
+        assert!(snap.iter().any(|w| w.covers(&pos_alpha)));
+        assert!(snap.iter().any(|w| w.covers(&pos_beta)));
+        assert!(
+            snap.iter().all(|w| w.stream != "gamma"),
+            "gamma must not appear/disappear inconsistently in synced_through"
+        );
+        assert!(
+            stats
+                .storage
+                .synced_through
+                .iter()
+                .all(|w| w.stream != "gamma")
+        );
+
+        mgr2.close_writers();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stream_sync_position_validates_deserialization_and_covers() {
+        let valid_epoch = "0123456789abcdef0123456789abcdef";
+
+        // 1. JSON deserialization rejects every schema violation and unknown fields (#13).
+        let invalid_jsons = [
+            format!(
+                r#"{{"stream":"_other","epoch":"{valid_epoch}","generation":1,"end_byte":64}}"#
+            ),
+            format!(r#"{{"stream":"","epoch":"{valid_epoch}","generation":1,"end_byte":64}}"#),
+            r#"{"stream":"journal","epoch":"short","generation":1,"end_byte":64}"#.to_owned(),
+            r#"{"stream":"journal","epoch":"NOTHEX0123456789abcdef0123456789","generation":1,"end_byte":64}"#.to_owned(),
+            format!(
+                r#"{{"stream":"journal","epoch":"{valid_epoch}","generation":0,"end_byte":64}}"#
+            ),
+            format!(
+                r#"{{"stream":"journal","epoch":"{valid_epoch}","generation":1,"end_byte":0}}"#
+            ),
+            format!(
+                r#"{{"stream":"journal","epoch":"{valid_epoch}","generation":1,"end_byte":64,"extra":true}}"#
+            ),
+        ];
+        for raw in &invalid_jsons {
+            assert!(
+                serde_json::from_str::<StreamSyncPosition>(raw).is_err(),
+                "invalid StreamSyncPosition JSON must fail deserialization: {raw}"
+            );
+        }
+
+        // 2. Manually constructed invalid StreamSyncPosition never satisfies `covers()` (#13).
+        let bad_cases = [
+            StreamSyncPosition {
+                stream: "_other".into(),
+                epoch: valid_epoch.into(),
+                generation: 1,
+                end_byte: 64,
+            },
+            StreamSyncPosition {
+                stream: "journal".into(),
+                epoch: "bad-epoch".into(),
+                generation: 1,
+                end_byte: 64,
+            },
+            StreamSyncPosition {
+                stream: "journal".into(),
+                epoch: valid_epoch.into(),
+                generation: 0,
+                end_byte: 64,
+            },
+            StreamSyncPosition {
+                stream: "journal".into(),
+                epoch: valid_epoch.into(),
+                generation: 1,
+                end_byte: 0,
+            },
+        ];
+        for bad in &bad_cases {
+            assert!(bad.validate().is_err());
+            assert!(
+                !bad.covers(bad),
+                "invalid position {bad:?} must never cover even itself"
+            );
+        }
     }
 }

@@ -97,6 +97,66 @@ impl ClioConfig {
         }
         Ok(Some(sock_gid))
     }
+
+    /// Return all configured credential/secret file paths paired with their config field names.
+    #[must_use]
+    pub fn configured_secret_paths(&self) -> Vec<(String, PathBuf)> {
+        let mut out = Vec::new();
+        for (idx, sink) in self.remote.otlp.iter().enumerate() {
+            if let Some(path) = &sink.bearer_token_file {
+                out.push((
+                    format!("remote.otlp[{idx}].bearer_token_file"),
+                    path.clone(),
+                ));
+            }
+        }
+        for (idx, sink) in self.remote.webhook.iter().enumerate() {
+            out.push((
+                format!("remote.webhook[{idx}].signing_secret_file"),
+                sink.signing_secret_file.clone(),
+            ));
+        }
+        out
+    }
+
+    /// Ensure no configured credential/secret file is placed inside a group-delegated storage
+    /// tree or delegated Unix socket directory (#8).
+    pub fn validate_secret_isolation(&self) -> Result<(), String> {
+        let secrets = self.configured_secret_paths();
+        if secrets.is_empty() {
+            return Ok(());
+        }
+        if self.storage.reader_group.is_some() && !self.storage.data_dir.as_os_str().is_empty() {
+            for (field, secret) in &secrets {
+                if clio_fs::fs_security::path_overlaps_tree(secret, &self.storage.data_dir) {
+                    return Err(format!(
+                        "{field} `{}` must not be placed inside delegated storage.data_dir `{}` when storage.reader_group is enabled",
+                        secret.display(),
+                        self.storage.data_dir.display()
+                    ));
+                }
+            }
+        }
+        if self.server.unix_socket_group.is_some()
+            && let Some(sock_parent) = self
+                .server
+                .unix_socket
+                .as_deref()
+                .and_then(Path::parent)
+                .filter(|p| !p.as_os_str().is_empty())
+        {
+            for (field, secret) in &secrets {
+                if clio_fs::fs_security::path_overlaps_tree(secret, sock_parent) {
+                    return Err(format!(
+                        "{field} `{}` must not be placed inside delegated unix socket directory `{}` when server.unix_socket_group is enabled",
+                        secret.display(),
+                        sock_parent.display()
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A validated `ClioConfig` paired with secret file contents read during the same load.
@@ -1090,6 +1150,49 @@ fn validate_config_and_load_secrets(
         }
     }
 
+    // Cross-check all configured secret/credential paths against group-delegated trees (#8).
+    if cfg.storage.reader_group.is_some() && !cfg.storage.data_dir.as_os_str().is_empty() {
+        for (field, secret) in cfg.configured_secret_paths() {
+            if clio_fs::fs_security::path_overlaps_tree(&secret, &cfg.storage.data_dir) {
+                report.error(
+                    field,
+                    "secret_inside_delegated_tree",
+                    format!(
+                        "secret file `{}` overlaps delegated storage.data_dir `{}`",
+                        secret.display(),
+                        cfg.storage.data_dir.display()
+                    ),
+                    Some("store credentials and tokens outside storage.data_dir in a strictly private 0700/0600 directory"),
+                );
+            }
+        }
+    }
+    if cfg.server.unix_socket_group.is_some()
+        && let Some(sock_parent) = cfg
+            .server
+            .unix_socket
+            .as_deref()
+            .and_then(Path::parent)
+            .filter(|p| !p.as_os_str().is_empty())
+    {
+        for (field, secret) in cfg.configured_secret_paths() {
+            if clio_fs::fs_security::path_overlaps_tree(&secret, sock_parent) {
+                report.error(
+                    field,
+                    "secret_inside_delegated_tree",
+                    format!(
+                        "secret file `{}` overlaps delegated unix socket directory `{}`",
+                        secret.display(),
+                        sock_parent.display()
+                    ),
+                    Some(
+                        "store credentials and tokens outside the delegated unix socket directory",
+                    ),
+                );
+            }
+        }
+    }
+
     (otlp_tokens, webhook_secrets)
 }
 
@@ -1225,6 +1328,15 @@ fn check_delegated_group(
     report: &mut ConfigCheckReport,
 ) -> Option<u32> {
     let name = group_name?;
+    if let Err(err) = clio_fs::fs_security::require_native_posix_acl_verification() {
+        report.error(
+            field,
+            "acl_verification_unsupported",
+            format!("{field} cannot be enabled on this platform: {err}"),
+            Some("group delegation with fail-closed POSIX ACL verification is supported on Linux"),
+        );
+        return None;
+    }
     let gid = match clio_fs::fs_security::resolve_local_group(name) {
         Ok(gid) => gid,
         Err(err) => {
@@ -1350,11 +1462,39 @@ fn check_unix_socket_path(
     if let Some(parent) = sock.parent()
         && !parent.as_os_str().is_empty()
     {
-        let access = socket_group_gid.map_or(
-            clio_fs::EvidenceAccess::Private,
-            clio_fs::EvidenceAccess::ReaderGroup,
-        );
-        check_writable_dir(field, parent, access, true, report);
+        let resolved_parent = resolve_against_cwd(parent);
+        match clio_fs::fs_security::validate_socket_parent_chain_read_only(
+            &resolved_parent,
+            socket_group_gid,
+        ) {
+            Ok((existing_dir, true)) => {
+                probe_dir_writable(field, &existing_dir, socket_group_gid, report);
+            }
+            Ok((nearest_anc, false)) => {
+                probe_dir_writable(field, &nearest_anc, socket_group_gid, report);
+                if Some(nearest_anc.as_path()) != resolved_parent.parent() {
+                    report.warning(
+                        field,
+                        "parent_dir_missing",
+                        format!(
+                            "`{}` and its immediate parent do not exist yet",
+                            resolved_parent.display()
+                        ),
+                        Some(
+                            "ensure the service has permission to create the directory on startup",
+                        ),
+                    );
+                }
+            }
+            Err(err) => {
+                report.error(
+                    field,
+                    "invalid_storage_directory",
+                    err.to_string(),
+                    Some("unix socket directories must have real, trusted, non-group-writable ancestors and compatible socket permissions/ACLs"),
+                );
+            }
+        }
     }
 }
 
@@ -2053,10 +2193,32 @@ data_dir = "{}"
             "world-accessible socket parent must fail unix_socket_group preflight"
         );
 
-        // 5. Valid reader_group on private (0700) existing dir passes preflight.
+        // 5. Valid assignable reader_group passes preflight (for new or properly provisioned 0750 data_dir),
+        //    while an unprovisioned existing 0700 data_dir fails closed (#9).
+        let unprov_data = base.join("unprovisioned-data");
+        std::fs::create_dir(&unprov_data).unwrap();
+        std::fs::set_permissions(&unprov_data, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let p_unprov = base.join("unprov-reader.toml");
+        std::fs::write(
+            &p_unprov,
+            format!(
+                r#"
+machine = "node-1"
+[storage]
+data_dir = "{}"
+reader_group = "{g1}"
+"#,
+                unprov_data.display(),
+            ),
+        )
+        .unwrap();
+        let rep_unprov = check_config_file(&p_unprov);
+        assert!(
+            !rep_unprov.ok,
+            "unprovisioned existing 0700 data_dir must fail closed when reader_group is enabled"
+        );
+
         let good_data = base.join("good-data");
-        std::fs::create_dir(&good_data).unwrap();
-        std::fs::set_permissions(&good_data, std::fs::Permissions::from_mode(0o700)).unwrap();
         let p_good_reader = base.join("good-reader.toml");
         std::fs::write(
             &p_good_reader,
@@ -2077,8 +2239,6 @@ reader_group = "{g1}"
         // 6. Distinct assignable reader_group + unix_socket_group pass preflight when >= 2 groups exist.
         if let Some(g2) = groups.get(1) {
             let good_run = base.join("good-run");
-            std::fs::create_dir(&good_run).unwrap();
-            std::fs::set_permissions(&good_run, std::fs::Permissions::from_mode(0o700)).unwrap();
             let p_distinct = base.join("good-distinct.toml");
             std::fs::write(
                 &p_distinct,
@@ -2104,6 +2264,118 @@ reader_group = "{g1}"
                 rep.diagnostics
             );
         }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delegated_config_rejects_secret_files_inside_delegated_trees() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let groups = assignable_group_names();
+        assert!(!groups.is_empty());
+        let g1 = &groups[0];
+
+        let base = std::env::temp_dir().join(format!("clio-secret-overlap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let g1_gid = clio_fs::fs_security::resolve_assignable_group(g1).unwrap();
+        let data_dir = base.join("data");
+        clio_fs::fs_security::ensure_dir_with_access(
+            &data_dir,
+            clio_fs::EvidenceAccess::ReaderGroup(g1_gid),
+        )
+        .unwrap();
+
+        // Place a webhook signing secret inside data_dir with 0640 + reader_group gid (#8).
+        let secret_inside = data_dir.join("webhook.secret");
+        clio_fs::fs_security::atomic_write_evidence(
+            &secret_inside,
+            b"top-secret-signing-key\n",
+            clio_fs::EvidenceAccess::ReaderGroup(g1_gid),
+        )
+        .unwrap();
+
+        let cfg_path = base.join("secret-in-data.toml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                r#"
+machine = "node-1"
+[storage]
+data_dir = "{}"
+reader_group = "{g1}"
+[[remote.webhook]]
+name = "alerts"
+url = "https://example.com/hook"
+signing_secret_file = "{}"
+"#,
+                data_dir.display(),
+                secret_inside.display(),
+            ),
+        )
+        .unwrap();
+        let rep = check_config_file(&cfg_path);
+        assert!(
+            !rep.ok,
+            "secret inside delegated data_dir must fail preflight"
+        );
+        assert!(
+            rep.diagnostics
+                .iter()
+                .any(|d| d.code == "secret_inside_delegated_tree"),
+            "expected secret_inside_delegated_tree, got {:?}",
+            rep.diagnostics
+        );
+
+        // Runtime validation must also reject overlapping secret paths before startup widens anything.
+        let parsed: ClioConfig =
+            toml::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert!(parsed.validate_secret_isolation().is_err());
+
+        // Also reject OTLP bearer_token_file placed inside a delegated unix socket parent directory.
+        let sock_dir = base.join("run");
+        let token_in_sock = sock_dir.join("otlp.token");
+        std::fs::create_dir(&sock_dir).unwrap();
+        std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+        std::fs::write(&token_in_sock, "bearer-token-value\n").unwrap();
+        std::fs::set_permissions(&token_in_sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let cfg_sock_path = base.join("token-in-sock.toml");
+        std::fs::write(
+            &cfg_sock_path,
+            format!(
+                r#"
+machine = "node-1"
+[server]
+unix_socket = "{}"
+unix_socket_group = "{g1}"
+[storage]
+data_dir = "{}"
+[[remote.otlp]]
+name = "ship"
+signal = "logs"
+endpoint = "https://example.com/v1/logs"
+bearer_token_file = "{}"
+"#,
+                sock_dir.join("otlp.sock").display(),
+                base.join("priv-data").display(),
+                token_in_sock.display(),
+            ),
+        )
+        .unwrap();
+        let rep_sock = check_config_file(&cfg_sock_path);
+        assert!(!rep_sock.ok);
+        assert!(
+            rep_sock
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "secret_inside_delegated_tree"),
+            "expected secret_inside_delegated_tree for delegated socket dir, got {:?}",
+            rep_sock.diagnostics
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

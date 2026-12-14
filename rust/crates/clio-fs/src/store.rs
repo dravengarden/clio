@@ -166,6 +166,9 @@ struct Active {
     synced_len: u64,
     bytes: u64,
     opened_ms: u64,
+    /// Set if any durability sync barrier fails on this active generation; prevents retrying
+    /// `sync_all` after kernel writeback discards dirty pages and falsely certifying lost writes.
+    sync_poisoned: bool,
 }
 
 impl Active {
@@ -254,22 +257,62 @@ impl StreamCore {
         policy: Option<Policy>,
         access: fs_security::EvidenceAccess,
     ) -> Result<Self, FsError> {
-        // Inspect existing directories read-only BEFORE permission tightening or lock creation
-        // so read-only legacy 0.1 stream directories are never modified (R15#24).
-        match fs::symlink_metadata(dir) {
-            Ok(meta) if meta.is_dir() && is_legacy_dir(dir)? => {
-                return Err(FsError::LegacyLayout);
+        #[cfg(test)]
+        {
+            Self::open_with_access_and_hook(dir, policy, access, None)
+        }
+        #[cfg(not(test))]
+        {
+            Self::open_with_access_inner(dir, policy, access)
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_with_access_and_hook(
+        dir: &Path,
+        policy: Option<Policy>,
+        access: fs_security::EvidenceAccess,
+        sync_hook: Option<SyncHook>,
+    ) -> Result<Self, FsError> {
+        Self::open_with_access_inner(dir, policy, access, sync_hook)
+    }
+
+    fn open_with_access_inner(
+        dir: &Path,
+        policy: Option<Policy>,
+        access: fs_security::EvidenceAccess,
+        #[cfg(test)] sync_hook: Option<SyncHook>,
+    ) -> Result<Self, FsError> {
+        // Inspect existing directories read-only BEFORE lock creation or permission changes
+        // so read-only legacy 0.1 stream directories are never modified (R15#24) and live
+        // streams owned by another process never have their permissions revoked (#7).
+        let dir_exists = fs_security::validate_dir_read_only(dir)?;
+        if dir_exists && is_legacy_dir(dir)? {
+            return Err(FsError::LegacyLayout);
+        }
+        let lock = if dir_exists {
+            // Verify ancestors read-only (non-mutating), acquire `owner.lock` FIRST, and only
+            // verify/apply directory access AFTER holding the exclusive owner lock (#7).
+            let _ = fs_security::validate_ancestor_chain_read_only(dir, false)?;
+            let lock = fs_security::open_private_file_rw(&dir.join(LOCK_FILE), true)?;
+            match lock.try_lock() {
+                Ok(()) => {}
+                Err(fs::TryLockError::WouldBlock) => return Err(FsError::StreamBusy),
+                Err(fs::TryLockError::Error(err)) => return Err(err.into()),
             }
-            Ok(_) | Err(_) => {}
-        }
-        create_dir_with_access(dir, access)?;
-        // Writer lock ALWAYS remains strictly private (`0600`).
-        let lock = fs_security::open_private_file_rw(&dir.join(LOCK_FILE), true)?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(fs::TryLockError::WouldBlock) => return Err(FsError::StreamBusy),
-            Err(fs::TryLockError::Error(err)) => return Err(err.into()),
-        }
+            create_dir_with_access(dir, access)?;
+            lock
+        } else {
+            create_dir_with_access(dir, access)?;
+            // Writer lock ALWAYS remains strictly private (`0600`).
+            let lock = fs_security::open_private_file_rw(&dir.join(LOCK_FILE), true)?;
+            match lock.try_lock() {
+                Ok(()) => {}
+                Err(fs::TryLockError::WouldBlock) => return Err(FsError::StreamBusy),
+                Err(fs::TryLockError::Error(err)) => return Err(err.into()),
+            }
+            lock
+        };
         if is_legacy_dir(dir)? {
             return Err(FsError::LegacyLayout);
         }
@@ -287,7 +330,7 @@ impl StreamCore {
             synced_through: None,
             dirty_since_sync: false,
             #[cfg(test)]
-            sync_hook: None,
+            sync_hook,
             finished: Vec::new(),
             def_ids: HashMap::new(),
             def_key_bytes: 0,
@@ -301,11 +344,6 @@ impl StreamCore {
         };
         core.recover()?;
         Ok(core)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_sync_hook(&mut self, hook: Option<SyncHook>) {
-        self.sync_hook = hook;
     }
 
     #[must_use]
@@ -347,17 +385,17 @@ impl StreamCore {
         self.synced_through = None;
     }
 
-    fn run_sync_barrier(&self, active: &Active) -> Result<(), FsError> {
+    fn run_sync_barrier_fds(&self, data_file: &File, len_file: &File) -> Result<(), FsError> {
         #[cfg(test)]
         if let Some(hook) = &self.sync_hook {
             hook(SyncStage::Data)?;
         }
-        active.file.sync_all()?;
+        data_file.sync_all()?;
         #[cfg(test)]
         if let Some(hook) = &self.sync_hook {
             hook(SyncStage::Len)?;
         }
-        active.len_file.sync_all()?;
+        len_file.sync_all()?;
         #[cfg(test)]
         if let Some(hook) = &self.sync_hook {
             hook(SyncStage::Dir)?;
@@ -366,17 +404,34 @@ impl StreamCore {
         Ok(())
     }
 
+    fn run_sync_barrier(&self, active: &Active) -> Result<(), FsError> {
+        self.run_sync_barrier_fds(&active.file, &active.len_file)
+    }
+
     /// Perform the ordered grouped durability barrier (`data -> len -> dir`) for the current
     /// active file and advance `synced_through` ONLY after all three succeed.
+    /// Once a durability barrier fails on an active generation, that generation is poisoned so
+    /// retrying `sync_all` after kernel writeback clears dirty-page errors can never falsely
+    /// certify lost writes (#3).
     pub(crate) fn sync_active(&mut self) -> Result<Option<LogPosition>, FsError> {
         let Some(active) = self.active.as_ref() else {
             self.dirty_since_sync = false;
             return Ok(self.synced_through());
         };
+        if active.sync_poisoned {
+            return Err(FsError::Io(io::Error::other(
+                "active generation poisoned by prior sync failure; refusing to advance synced_through",
+            )));
+        }
         if !self.dirty_since_sync || active.bytes == 0 {
             return Ok(self.synced_through());
         }
-        self.run_sync_barrier(active)?;
+        if let Err(err) = self.run_sync_barrier(active) {
+            if let Some(active) = self.active.as_mut() {
+                active.sync_poisoned = true;
+            }
+            return Err(err);
+        }
         let active = self.active.as_mut().expect("active checked above");
         active.synced_slot = active.len_slot;
         active.synced_len = active.bytes;
@@ -387,6 +442,21 @@ impl StreamCore {
             _ => pos,
         });
         Ok(self.synced_through())
+    }
+
+    /// Retire a sync-poisoned active generation without certifying its unsynced tail, rotating
+    /// the writer epoch so subsequent writes start cleanly on a fresh generation and epoch.
+    fn retire_poisoned_active(&mut self) {
+        if let Some(active) = self.active.take() {
+            drop(active.file);
+            drop(active.len_file);
+            if active.bytes > 0 {
+                self.finished.push(active.n);
+            }
+            self.dirty_since_sync = false;
+            self.file_defs.clear();
+            self.rotate_epoch();
+        }
     }
 
     pub(crate) fn dir(&self) -> &Path {
@@ -636,6 +706,13 @@ impl StreamCore {
         let next_def_id = u64::from(max_def_id) + 1;
         let len_file = fs_security::open_evidence_file_rw(&len_path, false, self.access).ok()?;
         let file = fs_security::open_evidence_file_append(&path, false, self.access).ok()?;
+        // Durably sync recovered data + selected `.len` boundary + directory BEFORE pinning
+        // `synced_slot = len_slot`, so later appends reusing the opposite `.len` slot can never
+        // overwrite the only durably synced pre-crash boundary (#2). If sync fails, do not reuse
+        // this generation.
+        if self.run_sync_barrier_fds(&file, &len_file).is_err() {
+            return None;
+        }
         self.def_ids = restored_def_ids;
         self.def_key_bytes = restored_def_key_bytes;
         self.file_defs = restored_file_defs;
@@ -650,6 +727,7 @@ impl StreamCore {
                 synced_len: len,
                 bytes: len,
                 opened_ms,
+                sync_poisoned: false,
             },
             migration_delta,
         ))
@@ -688,6 +766,11 @@ impl StreamCore {
     ) -> (usize, u64, Result<(), FsError>) {
         if recs.is_empty() {
             return (0, 0, Ok(()));
+        }
+        // Never append new records onto a sync-poisoned generation; retire it without certifying
+        // its uncertain tail and rotate to a fresh generation and writer epoch first (#3).
+        if self.active.as_ref().is_some_and(|a| a.sync_poisoned) {
+            self.retire_poisoned_active();
         }
         let mut total_written = match self.ensure_active(now_ms) {
             Ok(sidecar_bytes) => sidecar_bytes,
@@ -894,6 +977,7 @@ impl StreamCore {
                 synced_len: 0,
                 bytes: 0,
                 opened_ms: now_ms,
+                sync_poisoned: false,
             });
             self.file_defs.clear();
             return Ok(layout::LEN_FILE_BYTES as u64);
@@ -991,7 +1075,17 @@ impl StreamCore {
             let Some(active) = self.active.as_ref() else {
                 return Ok(None);
             };
-            self.run_sync_barrier(active)?;
+            if active.sync_poisoned {
+                return Err(FsError::Io(io::Error::other(
+                    "active generation poisoned by prior sync failure; refusing to certify on rotate",
+                )));
+            }
+            if let Err(err) = self.run_sync_barrier(active) {
+                if let Some(active) = self.active.as_mut() {
+                    active.sync_poisoned = true;
+                }
+                return Err(err);
+            }
         }
         let active = self.active.take().expect("active checked above");
         if active.bytes > 0 {
@@ -1044,6 +1138,10 @@ impl StreamCore {
     #[must_use]
     pub(crate) fn active_bytes(&self) -> u64 {
         self.active.as_ref().map_or(0, |a| a.bytes)
+    }
+
+    pub(crate) fn drain_finished(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.finished)
     }
 }
 
@@ -1458,7 +1556,11 @@ pub(crate) fn compress_with_delta_budgeted_with_access(
 
     let res = (|| -> Result<(u64, u64), FsError> {
         let seg = dir.join(seg_name(n));
-        let (tmp, out) = fs_security::create_evidence_temp_file(dir, &seg_name(n), access)?;
+        let mut pinned = fs_security::create_pinned_evidence_temp_file(dir, &seg_name(n), access)?;
+        let out = pinned
+            .file
+            .take()
+            .ok_or_else(|| FsError::Io(io::Error::other("missing pinned temp file handle")))?;
         let written = (|| -> io::Result<()> {
             let src = fs_security::open_private_file_read(&active)?;
             let mut limited = src.take(prefix_len);
@@ -1474,15 +1576,13 @@ pub(crate) fn compress_with_delta_budgeted_with_access(
             enc.finish()?.sync_all()
         })();
         if let Err(err) = written {
-            let _ = fs::remove_file(&tmp);
             return Err(err.into());
         }
         // Stream-verify the compressed copy byte-for-byte against the committed raw prefix (R16#18).
-        if !compressed_matches_committed_raw(&tmp, &active) {
-            let _ = fs::remove_file(&tmp);
+        if !compressed_matches_committed_raw(&pinned.path, &active) {
             return Err(FsError::Io(io::Error::other("compressed segment mismatch")));
         }
-        match fs_security::publish_temp_file_checked(&tmp, &seg)? {
+        match pinned.sync_and_publish(&seg)? {
             fs_security::AtomicWriteOutcome::Synced => {}
             fs_security::AtomicWriteOutcome::PublishedUnsynced(err) => return Err(err.into()),
         }

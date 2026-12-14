@@ -474,12 +474,15 @@ impl AsyncLogWriter {
         policy: Option<Policy>,
         options: &WriterOptions,
     ) -> Result<Self, FsError> {
-        #[allow(unused_mut)]
-        let mut core = StreamCore::open_with_access(dir.as_ref(), policy, options.evidence_access)?;
         #[cfg(test)]
-        if let Some(hook) = &options.sync_hook {
-            core.set_sync_hook(Some(Arc::clone(hook)));
-        }
+        let core = StreamCore::open_with_access_and_hook(
+            dir.as_ref(),
+            policy,
+            options.evidence_access,
+            options.sync_hook.clone(),
+        )?;
+        #[cfg(not(test))]
+        let core = StreamCore::open_with_access(dir.as_ref(), policy, options.evidence_access)?;
         let open_added_bytes = core.open_added_bytes;
         let open_freed_bytes = core.open_freed_bytes;
         let stats = Arc::new(WriterStats::default());
@@ -1121,12 +1124,18 @@ fn writer_loop(
                  sync_deadline: &mut Option<Instant>| {
         let now_ms = now_epoch_ms();
         if !buf.is_empty() {
+            let prev_epoch = core.epoch().to_owned();
             if core.append_records(buf, now_ms).is_err() {
                 // Disk full or similar: drop this batch, keep running.
                 stats
                     .dropped_write_error
                     .fetch_add(buf.len() as u64, Ordering::Relaxed);
                 publish_sync_state(sync_state, core, SyncErrorUpdate::Keep);
+            } else if core.epoch() != prev_epoch {
+                publish_sync_state(sync_state, core, SyncErrorUpdate::Keep);
+            }
+            for n in core.drain_finished() {
+                let _ = bg_tx.send(n);
             }
             if core.is_halted() {
                 stats.halted.store(true, Ordering::Release);
@@ -1187,29 +1196,45 @@ fn writer_loop(
         .min(Duration::from_millis(50));
     loop {
         loop {
+            // Never allow continuous ingestion traffic to starve `sync_deadline` (#4).
+            if sync_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                flush(&mut core, &mut buf, &mut buf_bytes, &mut sync_deadline);
+                let _ = run_grouped_sync(&mut core, &mut sync_deadline);
+                deadline = Instant::now() + flush_interval;
+            }
             match rx.try_recv() {
                 Ok(Msg::Line(rec)) => {
                     buf_bytes += rec.line.len() + 1;
                     buf.push(rec);
-                    // A queue that never empties still flushes on time.
+                    // A queue that never empties still flushes and syncs on time.
+                    let now = Instant::now();
+                    let sync_due = sync_deadline.is_some_and(|dl| now >= dl);
                     if buf_bytes >= MAX_BATCH_BYTES
-                        || (buf.len().is_multiple_of(256) && Instant::now() >= deadline)
+                        || sync_due
+                        || (buf.len().is_multiple_of(256) && now >= deadline)
                     {
                         flush(&mut core, &mut buf, &mut buf_bytes, &mut sync_deadline);
                         deadline = Instant::now() + flush_interval;
+                        if sync_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                            let _ = run_grouped_sync(&mut core, &mut sync_deadline);
+                        }
                     }
                 }
                 Ok(Msg::SyncBatch(batch, batch_bytes, ack)) => {
                     flush(&mut core, &mut buf, &mut buf_bytes, &mut sync_deadline);
                     let now_ms = now_epoch_ms();
+                    let prev_epoch = core.epoch().to_owned();
                     let total_batch = batch.len();
                     let (committed, written_bytes, pos, res) =
                         core.append_records_counted_with_pos(&batch, now_ms);
                     if core.is_halted() {
                         stats.halted.store(true, Ordering::Release);
                     }
-                    if res.is_err() {
+                    if res.is_err() || core.epoch() != prev_epoch {
                         publish_sync_state(sync_state, &core, SyncErrorUpdate::Keep);
+                    }
+                    for n in core.drain_finished() {
+                        let _ = bg_tx.send(n);
                     }
                     let failed = total_batch.saturating_sub(committed);
                     if failed > 0 {
@@ -1238,6 +1263,9 @@ fn writer_loop(
                     }
                     arm_sync_deadline(&core, &mut sync_deadline);
                     let _ = ack.send((committed, written_bytes, pos));
+                    if sync_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                        let _ = run_grouped_sync(&mut core, &mut sync_deadline);
+                    }
                 }
                 Ok(Msg::Flush(ack)) => {
                     flush(&mut core, &mut buf, &mut buf_bytes, &mut sync_deadline);
