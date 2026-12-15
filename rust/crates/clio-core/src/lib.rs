@@ -8,6 +8,7 @@ mod attr;
 pub mod diagnostics;
 mod filter;
 mod metrics;
+pub mod protocol;
 pub mod raw;
 mod record;
 mod webhook;
@@ -24,9 +25,9 @@ pub use record::{
     severity_from_number, severity_number,
 };
 pub use webhook::{
-    AlertSeverity, AlertState, EvidenceHint, EvidenceHintKind, EvidenceRef,
-    MAX_WEBHOOK_PAYLOAD_BYTES, ScalarAttr, WebhookEvent, WebhookKind, is_sensitive_key,
-    redact_json_value,
+    AlertSeverity, AlertState, DeliveryTier, EvidenceHint, EvidenceHintKind, EvidenceRef,
+    MAX_WEBHOOK_PAYLOAD_BYTES, ScalarAttr, SuggestedQueryRef, WebhookEvent, WebhookKind,
+    is_sensitive_key, redact_json_value,
 };
 
 use serde::{Deserialize, Serialize};
@@ -1497,6 +1498,10 @@ User-Agent: clio-test",
             event_name: Some("log.alert".into()),
             episode_key: "ep-1".into(),
             summary: r#"failed: {"password": "summary-secret-42"}"#.into(),
+            generation: None,
+            tier: None,
+            routing_hints: BTreeMap::new(),
+            suggested_queries: Vec::new(),
             attributes: attrs,
             evidence_ref: crate::EvidenceRef {
                 machine: "node-a".into(),

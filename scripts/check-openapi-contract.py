@@ -1014,6 +1014,26 @@ def check_plan_contract(root: pathlib.Path) -> None:
         raise AssertionError(f"PlanV1 accepted {invalid}")
 
 
+def check_query_v1_contract(root: pathlib.Path, spec: str) -> None:
+    assert "  /v1/traces:" in spec, "spec/openapi.yaml missing /v1/traces path"
+    query_schema = json.loads((root / "contracts/query-v1.json").read_text(encoding="utf-8"))
+    assert query_schema["$schema"] == "https://json-schema.org/draft/2020-12/schema"
+    assert query_schema["properties"]["v"]["enum"] == [1]
+    assert set(query_schema["properties"]["encoding"]["enum"]) == {"objects", "rows"}
+    for example in query_schema["examples"]:
+        validate_value({}, query_schema, example, "QueryV1")
+    for invalid in (
+        {"v": 2, "operation": {"op": "status"}, "range": {"from_ms": 0, "to_ms": 1000}},
+        {"v": 1, "operation": {"op": "sql"}, "range": {"from_ms": 0, "to_ms": 1000}},
+        {"v": 1, "operation": {"op": "status"}, "range": {"from_ms": 0, "to_ms": 1000}, "encoding": "toon"},
+    ):
+        try:
+            validate_value({}, query_schema, invalid, "QueryV1")
+        except AssertionError:
+            continue
+        raise AssertionError(f"QueryV1 accepted invalid payload {invalid}")
+
+
 def main() -> int:
     root = pathlib.Path(__file__).resolve().parent.parent
     spec = (root / "spec/openapi.yaml").read_text(encoding="utf-8")
@@ -1048,6 +1068,7 @@ def main() -> int:
         raise AssertionError(f"RuleV1 accepted {change}")
     validate_spec_contract(spec, vec_bytes)
     check_evidence_ref_contract(root, spec, vec_bytes)
+    check_query_v1_contract(root, spec)
     check_log_sync_receipt_contract(root, spec)
     check_raw_metric_contract(root, spec)
     return 0

@@ -1,0 +1,977 @@
+//! Strictly read-only 5-tool Clio MCP server (`clio mcp --stdio`).
+//!
+//! Exposes exactly five composable read-only tools:
+//! 1. `clio_describe` — progressive discovery (`<= 1 KiB` root, `<= 1.5 KiB` TS stubs)
+//! 2. `clio_status`   — bounded entry-point service health overview (`<= 4 KiB` default)
+//! 3. `clio_query`    — canonical read-only `QueryV1` execution
+//! 4. `clio_evidence` — deterministic bounded incident packet (`<= 16 KiB` default, `<= 64 KiB` hard cap)
+//! 5. `clio_job`      — asynchronous / partial-continuation job status and caller-owned cancel
+
+use anyhow::{Context, Result};
+use clio_core::protocol::{
+    DEFAULT_MAX_BYTES, OperationV1, OutputEncoding, PROTOCOL_VERSION, QueryBudget, QueryDepth,
+    QueryV1, TargetSelector, TimeRange,
+};
+use clio_core::{EvidenceRef, Severity, parse_rfc3339_ms};
+use clio_query::{
+    DEFAULT_EVIDENCE_MAX_BYTES, EvidenceSelector, EvidenceView, HARD_EVIDENCE_MAX_BYTES,
+    QueryContext, assemble_evidence_packet, execute,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::io::{BufRead, Write};
+
+pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+pub const MAX_DISCOVERY_ROOT_BYTES: usize = 1_024;
+pub const MAX_DISCOVERY_TOPIC_BYTES: usize = 1_536;
+pub const DEFAULT_STATUS_MAX_BYTES: u32 = 4_096;
+pub const HARD_MCP_MAX_BYTES: u32 = 65_536;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobRecord {
+    pub id: String,
+    pub state: String,
+    pub created_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+}
+
+pub struct McpServer {
+    ctx: QueryContext,
+    jobs: BTreeMap<String, JobRecord>,
+    version: String,
+}
+
+impl McpServer {
+    #[must_use]
+    pub fn new(ctx: QueryContext, version: impl Into<String>) -> Self {
+        Self {
+            ctx,
+            jobs: BTreeMap::new(),
+            version: version.into(),
+        }
+    }
+
+    pub fn insert_job(&mut self, job: JobRecord) {
+        self.jobs.insert(job.id.clone(), job);
+    }
+
+    /// Run line-delimited JSON-RPC 2.0 MCP loop over `reader` / `writer`.
+    pub fn serve_stdio<R: BufRead, W: Write>(&mut self, reader: R, mut writer: W) -> Result<()> {
+        for line in reader.lines() {
+            let line = line.context("read MCP stdio line")?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(resp) = self.handle_raw_line(trimmed) {
+                let encoded = serde_json::to_string(&resp)?;
+                writer.write_all(encoded.as_bytes())?;
+                writer.write_all(b"\n")?;
+                writer.flush()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Process a single JSON-RPC 2.0 message. Returns `None` for notifications.
+    pub fn handle_raw_line(&mut self, line: &str) -> Option<Value> {
+        let req: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(e) => {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32700, "message": format!("parse error: {e}") }
+                }));
+            }
+        };
+        self.handle_message(&req)
+    }
+
+    pub fn handle_message(&mut self, req: &Value) -> Option<Value> {
+        let id = req.get("id").cloned();
+        let method = req
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+        // Notifications have no `id` and expect no response.
+        if id.is_none() || method.starts_with("notifications/") {
+            return None;
+        }
+        let id = id.unwrap_or(Value::Null);
+
+        let result = match method {
+            "initialize" => Ok(json!({
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "clio-mcp", "version": self.version }
+            })),
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({ "tools": tool_definitions() })),
+            "tools/call" => self.handle_tool_call(&params),
+            other => Err((-32601, format!("method not found: {other}"))),
+        };
+
+        Some(match result {
+            Ok(val) => json!({ "jsonrpc": "2.0", "id": id, "result": val }),
+            Err((code, message)) => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": code, "message": message }
+            }),
+        })
+    }
+
+    fn handle_tool_call(&mut self, params: &Value) -> std::result::Result<Value, (i32, String)> {
+        let name = params
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (-32602, "missing tool name".to_owned()))?;
+        let args = params
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+
+        let outcome = match name {
+            "clio_describe" => self.tool_describe(&args),
+            "clio_status" => self.tool_status(&args),
+            "clio_query" => self.tool_query(&args),
+            "clio_evidence" => self.tool_evidence(&args),
+            "clio_job" => self.tool_job(&args),
+            other => {
+                return Err((
+                    -32602,
+                    format!("unknown read-only tool `{other}`; call `clio_describe`"),
+                ));
+            }
+        };
+
+        match outcome {
+            Ok(payload) => {
+                // Single compact JSON text block (never duplicate structuredContent + JSON text).
+                let compact = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
+                Ok(json!({
+                    "content": [{ "type": "text", "text": compact }],
+                    "isError": false
+                }))
+            }
+            Err(err_payload) => {
+                let compact = serde_json::to_string(&err_payload).unwrap_or_else(|_| "{}".into());
+                Ok(json!({
+                    "content": [{ "type": "text", "text": compact }],
+                    "isError": true
+                }))
+            }
+        }
+    }
+
+    fn tool_describe(&self, args: &Value) -> std::result::Result<Value, Value> {
+        let topic = args
+            .get("topic")
+            .or_else(|| args.get("op"))
+            .and_then(Value::as_str)
+            .unwrap_or("root");
+
+        if topic == "root" {
+            let mut target_names: Vec<String> = vec!["local".into()];
+            if let Some(t) = &self.ctx.targets {
+                for id in t.targets.keys().take(12) {
+                    target_names.push(id.clone());
+                }
+                for g in t.groups.keys().take(8) {
+                    target_names.push(format!("@{g}"));
+                }
+            }
+            let payload = json!({
+                "tools": ["clio_describe", "clio_status", "clio_query", "clio_evidence", "clio_job"],
+                "ops": [
+                    "status", "logs", "aggregate", "metrics", "trace",
+                    "errors.top", "errors.show", "errors.compare",
+                    "slow.top", "slow.show", "perf.compare", "episodes"
+                ],
+                "targets": target_names,
+                "defaults": { "window": "15m", "rows": 50, "bytes": DEFAULT_MAX_BYTES, "encoding": "objects" },
+                "hint": "Call clio_describe({topic:<op|targets|capabilities>}) for compact TS stub."
+            });
+            return Ok(payload);
+        }
+
+        if topic == "targets" {
+            let mut entries = vec![json!({ "id": "local", "via": ["local"] })];
+            if let Some(t) = &self.ctx.targets {
+                for (id, e) in &t.targets {
+                    entries.push(json!({ "id": id, "via": e.via, "services": e.services }));
+                }
+            }
+            let groups = self
+                .ctx
+                .targets
+                .as_ref()
+                .map_or_else(|| json!({}), |t| json!(t.groups));
+            return Ok(json!({
+                "topic": "targets",
+                "targets": entries,
+                "groups": groups,
+                "max_fanout_concurrency": clio_query::targets::MAX_FANOUT_CONCURRENCY
+            }));
+        }
+
+        if topic == "capabilities" {
+            return Ok(json!({
+                "topic": "capabilities",
+                "proto": [PROTOCOL_VERSION],
+                "read_only": true,
+                "encodings": ["objects", "rows"],
+                "limits": {
+                    "status_default_bytes": DEFAULT_STATUS_MAX_BYTES,
+                    "query_default_bytes": DEFAULT_MAX_BYTES,
+                    "evidence_default_bytes": DEFAULT_EVIDENCE_MAX_BYTES,
+                    "hard_max_bytes": HARD_MCP_MAX_BYTES
+                }
+            }));
+        }
+
+        let Some(stub) = operation_ts_stub(topic) else {
+            return Err(json!({
+                "error": format!("unknown describe topic `{topic}`"),
+                "valid_topics": [
+                    "root", "targets", "capabilities", "status", "logs", "aggregate",
+                    "metrics", "trace", "errors.top", "errors.show", "errors.compare",
+                    "slow.top", "slow.show", "perf.compare", "episodes", "evidence", "job"
+                ]
+            }));
+        };
+
+        Ok(json!({
+            "topic": topic,
+            "stub": stub,
+            "limits": { "default_bytes": DEFAULT_MAX_BYTES, "hard_max_bytes": HARD_MCP_MAX_BYTES }
+        }))
+    }
+
+    fn tool_status(&self, args: &Value) -> std::result::Result<Value, Value> {
+        let range = parse_time_range(args, 900_000).map_err(
+            |msg| json!({ "error": msg, "stub": operation_ts_stub("status").unwrap_or_default() }),
+        )?;
+        let targets = parse_target_selector(args);
+        let encoding = parse_encoding(args).map_err(|msg| json!({ "error": msg }))?;
+        let max_bytes = args
+            .get("max_bytes")
+            .and_then(Value::as_u64)
+            .map_or(DEFAULT_STATUS_MAX_BYTES, |b| {
+                (b as u32).clamp(512, HARD_MCP_MAX_BYTES)
+            });
+
+        let query = QueryV1 {
+            v: PROTOCOL_VERSION,
+            operation: OperationV1::Status {
+                service: args
+                    .get("service")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            },
+            targets,
+            range,
+            depth: QueryDepth::Summary,
+            budget: QueryBudget {
+                max_bytes,
+                ..QueryBudget::default()
+            },
+            encoding,
+            tenant_id: None,
+        };
+        let res = execute(&query, &self.ctx).map_err(|e| json!({ "error": e.to_string() }))?;
+        serde_json::to_value(res).map_err(|e| json!({ "error": e.to_string() }))
+    }
+
+    fn tool_query(&self, args: &Value) -> std::result::Result<Value, Value> {
+        let op_name = args.get("op").and_then(Value::as_str).ok_or_else(|| {
+            json!({
+                "error": "missing required field `op`",
+                "stub": operation_ts_stub("logs").unwrap_or_default(),
+                "hint": "Call clio_describe() to list valid ops."
+            })
+        })?;
+        let range = parse_time_range(args, 900_000).map_err(|msg| {
+            json!({
+                "error": msg,
+                "stub": operation_ts_stub(op_name).unwrap_or_default()
+            })
+        })?;
+        let targets = parse_target_selector(args);
+        let encoding = parse_encoding(args).map_err(|msg| json!({ "error": msg }))?;
+        let op_args = args.get("args").unwrap_or(args);
+        let operation = parse_operation(op_name, args, op_args).map_err(|msg| {
+            json!({
+                "error": msg,
+                "stub": operation_ts_stub(op_name).unwrap_or_default()
+            })
+        })?;
+
+        let max_rows = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map_or(50, |v| (v as u32).clamp(1, 500));
+        let max_bytes = args
+            .get("max_bytes")
+            .and_then(Value::as_u64)
+            .map_or(DEFAULT_MAX_BYTES, |b| {
+                (b as u32).clamp(512, HARD_MCP_MAX_BYTES)
+            });
+
+        let query = QueryV1 {
+            v: PROTOCOL_VERSION,
+            operation,
+            targets,
+            range,
+            depth: QueryDepth::Summary,
+            budget: QueryBudget {
+                max_rows,
+                max_bytes,
+                ..QueryBudget::default()
+            },
+            encoding,
+            tenant_id: None,
+        };
+        let res = execute(&query, &self.ctx).map_err(|e| {
+            json!({
+                "error": e.to_string(),
+                "stub": operation_ts_stub(op_name).unwrap_or_default()
+            })
+        })?;
+        serde_json::to_value(res).map_err(|e| json!({ "error": e.to_string() }))
+    }
+
+    fn tool_evidence(&self, args: &Value) -> std::result::Result<Value, Value> {
+        let range = parse_time_range(args, 3_600_000).map_err(|msg| {
+            json!({ "error": msg, "stub": operation_ts_stub("evidence").unwrap_or_default() })
+        })?;
+        let view = match args
+            .get("view")
+            .and_then(Value::as_str)
+            .unwrap_or("summary")
+        {
+            "summary" => EvidenceView::Summary,
+            "diagnostic" => EvidenceView::Diagnostic,
+            other => {
+                return Err(json!({
+                    "error": format!("unsupported view `{other}` (expected `summary` or `diagnostic`)"),
+                    "stub": operation_ts_stub("evidence").unwrap_or_default()
+                }));
+            }
+        };
+        let max_bytes = args
+            .get("max_bytes")
+            .and_then(Value::as_u64)
+            .map_or(DEFAULT_EVIDENCE_MAX_BYTES, |b| {
+                (b as usize).clamp(512, HARD_EVIDENCE_MAX_BYTES)
+            });
+
+        let selector = if let Some(ev_val) = args.get("evidence_ref") {
+            let evidence_ref: EvidenceRef =
+                serde_json::from_value(ev_val.clone()).map_err(|e| {
+                    json!({
+                        "error": format!("invalid evidence_ref: {e}"),
+                        "stub": operation_ts_stub("evidence").unwrap_or_default()
+                    })
+                })?;
+            EvidenceSelector::EvidenceRef { evidence_ref }
+        } else if let Some(group) = args
+            .get("error_group")
+            .or_else(|| args.get("group"))
+            .and_then(Value::as_str)
+        {
+            EvidenceSelector::ErrorGroup {
+                group: group.to_owned(),
+                service: args
+                    .get("service")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            }
+        } else if let Some(tid) = args.get("trace_id").and_then(Value::as_str) {
+            EvidenceSelector::TraceId {
+                trace_id: tid.to_owned(),
+            }
+        } else if let Some(ep) = args.get("episode_key").and_then(Value::as_str) {
+            EvidenceSelector::EpisodeKey {
+                episode_key: ep.to_owned(),
+                service: args
+                    .get("service")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            }
+        } else {
+            return Err(json!({
+                "error": "clio_evidence requires one of `error_group`, `trace_id`, `episode_key`, or `evidence_ref`",
+                "stub": operation_ts_stub("evidence").unwrap_or_default()
+            }));
+        };
+
+        assemble_evidence_packet(&selector, range, view, max_bytes, &self.ctx)
+            .map_err(|e| json!({ "error": e.to_string() }))
+    }
+
+    fn tool_job(&mut self, args: &Value) -> std::result::Result<Value, Value> {
+        let id = args
+            .get("id")
+            .or_else(|| args.get("ref"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                json!({
+                    "error": "clio_job requires `id`",
+                    "stub": operation_ts_stub("job").unwrap_or_default()
+                })
+            })?;
+        let action = args.get("action").and_then(Value::as_str).unwrap_or("get");
+        match action {
+            "get" => {
+                if let Some(job) = self.jobs.get(id) {
+                    Ok(serde_json::to_value(job).unwrap_or(Value::Null))
+                } else {
+                    Err(json!({ "error": format!("job `{id}` not found"), "state": "not_found" }))
+                }
+            }
+            "cancel" => {
+                if let Some(job) = self.jobs.get_mut(id) {
+                    job.state = "cancelled".into();
+                    Ok(serde_json::to_value(job).unwrap_or(Value::Null))
+                } else {
+                    Err(json!({ "error": format!("job `{id}` not found"), "state": "not_found" }))
+                }
+            }
+            other => Err(json!({
+                "error": format!("unsupported clio_job action `{other}` (expected `get` or `cancel`)"),
+                "stub": operation_ts_stub("job").unwrap_or_default()
+            })),
+        }
+    }
+}
+
+fn parse_encoding(args: &Value) -> std::result::Result<OutputEncoding, String> {
+    match args
+        .get("encoding")
+        .and_then(Value::as_str)
+        .unwrap_or("objects")
+    {
+        "objects" => Ok(OutputEncoding::Objects),
+        "rows" => Ok(OutputEncoding::Rows),
+        other => Err(format!(
+            "unsupported encoding `{other}` (expected `objects` or `rows`)"
+        )),
+    }
+}
+
+fn parse_target_selector(args: &Value) -> TargetSelector {
+    if let Some(t) = args.get("target") {
+        if let Some(s) = t.as_str() {
+            if s == "local" {
+                return TargetSelector::Local;
+            }
+            if let Some(group) = s.strip_prefix('@') {
+                return TargetSelector::Group {
+                    name: group.to_owned(),
+                };
+            }
+            return TargetSelector::Ids {
+                ids: vec![s.to_owned()],
+            };
+        }
+        if let Some(arr) = t.as_array() {
+            let ids: Vec<String> = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            if !ids.is_empty() {
+                return TargetSelector::Ids { ids };
+            }
+        }
+    }
+    TargetSelector::Local
+}
+
+fn parse_time_range(args: &Value, default_span_ms: u64) -> std::result::Result<TimeRange, String> {
+    let now = clio_fs::now_epoch_ms();
+    let to_ms = if let Some(v) = args.get("to_ms").and_then(Value::as_u64) {
+        v
+    } else if let Some(s) = args.get("to").and_then(Value::as_str) {
+        parse_rfc3339_ms(s).ok_or_else(|| format!("invalid `to` timestamp `{s}`"))?
+    } else {
+        now
+    };
+
+    let from_ms = if let Some(v) = args.get("from_ms").and_then(Value::as_u64) {
+        v
+    } else if let Some(s) = args.get("from").and_then(Value::as_str) {
+        parse_rfc3339_ms(s)
+            .or_else(|| parse_relative_duration_ms(s).map(|d| to_ms.saturating_sub(d)))
+            .ok_or_else(|| format!("invalid `from` timestamp or duration `{s}`"))?
+    } else if let Some(s) = args.get("since").and_then(Value::as_str) {
+        let dur = parse_relative_duration_ms(s)
+            .ok_or_else(|| format!("invalid `since` duration `{s}` (e.g. `15m`, `1h`, `24h`)"))?;
+        to_ms.saturating_sub(dur)
+    } else {
+        to_ms.saturating_sub(default_span_ms)
+    };
+
+    let range = TimeRange { from_ms, to_ms };
+    range.validate().map_err(|e| e.to_string())?;
+    Ok(range)
+}
+
+fn parse_relative_duration_ms(raw: &str) -> Option<u64> {
+    let s = raw.trim().strip_prefix('-').unwrap_or(raw.trim());
+    if let Some(n) = s.strip_suffix("ms") {
+        return n.parse::<u64>().ok();
+    }
+    if let Some(n) = s.strip_suffix('s') {
+        return n.parse::<u64>().ok().map(|v| v.saturating_mul(1_000));
+    }
+    if let Some(n) = s.strip_suffix('m') {
+        return n.parse::<u64>().ok().map(|v| v.saturating_mul(60_000));
+    }
+    if let Some(n) = s.strip_suffix('h') {
+        return n.parse::<u64>().ok().map(|v| v.saturating_mul(3_600_000));
+    }
+    if let Some(n) = s.strip_suffix('d') {
+        return n.parse::<u64>().ok().map(|v| v.saturating_mul(86_400_000));
+    }
+    None
+}
+
+fn parse_operation(
+    op_name: &str,
+    top: &Value,
+    args: &Value,
+) -> std::result::Result<OperationV1, String> {
+    let svc = args
+        .get("service")
+        .or_else(|| top.get("service"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let str_opt = |k: &str| {
+        args.get(k)
+            .or_else(|| top.get(k))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    let str_req = |k: &str| str_opt(k).ok_or_else(|| format!("missing required field `{k}`"));
+
+    match op_name {
+        "status" => Ok(OperationV1::Status { service: svc }),
+        "logs" => {
+            let level = match str_opt("level") {
+                Some(raw) => Some(
+                    Severity::parse(&raw)
+                        .ok_or_else(|| format!("invalid severity level `{raw}`"))?,
+                ),
+                None => None,
+            };
+            Ok(OperationV1::Logs {
+                service: svc,
+                level,
+                contains: str_opt("contains"),
+                filter: str_opt("filter"),
+            })
+        }
+        "aggregate" => Ok(OperationV1::Aggregate {
+            service: svc,
+            group_by: str_opt("group_by"),
+            bucket_ms: args.get("bucket_ms").and_then(Value::as_u64),
+            metric_field: str_opt("metric_field"),
+            filter: str_opt("filter"),
+        }),
+        "metrics" => Ok(OperationV1::Metrics {
+            query: str_opt("query"),
+            metric: str_opt("metric"),
+            service: svc,
+            step_ms: args.get("step_ms").and_then(Value::as_u64),
+        }),
+        "trace" => Ok(OperationV1::Trace {
+            trace_id: str_req("trace_id")?,
+        }),
+        "errors.top" => Ok(OperationV1::ErrorsTop {
+            service: svc,
+            release: str_opt("release"),
+            limit: args
+                .get("limit")
+                .or_else(|| top.get("limit"))
+                .and_then(Value::as_u64)
+                .map_or(10, |v| (v as u32).clamp(1, 100)),
+            include_handled: args
+                .get("include_handled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        }),
+        "errors.show" => Ok(OperationV1::ErrorsShow {
+            group: str_req("group")?,
+            service: svc,
+        }),
+        "errors.compare" => Ok(OperationV1::ErrorsCompare {
+            service: svc,
+            release: str_req("release")?,
+            against: str_req("against")?,
+            limit: args
+                .get("limit")
+                .or_else(|| top.get("limit"))
+                .and_then(Value::as_u64)
+                .map_or(10, |v| (v as u32).clamp(1, 100)),
+        }),
+        "slow.top" => Ok(OperationV1::SlowTop {
+            service: svc,
+            threshold_ms: args
+                .get("threshold_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(1_000),
+            limit: args
+                .get("limit")
+                .or_else(|| top.get("limit"))
+                .and_then(Value::as_u64)
+                .map_or(10, |v| (v as u32).clamp(1, 100)),
+        }),
+        "slow.show" => Ok(OperationV1::SlowShow {
+            trace_id: str_req("trace_id")?,
+        }),
+        "perf.compare" => Ok(OperationV1::PerfCompare {
+            service: str_req("service")?,
+            release: str_req("release")?,
+            against: str_req("against")?,
+            min_samples: args
+                .get("min_samples")
+                .and_then(Value::as_u64)
+                .unwrap_or(30),
+        }),
+        "episodes" => Ok(OperationV1::Episodes {
+            service: svc,
+            open_only: args
+                .get("open_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        }),
+        other => Err(format!("unknown operation `{other}`")),
+    }
+}
+
+/// Progressive TypeScript stub catalog (every stub strictly <= 1.5 KiB).
+#[must_use]
+pub fn operation_ts_stub(topic: &str) -> Option<&'static str> {
+    Some(match topic {
+        "status" => {
+            "type StatusArgs={target?:string|string[];service?:string;since?:string;encoding?:\"objects\"|\"rows\";max_bytes?:number};"
+        }
+        "logs" => {
+            "type LogsArgs={op:\"logs\";target?:string|string[];service?:string;level?:\"trace\"|\"debug\"|\"info\"|\"warning\"|\"error\"|\"critical\";contains?:string;filter?:string;since?:string;limit?:number;encoding?:\"objects\"|\"rows\"};"
+        }
+        "aggregate" => {
+            "type AggArgs={op:\"aggregate\";target?:string|string[];service?:string;group_by?:string;bucket_ms?:number;metric_field?:string;filter?:string;since?:string};"
+        }
+        "metrics" => {
+            "type MetricsArgs={op:\"metrics\";target?:string|string[];metric?:string;service?:string;query?:string;since?:string;encoding?:\"objects\"|\"rows\"};"
+        }
+        "trace" => {
+            "type TraceArgs={op:\"trace\";trace_id:string;target?:string|string[];since?:string};"
+        }
+        "errors.top" => {
+            "type ErrorsTopArgs={op:\"errors.top\";target?:string|string[];service?:string;release?:string;limit?:number;include_handled?:boolean;since?:string;encoding?:\"objects\"|\"rows\"};"
+        }
+        "errors.show" => {
+            "type ErrorsShowArgs={op:\"errors.show\";group:string;service?:string;target?:string|string[];since?:string};"
+        }
+        "errors.compare" => {
+            "type ErrorsCompareArgs={op:\"errors.compare\";release:string;against:string;service?:string;limit?:number;since?:string};"
+        }
+        "slow.top" => {
+            "type SlowTopArgs={op:\"slow.top\";target?:string|string[];service?:string;threshold_ms?:number;limit?:number;since?:string;encoding?:\"objects\"|\"rows\"};"
+        }
+        "slow.show" => {
+            "type SlowShowArgs={op:\"slow.show\";trace_id:string;target?:string|string[];since?:string};"
+        }
+        "perf.compare" => {
+            "type PerfCompareArgs={op:\"perf.compare\";service:string;release:string;against:string;min_samples?:number;since?:string};"
+        }
+        "episodes" => {
+            "type EpisodesArgs={op:\"episodes\";service?:string;open_only?:boolean;target?:string|string[];since?:string};"
+        }
+        "evidence" => {
+            "type EvidenceArgs={error_group?:string;trace_id?:string;episode_key?:string;evidence_ref?:EvidenceRef;service?:string;view?:\"summary\"|\"diagnostic\";max_bytes?:number;since?:string};"
+        }
+        "job" => "type JobArgs={id:string;action?:\"get\"|\"cancel\"};",
+        _ => return None,
+    })
+}
+
+/// Exactly 5 strictly read-only MCP tool schemas.
+#[must_use]
+pub fn tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "clio_describe",
+            "description": "Progressive read-only discovery: returns <=1 KiB root catalog or <=1.5 KiB TypeScript stub for an operation/targets/capabilities.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "topic": { "type": "string", "description": "root | targets | capabilities | <op name> | evidence | job" }
+                }
+            }
+        }),
+        json!({
+            "name": "clio_status",
+            "description": "Read-only entry-point service health overview (unknown != healthy, measurement health separated, <=4 KiB default).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string" },
+                    "service": { "type": "string" },
+                    "since": { "type": "string" },
+                    "encoding": { "type": "string", "enum": ["objects", "rows"] },
+                    "max_bytes": { "type": "integer" }
+                }
+            }
+        }),
+        json!({
+            "name": "clio_query",
+            "description": "Canonical read-only QueryV1 execution across local or authorized remote targets with honest coverage and opt-in columnar rows.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["op"],
+                "properties": {
+                    "op": { "type": "string" },
+                    "target": { "type": "string" },
+                    "service": { "type": "string" },
+                    "since": { "type": "string" },
+                    "from": { "type": "string" },
+                    "to": { "type": "string" },
+                    "args": { "type": "object" },
+                    "limit": { "type": "integer" },
+                    "encoding": { "type": "string", "enum": ["objects", "rows"] },
+                    "max_bytes": { "type": "integer" }
+                }
+            }
+        }),
+        json!({
+            "name": "clio_evidence",
+            "description": "Read-only bounded incident packet assembly from error_group, trace_id, episode_key, or EvidenceRef (<=16 KiB default, telemetry_untrusted:true).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "error_group": { "type": "string" },
+                    "trace_id": { "type": "string" },
+                    "episode_key": { "type": "string" },
+                    "evidence_ref": { "type": "object" },
+                    "service": { "type": "string" },
+                    "view": { "type": "string", "enum": ["summary", "diagnostic"] },
+                    "since": { "type": "string" },
+                    "max_bytes": { "type": "integer" }
+                }
+            }
+        }),
+        json!({
+            "name": "clio_job",
+            "description": "Inspect or cancel caller-owned asynchronous diagnostic job handles.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id"],
+                "properties": {
+                    "id": { "type": "string" },
+                    "action": { "type": "string", "enum": ["get", "cancel"] }
+                }
+            }
+        }),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clio_core::Row;
+    use clio_fs::{LogFsStore, Policy};
+    use std::path::PathBuf;
+
+    fn temp_store(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "clio-mcp-test-{label}-{}-{}",
+            std::process::id(),
+            clio_fs::now_epoch_ms()
+        ));
+        std::fs::create_dir_all(dir.join("logs/api")).unwrap();
+        let mut w = LogFsStore::open(dir.join("logs/api"), Some(Policy::default())).unwrap();
+        w.write_legacy_row(&Row {
+            ts_ms: clio_fs::now_epoch_ms().saturating_sub(1_000),
+            id: None,
+            level: Severity::Error,
+            service: "api".into(),
+            code: Some("E500".into()),
+            trace_id: Some("abcdef0123456789abcdef0123456789".into()),
+            msg: "boom\x07bearer secret-tok-99".into(),
+            clio_service_id: None,
+            fields: BTreeMap::from([
+                ("clio.error.group".into(), json!("v1:1234567890abcdef")),
+                ("clio.error.is_failure".into(), json!(true)),
+            ]),
+        })
+        .unwrap();
+        dir
+    }
+
+    #[test]
+    fn mcp_exposes_five_readonly_tools_and_enforces_discovery_size_caps() {
+        let mut srv = McpServer::new(QueryContext::default(), "0.3.0");
+        let list = srv
+            .handle_message(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
+            .unwrap();
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 5);
+        let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "clio_describe",
+                "clio_status",
+                "clio_query",
+                "clio_evidence",
+                "clio_job"
+            ]
+        );
+
+        let root_call = srv
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "clio_describe", "arguments": {} }
+            }))
+            .unwrap();
+        let root_text = root_call["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            root_text.len() <= MAX_DISCOVERY_ROOT_BYTES,
+            "root discovery {} > {}",
+            root_text.len(),
+            MAX_DISCOVERY_ROOT_BYTES
+        );
+        // Must NOT duplicate structuredContent alongside JSON text.
+        assert!(root_call["result"].get("structuredContent").is_none());
+
+        for topic in [
+            "status",
+            "logs",
+            "aggregate",
+            "metrics",
+            "trace",
+            "errors.top",
+            "errors.show",
+            "errors.compare",
+            "slow.top",
+            "slow.show",
+            "perf.compare",
+            "episodes",
+            "evidence",
+            "job",
+        ] {
+            let stub_call = srv
+                .handle_message(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": { "name": "clio_describe", "arguments": { "topic": topic } }
+                }))
+                .unwrap();
+            let text = stub_call["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(
+                text.len() <= MAX_DISCOVERY_TOPIC_BYTES,
+                "topic {topic} stub {} > {}",
+                text.len(),
+                MAX_DISCOVERY_TOPIC_BYTES
+            );
+        }
+    }
+
+    #[test]
+    fn mcp_query_evidence_and_columnar_rows_scrub_and_bound_outputs() {
+        let dir = temp_store("e2e");
+        let ctx = QueryContext {
+            node_id: "box-1".into(),
+            data_dir: Some(dir.clone()),
+            ..QueryContext::default()
+        };
+        let mut srv = McpServer::new(ctx, "0.3.0");
+
+        // Columnar rows opt-in on clio_query
+        let q = srv
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "clio_query",
+                    "arguments": { "op": "logs", "since": "1h", "encoding": "rows" }
+                }
+            }))
+            .unwrap();
+        let text = q["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            !text.contains("secret-tok-99"),
+            "must scrub secrets: {text}"
+        );
+        assert!(!text.contains('\x07'), "must strip control chars");
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(parsed["telemetry_untrusted"], true);
+        assert!(parsed["data"]["cols"].is_array());
+        assert!(parsed["data"]["rows"].is_array());
+
+        // Self-correcting error stub on invalid op
+        let bad = srv
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": { "name": "clio_query", "arguments": { "op": "trace" } }
+            }))
+            .unwrap();
+        assert_eq!(bad["result"]["isError"], true);
+        let bad_text = bad["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(bad_text.contains("TraceArgs"), "{bad_text}");
+
+        // Evidence packet
+        let ev = srv
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "clio_evidence",
+                    "arguments": { "error_group": "v1:1234567890abcdef", "since": "1h" }
+                }
+            }))
+            .unwrap();
+        let ev_text = ev["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(ev_text.len() <= DEFAULT_EVIDENCE_MAX_BYTES);
+        let ev_json: Value = serde_json::from_str(ev_text).unwrap();
+        assert_eq!(ev_json["telemetry_untrusted"], true);
+        assert_eq!(ev_json["evidence"]["count"], 1);
+
+        // Job get & cancel
+        srv.insert_job(JobRecord {
+            id: "job-1".into(),
+            state: "pending".into(),
+            created_ms: 1,
+            result: None,
+        });
+        let cancel = srv
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": { "name": "clio_job", "arguments": { "id": "job-1", "action": "cancel" } }
+            }))
+            .unwrap();
+        let cancel_json: Value =
+            serde_json::from_str(cancel["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(cancel_json["state"], "cancelled");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

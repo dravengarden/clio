@@ -3116,6 +3116,10 @@ fn build_webhook_event(
         event_name: scrubbed_event_name,
         episode_key,
         summary,
+        generation: None,
+        tier: None,
+        routing_hints: BTreeMap::new(),
+        suggested_queries: Vec::new(),
         attributes,
         evidence_ref: EvidenceRef {
             machine: scrubbed_machine,
@@ -3261,6 +3265,10 @@ pub fn send_test_webhook(
         event_name: Some("clio.webhook.test".into()),
         episode_key: format!("{}:clio:webhook-test", cfg.machine),
         summary: format!("Synthetic Clio webhook verification for sink `{sink_name}`"),
+        generation: None,
+        tier: None,
+        routing_hints: BTreeMap::new(),
+        suggested_queries: Vec::new(),
         attributes: BTreeMap::new(),
         evidence_ref: EvidenceRef {
             machine: cfg.machine.clone(),

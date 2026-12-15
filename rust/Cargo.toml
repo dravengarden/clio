@@ -9,6 +9,8 @@ members = [
     "crates/clio-otlp",
     "crates/clio-sources",
     "crates/clio-server",
+    "crates/clio-query",
+    "crates/clio-mcp",
     "crates/clio-cli",
 ]
 
@@ -50,6 +52,8 @@ clio-fs = { path = "crates/clio-fs", version = "=0.3.0" }
 clio-otlp = { path = "crates/clio-otlp", version = "=0.3.0" }
 clio-sources = { path = "crates/clio-sources", version = "=0.3.0" }
 clio-server = { path = "crates/clio-server", version = "=0.3.0" }
+clio-query = { path = "crates/clio-query", version = "=0.3.0" }
+clio-mcp = { path = "crates/clio-mcp", version = "=0.3.0" }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

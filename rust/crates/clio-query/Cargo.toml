@@ -1,0 +1,23 @@
+[package]
+name = "clio-query"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Canonical QueryV1/ResultV1 execution engine, target resolver, remote exec protocol, app status, and bounded incident packets for Clio"
+
+[dependencies]
+anyhow.workspace = true
+clio-core.workspace = true
+clio-fs.workspace = true
+clio-sources.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+toml.workspace = true
+
+[lints]
+workspace = true

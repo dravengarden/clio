@@ -35,6 +35,36 @@ pub enum EvidenceHintKind {
     Journald,
     VictoriaLogs,
     Trace,
+    Clio,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryTier {
+    L2,
+    L3,
+}
+
+/// Typed, injection-safe follow-up query reference built strictly from
+/// identifiers/hashes (never free-form telemetry text).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SuggestedQueryRef {
+    pub op: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,6 +115,14 @@ pub struct WebhookEvent {
     pub event_name: Option<String>,
     pub episode_key: String,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<DeliveryTier>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub routing_hints: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggested_queries: Vec<SuggestedQueryRef>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub attributes: BTreeMap<String, ScalarAttr>,
     pub evidence_ref: EvidenceRef,
@@ -199,6 +237,85 @@ fn is_valid_trace_id(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+fn is_valid_clio_locator(locator: &str) -> bool {
+    let Some(rest) = locator.strip_prefix("clio://") else {
+        return false;
+    };
+    if rest.is_empty()
+        || rest
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'?' | b'#' | b'\\'))
+    {
+        return false;
+    }
+    let mut parts = rest.splitn(3, '/');
+    let Some(target) = parts.next() else {
+        return false;
+    };
+    let Some(signal) = parts.next() else {
+        return false;
+    };
+    let Some(stream) = parts.next() else {
+        return false;
+    };
+    let valid_seg = |s: &str| !s.is_empty() && s != "." && s != ".." && !s.contains("..");
+    valid_seg(target)
+        && matches!(signal, "logs" | "metrics" | "traces" | "errors" | "status")
+        && valid_seg(stream)
+}
+
+fn validate_suggested_query(q: &SuggestedQueryRef) -> Result<(), ValidationError> {
+    if !matches!(
+        q.op.as_str(),
+        "status"
+            | "logs"
+            | "aggregate"
+            | "metrics"
+            | "trace"
+            | "errors.top"
+            | "errors.show"
+            | "errors.compare"
+            | "slow.top"
+            | "slow.show"
+            | "perf.compare"
+            | "episodes"
+    ) {
+        return Err(ValidationError::InvalidFormat("suggested_queries[].op"));
+    }
+    if let Some(target) = &q.target {
+        check_non_empty("suggested_queries[].target", target, 128)?;
+    }
+    if let Some(service) = &q.service {
+        check_non_empty("suggested_queries[].service", service, 128)?;
+    }
+    if let Some(group) = &q.error_group {
+        check_non_empty("suggested_queries[].error_group", group, 64)?;
+    }
+    if let Some(trace_id) = &q.trace_id
+        && !is_valid_trace_id(trace_id)
+    {
+        return Err(ValidationError::InvalidFormat(
+            "suggested_queries[].trace_id",
+        ));
+    }
+    if let Some(ep) = &q.episode_key {
+        check_non_empty("suggested_queries[].episode_key", ep, 256)?;
+    }
+    if let Some(from) = &q.from
+        && parse_rfc3339_ms(from).is_none()
+    {
+        return Err(ValidationError::InvalidTimestamp(
+            "suggested_queries[].from",
+        ));
+    }
+    if let Some(to) = &q.to
+        && parse_rfc3339_ms(to).is_none()
+    {
+        return Err(ValidationError::InvalidTimestamp("suggested_queries[].to"));
+    }
+    Ok(())
+}
+
 /// POSIX single-quote escaping when an argument contains shell-special characters.
 fn shell_quote(arg: &str) -> String {
     if !arg.is_empty()
@@ -245,6 +362,11 @@ impl EvidenceRef {
         }
         for hint in &self.hints {
             check_non_empty("evidence_ref.hints[].locator", &hint.locator, 512)?;
+            if hint.kind == EvidenceHintKind::Clio && !is_valid_clio_locator(&hint.locator) {
+                return Err(ValidationError::InvalidFormat(
+                    "evidence_ref.hints[].locator",
+                ));
+            }
         }
         Ok(())
     }
@@ -353,6 +475,24 @@ impl WebhookEvent {
         }
         check_non_empty("episode_key", &self.episode_key, 256)?;
         check_non_empty("summary", &self.summary, 512)?;
+        if let Some(generation) = self.generation
+            && generation == 0
+        {
+            return Err(ValidationError::InvalidFormat("generation"));
+        }
+        if self.routing_hints.len() > 8 {
+            return Err(ValidationError::TooManyItems("routing_hints", 8));
+        }
+        for (k, v) in &self.routing_hints {
+            check_non_empty("routing_hints[]", k, 64)?;
+            check_non_empty("routing_hints[]", v, 128)?;
+        }
+        if self.suggested_queries.len() > 4 {
+            return Err(ValidationError::TooManyItems("suggested_queries", 4));
+        }
+        for q in &self.suggested_queries {
+            validate_suggested_query(q)?;
+        }
         for (k, v) in &self.attributes {
             check_non_empty("attributes[]", k, 128)?;
             if let ScalarAttr::Float(f) = v
@@ -384,11 +524,32 @@ impl WebhookEvent {
         if let Some(name) = &copy.event_name {
             copy.event_name = Some(truncate_utf8(&redact_str(name), 256));
         }
+        let raw_hints = std::mem::take(&mut copy.routing_hints);
+        for (k, v) in raw_hints.into_iter().take(8) {
+            if !is_sensitive_key(&k) && !k.is_empty() && !v.is_empty() {
+                copy.routing_hints
+                    .insert(truncate_utf8(&k, 64), truncate_utf8(&redact_str(&v), 128));
+            }
+        }
+        copy.suggested_queries.truncate(4);
 
         let raw_attrs = std::mem::take(&mut copy.attributes);
         let mut env_bytes = serde_json::to_vec(&copy)
             .map_err(|_| ValidationError::InvalidFormat("webhook_event"))?
             .len();
+
+        while env_bytes > cap && !copy.suggested_queries.is_empty() {
+            copy.suggested_queries.pop();
+            env_bytes = serde_json::to_vec(&copy)
+                .map_err(|_| ValidationError::InvalidFormat("webhook_event"))?
+                .len();
+        }
+        while env_bytes > cap && !copy.routing_hints.is_empty() {
+            copy.routing_hints.pop_last();
+            env_bytes = serde_json::to_vec(&copy)
+                .map_err(|_| ValidationError::InvalidFormat("webhook_event"))?
+                .len();
+        }
 
         if env_bytes > cap && copy.summary.len() > 16 {
             let excess = env_bytes - cap;
@@ -453,15 +614,16 @@ mod tests {
         let mut evidence = vector.event.evidence_ref;
         evidence.service_redacted = true;
         evidence.hints = [
-            EvidenceHintKind::LogFs,
-            EvidenceHintKind::Journald,
-            EvidenceHintKind::VictoriaLogs,
-            EvidenceHintKind::Trace,
+            (EvidenceHintKind::LogFs, "example"),
+            (EvidenceHintKind::Journald, "example"),
+            (EvidenceHintKind::VictoriaLogs, "example"),
+            (EvidenceHintKind::Trace, "example"),
+            (EvidenceHintKind::Clio, "clio://node-1/logs/api"),
         ]
         .into_iter()
-        .map(|kind| EvidenceHint {
+        .map(|(kind, locator)| EvidenceHint {
             kind,
-            locator: "example".into(),
+            locator: locator.into(),
         })
         .collect();
         evidence.validate().unwrap();
@@ -695,5 +857,46 @@ mod tests {
             fields: BTreeMap::new(),
         };
         assert!(filter.matches(&legacy_row));
+    }
+
+    #[test]
+    fn additive_delivery_app_fields_and_clio_locator_validate_within_cap() {
+        let mut vec: VectorFile =
+            serde_json::from_str(include_str!("webhook_vector.json")).expect("parse vector");
+        vec.event.generation = Some(2);
+        vec.event.tier = Some(DeliveryTier::L3);
+        vec.event
+            .routing_hints
+            .insert("triage_hint".into(), "ai_first".into());
+        vec.event.suggested_queries.push(SuggestedQueryRef {
+            op: "errors.show".into(),
+            target: Some("node-a".into()),
+            service: Some("api".into()),
+            error_group: Some("v1:0123456789abcdef".into()),
+            trace_id: None,
+            episode_key: Some(vec.event.episode_key.clone()),
+            from: Some(vec.event.evidence_ref.from.clone()),
+            to: Some(vec.event.evidence_ref.to.clone()),
+        });
+        vec.event.evidence_ref.hints.push(EvidenceHint {
+            kind: EvidenceHintKind::Clio,
+            locator: "clio://node-a/logs/api".into(),
+        });
+        let clean = vec.event.sanitized(MAX_WEBHOOK_PAYLOAD_BYTES).unwrap();
+        assert_eq!(clean.validate(), Ok(()));
+        assert_eq!(clean.generation, Some(2));
+        assert_eq!(clean.tier, Some(DeliveryTier::L3));
+
+        // Reject invalid clio:// locator and generation 0
+        let mut bad_loc = clean.clone();
+        bad_loc.evidence_ref.hints.push(EvidenceHint {
+            kind: EvidenceHintKind::Clio,
+            locator: "clio://node-a/logs/../etc/passwd".into(),
+        });
+        assert!(bad_loc.validate().is_err());
+
+        let mut bad_gen = clean;
+        bad_gen.generation = Some(0);
+        assert!(bad_gen.validate().is_err());
     }
 }

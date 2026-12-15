@@ -57,7 +57,8 @@
               "log_fs",
               "journald",
               "victoria_logs",
-              "trace"
+              "trace",
+              "clio"
             ]
           },
           "locator": {

@@ -104,6 +104,26 @@ paths:
                 type: integer
                 minimum: 1
 
+  /v1/traces:
+    post:
+      operationId: ingestOtlpTraces
+      summary: Standard OTLP/HTTP trace ingest with policy-filtered retention
+      description: |
+        Accepts standard OpenTelemetry OTLP/HTTP `ExportTraceServiceRequest` payloads
+        (`application/x-protobuf` or `application/json`, optionally `Content-Encoding: gzip`)
+        when `signals.traces.mode` is enabled (`errors_slow`, `summary`, or `full`).
+      responses:
+        "200":
+          description: Standard OTLP/HTTP ExportTraceServiceResponse.
+        "400":
+          description: Malformed OTLP trace payload or invalid compression.
+        "413":
+          description: Request or decoded payload exceeds configured limit.
+        "415":
+          description: Unsupported content type or content encoding.
+        "503":
+          description: Trace collection disabled or admission temporarily unavailable.
+
 webhooks:
   clioAlert:
     post:
@@ -433,6 +453,27 @@ components:
           description: Redacted, bounded human- and AI-readable fault summary.
           minLength: 1
           maxLength: 512
+        generation:
+          type: integer
+          minimum: 1
+          description: Optional positive recurrence counter separating a new incident occurrence from a transport retry.
+        tier:
+          type: string
+          enum: [l2, l3]
+          description: Optional delivery tier classification (`l2` transition or `l3` critical alert).
+        routing_hints:
+          type: object
+          description: Optional bounded domain-neutral routing hints for external delivery apps.
+          additionalProperties:
+            type: string
+            minLength: 1
+            maxLength: 128
+        suggested_queries:
+          type: array
+          description: Optional typed follow-up query references derived strictly from typed IDs/hashes.
+          maxItems: 4
+          items:
+            $ref: "#/components/schemas/SuggestedQueryRef"
         attributes:
           type: object
           description: Redacted allowlisted scalar attributes from the triggering record.
@@ -487,9 +528,44 @@ components:
       properties:
         kind:
           type: string
-          enum: [log_fs, journald, victoria_logs, trace]
+          enum: [log_fs, journald, victoria_logs, trace, clio]
         locator:
           type: string
           description: Stream path, systemd unit, or source name for on-demand `clio query` / `clio trace`.
           minLength: 1
           maxLength: 512
+
+    SuggestedQueryRef:
+      type: object
+      additionalProperties: false
+      required:
+        - op
+      properties:
+        op:
+          type: string
+          enum: [status, logs, aggregate, metrics, trace, errors.top, errors.show, errors.compare, slow.top, slow.show, perf.compare, episodes]
+        target:
+          type: string
+          minLength: 1
+          maxLength: 128
+        service:
+          type: string
+          minLength: 1
+          maxLength: 128
+        error_group:
+          type: string
+          minLength: 1
+          maxLength: 64
+        trace_id:
+          type: string
+          pattern: "^[0-9a-f]{32}$"
+        episode_key:
+          type: string
+          minLength: 1
+          maxLength: 256
+        from:
+          type: string
+          format: date-time
+        to:
+          type: string
+          format: date-time
