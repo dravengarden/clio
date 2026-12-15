@@ -3585,6 +3585,8 @@ mod tests {
         let cfg = ClioConfig {
             compute: clio_compute::ComputeConfig::default(),
             query_api: None,
+            assertions_api: None,
+            assertions: None,
             hub: None,
             relay: None,
             machine: "node-1".into(),

@@ -6,6 +6,8 @@ description: Define serverless forwarding, WASM summary queries, hibernating wak
 
 # Serverless edge
 
+Assertion, plan and cohort comparison requests can select one authorized live HTTPS target. The Worker checks the corresponding feature before forwarding and advertises no local implementation.
+
 Raw `metric_field` aggregation requires live L0 targets. The Worker rejects summary targets and merges decimal sums through WASM for leaves advertising `sum_exact_v1`. Process health requires no Cloudflare storage operations.
 
 ### req-p3e001: Zero-dependency clio-wasm bridge over clio-core

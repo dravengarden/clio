@@ -9,6 +9,68 @@ below are examples (`/var/lib/myapp/logs`); use your own. The normative
 guarantees are in [Living Specs](../specs/README.md) and the file
 layout in [storage.md](storage.md).
 
+## Assertion writes and read-only analysis
+
+Set the independent store limits in `clio.toml` and use a separate TCP
+listener for durable writes. The listener and OTLP mapping queue are off by
+default. Keep token files outside the data directory. Use an
+`assertion_writer` token for normal ingestion and a separate
+`assertion_admin` token for pin changes.
+
+```toml
+[assertions]
+profile = "standard"
+max_age = "365d"
+max_bytes = "512MiB"
+
+[assertions_api]
+listen = "127.0.0.1:4321"
+max_body_bytes = 1048576
+max_connections = 16
+concurrency = 2
+deadline_ms = 5000
+
+[[assertions_api.tokens]]
+token_file = "/etc/clio/assertion-writer"
+tenant_id = "default"
+role = "assertion_writer"
+```
+
+Use `POST /v1/assertions` with a single object or up to 256 objects. Check
+each item in the response. Retry ambiguous results with the same ID and
+payload. A new revision needs a new ID. Two IDs at the same revision
+produce a conflict until a higher revision supersedes them.
+
+For offline work, stop the owner before running the following example.
+
+```sh
+clio assert put --data-dir ./data <<'JSON'
+{"assertion_id":"check-1","target":{"type":"entity","kind":"batch","id":"42"},"key":"valid","lineage_id":"checks","revision":"1","op":{"type":"set","value":{"type":"bool","value":true}}}
+JSON
+clio inspect --data-dir ./data --operation '{"op":"assertions","mode":"latest","key":"valid"}'
+```
+
+`clio assert retract` accepts the same identifiers and an optional `reason`
+on stdin. Use `clio assert pin --pin-id NAME` with a JSON object containing
+`target`, `key` and `lineage_id`. Use `unpin --pin-id NAME` to remove it.
+Supply `--data-dir` to all offline commands. For live pin changes, include
+`pin_id` in a POST to `/v1/assertions/pins` or DELETE
+`/v1/assertions/pins/{pin_id}`. Compaction retains or evicts a whole chain.
+
+Each optional `[[signals.assertions.otlp_mappings]]` entry requires
+`event_name`, `tenant_id` and a nonempty `allowed_lineages` list. Set
+`service` for an exact service name match. The optional `prefix` applies
+to each attribute name. Supply `assertion_id`, `target`, `key`, `lineage_id`,
+decimal string `revision` and `op` (`set` or `retract`). Supply the typed
+`value` and optional `rationale` for sets. Use the write listener when the
+caller needs durable acknowledgement. OTLP mapping is asynchronous.
+
+Send a [QueryV1](../contracts/query-v1.json) to `clio exec`, the query
+listener or MCP. Use explicit bounds for pagination. A lookup cursor pins
+the recorded cutoff. Check coverage before interpreting latest state or
+absence. A missing store is unavailable. Compare reports reasons when a
+comparison is unsafe. Plan results remain separate per target.
+
 ## Journal acquisition on Linux
 
 Upgrade `clio serve` first. Earlier collectors cannot prove sync. Keep

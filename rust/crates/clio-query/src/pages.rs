@@ -27,21 +27,7 @@ pub(super) fn decode(q: &QueryV1) -> Result<Option<Key>> {
     ensure!(hash == query_hash(q)?, "invalid_cursor");
     Ok(Some(key))
 }
-fn tag(v: &mut Value) {
-    match v {
-        Value::Object(m) => m.values_mut().for_each(tag),
-        Value::Array(a) => a.iter_mut().for_each(tag),
-        Value::Number(n) => {
-            let ty = if n.is_i64() { "i64" } else { "u64" };
-            if n.as_i64().is_some_and(|i| i.unsigned_abs() >= 1 << 53)
-                || n.as_u64().is_some_and(|i| i >= 1 << 53)
-            {
-                *v = json!({"@t":ty,"v":n.to_string()});
-            }
-        }
-        _ => (),
-    }
-}
+use clio_core::assertion::tag_integers as tag;
 fn path_value(v: &Value, key: &str) -> Option<Value> {
     if let Some(prefix) = key.strip_suffix('*') {
         return Some(Value::Object(
@@ -217,6 +203,12 @@ pub(super) fn scan(ctx: &QueryContext, q: &QueryV1) -> Result<LocalExecTuple> {
         ),
         _ => unreachable!(),
     };
+    let root = super::assertions::root(ctx);
+    let node = if root.is_dir() {
+        clio_fs::assertions::node_id(root)?
+    } else {
+        ctx.node_id.clone()
+    };
     let cols = q.operation.record_columns();
     let mut rows = BTreeMap::<Key, Value>::new();
     let mut entries = Vec::new();
@@ -249,7 +241,7 @@ pub(super) fn scan(ctx: &QueryContext, q: &QueryV1) -> Result<LocalExecTuple> {
                 let mut key = (
                     ns,
                     String::new(),
-                    ctx.node_id.clone(),
+                    node.clone(),
                     stream.clone(),
                     pos.generation,
                     pos.last_ordinal,
@@ -739,6 +731,218 @@ mod tests {
         }
     }
     #[test]
+    fn assertion_lookup_latest_join_and_federation() {
+        use clio_core::assertion::Source;
+        use clio_fs::assertions::{Limits, Owner};
+        let first = Fixture::new("assert-a");
+        let second = Fixture::new("assert-b");
+        let mut ctx = first.context();
+        let mut latest = query(&json!({"op":"assertions","mode":"latest"}));
+        latest.budget.max_rows = 10;
+        assert_eq!(
+            execute(&latest, &ctx).unwrap().coverage,
+            Coverage::Unavailable
+        );
+        let mut a = Owner::open(&first.0, Limits::default()).unwrap();
+        let mut b = Owner::open(&second.0, Limits::default()).unwrap();
+        let input = |id: &str, rev: &str| json!({"target":{"type":"trace","trace_id":TRACE},"assertion_id":id,"revision":rev,"lineage_id":"one","key":"valid","op":{"type":"set","value":{"type":"bool","value":true}}});
+        a.put(
+            "default",
+            Source::Api,
+            vec![input("a", "1"), input("b", "2")],
+        )
+        .unwrap();
+        let mut lookup = query(
+            &json!({"op":"assertions","mode":"lookup","recorded_range":{"from_ns":"0","to_ns":u64::MAX.to_string()}}),
+        );
+        let page = execute(&lookup, &ctx).unwrap();
+        let OperationV1::Assertions(args) = &mut lookup.operation else {
+            unreachable!()
+        };
+        args.cursor = page.next.unwrap().cursor;
+        a.put("default", Source::Api, vec![input("c", "3")])
+            .unwrap();
+        let page2 = execute(&lookup, &ctx).unwrap();
+        assert_eq!(page.query_hash, page2.query_hash);
+        assert_eq!(page2.data["assertions"][0]["assertion_id"], "b");
+        assert!(page2.next.is_none());
+        let mut join = query(&json!({"op":"assertions","mode":"anti_join","left":"traces"}));
+        join.budget.max_rows = 10;
+        let result = execute(&join, &ctx).unwrap();
+        assert_eq!(result.data["missing"], json!([]));
+        assert_eq!(result.data["anti_join_honesty"], "verified", "{result:?}");
+        b.put("default", Source::Api, vec![input("d", "3")])
+            .unwrap();
+        ctx.targets=Some(serde_json::from_value(json!({"targets":{"a":{"via":["local"],"data_dir":first.0},"b":{"via":["local"],"data_dir":second.0}}})).unwrap());
+        latest.targets = TargetSelector::Ids {
+            ids: vec!["a".into(), "b".into()],
+        };
+        join.targets = latest.targets.clone();
+        let mut multi = query(
+            &json!({"op":"assertions","mode":"lookup","recorded_range":{"from_ns":"0","to_ns":u64::MAX.to_string()}}),
+        );
+        multi.targets = latest.targets.clone();
+        for expected in ["a", "b", "c", "d"] {
+            let page = execute(&multi, &ctx).unwrap();
+            assert_eq!(page.data["assertions"][0]["assertion_id"], expected);
+            if let OperationV1::Assertions(a) = &mut multi.operation {
+                a.cursor = page.next.and_then(|n| n.cursor);
+            }
+        }
+        let conflict = execute(&latest, &ctx).unwrap();
+        assert_eq!(
+            conflict.data["assertions"][0]["state"], "conflict",
+            "{conflict:?}"
+        );
+        let mut retract = input("e", "4");
+        retract["op"] = json!({"type":"retract"});
+        b.put("default", Source::Api, vec![retract]).unwrap();
+        assert_eq!(
+            execute(&latest, &ctx).unwrap().data["assertions"],
+            json!([])
+        );
+        assert_eq!(
+            execute(&join, &ctx).unwrap().data["missing"][0]["trace_id"],
+            TRACE
+        );
+        b.loss("otlp_mapping_queue_loss", 1).unwrap();
+        let partial = execute(&latest, &ctx).unwrap();
+        assert_eq!(partial.coverage, Coverage::Partial);
+        assert_eq!(partial.data["assertions"][0]["state"], "unknown");
+        assert_eq!(
+            execute(&join, &ctx).unwrap().data["anti_join_honesty"],
+            "unverified"
+        );
+    }
+    #[test]
+    fn assertion_plan_and_compare_end_to_end() {
+        let fixture = Fixture::new("plan-compare");
+        let mut ctx = fixture.context();
+        let mut plan = query(
+            &json!({"op":"plan","plan":{"version":1,"fields":{"n":{"attr":"attributes.a.b","type":"int"}},"reduce":{"total":{"op":"sum","expr":"n"}}}}),
+        );
+        plan.budget.max_rows = 10;
+        let actual = execute(&plan, &ctx).unwrap();
+        assert_eq!(
+            actual.data["results"][0]["values"]["total"]["sum_exact"], "18014398509481987",
+            "{actual:?}"
+        );
+        let mut invalid = plan.clone();
+        if let OperationV1::Plan { plan } = &mut invalid.operation {
+            plan["webhook"] = json!({});
+        }
+        assert!(execute(&invalid, &ctx).is_err());
+        let mut window = plan.clone();
+        if let OperationV1::Plan { plan } = &mut window.operation {
+            plan["evaluation_ms"] = json!(9_007_199_256_u64);
+            plan["windows"] = json!({"wide":{"width_ms":100}});
+        }
+        assert!(
+            execute(&window, &ctx)
+                .unwrap()
+                .reasons
+                .iter()
+                .any(|r| r == "window_exceeds_query_range")
+        );
+        let cohort = json!({"time_range":plan.range});
+        let mut compare = query(
+            &json!({"op":"compare","baseline":cohort,"candidate":cohort,"metric_fields":["a.b"]}),
+        );
+        compare.budget.max_rows = 10;
+        let result = execute(&compare, &ctx).unwrap();
+        assert_eq!(
+            result.data["baseline"]["metrics"]["a.b"]["sum_exact"], "18014398509481987",
+            "{result:?}"
+        );
+        assert_eq!(result.data["comparable"], true);
+        compare.budget.max_rows = 1;
+        assert_eq!(execute(&compare, &ctx).unwrap().data["comparable"], false);
+        ctx.targets = Some(
+            serde_json::from_value(
+                json!({"targets":{"a":{"via":["local"]},"b":{"via":["local"]}}}),
+            )
+            .unwrap(),
+        );
+        plan.targets = TargetSelector::Ids {
+            ids: vec!["a".into(), "b".into()],
+        };
+        assert_eq!(
+            execute(&plan, &ctx).unwrap().data["merge_mode"],
+            "per_target"
+        );
+    }
+    #[test]
+    fn assertion_legacy_gap_and_comparison_honesty() {
+        use clio_core::assertion::Source;
+        use clio_fs::assertions::{Limits, Owner};
+        let fixture = Fixture::new("legacy-assert");
+        let ctx = fixture.context();
+        let mut owner = Owner::open(&fixture.0, Limits::default()).unwrap();
+        let legacy = fixture.0.join("logs/old");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(
+            legacy.join("active-00000000000000000001.jsonl"),
+            "{\"received_unix_nano\":9007199254740994}\n",
+        )
+        .unwrap();
+        let mut join = query(&json!({"op":"assertions","mode":"anti_join","left":"records"}));
+        join.budget.max_rows = 10;
+        let result = execute(&join, &ctx).unwrap();
+        assert_eq!(result.data["unaddressable_count"], 1, "{result:?}");
+        assert_eq!(result.data["missing"].as_array().unwrap().len(), 2);
+        let input = |id: &str| json!({"assertion_id":id,"key":"ok","lineage_id":"one","target":{"type":"trace","trace_id":TRACE},"revision":"1","op":{"type":"set","value":{"type":"bool","value":true}}});
+        owner
+            .put("default", Source::Api, vec![input("one")])
+            .unwrap();
+        let cohort = json!({"time_range":join.range});
+        let mut comparison = query(
+            &json!({"op":"compare","baseline":cohort,"candidate":cohort,"assertion_keys":["ok"]}),
+        );
+        comparison.budget.max_rows = 10;
+        let result = execute(&comparison, &ctx).unwrap();
+        assert_eq!(
+            result.data["baseline"]["assertions"]["ok"]["one"]["ratio"], 1.0,
+            "{result:?}"
+        );
+        assert_eq!(result.data["assertion_deltas"]["ok"]["one"]["total"], 0);
+        owner
+            .put("default", Source::Api, vec![input("two")])
+            .unwrap();
+        let result = execute(&comparison, &ctx).unwrap();
+        assert_eq!(result.data["comparable"], false);
+        assert!(
+            result.data["incomparable_reasons"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("assertion_conflict"))
+        );
+        let mut lookup = query(
+            &json!({"op":"assertions","mode":"lookup","recorded_range":{"from_ns":"0","to_ns":u64::MAX.to_string()}}),
+        );
+        let page = execute(&lookup, &ctx).unwrap();
+        if let OperationV1::Assertions(a) = &mut lookup.operation {
+            a.cursor = page.next.unwrap().cursor;
+        }
+        drop(owner);
+        let mut owner = Owner::open(
+            &fixture.0,
+            Limits {
+                max_age_ns: 1,
+                ..Limits::default()
+            },
+        )
+        .unwrap();
+        owner.compact().unwrap();
+        assert_eq!(
+            execute(&lookup, &ctx).unwrap_err().to_string(),
+            "cursor_expired"
+        );
+        assert_eq!(
+            execute(&join, &ctx).unwrap().data["anti_join_honesty"],
+            "unverified"
+        );
+    }
+    #[test]
     fn records_exact_projection_reopen_and_expiration() {
         let fixture = Fixture::new("records");
         let ctx = fixture.context();
@@ -822,11 +1026,13 @@ mod tests {
             } else {
                 "records"
             };
-            for (i, node) in ["a", "b", "a", "b"].into_iter().enumerate() {
+            let node = clio_fs::assertions::node_id(&fixture.0).unwrap();
+            for (i, alias) in ["a", "b", "a", "b"].into_iter().enumerate() {
                 let r = execute(&q, &ctx).unwrap();
                 assert_eq!(r.data[name][0]["origin"]["node_id"], node, "{r:?}");
                 if i < 3 {
                     advance(&mut q, &r);
+                    assert_eq!(decode(&q).unwrap().unwrap().2, alias);
                 }
             }
         }

@@ -17,6 +17,7 @@ zstd.workspace = true
 anyhow.workspace = true
 clio-core.workspace = true
 clio-compute.workspace = true
+clio-cel.workspace = true
 clio-promql.workspace = true
 clio-fs.workspace = true
 clio-sources.workspace = true

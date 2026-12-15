@@ -2,6 +2,7 @@
 //! signed webhook cryptography, and outbound `RemoteSink` pipeline.
 
 mod ancestors;
+pub mod assertions;
 pub mod config;
 mod hub_relay;
 pub mod journal;

@@ -4,11 +4,14 @@
 
 mod auth;
 pub use auth::AuthContext;
+mod assertions;
+mod compare;
 pub mod exec;
 pub mod import;
 pub mod jobs;
 mod pages;
 mod perf;
+mod plan;
 pub mod targets;
 pub mod trace;
 
@@ -136,6 +139,17 @@ pub fn execute(query: &QueryV1, ctx: &QueryContext) -> Result<ResultV1<Value>> {
     {
         bail!("target denied")
     }
+    if let OperationV1::Compare(c) = &query.operation {
+        for cohort in [&c.baseline, &c.candidate] {
+            if cohort
+                .targets
+                .as_ref()
+                .is_some_and(|ids| ids.iter().any(|id| !resolved.iter().any(|t| &t.id == id)))
+            {
+                bail!("invalid_argument")
+            }
+        }
+    }
     let max_targets = usize::from(bounded_query.budget.max_targets);
     if resolved.len() > max_targets {
         bail!(
@@ -175,7 +189,9 @@ fn execute_federated(
     ctx: &QueryContext,
 ) -> Result<ResultV1<Value>> {
     let qhash = query_hash(query)?;
-    pages::decode(query)?;
+    if !matches!(query.operation, OperationV1::Assertions(_)) {
+        pages::decode(query)?;
+    }
     let expected = resolved.len() as u32;
     let per_target_deadline = Duration::from_millis(u64::from(query.budget.deadline_ms));
     let mut leaf_results: Vec<(String, ResultV1<Value>)> = Vec::new();
@@ -185,21 +201,73 @@ fn execute_federated(
     let mut reasons: Vec<String> = Vec::new();
 
     let mut leaf = query.clone();
+    match &mut leaf.operation {
+        OperationV1::Assertions(a) => {
+            assertions::resume(query, a)?;
+            if a.mode != "lookup" {
+                a.include_retracted = true;
+            }
+        }
+        OperationV1::Compare(c) => {
+            c.baseline.targets = None;
+            c.candidate.targets = None;
+        }
+        _ => (),
+    }
     if matches!(
         query.operation,
         OperationV1::Logs { .. } | OperationV1::Status { .. } | OperationV1::SlowTop { .. }
     ) {
         leaf.encoding = OutputEncoding::Objects;
     }
+    let resume = matches!(&query.operation,OperationV1::Assertions(a) if a.cursor.is_some());
     let leaf = &leaf;
     for chunk in resolved.chunks(MAX_FANOUT_CONCURRENCY) {
         let chunk_outcomes: Vec<(String, TargetAttempt, Option<ResultV1<Value>>)> =
             std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(chunk.len());
                 for target in chunk {
-                    handles.push(
-                        scope.spawn(move || pages::target(target, leaf, ctx, per_target_deadline)),
-                    );
+                    handles.push(scope.spawn(move || {
+                        let start = Instant::now();
+                        let (id, mut attempt, mut result) =
+                            pages::target(target, leaf, ctx, per_target_deadline);
+                        if resume
+                            && let Some(page) = &mut result
+                            && let Some(cursor) = page.next.as_ref().and_then(|n| n.cursor.clone())
+                        {
+                            let mut next = leaf.clone();
+                            if let OperationV1::Assertions(a) = &mut next.operation {
+                                a.cursor = Some(cursor);
+                            }
+                            let (_, second, more) = run_single_target(
+                                target,
+                                &next,
+                                ctx,
+                                per_target_deadline.saturating_sub(start.elapsed()),
+                            );
+                            if let Some(more) = more
+                                && more.coverage == Coverage::Complete
+                            {
+                                if let Some(rows) = page.data["assertions"].as_array_mut() {
+                                    rows.extend_from_slice(assertions::array(
+                                        &more.data,
+                                        "assertions",
+                                    ));
+                                }
+                                page.next = more.next;
+                            } else {
+                                attempt.coverage = Coverage::Partial;
+                                page.coverage = Coverage::Partial;
+                                page.next = None;
+                                page.reasons.push(
+                                    second
+                                        .reason
+                                        .unwrap_or_else(|| "assertion_target_incomplete".into()),
+                                );
+                            }
+                        }
+                        (id, attempt, result)
+                    }));
                 }
                 handles
                     .into_iter()
@@ -244,7 +312,7 @@ fn execute_federated(
     }
 
     let answered = leaf_results.len() as u32;
-    let coverage = combine_federated_coverage(&attempts, expected, false);
+    let mut coverage = combine_federated_coverage(&attempts, expected, false);
     let as_of_ms = leaf_results
         .iter()
         .map(|(_, r)| r.as_of_ms)
@@ -253,15 +321,39 @@ fn execute_federated(
         .unwrap_or(0);
     let truncated = leaf_results.iter().any(|(_, r)| r.truncated);
 
-    let (resolution, partitions) = import::federation(query, &leaf_results)?;
-    let (mut merged_data, extra_reasons, extra_truncated) = if matches!(
+    let (resolution, partitions) = if matches!(
         query.operation,
-        OperationV1::Trace { .. } | OperationV1::Records { .. }
+        OperationV1::Assertions(_) | OperationV1::Plan { .. } | OperationV1::Compare(_)
     ) {
-        pages::merge(query, &leaf_results, coverage)?
+        (Resolution::L0, vec![])
     } else {
-        merge_federated_payloads(query, &leaf_results)
+        import::federation(query, &leaf_results)?
     };
+    let (mut merged_data, extra_reasons, extra_truncated) =
+        if let OperationV1::Assertions(a) = &query.operation {
+            let incomplete = coverage != Coverage::Complete || truncated || answered != expected;
+            let result = assertions::merge(query, a, &leaf_results, incomplete)?;
+            if (incomplete || result.2) && answered > 0 {
+                coverage = Coverage::Partial;
+            }
+            result
+        } else if let OperationV1::Compare(c) = &query.operation {
+            (
+                compare::merge(c, &leaf_results, coverage != Coverage::Complete, truncated)?,
+                vec![],
+                false,
+            )
+        } else if matches!(
+            query.operation,
+            OperationV1::Trace { .. } | OperationV1::Records { .. }
+        ) {
+            pages::merge(query, &leaf_results, coverage)?
+        } else {
+            merge_federated_payloads(query, &leaf_results)
+        };
+    if matches!(query.operation, OperationV1::Plan { .. }) {
+        merged_data["merge_mode"] = json!("per_target");
+    }
     reasons.extend(extra_reasons);
     if !partitions.is_empty() {
         merged_data["partitions"] = json!(partitions);
@@ -562,6 +654,10 @@ pub fn execute_local_query(query: &QueryV1, ctx: &QueryContext) -> Result<Result
     let mut resolution = Resolution::L0;
     let (data, coverage, reasons, truncated, authority) = if let Some(dir) =
         ctx.auth.as_ref().and_then(AuthContext::hub)
+        && !matches!(
+            bounded.operation,
+            OperationV1::Assertions(_) | OperationV1::Compare(_) | OperationV1::Plan { .. }
+        )
         && let Some(tenant) = ctx.tenant()
     {
         let (data, res, truncated) = import::read(dir, &tenant, &bounded)?;
@@ -575,6 +671,9 @@ pub fn execute_local_query(query: &QueryV1, ctx: &QueryContext) -> Result<Result
         )
     } else {
         match &bounded.operation {
+            OperationV1::Assertions(a) => assertions::local(ctx, &bounded, a)?,
+            OperationV1::Plan { plan: v } => plan::run(ctx, &bounded, v)?,
+            OperationV1::Compare(c) => compare::local(ctx, &bounded, c)?,
             OperationV1::Job { id } => jobs::execute(ctx, id, inc_from, inc_to, now_ms),
             OperationV1::Status { service } => exec_local_status(
                 ctx,
@@ -770,6 +869,9 @@ fn bounded_result(mut result: ResultV1<Value>, budget: QueryBudget) -> Result<Re
     if matches!(result.op.as_str(), "records" | "trace") && result.data.get("_order").is_some() {
         return pages::finish(result, budget);
     }
+    if result.op == "assertions" && result.data.get("_more").is_some() {
+        return assertions::finish(result, budget);
+    }
     redact_projection(&mut result.data);
     if let Some(data) = result.data.as_object_mut() {
         for key in [
@@ -799,6 +901,14 @@ fn bounded_result(mut result: ResultV1<Value>, budget: QueryBudget) -> Result<Re
     }
     if serde_json::to_vec(&result)?.len() > budget.max_bytes as usize {
         result.truncated = true;
+        if matches!(result.op.as_str(), "assertions" | "compare" | "plan") {
+            result.coverage = Coverage::Partial;
+            result.data = match result.op.as_str() {
+                "compare" => json!({"comparable":false,"incomparable_reasons":["truncated"]}),
+                "assertions" => json!({"anti_join_honesty":"unverified","state":"unknown"}),
+                _ => json!({}),
+            };
+        }
         result.reasons.push("byte_budget".into());
         // Retain a bounded prefix (newest suffix for logs) when possible.
         while serde_json::to_vec(&result)?.len() > budget.max_bytes as usize {
@@ -843,6 +953,9 @@ fn bounded_result(mut result: ResultV1<Value>, budget: QueryBudget) -> Result<Re
 
 fn federated_population_label(op: &OperationV1) -> &'static str {
     match op {
+        OperationV1::Assertions(_) => "assertions",
+        OperationV1::Plan { .. } => "plan",
+        OperationV1::Compare(_) => "cohorts",
         OperationV1::Job { .. } => "scheduled_jobs",
         OperationV1::Status { .. } => "observed_services",
         OperationV1::Records { .. } | OperationV1::Logs { .. } | OperationV1::Aggregate { .. } => {

@@ -273,7 +273,7 @@ impl McpServer {
 
         if topic == "capabilities" {
             return Ok(json!({
-                "topic": "capabilities",
+                "topic": "capabilities","features":(["assertions","plan","compare"].into_iter().filter(|op|self.ctx.auth.as_ref().is_none_or(|a|a.permits(op))).map(|op|format!("{op}_v1")).collect::<Vec<_>>()),
                 "proto": [PROTOCOL_VERSION],
                 "read_only": true,
                 "encodings": ["objects", "rows"],
@@ -290,7 +290,7 @@ impl McpServer {
             return Err(json!({
                 "error": format!("unknown describe topic `{topic}`"),
                 "valid_topics": [
-                    "root", "targets", "capabilities", "status", "logs", "records","aggregate",
+                    "root", "targets", "capabilities", "status", "logs", "assertions","compare","plan","records","aggregate",
                     "metrics", "trace", "errors.top", "errors.show", "errors.compare",
                     "slow.top", "slow.show", "perf.compare", "episodes", "evidence", "job"
                 ]
@@ -370,7 +370,11 @@ impl McpServer {
                 "stub": operation_ts_stub(op_name).unwrap_or_default()
             })
         })?;
-        let targets = parse_target_selector(args)?;
+        let targets = if op_name == "assertions" && args["target"].is_object() {
+            TargetSelector::Local
+        } else {
+            parse_target_selector(args)?
+        };
         let encoding = parse_encoding(args).map_err(|msg| json!({ "error": msg }))?;
         let op_args = args.get("args").unwrap_or(args);
         let operation = parse_operation(op_name, args, op_args).map_err(|msg| {
@@ -663,9 +667,12 @@ fn parse_operation(
             service: svc,
             step_ms: args.get("step_ms").and_then(Value::as_u64),
         }),
-        "records" => {
+        "records" | "assertions" | "plan" | "compare" => {
             let mut value = args.clone();
-            value["op"] = "records".into();
+            value["op"] = op_name.into();
+            if op_name == "assertions" && !value["target"].is_object() {
+                value.as_object_mut().unwrap().remove("target");
+            }
             serde_json::from_value(value).map_err(|e| e.to_string())
         }
         "trace" => Ok(OperationV1::Trace {
@@ -739,6 +746,13 @@ fn parse_operation(
 #[must_use]
 pub fn operation_ts_stub(topic: &str) -> Option<&'static str> {
     Some(match topic {
+        "assertions" => {
+            r#"type AssertionsArgs={op:"assertions",mode:"lookup"|"latest"|"anti_join",key?:string,lineage_id?:string,as_of_recorded_ns?:string,cursor?:string,targets?:object[]}"#
+        }
+        "plan" => r#"type PlanArgs={op:"plan",plan:object}"#,
+        "compare" => {
+            r#"type CompareArgs={op:"compare",baseline:object,candidate:object,metric_fields?:string[],assertion_keys?:string[],min_samples?:number}"#
+        }
         "status" => {
             "type StatusArgs={target?:string|string[];service?:string;since?:string;encoding?:\"objects\"|\"rows\";max_bytes?:number};"
         }
@@ -986,6 +1000,10 @@ mod tests {
             .unwrap();
         assert!(page["data"]["records"][0]["origin"]["generation"].is_string());
         assert!(operation_ts_stub("records").unwrap().contains("select"));
+        for topic in ["assertions", "plan", "compare"] {
+            assert!(operation_ts_stub(topic).unwrap().contains(topic));
+        }
+        assert_eq!(tool_definitions().len(), 5);
         // Columnar rows opt-in on clio_query
         let q = srv
             .handle_message(&json!({

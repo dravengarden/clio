@@ -6,6 +6,8 @@ description: Specify five read-only tools, progressive discovery and bounded evi
 
 # Read-only Clio MCP
 
+Discover `assertions`, `plan` and `compare` through `clio_describe`. Send a complete QueryV1 to `clio_query` for explicit ranges and budgets. Assertion writes and pins are outside MCP.
+
 Use `clio_describe` with topic `records` to discover projection and pagination. Both records and trace continuations use `clio_query`. Reuse the same explicit time bounds and budget on every page.
 
 ### req-m1p001: Read-only 5-tool Clio MCP server

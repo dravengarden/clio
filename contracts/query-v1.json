@@ -39,7 +39,10 @@
             "slow.show",
             "perf.compare",
             "job",
-            "episodes"
+            "episodes",
+            "assertions",
+            "plan",
+            "compare"
           ]
         },
         "cursor": {
@@ -68,8 +71,475 @@
         },
         "metric_field": {
           "type": "string"
+        },
+        "mode": {
+          "enum": [
+            "lookup",
+            "latest",
+            "anti_join"
+          ]
+        },
+        "target": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "type": {
+                  "const": "record"
+                },
+                "origin": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "node_id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 512
+                    },
+                    "stream_id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 512
+                    },
+                    "epoch": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 512
+                    },
+                    "generation": {
+                      "type": "string",
+                      "pattern": "^(0|[1-9][0-9]{0,19})$"
+                    },
+                    "ordinal": {
+                      "type": "string",
+                      "pattern": "^(0|[1-9][0-9]{0,19})$"
+                    }
+                  },
+                  "required": [
+                    "node_id",
+                    "stream_id",
+                    "epoch",
+                    "generation",
+                    "ordinal"
+                  ]
+                }
+              },
+              "required": [
+                "type",
+                "origin"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "type": {
+                  "const": "span"
+                },
+                "trace_id": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{32}$"
+                },
+                "span_id": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{16}$"
+                }
+              },
+              "required": [
+                "type",
+                "trace_id",
+                "span_id"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "type": {
+                  "const": "trace"
+                },
+                "trace_id": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{32}$"
+                }
+              },
+              "required": [
+                "type",
+                "trace_id"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "type": {
+                  "const": "entity"
+                },
+                "kind": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              "required": [
+                "type",
+                "kind",
+                "id"
+              ]
+            }
+          ]
+        },
+        "targets": {
+          "type": "array",
+          "maxItems": 256,
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "type": {
+                    "const": "record"
+                  },
+                  "origin": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "node_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 512
+                      },
+                      "stream_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 512
+                      },
+                      "epoch": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 512
+                      },
+                      "generation": {
+                        "type": "string",
+                        "pattern": "^(0|[1-9][0-9]{0,19})$"
+                      },
+                      "ordinal": {
+                        "type": "string",
+                        "pattern": "^(0|[1-9][0-9]{0,19})$"
+                      }
+                    },
+                    "required": [
+                      "node_id",
+                      "stream_id",
+                      "epoch",
+                      "generation",
+                      "ordinal"
+                    ]
+                  }
+                },
+                "required": [
+                  "type",
+                  "origin"
+                ]
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "type": {
+                    "const": "span"
+                  },
+                  "trace_id": {
+                    "type": "string",
+                    "pattern": "^[a-f0-9]{32}$"
+                  },
+                  "span_id": {
+                    "type": "string",
+                    "pattern": "^[a-f0-9]{16}$"
+                  }
+                },
+                "required": [
+                  "type",
+                  "trace_id",
+                  "span_id"
+                ]
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "type": {
+                    "const": "trace"
+                  },
+                  "trace_id": {
+                    "type": "string",
+                    "pattern": "^[a-f0-9]{32}$"
+                  }
+                },
+                "required": [
+                  "type",
+                  "trace_id"
+                ]
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "type": {
+                    "const": "entity"
+                  },
+                  "kind": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64
+                  },
+                  "id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256
+                  }
+                },
+                "required": [
+                  "type",
+                  "kind",
+                  "id"
+                ]
+              }
+            ]
+          }
+        },
+        "recorded_range": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "from_ns": {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]{0,19})$"
+            },
+            "to_ns": {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]{0,19})$"
+            }
+          },
+          "required": [
+            "from_ns",
+            "to_ns"
+          ]
+        },
+        "effective_range": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "from_ns": {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]{0,19})$"
+            },
+            "to_ns": {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]{0,19})$"
+            }
+          },
+          "required": [
+            "from_ns",
+            "to_ns"
+          ]
+        },
+        "as_of_recorded_ns": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]{0,19})$"
+        },
+        "include_retracted": {
+          "type": "boolean"
+        },
+        "key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "lineage_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "left": {
+          "enum": [
+            "records",
+            "traces"
+          ]
+        },
+        "plan": {
+          "type": "object",
+          "description": "Read-only PlanV1, at most 49152 serialized bytes."
+        },
+        "baseline": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "time_range": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "from_ms",
+                "to_ms"
+              ],
+              "properties": {
+                "from_ms": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "to_ms": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
+            },
+            "targets": {
+              "type": "array",
+              "maxItems": 128,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              }
+            },
+            "service": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "filter": {
+              "type": "string"
+            },
+            "assertion_filter": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "time_range"
+          ]
+        },
+        "candidate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "time_range": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "from_ms",
+                "to_ms"
+              ],
+              "properties": {
+                "from_ms": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "to_ms": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
+            },
+            "targets": {
+              "type": "array",
+              "maxItems": 128,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              }
+            },
+            "service": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "filter": {
+              "type": "string"
+            },
+            "assertion_filter": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "time_range"
+          ]
+        },
+        "metric_fields": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "assertion_keys": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "min_samples": {
+          "type": "integer",
+          "minimum": 1
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "const": "assertions"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "mode"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "const": "plan"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "plan"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "const": "compare"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "baseline",
+              "candidate"
+            ]
+          }
+        }
+      ]
     },
     "targets": {
       "type": "object",

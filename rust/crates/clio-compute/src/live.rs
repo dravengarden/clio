@@ -1127,7 +1127,10 @@ impl Family {
                                 }
                                 failed |= part.pop.unknown > 0 || part.pop.excluded > 0;
                             }
-                            if let Some(v) = &part.value {
+                            if let Some(n) = part.exact {
+                                seen = true;
+                                total.add_exact(n);
+                            } else if let Some(v) = &part.value {
                                 seen = true;
                                 total.fold(op, part.time, v.clone());
                             }

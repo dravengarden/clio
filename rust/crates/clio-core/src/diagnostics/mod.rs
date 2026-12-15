@@ -52,6 +52,9 @@ static SECRET: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 #[must_use]
+pub(crate) fn sensitive(k: &str) -> bool {
+    SENSITIVE.is_match(k) || SECRET.is_match(k) || scrub_text(k) != k
+}
 pub fn scrub_text(s: &str) -> String {
     // Only consider entire tokens. A parser alone accepts fragments of
     // namespaced identifiers such as the d:: in std::io.
@@ -122,13 +125,13 @@ fn clean_fields(fields: &mut Fields, edits: &mut Redaction) {
         .get("key")
         .or_else(|| fields.get("name"))
         .and_then(Value::as_str)
-        .is_some_and(|k| SENSITIVE.is_match(k) || SECRET.is_match(k) || scrub_text(k) != k)
+        .is_some_and(sensitive)
         && fields.remove("value").is_some()
     {
         edits.remove("value");
     }
     fields.retain(|k, v| {
-        if SENSITIVE.is_match(k) || SECRET.is_match(k) || scrub_text(k) != *k {
+        if sensitive(k) {
             edits.remove(k);
             return false;
         }
@@ -149,7 +152,7 @@ fn clean_fields(fields: &mut Fields, edits: &mut Redaction) {
     });
 }
 
-fn scrub(v: &mut Value, edits: &mut Redaction) {
+pub(crate) fn scrub(v: &mut Value, edits: &mut Redaction) {
     match v {
         Value::Object(m) => clean_fields(m, edits),
         Value::Array(a) => a.iter_mut().for_each(|v| scrub(v, edits)),

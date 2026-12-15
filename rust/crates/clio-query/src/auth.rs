@@ -8,6 +8,9 @@ pub struct AuthContext {
     hub: Option<PathBuf>,
 }
 impl AuthContext {
+    pub(crate) fn scoped_dir(&self) -> bool {
+        self.policy.tenant_id.is_none()
+    }
     #[must_use]
     pub fn bind(
         tenant: Option<String>,

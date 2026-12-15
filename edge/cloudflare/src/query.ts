@@ -28,14 +28,17 @@ async function remote(
   const started = Date.now();
   try {
     let exact = false;
-    if (query.operation.metric_field) {
+    const advanced = ["assertions", "plan", "compare"].includes(query.operation.op);
+    if (advanced || query.operation.metric_field) {
       const hello = await fetch(new URL("/v1/capabilities", url), {
         redirect: "error",
         signal: AbortSignal.timeout(Math.min(query.budget.deadline_ms, 3000)),
         headers: { Authorization: "Bearer " + cfg.token },
       });
+      check(hello.ok && !hello.redirected || !advanced, 422);
       if (hello.ok) {
         const caps = await read(hello, 65536);
+        if (advanced) check(Array.isArray(caps.features) && caps.features.includes(query.operation.op + "_v1"), 422);
         exact = Array.isArray(caps.features) && caps.features.includes("sum_exact_v1");
       }
     }
@@ -52,7 +55,7 @@ async function remote(
       body.v === 1 && body.op === query.operation.op && body.resolution === "l0" && object(body.data),
     );
     const complete = body.coverage === "complete" && !body.truncated;
-    return { partition, exact, data: body.data, complete, latency: Date.now() - started };
+    return { partition, exact, body, data: body.data, complete, latency: Date.now() - started };
   } catch {
     return { partition, complete: false, latency: Date.now() - started };
   }
@@ -63,15 +66,16 @@ export async function execute(env: Env, ctx: AuthContext, wasm: Bridge, input: R
   const { operation, range, targets, budget } = query,
     { op, service } = operation;
   const { from_ms: from, to_ms: to } = range;
+  const advanced = ["assertions", "plan", "compare"].includes(op);
   check(
     Number.isSafeInteger(from) &&
       Number.isSafeInteger(to) &&
       to - from <= 86400000 &&
-      capabilities(env, ctx).ops.includes(op),
+      (advanced || capabilities(env, ctx).ops.includes(op)),
     422,
   );
   check(
-    Object.keys(operation).every((k) => ["op", "service", "limit", "include_handled", "metric_field"].includes(k)),
+    advanced || Object.keys(operation).every((k) => ["op", "service", "limit", "include_handled", "metric_field"].includes(k)),
     422,
     "unsupported filter",
   );
@@ -82,6 +86,12 @@ export async function execute(env: Env, ctx: AuthContext, wasm: Bridge, input: R
   const ids = targets.ids ?? ["local"];
   check(ids.length <= Math.min(8, budget.max_targets) && new Set(ids).size === ids.length, 422);
   const local = ids.includes("local") || ids.includes(env.NODE_ID);
+  if (advanced) {
+    check(!local && ids.length === 1, 422, "select one live target");
+    const leaf = await remote(env, ctx, ids[0], { ...query, budget: { ...budget, max_bytes: cap } });
+    check(leaf.body && size(JSON.stringify(leaf.body)) <= cap, 422, "unsupported or unavailable target");
+    return { ...leaf.body, query_hash, telemetry_untrusted: true };
+  }
   if (operation.metric_field !== undefined) {
     check(op === "aggregate" && !local && !!operation.metric_field, 422, "metric_field requires live L0 targets");
   }

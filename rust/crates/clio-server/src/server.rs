@@ -81,6 +81,8 @@ struct StatsRefreshState {
 }
 
 struct AppState {
+    _assertion_owner: Option<crate::assertions::Shared>,
+    mapping: Option<Arc<crate::assertions::Queue>>,
     manager: Arc<StreamManager>,
     max_request_bytes: usize,
     body_budget_kib: Arc<Semaphore>,
@@ -243,7 +245,9 @@ pub async fn start_server(
     let _evidence_access = cfg.resolve_evidence_access()?;
     let unix_socket_group = cfg.resolve_unix_socket_group()?;
     cfg.validate_secret_isolation()?;
-    let services = crate::services::bind(cfg)
+    crate::services::validate(cfg).map_err(|e| e.to_string())?;
+    let owner = crate::assertions::open(cfg).map_err(|e| e.to_string())?;
+    let services = crate::services::bind(cfg, owner.as_ref())
         .await
         .map_err(|e| e.to_string())?;
     if cfg.server.effective_http_listen().is_none() && cfg.server.unix_socket.is_none() {
@@ -320,6 +324,8 @@ pub async fn start_server(
     let connections_drained = Arc::new(Notify::new());
 
     let state = Arc::new(AppState {
+        mapping: crate::assertions::Queue::start(cfg, owner.clone()),
+        _assertion_owner: owner,
         manager: Arc::clone(&manager),
         max_request_bytes,
         body_budget_kib: Arc::new(Semaphore::new(budget_units)),
@@ -1616,6 +1622,7 @@ async fn handle_otlp(
     // off the Tokio runtime AND shutdown/admission wait until ingestion finishes (#2, #14).
     let received_ns = now_epoch_ms().saturating_mul(1_000_000);
     let mgr = Arc::clone(&state.manager);
+    let mapping = state.mapping.clone();
     let ingest_res = tokio::task::spawn_blocking(move || {
         let _permit = budget_permit;
         let _guard = req_guard;
@@ -1670,6 +1677,11 @@ async fn handle_otlp(
                         .map_err(map_decode_err)?
                 };
                 drop(payload);
+                if let Some(queue) = mapping {
+                    for (d, r) in &decoded.records {
+                        queue.send(d, r);
+                    }
+                }
                 mgr.record_log_decode_rejections(decoded.rejected);
                 Ok((
                     decoded.rejected,
@@ -2106,6 +2118,7 @@ mod tests {
             let cfg = ClioConfig {
                 compute: clio_compute::ComputeConfig::default(),
                 query_api: None,
+assertions_api:None,assertions:None,
                 hub: None,
                 relay: None,
                 machine: "test-host".into(),
@@ -2651,6 +2664,7 @@ redaction:None,
             let cfg = ClioConfig {
                 compute: clio_compute::ComputeConfig::default(),
                 query_api: None,
+assertions_api:None,assertions:None,
                 hub: None,
                 relay: None,
                 machine: "node-r14".into(),
@@ -2836,6 +2850,7 @@ redaction:None,
             let priv_cfg = ClioConfig {
                 compute: clio_compute::ComputeConfig::default(),
                 query_api: None,
+assertions_api:None,assertions:None,
                 hub: None,
                 relay: None,
                 machine: "test-host".into(),
@@ -2872,6 +2887,7 @@ redaction:None,
             let cfg = ClioConfig {
                 compute: clio_compute::ComputeConfig::default(),
                 query_api: None,
+assertions_api:None,assertions:None,
                 hub: None,
                 relay: None,
                 machine: "test-host".into(),
@@ -3136,6 +3152,8 @@ redaction:None,
             let cfg_bad_parent = ClioConfig {
                 compute: clio_compute::ComputeConfig::default(),
                 query_api: None,
+                assertions_api: None,
+                assertions: None,
                 hub: None,
                 relay: None,
                 machine: "test-host".into(),
@@ -3167,6 +3185,8 @@ redaction:None,
             let cfg_same_group = ClioConfig {
                 compute: clio_compute::ComputeConfig::default(),
                 query_api: None,
+                assertions_api: None,
+                assertions: None,
                 hub: None,
                 relay: None,
                 machine: "test-host".into(),
@@ -3370,6 +3390,7 @@ redaction:None,
                 let bad_cfg = ClioConfig {
                     compute: clio_compute::ComputeConfig::default(),
                     query_api: None,
+assertions_api:None,assertions:None,
                     hub: None,
                     relay: None,
                     machine: "test-host".into(),
@@ -3416,6 +3437,7 @@ redaction:None,
                 let masked_cfg = ClioConfig {
                     compute: clio_compute::ComputeConfig::default(),
                     query_api: None,
+assertions_api:None,assertions:None,
                     hub: None,
                     relay: None,
                     machine: "test-host".into(),
@@ -3477,6 +3499,8 @@ redaction:None,
             let cfg = ClioConfig {
                 compute: clio_compute::ComputeConfig::default(),
                 query_api: None,
+                assertions_api: None,
+                assertions: None,
                 hub: None,
                 relay: None,
                 machine: "test-host".into(),
@@ -3584,6 +3608,8 @@ redaction:None,
                 let bad_cfg = ClioConfig {
                     compute: clio_compute::ComputeConfig::default(),
                     query_api: None,
+                    assertions_api: None,
+                    assertions: None,
                     hub: None,
                     relay: None,
                     machine: "test-host".into(),
@@ -3617,6 +3643,8 @@ redaction:None,
             let ok_cfg = ClioConfig {
                 compute: clio_compute::ComputeConfig::default(),
                 query_api: None,
+                assertions_api: None,
+                assertions: None,
                 hub: None,
                 relay: None,
                 machine: "test-host".into(),
@@ -3676,6 +3704,8 @@ redaction:None,
             let cfg = ClioConfig {
                 compute: clio_compute::ComputeConfig::default(),
                 query_api: None,
+                assertions_api: None,
+                assertions: None,
                 hub: None,
                 relay: None,
                 machine: "test-host".into(),
@@ -3800,6 +3830,8 @@ redaction:None,
             let cfg = ClioConfig {
                 compute: clio_compute::ComputeConfig::default(),
                 query_api: None,
+                assertions_api: None,
+                assertions: None,
                 hub: None,
                 relay: None,
                 machine: "test-host".into(),
@@ -3852,6 +3884,7 @@ redaction:None,
             let cfg = ClioConfig {
                 compute: clio_compute::ComputeConfig::default(),
                 query_api: None,
+assertions_api:None,assertions:None,
                 hub: None,
                 relay: None,
                 machine: "test-host".into(),

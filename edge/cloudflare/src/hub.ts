@@ -126,6 +126,9 @@ export function capabilities(env: Env, ctx: AuthContext) {
   return {
     node: env.NODE_ID,
     proto: [1],
+    assertions_v1: false,
+    plan_v1: false,
+    compare_v1: false,
     version: "1",
     ops,
     supported_import_encodings: ["json"],

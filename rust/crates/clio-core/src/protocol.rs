@@ -177,9 +177,60 @@ impl QueryBudget {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct NsRange {
+    pub from_ns: String,
+    pub to_ns: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AssertionQuery {
+    pub mode: String,
+    pub target: Option<crate::assertion::TargetRef>,
+    #[serde(default)]
+    pub targets: Vec<crate::assertion::TargetRef>,
+    pub key: Option<String>,
+    pub lineage_id: Option<String>,
+    pub as_of_recorded_ns: Option<String>,
+    pub recorded_range: Option<NsRange>,
+    pub effective_range: Option<NsRange>,
+    #[serde(default)]
+    pub include_retracted: bool,
+    pub left: Option<String>,
+    pub service: Option<String>,
+    pub filter: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Cohort {
+    pub time_range: TimeRange,
+    pub targets: Option<Vec<String>>,
+    pub service: Option<String>,
+    pub filter: Option<String>,
+    pub assertion_filter: Option<Value>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Comparison {
+    pub baseline: Cohort,
+    pub candidate: Cohort,
+    #[serde(default)]
+    pub metric_fields: Vec<String>,
+    #[serde(default)]
+    pub assertion_keys: Vec<String>,
+    pub min_samples: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op")]
 pub enum OperationV1 {
+    #[serde(rename = "assertions")]
+    Assertions(Box<AssertionQuery>),
+    #[serde(rename = "plan")]
+    Plan { plan: Value },
+    #[serde(rename = "compare")]
+    Compare(Box<Comparison>),
     #[serde(rename = "status")]
     Status {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -321,7 +372,8 @@ pub const RECORD_COLUMNS: &[&str] = &[
     "attributes",
     "redaction",
 ];
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Ord, PartialOrd)]
+#[serde(deny_unknown_fields)]
 pub struct OriginId {
     pub node_id: String,
     pub stream_id: String,
@@ -361,6 +413,7 @@ impl OperationV1 {
     #[must_use]
     pub fn cursor(&self) -> Option<&str> {
         match self {
+            Self::Assertions(a) => a.cursor.as_deref(),
             Self::Records { cursor, .. } | Self::Trace { cursor, .. } => cursor.as_deref(),
             _ => None,
         }
@@ -369,6 +422,9 @@ impl OperationV1 {
     #[must_use]
     pub const fn op_name(&self) -> &'static str {
         match self {
+            Self::Assertions(_) => "assertions",
+            Self::Compare(_) => "compare",
+            Self::Plan { .. } => "plan",
             Self::Status { .. } => "status",
             Self::Logs { .. } => "logs",
             Self::Aggregate { .. } => "aggregate",
@@ -418,7 +474,85 @@ impl QueryV1 {
         if let Some(tenant) = &self.tenant_id {
             crate::check_non_empty("tenant_id", tenant, 128)?;
         }
+        let invalid = ValidationError::InvalidFormat("invalid_argument");
         match &self.operation {
+            OperationV1::Plan { plan } => {
+                if !plan.is_object() || plan.to_string().len() > 49152 {
+                    return Err(invalid);
+                }
+            }
+            OperationV1::Assertions(a) => {
+                use crate::assertion::decimal;
+                if !matches!(a.mode.as_str(), "lookup" | "latest" | "anti_join")
+                    || a.targets.len() > 256
+                    || a.target.is_some() && !a.targets.is_empty()
+                    || a.targets.iter().chain(&a.target).any(|t| !t.valid())
+                    || a.as_of_recorded_ns
+                        .as_deref()
+                        .is_some_and(|s| decimal(s).is_none())
+                    || a.left
+                        .as_deref()
+                        .is_some_and(|l| !matches!(l, "records" | "traces"))
+                    || a.mode != "lookup"
+                        && (a.cursor.is_some()
+                            || a.recorded_range.is_some()
+                            || a.effective_range.is_some())
+                {
+                    return Err(invalid);
+                }
+                for r in a.recorded_range.iter().chain(&a.effective_range) {
+                    if !matches!((decimal(&r.from_ns),decimal(&r.to_ns)),(Some(f),Some(t)) if f<t) {
+                        return Err(invalid);
+                    }
+                }
+            }
+            OperationV1::Compare(c) => {
+                if c.metric_fields
+                    .iter()
+                    .chain(&c.assertion_keys)
+                    .any(|s| s.is_empty() || s.len() > 128)
+                    || c.metric_fields.iter().collect::<BTreeSet<_>>().len()
+                        != c.metric_fields.len()
+                    || c.assertion_keys.iter().collect::<BTreeSet<_>>().len()
+                        != c.assertion_keys.len()
+                    || c.metric_fields.len() > 8
+                    || c.assertion_keys.len() > 8
+                    || c.metric_fields.is_empty() && c.assertion_keys.is_empty()
+                    || c.min_samples == Some(0)
+                {
+                    return Err(invalid);
+                }
+                let mut union = BTreeSet::new();
+                for cohort in [&c.baseline, &c.candidate] {
+                    if let Some(f) = &cohort.assertion_filter
+                        && f["key"]
+                            .as_str()
+                            .is_none_or(|s| s.is_empty() || s.len() > 128)
+                    {
+                        return Err(invalid);
+                    }
+                    let range = cohort.time_range;
+                    range.validate()?;
+                    if range.from_ms < self.range.from_ms || range.to_ms > self.range.to_ms {
+                        return Err(invalid);
+                    }
+                    if let Some(ids) = &cohort.targets {
+                        if ids.is_empty()
+                            || ids.iter().any(|id| match &self.targets {
+                                TargetSelector::Ids { ids } => !ids.contains(id),
+                                TargetSelector::Local => id != "local",
+                                TargetSelector::Group { .. } => true,
+                            })
+                        {
+                            return Err(invalid);
+                        }
+                        union.extend(ids.iter());
+                    }
+                }
+                if union.len() > usize::from(self.budget.max_targets) {
+                    return Err(invalid);
+                }
+            }
             OperationV1::Records {
                 select,
                 include_body,
@@ -771,7 +905,9 @@ impl QuotaPolicy for StaticQuotaPolicy {
         }
         if let Some(max_win) = self.max_window_ms {
             let win = query.range.to_ms.saturating_sub(query.range.from_ms);
-            if win > max_win {
+            if win > max_win
+                || matches!(&query.operation,OperationV1::Plan{plan} if plan["evaluation_ms"].as_u64().is_some_and(|n|n>max_win))
+            {
                 return QuotaDecision::Deny {
                     reason: format!("window {win}ms exceeds policy cap {max_win}ms"),
                 };
@@ -1451,5 +1587,43 @@ fn records_projection_validation() {
         v["op"] = "records".into();
         let q:QueryV1=serde_json::from_value(serde_json::json!({"v":1,"range":{"from_ms":1,"to_ms":2},"encoding":"rows","operation":v})).unwrap();
         assert!(q.validate().is_err());
+    }
+}
+
+#[test]
+fn assertion_cursor_hash_plan_size_and_cohort_scope() {
+    let query = |op: Value| {
+        serde_json::from_value::<QueryV1>(
+            serde_json::json!({"v":1,"operation":op,"range":{"from_ms":1,"to_ms":5}}),
+        )
+        .unwrap()
+    };
+    let a = query(serde_json::json!({"op":"assertions","mode":"lookup"}));
+    let b = query(serde_json::json!({"op":"assertions","mode":"lookup","cursor":"page"}));
+    assert_eq!(
+        a.canonical_hash(|bytes| {
+            use sha2::Digest;
+            sha2::Sha256::digest(bytes).into()
+        })
+        .unwrap(),
+        b.canonical_hash(|bytes| {
+            use sha2::Digest;
+            sha2::Sha256::digest(bytes).into()
+        })
+        .unwrap()
+    );
+    assert!(
+        query(serde_json::json!({"op":"plan","plan":{"x":"a".repeat(49152)}}))
+            .validate()
+            .is_err()
+    );
+    let valid = serde_json::json!({"time_range":{"from_ms":1,"to_ms":4}});
+    for bad in [
+        serde_json::json!({"time_range":{"from_ms":0,"to_ms":4}}),
+        serde_json::json!({"time_range":{"from_ms":1,"to_ms":4},"targets":["unknown"]}),
+    ] {
+        for (base, candidate) in [(&bad, &valid), (&valid, &bad)] {
+            assert!(query(serde_json::json!({"op":"compare","baseline":base,"candidate":candidate,"metric_fields":["x"]})).validate().is_err());
+        }
     }
 }

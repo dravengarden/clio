@@ -473,3 +473,29 @@ fn records_and_meta_report_preserve_stdout_and_private_state() {
         assert_eq!(fs::read_dir(&data.0).unwrap().count(), before);
     }
 }
+
+#[test]
+fn assertion_cli_busy_and_exec_tenant() {
+    let fixture = Data::new("assertion");
+    let v = json!({"target":{"type":"entity","kind":"x","id":"y"},"key":"label","lineage_id":"test","revision":"1","assertion_id":"a","op":{"type":"set","value":{"type":"bool","value":false}}});
+    let args = ["assert", "put", "--data-dir", "."];
+    assert!(fixture.run(&args, &v.to_string(), 0).contains("created"));
+    let owner =
+        clio_fs::assertions::Owner::open(&fixture.0, clio_fs::assertions::Limits::default())
+            .unwrap();
+    fixture.run(&args, &v.to_string(), 1);
+    let query=json!({"v":1,"range":{"from_ms":0,"to_ms":1},"operation":{"op":"assertions","mode":"latest"},"tenant_id":"other"}).to_string();
+    let res = fixture.run(&["exec", "--data-dir", "."], &query, 0);
+    assert!(res.contains("\"source\":\"cli\""));
+    fs::write(
+        fixture.0.join("policy.toml"),
+        "tenant_id='other'\ndata_dir='.'",
+    )
+    .unwrap();
+    assert!(
+        !fixture
+            .run(&["exec", "--policy", "policy.toml"], &query, 0)
+            .contains("label")
+    );
+    drop(owner);
+}

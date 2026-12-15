@@ -4,6 +4,7 @@
 //! This crate intentionally performs no filesystem or network I/O and compiles
 //! cleanly to `wasm32-unknown-unknown`.
 
+pub mod assertion;
 mod attr;
 pub mod batch;
 pub mod diagnostics;

@@ -136,3 +136,26 @@ test("live L0 exact sums require capability and summary targets reject raw field
   features = [];
   assert.equal((await run()).data.groups[0].sum_exact, undefined);
 });
+
+test("assertions require explicit live capability before HTTPS forwarding", async (t) => {
+  const rt = runtime();
+  const caps = await (await rt.call("capabilities", "query_read")).json();
+  assert.equal(caps.assertions_v1, false);
+  const operation = { op: "assertions", mode: "latest" };
+  assert.equal((await rt.query({ ...query, operation })).status, 422);
+  rt.env.TARGETS = JSON.stringify({ live: { node_id: "other", tenant_id: "example", url: "https://example.org", token: "example" } });
+  let ready = false;
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    assert.equal(init.redirect, "error");
+    if (url.pathname === "/v1/capabilities") return Response.json({ features: ready ? ["assertions_v1"] : [] });
+    calls++;
+    return Response.json({ v: 1, op: "assertions", resolution: "l0", coverage: "complete", data: { assertions: [] } });
+  });
+  const input = { ...query, operation, targets: { mode: "ids", ids: ["live"] } };
+  assert.equal((await rt.query(input)).status, 422);
+  assert.equal(calls, 0);
+  ready = true;
+  assert.equal((await rt.query(input)).status, 200);
+  assert.equal(calls, 1);
+});

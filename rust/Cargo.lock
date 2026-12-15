@@ -280,6 +280,7 @@ version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64",
+ "clio-cel",
  "clio-compute",
  "clio-core",
  "clio-fs",

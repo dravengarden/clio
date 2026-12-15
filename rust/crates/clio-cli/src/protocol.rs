@@ -14,6 +14,22 @@ use std::{io, path::PathBuf};
 
 #[derive(Subcommand)]
 pub enum Command {
+    /// Execute a JSON operation object with the selected catalog and range.
+    Inspect {
+        #[arg(long)]
+        operation: String,
+        #[command(flatten)]
+        options: Options,
+    },
+    /// Offline assertion maintenance. Read JSON input on stdin.
+    Assert {
+        #[arg(value_enum)]
+        action: Action,
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long)]
+        pin_id: Option<String>,
+    },
     /// Read canonical stored records.
     Records {
         #[arg(long)]
@@ -84,6 +100,14 @@ pub enum Command {
     },
 }
 
+#[derive(Clone, clap::ValueEnum)]
+pub enum Action {
+    Put,
+    Retract,
+    Compact,
+    Pin,
+    Unpin,
+}
 #[derive(Subcommand)]
 pub enum Slow {
     Top {
@@ -162,6 +186,59 @@ pub struct Options {
 pub fn run(cmd: Command, now: u64) -> Result<()> {
     let mut budget = clio_core::protocol::QueryBudget::default();
     let (operation, options, span) = match cmd {
+        Command::Inspect { operation, options } => {
+            (serde_json::from_str(&operation)?, options, "1h")
+        }
+        Command::Assert {
+            action,
+            data_dir,
+            pin_id,
+        } => {
+            use clio_core::assertion::Source;
+            use serde_json::{Value, json};
+            use std::io::Read;
+            let mut owner = clio_fs::assertions::Owner::open(
+                &data_dir,
+                clio_fs::assertions::Limits::default(),
+            )?;
+            let input = || serde_json::from_reader::<_, Value>(io::stdin().lock().take(1 << 20));
+            match action {
+                Action::Put | Action::Retract => {
+                    let mut v = input()?;
+                    if matches!(action, Action::Retract) {
+                        v["op"] = json!({"type":"retract","reason":v["reason"]});
+                        if let Some(m) = v.as_object_mut() {
+                            m.remove("reason");
+                        }
+                    }
+                    let items = owner.put("default", Source::Cli, vec![v])?;
+                    println!("{}", json!(items));
+                    ensure!(
+                        matches!(
+                            items[0]["status"].as_str(),
+                            Some("created" | "deduplicated")
+                        ),
+                        "assertion rejected"
+                    );
+                }
+                Action::Compact => owner.compact()?,
+                Action::Pin | Action::Unpin => {
+                    let id = pin_id.ok_or_else(|| anyhow::anyhow!("missing --pin-id"))?;
+                    let chain = if matches!(action, Action::Pin) {
+                        let v = input()?;
+                        Some((
+                            serde_json::from_value(v["target"].clone())?,
+                            serde_json::from_value(v["key"].clone())?,
+                            serde_json::from_value(v["lineage_id"].clone())?,
+                        ))
+                    } else {
+                        None
+                    };
+                    owner.pin("default", &id, chain)?;
+                }
+            }
+            return Ok(());
+        }
         Command::Records {
             service,
             filter,

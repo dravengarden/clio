@@ -14,6 +14,8 @@ static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClioConfig {
+    pub assertions_api: Option<crate::services::Config>,
+    pub assertions: Option<crate::assertions::Settings>,
     pub query_api: Option<crate::services::Config>,
     pub hub: Option<crate::services::Config>,
     pub relay: Option<crate::services::Config>,
@@ -278,6 +280,7 @@ impl Default for StorageConfig {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SignalsConfig {
+    pub assertions: Option<crate::assertions::Bridge>,
     #[serde(default)]
     pub logs: LogsSignalConfig,
     #[serde(default)]

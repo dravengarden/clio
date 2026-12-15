@@ -81,6 +81,7 @@ impl Default for Config {
 fn roles(c: &ClioConfig) -> impl Iterator<Item = (&'static str, &Config)> {
     [
         ("query_api", &c.query_api),
+        ("assertions_api", &c.assertions_api),
         ("hub", &c.hub),
         ("relay", &c.relay),
     ]
@@ -133,6 +134,16 @@ impl Caller {
     fn build(c: &ClioConfig, name: &str, cfg: &Config) -> Result<Vec<Self>> {
         let addr: SocketAddr = cfg.listen.parse()?;
         let query = name == "query_api";
+        let assertions = name == "assertions_api";
+        if assertions {
+            ensure!(
+                !cfg.enable_mcp
+                    && cfg.targets_file.is_none()
+                    && cfg.data_dir.is_none()
+                    && (addr.ip().is_loopback() || !cfg.tokens.is_empty()),
+                "invalid assertion listener"
+            );
+        }
         ensure!(
             addr.ip().is_loopback() || cfg.allow_non_loopback,
             "{name} non-loopback requires explicit opt-in"
@@ -151,7 +162,7 @@ impl Caller {
         if let Some(p) = &cfg.bearer_token_file {
             ensure!(!p.as_os_str().is_empty(), "empty credential path");
         }
-        if !query {
+        if !query && !assertions {
             ensure!(
                 !cfg.enable_mcp && cfg.targets_file.is_none(),
                 "read options on batch listener"
@@ -193,14 +204,26 @@ impl Caller {
             });
         }
         let mut callers: Vec<Self> = vec![];
-        for scope in scopes {
+        for mut scope in scopes {
+            if assertions {
+                if cfg.tokens.is_empty() {
+                    scope.role = Some("assertion_admin".into());
+                }
+                ensure!(
+                    matches!(
+                        scope.role.as_deref(),
+                        Some("assertion_admin" | "assertion_writer")
+                    ),
+                    "invalid assertion role"
+                );
+            }
             if !cfg.tokens.is_empty() {
                 ensure!(
                     safe_id(&scope.tenant_id) && !scope.token_file.as_os_str().is_empty(),
                     "invalid tenant or token"
                 );
             }
-            if !query {
+            if !query && !assertions {
                 ensure!(
                     scope
                         .authorized_node_ids
@@ -265,6 +288,7 @@ impl Caller {
     }
 }
 pub fn validate(c: &ClioConfig) -> Result<()> {
+    crate::assertions::limits(c)?;
     let mut addrs = vec![];
     if let Some(a) = c.server.effective_http_listen() {
         addrs.push(a.parse::<SocketAddr>()?);
@@ -288,6 +312,7 @@ pub(crate) struct Listener {
     service: Arc<Service>,
 }
 struct Service {
+    assertions: Option<crate::assertions::Shared>,
     cfg: Config,
     callers: Vec<Caller>,
     store: Option<Mutex<Store>>,
@@ -295,18 +320,22 @@ struct Service {
     body: Arc<Semaphore>,
     addr: SocketAddr,
 }
-pub(crate) async fn bind(c: &ClioConfig) -> Result<Vec<Listener>> {
+pub(crate) async fn bind(
+    c: &ClioConfig,
+    owner: Option<&crate::assertions::Shared>,
+) -> Result<Vec<Listener>> {
     validate(c)?;
     let mut listeners = vec![];
     for (name, cfg) in roles(c) {
         let tcp = TcpListener::bind(&cfg.listen).await?;
         let addr = tcp.local_addr()?;
-        let store = if name == "query_api" {
+        let store = if matches!(name, "query_api" | "assertions_api") {
             None
         } else {
             Some(Mutex::new(Store::open(cfg, name == "relay")?))
         };
         let service = Service {
+            assertions: owner.filter(|_| name == "assertions_api").cloned(),
             cfg: cfg.clone(),
             callers: Caller::build(c, name, cfg)?,
             store,
@@ -390,7 +419,9 @@ impl Service {
             return Err(404);
         }
         if req.method()
-            != if path == "/v1/capabilities" {
+            != if self.assertions.is_some() && path.starts_with("/v1/assertions/pins/") {
+                "DELETE"
+            } else if path == "/v1/capabilities" {
                 "GET"
             } else {
                 "POST"
@@ -422,7 +453,9 @@ impl Service {
             return Err(400);
         }
         let work = self.work.clone().try_acquire_owned().map_err(|_| 429u16)?;
-        let limit = if self.store.is_some() {
+        let limit = if self.assertions.is_some() {
+            self.cfg.max_body_bytes.min(1 << 20)
+        } else if self.store.is_some() {
             self.cfg.max_body_bytes
         } else {
             self.cfg.max_body_bytes.min(65536)
@@ -440,6 +473,10 @@ impl Service {
         tokio::task::spawn_blocking(move || {
             let _guards = (work, permit);
             let c = &self.callers[caller];
+            if let Some(owner) = &self.assertions {
+                return crate::assertions::request(owner, &path, &c.scope, &bytes)
+                    .map(|v| reply(200, &v));
+            }
             if let Some(store) = &self.store {
                 return store
                     .lock()
@@ -489,4 +526,96 @@ impl Service {
         .await
         .map_err(|_| 500u16)?
     }
+}
+
+#[test]
+fn assertion_listener_auth_pins_and_mapping() {
+    use std::fs;
+    let root = std::env::temp_dir().join(format!("assert-api-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    let token = root.join("auth");
+    fs::write(&token, "test-token").unwrap();
+    let mut cfg:ClioConfig=serde_json::from_value(json!({"machine":"test","storage":{"data_dir":root},"assertions_api":{"listen":"0.0.0.0:0","allow_non_loopback":true}})).unwrap();
+    assert!(validate(&cfg).is_err());
+    cfg.assertions_api=Some(serde_json::from_value(json!({"listen":"127.0.0.1:0","tokens":[{"tenant_id":"blue","token_file":token,"role":"assertion_admin"}]})).unwrap());
+    let mut rule = json!({"tenant_id":"blue","allowed_lineages":[],"event_name":"update"});
+    cfg.signals.assertions = Some(serde_json::from_value(json!({"otlp_mappings":[rule]})).unwrap());
+    assert!(validate(&cfg).is_err());
+    rule["allowed_lineages"] = json!(["one"]);
+    cfg.signals.assertions = Some(serde_json::from_value(json!({"otlp_mappings":[rule]})).unwrap());
+    let owner = crate::assertions::open(&cfg).unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let listener = rt
+        .block_on(bind(&cfg, owner.as_ref()))
+        .unwrap()
+        .pop()
+        .unwrap();
+    let url = format!(
+        "http://{}/v1/assertions",
+        listener.tcp.local_addr().unwrap()
+    );
+    let handle = rt.spawn(listener.run());
+    let target = json!({"type":"entity","kind":"item","id":"x"});
+    let v = json!({"assertion_id":"one","tenant_id":"red","lineage_id":"one","target":target,"revision":"1","key":"label","op":{"type":"retract"}});
+    assert!(ureq::post(&url).send_json(&v).is_err());
+    let auth = "Bearer test-token";
+    let mut conflict = v.clone();
+    conflict["revision"] = json!("2");
+    let result: Value = ureq::post(&url)
+        .header("Authorization", auth)
+        .send_json(json!([v, v, conflict]))
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap();
+    assert_eq!(result["items"][1]["status"], "deduplicated");
+    assert_eq!(result["items"][2]["status"], "conflict");
+    ureq::post(format!("{url}/pins"))
+        .header("Authorization", auth)
+        .send_json(json!({"pin_id":"one","target":target,"key":"label","lineage_id":"one"}))
+        .unwrap();
+    ureq::delete(format!("{url}/pins/one"))
+        .header("Authorization", auth)
+        .call()
+        .unwrap();
+    let queue = crate::assertions::Queue::start(&cfg, owner.clone()).unwrap();
+    let def = clio_core::Definition::service("api");
+    let mut row = clio_core::LogRecord {
+        event_name: Some("update".into()),
+        attributes: v.as_object().unwrap().clone(),
+        ..Default::default()
+    };
+    row.attributes.insert("assertion_id".into(), json!("two"));
+    row.attributes.insert("op".into(), json!("retract"));
+    row.attributes.insert("lineage_id".into(), json!("blocked"));
+    queue.send(&def, &row);
+    row.attributes.insert("lineage_id".into(), json!("one"));
+    let guard = owner.as_ref().unwrap().lock().unwrap();
+    for _ in 0..270 {
+        queue.send(&def, &row);
+    }
+    drop(guard);
+    for _ in 0..200 {
+        if let Ok(s) = clio_fs::assertions::Snapshot::open(&root)
+            && !s.reasons(0).is_empty()
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let snapshot = clio_fs::assertions::Snapshot::open(&root).unwrap();
+    assert_eq!(snapshot.reasons(0), ["otlp_mapping_queue_loss"]);
+    let rows = snapshot.lookup("blue", None, None, None).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(json!(rows[1])["source"], "otlp_mapping");
+    assert!(snapshot.lookup("red", None, None, None).unwrap().is_empty());
+    handle.abort();
+    drop(rt);
+    drop(queue);
+    drop(owner);
+    fs::remove_dir_all(root).unwrap();
 }

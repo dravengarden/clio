@@ -18,6 +18,12 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 fn capable(query: &QueryV1, hello: &Value) -> bool {
+    if matches!(query.operation.op_name(), "assertions" | "plan" | "compare") {
+        let feature = format!("{}_v1", query.operation.op_name());
+        return hello["features"]
+            .as_array()
+            .is_some_and(|v| v.iter().any(|s| s == &feature));
+    }
     let (key, feature) = if query.operation.op_name() == "trace" {
         ("features", "trace_cursor_v1")
     } else {
@@ -34,6 +40,9 @@ pub const ALL_SUPPORTED_OPS: &[&str] = &[
     "status",
     "logs",
     "records",
+    "assertions",
+    "plan",
+    "compare",
     "aggregate",
     "metrics",
     "trace",
@@ -71,6 +80,7 @@ pub struct ExecLimits {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecPolicy {
+    pub tenant_id: Option<String>,
     #[serde(default = "default_version")]
     pub version: u8,
     #[serde(default = "default_node")]
@@ -124,6 +134,7 @@ impl Default for ExecPolicy {
     fn default() -> Self {
         Self {
             version: 1,
+            tenant_id: None,
             node: default_node(),
             data_dir: None,
             sources: None,
@@ -148,6 +159,13 @@ impl ExecPolicy {
 
     pub fn parse_toml(text: &str) -> Result<Self> {
         let policy: Self = toml::from_str(text).context("parse exec policy TOML")?;
+        if policy
+            .tenant_id
+            .as_deref()
+            .is_some_and(|s| !clio_core::batch::safe_id(s))
+        {
+            bail!("invalid tenant_id")
+        }
         if policy.version != 1 {
             bail!(
                 "unsupported exec policy version {} (expected 1)",
@@ -205,7 +223,21 @@ impl ExecPolicy {
             .clone()
             .unwrap_or_else(|| ALL_SUPPORTED_OPS.iter().map(|s| (*s).to_owned()).collect());
         ExecHello {
-            features: vec!["trace_cursor_v1".into(), "sum_exact_v1".into()],
+            features: [
+                "trace_cursor_v1",
+                "sum_exact_v1",
+                "plan_v1",
+                "compare_v1",
+                "assertions_v1",
+            ]
+            .into_iter()
+            .filter(|f| {
+                f.starts_with("trace")
+                    || f.starts_with("sum")
+                    || ops.iter().any(|op| format!("{op}_v1") == *f)
+            })
+            .map(str::to_string)
+            .collect(),
             proto: vec![PROTOCOL_VERSION],
             version: version.to_owned(),
             node: self.node.clone(),
@@ -249,7 +281,14 @@ pub fn serve_exec_once<R: Read, W: Write>(
     query.tenant_id = None;
 
     let ctx = QueryContext {
-        auth: None,
+        auth: crate::AuthContext::bind(
+            policy.tenant_id.clone(),
+            None,
+            policy.clone(),
+            None,
+            crate::targets::TargetsConfig::default(),
+        )
+        .auth,
         node_id: policy.node.clone(),
         jobs: policy
             .jobs
@@ -301,13 +340,18 @@ pub fn exec_remote_ssh(
     let connect_secs = deadline.as_secs().clamp(1, 30);
     let args = ssh_exec_argv(destination, clio_bin, connect_secs);
 
-    if query.operation.cursor().is_some() {
+    if query.operation.cursor().is_some()
+        || matches!(query.operation.op_name(), "assertions" | "compare" | "plan")
+    {
         let output = Command::new("ssh")
             .args(&args)
             .arg("--hello")
             .stdin(Stdio::null())
             .output()?;
         if !output.status.success() || !capable(query, &serde_json::from_slice(&output.stdout)?) {
+            if matches!(query.operation.op_name(), "assertions" | "plan" | "compare") {
+                bail!("unsupported_operation")
+            }
             bail!("unsupported_cursor");
         }
     }
@@ -387,7 +431,12 @@ pub fn exec_remote_unix(
     deadline: Duration,
 ) -> Result<ResultV1<Value>> {
     use std::os::unix::net::UnixStream;
-    if query.operation.cursor().is_some() {
+    if query.operation.cursor().is_some()
+        || matches!(query.operation.op_name(), "assertions" | "compare" | "plan")
+    {
+        if matches!(query.operation.op_name(), "assertions" | "plan" | "compare") {
+            bail!("unsupported_operation")
+        }
         bail!("unsupported_cursor");
     }
 
@@ -435,7 +484,9 @@ pub fn exec_remote_http(
         .timeout_global(Some(deadline))
         .build()
         .new_agent();
-    if query.operation.cursor().is_some() {
+    if query.operation.cursor().is_some()
+        || matches!(query.operation.op_name(), "assertions" | "compare" | "plan")
+    {
         let mut get = agent.get(format!("{origin}/v1/capabilities"));
         if let Some(path) = bearer {
             get = get.header(
@@ -451,6 +502,9 @@ pub fn exec_remote_http(
                 .read_to_vec()?,
         )?;
         if !capable(query, &hello) {
+            if matches!(query.operation.op_name(), "assertions" | "plan" | "compare") {
+                bail!("unsupported_operation")
+            }
             bail!("unsupported_cursor");
         }
     }
@@ -562,4 +616,23 @@ fn trace_continuation_requires_explicit_feature() {
         &query,
         &serde_json::json!(ExecPolicy::default().hello("1"))
     ));
+}
+
+#[test]
+fn assertion_capability_negotiation() {
+    for op in [
+        serde_json::json!({"op":"assertions","mode":"lookup"}),
+        serde_json::json!({"op":"plan","plan":{}}),
+        serde_json::json!({"op":"compare","baseline":{"time_range":{"from_ms":0,"to_ms":1}},"candidate":{"time_range":{"from_ms":0,"to_ms":1}},"metric_fields":["a"]}),
+    ] {
+        let query: QueryV1 = serde_json::from_value(
+            serde_json::json!({"v":1,"operation":op,"range":{"from_ms":0,"to_ms":1}}),
+        )
+        .unwrap();
+        assert!(!capable(&query, &serde_json::json!({"ops":["records"]})));
+        assert!(capable(
+            &query,
+            &serde_json::json!(ExecPolicy::default().hello("test"))
+        ));
+    }
 }

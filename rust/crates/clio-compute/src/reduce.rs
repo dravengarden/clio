@@ -36,6 +36,8 @@ struct Drift {
 
 #[derive(Default, Clone, Serialize, serde::Deserialize)]
 pub(crate) struct State {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) exact: Option<i128>,
     pub(crate) pop: Population,
     pub(crate) value: Option<S>,
     pub(crate) time: u64,
@@ -43,7 +45,18 @@ pub(crate) struct State {
     pub(crate) failed: bool,
 }
 impl State {
+    pub(crate) fn add_exact(&mut self, n: i128) {
+        self.exact = self.exact.unwrap_or_default().checked_add(n);
+        self.failed |= self.exact.is_none();
+        self.value = self.exact.and_then(|n| i64::try_from(n).ok()).map(S::Int);
+    }
     pub(crate) fn fold(&mut self, op: Op, t: u64, v: S) {
+        if op == Op::Sum
+            && let S::Int(i) = v
+        {
+            self.add_exact(i128::from(i));
+            return;
+        }
         let Some(old) = self.value.as_ref() else {
             self.value = Some(v);
             self.time = t;
@@ -153,7 +166,9 @@ fn merge(plan: &PhysicalPlan, target: &mut Group, from: Group) {
             for (x, y) in a.buckets.iter_mut().zip(b.buckets) {
                 *x += y;
             }
-            if let Some(v) = b.value {
+            if let Some(n) = b.exact {
+                a.add_exact(n);
+            } else if let Some(v) = b.value {
                 a.fold(r.op, b.time, v);
             }
         }
@@ -216,6 +231,8 @@ pub enum Quality {
 }
 #[derive(Debug, Serialize)]
 pub struct Envelope {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sum_exact: Option<String>,
     pub value: Value,
     pub population: Population,
     pub quality: Quality,
@@ -538,7 +555,11 @@ impl<'a> Engine<'a> {
             }
             for (idx, ((window, range), states)) in p.logical.ranges.iter().zip(g).enumerate() {
                 let mut values = BTreeMap::new();
-                let mut emit = |name: &str, value: Value, pop: Population, failed: bool| {
+                let mut emit = |name: &str,
+                                value: Value,
+                                pop: Population,
+                                failed: bool,
+                                exact: Option<i128>| {
                     let mut issues = out.reasons[..acquisition_issues].to_vec();
                     if self.uncertain_windows & (1 << idx) != 0 {
                         issues.push(UNCERTAIN.into());
@@ -560,6 +581,7 @@ impl<'a> Engine<'a> {
                     values.insert(
                         name.to_owned(),
                         Envelope {
+                            sum_exact: exact.map(|n| n.to_string()),
                             value,
                             population: pop,
                             quality: if key.is_none() {
@@ -585,7 +607,7 @@ impl<'a> Engine<'a> {
                     } else {
                         json!(v)
                     };
-                    emit(name, val, s.pop, s.failed);
+                    emit(name, val, s.pop, s.failed, s.exact);
                     slots.0.push(v);
                 }
                 slots.0.extend(aligned.iter().map(|s| s.0.clone()));
@@ -632,6 +654,7 @@ impl<'a> Engine<'a> {
                         if failed { Value::Null } else { json!(v) },
                         pop,
                         failed,
+                        None,
                     );
                 }
                 out.results.push(WindowOutput {
@@ -670,4 +693,16 @@ fn admit<'a>(
     } else {
         groups.entry(key).or_insert_with(|| group(p))
     }
+}
+
+#[test]
+fn assertion_plan_sum_preserves_wide_integer() {
+    let mut state = State::default();
+    for _ in 0..2 {
+        state.fold(Op::Sum, 0, S::Int(i64::MAX));
+    }
+    assert_eq!(state.exact, Some(i128::from(i64::MAX) * 2));
+    assert!(!state.failed);
+    state.fold(Op::Sum, 0, S::Int(-i64::MAX));
+    assert_eq!(state.scalar(Op::Sum), S::Int(i64::MAX));
 }

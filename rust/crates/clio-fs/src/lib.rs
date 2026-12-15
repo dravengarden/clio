@@ -8,6 +8,7 @@
 //! readable.
 //! See `docs/design/storage.md`.
 
+pub mod assertions;
 pub mod bloom;
 pub mod compute;
 mod discovery;

@@ -1136,7 +1136,7 @@ impl StreamManager {
             now_epoch_ms().saturating_mul(1_000_000),
         )
         .map_err(|e| format!("open raw metrics: {e}"))?;
-        let (init_total, init_needs_reconcile) = match dir_bytes(&data_dir) {
+        let (init_total, init_needs_reconcile) = match storage_bytes(&data_dir) {
             Ok(bytes) => (bytes, false),
             Err(_) => (global_max_bytes, true),
         };
@@ -4877,7 +4877,7 @@ impl StreamManager {
                 return None;
             }
             if in_flight == 0 {
-                let Ok(scanned) = dir_bytes(&self.data_dir) else {
+                let Ok(scanned) = storage_bytes(&self.data_dir) else {
                     let mut g = self
                         .disk_acct
                         .lock()
@@ -5543,7 +5543,7 @@ impl StreamManager {
                 effective_total = g.total_bytes;
                 break;
             }
-            let final_scan = dir_bytes(&self.data_dir);
+            let final_scan = storage_bytes(&self.data_dir);
             let mut g = self
                 .disk_acct
                 .lock()
@@ -6127,7 +6127,7 @@ impl StreamManager {
                 writer_errors += w.stats().sync_errors.load(Ordering::Relaxed);
             }
         }
-        let total_bytes = dir_bytes(&self.data_dir).unwrap_or_else(|_| {
+        let total_bytes = storage_bytes(&self.data_dir).unwrap_or_else(|_| {
             self.disk_acct
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -7077,9 +7077,22 @@ fn reap_crash_debris(
 
 /// Measure total on-disk bytes under `path` fail-closed: any unreadable directory, entry, or
 /// metadata read returns `Err` so accounting never clears `needs_reconcile` on a partial scan (R14#28).
+fn storage_bytes(path: &Path) -> std::io::Result<u64> {
+    count_bytes(path, true)
+}
 fn dir_bytes(path: &Path) -> std::io::Result<u64> {
+    count_bytes(path, false)
+}
+fn count_bytes(path: &Path, root: bool) -> std::io::Result<u64> {
     let mut sum = 0_u64;
     for entry in fs::read_dir(path)? {
+        if root
+            && entry
+                .as_ref()
+                .is_ok_and(|e| e.file_name() == "assertions-v1")
+        {
+            continue;
+        }
         let entry = entry?;
         let ep = entry.path();
         let meta = fs::symlink_metadata(&ep)?;
@@ -7135,6 +7148,8 @@ mod tests {
         ClioConfig {
             compute: clio_compute::ComputeConfig::default(),
             query_api: None,
+            assertions_api: None,
+            assertions: None,
             hub: None,
             relay: None,
             machine: "test-node".into(),
@@ -8746,6 +8761,8 @@ max_bytes = "256KiB"
         let cfg = ClioConfig {
             compute: clio_compute::ComputeConfig::default(),
             query_api: None,
+            assertions_api: None,
+            assertions: None,
             hub: None,
             relay: None,
             machine: "node-r14".into(),
