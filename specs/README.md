@@ -29,8 +29,10 @@ operational guidance and historical design records remain in
 - [Bounded compute engine](domains/compute.md) — Define domain-neutral compute plans, bounded CEL profile, tiered execution, coverage algebra, resource ceilings, and replay parity.
 - [Configuration and integration](domains/configuration.md) — Describe strict TOML defaults, preflight and standard OpenTelemetry integration.
 - [Distribution and release contracts](domains/distribution.md) — Specify release artifact inventory, native executable hygiene and publishing gates.
+- [Read-only Clio MCP](domains/mcp.md) — Specify five read-only tools, progressive discovery and bounded evidence.
 - [Metric samples, intervals and aggregation](domains/metrics.md) — Define raw sample publication, lock-free diagnostics and recomputable metric intervals.
 - [OTLP ingress](domains/otlp.md) — OTLP HTTP signal ingestion, budgets, and acknowledgment semantics.
+- [Query protocol and remote execution](domains/query-protocol.md) — Define bounded queries, federation, service health and release comparisons.
 - [Query and ordinary aggregation](domains/query.md) — Diagnostic selection, retained ordering, coverage and ordinary aggregation.
 - [Records and values](domains/records.md) — OpenTelemetry record representation and legacy query projection.
 - [Remote sink delivery](domains/remote-sinks.md) — Define bounded asynchronous delivery, filtering, accounting and retry behavior.

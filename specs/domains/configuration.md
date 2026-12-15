@@ -107,13 +107,18 @@ supplied secrets, invalid endpoint credentials or raw invalid config values.
 
 ### req-b20031: Integration contract
 
-Applications use official OpenTelemetry SDKs or standard OTLP/HTTP, not proprietary Clio
-SDKs or ingest child processes. Use OTEL_SERVICE_NAME, OTEL_EXPORTER_OTLP_ENDPOINT and
-OTEL_EXPORTER_OTLP_PROTOCOL for SDK integration. Maintain the
-[example config](../../examples/clio.toml), language recipes
-([Rust](../../examples/rust/README.md), [Go](../../examples/go/README.md),
-[Python](../../examples/python/README.md),
-[TypeScript](../../examples/typescript/README.md)) and
-[agent skill](../../skills/clio/SKILL.md) against the shipped CLI and OpenAPI. The skill
-directs callers to validate configuration, use explicit diagnostic windows and inspect
-coverage before drawing conclusions.
+Applications use official OpenTelemetry SDKs or standard OTLP/HTTP, not
+proprietary Clio SDKs or ingest child processes. Use `OTEL_SERVICE_NAME`,
+`OTEL_EXPORTER_OTLP_ENDPOINT`, and `OTEL_EXPORTER_OTLP_PROTOCOL` for SDK
+integration. Maintain the [example config](../../../examples/clio.toml), language
+recipes ([Rust](../../../examples/rust/README.md),
+[Go](../../../examples/go/README.md),
+[Python](../../../examples/python/README.md),
+[TypeScript](../../../examples/typescript/README.md)), `targets.toml` /
+`[[pull.probe]]` examples, and [agent skill](../../../skills/clio/SKILL.md)
+against the shipped CLI, MCP server (`clio mcp --stdio`), and OpenAPI
+contract. The skill directs callers to validate configuration, prefer bounded
+status/incident workflows, use explicit diagnostic windows, and inspect
+coverage, resolution, and freshness before drawing conclusions.
+
+- Verified-by: `check:check-spec`

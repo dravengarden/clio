@@ -1,0 +1,39 @@
+---
+type: living
+status: current
+description: Specify five read-only tools, progressive discovery and bounded evidence.
+---
+
+# Read-only Clio MCP
+
+### req-m1p001: Read-only 5-tool Clio MCP server
+
+Provide `clio mcp --stdio` backed by the `clio-mcp` crate calling `clio-query`
+in-process (never spawning CLI subprocesses). Expose exactly five strictly
+read-only MCP tools with zero mutating, administrative, or shell-execution
+capabilities:
+1. `clio_describe`: progressive discovery returning a `<= 1 KiB` root catalog
+   (available operations, authorized targets, defaults) or a `<= 1.5 KiB`
+   compact TypeScript type stub plus limits/facets for a requested topic or
+   operation. Invalid arguments on other tools return a concise error with the
+   matching compact stub for one-turn self-correction.
+2. `clio_status`: bounded entry-point health overview (`<= 4 KiB` default)
+   returning per-service state, RED snapshot, open episodes, and freshness.
+3. `clio_query`: canonical read-only execution of `QueryV1` across local or
+   authorized remote targets with explicit opt-in `encoding: "rows"`.
+4. `clio_evidence`: authorized drill-down by `EvidenceRef`, `episode_key`,
+   `error_group`, or `trace_id` returning a deterministic bounded incident
+   packet (`<= 8–16 KiB` default, hard ceiling `64 KiB`, `summary` vs
+   `diagnostic` views; `full` requires explicit policy opt-in).
+5. `clio_job`: status retrieval or caller-owned cancellation for asynchronous
+   or partial-continuation diagnostic handles.
+
+Enforce Compact JSON (no indentation, semantic key order, preserving `false`
+and `0`, explicit `"[redacted]"` for redacted projected fields, no duplicate
+`structuredContent` + JSON `text` payloads, no TOON/TRON), escape control
+characters and bound untrusted string fields, mark every telemetry response
+with `telemetry_untrusted: true`, construct follow-up handles exclusively from
+typed identifiers, and enforce effective permissions as
+`caller ∩ coordinator ∩ target policy ∩ budget`.
+
+- Verified-by: manual:Verify 5-tool MCP stdio protocol conformance, discovery size caps (`<= 1 KiB` root / `<= 1.5 KiB` topic), compact JSON and opt-in columnar rows parity, incident packet byte caps, and prompt-injection isolation.

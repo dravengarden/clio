@@ -76,14 +76,21 @@ Apply reader-group and safe publication rules to raw evidence too.
 
 ### req-4z8q2n: Independent diagnostics
 
-`clio-cli` reads local stores directly for query, trace, aggregation, metrics,
-tail and statistics. Local diagnostic availability must not depend on a
-running collector or remote sink. Multi-source queries can also use
-independent backends via `clio-sources`; coverage and source attempts
-distinguish evidence from missing or unverifiable input.
+`clio-query` owns the shared diagnostic query engine, target resolver,
+deterministic federation merger, application status derivation, and incident
+packet assembly used identically by `clio-cli`, `clio-mcp`, and future HTTP
+query surfaces. `clio-cli` reads local stores directly for query, trace,
+aggregation, metrics, errors, status, slow-trace inspection, release
+comparison, tail, and statistics without requiring a running collector, hub,
+or remote sink. Zero-daemon cross-machine diagnostics run over `clio exec`
+via SSH or local Unix sockets without shell interpolation. Multi-source
+queries continue to support independent backends via `clio-sources`; coverage,
+resolution, freshness, and source/target attempts distinguish verified
+evidence from missing or unverifiable input.
 
 - Verified-by: `test:rust/crates/clio-server/src/server.rs::otlp_http_ingests_protobuf_json_gzip_and_metrics_are_readable_offline`
 - Verified-by: `test:rust/crates/clio-sources/src/lib.rs::fallback_chain_recovers_when_primary_source_is_unavailable`
+- Verified-by: manual:Verify `clio-query` and `clio-mcp` execute identical fixtures with `clio serve` stopped and over `clio exec` stdio transport.
 
 ### req-h7c5r2: Isolation and cost boundaries
 
