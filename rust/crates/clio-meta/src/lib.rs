@@ -74,20 +74,41 @@ impl Registry {
         )
     }
 }
-static SINK: OnceLock<Registry> = OnceLock::new();
+static SINK: OnceLock<&'static dyn MetaSink> = OnceLock::new();
+/// Register a process sink before enabling built-in telemetry.
+#[must_use]
+pub fn install(sink: &'static dyn MetaSink) -> bool {
+    SINK.set(sink).is_ok()
+}
+#[must_use]
+pub fn enabled() -> bool {
+    SINK.get().is_some()
+}
 pub fn emit(event: Event) {
     if let Some(reg) = SINK.get() {
         reg.observe(event);
     }
 }
 pub fn enable() -> &'static Registry {
-    SINK.get_or_init(Registry::default)
+    static DEFAULT: OnceLock<Registry> = OnceLock::new();
+    let registry = DEFAULT.get_or_init(Registry::default);
+    let _ = install(registry);
+    registry
 }
 #[derive(Debug, Clone, Copy)]
 pub enum Role {
     Serve,
     Pull,
     Ship,
+}
+impl Role {
+    fn directory(self, root: &Path) -> PathBuf {
+        root.join(match self {
+            Self::Serve => "serve-meta",
+            Self::Pull => "pull-meta",
+            Self::Ship => "ship-meta",
+        })
+    }
 }
 pub const CAP: u64 = 64 * 1024;
 struct Snapshot {
@@ -98,11 +119,7 @@ struct Snapshot {
 impl Snapshot {
     fn open(root: &Path, role: Role, cap: u64) -> io::Result<Self> {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
-        let dir = root.join(match role {
-            Role::Serve => "serve-meta",
-            Role::Pull => "pull-meta",
-            Role::Ship => "ship-meta",
-        });
+        let dir = role.directory(root);
         if !dir.try_exists()? {
             fs::DirBuilder::new().mode(0o700).create(&dir)?;
         }
@@ -159,13 +176,14 @@ impl Snapshot {
 /// Each role has an independent locked directory under its private state root.
 pub fn start(root: &Path, role: Role, excluded: &[&Path]) -> io::Result<()> {
     let root = root.canonicalize()?;
+    let dir = role.directory(&root);
     for path in excluded {
         let path = if path.exists() {
             path.canonicalize()?
         } else {
             std::path::absolute(path)?
         };
-        if root.starts_with(path) {
+        if dir.starts_with(&path) || path.starts_with(&dir) {
             return Err(io::Error::other("meta overlaps telemetry"));
         }
     }
@@ -205,6 +223,9 @@ mod tests {
             assert!(snap.write(&reg).is_err());
         }
         assert!(start(&root, Role::Ship, &[&root]).is_err());
+        let dir = Role::Serve.directory(&root);
+        assert!(start(&root, Role::Serve, &[&dir]).is_err());
+        assert!(start(&root, Role::Serve, &[&dir.join("streams")]).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 }

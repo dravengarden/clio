@@ -84,6 +84,22 @@ fn canonical(
     cols: &[&str],
     select: bool,
 ) -> Option<Value> {
+    // Legacy streams may predate the ingest scrubber.
+    let (mut legacy, mut definition);
+    let (rec, def) = if key.6.is_none() {
+        legacy = rec.clone();
+        definition = def.cloned();
+        clio_core::diagnostics::scrub_record(&mut legacy);
+        if let Some(changes) = definition
+            .as_mut()
+            .and_then(clio_core::diagnostics::scrub_definition)
+        {
+            changes.attach(&mut legacy);
+        }
+        (&legacy, definition.as_ref())
+    } else {
+        (rec, def)
+    };
     let mut row = rec.to_row(def);
     let mut v = json!(rec);
     let obj = v.as_object_mut()?;
@@ -376,6 +392,16 @@ pub(super) fn finish(mut result: ResultV1<Value>, budget: QueryBudget) -> Result
         .and_then(|v| v.as_bool())
         .unwrap_or(result.truncated);
     loop {
+        if key == "spans" {
+            let visible: BTreeSet<String> = ["spans", "logs"]
+                .iter()
+                .flat_map(|key| result.data[*key].as_array().into_iter().flatten())
+                .filter_map(|row| row["span_id"].as_str().map(str::to_owned))
+                .collect();
+            if let Some(map) = result.data["lifecycle"].as_object_mut() {
+                map.retain(|id, _| visible.contains(id));
+            }
+        }
         let n = result.data[key].as_array().map_or(0, Vec::len);
         if more && n > 0 {
             let cursor = BASE64_URL_SAFE_NO_PAD
@@ -401,10 +427,29 @@ pub(super) fn finish(mut result: ResultV1<Value>, budget: QueryBudget) -> Result
             return Ok(result);
         }
         result.truncated = true;
-        if let Some(logs) = result.data.get_mut("logs").and_then(Value::as_array_mut)
-            && logs.pop().is_some()
-        {
-            continue;
+        if key == "spans" {
+            let mut reduced = false;
+            for pointer in [
+                "/logs",
+                "/peer_hints",
+                "/integrity/missing_local_parents",
+                "/integrity/remote_parent_boundaries",
+                "/conflicts",
+            ] {
+                if let Some(items) = result
+                    .data
+                    .pointer_mut(pointer)
+                    .and_then(Value::as_array_mut)
+                    && items.len() > usize::from(pointer == "/conflicts")
+                {
+                    items.truncate(items.len() / 2);
+                    reduced = true;
+                    break;
+                }
+            }
+            if reduced {
+                continue;
+            }
         }
         if n <= 1 {
             bail!("byte_budget");
@@ -738,6 +783,7 @@ mod tests {
         let first = execute(&q, &ctx).unwrap();
         assert!(first.truncated);
         assert_eq!(first.data["trace_completeness"], "partial");
+        assert_eq!(first.data["lifecycle"].as_object().unwrap().len(), 1);
         advance(&mut q, &first);
         let second = execute(&q, &ctx).unwrap();
         assert_eq!(

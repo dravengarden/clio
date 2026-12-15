@@ -54,9 +54,14 @@ fn ship_recovers_ambiguous_write_and_quarantines_partial() {
                 }
             }
             if len == 0 {
+                let capabilities = if requests > 0 {
+                    r#"{"features":["source_range_v1"]}"#
+                } else {
+                    "{}"
+                };
                 write!(
                     stream,
-                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{capabilities}", capabilities.len()
                 )
                 .unwrap();
                 continue;
@@ -69,7 +74,7 @@ fn ship_recovers_ambiguous_write_and_quarantines_partial() {
             let payload = String::from_utf8(b.verified_bytes(1 << 20, 1 << 20).unwrap()).unwrap();
             assert!(!payload.contains("private"));
             let e = b.envelope;
-            assert!(e.source_range.is_none());
+            assert_eq!(e.source_range.is_some(), i > 0);
             if i == 0 {
                 first = Some(e.batch_id);
                 continue;

@@ -450,13 +450,28 @@ impl Service {
             }
             let v = match path.as_str() {
                 "/v1/capabilities" => json!(c.policy.hello(env!("CARGO_PKG_VERSION"))),
-                "/v1/query" => json!(
-                    clio_query::execute(
-                        &serde_json::from_slice(&bytes).map_err(|_| 400u16)?,
-                        &c.context()
-                    )
-                    .map_err(|_| 403u16)?
-                ),
+                "/v1/query" => {
+                    let q = serde_json::from_slice(&bytes).map_err(|_| 400u16)?;
+                    let start = clio_meta::enabled().then(std::time::Instant::now);
+                    let result = clio_query::execute(&q, &c.context());
+                    if let Some(start) = start {
+                        clio_meta::emit(clio_meta::Event::QueryMicros(
+                            start.elapsed().as_micros() as u64
+                        ));
+                    }
+                    match result {
+                        Ok(v) => json!(v),
+                        Err(e) => {
+                            let msg = e.to_string();
+                            let code = match msg.as_str() {
+                                "invalid_cursor" | "cursor_expired" => msg.as_str(),
+                                _ if msg.contains("invalid_argument") => "invalid_argument",
+                                _ => return Err(403),
+                            };
+                            return Ok(reply(400, &json!({"error":code})));
+                        }
+                    }
+                }
                 "/v1/mcp" => {
                     let req: Value = serde_json::from_slice(&bytes).map_err(|_| 400u16)?;
                     if req["jsonrpc"] != "2.0" || !req["method"].is_string() {
