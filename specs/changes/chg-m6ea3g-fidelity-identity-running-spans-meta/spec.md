@@ -50,8 +50,9 @@ domain-neutral, zero-overhead-when-unused foundations (`A1`):
   `QueryV1` operation (accessible via CLI, `clio exec`, HTTP `/v1/query`, and
   the existing 5-tool read-only MCP `clio_query`) returning canonical stored
   records with resolved `Definition`, `OriginId`, structured `body`,
-  `redaction` provenance, and decimal-string nanosecond timestamps without
-  lossy legacy `Row` flattening.
+  `redaction` provenance, optional token-saving field projection (`select`,
+  `include_body`, `include_definition`), and decimal-string nanosecond
+  timestamps without lossy legacy `Row` flattening.
 - **Domain-Neutral Running-Span Conventions**: `span.started` and
   `span.heartbeat` event correlation yielding derived `open | ended | abandoned`
   span lifecycle state so long-running or crashed executions are visible before
@@ -192,9 +193,10 @@ time range `[from_ms, to_ms)` (explicitly adapting inclusive local `QuerySpec`
 bounds so adjacent windows never double-count), explicit `budget`
 (`deadline_ms`, `max_targets`, `max_rows`, `max_bytes`, `max_groups`), explicit
 opt-in `encoding` (`objects` default, `rows` columnar opt-in — never
-auto-switched), bounded cursor pagination for `records` and `trace`, and
-deterministic `query_hash` (SHA-256 over canonical RFC 8785 JCS of the
-normalized request).
+auto-switched), bounded cursor pagination for `records` and `trace`, optional
+bounded field projection (`select`, `include_body`, `include_definition`) on
+`records`, and deterministic `query_hash` (SHA-256 over canonical RFC 8785 JCS
+of the normalized request).
 
 `ResultV1` emits compact semantic-key-order JSON preserving `false` and `0`,
 and carries five orthogonal honesty dimensions: `coverage`
@@ -312,12 +314,30 @@ a stream owner and expose a canonical, bounded `records` read path:
   with resolved `Definition` (`resource`, `scope`, schema URLs), `OriginId`,
   typed structured `body`, typed `attributes`, `redaction` provenance,
   decimal-string `time_unix_nano` / `observed_unix_nano` / `received_unix_nano`,
-  explicit `cursor` / `next_cursor` pagination, strict `max_rows` / `max_bytes`
+  optional bounded `--filter` predicates (`req-4c8n6p`, supporting canonical
+  record paths including `origin.*` and `redaction.redacted`), explicit
+  `cursor` / `next_cursor` pagination, strict `max_rows` / `max_bytes`
   ceilings, and `telemetry_untrusted: true`.
+- Support optional token-saving projection on `OperationV1::Records`:
+  - `select`: optional bounded allowlist of projected field paths (at most 64
+    paths, each at most 128 bytes; supporting exact top-level/nested paths such
+    as `origin`, `time_unix_nano`, `event_name`, `trace_id`, `span_id`, `body`,
+    `definition`, `attributes.<key>`, `resource.<key>`, `scope.<key>`, and
+    single trailing prefix globs `attributes.<prefix>.*`, `resource.<prefix>.*`,
+    `scope.<prefix>.*`; rejecting arbitrary wildcards or dynamic expressions).
+  - `include_body` and `include_definition`: optional explicit booleans
+    defaulting to `true` when `select` is omitted and defaulting to `false`
+    when `select` is provided unless explicitly set to `true` or selected via
+    `select` (`body`, `definition`, `resource.*`, or `scope.*`).
+  - Always retain non-empty `redaction` provenance on returned records even
+    when narrowed by `select` so projection can never conceal scrubbing.
+  - Under `encoding: "rows"`, emit deterministic columns ordered canonically
+    from the effective projection (matching exact selected paths and keeping
+    `redaction` whenever any returned row was redacted).
 - Preserve `req-v8d2j4` legacy `Row` projection unchanged for existing `logs`
   and `aggregate` paths.
 
-- Verified-by: `manual:Automated monotonic OriginId persistence, canonical records QueryV1/CLI/MCP read path, and 5-tool MCP invariant tests to be anchored in clio-fs, clio-query, clio-mcp, and clio-cli during implementation.`
+- Verified-by: `manual:Automated monotonic OriginId persistence, canonical records QueryV1/CLI/MCP read path, bounded select/include_body/include_definition projection (objects + rows), and 5-tool MCP invariant tests to be anchored in clio-fs, clio-query, clio-mcp, and clio-cli during implementation.`
 
 ### ADDED req-a1s001: Domain-neutral running-span lifecycle conventions
 

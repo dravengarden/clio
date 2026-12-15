@@ -39,4 +39,11 @@ export default defineSpecChange({
     at: "2026-12-15T05:38:21.838Z",
     by: "maintainer",
   },
+  amendments: [
+    {
+      reason: "Add optional field projection (select, include_body, include_definition) to OperationV1::Records",
+      at: "2026-12-15T05:45:31.207Z",
+      priorDigest: "sha256:f572ff38a245c8db0db1ac64055cc6907683f3657c9db8e8b5700a40e7a8cf41",
+    },
+  ],
 });
