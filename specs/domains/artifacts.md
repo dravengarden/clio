@@ -74,7 +74,8 @@ Define the domain-neutral `ArtifactRef` and `ArtifactManifestV1` models in
     owning domain (`404` to others), and rejects denylisted re-uploads with
     `409 artifact_redacted_denylisted`.
 
-- Verified-by: `manual:Automated keyed artifact_id + key-fingerprint fail-closed, WAL + compacted index segments, 256-turn deterministic rollup manifest + server-verified entry_count, pack/large-object fsync-before-ack, and keyed deny_tag + resumable physical purge under full-store headroom tests to be anchored in clio-core and clio-fs during implementation.`
+- Verified-by: `test:rust/crates/clio-core/src/artifact.rs::artifact_identity_and_canonical_manifest`
+- Verified-by: `test:rust/crates/clio-fs/src/artifacts.rs::keyed_pack_wal_rollup_and_resumable_purge`
 
 ### req-b1c002: Race-free, fail-closed root-ledger and Assertion-aware Artifact GC
 
@@ -111,7 +112,8 @@ Implement conservative, fail-closed garbage collection and pack compaction in
   compaction headroom and unlink retired packs only after `CURRENT` swap +
   `dir fsync`.
 
-- Verified-by: `manual:Automated gc_now-before-snapshot race test, retained-retracted Set root preservation, full assertion block checksum verification, assertions_seen missing-dir fail-closed, unknown GC feature refusal, ref-ledger + transitive closure, and purge_pending pack compaction tests to be anchored in clio-fs during implementation.`
+- Verified-by: `test:rust/crates/clio-fs/src/artifacts.rs::frozen_gc_retains_retracted_roots_and_ref_closure`
+- Verified-by: `test:rust/crates/clio-fs/src/artifacts.rs::keyed_pack_wal_rollup_and_resumable_purge`
 
 ### req-b1c003: Streaming separated `[artifacts_api]`, CLI `clio artifact`, and bounded `clio_evidence` inspection
 
@@ -164,7 +166,8 @@ surface:
     overhead) and return deterministic `next_offset`, `byte_len`, `media_type`,
     `truncated`, `redacted`, and `telemetry_untrusted: true`.
 
-- Verified-by: `manual:Automated streaming [artifacts_api] temp-file hash upload + streaming Range download, auth/uniform-404 isolation, redact physical_purge status, ref-ledger, GC endpoint, CLI clio artifact, and clio_evidence final-JSON byte-cap + next_offset tests to be anchored in clio-server, clio-query, clio-mcp, and clio-cli during implementation.`
+- Verified-by: `test:rust/crates/clio-server/src/artifacts.rs::artifact_stream_auth_range_refs_and_redaction`
+- Verified-by: `test:rust/crates/clio-cli/tests/query_exec_mcp.rs::artifact_cli_and_final_rpc_preview_budget`
 
 ### req-b1c004: Opt-in Cloudflare Edge R2 Artifact pass-through, cumulative quotas, and zero-break CostGuard
 
@@ -211,4 +214,3 @@ schema impact on existing deployments:
     remote host assertions are never broken.
 
 - Verified-by: `check:check-edge`
-- Verified-by: `manual:Automated Edge R2 zero-buffer pass-through with X-Clio-Content-Sha256, cumulative CAS domain quotas, unchanged cost_windows schema, transactional redact-vs-publish race, key-fingerprint 503, Edge MCP unsupported_on_edge, and default-off zero-ops tests to be anchored in edge/cloudflare/tests/ during implementation.`

@@ -48,4 +48,5 @@ typed identifiers, and enforce effective permissions as
 - Verified-by: `test:rust/crates/clio-cli/tests/query_exec_mcp.rs::mcp_stdio_read_only_bounded_session`
 - Verified-by: `test:rust/crates/clio-mcp/src/lib.rs::mcp_exposes_five_readonly_tools_and_enforces_discovery_size_caps`
 - Verified-by: `test:rust/crates/clio-mcp/src/lib.rs::mcp_query_evidence_and_columnar_rows_scrub_and_bound_outputs`
-- Verified-by: `manual:Automated clio_evidence policy-gated artifact_id bounded preview (final serialized byte cap + next_offset), Edge unsupported_on_edge rejection, tenant isolation, and 5-tool invariant tests to be anchored in clio-mcp, clio-cli, and edge/cloudflare during implementation.`
+- Verified-by: `test:rust/crates/clio-cli/tests/query_exec_mcp.rs::artifact_cli_and_final_rpc_preview_budget`
+- Verified-by: `check:check-edge`
