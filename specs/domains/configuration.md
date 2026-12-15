@@ -110,15 +110,36 @@ supplied secrets, invalid endpoint credentials or raw invalid config values.
 Applications use official OpenTelemetry SDKs or standard OTLP/HTTP, not
 proprietary Clio SDKs or ingest child processes. Use `OTEL_SERVICE_NAME`,
 `OTEL_EXPORTER_OTLP_ENDPOINT`, and `OTEL_EXPORTER_OTLP_PROTOCOL` for SDK
-integration. Maintain the [example config](../../../examples/clio.toml), language
-recipes ([Rust](../../../examples/rust/README.md),
-[Go](../../../examples/go/README.md),
-[Python](../../../examples/python/README.md),
-[TypeScript](../../../examples/typescript/README.md)), `targets.toml` /
-`[[pull.probe]]` examples, and [agent skill](../../../skills/clio/SKILL.md)
+integration. Maintain the [example config](../../examples/clio.toml), language
+recipes ([Rust](../../examples/rust/README.md),
+[Go](../../examples/go/README.md),
+[Python](../../examples/python/README.md),
+[TypeScript](../../examples/typescript/README.md)), `targets.toml` /
+`[[pull.probe]]` examples, and [agent skill](../../skills/clio/SKILL.md)
 against the shipped CLI, MCP server (`clio mcp --stdio`), and OpenAPI
 contract. The skill directs callers to validate configuration, prefer bounded
 status/incident workflows, use explicit diagnostic windows, and inspect
 coverage, resolution, and freshness before drawing conclusions.
 
+In standalone [pull.toml](../../examples/pull-probes.toml), the pull
+namespace is implicit. Use up to 64 top-level `[[probe]]` entries with
+unique `id`, `kind`, `target`, optional `service`, `interval_ms` (1,000 to
+86,400,000) and shorter `timeout_ms` (100 to 30,000). Run at most eight at
+once. HTTP defaults to GET, expected status 200 and 65,536 response bytes.
+Allow HEAD, `expected_status` and a smaller `max_body_bytes`. TCP and TLS use
+host:port, DNS uses a hostname and unit checks use an optional absolute
+`systemctl` path. Send results only through the configured socket.
+
+Read `[[job]]` with `--jobs` on status or MCP, or `jobs` in an exec policy.
+Match `id` and `service` to `job.id` and `service.name`. Use
+`expected_interval_ms` for lag and `max_stale_ms` for stale success.
+Measure `last_success_timestamp` in Unix seconds alongside
+`completions_total` and `failures_total`. Missing success is unknown.
+Enable `include_release` under `[signals.traces.red_metrics]` to add
+`service.version` (up to 30 ASCII bytes, otherwise `unknown`).
+Use [targets.toml](../../examples/targets.toml) for named targets and groups.
+
 - Verified-by: `check:check-spec`
+- Verified-by: `test:rust/crates/clio-cli/tests/pull.rs::probe_preflight_bounds_and_examples`
+- Verified-by: `test:rust/crates/clio-cli/tests/query_exec_mcp.rs::status_targets_slow_and_release_comparison`
+- Verified-by: `test:rust/crates/clio-cli/tests/query_exec_mcp.rs::mcp_stdio_read_only_bounded_session`

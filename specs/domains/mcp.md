@@ -36,4 +36,6 @@ with `telemetry_untrusted: true`, construct follow-up handles exclusively from
 typed identifiers, and enforce effective permissions as
 `caller ∩ coordinator ∩ target policy ∩ budget`.
 
-- Verified-by: manual:Verify 5-tool MCP stdio protocol conformance, discovery size caps (`<= 1 KiB` root / `<= 1.5 KiB` topic), compact JSON and opt-in columnar rows parity, incident packet byte caps, and prompt-injection isolation.
+- Verified-by: `test:rust/crates/clio-cli/tests/query_exec_mcp.rs::mcp_stdio_read_only_bounded_session`
+- Verified-by: `test:rust/crates/clio-mcp/src/lib.rs::mcp_exposes_five_readonly_tools_and_enforces_discovery_size_caps`
+- Verified-by: `test:rust/crates/clio-mcp/src/lib.rs::mcp_query_evidence_and_columnar_rows_scrub_and_bound_outputs`

@@ -32,7 +32,10 @@ for counters and metering-compatible quantities without implicit float
 coercion. Reserve a server-bound `tenant_id` / `QuotaPolicy` admission hook
 boundary on the executor without implementing billing logic in Phase 1.
 
-- Verified-by: manual:Verify canonical `QueryV1`/`ResultV1` schema parity, `query_hash` determinism, half-open window boundary adaptation, `i64` fidelity, and `wasm32` compilation in `clio-core` and `clio-query`.
+- Verified-by: `test:rust/crates/clio-core/src/protocol.rs::query_v1_canonical_hash_and_half_open_bounds`
+- Verified-by: `test:rust/crates/clio-core/src/protocol.rs::columnar_rows_preserves_zero_and_false`
+- Verified-by: `test:rust/crates/clio-core/src/protocol.rs::algebraic_merge_combines_exp_histograms_and_exact_i64_counts`
+- Verified-by: `test:rust/crates/clio-cli/tests/query_exec_mcp.rs::exec_hello_policy_and_offline_roundtrip`
 
 ### req-q1p002: Zero-daemon remote exec, target resolver, and deterministic federation merge
 
@@ -70,7 +73,14 @@ and `wasm32`):
   summaries and raw edge streams for the same node and window); combine
   coverage conservatively against `scope.expected`.
 
-- Verified-by: manual:Run property-based equivalence tests verifying `merge(partition(data)) == query(data)` when `coverage == complete`, SSH `BatchMode=yes` / `ForceCommand` policy rejection tests, and partial-timeout coverage tests.
+- Verified-by: `test:rust/crates/clio-cli/tests/query_exec_mcp.rs::exec_hello_policy_and_offline_roundtrip`
+- Verified-by: `test:rust/crates/clio-query/src/exec.rs::ssh_argv_enforces_batch_mode_and_fixed_command`
+- Verified-by: `test:rust/crates/clio-query/src/exec.rs::exec_policy_rejects_unsafe_options_and_enforces_allowed_ops`
+- Verified-by: `test:rust/crates/clio-cli/tests/query_exec_mcp.rs::federation_retains_local_answer_on_timeout`
+- Verified-by: `test:rust/crates/clio-query/src/lib.rs::federated_merge_matches_single_partition_query_when_complete`
+- Verified-by: `test:rust/crates/clio-core/src/protocol.rs::federated_log_merge_preserves_adr0004_discard_boundary`
+- Verified-by: `test:rust/crates/clio-core/src/protocol.rs::federated_topk_reports_uncertainty_when_omitted_upper_bound_exists`
+- Verified-by: `test:rust/crates/clio-core/src/protocol.rs::partition_disjointness_rejects_hub_and_edge_overlap`
 
 ### req-q1p003: App health status, black-box probes, background-job freshness, and perf/release comparison
 
@@ -98,4 +108,12 @@ Explicitly report `comparable: false` with concrete reasons whenever sample
 counts, traffic populations, or histogram schemas are insufficient for valid
 regression claims.
 
-- Verified-by: manual:Verify `ServiceStatusV1` `unknown != healthy` derivation, `[[pull.probe]]` preflight/execution caps, `clio slow top|show`, and `clio compare` insufficient-sample guards.
+- Verified-by: `test:rust/crates/clio-cli/tests/query_exec_mcp.rs::status_targets_slow_and_release_comparison`
+- Verified-by: `test:rust/crates/clio-cli/tests/query_exec_mcp.rs::raw_job_probe_and_release_populations`
+- Verified-by: `test:rust/crates/clio-cli/tests/pull.rs::probe_preflight_bounds_and_examples`
+- Verified-by: `test:rust/crates/clio-cli/tests/pull.rs::probes_emit_bounded_socket_gauges_and_timeout`
+- Verified-by: `test:rust/crates/clio-cli/tests/pull.rs::failed_probe_reaches_offline_status`
+- Verified-by: `test:rust/crates/clio-cli/src/pull/probe.rs::certificate_expiry_reads_utc_and_generalized_time`
+- Verified-by: `test:rust/crates/clio-server/src/config.rs::red_release_is_opt_in`
+- Verified-by: `test:rust/crates/clio-server/src/red.rs::red_release_is_bounded_and_folds_overflow`
+- Verified-by: `test:rust/crates/clio-core/src/protocol.rs::service_status_distinguishes_unknown_from_healthy`

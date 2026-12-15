@@ -8,8 +8,8 @@ description: Specify live OpenAPI webhook envelopes, signing and offline evidenc
 
 ### req-b20021: Wire event
 
-The outbound Delivery App contract is [OpenAPI](../../../spec/openapi.yaml) and
-its deterministic [signed vector](../../../spec/vectors/webhook-signed.json). An
+The outbound Delivery App contract is [OpenAPI](../../spec/openapi.yaml) and
+its deterministic [signed vector](../../spec/vectors/webhook-signed.json). An
 event carries event ID, occurrence timestamp, kind (alert or test), state
 (firing or resolved), error/fatal severity, machine, service, episode key,
 summary, scalar attributes, and an evidence reference; event name is optional.
@@ -26,7 +26,7 @@ vector compatibility when additive fields are absent.
 
 - Verified-by: `test:rust/crates/clio-server/src/remote.rs::webhook_sink_signs_verifies_and_respects_budget_only_on_delivery`
 - Verified-by: `test:rust/crates/clio-core/src/webhook.rs::validates_openapi_webhook_vector`
-- Verified-by: manual:Verify additive `generation`, `tier`, `routing_hints`, and `suggested_queries` serialize within the 4,096-byte redacted cap and keep v1 vector parity.
+- Verified-by: `test:rust/crates/clio-core/src/webhook.rs::additive_delivery_app_fields_and_clio_locator_validate_within_cap`
 
 ### req-b20022: Bounded sanitized envelope
 
@@ -63,7 +63,7 @@ commands. Optional `service_redacted` explicitly marks an opaque service
 selector rather than a literal service name.
 
 - Verified-by: `test:rust/crates/clio-core/src/webhook.rs::validates_openapi_webhook_vector`
-- Verified-by: manual:Verify `clio` evidence hint validation, bounded locator length, and v1 compatibility.
+- Verified-by: `test:rust/crates/clio-core/src/webhook.rs::additive_delivery_app_fields_and_clio_locator_validate_within_cap`
 
 ### req-b20025: Evidence query selection
 
@@ -80,8 +80,8 @@ hint, use trace ID if present, otherwise service query.
 
 ### req-4v7k8p: Standalone evidence reference contract
 
-The [standalone schema](../../../contracts/evidence-ref.json) mirrors the OpenAPI
-`EvidenceRef` (including `EvidenceHint` kinds) and [OpenAPI](../../../spec/openapi.yaml)
+The [standalone schema](../../contracts/evidence-ref.json) mirrors the OpenAPI
+`EvidenceRef` (including `EvidenceHint` kinds) and [OpenAPI](../../spec/openapi.yaml)
 documents all active ingest endpoints (`/v1/logs`, `/v1/metrics`, `/v1/traces`)
 alongside `/healthz`, `/stats`, and `webhooks.clioAlert`. Versioned
 `contracts/query-v1.json` specifies the canonical
@@ -91,3 +91,4 @@ fields against the standalone contracts.
 
 - Verified-by: `test:rust/crates/clio-core/src/webhook.rs::evidence_ref_serialization_matches_standalone_contract`
 - Verified-by: `check:check-spec`
+- Verified-by: `test:rust/crates/clio-core/src/protocol.rs::query_v1_canonical_hash_and_half_open_bounds`

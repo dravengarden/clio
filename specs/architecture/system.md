@@ -90,7 +90,9 @@ evidence from missing or unverifiable input.
 
 - Verified-by: `test:rust/crates/clio-server/src/server.rs::otlp_http_ingests_protobuf_json_gzip_and_metrics_are_readable_offline`
 - Verified-by: `test:rust/crates/clio-sources/src/lib.rs::fallback_chain_recovers_when_primary_source_is_unavailable`
-- Verified-by: manual:Verify `clio-query` and `clio-mcp` execute identical fixtures with `clio serve` stopped and over `clio exec` stdio transport.
+- Verified-by: `test:rust/crates/clio-cli/tests/query_exec_mcp.rs::exec_hello_policy_and_offline_roundtrip`
+- Verified-by: `test:rust/crates/clio-cli/tests/query_exec_mcp.rs::mcp_stdio_read_only_bounded_session`
+- Verified-by: `test:rust/crates/clio-query/src/lib.rs::local_query_status_errors_slow_and_perf_compare_work_offline`
 
 ### req-h7c5r2: Isolation and cost boundaries
 
@@ -99,6 +101,9 @@ disabled unless configured and use isolated bounded queues; remote network
 or command execution must not block local writes or HTTP ingress. Local
 admission and retention protect bounded resources; remote delivery is not a
 condition of local acceptance.
+
+- Verified-by: `test:rust/crates/clio-server/src/remote.rs::command_sink_returns_within_deadline_when_detached_descendant_holds_stderr`
+- Verified-by: `test:rust/crates/clio-server/src/remote.rs::webhook_sink_signs_verifies_and_respects_budget_only_on_delivery`
 
 ### req-c7m2p4: Domain-neutral compute boundary and crate separation
 
@@ -151,6 +156,8 @@ transport through this parser. Read-only query sources remain independent.
 - `clio-server`: configuration, HTTP handling, service routing, budgets and
   remote sink dispatch.
 - `clio-sources`: read-only source adapters and source chains.
+- `clio-query`: [query execution and federation](../domains/query-protocol.md).
+- `clio-mcp`: [read-only MCP tools](../domains/mcp.md).
 - `clio-cli`: command entry points and diagnostic output/exit status.
 
 See [storage](../domains/storage.md), [OTLP](../domains/otlp.md),
