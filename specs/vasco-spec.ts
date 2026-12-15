@@ -27,6 +27,16 @@ export default defineSpecConfig({
         "specs/domains/webhooks.md",
         "specs/domains/query-protocol.md",
         "specs/domains/spool-and-service.md",
+        "specs/domains/serverless-edge.md",
+      ],
+      requireSpec: true,
+    },
+    edge: {
+      paths: ["edge/**", "rust/crates/clio-wasm/**"],
+      specs: [
+        "specs/architecture/system.md",
+        "specs/domains/serverless-edge.md",
+        "specs/domains/spool-and-service.md",
       ],
       requireSpec: true,
     },
@@ -35,6 +45,7 @@ export default defineSpecConfig({
       specs: [
         "specs/architecture/system.md",
         "specs/domains/spool-and-service.md",
+        "specs/domains/serverless-edge.md",
         "specs/domains/remote-sinks.md",
       ],
       requireSpec: true,
@@ -120,6 +131,7 @@ export default defineSpecConfig({
         "specs/domains/query-protocol.md",
         "specs/domains/mcp.md",
         "specs/domains/spool-and-service.md",
+        "specs/domains/serverless-edge.md",
       ],
       requireSpec: true,
     },
@@ -128,6 +140,7 @@ export default defineSpecConfig({
       specs: [
         "specs/domains/configuration.md",
         "specs/domains/spool-and-service.md",
+        "specs/domains/serverless-edge.md",
       ],
       requireSpec: true,
     },
