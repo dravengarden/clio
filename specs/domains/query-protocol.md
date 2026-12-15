@@ -47,14 +47,19 @@ bytes, allowed operations, forced redaction, and disallowing untrusted
 arbitrary paths or `command` sources) suitable for SSH `authorized_keys`
 `ForceCommand` sandboxing.
 
-Provide a declarative `targets.toml` resolver supporting `local`, `unix`, and
-`ssh` transports and named target groups, usable via `--target` / `--at`. SSH
-transport must always pass `BatchMode=yes`, invoke fixed `clio exec` argv
+Provide a declarative `targets.toml` resolver supporting `local`, `unix`,
+`ssh`, and `https`/`http` transports (with optional per-target
+`bearer_token_file`) and named target groups, usable via `--target` / `--at`.
+SSH transport must always pass `BatchMode=yes`, invoke fixed `clio exec` argv
 without ever interpolating user filters, paths, or CEL expressions into a
 remote shell, and enforce bounded fan-out concurrency (default 8) and
-per-target deadlines. When a target times out or fails, return available
-results immediately with `coverage: "partial"`, explicit `missing` / `pending`
-targets, and per-target attempt reasons.
+per-target deadlines. Remote HTTP targets carrying `bearer_token_file` require
+verified `https://` (plaintext `http://` with bearer tokens is permitted only
+for explicit loopback addresses), enforce strict deadlines and response byte
+caps, and never forward credentials across redirects or origins. When a target
+times out or fails, return available results immediately with
+`coverage: "partial"`, explicit `missing` / `pending` targets, and per-target
+attempt reasons.
 
 Implement deterministic federation merge in `clio-core` (shared between native
 and `wasm32`):
@@ -70,8 +75,9 @@ and `wasm32`):
   (at most 3 hops and 16 targets), keeping `trace_completeness` orthogonal to
   scan `coverage`.
 - **Partition Disjointness**: never sum overlapping populations (such as hub
-  summaries and raw edge streams for the same node and window); combine
-  coverage conservatively against `scope.expected`.
+  summaries and raw edge streams for the same node, signal, and half-open
+  window); preserve `PartitionIdentity` metadata on imported batches and
+  combine coverage conservatively against `scope.expected`.
 
 - Verified-by: `test:rust/crates/clio-cli/tests/query_exec_mcp.rs::exec_hello_policy_and_offline_roundtrip`
 - Verified-by: `test:rust/crates/clio-query/src/exec.rs::ssh_argv_enforces_batch_mode_and_fixed_command`

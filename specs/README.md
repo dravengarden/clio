@@ -37,6 +37,7 @@ operational guidance and historical design records remain in
 - [Records and values](domains/records.md) — OpenTelemetry record representation and legacy query projection.
 - [Remote sink delivery](domains/remote-sinks.md) — Define bounded asynchronous delivery, filtering, accounting and retry behavior.
 - [Query sources](domains/sources.md) — Read-only source configuration, fallback and fan-out evidence semantics.
+- [Spool and service contracts](domains/spool-and-service.md) — Define durable forwarding, authenticated services, atomic import and multi-window burn rates.
 - [Log, span and raw metric storage](domains/storage.md) — Single-owner log, span and raw metric storage, recovery, indexing and retention.
 - [Trace retention and correlation](domains/traces.md) — Define collector span selection and offline trace timeline coverage.
 - [Signed webhooks and evidence references](domains/webhooks.md) — Specify live OpenAPI webhook envelopes, signing and offline evidence selectors.
