@@ -10,6 +10,7 @@ authors.workspace = true
 description = "Bounded durable forwarding and relay drain for Clio"
 
 [dependencies]
+clio-meta.workspace = true
 anyhow.workspace = true
 clio-core.workspace = true
 clio-query.workspace = true

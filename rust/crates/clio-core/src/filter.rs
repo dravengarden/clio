@@ -115,6 +115,7 @@ enum Op {
 #[derive(Clone, Debug)]
 enum Lit {
     Str(String),
+    Int(i128),
     Num(f64),
     Bool(bool),
     Null,
@@ -124,6 +125,7 @@ enum Lit {
 enum Tok {
     Ident(String),
     Str(String),
+    Int(i128),
     Num(f64),
     Op(&'static str),
     LParen,
@@ -254,6 +256,10 @@ fn lex(src: &str) -> Result<Vec<Tok>, FilterError> {
                     i += 1;
                 }
                 let text: String = chars[start..i].iter().collect();
+                if let Ok(n) = text.parse::<i128>() {
+                    out.push(Tok::Int(n));
+                    continue;
+                }
                 match text.parse::<f64>() {
                     Ok(n) if n.is_finite() => out.push(Tok::Num(n)),
                     _ => out.push(Tok::Ident(text)),
@@ -421,6 +427,10 @@ impl Parser {
                             word.push('.');
                             word.push_str(&part);
                         }
+                        Some(Tok::Int(n)) => {
+                            word.push('.');
+                            word.push_str(&n.to_string());
+                        }
                         Some(Tok::Num(n)) => {
                             word.push('.');
                             word.push_str(&n.to_string());
@@ -435,6 +445,7 @@ impl Parser {
                     _ => Lit::Str(word),
                 })
             }
+            Some(Tok::Int(n)) => Ok(Lit::Int(n)),
             Some(Tok::Num(n)) => Ok(Lit::Num(n)),
             _ => Err(err("expected a value")),
         }
@@ -445,6 +456,7 @@ impl Parser {
             return Err(err("expected a field path"));
         };
         let base = match head.as_str() {
+            "body" if matches!(self.peek(), Some(Tok::Dot | Tok::LBracket)) => "body.",
             "msg" | "body" | "message" => return Ok(Path::Msg),
             "level" | "severity" => return Ok(Path::Level),
             "service" => return Ok(Path::Service),
@@ -456,6 +468,8 @@ impl Parser {
             "fields" | "attributes" => "",
             // Resource attributes and the scope are projected into the record
             // as `resource.<key>` and `scope.name`/`scope.version`.
+            "origin" => "origin.",
+            "redaction" => "redaction.",
             "resource" => "resource.",
             "scope" => "scope.",
             other => return Ok(Path::Field(other.to_owned())),
@@ -467,6 +481,7 @@ impl Parser {
                 loop {
                     match self.next() {
                         Some(Tok::Ident(part)) => key.push_str(&part),
+                        Some(Tok::Int(n)) => key.push_str(&n.to_string()),
                         Some(Tok::Num(n)) => key.push_str(&n.to_string()),
                         _ => return Err(err("expected a key after `.`")),
                     }
@@ -656,6 +671,7 @@ fn extract_hints(node: &Node) -> IndexHints {
 
 enum Val<'a> {
     Str(std::borrow::Cow<'a, str>),
+    Int(i128),
     Num(f64),
     Bool(bool),
     Null,
@@ -683,8 +699,29 @@ fn get<'a>(rec: &'a Row, path: &Path) -> Option<Val<'a>> {
                 return None;
             }
         }
-        Path::Field(k) => match rec.fields.get(k)? {
+        Path::Field(k) => match rec.fields.get(k).or_else(|| {
+            let (head, tail) = k.split_once('.')?;
+            let mut value = rec.fields.get(head)?;
+            let mut remaining = tail;
+            loop {
+                if let Some(exact) = value.get(remaining) {
+                    return Some(exact);
+                }
+                let (a, b) = remaining.split_once('.')?;
+                value = value.get(a)?;
+                remaining = b;
+            }
+        })? {
+            Value::Object(m)
+                if m.get("@t")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| matches!(t, "u64" | "i64")) =>
+            {
+                Val::Int(m.get("v")?.as_str()?.parse().ok()?)
+            }
             Value::String(s) => Val::Str(s.as_str().into()),
+            Value::Number(n) if n.is_i64() => Val::Int(n.as_i64()?.into()),
+            Value::Number(n) if n.is_u64() => Val::Int(n.as_u64()?.into()),
             Value::Number(n) => Val::Num(n.as_f64()?),
             Value::Bool(b) => Val::Bool(*b),
             Value::Null => Val::Null,
@@ -727,6 +764,9 @@ fn cmp_value(path: &Path, value: &Val<'_>, lit: &Lit) -> Option<std::cmp::Orderi
                 Some(have.as_ref().cmp(want.as_str()))
             }
         }
+        (Val::Int(a), Lit::Int(b)) => Some(a.cmp(b)),
+        (Val::Int(a), Lit::Num(b)) => (*a as f64).partial_cmp(b),
+        (Val::Num(a), Lit::Int(b)) => a.partial_cmp(&(*b as f64)),
         (Val::Num(have), Lit::Num(want)) => have.partial_cmp(want),
         (Val::Bool(have), Lit::Bool(want)) => Some(have.cmp(want)),
         (Val::Null, Lit::Null) => Some(std::cmp::Ordering::Equal),
@@ -746,6 +786,7 @@ fn eval(node: &Node, rec: &Row) -> bool {
             };
             let text = match v {
                 Val::Str(s) => s.into_owned(),
+                Val::Int(n) => n.to_string(),
                 Val::Num(n) => n.to_string(),
                 Val::Bool(b) => b.to_string(),
                 Val::Null => "null".to_owned(),

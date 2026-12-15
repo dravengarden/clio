@@ -80,7 +80,7 @@ pub struct Query {
 #[allow(clippy::needless_pass_by_value)]
 fn fail(e: Error) -> ! {
     println!("{}", json!({"ok":false,"diagnostics":[e]}));
-    std::process::exit(2)
+    crate::exit_with_meta(2)
 }
 fn duration(s: &str) -> u64 {
     s.parse()
@@ -199,7 +199,7 @@ pub fn plan_query(
         )
         .unwrap_or_else(|e| fail(e));
         println!("{}", json!({"ok":true,"plan":c.plan,"types":c.types}));
-        std::process::exit(0)
+        crate::exit_with_meta(0)
     }
     run(&c, common, grid, explain, None)
 }
@@ -255,7 +255,7 @@ fn run(
                 "{}",
                 json!({"ok":true,"plan":c.plan,"types":c.types,"cost":cost,"active_limits":pace.limits})
             );
-            std::process::exit(0)
+            crate::exit_with_meta(0)
         }
     } else {
         let (snap, cost) =
@@ -274,14 +274,14 @@ fn run(
                 "{}",
                 json!({"coverage":snap.coverage,"reasons":["raw_unavailable"],"sources_tried":[ROOT],"limits":pace.limits,"truncated":false,"results":[]})
             );
-            std::process::exit(1)
+            crate::exit_with_meta(1)
         }
         if explain {
             println!(
                 "{}",
                 json!({"ok":true,"plan":c.plan,"types":c.types,"cost":cost,"active_limits":pace.limits,"coverage":snap.coverage,"reasons":snap.reasons,"sources_tried":[ROOT]})
             );
-            std::process::exit(snap.coverage.exit_code())
+            crate::exit_with_meta(snap.coverage.exit_code())
         }
         data = snap.evidence();
         let rows = snap.records.into_iter().map(|r| r.sample);
@@ -315,11 +315,11 @@ fn run(
     let out = c.run(grid, &data, &pace).unwrap_or_else(|e| fail(e));
     let mut stdout = std::io::stdout().lock();
     if serde_json::to_writer(&mut stdout, &out).is_err() {
-        std::process::exit(1)
+        crate::exit_with_meta(1)
     }
     drop(stdout);
     println!();
-    std::process::exit(out.coverage.exit_code())
+    crate::exit_with_meta(out.coverage.exit_code())
 }
 #[derive(Default)]
 struct Stats {
@@ -590,5 +590,5 @@ fn inspect(
         "{}",
         json!({"results":results,"coverage":coverage,"reasons":reasons,"sources_tried":d.sources_tried,"from_ns":from,"through_ns":to,"limits":pace.limits,"limit":limit,"truncated":truncated,"throttled_ms":pace.throttled_ms()})
     );
-    std::process::exit(coverage.exit_code())
+    crate::exit_with_meta(coverage.exit_code())
 }

@@ -34,6 +34,8 @@ mod trace;
     about = "Fast, low-footprint CLI for segmented local logs, multi-source queries, streaming aggregation, and tiered events"
 )]
 struct Cli {
+    #[arg(long, global = true)]
+    meta_report: bool,
     #[command(subcommand)]
     command: Commands,
 }
@@ -264,6 +266,8 @@ enum Commands {
     /// Run the local OTLP/HTTP receiver (`POST /v1/logs`, `/v1/metrics`, `/v1/traces`),
     /// local storage manager, `/healthz`, `/stats`, and configured remote sinks.
     Serve {
+        #[arg(long)]
+        meta_state_dir: Option<PathBuf>,
         /// Path to `clio.toml`.
         #[arg(long, env = "CLIO_CONFIG")]
         config: PathBuf,
@@ -365,7 +369,7 @@ fn diagnostic_window(from: Option<&str>, to: Option<&str>, now: u64) -> (Option<
         (Ok(start), Ok(end)) if start.zip(end).is_none_or(|(a, b)| a <= b) => (start, end),
         _ => {
             eprintln!("invalid diagnostic time window");
-            std::process::exit(2)
+            crate::exit_with_meta(2)
         }
     }
 }
@@ -416,8 +420,35 @@ fn read_input(file: Option<&PathBuf>) -> Result<String> {
     }
 }
 
+static REPORT: std::sync::OnceLock<(std::time::Instant, bool)> = std::sync::OnceLock::new();
+fn report(code: i32) {
+    if let Some((start, enabled)) = REPORT.get()
+        && (*enabled || code != 0)
+    {
+        let elapsed = start.elapsed().as_micros();
+        let registry = clio_meta::enable();
+        clio_meta::emit(clio_meta::Event::QueryMicros(elapsed as u64));
+        eprintln!(
+            "clio meta exit={code} elapsed_us={elapsed} {}",
+            registry.summary()
+        );
+    }
+}
+fn exit_with_meta(code: i32) -> ! {
+    report(code);
+    std::process::exit(code)
+}
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    let _ = REPORT.set((std::time::Instant::now(), cli.meta_report));
+    if cli.meta_report {
+        clio_meta::enable();
+    }
+    let result = run(cli);
+    report(i32::from(result.is_err()));
+    result
+}
+fn run(cli: Cli) -> Result<()> {
     let now_ms = now_epoch_ms();
     match cli.command {
         Commands::Protocol(cmd) => protocol::run(cmd, now_ms)?,
@@ -535,7 +566,7 @@ fn main() -> Result<()> {
             // 0 complete, 3 partial or unverified, 1 no source answered.
             let code = result.coverage.exit_code();
             if code != 0 {
-                std::process::exit(code);
+                crate::exit_with_meta(code);
             }
         }
         Commands::Agg {
@@ -632,7 +663,7 @@ fn main() -> Result<()> {
             }
             if res.coverage != clio_core::Coverage::Complete {
                 eprintln!("# partial: {}", res.reasons.join("; "));
-                std::process::exit(res.coverage.exit_code());
+                crate::exit_with_meta(res.coverage.exit_code());
             }
         }
         Commands::Stats { dir, json } => {
@@ -711,7 +742,10 @@ fn main() -> Result<()> {
                 );
             }
         }
-        Commands::Serve { config } => {
+        Commands::Serve {
+            config,
+            meta_state_dir,
+        } => {
             let (loaded, report) = match load_and_check_config_file(&config) {
                 Ok(pair) => pair,
                 Err(report) => {
@@ -729,6 +763,13 @@ fn main() -> Result<()> {
                     "clio serve [{:?}] {} ({}): {}",
                     diag.severity, diag.field, diag.code, diag.message
                 );
+            }
+            if let Some(root) = meta_state_dir {
+                clio_meta::start(
+                    &root,
+                    clio_meta::Role::Serve,
+                    &[&loaded.config.storage.data_dir],
+                )?;
             }
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -846,8 +887,8 @@ fn main() -> Result<()> {
             }
             match report.coverage {
                 "complete" => {}
-                "unavailable" => std::process::exit(1),
-                _ => std::process::exit(3),
+                "unavailable" => crate::exit_with_meta(1),
+                _ => crate::exit_with_meta(3),
             }
         }
         Commands::Webhook { command } => match command {
@@ -913,7 +954,7 @@ fn main() -> Result<()> {
                     }
                 }
                 if !report.ok {
-                    std::process::exit(1);
+                    crate::exit_with_meta(1);
                 }
             }
         },
@@ -986,7 +1027,7 @@ fn main() -> Result<()> {
                 }
             }
             if report.coverage != "complete" {
-                std::process::exit(3);
+                crate::exit_with_meta(3);
             }
         }
         Commands::Ingest {

@@ -286,7 +286,9 @@ impl NdjsonFileSource {
                 Err(_) => return None,
             }
         }
-        if let Some(kind) = classify(line) {
+        if let Some(kind) = classify(line)
+            && !matches!(kind, clio_core::Line::UnknownKind)
+        {
             return Some(decoder.accept(kind).into_iter().collect());
         }
         self.parse_foreign(line).map(|r| vec![r])
@@ -440,7 +442,7 @@ mod tests {
         .expect("w");
         writeln!(
             f,
-            r#"{{"timestamp":"1970-01-01T00:00:03Z","lvl":"INFO","message":"plain","app":"web"}}"#
+            r#"{{"clio_def":"foreign","timestamp":"1970-01-01T00:00:03Z","lvl":"INFO","message":"plain","app":"web"}}"#
         )
         .expect("w");
         writeln!(f, "not json").expect("w");

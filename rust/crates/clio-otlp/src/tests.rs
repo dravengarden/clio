@@ -135,6 +135,7 @@ fn round_trips_logs_and_metrics_protobuf_preserving_types() {
         serde_json::json!({"@t": "f64", "v": "NaN"}),
     );
     let rec = clio_core::LogRecord {
+        redaction: None,
         time_unix_nano: Some(1_796_000_000_000_000_000),
         observed_time_unix_nano: None,
         received_unix_nano: 1_796_000_000_000_000_000,

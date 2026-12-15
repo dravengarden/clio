@@ -432,6 +432,8 @@ impl TracesSignalConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TracesSignalConfig {
+    #[serde(default)]
+    pub ended_markers: bool,
     pub diagnostic_max_bytes: String,
     pub pending_ancestor_max_entries: usize,
     pub pending_ancestor_ttl: String,
@@ -459,6 +461,7 @@ impl Default for TracesSignalConfig {
     fn default() -> Self {
         Self {
             mode: TraceMode::Off,
+            ended_markers: false,
             retain_if: None,
             diagnostic_max_bytes: "16 KiB".into(),
             pending_ancestor_max_entries: 64000,

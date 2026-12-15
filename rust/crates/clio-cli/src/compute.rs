@@ -241,11 +241,11 @@ fn unavailable(error: impl std::fmt::Display) -> ! {
         "{}",
         json!({"coverage":Coverage::Unavailable,"reasons":[error.to_string()],"sources_tried":["log_fs"],"results":[]})
     );
-    std::process::exit(1)
+    crate::exit_with_meta(1)
 }
 fn fail(error: &Diagnostic) -> ! {
     println!("{}", json!({"ok":false,"diagnostics":[error]}));
-    std::process::exit(2)
+    crate::exit_with_meta(2)
 }
 fn decode_row(file: &Path, src: &str) -> PlanV1 {
     let invalid = |span, suggestion| {
@@ -409,7 +409,7 @@ pub fn plan(action: Action) -> Result<()> {
         let plan = if let Some(expr) = input.expr {
             clio_promql::parse(&expr).unwrap_or_else(|e| {
                 println!("{}", json!({"ok":false,"diagnostics":[e]}));
-                std::process::exit(2)
+                crate::exit_with_meta(2)
             })
         } else {
             crate::metric::decode(input.file.as_ref().unwrap(), &src)
@@ -508,7 +508,7 @@ pub fn plan(action: Action) -> Result<()> {
                 },
             )?;
             println!();
-            std::process::exit(result.coverage.exit_code())
+            crate::exit_with_meta(result.coverage.exit_code())
         }
     }
     Ok(())
@@ -589,7 +589,7 @@ pub fn schema(scan: &Scan, options: &Offline) -> Result<()> {
         "{}",
         json!({"limits":pace.limits,"throttled_ms":pace.throttled_ms(),"records":total,"paths":observed,"fields":suggestions,"coverage":coverage,"reasons":reasons,"sources_tried":sources_tried})
     );
-    std::process::exit(coverage.exit_code())
+    crate::exit_with_meta(coverage.exit_code())
 }
 
 #[derive(Subcommand)]
@@ -605,7 +605,7 @@ pub fn rule(RuleAction::Check { config, .. }: RuleAction) {
     let report = clio_server::check_config_file(&config);
     println!("{}", serde_json::to_string(&report).unwrap());
     if !report.ok {
-        std::process::exit(2)
+        crate::exit_with_meta(2)
     }
 }
 
@@ -689,7 +689,7 @@ pub fn replay(args: &Replay) -> Result<()> {
             "{}",
             json!({"limits":pace.limits,"throttled_ms":pace.throttled_ms(),"mode":args.mode,"rule":rule.id,"config_epoch":epoch,"ticks":replay.ticks,"coverage":coverage,"sources_tried":["decision_journal"],"reasons":reasons,"limitations":reasons,"transitions":replay.transitions,"intervals":replay.intervals})
         );
-        std::process::exit(coverage.exit_code());
+        crate::exit_with_meta(coverage.exit_code());
     }
     let (mut engine, mut queries) =
         clio_server::metric_rules::compile(&cfg.compute, start).unwrap_or_else(|d| fail(&d));
@@ -710,7 +710,7 @@ pub fn replay(args: &Replay) -> Result<()> {
             "{}",
             json!({"limits":pace.limits,"throttled_ms":pace.throttled_ms(),"mode":args.mode,"rule":rule.id,"coverage":Coverage::Unavailable,"sources_tried":[source],"reasons":["missing or inaccessible signal directory"],"transitions":[]})
         );
-        std::process::exit(1);
+        crate::exit_with_meta(1);
     }
     let mut limits =
         vec!["recompute uses retained inputs, excludes original queue loss and delivery history"];
@@ -912,5 +912,5 @@ pub fn replay(args: &Replay) -> Result<()> {
         "{}",
         json!({"limits":pace.limits,"throttled_ms":pace.throttled_ms(),"mode":args.mode,"rule":rule.id,"coverage":coverage,"reasons":reasons,"population":health.population,"quality":quality,"health":health,"sources_tried":sources,"limitations":limits,"transitions":transitions,"intervals":intervals})
     );
-    std::process::exit(coverage.exit_code())
+    crate::exit_with_meta(coverage.exit_code())
 }

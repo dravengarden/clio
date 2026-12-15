@@ -3395,6 +3395,7 @@ mod tests {
     #[test]
     fn alert_metadata_redacts_credential_in_service_and_uses_opaque_evidence_id() {
         let rec = LogRecord {
+            redaction: None,
             time_unix_nano: Some(1_796_000_000_000_000_000),
             observed_time_unix_nano: None,
             received_unix_nano: 1_796_000_000_000_000_000,
@@ -3477,6 +3478,7 @@ mod tests {
         attrs.insert("region".into(), serde_json::json!("us-east-1"));
         attrs.insert("dropped_key".into(), serde_json::json!("not-allowlisted"));
         let rec = LogRecord {
+            redaction: None,
             time_unix_nano: Some(1_700_000_000_000_000_000),
             observed_time_unix_nano: None,
             received_unix_nano: 1_700_000_000_000_000_000,

@@ -34,6 +34,8 @@ The target_id label and the up and scrape_* metrics are reserved. Run under a
 separate account with private state and delegated socket access. Journal access
 is needed only with source, pull_unit and serve_unit configured."#)]
 pub struct Args {
+    #[arg(long)]
+    meta: bool,
     #[arg(long, global = true)]
     config: Option<PathBuf>,
     #[command(subcommand)]
@@ -168,7 +170,9 @@ impl Config {
                 }
                 journal::Group::Batch(records, last) => {
                     if !records.is_empty() {
+                        let count = records.len();
                         transport::submit(self, records).await?;
+                        clio_meta::emit(clio_meta::Event::Ingest(count as u64));
                     }
                     self.save(&State::After(last.clone()))?;
                     previous = Some(last);
@@ -233,6 +237,10 @@ pub fn run(args: Args) -> Result<()> {
             ensure!(Some(source) == cfg.source.as_ref(), "unknown source");
         }
         None => {}
+    }
+    if args.meta && args.action.is_none() {
+        fs_security::ensure_private_dir(&cfg.state_dir)?;
+        clio_meta::start(&cfg.state_dir, clio_meta::Role::Pull, &[])?;
     }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

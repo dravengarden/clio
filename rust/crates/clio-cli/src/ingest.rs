@@ -198,7 +198,9 @@ fn ingest_otlp(store: &mut LogFsStore, text: &str, counts: &mut Counts) {
         Ok(decoded) => {
             counts.rejected += decoded.rejected;
             counts.unknown_fields += decoded.unknown_fields;
-            for (def, rec) in decoded.records {
+            for (mut def, mut rec) in decoded.records {
+                rec.redaction = clio_core::diagnostics::scrub_definition(Arc::make_mut(&mut def));
+                clio_core::diagnostics::scrub_record(&mut rec);
                 if let Err(clio_fs::FsError::Io(ref err)) = store.write(&rec, Some(&def))
                     && err.kind() == std::io::ErrorKind::InvalidInput
                 {
@@ -262,7 +264,11 @@ fn ingest_ndjson(
                 // A reference to an unknown definition would lose the resource.
                 Some(id) if !defs.contains_key(&id) => false,
                 res => {
-                    let def = res.and_then(|id| defs.get(&id)).cloned();
+                    let mut def = res.and_then(|id| defs.get(&id)).cloned();
+                    rec.redaction = def
+                        .as_mut()
+                        .and_then(|d| clio_core::diagnostics::scrub_definition(Arc::make_mut(d)));
+                    clio_core::diagnostics::scrub_record(&mut rec);
                     !matches!(
                         store.write(&rec, def.as_ref()),
                         Err(clio_fs::FsError::Io(ref err))
@@ -275,7 +281,7 @@ fn ingest_ndjson(
             store.write_legacy_row(&rec),
             Err(clio_fs::FsError::Io(ref err)) if err.kind() == std::io::ErrorKind::InvalidInput
         ),
-        None => false,
+        Some(Line::UnknownKind | Line::Epoch(..)) | None => false,
     };
     if !accepted {
         counts.rejected += 1;

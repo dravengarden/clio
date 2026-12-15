@@ -168,7 +168,10 @@ export!(clio_check_disjointness, |parts: Vec<Fragment>| {
             return Err("invalid_fragment");
         }
         for other in &parts[..i] {
-            if part.batch_id.is_none() || other.batch_id.is_none() {
+            if a.resolution != other.partition.resolution
+                || part.batch_id.is_none()
+                || other.batch_id.is_none()
+            {
                 check_partition_disjointness(&[a.clone(), other.partition.clone()])
                     .map_err(|_| "overlapping_partition")?;
             }
@@ -187,7 +190,7 @@ struct Columns {
     rows: Vec<serde_json::Value>,
 }
 export!(clio_columns, |input: Columns| {
-    if input.cols.len() > 16 || input.rows.len() > 256 || input.cols.iter().any(|s| s.len() > 64) {
+    if input.cols.len() > 32 || input.rows.len() > 256 || input.cols.iter().any(|s| s.len() > 128) {
         return Err("column_limit");
     }
     let mut unique = BTreeSet::new();

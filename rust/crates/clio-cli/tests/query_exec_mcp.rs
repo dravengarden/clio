@@ -444,3 +444,32 @@ fn federation_retains_local_answer_on_timeout() {
     assert_eq!(result.next.unwrap().pending, ["slow"]);
     assert_eq!(result.data["services"][0]["state"], "healthy");
 }
+
+#[test]
+fn records_and_meta_report_preserve_stdout_and_private_state() {
+    let data = Data::new("records");
+    let before = fs::read_dir(&data.0).unwrap().count();
+    for report in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_clio"));
+        cmd.current_dir(&data.0).args([
+            "records",
+            "--data-dir",
+            ".",
+            "--select",
+            "origin,trace_id",
+            "--json",
+        ]);
+        if report {
+            cmd.arg("--meta-report");
+        }
+        let output = cmd.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["data"]["records"].as_array().unwrap().len(), 4);
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap().lines().count(),
+            usize::from(report)
+        );
+        assert_eq!(fs::read_dir(&data.0).unwrap().count(), before);
+    }
+}

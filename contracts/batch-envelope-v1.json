@@ -77,6 +77,47 @@
     "item_count": {
       "type": "integer",
       "minimum": 1
+    },
+    "source_range": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "stream_id",
+        "epoch",
+        "start_generation",
+        "start_byte",
+        "end_generation",
+        "end_byte"
+      ],
+      "properties": {
+        "stream_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,95}$"
+        },
+        "epoch": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-fA-F]{32}$"
+        },
+        "start_generation": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "start_byte": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "end_generation": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "end_byte": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
     }
   },
   "examples": [

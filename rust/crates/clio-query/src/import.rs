@@ -42,6 +42,8 @@ pub fn decode(batch: &Batch) -> Result<Value> {
 }
 pub(super) fn read(dir: &Path, tenant: &str, q: &QueryV1) -> Result<(Value, Resolution, bool)> {
     let mut parts = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut ranges = Vec::new();
     let mut rows = Vec::new();
     let mut files = Vec::new();
     let mut used = 0;
@@ -106,13 +108,31 @@ pub(super) fn read(dir: &Path, tenant: &str, q: &QueryV1) -> Result<(Value, Reso
             rows.push(item.clone());
         }
         if added {
+            let e = c.batch.envelope;
+            if !seen.insert((e.node_id.clone(), e.batch_id)) {
+                bail!("duplicate_fragment");
+            }
+            if let Some(src) = e.source_range {
+                for (node, r) in &ranges {
+                    let r: &clio_core::batch::SourceRange = r;
+                    if node == &e.node_id
+                        && r.stream_id == src.stream_id
+                        && r.epoch == src.epoch
+                        && (r.start_generation, r.start_byte) < (src.end_generation, src.end_byte)
+                        && (src.start_generation, src.start_byte) < (r.end_generation, r.end_byte)
+                    {
+                        bail!("overlapping_partition");
+                    }
+                }
+                ranges.push((e.node_id, src));
+            }
             parts.push(c.partition);
         }
         if truncated {
             break;
         }
     }
-    check_partition_disjointness(&parts).map_err(anyhow::Error::msg)?;
+
     let resolution = parts.first().map_or(Resolution::Mixed, |p| p.resolution);
     let name = if matches!(q.operation, OperationV1::Episodes { .. }) {
         "episodes"
@@ -157,7 +177,70 @@ pub(super) fn federation(
                 }
             }
         }
-        check_partition_disjointness(&parts).map_err(anyhow::Error::msg)?;
+        for (i, a) in parts.iter().enumerate() {
+            for b in &parts[..i] {
+                if a.resolution != b.resolution {
+                    check_partition_disjointness(&[a.clone(), b.clone()])
+                        .map_err(anyhow::Error::msg)?;
+                }
+            }
+        }
     }
     Ok((resolution.unwrap_or(Resolution::L0), parts))
+}
+
+#[test]
+fn same_millisecond_fragments_require_disjoint_source_ranges() {
+    use clio_core::batch::{BatchEnvelopeV1, SourceRange};
+    let schema: Value =
+        serde_json::from_str(include_str!("../../../../contracts/batch-envelope-v1.json")).unwrap();
+    let dir = std::env::temp_dir().join(format!("clio-fragments-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let write = |file: &str, start: u64| {
+        let mut e: BatchEnvelopeV1 = serde_json::from_value(schema["examples"][0].clone()).unwrap();
+        e.from_ms = 1;
+        e.to_ms = 2;
+        e.tier = BatchTier::L1Summary;
+        e.source_range = Some(SourceRange {
+            stream_id: "logs".into(),
+            epoch: None,
+            start_generation: 1,
+            start_byte: start,
+            end_generation: 1,
+            end_byte: start + 2,
+        });
+        let batch = Batch::seal(e, br#"[{"service":"api","count":1}]"#);
+        let e = &batch.envelope;
+        let commit = Commit {
+            receipt: BatchImportResponse {
+                accepted: true,
+                deduplicated: false,
+                tenant_id: "t".into(),
+                node_id: e.node_id.clone(),
+                batch_id: e.batch_id.clone(),
+                payload_sha256: e.payload_sha256.clone(),
+            },
+            partition: e.partition(),
+            batch,
+            received_ms: 2,
+            lease: None,
+        };
+        fs::write(dir.join(file), serde_json::to_vec(&commit).unwrap()).unwrap();
+    };
+    let q = serde_json::from_value(
+        json!({"v":1,"range":{"from_ms":1,"to_ms":2},"operation":{"op":"aggregate"}}),
+    )
+    .unwrap();
+    write("t~a.batch", 0);
+    write("t~b.batch", 2);
+    assert_eq!(
+        read(&dir, "t", &q).unwrap().0["groups"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    write("t~b.batch", 1);
+    assert!(read(&dir, "t", &q).is_err());
+    fs::remove_dir_all(dir).unwrap();
 }

@@ -93,6 +93,8 @@ pub(crate) struct StreamCore {
     next_n: Option<u64>,
     /// Unique writer epoch; rotates on open, restart, rollback, or stream recreation.
     epoch: String,
+    marker_pending: bool,
+    next_ordinal: u64,
     /// Monotonic durable `(generation, end_byte)` proven after `data -> len -> dir` sync in `epoch`.
     synced_through: Option<(u64, u64)>,
     /// True whenever committed bytes exist in the current `active` file beyond `synced_through`.
@@ -329,6 +331,8 @@ impl StreamCore {
             active: None,
             next_n: Some(1),
             epoch: generate_writer_epoch(),
+            marker_pending: true,
+            next_ordinal: 0,
             synced_through: None,
             dirty_since_sync: false,
             #[cfg(test)]
@@ -385,6 +389,7 @@ impl StreamCore {
     /// confirm lost writes from a previous epoch.
     fn rotate_epoch(&mut self) {
         self.epoch = generate_writer_epoch();
+        self.marker_pending = true;
         self.synced_through = None;
     }
 
@@ -659,6 +664,7 @@ impl StreamCore {
         if raw_bytes.len() as u64 != len {
             return None;
         }
+        let mut ordinal = 0_u64;
         let mut restored_def_ids: HashMap<String, u32> = HashMap::new();
         let mut restored_id_to_key: HashMap<u32, String> = HashMap::new();
         let mut restored_file_defs: HashSet<u32> = HashSet::new();
@@ -699,7 +705,12 @@ impl StreamCore {
                     }
                     max_def_id = max_def_id.max(id);
                 }
-                DecodedLine::Empty | DecodedLine::Row(_) => {}
+                DecodedLine::Empty => {
+                    if let Some(clio_core::Line::Epoch(_, start)) = clio_core::classify(s) {
+                        ordinal = start;
+                    }
+                }
+                DecodedLine::Row(_) => ordinal = ordinal.checked_add(1)?,
                 DecodedLine::UnresolvedRow(_) | DecodedLine::Corrupt => return None,
             }
         }
@@ -719,6 +730,7 @@ impl StreamCore {
             ));
             return None;
         }
+        self.next_ordinal = ordinal;
         self.def_ids = restored_def_ids;
         self.def_key_bytes = restored_def_key_bytes;
         self.file_defs = restored_file_defs;
@@ -795,6 +807,7 @@ impl StreamCore {
             {
                 match self.append_with_def_rollback(&buf, now_ms, &saved_file_defs) {
                     Ok(extra_sidecar) => {
+                        self.next_ordinal += (idx - committed) as u64;
                         total_written = total_written
                             .saturating_add(buf.len() as u64)
                             .saturating_add(extra_sidecar);
@@ -841,6 +854,7 @@ impl StreamCore {
         }
         match self.append_with_def_rollback(&buf, now_ms, &saved_file_defs) {
             Ok(extra_sidecar) => {
+                self.next_ordinal += (recs.len() - committed) as u64;
                 total_written = total_written
                     .saturating_add(buf.len() as u64)
                     .saturating_add(extra_sidecar);
@@ -974,6 +988,7 @@ impl StreamCore {
                 return Err(err.into());
             }
             self.next_n = n.checked_add(1);
+            self.next_ordinal = 0;
             self.active = Some(Active {
                 n,
                 file,
@@ -1037,7 +1052,20 @@ impl StreamCore {
         let sidecar_bytes = self.ensure_active(now_ms)?;
         let active = self.active.as_mut().expect("active file");
         let start_len = active.bytes;
-        if let Err(err) = active.file.write_all(lines) {
+        // Commit marker and first payload atomically under the same length slot.
+        let marker = if self.marker_pending || start_len == 0 {
+            format!(
+                "{{\"clio_def\":\"epoch\",\"epoch\":\"{}\",\"start_ordinal\":{}}}\n",
+                self.epoch, self.next_ordinal
+            )
+        } else {
+            String::new()
+        };
+        if let Err(err) = active
+            .file
+            .write_all(marker.as_bytes())
+            .and_then(|()| active.file.write_all(lines))
+        {
             if active.file.set_len(start_len).is_ok() {
                 self.file_defs.clone_from(saved_file_defs);
                 self.rotate_epoch();
@@ -1046,7 +1074,7 @@ impl StreamCore {
             }
             return Err(err.into());
         }
-        let new_len = start_len + lines.len() as u64;
+        let new_len = start_len + marker.len() as u64 + lines.len() as u64;
         if let Err(err) = active.persist_committed_len(new_len) {
             let restored = active.file.set_len(start_len).is_ok()
                 && (start_len == active.synced_len
@@ -1061,7 +1089,8 @@ impl StreamCore {
         }
         active.bytes = new_len;
         self.dirty_since_sync = true;
-        Ok(sidecar_bytes)
+        self.marker_pending = false;
+        Ok(sidecar_bytes + marker.len() as u64)
     }
 
     #[must_use]

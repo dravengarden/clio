@@ -27,6 +27,18 @@ async function remote(
   const partition = { node: cfg.node_id, signal: "logs", resolution: "l0", range: query.range };
   const started = Date.now();
   try {
+    let exact = false;
+    if (query.operation.metric_field) {
+      const hello = await fetch(new URL("/v1/capabilities", url), {
+        redirect: "error",
+        signal: AbortSignal.timeout(Math.min(query.budget.deadline_ms, 3000)),
+        headers: { Authorization: "Bearer " + cfg.token },
+      });
+      if (hello.ok) {
+        const caps = await read(hello, 65536);
+        exact = Array.isArray(caps.features) && caps.features.includes("sum_exact_v1");
+      }
+    }
     const response = await fetch(new URL("/v1/query", url), {
       method: "POST",
       redirect: "error",
@@ -40,7 +52,7 @@ async function remote(
       body.v === 1 && body.op === query.operation.op && body.resolution === "l0" && object(body.data),
     );
     const complete = body.coverage === "complete" && !body.truncated;
-    return { partition, data: body.data, complete, latency: Date.now() - started };
+    return { partition, exact, data: body.data, complete, latency: Date.now() - started };
   } catch {
     return { partition, complete: false, latency: Date.now() - started };
   }
@@ -59,7 +71,7 @@ export async function execute(env: Env, ctx: AuthContext, wasm: Bridge, input: R
     422,
   );
   check(
-    Object.keys(operation).every((k) => ["op", "service", "limit", "include_handled"].includes(k)),
+    Object.keys(operation).every((k) => ["op", "service", "limit", "include_handled", "metric_field"].includes(k)),
     422,
     "unsupported filter",
   );
@@ -70,6 +82,9 @@ export async function execute(env: Env, ctx: AuthContext, wasm: Bridge, input: R
   const ids = targets.ids ?? ["local"];
   check(ids.length <= Math.min(8, budget.max_targets) && new Set(ids).size === ids.length, 422);
   const local = ids.includes("local") || ids.includes(env.NODE_ID);
+  if (operation.metric_field !== undefined) {
+    check(op === "aggregate" && !local && !!operation.metric_field, 422, "metric_field requires live L0 targets");
+  }
   const others = ids.filter((t) => t !== "local" && t !== env.NODE_ID);
   check(!others.length || op === "aggregate" || op === "logs", 422, "unsupported remote operation");
   const now = Date.now(),
@@ -184,7 +199,7 @@ export async function execute(env: Env, ctx: AuthContext, wasm: Bridge, input: R
     reasons.push("summary_coverage_unverified");
   }
   const replies = await Promise.all(others.map((t) => remote(env, ctx, t, query)));
-  for (const [i, { partition, data, complete, latency }] of replies.entries()) {
+  for (const [i, { partition, exact, data, complete, latency }] of replies.entries()) {
     const target = others[i];
     attempts.push({
       target,
@@ -223,7 +238,10 @@ export async function execute(env: Env, ctx: AuthContext, wasm: Bridge, input: R
             g.failures <= g.count,
           422,
         );
+        if (operation.metric_field) check(typeof g.sum === "number" && Number.isFinite(g.sum), 422);
         aggregates.push({
+          samples: typeof g.samples === "number" ? g.samples : undefined,
+          sum_exact: exact && typeof g.sum_exact === "string" ? g.sum_exact : undefined,
           count: g.count,
           failures: g.failures,
           sum: Number(g.sum ?? 0),

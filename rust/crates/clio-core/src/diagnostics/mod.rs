@@ -34,7 +34,7 @@ static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| {
         r"(?i)(?:^|[. _-])(?:cookies?|set[._-]?cookie|(?:proxy[._-]?)?authorization|",
         r"locals|local[. _-]?(?:vars|variables|dump)|vars|",
         r"(?:request|response)[. _-]?(?:body|payload|data)|ip|password|secret|",
-        r"(?:api|access|secret[._-]?access)[._-]?key|(?:access[._-]?)?token)(?:$|[. _-])"
+        r"(?:api|access|secret[._-]?access)[._-]?key|(?:access|refresh|id|auth|bearer|session|csrf|api|oauth)[._-]?token)(?:$|[. _-])|(?:^|[. _-])token$"
     ))
     .unwrap()
 });
@@ -43,7 +43,7 @@ static SECRET: LazyLock<Regex> = LazyLock::new(|| {
         r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*|",
         r#"(?i)\bbearer\s+[^\s"',;]+|"#,
         r"(?:AKIA|ASIA|AIDA|AROA|ABIA|ACCA|AGPA|AIPA|ANPA|ANVA|ASCA)[A-Z0-9]{12,}|AIza[\w-]{30,}|",
-        r"(?:cookie|authorization|locals|local[. _-]?(?:vars|variables|dump)|vars|",
+        r"(?:cookie|authorization|locals|local[. _-]?(?:vars|variables|dump)|",
         r#"(?:request|response)[. _-]?(?:body|payload|data))["']?\s*[:=].*|"#,
         r#"(?:[?&;][^\s=&#]*|\b(?:token|secret|password|api_key|signature|sig))=[^\s&#"']*|"#,
         r"\b(?:\d{1,3}\.){3}\d{1,3}\b"
@@ -84,64 +84,164 @@ pub fn scrub_text(s: &str) -> String {
     SECRET.replace_all(&clean, "[REDACTED]").into_owned()
 }
 
+#[derive(Debug, Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Redaction {
+    pub policy_version: u32,
+    pub removed_keys: Vec<String>,
+    pub removed_keys_overflow: u64,
+    pub rewritten_values: u64,
+}
+impl Redaction {
+    fn remove(&mut self, k: &str) {
+        let name = if SECRET.is_match(k) || scrub_text(k) != k {
+            "[redacted_key]"
+        } else {
+            k
+        };
+        if self.removed_keys.len() < 16
+            && self.removed_keys.iter().map(String::len).sum::<usize>() + name.len() <= 512
+        {
+            self.removed_keys.push(name.into());
+        } else {
+            self.removed_keys_overflow += 1;
+        }
+    }
+    fn rewrite(&mut self, s: &mut String) {
+        let clean = scrub_text(s);
+        if *s != clean {
+            self.rewritten_values += 1;
+            *s = clean;
+        }
+    }
+}
 pub fn scrub_fields(fields: &mut Fields) {
+    clean_fields(fields, &mut Redaction::default());
+}
+fn clean_fields(fields: &mut Fields, edits: &mut Redaction) {
     if fields
         .get("key")
         .or_else(|| fields.get("name"))
         .and_then(Value::as_str)
-        .is_some_and(|k| SENSITIVE.is_match(k))
+        .is_some_and(|k| SENSITIVE.is_match(k) || SECRET.is_match(k) || scrub_text(k) != k)
+        && fields.remove("value").is_some()
     {
-        fields.remove("value");
+        edits.remove("value");
     }
     fields.retain(|k, v| {
-        if SENSITIVE.is_match(k) || SECRET.is_match(k) || (k.contains(':') && scrub_text(k) != *k) {
+        if SENSITIVE.is_match(k) || SECRET.is_match(k) || scrub_text(k) != *k {
+            edits.remove(k);
             return false;
         }
         if (k.eq_ignore_ascii_case("request") || k.eq_ignore_ascii_case("response"))
             && let Some(m) = v.as_object_mut()
         {
-            m.retain(|key, _| !key.eq_ignore_ascii_case("body"));
+            m.retain(|key, _| {
+                if key.eq_ignore_ascii_case("body") {
+                    edits.remove(key);
+                    false
+                } else {
+                    true
+                }
+            });
         }
-        scrub(v);
+        scrub(v, edits);
         true
     });
 }
 
-fn scrub(v: &mut Value) {
+fn scrub(v: &mut Value, edits: &mut Redaction) {
     match v {
-        Value::Object(m) => scrub_fields(m),
-        Value::Array(a) => a.iter_mut().for_each(scrub),
+        Value::Object(m) => clean_fields(m, edits),
+        Value::Array(a) => a.iter_mut().for_each(|v| scrub(v, edits)),
         Value::String(s) => {
             if s.trim_start().starts_with(['{', '['])
                 && let Ok(mut nested) = serde_json::from_str::<Value>(s)
             {
-                scrub(&mut nested);
-                *s = nested.to_string();
+                let before = (
+                    edits.rewritten_values,
+                    edits.removed_keys.len(),
+                    edits.removed_keys_overflow,
+                );
+                scrub(&mut nested, edits);
+                if before
+                    != (
+                        edits.rewritten_values,
+                        edits.removed_keys.len(),
+                        edits.removed_keys_overflow,
+                    )
+                {
+                    *s = nested.to_string();
+                    edits.rewritten_values += 1;
+                }
             } else {
-                *s = scrub_text(s);
+                edits.rewrite(s);
             }
         }
         _ => (),
     }
 }
-pub fn scrub_definition(d: &mut Definition) {
+pub fn scrub_definition(d: &mut Definition) -> Option<Box<Redaction>> {
+    let mut edits = Redaction::default();
     for m in [&mut d.resource, &mut d.scope].into_iter().flatten() {
-        scrub_fields(m);
+        clean_fields(m, &mut edits);
     }
-    d.resource_schema_url = scrub_text(&d.resource_schema_url);
-    d.scope_schema_url = scrub_text(&d.scope_schema_url);
+    edits.rewrite(&mut d.resource_schema_url);
+    edits.rewrite(&mut d.scope_schema_url);
+    edits.finish()
 }
-
-fn scrub_record(r: &mut LogRecord) {
-    scrub_fields(&mut r.attributes);
+impl Redaction {
+    fn finish(mut self) -> Option<Box<Self>> {
+        if self.rewritten_values == 0
+            && self.removed_keys.is_empty()
+            && self.removed_keys_overflow == 0
+        {
+            return None;
+        }
+        self.policy_version = 1;
+        Some(Box::new(self))
+    }
+    pub fn attach(&self, r: &mut LogRecord) {
+        let edits = r.redaction.get_or_insert_with(|| {
+            Box::new(Self {
+                policy_version: 1,
+                ..Default::default()
+            })
+        });
+        edits.rewritten_values = edits.rewritten_values.saturating_add(self.rewritten_values);
+        edits.removed_keys_overflow = edits
+            .removed_keys_overflow
+            .saturating_add(self.removed_keys_overflow);
+        for key in &self.removed_keys {
+            edits.remove(key);
+        }
+        if let Some(meta) = r
+            .attributes
+            .get_mut("otel.span")
+            .and_then(Value::as_object_mut)
+        {
+            meta.insert("redacted".into(), true.into());
+        }
+    }
+}
+pub fn scrub_record(r: &mut LogRecord) {
+    let mut changes = Redaction::default();
+    let edits = &mut changes;
+    clean_fields(&mut r.attributes, edits);
     if let Some(v) = &mut r.body {
-        scrub(v);
+        scrub(v, edits);
     }
     for s in [&mut r.event_name, &mut r.severity_text]
         .into_iter()
         .flatten()
     {
-        *s = scrub_text(s);
+        edits.rewrite(s);
+    }
+    if let Some(new) = changes.finish() {
+        if r.redaction.is_some() {
+            new.attach(r);
+        } else {
+            r.redaction = Some(new);
+        }
     }
 }
 
@@ -392,4 +492,35 @@ mod tests {
         assert_eq!(r.attributes["clio.breadcrumbs"], json!([]));
         assert_eq!(r.attributes["http.route"], "test");
     }
+}
+
+#[test]
+fn gen_ai_openinference_golden() {
+    let raw = r#"{ "z":1, "a":"const vars = 42" }"#;
+    let mut rec = LogRecord {
+        body: Some(Value::from(raw)),
+        ..Default::default()
+    };
+    for k in [
+        "gen_ai.token.type",
+        "gen_ai.usage.input_tokens",
+        "llm.token_count.total",
+        "usage.tokens",
+    ] {
+        rec.attributes.insert(k.into(), 1.into());
+    }
+    scrub_record(&mut rec);
+    assert_eq!(rec.body, Some(raw.into()));
+    assert_eq!(rec.attributes.len(), 4);
+    assert!(rec.redaction.is_none());
+    for i in 0..22 {
+        rec.attributes
+            .insert(format!("Bearer private{i}"), 1.into());
+    }
+    rec.attributes.insert("access_token".into(), 1.into());
+    scrub_record(&mut rec);
+    let edits = rec.redaction.unwrap();
+    assert_eq!(edits.removed_keys.len(), 16);
+    assert_eq!(edits.removed_keys_overflow, 7);
+    assert!(!format!("{edits:?}").contains("private"));
 }

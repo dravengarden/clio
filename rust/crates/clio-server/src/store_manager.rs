@@ -784,19 +784,26 @@ fn sha256(input: &[u8]) -> [u8; 32] {
 }
 
 // Preserve sharing within a request without changing producer-owned definitions.
-type ServiceCache = HashMap<usize, (Arc<str>, Arc<str>)>;
+type ServiceCache = HashMap<
+    usize,
+    (
+        Arc<str>,
+        Arc<str>,
+        Option<Box<clio_core::diagnostics::Redaction>>,
+    ),
+>;
 fn scrub_definitions<T>(batch: &mut [(Arc<Definition>, T)]) -> ServiceCache {
     let mut services = ServiceCache::new();
     let mut cache = HashMap::new();
     for (d, _) in batch {
         let clean = cache.entry(Arc::as_ptr(d)).or_insert_with(|| {
             let mut clean = (**d).clone();
-            clio_core::diagnostics::scrub_definition(&mut clean);
+            let edits = clio_core::diagnostics::scrub_definition(&mut clean);
             let clean = Arc::new(clean);
             let slug = sanitize_service_slug(&service_name_from_def(d));
             services.insert(
                 Arc::as_ptr(&clean) as usize,
-                (service_name_from_def(&clean).into(), slug.into()),
+                (service_name_from_def(&clean).into(), slug.into(), edits),
             );
             clean
         });
@@ -1761,6 +1768,19 @@ impl StreamManager {
         let mut batch = batch;
         let def_cache = scrub_definitions(&mut batch);
         for (def, mut record) in batch {
+            if matches!(
+                record.event_name.as_deref(),
+                Some("span.started" | "span.heartbeat")
+            ) {
+                record.attributes.insert(
+                    "clio.terminal_retained".into(),
+                    (self.retention.is_none()
+                        && (matches!(self.traces_mode, TraceMode::Full | TraceMode::Summary)
+                            || self.traces_mode == TraceMode::ErrorsSlow
+                                && self.traces.ended_markers))
+                        .into(),
+                );
+            }
             let signal =
                 clio_core::diagnostics::Signal::Log(record.severity_number.unwrap_or_default());
             clio_core::diagnostics::project(
@@ -1781,7 +1801,11 @@ impl StreamManager {
                 outcome.set_error("log resource/scope definition exceeded writer size limit");
                 continue;
             }
-            let (service, slug) = def_cache[&def_ptr].clone();
+            let (service, slug, edits) = &def_cache[&def_ptr];
+            let (service, slug) = (service.clone(), slug.clone());
+            if let Some(e) = edits {
+                e.attach(&mut record);
+            }
             match self.prepare_stream_record(
                 &self.log_streams,
                 &mut dest_cache,
@@ -2037,6 +2061,11 @@ impl StreamManager {
                 }
             }
         }
+        clio_meta::emit(clio_meta::Event::Stored(outcome.accepted));
+        clio_meta::emit(clio_meta::Event::Ingest(outcome.accepted));
+        clio_meta::emit(clio_meta::Event::Drop(
+            outcome.rejected + outcome.dropped_by_policy + outcome.storage_failed,
+        ));
         outcome
     }
 
@@ -2117,6 +2146,11 @@ impl StreamManager {
                 }
             }
         }
+        clio_meta::emit(clio_meta::Event::Stored(outcome.accepted));
+        clio_meta::emit(clio_meta::Event::Ingest(outcome.accepted));
+        clio_meta::emit(clio_meta::Event::Drop(
+            outcome.rejected + outcome.dropped_by_policy + outcome.storage_failed,
+        ));
         outcome
     }
 
@@ -2143,7 +2177,9 @@ impl StreamManager {
         let mut exact_growth = 0_u64;
 
         for (((def, span), keep), tier) in spans.into_iter().zip(keep).zip(tiers) {
-            if !keep
+            let marker =
+                !keep && self.traces.ended_markers && self.traces_mode == TraceMode::ErrorsSlow;
+            if !keep && !marker
                 || self.retention.as_ref().is_some_and(|(spec, p)| {
                     let mut full = span.to_log_record(SpanProjection::Full);
                     full.attributes
@@ -2173,8 +2209,23 @@ impl StreamManager {
                 outcome.set_error("span resource/scope definition exceeded writer size limit");
                 continue;
             }
-            let mut record = span.project(tier, Some((&def, sha256)), self.diagnostic_limit);
-            let (_, slug) = def_cache[&def_ptr].clone();
+            let mut record = if marker {
+                LogRecord {
+                    event_name: Some("span.ended".into()),
+                    trace_id: Some(span.trace_id.clone()),
+                    span_id: Some(span.span_id.clone()),
+                    time_unix_nano: Some(span.end_time_unix_nano),
+                    received_unix_nano: span.received_unix_nano,
+                    ..Default::default()
+                }
+            } else {
+                span.project(tier, Some((&def, sha256)), self.diagnostic_limit)
+            };
+            let (_, slug, edits) = &def_cache[&def_ptr];
+            let slug = slug.clone();
+            if let Some(e) = edits {
+                e.attach(&mut record);
+            }
             match self.prepare_stream_record(
                 &self.trace_streams,
                 &mut dest_cache,
@@ -7173,6 +7224,21 @@ mod tests {
     }
 
     #[test]
+    fn errors_slow_terminal_marker_survives_policy_drop() {
+        let dir = std::env::temp_dir().join(format!("clio-terminal-{}", std::process::id()));
+        let mut cfg = test_cfg(&dir);
+        cfg.signals.traces.mode = TraceMode::ErrorsSlow;
+        cfg.signals.traces.ended_markers = true;
+        let mgr = StreamManager::open(&cfg, None).unwrap();
+        let out = mgr.ingest_traces(vec![diagnostic_span(1, 0)]);
+        assert_eq!(out.accepted, 1);
+        mgr.flush_all();
+        let rows = clio_fs::tail_dir(dir.join("traces/shop"), 2).unwrap();
+        assert_eq!(rows[0].fields["event_name"], "span.ended");
+        drop(mgr);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
     fn trace_http_retry_commits_ancestors_and_red_once() {
         use clio_core::raw::SampleValue;
         use serde_json::json;
@@ -7850,6 +7916,7 @@ mod tests {
 
         let def = Arc::new(clio_core::Resource::service("api").definition());
         let good = LogRecord {
+            redaction: None,
             time_unix_nano: Some(now_epoch_ms() * 1_000_000),
             observed_time_unix_nano: None,
             received_unix_nano: now_epoch_ms() * 1_000_000,
@@ -7868,6 +7935,7 @@ mod tests {
         assert_eq!(mgr.ingest_logs(vec![(Arc::clone(&def), good)]).accepted, 1);
 
         let huge = LogRecord {
+            redaction: None,
             time_unix_nano: Some(now_epoch_ms() * 1_000_000),
             observed_time_unix_nano: None,
             received_unix_nano: now_epoch_ms() * 1_000_000,

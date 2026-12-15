@@ -7,18 +7,20 @@ pub use auth::AuthContext;
 pub mod exec;
 pub mod import;
 pub mod jobs;
+mod pages;
 mod perf;
 pub mod targets;
+pub mod trace;
 
 use anyhow::{Result, bail};
 use clio_core::diagnostics::scrub_text;
 use clio_core::protocol::{
-    AlgebraicPartial, DataAuthority, ErrorTopPartition, HealthState, LogPartition,
-    MAX_TRACE_BFS_TARGETS, NextHandle, OperationV1, OutputEncoding, PROTOCOL_VERSION, QueryBudget,
-    QueryV1, QuotaDecision, QuotaPolicy, RedSnapshot, Resolution, ResultV1, Scope, ScopeBasis,
-    ServiceStatusV1, StaticQuotaPolicy, StatusInputs, TargetAttempt, TargetSelector, TimeRange,
-    TraceSpanSummary, combine_federated_coverage, derive_service_status, merge_error_top_k,
-    merge_log_suffix, merge_trace_spans, to_columnar_rows,
+    AlgebraicPartial, DataAuthority, ErrorTopPartition, HealthState, LogPartition, NextHandle,
+    OperationV1, OutputEncoding, PROTOCOL_VERSION, QueryBudget, QueryV1, QuotaDecision,
+    QuotaPolicy, RedSnapshot, Resolution, ResultV1, Scope, ScopeBasis, ServiceStatusV1,
+    StaticQuotaPolicy, StatusInputs, TargetAttempt, TargetSelector, TimeRange,
+    combine_federated_coverage, derive_service_status, merge_error_top_k, merge_log_suffix,
+    to_columnar_rows,
 };
 use clio_core::{
     Coverage, EvidenceRef, ExpHistogram, Filter, QuerySpec, Row, Severity, SuggestedQueryRef,
@@ -173,6 +175,7 @@ fn execute_federated(
     ctx: &QueryContext,
 ) -> Result<ResultV1<Value>> {
     let qhash = query_hash(query)?;
+    pages::decode(query)?;
     let expected = resolved.len() as u32;
     let per_target_deadline = Duration::from_millis(u64::from(query.budget.deadline_ms));
     let mut leaf_results: Vec<(String, ResultV1<Value>)> = Vec::new();
@@ -195,9 +198,7 @@ fn execute_federated(
                 let mut handles = Vec::with_capacity(chunk.len());
                 for target in chunk {
                     handles.push(
-                        scope.spawn(move || {
-                            run_single_target(target, leaf, ctx, per_target_deadline)
-                        }),
+                        scope.spawn(move || pages::target(target, leaf, ctx, per_target_deadline)),
                     );
                 }
                 handles
@@ -253,8 +254,14 @@ fn execute_federated(
     let truncated = leaf_results.iter().any(|(_, r)| r.truncated);
 
     let (resolution, partitions) = import::federation(query, &leaf_results)?;
-    let (mut merged_data, extra_reasons, extra_truncated) =
-        merge_federated_payloads(query, &leaf_results);
+    let (mut merged_data, extra_reasons, extra_truncated) = if matches!(
+        query.operation,
+        OperationV1::Trace { .. } | OperationV1::Records { .. }
+    ) {
+        pages::merge(query, &leaf_results, coverage)?
+    } else {
+        merge_federated_payloads(query, &leaf_results)
+    };
     reasons.extend(extra_reasons);
     if !partitions.is_empty() {
         merged_data["partitions"] = json!(partitions);
@@ -432,35 +439,32 @@ fn merge_federated_payloads(
             }
             (json!(merged), reasons, truncated)
         }
-        OperationV1::Trace { trace_id } => {
-            let mut spans = Vec::new();
-            for (node, res) in leaves {
-                if let Some(arr) = res.data.get("spans").and_then(Value::as_array) {
-                    for s in arr {
-                        if let Ok(mut parsed) =
-                            serde_json::from_value::<TraceSpanSummary>(s.clone())
-                        {
-                            if parsed.node.is_empty() {
-                                parsed.node.clone_from(node);
-                            }
-                            spans.push(parsed);
-                        }
+        OperationV1::Aggregate { .. }
+            if leaves.iter().all(|(_, r)| r.resolution == Resolution::L0) =>
+        {
+            let mut groups = BTreeMap::<(Option<u64>, String), AlgebraicPartial>::new();
+            for (_, res) in leaves {
+                for g in res.data["groups"].as_array().into_iter().flatten() {
+                    let part = serde_json::from_value::<AlgebraicPartial>(g.clone());
+                    let key = (g["bucket_ms"].as_u64(), g["key"].to_string());
+                    if !part.is_ok_and(|p| groups.entry(key).or_default().merge(&p)) {
+                        truncated = true;
+                        reasons.push("invalid_aggregate".into());
                     }
                 }
             }
-            let merged = merge_trace_spans(spans);
-            reasons.extend(merged.conflicts.clone());
-            (
-                json!({
-                    "trace_id": trace_id,
-                    "spans": merged.spans,
-                    "peer_hints": merged.peer_hints,
-                    "conflicts": merged.conflicts,
-                    "max_bfs_targets": MAX_TRACE_BFS_TARGETS,
-                }),
-                reasons,
-                truncated,
-            )
+            truncated |= groups.len() > query.budget.max_groups as usize;
+            let groups = groups
+                .into_iter()
+                .take(query.budget.max_groups as usize)
+                .map(|((ts, key), p)| {
+                    let mut v = json!(p);
+                    v["key"] = serde_json::from_str(&key).unwrap_or_default();
+                    v["bucket_ms"] = json!(ts);
+                    v
+                })
+                .collect::<Vec<_>>();
+            (json!({"groups":groups}), reasons, truncated)
         }
         OperationV1::SlowTop {
             limit,
@@ -626,7 +630,7 @@ pub fn execute_local_query(query: &QueryV1, ctx: &QueryContext) -> Result<Result
                 inc_to,
                 bounded.encoding,
             ),
-            OperationV1::Trace { trace_id } => exec_local_trace(ctx, trace_id, inc_from, inc_to)?,
+            OperationV1::Trace { .. } | OperationV1::Records { .. } => pages::scan(ctx, &bounded)?,
             OperationV1::ErrorsTop {
                 service,
                 release,
@@ -763,6 +767,9 @@ fn redact_projection(value: &mut Value) {
 }
 
 fn bounded_result(mut result: ResultV1<Value>, budget: QueryBudget) -> Result<ResultV1<Value>> {
+    if matches!(result.op.as_str(), "records" | "trace") && result.data.get("_order").is_some() {
+        return pages::finish(result, budget);
+    }
     redact_projection(&mut result.data);
     if let Some(data) = result.data.as_object_mut() {
         for key in [
@@ -838,7 +845,9 @@ fn federated_population_label(op: &OperationV1) -> &'static str {
     match op {
         OperationV1::Job { .. } => "scheduled_jobs",
         OperationV1::Status { .. } => "observed_services",
-        OperationV1::Logs { .. } | OperationV1::Aggregate { .. } => "matched_log_records",
+        OperationV1::Records { .. } | OperationV1::Logs { .. } | OperationV1::Aggregate { .. } => {
+            "matched_log_records"
+        }
         OperationV1::Metrics { .. } => "stored_metric_series",
         OperationV1::Trace { .. } | OperationV1::SlowTop { .. } | OperationV1::SlowShow { .. } => {
             "retained_spans"
@@ -1149,7 +1158,9 @@ fn exec_local_aggregate(
                     let part = AlgebraicPartial {
                         count: g.count.cast_signed(),
                         failures: g.error_count.cast_signed(),
-                        sum: g.metric.as_ref().map_or(0.0, |m| m.avg * m.samples as f64),
+                        sum: g.metric.as_ref().map_or(0.0, |m| m.sum),
+                        samples: g.metric.as_ref().map_or(0, |m| m.samples),
+                        sum_exact: g.metric.as_ref().and_then(|m| m.sum_exact.clone()),
                         min: g.metric.as_ref().map(|m| m.min),
                         max: g.metric.as_ref().map(|m| m.max),
                         histogram: None,
@@ -1167,14 +1178,18 @@ fn exec_local_aggregate(
         .into_iter()
         .take(budget.max_groups as usize)
         .map(|((bucket_ms, key), part)| {
-            json!({
-                "bucket_ms": bucket_ms,
+            let mut group = json!({
+                "bucket_ms": bucket_ms,"sum":part.sum,"samples":part.samples,
                 "key": key,
                 "count": part.count,
                 "failures": part.failures,
                 "min": part.min,
                 "max": part.max,
-            })
+            });
+            if let Some(n) = part.sum_exact {
+                group["sum_exact"] = n.into();
+            }
+            group
         })
         .collect();
     Ok((
@@ -1558,115 +1573,31 @@ fn exec_local_trace(
     inc_from: u64,
     inc_to: u64,
 ) -> Result<LocalExecTuple> {
-    let (log_dirs, mut reasons) = resolve_log_dirs(ctx);
-    let (trace_dirs, trace_reasons) = resolve_trace_dirs(ctx);
-    reasons.extend(trace_reasons);
-    let mut dirs = trace_dirs;
-    dirs.extend(log_dirs);
-    if dirs.is_empty() {
-        return Ok((
-            json!({ "trace_id": trace_id, "spans": [], "logs": [], "trace_completeness": "unverified" }),
-            Coverage::Unavailable,
-            reasons,
-            false,
-            None,
-        ));
-    }
-
-    let filter = Filter::parse(&format!("trace_id = \"{trace_id}\""))
-        .map_err(|e| anyhow::anyhow!("trace filter error: {e}"))?;
-    let spec = QuerySpec {
-        from_ms: Some(inc_from),
-        to_ms: Some(inc_to),
-        min_level: None,
-        service: None,
-        code: None,
-        contains: None,
-        field_equals: BTreeMap::new(),
-        filter: Some(filter),
-        limit: 1_000,
-        max_bytes: 512 * 1024,
+    let q = QueryV1 {
+        v: PROTOCOL_VERSION,
+        operation: OperationV1::Trace {
+            trace_id: trace_id.into(),
+            cursor: None,
+        },
+        targets: TargetSelector::Local,
+        range: TimeRange {
+            from_ms: inc_from,
+            to_ms: inc_to.saturating_add(1),
+        },
+        depth: clio_core::protocol::QueryDepth::default(),
+        budget: QueryBudget {
+            max_rows: 1000,
+            ..Default::default()
+        },
+        encoding: OutputEncoding::Objects,
+        tenant_id: None,
     };
-
-    let mut spans = Vec::new();
-    let mut logs = Vec::new();
-    let mut coverage = Coverage::Complete;
-    for dir in &dirs {
-        match query_dir_report(dir, &spec) {
-            Ok(rep) => {
-                apply_report_gaps(&rep, &mut coverage, &mut reasons);
-                for row in rep.records {
-                    if let Some(meta) = row.fields.get("otel.span") {
-                        spans.push(TraceSpanSummary {
-                            trace_id: trace_id.to_owned(),
-                            span_id: row
-                                .fields
-                                .get("span_id")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_owned(),
-                            parent_span_id: meta
-                                .get("parent_span_id")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned),
-                            node: ctx.node_id.clone(),
-                            service: row.service.clone(),
-                            name: sanitize_untrusted_text(&row.msg, 256),
-                            start_ms: row.ts_ms,
-                            duration_ms: meta
-                                .get("duration_ms")
-                                .and_then(Value::as_f64)
-                                .unwrap_or(0.0) as u64,
-                            status: meta
-                                .get("status")
-                                .and_then(Value::as_str)
-                                .unwrap_or("unset")
-                                .to_owned(),
-                            peer_service: row
-                                .fields
-                                .get("peer.service")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned),
-                        });
-                    } else {
-                        logs.push(json!({
-                            "ts_ms": row.ts_ms,
-                            "service": row.service,
-                            "level": row.level.as_str(),
-                            "msg": sanitize_untrusted_text(&row.msg, 512),
-                        }));
-                    }
-                }
-            }
-            Err(e) => {
-                coverage = Coverage::Partial;
-                reasons.push(format!("trace_scan_error:{}:{e}", dir.display()));
-            }
-        }
+    let mut result = pages::scan(ctx, &q)?;
+    if let Some(m) = result.0.as_object_mut() {
+        m.remove("_order");
+        m.remove("_more");
     }
-    let merged = merge_trace_spans(spans);
-    let has_root = merged.spans.iter().any(|s| s.parent_span_id.is_none());
-    let trace_completeness = if merged.spans.is_empty() {
-        "unverified"
-    } else if coverage == Coverage::Complete && has_root && merged.conflicts.is_empty() {
-        "complete_local"
-    } else {
-        "partial"
-    };
-    Ok((
-        json!({
-            "trace_id": trace_id,
-            "trace_completeness": trace_completeness,
-            "spans": merged.spans,
-            "logs": logs,
-            "peer_hints": merged.peer_hints,
-            "conflicts": merged.conflicts,
-        }),
-        coverage,
-        reasons,
-        false,
-        None,
-    ))
+    Ok(result)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2440,6 +2371,7 @@ pub fn assemble_evidence_packet(
         ),
         EvidenceSelector::TraceId { trace_id } => (
             OperationV1::Trace {
+                cursor: None,
                 trace_id: trace_id.clone(),
             },
             vec![SuggestedQueryRef {
@@ -2478,6 +2410,7 @@ pub fn assemble_evidence_packet(
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             let op = if let Some(tid) = &evidence_ref.trace_id {
                 OperationV1::Trace {
+                    cursor: None,
                     trace_id: tid.clone(),
                 }
             } else {

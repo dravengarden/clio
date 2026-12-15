@@ -18,6 +18,7 @@ work_dir=$(mktemp -d)
 trap 'rm -rf "$work_dir"' EXIT
 
 mapfile -t crates < <(scripts/release-matrix list "$version" --kind crate)
+[[ ${#crates[@]} == 14 ]]
 for crate in "${crates[@]}"; do
   (cd "$dist" && sha256sum -c "$crate.sha256" >/dev/null)
 done

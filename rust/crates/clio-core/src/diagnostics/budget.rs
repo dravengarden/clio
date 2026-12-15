@@ -398,6 +398,9 @@ pub fn project(
             .into(),
         );
     }
+    if r.redaction.is_some() {
+        meta.insert("redacted".into(), true.into());
+    }
     let mut d = Drops::default();
     d.attributes(r.dropped_attributes_count as usize);
     for key in ["dropped_events_count", "dropped_links_count"] {
@@ -407,6 +410,7 @@ pub fn project(
         if !events.is_empty() {
             meta.insert("events".into(), events.into());
         }
+
         d.mark(&mut meta);
         r.attributes = attrs;
     } else if tier == Projection::Summary {

@@ -285,6 +285,7 @@ impl OtlpSpan {
             SpanStatusCode::Unset | SpanStatusCode::Ok => 9,
         };
         let mut record = LogRecord {
+            redaction: None,
             time_unix_nano: (self.start_time_unix_nano > 0).then_some(self.start_time_unix_nano),
             observed_time_unix_nano: (self.end_time_unix_nano > 0)
                 .then_some(self.end_time_unix_nano),

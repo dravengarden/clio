@@ -563,7 +563,7 @@ pub fn run(cmd: &Command, now: u64) -> anyhow::Result<()> {
         println!("{}", serde_json::to_string_pretty(&packet)?);
     }
     if result.coverage != Coverage::Complete {
-        std::process::exit(result.coverage.exit_code());
+        crate::exit_with_meta(result.coverage.exit_code());
     }
     Ok(())
 }

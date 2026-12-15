@@ -1,6 +1,7 @@
 //! `clio trace <trace_id>`: correlate spans and logs across local `clio serve`
 //! stream directories and optional configured `sources.json` into a single
 //! chronological timeline with explicit `coverage`.
+pub use clio_query::trace::Truncation;
 
 use clio_core::{Coverage, Filter, QuerySpec, Row};
 use clio_fs::query_dir_report;
@@ -9,27 +10,10 @@ use serde::Serialize;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Serialize)]
-pub struct TraceTimelineEntry {
-    pub kind: &'static str,
-    pub ts_ms: u64,
-    pub service: String,
-    pub level: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub span_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub parent_span_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub duration_ms: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub code: Option<String>,
-    pub msg: String,
-    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub fields: std::collections::BTreeMap<String, serde_json::Value>,
-}
-
+use clio_query::trace::{Integrity, TraceTimelineEntry, lifecycles};
 #[derive(Debug, Serialize)]
 pub struct TraceReport {
+    pub lifecycle: std::collections::BTreeMap<String, &'static str>,
     pub trace_id: String,
     pub coverage: &'static str,
     pub reasons: Vec<String>,
@@ -57,89 +41,6 @@ fn canonical(row: &Row) -> bool {
     row.fields
         .get("otel.span")
         .is_some_and(|v| v["projection"].is_string() && v["parent_provenance"].is_string())
-}
-
-#[derive(Debug, Default, Serialize)]
-pub struct Truncation {
-    pub attrs_truncated: u64,
-    pub stack_truncated: bool,
-    pub dropped_count: u64,
-}
-impl Truncation {
-    pub fn observe(&mut self, meta: &serde_json::Value) {
-        let attrs = &meta["attrs_truncated"];
-        self.attrs_truncated = self
-            .attrs_truncated
-            .saturating_add(attrs.as_u64().unwrap_or_else(|| u64::from(attrs == true)));
-        self.stack_truncated |= meta["stack_truncated"] == true;
-        self.dropped_count = self
-            .dropped_count
-            .saturating_add(meta["dropped_count"].as_u64().unwrap_or_default());
-    }
-    pub fn any(&self) -> bool {
-        self.attrs_truncated > 0 || self.stack_truncated || self.dropped_count > 0
-    }
-}
-
-#[derive(Debug, Serialize)]
-pub struct Integrity {
-    pub trace_completeness: &'static str,
-    pub missing_local_parents: BTreeSet<String>,
-    pub remote_parent_boundaries: BTreeSet<String>,
-    #[serde(flatten)]
-    pub truncation: Truncation,
-}
-impl Integrity {
-    fn assess(
-        entries: &[TraceTimelineEntry],
-        missing: &BTreeSet<String>,
-        coverage: &str,
-        dropped: bool,
-    ) -> Self {
-        let mut result = Self {
-            trace_completeness: "unverified",
-            missing_local_parents: BTreeSet::new(),
-            remote_parent_boundaries: BTreeSet::new(),
-            truncation: Truncation::default(),
-        };
-        let mut root = false;
-        let mut verified = coverage == "complete";
-        for entry in entries {
-            if entry.kind != "span" {
-                if let Some(meta) = entry.fields.get("clio.diagnostic") {
-                    result.truncation.observe(meta);
-                }
-                continue;
-            }
-            let Some(meta) = entry.fields.get("otel.span") else {
-                verified = false;
-                continue;
-            };
-            result.truncation.observe(meta);
-            verified &= meta["projection"] == "full";
-            let parent = entry.parent_span_id.as_deref().and_then(validated_span_id);
-            match (meta["parent_provenance"].as_str(), parent) {
-                (Some("root"), None) => root = true,
-                (Some("remote"), Some(id)) => {
-                    root = true;
-                    result.remote_parent_boundaries.insert(id);
-                }
-                (Some("local"), Some(id)) => {
-                    if missing.contains(&id) {
-                        result.missing_local_parents.insert(id);
-                    }
-                }
-                (Some("unknown"), Some(id)) if !missing.contains(&id) => {}
-                _ => verified = false,
-            }
-        }
-        if dropped || result.truncation.any() || !result.missing_local_parents.is_empty() {
-            result.trace_completeness = "partial";
-        } else if verified && root {
-            result.trace_completeness = "complete_local";
-        }
-        result
-    }
 }
 
 /// Scan `<data_dir>/traces/*/` and `<data_dir>/logs/*/` (plus any extra stream
@@ -688,7 +589,13 @@ pub fn correlate(
         coverage,
         dropped || fanin_truncated,
     );
+    let now = clio_fs::now_epoch_ms();
     TraceReport {
+        lifecycle: lifecycles(
+            &entries,
+            to_ms.unwrap_or(now).min(now),
+            coverage == "complete" && !dropped && !fanin_truncated,
+        ),
         telemetry_untrusted: true,
         integrity,
         missing_parents: missing_parents.iter().cloned().collect(),
@@ -1014,6 +921,7 @@ mod tests {
         let mut attrs = serde_json::Map::new();
         attrs.insert("span_id".into(), serde_json::json!("spoofed-attr-span"));
         let rec = LogRecord {
+            redaction: None,
             time_unix_nano: Some(1_796_000_000_200_000_000),
             observed_time_unix_nano: None,
             received_unix_nano: 1_796_000_000_200_000_000,
@@ -1034,6 +942,7 @@ mod tests {
         // Flood 30 unrelated logs after the target record with limit=2 to prove filter pushdown.
         for i in 0..30_u64 {
             let noise = LogRecord {
+                redaction: None,
                 time_unix_nano: Some(1_796_000_001_000_000_000 + i * 1_000_000),
                 observed_time_unix_nano: None,
                 received_unix_nano: 1_796_000_001_000_000_000 + i * 1_000_000,
@@ -1135,6 +1044,7 @@ mod tests {
             );
             attrs.insert("span.parent_id".into(), serde_json::json!("spoofed"));
             let canonical_rec = clio_core::LogRecord {
+                redaction: None,
                 time_unix_nano: Some(1_796_000_001_000_000_000),
                 observed_time_unix_nano: None,
                 received_unix_nano: 1_796_000_001_000_000_000,

@@ -582,6 +582,8 @@ const fn default_top() -> usize {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NumericSummary {
+    pub sum: f64,
+    pub sum_exact: Option<String>,
     pub samples: u64,
     pub min: f64,
     pub max: f64,
@@ -1464,6 +1466,7 @@ struct GroupAcc {
     min: f64,
     max: f64,
     sum: f64,
+    exact: Option<i128>,
     reservoir: Vec<f64>,
 }
 
@@ -1484,6 +1487,20 @@ impl GroupAcc {
                 self.min = self.min.min(val);
                 self.max = self.max.max(val);
             }
+            let number = &rec.fields[field];
+            let exact = number
+                .as_i64()
+                .map(i128::from)
+                .or_else(|| number.as_u64().map(i128::from))
+                .or_else(|| {
+                    (val.fract() == 0.0 && val.abs() <= 9_007_199_254_740_991.0)
+                        .then_some(val as i128)
+                });
+            self.exact = if self.samples_total == 0 {
+                exact
+            } else {
+                self.exact.zip(exact).and_then(|(x, y)| x.checked_add(y))
+            };
             self.sum += val;
             self.samples_total += 1;
             if self.reservoir.len() < MAX_SAMPLES_PER_GROUP {
@@ -1506,6 +1523,8 @@ impl GroupAcc {
             };
             Some(NumericSummary {
                 samples: self.samples_total,
+                sum: self.sum,
+                sum_exact: self.exact.map(|n| n.to_string()),
                 min: self.min,
                 max: self.max,
                 avg: self.sum / (self.samples_total as f64),

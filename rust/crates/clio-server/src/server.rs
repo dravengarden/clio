@@ -2149,6 +2149,7 @@ mod tests {
             // 2. Protobuf logs (multi-member gzipped)
             let def = Arc::new(Definition::service("payments"));
             let rec = LogRecord {
+redaction:None,
                 time_unix_nano: Some(1_700_000_000_000_000_000),
                 observed_time_unix_nano: None,
                 received_unix_nano: 1_700_000_000_000_000_000,
@@ -2939,6 +2940,7 @@ mod tests {
             // 2c. Single-stream Protobuf batch on pull Unix socket advances end_byte & preserves empty body.
             let def = Arc::new(Definition::service("journal"));
             let rec = LogRecord {
+redaction:None,
                 time_unix_nano: Some(1_700_000_000_000_000_000),
                 observed_time_unix_nano: None,
                 received_unix_nano: 1_700_000_000_000_000_000,

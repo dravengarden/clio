@@ -14,6 +14,27 @@ use std::{io, path::PathBuf};
 
 #[derive(Subcommand)]
 pub enum Command {
+    /// Read canonical stored records.
+    Records {
+        #[arg(long)]
+        service: Option<String>,
+        #[arg(long)]
+        filter: Option<String>,
+        #[arg(long, value_delimiter = ',')]
+        select: Option<Vec<String>>,
+        #[arg(long)]
+        include_body: Option<bool>,
+        #[arg(long)]
+        include_definition: Option<bool>,
+        #[arg(long)]
+        cursor: Option<String>,
+        #[arg(long,visible_alias="limit",value_parser=clap::value_parser!(u32).range(1..))]
+        max_rows: Option<u32>,
+        #[arg(long,value_parser=clap::value_parser!(u32).range(256..=262144))]
+        max_bytes: Option<u32>,
+        #[command(flatten)]
+        options: Options,
+    },
     /// Read one `QueryV1` from stdin, or advertise capabilities.
     Exec {
         #[arg(long)]
@@ -139,7 +160,38 @@ pub struct Options {
 }
 
 pub fn run(cmd: Command, now: u64) -> Result<()> {
+    let mut budget = clio_core::protocol::QueryBudget::default();
     let (operation, options, span) = match cmd {
+        Command::Records {
+            service,
+            filter,
+            select,
+            include_body,
+            include_definition,
+            cursor,
+            max_rows,
+            max_bytes,
+            options,
+        } => {
+            if let Some(rows) = max_rows {
+                budget.max_rows = rows;
+            }
+            if let Some(bytes) = max_bytes {
+                budget.max_bytes = bytes;
+            }
+            (
+                OperationV1::Records {
+                    service,
+                    filter,
+                    select,
+                    include_body,
+                    include_definition,
+                    cursor,
+                },
+                options,
+                "1h",
+            )
+        }
         Command::Exec {
             hello,
             policy,
@@ -243,7 +295,7 @@ pub fn run(cmd: Command, now: u64) -> Result<()> {
             OutputEncoding::Objects
         },
         depth: clio_core::protocol::QueryDepth::default(),
-        budget: clio_core::protocol::QueryBudget::default(),
+        budget,
         tenant_id: None,
     };
     let result = clio_query::execute(&query, &ctx)?;
@@ -289,6 +341,6 @@ pub fn run(cmd: Command, now: u64) -> Result<()> {
 
 fn finish(coverage: Coverage, truncated: bool) {
     if truncated || coverage != Coverage::Complete {
-        std::process::exit(3)
+        crate::exit_with_meta(3)
     }
 }

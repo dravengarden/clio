@@ -221,7 +221,26 @@ pub enum OperationV1 {
         step_ms: Option<u64>,
     },
     #[serde(rename = "trace")]
-    Trace { trace_id: String },
+    Trace {
+        trace_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<String>,
+    },
+    #[serde(rename = "records")]
+    Records {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        service: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filter: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        select: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        include_body: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        include_definition: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<String>,
+    },
     #[serde(rename = "errors.top")]
     ErrorsTop {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -288,7 +307,65 @@ const fn default_min_samples() -> u64 {
     30
 }
 
+pub const RECORD_COLUMNS: &[&str] = &[
+    "origin",
+    "time_unix_nano",
+    "observed_unix_nano",
+    "received_unix_nano",
+    "event_name",
+    "trace_id",
+    "span_id",
+    "severity",
+    "body",
+    "definition",
+    "attributes",
+    "redaction",
+];
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OriginId {
+    pub node_id: String,
+    pub stream_id: String,
+    pub epoch: String,
+    pub generation: String,
+    pub ordinal: String,
+}
 impl OperationV1 {
+    #[must_use]
+    pub fn record_columns(&self) -> Vec<&str> {
+        let Self::Records {
+            select,
+            include_body,
+            include_definition,
+            ..
+        } = self
+        else {
+            return vec![];
+        };
+        let mut cols = select.as_ref().map_or_else(
+            || RECORD_COLUMNS.to_vec(),
+            |v| v.iter().map(String::as_str).collect(),
+        );
+        for (name, flag) in [
+            ("body", *include_body),
+            ("definition", *include_definition),
+            ("redaction", Some(true)),
+        ] {
+            if flag == Some(false) {
+                cols.retain(|k| *k != name);
+            } else if flag == Some(true) && !cols.contains(&name) {
+                cols.push(name);
+            }
+        }
+        cols
+    }
+    #[must_use]
+    pub fn cursor(&self) -> Option<&str> {
+        match self {
+            Self::Records { cursor, .. } | Self::Trace { cursor, .. } => cursor.as_deref(),
+            _ => None,
+        }
+    }
+
     #[must_use]
     pub const fn op_name(&self) -> &'static str {
         match self {
@@ -297,6 +374,7 @@ impl OperationV1 {
             Self::Aggregate { .. } => "aggregate",
             Self::Metrics { .. } => "metrics",
             Self::Trace { .. } => "trace",
+            Self::Records { .. } => "records",
             Self::ErrorsTop { .. } => "errors.top",
             Self::ErrorsShow { .. } => "errors.show",
             Self::ErrorsCompare { .. } => "errors.compare",
@@ -341,7 +419,48 @@ impl QueryV1 {
             crate::check_non_empty("tenant_id", tenant, 128)?;
         }
         match &self.operation {
-            OperationV1::Trace { trace_id } | OperationV1::SlowShow { trace_id } => {
+            OperationV1::Records {
+                select,
+                include_body,
+                include_definition,
+                ..
+            } => {
+                let bad = ValidationError::InvalidFormat("invalid_argument");
+                if let Some(paths) = select {
+                    let mut unique = BTreeSet::new();
+                    if paths.len() > 32 {
+                        return Err(bad);
+                    }
+                    for p in paths {
+                        let def = p == "definition"
+                            || p.starts_with("resource.")
+                            || p.starts_with("scope.");
+                        let dynamic = p.split_once('.').is_some_and(|(root, key)| {
+                            matches!(root, "attributes" | "scope" | "resource")
+                                && key.strip_suffix(".*").unwrap_or(key).split('.').all(|k| {
+                                    !k.is_empty()
+                                        && !k.contains(['*', '[', ']', '$', '(', ')'])
+                                        && !k.chars().any(char::is_control)
+                                })
+                        });
+                        if p.len() > 128
+                            || !unique.insert(p.as_str())
+                            || (!dynamic && !RECORD_COLUMNS.contains(&p.as_str()))
+                            || p == "attributes"
+                            || p == "body" && *include_body == Some(false)
+                            || def && *include_definition == Some(false)
+                        {
+                            return Err(bad);
+                        }
+                    }
+                }
+                if self.encoding == OutputEncoding::Rows
+                    && self.operation.record_columns().len() > 32
+                {
+                    return Err(bad);
+                }
+            }
+            OperationV1::Trace { trace_id, .. } | OperationV1::SlowShow { trace_id } => {
                 if trace_id.len() != 32
                     || !trace_id
                         .bytes()
@@ -370,8 +489,11 @@ impl QueryV1 {
 
     /// Deterministic query hash (`sha256:<64-hex>`) over RFC 8785 canonical JSON.
     pub fn canonical_hash(&self, sha256: Sha256Digest) -> Result<String, ValidationError> {
-        let value =
+        let mut value =
             serde_json::to_value(self).map_err(|_| ValidationError::InvalidFormat("query_v1"))?;
+        if let Some(op) = value["operation"].as_object_mut() {
+            op.remove("cursor");
+        }
         let canonical = canonical_jcs_json(&value);
         let digest = sha256(canonical.as_bytes());
         Ok(format!("sha256:{}", hex_lower(&digest)))
@@ -798,6 +920,10 @@ pub struct AlgebraicPartial {
     pub count: i64,
     pub failures: i64,
     pub sum: f64,
+    #[serde(default = "legacy_samples")]
+    pub samples: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sum_exact: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -806,6 +932,9 @@ pub struct AlgebraicPartial {
     pub histogram: Option<ExpHistogram>,
 }
 
+fn legacy_samples() -> u64 {
+    1
+}
 impl AlgebraicPartial {
     /// Merge `other` into `self`. Returns `false` if exponential histograms are
     /// incompatible (leaving `self` untouched).
@@ -834,6 +963,21 @@ impl AlgebraicPartial {
         let Some(new_failures) = self.failures.checked_add(other.failures) else {
             return false;
         };
+        let Some(samples) = self.samples.checked_add(other.samples) else {
+            return false;
+        };
+        let exact = |p: &Self| {
+            if p.samples == 0 {
+                Some(0_i128)
+            } else {
+                p.sum_exact.as_ref()?.parse::<i128>().ok()
+            }
+        };
+        self.sum_exact = exact(self)
+            .zip(exact(other))
+            .and_then(|(a, b)| a.checked_add(b))
+            .map(|x| x.to_string());
+        self.samples = samples;
         self.count = new_count;
         self.failures = new_failures;
         self.sum += other.sum;
@@ -1013,6 +1157,9 @@ pub fn merge_trace_spans(spans: Vec<TraceSpanSummary>) -> MergedTrace {
 /// Never auto-switched; invoked only when `QueryV1.encoding == OutputEncoding::Rows`.
 #[must_use]
 pub fn to_columnar_rows(cols: &[&str], objects: &[Value]) -> Value {
+    if cols.len() > 32 || cols.iter().any(|s| s.len() > 128) {
+        return Value::Null;
+    }
     let col_vals: Vec<Value> = cols
         .iter()
         .map(|c| Value::String((*c).to_owned()))
@@ -1247,6 +1394,8 @@ mod tests {
             count: 2,
             failures: 1,
             sum: 30.0,
+            samples: 2,
+            sum_exact: Some("30".into()),
             min: Some(10.0),
             max: Some(20.0),
             histogram: Some(h1),
@@ -1255,15 +1404,52 @@ mod tests {
             count: 2,
             failures: 0,
             sum: 300.0,
+            samples: 2,
+            sum_exact: Some("300".into()),
             min: Some(100.0),
             max: Some(200.0),
             histogram: Some(h2),
         };
         assert!(a.merge(&b));
+        assert_eq!(a.sum_exact.as_deref(), Some("330"));
         assert_eq!(a.count, 4);
         assert_eq!(a.failures, 1);
         assert_eq!(a.min, Some(10.0));
         assert_eq!(a.max, Some(200.0));
         assert!(a.histogram_rel_error().unwrap() > 0.0);
+    }
+}
+
+#[test]
+fn exact_sum_identity_missing_and_overflow() {
+    let mut zero = AlgebraicPartial::default();
+    let value = AlgebraicPartial {
+        samples: 1,
+        sum_exact: Some(i128::MAX.to_string()),
+        ..Default::default()
+    };
+    assert!(zero.merge(&value));
+    assert_eq!(zero.sum_exact, value.sum_exact);
+    assert!(zero.merge(&AlgebraicPartial::default()));
+    assert_eq!(zero.sum_exact, value.sum_exact);
+    assert!(zero.merge(&value));
+    assert_eq!(zero.sum_exact, None);
+    let mut old: AlgebraicPartial =
+        serde_json::from_value(serde_json::json!({"count":1,"failures":0,"sum":1.0})).unwrap();
+    assert!(old.merge(&value));
+    assert!(old.sum_exact.is_none());
+}
+#[test]
+fn records_projection_validation() {
+    for op in [
+        serde_json::json!({"select":["body"],"include_body":false}),
+        serde_json::json!({"select":["resource.foo.*"],"include_definition":false}),
+        serde_json::json!({"select":["attributes.*.x"]}),
+        serde_json::json!({"select":(0..32).map(|i|format!("attributes.k{i}")).collect::<Vec<_>>()}),
+    ] {
+        let mut v = op;
+        v["op"] = "records".into();
+        let q:QueryV1=serde_json::from_value(serde_json::json!({"v":1,"range":{"from_ms":1,"to_ms":2},"encoding":"rows","operation":v})).unwrap();
+        assert!(q.validate().is_err());
     }
 }

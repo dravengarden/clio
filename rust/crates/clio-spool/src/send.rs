@@ -144,8 +144,37 @@ fn defer(state: &mut State, key: String, after: u64) {
         .saturating_add(jitter);
 }
 impl ShipConfig {
+    fn supports_range(&self) -> Result<bool> {
+        let agent = ureq::Agent::config_builder()
+            .proxy(None)
+            .max_redirects(0)
+            .timeout_global(Some(Duration::from_secs(3)))
+            .build()
+            .new_agent();
+        let mut req = agent.get(format!(
+            "{}/v1/capabilities",
+            self.destination().trim_end_matches('/')
+        ));
+        if let Some(p) = &self.bearer_token_file {
+            req = req.header("Authorization", format!("Bearer {}", token(p)?));
+        }
+        let v: Value = serde_json::from_slice(
+            &req.call()?
+                .body_mut()
+                .with_config()
+                .limit(65536)
+                .read_to_vec()?,
+        )?;
+        Ok(v["features"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|s| s == "source_range_v1")))
+    }
     fn upload(&self, bytes: &[u8], l: Limits) -> Result<Outcome> {
-        let b: Batch = serde_json::from_slice(bytes)?;
+        let mut b = serde_json::from_slice::<super::LocalBatch>(bytes)?.batch;
+        if b.envelope.source_range.is_some() && !self.supports_range().unwrap_or(false) {
+            b.envelope.source_range = None;
+        }
+        let bytes = &serde_json::to_vec(&b)?;
         let payload = b
             .verified_bytes(l.max_batch_bytes, 64 << 20)
             .map_err(anyhow::Error::msg)?;

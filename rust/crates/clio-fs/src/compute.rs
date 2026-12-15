@@ -71,7 +71,7 @@ fn decode_file(
         let (event, received) = match &line {
             clio_core::Line::Record(r) => (r.event_name.clone(), r.received_unix_nano / 1_000_000),
             clio_core::Line::Legacy(r) => (r.code.clone(), 0),
-            clio_core::Line::Definition(..) => (None, 0),
+            _ => (None, 0),
         };
         if let Some(row) = decoder.accept(line) {
             let t = if received == 0 { row.ts_ms } else { received };
@@ -409,7 +409,7 @@ fn lines(
             return Ok(ok && expected.is_none());
         }
         if let Ok(s) = std::str::from_utf8(&buf) {
-            ok &= visit(s.trim_end_matches(['\r', '\n']));
+            ok &= visit(s);
         } else {
             ok = false;
         }
@@ -638,4 +638,152 @@ fn project_into<'a>(
     }
     let lower = from_ms.map_or_else(|| from(p), |lo| lo.max(from(p)));
     Ok(reasons(dir, damaged, lower))
+}
+
+/// Physical offsets are in uncompressed bytes, unchanged by segment sealing.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct Position {
+    pub generation: u64,
+    pub epoch: Option<String>,
+    pub start_byte: u64,
+    pub end_byte: u64,
+    pub last_ordinal: u64,
+    #[serde(default)]
+    pub marker_byte: u64,
+}
+/// Stream committed canonical rows with file-local definitions. Strict mode is
+/// for forwarding, where an uncommitted active tail must never escape.
+pub fn visit_committed(
+    dir: &Path,
+    from: u64,
+    strict: bool,
+    visit: impl FnMut(&Position, &clio_core::LogRecord, Option<&clio_core::Definition>),
+) -> Result<Vec<String>, FsError> {
+    visit_committed_from(dir, from, strict, 0, visit)
+}
+
+/// Check the stored marker rather than comparing the newest writer epoch.
+/// A later reopen can append another marker without invalidating this one.
+pub fn checkpoint_present(dir: &Path, pos: &Position) -> io::Result<bool> {
+    use std::io::{BufRead, Seek, SeekFrom};
+    let path = dir.join(layout::active_name(pos.generation));
+    if !path.try_exists()? {
+        return dir.join(layout::idx_name(pos.generation)).try_exists();
+    }
+    let (file, len) = layout::open_active_bounded(&path)?;
+    if len.is_none_or(|end| end < pos.end_byte) {
+        return Ok(false);
+    }
+    let Some(epoch) = &pos.epoch else {
+        return Ok(true);
+    };
+    let mut f = file.into_inner();
+    f.seek(SeekFrom::Start(pos.marker_byte))?;
+    let mut s = String::new();
+    BufReader::new(f.take(pos.end_byte.saturating_sub(pos.marker_byte).min(256)))
+        .read_line(&mut s)?;
+    Ok(matches!(clio_core::classify(&s),Some(clio_core::Line::Epoch(e,_)) if e==*epoch))
+}
+pub fn visit_committed_from(
+    dir: &Path,
+    from: u64,
+    strict: bool,
+    generation_floor: u64,
+    mut visit: impl FnMut(&Position, &clio_core::LogRecord, Option<&clio_core::Definition>),
+) -> Result<Vec<String>, FsError> {
+    use clio_core::Line;
+    use layout::StoreName;
+    let listing = layout::list(dir)?;
+    let mut bad = listing.unreadable;
+    let mut files = listing
+        .segments
+        .into_iter()
+        .map(|(p, m)| (p, Some(m)))
+        .chain(listing.actives.into_iter().map(|p| (p, None)))
+        .collect::<Vec<_>>();
+    let generation = |p: &Path| match layout::parse_store_name(p.file_name()?.to_str()?)? {
+        StoreName::Segment(n) | StoreName::Active(n) => Some(n),
+        StoreName::Index(_) => None,
+    };
+    files.sort_by_key(|(p, _)| generation(p));
+    for (path, meta) in files {
+        let generation = generation(&path).unwrap_or(0);
+        if generation < generation_floor {
+            continue;
+        }
+        let mut pos = Position {
+            marker_byte: 0,
+            generation,
+            epoch: None,
+            start_byte: 0,
+            end_byte: 0,
+            last_ordinal: 0,
+        };
+        let mut defs = std::collections::BTreeMap::new();
+        let mut ordinal = 0;
+        let mut read = |s: &str| {
+            pos.start_byte = pos.end_byte;
+            pos.end_byte += s.len() as u64;
+            if s.trim().is_empty() {
+                return true;
+            }
+            let rec = match clio_core::classify(s) {
+                Some(Line::Definition(id, d)) => {
+                    if defs.len() >= clio_core::MAX_FILE_DEFS {
+                        return false;
+                    }
+                    defs.insert(id, d);
+                    return true;
+                }
+                Some(Line::Epoch(epoch, start)) => {
+                    pos.marker_byte = pos.start_byte;
+                    pos.epoch = Some(epoch);
+                    ordinal = start;
+                    return true;
+                }
+                Some(Line::UnknownKind) => return true,
+                Some(Line::Legacy(r)) => {
+                    clio_core::LogRecord::from_row(&r, r.ts_ms.saturating_mul(1_000_000))
+                }
+                Some(Line::Record(r)) => r,
+                None => return false,
+            };
+            pos.last_ordinal = ordinal;
+            let Some(next) = ordinal.checked_add(1) else {
+                return false;
+            };
+            ordinal = next;
+            let def = rec.res.and_then(|id| defs.get(&id));
+            if rec.res.is_some() && def.is_none() {
+                return false;
+            }
+            visit(&pos, &rec, def);
+            true
+        };
+        let ok = if let Some(m) = meta {
+            let tagged = TaggedFile::open(&path)?;
+            let mut file = tagged.file.try_clone()?;
+            if m.trust_with(&path, || tagged.finish()) == MetaTrust::Trusted {
+                use std::io::Seek;
+                file.rewind()?;
+                lines(
+                    zstd::stream::read::Decoder::new(file)?,
+                    false,
+                    Some(m.raw_bytes),
+                    &mut read,
+                )?
+            } else {
+                false
+            }
+        } else {
+            let (file, len) = layout::open_active_bounded(&path)?;
+            if strict && len.is_none() {
+                false
+            } else {
+                lines(file, true, len, &mut read)?
+            }
+        };
+        bad += usize::from(!ok);
+    }
+    Ok(reasons(dir, bad, from))
 }

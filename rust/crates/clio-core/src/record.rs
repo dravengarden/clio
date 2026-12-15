@@ -14,6 +14,8 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct LogRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redaction: Option<Box<crate::diagnostics::Redaction>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_unix_nano: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_time_unix_nano: Option<u64>,
@@ -108,6 +110,8 @@ impl Definition {
 /// What one stored line is.
 #[derive(Debug)]
 pub enum Line {
+    UnknownKind,
+    Epoch(String, u64),
     Definition(u32, Definition),
     /// A legacy (0.1) row.
     Legacy(Row),
@@ -122,9 +126,16 @@ pub fn classify(line: &str) -> Option<Line> {
         && let Ok(mut v) = serde_json::from_str::<Map<String, Value>>(line)
         && let Some(kind) = v.remove("clio_def")
     {
-        // Only resource definitions exist today; ignore other kinds.
-        if kind.as_str()? != "res" {
-            return None;
+        match kind.as_str()? {
+            "epoch" => {
+                let epoch = v.get("epoch")?.as_str()?;
+                if epoch.len() != 32 || !epoch.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return None;
+                }
+                return Some(Line::Epoch(epoch.into(), v.get("start_ordinal")?.as_u64()?));
+            }
+            "res" => (),
+            _ => return Some(Line::UnknownKind),
         }
         let id = u32::try_from(v.remove("id")?.as_u64()?).ok()?;
         let def: Definition = serde_json::from_value(Value::Object(v)).ok()?;
@@ -385,6 +396,7 @@ impl LineDecoder {
                 }
                 DecodedLine::Row(rec.to_row(def))
             }
+            Some(Line::UnknownKind | Line::Epoch(..)) => DecodedLine::Empty,
             Some(Line::Legacy(row)) => DecodedLine::Row(row),
             None => DecodedLine::Corrupt,
         }
@@ -416,6 +428,7 @@ impl LineDecoder {
                 }
                 None
             }
+            Line::UnknownKind | Line::Epoch(..) => None,
             Line::Legacy(rec) => Some(rec),
             Line::Record(rec) => {
                 let def = rec.res.and_then(|id| self.defs.get(&id));
@@ -490,7 +503,13 @@ mod classify_tests {
     fn legacy_rows_mentioning_record_names_stay_legacy_and_unknown_defs_are_ignored() {
         let legacy = r#"{"ts_ms":1,"level":"info","service":"a","msg":"m","fields":{"received_unix_nano":5}}"#;
         assert!(matches!(classify(legacy), Some(Line::Legacy(_))));
-        assert!(classify(r#"{"clio_def":"scope","id":1}"#).is_none());
+        assert!(matches!(
+            classify(r#"{"clio_def":"scope","id":1}"#),
+            Some(Line::UnknownKind)
+        ));
+        for line in [r#"{"clio_def":"epoch"}"#, r#"{"clio_def":"res"}"#] {
+            assert!(classify(line).is_none());
+        }
         let rec = Row {
             ts_ms: 1,
             id: Some("x".into()),

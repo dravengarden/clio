@@ -48,6 +48,12 @@ impl Store {
         Ok(id)
     }
     pub fn request(&self, path: &str, scope: &Token, body: &[u8]) -> Result<(u16, Value)> {
+        if path == "/v1/capabilities" {
+            return Ok((
+                200,
+                json!({"proto":[1],"features":if self.relay{vec![]}else{vec!["source_range_v1"]}}),
+            ));
+        }
         let drain = match (self.relay, path) {
             (true, "/v1/relay/lease" | "/v1/relay/ack") => true,
             (true, "/v1/relay/push") | (false, "/v1/import/batch") => false,

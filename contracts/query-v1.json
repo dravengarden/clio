@@ -13,17 +13,22 @@
   "properties": {
     "v": {
       "type": "integer",
-      "enum": [1]
+      "enum": [
+        1
+      ]
     },
     "operation": {
       "type": "object",
-      "required": ["op"],
+      "required": [
+        "op"
+      ],
       "properties": {
         "op": {
           "type": "string",
           "enum": [
             "status",
             "logs",
+            "records",
             "aggregate",
             "metrics",
             "trace",
@@ -36,46 +41,110 @@
             "job",
             "episodes"
           ]
+        },
+        "cursor": {
+          "type": "string",
+          "maxLength": 2048,
+          "pattern": "^[A-Za-z0-9_-]+$"
+        },
+        "select": {
+          "type": "array",
+          "maxItems": 32,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "include_body": {
+          "type": "boolean"
+        },
+        "include_definition": {
+          "type": "boolean"
+        },
+        "filter": {
+          "type": "string"
+        },
+        "metric_field": {
+          "type": "string"
         }
       }
     },
     "targets": {
       "type": "object",
-      "required": ["mode"],
+      "required": [
+        "mode"
+      ],
       "properties": {
         "mode": {
           "type": "string",
-          "enum": ["local", "ids", "group"]
+          "enum": [
+            "local",
+            "ids",
+            "group"
+          ]
         }
       }
     },
     "range": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["from_ms", "to_ms"],
+      "required": [
+        "from_ms",
+        "to_ms"
+      ],
       "properties": {
-        "from_ms": { "type": "integer", "minimum": 0 },
-        "to_ms": { "type": "integer", "minimum": 1 }
+        "from_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "to_ms": {
+          "type": "integer",
+          "minimum": 1
+        }
       }
     },
     "depth": {
       "type": "string",
-      "enum": ["summary", "evidence"]
+      "enum": [
+        "summary",
+        "evidence"
+      ]
     },
     "budget": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "deadline_ms": { "type": "integer", "minimum": 100 },
-        "max_targets": { "type": "integer", "minimum": 1 },
-        "max_rows": { "type": "integer", "minimum": 1 },
-        "max_bytes": { "type": "integer", "minimum": 256, "maximum": 262144 },
-        "max_groups": { "type": "integer", "minimum": 1 }
+        "deadline_ms": {
+          "type": "integer",
+          "minimum": 100
+        },
+        "max_targets": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_rows": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_bytes": {
+          "type": "integer",
+          "minimum": 256,
+          "maximum": 262144
+        },
+        "max_groups": {
+          "type": "integer",
+          "minimum": 1
+        }
       }
     },
     "encoding": {
       "type": "string",
-      "enum": ["objects", "rows"]
+      "enum": [
+        "objects",
+        "rows"
+      ]
     },
     "tenant_id": {
       "type": "string",
@@ -86,18 +155,50 @@
   "examples": [
     {
       "v": 1,
-      "operation": { "op": "status", "service": "api" },
-      "targets": { "mode": "local" },
-      "range": { "from_ms": 1700000000000, "to_ms": 1700003600000 },
+      "operation": {
+        "op": "status",
+        "service": "api"
+      },
+      "targets": {
+        "mode": "local"
+      },
+      "range": {
+        "from_ms": 1700000000000,
+        "to_ms": 1700003600000
+      },
       "depth": "summary",
       "encoding": "objects"
     },
     {
       "v": 1,
-      "operation": { "op": "errors.top", "service": "api", "limit": 5 },
-      "targets": { "mode": "group", "name": "production" },
-      "range": { "from_ms": 1700000000000, "to_ms": 1700003600000 },
+      "operation": {
+        "op": "errors.top",
+        "service": "api",
+        "limit": 5
+      },
+      "targets": {
+        "mode": "group",
+        "name": "production"
+      },
+      "range": {
+        "from_ms": 1700000000000,
+        "to_ms": 1700003600000
+      },
       "encoding": "rows"
+    },
+    {
+      "v": 1,
+      "operation": {
+        "op": "records",
+        "select": [
+          "origin",
+          "attributes.gen_ai.*"
+        ]
+      },
+      "range": {
+        "from_ms": 1,
+        "to_ms": 2
+      }
     }
   ]
 }

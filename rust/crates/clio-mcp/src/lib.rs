@@ -290,7 +290,7 @@ impl McpServer {
             return Err(json!({
                 "error": format!("unknown describe topic `{topic}`"),
                 "valid_topics": [
-                    "root", "targets", "capabilities", "status", "logs", "aggregate",
+                    "root", "targets", "capabilities", "status", "logs", "records","aggregate",
                     "metrics", "trace", "errors.top", "errors.show", "errors.compare",
                     "slow.top", "slow.show", "perf.compare", "episodes", "evidence", "job"
                 ]
@@ -663,7 +663,13 @@ fn parse_operation(
             service: svc,
             step_ms: args.get("step_ms").and_then(Value::as_u64),
         }),
+        "records" => {
+            let mut value = args.clone();
+            value["op"] = "records".into();
+            serde_json::from_value(value).map_err(|e| e.to_string())
+        }
         "trace" => Ok(OperationV1::Trace {
+            cursor: str_opt("cursor"),
             trace_id: str_req("trace_id")?,
         }),
         "errors.top" => Ok(OperationV1::ErrorsTop {
@@ -736,6 +742,9 @@ pub fn operation_ts_stub(topic: &str) -> Option<&'static str> {
         "status" => {
             "type StatusArgs={target?:string|string[];service?:string;since?:string;encoding?:\"objects\"|\"rows\";max_bytes?:number};"
         }
+        "records" => {
+            "type RecordsArgs={op:\"records\";select?:string[];include_body?:boolean;include_definition?:boolean;filter?:string;cursor?:string;encoding?:\"objects\"|\"rows\"};"
+        }
         "logs" => {
             "type LogsArgs={op:\"logs\";target?:string|string[];service?:string;level?:\"trace\"|\"debug\"|\"info\"|\"warning\"|\"error\"|\"critical\";contains?:string;filter?:string;since?:string;limit?:number;encoding?:\"objects\"|\"rows\"};"
         }
@@ -746,7 +755,7 @@ pub fn operation_ts_stub(topic: &str) -> Option<&'static str> {
             "type MetricsArgs={op:\"metrics\";target?:string|string[];metric?:string;service?:string;query?:string;since?:string;encoding?:\"objects\"|\"rows\"};"
         }
         "trace" => {
-            "type TraceArgs={op:\"trace\";trace_id:string;target?:string|string[];since?:string};"
+            "type TraceArgs={op:\"trace\";trace_id:string;cursor?:string;target?:string|string[];since?:string};"
         }
         "errors.top" => {
             "type ErrorsTopArgs={op:\"errors.top\";target?:string|string[];service?:string;release?:string;limit?:number;include_handled?:boolean;since?:string;encoding?:\"objects\"|\"rows\"};"
@@ -972,6 +981,11 @@ mod tests {
         };
         let mut srv = McpServer::new(ctx, "0.3.0");
 
+        let page = srv
+            .tool_query(&json!({"op":"records","since":"1h","select":["origin"]}))
+            .unwrap();
+        assert!(page["data"]["records"][0]["origin"]["generation"].is_string());
+        assert!(operation_ts_stub("records").unwrap().contains("select"));
         // Columnar rows opt-in on clio_query
         let q = srv
             .handle_message(&json!({

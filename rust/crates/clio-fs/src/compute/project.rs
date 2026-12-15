@@ -122,6 +122,7 @@ impl<'a> Projection<'a> {
         // Compatibility fallback for legacy and unusual records, including
         // non-string bodies when the plan explicitly requests msg.
         match classify(s) {
+            Some(Line::UnknownKind | Line::Epoch(..)) => true,
             Some(Line::Definition(id, def)) => {
                 if self.defs.len() >= MAX_FILE_DEFS && !self.defs.contains_key(&id) {
                     return true;

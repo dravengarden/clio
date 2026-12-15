@@ -9,6 +9,7 @@ version=$(scripts/release-version)
 
 # Crates must be listed in dependency order; npm launcher last.
 expected_crates="clio-core-$version.crate
+clio-meta-$version.crate
 clio-compute-$version.crate
 clio-cel-$version.crate
 clio-promql-$version.crate

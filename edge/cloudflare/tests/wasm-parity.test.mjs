@@ -135,3 +135,13 @@ test("normalization expansion is capped and bridge buffers are reclaimed on erro
   for (let i = 0; i < 1100; i++) assert.throws(() => wasm.query({ v: 2 }));
   assert.ok(wasm.query(query).query_hash);
 });
+
+test("exact aggregate identity and bounded record columns", () => {
+  const exact = { count: 1, failures: 0, samples: 1, sum: 9007199254740992, sum_exact: "9007199254740993" };
+  const empty = { count: 0, failures: 0, samples: 0, sum: 0 };
+  assert.equal(wasm.aggregate([empty, exact, exact]).sum_exact, "18014398509481986");
+  assert.equal(wasm.aggregate([exact, { ...exact, sum_exact: undefined }]).sum_exact, undefined);
+  const cols = Array.from({ length: 32 }, (_, i) => String(i).padStart(128, "a"));
+  assert.deepEqual(wasm.columns(cols, []).cols, cols);
+  assert.throws(() => wasm.columns([...cols, "extra"], []));
+});

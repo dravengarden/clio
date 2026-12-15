@@ -526,7 +526,11 @@ fn files_hold_definition_lines_and_records() {
     store.write_legacy_row(&rec(45, T0)).expect("write");
     store.flush().expect("flush");
     let text = active_text(dir, 1);
-    let lines: Vec<&str> = text.lines().collect();
+    assert!(matches!(
+        clio_core::classify(text.lines().next().unwrap()),
+        Some(clio_core::Line::Epoch(_, 0))
+    ));
+    let lines: Vec<&str> = text.lines().skip(1).collect();
     assert!(
         lines[0].starts_with(r#"{"clio_def":"res","id":1"#),
         "{}",
@@ -535,7 +539,7 @@ fn files_hold_definition_lines_and_records() {
     assert!(lines[1].contains(r#""res":1"#), "{}", lines[1]);
     assert!(lines[1].contains("time_unix_nano"));
     // The second service gets its own definition before its first record.
-    assert_eq!(text.matches(r#""clio_def""#).count(), 2);
+    assert_eq!(text.matches(r#""clio_def":"res""#).count(), 2);
     let (recs, _) = query_dir(dir, &QuerySpec::default()).expect("query");
     let services: Vec<&str> = recs.iter().map(|r| r.service.as_str()).collect();
     assert_eq!(services, ["alpha", "alpha", "alpha", "beta"]);
@@ -561,7 +565,7 @@ fn definitions_are_reemitted_per_file_after_rotation_and_reuse() {
     store.write_legacy_row(&rec(2, T0)).expect("write");
     store.flush().expect("flush");
     let text = active_text(dir, 2);
-    assert_eq!(text.matches(r#""clio_def""#).count(), 2, "{text}");
+    assert_eq!(text.matches(r#""clio_def":"res""#).count(), 2, "{text}");
     let (recs, _) = query_dir(dir, &QuerySpec::default()).expect("query");
     assert_eq!(recs.len(), 3);
     assert!(recs.iter().all(|r| r.service == "alpha"));
@@ -616,7 +620,7 @@ fn write_keeps_resource_and_scope_definitions() {
     store.write(&r, Some(&def)).expect("write");
     store.flush().expect("flush");
     let text = active_text(dir, 1);
-    assert_eq!(text.matches(r#""clio_def""#).count(), 1, "{text}");
+    assert_eq!(text.matches(r#""clio_def":"res""#).count(), 1, "{text}");
     assert!(text.contains(r#""name":"http""#));
     assert!(!text.contains(r#""res":99"#));
     let (recs, _) = query_dir(dir, &QuerySpec::default()).expect("query");
@@ -2609,6 +2613,7 @@ fn v6_suffix_retains_conservative_truncation_and_equal_time_order() {
 
 fn sample_log_record(body: &str, ts_ms: u64) -> clio_core::LogRecord {
     clio_core::LogRecord {
+        redaction: None,
         time_unix_nano: Some(ts_ms.saturating_mul(1_000_000)),
         observed_time_unix_nano: None,
         received_unix_nano: ts_ms.saturating_mul(1_000_000),
@@ -2837,7 +2842,7 @@ fn reader_group_applies_0750_0640_across_lifecycle_keeping_owner_lock_private() 
         retain_seconds: 3600,
         rotate_seconds: 3600,
         segment_bytes: 4096,
-        max_bytes: 8192,
+        max_bytes: 65536,
         zstd_level: 1,
     };
     let opts = WriterOptions {
@@ -3335,4 +3340,32 @@ fn non_linux_unix_rejects_reader_group_with_unsupported() {
         err,
         FsError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::Unsupported
     ));
+}
+
+#[test]
+fn committed_epoch_positions_survive_sealing_and_unknown_kinds() {
+    let tmp = TempDir::new("epoch");
+    let mut store = LogFsStore::open(&tmp.0, None).unwrap();
+    store.write_legacy_row(&rec(0, T0)).unwrap();
+    store.flush().unwrap();
+    let scan = || {
+        let mut seen = vec![];
+        let issues =
+            compute::visit_committed(&tmp.0, 0, true, |p, _, _| seen.push(p.clone())).unwrap();
+        assert!(issues.is_empty(), "{issues:?}");
+        seen
+    };
+    let first = scan();
+    assert_eq!(first.len(), 1);
+    assert!(first[0].epoch.is_some());
+    store.rotate_now(T0).unwrap();
+    assert_eq!(scan(), first);
+    drop(store);
+    let extra = tmp.0.join(active_name(2));
+    let data = "{\"clio_def\":\"future\"}\n{\"received_unix_nano\":2}\n";
+    fs::write(&extra, format!("{data}{{\"received_unix_nano\":3}}\n")).unwrap();
+    fs::write(layout::committed_len_path(&extra), data.len().to_string()).unwrap();
+    let seen = scan();
+    assert_eq!(seen.len(), 2);
+    assert!(seen[1].epoch.is_none());
 }

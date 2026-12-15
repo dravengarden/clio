@@ -383,6 +383,7 @@ fn decode_record(v: &Value, received: u64, unknown: &mut u64) -> Option<LogRecor
     let span_id = hex_id(strict_field_bad(obj, "spanId", "span_id").ok()?, 16)?;
     let event_name = opt_str("eventName", "event_name")?;
     Some(LogRecord {
+        redaction: None,
         time_unix_nano,
         observed_time_unix_nano,
         received_unix_nano: received,

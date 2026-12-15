@@ -111,3 +111,28 @@ test("federation enforces HTTPS without redirects and rejects Hub/L0 overlap", a
   target.node_id = "edge";
   assert.equal((await run()).status, 422);
 });
+
+test("live L0 exact sums require capability and summary targets reject raw fields", async (t) => {
+  const rt = runtime();
+  rt.env.TARGETS = JSON.stringify({
+    live: { node_id: "other", tenant_id: "example", url: "https://example.org", token: "example" },
+  });
+  const q = { ...query, operation: { op: "aggregate", metric_field: "bytes" } };
+  assert.equal((await rt.query(q)).status, 422);
+  let features = ["sum_exact_v1"];
+  t.mock.method(globalThis, "fetch", async (url) =>
+    url.pathname === "/v1/capabilities"
+      ? Response.json({ features })
+      : Response.json({
+          v: 1,
+          op: "aggregate",
+          resolution: "l0",
+          coverage: "complete",
+          data: { groups: [{ count: 1, failures: 0, samples: 1, sum: 9007199254740992, sum_exact: "9007199254740993" }] },
+        }),
+  );
+  const run = async () => (await rt.query({ ...q, targets: { mode: "ids", ids: ["live"] } })).json();
+  assert.equal((await run()).data.groups[0].sum_exact, "9007199254740993");
+  features = [];
+  assert.equal((await run()).data.groups[0].sum_exact, undefined);
+});

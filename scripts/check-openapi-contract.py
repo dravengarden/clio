@@ -1051,7 +1051,7 @@ def main() -> int:
     assert batch.pop("$schema") == "https://json-schema.org/draft/2020-12/schema"
     examples = batch.pop("examples")
     assert batch == doc["components"]["schemas"]["BatchEnvelopeV1"]
-    assert set(batch["required"]) == set(batch["properties"]) and not batch["additionalProperties"]
+    assert set(batch["required"]) == set(batch["properties"]) - {"source_range"} and not batch["additionalProperties"]
     for example in examples:
         validate_value({}, batch, example, "BatchEnvelopeV1")
         assert example["from_ms"] < example["to_ms"]

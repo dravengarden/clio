@@ -908,6 +908,7 @@ fn decode_log_record_pb(
         (span_id.len() == 8 && span_id.iter().any(|&b| b != 0)).then(|| lower_hex(&span_id));
 
     Ok(LogRecord {
+        redaction: None,
         time_unix_nano: (time_unix_nano > 0).then_some(time_unix_nano),
         observed_time_unix_nano: (observed_time_unix_nano > 0).then_some(observed_time_unix_nano),
         received_unix_nano,

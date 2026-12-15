@@ -17,12 +17,23 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+fn capable(query: &QueryV1, hello: &Value) -> bool {
+    let (key, feature) = if query.operation.op_name() == "trace" {
+        ("features", "trace_cursor_v1")
+    } else {
+        ("ops", "records")
+    };
+    hello[key]
+        .as_array()
+        .is_some_and(|v| v.iter().any(|s| s == feature))
+}
 pub const MAX_EXEC_REQUEST_BYTES: usize = 65_536;
 pub const MAX_EXEC_RESPONSE_BYTES: usize = 512 * 1024;
 
 pub const ALL_SUPPORTED_OPS: &[&str] = &[
     "status",
     "logs",
+    "records",
     "aggregate",
     "metrics",
     "trace",
@@ -38,6 +49,8 @@ pub const ALL_SUPPORTED_OPS: &[&str] = &[
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecHello {
+    #[serde(default)]
+    pub features: Vec<String>,
     pub proto: Vec<u8>,
     pub version: String,
     pub node: String,
@@ -192,6 +205,7 @@ impl ExecPolicy {
             .clone()
             .unwrap_or_else(|| ALL_SUPPORTED_OPS.iter().map(|s| (*s).to_owned()).collect());
         ExecHello {
+            features: vec!["trace_cursor_v1".into(), "sum_exact_v1".into()],
             proto: vec![PROTOCOL_VERSION],
             version: version.to_owned(),
             node: self.node.clone(),
@@ -287,6 +301,16 @@ pub fn exec_remote_ssh(
     let connect_secs = deadline.as_secs().clamp(1, 30);
     let args = ssh_exec_argv(destination, clio_bin, connect_secs);
 
+    if query.operation.cursor().is_some() {
+        let output = Command::new("ssh")
+            .args(&args)
+            .arg("--hello")
+            .stdin(Stdio::null())
+            .output()?;
+        if !output.status.success() || !capable(query, &serde_json::from_slice(&output.stdout)?) {
+            bail!("unsupported_cursor");
+        }
+    }
     let mut leaf_query = query.clone();
     leaf_query.targets = TargetSelector::Local;
     let payload = serde_json::to_vec(&leaf_query).context("serialize QueryV1 for SSH")?;
@@ -363,6 +387,9 @@ pub fn exec_remote_unix(
     deadline: Duration,
 ) -> Result<ResultV1<Value>> {
     use std::os::unix::net::UnixStream;
+    if query.operation.cursor().is_some() {
+        bail!("unsupported_cursor");
+    }
 
     let mut stream = UnixStream::connect(socket)
         .with_context(|| format!("connect unix query socket {}", socket.display()))?;
@@ -408,6 +435,25 @@ pub fn exec_remote_http(
         .timeout_global(Some(deadline))
         .build()
         .new_agent();
+    if query.operation.cursor().is_some() {
+        let mut get = agent.get(format!("{origin}/v1/capabilities"));
+        if let Some(path) = bearer {
+            get = get.header(
+                "Authorization",
+                format!("Bearer {}", crate::targets::token(path)?),
+            );
+        }
+        let hello: Value = serde_json::from_slice(
+            &get.call()?
+                .body_mut()
+                .with_config()
+                .limit(65536)
+                .read_to_vec()?,
+        )?;
+        if !capable(query, &hello) {
+            bail!("unsupported_cursor");
+        }
+    }
     let mut req = agent.post(format!("{origin}/v1/query"));
     if let Some(path) = bearer {
         req = req.header(
@@ -506,4 +552,14 @@ allowed_ops = ["status", "errors.top"]
         assert_eq!(argv.last().map(String::as_str), Some("exec"));
         assert!(argv.contains(&"--".to_owned()));
     }
+}
+
+#[test]
+fn trace_continuation_requires_explicit_feature() {
+    let query:QueryV1=serde_json::from_value(serde_json::json!({"v":1,"operation":{"op":"trace","trace_id":"a".repeat(32),"cursor":"x"},"range":{"from_ms":1,"to_ms":2}})).unwrap();
+    assert!(!capable(&query, &serde_json::json!({"ops":["trace"]})));
+    assert!(capable(
+        &query,
+        &serde_json::json!(ExecPolicy::default().hello("1"))
+    ));
 }

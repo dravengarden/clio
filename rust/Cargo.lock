@@ -178,6 +178,7 @@ dependencies = [
  "clio-core",
  "clio-fs",
  "clio-mcp",
+ "clio-meta",
  "clio-otlp",
  "clio-promql",
  "clio-query",
@@ -250,6 +251,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "clio-meta"
+version = "0.3.0"
+
+[[package]]
 name = "clio-otlp"
 version = "0.3.0"
 dependencies = [
@@ -274,6 +279,7 @@ name = "clio-query"
 version = "0.3.0"
 dependencies = [
  "anyhow",
+ "base64",
  "clio-compute",
  "clio-core",
  "clio-fs",
@@ -299,6 +305,7 @@ dependencies = [
  "clio-core",
  "clio-fs",
  "clio-mcp",
+ "clio-meta",
  "clio-otlp",
  "clio-promql",
  "clio-query",
@@ -340,6 +347,7 @@ dependencies = [
  "anyhow",
  "clio-core",
  "clio-fs",
+ "clio-meta",
  "clio-query",
  "httpdate",
  "serde",

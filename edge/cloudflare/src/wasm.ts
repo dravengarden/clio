@@ -25,13 +25,15 @@ export interface PartialAggregate {
   count: number;
   failures: number;
   sum: number;
+  samples?: number;
+  sum_exact?: string;
   min?: number;
   max?: number;
   histogram?: unknown;
 }
 interface Query {
   encoding: "rows" | "objects";
-  operation: { op: string; service?: string; limit?: number };
+  operation: { op: string; service?: string; metric_field?: string; limit?: number };
   range: Partition["range"];
   targets: { mode: string; ids?: string[] };
   budget: {

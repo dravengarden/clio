@@ -21,7 +21,19 @@ pub enum PayloadEncoding {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct SourceRange {
+    pub stream_id: String,
+    pub epoch: Option<String>,
+    pub start_generation: u64,
+    pub start_byte: u64,
+    pub end_generation: u64,
+    pub end_byte: u64,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BatchEnvelopeV1 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_range: Option<SourceRange>,
     pub v: u8,
     pub batch_id: String,
     pub node_id: String,
@@ -85,7 +97,7 @@ pub fn digest(bytes: &[u8]) -> String {
 impl BatchEnvelopeV1 {
     #[must_use]
     pub fn content_id(&self) -> String {
-        digest(
+        let base = digest(
             &serde_json::to_vec(&(
                 self.v,
                 &self.node_id,
@@ -98,10 +110,20 @@ impl BatchEnvelopeV1 {
                 self.item_count,
             ))
             .expect("scalar metadata"),
-        )
+        );
+        match &self.source_range {
+            None => base,
+            Some(range) => digest(&serde_json::to_vec(&(base, range)).expect("source identity")),
+        }
     }
     pub fn validate(&self, encoded: u64, decoded: u64) -> Result<(), &'static str> {
-        if self.v != 1
+        if self.source_range.as_ref().is_some_and(|r| {
+            !safe_id(&r.stream_id)
+                || (r.start_generation, r.start_byte) >= (r.end_generation, r.end_byte)
+                || r.epoch
+                    .as_ref()
+                    .is_some_and(|s| s.len() != 32 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
+        }) || self.v != 1
             || ![&self.node_id, &self.signal, &self.batch_id]
                 .iter()
                 .all(|s| safe_id(s))
