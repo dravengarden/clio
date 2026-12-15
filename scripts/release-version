@@ -12,7 +12,7 @@ import sys
 import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-INTERNAL_CRATES = ("clio-core", "clio-compute", "clio-cel", "clio-promql", "clio-otlp", "clio-fs", "clio-sources", "clio-server")
+INTERNAL_CRATES = ("clio-core", "clio-compute", "clio-cel", "clio-promql", "clio-otlp", "clio-fs", "clio-sources", "clio-server", "clio-query", "clio-mcp")
 
 
 def main() -> int:
