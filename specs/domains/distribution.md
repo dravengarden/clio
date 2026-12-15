@@ -10,7 +10,7 @@ description: Specify release artifact inventory, native executable hygiene and p
 
 The [release matrix](../../packaging/release-matrix.json) enumerates three targets:
 x86_64 and aarch64 Linux musl and aarch64 Apple Darwin. Publish three GitHub archives,
-eleven Cargo crates in dependency order, three npm native platform packages and one npm
+twelve Cargo crates in dependency order, three npm native platform packages and one npm
 launcher (last), and three platform-specific Python wheels. Each artifact has a SHA-256
 sidecar. Full publication requires exactly the matrix inventory and verified hashes;
 Linux-only builds are not publishable. See the
@@ -21,9 +21,9 @@ Linux-only builds are not publishable. See the
 ### req-b20033: Lockstep versions
 
 The authoritative version is the Rust workspace package version; every workspace crate
-inherits it and internal workspace dependencies use exact version pins. The ten
-internal libraries include `clio-compute`, `clio-cel`, `clio-promql`, `clio-query`
-and `clio-mcp`. Publish
+inherits it and internal workspace dependencies use exact version pins. The eleven
+internal libraries include `clio-compute`, `clio-cel`, `clio-promql`, `clio-query`,
+`clio-mcp` and `clio-spool`. Publish
 `clio-cli` last. Generate
 artifact and wrapper metadata from that version. Cargo package manifests must contain
 exact inter-crate versions without workspace path dependencies. See

@@ -42,9 +42,10 @@
     { "file": "clio-otlp-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "clio-otlp" },
     { "file": "clio-fs-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "clio-fs" },
     { "file": "clio-sources-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "clio-sources" },
-    { "file": "clio-server-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "clio-server" },
     { "file": "clio-query-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "clio-query" },
     { "file": "clio-mcp-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "clio-mcp" },
+    { "file": "clio-spool-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "clio-spool" },
+    { "file": "clio-server-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "clio-server" },
     { "file": "clio-cli-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "clio-cli" },
 
     { "file": "dravengarden-clio-linux-x64-musl-{version}.tgz", "kind": "npm", "registry": "npm", "package": "@dravengarden/clio-linux-x64-musl", "target": "x86_64-unknown-linux-musl" },

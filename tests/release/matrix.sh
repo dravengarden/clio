@@ -15,9 +15,10 @@ clio-promql-$version.crate
 clio-otlp-$version.crate
 clio-fs-$version.crate
 clio-sources-$version.crate
-clio-server-$version.crate
 clio-query-$version.crate
 clio-mcp-$version.crate
+clio-spool-$version.crate
+clio-server-$version.crate
 clio-cli-$version.crate"
 [[ $(scripts/release-matrix list "$version" --kind crate) == "$expected_crates" ]]
 [[ $(scripts/release-matrix list "$version" --registry npm | tail -n 1) == "dravengarden-clio-$version.tgz" ]]
