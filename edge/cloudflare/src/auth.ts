@@ -1,6 +1,7 @@
 import { check, id, object, parse, type Env } from "./common.js";
 
 export type Role =
+  | "artifact_reader" | "artifact_writer" | "artifact_admin"
   | "relay_producer"
   | "relay_drainer"
   | "hub_import"
@@ -24,7 +25,7 @@ function ids(a: unknown) {
   check(Array.isArray(a) && a.length <= 16 && a.every(id), 403);
   return Object.freeze([...a] as string[]);
 }
-export function authenticate(req: Request, env: Env, role: Role): AuthContext {
+export function authenticate(req: Request, env: Env, role: Role | "artifact"): AuthContext {
   const token = req.headers.get("Authorization")?.match(/^Bearer ([!-~]{1,256})$/i)?.[1];
   check(token && env.AUTH, 401);
   const entries = parse(env.AUTH);
@@ -34,13 +35,13 @@ export function authenticate(req: Request, env: Env, role: Role): AuthContext {
   );
   check(found.length === 1, 401);
   const e = found[0];
-  check(object(e) && e.role === role && id(e.tenant_id), 403);
-  const nodes = ids(e.authorized_node_ids);
-  check(nodes.length || role === "operator_usage", 403);
+  check(object(e) && (role === "artifact" ? ["artifact_reader","artifact_writer","artifact_admin"].includes(String(e.role)) : e.role === role) && id(e.tenant_id), 403);
+  const nodes = ids(role === "artifact" ? [] : e.authorized_node_ids);
+  check(nodes.length || role === "artifact" || role === "operator_usage", 403);
   const max = object(e.policy) ? (e.policy.max_bytes ?? 65536) : 65536;
   check(typeof max === "number" && Number.isSafeInteger(max) && max >= 1024 && max <= 262144, 403);
   return Object.freeze({
-    role,
+    role: e.role as Role,
     tenant_id: e.tenant_id,
     authorized_node_ids: nodes,
     allowed_targets: ids(e.allowed_targets ?? []),

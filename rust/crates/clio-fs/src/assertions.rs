@@ -161,7 +161,7 @@ impl Snapshot {
         let current: Reference = from_slice(&read(&dir.join("CURRENT"))?)?;
         let m: Manifest = from_slice(&current.get(&dir, "manifest")?)?;
         if !m.required_gc_features.is_empty() || m.generation != current.generation {
-            return Err(Error::other("unsupported assertion manifest"));
+            return Err(Error::other("refused_unknown_gc_feature"));
         }
         let mut wal = vec![];
         for w in &m.wal {
@@ -677,4 +677,37 @@ fn assertion_commit_point_policy_and_pin_integrity() {
     drop(owner);
     assert!(Owner::open(&root, Limits::default()).is_err());
     fs::remove_dir_all(root).unwrap();
+}
+
+pub(crate) fn artifact_roots(
+    root: &Path,
+    tenant: &str,
+    roots: &mut BTreeSet<String>,
+) -> Result<()> {
+    let s = Snapshot::open(root)?;
+    if let Some(i) = &s.m.index {
+        i.get(&root.join("assertions-v1"), "index")?;
+        let mut end = 0;
+        for frame in &s.index.frames {
+            if frame.offset != end {
+                return Err(Error::other("assertion block gap"));
+            }
+            end += frame.len;
+        }
+        if s.block.as_ref().unwrap().metadata()?.len() != end {
+            return Err(Error::other("assertion block length"));
+        }
+    }
+    s.visit(None, 0..=u64::MAX, |e| {
+        if e.row.tenant_id == tenant
+            && let clio_core::assertion::AssertionOp::Set { evidence_refs, .. } = &e.row.input.op
+        {
+            for r in evidence_refs {
+                if let Some(id) = r["artifact_id"].as_str() {
+                    roots.insert(id.into());
+                }
+            }
+        }
+        Ok(true)
+    })
 }

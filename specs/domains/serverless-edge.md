@@ -6,6 +6,8 @@ description: Define serverless forwarding, WASM summary queries, hibernating wak
 
 # Serverless edge
 
+Enable [artifact pass-through](artifacts.md) only after applying migration 0002 and provisioning a stable master key. The scheduled worker retires expired uploads and queued incarnations. Published objects remain until redaction.
+
 Assertion, plan and cohort comparison requests can select one authorized live HTTPS target. The Worker checks the corresponding feature before forwarding and advertises no local implementation.
 
 Raw `metric_field` aggregation requires live L0 targets. The Worker rejects summary targets and merges decimal sums through WASM for leaves advertising `sum_exact_v1`. Process health requires no Cloudflare storage operations.

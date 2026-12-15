@@ -6,6 +6,8 @@ description: Define durable forwarding, authenticated services, atomic import an
 
 # Spool and service contracts
 
+The [artifact listener](artifacts.md) authenticates opaque transfers independently. Register a durable root before forwarding a handle across hosts.
+
 The optional [assertion listener](assertions.md) binds its own socket and admission limits. Its writer and administrator tokens select a tenant independently of the query listener.
 
 ### req-p2s001: Durable client spool and paced recovery drain

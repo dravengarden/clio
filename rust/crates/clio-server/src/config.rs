@@ -14,6 +14,8 @@ static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClioConfig {
+    pub artifacts: Option<crate::artifacts::Settings>,
+    pub artifacts_api: Option<crate::artifacts::Api>,
     pub assertions_api: Option<crate::services::Config>,
     pub assertions: Option<crate::assertions::Settings>,
     pub query_api: Option<crate::services::Config>,

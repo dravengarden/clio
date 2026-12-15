@@ -6,6 +6,8 @@ description: Specify late assertions, chain retention, bounded joins and cohort 
 
 # Assertions and bounded analysis
 
+[Artifact GC](artifacts.md) treats every retained Set as a root, including retracted and forked rows. Use the same tenant and security domain for local references.
+
 The owner publishes a single snapshot under the data directory. Telemetry and
 assertions have independent retention policies. The [wire schema](../../contracts/assertion-v1.json)
 describes the envelope, including fields the owner supplies at admission.

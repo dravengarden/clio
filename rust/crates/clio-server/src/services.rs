@@ -24,6 +24,8 @@ use tokio::{net::TcpListener, sync::Semaphore};
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Token {
+    #[serde(default)]
+    pub allow_artifact_evidence: bool,
     pub token_file: PathBuf,
     pub tenant_id: String,
     pub allowed_targets: Option<Vec<String>>,
@@ -91,6 +93,11 @@ fn roles(c: &ClioConfig) -> impl Iterator<Item = (&'static str, &Config)> {
 #[must_use]
 pub fn secrets(c: &ClioConfig) -> Vec<(String, PathBuf)> {
     let mut out = vec![];
+    if let Some(api) = &c.artifacts_api {
+        for t in &api.tokens {
+            out.push(("artifacts_api.token_file".into(), t.token_file.clone()));
+        }
+    }
     for (name, cfg) in roles(c) {
         if let Some(p) = &cfg.bearer_token_file {
             out.push((format!("{name}.bearer_token_file"), p.clone()));
@@ -258,6 +265,10 @@ impl Caller {
                 dir.push(&scope.tenant_id);
             }
             policy.data_dir = Some(dir);
+            policy.allow_artifact_evidence = query && scope.allow_artifact_evidence;
+            policy.artifact_root = policy
+                .allow_artifact_evidence
+                .then(|| c.storage.data_dir.clone());
             policy.max_bytes = scope.max_bytes.unwrap_or(policy.max_bytes);
             policy.max_rows = scope.max_rows.unwrap_or(policy.max_rows);
             policy.max_groups = scope.max_groups.unwrap_or(policy.max_groups);
@@ -290,8 +301,14 @@ impl Caller {
 pub fn validate(c: &ClioConfig) -> Result<()> {
     crate::assertions::limits(c)?;
     let mut addrs = vec![];
+    crate::artifacts::validate(c)?;
     if let Some(a) = c.server.effective_http_listen() {
         addrs.push(a.parse::<SocketAddr>()?);
+    }
+    if let Some(api) = &c.artifacts_api {
+        let a = api.listen.parse::<SocketAddr>()?;
+        ensure!(a.port() == 0 || !addrs.contains(&a), "duplicate listener");
+        addrs.push(a);
     }
     for (name, cfg) in roles(c) {
         Caller::build(c, name, cfg)?;

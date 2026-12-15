@@ -2149,3 +2149,4 @@ pub mod durable {
         rename(&tmp, path)
     }
 }
+pub mod artifacts;

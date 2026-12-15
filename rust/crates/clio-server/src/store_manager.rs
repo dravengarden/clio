@@ -7148,6 +7148,8 @@ mod tests {
         ClioConfig {
             compute: clio_compute::ComputeConfig::default(),
             query_api: None,
+            artifacts_api: None,
+            artifacts: None,
             assertions_api: None,
             assertions: None,
             hub: None,
@@ -8761,6 +8763,8 @@ max_bytes = "256KiB"
         let cfg = ClioConfig {
             compute: clio_compute::ComputeConfig::default(),
             query_api: None,
+            artifacts_api: None,
+            artifacts: None,
             assertions_api: None,
             assertions: None,
             hub: None,

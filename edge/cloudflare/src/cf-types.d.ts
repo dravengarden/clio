@@ -20,7 +20,7 @@ interface R2Bucket {
     data: ReadableStream | Uint8Array,
     opts: { sha256: string },
   ): Promise<{ size: number } | null>;
-  get(key: string): Promise<{ arrayBuffer(): Promise<ArrayBuffer> } | null>;
+  get(key: string, options?: {range:{offset:number,length:number}}): Promise<{ body:ReadableStream; arrayBuffer(): Promise<ArrayBuffer> } | null>;
   delete(key: string): Promise<void>;
 }
 interface WebSocket {

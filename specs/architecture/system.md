@@ -6,6 +6,8 @@ description: Clio collector, local stores, and independent diagnostics.
 
 # System architecture
 
+The optional [artifact store](../domains/artifacts.md) owns a separate lock, disk budget and listener. Applications send only opaque handles in telemetry.
+
 The optional [assertion store](../domains/assertions.md) shares the canonical node identity with record reads. Its owner, byte budget and WAL are independent of telemetry retention.
 
 Clio ships one Rust binary for local OTLP/HTTP collection, optional

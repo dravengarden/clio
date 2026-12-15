@@ -123,6 +123,12 @@ impl McpServer {
         }
         let id = id.unwrap_or(Value::Null);
 
+        if method == "tools/call"
+            && params["name"] == "clio_evidence"
+            && params["arguments"].get("artifact_id").is_some()
+        {
+            return Some(self.preview(&id, &params["arguments"]));
+        }
         let result = match method {
             "initialize" => Ok(json!({
                 "protocolVersion": MCP_PROTOCOL_VERSION,
@@ -793,7 +799,7 @@ pub fn operation_ts_stub(topic: &str) -> Option<&'static str> {
             "type EpisodesArgs={op:\"episodes\";service?:string;open_only?:boolean;target?:string|string[];since?:string};"
         }
         "evidence" => {
-            "type EvidenceArgs={error_group?:string;trace_id?:string;episode_key?:string;evidence_ref?:EvidenceRef;service?:string;view?:\"summary\"|\"diagnostic\";max_bytes?:number;since?:string};"
+            "type EvidenceArgs={artifact_id?:string;offset?:number;error_group?:string;trace_id?:string;episode_key?:string;evidence_ref?:EvidenceRef;service?:string;view?:\"summary\"|\"diagnostic\";max_bytes?:number;since?:string};"
         }
         "job" => "type JobArgs={id:string;action?:\"get\"|\"cancel\"};",
         _ => return None,
@@ -858,6 +864,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "trace_id": { "type": "string" },
                     "episode_key": { "type": "string" },
                     "evidence_ref": { "type": "object" },
+                    "artifact_id":{"type":"string"},"offset":{"type":"integer","minimum":0},
                     "service": { "type": "string" },
                     "view": { "type": "string", "enum": ["summary", "diagnostic"] },
                     "since": { "type": "string" },
@@ -878,6 +885,67 @@ pub fn tool_definitions() -> Vec<Value> {
             }
         }),
     ]
+}
+
+impl McpServer {
+    fn preview(&self, rpc: &Value, args: &Value) -> Value {
+        use base64::prelude::*;
+        use std::io::Read;
+        let cap = args
+            .get("max_bytes")
+            .map_or(DEFAULT_EVIDENCE_MAX_BYTES as u64, |v| {
+                v.as_u64().unwrap_or(0)
+            })
+            .min(u64::from(self.max_bytes))
+            .min(
+                self.ctx
+                    .auth
+                    .as_ref()
+                    .map_or(65536, |a| u64::from(a.artifact_cap())),
+            ) as usize;
+        let wrap = |v: Value, error: bool| json!({"jsonrpc":"2.0","id":rpc,"result":{"content":[{"type":"text","text":v.to_string()}],"isError":error}});
+        let run = || -> Option<Value> {
+            let auth = self.ctx.auth.as_ref()?;
+            let id = args["artifact_id"].as_str()?;
+            let offset = args.get("offset").map_or(Some(0), Value::as_u64)?;
+            let mut d = match auth.artifact(id) {
+                Ok(d) => d,
+                Err(e) if e.to_string() == "gone" => {
+                    return Some(wrap(
+                        json!({"redacted":true,"telemetry_untrusted":true,"truncated":false,"next_offset":null,"byte_len":null,"media_type":null}),
+                        false,
+                    ));
+                }
+                Err(_) => return None,
+            };
+            let len = d.descriptor.byte_len;
+            if offset > len {
+                return None;
+            }
+            let packet = |data: &[u8]| {
+                let next = offset + data.len() as u64;
+                wrap(
+                    json!({"data_base64":BASE64_STANDARD.encode(data),"byte_len":len,"media_type":d.descriptor.media_type,"offset":offset,"next_offset":next,"truncated":next<len,"redacted":false,"telemetry_untrusted":true}),
+                    false,
+                )
+            };
+            let overhead = packet(&[]).to_string().len() + 21;
+            let size = ((cap.checked_sub(overhead)? / 4) * 3).min((len - offset) as usize);
+            if size == 0 && offset < len {
+                return None;
+            }
+            d.body.skip(offset).ok()?;
+            let mut b = vec![0; size];
+            d.body.read_exact(&mut b).ok()?;
+            Some(packet(&b))
+        };
+        let v = run().unwrap_or_else(|| wrap(json!({"error":"artifact unavailable"}), true));
+        if v.to_string().len() <= cap {
+            v
+        } else {
+            json!({"jsonrpc":"2.0","id":null,"error":{"code":-32602,"message":"byte budget"}})
+        }
+    }
 }
 
 #[cfg(test)]

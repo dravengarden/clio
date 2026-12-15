@@ -1,4 +1,9 @@
 export interface Env {
+  ARTIFACTS_ENABLED?: boolean;
+  ARTIFACT_MASTER_KEY?: string;
+  ARTIFACT_MAX_BYTES?: string;
+  ARTIFACT_MAX_OBJECTS?: string;
+  ARTIFACT_MAX_BLOB_BYTES?: string;
   DB: D1Database;
   PAYLOADS: R2Bucket;
   AUTH: string;

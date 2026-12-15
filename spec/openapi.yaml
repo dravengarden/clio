@@ -21,6 +21,135 @@ servers:
     description: Local loopback listener (default)
 
 paths:
+  /v1/artifacts/blobs:
+    servers:
+      - url: http://127.0.0.1:4322
+    post:
+      summary: Stream opaque unsanitized bytes with a verified SHA-256 digest
+      security: [{"ArtifactBearer":[]}]
+      parameters: [{"name": "Content-Length", "required": true, "schema": {"type": "integer", "minimum": 1, "maximum": 67108864}, "in": "header"}, {"name": "X-Clio-Content-Sha256", "required": true, "schema": {"type": "string", "pattern": "^[a-f0-9]{64}$"}, "in": "header"}, {"name": "X-Clio-Lease-Ttl-Ms", "required": false, "schema": {"type": "integer", "default": 300000}, "in": "header"}]
+      requestBody:
+        required: true
+        content:
+          "*/*":
+            schema: {"type": "string", "format": "binary"}
+      responses:
+        "200":
+          description: Successful artifact operation
+        "404":
+          description: Not found in the authorized domain
+        "503":
+          description: Key mismatch or unsafe snapshot
+        "409":
+          description: Denylisted content
+  /v1/artifacts/manifests:
+    servers:
+      - url: http://127.0.0.1:4322
+    post:
+      summary: Commit an ArtifactManifestV1 with optional append_rollup boolean
+      security: [{"ArtifactBearer":[]}]
+      parameters: [{"name": "X-Clio-Lease-Ttl-Ms", "required": false, "schema": {"type": "integer", "default": 300000}, "in": "header"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {"type": "object", "required": ["v", "kind", "entries"], "properties": {"v": {"const": 1}, "kind": {"const": "manifest"}, "entries": {"type": "array", "maxItems": 64}, "base": {"type": "string"}, "append_rollup": {"type": "boolean"}}}
+      responses:
+        "200":
+          description: Successful artifact operation
+        "404":
+          description: Not found in the authorized domain
+        "503":
+          description: Key mismatch or unsafe snapshot
+        "409":
+          description: Denylisted content
+  /v1/artifacts/{artifact_id}:
+    servers:
+      - url: http://127.0.0.1:4322
+    get:
+      summary: Stream an authorized blob or canonical manifest
+      security: [{"ArtifactBearer":[]}]
+      parameters: [{"name": "artifact_id", "required": true, "schema": {"type": "string"}, "in": "path"}, {"name": "Range", "required": false, "schema": {"type": "string", "pattern": "^bytes=[0-9]+-[0-9]+$"}, "in": "header"}]
+      responses:
+        "200":
+          description: Successful artifact operation
+        "404":
+          description: Not found in the authorized domain
+        "503":
+          description: Key mismatch or unsafe snapshot
+        "206":
+          description: Requested byte range
+        "410":
+          description: Redacted
+        "416":
+          description: Invalid range
+  /v1/artifacts/{artifact_id}/redact:
+    servers:
+      - url: http://127.0.0.1:4322
+    post:
+      summary: Deny access permanently and report physical_purge as completed or pending
+      security: [{"ArtifactBearer":[]}]
+      parameters: [{"name": "artifact_id", "required": true, "schema": {"type": "string"}, "in": "path"}]
+      responses:
+        "200":
+          description: Successful artifact operation
+        "404":
+          description: Not found in the authorized domain
+        "503":
+          description: Key mismatch or unsafe snapshot
+        "409":
+          description: Denylisted content
+  /v1/artifacts/refs:
+    servers:
+      - url: http://127.0.0.1:4322
+    post:
+      summary: Register a durable root covering caller retention
+      security: [{"ArtifactBearer":[]}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {"type": "object", "required": ["artifact_id", "ref_id", "expires_ms"], "properties": {"artifact_id": {"type": "string"}, "ref_id": {"type": "string"}, "expires_ms": {"type": "integer"}}}
+      responses:
+        "200":
+          description: Successful artifact operation
+        "404":
+          description: Not found in the authorized domain
+        "503":
+          description: Key mismatch or unsafe snapshot
+        "409":
+          description: Denylisted content
+  /v1/artifacts/refs/{ref_id}:
+    servers:
+      - url: http://127.0.0.1:4322
+    delete:
+      summary: Remove a local root
+      security: [{"ArtifactBearer":[]}]
+      parameters: [{"name": "ref_id", "required": true, "schema": {"type": "string"}, "in": "path"}]
+      responses:
+        "200":
+          description: Successful artifact operation
+        "404":
+          description: Not found in the authorized domain
+        "503":
+          description: Key mismatch or unsafe snapshot
+        "409":
+          description: Denylisted content
+  /v1/artifacts/gc:
+    servers:
+      - url: http://127.0.0.1:4322
+    post:
+      summary: Collect unreachable local objects and report swept and reclaimed_bytes
+      security: [{"ArtifactBearer":[]}]
+      responses:
+        "200":
+          description: Successful artifact operation
+        "404":
+          description: Not found in the authorized domain
+        "503":
+          description: Key mismatch or unsafe snapshot
+        "409":
+          description: Denylisted content
   /v1/assertions:
     servers:
       - url: http://127.0.0.1:4321
@@ -361,6 +490,10 @@ webhooks:
           description: Receiver failure; Clio retries with capped backoff.
 
 components:
+  securitySchemes:
+    ArtifactBearer:
+      type: http
+      scheme: bearer
   headers:
     ClioMetricPosition:
       description: |

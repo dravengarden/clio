@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::PathBuf;
 
+mod artifact;
 mod compute;
 mod errors;
 mod ingest;
@@ -83,6 +84,8 @@ enum ConfigCommand {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Manage opaque, unsanitized payloads offline.
+    Artifact(artifact::Args),
     /// Forward committed summaries through a durable queue.
     #[command(subcommand)]
     Ship(ship::Action),
@@ -452,6 +455,7 @@ fn run(cli: Cli) -> Result<()> {
     let now_ms = now_epoch_ms();
     match cli.command {
         Commands::Protocol(cmd) => protocol::run(cmd, now_ms)?,
+        Commands::Artifact(args) => artifact::run(args)?,
         Commands::Ship(action) => ship::run(&action)?,
         #[cfg(target_os = "linux")]
         Commands::Pull(args) => pull::run(args)?,

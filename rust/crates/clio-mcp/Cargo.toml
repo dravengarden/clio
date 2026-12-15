@@ -11,6 +11,7 @@ description = "Read-only 5-tool AI-first MCP server (stdio JSON-RPC 2.0) over Cl
 
 [dependencies]
 anyhow.workspace = true
+base64="0.23"
 clio-core.workspace = true
 clio-fs.workspace = true
 clio-query.workspace = true

@@ -530,3 +530,58 @@ positional reads of indexes and payloads.
 | --- | ---: | ---: | ---: | ---: | ---: |
 | constrained | 30 | 3116.476809 | 30,715,420 | 8,086,262 | 8,086,262 |
 | performance | 30 | 757.535299 | 30,715,420 | 8,086,262 | 8,086,262 |
+
+## Optional opaque artifacts
+
+Clio stores artifact bytes exactly as supplied. Remove secrets before upload.
+Keep the private domain key and index together in backups. Losing or rotating
+a key prevents reads and writes. Configure a separate listener behind TLS for
+network use. This example grants write access to one domain.
+
+```toml
+[artifacts]
+profile = "standard"
+max_pack_bytes = "64MiB"
+max_wal_bytes = "16MiB"
+max_objects = 1000000
+
+[artifacts_api]
+listen = "127.0.0.1:4322"
+max_blob_bytes = 16777216
+deadline_ms = 60000
+max_connections = 32
+concurrency = 4
+
+[[artifacts_api.tokens]]
+tenant_id = "example"
+role = "artifact_writer"
+token_file = "/etc/clio/artifact-writer.token"
+```
+
+Use separate tokens for `artifact_reader` and `artifact_admin`. You can override
+the default domain with `security_domain` on an artifact token. Query tokens
+can enable `allow_artifact_evidence` for their own tenant. The local equivalent
+is `clio mcp --stdio --data-dir DATA --tenant-id example --allow-artifact-evidence`.
+Read `data_base64` and advance to `next_offset` while `truncated` is true.
+
+For offline use, stop the artifact owner before running these commands.
+
+```sh
+clio artifact --data-dir DATA --domain example put payload.bin
+clio artifact --data-dir DATA --domain example inspect "$artifact_id"
+clio artifact --data-dir DATA --domain example ref report --artifact-id "$artifact_id" --expires-ms "$expires_ms"
+clio artifact --data-dir DATA --domain example get "$artifact_id" > restored.bin
+clio artifact --data-dir DATA --domain example gc
+```
+
+Register a ref before the upload lease expires for every log or remote host
+reference. Set its expiry in epoch milliseconds to cover the full retention
+period. Local assertion Set rows protect their references until pruned.
+Redaction permanently denies the same content in that domain. If purge is
+pending, retry GC or restart the owner. Backups require separate cleanup.
+
+On Edge, apply `0002_artifacts.sql`, provision a stable random
+`ARTIFACT_MASTER_KEY` secret of at least 32 bytes, add dedicated artifact roles
+to `AUTH`, then set `ARTIFACTS_ENABLED=true`. Configure cumulative limits with
+`ARTIFACT_MAX_BYTES` and `ARTIFACT_MAX_OBJECTS`. The scheduled worker cleans
+expired reservations and retired uploads. It never sweeps published evidence.

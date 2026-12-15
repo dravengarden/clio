@@ -14,6 +14,7 @@ description = "WASM-ready, zero-I/O core contracts, redaction, storm budgets, an
 
 [dependencies]
 sha2.workspace = true
+hmac.workspace = true
 base64 = "0.23"
 serde.workspace = true
 serde_json.workspace = true

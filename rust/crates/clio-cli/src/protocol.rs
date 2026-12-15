@@ -65,6 +65,10 @@ pub enum Command {
     /// Serve the five read-only MCP tools on stdio.
     Mcp {
         #[arg(long)]
+        allow_artifact_evidence: bool,
+        #[arg(long, default_value = "default")]
+        tenant_id: String,
+        #[arg(long)]
         stdio: bool,
         #[command(flatten)]
         store: Store,
@@ -301,6 +305,8 @@ pub fn run(cmd: Command, now: u64) -> Result<()> {
             return Ok(());
         }
         Command::Mcp {
+            allow_artifact_evidence,
+            tenant_id,
             store,
             node,
             max_bytes,
@@ -308,6 +314,21 @@ pub fn run(cmd: Command, now: u64) -> Result<()> {
         } => {
             let mut ctx = store.context()?;
             ctx.node_id = node;
+            if allow_artifact_evidence {
+                let policy = ExecPolicy {
+                    allow_artifact_evidence: true,
+                    data_dir: ctx.data_dir.clone(),
+                    ..Default::default()
+                };
+                ctx.auth = clio_query::AuthContext::bind(
+                    Some(tenant_id),
+                    None,
+                    policy,
+                    None,
+                    TargetsConfig::default(),
+                )
+                .auth;
+            }
             return clio_mcp::McpServer::new(ctx, env!("CARGO_PKG_VERSION"))
                 .with_max_bytes(max_bytes)
                 .serve_stdio(io::stdin().lock(), io::stdout().lock());

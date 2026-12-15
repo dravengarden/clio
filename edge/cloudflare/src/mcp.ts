@@ -46,7 +46,10 @@ export async function mcp(req: Request, env: Env, ctx: AuthContext, wasm: Bridge
   let payload: unknown,
     isError = false,
     cap = ctx.policy.max_bytes;
-  if (params.name === "clio_describe") {
+  if (params.name === "clio_evidence" && Object.hasOwn(args, "artifact_id")) {
+    payload = { error: "unsupported_on_edge", telemetry_untrusted: true };
+    isError = true;
+  } else if (params.name === "clio_describe") {
     const root = !args.topic || args.topic === "root";
     cap = root ? 1024 : 1536;
     payload = {

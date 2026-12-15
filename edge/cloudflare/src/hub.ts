@@ -127,6 +127,7 @@ export function capabilities(env: Env, ctx: AuthContext) {
     node: env.NODE_ID,
     proto: [1],
     assertions_v1: false,
+    artifacts_v1: env.ARTIFACTS_ENABLED === true,
     plan_v1: false,
     compare_v1: false,
     version: "1",

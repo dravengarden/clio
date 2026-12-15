@@ -80,3 +80,35 @@ impl QueryContext {
         q
     }
 }
+
+impl AuthContext {
+    #[must_use]
+    pub fn allow_artifact_evidence(&self) -> bool {
+        self.policy.allow_artifact_evidence
+            && self.allows("local")
+            && self.permits("evidence")
+            && self.tenant.is_some()
+            && self
+                .policy
+                .tenant_id
+                .as_ref()
+                .is_none_or(|id| Some(id) == self.tenant.as_ref())
+    }
+    pub fn artifact(&self, id: &str) -> std::io::Result<clio_fs::artifacts::Download> {
+        let denied = || std::io::Error::other("not_found");
+        if !self.allow_artifact_evidence() {
+            return Err(denied());
+        }
+        let root = self
+            .policy
+            .artifact_root
+            .as_ref()
+            .or(self.policy.data_dir.as_ref())
+            .ok_or_else(denied)?;
+        clio_fs::artifacts::download(root, self.tenant.as_ref().unwrap(), id)
+    }
+    #[must_use]
+    pub fn artifact_cap(&self) -> u32 {
+        self.policy.max_bytes
+    }
+}

@@ -217,6 +217,7 @@ name = "clio-core"
 version = "0.3.0"
 dependencies = [
  "base64",
+ "hmac",
  "regex",
  "serde",
  "serde_json",
@@ -230,6 +231,7 @@ version = "0.3.0"
 dependencies = [
  "clio-compute",
  "clio-core",
+ "getrandom 0.2.17",
  "libc",
  "serde",
  "serde_json",
@@ -243,6 +245,7 @@ name = "clio-mcp"
 version = "0.3.0"
 dependencies = [
  "anyhow",
+ "base64",
  "clio-core",
  "clio-fs",
  "clio-query",

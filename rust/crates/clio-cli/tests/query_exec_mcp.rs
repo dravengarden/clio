@@ -499,3 +499,41 @@ fn assertion_cli_busy_and_exec_tenant() {
     );
     drop(owner);
 }
+
+#[test]
+fn artifact_cli_and_final_rpc_preview_budget() {
+    let d = Data::new("artifact");
+    fs::write(d.0.join("file"), vec![42; 8000]).unwrap();
+    let put: Value =
+        serde_json::from_str(&d.run(&["artifact", "put", "file", "--data-dir", "."], "", 0))
+            .unwrap();
+    let id = put["artifact_id"].as_str().unwrap();
+    assert_eq!(
+        d.run(&["artifact", "get", id, "--data-dir", "."], "", 0),
+        "*".repeat(8000)
+    );
+    let input=json!({"jsonrpc":"2.0","id":"quoted\"","method":"tools/call","params":{"name":"clio_evidence","arguments":{"artifact_id":id,"max_bytes":512,"offset":7}}}).to_string();
+    for (flags, denied) in [
+        (&[][..], true),
+        (&["--allow-artifact-evidence", "--tenant-id", "b"][..], true),
+        (&["--allow-artifact-evidence"][..], false),
+    ] {
+        let mut args = vec!["mcp", "--stdio", "--data-dir", "."];
+        args.extend_from_slice(flags);
+        let out = d.run(&args, &input, 0);
+        assert!(out.len() <= 512);
+        let rpc: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(rpc["result"]["isError"], denied);
+        if !denied {
+            let v: Value =
+                serde_json::from_str(rpc["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(v["truncated"], true);
+            assert_eq!(v["telemetry_untrusted"], true);
+            assert_eq!(
+                v["next_offset"],
+                7 + v["data_base64"].as_str().unwrap().len() / 4 * 3
+            );
+        }
+    }
+}

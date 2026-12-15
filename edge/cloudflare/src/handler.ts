@@ -1,3 +1,4 @@
+import { artifacts, sweepArtifacts } from "./artifacts.js";
 import { authenticate, type Role } from "./auth.js";
 import { upload } from "./batch.js";
 import { check, read, type Env } from "./common.js";
@@ -24,6 +25,10 @@ const routes: Record<string, Role> = {
 async function handle(req: Request, env: Env, wasm: Bridge) {
   const url = new URL(req.url),
     path = url.pathname.slice(4);
+  if (url.pathname.startsWith("/v1/artifacts/")) {
+    check(env.ARTIFACTS_ENABLED === true,404);
+    return artifacts(req,env,path.slice(10));
+  }
   check(url.pathname.startsWith("/v1/") && Object.hasOwn(routes, path), 404);
   check(req.method === (["capabilities", "usage", "doorbell"].includes(path) ? "GET" : "POST"), 405);
   const role = routes[path];
@@ -91,6 +96,10 @@ export function worker(module: WebAssembly.Module) {
       }
     },
     async scheduled(_event: ScheduledController, env: Env) {
+      if (env.ARTIFACTS_ENABLED === true) await guarded(env, {path:"sweep"}, async services => {
+        await sweepArtifacts(services);
+        return new Response(null,{status:204});
+      });
       await guarded(env, { path: "sweep" }, async (services) => {
         await sweepRelay(services);
         return new Response(null, { status: 204 });

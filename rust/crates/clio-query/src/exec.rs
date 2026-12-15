@@ -80,6 +80,10 @@ pub struct ExecLimits {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecPolicy {
+    #[serde(default)]
+    pub allow_artifact_evidence: bool,
+    #[serde(skip)]
+    pub artifact_root: Option<PathBuf>,
     pub tenant_id: Option<String>,
     #[serde(default = "default_version")]
     pub version: u8,
@@ -146,6 +150,8 @@ impl Default for ExecPolicy {
             allowed_ops: None,
             force_redact: true,
             allow_command_source: false,
+            allow_artifact_evidence: false,
+            artifact_root: None,
         }
     }
 }

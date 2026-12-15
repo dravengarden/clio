@@ -130,12 +130,12 @@ export async function guarded(env: Env, plan: Plan, dispatch: (env: Env) => Prom
   reserved.worker_requests = 1n;
   reserved.d1_rows_read = sweep ? 2048n : 1024n;
   reserved.d1_rows_written = sweep ? 384n : 128n;
-  if (plan.path === "relay/push") {
+  if (plan.path === "relay/push" || plan.path === "artifact_put") {
     reserved.r2_class_a_ops = 1n;
     reserved.r2_stored_bytes = bytes;
   }
   if (plan.path === "relay/ack" || sweep) reserved.r2_class_a_ops = sweep ? 8n : 1n;
-  if (plan.path === "relay/lease") reserved.r2_class_b_ops = 1n;
+  if (plan.path === "relay/lease" || plan.path === "artifact_get") reserved.r2_class_b_ops = 1n;
   if (plan.bell) {
     reserved.do_requests = 1n;
     reserved.do_active_ms = 1000n;
@@ -172,9 +172,9 @@ export async function guarded(env: Env, plan: Plan, dispatch: (env: Env) => Prom
         if (result) actual.r2_stored_bytes += uint(result.size);
         return result;
       },
-      get(key) {
+      get(key, options) {
         actual.r2_class_b_ops++;
-        return bucket.get(key);
+        return bucket.get(key, options);
       },
       delete(key) {
         actual.r2_class_a_ops++;

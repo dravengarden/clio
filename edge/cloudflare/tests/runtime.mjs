@@ -50,9 +50,9 @@ class Bucket {
     await this.after?.(key);
     return { size: this.size ?? data.length };
   }
-  async get(key) {
+  async get(key, options) {
     const data = this.data.get(key);
-    if (data) return new Response(data);
+    if (data) return new Response(options ? data.slice(options.range.offset, options.range.offset + options.range.length) : data);
   }
   async delete(key) {
     await this.ondelete?.(key);
