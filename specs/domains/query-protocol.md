@@ -50,7 +50,9 @@ hook boundary on the executor without implementing billing logic.
 - Verified-by: `test:rust/crates/clio-query/src/pages.rs::trace_parent_pagination_and_exact_leaf_sum`
 - Verified-by: `test:rust/crates/clio-core/src/protocol.rs::records_projection_validation`
 - Verified-by: `test:rust/crates/clio-core/src/protocol.rs::exact_sum_identity_missing_and_overflow`
-- Verified-by: `manual:Automated QueryV1 assertions, plan (<= 48 KiB JSON Value), and compare schema validation, capability gating, and cursor-excluded query_hash tests to be anchored in clio-core and clio-query during implementation.`
+- Verified-by: `test:rust/crates/clio-core/src/protocol.rs::assertion_cursor_hash_plan_size_and_cohort_scope`
+- Verified-by: `test:rust/crates/clio-query/src/exec.rs::assertion_capability_negotiation`
+- Verified-by: `check:check`
 
 ### req-q1p002: Zero-daemon remote exec, target resolver, and deterministic federation merge
 

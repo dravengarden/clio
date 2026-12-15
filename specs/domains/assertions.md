@@ -79,7 +79,10 @@ in `clio-fs` (partitioned internally by `tenant_id`, with an independent
     fail closed on unknown required features so future Stage B1 GC sweeps can
     never silently drop assertion-referenced roots.
 
-- Verified-by: `manual:Automated assertions-v1 WAL fsync-before-ack, monotonic recorded_time_ns, retry-safe post-scrub idempotency/conflict, same-revision fork preservation, chain-atomic retention + pruned_through_ns watermark, separate bounded pins file, compacted postings index, and canonical node-id tests to be anchored in clio-core and clio-fs during implementation.`
+- Verified-by: `test:rust/crates/clio-core/src/assertion.rs::assertion_wire_is_exact_closed_and_scrubbed`
+- Verified-by: `test:rust/crates/clio-fs/src/assertions.rs::assertion_snapshot_chain_retention_and_integrity`
+- Verified-by: `test:rust/crates/clio-fs/src/assertions.rs::assertion_commit_point_policy_and_pin_integrity`
+- Verified-by: `check:check`
 
 ### req-b0a002: Separated authenticated Assertion API (writes & pins), CLI commands, and bounded OTLP mapping
 
@@ -126,7 +129,9 @@ introducing domain nouns:
     `"partial"` (`otlp_mapping_queue_loss`). Callers requiring durable
     fsync-before-ack use `POST /v1/assertions`.
 
-- Verified-by: `manual:Automated [assertions_api] listener isolation, auth/tenant binding, batch idempotency/conflict, live pin/unpin API, offline CLI lock handling, and fixed-tenant/lineage-allowlist OTLP mapping with durable queue-loss accounting tests to be anchored in clio-server and clio-cli during implementation.`
+- Verified-by: `test:rust/crates/clio-server/src/services.rs::assertion_listener_auth_pins_and_mapping`
+- Verified-by: `test:rust/crates/clio-cli/tests/query_exec_mcp.rs::assertion_cli_busy_and_exec_tenant`
+- Verified-by: `check:check`
 
 ### req-b0q001: Honest `OperationV1::Assertions` queries (`lookup`, `latest`, `anti_join`)
 
@@ -181,7 +186,11 @@ import paths:
   disabled (`assertions_v1: false`), while supporting federated HTTPS
   drill-down to authorized targets advertising `assertions_v1: true`.
 
-- Verified-by: `manual:Automated assertions lookup/latest/anti_join, shared store root + ExecPolicy tenant isolation, missing-store unavailable, coordinator-side multi-target resolution, pinned cursor as_of_recorded_ns, unaddressable legacy record accounting, partial/truncated right-hand honesty, and 5-tool MCP tests to be anchored in clio-query, clio-mcp, and clio-cli during implementation.`
+- Verified-by: `test:rust/crates/clio-query/src/pages.rs::assertion_lookup_latest_join_and_federation`
+- Verified-by: `test:rust/crates/clio-query/src/pages.rs::assertion_legacy_gap_and_comparison_honesty`
+- Verified-by: `test:rust/crates/clio-cli/tests/query_exec_mcp.rs::assertion_cli_busy_and_exec_tenant`
+- Verified-by: `test:rust/crates/clio-mcp/src/lib.rs::mcp_exposes_five_readonly_tools_and_enforces_discovery_size_caps`
+- Verified-by: `check:check`
 
 ### req-b0q002: Bounded read-only `OperationV1::Plan` and generalized Cohort `OperationV1::Compare`
 
@@ -231,4 +240,9 @@ paths):
     `>= 1`, default `1`), unresolved assertion forks on compared keys, or
     incompatible populations/histograms.
 
-- Verified-by: `manual:Automated read-only PlanV1-over-QueryV1 (<= 48 KiB JSON Value, checked i128 Sum, side-effect rejection, window_exceeds_query_range honesty, per_target fan-out), generalized Cohort Compare nested admission + exact metric/assertion deltas + incomparable_reasons honesty, and 5-tool MCP tests to be anchored in clio-core, clio-compute, clio-query, clio-mcp, and clio-cli during implementation.`
+- Verified-by: `test:rust/crates/clio-core/src/protocol.rs::assertion_cursor_hash_plan_size_and_cohort_scope`
+- Verified-by: `test:rust/crates/clio-query/src/pages.rs::assertion_legacy_gap_and_comparison_honesty`
+- Verified-by: `test:rust/crates/clio-mcp/src/lib.rs::mcp_exposes_five_readonly_tools_and_enforces_discovery_size_caps`
+- Verified-by: `test:rust/crates/clio-compute/src/reduce.rs::assertion_plan_sum_preserves_wide_integer`
+- Verified-by: `test:rust/crates/clio-query/src/pages.rs::assertion_plan_and_compare_end_to_end`
+- Verified-by: `check:check`
