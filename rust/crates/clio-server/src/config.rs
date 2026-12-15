@@ -346,6 +346,8 @@ pub enum TraceMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RedMetricsConfig {
+    #[serde(default)]
+    pub include_release: bool,
     pub enabled: bool,
     pub flush_interval: String,
     pub max_series_per_service: usize,
@@ -357,6 +359,7 @@ impl Default for RedMetricsConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            include_release: false,
             flush_interval: "15s".into(),
             max_series_per_service: 2000,
             max_global_series: 16000,
@@ -2755,4 +2758,14 @@ fn diagnostic_and_red_preflight() {
     ] {
         assert!(!validate(invalid), "{invalid}");
     }
+}
+
+#[test]
+fn red_release_is_opt_in() {
+    assert!(!RedMetricsConfig::default().include_release);
+    assert!(
+        toml::from_str::<RedMetricsConfig>("include_release = true")
+            .unwrap()
+            .include_release
+    );
 }

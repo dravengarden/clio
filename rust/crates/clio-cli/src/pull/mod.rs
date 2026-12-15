@@ -1,6 +1,7 @@
 //! Independent journal and Prometheus adapters sharing a private state directory.
 mod exposition;
 mod journal;
+mod probe;
 mod prometheus;
 mod transport;
 
@@ -53,6 +54,10 @@ enum Action {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
+    #[serde(default)]
+    probe: Vec<probe::Probe>,
+    #[serde(default)]
+    job: Vec<clio_query::jobs::Profile>,
     source: Option<String>,
     #[serde(default)]
     prometheus: Vec<prometheus::Target>,
@@ -189,6 +194,8 @@ pub fn run(args: Args) -> Result<()> {
         "absolute paths required"
     );
     prometheus::validate(&cfg.prometheus)?;
+    probe::validate(&cfg.probe)?;
+    clio_query::jobs::validate(&cfg.job)?;
     if let Some(source) = &cfg.source {
         ensure!(prometheus::valid_id(source), "invalid source");
         let pull = cfg.pull_unit.as_ref().context("missing pull_unit")?;
@@ -208,7 +215,10 @@ pub fn run(args: Args) -> Result<()> {
             "invalid units or child timeout"
         );
     } else {
-        ensure!(!cfg.prometheus.is_empty(), "no pull adapters");
+        ensure!(
+            !cfg.probe.is_empty() || !cfg.prometheus.is_empty(),
+            "no pull adapters"
+        );
         ensure!(
             cfg.journalctl.is_none()
                 && cfg.pull_unit.is_none()
@@ -227,14 +237,18 @@ pub fn run(args: Args) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    if cfg.prometheus.is_empty() || args.action.is_some() {
+    if (cfg.probe.is_empty() && cfg.prometheus.is_empty()) || args.action.is_some() {
         return runtime.block_on(cfg.acquire(args.action.is_some()));
     }
     fs_security::ensure_private_dir(&cfg.state_dir)?;
     let lock = fs_security::open_private_file_rw(&cfg.state_dir.join("prometheus.lock"), true)?;
     lock.try_lock().context("prometheus state already locked")?;
     // Dedicated workers isolate synchronous HTTP, decompression and checkpoint sync.
+    let cfg = std::sync::Arc::new(cfg);
     std::thread::scope(|scope| {
+        if !cfg.probe.is_empty() {
+            scope.spawn(|| probe::run(&cfg));
+        }
         for target in &cfg.prometheus {
             scope.spawn(|| {
                 if let Err(error) = target.run(&cfg) {

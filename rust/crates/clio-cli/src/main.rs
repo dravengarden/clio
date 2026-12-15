@@ -21,6 +21,7 @@ mod compute;
 mod errors;
 mod ingest;
 mod metric;
+mod protocol;
 #[cfg(target_os = "linux")]
 mod pull;
 mod trace;
@@ -79,6 +80,8 @@ enum ConfigCommand {
 
 #[derive(Subcommand)]
 enum Commands {
+    #[command(flatten)]
+    Protocol(protocol::Command),
     /// Send local journal entries and Prometheus scrapes over a restricted Clio Unix socket.
     #[cfg(target_os = "linux")]
     Pull(pull::Args),
@@ -413,6 +416,7 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let now_ms = now_epoch_ms();
     match cli.command {
+        Commands::Protocol(cmd) => protocol::run(cmd, now_ms)?,
         #[cfg(target_os = "linux")]
         Commands::Pull(args) => pull::run(args)?,
 

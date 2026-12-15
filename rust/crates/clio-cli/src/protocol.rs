@@ -1,0 +1,294 @@
+//! Offline `QueryV1` clients and read-only stdio transports.
+use anyhow::{Result, ensure};
+use clap::{Args, Subcommand};
+use clio_core::{
+    Coverage,
+    protocol::{OperationV1, OutputEncoding, PROTOCOL_VERSION, QueryV1, TargetSelector, TimeRange},
+};
+use clio_query::{
+    QueryContext,
+    exec::{ExecPolicy, serve_exec_once},
+    targets::TargetsConfig,
+};
+use std::{io, path::PathBuf};
+
+#[derive(Subcommand)]
+pub enum Command {
+    /// Read one `QueryV1` from stdin, or advertise capabilities.
+    Exec {
+        #[arg(long)]
+        hello: bool,
+        #[arg(long)]
+        policy: Option<PathBuf>,
+        #[arg(long)]
+        node: Option<String>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// Serve the five read-only MCP tools on stdio.
+    Mcp {
+        #[arg(long)]
+        stdio: bool,
+        #[command(flatten)]
+        store: Store,
+        #[arg(long, default_value = "local")]
+        node: String,
+        #[arg(long,default_value_t=65536,value_parser=clap::value_parser!(u32).range(512..=65536))]
+        max_bytes: u32,
+    },
+    /// Inspect application and measurement health.
+    Status {
+        #[arg(long)]
+        service: Option<String>,
+        #[command(flatten)]
+        options: Options,
+    },
+    /// Inspect retained slow spans.
+    Slow {
+        #[command(subcommand)]
+        action: Slow,
+    },
+    /// Compare release latency and error counts.
+    Compare {
+        #[arg(long)]
+        service: String,
+        #[arg(long)]
+        release: String,
+        #[arg(long)]
+        against: String,
+        #[arg(long,default_value_t=20,value_parser=clap::value_parser!(u64).range(1..))]
+        min_samples: u64,
+        #[command(flatten)]
+        options: Options,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum Slow {
+    Top {
+        #[arg(long)]
+        service: Option<String>,
+        #[arg(long, default_value_t = 1000)]
+        threshold_ms: u64,
+        #[arg(long,default_value_t=20,value_parser=clap::value_parser!(u32).range(1..))]
+        limit: u32,
+        #[command(flatten)]
+        options: Options,
+    },
+    Show {
+        trace_id: String,
+        #[command(flatten)]
+        options: Options,
+    },
+}
+
+#[derive(Args)]
+pub struct Store {
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
+    #[arg(long)]
+    sources: Option<PathBuf>,
+    #[arg(long)]
+    targets: Option<PathBuf>,
+    /// TOML with [[job]] freshness profiles.
+    #[arg(long)]
+    jobs: Option<PathBuf>,
+}
+impl Store {
+    fn context(self) -> Result<QueryContext> {
+        let user = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+            .map(|d| d.join("clio/targets.toml"));
+        let targets = self.targets.or_else(|| {
+            user.into_iter()
+                .chain([PathBuf::from("/etc/clio/targets.toml")])
+                .find(|p| p.is_file())
+        });
+        Ok(QueryContext {
+            data_dir: self.data_dir,
+            sources: self.sources,
+            jobs: self
+                .jobs
+                .as_deref()
+                .map(clio_query::jobs::load)
+                .transpose()?
+                .unwrap_or_default(),
+            targets: targets
+                .as_deref()
+                .map(TargetsConfig::load_file)
+                .transpose()?,
+            ..Default::default()
+        })
+    }
+}
+#[derive(Args)]
+pub struct Options {
+    #[command(flatten)]
+    store: Store,
+    #[arg(long, visible_alias = "at", value_delimiter = ',')]
+    target: Vec<String>,
+    #[arg(long)]
+    from: Option<String>,
+    #[arg(long)]
+    to: Option<String>,
+    #[arg(long,default_value="objects",value_parser=["objects","rows"])]
+    encoding: String,
+    #[arg(long)]
+    json: bool,
+}
+
+pub fn run(cmd: Command, now: u64) -> Result<()> {
+    let (operation, options, span) = match cmd {
+        Command::Exec {
+            hello,
+            policy,
+            node,
+            data_dir,
+        } => {
+            let mut policy = if let Some(path) = policy {
+                ExecPolicy::load_file(&path)?
+            } else {
+                let mut p = ExecPolicy::default();
+                if let Some(node) = node {
+                    p.node = node;
+                }
+                p
+            };
+            ensure!(
+                !policy.node.is_empty() && policy.node.len() <= 128,
+                "invalid node"
+            );
+            policy.data_dir = policy.data_dir.or(data_dir);
+            if hello {
+                println!(
+                    "{}",
+                    serde_json::to_string(&policy.hello(env!("CARGO_PKG_VERSION")))?
+                );
+                return Ok(());
+            }
+            let result = serve_exec_once(io::stdin().lock(), io::stdout().lock(), &policy, None)?;
+            finish(result.coverage, result.truncated);
+            return Ok(());
+        }
+        Command::Mcp {
+            store,
+            node,
+            max_bytes,
+            ..
+        } => {
+            let mut ctx = store.context()?;
+            ctx.node_id = node;
+            return clio_mcp::McpServer::new(ctx, env!("CARGO_PKG_VERSION"))
+                .with_max_bytes(max_bytes)
+                .serve_stdio(io::stdin().lock(), io::stdout().lock());
+        }
+        Command::Status { service, options } => (OperationV1::Status { service }, options, "15m"),
+        Command::Slow {
+            action:
+                Slow::Top {
+                    service,
+                    threshold_ms,
+                    limit,
+                    options,
+                },
+        } => (
+            OperationV1::SlowTop {
+                service,
+                threshold_ms,
+                limit,
+            },
+            options,
+            "1h",
+        ),
+        Command::Slow {
+            action: Slow::Show { trace_id, options },
+        } => (OperationV1::SlowShow { trace_id }, options, "1h"),
+        Command::Compare {
+            service,
+            release,
+            against,
+            min_samples,
+            options,
+        } => (
+            OperationV1::PerfCompare {
+                service,
+                release,
+                against,
+                min_samples,
+            },
+            options,
+            "24h",
+        ),
+    };
+    let ctx = options.store.context()?;
+    let query = QueryV1 {
+        v: PROTOCOL_VERSION,
+        operation,
+        range: TimeRange {
+            from_ms: super::parse_ts_bound(Some(options.from.as_deref().unwrap_or(span)), now)?
+                .unwrap_or(0),
+            to_ms: super::parse_ts_bound(options.to.as_deref(), now)?.unwrap_or(now),
+        },
+        targets: if options.target.is_empty() {
+            TargetSelector::Local
+        } else {
+            TargetSelector::Ids {
+                ids: options.target,
+            }
+        },
+        encoding: if options.json && options.encoding == "rows" {
+            OutputEncoding::Rows
+        } else {
+            OutputEncoding::Objects
+        },
+        depth: clio_core::protocol::QueryDepth::default(),
+        budget: clio_core::protocol::QueryBudget::default(),
+        tenant_id: None,
+    };
+    let result = clio_query::execute(&query, &ctx)?;
+    if options.json {
+        println!("{}", serde_json::to_string(&result)?);
+    } else if let Some(rows) = result.data["services"].as_array() {
+        println!("node\tservice\tstate\tmeasurement_health\tcoverage\tfreshness_ms");
+        for row in rows {
+            let field = |key: &str| {
+                row[key]
+                    .as_str()
+                    .unwrap_or("unknown")
+                    .escape_default()
+                    .to_string()
+            };
+            let state = field("state");
+            println!(
+                "{}\t{}\t{}\t{}\t{}\t{}",
+                field("node"),
+                field("service"),
+                if state == "unhealthy" {
+                    "failing"
+                } else {
+                    &state
+                },
+                field("measurement_health"),
+                field("coverage"),
+                row["freshness_ms"]
+            );
+        }
+        println!(
+            "coverage={} truncated={} missing={}",
+            serde_json::to_string(&result.coverage)?,
+            result.truncated,
+            serde_json::to_string(&result.scope.missing)?
+        );
+    } else {
+        println!("{}", serde_json::to_string_pretty(&result)?);
+    }
+    finish(result.coverage, result.truncated);
+    Ok(())
+}
+
+fn finish(coverage: Coverage, truncated: bool) {
+    if truncated || coverage != Coverage::Complete {
+        std::process::exit(3)
+    }
+}

@@ -1,0 +1,12 @@
+version = 1
+
+[targets.node-a]
+via = ["local"]
+data_dir = "/var/lib/clio"
+
+[targets.node-b]
+via = ["ssh://node-b.example.invalid"]
+services = ["api", "worker"]
+
+[groups]
+fleet = ["node-a", "node-b"]

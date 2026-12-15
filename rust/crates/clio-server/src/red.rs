@@ -8,10 +8,10 @@ use crate::{
 use clio_core::{Definition, ExplicitHistogram, Number, diagnostics::scrub_text};
 use clio_otlp::{
     AggregationTemporality::Cumulative, MetricStreamIdentity, OtlpMetricData, OtlpMetricPoint,
-    OtlpSpan,
+    OtlpSpan, SpanKind, SpanStatusCode,
 };
 use std::{
-    hash::{BuildHasher, RandomState},
+    hash::{BuildHasher, Hash, Hasher, RandomState},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -47,21 +47,54 @@ impl Label {
     }
 }
 
+#[derive(Clone, Copy, Hash, PartialEq, Eq, Default)]
+// Two compact enums plus this label fit the previous pair of string slices.
+struct Release([u8; 30]);
+impl Release {
+    fn normalized(value: &str) -> Self {
+        let mut bytes = [0; 30];
+        let value = if !value.is_empty()
+            && value.len() <= bytes.len()
+            && value
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._+-".contains(&c))
+            && scrub_text(value) == value
+        {
+            value
+        } else {
+            "unknown"
+        };
+        bytes[..value.len()].copy_from_slice(value.as_bytes());
+        Self(bytes)
+    }
+    fn text(&self) -> &str {
+        std::str::from_utf8(&self.0).unwrap().trim_end_matches('\0')
+    }
+}
 pub(crate) struct Update {
+    release: Release,
     service: Label,
     name: Label,
-    kind: &'static str,
-    status: &'static str,
+    kind: SpanKind,
+    status: SpanStatusCode,
     duration: f64,
     exemplar: Option<[u8; 16]>,
 }
 impl Update {
     pub(crate) fn new(def: &Definition, s: &OtlpSpan) -> Self {
         Self {
+            release: Release::normalized(
+                def.resource
+                    .as_ref()
+                    .and_then(|r| r.get("attributes"))
+                    .and_then(|a| a.get("service.version"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("unknown"),
+            ),
             service: Label::new(def.service_name().unwrap_or("unknown")),
             name: Label::new(&s.name),
-            kind: s.kind.as_str(),
-            status: s.status_code.as_str(),
+            kind: s.kind,
+            status: s.status_code,
             duration: s.duration_ms() / 1000.,
             exemplar: if s.is_failure() {
                 id(&s.trace_id)
@@ -76,12 +109,25 @@ struct Service {
     ordinary: usize,
     overflow: usize,
 }
-#[derive(PartialEq, Eq, Hash)]
+#[derive(PartialEq, Eq)]
 struct Key {
+    release: Release,
     service: usize,
     name: Label,
-    kind: &'static str,
-    status: &'static str,
+    kind: SpanKind,
+    status: SpanStatusCode,
+}
+impl Hash for Key {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        (
+            self.service,
+            self.name,
+            self.kind as u8,
+            self.status as u8,
+            self.release,
+        )
+            .hash(h);
+    }
 }
 struct Tuple {
     key: Key,
@@ -92,6 +138,7 @@ struct Tuple {
     exemplar: Option<[u8; 16]>,
 }
 struct Accumulator {
+    include_release: bool,
     services: Vec<Service>,
     tuples: Vec<Tuple>,
     heads: Box<[usize]>,
@@ -115,6 +162,7 @@ impl Accumulator {
         );
         let services = c.max_services.min(total.div_ceil(reserve));
         Self {
+            include_release: c.include_release,
             services: Vec::with_capacity(services),
             tuples: Vec::with_capacity(total),
             heads: vec![usize::MAX; total].into_boxed_slice(),
@@ -161,6 +209,11 @@ impl Accumulator {
     fn add(&mut self, u: &Update) -> Option<()> {
         let service = self.service(u.service)?;
         let mut key = Key {
+            release: if self.include_release {
+                u.release
+            } else {
+                Release::default()
+            },
             service,
             name: u.name,
             kind: u.kind,
@@ -174,6 +227,7 @@ impl Accumulator {
                 || self.services[service].ordinary >= self.per - reserve)
         {
             key.name = other;
+            key.release = Release::default();
             (b, slot) = self.locate(&key);
         }
         let i = if let Some(i) = slot {
@@ -213,15 +267,15 @@ impl Accumulator {
         let service = self.services[t.key.service].name.text();
         let (identity, stream_fingerprint) =
             MetricStreamIdentity::scoped_service("clio.span_red", "1");
-        let calls = OtlpMetricPoint {
+        let mut calls = OtlpMetricPoint {
             service: service.into(),
             stream_fingerprint,
             stream_identity: Arc::new(identity),
             attributes: [
                 ("service", service),
                 ("span_name", t.key.name.text()),
-                ("kind", t.key.kind),
-                ("status", t.key.status),
+                ("kind", t.key.kind.as_str()),
+                ("status", t.key.status.as_str()),
             ]
             .into_iter()
             .map(|(k, v)| (k.into(), v.into()))
@@ -239,6 +293,18 @@ impl Accumulator {
                 is_monotonic: true,
             },
         };
+        if self.include_release {
+            let release = t.key.release.text();
+            calls.attributes.insert(
+                "service.version".into(),
+                if release.is_empty() {
+                    "unknown"
+                } else {
+                    release
+                }
+                .into(),
+            );
+        }
         let hist = OtlpMetricPoint {
             name: "clio_span_duration_seconds".into(),
             unit: "s".into(),
@@ -382,10 +448,11 @@ fn red_preserves_http_operations_and_folds_raw_urls() {
     ] {
         let mut acc = Accumulator::new(&RedMetricsConfig::default(), 16384);
         acc.add(&Update {
+            release: Release::default(),
             service: Label::new("shop"),
             name: Label::new(name),
-            kind: "server",
-            status: "ok",
+            kind: SpanKind::Server,
+            status: SpanStatusCode::Ok,
             duration: 0.01,
             exemplar: None,
         })
@@ -407,10 +474,11 @@ fn red_storm_reserves_pairs_and_bounds_services_and_exemplars() {
     let mut acc = Accumulator::new(&cfg, 16384);
     for i in 0..10000 {
         let u = Update {
+            release: Release::default(),
             service: Label::new(&format!("app{}", i % 50)),
             name: Label::new(&format!("op{i}")),
-            kind: "internal",
-            status: "error",
+            kind: SpanKind::Internal,
+            status: SpanStatusCode::Error,
             duration: 0.005,
             exemplar: Some([i as u8; 16]),
         };
@@ -431,10 +499,11 @@ fn red_storm_reserves_pairs_and_bounds_services_and_exemplars() {
     let mut acc = Accumulator::new(&cfg, 16384);
     for i in 0..18 {
         let u = Update {
+            release: Release::default(),
             service: Label::new("app"),
             name: Label::new("call"),
-            kind: clio_otlp::SpanKind::from_proto(i / 3).as_str(),
-            status: clio_otlp::SpanStatusCode::from_proto(i % 3).as_str(),
+            kind: clio_otlp::SpanKind::from_proto(i / 3),
+            status: clio_otlp::SpanStatusCode::from_proto(i % 3),
             duration: 0.01,
             exemplar: None,
         };
@@ -459,10 +528,11 @@ fn red_rate_and_histogram_quantile_across_reset() {
             [4, 5]
         } {
             acc.add(&Update {
+                release: Release::default(),
                 service: Label::new("shop"),
                 name: Label::new("call"),
-                kind: "internal",
-                status: "ok",
+                kind: SpanKind::Internal,
+                status: SpanStatusCode::Ok,
                 duration: 0.005,
                 exemplar: None,
             })
@@ -495,4 +565,39 @@ fn red_rate_and_histogram_quantile_across_reset() {
     assert!((evaluate("rate(clio_span_calls_total[5s])") - 1.).abs() < 1e-9);
     let latency = evaluate("histogram_quantile(0.95, rate(clio_span_duration_seconds[5s]))");
     assert!(latency > 0. && latency <= 0.005);
+}
+
+#[test]
+fn red_release_is_bounded_and_folds_overflow() {
+    for include_release in [false, true] {
+        let cfg = RedMetricsConfig {
+            include_release,
+            max_series_per_service: 40,
+            max_global_series: 40,
+            ..Default::default()
+        };
+        let mut a = Accumulator::new(&cfg, 16384);
+        for i in 0..500 {
+            a.add(&Update {
+                release: Release::normalized(&format!("v{i}")),
+                service: Label::new("api"),
+                name: Label::new("GET"),
+                kind: SpanKind::Server,
+                status: SpanStatusCode::Ok,
+                duration: 0.1,
+                exemplar: None,
+            })
+            .unwrap();
+        }
+        assert_eq!(a.tuples.len(), if include_release { 3 } else { 1 });
+        for p in a.points(&a.tuples[0], 1, 2) {
+            assert_eq!(
+                p.attributes
+                    .get("service.version")
+                    .and_then(serde_json::Value::as_str),
+                include_release.then_some("v0")
+            );
+        }
+    }
+    assert_eq!(Release::normalized("bad?token").text(), "unknown");
 }

@@ -39,6 +39,7 @@ pub struct JobRecord {
 
 pub struct McpServer {
     ctx: QueryContext,
+    max_bytes: u32,
     jobs: BTreeMap<String, JobRecord>,
     version: String,
 }
@@ -48,19 +49,37 @@ impl McpServer {
     pub fn new(ctx: QueryContext, version: impl Into<String>) -> Self {
         Self {
             ctx,
+            max_bytes: HARD_MCP_MAX_BYTES,
             jobs: BTreeMap::new(),
             version: version.into(),
         }
     }
 
+    #[must_use]
+    pub fn with_max_bytes(mut self, cap: u32) -> Self {
+        self.max_bytes = cap.clamp(512, HARD_MCP_MAX_BYTES);
+        self
+    }
     pub fn insert_job(&mut self, job: JobRecord) {
         self.jobs.insert(job.id.clone(), job);
     }
 
     /// Run line-delimited JSON-RPC 2.0 MCP loop over `reader` / `writer`.
     pub fn serve_stdio<R: BufRead, W: Write>(&mut self, reader: R, mut writer: W) -> Result<()> {
-        for line in reader.lines() {
-            let line = line.context("read MCP stdio line")?;
+        use std::io::Read;
+        let mut reader = reader;
+        loop {
+            let mut line = String::new();
+            if reader
+                .by_ref()
+                .take(65537)
+                .read_line(&mut line)
+                .context("read MCP stdio line")?
+                == 0
+            {
+                break;
+            }
+            anyhow::ensure!(line.len() <= 65536, "oversized MCP request");
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -151,7 +170,27 @@ impl McpServer {
         };
 
         match outcome {
-            Ok(payload) => {
+            Ok(mut payload) => {
+                let cap = if name == "clio_describe" {
+                    if payload.get("tools").is_some() {
+                        MAX_DISCOVERY_ROOT_BYTES
+                    } else {
+                        MAX_DISCOVERY_TOPIC_BYTES
+                    }
+                } else {
+                    self.max_bytes as usize
+                };
+                if serde_json::to_vec(&payload).unwrap_or_default().len() > cap {
+                    if name == "clio_describe" {
+                        payload["targets"] = json!(["local"]);
+                        if payload.get("groups").is_some() {
+                            payload["groups"] = json!({});
+                        }
+                        payload["truncated"] = json!(true);
+                    } else {
+                        payload = json!({"truncated":true,"telemetry_untrusted":true,"coverage":"partial","reasons":["byte_budget"]});
+                    }
+                }
                 // Single compact JSON text block (never duplicate structuredContent + JSON text).
                 let compact = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
                 Ok(json!({
@@ -159,7 +198,12 @@ impl McpServer {
                     "isError": false
                 }))
             }
-            Err(err_payload) => {
+            Err(mut err_payload) => {
+                if serde_json::to_vec(&err_payload).unwrap_or_default().len()
+                    > self.max_bytes as usize
+                {
+                    err_payload = json!({"error":"request or result exceeds budget","stub":"clio_describe({topic: op})"});
+                }
                 let compact = serde_json::to_string(&err_payload).unwrap_or_else(|_| "{}".into());
                 Ok(json!({
                     "content": [{ "type": "text", "text": compact }],
@@ -191,7 +235,7 @@ impl McpServer {
                 "ops": [
                     "status", "logs", "aggregate", "metrics", "trace",
                     "errors.top", "errors.show", "errors.compare",
-                    "slow.top", "slow.show", "perf.compare", "episodes"
+                    "slow.top", "slow.show", "perf.compare", "episodes","job"
                 ],
                 "targets": target_names,
                 "defaults": { "window": "15m", "rows": 50, "bytes": DEFAULT_MAX_BYTES, "encoding": "objects" },
@@ -230,7 +274,7 @@ impl McpServer {
                     "status_default_bytes": DEFAULT_STATUS_MAX_BYTES,
                     "query_default_bytes": DEFAULT_MAX_BYTES,
                     "evidence_default_bytes": DEFAULT_EVIDENCE_MAX_BYTES,
-                    "hard_max_bytes": HARD_MCP_MAX_BYTES
+                    "hard_max_bytes": self.max_bytes
                 }
             }));
         }
@@ -249,7 +293,7 @@ impl McpServer {
         Ok(json!({
             "topic": topic,
             "stub": stub,
-            "limits": { "default_bytes": DEFAULT_MAX_BYTES, "hard_max_bytes": HARD_MCP_MAX_BYTES }
+            "limits": { "default_bytes": DEFAULT_MAX_BYTES, "hard_max_bytes": self.max_bytes }
         }))
     }
 
@@ -257,7 +301,7 @@ impl McpServer {
         let range = parse_time_range(args, 900_000).map_err(
             |msg| json!({ "error": msg, "stub": operation_ts_stub("status").unwrap_or_default() }),
         )?;
-        let targets = parse_target_selector(args);
+        let targets = parse_target_selector(args)?;
         let encoding = parse_encoding(args).map_err(|msg| json!({ "error": msg }))?;
         let max_bytes = args
             .get("max_bytes")
@@ -278,17 +322,34 @@ impl McpServer {
             range,
             depth: QueryDepth::Summary,
             budget: QueryBudget {
-                max_bytes,
+                max_bytes: max_bytes.min(self.max_bytes),
                 ..QueryBudget::default()
             },
             encoding,
             tenant_id: None,
         };
-        let res = execute(&query, &self.ctx).map_err(|e| json!({ "error": e.to_string() }))?;
-        serde_json::to_value(res).map_err(|e| json!({ "error": e.to_string() }))
+        self.execute_query(query)
+    }
+
+    fn execute_query(&self, mut query: QueryV1) -> std::result::Result<Value, Value> {
+        let stub = operation_ts_stub(query.operation.op_name());
+        if let TargetSelector::Ids { ids } = &query.targets
+            && ids.iter().any(|id| id.contains("://"))
+        {
+            return Err(json!({"error":"use configured target names","stub":stub}));
+        }
+        query.tenant_id = None;
+        query.budget.max_bytes = query.budget.max_bytes.min(self.max_bytes);
+        let res =
+            execute(&query, &self.ctx).map_err(|e| json!({"error":e.to_string(),"stub":stub}))?;
+        serde_json::to_value(res).map_err(|e| json!({"error":e.to_string(),"stub":stub}))
     }
 
     fn tool_query(&self, args: &Value) -> std::result::Result<Value, Value> {
+        if args.get("operation").is_some() {
+            let q=serde_json::from_value(args.clone()).map_err(|e|json!({"error":e.to_string(),"stub":"QueryV1 { v:1, operation:{op:string}, range:{from_ms:number,to_ms:number} }"}))?;
+            return self.execute_query(q);
+        }
         let op_name = args.get("op").and_then(Value::as_str).ok_or_else(|| {
             json!({
                 "error": "missing required field `op`",
@@ -302,7 +363,7 @@ impl McpServer {
                 "stub": operation_ts_stub(op_name).unwrap_or_default()
             })
         })?;
-        let targets = parse_target_selector(args);
+        let targets = parse_target_selector(args)?;
         let encoding = parse_encoding(args).map_err(|msg| json!({ "error": msg }))?;
         let op_args = args.get("args").unwrap_or(args);
         let operation = parse_operation(op_name, args, op_args).map_err(|msg| {
@@ -331,19 +392,13 @@ impl McpServer {
             depth: QueryDepth::Summary,
             budget: QueryBudget {
                 max_rows,
-                max_bytes,
+                max_bytes: max_bytes.min(self.max_bytes),
                 ..QueryBudget::default()
             },
             encoding,
             tenant_id: None,
         };
-        let res = execute(&query, &self.ctx).map_err(|e| {
-            json!({
-                "error": e.to_string(),
-                "stub": operation_ts_stub(op_name).unwrap_or_default()
-            })
-        })?;
-        serde_json::to_value(res).map_err(|e| json!({ "error": e.to_string() }))
+        self.execute_query(query)
     }
 
     fn tool_evidence(&self, args: &Value) -> std::result::Result<Value, Value> {
@@ -411,8 +466,14 @@ impl McpServer {
             }));
         };
 
-        assemble_evidence_packet(&selector, range, view, max_bytes, &self.ctx)
-            .map_err(|e| json!({ "error": e.to_string() }))
+        assemble_evidence_packet(
+            &selector,
+            range,
+            view,
+            max_bytes.min(self.max_bytes as usize),
+            &self.ctx,
+        )
+        .map_err(|e| json!({ "error": e.to_string() }))
     }
 
     fn tool_job(&mut self, args: &Value) -> std::result::Result<Value, Value> {
@@ -431,6 +492,8 @@ impl McpServer {
             "get" => {
                 if let Some(job) = self.jobs.get(id) {
                     Ok(serde_json::to_value(job).unwrap_or(Value::Null))
+                } else if let Some(profile) = self.ctx.jobs.iter().find(|j| j.id == id) {
+                    self.tool_query(&json!({"op":"job","id":id,"since":format!("{}s",profile.max_stale_ms.div_ceil(1000).saturating_mul(2))}))
                 } else {
                     Err(json!({ "error": format!("job `{id}` not found"), "state": "not_found" }))
                 }
@@ -465,33 +528,27 @@ fn parse_encoding(args: &Value) -> std::result::Result<OutputEncoding, String> {
     }
 }
 
-fn parse_target_selector(args: &Value) -> TargetSelector {
-    if let Some(t) = args.get("target") {
-        if let Some(s) = t.as_str() {
-            if s == "local" {
-                return TargetSelector::Local;
-            }
-            if let Some(group) = s.strip_prefix('@') {
-                return TargetSelector::Group {
-                    name: group.to_owned(),
-                };
-            }
-            return TargetSelector::Ids {
-                ids: vec![s.to_owned()],
-            };
+fn parse_target_selector(args: &Value) -> std::result::Result<TargetSelector, Value> {
+    match args.get("target") {
+        None => Ok(TargetSelector::Local),
+        Some(Value::String(s)) if s == "local" => Ok(TargetSelector::Local),
+        Some(Value::String(s)) if s.starts_with('@') => Ok(TargetSelector::Group {
+            name: s[1..].to_owned(),
+        }),
+        Some(Value::String(s)) => Ok(TargetSelector::Ids {
+            ids: vec![s.clone()],
+        }),
+        Some(Value::Array(items)) if !items.is_empty() && items.iter().all(Value::is_string) => {
+            Ok(TargetSelector::Ids {
+                ids: items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect(),
+            })
         }
-        if let Some(arr) = t.as_array() {
-            let ids: Vec<String> = arr
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect();
-            if !ids.is_empty() {
-                return TargetSelector::Ids { ids };
-            }
-        }
+        _ => Err(json!({"error":"invalid target","stub":"target?: string | string[]"})),
     }
-    TargetSelector::Local
 }
 
 fn parse_time_range(args: &Value, default_span_ms: u64) -> std::result::Result<TimeRange, String> {
@@ -645,6 +702,7 @@ fn parse_operation(
                 .and_then(Value::as_u64)
                 .unwrap_or(30),
         }),
+        "job" => Ok(OperationV1::Job { id: str_req("id")? }),
         "episodes" => Ok(OperationV1::Episodes {
             service: svc,
             open_only: args
@@ -737,7 +795,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "description": "Canonical read-only QueryV1 execution across local or authorized remote targets with honest coverage and opt-in columnar rows.",
             "inputSchema": {
                 "type": "object",
-                "required": ["op"],
+                "oneOf":[{"required":["op"]},{"required":["v","operation","range"]}],
                 "properties": {
                     "op": { "type": "string" },
                     "target": { "type": "string" },

@@ -3,17 +3,19 @@
 //! bounded AI incident packets.
 
 pub mod exec;
+pub mod jobs;
+mod perf;
 pub mod targets;
 
 use anyhow::{Result, bail};
 use clio_core::diagnostics::scrub_text;
 use clio_core::protocol::{
-    AlgebraicPartial, DataAuthority, ErrorTopPartition, LogPartition, MAX_TRACE_BFS_TARGETS,
-    NextHandle, OperationV1, OutputEncoding, PROTOCOL_VERSION, QueryBudget, QueryV1, QuotaDecision,
-    QuotaPolicy, RedSnapshot, Resolution, ResultV1, Scope, ScopeBasis, ServiceStatusV1,
-    StaticQuotaPolicy, StatusInputs, TargetAttempt, TargetSelector, TimeRange, TraceSpanSummary,
-    combine_federated_coverage, derive_service_status, merge_error_top_k, merge_log_suffix,
-    merge_trace_spans, to_columnar_rows,
+    AlgebraicPartial, DataAuthority, ErrorTopPartition, HealthState, LogPartition,
+    MAX_TRACE_BFS_TARGETS, NextHandle, OperationV1, OutputEncoding, PROTOCOL_VERSION, QueryBudget,
+    QueryV1, QuotaDecision, QuotaPolicy, RedSnapshot, Resolution, ResultV1, Scope, ScopeBasis,
+    ServiceStatusV1, StaticQuotaPolicy, StatusInputs, TargetAttempt, TargetSelector, TimeRange,
+    TraceSpanSummary, combine_federated_coverage, derive_service_status, merge_error_top_k,
+    merge_log_suffix, merge_trace_spans, to_columnar_rows,
 };
 use clio_core::{
     Coverage, EvidenceRef, ExpHistogram, Filter, QuerySpec, Row, Severity, SuggestedQueryRef,
@@ -35,6 +37,7 @@ const MAX_ERROR_GROUPS: usize = 1_024;
 const MAX_RELEASES_PER_GROUP: usize = 32;
 
 pub struct QueryContext {
+    pub jobs: Vec<jobs::Profile>,
     pub node_id: String,
     pub data_dir: Option<PathBuf>,
     pub dirs: Vec<PathBuf>,
@@ -47,6 +50,7 @@ impl Default for QueryContext {
     fn default() -> Self {
         Self {
             node_id: "local".into(),
+            jobs: Vec::new(),
             data_dir: None,
             dirs: Vec::new(),
             sources: None,
@@ -73,9 +77,12 @@ pub fn query_hash(query: &QueryV1) -> Result<String> {
 /// telemetry strings before returning them to AI/MCP callers.
 #[must_use]
 pub fn sanitize_untrusted_text(input: &str, max_bytes: usize) -> String {
-    let scrubbed = scrub_text(input);
+    let scrubbed = scrub_text(&clio_core::redact_structured_str(input));
     let mut clean = String::with_capacity(scrubbed.len().min(max_bytes));
     for ch in scrubbed.chars() {
+        if clean.len() >= max_bytes {
+            break;
+        }
         if ch.is_control() && ch != '\n' && ch != '\t' {
             clean.push(' ');
         } else {
@@ -124,8 +131,25 @@ pub fn execute(query: &QueryV1, ctx: &QueryContext) -> Result<ResultV1<Value>> {
         );
     }
 
-    if resolved.len() == 1 && matches!(resolved[0].via.as_slice(), [Transport::Local { .. }]) {
+    if matches!(query.targets, TargetSelector::Local) {
         return execute_local_query(&bounded_query, ctx);
+    }
+    if let [target] = resolved.as_slice()
+        && let [Transport::Local { data_dir }] = target.via.as_slice()
+    {
+        let local = QueryContext {
+            node_id: target.id.clone(),
+            data_dir: data_dir.clone(),
+            jobs: ctx.jobs.clone(),
+            dirs: ctx.dirs.clone(),
+            sources: ctx.sources.clone(),
+            targets: None,
+            policy: Box::new(StaticQuotaPolicy {
+                max_budget: effective_budget,
+                ..Default::default()
+            }),
+        };
+        return execute_local_query(&bounded_query, &local);
     }
 
     execute_federated(&bounded_query, &resolved, ctx)
@@ -145,6 +169,14 @@ fn execute_federated(
     let mut pending: Vec<String> = Vec::new();
     let mut reasons: Vec<String> = Vec::new();
 
+    let mut leaf = query.clone();
+    if matches!(
+        query.operation,
+        OperationV1::Logs { .. } | OperationV1::Status { .. } | OperationV1::SlowTop { .. }
+    ) {
+        leaf.encoding = OutputEncoding::Objects;
+    }
+    let leaf = &leaf;
     for chunk in resolved.chunks(MAX_FANOUT_CONCURRENCY) {
         let chunk_outcomes: Vec<(String, TargetAttempt, Option<ResultV1<Value>>)> =
             std::thread::scope(|scope| {
@@ -152,7 +184,7 @@ fn execute_federated(
                 for target in chunk {
                     handles.push(
                         scope.spawn(move || {
-                            run_single_target(target, query, ctx, per_target_deadline)
+                            run_single_target(target, leaf, ctx, per_target_deadline)
                         }),
                     );
                 }
@@ -179,7 +211,7 @@ fn execute_federated(
             });
 
         for (id, attempt, maybe_res) in chunk_outcomes {
-            if let Some(res) = maybe_res {
+            if let Some(res) = maybe_res.filter(|r| r.coverage != Coverage::Unavailable) {
                 leaf_results.push((id, res));
             } else {
                 missing.push(id.clone());
@@ -222,28 +254,31 @@ fn execute_federated(
         })
     };
 
-    Ok(ResultV1 {
-        v: PROTOCOL_VERSION,
-        op: query.operation.op_name().into(),
-        query_hash: qhash,
-        coverage,
-        resolution: Resolution::L0,
-        as_of_ms,
-        population: federated_population_label(&query.operation).into(),
-        truncated: truncated || extra_truncated,
-        telemetry_untrusted: true,
-        authority: None,
-        scope: Scope {
-            basis: ScopeBasis::Explicit,
-            expected,
-            answered,
-            missing,
-            targets: attempts,
+    bounded_result(
+        ResultV1 {
+            v: PROTOCOL_VERSION,
+            op: query.operation.op_name().into(),
+            query_hash: qhash,
+            coverage,
+            resolution: Resolution::L0,
+            as_of_ms,
+            population: federated_population_label(&query.operation).into(),
+            truncated: truncated || extra_truncated,
+            telemetry_untrusted: true,
+            authority: None,
+            scope: Scope {
+                basis: ScopeBasis::Explicit,
+                expected,
+                answered,
+                missing,
+                targets: attempts,
+            },
+            reasons,
+            data: merged_data,
+            next,
         },
-        reasons,
-        data: merged_data,
-        next,
-    })
+        query.budget,
+    )
 }
 
 fn run_single_target(
@@ -256,11 +291,16 @@ fn run_single_target(
     let mut last_err = String::new();
     let mut last_via = String::new();
     for via in &target.via {
+        let Some(deadline) = deadline.checked_sub(start.elapsed()) else {
+            last_err = "target timed out".into();
+            break;
+        };
         last_via = via.label();
         let res = match via {
             Transport::Local { data_dir } => {
                 let local_ctx = QueryContext {
                     node_id: target.id.clone(),
+                    jobs: ctx.jobs.clone(),
                     data_dir: data_dir.clone().or_else(|| ctx.data_dir.clone()),
                     dirs: ctx.dirs.clone(),
                     sources: ctx.sources.clone(),
@@ -402,6 +442,46 @@ fn merge_federated_payloads(
                 truncated,
             )
         }
+        OperationV1::SlowTop {
+            limit,
+            threshold_ms,
+            ..
+        } => {
+            let mut spans: Vec<_> = leaves
+                .iter()
+                .flat_map(|(node, res)| {
+                    res.data["spans"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(move |span| {
+                            let mut span = span.clone();
+                            span["node"] = json!(node);
+                            span
+                        })
+                })
+                .collect();
+            spans.sort_by_key(|s| std::cmp::Reverse(s["duration_ms"].as_u64()));
+            truncated = spans.len() > *limit as usize;
+            spans.truncate(*limit as usize);
+            let data = if query.encoding == OutputEncoding::Rows {
+                to_columnar_rows(
+                    &[
+                        "node",
+                        "trace_id",
+                        "service",
+                        "span",
+                        "duration_ms",
+                        "ts_ms",
+                        "status",
+                    ],
+                    &spans,
+                )
+            } else {
+                json!({"threshold_ms":threshold_ms,"spans":spans})
+            };
+            (data, reasons, truncated)
+        }
         OperationV1::Status { .. } => {
             let mut services: Vec<Value> = Vec::new();
             for (_, res) in leaves {
@@ -455,6 +535,7 @@ pub fn execute_local_query(query: &QueryV1, ctx: &QueryContext) -> Result<Result
     let now_ms = clio_fs::now_epoch_ms();
 
     let (data, coverage, reasons, truncated, authority) = match &bounded.operation {
+        OperationV1::Job { id } => jobs::execute(ctx, id, inc_from, inc_to, now_ms),
         OperationV1::Status { service } => exec_local_status(
             ctx,
             service.as_deref(),
@@ -587,36 +668,138 @@ pub fn execute_local_query(query: &QueryV1, ctx: &QueryContext) -> Result<Result
         reason: reasons.first().cloned(),
     };
 
-    Ok(ResultV1 {
-        v: PROTOCOL_VERSION,
-        op: bounded.operation.op_name().into(),
-        query_hash: qhash,
-        coverage,
-        resolution: Resolution::L0,
-        as_of_ms: now_ms,
-        population: federated_population_label(&bounded.operation).into(),
-        truncated,
-        telemetry_untrusted: true,
-        authority,
-        scope: Scope {
-            basis: ScopeBasis::Explicit,
-            expected: 1,
-            answered: u32::from(coverage != Coverage::Unavailable),
-            missing: if coverage == Coverage::Unavailable {
-                vec![ctx.node_id.clone()]
-            } else {
-                Vec::new()
+    bounded_result(
+        ResultV1 {
+            v: PROTOCOL_VERSION,
+            op: bounded.operation.op_name().into(),
+            query_hash: qhash,
+            coverage,
+            resolution: Resolution::L0,
+            as_of_ms: now_ms,
+            population: data
+                .get("population")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| federated_population_label(&bounded.operation))
+                .into(),
+            truncated,
+            telemetry_untrusted: true,
+            authority,
+            scope: Scope {
+                basis: ScopeBasis::Explicit,
+                expected: 1,
+                answered: u32::from(coverage != Coverage::Unavailable),
+                missing: if coverage == Coverage::Unavailable {
+                    vec![ctx.node_id.clone()]
+                } else {
+                    Vec::new()
+                },
+                targets: vec![attempt],
             },
-            targets: vec![attempt],
+            reasons,
+            data,
+            next: None,
         },
-        reasons,
-        data,
-        next: None,
-    })
+        bounded.budget,
+    )
+}
+
+// Redact before projections cross either stdio boundary, including nested
+// labels and references from a remote target. Preserve numbers and booleans.
+fn redact_projection(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for (key, item) in map {
+                if clio_core::is_sensitive_key(key) {
+                    *item = json!("[redacted]");
+                } else {
+                    redact_projection(item);
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(redact_projection),
+        Value::String(text) => {
+            let safe = clio_core::redact_structured_str(text);
+            *text = safe.replace("[REDACTED]", "[redacted]");
+        }
+        _ => {}
+    }
+}
+
+fn bounded_result(mut result: ResultV1<Value>, budget: QueryBudget) -> Result<ResultV1<Value>> {
+    redact_projection(&mut result.data);
+    if let Some(data) = result.data.as_object_mut() {
+        for key in [
+            "rows",
+            "services",
+            "groups",
+            "error_groups",
+            "spans",
+            "slowest_spans",
+            "logs",
+            "series",
+            "episodes",
+            "items",
+        ] {
+            if let Some(rows) = data.get_mut(key).and_then(Value::as_array_mut) {
+                let limit = if matches!(key, "groups" | "error_groups" | "items") {
+                    budget.max_groups.min(budget.max_rows)
+                } else {
+                    budget.max_rows
+                } as usize;
+                if rows.len() > limit {
+                    rows.truncate(limit);
+                    result.truncated = true;
+                }
+            }
+        }
+    }
+    if serde_json::to_vec(&result)?.len() > budget.max_bytes as usize {
+        result.truncated = true;
+        result.reasons.push("byte_budget".into());
+        // Retain a bounded prefix (newest suffix for logs) when possible.
+        while serde_json::to_vec(&result)?.len() > budget.max_bytes as usize {
+            let Some(rows) = result.data.as_object_mut().and_then(|map| {
+                map.iter_mut()
+                    .filter(|(k, _)| {
+                        matches!(
+                            k.as_str(),
+                            "rows"
+                                | "services"
+                                | "groups"
+                                | "error_groups"
+                                | "spans"
+                                | "series"
+                                | "items"
+                                | "logs"
+                                | "episodes"
+                        )
+                    })
+                    .filter_map(|(_, v)| v.as_array_mut())
+                    .filter(|a| !a.is_empty())
+                    .max_by_key(|a| a.len())
+            }) else {
+                result.data = json!({});
+                break;
+            };
+            if result.op == "logs" {
+                rows.drain(..rows.len().div_ceil(2));
+            } else {
+                rows.truncate(rows.len() / 2);
+            }
+        }
+        if result.data == json!({}) {
+            result.reasons = vec!["byte_budget".into()];
+        }
+        if serde_json::to_vec(&result)?.len() > budget.max_bytes as usize {
+            bail!("byte budget too small for ResultV1 scope");
+        }
+    }
+    Ok(result)
 }
 
 fn federated_population_label(op: &OperationV1) -> &'static str {
     match op {
+        OperationV1::Job { .. } => "scheduled_jobs",
         OperationV1::Status { .. } => "observed_services",
         OperationV1::Logs { .. } | OperationV1::Aggregate { .. } => "matched_log_records",
         OperationV1::Metrics { .. } => "stored_metric_series",
@@ -634,6 +817,25 @@ fn federated_population_label(op: &OperationV1) -> &'static str {
 fn resolve_log_dirs(ctx: &QueryContext) -> (Vec<PathBuf>, Vec<String>) {
     let mut dirs = Vec::new();
     let mut reasons = Vec::new();
+    if let Some(path) = &ctx.sources {
+        match clio_sources::SourcesConfig::load(path) {
+            Ok(cfg) => {
+                for source in cfg.sources {
+                    if source.kind == "log_fs"
+                        && let Some(dir) = source.path.map(PathBuf::from).filter(|d| d.is_dir())
+                    {
+                        dirs.push(dir);
+                    } else {
+                        reasons.push(format!("unsupported_or_missing_source:{}", source.name));
+                    }
+                }
+            }
+            Err(_) => reasons.push("invalid_sources".into()),
+        }
+        dirs.sort();
+        dirs.dedup();
+        return (dirs, reasons);
+    }
     if !ctx.dirs.is_empty() {
         for d in &ctx.dirs {
             if d.exists() {
@@ -720,6 +922,13 @@ fn format_logs_data(rows: &[Row], discard_max_ts: Option<u64>, encoding: OutputE
             .map(|r| {
                 let mut copy = r.clone();
                 copy.msg = sanitize_untrusted_text(&copy.msg, 512);
+                for (key, value) in &mut copy.fields {
+                    *value = if clio_core::is_sensitive_key(key) {
+                        json!("[redacted]")
+                    } else {
+                        clio_core::redact_json_value(value, Some(key))
+                    };
+                }
                 copy
             })
             .collect();
@@ -737,6 +946,7 @@ type LocalExecTuple = (Value, Coverage, Vec<String>, bool, Option<DataAuthority>
 
 #[derive(Default)]
 struct ServiceAccum {
+    episodes: BTreeMap<String, (u64, bool, Severity)>,
     requests: i64,
     failures: i64,
     latest_ts: u64,
@@ -744,6 +954,16 @@ struct ServiceAccum {
     warn: bool,
     release: Option<String>,
     hist: ExpHistogram,
+}
+
+fn configured(path: &std::path::Path, spec: &QuerySpec) -> Result<clio_core::QueryResult> {
+    let config = clio_sources::SourcesConfig::load(path)?;
+    if config.sources.iter().any(|s| s.kind == "command") {
+        bail!("command sources disabled for protocol queries");
+    }
+    Ok(config
+        .build_chain()?
+        .query(spec, clio_sources::ChainMode::Fallback))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -758,16 +978,6 @@ fn exec_local_logs(
     budget: &QueryBudget,
     encoding: OutputEncoding,
 ) -> Result<LocalExecTuple> {
-    let (dirs, mut reasons) = resolve_log_dirs(ctx);
-    if dirs.is_empty() {
-        return Ok((
-            format_logs_data(&[], None, encoding),
-            Coverage::Unavailable,
-            reasons,
-            false,
-            None,
-        ));
-    }
     let filter = match filter_expr {
         Some(expr) => {
             Some(Filter::parse(expr).map_err(|e| anyhow::anyhow!("invalid filter: {e}"))?)
@@ -786,6 +996,26 @@ fn exec_local_logs(
         limit: budget.max_rows as usize,
         max_bytes: budget.max_bytes as usize,
     };
+    if let Some(path) = &ctx.sources {
+        let output = configured(path, &spec)?;
+        return Ok((
+            format_logs_data(&output.records, None, encoding),
+            output.coverage,
+            output.reasons,
+            output.truncated,
+            None,
+        ));
+    }
+    let (dirs, mut reasons) = resolve_log_dirs(ctx);
+    if dirs.is_empty() {
+        return Ok((
+            format_logs_data(&[], None, encoding),
+            Coverage::Unavailable,
+            reasons,
+            false,
+            None,
+        ));
+    }
     let mut parts = Vec::new();
     let mut coverage = Coverage::Complete;
     for dir in &dirs {
@@ -814,7 +1044,7 @@ fn exec_local_logs(
         format_logs_data(&merged.rows, merged.discard_max_ts, encoding),
         coverage,
         reasons,
-        merged.truncated,
+        merged.truncated || merged.discard_max_ts.is_some(),
         None,
     ))
 }
@@ -1006,7 +1236,11 @@ fn exec_local_status(
     now_ms: u64,
     encoding: OutputEncoding,
 ) -> LocalExecTuple {
-    let (log_dirs, mut reasons) = resolve_log_dirs(ctx);
+    let (log_dirs, mut reasons) = if ctx.sources.is_some() {
+        (vec![], vec![])
+    } else {
+        resolve_log_dirs(ctx)
+    };
     let (trace_dirs, trace_reasons) = resolve_trace_dirs(ctx);
     reasons.extend(trace_reasons);
 
@@ -1030,35 +1264,79 @@ fn exec_local_status(
         max_bytes: 2 * 1024 * 1024,
     };
 
+    let mut observe = |records: Vec<Row>| {
+        for row in records {
+            let svc = row.service.clone();
+            let entry = per_service.entry(svc).or_default();
+            if let Some(key) = row.fields.get("clio.episode_key").and_then(Value::as_str) {
+                if entry.episodes.get(key).is_none_or(|e| e.0 <= row.ts_ms) {
+                    entry.episodes.insert(
+                        key.to_owned(),
+                        (
+                            row.ts_ms,
+                            row.fields.get("clio.episode.state").and_then(Value::as_str)
+                                != Some("resolved"),
+                            row.level,
+                        ),
+                    );
+                }
+                entry.latest_ts = entry.latest_ts.max(row.ts_ms);
+                continue;
+            }
+            entry.requests += 1;
+            if row.level >= Severity::Error {
+                entry.failures += 1;
+            }
+            if row.level >= Severity::Critical {
+                entry.crit = true;
+            } else if row.level == Severity::Error {
+                entry.warn = true;
+            }
+            entry.latest_ts = entry.latest_ts.max(row.ts_ms);
+            if let Some(rel) = row
+                .fields
+                .get("resource.service.version")
+                .or_else(|| row.fields.get("service.version"))
+                .and_then(Value::as_str)
+            {
+                entry.release = Some(rel.to_owned());
+            }
+            if let Some(dur) = row
+                .fields
+                .get("otel.span")
+                .and_then(|s| s.get("duration_ms"))
+                .and_then(Value::as_f64)
+            {
+                entry.hist.record(dur);
+            }
+        }
+    };
+    if let Some(path) = &ctx.sources {
+        match configured(path, &spec) {
+            Ok(output) => {
+                coverage = output.coverage;
+                if output.truncated {
+                    coverage = Coverage::Partial;
+                    reasons.push("status_scan_truncated".into());
+                }
+                reasons.extend(output.reasons);
+                observe(output.records);
+            }
+            Err(e) => {
+                coverage = Coverage::Unavailable;
+                reasons.push(e.to_string());
+            }
+        }
+    }
     for dir in log_dirs.iter().chain(trace_dirs.iter()) {
         match query_dir_report(dir, &spec) {
             Ok(rep) => {
                 apply_report_gaps(&rep, &mut coverage, &mut reasons);
-                for row in rep.records {
-                    let svc = row.service.clone();
-                    let entry = per_service.entry(svc).or_default();
-                    entry.requests += 1;
-                    if row.level >= Severity::Error {
-                        entry.failures += 1;
-                    }
-                    if row.level >= Severity::Critical {
-                        entry.crit = true;
-                    } else if row.level == Severity::Error {
-                        entry.warn = true;
-                    }
-                    entry.latest_ts = entry.latest_ts.max(row.ts_ms);
-                    if let Some(rel) = row.fields.get("service.version").and_then(Value::as_str) {
-                        entry.release = Some(rel.to_owned());
-                    }
-                    if let Some(dur) = row
-                        .fields
-                        .get("otel.span")
-                        .and_then(|s| s.get("duration_ms"))
-                        .and_then(Value::as_f64)
-                    {
-                        entry.hist.record(dur);
-                    }
+                if rep.truncated {
+                    coverage = Coverage::Partial;
+                    reasons.push("status_scan_truncated".into());
                 }
+                observe(rep.records);
             }
             Err(e) => {
                 coverage = Coverage::Partial;
@@ -1067,10 +1345,41 @@ fn exec_local_status(
         }
     }
 
-    let window_ms = inc_to.saturating_sub(inc_from).max(1);
+    let window_ms = inc_to.saturating_sub(inc_from) + 1;
+    let obs = jobs::Observations::read(ctx, inc_from, inc_to);
+    let mut failed = BTreeSet::new();
+    for ((svc, _), (ts, ok)) in &obs.probes {
+        if service_filter.is_some_and(|f| f != svc) {
+            continue;
+        }
+        let entry = per_service.entry(svc.clone()).or_default();
+        entry.latest_ts = entry.latest_ts.max(*ts);
+        if !ok && now_ms.saturating_sub(*ts) <= 300_000 {
+            failed.insert(svc);
+        }
+    }
+    for job in &ctx.jobs {
+        if service_filter.is_none_or(|s| s == job.service) {
+            per_service.entry(job.service.clone()).or_default();
+        }
+    }
+    if !obs.probes.is_empty()
+        && obs.coverage() != Coverage::Complete
+        && coverage == Coverage::Complete
+    {
+        coverage = Coverage::Partial;
+        reasons.push("incomplete_probe_history".into());
+    } else if coverage == Coverage::Unavailable && (!obs.probes.is_empty() || !ctx.jobs.is_empty())
+    {
+        coverage = obs.coverage();
+    }
+    if coverage == Coverage::Complete && ctx.sources.is_none() && !reasons.is_empty() {
+        coverage = Coverage::Partial;
+    }
     let mut statuses: Vec<ServiceStatusV1> = Vec::new();
     for (svc, acc) in per_service {
         let ServiceAccum {
+            episodes,
             requests: reqs,
             failures: fails,
             latest_ts,
@@ -1079,22 +1388,56 @@ fn exec_local_status(
             release,
             hist,
         } = acc;
+        let mut latest_ts = latest_ts;
+        let mut job_state = None;
+        for j in ctx.jobs.iter().filter(|j| j.service == svc) {
+            use clio_core::protocol::HealthState::{Degraded, Healthy, Unhealthy, Unknown};
+            let (state, last) = obs.state(j, now_ms);
+            latest_ts = latest_ts.max(last.unwrap_or(0));
+            job_state = Some(match (job_state, state) {
+                (Some(Unhealthy), _) | (_, Unhealthy) => Unhealthy,
+                (Some(Degraded), _) | (_, Degraded) => Degraded,
+                (Some(Unknown), _) | (_, Unknown) => Unknown,
+                _ => Healthy,
+            });
+        }
         let freshness_ms = now_ms.saturating_sub(latest_ts);
         let ratio = if reqs > 0 {
             Some(fails as f64 / reqs as f64)
         } else {
             None
         };
-        let (state, measurement_health, svc_reasons) = derive_service_status(StatusInputs {
-            coverage,
-            freshness_ms,
-            max_stale_ms: window_ms.max(300_000),
-            probe_failed: false,
-            critical_episode_open: crit,
-            warning_episode_open: warn,
-            error_ratio: ratio,
-            observed_requests: reqs,
-        });
+        let (mut state, measurement_health, mut svc_reasons) =
+            derive_service_status(StatusInputs {
+                coverage,
+                freshness_ms,
+                max_stale_ms: 300_000,
+                probe_failed: failed.contains(&svc),
+                critical_episode_open: crit
+                    || episodes
+                        .values()
+                        .any(|(_, open, l)| *open && *l >= Severity::Critical),
+                warning_episode_open: warn || episodes.values().any(|(_, open, _)| *open),
+                error_ratio: ratio,
+                observed_requests: reqs.max(i64::from(latest_ts > 0)),
+            });
+        if let Some(job) = job_state
+            && job != HealthState::Healthy
+        {
+            svc_reasons.push(
+                match job {
+                    HealthState::Unhealthy => "job_failed",
+                    HealthState::Degraded => "job_stale",
+                    _ => "job_missing",
+                }
+                .into(),
+            );
+            if state != HealthState::Unhealthy
+                && (job != HealthState::Unknown || state == HealthState::Healthy)
+            {
+                state = job;
+            }
+        }
         statuses.push(ServiceStatusV1 {
             service: svc,
             node: ctx.node_id.clone(),
@@ -1104,7 +1447,7 @@ fn exec_local_status(
             freshness_ms,
             coverage,
             release,
-            red: Some(RedSnapshot {
+            red: (reqs > 0).then_some(RedSnapshot {
                 requests: reqs,
                 failures: fails,
                 rps: reqs as f64 / (window_ms as f64 / 1_000.0),
@@ -1112,7 +1455,12 @@ fn exec_local_status(
                 p95_ms: hist.quantile(0.95),
                 window_ms,
             }),
-            open_episodes: Vec::new(),
+            open_episodes: episodes
+                .into_iter()
+                .filter(|(_, e)| e.1)
+                .map(|(key, _)| key)
+                .take(32)
+                .collect(),
             reasons: svc_reasons,
         });
     }
@@ -1123,7 +1471,7 @@ fn exec_local_status(
         let (state, measurement_health, svc_reasons) = derive_service_status(StatusInputs {
             coverage,
             freshness_ms: window_ms,
-            max_stale_ms: window_ms.max(300_000),
+            max_stale_ms: 300_000,
             probe_failed: false,
             critical_episode_open: false,
             warning_episode_open: false,
@@ -1188,7 +1536,7 @@ fn exec_local_trace(
         ));
     }
 
-    let filter = Filter::parse(&format!("trace_id == \"{trace_id}\""))
+    let filter = Filter::parse(&format!("trace_id = \"{trace_id}\""))
         .map_err(|e| anyhow::anyhow!("trace filter error: {e}"))?;
     let spec = QuerySpec {
         from_ms: Some(inc_from),
@@ -1348,7 +1696,8 @@ fn exec_local_errors_top(
                     }
                     let row_rel = row
                         .fields
-                        .get("service.version")
+                        .get("resource.service.version")
+                        .or_else(|| row.fields.get("service.version"))
                         .and_then(Value::as_str)
                         .unwrap_or("unknown");
                     if let Some(want_rel) = release
@@ -1744,24 +2093,26 @@ fn exec_local_perf_compare(
     inc_from: u64,
     inc_to: u64,
 ) -> LocalExecTuple {
-    let (dirs, mut reasons) = resolve_trace_dirs(ctx);
-    if dirs.is_empty() {
-        reasons.push("missing_trace_streams".into());
-        return (
-            json!({
-                "service": service,
-                "release": release,
-                "against": against,
-                "comparable": false,
-                "incomparable_reasons": ["missing_trace_streams"],
-            }),
-            Coverage::Unavailable,
-            reasons,
-            false,
-            None,
-        );
+    let red = perf::read(ctx, service, [release, against], inc_from, inc_to);
+    let (dirs, mut reasons) = if red.is_none() {
+        resolve_trace_dirs(ctx)
+    } else {
+        (vec![], vec![])
+    };
+    let (groups, group_coverage, _, group_truncated, _) =
+        exec_local_errors_compare(ctx, Some(service), release, against, 20, inc_from, inc_to);
+    let mut incomparable_reasons = Vec::new();
+    if red.is_none() && dirs.is_empty() {
+        incomparable_reasons.push("missing_trace_streams".to_owned());
     }
-
+    if release == against
+        || [release, against]
+            .iter()
+            .any(|v| matches!(*v, "unknown" | "__other__"))
+    {
+        incomparable_reasons.push("invalid_release_dimension".into());
+    }
+    let mut operations = [BTreeSet::new(), BTreeSet::new()];
     let spec = QuerySpec {
         from_ms: Some(inc_from),
         to_ms: Some(inc_to),
@@ -1781,33 +2132,50 @@ fn exec_local_perf_compare(
     let mut baseline_count = 0i64;
     let mut target_errors = 0i64;
     let mut baseline_errors = 0i64;
-    let mut coverage = Coverage::Complete;
+    let mut coverage = if dirs.is_empty() {
+        Coverage::Unavailable
+    } else {
+        Coverage::Complete
+    };
 
     for dir in &dirs {
         match query_dir_report(dir, &spec) {
             Ok(rep) => {
+                if rep.truncated {
+                    coverage = Coverage::Partial;
+                    incomparable_reasons.push("truncated_population".into());
+                }
                 apply_report_gaps(&rep, &mut coverage, &mut reasons);
                 for row in rep.records {
                     let Some(meta) = row.fields.get("otel.span") else {
                         continue;
                     };
-                    let Some(ver) = row.fields.get("service.version").and_then(Value::as_str)
+                    let Some(ver) = row
+                        .fields
+                        .get("resource.service.version")
+                        .or_else(|| row.fields.get("service.version"))
+                        .and_then(Value::as_str)
                     else {
                         continue;
                     };
-                    let dur = meta
+                    let Some(dur) = meta
                         .get("duration_ms")
                         .and_then(Value::as_f64)
-                        .unwrap_or(0.0);
+                        .filter(|v| *v >= 0.)
+                    else {
+                        continue;
+                    };
                     let is_err = meta.get("status").and_then(Value::as_str) == Some("error")
                         || row.level >= Severity::Error;
                     if ver == release {
+                        operations[0].insert(row.msg.clone());
                         target_count += 1;
                         if is_err {
                             target_errors += 1;
                         }
                         target_hist.record(dur);
                     } else if ver == against {
+                        operations[1].insert(row.msg.clone());
                         baseline_count += 1;
                         if is_err {
                             baseline_errors += 1;
@@ -1823,8 +2191,35 @@ fn exec_local_perf_compare(
         }
     }
 
-    let mut incomparable_reasons = Vec::new();
-    let min_req = min_samples.cast_signed();
+    if let Some(r) = &red {
+        coverage = r.coverage;
+        incomparable_reasons.extend(r.reasons.iter().cloned());
+        [target_count, baseline_count] = r.sides.each_ref().map(|p| {
+            p.hist
+                .as_ref()
+                .map_or(0, |h| i64::try_from(h.count).unwrap_or(i64::MAX))
+        });
+        [target_errors, baseline_errors] = r
+            .sides
+            .each_ref()
+            .map(|p| i64::try_from(p.errors).unwrap_or(i64::MAX));
+    } else if operations[0] != operations[1] {
+        incomparable_reasons.push("traffic_population_mismatch".into());
+    }
+    let quantiles = |q: f64| {
+        if let Some(r) = &red {
+            r.sides
+                .each_ref()
+                .map(|p| p.hist.as_ref()?.quantile(q).map(|s| s * 1000.))
+        } else {
+            [target_hist.quantile(q), baseline_hist.quantile(q)]
+        }
+    };
+
+    let min_req = i64::try_from(min_samples).unwrap_or(i64::MAX).max(1);
+    if coverage != Coverage::Complete {
+        incomparable_reasons.push("incomplete_population".into());
+    }
     if target_count < min_req {
         incomparable_reasons.push(format!(
             "insufficient_samples_release:{target_count}<{min_samples}"
@@ -1843,6 +2238,10 @@ fn exec_local_perf_compare(
             "release": release,
             "against": against,
             "comparable": comparable,
+            "population":if red.is_some(){"pre_drop_red"}else{"retained_spans"},
+            "error_groups":groups["groups"],
+            "error_group_coverage":group_coverage,
+            "error_groups_truncated":group_truncated,
             "incomparable_reasons": incomparable_reasons,
             "samples": [target_count, baseline_count],
             "errors": [target_errors, baseline_errors],
@@ -1850,13 +2249,13 @@ fn exec_local_perf_compare(
                 if target_count > 0 { target_errors as f64 / target_count as f64 } else { 0.0 },
                 if baseline_count > 0 { baseline_errors as f64 / baseline_count as f64 } else { 0.0 },
             ],
-            "p50_ms": [target_hist.quantile(0.50), baseline_hist.quantile(0.50)],
-            "p95_ms": [target_hist.quantile(0.95), baseline_hist.quantile(0.95)],
-            "p99_ms": [target_hist.quantile(0.99), baseline_hist.quantile(0.99)],
+            "p50_ms": quantiles(0.50),
+            "p95_ms": quantiles(0.95),
+            "p99_ms": quantiles(0.99),
         }),
         coverage,
         reasons,
-        false,
+        group_truncated,
         None,
     )
 }

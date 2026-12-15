@@ -33,6 +33,7 @@ pub const ALL_SUPPORTED_OPS: &[&str] = &[
     "slow.show",
     "perf.compare",
     "episodes",
+    "job",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +66,7 @@ pub struct ExecPolicy {
     pub data_dir: Option<PathBuf>,
     #[serde(default)]
     pub sources: Option<PathBuf>,
+    pub jobs: Option<PathBuf>,
     #[serde(default = "default_max_window_ms")]
     pub max_window_ms: u64,
     #[serde(default = "default_policy_max_bytes")]
@@ -112,6 +114,7 @@ impl Default for ExecPolicy {
             node: default_node(),
             data_dir: None,
             sources: None,
+            jobs: None,
             max_window_ms: default_max_window_ms(),
             max_bytes: default_policy_max_bytes(),
             max_rows: default_policy_max_rows(),
@@ -144,7 +147,11 @@ impl ExecPolicy {
         if policy.allow_command_source {
             bail!("exec policy refuses `allow_command_source = true` for remote reads");
         }
-        if policy.max_window_ms == 0 || policy.max_bytes < 256 || policy.max_rows == 0 {
+        if policy.max_window_ms == 0
+            || policy.max_bytes < 256
+            || policy.max_rows == 0
+            || policy.max_groups == 0
+        {
             bail!("exec policy limits must be positive (max_bytes >= 256)");
         }
         if let Some(ops) = &policy.allowed_ops {
@@ -209,9 +216,8 @@ pub fn serve_exec_once<R: Read, W: Write>(
     default_data_dir: Option<PathBuf>,
 ) -> Result<ResultV1<Value>> {
     let mut raw = Vec::new();
-    reader
-        .take((MAX_EXEC_REQUEST_BYTES + 1) as u64)
-        .read_to_end(&mut raw)
+    BufReader::new(reader.take((MAX_EXEC_REQUEST_BYTES + 1) as u64))
+        .read_until(b'\n', &mut raw)
         .context("read QueryV1 from stdin")?;
     if raw.len() > MAX_EXEC_REQUEST_BYTES {
         bail!("QueryV1 request exceeds max {MAX_EXEC_REQUEST_BYTES} bytes");
@@ -226,9 +232,16 @@ pub fn serve_exec_once<R: Read, W: Write>(
     query.validate().map_err(|e| anyhow::anyhow!("{e}"))?;
     // Exec leaves execute locally only (single-level federation invariant).
     query.targets = TargetSelector::Local;
+    query.tenant_id = None;
 
     let ctx = QueryContext {
         node_id: policy.node.clone(),
+        jobs: policy
+            .jobs
+            .as_deref()
+            .map(crate::jobs::load)
+            .transpose()?
+            .unwrap_or_default(),
         data_dir: policy.data_dir.clone().or(default_data_dir),
         dirs: Vec::new(),
         sources: policy.sources.clone(),
@@ -285,16 +298,31 @@ pub fn exec_remote_ssh(
         .spawn()
         .with_context(|| format!("spawn ssh to {destination}"))?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(&payload)
-            .context("write QueryV1 to ssh stdin")?;
-        stdin.write_all(b"\n")?;
-    }
-
+    // Drain both pipes while ssh is running. A valid response can exceed the
+    // kernel pipe capacity. The deadline also covers a blocked stdin write.
+    let mut stdin = child.stdin.take().context("missing ssh stdin")?;
+    let stdout = child.stdout.take().context("missing ssh stdout")?;
+    let stderr = child.stderr.take().context("missing ssh stderr")?;
+    let writer = std::thread::spawn(move || -> std::io::Result<()> {
+        stdin.write_all(&payload)?;
+        stdin.write_all(b"\n")
+    });
+    let read = |reader: Box<dyn Read + Send>, limit: u64| {
+        std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
+            let mut buf = Vec::new();
+            reader.take(limit).read_to_end(&mut buf)?;
+            Ok(buf)
+        })
+    };
+    let output = read(Box::new(stdout), (MAX_EXEC_RESPONSE_BYTES + 1) as u64);
+    let errors = read(Box::new(stderr), 4096);
     let start = Instant::now();
     let status = loop {
-        if let Some(status) = child.try_wait().context("poll ssh child")? {
+        if let Some(status) = child.try_wait().context("poll ssh child")?
+            && writer.is_finished()
+            && output.is_finished()
+            && errors.is_finished()
+        {
             break status;
         }
         if start.elapsed() >= deadline {
@@ -308,16 +336,9 @@ pub fn exec_remote_ssh(
         std::thread::sleep(Duration::from_millis(20));
     };
 
-    let mut stdout_buf = Vec::new();
-    if let Some(stdout) = child.stdout.take() {
-        stdout
-            .take((MAX_EXEC_RESPONSE_BYTES + 1) as u64)
-            .read_to_end(&mut stdout_buf)?;
-    }
-    let mut stderr_buf = Vec::new();
-    if let Some(stderr) = child.stderr.take() {
-        stderr.take(4096).read_to_end(&mut stderr_buf)?;
-    }
+    writer.join().ok().context("ssh writer failed")??;
+    let stdout_buf = output.join().ok().context("ssh stdout failed")??;
+    let stderr_buf = errors.join().ok().context("ssh stderr failed")??;
     if stdout_buf.len() > MAX_EXEC_RESPONSE_BYTES {
         bail!("ssh target `{destination}` response exceeded {MAX_EXEC_RESPONSE_BYTES} bytes");
     }
@@ -357,7 +378,14 @@ pub fn exec_remote_unix(
 
     let mut reader = BufReader::new(stream.take((MAX_EXEC_RESPONSE_BYTES + 1) as u64));
     let mut line = String::new();
-    reader.read_line(&mut line)?;
+    reader
+        .read_line(&mut line)
+        .map_err(|err| match err.kind() {
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
+                anyhow::anyhow!("unix target timed out")
+            }
+            _ => err.into(),
+        })?;
     if line.len() > MAX_EXEC_RESPONSE_BYTES {
         bail!("unix target response exceeded {MAX_EXEC_RESPONSE_BYTES} bytes");
     }

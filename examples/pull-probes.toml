@@ -1,0 +1,52 @@
+socket = "/run/clio/pull.sock"
+state_dir = "/var/lib/clio-pull"
+
+[[probe]]
+id = "ready"
+service = "api"
+kind = "http"
+target = "https://example.invalid/health"
+method = "GET"
+expected_status = 200
+max_body_bytes = 4096
+interval_ms = 30000
+timeout_ms = 3000
+
+[[probe]]
+id = "port"
+service = "api"
+kind = "tcp"
+target = "127.0.0.1:8080"
+interval_ms = 15000
+timeout_ms = 1000
+
+[[probe]]
+id = "cert"
+kind = "tls_cert"
+target = "example.invalid:443"
+interval_ms = 3600000
+timeout_ms = 5000
+
+[[probe]]
+id = "lookup"
+kind = "dns"
+target = "example.invalid"
+interval_ms = 60000
+timeout_ms = 3000
+
+[[probe]]
+id = "worker-unit"
+service = "worker"
+kind = "systemd_unit"
+target = "worker.service"
+interval_ms = 30000
+timeout_ms = 2000
+
+# Pass this file to status or mcp with --jobs. The worker exports OTLP
+# last_success_timestamp (Unix seconds), completions_total and failures_total
+# with job.id = "sync" and resource service.name = "worker".
+[[job]]
+id = "sync"
+service = "worker"
+expected_interval_ms = 60000
+max_stale_ms = 180000

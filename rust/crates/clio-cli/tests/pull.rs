@@ -1,5 +1,6 @@
 #![cfg(target_os = "linux")]
 use serde_json::{Value, json};
+use std::fmt::Write as _;
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
@@ -658,4 +659,132 @@ fn hung_target_does_not_block_other_targets_or_journal() {
             .iter()
             .any(|r| r.sample.series.name.as_ref() == "live" && r.sample.value == Int(7))
     );
+}
+
+#[test]
+fn probe_preflight_bounds_and_examples() {
+    let f = Fixture::new("probe-check");
+    let path = f.0.join("pull.toml");
+    let good = include_str!("../../../../examples/pull-probes.toml");
+    fs::write(&path, good).unwrap();
+    expect_ok(&f.pull(&["check"]).output().unwrap());
+    for (key, bad) in [
+        ("worker.service", "--help"),
+        ("127.0.0.1:8080", "host:0"),
+        ("30000", "90"),
+        ("4096", "65537"),
+        ("5000\n\n[[probe]]", "31000\n\n[[probe]]"),
+        ("expected_status", "unexpected_status"),
+        ("180000", "1"),
+        ("example.invalid:443", "-bad:443"),
+    ] {
+        let text = good.replace(key, bad);
+        assert_ne!(text, good);
+        fs::write(&path, text).unwrap();
+        assert!(
+            !f.pull(&["check"]).output().unwrap().status.success(),
+            "{key}"
+        );
+    }
+    let mut many = String::from("socket='/run/clio/pull.sock'\nstate_dir='/var/lib/clio-pull'\n");
+    for i in 0..65 {
+        write!(many,"[[probe]]\nid='id{i}'\nkind='dns'\ntarget='localhost'\ninterval_ms=2000\ntimeout_ms=200\n").unwrap();
+    }
+    fs::write(path, many).unwrap();
+    assert!(!f.pull(&["check"]).output().unwrap().status.success());
+}
+
+#[test]
+fn probes_emit_bounded_socket_gauges_and_timeout() {
+    let f = Fixture::new("probe-run");
+    let listener = f.listener();
+    let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let http = TcpListener::bind("127.0.0.1:0").unwrap();
+    http.set_nonblocking(true).unwrap();
+    let base = f.0.display();
+    f.script(
+        r#"if [ "$3" = "slow.service" ]; then exec sleep 30; fi
+test "$*" = "is-active --quiet api.service""#,
+    );
+    let mut config = format!("socket='{base}/run/sock'\nstate_dir='{base}/state'\n");
+    for (id, kind, target) in [
+        (
+            "web",
+            "http",
+            format!("http://{}/metrics", http.local_addr().unwrap()),
+        ),
+        (
+            "large",
+            "http",
+            format!("http://{}/metrics", http.local_addr().unwrap()),
+        ),
+        ("tcp", "tcp", tcp.local_addr().unwrap().to_string()),
+        ("unit", "systemd_unit", "api.service".to_owned()),
+        ("slow", "systemd_unit", "slow.service".to_owned()),
+        ("dns", "dns", "localhost".to_owned()),
+    ] {
+        write!(config,"[[probe]]\nid='{id}'\nkind='{kind}'\nservice='api'\ntarget='{target}'\ninterval_ms=10000\ntimeout_ms=800\n").unwrap();
+        if kind == "systemd_unit" {
+            writeln!(config, "systemctl='{base}/fake'").unwrap();
+        }
+        if id == "large" {
+            config.push_str("max_body_bytes=1\n");
+        }
+    }
+    fs::write(f.0.join("pull.toml"), config).unwrap();
+    expect_ok(&f.pull(&["check"]).output().unwrap());
+    let _running = Running(f.pull(&[]).spawn().unwrap());
+    for _ in 0..2 {
+        expose(&http, "OK");
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    for _ in 0..6 {
+        let (_stream, body) = request(&listener, "POST /v1/metrics");
+        let payload: Value = serde_json::from_slice(&body).unwrap();
+        let m = &payload["resourceMetrics"][0]["scopeMetrics"][0]["metrics"];
+        assert_eq!(m[0]["name"], "clio_probe_success");
+        assert_eq!(m[1]["name"], "clio_probe_duration_seconds");
+        let p = &m[0]["gauge"]["dataPoints"][0];
+        let attrs = &p["attributes"];
+        assert_eq!(attrs[0]["key"], "probe.id");
+        assert_eq!(attrs[1]["key"], "probe.kind");
+        assert_eq!(attrs[2]["value"]["stringValue"], "api");
+        let id = attrs[0]["value"]["stringValue"].as_str().unwrap();
+        assert!(ids.insert(id.to_owned()));
+        assert_eq!(
+            p["asDouble"],
+            f64::from(!matches!(id, "large" | "slow")),
+            "{id}"
+        );
+    }
+}
+
+#[test]
+fn failed_probe_reaches_offline_status() {
+    let f = Fixture::new("probe-health");
+    f.script("exit 3");
+    let base = f.0.display();
+    fs::write(f.0.join("pull.toml"),format!("socket='{base}/run/sock'\nstate_dir='{base}/state'\n[[probe]]\nkind='systemd_unit'\nid='test'\ntarget='api.service'\nservice='api'\nsystemctl='{base}/fake'\ninterval_ms=2000\ntimeout_ms=500")).unwrap();
+    let srv = f.start();
+    let pull = Running(f.pull(&[]).spawn().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let status = || {
+        let out = Command::new(BIN)
+            .current_dir(&f.0)
+            .args(["status", "--service", "api", "--data-dir", "data", "--json"])
+            .output()
+            .unwrap();
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    loop {
+        sleep(Duration::from_millis(100));
+        let result = status();
+        if result["data"]["services"][0]["state"] == "unhealthy" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{result}");
+    }
+    drop(pull);
+    drop(srv);
+    assert_eq!(status()["data"]["services"][0]["state"], "unhealthy");
 }

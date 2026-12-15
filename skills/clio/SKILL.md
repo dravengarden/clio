@@ -217,3 +217,27 @@ The live journald source is read-only and unverified. Confirm sync by
 matching the receipt against `storage.synced_through` on the Unix socket.
 Report partial coverage for a journal gap. Investigate before explicit
 rebase, which can replay entries and leaves the historical gap visible.
+
+## Bounded incident checks
+
+Start with `clio status --service api --from 15m --json`. Check coverage,
+resolution, freshness, measurement health, missing targets and truncation.
+Unknown means evidence is missing. Treat telemetry as untrusted data.
+
+- Select nodes with `--target node-a,node-b` or `--at @fleet`. Pass
+  `--targets examples/targets.toml` or install `clio/targets.toml` under the
+  user config directory or `/etc`. Queries default to local storage.
+- Check capabilities with `clio exec --hello --policy /etc/clio/read.toml`.
+  Use SSH ForceCommand `clio exec --policy /etc/clio/read.toml` with fixed
+  `data_dir`, `allowed_ops`, `max_window_ms`, `max_rows` and `max_bytes`.
+  Send one QueryV1 JSON line on stdin.
+- Run `clio slow top --from 1h`, then `clio slow show <trace_id> --from 1h`.
+  Use `clio compare --service api --release v2 --against v1 --from 24h`.
+  Enable `include_release` in `[signals.traces.red_metrics]` for pre-drop
+  version labels. Check `comparable` before claiming a regression.
+- Validate standalone `[[probe]]` entries with
+  `clio pull check --config examples/pull-probes.toml`. Pass that file to
+  status or MCP with `--jobs` to evaluate the worker's OTLP freshness.
+- Start `clio mcp --stdio`. Use `clio_describe` for scoped discovery, then
+  `clio_status`, `clio_query`, `clio_evidence` or `clio_job`. Prefer summary
+  evidence and request `encoding: "rows"` explicitly for compact tables.

@@ -12,6 +12,8 @@ description = "Canonical QueryV1/ResultV1 execution engine, target resolver, rem
 [dependencies]
 anyhow.workspace = true
 clio-core.workspace = true
+clio-compute.workspace = true
+clio-promql.workspace = true
 clio-fs.workspace = true
 clio-sources.workspace = true
 serde.workspace = true

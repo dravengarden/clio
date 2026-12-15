@@ -267,6 +267,8 @@ pub enum OperationV1 {
         #[serde(default = "default_min_samples")]
         min_samples: u64,
     },
+    #[serde(rename = "job")]
+    Job { id: String },
     #[serde(rename = "episodes")]
     Episodes {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -301,6 +303,7 @@ impl OperationV1 {
             Self::SlowTop { .. } => "slow.top",
             Self::SlowShow { .. } => "slow.show",
             Self::PerfCompare { .. } => "perf.compare",
+            Self::Job { .. } => "job",
             Self::Episodes { .. } => "episodes",
         }
     }
@@ -347,6 +350,7 @@ impl QueryV1 {
                     return Err(ValidationError::InvalidFormat("operation.trace_id"));
                 }
             }
+            OperationV1::Job { id } => crate::check_non_empty("operation.id", id, 128)?,
             OperationV1::ErrorsShow { group, .. } => {
                 crate::check_non_empty("operation.group", group, 128)?;
             }

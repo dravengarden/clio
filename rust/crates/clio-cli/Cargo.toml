@@ -17,6 +17,8 @@ name = "clio"
 path = "src/main.rs"
 
 [dependencies]
+clio-query = { workspace = true }
+clio-mcp = { workspace = true }
 clio-cel.workspace = true
 clio-compute.workspace = true
 clio-promql.workspace = true
@@ -36,6 +38,8 @@ toml.workspace = true
 tokio = { workspace = true, features = ["process"] }
 libc.workspace = true
 flate2.workspace = true
+rustls.workspace = true
+webpki-roots.workspace = true
 ureq.workspace = true
 httparse = "1"
 httpdate = "1"
