@@ -6,7 +6,11 @@ export default defineSpecConfig({
   areas: {
     compute: {
       paths: ["rust/crates/clio-compute/**", "rust/crates/clio-promql/**"],
-      specs: ["specs/architecture/system.md", "specs/domains/compute.md"],
+      specs: [
+        "specs/architecture/system.md",
+        "specs/domains/compute.md",
+        "specs/domains/spool-and-service.md",
+      ],
       requireSpec: true,
     },
     cel: {
@@ -22,6 +26,16 @@ export default defineSpecConfig({
         "specs/domains/metrics.md",
         "specs/domains/webhooks.md",
         "specs/domains/query-protocol.md",
+        "specs/domains/spool-and-service.md",
+      ],
+      requireSpec: true,
+    },
+    spool: {
+      paths: ["rust/crates/clio-spool/**"],
+      specs: [
+        "specs/architecture/system.md",
+        "specs/domains/spool-and-service.md",
+        "specs/domains/remote-sinks.md",
       ],
       requireSpec: true,
     },
@@ -32,6 +46,7 @@ export default defineSpecConfig({
         "specs/domains/query-protocol.md",
         "specs/domains/query.md",
         "specs/domains/traces.md",
+        "specs/domains/spool-and-service.md",
       ],
       requireSpec: true,
     },
@@ -41,6 +56,7 @@ export default defineSpecConfig({
         "specs/architecture/system.md",
         "specs/domains/mcp.md",
         "specs/domains/query-protocol.md",
+        "specs/domains/spool-and-service.md",
       ],
       requireSpec: true,
     },
@@ -77,6 +93,7 @@ export default defineSpecConfig({
         "specs/domains/metrics.md",
         "specs/domains/traces.md",
         "specs/domains/compute.md",
+        "specs/domains/spool-and-service.md",
       ],
       requireSpec: true,
     },
@@ -89,6 +106,7 @@ export default defineSpecConfig({
         "specs/domains/traces.md",
         "specs/domains/configuration.md",
         "specs/domains/compute.md",
+        "specs/domains/spool-and-service.md",
       ],
       requireSpec: true,
     },
@@ -101,12 +119,16 @@ export default defineSpecConfig({
         "specs/domains/compute.md",
         "specs/domains/query-protocol.md",
         "specs/domains/mcp.md",
+        "specs/domains/spool-and-service.md",
       ],
       requireSpec: true,
     },
     integration: {
       paths: ["examples/**", "skills/**"],
-      specs: ["specs/domains/configuration.md"],
+      specs: [
+        "specs/domains/configuration.md",
+        "specs/domains/spool-and-service.md",
+      ],
       requireSpec: true,
     },
     release: {
