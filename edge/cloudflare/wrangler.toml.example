@@ -1,0 +1,45 @@
+name = "clio-edge"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+# Build with just check-edge first. Copy to wrangler.toml locally.
+# Incoming requests are billed before dispatch. Apply upstream WAF and rate
+# limits, including on failed authorization, upgrades and oversized bodies.
+# Set AUTH as a JSON array secret. Use independent random bearer tokens.
+# Each entry contains token, role, tenant_id, authorized_node_ids and optional
+# allowed_targets, policy.max_bytes and allow_emergency_l3_alert (default false).
+# TARGETS is an optional secret map from target ID to {url,token,node_id,tenant_id}.
+# Only verified HTTPS endpoints are accepted. Redirects are disabled.
+
+[vars]
+NODE_ID = "summary"
+ENABLE_HUB = false
+ENABLE_MCP = false
+ENABLE_DOORBELL = false
+DOORBELL_NODES = ["example/edge-1"]
+MAX_BATCH_BYTES = "1048576"
+TENANT_BYTES = "1073741824"
+TENANT_SLOTS = "4096"
+# Per UTC day, including conservative reservation headroom per request.
+LIMITS = '{"worker_requests":"50000","r2_class_a_ops":"10000","r2_class_b_ops":"10000","r2_stored_bytes":"1073741824","d1_rows_read":"5000000","d1_rows_written":"100000","do_requests":"2000","do_active_ms":"60000"}'
+EMERGENCY_LIMITS = '{"worker_requests":"16","l3_alert_bytes":"32768"}'
+
+[[r2_buckets]]
+binding = "PAYLOADS"
+bucket_name = "clio-relay"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "clio-edge"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+[triggers]
+crons = ["*/5 * * * *"]
+
+# Enable only for opted-in nodes. Hints do not confirm durable delivery.
+# [[durable_objects.bindings]]
+# name = "DOORBELL"
+# class_name = "ClioDoorbellDO"
+# [[migrations]]
+# tag = "v1"
+# new_sqlite_classes = ["ClioDoorbellDO"]

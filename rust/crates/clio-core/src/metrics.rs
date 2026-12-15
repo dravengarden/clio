@@ -222,6 +222,9 @@ impl ExpHistogram {
     /// [`MIN_SCALE`]). Returns `false` (and leaves `self` unchanged) when the
     /// zero thresholds differ or the data cannot fit.
     pub fn merge(&mut self, other: &ExpHistogram) -> bool {
+        if !self.is_valid() || !other.is_valid() {
+            return false;
+        }
         if other.count == 0 {
             return true;
         }
@@ -828,5 +831,21 @@ mod robustness_tests {
         big.record(2e200);
         let p50 = big.quantile(0.5).unwrap();
         assert!((p50 - 1e200).abs() / 1e200 < 0.01, "{p50}");
+    }
+}
+
+#[test]
+fn reject_invalid_scales_before_merge() {
+    let mut good = ExpHistogram::default();
+    good.record(1.);
+    let original = good.clone();
+    for scale in [i32::MIN, i32::MAX] {
+        let mut bad = ExpHistogram {
+            scale,
+            ..good.clone()
+        };
+        assert!(!bad.merge(&good));
+        assert!(!good.merge(&bad));
+        assert_eq!(good, original);
     }
 }

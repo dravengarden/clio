@@ -1056,9 +1056,13 @@ def main() -> int:
         validate_value({}, batch, example, "BatchEnvelopeV1")
         assert example["from_ms"] < example["to_ms"]
         assert example["payload_sha256"] == hashlib.sha256(b"{}").hexdigest()
-    for route in ['query', 'capabilities', 'mcp', 'import/batch', 'relay/push', 'relay/lease', 'relay/ack']:
-        method = "get" if route == "capabilities" else "post"
+    for route in ['query', 'capabilities', 'mcp', 'import/batch', 'relay/push', 'relay/lease', 'relay/ack', 'usage', 'usage/reconcile']:
+        method = "get" if route in ("capabilities", "usage") else "post"
         assert "200" in doc["paths"]["/v1/" + route][method]["responses"]
+    assert "101" in doc["paths"]["/v1/doorbell"]["get"]["responses"]
+    push = doc["paths"]["/v1/relay/push"]["post"]
+    assert {"application/json", "application/octet-stream", "application/zstd"} <= push["requestBody"]["content"].keys()
+    assert "X-Clio-Batch-Envelope" in str(push["parameters"])
     check_plan_contract(root)
     rule = json.loads((root / "contracts/rule-v1.json").read_text(encoding="utf-8"))
     assert rule["$schema"] == "https://json-schema.org/draft/2020-12/schema"

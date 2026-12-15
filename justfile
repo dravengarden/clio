@@ -2,7 +2,13 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 
 default: check
 
-check: check-rust check-spec
+check: check-rust check-edge check-spec
+
+check-edge:
+    cd rust && cargo build --release -p clio-wasm --target wasm32-unknown-unknown
+    tsc --noEmit -p edge/cloudflare/tsconfig.json
+    tsc -p edge/cloudflare/tsconfig.json
+    node --test edge/cloudflare/tests/*.test.mjs
 
 check-rust:
     cd rust && cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace

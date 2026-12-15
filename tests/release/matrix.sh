@@ -18,6 +18,7 @@ clio-sources-$version.crate
 clio-query-$version.crate
 clio-mcp-$version.crate
 clio-spool-$version.crate
+clio-wasm-$version.crate
 clio-server-$version.crate
 clio-cli-$version.crate"
 [[ $(scripts/release-matrix list "$version" --kind crate) == "$expected_crates" ]]

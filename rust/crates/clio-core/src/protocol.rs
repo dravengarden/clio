@@ -545,7 +545,7 @@ pub struct ServiceStatusV1 {
     pub reasons: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Deserialize)]
 pub struct StatusInputs {
     pub coverage: Coverage,
     pub freshness_ms: u64,
@@ -720,7 +720,7 @@ pub fn check_partition_disjointness(
     Ok(())
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct LogPartition {
     pub node_id: String,
     pub stream_id: String,
@@ -728,7 +728,7 @@ pub struct LogPartition {
     pub discard_max_ts: Option<u64>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct MergedLogs {
     pub rows: Vec<Row>,
     pub truncated: bool,
@@ -810,6 +810,12 @@ impl AlgebraicPartial {
     /// Merge `other` into `self`. Returns `false` if exponential histograms are
     /// incompatible (leaving `self` untouched).
     pub fn merge(&mut self, other: &Self) -> bool {
+        if [self, other]
+            .iter()
+            .any(|p| p.histogram.as_ref().is_some_and(|h| !h.is_valid()))
+        {
+            return false;
+        }
         let merged_hist = match (&self.histogram, &other.histogram) {
             (None, None) => None,
             (Some(a), None) => Some(a.clone()),
@@ -856,7 +862,7 @@ impl AlgebraicPartial {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct ErrorTopPartition {
     pub node_id: String,
     pub counts: BTreeMap<String, i64>,

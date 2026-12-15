@@ -39,6 +39,8 @@ pub struct ShipConfig {
     pub spool_dir: PathBuf,
     pub hub_url: Option<String>,
     pub relay_url: Option<String>,
+    #[serde(default)]
+    pub stream_push: bool,
     pub bearer_token_file: Option<PathBuf>,
     pub relay_pull_url: Option<String>,
     pub relay_token_file: Option<PathBuf>,

@@ -349,6 +349,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "clio-wasm"
+version = "0.3.0"
+dependencies = [
+ "clio-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "colorchoice"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"

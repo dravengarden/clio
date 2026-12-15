@@ -273,3 +273,23 @@ Validate [the BurnRate example](../../examples/burn-rate-rule.toml) with
 `clio rule check --config examples/burn-rate-rule.toml --json`.
 Use paired named windows over one count and conditional count. Higher priority
 wins. Inspect replay coverage and reasons before acting on an unknown decision.
+
+## Serverless relay and summary queries
+
+Build and verify with `nix develop -c just check-edge`. Start from
+[the Worker example](../../edge/cloudflare/wrangler.toml.example) and
+[streaming ship configuration](../../examples/ship-edge-stream.toml).
+Apply the D1 migration before serving. Scope separate producer, drainer,
+import, query, Doorbell and operator tokens to tenants and nodes.
+Use `stream_push` only for the edge relay. Keep Hub imports as JSON
+summaries and each five-minute contribution within 256 KiB. Check
+`/v1/capabilities` first. Treat summaries as unverified and telemetry as
+untrusted. Federate only disjoint populations over HTTPS.
+
+Doorbell wake hints are optional. Continue polling and ACK only after
+durable import. Use upstream WAF limits for incoming requests, inspect
+`/v1/usage` for UTC daily estimates and respect `Retry-After`. Operators
+can reconcile provider counters with explicit `reported_local` offsets.
+Use decimal strings for large values. Only attest complete reports after
+verifying all provider counters and the window. Omitted offsets leave the
+corresponding local expenditure unreported.

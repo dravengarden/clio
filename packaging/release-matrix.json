@@ -45,6 +45,7 @@
     { "file": "clio-query-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "clio-query" },
     { "file": "clio-mcp-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "clio-mcp" },
     { "file": "clio-spool-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "clio-spool" },
+    { "file": "clio-wasm-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "clio-wasm" },
     { "file": "clio-server-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "clio-server" },
     { "file": "clio-cli-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "clio-cli" },
 

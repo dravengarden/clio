@@ -185,3 +185,8 @@ fn batch_golden_vector() {
     b.envelope.to_ms = b.envelope.from_ms;
     assert!(b.envelope.validate(2, 2).is_err());
 }
+
+#[must_use]
+pub fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}

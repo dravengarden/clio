@@ -75,14 +75,51 @@ paths:
               schema: {"$ref": "#/components/schemas/BatchImportResponse"}
         "409":
           description: Digest or lease conflict
+  /v1/usage:
+    get:
+      summary: Operator UTC window counters (decimal strings) and provider authority
+      responses:
+        "200":
+          description: Estimated in-Worker expenditure and latest metered snapshots
+  /v1/usage/reconcile:
+    post:
+      summary: Operator-only cumulative provider snapshot for a UTC day
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {"type":"object","required":["provider","account_id","resource_id","window_start_ms","window_end_ms","snapshot_id","revision","complete","counters"]}
+      responses:
+        "200":
+          description: Snapshot authority and preserved unreported deltas
+        "409":
+          description: Stale revision or conflicting snapshot
+  /v1/doorbell:
+    get:
+      summary: Opt-in authenticated WebSocket wake hints for node_id
+      parameters:
+        - {"in":"query","name":"node_id","required":true,"schema":{"type":"string"}}
+      responses:
+        "101":
+          description: Switching Protocols
+        "429":
+          description: Upgrade or budget limit
   /v1/relay/push:
     servers:
       - url: http://127.0.0.1:4322
     post:
       summary: Idempotent relay enqueue
+      description: Edge binary pushes require compact JSON X-Clio-Batch-Envelope and positive Content-Length equal to encoded_bytes. Use octet-stream for json and zstd for zstd_json.
+      parameters:
+        - {"in":"header","name":"X-Clio-Batch-Envelope","content":{"application/json":{"schema":{"$ref":"#/components/schemas/BatchEnvelopeV1"}}}}
+        - {"in":"header","name":"Content-Length","schema":{"type":"integer","minimum":1}}
       requestBody:
         required: true
         content:
+          application/octet-stream:
+            schema: {"type":"string","format":"binary"}
+          application/zstd:
+            schema: {"type":"string","format":"binary"}
           application/json:
             schema: {"type": "object", "required": ["envelope", "payload_b64"], "properties": {"envelope": {"$ref": "#/components/schemas/BatchEnvelopeV1"}, "payload_b64": {"type": "string", "contentEncoding": "base64"}}}
       responses:
@@ -118,7 +155,7 @@ paths:
         required: true
         content:
           application/json:
-            schema: {"type": "object", "required": ["batch_id", "node_id", "lease_id", "payload_sha256"], "properties": {"batch_id": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,95}$"}, "node_id": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,95}$"}, "payload_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "lease_id": {"type": "integer"}}}
+            schema: {"type": "object", "required": ["batch_id", "node_id", "lease_id", "payload_sha256"], "properties": {"batch_id": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,95}$"}, "node_id": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,95}$"}, "payload_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "lease_id": {"type": ["integer","string"],"pattern":"^[0-9]+$"}}}
       responses:
         "200":
           description: Lease acknowledged
@@ -318,7 +355,7 @@ components:
 
   schemas:
     BatchImportResponse: {"type": "object", "additionalProperties": false, "required": ["accepted", "deduplicated", "batch_id", "node_id", "tenant_id", "payload_sha256"], "properties": {"accepted": {"type": "boolean"}, "deduplicated": {"type": "boolean"}, "batch_id": {"type": "string"}, "node_id": {"type": "string"}, "tenant_id": {"type": "string"}, "payload_sha256": {"type": "string"}}}
-    RelayLeaseItem: {"type": "object", "additionalProperties": false, "required": ["batch_id", "node_id", "lease_id", "lease_expires_ms", "payload_sha256", "envelope", "payload_b64"], "properties": {"batch_id": {"type": "string"}, "node_id": {"type": "string"}, "lease_id": {"type": "integer"}, "lease_expires_ms": {"type": "integer"}, "payload_sha256": {"type": "string"}, "envelope": {"$ref": "#/components/schemas/BatchEnvelopeV1"}, "payload_b64": {"type": "string"}}}
+    RelayLeaseItem: {"type": "object", "additionalProperties": false, "required": ["batch_id", "node_id", "lease_id", "lease_expires_ms", "payload_sha256", "envelope", "payload_b64"], "properties": {"batch_id": {"type": "string"}, "node_id": {"type": "string"}, "lease_id": {"type": ["integer","string"],"pattern":"^[0-9]+$"}, "lease_expires_ms": {"type": "integer"}, "payload_sha256": {"type": "string"}, "envelope": {"$ref": "#/components/schemas/BatchEnvelopeV1"}, "payload_b64": {"type": "string"}}}
     BatchEnvelopeV1: {"type": "object", "additionalProperties": false, "required": ["v", "batch_id", "node_id", "tier", "signal", "created_ms", "from_ms", "to_ms", "payload_encoding", "payload_sha256", "encoded_bytes", "decoded_bytes", "item_count"], "properties": {"v": {"type": "integer", "const": 1}, "batch_id": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,95}$"}, "node_id": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,95}$"}, "tier": {"type": "string", "enum": ["l1_summary", "l2_episode", "l3_alert", "raw_relay"]}, "signal": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,95}$"}, "created_ms": {"type": "integer", "minimum": 0}, "from_ms": {"type": "integer", "minimum": 0}, "to_ms": {"type": "integer", "minimum": 0}, "payload_encoding": {"type": "string", "enum": ["json", "zstd_json"]}, "payload_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "encoded_bytes": {"type": "integer", "minimum": 1}, "decoded_bytes": {"type": "integer", "minimum": 1}, "item_count": {"type": "integer", "minimum": 1}}}
     HealthResponse:
       type: object

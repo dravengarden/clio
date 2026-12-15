@@ -38,7 +38,14 @@ struct Reply {
     body: Value,
     after: u64,
 }
-fn post(url: &str, path: &str, secret: Option<&Path>, body: &[u8], cap: u64) -> Result<Reply> {
+fn post(
+    url: &str,
+    path: &str,
+    secret: Option<&Path>,
+    body: &[u8],
+    cap: u64,
+    raw: Option<&BatchEnvelopeV1>,
+) -> Result<Reply> {
     let agent = ureq::Agent::config_builder()
         .proxy(None)
         .max_redirects(0)
@@ -46,9 +53,18 @@ fn post(url: &str, path: &str, secret: Option<&Path>, body: &[u8], cap: u64) -> 
         .timeout_global(Some(Duration::from_secs(30)))
         .build()
         .new_agent();
-    let mut req = agent
-        .post(format!("{}{path}", url.trim_end_matches('/')))
-        .header("Content-Type", "application/json");
+    let mut req = agent.post(format!("{}{path}", url.trim_end_matches('/')));
+    req = if let Some(e) = raw {
+        let mime = match e.payload_encoding {
+            clio_core::batch::PayloadEncoding::Json => "application/octet-stream",
+            clio_core::batch::PayloadEncoding::ZstdJson => "application/zstd",
+        };
+        req.header("Content-Type", mime)
+            .header("Content-Length", e.encoded_bytes.to_string())
+            .header("X-Clio-Batch-Envelope", serde_json::to_string(e)?)
+    } else {
+        req.header("Content-Type", "application/json")
+    };
     if let Some(p) = secret {
         req = req.header("Authorization", format!("Bearer {}", token(p)?));
     }
@@ -130,7 +146,8 @@ fn defer(state: &mut State, key: String, after: u64) {
 impl ShipConfig {
     fn upload(&self, bytes: &[u8], l: Limits) -> Result<Outcome> {
         let b: Batch = serde_json::from_slice(bytes)?;
-        b.verified_bytes(l.max_batch_bytes, 64 << 20)
+        let payload = b
+            .verified_bytes(l.max_batch_bytes, 64 << 20)
             .map_err(anyhow::Error::msg)?;
         ensure!(
             b.envelope.tier != BatchTier::RawRelay || self.allow_raw_relay,
@@ -141,13 +158,15 @@ impl ShipConfig {
         } else {
             "/v1/relay/push"
         };
+        let raw = (self.stream_push && self.hub_url.is_none()).then_some(&b.envelope);
         Ok(outcome(
             post(
                 self.destination(),
                 route,
                 self.bearer_token_file.as_deref(),
-                bytes,
+                if raw.is_some() { &payload } else { bytes },
                 65536,
+                raw,
             )?,
             &b.envelope,
         ))
@@ -234,6 +253,7 @@ impl ShipConfig {
             auth,
             b"{}",
             l.max_batch_bytes * 2 + 4096,
+            None,
         )?;
         if r.code != 200 {
             return Ok(Outcome::Retry(r.after));
@@ -241,7 +261,12 @@ impl ShipConfig {
         if r.body.is_null() {
             return Ok(Outcome::Reject);
         }
-        let item: RelayLeaseItem = serde_json::from_value(r.body)?;
+        let mut body = r.body;
+        let wire_id = body["lease_id"].clone();
+        if let Some(id) = wire_id.as_str() {
+            body["lease_id"] = id.parse::<u64>()?.into();
+        }
+        let item: RelayLeaseItem = serde_json::from_value(body)?;
         ensure!(
             item.batch_id == item.envelope.batch_id
                 && item.node_id == item.envelope.node_id
@@ -275,12 +300,15 @@ impl ShipConfig {
             durable::save(&quarantine, &bytes)?;
         }
         if matches!(result, Outcome::Ack) {
+            let mut ack = serde_json::to_value(ack)?;
+            ack["lease_id"] = wire_id;
             let r = post(
                 url,
                 "/v1/relay/ack",
                 auth,
                 &serde_json::to_vec(&ack)?,
                 65536,
+                None,
             )?;
             if r.code != 200 {
                 return Ok(Outcome::Retry(r.after));
@@ -321,4 +349,54 @@ fn pacing_and_permanent_rejections() {
         ),
         Outcome::Retry(27)
     ));
+}
+
+#[test]
+fn stream_push_wire() {
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cfg: ShipConfig = toml::from_str(&format!(
+        "spool_dir='.'\nrelay_url='http://{}'\nstream_push=true",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let server = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(&mut sock);
+        let mut headers = String::new();
+        while !headers.ends_with("\r\n\r\n") {
+            assert!(reader.read_line(&mut headers).unwrap() > 0);
+        }
+        assert!(headers.starts_with("POST /v1/relay/push "));
+        let header = |name: &str| {
+            headers
+                .lines()
+                .filter_map(|l| l.split_once(':'))
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .unwrap()
+                .1
+                .trim()
+        };
+        assert_eq!(header("content-type"), "application/octet-stream");
+        let envelope: BatchEnvelopeV1 =
+            serde_json::from_str(header("x-clio-batch-envelope")).unwrap();
+        assert_eq!(header("content-length"), envelope.encoded_bytes.to_string());
+        let mut payload = vec![0; envelope.encoded_bytes as usize];
+        reader.read_exact(&mut payload).unwrap();
+        assert_eq!(clio_core::batch::digest(&payload), envelope.payload_sha256);
+        sock.write_all(b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n")
+            .unwrap();
+    });
+    let schema: Value =
+        serde_json::from_str(include_str!("../../../../contracts/batch-envelope-v1.json")).unwrap();
+    let batch = Batch::seal(
+        serde_json::from_value(schema["examples"][0].clone()).unwrap(),
+        b"{}",
+    );
+    cfg.upload(&serde_json::to_vec(&batch).unwrap(), cfg.limits())
+        .unwrap();
+    server.join().unwrap();
 }
