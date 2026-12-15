@@ -8,27 +8,25 @@ description: Specify release artifact inventory, native executable hygiene and p
 
 ### req-b20032: Release inventory
 
-The [release matrix](../../packaging/release-matrix.json) enumerates three targets:
+The release matrix (`packaging/release-matrix.json`) enumerates three targets:
 x86_64 and aarch64 Linux musl and aarch64 Apple Darwin. Publish three GitHub archives,
-twelve Cargo crates in dependency order, three npm native platform packages and one npm
+thirteen Cargo crates in dependency order, three npm native platform packages and one npm
 launcher (last), and three platform-specific Python wheels. Each artifact has a SHA-256
 sidecar. Full publication requires exactly the matrix inventory and verified hashes;
-Linux-only builds are not publishable. See the
-[matrix contract test](../../tests/release/matrix.sh).
+Linux-only builds are not publishable. See the matrix contract test
+(`tests/release/matrix.sh`).
 
 - Verified-by: `check:release-tooling-check`
 
 ### req-b20033: Lockstep versions
 
 The authoritative version is the Rust workspace package version; every workspace crate
-inherits it and internal workspace dependencies use exact version pins. The eleven
+inherits it and internal workspace dependencies use exact version pins. The twelve
 internal libraries include `clio-compute`, `clio-cel`, `clio-promql`, `clio-query`,
-`clio-mcp` and `clio-spool`. Publish
-`clio-cli` last. Generate
+`clio-mcp`, `clio-spool` and `clio-wasm`. Publish `clio-cli` last. Generate
 artifact and wrapper metadata from that version. Cargo package manifests must contain
-exact inter-crate versions without workspace path dependencies. See
-[version validation](../../scripts/release-version) and
-[Cargo acceptance](../../tests/cargo/run-acceptance.sh).
+exact inter-crate versions without workspace path dependencies. See version validation
+(`scripts/release-version`) and Cargo acceptance (`tests/cargo/run-acceptance.sh`).
 
 - Verified-by: `check:release-tooling-check`
 

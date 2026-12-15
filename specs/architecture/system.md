@@ -79,18 +79,20 @@ Apply reader-group and safe publication rules to raw evidence too.
 `clio-query` owns the shared diagnostic query engine, target resolver,
 deterministic federation merger, application status derivation, and incident
 packet assembly used identically by `clio-cli`, `clio-mcp`, and the separated
-read-only HTTP query/MCP surface in `clio-server`. `clio-cli` reads local
-stores directly for query, trace, aggregation, metrics, errors, status,
-slow-trace inspection, release comparison, tail, and statistics without
-requiring a running collector, hub, relay, or remote sink. Zero-daemon
-cross-machine diagnostics run over `clio exec` via SSH or local Unix sockets
-without shell interpolation, while `targets.toml` additionally supports
-authenticated `https://` (and loopback `http://`) read-only query targets.
-Durable best-effort outbound spooling and paced recovery drain live in
-`clio-spool` and standalone `clio ship` without blocking local ingestion.
-Multi-source queries continue to support independent backends via
-`clio-sources`; coverage, resolution, freshness, and source/target attempts
-distinguish verified evidence from missing or unverifiable input.
+read-only HTTP query/MCP surface in `clio-server`, while `clio-wasm` exposes
+the canonical `clio-core` validation, hashing, status, and merge primitives
+to serverless edge runtimes (`edge/cloudflare`) with identical semantics.
+`clio-cli` reads local stores directly for query, trace, aggregation, metrics,
+errors, status, slow-trace inspection, release comparison, tail, and statistics
+without requiring a running collector, hub, relay, serverless worker, or remote
+sink. Zero-daemon cross-machine diagnostics run over `clio exec` via SSH or
+local Unix sockets without shell interpolation, while `targets.toml`
+additionally supports authenticated `https://` (and loopback `http://`)
+read-only query targets. Durable best-effort outbound spooling and paced
+recovery drain live in `clio-spool` and standalone `clio ship` without
+blocking local ingestion. Multi-source queries continue to support independent
+backends via `clio-sources`; coverage, resolution, freshness, and source/target
+attempts distinguish verified evidence from missing or unverifiable input.
 
 - Verified-by: `test:rust/crates/clio-server/src/server.rs::otlp_http_ingests_protobuf_json_gzip_and_metrics_are_readable_offline`
 - Verified-by: `test:rust/crates/clio-sources/src/lib.rs::fallback_chain_recovers_when_primary_source_is_unavailable`

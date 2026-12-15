@@ -36,6 +36,7 @@ operational guidance and historical design records remain in
 - [Query and ordinary aggregation](domains/query.md) — Diagnostic selection, retained ordering, coverage and ordinary aggregation.
 - [Records and values](domains/records.md) — OpenTelemetry record representation and legacy query projection.
 - [Remote sink delivery](domains/remote-sinks.md) — Define bounded asynchronous delivery, filtering, accounting and retry behavior.
+- [Serverless edge](domains/serverless-edge.md) — Define serverless forwarding, WASM summary queries, hibernating wake hints and cost limits.
 - [Query sources](domains/sources.md) — Read-only source configuration, fallback and fan-out evidence semantics.
 - [Spool and service contracts](domains/spool-and-service.md) — Define durable forwarding, authenticated services, atomic import and multi-window burn rates.
 - [Log, span and raw metric storage](domains/storage.md) — Single-owner log, span and raw metric storage, recovery, indexing and retention.
