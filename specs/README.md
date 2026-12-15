@@ -26,6 +26,7 @@ operational guidance and historical design records remain in
 
 ## specs/domains
 
+- [Artifact storage and inspection](domains/artifacts.md) — Specify isolated opaque payloads, tree manifests, retention and bounded inspection.
 - [Assertions and bounded analysis](domains/assertions.md) — Specify late assertions, chain retention, bounded joins and cohort comparisons.
 - [Bounded compute engine](domains/compute.md) — Define domain-neutral compute plans, bounded CEL profile, tiered execution, coverage algebra, resource ceilings, and replay parity.
 - [Configuration and integration](domains/configuration.md) — Describe strict TOML defaults, preflight and standard OpenTelemetry integration.

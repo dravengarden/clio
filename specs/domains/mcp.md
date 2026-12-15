@@ -26,9 +26,14 @@ capabilities:
 3. `clio_query`: canonical read-only execution of `QueryV1` across local or
    authorized remote targets with explicit opt-in `encoding: "rows"`.
 4. `clio_evidence`: authorized drill-down by `EvidenceRef`, `episode_key`,
-   `error_group`, or `trace_id` returning a deterministic bounded incident
-   packet (`<= 8–16 KiB` default, hard ceiling `64 KiB`, `summary` vs
-   `diagnostic` views; `full` requires explicit policy opt-in).
+   `error_group`, `trace_id`, or policy-enabled `artifact_id` (requiring
+   explicit `allow_artifact_evidence: true`, scoped strictly to server-bound
+   `tenant_id`, enforcing `max_bytes` against final serialized response JSON
+   with `offset`/`next_offset`; Edge MCP returns explicit `unsupported_on_edge`
+   rather than falling back to logs) returning a deterministic bounded incident
+   packet or bounded artifact preview (`<= 8–16 KiB` default, hard ceiling
+   `64 KiB`, `summary` vs `diagnostic` views; `full` requires explicit policy
+   opt-in).
 5. `clio_job`: status retrieval or caller-owned cancellation for asynchronous
    or partial-continuation diagnostic handles.
 
@@ -43,3 +48,4 @@ typed identifiers, and enforce effective permissions as
 - Verified-by: `test:rust/crates/clio-cli/tests/query_exec_mcp.rs::mcp_stdio_read_only_bounded_session`
 - Verified-by: `test:rust/crates/clio-mcp/src/lib.rs::mcp_exposes_five_readonly_tools_and_enforces_discovery_size_caps`
 - Verified-by: `test:rust/crates/clio-mcp/src/lib.rs::mcp_query_evidence_and_columnar_rows_scrub_and_bound_outputs`
+- Verified-by: `manual:Automated clio_evidence policy-gated artifact_id bounded preview (final serialized byte cap + next_offset), Edge unsupported_on_edge rejection, tenant isolation, and 5-tool invariant tests to be anchored in clio-mcp, clio-cli, and edge/cloudflare during implementation.`
