@@ -9,20 +9,22 @@ description: Define bounded queries, federation, service health and release comp
 ### req-q1p001: Canonical QueryV1 and ResultV1 contract
 
 Define a versioned, domain-neutral `QueryV1` request and `ResultV1` response
-model in `clio-core` (compiling to both native Rust and `wasm32`) and execute
-it via `clio-query`. `QueryV1` uses a typed discriminated operation union
-covering `status`, `logs`, `records`, `aggregate`, `metrics`, `trace`,
-`errors.top`, `errors.show`, `errors.compare`, `slow.top`, `slow.show`,
-`perf.compare`, and `episodes`, with explicit target selection, UTC half-open
-time range `[from_ms, to_ms)` (explicitly adapting inclusive local `QuerySpec`
-bounds so adjacent windows never double-count), explicit `budget`
+model in `clio-core` (compiling to both native Rust and `wasm32`, without
+depending on `clio-compute`) and execute it via `clio-query`. `QueryV1` uses a
+typed discriminated operation union covering `status`, `logs`, `records`,
+`aggregate`, `metrics`, `trace`, `errors.top`, `errors.show`,
+`errors.compare`, `slow.top`, `slow.show`, `perf.compare`, `episodes`,
+`assertions`, `plan`, and `compare`, with explicit target selection, UTC
+half-open time range `[from_ms, to_ms)` (explicitly adapting inclusive local
+`QuerySpec` bounds so adjacent windows never double-count), explicit `budget`
 (`deadline_ms`, `max_targets`, `max_rows`, `max_bytes`, `max_groups`), explicit
 opt-in `encoding` (`objects` default, `rows` columnar opt-in — never
 auto-switched), bounded cursor pagination reusing `ResultV1.next.cursor` for
-`records` and `trace`, optional bounded field projection (`select`,
-`include_body`, `include_definition`) on `records`, and deterministic
-`query_hash` (SHA-256 over canonical RFC 8785 JCS of the normalized request
-with pagination `cursor` excluded so all pages share one stable hash).
+`records`, `trace`, and `assertions`, optional bounded field projection
+(`select`, `include_body`, `include_definition`) on `records`, and
+deterministic `query_hash` (SHA-256 over canonical RFC 8785 JCS of the
+normalized request with pagination `cursor` excluded so all pages share one
+stable hash).
 
 `ResultV1` emits compact semantic-key-order JSON preserving `false` and `0`,
 and carries five orthogonal honesty dimensions: `coverage`
@@ -33,12 +35,12 @@ and carries five orthogonal honesty dimensions: `coverage`
 (`estimated | metered | authoritative`), exact `i64`/`i128` integer
 preservation with optional decimal-string `sum_exact` on aggregate groups
 (negotiated via `sum_exact_v1` alongside backward-compatible numeric `sum`),
-always-decimal-string encoding for fixed 64-bit fields on `records`
-(`*_unix_nano`, `origin.generation`, `origin.ordinal`), and tagged integer
-encoding (`{"@t":"i64","v":"..."}` / `{"@t":"u64","v":"..."}`) for dynamic
-values exceeding 53-bit IEEE-754 safe integer precision. Reserve a server-bound
-`tenant_id` / `QuotaPolicy` admission hook boundary on the executor without
-implementing billing logic.
+always-decimal-string encoding for fixed 64-bit fields on `records` and
+`assertions` (`*_unix_nano`, `*_time_ns`, `origin.generation`, `origin.ordinal`,
+`revision`), and tagged integer encoding (`{"@t":"i64","v":"..."}` /
+`{"@t":"u64","v":"..."}`) for dynamic values exceeding 53-bit IEEE-754 safe
+integer precision. Reserve a server-bound `tenant_id` / `QuotaPolicy` admission
+hook boundary on the executor without implementing billing logic.
 
 - Verified-by: `test:rust/crates/clio-core/src/protocol.rs::query_v1_canonical_hash_and_half_open_bounds`
 - Verified-by: `test:rust/crates/clio-core/src/protocol.rs::columnar_rows_preserves_zero_and_false`
@@ -48,6 +50,7 @@ implementing billing logic.
 - Verified-by: `test:rust/crates/clio-query/src/pages.rs::trace_parent_pagination_and_exact_leaf_sum`
 - Verified-by: `test:rust/crates/clio-core/src/protocol.rs::records_projection_validation`
 - Verified-by: `test:rust/crates/clio-core/src/protocol.rs::exact_sum_identity_missing_and_overflow`
+- Verified-by: `manual:Automated QueryV1 assertions, plan (<= 48 KiB JSON Value), and compare schema validation, capability gating, and cursor-excluded query_hash tests to be anchored in clio-core and clio-query during implementation.`
 
 ### req-q1p002: Zero-daemon remote exec, target resolver, and deterministic federation merge
 
