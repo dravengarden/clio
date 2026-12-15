@@ -230,4 +230,6 @@ without misclassifying healthy dropped spans or incomplete scans:
 - Keep lifecycle status strictly orthogonal to scan `coverage` and
   `trace_completeness`.
 
-- Verified-by: `manual:Automated running-span open/ended/abandoned/unknown derivation, errors_slow/off non-abandonment honesty, bounded TTL clamping, and orthogonality tests to be anchored in clio-server, clio-query, and clio-cli during implementation.`
+- Verified-by: `test:rust/crates/clio-server/src/store_manager.rs::errors_slow_terminal_marker_survives_policy_drop`
+- Verified-by: `test:rust/crates/clio-query/src/trace.rs::lifecycle_requires_proof_and_complete_coverage`
+- Verified-by: `test:rust/crates/clio-cli/tests/errors.rs::trace_coverage_and_completeness_decision_table`

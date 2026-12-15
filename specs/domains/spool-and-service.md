@@ -188,5 +188,8 @@ per-`(stream_id, tier)` cursors aligned with committed LogFs file boundaries:
   batch identities while still rejecting overlapping `L0` vs `L1` populations.
 - Keep raw `L0` off-host shipping disabled by default (`I1`).
 
-- Verified-by: `manual:Automated single-stream per-(stream,tier) cursor, crash-between-tiers recovery, legacy watermark migration, capability-gated source_range_v1 wire compat, source-bound batch_id, oversized quarantine, pruned gap, and same-tier disjointness tests to be anchored in clio-spool, clio-query, clio-wasm, and edge/cloudflare during implementation.`
+- Verified-by: `test:rust/crates/clio-spool/src/lib.rs::cursor_recovery_migration_gaps_and_quarantine`
+- Verified-by: `test:rust/crates/clio-cli/tests/ship.rs::ship_recovers_ambiguous_write_and_quarantines_partial`
+- Verified-by: `test:rust/crates/clio-query/src/import.rs::same_millisecond_fragments_require_disjoint_source_ranges`
+- Verified-by: `test:rust/crates/clio-core/src/batch.rs::batch_golden_vector`
 - Verified-by: `check:check-edge`

@@ -107,7 +107,10 @@ persisting removed secret key names:
   `parse_foreign` fallback in `clio-sources::file` for foreign NDJSON files and
   keep rejecting unknown definitions in `clio ingest`.
 
-- Verified-by: `manual:Automated GenAI/OpenInference scrubber golden vectors, non-leaking bounded redaction provenance, LogFs Line::UnknownKind tolerance, and foreign NDJSON preservation tests to be anchored in clio-core, clio-fs, and clio-sources during implementation.`
+- Verified-by: `test:rust/crates/clio-core/src/diagnostics/mod.rs::gen_ai_openinference_golden`
+- Verified-by: `test:rust/crates/clio-core/src/record.rs::legacy_rows_mentioning_record_names_stay_legacy_and_unknown_defs_are_ignored`
+- Verified-by: `test:rust/crates/clio-fs/src/tests.rs::committed_epoch_positions_survive_sealing_and_unknown_kinds`
+- Verified-by: `test:rust/crates/clio-sources/src/file.rs::reads_legacy_record_and_mapped_lines_and_counts_bad_ones`
 
 ### req-a1r001: On-disk epoch markers, immutable origin identity, and projected canonical `records` read path
 
@@ -168,5 +171,11 @@ origin identity on append, and expose a bounded canonical `records` read path:
 - Preserve `req-v8d2j4` legacy `Row` projection unchanged for existing `logs`
   and `aggregate` paths.
 
-- Verified-by: `manual:Automated on-disk epoch marker, immutable OriginId across restart/reopen, canonical records QueryV1/CLI/MCP read path, exact i128 filter comparison, select/rows validation & schema stability, and 5-tool MCP invariant tests to be anchored in clio-fs, clio-core, clio-query, clio-wasm, clio-mcp, and clio-cli during implementation.`
+- Verified-by: `test:rust/crates/clio-fs/src/tests.rs::committed_epoch_positions_survive_sealing_and_unknown_kinds`
+- Verified-by: `test:rust/crates/clio-query/src/pages.rs::records_exact_projection_reopen_and_expiration`
+- Verified-by: `test:rust/crates/clio-query/src/pages.rs::federated_pages_keep_global_order`
+- Verified-by: `test:rust/crates/clio-core/src/protocol.rs::records_projection_validation`
+- Verified-by: `test:rust/crates/clio-cli/tests/query_exec_mcp.rs::records_and_meta_report_preserve_stdout_and_private_state`
+- Verified-by: `test:rust/crates/clio-mcp/src/lib.rs::mcp_exposes_five_readonly_tools_and_enforces_discovery_size_caps`
+- Verified-by: `test:rust/crates/clio-mcp/src/lib.rs::mcp_query_evidence_and_columnar_rows_scrub_and_bound_outputs`
 - Verified-by: `check:check-edge`

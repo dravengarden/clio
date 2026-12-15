@@ -39,5 +39,6 @@ and health/budget) without coupling to business telemetry pipelines:
 - Cloudflare edge (`edge/cloudflare`) emits zero extra D1, R2, or Durable
   Object operations for self-observability.
 
-- Verified-by: `manual:Automated bounded clio-meta registry, closed-enum Unknown(code), directory-cap, privilege-separated serve/pull/ship state, and zero-I/O CLI tests to be anchored in clio-meta and clio-cli during implementation.`
+- Verified-by: `test:rust/crates/clio-meta/src/lib.rs::bounded_private_snapshots`
+- Verified-by: `test:rust/crates/clio-cli/tests/query_exec_mcp.rs::records_and_meta_report_preserve_stdout_and_private_state`
 - Verified-by: `check:release-tooling-check`

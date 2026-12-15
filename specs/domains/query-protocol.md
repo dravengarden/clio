@@ -44,7 +44,10 @@ implementing billing logic.
 - Verified-by: `test:rust/crates/clio-core/src/protocol.rs::columnar_rows_preserves_zero_and_false`
 - Verified-by: `test:rust/crates/clio-core/src/protocol.rs::algebraic_merge_combines_exp_histograms_and_exact_i64_counts`
 - Verified-by: `test:rust/crates/clio-cli/tests/query_exec_mcp.rs::exec_hello_policy_and_offline_roundtrip`
-- Verified-by: `manual:Automated QueryV1 records operation, cursor-excluded query_hash, next.cursor pagination, and sum_exact decimal-string wire tests to be anchored in clio-core and clio-query during implementation.`
+- Verified-by: `test:rust/crates/clio-query/src/pages.rs::records_exact_projection_reopen_and_expiration`
+- Verified-by: `test:rust/crates/clio-query/src/pages.rs::trace_parent_pagination_and_exact_leaf_sum`
+- Verified-by: `test:rust/crates/clio-core/src/protocol.rs::records_projection_validation`
+- Verified-by: `test:rust/crates/clio-core/src/protocol.rs::exact_sum_identity_missing_and_overflow`
 
 ### req-q1p002: Zero-daemon remote exec, target resolver, and deterministic federation merge
 
@@ -166,5 +169,8 @@ federated, and edge query engines:
   when `sum_exact_v1` is advertised) while explicitly rejecting or marking
   `L1` Hub summary-only targets as unsupported for raw `metric_field` sums.
 
-- Verified-by: `manual:Automated trace parent_id correlation, truncation honesty, capability-gated trace_cursor_v1 pagination, cursor_expired, and exact i128 sum_exact monoid-identity native+WASM+edge tests to be anchored in clio-fs, clio-query, clio-wasm, and edge/cloudflare during implementation.`
+- Verified-by: `test:rust/crates/clio-query/src/pages.rs::trace_parent_pagination_and_exact_leaf_sum`
+- Verified-by: `test:rust/crates/clio-query/src/pages.rs::federated_pages_keep_global_order`
+- Verified-by: `test:rust/crates/clio-query/src/exec.rs::trace_continuation_requires_explicit_feature`
+- Verified-by: `test:rust/crates/clio-core/src/protocol.rs::exact_sum_identity_missing_and_overflow`
 - Verified-by: `check:check-edge`
