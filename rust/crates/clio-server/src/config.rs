@@ -14,6 +14,9 @@ static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClioConfig {
+    pub query_api: Option<crate::services::Config>,
+    pub hub: Option<crate::services::Config>,
+    pub relay: Option<crate::services::Config>,
     #[serde(default)]
     pub compute: clio_compute::ComputeConfig,
     pub machine: String,
@@ -116,6 +119,7 @@ impl ClioConfig {
                 sink.signing_secret_file.clone(),
             ));
         }
+        out.extend(crate::services::secrets(self));
         out
     }
 
@@ -821,6 +825,9 @@ fn validate_config_and_load_secrets(
     cfg: &ClioConfig,
     report: &mut ConfigCheckReport,
 ) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+    if let Err(e) = crate::services::validate(cfg) {
+        report.error("services", "invalid_listener", e.to_string(), None);
+    }
     if let Err(d) = crate::metric_rules::compile(&cfg.compute, 0) {
         report.compute_error("compute", d);
     }

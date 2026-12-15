@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "v",
+    "batch_id",
+    "node_id",
+    "tier",
+    "signal",
+    "created_ms",
+    "from_ms",
+    "to_ms",
+    "payload_encoding",
+    "payload_sha256",
+    "encoded_bytes",
+    "decoded_bytes",
+    "item_count"
+  ],
+  "properties": {
+    "v": {
+      "type": "integer",
+      "const": 1
+    },
+    "batch_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,95}$"
+    },
+    "node_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,95}$"
+    },
+    "tier": {
+      "type": "string",
+      "enum": [
+        "l1_summary",
+        "l2_episode",
+        "l3_alert",
+        "raw_relay"
+      ]
+    },
+    "signal": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,95}$"
+    },
+    "created_ms": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "from_ms": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "to_ms": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "payload_encoding": {
+      "type": "string",
+      "enum": [
+        "json",
+        "zstd_json"
+      ]
+    },
+    "payload_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "encoded_bytes": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "decoded_bytes": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "item_count": {
+      "type": "integer",
+      "minimum": 1
+    }
+  },
+  "examples": [
+    {
+      "v": 1,
+      "batch_id": "6ca2bf6782a5402c170ad082bfe6ab9426c1739f7a237543a0f28cf7c90c4d79",
+      "node_id": "edge",
+      "tier": "l1_summary",
+      "signal": "logs",
+      "created_ms": 2,
+      "from_ms": 1,
+      "to_ms": 2,
+      "payload_encoding": "json",
+      "payload_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+      "encoded_bytes": 2,
+      "decoded_bytes": 2,
+      "item_count": 1
+    }
+  ]
+}

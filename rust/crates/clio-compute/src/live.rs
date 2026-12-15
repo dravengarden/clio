@@ -35,6 +35,8 @@ pub struct Retention {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuleV1 {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub burn_rate: Option<crate::BurnRateSpec>,
     pub version: u8,
     #[serde(default = "profile")]
     pub profile: String,
@@ -156,11 +158,23 @@ pub enum Episode {
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Timer {
+    #[serde(default)]
+    priority: Option<u8>,
+    #[serde(default)]
+    burn: bool,
     state: Episode,
     last_delivery: Option<u64>,
 }
 impl Timer {
+    fn pause(&mut self, step: u64) {
+        if let Episode::Pending(s) | Episode::ClearPending(s) = &mut self.state {
+            *s = s.saturating_add(step);
+        }
+    }
     fn freeze(&mut self) {
+        if self.burn {
+            return;
+        }
         match self.state {
             Episode::Pending(_) => self.state = Episode::Inactive,
             Episode::ClearPending(_) => self.state = Episode::Firing,
@@ -212,6 +226,8 @@ impl Timer {
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct Transition {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priority: Option<u8>,
     pub rule: String,
     pub episode_key: String,
     pub transition_id: String,
@@ -236,6 +252,8 @@ pub struct Decisions {
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct Health {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burn_unknown: Option<String>,
     pub population: Population,
     pub missing: u64,
     pub invalid: u64,
@@ -1068,16 +1086,25 @@ impl Family {
                 complete: !warm && h.health.overflow == 0,
                 points: vec![],
             };
+            if r.burn_rate.is_some() && h.groups.is_empty() {
+                h.health.burn_unknown = Some("insufficient events".into());
+            }
             for (key, g) in &mut h.groups {
                 g.timers.resize_with(self.decisions.len(), Timer::default);
                 let timer = &mut g.timers[index];
+                timer.burn = r.burn_rate.is_some();
                 if warm {
+                    if timer.burn {
+                        timer.pause(r.step_ms);
+                        h.health.burn_unknown = Some("unverified coverage".into());
+                    }
                     timer.freeze();
                     continue;
                 }
                 slots.0.clear();
                 let mut evidence = true;
                 let mut failed = false;
+                let mut matched = [0_u64; 16];
                 for w in r.windows.values() {
                     let until = end - w.offset_ms;
                     let mut seen = false;
@@ -1091,6 +1118,15 @@ impl Family {
                         {
                             let part = &bucket.values[column];
                             failed |= part.failed;
+                            if timer.burn {
+                                let n = &mut matched[slots.0.len()];
+                                if let Some(sum) = n.checked_add(part.pop.valid) {
+                                    *n = sum;
+                                } else {
+                                    failed = true;
+                                }
+                                failed |= part.pop.unknown > 0 || part.pop.excluded > 0;
+                            }
                             if let Some(v) = &part.value {
                                 seen = true;
                                 total.fold(op, part.time, v.clone());
@@ -1112,6 +1148,28 @@ impl Family {
                         interval.points.push((key.clone(), value));
                     } else {
                         interval.complete = false;
+                    }
+                }
+                if let Some(spec) = &r.burn_rate {
+                    let result = if failed || h.health.overflow > 0 {
+                        Err("incomplete or overflowed population")
+                    } else {
+                        spec.slots(&r.windows, &slots.0, &matched)
+                    };
+                    match result {
+                        Err(reason) => {
+                            timer.pause(r.step_ms);
+                            h.health.burn_unknown = Some(reason.into());
+                            h.health.population.observe(&S::Error);
+                            continue;
+                        }
+                        Ok(priority) => {
+                            if priority.is_some() {
+                                timer.priority = priority;
+                            }
+                            slots.0.clear();
+                            slots.0.push(S::Bool(priority.is_some()));
+                        }
                     }
                 }
                 if failed || (!evidence && r.missing_for.is_none()) {
@@ -1234,7 +1292,11 @@ impl Decision {
         out: &mut Decisions,
     ) {
         let r = &self.spec;
-        let S::Bool(breach) = self.when.eval(slots, regs) else {
+        let S::Bool(breach) = (if r.burn_rate.is_some() {
+            slots.0[0].clone()
+        } else {
+            self.when.eval(slots, regs)
+        }) else {
             timer.freeze();
             population.observe(&S::Error);
             return;
@@ -1260,6 +1322,7 @@ impl Decision {
             let transition_id =
                 digest(format!("{episode_key}:{evaluation_time}:{firing}").as_bytes());
             out.transitions.push(Transition {
+                priority: timer.priority,
                 rule: r.id.clone(),
                 episode_key,
                 transition_id,
@@ -1277,3 +1340,22 @@ impl Decision {
     }
 }
 mod metric_rules;
+
+#[test]
+fn burn_unknown_pauses_both_timers() {
+    let r:RuleV1=serde_json::from_value(serde_json::json!({"version":1,"id":"availability","input":"log","when":"burn_rate","step_ms":1000,"for":2000,"clear_for":2000})).unwrap();
+    let mut timer = Timer {
+        burn: true,
+        ..Default::default()
+    };
+    for (start, breach) in [(1000, true), (5000, false)] {
+        assert!(timer.update(&r, start, breach, !breach).is_none());
+        timer.freeze();
+        timer.pause(1000);
+        assert!(timer.update(&r, start + 2000, breach, !breach).is_none());
+        assert_eq!(
+            timer.update(&r, start + 3000, breach, !breach).unwrap().0,
+            breach
+        );
+    }
+}

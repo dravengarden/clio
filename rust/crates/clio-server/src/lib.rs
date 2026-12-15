@@ -3,12 +3,14 @@
 
 mod ancestors;
 pub mod config;
+mod hub_relay;
 pub mod journal;
 mod live;
 pub mod metric_rules;
 mod red;
 pub mod remote;
 pub mod server;
+pub mod services;
 pub mod store_manager;
 pub mod webhook;
 

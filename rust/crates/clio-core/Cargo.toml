@@ -13,6 +13,8 @@ categories = ["development-tools::debugging", "wasm"]
 description = "WASM-ready, zero-I/O core contracts, redaction, storm budgets, and extensible observability traits for Clio"
 
 [dependencies]
+sha2.workspace = true
+base64 = "0.23"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

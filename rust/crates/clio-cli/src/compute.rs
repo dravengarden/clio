@@ -878,6 +878,9 @@ pub fn replay(args: &Replay) -> Result<()> {
     }
     pace.report(&mut reasons);
     let health = engine.health(&rule.id).unwrap();
+    if let Some(reason) = &health.burn_unknown {
+        reasons.push(format!("burn_rate unknown: {reason}"));
+    }
     if health.warming {
         reasons.push("warming".into());
     }

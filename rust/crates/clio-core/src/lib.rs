@@ -5,6 +5,7 @@
 //! cleanly to `wasm32-unknown-unknown`.
 
 mod attr;
+pub mod batch;
 pub mod diagnostics;
 mod filter;
 mod metrics;

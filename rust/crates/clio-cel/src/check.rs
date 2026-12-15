@@ -45,6 +45,10 @@ fn identifier(s: &str) -> bool {
         )
 }
 pub fn check(plan: PlanV1) -> Result<PhysicalPlan, Diagnostic> {
+    if let Some(spec) = &plan.burn_rate {
+        spec.validate(&plan.windows, &plan.reduce)
+            .map_err(|e| error("burn_rate", e))?;
+    }
     if plan.version != 1 || plan.profile != "cel-v1" {
         return Err(error("version", "set version to 1 and profile to cel-v1"));
     }
@@ -145,7 +149,14 @@ pub fn check(plan: PlanV1) -> Result<PhysicalPlan, Diagnostic> {
                 "set evaluation_ms and positive width_ms with a valid offset_ms",
             ));
         };
-        let end = t - t % w.width_ms;
+        let end = if plan.burn_rate.is_some() {
+            if t < w.width_ms {
+                return Err(error(name, "burn windows require a full history"));
+            }
+            t
+        } else {
+            t - t % w.width_ms
+        };
         if end == 0 {
             return Err(error(
                 name,
@@ -369,6 +380,16 @@ fn slug(s: &str, max: usize, colon: bool) -> bool {
 }
 
 fn decision(rule: &RuleV1) -> Result<(CompiledRule, usize), Diagnostic> {
+    if let Some(spec) = &rule.burn_rate {
+        spec.validate(&rule.windows, &rule.reduce)
+            .map_err(|e| error("burn_rate", e))?;
+        if rule.when != "burn_rate" || rule.clear_when.is_some() || rule.missing_for.is_some() {
+            return Err(error(
+                "when",
+                "use when = burn_rate without clear_when or missing_for",
+            ));
+        }
+    }
     let step = rule.step_ms;
     if !slug(&rule.id, 64, false)
         || rule
@@ -449,6 +470,7 @@ fn decision(rule: &RuleV1) -> Result<(CompiledRule, usize), Diagnostic> {
         ));
     }
     let base = check(PlanV1 {
+        burn_rate: None,
         version: rule.version,
         profile: rule.profile.clone(),
         fields: rule.fields.clone(),
@@ -498,7 +520,14 @@ fn decision(rule: &RuleV1) -> Result<(CompiledRule, usize), Diagnostic> {
         }
         Ok(p)
     };
-    let when = build(&rule.when, "when")?;
+    let when = build(
+        if rule.burn_rate.is_some() {
+            "false"
+        } else {
+            &rule.when
+        },
+        "when",
+    )?;
     let clear = rule
         .clear_when
         .as_ref()

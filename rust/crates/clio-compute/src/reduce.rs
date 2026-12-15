@@ -36,7 +36,7 @@ struct Drift {
 
 #[derive(Default, Clone, Serialize, serde::Deserialize)]
 pub(crate) struct State {
-    pop: Population,
+    pub(crate) pop: Population,
     pub(crate) value: Option<S>,
     pub(crate) time: u64,
     buckets: Vec<u64>,
@@ -199,6 +199,8 @@ pub struct Output {
 }
 #[derive(Debug, Serialize)]
 pub struct WindowOutput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub burn_rate: Option<Value>,
     pub key: Option<Vec<S>>,
     pub overflow: bool,
     pub window: String,
@@ -477,6 +479,43 @@ impl<'a> Engine<'a> {
             .map(|(k, g)| (Some(k.0), g))
             .chain(self.overflow.map(|g| (None, g)));
         for (key, g) in groups {
+            let burn_rate = p.logical.plan.burn_rate.as_ref().map(|spec| {
+                let decision = spec.evaluate(|name| {
+                    let idx = p.logical.ranges.keys().position(|s| s == name)?;
+                    let [bad, total] = g.get(idx)?.reductions.as_slice() else {
+                        return None;
+                    };
+                    let (S::Int(b), S::Int(t)) = (bad.scalar(Op::CountIf), total.scalar(Op::Count))
+                    else {
+                        return None;
+                    };
+                    Some(crate::Counts {
+                        bad: u64::try_from(b).ok()?,
+                        total: u64::try_from(t).ok()?,
+                        matched_bad: bad.pop.valid,
+                        matched_total: total.pop.valid,
+                        coverage: if key.is_some()
+                            && acquisition_issues == 0
+                            && self.uncertain_windows == 0
+                            && bad.pop.unknown == 0
+                            && total.pop.unknown == 0
+                        {
+                            Coverage::Complete
+                        } else {
+                            Coverage::Partial
+                        },
+                    })
+                });
+                match decision {
+                    Ok(priority) => json!({"firing":priority.is_some(),"priority":priority}),
+                    Err(reason) => {
+                        if !out.reasons.iter().any(|r| r == reason) {
+                            out.reasons.push(reason.into());
+                        }
+                        json!({"firing":false,"unknown":reason})
+                    }
+                }
+            });
             let n = p.reductions.len();
             let aligned: Vec<_> = if g.len() > 1 && g.len() * n <= 32 && !p.post.is_empty() {
                 g.iter()
@@ -596,6 +635,7 @@ impl<'a> Engine<'a> {
                     );
                 }
                 out.results.push(WindowOutput {
+                    burn_rate: burn_rate.clone(),
                     key: key.clone(),
                     overflow: key.is_none(),
                     window: window.clone(),

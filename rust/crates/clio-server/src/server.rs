@@ -243,6 +243,9 @@ pub async fn start_server(
     let _evidence_access = cfg.resolve_evidence_access()?;
     let unix_socket_group = cfg.resolve_unix_socket_group()?;
     cfg.validate_secret_isolation()?;
+    let services = crate::services::bind(cfg)
+        .await
+        .map_err(|e| e.to_string())?;
     if cfg.server.effective_http_listen().is_none() && cfg.server.unix_socket.is_none() {
         return Err(
             "at least one of server.http_listen or server.unix_socket must be configured".into(),
@@ -332,6 +335,9 @@ pub async fn start_server(
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let mut accept_tasks = Vec::new();
+    for service in services {
+        accept_tasks.push(tokio::spawn(service.run()));
+    }
     let http_addr = tcp_bound.as_ref().map(|(_, a)| *a);
 
     if let Some((listener, _)) = tcp_bound {
@@ -2099,6 +2105,9 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             let cfg = ClioConfig {
                 compute: clio_compute::ComputeConfig::default(),
+                query_api: None,
+                hub: None,
+                relay: None,
                 machine: "test-host".into(),
                 server: ServerConfig {
                     http_listen: Some("127.0.0.1:0".into()),
@@ -2640,6 +2649,9 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             let cfg = ClioConfig {
                 compute: clio_compute::ComputeConfig::default(),
+                query_api: None,
+                hub: None,
+                relay: None,
                 machine: "node-r14".into(),
                 server: ServerConfig {
                     http_listen: Some("127.0.0.1:0".into()),
@@ -2822,6 +2834,9 @@ mod tests {
             let priv_sock = base.join("priv-run/otlp.sock");
             let priv_cfg = ClioConfig {
                 compute: clio_compute::ComputeConfig::default(),
+                query_api: None,
+                hub: None,
+                relay: None,
                 machine: "test-host".into(),
                 server: ServerConfig {
                     http_listen: None,
@@ -2855,6 +2870,9 @@ mod tests {
             let data_dir = base.join("pull-data");
             let cfg = ClioConfig {
                 compute: clio_compute::ComputeConfig::default(),
+                query_api: None,
+                hub: None,
+                relay: None,
                 machine: "test-host".into(),
                 server: ServerConfig {
                     http_listen: Some("127.0.0.1:0".into()),
@@ -3115,6 +3133,9 @@ mod tests {
             std::fs::set_permissions(&bad_parent, std::fs::Permissions::from_mode(0o755)).unwrap();
             let cfg_bad_parent = ClioConfig {
                 compute: clio_compute::ComputeConfig::default(),
+                query_api: None,
+                hub: None,
+                relay: None,
                 machine: "test-host".into(),
                 server: ServerConfig {
                     http_listen: Some("127.0.0.1:0".into()),
@@ -3143,6 +3164,9 @@ mod tests {
             std::fs::set_permissions(&good_parent, std::fs::Permissions::from_mode(0o700)).unwrap();
             let cfg_same_group = ClioConfig {
                 compute: clio_compute::ComputeConfig::default(),
+                query_api: None,
+                hub: None,
+                relay: None,
                 machine: "test-host".into(),
                 server: ServerConfig {
                     http_listen: Some("127.0.0.1:0".into()),
@@ -3343,6 +3367,9 @@ mod tests {
                 let bad_sock = ro_dir.join("otlp.sock");
                 let bad_cfg = ClioConfig {
                     compute: clio_compute::ComputeConfig::default(),
+                    query_api: None,
+                    hub: None,
+                    relay: None,
                     machine: "test-host".into(),
                     server: ServerConfig {
                         http_listen: Some("127.0.0.1:0".into()),
@@ -3386,6 +3413,9 @@ mod tests {
                 let masked_sock = masked_dir.join("otlp.sock");
                 let masked_cfg = ClioConfig {
                     compute: clio_compute::ComputeConfig::default(),
+                    query_api: None,
+                    hub: None,
+                    relay: None,
                     machine: "test-host".into(),
                     server: ServerConfig {
                         http_listen: None,
@@ -3444,6 +3474,9 @@ mod tests {
 
             let cfg = ClioConfig {
                 compute: clio_compute::ComputeConfig::default(),
+                query_api: None,
+                hub: None,
+                relay: None,
                 machine: "test-host".into(),
                 server: ServerConfig {
                     http_listen: Some("127.0.0.1:0".into()),
@@ -3548,6 +3581,9 @@ mod tests {
                 let bad_sock = bad_parent.join("otlp.sock");
                 let bad_cfg = ClioConfig {
                     compute: clio_compute::ComputeConfig::default(),
+                    query_api: None,
+                    hub: None,
+                    relay: None,
                     machine: "test-host".into(),
                     server: ServerConfig {
                         http_listen: Some("127.0.0.1:0".into()),
@@ -3578,6 +3614,9 @@ mod tests {
             let ok_sock = ok_parent.join("otlp.sock");
             let ok_cfg = ClioConfig {
                 compute: clio_compute::ComputeConfig::default(),
+                query_api: None,
+                hub: None,
+                relay: None,
                 machine: "test-host".into(),
                 server: ServerConfig {
                     http_listen: None,
@@ -3634,6 +3673,9 @@ mod tests {
             let _ = std::fs::remove_dir_all(&base);
             let cfg = ClioConfig {
                 compute: clio_compute::ComputeConfig::default(),
+                query_api: None,
+                hub: None,
+                relay: None,
                 machine: "test-host".into(),
                 server: ServerConfig {
                     http_listen: None,
@@ -3755,6 +3797,9 @@ mod tests {
 
             let cfg = ClioConfig {
                 compute: clio_compute::ComputeConfig::default(),
+                query_api: None,
+                hub: None,
+                relay: None,
                 machine: "test-host".into(),
                 server: ServerConfig {
                     http_listen: None,
@@ -3804,6 +3849,9 @@ mod tests {
             let sock = dir.join("ingest.sock");
             let cfg = ClioConfig {
                 compute: clio_compute::ComputeConfig::default(),
+                query_api: None,
+                hub: None,
+                relay: None,
                 machine: "test-host".into(),
                 server: ServerConfig {
                     http_listen: None,

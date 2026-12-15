@@ -60,6 +60,7 @@ pub fn compile(cfg: &ComputeConfig, start: u64) -> Result<(Live, Vec<Query>), Di
     for (i, r) in cfg.rules.iter().enumerate().filter(|(_, r)| r.raw_metric()) {
         let path = format!("rules[{i}]");
         if r.input != Signal::Metric
+            || r.burn_rate.is_some()
             || r.version != 1
             || r.profile != "cel-v1"
             || !slug(&r.id, 64)

@@ -182,7 +182,12 @@ impl McpServer {
                 };
                 if serde_json::to_vec(&payload).unwrap_or_default().len() > cap {
                     if name == "clio_describe" {
-                        payload["targets"] = json!(["local"]);
+                        payload["targets"] =
+                            if self.ctx.auth.as_ref().is_some_and(|a| !a.allows("local")) {
+                                json!([])
+                            } else {
+                                json!(["local"])
+                            };
                         if payload.get("groups").is_some() {
                             payload["groups"] = json!({});
                         }
@@ -222,6 +227,9 @@ impl McpServer {
 
         if topic == "root" {
             let mut target_names: Vec<String> = vec!["local".into()];
+            if self.ctx.auth.as_ref().is_some_and(|a| !a.allows("local")) {
+                target_names.clear();
+            }
             if let Some(t) = &self.ctx.targets {
                 for id in t.targets.keys().take(12) {
                     target_names.push(id.clone());
@@ -232,11 +240,7 @@ impl McpServer {
             }
             let payload = json!({
                 "tools": ["clio_describe", "clio_status", "clio_query", "clio_evidence", "clio_job"],
-                "ops": [
-                    "status", "logs", "aggregate", "metrics", "trace",
-                    "errors.top", "errors.show", "errors.compare",
-                    "slow.top", "slow.show", "perf.compare", "episodes","job"
-                ],
+                "ops": clio_query::exec::ALL_SUPPORTED_OPS.iter().filter(|op|self.ctx.auth.as_ref().is_none_or(|a|a.permits(op))).collect::<Vec<_>>(),
                 "targets": target_names,
                 "defaults": { "window": "15m", "rows": 50, "bytes": DEFAULT_MAX_BYTES, "encoding": "objects" },
                 "hint": "Call clio_describe({topic:<op|targets|capabilities>}) for compact TS stub."
@@ -246,6 +250,9 @@ impl McpServer {
 
         if topic == "targets" {
             let mut entries = vec![json!({ "id": "local", "via": ["local"] })];
+            if self.ctx.auth.as_ref().is_some_and(|a| !a.allows("local")) {
+                entries.clear();
+            }
             if let Some(t) = &self.ctx.targets {
                 for (id, e) in &t.targets {
                     entries.push(json!({ "id": id, "via": e.via, "services": e.services }));
@@ -326,7 +333,7 @@ impl McpServer {
                 ..QueryBudget::default()
             },
             encoding,
-            tenant_id: None,
+            tenant_id: self.ctx.tenant(),
         };
         self.execute_query(query)
     }
@@ -338,7 +345,7 @@ impl McpServer {
         {
             return Err(json!({"error":"use configured target names","stub":stub}));
         }
-        query.tenant_id = None;
+        query.tenant_id = self.ctx.tenant();
         query.budget.max_bytes = query.budget.max_bytes.min(self.max_bytes);
         let res =
             execute(&query, &self.ctx).map_err(|e| json!({"error":e.to_string(),"stub":stub}))?;
@@ -396,7 +403,7 @@ impl McpServer {
                 ..QueryBudget::default()
             },
             encoding,
-            tenant_id: None,
+            tenant_id: self.ctx.tenant(),
         };
         self.execute_query(query)
     }
@@ -477,6 +484,14 @@ impl McpServer {
     }
 
     fn tool_job(&mut self, args: &Value) -> std::result::Result<Value, Value> {
+        if self
+            .ctx
+            .auth
+            .as_ref()
+            .is_some_and(|a| !a.permits("job") || !a.allows("local"))
+        {
+            return Err(json!({"error":"job denied"}));
+        }
         let id = args
             .get("id")
             .or_else(|| args.get("ref"))

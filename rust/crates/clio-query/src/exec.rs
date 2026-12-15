@@ -235,6 +235,7 @@ pub fn serve_exec_once<R: Read, W: Write>(
     query.tenant_id = None;
 
     let ctx = QueryContext {
+        auth: None,
         node_id: policy.node.clone(),
         jobs: policy
             .jobs
@@ -391,6 +392,47 @@ pub fn exec_remote_unix(
     }
     let result: ResultV1<Value> =
         serde_json::from_str(line.trim()).context("decode unix ResultV1 JSON")?;
+    Ok(result)
+}
+
+pub fn exec_remote_http(
+    origin: &str,
+    bearer: Option<&Path>,
+    query: &QueryV1,
+    deadline: Duration,
+) -> Result<ResultV1<Value>> {
+    crate::targets::validate_origin(origin, bearer.is_some())?;
+    let agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        .timeout_global(Some(deadline))
+        .build()
+        .new_agent();
+    let mut req = agent.post(format!("{origin}/v1/query"));
+    if let Some(path) = bearer {
+        req = req.header(
+            "Authorization",
+            format!("Bearer {}", crate::targets::token(path)?),
+        );
+    }
+    let mut leaf = query.clone();
+    leaf.targets = TargetSelector::Local;
+    let mut resp = req.send_json(&leaf)?;
+    if resp.status() != 200 {
+        bail!("query HTTP {}", resp.status())
+    }
+    let bytes = resp
+        .body_mut()
+        .with_config()
+        .limit(u64::from(query.budget.max_bytes))
+        .read_to_vec()?;
+    let result: ResultV1<Value> = serde_json::from_slice(&bytes)?;
+    if result.v != PROTOCOL_VERSION
+        || result.op != query.operation.op_name()
+        || !result.telemetry_untrusted
+    {
+        bail!("invalid query response")
+    }
     Ok(result)
 }
 

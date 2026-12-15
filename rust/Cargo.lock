@@ -183,6 +183,7 @@ dependencies = [
  "clio-query",
  "clio-server",
  "clio-sources",
+ "clio-spool",
  "flate2",
  "httparse",
  "httpdate",
@@ -214,9 +215,11 @@ dependencies = [
 name = "clio-core"
 version = "0.3.0"
 dependencies = [
+ "base64",
  "regex",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
 ]
 
@@ -276,23 +279,29 @@ dependencies = [
  "clio-fs",
  "clio-promql",
  "clio-sources",
+ "http",
  "serde",
  "serde_json",
  "sha2",
  "toml",
+ "ureq",
+ "zstd",
 ]
 
 [[package]]
 name = "clio-server"
 version = "0.3.0"
 dependencies = [
+ "anyhow",
  "bytes",
  "clio-cel",
  "clio-compute",
  "clio-core",
  "clio-fs",
+ "clio-mcp",
  "clio-otlp",
  "clio-promql",
+ "clio-query",
  "flate2",
  "hmac",
  "http",
@@ -322,6 +331,21 @@ dependencies = [
  "thiserror",
  "ureq",
  "zstd",
+]
+
+[[package]]
+name = "clio-spool"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "clio-core",
+ "clio-fs",
+ "clio-query",
+ "httpdate",
+ "serde",
+ "serde_json",
+ "toml",
+ "ureq",
 ]
 
 [[package]]

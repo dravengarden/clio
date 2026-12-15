@@ -7083,6 +7083,9 @@ mod tests {
     fn test_cfg(dir: &Path) -> ClioConfig {
         ClioConfig {
             compute: clio_compute::ComputeConfig::default(),
+            query_api: None,
+            hub: None,
+            relay: None,
             machine: "test-node".into(),
             server: crate::config::ServerConfig::default(),
             storage: crate::config::StorageConfig {
@@ -8674,6 +8677,9 @@ max_bytes = "256KiB"
 
         let cfg = ClioConfig {
             compute: clio_compute::ComputeConfig::default(),
+            query_api: None,
+            hub: None,
+            relay: None,
             machine: "node-r14".into(),
             storage: crate::config::StorageConfig {
                 data_dir: dir.clone(),

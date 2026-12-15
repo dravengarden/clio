@@ -1,5 +1,5 @@
 //! Declarative `targets.toml` configuration and target resolution (`local`,
-//! `unix`, and `ssh` transports).
+//! `unix`, `ssh`, HTTP and HTTPS transports).
 
 use anyhow::{Context, Result, bail};
 use clio_core::protocol::TargetSelector;
@@ -37,6 +37,7 @@ impl Default for TargetsConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TargetEntry {
+    pub bearer_token_file: Option<PathBuf>,
     pub via: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_dir: Option<PathBuf>,
@@ -46,6 +47,10 @@ pub struct TargetEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Transport {
+    Http {
+        origin: String,
+        bearer: Option<PathBuf>,
+    },
     Local {
         data_dir: Option<PathBuf>,
     },
@@ -62,6 +67,7 @@ impl Transport {
     #[must_use]
     pub fn label(&self) -> String {
         match self {
+            Self::Http { origin, .. } => origin.clone(),
             Self::Local { .. } => "local".into(),
             Self::Unix { socket } => format!("unix://{}", socket.display()),
             Self::Ssh { destination, .. } => format!("ssh://{destination}"),
@@ -69,6 +75,13 @@ impl Transport {
     }
 
     pub fn parse(raw: &str, data_dir: Option<PathBuf>) -> Result<Self> {
+        if raw.starts_with("http://") || raw.starts_with("https://") {
+            validate_origin(raw, false)?;
+            return Ok(Self::Http {
+                origin: raw.trim_end_matches('/').into(),
+                bearer: None,
+            });
+        }
         if raw == "local" {
             return Ok(Self::Local { data_dir });
         }
@@ -143,8 +156,18 @@ impl TargetsConfig {
             if entry.via.is_empty() {
                 bail!("target `{id}` must specify at least one `via` transport");
             }
+            if let Some(path) = &entry.bearer_token_file
+                && (path.as_os_str().is_empty()
+                    || !entry
+                        .via
+                        .iter()
+                        .any(|s| s.starts_with("https://") || s.starts_with("http://")))
+            {
+                bail!("bearer_token_file requires HTTP origin and non-empty path")
+            }
             for raw in &entry.via {
-                Transport::parse(raw, entry.data_dir.clone())
+                entry
+                    .transport(raw, entry.data_dir.clone())
                     .with_context(|| format!("invalid transport for target `{id}`"))?;
             }
         }
@@ -230,7 +253,7 @@ impl TargetsConfig {
         if let Some(entry) = self.targets.get(id) {
             let mut via = Vec::with_capacity(entry.via.len());
             for raw in &entry.via {
-                via.push(Transport::parse(
+                via.push(entry.transport(
                     raw,
                     entry.data_dir.clone().or_else(|| default_data_dir.clone()),
                 )?);
@@ -252,6 +275,46 @@ impl TargetsConfig {
         bail!(
             "unknown target `{id}` (define in targets.toml or pass `ssh://host` / `unix:///path`)"
         )
+    }
+}
+
+/// An endpoint is an origin, never a URL containing credentials or a query.
+pub fn validate_origin(url: &str, authenticated: bool) -> Result<()> {
+    let uri: http::Uri = url.parse()?;
+    let host = uri.host().context("missing host")?;
+    if uri.path() != "/"
+        || uri.query().is_some()
+        || url.contains(['@', '#', '\\'])
+        || !matches!(uri.scheme_str(), Some("https" | "http"))
+    {
+        bail!("invalid HTTP origin")
+    }
+    if authenticated
+        && uri.scheme_str() != Some("https")
+        && !matches!(host, "localhost" | "127.0.0.1" | "[::1]")
+    {
+        bail!("bearer tokens require HTTPS outside loopback")
+    }
+    Ok(())
+}
+pub fn token(path: &Path) -> Result<String> {
+    let raw = std::fs::read_to_string(path)?;
+    let value = raw.trim();
+    if value.is_empty() || value.len() > 4096 || !value.bytes().all(|b| b.is_ascii_graphic()) {
+        bail!("invalid bearer token file")
+    }
+    Ok(value.into())
+}
+impl TargetEntry {
+    fn transport(&self, raw: &str, data_dir: Option<PathBuf>) -> Result<Transport> {
+        if raw.starts_with("https://") || raw.starts_with("http://") {
+            validate_origin(raw, self.bearer_token_file.is_some())?;
+            return Ok(Transport::Http {
+                origin: raw.trim_end_matches('/').into(),
+                bearer: self.bearer_token_file.clone(),
+            });
+        }
+        Transport::parse(raw, data_dir)
     }
 }
 

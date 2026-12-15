@@ -1,0 +1,20 @@
+# Run outside the collector. Choose tiny, standard, or generous.
+profile = "standard"
+data_dir = "/var/lib/clio"
+node_id = "edge-1"
+spool_dir = "/var/lib/clio-ship"
+hub_url = "https://hub.example.org"
+bearer_token_file = "/etc/clio/producer.token"
+eviction_policy = "drop_lowest_priority"
+priority_isolation = true
+allow_raw_relay = false
+# Optional overrides, in bytes or bytes per second
+# max_bytes = 536870912
+# max_rate_bytes_per_sec = 1048576
+# concurrency = 2
+# max_batch_bytes = 1048576
+# max_rejected_bytes = 67108864
+# Replace hub_url with relay_url to enqueue at a relay.
+# To drain a relay, keep hub_url, omit data_dir and node_id, and set
+# relay_pull_url = "https://relay.example.org"
+# relay_token_file = "/etc/clio/drainer.token"

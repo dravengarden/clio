@@ -1650,6 +1650,26 @@ fn apply_transition(
     event.event_id.clone_from(&t.transition_id);
     event.evidence_ref.from = format_rfc3339_utc(t.evidence_from_ms);
     event.evidence_ref.to = format_rfc3339_utc(t.evidence_to_ms);
+    if let Some(priority) = t.priority {
+        event.tier = Some(if priority >= 2 {
+            clio_core::DeliveryTier::L3
+        } else {
+            clio_core::DeliveryTier::L2
+        });
+        event
+            .routing_hints
+            .insert("priority".into(), priority.to_string());
+        event.suggested_queries.push(clio_core::SuggestedQueryRef {
+            op: "episodes".into(),
+            episode_key: Some(t.episode_key.clone()),
+            target: None,
+            service: None,
+            error_group: None,
+            trace_id: None,
+            from: Some(event.evidence_ref.from.clone()),
+            to: Some(event.evidence_ref.to.clone()),
+        });
+    }
     event.sanitized(cap)
 }
 
@@ -3562,6 +3582,9 @@ mod tests {
 
         let cfg = ClioConfig {
             compute: clio_compute::ComputeConfig::default(),
+            query_api: None,
+            hub: None,
+            relay: None,
             machine: "node-1".into(),
             server: ServerConfig::default(),
             storage: StorageConfig {
@@ -4119,5 +4142,34 @@ mod tests {
         let parsed = parse_otlp_partial_success(exact_sci_ack, true, OtlpSignalKind::Logs)
             .expect("exact integer scientific count ok");
         assert_eq!(parsed.as_ref().map(|p| p.0), Some(1000));
+    }
+}
+
+#[test]
+fn burn_transition_preserves_webhook_contract() {
+    let vector: serde_json::Value =
+        serde_json::from_str(include_str!("webhook_vector.json")).unwrap();
+    for (priority, tier) in [
+        (1, clio_core::DeliveryTier::L2),
+        (2, clio_core::DeliveryTier::L3),
+    ] {
+        let event = serde_json::from_value(vector["event"].clone()).unwrap();
+        let transition = clio_compute::Transition {
+            priority: Some(priority),
+            rule: "availability".into(),
+            episode_key: "availability:default:abc".into(),
+            transition_id: "0123456789abcdef".into(),
+            evaluation_time: 10000,
+            evidence_from_ms: 1000,
+            evidence_to_ms: 10000,
+            firing: true,
+            deliver: true,
+        };
+        let result = apply_transition(event, Some(&transition), 4096).unwrap();
+        result.validate().unwrap();
+        assert_eq!(result.tier, Some(tier));
+        assert_eq!(result.routing_hints["priority"], priority.to_string());
+        assert_eq!(result.suggested_queries[0].op, "episodes");
+        assert_eq!(result.evidence_ref.from, format_rfc3339_utc(1000));
     }
 }

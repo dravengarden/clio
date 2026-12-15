@@ -1,0 +1,28 @@
+machine = "edge-1"
+[storage]
+data_dir = "."
+
+[[compute.rules]]
+version = 1
+id = "availability"
+input = "log"
+step_ms = 60000
+max_groups = 1
+fields = { failed = { attr = "attributes.failed", type = "bool" } }
+reduce = { bad = { op = "count_if", expr = "failed" }, total = { op = "count" } }
+when = "burn_rate"
+
+[compute.rules.windows]
+fast = { width_ms = 300000 }
+hour = { width_ms = 3600000 }
+slow = { width_ms = 1800000 }
+six_hours = { width_ms = 21600000 }
+
+[compute.rules.burn_rate]
+# 99.9% in parts per billion. Thresholds are in thousandths (14.4x and 6x).
+slo_target = 999000000
+min_events = 100
+pairs = [
+  { short_window = "fast", long_window = "hour", threshold_milli = 14400, priority = 2 },
+  { short_window = "slow", long_window = "six_hours", threshold_milli = 6000, priority = 1 }
+]

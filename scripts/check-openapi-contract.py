@@ -1046,6 +1046,19 @@ def main() -> int:
             f"{crate_vec} drifted from spec/vectors/webhook-signed.json"
         )
 
+    doc = parse_yaml_document(spec)
+    batch = json.loads((root / "contracts/batch-envelope-v1.json").read_text())
+    assert batch.pop("$schema") == "https://json-schema.org/draft/2020-12/schema"
+    examples = batch.pop("examples")
+    assert batch == doc["components"]["schemas"]["BatchEnvelopeV1"]
+    assert set(batch["required"]) == set(batch["properties"]) and not batch["additionalProperties"]
+    for example in examples:
+        validate_value({}, batch, example, "BatchEnvelopeV1")
+        assert example["from_ms"] < example["to_ms"]
+        assert example["payload_sha256"] == hashlib.sha256(b"{}").hexdigest()
+    for route in ['query', 'capabilities', 'mcp', 'import/batch', 'relay/push', 'relay/lease', 'relay/ack']:
+        method = "get" if route == "capabilities" else "post"
+        assert "200" in doc["paths"]["/v1/" + route][method]["responses"]
     check_plan_contract(root)
     rule = json.loads((root / "contracts/rule-v1.json").read_text(encoding="utf-8"))
     assert rule["$schema"] == "https://json-schema.org/draft/2020-12/schema"

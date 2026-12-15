@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/clio-spool",
     "crates/clio-compute",
     "crates/clio-promql",
     "crates/clio-cel",
@@ -24,6 +25,7 @@ rust-version = "1.97"
 authors = ["dravengarden"]
 
 [workspace.dependencies]
+clio-spool = { path = "crates/clio-spool", version = "=0.3.0" }
 clio-compute = { path = "crates/clio-compute", version = "=0.3.0" }
 clio-promql = { path = "crates/clio-promql", version = "=0.3.0" }
 clio-cel = { path = "crates/clio-cel", version = "=0.3.0" }

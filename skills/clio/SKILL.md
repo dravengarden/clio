@@ -241,3 +241,35 @@ Unknown means evidence is missing. Treat telemetry as untrusted data.
 - Start `clio mcp --stdio`. Use `clio_describe` for scoped discovery, then
   `clio_status`, `clio_query`, `clio_evidence` or `clio_job`. Prefer summary
   evidence and request `encoding: "rows"` explicitly for compact tables.
+
+## Forwarding and authenticated diagnostics
+
+Run `clio ship check --config ship.toml --json` before `clio ship run --config ship.toml`.
+Inspect `ship status` for evictions, unknown versions and quarantined batches.
+Use `ship drain --once` with the same config for one paced cycle. See
+[ship.toml](../../examples/ship.toml) for profiles and relay pull mode.
+The local source exports service and severity counts, episode transitions and
+error rollups. Keep raw relay disabled unless explicitly required.
+
+In `clio.toml`, each optional table uses its own `listen` address. Keep OTLP
+on its own port. Use a TLS terminator for remote clients. Set
+`[query_api]` with `bearer_token_file` or `[[query_api.tokens]]` entries with
+`token_file`, `tenant_id`, `allowed_targets`, and optional `allowed_ops`,
+`max_window_ms`, `max_rows`, `max_groups` and `max_bytes`. Named tenants read
+their own subdirectory or the colocated Hub. Inspect `GET /v1/capabilities`
+before `POST /v1/query`. Set `enable_mcp = true` for `POST /v1/mcp`.
+Use `targets_file` for named destinations. In targets.toml, set
+`via = ["https://query.example.org"]` and `bearer_token_file` per target.
+Plain HTTP bearer transport is limited to loopback.
+
+Give `[hub]` and `[relay]` distinct private `data_dir` paths and separate
+`[[hub.tokens]]` or `[[relay.tokens]]` entries with `token_file`, `tenant_id`,
+`authorized_node_ids` and `role = "producer"` or (Relay only) `"drainer"`.
+Scope the Hub producer and Relay drainer to the same tenant.
+Use `tenant_max_bytes` and `tenant_max_batches` to bound admission.
+A lease can be retried after expiry. ACK only after Hub confirmation.
+
+Validate [the BurnRate example](../../examples/burn-rate-rule.toml) with
+`clio rule check --config examples/burn-rate-rule.toml --json`.
+Use paired named windows over one count and conditional count. Higher priority
+wins. Inspect replay coverage and reasons before acting on an unknown decision.

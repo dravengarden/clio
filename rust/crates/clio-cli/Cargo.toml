@@ -17,6 +17,7 @@ name = "clio"
 path = "src/main.rs"
 
 [dependencies]
+clio-spool.workspace = true
 clio-query = { workspace = true }
 clio-mcp = { workspace = true }
 clio-cel.workspace = true

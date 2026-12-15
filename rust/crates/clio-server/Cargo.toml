@@ -13,6 +13,9 @@ categories = ["development-tools::debugging", "network-programming"]
 description = "Clio local OTLP/HTTP server, TOML configuration validation, and signed remote sinks"
 
 [dependencies]
+clio-query.workspace = true
+clio-mcp.workspace = true
+anyhow.workspace = true
 clio-core.workspace = true
 clio-compute.workspace = true
 clio-cel.workspace = true

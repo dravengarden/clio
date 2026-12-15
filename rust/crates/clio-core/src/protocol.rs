@@ -692,7 +692,7 @@ pub fn combine_federated_coverage(
     Coverage::Complete
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartitionIdentity {
     pub node: String,
     pub signal: String,

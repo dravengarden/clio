@@ -2,7 +2,10 @@
 //! coordinator, application status derivation, slow/perf diagnostics, and
 //! bounded AI incident packets.
 
+mod auth;
+pub use auth::AuthContext;
 pub mod exec;
+pub mod import;
 pub mod jobs;
 mod perf;
 pub mod targets;
@@ -37,6 +40,7 @@ const MAX_ERROR_GROUPS: usize = 1_024;
 const MAX_RELEASES_PER_GROUP: usize = 32;
 
 pub struct QueryContext {
+    pub auth: Option<AuthContext>,
     pub jobs: Vec<jobs::Profile>,
     pub node_id: String,
     pub data_dir: Option<PathBuf>,
@@ -49,6 +53,7 @@ pub struct QueryContext {
 impl Default for QueryContext {
     fn default() -> Self {
         Self {
+            auth: None,
             node_id: "local".into(),
             jobs: Vec::new(),
             data_dir: None,
@@ -113,6 +118,7 @@ fn apply_report_gaps(rep: &QueryReport, coverage: &mut Coverage, reasons: &mut V
 /// Execute a canonical `QueryV1` against local storage or a multi-target set
 /// resolved via `targets.toml` (`local`, `unix`, `ssh`).
 pub fn execute(query: &QueryV1, ctx: &QueryContext) -> Result<ResultV1<Value>> {
+    let query = &ctx.bound(query);
     query.validate().map_err(|e| anyhow::anyhow!("{e}"))?;
     let effective_budget = match ctx.policy.admit(query) {
         QuotaDecision::Allow { effective_budget } => effective_budget,
@@ -123,6 +129,11 @@ pub fn execute(query: &QueryV1, ctx: &QueryContext) -> Result<ResultV1<Value>> {
 
     let targets_cfg = ctx.targets.clone().unwrap_or_default();
     let resolved = targets_cfg.resolve(&bounded_query.targets, ctx.data_dir.clone())?;
+    if let Some(auth) = &ctx.auth
+        && resolved.iter().any(|t| !auth.allows(&t.id))
+    {
+        bail!("target denied")
+    }
     let max_targets = usize::from(bounded_query.budget.max_targets);
     if resolved.len() > max_targets {
         bail!(
@@ -138,6 +149,7 @@ pub fn execute(query: &QueryV1, ctx: &QueryContext) -> Result<ResultV1<Value>> {
         && let [Transport::Local { data_dir }] = target.via.as_slice()
     {
         let local = QueryContext {
+            auth: ctx.auth.clone(),
             node_id: target.id.clone(),
             data_dir: data_dir.clone(),
             jobs: ctx.jobs.clone(),
@@ -240,9 +252,13 @@ fn execute_federated(
         .unwrap_or(0);
     let truncated = leaf_results.iter().any(|(_, r)| r.truncated);
 
-    let (merged_data, extra_reasons, extra_truncated) =
+    let (resolution, partitions) = import::federation(query, &leaf_results)?;
+    let (mut merged_data, extra_reasons, extra_truncated) =
         merge_federated_payloads(query, &leaf_results);
     reasons.extend(extra_reasons);
+    if !partitions.is_empty() {
+        merged_data["partitions"] = json!(partitions);
+    }
 
     let next = if pending.is_empty() {
         None
@@ -260,7 +276,7 @@ fn execute_federated(
             op: query.operation.op_name().into(),
             query_hash: qhash,
             coverage,
-            resolution: Resolution::L0,
+            resolution,
             as_of_ms,
             population: federated_population_label(&query.operation).into(),
             truncated: truncated || extra_truncated,
@@ -299,6 +315,7 @@ fn run_single_target(
         let res = match via {
             Transport::Local { data_dir } => {
                 let local_ctx = QueryContext {
+                    auth: ctx.auth.clone(),
                     node_id: target.id.clone(),
                     jobs: ctx.jobs.clone(),
                     data_dir: data_dir.clone().or_else(|| ctx.data_dir.clone()),
@@ -308,6 +325,9 @@ fn run_single_target(
                     policy: Box::new(StaticQuotaPolicy::default()),
                 };
                 execute_local_query(query, &local_ctx)
+            }
+            Transport::Http { origin, bearer } => {
+                exec::exec_remote_http(origin, bearer.as_deref(), query, deadline)
             }
             Transport::Unix { socket } => exec::exec_remote_unix(socket, query, deadline),
             Transport::Ssh {
@@ -519,6 +539,7 @@ fn merge_federated_payloads(
 /// Execute a validated `QueryV1` strictly against local storage (`ctx.data_dir`
 /// / `ctx.dirs`). Used directly by Mode 0 CLI, `clio exec`, and `clio-mcp`.
 pub fn execute_local_query(query: &QueryV1, ctx: &QueryContext) -> Result<ResultV1<Value>> {
+    let query = &ctx.bound(query);
     query.validate().map_err(|e| anyhow::anyhow!("{e}"))?;
     let effective_budget = match ctx.policy.admit(query) {
         QuotaDecision::Allow { effective_budget } => effective_budget,
@@ -534,127 +555,143 @@ pub fn execute_local_query(query: &QueryV1, ctx: &QueryContext) -> Result<Result
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     let now_ms = clio_fs::now_epoch_ms();
 
-    let (data, coverage, reasons, truncated, authority) = match &bounded.operation {
-        OperationV1::Job { id } => jobs::execute(ctx, id, inc_from, inc_to, now_ms),
-        OperationV1::Status { service } => exec_local_status(
-            ctx,
-            service.as_deref(),
-            inc_from,
-            inc_to,
-            now_ms,
-            bounded.encoding,
-        ),
-        OperationV1::Logs {
-            service,
-            level,
-            contains,
-            filter,
-        } => exec_local_logs(
-            ctx,
-            service.as_deref(),
-            *level,
-            contains.as_deref(),
-            filter.as_deref(),
-            inc_from,
-            inc_to,
-            &bounded.budget,
-            bounded.encoding,
-        )?,
-        OperationV1::Aggregate {
-            service,
-            group_by,
-            bucket_ms,
-            metric_field,
-            filter,
-        } => exec_local_aggregate(
-            ctx,
-            service.as_deref(),
-            group_by.as_deref(),
-            *bucket_ms,
-            metric_field.as_deref(),
-            filter.as_deref(),
-            inc_from,
-            inc_to,
-            &bounded.budget,
-        )?,
-        OperationV1::Metrics {
-            query: _,
-            metric,
-            service,
-            step_ms: _,
-        } => exec_local_metrics(
-            ctx,
-            metric.as_deref(),
-            service.as_deref(),
-            inc_from,
-            inc_to,
-            bounded.encoding,
-        ),
-        OperationV1::Trace { trace_id } => exec_local_trace(ctx, trace_id, inc_from, inc_to)?,
-        OperationV1::ErrorsTop {
-            service,
-            release,
-            limit,
-            include_handled,
-        } => exec_local_errors_top(
-            ctx,
-            service.as_deref(),
-            release.as_deref(),
-            (*limit).max(1) as usize,
-            *include_handled,
-            inc_from,
-            inc_to,
-            bounded.encoding,
-        ),
-        OperationV1::ErrorsShow { group, service } => {
-            exec_local_errors_show(ctx, group, service.as_deref(), inc_from, inc_to)
-        }
-        OperationV1::ErrorsCompare {
-            service,
-            release,
-            against,
-            limit,
-        } => exec_local_errors_compare(
-            ctx,
-            service.as_deref(),
-            release,
-            against,
-            (*limit).max(1) as usize,
-            inc_from,
-            inc_to,
-        ),
-        OperationV1::SlowTop {
-            service,
-            threshold_ms,
-            limit,
-        } => exec_local_slow_top(
-            ctx,
-            service.as_deref(),
-            *threshold_ms,
-            (*limit).max(1) as usize,
-            inc_from,
-            inc_to,
-            bounded.encoding,
-        ),
-        OperationV1::SlowShow { trace_id } => {
-            exec_local_slow_show(ctx, trace_id, inc_from, inc_to)?
-        }
-        OperationV1::PerfCompare {
-            service,
-            release,
-            against,
-            min_samples,
-        } => exec_local_perf_compare(
-            ctx,
-            service,
-            release,
-            against,
-            *min_samples,
-            inc_from,
-            inc_to,
-        ),
-        OperationV1::Episodes { service, open_only } => {
-            exec_local_episodes(ctx, service.as_deref(), *open_only, inc_from, inc_to)
+    let mut resolution = Resolution::L0;
+    let (data, coverage, reasons, truncated, authority) = if let Some(dir) =
+        ctx.auth.as_ref().and_then(AuthContext::hub)
+        && let Some(tenant) = ctx.tenant()
+    {
+        let (data, res, truncated) = import::read(dir, &tenant, &bounded)?;
+        resolution = res;
+        (
+            data,
+            Coverage::Unverified,
+            vec!["imported_subset".into()],
+            truncated,
+            None,
+        )
+    } else {
+        match &bounded.operation {
+            OperationV1::Job { id } => jobs::execute(ctx, id, inc_from, inc_to, now_ms),
+            OperationV1::Status { service } => exec_local_status(
+                ctx,
+                service.as_deref(),
+                inc_from,
+                inc_to,
+                now_ms,
+                bounded.encoding,
+            ),
+            OperationV1::Logs {
+                service,
+                level,
+                contains,
+                filter,
+            } => exec_local_logs(
+                ctx,
+                service.as_deref(),
+                *level,
+                contains.as_deref(),
+                filter.as_deref(),
+                inc_from,
+                inc_to,
+                &bounded.budget,
+                bounded.encoding,
+            )?,
+            OperationV1::Aggregate {
+                service,
+                group_by,
+                bucket_ms,
+                metric_field,
+                filter,
+            } => exec_local_aggregate(
+                ctx,
+                service.as_deref(),
+                group_by.as_deref(),
+                *bucket_ms,
+                metric_field.as_deref(),
+                filter.as_deref(),
+                inc_from,
+                inc_to,
+                &bounded.budget,
+            )?,
+            OperationV1::Metrics {
+                query: _,
+                metric,
+                service,
+                step_ms: _,
+            } => exec_local_metrics(
+                ctx,
+                metric.as_deref(),
+                service.as_deref(),
+                inc_from,
+                inc_to,
+                bounded.encoding,
+            ),
+            OperationV1::Trace { trace_id } => exec_local_trace(ctx, trace_id, inc_from, inc_to)?,
+            OperationV1::ErrorsTop {
+                service,
+                release,
+                limit,
+                include_handled,
+            } => exec_local_errors_top(
+                ctx,
+                service.as_deref(),
+                release.as_deref(),
+                (*limit).max(1) as usize,
+                *include_handled,
+                inc_from,
+                inc_to,
+                bounded.encoding,
+            ),
+            OperationV1::ErrorsShow { group, service } => {
+                exec_local_errors_show(ctx, group, service.as_deref(), inc_from, inc_to)
+            }
+            OperationV1::ErrorsCompare {
+                service,
+                release,
+                against,
+                limit,
+            } => exec_local_errors_compare(
+                ctx,
+                service.as_deref(),
+                release,
+                against,
+                (*limit).max(1) as usize,
+                inc_from,
+                inc_to,
+            ),
+            OperationV1::SlowTop {
+                service,
+                threshold_ms,
+                limit,
+            } => exec_local_slow_top(
+                ctx,
+                service.as_deref(),
+                *threshold_ms,
+                (*limit).max(1) as usize,
+                inc_from,
+                inc_to,
+                bounded.encoding,
+            ),
+            OperationV1::SlowShow { trace_id } => {
+                exec_local_slow_show(ctx, trace_id, inc_from, inc_to)?
+            }
+            OperationV1::PerfCompare {
+                service,
+                release,
+                against,
+                min_samples,
+            } => exec_local_perf_compare(
+                ctx,
+                service,
+                release,
+                against,
+                *min_samples,
+                inc_from,
+                inc_to,
+            ),
+            OperationV1::Episodes { service, open_only } => {
+                exec_local_episodes(ctx, service.as_deref(), *open_only, inc_from, inc_to)
+            }
         }
     };
 
@@ -662,7 +699,7 @@ pub fn execute_local_query(query: &QueryV1, ctx: &QueryContext) -> Result<Result
         target: ctx.node_id.clone(),
         via: "local".into(),
         coverage,
-        resolution: Resolution::L0,
+        resolution,
         as_of_ms: now_ms,
         latency_ms: start.elapsed().as_millis() as u64,
         reason: reasons.first().cloned(),
@@ -674,7 +711,7 @@ pub fn execute_local_query(query: &QueryV1, ctx: &QueryContext) -> Result<Result
             op: bounded.operation.op_name().into(),
             query_hash: qhash,
             coverage,
-            resolution: Resolution::L0,
+            resolution,
             as_of_ms: now_ms,
             population: data
                 .get("population")
@@ -2481,7 +2518,7 @@ pub fn assemble_evidence_packet(
             ..QueryBudget::default()
         },
         encoding: OutputEncoding::Objects,
-        tenant_id: None,
+        tenant_id: ctx.tenant(),
     };
 
     let res = execute(&q, ctx)?;
@@ -2742,6 +2779,7 @@ mod tests {
         targets.targets.insert(
             "node-a".into(),
             targets::TargetEntry {
+                bearer_token_file: None,
                 via: vec!["local".into()],
                 data_dir: Some(root_a.clone()),
                 services: vec!["api".into()],
@@ -2750,6 +2788,7 @@ mod tests {
         targets.targets.insert(
             "node-b".into(),
             targets::TargetEntry {
+                bearer_token_file: None,
                 via: vec!["local".into()],
                 data_dir: Some(root_b.clone()),
                 services: vec!["api".into()],

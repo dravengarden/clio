@@ -10,6 +10,9 @@ authors.workspace = true
 description = "Canonical QueryV1/ResultV1 execution engine, target resolver, remote exec protocol, app status, and bounded incident packets for Clio"
 
 [dependencies]
+ureq.workspace = true
+http.workspace = true
+zstd.workspace = true
 anyhow.workspace = true
 clio-core.workspace = true
 clio-compute.workspace = true

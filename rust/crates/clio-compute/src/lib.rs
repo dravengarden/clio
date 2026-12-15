@@ -1,4 +1,6 @@
 //! Deterministic compute. All time bounds are supplied by the author.
+mod burn;
+pub use burn::*;
 pub mod metric;
 mod track;
 pub use track::*;
@@ -87,6 +89,8 @@ pub struct Window {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlanV1 {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub burn_rate: Option<BurnRateSpec>,
     pub version: u8,
     #[serde(default = "profile")]
     pub profile: String,

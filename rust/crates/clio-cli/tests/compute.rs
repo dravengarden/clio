@@ -2278,3 +2278,99 @@ fn repeated_series_across_thirty_blocks_and_dotted_otlp_selectors() {
     assert_eq!(row["labels"]["host.id"], "42");
     assert_eq!(row["samples"][0]["value"], 7.);
 }
+
+#[test]
+fn burn_rate_virtual_clock_matches_replay() {
+    let dir = Temp::new("burn");
+    let example = include_str!("../../../../examples/burn-rate-rule.toml");
+    fs::write(dir.0.join("example.toml"), example).unwrap();
+    dir.run(&["rule", "check", "--config", "example.toml"], 0);
+    let config = example
+        .replace("step_ms = 60000", "step_ms = 1000")
+        .replace("width_ms = 300000", "width_ms = 1000")
+        .replace("width_ms = 3600000", "width_ms = 2000")
+        .replace("width_ms = 1800000", "width_ms = 2000")
+        .replace("width_ms = 21600000", "width_ms = 3000")
+        .replace("min_events = 100", "min_events = 1");
+    fs::write(dir.0.join("c.toml"), &config).unwrap();
+    let cfg = toml::from_str::<clio_server::ClioConfig>(&config).unwrap();
+    let mut live = clio_cel::live(&cfg.compute, 0).unwrap();
+    let mut transitions = vec![];
+    let mut rows = String::new();
+    for t in [100, 1100, 2100, 3100, 4100, 5100] {
+        let row: clio_core::Row = serde_json::from_value(
+            json!({"ts_ms":t,"level":"info","service":"api","msg":"","fields":{"failed":t<3000}}),
+        )
+        .unwrap();
+        rows.push_str(&serde_json::to_string(&row).unwrap());
+        rows.push('\n');
+        live.push(
+            clio_compute::Signal::Log,
+            clio_compute::EvalContext {
+                event_time: t,
+                receive_time: t,
+                evaluation_time: t,
+            },
+            &row,
+            None,
+            None,
+        );
+        transitions.extend(live.advance(t + 900).transitions);
+    }
+    assert_eq!(transitions.len(), 2);
+    assert_eq!(transitions[0].priority, Some(2));
+    assert_eq!(transitions[0].episode_key, transitions[1].episode_key);
+    fs::create_dir(dir.0.join("stream")).unwrap();
+    fs::write(dir.0.join("stream/active.jsonl"), rows).unwrap();
+    let args = [
+        "replay",
+        "--config",
+        "c.toml",
+        "--rule",
+        "availability",
+        "--dir",
+        "stream",
+        "--since",
+        "0",
+        "--until",
+        "6000",
+    ];
+    let out = dir.run(&args, 3);
+    assert_eq!(out["transitions"], json!(transitions), "{out}");
+    let mut rule = cfg.compute.rules[0].clone();
+    rule.burn_rate.as_mut().unwrap().min_events = 0;
+    let mut invalid = cfg.compute;
+    invalid.rules[0] = rule;
+    assert!(clio_cel::live(&invalid, 0).is_err());
+}
+
+#[test]
+fn burn_plan_requires_both_windows_and_exact_population() {
+    let dir = Temp::new("burn-plan");
+    let mut spec = json!({
+ "version":1,"evaluation_ms":3100,
+ "fields":{"failed":{"attr":"attributes.failed","type":"bool"}},
+ "reduce":{"bad":{"op":"count_if","expr":"failed"},"total":{"op":"count"}},
+ "windows":{"short":{"width_ms":1000},"long":{"width_ms":2000}},
+ "burn_rate":{"slo_target":990_000_000,"min_events":1,"pairs":[{"short_window":"short","long_window":"long","threshold_milli":2000,"priority":3}]}});
+    let file = dir.0.join("p.json");
+    fs::write(&file, spec.to_string()).unwrap();
+    dir.run(&["plan", "check", "--file", "p.json"], 0);
+    let physical = plan(spec.clone());
+    let mut engine = Engine::new(&physical);
+    let mut slots = physical.row();
+    slots.0[0] = S::Bool(true);
+    engine.push(3050, &mut slots);
+    let out = engine.finish(vec![]);
+    assert_eq!(out.results[0].burn_rate.as_ref().unwrap()["priority"], 3);
+    let mut partial = Engine::new(&physical);
+    partial.push(3050, &mut slots);
+    let unknown = partial.finish(vec!["gap".into()]);
+    assert_eq!(
+        unknown.results[0].burn_rate.as_ref().unwrap()["unknown"],
+        "unverified coverage"
+    );
+    spec["burn_rate"]["pairs"][0]["short_window"] = json!("long");
+    fs::write(file, spec.to_string()).unwrap();
+    dir.run(&["plan", "check", "--file", "p.json"], 2);
+}
