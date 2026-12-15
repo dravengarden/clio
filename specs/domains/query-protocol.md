@@ -11,15 +11,18 @@ description: Define bounded queries, federation, service health and release comp
 Define a versioned, domain-neutral `QueryV1` request and `ResultV1` response
 model in `clio-core` (compiling to both native Rust and `wasm32`) and execute
 it via `clio-query`. `QueryV1` uses a typed discriminated operation union
-covering `status`, `logs`, `aggregate`, `metrics`, `trace`, `errors.top`,
-`errors.show`, `errors.compare`, `slow.top`, `slow.show`, `perf.compare`, and
-`episodes`, with explicit target selection, UTC half-open time range
-`[from_ms, to_ms)` (explicitly adapting inclusive local `QuerySpec` bounds so
-adjacent windows never double-count), explicit `budget` (`deadline_ms`,
-`max_targets`, `max_rows`, `max_bytes`, `max_groups`), explicit opt-in
-`encoding` (`objects` default, `rows` columnar opt-in — never auto-switched),
-and deterministic `query_hash` (SHA-256 over canonical RFC 8785 JCS of the
-normalized request).
+covering `status`, `logs`, `records`, `aggregate`, `metrics`, `trace`,
+`errors.top`, `errors.show`, `errors.compare`, `slow.top`, `slow.show`,
+`perf.compare`, and `episodes`, with explicit target selection, UTC half-open
+time range `[from_ms, to_ms)` (explicitly adapting inclusive local `QuerySpec`
+bounds so adjacent windows never double-count), explicit `budget`
+(`deadline_ms`, `max_targets`, `max_rows`, `max_bytes`, `max_groups`), explicit
+opt-in `encoding` (`objects` default, `rows` columnar opt-in — never
+auto-switched), bounded cursor pagination reusing `ResultV1.next.cursor` for
+`records` and `trace`, optional bounded field projection (`select`,
+`include_body`, `include_definition`) on `records`, and deterministic
+`query_hash` (SHA-256 over canonical RFC 8785 JCS of the normalized request
+with pagination `cursor` excluded so all pages share one stable hash).
 
 `ResultV1` emits compact semantic-key-order JSON preserving `false` and `0`,
 and carries five orthogonal honesty dimensions: `coverage`
@@ -27,15 +30,21 @@ and carries five orthogonal honesty dimensions: `coverage`
 (`l0 | l1 | l2 | mixed`), `as_of_ms` (freshness watermark), `population`, and
 `truncated`, plus `scope` (`expected`, `answered`, `missing`, and per-target
 `attempts`), `telemetry_untrusted: true`, optional `authority`
-(`estimated | metered | authoritative`), and exact `i64` integer preservation
-for counters and metering-compatible quantities without implicit float
-coercion. Reserve a server-bound `tenant_id` / `QuotaPolicy` admission hook
-boundary on the executor without implementing billing logic in Phase 1.
+(`estimated | metered | authoritative`), exact `i64`/`i128` integer
+preservation with optional decimal-string `sum_exact` on aggregate groups
+(negotiated via `sum_exact_v1` alongside backward-compatible numeric `sum`),
+always-decimal-string encoding for fixed 64-bit fields on `records`
+(`*_unix_nano`, `origin.generation`, `origin.ordinal`), and tagged integer
+encoding (`{"@t":"i64","v":"..."}` / `{"@t":"u64","v":"..."}`) for dynamic
+values exceeding 53-bit IEEE-754 safe integer precision. Reserve a server-bound
+`tenant_id` / `QuotaPolicy` admission hook boundary on the executor without
+implementing billing logic.
 
 - Verified-by: `test:rust/crates/clio-core/src/protocol.rs::query_v1_canonical_hash_and_half_open_bounds`
 - Verified-by: `test:rust/crates/clio-core/src/protocol.rs::columnar_rows_preserves_zero_and_false`
 - Verified-by: `test:rust/crates/clio-core/src/protocol.rs::algebraic_merge_combines_exp_histograms_and_exact_i64_counts`
 - Verified-by: `test:rust/crates/clio-cli/tests/query_exec_mcp.rs::exec_hello_policy_and_offline_roundtrip`
+- Verified-by: `manual:Automated QueryV1 records operation, cursor-excluded query_hash, next.cursor pagination, and sum_exact decimal-string wire tests to be anchored in clio-core and clio-query during implementation.`
 
 ### req-q1p002: Zero-daemon remote exec, target resolver, and deterministic federation merge
 
@@ -123,3 +132,39 @@ regression claims.
 - Verified-by: `test:rust/crates/clio-server/src/config.rs::red_release_is_opt_in`
 - Verified-by: `test:rust/crates/clio-server/src/red.rs::red_release_is_bounded_and_folds_overflow`
 - Verified-by: `test:rust/crates/clio-core/src/protocol.rs::service_status_distinguishes_unknown_from_healthy`
+
+### req-a0f003: Honest trace correlation with capability-gated pagination and exact `sum_exact` aggregation
+
+Fix trace correlation, pagination, and exact integer aggregation across local,
+federated, and edge query engines:
+- Read canonical `otel.span.parent_id` (falling back to legacy `parent_id`) in
+  `clio-query` trace execution and share CLI `Integrity::assess` honesty logic
+  so child spans preserve parent links and never falsely satisfy `has_root`.
+- Propagate per-stream `truncated` status truthfully through `clio-query`
+  trace responses (never hardcoding `truncated: false` or reporting
+  `complete_local` when any stream or page is truncated).
+- Support bounded cursor pagination on `OperationV1::Trace` reusing
+  `ResultV1.next.cursor`, gated behind capability `trace_cursor_v1` (clients
+  fail closed rather than sending `cursor` to peers without `trace_cursor_v1`).
+  Bind every cursor to the cursor-excluded canonical `query_hash` (returning
+  `invalid_cursor` on mismatch), define deterministic total span order
+  `(start_ns, span_id, node_id, stream_id)` across multi-stream/multi-target
+  scans inside a bounded opaque base64url cursor (`<= 2 KiB`), return
+  `cursor_expired` if a referenced generation was pruned, and compute
+  `trace_completeness` conservatively over the full scanned trace scope (never
+  reporting `complete_local` on an incomplete page).
+- Track exact `i128` integer metric sums alongside `f64` sums starting in
+  `clio-fs::GroupAcc`, serialize `sum` and optional `sum_exact` (canonical
+  decimal string when all observed values are exact integers without overflow)
+  from leaf `clio-query` groups, and merge `sum_exact` via checked `i128`
+  addition in `clio-core` and `clio-wasm` with explicit monoid identity: an
+  empty `AlgebraicPartial` (`samples == 0`) is the exact-zero identity, whereas
+  any non-empty contributor omitting `sum_exact` (older leaf, non-integer
+  float, or overflow) causes the merged group to omit `sum_exact`.
+- Update `edge/cloudflare` so `metric_field` aggregate queries are permitted
+  when targeting federated live `L0` leaves (consuming `sum_exact` losslessly
+  when `sum_exact_v1` is advertised) while explicitly rejecting or marking
+  `L1` Hub summary-only targets as unsupported for raw `metric_field` sums.
+
+- Verified-by: `manual:Automated trace parent_id correlation, truncation honesty, capability-gated trace_cursor_v1 pagination, cursor_expired, and exact i128 sum_exact monoid-identity native+WASM+edge tests to be anchored in clio-fs, clio-query, clio-wasm, and edge/cloudflare during implementation.`
+- Verified-by: `check:check-edge`

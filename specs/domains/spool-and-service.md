@@ -148,3 +148,45 @@ numerator/denominator populations, propagating `Coverage`, `population`, and
 - Verified-by: `test:rust/crates/clio-server/src/remote.rs::burn_transition_preserves_webhook_contract`
 - Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::burn_rate_virtual_clock_matches_replay`
 - Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::burn_plan_requires_both_windows_and_exact_population`
+
+### req-a0f002: Per-(stream, tier) durable spool cursors, capability-gated disjointness, and quarantine/gap accounting
+
+Replace the global receive-millisecond watermark in `clio-spool` with durable
+per-`(stream_id, tier)` cursors aligned with committed LogFs file boundaries:
+- Seal each batch from a **single stream** and **single tier**, reading offline
+  strictly up to each active generation's committed `.len` prefix and verified
+  `.idx.json` on sealed compressed generations (matching `req-8n5r3x` without
+  depending on in-memory `synced_through`).
+- Track durable per-`(stream_id, tier)` cursors
+  `(stream_id, tier, generation, epoch, end_byte, last_ordinal)` so a crash
+  between enqueueing one tier (e.g. `l1_summary`) and another (e.g. `l3_alert`)
+  never advances the un-enqueued tier's cursor. On epoch change within the same
+  generation (reopen), continue monotonically by byte offset `>= end_byte`; on
+  rollback or stream recreation (file shrinks `< end_byte` or generation
+  resets), emit an explicit durable gap record and reset the cursor to the new
+  committed boundary.
+- Persist `source_range` (`stream_id`, `epoch`, `start_generation`,
+  `start_byte`, `end_generation`, `end_byte`) strictly in spool-local metadata
+  by default so existing receivers with `deny_unknown_fields` never reject
+  batches; emit `source_range` on the wire **only** when the target advertises
+  capability `source_range_v1` (a Relay may advertise `source_range_v1` only
+  when its configured downstream Hub also supports it). Reconstruct per-`(stream,
+  tier)` cursors from durable spool `.ready` / `.inflight` local metadata on
+  crash recovery before scanning local streams.
+- Bind canonical source identity (`stream_id` + cursor range) into `batch_id`
+  derivation whenever source identity is present so identical content chunks in
+  the same millisecond never collide as spurious duplicates.
+- Migrate legacy global millisecond-watermark spool state files cleanly on
+  first run by scanning committed generations once for `received_ms >=
+  watermark_ms` and writing per-`(stream_id, tier)` cursors.
+- Route any single source item exceeding `max_batch_bytes` to bounded
+  quarantine with a durable loss/gap record instead of wedging the shipper, and
+  record pruned/missing local source ranges as explicit gap markers.
+- Unify Native Hub (`clio-query::import`) and Edge Hub (`edge/cloudflare` +
+  `clio-wasm`) partition disjointness **within the same tier**, accepting
+  same-millisecond multi-batch splits with disjoint `source_range` / fragment
+  batch identities while still rejecting overlapping `L0` vs `L1` populations.
+- Keep raw `L0` off-host shipping disabled by default (`I1`).
+
+- Verified-by: `manual:Automated single-stream per-(stream,tier) cursor, crash-between-tiers recovery, legacy watermark migration, capability-gated source_range_v1 wire compat, source-bound batch_id, oversized quarantine, pruned gap, and same-tier disjointness tests to be anchored in clio-spool, clio-query, clio-wasm, and edge/cloudflare during implementation.`
+- Verified-by: `check:check-edge`

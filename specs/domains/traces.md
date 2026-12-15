@@ -198,3 +198,36 @@ metadata, and orthogonal `coverage` and `trace_completeness` fields.
 - Verified-by: `test:rust/crates/clio-cli/tests/errors.rs::show_first_error_after_observation_preserves_scan_and_ratio_jump`
 - Verified-by: `test:rust/crates/clio-cli/tests/errors.rs::show_red_loss_and_silence_are_local_to_enrichment`
 - Verified-by: `test:rust/crates/clio-cli/tests/errors.rs::mixed_sources_fallback_counts_once_and_correlates_only_the_winner`
+
+### req-a1s001: Domain-neutral running-span lifecycle conventions
+
+Enable observing long-running or crashed executions before OTel span export
+without misclassifying healthy dropped spans or incomplete scans:
+- Recognize domain-neutral lifecycle log/event records carrying event names
+  `span.started` and `span.heartbeat` correlated with `(trace_id, span_id)`
+  (and optional `parent_span_id`, `span.name`, `span.kind`, and
+  `span.heartbeat_ttl_ms`), plus optional lightweight `span.ended` markers
+  persisted by the collector before `errors_slow` policy drops a healthy span
+  that had lifecycle correlation.
+- Derive explicit four-state per-span lifecycle status in `clio trace` and
+  `QueryV1` `trace` responses using deterministic evaluation watermark
+  `eval_ms = min(now_ms, to_ms)` (or `as_of_ms` when `to_ms` is absent) and
+  bounded abandonment TTL (per-span `span.heartbeat_ttl_ms` clamped to
+  `[1_000 ms, 86_400_000 ms]`, else query/default `300_000 ms`):
+  - `ended`: a terminal `otel.span` record or `span.ended` marker is present
+    for `(trace_id, span_id)`.
+  - `open`: `span.started` or `span.heartbeat` is present with no terminal
+    record, and `eval_ms.saturating_sub(last_lifecycle_ms) <= ttl_ms`.
+  - `abandoned`: `span.started` or `span.heartbeat` is present with no terminal
+    record, `eval_ms.saturating_sub(last_lifecycle_ms) > ttl_ms`, **and**
+    terminal retention is provable (trace retention mode is `full` or `summary`
+    or `span.ended` markers are enabled) with `coverage == complete` and no
+    truncation/unscanned trace pages.
+  - `unknown`: `span.started` or `span.heartbeat` is present with no terminal
+    record past `ttl_ms`, but trace retention mode is `off` or `errors_slow`
+    without `span.ended` markers, or scan coverage is `partial`/`unverified`,
+    or truncation/pagination left terminal spans unscanned.
+- Keep lifecycle status strictly orthogonal to scan `coverage` and
+  `trace_completeness`.
+
+- Verified-by: `manual:Automated running-span open/ended/abandoned/unknown derivation, errors_slow/off non-abandonment honesty, bounded TTL clamping, and orthogonality tests to be anchored in clio-server, clio-query, and clio-cli during implementation.`

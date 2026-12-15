@@ -6,6 +6,8 @@ description: Specify five read-only tools, progressive discovery and bounded evi
 
 # Read-only Clio MCP
 
+Use `clio_describe` with topic `records` to discover projection and pagination. Both records and trace continuations use `clio_query`. Reuse the same explicit time bounds and budget on every page.
+
 ### req-m1p001: Read-only 5-tool Clio MCP server
 
 Provide `clio mcp --stdio` backed by the `clio-mcp` crate calling `clio-query`

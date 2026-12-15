@@ -75,3 +75,98 @@ optional values are allowed. Keep the declared legacy schema bounds aligned
 with explicit Row validation.
 
 - Verified-by: `test:rust/crates/clio-core/src/lib.rs::legacy_row_length_bounds_match_schema`
+
+### req-a0f001: Credential-scoped scrubbing, non-leaking redaction provenance, and scoped tolerant reader
+
+Scope pre-persistence scrubbing in `clio-core::diagnostics` so credential
+detection targets actual secret/credential keys and patterns without deleting
+or corrupting benign observability attributes or code text, and without
+persisting removed secret key names:
+- Distinguish credential token keys (such as `access_token`, `refresh_token`,
+  `id_token`, `auth_token`, `bearer_token`, `session_token`, `csrf_token`,
+  `api_token`, `oauth_token`, or bare `token`) from metric/accounting token
+  attributes (such as `*.token_count.*`, `*.tokens`, `gen_ai.token.*`,
+  `gen_ai.usage.*`, `llm.token_count.*`), preserving benign attributes intact
+  verified by GenAI and OpenInference golden vectors.
+- Avoid matching arbitrary code identifiers such as `const vars = ...` as
+  local-variable dumps, and preserve raw JSON string bytes verbatim (including
+  key order) whenever recursive scrubbing makes no modification.
+- Record bounded structured redaction provenance
+  (`redaction: { policy_version, removed_keys, removed_keys_overflow,
+  rewritten_values }`) whenever scrubbing removes keys or rewrites values on a
+  stored record, reflecting redaction honestly in completeness/diagnostic
+  metadata so fidelity is explicitly defined as lossless relative to the stored
+  record. Whenever a removed key name itself matches `SECRET` or is altered by
+  `scrub_text`, record the fixed literal placeholder `"[redacted_key]"` rather
+  than the raw key name. Cap `removed_keys` at 16 entries and 512 total UTF-8
+  bytes per record, counting excess removals in `removed_keys_overflow`.
+- Classify unknown future `clio_def` kinds as `Line::UnknownKind` in
+  `clio-core::record::classify` while continuing to classify malformed `"res"`
+  or `"epoch"` definitions as corrupt (`None`). Apply tolerant skipping of
+  `Line::UnknownKind` strictly in LogFs (`clio-fs`) readers; preserve
+  `parse_foreign` fallback in `clio-sources::file` for foreign NDJSON files and
+  keep rejecting unknown definitions in `clio ingest`.
+
+- Verified-by: `manual:Automated GenAI/OpenInference scrubber golden vectors, non-leaking bounded redaction provenance, LogFs Line::UnknownKind tolerance, and foreign NDJSON preservation tests to be anchored in clio-core, clio-fs, and clio-sources during implementation.`
+
+### req-a1r001: On-disk epoch markers, immutable origin identity, and projected canonical `records` read path
+
+Persist durable stream-owner epoch markers, assign an immutable domain-neutral
+origin identity on append, and expose a bounded canonical `records` read path:
+- On stream open, reopen, rotation, or rollback in `clio-fs`, persist a
+  file-local epoch marker `{"clio_def":"epoch","epoch":"<32-hex>",
+  "start_ordinal":<u64>}` before appending records so every appended record has
+  a stable on-disk `(epoch, generation, ordinal)` that never changes across
+  restarts or generation reopens. Form `OriginId { node_id, stream_id, epoch,
+  generation, ordinal }` at local/federated read boundaries (Stage A scopes
+  `OriginId` strictly to local storage and local/federated read paths — do not
+  inject `origin` into `L1`/`L2`/`L3` summary items sent to Hub/Edge). Legacy
+  records without a preceding `"epoch"` marker **always omit** `origin`. Treat
+  producer `log.record.uid` strictly as a deduplication hint; identify spans by
+  `(trace_id, span_id)` and surface duplicate span-ID collisions explicitly in
+  conflicts rather than silently overwriting.
+- Implement `OperationV1::Records` in `clio-core`, `clio-query`, `clio-cli`,
+  and the existing 5-tool read-only `clio-mcp` (`clio_query` + `clio_describe`
+  compact stub, keeping strictly 5 tools) to stream canonical stored records
+  in deterministic total order `(effective_ts_ns, node_id, stream_id,
+  generation, ordinal)` with resolved `Definition` (`resource`, `scope`, schema
+  URLs), `OriginId`, typed structured `body`, typed `attributes`, bounded
+  `redaction` provenance, always-decimal-string 64-bit fixed fields
+  (`time_unix_nano`, `observed_unix_nano`, `received_unix_nano`,
+  `origin.generation`, `origin.ordinal`), tagged big-integer values
+  (`{"@t":"i64","v":"..."}` / `{"@t":"u64","v":"..."}`), optional bounded
+  `--filter` predicates (`req-4c8n6p`, with exact `i128` integer comparisons on
+  `origin.*`, `*_unix_nano`, and tagged integer paths, plus
+  `redaction.redacted`), `ResultV1.next.cursor` pagination (bound to
+  cursor-excluded `query_hash`, returning `cursor_expired` on pruned
+  generations), strict `max_rows` / `max_bytes` ceilings, and
+  `telemetry_untrusted: true`.
+- Support unambiguous, token-saving projection on `OperationV1::Records`:
+  - `select`: optional bounded allowlist of at most **32** projected paths
+    (each at most **128 bytes**), supporting exact paths (`origin`,
+    `time_unix_nano`, `observed_unix_nano`, `received_unix_nano`, `event_name`,
+    `trace_id`, `span_id`, `severity`, `body`, `definition`, `redaction`,
+    `attributes.<key>`, `resource.<key>`, `scope.<key>`) and single trailing
+    prefix globs (`attributes.<prefix>.*`, `resource.<prefix>.*`,
+    `scope.<prefix>.*`), rejecting arbitrary wildcards or dynamic expressions.
+    Resolve dotted paths with **literal dotted key first** (e.g.
+    `attributes["a.b"]`), falling back to nested map traversal only if absent.
+  - `include_body` and `include_definition`: optional explicit booleans
+    defaulting to `true` when `select` is omitted and `false` when `select` is
+    provided unless selected; contradictory combinations (e.g., `"body"` in
+    `select` with `include_body: false`, or `"definition"`/`"resource.*"`/
+    `"scope.*"` in `select` with `include_definition: false`) MUST fail
+    validation (`invalid_argument`).
+  - Under `encoding: "objects"`, always retain non-empty `redaction` provenance
+    even when narrowed by `select`.
+  - Under `encoding: "rows"`, enforce matching column bounds (up to 32 columns,
+    <= 128-byte column names, aligned across native `clio-core` and `clio-wasm`),
+    map each trailing prefix glob to **one stable JSON-object column** named
+    literally after the glob pattern, and **always include** the `redaction`
+    column (`null` when unredacted) so columnar schemas stay identical across
+    paginated pages.
+- Preserve `req-v8d2j4` legacy `Row` projection unchanged for existing `logs`
+  and `aggregate` paths.
+
+- Verified-by: `manual:Automated on-disk epoch marker, immutable OriginId across restart/reopen, canonical records QueryV1/CLI/MCP read path, exact i128 filter comparison, select/rows validation & schema stability, and 5-tool MCP invariant tests to be anchored in clio-fs, clio-core, clio-query, clio-wasm, clio-mcp, and clio-cli during implementation.`
+- Verified-by: `check:check-edge`

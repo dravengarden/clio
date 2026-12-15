@@ -6,6 +6,8 @@ description: Define serverless forwarding, WASM summary queries, hibernating wak
 
 # Serverless edge
 
+Raw `metric_field` aggregation requires live L0 targets. The Worker rejects summary targets and merges decimal sums through WASM for leaves advertising `sum_exact_v1`. Process health requires no Cloudflare storage operations.
+
 ### req-p3e001: Zero-dependency clio-wasm bridge over clio-core
 
 Provide the `clio-wasm` crate (`cdylib` targeting `wasm32-unknown-unknown` plus

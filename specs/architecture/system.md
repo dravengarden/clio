@@ -10,6 +10,8 @@ Clio ships one Rust binary for local OTLP/HTTP collection, optional
 standalone journal and Prometheus acquisition and offline diagnostics.
 The canonical HTTP contract is [OpenAPI](../../spec/openapi.yaml).
 
+Record identity stays within local storage and authorized reads. The [process health registry](../domains/meta-observability.md) uses private per-role state outside business telemetry.
+
 ### req-6jx4ha: Native telemetry boundary
 
 Applications use OpenTelemetry SDKs to export logs, metrics and traces over

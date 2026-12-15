@@ -6,6 +6,8 @@ description: Single-owner log, span and raw metric storage, recovery, indexing a
 
 # Log, span and raw metric storage
 
+The [record identity contract](records.md) specifies file-local epoch markers. The owner commits a marker with the first record of each new epoch. Record ordinals exclude definitions and remain stable through compression.
+
 ### req-5v9k2h: Exclusive ownership and independent reads
 
 Only the writer or explicit ingestion/maintenance owns a stream's
