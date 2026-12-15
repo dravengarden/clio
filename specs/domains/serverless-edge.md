@@ -30,7 +30,10 @@ malformed or adversarial inputs fail closed with structured JSON errors without
 trapping. Verify native-vs-WASM golden parity and adversarial ABI safety inside
 `just check`.
 
-- Verified-by: `manual:Automated Rust and Node 22 WebAssembly parity and adversarial ABI tests to be anchored in clio-wasm and edge/cloudflare during implementation.`
+- Verified-by: `check:check-edge`
+- Verified-by: `test:rust/crates/clio-wasm/src/lib.rs::golden_parity`
+- Verified-by: `test:rust/crates/clio-wasm/src/lib.rs::adversarial_abi`
+- Verified-by: `test:rust/crates/clio-core/src/metrics.rs::reject_invalid_scales_before_merge`
 
 ### req-p3e002: Stateless Cloudflare Worker and R2 Forward Relay
 
@@ -71,7 +74,8 @@ Provide the zero-npm-dependency TypeScript Cloudflare Worker under
   entries without reusing claimed keys, while preserving unknown future
   envelope versions (`v > 1`) untouched.
 
-- Verified-by: `manual:Automated Worker/R2/D1 relay, streaming length/digest, atomic quota, incarnation fencing, and interruption tests to be anchored during implementation.`
+- Verified-by: `check:check-edge`
+- Verified-by: `test:rust/crates/clio-spool/src/send.rs::stream_push_wire`
 
 ### req-p3e003: Serverless Summary Hub and read-only WASM Query/MCP API
 
@@ -107,7 +111,7 @@ Provide an opt-in Summary Hub role inside `edge/cloudflare/` sharing the same
   disabling redirects) to merge live edge `L0` results with non-overlapping Hub
   summaries via `clio-wasm`, reporting partial coverage on timeout or failure.
 
-- Verified-by: `manual:Automated Hub producer auth, schema allowlist, atomic contribution idempotency, WASM query/MCP, and federation tests to be anchored during implementation.`
+- Verified-by: `check:check-edge`
 
 ### req-p3e004: Opt-in Hibernating Doorbell DO and serverless cost guardrails
 
@@ -142,4 +146,4 @@ Provide two optional edge operational mechanisms enforcing `FWD-02` and
   enforcement, idempotent snapshot dedupe, unreported-delta preservation, and
   `authority: "authoritative"` restricted to verified complete reports.
 
-- Verified-by: `manual:Automated Doorbell hibernation/frame-rejection, lossless BigInt cost-guard reservation, authorized l3_alert emergency lane, and monotonic provider reconciliation tests to be anchored during implementation.`
+- Verified-by: `check:check-edge`
