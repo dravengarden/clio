@@ -40,7 +40,9 @@ with jitter, `Retry-After` honor, and best-effort OS scheduling/I/O priority
 isolation. Default shipping exports only allowlisted `L1` summaries, `L2`
 episodes, and `L3` critical alerts (`I1`).
 
-- Verified-by: `manual:Automated tests to be anchored in clio-spool and clio-cli/tests/ship.rs during implementation.`
+- Verified-by: `test:rust/crates/clio-spool/src/lib.rs::profiles_eviction_and_future_versions`
+- Verified-by: `test:rust/crates/clio-spool/src/send.rs::pacing_and_permanent_rejections`
+- Verified-by: `test:rust/crates/clio-cli/tests/ship.rs::ship_recovers_ambiguous_write_and_quarantines_partial`
 
 ### req-p2s002: Separated read-only Query API and Streamable HTTP MCP
 
@@ -68,7 +70,9 @@ federation target filtering), overriding any client-supplied `tenant_id`:
   returning `202 Accepted` for JSON-RPC notifications and `405 Method Not
   Allowed` on `GET /v1/mcp`.
 
-- Verified-by: `manual:Automated tests to be anchored in clio-server, clio-mcp, and clio-cli integration tests during implementation.`
+- Verified-by: `test:rust/crates/clio-cli/tests/query_service_hub_relay.rs::listener_preflight_fails_closed`
+- Verified-by: `test:rust/crates/clio-cli/tests/query_service_hub_relay.rs::authenticated_http_requires_verified_origin`
+- Verified-by: `test:rust/crates/clio-cli/tests/query_service_hub_relay.rs::isolated_query_mcp_hub_and_fenced_relay`
 
 ### req-p2s003: Atomic batch_id idempotent Hub import and self-hosted Forward Relay
 
@@ -108,7 +112,8 @@ drainer token roles, and per-tenant byte/count quotas:
    (rejecting stale leases with `409 Conflict`). Support pull-draining a relay
    into a Hub via `clio ship` (ACKing only after confirmed durable Hub import).
 
-- Verified-by: `manual:Automated tests to be anchored in clio-core, clio-server, and clio-cli integration tests during implementation.`
+- Verified-by: `test:rust/crates/clio-core/src/batch.rs::batch_golden_vector`
+- Verified-by: `test:rust/crates/clio-cli/tests/query_service_hub_relay.rs::isolated_query_mcp_hub_and_fenced_relay`
 
 ### req-p2s004: Generic multi-window BurnRate alerting profiles
 
@@ -138,4 +143,8 @@ numerator/denominator populations, propagating `Coverage`, `population`, and
   typed `QueryV1` ops in `suggested_queries`, and `EvidenceRef`), verified for
   exact parity under virtual-clock replay.
 
-- Verified-by: `manual:Automated tests to be anchored in clio-compute and clio-cli/tests/compute.rs during implementation.`
+- Verified-by: `test:rust/crates/clio-compute/src/burn.rs::burn_pairs_require_verified_matching_populations`
+- Verified-by: `test:rust/crates/clio-compute/src/live.rs::burn_unknown_pauses_both_timers`
+- Verified-by: `test:rust/crates/clio-server/src/remote.rs::burn_transition_preserves_webhook_contract`
+- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::burn_rate_virtual_clock_matches_replay`
+- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::burn_plan_requires_both_windows_and_exact_population`
