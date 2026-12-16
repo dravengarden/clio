@@ -154,7 +154,12 @@ adds four domain-neutral contracts:
   while setting `allow_raw_l0 = false` explicitly blocks `raw_relay` on that
   token. Any `ShipConfig` setting `allow_raw_relay = true` must explicitly
   declare `raw_relay_ack_privacy = true` and a non-empty `raw_relay_streams`
-  list of `<kind>/<stream>` entries. Legacy queued `RawRelay` items lacking
+  list of `<kind>/<stream>` entries. Because enabling `allow_raw_relay = true`
+  stamps the canonical store `node_id` (`<data_dir>/node-id`) on all shipped
+  tiers (`L0`–`L3`), operators MUST include that canonical `node_id` in each
+  Relay and Hub token's `authorized_node_ids` before enabling
+  `allow_raw_relay = true` (otherwise L1–L3 alerts return `403` and enter the
+  shipper's rejected quarantine). Legacy queued `RawRelay` items lacking
   `l0_record_v1` (`v: 1` + `origin`) are rejected (`422`) by Native `[hub]`
   without corrupting Hub L0 queries.
 - **Lowered pin caps**: If `storage.max_pinned_bytes` is lowered below existing
@@ -524,20 +529,31 @@ Native Hub import/query while preserving `I1` default-off local privacy:
     filter records strictly within half-open `[q.range.from_ms, q.range.to_ms)`,
     preserving canonical `OriginId`, exact `sum_exact`, and `l0_hub_retention_gap`
     whenever `l0-expiry.json` overlaps the query range or is corrupt/unreadable.
-  - **Single-Resolution Selection in Hub `aggregate` (Zero L0+L1 Double-Counting)**:
-    - Never sum `L0` and `L1` batches for the same `(node_id, signal,
+  - **Stream-Keyed Single-Resolution Selection in Hub `aggregate` (Zero L0+L1 Double-Counting & Zero Unlisted-Stream Undercounting)**:
+    - Extend `PartitionIdentity` with optional `stream_id: Option<String>`
+      (`skip_serializing_if = "Option::is_none"`, populated from
+      `source_range.stream_id` when present) so cross-resolution disjointness in
+      `clio-core` / `clio-query::import` compares `(node, signal, stream_id,
+      range)`: partitions with distinct explicit `stream_id`s are disjoint,
+      while a partition omitting `stream_id` conservatively overlaps every
+      stream on that `(node, signal)`.
+    - Never sum `L0` and `L1` batches for the same `(node_id, signal, stream_id,
       time_range)` in either direct Hub or federated `aggregate` queries.
     - When `OperationV1::Aggregate` specifies `filter` or `metric_field`, use
-      **L0 only** (never falling back to L1; degrade `coverage` to `"partial"`
-      with concrete reasons if L0 is incomplete or has `l0_hub_retention_gap`).
-    - When `OperationV1::Aggregate` is unfiltered without `metric_field`, select
-      strictly one resolution per `(node_id, signal)`: prefer **L0** when L0
-      batches cover the query window without `l0_hub_retention_gap` (emitting
-      only those L0 partitions); otherwise fall back to **L1 only** for that
-      `(node_id, signal)` (emitting only those L1 partitions). Report `coverage:
-      "partial"` whenever the selected tier is incomplete, and verify with both
-      direct Hub and federated tests where L0 and L1 batches coexist for the
-      same stream.
+      **L0 only** (never falling back to L1); degrade `coverage` to `"partial"`
+      with concrete reasons if L0 has `l0_hub_retention_gap` OR if the Hub holds
+      L1 batches for other streams on matching `(node_id, signal)` lacking L0
+      coverage (`l1_only_streams_excluded`).
+    - When `OperationV1::Aggregate` is unfiltered without `metric_field`: if any
+      matching L1 batch for `(node_id, signal)` lacks `stream_id`, fall back to
+      **L1 only** for that `(node_id, signal)`; otherwise select strictly one
+      resolution per **`(node_id, signal, stream_id)`** — using **L0** for
+      streams whose L0 batches cover the query window without
+      `l0_hub_retention_gap`, and **L1** for remaining streams (including
+      unlisted L1-only streams). Report `coverage: "partial"` whenever any
+      selected stream tier is incomplete, and verify with both direct Hub and
+      federated tests where one listed L0+L1 stream and one unlisted L1-only
+      stream coexist on the same node.
   - Enforce exact L0 disjointness in `clio-query::import::federation`:
     check **L0 vs L0** partitions across multiple Hubs by `(canonical_node_id,
     stream_id, epoch, source_range)` (failing closed with `overlapping_partition`
