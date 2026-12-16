@@ -305,3 +305,12 @@ can reconcile provider counters with explicit `reported_local` offsets.
 Use decimal strings for large values. Only attest complete reports after
 verifying all provider counters and the window. Omitted offsets leave the
 corresponding local expenditure unreported.
+
+## Reference configuration profiles
+
+Start new deployments from one of the validated profiles in
+[docs/profiles.md](../../docs/profiles.md) (pure TOML composition over the same
+domain-neutral binary):
+- `examples/profiles/infra-ops/` — low-cost production SRE (`errors_slow` + RED, L1–L3-only shipping, assertions/artifacts/pins off).
+- `examples/profiles/agent-dev/` — local long-running agent tracing (`full` traces, deduplicated Artifact CAS tree manifests, OTLP assertion mapping, `allow_artifact_evidence = true` on 5-tool MCP).
+- `examples/profiles/frontier-eval/` — reproducible multi-grader evals (30d logs/traces, 365d assertions, Assertion-aware Artifact GC, `[pins_api]`, `eval-plan.json` / `cohort-compare.json`, optional triple-key L0 `ship-l0-opt-in.toml`).

@@ -1,0 +1,76 @@
+# Clio Profile: infra-ops
+# Low-cost production infrastructure and SRE observability.
+# Keeps raw L0 local, traces only errors and slow spans with pre-drop RED metrics,
+# and leaves assertions, artifacts, and stream pins off for zero extra overhead.
+#
+# Validate before starting:
+#   clio config check --file examples/profiles/infra-ops/clio.toml --json
+
+machine = "infra-node-1"
+
+[server]
+http_listen = "127.0.0.1:4318"
+max_request_bytes = "4 MiB"
+
+[storage]
+data_dir = "/var/lib/clio"
+global_max_bytes = "2 GiB"
+max_streams = 64
+max_pinned_bytes = "0"
+
+[signals.logs]
+enabled = true
+max_age = "72h"
+max_bytes_per_stream = "512 MiB"
+segment_bytes = "8 MiB"
+rotate_interval = "1h"
+
+[signals.metrics]
+enabled = true
+max_age = "7d"
+max_bytes = "256 MiB"
+
+[signals.traces]
+mode = "errors_slow"
+slow_threshold_ms = 1000
+diagnostic_max_bytes = "16 KiB"
+pending_ancestor_max_entries = 64000
+pending_ancestor_ttl = "60s"
+max_age = "24h"
+max_bytes_per_stream = "128 MiB"
+
+[signals.traces.red_metrics]
+enabled = true
+include_release = true
+flush_interval = "15s"
+max_series_per_service = 2000
+max_global_series = 16000
+max_services = 64
+max_memory_bytes = "4 MiB"
+
+[query_api]
+listen = "127.0.0.1:4320"
+enable_mcp = true
+
+[[query_api.tokens]]
+token_file = "/run/secrets/clio-ops-reader.token"
+tenant_id = "ops"
+allowed_targets = ["local"]
+allow_artifact_evidence = false
+max_window_ms = 86400000
+max_bytes = 65536
+max_rows = 200
+max_groups = 1024
+
+# Optional fatal alert webhook (disabled by default):
+# [[remote.webhook]]
+# name = "fatal-alerts"
+# url = "https://alerts.example.org/api/clio/webhook"
+# signing_secret_file = "/run/secrets/clio-webhook.secret"
+# min_severity = "fatal"
+# episode_key_attr = "clio.episode_key"
+# allow_attributes = []
+# max_payload_bytes = 4096
+# max_events_per_hour = 30
+# cooldown = "5m"
+# queue_capacity = 128

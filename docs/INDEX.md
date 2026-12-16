@@ -51,6 +51,7 @@ operations, and design records.
 - [`install.md`](install.md) — Installing and upgrading the `clio` CLI (npm, PyPI, Cargo, GitHub Releases)
 - [`releasing.md`](releasing.md) — Release process and artifact verification
 - [`integration.md`](integration.md) — Integrating applications via official OTel SDKs and OpenAPI 3.1 webhooks
+- [`profiles.md`](profiles.md) — Composable workload profiles (`infra-ops`, `agent-dev`, `frontier-eval`) built purely in TOML over the domain-neutral Clio binary
 
 ### Design records
 
@@ -69,6 +70,7 @@ describe the shipped 0.3.0 behaviour (note: `product-contract.md` covers the fou
 
 - [`../spec/openapi.yaml`](../spec/openapi.yaml) — OpenAPI 3.1 contract (`/healthz`, `/stats`, `clioAlert` webhook)
 - [`../examples/clio.toml`](../examples/clio.toml) and [`../examples/`](../examples/rust/README.md) — Reference config and official OTel SDK recipes
+- [`../examples/profiles/infra-ops/README.md`](../examples/profiles/infra-ops/README.md), [`../examples/profiles/agent-dev/README.md`](../examples/profiles/agent-dev/README.md), and [`../examples/profiles/frontier-eval/README.md`](../examples/profiles/frontier-eval/README.md) — Validated Stage D workload profiles (`infra-ops`, `agent-dev`, `frontier-eval`)
 - [`../packaging/npm/clio/README.md`](../packaging/npm/clio/README.md) — npm `@dravengarden/clio` CLI launcher
 - [`../packaging/pypi/clio-logs/README.md`](../packaging/pypi/clio-logs/README.md) — PyPI `clio-logs` wheels
 - [`../packaging/cargo/clio-cli.md`](../packaging/cargo/clio-cli.md), [`clio-core.md`](../packaging/cargo/clio-core.md), [`clio-fs.md`](../packaging/cargo/clio-fs.md), [`clio-otlp.md`](../packaging/cargo/clio-otlp.md), [`clio-sources.md`](../packaging/cargo/clio-sources.md), [`clio-server.md`](../packaging/cargo/clio-server.md) — crates.io READMEs

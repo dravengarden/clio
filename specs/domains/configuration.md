@@ -113,7 +113,9 @@ proprietary Clio SDKs or ingest child processes. Use `OTEL_SERVICE_NAME`,
 integration. Maintain `examples/clio.toml`, language recipes (`examples/rust`,
 `examples/go`, `examples/python`, `examples/typescript`), `examples/targets.toml`,
 `examples/pull-probes.toml`, `examples/ship.toml`, `examples/burn-rate-rule.toml`,
-and `skills/clio/SKILL.md` against the shipped CLI, MCP surfaces
+reference workload profiles (`examples/profiles/infra-ops/`,
+`examples/profiles/agent-dev/`, `examples/profiles/frontier-eval/`), and
+`skills/clio/SKILL.md` against the shipped CLI, MCP surfaces
 (`clio mcp --stdio` and optional `POST /v1/mcp`), and OpenAPI contract. The
 skill directs callers to validate configuration, prefer bounded status/incident
 workflows, use explicit diagnostic windows, and inspect coverage, resolution,
@@ -143,3 +145,4 @@ spooling and paced recovery drain (`clio ship check|status|run|drain`).
 - Verified-by: `test:rust/crates/clio-cli/tests/pull.rs::probe_preflight_bounds_and_examples`
 - Verified-by: `test:rust/crates/clio-cli/tests/query_exec_mcp.rs::status_targets_slow_and_release_comparison`
 - Verified-by: `test:rust/crates/clio-cli/tests/query_exec_mcp.rs::mcp_stdio_read_only_bounded_session`
+- Verified-by: `test:rust/crates/clio-cli/tests/profiles.rs::reference_profiles_pass_strict_preflight_and_schema_validation`

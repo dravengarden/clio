@@ -1,0 +1,44 @@
+{
+  "v": 1,
+  "range": {
+    "from_ms": 1700000000000,
+    "to_ms": 1700003600000
+  },
+  "budget": {
+    "deadline_ms": 5000,
+    "max_targets": 8,
+    "max_rows": 200,
+    "max_bytes": 65536,
+    "max_groups": 256
+  },
+  "capture_snapshot": true,
+  "operation": {
+    "op": "plan",
+    "plan": {
+      "version": 1,
+      "fields": {
+        "input_tokens": {
+          "attr": "attributes.gen_ai.usage.input_tokens",
+          "type": "int"
+        },
+        "output_tokens": {
+          "attr": "attributes.gen_ai.usage.output_tokens",
+          "type": "int"
+        }
+      },
+      "reduce": {
+        "total_input_tokens": {
+          "op": "sum",
+          "expr": "input_tokens"
+        },
+        "total_output_tokens": {
+          "op": "sum",
+          "expr": "output_tokens"
+        },
+        "runs": {
+          "op": "count"
+        }
+      }
+    }
+  }
+}

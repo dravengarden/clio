@@ -16,6 +16,9 @@ shares one lockstep version.
 - `semi_join` and `left_join` assertion modes with typed `value_filter`.
 - Opt-in raw L0 export, relay and Hub import under ADR-0009, with separate
   pools and durable expiry gaps.
+- Validated reference configuration profiles outside Core under
+  `examples/profiles/` (`infra-ops`, `agent-dev`, `frontier-eval`) and
+  `docs/profiles.md`.
 
 ### Changed
 

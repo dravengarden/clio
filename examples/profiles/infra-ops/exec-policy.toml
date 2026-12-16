@@ -1,0 +1,29 @@
+# Read-only `clio exec --policy` sandbox for SSH ForceCommand on infra-ops hosts.
+version = 1
+node = "infra-node-1"
+data_dir = "/var/lib/clio"
+tenant_id = "ops"
+max_window_ms = 86400000
+max_bytes = 65536
+max_rows = 200
+max_groups = 1024
+force_redact = true
+allow_command_source = false
+allow_artifact_evidence = false
+allowed_ops = [
+  "status",
+  "logs",
+  "records",
+  "aggregate",
+  "metrics",
+  "trace",
+  "errors.top",
+  "errors.show",
+  "errors.compare",
+  "slow.top",
+  "slow.show",
+  "perf.compare",
+  "episodes",
+  "plan",
+  "compare",
+]
