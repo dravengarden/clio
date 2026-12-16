@@ -23,11 +23,13 @@ operational guidance and historical design records remain in
 - [ADR 0006 — Raw time-series sample store](decisions/adr-0006-raw-timeseries-sample-store.md) — Preserve raw metric samples across block publication and offline reads.
 - [ADR 0007 — Metric compute IR and semantics](decisions/adr-0007-metric-compute-ir-and-semantics.md) — Define typed metric plans and lookbehind counter semantics for replay.
 - [ADR 0008 — Export delivery tiers](decisions/adr-0008-export-delivery-tiers.md) — Separate local retention, selective notification and full export guarantees.
+- [ADR 0009 — Opt-in L0 off-host relay](decisions/adr-0009-opt-in-l0-off-host-relay.md) — Permit raw L0 export only under explicit privacy, quota and recovery controls.
 
 ## specs/domains
 
 - [Artifact storage and inspection](domains/artifacts.md) — Specify isolated opaque payloads, tree manifests, retention and bounded inspection.
 - [Assertions and bounded analysis](domains/assertions.md) — Specify late assertions, chain retention, bounded joins and cohort comparisons.
+- [Multi-window burn rates](domains/burn-rates.md) — Define multi-window burn-rate alerting over verified populations.
 - [Bounded compute engine](domains/compute.md) — Define domain-neutral compute plans, bounded CEL profile, tiered execution, coverage algebra, resource ceilings, and replay parity.
 - [Configuration and integration](domains/configuration.md) — Describe strict TOML defaults, preflight and standard OpenTelemetry integration.
 - [Distribution and release contracts](domains/distribution.md) — Specify release artifact inventory, native executable hygiene and publishing gates.
@@ -40,8 +42,9 @@ operational guidance and historical design records remain in
 - [Records and values](domains/records.md) — OpenTelemetry record representation and legacy query projection.
 - [Remote sink delivery](domains/remote-sinks.md) — Define bounded asynchronous delivery, filtering, accounting and retry behavior.
 - [Serverless edge](domains/serverless-edge.md) — Define serverless forwarding, WASM summary queries, hibernating wake hints and cost limits.
+- [Snapshots, stream pins and assertion joins](domains/snapshots.md) — Specify reproducible read frontiers, bounded stream pins and conflict-honest assertion joins.
 - [Query sources](domains/sources.md) — Read-only source configuration, fallback and fan-out evidence semantics.
-- [Spool and service contracts](domains/spool-and-service.md) — Define durable forwarding, authenticated services, atomic import and multi-window burn rates.
+- [Spool and service contracts](domains/spool-and-service.md) — Define durable forwarding, authenticated services, atomic import and opt-in raw L0 relay.
 - [Log, span and raw metric storage](domains/storage.md) — Single-owner log, span and raw metric storage, recovery, indexing and retention.
 - [Trace retention and correlation](domains/traces.md) — Define collector span selection and offline trace timeline coverage.
 - [Signed webhooks and evidence references](domains/webhooks.md) — Specify live OpenAPI webhook envelopes, signing and offline evidence selectors.

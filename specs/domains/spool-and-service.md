@@ -165,3 +165,130 @@ per-`(stream_id, tier)` cursors aligned with committed LogFs file boundaries:
 - Verified-by: `test:rust/crates/clio-query/src/import.rs::same_millisecond_fragments_require_disjoint_source_ranges`
 - Verified-by: `test:rust/crates/clio-core/src/batch.rs::batch_golden_vector`
 - Verified-by: `check:check-edge`
+
+### req-c0r001: Explicit opt-in L0 off-host shipping, Relay, and Native Hub import/query contract (ADR-0009, `raw_l0_import_v1`)
+
+Publish **ADR-0009** (`specs/decisions/adr-0009-opt-in-l0-off-host-relay.md`)
+fulfilling ADR-0008's privacy, quota, and recovery prerequisite, and implement
+bounded opt-in `BatchTier::RawRelay` (`Resolution::L0`) off-host shipping and
+Native Hub import/query while preserving `I1` default-off local privacy:
+- **Versioned Lossless L0 Payload (`l0_record_v1`) & Non-Stripped Provenance**:
+  - Seal `BatchTier::RawRelay` items as canonical lossless JSON objects
+    `{ "v": 1, "origin": OriginId, "record": LogRecord, "definition": Option<Definition> }`
+    (applying `req-a0f001` credential-scoped scrubbing to legacy/unscrubbed
+    source records before sealing), carrying **event-time** bounds `[from_ms,
+    to_ms)` on `BatchEnvelopeV1`, canonical store `node_id` (`<data_dir>/node-id`),
+    and mandatory `source_range` including non-empty 32-hex `epoch`.
+  - Never strip `source_range` from `BatchTier::RawRelay` batches in
+    `clio-spool/src/send.rs`. Have Native `[relay]` advertise `"source_range_v1"`
+    in `/v1/capabilities`, and allow authenticated producer/drainer tokens to
+    query `GET /v1/capabilities` on both Native and Edge Relays.
+  - Native `[hub]` (`allow_raw_l0 = true`) MUST reject (`422`) any `RawRelay`
+    batch missing `source_range`, missing `source_range.epoch`, or containing
+    legacy pre-Stage-C items lacking `v: 1` and canonical `origin`.
+- **Shipper Triple-Key Opt-In, Additive Tiers & Isolated L0 Sub-Pool (`clio-spool`)**:
+  - Keep `allow_raw_relay = false` by default (`I1`).
+  - When `allow_raw_relay = true`, `ShipConfig::check` MUST fail closed unless
+    ALL three controls are explicitly set:
+    1. `allow_raw_relay = true`
+    2. `raw_relay_ack_privacy = true` (explicit operator privacy acknowledgment)
+    3. `raw_relay_streams = [...]` — non-empty list of explicit
+       `<kind>/<stream_slug>` entries (`kind ∈ {"logs", "traces"}`, validated
+       `safe_id(stream_slug)`, rejecting wildcards like `"*"` and empty lists).
+  - Scan both `<data_dir>/logs/*` and `<data_dir>/traces/*` matching
+    `raw_relay_streams`. Ship `BatchTier::RawRelay` **additively** alongside
+    ordinary L1/L2/L3 tiers (default `raw_relay_only = false`) so enabling L0
+    never silently disables L2 episodes or L3 alerts; unlisted streams continue
+    shipping ordinary L1/L2/L3 unchanged. When `allow_raw_relay = true`, stamp
+    the **same canonical store `node_id`** (`<data_dir>/node-id`) on EVERY
+    shipped tier (`L0`, `L1`, `L2`, `L3`) so cross-tier partition identity
+    checks never miss overlaps due to node alias mismatch.
+  - Enforce a dedicated L0 spool sub-pool (`raw_relay_max_bytes`, bounded within
+    `max_bytes`, plus optional `raw_relay_max_rate_bytes_per_sec`): when L0
+    spool usage reaches `raw_relay_max_bytes`, evict **only `.ready` `RawRelay`**
+    batches; during overall spool pressure, always evict `.ready` `RawRelay`
+    ahead of `l1_summary`, `l2_episode`, and `l3_alert` even under `drop_oldest`.
+  - Allow opt-in `RawRelay` shipping to either `relay_url` or `hub_url`; before
+    shipping `RawRelay` directly to `hub_url`, verify `/v1/capabilities`
+    advertises `raw_l0_import_v1` (quarantining/refusing cleanly instead of
+    blindly retrying `403`).
+- **Native Hub (`[hub]`) & Relay (`[relay]`) Dual-Key Opt-In & Isolated L0 Byte + Batch Pools**:
+  - Add opt-in `[hub]` fields: `allow_raw_l0: bool` (default `false`),
+    `raw_l0_max_bytes: u64`, `raw_l0_tenant_max_bytes: u64`,
+    `raw_l0_tenant_max_batches: u64`, `raw_l0_max_batches: u64`, and
+    `raw_l0_max_age: String` (default `"24h"`), plus per-token
+    `allow_raw_l0: bool` (default `false`) on `[[hub.tokens]]` (and optional
+    `allow_raw_l0: Option<bool>` plus optional isolated `raw_l0_*` caps on
+    `[relay]`, rejecting `RawRelay` with `403` when token `allow_raw_l0 ==
+    false`).
+  - Fail `[hub]` preflight if `allow_raw_l0 = true` lacks positive
+    `raw_l0_max_bytes`, `raw_l0_tenant_max_bytes`, `raw_l0_tenant_max_batches`,
+    and `raw_l0_max_batches`.
+  - Reject `BatchTier::RawRelay` on `[hub]` with `403 Forbidden` unless BOTH
+    `[hub].allow_raw_l0 == true` AND the authenticated token has
+    `allow_raw_l0 == true` AND `node_id` is in `authorized_node_ids`.
+  - Exclude `BatchTier::RawRelay` completely from ordinary L1/L2/L3 byte AND
+    batch-count pools (`tenant_max_bytes`, `max_bytes`, `tenant_max_batches`)
+    on Native `[hub]` (and on `[relay]` when isolated L0 caps are configured),
+    accounting L0 strictly in its own byte and batch-count pool so L0 bursts can
+    never trigger `429` for `l2_episode` or `l3_alert` imports.
+  - Advertise `raw_l0_import_v1` in `[hub]` `/v1/capabilities` ONLY when
+    `allow_raw_l0 == true`.
+- **Durable Hub L0 Expiry Ledger, Querying & Exact Disjointness (`clio-query::import`)**:
+  - Before Native `[hub]` unlinks any expired `RawRelay` batch (`now -
+    received_ms >= raw_l0_max_age`), durably persist (write-fsync-rename + dir
+    fsync) `<hub_dir>/l0-expiry.json` recording per-`(tenant_id, node_id,
+    stream_id)` monotonic `expired_event_max_ms` and a bounded receipt tombstone
+    set (`<= 16,384` entries with `tombstone_evicted_through_ms`) so expired
+    gaps survive restarts and retried expired batches are recognized as
+    deduplicated/expired rather than accepted as fresh duplicates.
+  - Extend `clio-query::import::read` to execute `records`, `trace`, and
+    `aggregate` over imported `l0_record_v1` `RawRelay` batches on Native Hub
+    with `Resolution::L0`: select batches by **event-time overlap**
+    (`batch.from_ms < q.range.to_ms && q.range.from_ms < batch.to_ms`) and
+    filter records strictly within half-open `[q.range.from_ms, q.range.to_ms)`,
+    preserving canonical `OriginId`, exact `sum_exact`, and `l0_hub_retention_gap`
+    whenever `l0-expiry.json` overlaps the query range or is corrupt/unreadable.
+  - **Stream-Keyed Single-Resolution Selection in Hub `aggregate` (Zero L0+L1 Double-Counting & Zero Unlisted-Stream Undercounting)**:
+    - Extend `PartitionIdentity` with optional `stream_id: Option<String>`
+      (`skip_serializing_if = "Option::is_none"`, populated from
+      `source_range.stream_id` when present) so cross-resolution disjointness in
+      `clio-core` / `clio-query::import` compares `(node, signal, stream_id,
+      range)`: partitions with distinct explicit `stream_id`s are disjoint,
+      while a partition omitting `stream_id` conservatively overlaps every
+      stream on that `(node, signal)`.
+    - Never sum `L0` and `L1` batches for the same `(node_id, signal, stream_id,
+      time_range)` in either direct Hub or federated `aggregate` queries.
+    - When `OperationV1::Aggregate` specifies `filter` or `metric_field`, use
+      **L0 only** (never falling back to L1); degrade `coverage` to `"partial"`
+      with concrete reasons if L0 has `l0_hub_retention_gap` OR if the Hub holds
+      L1 batches for other streams on matching `(node_id, signal)` lacking L0
+      coverage (`l1_only_streams_excluded`).
+    - When `OperationV1::Aggregate` is unfiltered without `metric_field`: if any
+      matching L1 batch for `(node_id, signal)` lacks `stream_id`, fall back to
+      **L1 only** for that `(node_id, signal)`; otherwise select strictly one
+      resolution per **`(node_id, signal, stream_id)`** — using **L0** for
+      streams whose L0 batches cover the query window without
+      `l0_hub_retention_gap`, and **L1** for remaining streams (including
+      unlisted L1-only streams). Report `coverage: "partial"` whenever any
+      selected stream tier is incomplete, and verify with both direct Hub and
+      federated tests where one listed L0+L1 stream and one unlisted L1-only
+      stream coexist on the same node.
+  - Enforce exact L0 disjointness in `clio-query::import::federation`:
+    check **L0 vs L0** partitions across multiple Hubs by `(canonical_node_id,
+    stream_id, epoch, source_range)` (failing closed with `overlapping_partition`
+    on overlapping source ranges or missing identity), and compare Hub L0
+    canonical `node_id` against each live edge leaf's canonical `node_id` (not
+    target aliases), failing closed whenever a Hub L0 partition and a live edge
+    leaf overlap on the same canonical `node_id` or lack verifiable identity.
+- **Cloudflare Edge Boundary (`edge/cloudflare`)**:
+  - Edge Summary Hub (`/v1/import/batch`) MUST continue to refuse
+    `BatchTier::RawRelay` (`403`, `I1` and D1 cost protection) and advertise
+    `raw_l0_import_v1: false`.
+  - Edge R2 Forward Relay (`/v1/relay/push`) remains zero-buffer pass-through
+    (`FWD-01`), honoring optional per-token `allow_raw_l0 === false` refusal
+    (`403`), with ADR-0009 documenting dedicated-tenant isolation for Edge L0
+    relay traffic.
+
+- Verified-by: `check:check`
+- Verified-by: `check:check-edge`
