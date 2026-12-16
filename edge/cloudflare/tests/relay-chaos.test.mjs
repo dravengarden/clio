@@ -210,4 +210,27 @@ test("raw L0 relays with its provenance intact, honours per-token refusal and ne
   const caps = await (await hub.call("capabilities", "hub_import")).json();
   assert.deepEqual([caps.features, caps.raw_l0_import_v1], [[], false]);
   assert.equal(hub.db.prepare("select count(*) n from hub_receipts").get().n, 0);
+
+  // Lease lookup preserves the lease_lookup index with no TEMP B-TREE sort.
+  const plan = rt.db
+    .prepare(
+      `EXPLAIN QUERY PLAN SELECT upload_id FROM relay_batches
+       WHERE tenant_id=? AND node_id IN (?)
+       AND envelope_version=1 AND lease_expires_ms<=? AND expires_ms>?
+       ORDER BY lease_expires_ms,received_ms LIMIT 1`,
+    )
+    .all("t", "n", 1000, 1000)
+    .map((r) => r.detail)
+    .join(" | ");
+  assert.match(plan, /USING INDEX lease_lookup/);
+  assert.doesNotMatch(plan, /TEMP B-TREE/);
+  // exclude_raw skips raw_relay batches without stalling non-raw leases.
+  const excl = runtime({ ENABLE_HUB: false });
+  assert.equal((await excl.send(excl.push(raw))).status, 200);
+  const alert = batch({ batch_id: "alert-1", tier: "l3_alert" });
+  assert.equal((await excl.send(excl.push(alert))).status, 200);
+  const leased = await (
+    await excl.call("relay/lease", "relay_drainer", { exclude_raw: true })
+  ).json();
+  assert.equal(leased.envelope.tier, "l3_alert");
 });

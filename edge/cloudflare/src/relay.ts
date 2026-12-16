@@ -187,7 +187,7 @@ export async function lease(env: Env, ctx: AuthContext, excludeRaw = false) {
       `SELECT upload_id FROM relay_batches
       WHERE tenant_id=? AND node_id IN (${ctx.authorized_node_ids.map(() => "?")})
       AND envelope_version=1 AND lease_expires_ms<=? AND expires_ms>?${tierFilter}
-      ORDER BY CASE WHEN json_extract(envelope_json,'$.tier')='raw_relay' THEN 1 ELSE 0 END, lease_expires_ms,received_ms LIMIT 1`,
+      ORDER BY lease_expires_ms,received_ms LIMIT 1`,
       ctx.tenant_id,
       ...ctx.authorized_node_ids,
       now,
