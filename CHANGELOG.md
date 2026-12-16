@@ -27,6 +27,11 @@ shares one lockstep version.
   Authorize that id on relay and Hub tokens first. Raw batches now carry
   `l0_record_v1` items instead of rows.
 
+### Fixed
+
+- `vela pull` no longer stops permanently at a journal entry above 128 KiB. It
+  stores the entry's metadata with `journal.message_omitted` and continues.
+
 ## [0.3.0] - 2026-12-02
 
 ### Highlights

@@ -3,13 +3,16 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{process::Stdio, time::Duration};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, BufReader},
     process::Command,
 };
 
 const ENTRY: u64 = 128 * 1024;
 const BATCH: usize = 1024 * 1024;
 const RECORDS: usize = 64;
+const FIELDS: &str = "--output-fields=MESSAGE,_BOOT_ID,_SYSTEMD_UNIT";
+const METADATA_FIELDS: &str = "--output-fields=_BOOT_ID,_SYSTEMD_UNIT";
+const OMITTED: &str = "[journal message omitted: entry exceeds the pull size limit]";
 
 pub(super) enum Group {
     Gap(&'static str),
@@ -24,7 +27,79 @@ fn field<'a>(row: &'a Value, key: &str) -> Result<&'a str> {
         .with_context(|| format!("invalid journal {key}"))
 }
 
-fn record(cfg: &Config, row: &Value, pos: &Position) -> Result<Option<Value>> {
+fn command(cfg: &Config, fields: &str, cursor: Option<&str>) -> Command {
+    let mut cmd = Command::new(
+        cfg.journalctl
+            .as_deref()
+            .unwrap_or_else(|| std::path::Path::new("journalctl")),
+    );
+    // --lines would select a suffix, possibly skipping the intervening prefix.
+    cmd.args([
+        "--no-pager",
+        "--quiet",
+        "--no-tail",
+        "--all",
+        "--output=json",
+        fields,
+    ]);
+    if let Some(cursor) = cursor {
+        cmd.arg(format!("--cursor={cursor}"));
+    }
+    cmd.process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    cmd
+}
+
+/// Discards the rest of a line in constant memory.
+async fn drain_line(input: &mut (impl AsyncBufRead + Unpin)) -> Result<()> {
+    loop {
+        let buf = input.fill_buf().await?;
+        ensure!(!buf.is_empty(), "oversized or truncated journal entry");
+        let newline = buf.iter().position(|b| *b == b'\n');
+        let used = newline.map_or(buf.len(), |i| i + 1);
+        input.consume(used);
+        if newline.is_some() {
+            return Ok(());
+        }
+    }
+}
+
+/// Rereads one entry without its client-controlled MESSAGE. With `after`, returns
+/// the entry following that cursor, otherwise the first one from `cursor`.
+async fn metadata(cfg: &Config, cursor: Option<&str>, after: bool) -> Result<Value> {
+    let mut child = command(cfg, METADATA_FIELDS, cursor)
+        .stderr(Stdio::null())
+        .spawn()
+        .context("start journalctl")?;
+    let mut stdout = BufReader::new(child.stdout.take().context("journal stdout")?);
+    let mut next = async || -> Result<Value> {
+        let mut line = Vec::new();
+        (&mut stdout)
+            .take(ENTRY + 1)
+            .read_until(b'\n', &mut line)
+            .await?;
+        ensure!(
+            line.len() as u64 <= ENTRY && line.last() == Some(&b'\n'),
+            "oversized or truncated journal metadata"
+        );
+        Ok(serde_json::from_slice(&line)?)
+    };
+    if after {
+        let row = next().await?;
+        ensure!(
+            Some(field(&row, "__CURSOR")?) == cursor,
+            "journal changed while reading oversized entry"
+        );
+    }
+    let row = next().await?;
+    child.kill().await?;
+    Ok(row)
+}
+
+fn record(cfg: &Config, row: &Value, pos: &Position, oversized: bool) -> Result<Option<Value>> {
     let mut attrs = vec![
         json!({"key":"journal.cursor","value":{"stringValue":pos.cursor}}),
         json!({"key":"journal.boot_id","value":{"stringValue":pos.boot_id}}),
@@ -48,36 +123,20 @@ fn record(cfg: &Config, row: &Value, pos: &Position) -> Result<Option<Value>> {
                 .is_some_and(|a| a.iter().all(|b| b.as_u64().is_some_and(|n| n <= 255)))),
         "invalid or truncated journal MESSAGE"
     );
+    let body = if oversized {
+        attrs.push(json!({"key":"journal.message_omitted","value":{"stringValue":"oversized"}}));
+        OMITTED.into()
+    } else {
+        vela_sources::journald_message(row)
+    };
     Ok(Some(
         json!({"timeUnixNano":ns.to_string(),"attributes":attrs,
-        "body":{"stringValue":vela_sources::journald_message(row)}}),
+        "body":{"stringValue":body}}),
     ))
 }
 
 pub(super) async fn read(cfg: &Config, saved: Option<&Position>) -> Result<Group> {
-    let mut cmd = Command::new(
-        cfg.journalctl
-            .as_deref()
-            .unwrap_or_else(|| std::path::Path::new("journalctl")),
-    );
-    // --lines would select a suffix, possibly skipping the intervening prefix.
-    cmd.args([
-        "--no-pager",
-        "--quiet",
-        "--no-tail",
-        "--all",
-        "--output=json",
-        "--output-fields=MESSAGE,_BOOT_ID,_SYSTEMD_UNIT",
-    ]);
-    if let Some(p) = saved {
-        cmd.arg(format!("--cursor={}", p.cursor));
-    }
-    let mut child = cmd
-        .process_group(0)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
+    let mut child = command(cfg, FIELDS, saved.map(|p| p.cursor.as_str()))
         .spawn()
         .context("start journalctl")?;
     let mut stdout = BufReader::new(child.stdout.take().context("journal stdout")?);
@@ -107,15 +166,28 @@ pub(super) async fn read(cfg: &Config, saved: Option<&Position>) -> Result<Group
                 }
                 break;
             }
-            ensure!(
-                n as u64 <= ENTRY && line.last() == Some(&b'\n'),
-                "oversized or truncated journal entry"
-            );
+            let oversized = n as u64 > ENTRY;
+            if oversized {
+                if line.last() != Some(&b'\n') {
+                    drain_line(&mut stdout).await?;
+                }
+            } else {
+                ensure!(
+                    line.last() == Some(&b'\n'),
+                    "oversized or truncated journal entry"
+                );
+            }
             input += n;
             if input > 2 * BATCH {
                 break;
             }
-            let row: Value = serde_json::from_slice(&line)?;
+            let row: Value = if oversized {
+                let previous = last.as_ref().or(saved).map(|p| p.cursor.as_str());
+                // An oversized anchor is the saved entry itself, not its successor.
+                metadata(cfg, previous, previous.is_some() && anchor.is_none()).await?
+            } else {
+                serde_json::from_slice(&line)?
+            };
             let cursor = field(&row, "__CURSOR")?;
             let boot = field(&row, "_BOOT_ID")?;
             ensure!(
@@ -140,7 +212,7 @@ pub(super) async fn read(cfg: &Config, saved: Option<&Position>) -> Result<Group
                     && last.as_ref().is_none_or(|s: &Position| s.cursor != cursor),
                 "repeated journal cursor"
             );
-            if let Some(rec) = record(cfg, &row, &pos)? {
+            if let Some(rec) = record(cfg, &row, &pos, oversized)? {
                 bytes += serde_json::to_vec(&rec)?.len();
                 if bytes > BATCH {
                     ensure!(last.is_some(), "journal batch byte cap");
@@ -149,6 +221,10 @@ pub(super) async fn read(cfg: &Config, saved: Option<&Position>) -> Result<Group
                 records.push(rec);
             }
             last = Some(pos);
+            if oversized {
+                // One metadata reread per group keeps progress within the deadline.
+                break;
+            }
         }
         Ok::<_, anyhow::Error>(last.map_or(Group::Idle, |p| Group::Batch(records, p)))
     })

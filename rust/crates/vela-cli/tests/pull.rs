@@ -287,6 +287,78 @@ fn outage_hung_child_caps_and_strict_config() {
 }
 
 #[test]
+fn oversized_entries_keep_metadata_and_do_not_stop_acquisition() {
+    let f = Fixture::new("oversized");
+    let srv = f.start();
+    let row = |cursor: &str| ENTRY.replace("\"a\"", &format!("\"{cursor}\""));
+    // b and c are adjacent oversized entries, so each also becomes an oversized anchor.
+    for cursor in ["a", "b", "c", "d"] {
+        let mut full = row(cursor);
+        if matches!(cursor, "b" | "c") {
+            full = full.replace("hello", &"x".repeat(300_000));
+        }
+        fs::write(f.0.join(format!("{cursor}.full")), full + "\n").unwrap();
+        let mut meta: Value = serde_json::from_str(&row(cursor)).unwrap();
+        meta.as_object_mut().unwrap().remove("MESSAGE");
+        fs::write(f.0.join(format!("{cursor}.meta")), format!("{meta}\n")).unwrap();
+    }
+    f.script(
+        r#"case "$*" in *fields=MESSAGE,*) k=full ;; *) k=meta ;; esac
+    case "$*" in
+        *--cursor=d) exit 7 ;;
+        *--cursor=c) cat c.$k d.$k ;;
+        *--cursor=b) cat b.$k c.$k d.$k ;;
+        *) cat a.$k b.$k c.$k d.$k ;;
+    esac"#,
+    );
+    f.failed("exit status: 7");
+    assert!(f.state().contains("\"cursor\":\"d\""), "{}", f.state());
+    // An oversized entry can also be the first one available.
+    fs::remove_dir_all(f.0.join("state")).unwrap();
+    f.script(
+        r#"case "$*" in *fields=MESSAGE,*) k=full ;; *) k=meta ;; esac
+    case "$*" in *--cursor=b) exit 7 ;; *) cat b.$k ;; esac"#,
+    );
+    f.failed("exit status: 7");
+    assert!(f.state().contains("\"cursor\":\"b\""), "{}", f.state());
+    drop(srv);
+    let out = Command::new(BIN)
+        .current_dir(&f.0)
+        .args(["query", "--data-dir", "data", "--json"])
+        .output()
+        .unwrap();
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let rows = result["records"].as_array().unwrap();
+    let got = rows
+        .iter()
+        .map(|r| {
+            let fields = &r["fields"];
+            (
+                fields["journal.cursor"].as_str().unwrap(),
+                fields["journal.message_omitted"].as_str(),
+                r["msg"].as_str().unwrap().contains("omitted"),
+            )
+        })
+        .collect::<Vec<_>>();
+    let omitted = Some("oversized");
+    assert_eq!(
+        got,
+        [
+            ("a", None, false),
+            ("b", omitted, true),
+            ("c", omitted, true),
+            ("d", None, false),
+            ("b", omitted, true),
+        ],
+        "{result}"
+    );
+    assert!(
+        rows.iter()
+            .all(|r| r["fields"]["systemd.unit"] == "app.service")
+    );
+}
+
+#[test]
 fn bounded_filtered_prefix_and_pending_gap_need_durable_evidence() {
     let f = Fixture::new("prefix");
     let filtered = ENTRY

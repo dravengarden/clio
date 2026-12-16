@@ -40,7 +40,9 @@ Invoke `journalctl` with fixed argv without a shell or mandatory
 `libsystemd`. Bound child lifetime, stdout/stderr, entry bytes, records,
 batch bytes, retry rate and memory. Allow one outstanding group per
 source. Pause on backpressure, reap stalled children and surface cap
-failures without skipping entries. Exclude pull and serve units by
+failures without skipping entries. Forward an entry above the byte cap
+as its trusted metadata with an explicit omission marker instead of its
+message, so a client-controlled message cannot stop acquisition. Exclude pull and serve units by
 trusted journal metadata before forwarding to prevent feedback loops.
 Use a fixed service and one stream, with trusted `_SYSTEMD_UNIT` mapped
 to indexed `systemd.unit`. Preserve event time and cursor identity.
@@ -67,6 +69,7 @@ unknown bounds. Never infer journal completeness from an empty read.
 - Verified-by: `test:rust/crates/vela-cli/tests/pull.rs::bounded_filtered_prefix_and_pending_gap_need_durable_evidence`
 - Verified-by: `test:rust/crates/vela-cli/tests/pull.rs::retry_then_wait_for_same_epoch_and_crash_before_checkpoint`
 - Verified-by: `test:rust/crates/vela-cli/tests/pull.rs::outage_hung_child_caps_and_strict_config`
+- Verified-by: `test:rust/crates/vela-cli/tests/pull.rs::oversized_entries_keep_metadata_and_do_not_stop_acquisition`
 
 ### req-r3m8vk: Local storage ownership
 

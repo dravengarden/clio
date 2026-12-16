@@ -214,7 +214,11 @@ The read-only journald query source has no checkpoint.
 
 Each invocation of journalctl reads a prefix of up to 64 new entries
 (128 KiB per line, 8 KiB stderr). One OTLP group up to 1 MiB is in
-flight at a time. Pull honors Retry-After within a 15-second delivery
+flight at a time. An entry above 128 KiB, such as a long core dump
+backtrace, is stored with its time and unit, a placeholder body and
+`journal.message_omitted = "oversized"`. While the host journal retains it,
+read the original with
+`journalctl --all --unit=<systemd.unit> --since=@<seconds>`. Pull honors Retry-After within a 15-second delivery
 deadline. It advances only after full acceptance and a covering
 `GET /stats` watermark on the same socket, or for excluded entries.
 On cap failure, ambiguous delivery, partial rejection or timeout, inspect
