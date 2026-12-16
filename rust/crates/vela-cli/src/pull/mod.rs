@@ -3,9 +3,11 @@ mod exposition;
 mod journal;
 mod probe;
 mod prometheus;
+mod recovery;
 mod transport;
 
 use anyhow::{Context, Result, bail, ensure};
+use recovery::{Class, Failure};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -46,6 +48,14 @@ pub struct Args {
 enum Action {
     /// Validate independent pull configuration without connecting or writing.
     Check,
+    /// Report how far journal acquisition is behind. Exits 1 when unhealthy.
+    Status {
+        /// Longest accepted time since the end of the journal was last reached.
+        #[arg(long, default_value = "15m", value_parser = vela_server::parse_duration_ms)]
+        max_behind: u64,
+        #[arg(long)]
+        json: bool,
+    },
     /// Acknowledge a durable gap and restart from the oldest available entry.
     Rebase {
         #[arg(long)]
@@ -119,8 +129,9 @@ impl Config {
         })
     }
 
-    async fn record_gap(&self, reason: &str) -> Result<()> {
-        self.save(&State::GapPending(reason.into()))?;
+    async fn record_gap(&self, reason: &str) -> Result<(), Failure> {
+        self.save(&State::GapPending(reason.into()))
+            .map_err(Failure::uncertain)?;
         transport::submit(
             self,
             vec![json!({
@@ -131,8 +142,9 @@ impl Config {
             })],
         )
         .await
-        .context("journal gap pending durable evidence")?;
+        .map_err(|f| f.context("journal gap pending durable evidence"))?;
         self.save(&State::Gap(reason.into()))
+            .map_err(Failure::uncertain)
     }
 
     async fn acquire(&self, rebase: bool) -> Result<()> {
@@ -146,41 +158,107 @@ impl Config {
             lock.set_len(1)?;
             lock.sync_all()?;
         }
-        let mut previous = match state {
-            State::GapPending(ref reason) | State::Gap(ref reason) => {
-                if matches!(state, State::GapPending(_)) {
-                    self.record_gap(reason).await?;
-                }
-                ensure!(
-                    rebase,
-                    "journal gap: {reason}. Explicit pull rebase required"
-                );
-                self.save(&State::Start)?;
-                return Ok(());
+        if rebase {
+            let (State::GapPending(reason) | State::Gap(reason)) = &state else {
+                bail!("no recorded journal gap to rebase");
+            };
+            if matches!(state, State::GapPending(_)) {
+                self.record_gap(reason).await.map_err(|f| f.error)?;
             }
-            State::Start => None,
-            State::After(p) => Some(p),
-        };
-        ensure!(!rebase, "no recorded journal gap to rebase");
+            return self.save(&State::Start);
+        }
+        let reporter = recovery::Reporter::start(self);
+        let mut work = std::pin::pin!(self.work(state, &reporter));
         loop {
-            match journal::read(self, previous.as_ref()).await? {
-                journal::Group::Gap(reason) => {
-                    self.record_gap(reason).await?;
-                    bail!("journal gap: {reason}. Explicit pull rebase required")
-                }
-                journal::Group::Batch(records, last) => {
-                    if !records.is_empty() {
-                        let count = records.len();
-                        transport::submit(self, records).await?;
-                        vela_meta::emit(vela_meta::Event::Ingest(count as u64));
-                    }
-                    self.save(&State::After(last.clone()))?;
-                    previous = Some(last);
-                }
-                journal::Group::Idle => tokio::time::sleep(Duration::from_secs(1)).await,
+            if let Ok(error) = tokio::time::timeout(recovery::HEARTBEAT, work.as_mut()).await {
+                return Err(error);
             }
+            reporter.write();
         }
     }
+
+    /// Acquires until a failure that must not be retried.
+    async fn work(&self, mut state: State, reporter: &recovery::Reporter<'_>) -> anyhow::Error {
+        let mut pace = recovery::Pace::new();
+        loop {
+            let started = vela_fs::now_epoch_ms();
+            let failure = match self.step(&mut state).await {
+                Ok(step) => {
+                    pace.reset();
+                    reporter.progress((step != Step::More).then_some(started));
+                    if step == Step::Idle {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                    continue;
+                }
+                Err(failure) => failure,
+            };
+            let pause = pace.next(&failure);
+            reporter.failed(failure.class, pause.is_some());
+            let Some(pause) = pause else {
+                return failure.error;
+            };
+            eprintln!(
+                "journal {:?}: {}. Retrying in {} ms",
+                failure.class,
+                failure.error,
+                pause.as_millis()
+            );
+            tokio::time::sleep(pause).await;
+        }
+    }
+
+    /// Forwards one group from the saved position. `state` changes only after
+    /// the matching checkpoint is durable, so a retry rereads the same entries.
+    async fn step(&self, state: &mut State) -> Result<Step, Failure> {
+        let gap = |reason: &str| {
+            Failure::new(
+                Class::Gap,
+                anyhow::anyhow!("journal gap: {reason}. Explicit pull rebase required"),
+            )
+        };
+        let previous = match state {
+            State::Gap(reason) => return Err(gap(reason)),
+            State::GapPending(reason) => {
+                self.record_gap(reason).await?;
+                return Err(gap(reason));
+            }
+            State::Start => None,
+            State::After(position) => Some(&*position),
+        };
+        match journal::read(self, previous)
+            .await
+            .map_err(Failure::undelivered)?
+        {
+            journal::Group::Gap(reason) => {
+                // A retry must deliver this evidence instead of reading again.
+                *state = State::GapPending(reason.into());
+                self.record_gap(reason).await?;
+                Err(gap(reason))
+            }
+            journal::Group::Batch { records, last, end } => {
+                let count = records.len();
+                if count > 0 {
+                    transport::submit(self, records).await?;
+                }
+                let next = State::After(last);
+                self.save(&next).map_err(Failure::uncertain)?;
+                if count > 0 {
+                    vela_meta::emit(vela_meta::Event::Ingest(count as u64));
+                }
+                *state = next;
+                Ok(if end { Step::CaughtUp } else { Step::More })
+            }
+            journal::Group::Idle => Ok(Step::Idle),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    More,
+    CaughtUp,
+    Idle,
 }
 
 pub fn run(args: Args) -> Result<()> {
@@ -233,6 +311,13 @@ pub fn run(args: Args) -> Result<()> {
     }
     match &args.action {
         Some(Action::Check) => return Ok(()),
+        Some(Action::Status { max_behind, json }) => {
+            ensure!(cfg.source.is_some(), "status requires a journal source");
+            if !recovery::report(&cfg, *max_behind, *json) {
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
         Some(Action::Rebase { source }) => {
             ensure!(Some(source) == cfg.source.as_ref(), "unknown source");
         }

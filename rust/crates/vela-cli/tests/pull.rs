@@ -60,6 +60,39 @@ impl Fixture {
             "{out:?}"
         );
     }
+    /// Waits until a running worker logs `reason` and announces a retry.
+    fn retries(&self, reason: &str) {
+        let mut run = Running(self.pull(&[]).stderr(Stdio::piped()).spawn().unwrap());
+        let mut seen = String::new();
+        for line in BufReader::new(run.0.stderr.take().unwrap()).lines() {
+            let line = line.unwrap();
+            if line.contains(reason) && line.contains("Retrying") {
+                return;
+            }
+            seen += &line;
+        }
+        panic!("no retry for {reason}: {seen}");
+    }
+    fn status(&self, args: &[&str]) -> (bool, Value) {
+        let out = self
+            .pull(&[&["status", "--json"], args].concat())
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{out:?}")),
+        )
+    }
+    fn wait_state(&self, state: &str) -> Value {
+        for _ in 0..500 {
+            let (_, v) = self.status(&[]);
+            if v["status"]["state"] == state {
+                return v;
+            }
+            sleep(Duration::from_millis(20));
+        }
+        panic!("never reached {state}: {:?}", self.status(&[]));
+    }
     fn state(&self) -> String {
         String::from_utf8(fs::read(self.0.join("state/checkpoint")).unwrap()[32..].to_vec())
             .unwrap()
@@ -114,7 +147,7 @@ fn journal_reboot_vacuum_rebase_and_offline_coverage() {
         *) echo '{ENTRY}'; echo '{pull_row}'; echo '{serve_row}' ;;
     esac"#
     ));
-    f.failed("exit status: 7");
+    f.retries("exit status: 7");
     assert!(f.state().contains(r#""cursor":"d","boot_id":"two""#));
     f.script(&format!("echo '{ENTRY}'"));
     f.failed("mismatch");
@@ -132,7 +165,7 @@ fn journal_reboot_vacuum_rebase_and_offline_coverage() {
     f.script(&format!(
         "case \"$*\" in *--cursor=a) exit 7;; *) echo '{ENTRY}';; esac"
     ));
-    f.failed("exit status: 7");
+    f.retries("exit status: 7");
     assert!(f.state().contains("\"cursor\":\"a\""));
     fs::write(f.0.join("state/checkpoint"), "damage").unwrap();
     f.failed("damaged");
@@ -251,17 +284,153 @@ fn retry_then_wait_for_same_epoch_and_crash_before_checkpoint() {
     child.0.kill().unwrap();
     child.0.wait().unwrap();
     assert!(f.state().contains("Start"));
+}
+
+#[test]
+fn refused_groups_stop_only_the_journal_worker() {
+    let f = Fixture::new("refused");
+    let l = f.listener();
     for (status, body) in [
         (200, r#"{"partialSuccess":{"rejectedLogRecords":"1"}}"#),
         (400, "{}"),
-        (200, "{}"),
     ] {
         let mut run = Running(f.pull(&[]).stderr(Stdio::null()).spawn().unwrap());
         reply(receive(&l, "POST"), status, "", body);
         assert!(!run.0.wait().unwrap().success());
         assert!(f.state().contains("Start"));
+        let (healthy, v) = f.status(&[]);
+        assert!(!healthy && v["status"]["state"] == "stopped", "{v}");
+        assert_eq!(v["status"]["last_failure"], "refused");
     }
+    // Another adapter keeps the process alive and scraping.
+    let path = f.0.join("pull.toml");
+    let journal = fs::read_to_string(&path).unwrap();
+    let http = f.target("");
+    let config = fs::read_to_string(&path).unwrap();
+    let target = config[config.find("[[prometheus]]").unwrap()..]
+        .replace("interval_ms=300", "interval_ms=3000")
+        .replace("timeout_ms=200", "timeout_ms=2500");
+    fs::write(path, format!("{journal}\n{target}")).unwrap();
+    let mut run = Running(f.pull(&[]).stderr(Stdio::null()).spawn().unwrap());
+    // Leave the scrape unanswered so the journal group arrives first.
+    reply(receive(&l, "POST /v1/logs"), 400, "", "{}");
+    f.wait_state("stopped");
+    expose(&http, "live 7\n");
+    let (reply_to, body) = request(&l, "POST /v1/metrics");
+    assert!(!body.is_empty());
+    reply(reply_to, 400, "", "{}");
+    assert!(run.0.try_wait().unwrap().is_none());
 }
+
+#[test]
+fn uncertain_delivery_retries_are_bounded() {
+    let f = Fixture::new("uncertain");
+    let l = f.listener();
+    let mut run = Running(
+        f.pull(&[])
+            .env("VELA_PULL_TEST_BACKOFF_MS", "10")
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    // One attempt and ten retries: lost connection, storage error, no receipt.
+    for attempt in 0..11 {
+        let s = receive(&l, "POST /v1/logs");
+        match attempt % 3 {
+            0 => drop(s),
+            1 => reply(s, 500, "", "{}"),
+            _ => reply(s, 200, "", "{}"),
+        }
+    }
+    assert!(!run.0.wait().unwrap().success());
+    assert!(l.accept().is_err(), "unexpected extra delivery");
+    assert!(f.state().contains("Start"));
+    let (healthy, v) = f.status(&[]);
+    assert!(!healthy && v["status"]["state"] == "stopped", "{v}");
+    assert_eq!(v["status"]["last_failure"], "uncertain");
+    assert_eq!(v["status"]["consecutive_failures"], 11);
+}
+
+#[test]
+fn journal_recovers_after_outage_and_failed_reads_without_restart() {
+    let f = Fixture::new("recover");
+    let second = ENTRY.replace("\"a\"", "\"b\"");
+    f.script(&format!(
+        "[ -e broken ] && exit 7\ncase \"$*\" in\n*--cursor=b) echo '{second}';;\n*--cursor=a) echo '{ENTRY}'; [ -e more ] && echo '{second}';;\n*) echo '{ENTRY}';;\nesac\nexit 0"
+    ));
+    let mut run = Running(
+        f.pull(&[])
+            .env("VELA_PULL_TEST_BACKOFF_MS", "10")
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let v = f.wait_state("retrying");
+    assert_eq!(v["status"]["last_failure"], "undelivered");
+    assert!(v["status"]["caught_up_ms"].is_null(), "{v}");
+    // More failures than the uncertain limit must not stop the worker.
+    while f.status(&[]).1["status"]["consecutive_failures"]
+        .as_u64()
+        .unwrap()
+        < 5
+    {
+        sleep(Duration::from_millis(20));
+    }
+    let srv = f.start();
+    let v = f.wait_state("running");
+    assert!(v["status"]["caught_up_ms"].is_u64(), "{v}");
+    assert!(f.state().contains("\"cursor\":\"a\""));
+    fs::write(f.0.join("broken"), "").unwrap();
+    f.wait_state("retrying");
+    fs::write(f.0.join("more"), "").unwrap();
+    fs::remove_file(f.0.join("broken")).unwrap();
+    f.wait_state("running");
+    let start = Instant::now();
+    while !f.state().contains("\"cursor\":\"b\"") {
+        assert!(start.elapsed() < Duration::from_secs(6));
+        sleep(Duration::from_millis(20));
+    }
+    assert!(run.0.try_wait().unwrap().is_none());
+    drop(run);
+    drop(srv);
+}
+
+#[test]
+fn status_reports_lag_stopped_gap_and_dead_worker() {
+    let f = Fixture::new("status");
+    let (healthy, v) = f.status(&[]);
+    assert!(!healthy && v["status"].is_null(), "{v}");
+    assert!(!f.0.join("state").exists(), "status must not write");
+    let srv = f.start();
+    let run = Running(f.pull(&[]).stderr(Stdio::null()).spawn().unwrap());
+    let start = Instant::now();
+    while f.status(&[]).1["status"]["caught_up_ms"].is_null() {
+        assert!(start.elapsed() < Duration::from_secs(6));
+        sleep(Duration::from_millis(20));
+    }
+    assert!(f.status(&[]).0);
+    drop(run);
+    sleep(Duration::from_millis(50));
+    // A dead worker leaves its last state behind, so only the clock reveals it.
+    let (healthy, v) = f.status(&["--max-behind", "10ms"]);
+    assert!(!healthy && v["status"]["state"] == "running", "{v}");
+    assert_eq!(v["problem"], "journal acquisition is behind");
+    let path = f.0.join("state/journal.status");
+    let raw = fs::read_to_string(&path).unwrap();
+    assert!(!raw.contains("hello") && !raw.contains("cursor"), "{raw}");
+    let mut future: Value = serde_json::from_str(&raw).unwrap();
+    future["caught_up_ms"] = json!(u64::MAX);
+    for bad in [future.to_string(), "damage".into()] {
+        fs::write(&path, bad).unwrap();
+        assert!(!f.status(&[]).0);
+    }
+    f.script("exit 0");
+    f.failed("gap");
+    let (healthy, v) = f.status(&[]);
+    assert!(!healthy && v["status"]["state"] == "gap", "{v}");
+    drop(srv);
+}
+
 #[test]
 fn unread_body_503_honors_retry_after_despite_connection_reset() {
     let f = Fixture::new("early-503");
@@ -300,15 +469,15 @@ fn unread_body_503_honors_retry_after_despite_connection_reset() {
 #[test]
 fn outage_hung_child_caps_and_strict_config() {
     let f = Fixture::new("caps");
-    f.failed("Unix socket");
+    f.retries("Unix socket");
     f.script("echo $$ > pid; sleep 10; exit 0");
-    f.failed("timed out");
+    f.retries("timed out");
     let pid = fs::read_to_string(f.0.join("pid")).unwrap();
     assert!(!PathBuf::from(format!("/proc/{}", pid.trim())).exists());
     f.script("head -c 150000 /dev/zero");
-    f.failed("oversized");
+    f.retries("oversized");
     f.script("head -c 9000 /dev/zero >&2");
-    f.failed("stderr cap");
+    f.retries("stderr cap");
     assert!(f.state().contains("Start"));
     writeln!(
         fs::OpenOptions::new()
@@ -346,7 +515,7 @@ fn oversized_entries_keep_metadata_and_do_not_stop_acquisition() {
         *) cat a.$k b.$k c.$k d.$k ;;
     esac"#,
     );
-    f.failed("exit status: 7");
+    f.retries("exit status: 7");
     assert!(f.state().contains("\"cursor\":\"d\""), "{}", f.state());
     // An oversized entry can also be the first one available.
     fs::remove_dir_all(f.0.join("state")).unwrap();
@@ -354,7 +523,7 @@ fn oversized_entries_keep_metadata_and_do_not_stop_acquisition() {
         r#"case "$*" in *fields=MESSAGE,*) k=full ;; *) k=meta ;; esac
     case "$*" in *--cursor=b) exit 7 ;; *) cat b.$k ;; esac"#,
     );
-    f.failed("exit status: 7");
+    f.retries("exit status: 7");
     assert!(f.state().contains("\"cursor\":\"b\""), "{}", f.state());
     drop(srv);
     let out = Command::new(BIN)
@@ -406,11 +575,11 @@ fn bounded_filtered_prefix_and_pending_gap_need_durable_evidence() {
         *) i=1; while [ "$i" -le 70 ]; do echo "{filtered}"; i=$((i+1)); done ;;
     esac"#
     ));
-    f.failed("exit status: 7");
+    f.retries("exit status: 7");
     let saved = f.state();
     assert!(saved.contains("\"cursor\":\"64\""), "{saved}");
     f.script("exit 0");
-    f.failed("gap pending");
+    f.retries("gap pending");
     assert!(f.state().contains("GapPending"));
     assert!(
         !f.pull(&["rebase", "--source", "local"])

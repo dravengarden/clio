@@ -1,4 +1,7 @@
-use super::Config;
+use super::{
+    Config,
+    recovery::{Class, Failure},
+};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -16,6 +19,16 @@ enum Receipt {
     Log(StreamSyncPosition),
     Metric(Position),
 }
+
+/// The collector answered that it did not store the whole batch.
+#[derive(Debug)]
+struct Refused(String);
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Refused {}
 
 enum Response {
     Retry(Duration),
@@ -83,7 +96,10 @@ fn parse(raw: &[u8], post: bool, metrics: bool) -> Result<Response> {
             Ok(Response::Retry(delay))
         }
         200 if post => {
-            ensure!(body == b"{}", "partial or ambiguous OTLP acceptance");
+            ensure!(
+                body == b"{}",
+                Refused("partial or ambiguous OTLP acceptance".into())
+            );
             if metrics {
                 return Ok(Response::Accepted(Receipt::Metric(
                     receipt.context("missing metric receipt")?.parse()?,
@@ -98,11 +114,19 @@ fn parse(raw: &[u8], post: bool, metrics: bool) -> Result<Response> {
         200 => Ok(Response::Stats(
             serde_json::from_slice::<Stats>(body)?.storage,
         )),
+        code @ 400..=499 if post => {
+            bail!(Refused(format!("collector rejected request (HTTP {code})")))
+        }
         code => bail!("collector rejected request (HTTP {code})"),
     }
 }
 
-async fn request(cfg: &Config, payload: Option<&[u8]>, metrics: bool) -> Result<Response> {
+async fn request(
+    cfg: &Config,
+    payload: Option<&[u8]>,
+    metrics: bool,
+    class: &mut Class,
+) -> Result<Response> {
     let mut socket = UnixStream::connect(&cfg.socket)
         .await
         .context("pull Unix socket")?;
@@ -128,6 +152,10 @@ async fn request(cfg: &Config, payload: Option<&[u8]>, metrics: bool) -> Result<
         socket.write_all(body).await
     }
     .await;
+    // The collector cannot accept a body it never fully received.
+    if payload.is_some() && sent.is_ok() {
+        *class = Class::Uncertain;
+    }
     let mut raw = vec![];
     let received = socket.take(4_194_305).read_to_end(&mut raw).await;
     ensure!(raw.len() <= 4_194_304, "oversized collector response");
@@ -137,11 +165,12 @@ async fn request(cfg: &Config, payload: Option<&[u8]>, metrics: bool) -> Result<
     parse(&raw, payload.is_some(), metrics)
 }
 
-pub(super) async fn submit(cfg: &Config, records: Vec<Value>) -> Result<()> {
+pub(super) async fn submit(cfg: &Config, records: Vec<Value>) -> Result<(), Failure> {
     let body = serde_json::to_vec(&json!({"resourceLogs":[{
         "resource":{"attributes":[{"key":"service.name","value":{"stringValue":"journald"}}]},
         "scopeLogs":[{"scope":{"name":"vela.pull"},"logRecords":records}]
-    }]}))?;
+    }]}))
+    .map_err(|e| Failure::undelivered(e.into()))?;
     deliver(cfg, &body, None).await
 }
 
@@ -150,20 +179,28 @@ pub(super) struct Metrics(Option<Position>);
 
 impl Metrics {
     pub async fn submit(&mut self, cfg: &Config, body: &[u8]) -> Result<()> {
-        deliver(cfg, body, Some(self)).await
+        deliver(cfg, body, Some(self)).await.map_err(|f| f.error)
     }
 }
 
-async fn deliver(cfg: &Config, body: &[u8], metrics: Option<&mut Metrics>) -> Result<()> {
-    ensure!(body.len() <= 1_048_576, "OTLP batch byte cap");
-    timeout(Duration::from_secs(15), async {
+async fn deliver(cfg: &Config, body: &[u8], metrics: Option<&mut Metrics>) -> Result<(), Failure> {
+    let mut class = Class::Undelivered;
+    let mut retry_after = Duration::ZERO;
+    let result = timeout(Duration::from_secs(15), async {
+        ensure!(body.len() <= 1_048_576, "OTLP batch byte cap");
         let mut receipt = None;
         let mut delay = Duration::from_millis(50);
         for _ in 0..24 {
-            let response =
-                request(cfg, receipt.is_none().then_some(body), metrics.is_some()).await?;
+            let payload = receipt.is_none().then_some(body);
+            let response = request(cfg, payload, metrics.is_some(), &mut class).await?;
             let wait = match response {
-                Response::Retry(after) => delay.max(after),
+                Response::Retry(after) => {
+                    if receipt.is_none() {
+                        class = Class::Undelivered;
+                    }
+                    retry_after = after;
+                    delay.max(after)
+                }
                 Response::Accepted(pos) => {
                     receipt = Some(pos);
                     delay = Duration::from_millis(50);
@@ -211,7 +248,17 @@ async fn deliver(cfg: &Config, body: &[u8], metrics: Option<&mut Metrics>) -> Re
         bail!("delivery retry limit")
     })
     .await
-    .context("pull delivery or sync deadline expired")?
+    .context("pull delivery or sync deadline expired")
+    .flatten();
+    result.map_err(|error| Failure {
+        class: if error.is::<Refused>() {
+            Class::Refused
+        } else {
+            class
+        },
+        error,
+        retry_after,
+    })
 }
 
 #[cfg(test)]

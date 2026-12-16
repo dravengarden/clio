@@ -17,7 +17,12 @@ const OMITTED: &str = "[journal message omitted: entry exceeds the pull size lim
 pub(super) enum Group {
     Gap(&'static str),
     Idle,
-    Batch(Vec<Value>, Position),
+    Batch {
+        records: Vec<Value>,
+        last: Position,
+        /// The read reached the end of the journal.
+        end: bool,
+    },
 }
 
 fn field<'a>(row: &'a Value, key: &str) -> Result<&'a str> {
@@ -152,6 +157,7 @@ pub(super) async fn read(cfg: &Config, saved: Option<&Position>) -> Result<Group
         let mut bytes = 512; // envelope and separators
         let mut anchor = saved;
         let mut input = 0;
+        let mut end = false;
         for _ in 0..(RECORDS + usize::from(saved.is_some())) {
             let mut line = Vec::new();
             let n = (&mut stdout)
@@ -164,6 +170,7 @@ pub(super) async fn read(cfg: &Config, saved: Option<&Position>) -> Result<Group
                 if anchor.is_some() {
                     return Ok(Group::Gap("saved journal entry missing"));
                 }
+                end = true;
                 break;
             }
             let oversized = n as u64 > ENTRY;
@@ -226,7 +233,7 @@ pub(super) async fn read(cfg: &Config, saved: Option<&Position>) -> Result<Group
                 break;
             }
         }
-        Ok::<_, anyhow::Error>(last.map_or(Group::Idle, |p| Group::Batch(records, p)))
+        Ok::<_, anyhow::Error>(last.map_or(Group::Idle, |last| Group::Batch { records, last, end }))
     })
     .await;
     // Reap on every path, including malformed input, a partial line or a full batch.

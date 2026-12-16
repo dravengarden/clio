@@ -221,9 +221,43 @@ read the original with
 `journalctl --all --unit=<systemd.unit> --since=@<seconds>`. Pull honors Retry-After within a 15-second delivery
 deadline. It advances only after full acceptance and a covering
 `GET /stats` watermark on the same socket, or for excluded entries.
-On cap failure, ambiguous delivery, partial rejection or timeout, inspect
-the error and collector state before restarting. Restart can duplicate
-accepted records. Avoid automatic restart loops.
+
+After a failure, pull rereads from the saved checkpoint, so it skips nothing.
+The pause between attempts grows from 1 second to 5 minutes.
+
+| Last failure | Meaning | Response |
+| --- | --- | --- |
+| `undelivered` | collector unavailable or journal read failed | retries until it succeeds |
+| `uncertain` | stored or not is unknown, including HTTP 500 | retries 10 times, then stops |
+| `refused` | collector rejected all or part of the group | stops at once |
+| `gap` | saved entry is gone | stops until `rebase` |
+
+Uncertain retries and restarts can duplicate records. Duplicates have the
+same `journal.cursor`. A stopped journal worker does not stop Prometheus or
+probe targets, so the unit can stay active. Check the journal itself:
+
+```bash
+vela pull status --config /etc/vela/pull.toml --max-behind 15m --json
+```
+
+`behind_ms` is the time since pull last reached the end of the journal with
+everything before it stored. It also grows when pull is not running. The
+command exits 1 when the worker is too far behind, stopped or in a gap, or
+when its status is unreadable. Run it under the pull account from a timer and
+alert on the failed unit:
+
+```ini
+# vela-pull-status.service, started by a 5-minute timer
+[Service]
+Type=oneshot
+User=vela-pull
+ExecStart=/usr/bin/vela pull status --config /etc/vela/pull.toml
+```
+
+When the worker has stopped, read its last error, fix the cause and restart
+the pull unit. With only a journal source, a stopped worker exits with an
+error. Limit automatic unit restarts there, since each one starts a new set
+of retries.
 
 If the saved entry or boot cannot be verified, pull records
 `vela.pull.gap` and stops. Restore socket access if evidence is pending.

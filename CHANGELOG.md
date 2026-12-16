@@ -19,6 +19,8 @@ shares one lockstep version.
 - Validated reference configuration profiles outside Core under
   `examples/profiles/` (`infra-ops`, `agent-dev`, `frontier-eval`) and
   `docs/profiles.md`.
+- `vela pull status` reports how far journal acquisition is behind and exits 1
+  when it is late, stopped or in a gap.
 
 ### Changed
 
@@ -29,6 +31,8 @@ shares one lockstep version.
 
 ### Fixed
 
+- `vela pull` recovers from journal and delivery failures without a restart.
+  It stops only after 10 uncertain deliveries, a refused group or a gap.
 - `vela pull` no longer stops permanently at a journal entry above 128 KiB. It
   stores the entry's metadata with `journal.message_omitted` and continues.
 - `GET /stats` no longer rereads every retained segment each second while polled.
