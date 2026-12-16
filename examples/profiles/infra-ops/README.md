@@ -12,12 +12,12 @@ Low-cost production infrastructure and SRE observability on a single host or sma
 ## Quick start
 
 ```bash
-clio config check --file examples/profiles/infra-ops/clio.toml --json
-clio ship check --config examples/profiles/infra-ops/ship.toml --json
+vela config check --file examples/profiles/infra-ops/vela.toml --json
+vela ship check --config examples/profiles/infra-ops/ship.toml --json
 
-# Offline zero-SPOF incident triage (works even if clio serve is stopped)
-clio status --data-dir /var/lib/clio --from 30m --json
-clio errors top --data-dir /var/lib/clio --from 2h --json
-clio slow top --data-dir /var/lib/clio --from 2h --json
-clio compare --data-dir /var/lib/clio --service api --release 1.4.0 --against 1.3.0 --from 24h --json
+# Offline zero-SPOF incident triage (works even if vela serve is stopped)
+vela status --data-dir /var/lib/vela --from 30m --json
+vela errors top --data-dir /var/lib/vela --from 2h --json
+vela slow top --data-dir /var/lib/vela --from 2h --json
+vela compare --data-dir /var/lib/vela --service api --release 1.4.0 --against 1.3.0 --from 24h --json
 ```

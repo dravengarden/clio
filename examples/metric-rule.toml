@@ -1,7 +1,7 @@
 machine = "node-1"
 
 [storage]
-data_dir = "./clio-data"
+data_dir = "./vela-data"
 
 [compute]
 decision_journal = true

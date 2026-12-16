@@ -1,6 +1,6 @@
 version: 2
 
-# One grouped patch+minor PR per ecosystem per week. Clio's SDKs keep runtime
+# One grouped patch+minor PR per ecosystem per week. Vela's SDKs keep runtime
 # dependencies minimal; review every update for new transitive dependencies.
 updates:
   - package-ecosystem: cargo

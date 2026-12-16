@@ -20,7 +20,7 @@ import logging
 logging.error("upstream timeout", extra={"http.route": "/v1", "latency_ms": 120})
 ```
 
-## Verifying Outbound Clio Alert Webhooks (`spec/openapi.yaml`)
+## Verifying Outbound Vela Alert Webhooks (`spec/openapi.yaml`)
 
 ```python
 import hashlib
@@ -32,7 +32,7 @@ import time
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
 
-def verify_and_parse_clio_webhook(
+def verify_and_parse_vela_webhook(
     secret: str,
     delivery_id_header: str,
     timestamp: str,
@@ -100,6 +100,6 @@ Keep OTLP/HTTP export bounded with a finite queue, small batches and a
 short timeout. Omit secrets, locals and request bodies. For unsampled
 traces, log `exception.type` and `exception.message` with the trace ID.
 
-Run `clio errors top --from 1h --json`, then `clio errors show <group> --json`.
-Use `clio errors compare --release 1.4.0 --against 1.3.0 --json` for
+Run `vela errors top --from 1h --json`, then `vela errors show <group> --json`.
+Use `vela errors compare --release 1.4.0 --against 1.3.0 --json` for
 release counts. See [trace settings and diagnostics](../../docs/integration.md).

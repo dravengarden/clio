@@ -37,7 +37,10 @@ export async function upload(
     return { envelope: e, data };
   }
   check(!hub && (mime === "application/octet-stream" || mime === "application/zstd"), 415);
-  const header = req.headers.get("X-Clio-Batch-Envelope");
+  const primary = req.headers.get("X-Vela-Batch-Envelope");
+  const legacy = req.headers.get("X-Clio-Batch-Envelope");
+  check(!(primary && legacy && primary !== legacy), 400, "conflicting batch envelope headers");
+  const header = primary ?? legacy;
   check(header && header.length <= 4096 && req.body);
   const { envelope: e } = wasm.batch(parse(header), cap);
   authorize(ctx, e.node_id);

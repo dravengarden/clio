@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vela-observability"
+version = "@VERSION@"
+description = "vela CLI: segmented local logs, zero-SPOF multi-source queries, streaming aggregation, and tiered events"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "dravengarden" }]
+keywords = ["cli", "logging", "observability", "opentelemetry", "journald"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Intended Audience :: System Administrators",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Rust",
+  "Topic :: System :: Logging",
+  "Topic :: System :: Monitoring",
+]
+
+[project.urls]
+Homepage = "https://dravengarden.github.io/vela/"
+Source = "https://github.com/dravengarden/vela"
+Issues = "https://github.com/dravengarden/vela/issues"
+Releases = "https://github.com/dravengarden/vela/releases"
+
+[project.scripts]
+vela = "vela:main"
+
+[tool.setuptools]
+packages = ["vela", "vela.native"]
+
+[tool.setuptools.package-data]
+vela = ["native/vela"]

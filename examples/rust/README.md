@@ -1,6 +1,6 @@
 # Rust Integration Recipe (Official OpenTelemetry SDK + `tracing`)
 
-Clio needs no Rust logging SDK. Register the official OpenTelemetry OTLP/HTTP
+Vela needs no Rust logging SDK. Register the official OpenTelemetry OTLP/HTTP
 exporter once in `main()` and use standard `tracing` macros everywhere else.
 
 ## Dependencies
@@ -62,6 +62,6 @@ Keep OTLP/HTTP export bounded with a finite queue, small batches and a
 short timeout. Omit secrets, locals and request bodies. For unsampled
 traces, log `exception.type` and `exception.message` with the trace ID.
 
-Run `clio errors top --from 1h --json`, then `clio errors show <group> --json`.
-Use `clio errors compare --release 1.4.0 --against 1.3.0 --json` for
+Run `vela errors top --from 1h --json`, then `vela errors show <group> --json`.
+Use `vela errors compare --release 1.4.0 --against 1.3.0 --json` for
 release counts. See [trace settings and diagnostics](../../docs/integration.md).

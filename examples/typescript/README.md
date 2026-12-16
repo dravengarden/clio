@@ -12,7 +12,7 @@ OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 \
 
 ## 2. Edge Workers / Browser (Zero-Dependency OTLP/HTTP JSON)
 
-Use a trusted application relay with authentication and rate limits. Keep Clio local.
+Use a trusted application relay with authentication and rate limits. Keep Vela local.
 Where the full Node SDK is unavailable, send a standard OTLP/HTTP JSON
 `ExportLogsServiceRequest` directly via `fetch`:
 
@@ -49,12 +49,12 @@ export async function emitOtlpLog(
 }
 ```
 
-## 3. Verifying Outbound Clio Alert Webhooks (`spec/openapi.yaml`)
+## 3. Verifying Outbound Vela Alert Webhooks (`spec/openapi.yaml`)
 
 ```ts
 import { createHmac, timingSafeEqual } from "node:crypto";
 
-export interface ClioWebhookEvent {
+export interface VelaWebhookEvent {
   event_id: string;
   kind: "alert" | "test";
   severity: "error" | "fatal";
@@ -65,14 +65,14 @@ export interface ClioWebhookEvent {
 const HEX64 = /^[0-9a-f]{64}$/;
 const DIGITS = /^[0-9]{10,13}$/;
 
-export function verifyAndParseClioWebhook(
+export function verifyAndParseVelaWebhook(
   secret: string,
   deliveryIdHeader: string,
   timestamp: string,
   signatureHeader: string,
   rawBody: Buffer,
   maxSkewSeconds = 300,
-): ClioWebhookEvent | null {
+): VelaWebhookEvent | null {
   if (rawBody.length > 4096) return null;
   if (!DIGITS.test(timestamp)) return null;
   const ts = Number(timestamp);
@@ -142,6 +142,6 @@ Keep OTLP/HTTP export bounded with a finite queue, small batches and a
 short timeout. Omit secrets, locals and request bodies. For unsampled
 traces, log `exception.type` and `exception.message` with the trace ID.
 
-Run `clio errors top --from 1h --json`, then `clio errors show <group> --json`.
-Use `clio errors compare --release 1.4.0 --against 1.3.0 --json` for
+Run `vela errors top --from 1h --json`, then `vela errors show <group> --json`.
+Use `vela errors compare --release 1.4.0 --against 1.3.0 --json` for
 release counts. See [trace settings and diagnostics](../../docs/integration.md).

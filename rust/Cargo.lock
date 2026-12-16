@@ -159,217 +159,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
-name = "clio-cel"
-version = "0.3.0"
-dependencies = [
- "clio-compute",
- "regex",
- "serde_json",
-]
-
-[[package]]
-name = "clio-cli"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "clap",
- "clio-cel",
- "clio-compute",
- "clio-core",
- "clio-fs",
- "clio-mcp",
- "clio-meta",
- "clio-otlp",
- "clio-promql",
- "clio-query",
- "clio-server",
- "clio-sources",
- "clio-spool",
- "flate2",
- "httparse",
- "httpdate",
- "libc",
- "rustls",
- "serde",
- "serde_json",
- "sha2",
- "tokio",
- "toml",
- "ureq",
- "webpki-roots",
- "zstd",
-]
-
-[[package]]
-name = "clio-compute"
-version = "0.3.0"
-dependencies = [
- "clio-core",
- "libc",
- "regex",
- "serde",
- "serde_json",
- "sha2",
-]
-
-[[package]]
-name = "clio-core"
-version = "0.3.0"
-dependencies = [
- "base64",
- "hmac",
- "regex",
- "serde",
- "serde_json",
- "sha2",
- "thiserror",
-]
-
-[[package]]
-name = "clio-fs"
-version = "0.3.0"
-dependencies = [
- "clio-compute",
- "clio-core",
- "getrandom 0.2.17",
- "libc",
- "serde",
- "serde_json",
- "sha2",
- "thiserror",
- "zstd",
-]
-
-[[package]]
-name = "clio-mcp"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "base64",
- "clio-core",
- "clio-fs",
- "clio-query",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "clio-meta"
-version = "0.3.0"
-
-[[package]]
-name = "clio-otlp"
-version = "0.3.0"
-dependencies = [
- "clio-core",
- "prost",
- "serde",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
-name = "clio-promql"
-version = "0.3.0"
-dependencies = [
- "clio-compute",
- "clio-core",
- "serde_json",
-]
-
-[[package]]
-name = "clio-query"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "base64",
- "clio-cel",
- "clio-compute",
- "clio-core",
- "clio-fs",
- "clio-promql",
- "clio-sources",
- "http",
- "serde",
- "serde_json",
- "sha2",
- "toml",
- "ureq",
- "zstd",
-]
-
-[[package]]
-name = "clio-server"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "bytes",
- "clio-cel",
- "clio-compute",
- "clio-core",
- "clio-fs",
- "clio-mcp",
- "clio-meta",
- "clio-otlp",
- "clio-promql",
- "clio-query",
- "flate2",
- "hmac",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "libc",
- "prost",
- "serde",
- "serde_json",
- "sha2",
- "thiserror",
- "tokio",
- "toml",
- "ureq",
-]
-
-[[package]]
-name = "clio-sources"
-version = "0.3.0"
-dependencies = [
- "clio-core",
- "clio-fs",
- "clio-otlp",
- "serde",
- "serde_json",
- "thiserror",
- "ureq",
- "zstd",
-]
-
-[[package]]
-name = "clio-spool"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "clio-core",
- "clio-fs",
- "clio-meta",
- "clio-query",
- "httpdate",
- "serde",
- "serde_json",
- "toml",
- "ureq",
-]
-
-[[package]]
-name = "clio-wasm"
-version = "0.3.0"
-dependencies = [
- "clio-core",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "colorchoice"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1421,6 +1210,217 @@ name = "utf_types"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
+
+[[package]]
+name = "vela-observability"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "flate2",
+ "httparse",
+ "httpdate",
+ "libc",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "toml",
+ "ureq",
+ "vela-observability-cel",
+ "vela-observability-compute",
+ "vela-observability-core",
+ "vela-observability-fs",
+ "vela-observability-mcp",
+ "vela-observability-meta",
+ "vela-observability-otlp",
+ "vela-observability-promql",
+ "vela-observability-query",
+ "vela-observability-server",
+ "vela-observability-sources",
+ "vela-observability-spool",
+ "webpki-roots",
+ "zstd",
+]
+
+[[package]]
+name = "vela-observability-cel"
+version = "0.3.0"
+dependencies = [
+ "regex",
+ "serde_json",
+ "vela-observability-compute",
+]
+
+[[package]]
+name = "vela-observability-compute"
+version = "0.3.0"
+dependencies = [
+ "libc",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "vela-observability-core",
+]
+
+[[package]]
+name = "vela-observability-core"
+version = "0.3.0"
+dependencies = [
+ "base64",
+ "hmac",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
+name = "vela-observability-fs"
+version = "0.3.0"
+dependencies = [
+ "getrandom 0.2.17",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "vela-observability-compute",
+ "vela-observability-core",
+ "zstd",
+]
+
+[[package]]
+name = "vela-observability-mcp"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "serde",
+ "serde_json",
+ "vela-observability-core",
+ "vela-observability-fs",
+ "vela-observability-query",
+]
+
+[[package]]
+name = "vela-observability-meta"
+version = "0.3.0"
+
+[[package]]
+name = "vela-observability-otlp"
+version = "0.3.0"
+dependencies = [
+ "prost",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "vela-observability-core",
+]
+
+[[package]]
+name = "vela-observability-promql"
+version = "0.3.0"
+dependencies = [
+ "serde_json",
+ "vela-observability-compute",
+ "vela-observability-core",
+]
+
+[[package]]
+name = "vela-observability-query"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "http",
+ "serde",
+ "serde_json",
+ "sha2",
+ "toml",
+ "ureq",
+ "vela-observability-cel",
+ "vela-observability-compute",
+ "vela-observability-core",
+ "vela-observability-fs",
+ "vela-observability-promql",
+ "vela-observability-sources",
+ "zstd",
+]
+
+[[package]]
+name = "vela-observability-server"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "flate2",
+ "hmac",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "prost",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "tokio",
+ "toml",
+ "ureq",
+ "vela-observability-cel",
+ "vela-observability-compute",
+ "vela-observability-core",
+ "vela-observability-fs",
+ "vela-observability-mcp",
+ "vela-observability-meta",
+ "vela-observability-otlp",
+ "vela-observability-promql",
+ "vela-observability-query",
+]
+
+[[package]]
+name = "vela-observability-sources"
+version = "0.3.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "ureq",
+ "vela-observability-core",
+ "vela-observability-fs",
+ "vela-observability-otlp",
+ "zstd",
+]
+
+[[package]]
+name = "vela-observability-spool"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "httpdate",
+ "serde",
+ "serde_json",
+ "toml",
+ "ureq",
+ "vela-observability-core",
+ "vela-observability-fs",
+ "vela-observability-meta",
+ "vela-observability-query",
+]
+
+[[package]]
+name = "vela-observability-wasm"
+version = "0.3.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "vela-observability-core",
+]
 
 [[package]]
 name = "version_check"

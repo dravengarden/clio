@@ -64,4 +64,4 @@ for crate in "${crates[@]}"; do
     exit 1
   }
 done
-printf 'crates.io publication OK for Clio %s\n' "$version"
+printf 'crates.io publication OK for Vela %s\n' "$version"

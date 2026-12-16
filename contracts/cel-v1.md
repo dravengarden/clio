@@ -5,11 +5,11 @@ document. Run the checker for expression typing, binding references, byte
 limits, histogram ordering, memory admission and window alignment.
 
 ```sh
-clio capabilities --json
-clio schema --dir logs --json
-clio plan check --file plan.toml --json
-clio plan explain --file plan.toml --json
-clio plan run --dir logs --file plan.toml --json
+vela capabilities --json
+vela schema --dir logs --json
+vela plan check --file plan.toml --json
+vela plan explain --file plan.toml --json
+vela plan run --dir logs --file plan.toml --json
 ```
 
 The directory defaults to the current directory. By default a run reads a single
@@ -103,13 +103,13 @@ Each output reports population, quality, coverage, reasons and sources tried.
 Check coverage before consuming a partial value. Exit codes are 0 for complete,
 3 for degraded evidence, 1 for unavailable input and 2 for invalid plans.
 CEL diagnostic spans are half-open byte offsets in the expression at `path`.
-Run `cargo run --release -p clio-cli --example phase1` from the Rust workspace
+Run `cargo run --release -p vela-cli --example phase1` from the Rust workspace
 for a synthetic v5 scan and warmed scalar benchmark.
 
 ## Compute limits
 
 `plan check`, `plan explain`, `plan run`, `capabilities`, `schema` and
-`replay` accept `--config clio.toml`. Replay requires it. The CLI
+`replay` accept `--config vela.toml`. Replay requires it. The CLI
 `--profile` option selects a fresh preset. Individual CLI limits apply
 last. The CEL version remains `profile = "cel-v1"` in a plan or rule.
 
@@ -168,7 +168,7 @@ Each result reports the comparison. Joint validity counts an observation
 once per referenced population, including when several reducers use it.
 See the [examples](plan-v1.json) for complete plans.
 
-Use `clio plan run --file plan.json --sources sources.json --from 1h --mode fanout`
+Use `vela plan run --file plan.json --sources sources.json --from 1h --mode fanout`
 to run over bounded source snapshots (`--from` and `--to` accept epoch
 milliseconds, RFC 3339 timestamps, or relative durations such as `30m` and `1h`,
 and also prune local `--dir` segments). The alternative `--mode fallback`
@@ -179,4 +179,4 @@ order. Local scans verify the full compressed tag even on catalog hits.
 Old or invalid catalogs fall back to payload decoding.
 
 Run the release benchmark from the Rust workspace on Linux with
-`cargo test --release -p clio-cli --test compute phase3_benchmark -- --ignored --nocapture`.
+`cargo test --release -p vela-cli --test compute phase3_benchmark -- --ignored --nocapture`.

@@ -200,7 +200,7 @@ export async function guarded(env: Env, plan: Plan, dispatch: (env: Env) => Prom
     };
   try {
     const response = await dispatch(metered);
-    if (warning && response.status !== 101) response.headers.set("X-Clio-Cost-Warning", "80%");
+    if (warning && response.status !== 101) response.headers.set("X-Vela-Cost-Warning", "80%");
     return response;
   } finally {
     await adjust(env.DB, start, lane, reserved, undefined, actual);

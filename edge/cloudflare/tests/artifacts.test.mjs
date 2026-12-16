@@ -25,7 +25,7 @@ function fixture() {
 const data = Buffer.from("opaque");
 const headers = {
   "Content-Length": String(data.length),
-  "X-Clio-Content-Sha256": hash(data),
+  "X-Vela-Content-Sha256": hash(data),
 };
 const put = (r) => r.call("artifacts/blobs", "artifact_writer", data, headers);
 test("disabled artifacts have no migration dependency and evidence never falls back", async () => {
@@ -41,7 +41,7 @@ test("disabled artifacts have no migration dependency and evidence never falls b
     jsonrpc: "2.0",
     id: 1,
     method: "tools/call",
-    params: { name: "clio_evidence", arguments: { artifact_id: "art_x" } },
+    params: { name: "vela_evidence", arguments: { artifact_id: "art_x" } },
   });
   assert.match(await response.text(), /unsupported_on_edge/);
 });

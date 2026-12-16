@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build clio-VERSION-aarch64-apple-darwin.tar.gz (+ .sha256) natively on the
+# Build vela-VERSION-aarch64-apple-darwin.tar.gz (+ .sha256) natively on the
 # Apple-silicon release Mac. Default mode signs with a Developer ID
 # Application identity, enables Hardened Runtime with a secure timestamp,
 # notarizes the executable, and requires Gatekeeper acceptance. --adhoc builds
@@ -8,9 +8,9 @@
 set -euo pipefail
 
 mode=developer-id
-notary_profile=${CLIO_MACOS_NOTARY_PROFILE:-clio-notary}
-signing_identity_sha1=${CLIO_MACOS_SIGNING_IDENTITY_SHA1:-}
-bundle_identifier=io.github.dravengarden.clio
+notary_profile=${VELA_MACOS_NOTARY_PROFILE:-vela-notary}
+signing_identity_sha1=${VELA_MACOS_SIGNING_IDENTITY_SHA1:-}
+bundle_identifier=io.github.dravengarden.vela
 
 usage() {
   printf '%s\n' \
@@ -83,7 +83,7 @@ version=$(awk '
   section && $1 == "version" { gsub(/"/, "", $3); print $3; exit }
 ' rust/Cargo.toml)
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.+][A-Za-z0-9.]+)?$ ]] || {
-  printf 'cannot read a safe Clio workspace version: %s\n' "$version" >&2
+  printf 'cannot read a safe Vela workspace version: %s\n' "$version" >&2
   exit 1
 }
 required_rust=$(sed -n 's/^channel = "\([^"]*\)"/\1/p' rust-toolchain.toml | head -n 1)
@@ -122,44 +122,44 @@ if [[ $mode == developer-id ]]; then
   }
 fi
 
-work_dir=$(mktemp -d "${TMPDIR:-/tmp}/clio-macos-release.XXXXXX")
+work_dir=$(mktemp -d "${TMPDIR:-/tmp}/vela-macos-release.XXXXXX")
 trap 'rm -rf "$work_dir"' EXIT
 triple=aarch64-apple-darwin
-archive_root=clio-$version-$triple
+archive_root=vela-$version-$triple
 bundle=$work_dir/$archive_root
 mkdir -p "$bundle"
 
 # Keep build-host paths out of the binary.
 separator=$'\x1f'
 cargo_root=${CARGO_HOME:-${HOME}/.cargo}
-export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$repo_root=/source/clio${separator}--remap-path-prefix=$cargo_root=/source/cargo"
+export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$repo_root=/source/vela${separator}--remap-path-prefix=$cargo_root=/source/cargo"
 export MACOSX_DEPLOYMENT_TARGET=11.0
 export CARGO_TARGET_DIR=$work_dir/target
 unset RUSTFLAGS
 (
   cd rust
   cargo test --workspace --locked --release
-  cargo build --package clio-cli --locked --release --target "$triple"
+  cargo build --package vela-observability --locked --release --target "$triple"
 )
 
-install -m 0755 "$CARGO_TARGET_DIR/$triple/release/clio" "$bundle/clio"
-strip -S "$bundle/clio"
+install -m 0755 "$CARGO_TARGET_DIR/$triple/release/vela" "$bundle/vela"
+strip -S "$bundle/vela"
 install -m 0644 LICENSE "$bundle/LICENSE"
 install -m 0644 README.md "$bundle/README.md"
 
 if [[ $mode == adhoc ]]; then
   codesign --force --sign - --options runtime \
-    --identifier "$bundle_identifier" "$bundle/clio" >/dev/null 2>&1
+    --identifier "$bundle_identifier" "$bundle/vela" >/dev/null 2>&1
 else
   codesign --force --sign "$signing_identity_sha1" --options runtime --timestamp \
-    --identifier "$bundle_identifier" "$bundle/clio" >/dev/null
+    --identifier "$bundle_identifier" "$bundle/vela" >/dev/null
 fi
 
-codesign --verify --strict "$bundle/clio" >/dev/null 2>&1 || {
+codesign --verify --strict "$bundle/vela" >/dev/null 2>&1 || {
   printf 'macOS release binary has an invalid code signature\n' >&2
   exit 1
 }
-signature=$(codesign -d --verbose=4 "$bundle/clio" 2>&1)
+signature=$(codesign -d --verbose=4 "$bundle/vela" 2>&1)
 grep -Eq 'flags=.*runtime' <<<"$signature" || {
   printf 'macOS release binary is missing Hardened Runtime\n' >&2
   exit 1
@@ -174,20 +174,20 @@ if [[ $mode == developer-id ]]; then
     exit 1
   }
 fi
-entitlements=$(codesign -d --entitlements - "$bundle/clio" 2>/dev/null || true)
+entitlements=$(codesign -d --entitlements - "$bundle/vela" 2>/dev/null || true)
 if grep -Fq 'com.apple.security.get-task-allow' <<<"$entitlements"; then
   printf 'macOS release binary enables get-task-allow\n' >&2
   exit 1
 fi
 
-tests/package/check-artifact-hygiene.sh "$bundle/clio" macos-executable
-[[ $("$bundle/clio" --version) == "clio $version" ]]
+tests/package/check-artifact-hygiene.sh "$bundle/vela" macos-executable
+[[ $("$bundle/vela" --version) == "vela $version" ]]
 
 if [[ $mode == developer-id ]]; then
-  submission=$work_dir/clio-notary.zip
+  submission=$work_dir/vela-notary.zip
   result=$work_dir/notary-result.json
   log=$work_dir/notary-log.json
-  ditto -c -k --keepParent "$bundle/clio" "$submission"
+  ditto -c -k --keepParent "$bundle/vela" "$submission"
   xcrun notarytool submit "$submission" \
     --keychain-profile "$notary_profile" --wait --output-format json >"$result"
   submission_id=$(python3 -c '
@@ -208,8 +208,8 @@ bad = [
 ]
 assert not bad, bad
 ' "$log"
-  spctl --assess --type execute "$bundle/clio" >/dev/null 2>&1 || {
-    printf 'Gatekeeper rejected the notarized clio executable\n' >&2
+  spctl --assess --type execute "$bundle/vela" >/dev/null 2>&1 || {
+    printf 'Gatekeeper rejected the notarized vela executable\n' >&2
     exit 1
   }
 fi
@@ -220,4 +220,4 @@ digest=$(shasum -a 256 "$output/$archive" | awk '{print $1}')
 printf '%s  %s\n' "$digest" "$archive" >"$output/$archive.sha256"
 tests/package/run-macos-acceptance.sh "$output" "$version" "$mode"
 
-printf 'built %s macOS release assets for Clio %s in %s\n' "$mode" "$version" "$output"
+printf 'built %s macOS release assets for Vela %s in %s\n' "$mode" "$version" "$output"

@@ -1,11 +1,11 @@
 # See edge/cloudflare/wrangler.toml.example. Use a relay_producer token
 # scoped to this node. Keep JSON Batch mode for native servers and Hub imports.
 profile = "tiny"
-data_dir = "/var/lib/clio"
+data_dir = "/var/lib/vela"
 node_id = "edge-1"
-spool_dir = "/var/lib/clio-ship"
+spool_dir = "/var/lib/vela-ship"
 relay_url = "https://relay.example.org"
-bearer_token_file = "/etc/clio/producer.token"
+bearer_token_file = "/etc/vela/producer.token"
 stream_push = true
 allow_raw_relay = false
 max_batch_bytes = 245760

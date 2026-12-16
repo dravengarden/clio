@@ -5,7 +5,7 @@ import { worker } from "../../../rust/target/edge/handler.js";
 import { Bridge } from "../../../rust/target/edge/wasm.js";
 export const module = new WebAssembly.Module(
   readFileSync(
-    new URL("../../../rust/target/wasm32-unknown-unknown/release/clio_wasm.wasm", import.meta.url),
+    new URL("../../../rust/target/wasm32-unknown-unknown/release/vela_wasm.wasm", import.meta.url),
   ),
 );
 export const wasm = await Bridge.load(module);
@@ -100,7 +100,7 @@ export function runtime(overrides = {}) {
     request("relay/push", "relay_producer", Buffer.from(b.payload_b64, "base64"), {
       "Content-Type":
         b.envelope.payload_encoding === "json" ? "application/octet-stream" : "application/zstd",
-      "X-Clio-Batch-Envelope": JSON.stringify(b.envelope),
+      "X-Vela-Batch-Envelope": JSON.stringify(b.envelope),
       "Content-Length": String(b.envelope.encoded_bytes),
       ...headers,
     });

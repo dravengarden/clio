@@ -1,0 +1,142 @@
+# Vela Profile: frontier-eval
+# Reproducible multi-grader evaluation datasets, durable snapshot pins,
+# Assertion-aware Artifact GC, and optional cross-node raw L0 Hub replay (ADR-0009).
+#
+# Validate before starting:
+#   vela config check --file examples/profiles/frontier-eval/vela.toml --json
+
+machine = "eval-host-1"
+
+[server]
+http_listen = "127.0.0.1:4318"
+max_request_bytes = "8 MiB"
+
+[storage]
+data_dir = "/var/lib/vela"
+global_max_bytes = "16 GiB"
+max_streams = 128
+max_pin_ttl = "90d"
+max_pinned_bytes = "4 GiB"
+
+[signals.logs]
+enabled = true
+max_age = "30d"
+max_bytes_per_stream = "2 GiB"
+segment_bytes = "8 MiB"
+rotate_interval = "1h"
+
+[signals.metrics]
+enabled = true
+max_age = "30d"
+max_bytes = "512 MiB"
+
+[signals.traces]
+mode = "full"
+slow_threshold_ms = 2000
+diagnostic_max_bytes = "16 KiB"
+pending_ancestor_max_entries = 64000
+pending_ancestor_ttl = "60s"
+max_age = "30d"
+max_bytes_per_stream = "2 GiB"
+
+[signals.traces.red_metrics]
+enabled = true
+include_release = true
+flush_interval = "15s"
+max_series_per_service = 2000
+max_global_series = 16000
+max_services = 64
+max_memory_bytes = "4 MiB"
+
+[assertions]
+profile = "generous"
+max_age = "365d"
+max_bytes = "2 GiB"
+
+[assertions_api]
+listen = "127.0.0.1:4321"
+
+[[assertions_api.tokens]]
+token_file = "/run/secrets/vela-eval-grader.token"
+tenant_id = "evals"
+role = "assertion_writer"
+
+[[assertions_api.tokens]]
+token_file = "/run/secrets/vela-eval-admin.token"
+tenant_id = "evals"
+role = "assertion_admin"
+
+[artifacts]
+profile = "standard"
+max_bytes = "4 GiB"
+max_pack_bytes = "64 MiB"
+max_wal_bytes = "16 MiB"
+max_objects = 500000
+
+[artifacts_api]
+listen = "127.0.0.1:4322"
+max_blob_bytes = 16777216
+deadline_ms = 60000
+
+[[artifacts_api.tokens]]
+token_file = "/run/secrets/vela-eval-artifact-writer.token"
+tenant_id = "evals"
+role = "artifact_writer"
+
+[[artifacts_api.tokens]]
+token_file = "/run/secrets/vela-eval-artifact-reader.token"
+tenant_id = "evals"
+role = "artifact_reader"
+
+[[artifacts_api.tokens]]
+token_file = "/run/secrets/vela-eval-artifact-admin.token"
+tenant_id = "evals"
+role = "artifact_admin"
+
+# Host-operator pin listener for live `vela snapshot capture --pin` & `vela pin`.
+[pins_api]
+listen = "127.0.0.1:4324"
+
+[[pins_api.tokens]]
+token_file = "/run/secrets/vela-eval-pin-admin.token"
+tenant_id = "host"
+role = "pin_admin"
+allowed_streams = ["logs/eval-runner", "traces/eval-runner"]
+
+[[pins_api.tokens]]
+token_file = "/run/secrets/vela-eval-pin-reader.token"
+tenant_id = "host"
+role = "pin_reader"
+allowed_streams = ["logs/eval-runner", "traces/eval-runner"]
+
+[query_api]
+listen = "127.0.0.1:4320"
+enable_mcp = true
+
+[[query_api.tokens]]
+token_file = "/run/secrets/vela-eval-reader.token"
+tenant_id = "evals"
+allowed_targets = ["local"]
+allow_artifact_evidence = true
+max_window_ms = 2592000000
+max_bytes = 262144
+max_rows = 500
+max_groups = 1024
+
+# Optional Native Hub with isolated raw L0 byte & batch pools (ADR-0009):
+# [hub]
+# listen = "127.0.0.1:4323"
+# data_dir = "/var/lib/vela-eval-hub"
+# allow_raw_l0 = true
+# raw_l0_max_bytes = 4294967296
+# raw_l0_tenant_max_bytes = 2147483648
+# raw_l0_max_batches = 16384
+# raw_l0_tenant_max_batches = 8192
+# raw_l0_max_age = "7d"
+#
+# [[hub.tokens]]
+# token_file = "/run/secrets/vela-eval-hub-producer.token"
+# tenant_id = "evals"
+# authorized_node_ids = ["<canonical store node-id from data_dir/node-id>"]
+# role = "producer"
+# allow_raw_l0 = true

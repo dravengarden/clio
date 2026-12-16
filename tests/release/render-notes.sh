@@ -6,7 +6,7 @@ repo_root=$(git rev-parse --show-toplevel)
 cd "$repo_root"
 
 notes=$(CHANGELOG_FILE=tests/release/CHANGELOG.md PREVIOUS_TAG_OVERRIDE=v0.1.0 \
-  scripts/render-release-notes 0.2.0 https://github.com/example/clio)
+  scripts/render-release-notes 0.2.0 https://github.com/example/vela)
 
 grep -Fq '## Changes' <<<"$notes"
 grep -Fq '### Highlights' <<<"$notes"
@@ -22,17 +22,17 @@ while IFS= read -r artifact; do
     exit 1
   }
 done < <(scripts/release-matrix list 0.2.0)
-grep -Fq 'https://github.com/example/clio/compare/v0.1.0...v0.2.0' <<<"$notes"
-grep -Fq 'https://github.com/example/clio/blob/v0.2.0/docs/install.md' <<<"$notes"
+grep -Fq 'https://github.com/example/vela/compare/v0.1.0...v0.2.0' <<<"$notes"
+grep -Fq 'https://github.com/example/vela/blob/v0.2.0/docs/install.md' <<<"$notes"
 
 if CHANGELOG_FILE=tests/release/CHANGELOG.md \
-  scripts/render-release-notes 0.1.0 https://github.com/example/clio \
+  scripts/render-release-notes 0.1.0 https://github.com/example/vela \
   >/dev/null 2>&1; then
   echo 'renderer accepted a release without known limitations' >&2
   exit 1
 fi
 if CHANGELOG_FILE=tests/release/CHANGELOG.md \
-  scripts/render-release-notes 9.9.9 https://github.com/example/clio \
+  scripts/render-release-notes 9.9.9 https://github.com/example/vela \
   >/dev/null 2>&1; then
   echo 'renderer accepted a version without a changelog section' >&2
   exit 1

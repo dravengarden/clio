@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/dravengarden/clio/contracts/query-v1.json",
-  "title": "Clio Canonical QueryV1 Contract",
-  "description": "Versioned, domain-neutral query IR shared by Clio CLI, remote exec, HTTP APIs, Clio MCP, and wasm32 adapters.",
+  "$id": "https://github.com/dravengarden/vela/contracts/query-v1.json",
+  "title": "Vela Canonical QueryV1 Contract",
+  "description": "Versioned, domain-neutral query IR shared by Vela CLI, remote exec, HTTP APIs, Vela MCP, and wasm32 adapters.",
   "type": "object",
   "additionalProperties": false,
   "required": [

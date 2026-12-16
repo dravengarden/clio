@@ -1,17 +1,17 @@
 openapi: 3.1.0
 info:
-  title: Clio HTTP & Webhook Contract
+  title: Vela HTTP & Webhook Contract
   version: 0.3.0-draft
-  summary: Local loopback management endpoints and outbound signed alert webhooks for Clio.
+  summary: Local loopback management endpoints and outbound signed alert webhooks for Vela.
   description: |
-    Clio ingests telemetry using the standard OpenTelemetry OTLP/HTTP protocol
+    Vela ingests telemetry using the standard OpenTelemetry OTLP/HTTP protocol
     (`POST /v1/logs`, `POST /v1/metrics`, `POST /v1/traces`) defined by the
     OpenTelemetry specification and not duplicated here.
 
     This OpenAPI document specifies:
-    1. Clio's local loopback / Unix-socket health and self-observability endpoints.
+    1. Vela's local loopback / Unix-socket health and self-observability endpoints.
     2. Optional Query, Hub and Relay services on separate listeners.
-    3. Clio's outbound signed HTTP webhook contract for critical alerts (`L3`).
+    3. Vela's outbound signed HTTP webhook contract for critical alerts (`L3`).
   license:
     name: MIT
     identifier: MIT
@@ -27,7 +27,7 @@ paths:
     post:
       summary: Stream opaque unsanitized bytes with a verified SHA-256 digest
       security: [{"ArtifactBearer":[]}]
-      parameters: [{"name": "Content-Length", "required": true, "schema": {"type": "integer", "minimum": 1, "maximum": 67108864}, "in": "header"}, {"name": "X-Clio-Content-Sha256", "required": true, "schema": {"type": "string", "pattern": "^[a-f0-9]{64}$"}, "in": "header"}, {"name": "X-Clio-Lease-Ttl-Ms", "required": false, "schema": {"type": "integer", "default": 300000}, "in": "header"}]
+      parameters: [{"name": "Content-Length", "required": true, "schema": {"type": "integer", "minimum": 1, "maximum": 67108864}, "in": "header"}, {"name": "X-Vela-Content-Sha256", "required": true, "schema": {"type": "string", "pattern": "^[a-f0-9]{64}$"}, "in": "header"}, {"name": "X-Vela-Lease-Ttl-Ms", "required": false, "schema": {"type": "integer", "default": 300000}, "in": "header"}]
       requestBody:
         required: true
         content:
@@ -48,7 +48,7 @@ paths:
     post:
       summary: Commit an ArtifactManifestV1 with optional append_rollup boolean
       security: [{"ArtifactBearer":[]}]
-      parameters: [{"name": "X-Clio-Lease-Ttl-Ms", "required": false, "schema": {"type": "integer", "default": 300000}, "in": "header"}]
+      parameters: [{"name": "X-Vela-Lease-Ttl-Ms", "required": false, "schema": {"type": "integer", "default": 300000}, "in": "header"}]
       requestBody:
         required: true
         content:
@@ -331,9 +331,9 @@ paths:
       - url: http://127.0.0.1:4322
     post:
       summary: Idempotent relay enqueue
-      description: Edge binary pushes require compact JSON X-Clio-Batch-Envelope and positive Content-Length equal to encoded_bytes. Use octet-stream for json and zstd for zstd_json.
+      description: Edge binary pushes require compact JSON X-Vela-Batch-Envelope and positive Content-Length equal to encoded_bytes. Use octet-stream for json and zstd for zstd_json.
       parameters:
-        - {"in":"header","name":"X-Clio-Batch-Envelope","content":{"application/json":{"schema":{"$ref":"#/components/schemas/BatchEnvelopeV1"}}}}
+        - {"in":"header","name":"X-Vela-Batch-Envelope","content":{"application/json":{"schema":{"$ref":"#/components/schemas/BatchEnvelopeV1"}}}}
         - {"in":"header","name":"Content-Length","schema":{"type":"integer","minimum":1}}
       requestBody:
         required: true
@@ -388,7 +388,7 @@ paths:
   /healthz:
     get:
       operationId: getHealthz
-      summary: Liveness check for clio serve
+      summary: Liveness check for vela serve
       responses:
         "200":
           description: Service is running and accepting local requests.
@@ -418,13 +418,13 @@ paths:
         (`application/x-protobuf` or `application/json`, optionally `Content-Encoding: gzip`)
         and preserves standard OTLP/HTTP response bodies. When a fully accepted
         single-stream non-overflow batch arrives over the Unix pull socket, the HTTP 200
-        response includes the additive `Clio-Log-Position` header.
+        response includes the additive `Vela-Log-Position` header.
       responses:
         "200":
           description: Standard OTLP/HTTP ExportLogsServiceResponse (empty protobuf or `{}` on full success; `partialSuccess` on partial rejection).
           headers:
-            Clio-Log-Position:
-              $ref: "#/components/headers/ClioLogPosition"
+            Vela-Log-Position:
+              $ref: "#/components/headers/VelaLogPosition"
 
   /v1/metrics:
     post:
@@ -442,8 +442,8 @@ paths:
             publication. Partial success includes rejectedDataPoints (a decimal
             string in JSON) and errorMessage. Do not replay partial batches.
           headers:
-            Clio-Metric-Position:
-              $ref: "#/components/headers/ClioMetricPosition"
+            Vela-Metric-Position:
+              $ref: "#/components/headers/VelaMetricPosition"
         "400":
           description: Malformed OTLP payload or invalid compression.
           x-retryable: false
@@ -490,30 +490,30 @@ paths:
           description: Trace collection disabled or admission temporarily unavailable.
 
 webhooks:
-  clioAlert:
+  velaAlert:
     post:
-      operationId: deliverClioAlert
-      summary: Outbound critical alert or recovery webhook delivered by Clio
+      operationId: deliverVelaAlert
+      summary: Outbound critical alert or recovery webhook delivered by Vela
       description: |
-        Sent by `clio serve` when a log or metric matches a configured
+        Sent by `vela serve` when a log or metric matches a configured
         `[[remote.webhook]]` sink (after allowlist filtering, redaction,
         payload size capping to <= 4096 bytes, and `EpisodeBudget` deduplication).
 
         ### Signature & delivery ID verification
         1. Reject timestamps outside an acceptable replay window (recommended: +/- 300 seconds).
-        2. Compute `HMAC-SHA256(signing_secret, "{X-Clio-Timestamp}.{raw_request_body}")`
+        2. Compute `HMAC-SHA256(signing_secret, "{X-Vela-Timestamp}.{raw_request_body}")`
            and compare in constant time against the lowercase hex digest after
-           `sha256=` in `X-Clio-Signature`.
-        3. Parse the authenticated JSON body, require `X-Clio-Delivery-Id == event_id`,
+           `sha256=` in `X-Vela-Signature`.
+        3. Parse the authenticated JSON body, require `X-Vela-Delivery-Id == event_id`,
            and deduplicate retries using the authenticated body `event_id`.
 
         ### Delivery semantics
         - `2xx`: Delivery acknowledged; `EpisodeBudget` settles as delivered.
         - `429` or `5xx`: Retryable with capped exponential backoff; the same
-          `X-Clio-Delivery-Id` is reused across retries for receiver idempotency.
+          `X-Vela-Delivery-Id` is reused across retries for receiver idempotency.
         - Other `4xx`: Permanent rejection; dropped and counted in `/stats`.
       parameters:
-        - name: X-Clio-Delivery-Id
+        - name: X-Vela-Delivery-Id
           in: header
           required: true
           description: Unique idempotency key for this event; stable across retries.
@@ -521,14 +521,14 @@ webhooks:
             type: string
             minLength: 8
             maxLength: 128
-        - name: X-Clio-Timestamp
+        - name: X-Vela-Timestamp
           in: header
           required: true
           description: Unix epoch timestamp in seconds when the request was signed.
           schema:
             type: string
             pattern: "^[0-9]{10,13}$"
-        - name: X-Clio-Signature
+        - name: X-Vela-Signature
           in: header
           required: true
           description: "HMAC-SHA256 signature formatted as `sha256=<64-lowercase-hex>`."
@@ -550,9 +550,9 @@ webhooks:
         "204":
           description: Alert accepted with no response body.
         "429":
-          description: Rate limited; Clio retries with backoff (honors Retry-After if present).
+          description: Rate limited; Vela retries with backoff (honors Retry-After if present).
         "500":
-          description: Receiver failure; Clio retries with capped backoff.
+          description: Receiver failure; Vela retries with capped backoff.
 
 components:
   securitySchemes:
@@ -560,7 +560,7 @@ components:
       type: http
       scheme: bearer
   headers:
-    ClioMetricPosition:
+    VelaMetricPosition:
       description: |
         Epoch and inclusive write sequence of a fully accepted nonempty
         metric batch. Withheld on partial acceptance and uncertainty.
@@ -570,7 +570,7 @@ components:
         type: string
         pattern: "^[0-9a-f]{32}:[1-9][0-9]{0,19}$"
 
-    ClioLogPosition:
+    VelaLogPosition:
       description: |
         Additive append position receipt emitted ONLY on HTTP 200 responses for fully accepted
         single-stream `POST /v1/logs` batches arriving over the Unix pull socket, bound under
@@ -584,8 +584,8 @@ components:
   schemas:
     BatchImportResponse: {"type": "object", "additionalProperties": false, "required": ["accepted", "deduplicated", "batch_id", "node_id", "tenant_id", "payload_sha256"], "properties": {"accepted": {"type": "boolean"}, "deduplicated": {"type": "boolean"}, "batch_id": {"type": "string"}, "node_id": {"type": "string"}, "tenant_id": {"type": "string"}, "payload_sha256": {"type": "string"}}}
     RelayLeaseItem: {"type": "object", "additionalProperties": false, "required": ["batch_id", "node_id", "lease_id", "lease_expires_ms", "payload_sha256", "envelope", "payload_b64"], "properties": {"batch_id": {"type": "string"}, "node_id": {"type": "string"}, "lease_id": {"type": ["integer","string"],"pattern":"^[0-9]+$"}, "lease_expires_ms": {"type": "integer"}, "payload_sha256": {"type": "string"}, "envelope": {"$ref": "#/components/schemas/BatchEnvelopeV1"}, "payload_b64": {"type": "string"}}}
-    QueryV1: {"title": "Clio Canonical QueryV1 Contract", "description": "Versioned, domain-neutral query IR shared by Clio CLI, remote exec, HTTP APIs, Clio MCP, and wasm32 adapters.", "type": "object", "additionalProperties": false, "required": ["v", "operation", "range"], "properties": {"v": {"type": "integer", "enum": [1]}, "operation": {"type": "object", "required": ["op"], "properties": {"op": {"type": "string", "enum": ["status", "logs", "records", "aggregate", "metrics", "trace", "errors.top", "errors.show", "errors.compare", "slow.top", "slow.show", "perf.compare", "job", "episodes", "assertions", "plan", "compare"]}, "cursor": {"type": "string", "maxLength": 2048, "pattern": "^[A-Za-z0-9_-]+$"}, "select": {"type": "array", "maxItems": 32, "uniqueItems": true, "items": {"type": "string", "minLength": 1, "maxLength": 128}}, "include_body": {"type": "boolean"}, "include_definition": {"type": "boolean"}, "filter": {"type": "string"}, "metric_field": {"type": "string"}, "mode": {"type": "string", "enum": ["lookup", "latest", "anti_join", "semi_join", "left_join"]}, "target": {"oneOf": [{"type": "object", "additionalProperties": false, "properties": {"type": {"const": "record"}, "origin": {"type": "object", "additionalProperties": false, "properties": {"node_id": {"type": "string", "minLength": 1, "maxLength": 512}, "stream_id": {"type": "string", "minLength": 1, "maxLength": 512}, "epoch": {"type": "string", "minLength": 1, "maxLength": 512}, "generation": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}, "ordinal": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}}, "required": ["node_id", "stream_id", "epoch", "generation", "ordinal"]}}, "required": ["type", "origin"]}, {"type": "object", "additionalProperties": false, "properties": {"type": {"const": "span"}, "trace_id": {"type": "string", "pattern": "^[a-f0-9]{32}$"}, "span_id": {"type": "string", "pattern": "^[a-f0-9]{16}$"}}, "required": ["type", "trace_id", "span_id"]}, {"type": "object", "additionalProperties": false, "properties": {"type": {"const": "trace"}, "trace_id": {"type": "string", "pattern": "^[a-f0-9]{32}$"}}, "required": ["type", "trace_id"]}, {"type": "object", "additionalProperties": false, "properties": {"type": {"const": "entity"}, "kind": {"type": "string", "minLength": 1, "maxLength": 64}, "id": {"type": "string", "minLength": 1, "maxLength": 256}}, "required": ["type", "kind", "id"]}]}, "targets": {"type": "array", "maxItems": 256, "items": {"oneOf": [{"type": "object", "additionalProperties": false, "properties": {"type": {"const": "record"}, "origin": {"type": "object", "additionalProperties": false, "properties": {"node_id": {"type": "string", "minLength": 1, "maxLength": 512}, "stream_id": {"type": "string", "minLength": 1, "maxLength": 512}, "epoch": {"type": "string", "minLength": 1, "maxLength": 512}, "generation": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}, "ordinal": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}}, "required": ["node_id", "stream_id", "epoch", "generation", "ordinal"]}}, "required": ["type", "origin"]}, {"type": "object", "additionalProperties": false, "properties": {"type": {"const": "span"}, "trace_id": {"type": "string", "pattern": "^[a-f0-9]{32}$"}, "span_id": {"type": "string", "pattern": "^[a-f0-9]{16}$"}}, "required": ["type", "trace_id", "span_id"]}, {"type": "object", "additionalProperties": false, "properties": {"type": {"const": "trace"}, "trace_id": {"type": "string", "pattern": "^[a-f0-9]{32}$"}}, "required": ["type", "trace_id"]}, {"type": "object", "additionalProperties": false, "properties": {"type": {"const": "entity"}, "kind": {"type": "string", "minLength": 1, "maxLength": 64}, "id": {"type": "string", "minLength": 1, "maxLength": 256}}, "required": ["type", "kind", "id"]}]}}, "recorded_range": {"type": "object", "additionalProperties": false, "properties": {"from_ns": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}, "to_ns": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}}, "required": ["from_ns", "to_ns"]}, "effective_range": {"type": "object", "additionalProperties": false, "properties": {"from_ns": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}, "to_ns": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}}, "required": ["from_ns", "to_ns"]}, "as_of_recorded_ns": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}, "include_retracted": {"type": "boolean"}, "key": {"type": "string", "minLength": 1, "maxLength": 128}, "lineage_id": {"type": "string", "minLength": 1, "maxLength": 128}, "left": {"type": "string", "enum": ["records", "traces"]}, "plan": {"type": "object", "description": "Read-only PlanV1, at most 49152 serialized bytes."}, "baseline": {"type": "object", "additionalProperties": false, "properties": {"time_range": {"type": "object", "additionalProperties": false, "required": ["from_ms", "to_ms"], "properties": {"from_ms": {"type": "integer", "minimum": 0}, "to_ms": {"type": "integer", "minimum": 1}}}, "targets": {"type": "array", "maxItems": 128, "items": {"type": "string", "minLength": 1, "maxLength": 128}}, "service": {"type": "string", "minLength": 1, "maxLength": 128}, "filter": {"type": "string"}, "assertion_filter": {"type": "object"}}, "required": ["time_range"]}, "candidate": {"type": "object", "additionalProperties": false, "properties": {"time_range": {"type": "object", "additionalProperties": false, "required": ["from_ms", "to_ms"], "properties": {"from_ms": {"type": "integer", "minimum": 0}, "to_ms": {"type": "integer", "minimum": 1}}}, "targets": {"type": "array", "maxItems": 128, "items": {"type": "string", "minLength": 1, "maxLength": 128}}, "service": {"type": "string", "minLength": 1, "maxLength": 128}, "filter": {"type": "string"}, "assertion_filter": {"type": "object"}}, "required": ["time_range"]}, "metric_fields": {"type": "array", "maxItems": 8, "items": {"type": "string", "minLength": 1, "maxLength": 128}}, "assertion_keys": {"type": "array", "maxItems": 8, "items": {"type": "string", "minLength": 1, "maxLength": 128}}, "min_samples": {"type": "integer", "minimum": 1}, "value_filter": {"type": "object", "additionalProperties": false, "description": "semi_join and left_join only. eq is exact typed equality; state matches the resolved chain.", "properties": {"eq": {"type": "object", "oneOf": [{"type": "object", "additionalProperties": false, "properties": {"type": {"const": "bool"}, "value": {"type": "boolean"}}, "required": ["type", "value"]}, {"type": "object", "additionalProperties": false, "properties": {"type": {"const": "int"}, "value": {"oneOf": [{"type": "integer", "minimum": -9007199254740991, "maximum": 9007199254740991}, {"type": "object", "additionalProperties": false, "properties": {"@t": {"const": "i64"}, "v": {"type": "string", "pattern": "^-?[1-9][0-9]{0,18}$"}}, "required": ["@t", "v"]}]}}, "required": ["type", "value"]}, {"type": "object", "additionalProperties": false, "properties": {"type": {"const": "float"}, "value": {"type": "number"}}, "required": ["type", "value"]}, {"type": "object", "additionalProperties": false, "properties": {"type": {"const": "string"}, "value": {"type": "string", "maxLength": 1024}}, "required": ["type", "value"]}, {"type": "object", "additionalProperties": false, "properties": {"type": {"const": "json"}, "value": {"description": "At most 8192 serialized bytes."}}, "required": ["type", "value"]}]}, "state": {"type": "string", "enum": ["active", "conflict", "retracted"]}}}}, "allOf": [{"if": {"properties": {"op": {"const": "assertions"}}}, "then": {"required": ["mode"]}}, {"if": {"properties": {"op": {"const": "plan"}}}, "then": {"required": ["plan"]}}, {"if": {"properties": {"op": {"const": "compare"}}}, "then": {"required": ["baseline", "candidate"]}}]}, "targets": {"type": "object", "required": ["mode"], "properties": {"mode": {"type": "string", "enum": ["local", "ids", "group"]}}}, "range": {"type": "object", "additionalProperties": false, "required": ["from_ms", "to_ms"], "properties": {"from_ms": {"type": "integer", "minimum": 0}, "to_ms": {"type": "integer", "minimum": 1}}}, "depth": {"type": "string", "enum": ["summary", "evidence"]}, "budget": {"type": "object", "additionalProperties": false, "properties": {"deadline_ms": {"type": "integer", "minimum": 100}, "max_targets": {"type": "integer", "minimum": 1}, "max_rows": {"type": "integer", "minimum": 1}, "max_bytes": {"type": "integer", "minimum": 256, "maximum": 262144}, "max_groups": {"type": "integer", "minimum": 1}}}, "encoding": {"type": "string", "enum": ["objects", "rows"]}, "tenant_id": {"type": "string", "minLength": 1, "maxLength": 128}, "capture_snapshot": {"type": "boolean", "description": "Return the reproducible frontier this page observed. Excludes cursor and snapshot."}, "snapshot": {"$ref": "#/components/schemas/SnapshotFrontierV1"}}}
-    SnapshotFrontierV1: {"title": "Clio SnapshotFrontierV1 Contract", "description": "Reproducible read frontier. The serialized document is at most 32768 bytes and is refused, never truncated, above that.", "type": "object", "additionalProperties": false, "required": ["v", "snapshot_id", "created_ms", "as_of_ms", "targets"], "properties": {"v": {"type": "integer", "enum": [1]}, "snapshot_id": {"type": "string", "pattern": "^snap_[0-9a-f]{64}$", "description": "snap_ + sha256 of the RFC 8785 frontier without snapshot_id, created_ms and pin_ids."}, "created_ms": {"type": "integer", "minimum": 0}, "as_of_ms": {"type": "integer", "minimum": 0}, "semantic_hash": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}, "pin_ids": {"type": "array", "maxItems": 64, "items": {"type": "string", "minLength": 1, "maxLength": 96, "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$"}}, "targets": {"type": "array", "minItems": 1, "maxItems": 64, "items": {"type": "object", "additionalProperties": false, "required": ["target_id", "node_id", "streams"], "properties": {"target_id": {"type": "string", "minLength": 1, "maxLength": 128}, "node_id": {"type": "string", "minLength": 1, "maxLength": 512}, "streams": {"type": "array", "maxItems": 256, "items": {"type": "object", "additionalProperties": false, "required": ["stream_id", "generation_ranges", "max_generation", "legacy"], "properties": {"stream_id": {"type": "string", "pattern": "^(logs|traces)/[^/\\\\]{1,255}$"}, "generation_ranges": {"type": "array", "maxItems": 64, "items": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "integer", "minimum": 0}}, "description": "Sorted disjoint closed intervals [first, last]."}, "max_generation": {"type": "integer", "minimum": 0}, "max_ordinal": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}, "max_ordinal_epoch": {"type": "string", "pattern": "^[0-9a-f]{32}$"}, "pruned_through_ms": {"type": "integer", "minimum": 0}, "legacy": {"type": "boolean"}}}}, "assertions": {"type": "object", "additionalProperties": false, "required": ["manifest_generation", "manifest_sha256", "last_recorded_ns", "pruned_through_ns"], "properties": {"manifest_generation": {"type": "integer", "minimum": 0}, "manifest_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "last_recorded_ns": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}, "pruned_through_ns": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}}}, "artifacts": {"type": "object", "additionalProperties": false, "required": ["manifest_generation", "manifest_sha256", "domain_key_fingerprint"], "properties": {"manifest_generation": {"type": "integer", "minimum": 0}, "manifest_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "domain_key_fingerprint": {"type": "string", "minLength": 1, "maxLength": 128}, "pinned_artifact_ids": {"type": "array", "maxItems": 64, "uniqueItems": true, "items": {"type": "string", "minLength": 1, "maxLength": 128}}}}}}}}}
+    QueryV1: {"title": "Vela Canonical QueryV1 Contract", "description": "Versioned, domain-neutral query IR shared by Vela CLI, remote exec, HTTP APIs, Vela MCP, and wasm32 adapters.", "type": "object", "additionalProperties": false, "required": ["v", "operation", "range"], "properties": {"v": {"type": "integer", "enum": [1]}, "operation": {"type": "object", "required": ["op"], "properties": {"op": {"type": "string", "enum": ["status", "logs", "records", "aggregate", "metrics", "trace", "errors.top", "errors.show", "errors.compare", "slow.top", "slow.show", "perf.compare", "job", "episodes", "assertions", "plan", "compare"]}, "cursor": {"type": "string", "maxLength": 2048, "pattern": "^[A-Za-z0-9_-]+$"}, "select": {"type": "array", "maxItems": 32, "uniqueItems": true, "items": {"type": "string", "minLength": 1, "maxLength": 128}}, "include_body": {"type": "boolean"}, "include_definition": {"type": "boolean"}, "filter": {"type": "string"}, "metric_field": {"type": "string"}, "mode": {"type": "string", "enum": ["lookup", "latest", "anti_join", "semi_join", "left_join"]}, "target": {"oneOf": [{"type": "object", "additionalProperties": false, "properties": {"type": {"const": "record"}, "origin": {"type": "object", "additionalProperties": false, "properties": {"node_id": {"type": "string", "minLength": 1, "maxLength": 512}, "stream_id": {"type": "string", "minLength": 1, "maxLength": 512}, "epoch": {"type": "string", "minLength": 1, "maxLength": 512}, "generation": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}, "ordinal": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}}, "required": ["node_id", "stream_id", "epoch", "generation", "ordinal"]}}, "required": ["type", "origin"]}, {"type": "object", "additionalProperties": false, "properties": {"type": {"const": "span"}, "trace_id": {"type": "string", "pattern": "^[a-f0-9]{32}$"}, "span_id": {"type": "string", "pattern": "^[a-f0-9]{16}$"}}, "required": ["type", "trace_id", "span_id"]}, {"type": "object", "additionalProperties": false, "properties": {"type": {"const": "trace"}, "trace_id": {"type": "string", "pattern": "^[a-f0-9]{32}$"}}, "required": ["type", "trace_id"]}, {"type": "object", "additionalProperties": false, "properties": {"type": {"const": "entity"}, "kind": {"type": "string", "minLength": 1, "maxLength": 64}, "id": {"type": "string", "minLength": 1, "maxLength": 256}}, "required": ["type", "kind", "id"]}]}, "targets": {"type": "array", "maxItems": 256, "items": {"oneOf": [{"type": "object", "additionalProperties": false, "properties": {"type": {"const": "record"}, "origin": {"type": "object", "additionalProperties": false, "properties": {"node_id": {"type": "string", "minLength": 1, "maxLength": 512}, "stream_id": {"type": "string", "minLength": 1, "maxLength": 512}, "epoch": {"type": "string", "minLength": 1, "maxLength": 512}, "generation": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}, "ordinal": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}}, "required": ["node_id", "stream_id", "epoch", "generation", "ordinal"]}}, "required": ["type", "origin"]}, {"type": "object", "additionalProperties": false, "properties": {"type": {"const": "span"}, "trace_id": {"type": "string", "pattern": "^[a-f0-9]{32}$"}, "span_id": {"type": "string", "pattern": "^[a-f0-9]{16}$"}}, "required": ["type", "trace_id", "span_id"]}, {"type": "object", "additionalProperties": false, "properties": {"type": {"const": "trace"}, "trace_id": {"type": "string", "pattern": "^[a-f0-9]{32}$"}}, "required": ["type", "trace_id"]}, {"type": "object", "additionalProperties": false, "properties": {"type": {"const": "entity"}, "kind": {"type": "string", "minLength": 1, "maxLength": 64}, "id": {"type": "string", "minLength": 1, "maxLength": 256}}, "required": ["type", "kind", "id"]}]}}, "recorded_range": {"type": "object", "additionalProperties": false, "properties": {"from_ns": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}, "to_ns": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}}, "required": ["from_ns", "to_ns"]}, "effective_range": {"type": "object", "additionalProperties": false, "properties": {"from_ns": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}, "to_ns": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}}, "required": ["from_ns", "to_ns"]}, "as_of_recorded_ns": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}, "include_retracted": {"type": "boolean"}, "key": {"type": "string", "minLength": 1, "maxLength": 128}, "lineage_id": {"type": "string", "minLength": 1, "maxLength": 128}, "left": {"type": "string", "enum": ["records", "traces"]}, "plan": {"type": "object", "description": "Read-only PlanV1, at most 49152 serialized bytes."}, "baseline": {"type": "object", "additionalProperties": false, "properties": {"time_range": {"type": "object", "additionalProperties": false, "required": ["from_ms", "to_ms"], "properties": {"from_ms": {"type": "integer", "minimum": 0}, "to_ms": {"type": "integer", "minimum": 1}}}, "targets": {"type": "array", "maxItems": 128, "items": {"type": "string", "minLength": 1, "maxLength": 128}}, "service": {"type": "string", "minLength": 1, "maxLength": 128}, "filter": {"type": "string"}, "assertion_filter": {"type": "object"}}, "required": ["time_range"]}, "candidate": {"type": "object", "additionalProperties": false, "properties": {"time_range": {"type": "object", "additionalProperties": false, "required": ["from_ms", "to_ms"], "properties": {"from_ms": {"type": "integer", "minimum": 0}, "to_ms": {"type": "integer", "minimum": 1}}}, "targets": {"type": "array", "maxItems": 128, "items": {"type": "string", "minLength": 1, "maxLength": 128}}, "service": {"type": "string", "minLength": 1, "maxLength": 128}, "filter": {"type": "string"}, "assertion_filter": {"type": "object"}}, "required": ["time_range"]}, "metric_fields": {"type": "array", "maxItems": 8, "items": {"type": "string", "minLength": 1, "maxLength": 128}}, "assertion_keys": {"type": "array", "maxItems": 8, "items": {"type": "string", "minLength": 1, "maxLength": 128}}, "min_samples": {"type": "integer", "minimum": 1}, "value_filter": {"type": "object", "additionalProperties": false, "description": "semi_join and left_join only. eq is exact typed equality; state matches the resolved chain.", "properties": {"eq": {"type": "object", "oneOf": [{"type": "object", "additionalProperties": false, "properties": {"type": {"const": "bool"}, "value": {"type": "boolean"}}, "required": ["type", "value"]}, {"type": "object", "additionalProperties": false, "properties": {"type": {"const": "int"}, "value": {"oneOf": [{"type": "integer", "minimum": -9007199254740991, "maximum": 9007199254740991}, {"type": "object", "additionalProperties": false, "properties": {"@t": {"const": "i64"}, "v": {"type": "string", "pattern": "^-?[1-9][0-9]{0,18}$"}}, "required": ["@t", "v"]}]}}, "required": ["type", "value"]}, {"type": "object", "additionalProperties": false, "properties": {"type": {"const": "float"}, "value": {"type": "number"}}, "required": ["type", "value"]}, {"type": "object", "additionalProperties": false, "properties": {"type": {"const": "string"}, "value": {"type": "string", "maxLength": 1024}}, "required": ["type", "value"]}, {"type": "object", "additionalProperties": false, "properties": {"type": {"const": "json"}, "value": {"description": "At most 8192 serialized bytes."}}, "required": ["type", "value"]}]}, "state": {"type": "string", "enum": ["active", "conflict", "retracted"]}}}}, "allOf": [{"if": {"properties": {"op": {"const": "assertions"}}}, "then": {"required": ["mode"]}}, {"if": {"properties": {"op": {"const": "plan"}}}, "then": {"required": ["plan"]}}, {"if": {"properties": {"op": {"const": "compare"}}}, "then": {"required": ["baseline", "candidate"]}}]}, "targets": {"type": "object", "required": ["mode"], "properties": {"mode": {"type": "string", "enum": ["local", "ids", "group"]}}}, "range": {"type": "object", "additionalProperties": false, "required": ["from_ms", "to_ms"], "properties": {"from_ms": {"type": "integer", "minimum": 0}, "to_ms": {"type": "integer", "minimum": 1}}}, "depth": {"type": "string", "enum": ["summary", "evidence"]}, "budget": {"type": "object", "additionalProperties": false, "properties": {"deadline_ms": {"type": "integer", "minimum": 100}, "max_targets": {"type": "integer", "minimum": 1}, "max_rows": {"type": "integer", "minimum": 1}, "max_bytes": {"type": "integer", "minimum": 256, "maximum": 262144}, "max_groups": {"type": "integer", "minimum": 1}}}, "encoding": {"type": "string", "enum": ["objects", "rows"]}, "tenant_id": {"type": "string", "minLength": 1, "maxLength": 128}, "capture_snapshot": {"type": "boolean", "description": "Return the reproducible frontier this page observed. Excludes cursor and snapshot."}, "snapshot": {"$ref": "#/components/schemas/SnapshotFrontierV1"}}}
+    SnapshotFrontierV1: {"title": "Vela SnapshotFrontierV1 Contract", "description": "Reproducible read frontier. The serialized document is at most 32768 bytes and is refused, never truncated, above that.", "type": "object", "additionalProperties": false, "required": ["v", "snapshot_id", "created_ms", "as_of_ms", "targets"], "properties": {"v": {"type": "integer", "enum": [1]}, "snapshot_id": {"type": "string", "pattern": "^snap_[0-9a-f]{64}$", "description": "snap_ + sha256 of the RFC 8785 frontier without snapshot_id, created_ms and pin_ids."}, "created_ms": {"type": "integer", "minimum": 0}, "as_of_ms": {"type": "integer", "minimum": 0}, "semantic_hash": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}, "pin_ids": {"type": "array", "maxItems": 64, "items": {"type": "string", "minLength": 1, "maxLength": 96, "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$"}}, "targets": {"type": "array", "minItems": 1, "maxItems": 64, "items": {"type": "object", "additionalProperties": false, "required": ["target_id", "node_id", "streams"], "properties": {"target_id": {"type": "string", "minLength": 1, "maxLength": 128}, "node_id": {"type": "string", "minLength": 1, "maxLength": 512}, "streams": {"type": "array", "maxItems": 256, "items": {"type": "object", "additionalProperties": false, "required": ["stream_id", "generation_ranges", "max_generation", "legacy"], "properties": {"stream_id": {"type": "string", "pattern": "^(logs|traces)/[^/\\\\]{1,255}$"}, "generation_ranges": {"type": "array", "maxItems": 64, "items": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "integer", "minimum": 0}}, "description": "Sorted disjoint closed intervals [first, last]."}, "max_generation": {"type": "integer", "minimum": 0}, "max_ordinal": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}, "max_ordinal_epoch": {"type": "string", "pattern": "^[0-9a-f]{32}$"}, "pruned_through_ms": {"type": "integer", "minimum": 0}, "legacy": {"type": "boolean"}}}}, "assertions": {"type": "object", "additionalProperties": false, "required": ["manifest_generation", "manifest_sha256", "last_recorded_ns", "pruned_through_ns"], "properties": {"manifest_generation": {"type": "integer", "minimum": 0}, "manifest_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "last_recorded_ns": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}, "pruned_through_ns": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}}}, "artifacts": {"type": "object", "additionalProperties": false, "required": ["manifest_generation", "manifest_sha256", "domain_key_fingerprint"], "properties": {"manifest_generation": {"type": "integer", "minimum": 0}, "manifest_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "domain_key_fingerprint": {"type": "string", "minLength": 1, "maxLength": 128}, "pinned_artifact_ids": {"type": "array", "maxItems": 64, "uniqueItems": true, "items": {"type": "string", "minLength": 1, "maxLength": 128}}}}}}}}}
     StreamPinRequest: {"type": "object", "additionalProperties": false, "required": ["kind", "stream", "min_generation", "max_generation", "ttl_ms"], "properties": {"kind": {"type": "string", "enum": ["logs", "traces"]}, "stream": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,95}$"}, "pin_id": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,95}$"}, "min_generation": {"type": "integer", "minimum": 0}, "max_generation": {"type": "integer", "minimum": 0}, "reason": {"type": "string", "minLength": 1, "maxLength": 256}, "snapshot_id": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,95}$"}, "ttl_ms": {"type": "integer", "minimum": 1}}}
     StreamPin: {"type": "object", "additionalProperties": false, "required": ["kind", "stream", "pin_id", "min_generation", "max_generation", "created_ms", "expires_ms"], "properties": {"kind": {"type": "string", "enum": ["logs", "traces"]}, "stream": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,95}$"}, "pin_id": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,95}$"}, "min_generation": {"type": "integer", "minimum": 0}, "max_generation": {"type": "integer", "minimum": 0}, "reason": {"type": "string", "minLength": 1, "maxLength": 256}, "snapshot_id": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,95}$"}, "created_ms": {"type": "integer", "minimum": 0}, "expires_ms": {"type": "integer", "minimum": 0}}}
     AssertionInput: {"type": "object", "additionalProperties": false, "properties": {"assertion_id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_.:-]+$"}, "target": {"oneOf": [{"type": "object", "additionalProperties": false, "properties": {"type": {"const": "record"}, "origin": {"type": "object", "additionalProperties": false, "properties": {"node_id": {"type": "string", "minLength": 1, "maxLength": 512}, "stream_id": {"type": "string", "minLength": 1, "maxLength": 512}, "epoch": {"type": "string", "minLength": 1, "maxLength": 512}, "generation": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}, "ordinal": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}}, "required": ["node_id", "stream_id", "epoch", "generation", "ordinal"]}}, "required": ["type", "origin"]}, {"type": "object", "additionalProperties": false, "properties": {"type": {"const": "span"}, "trace_id": {"type": "string", "pattern": "^[a-f0-9]{32}$"}, "span_id": {"type": "string", "pattern": "^[a-f0-9]{16}$"}}, "required": ["type", "trace_id", "span_id"]}, {"type": "object", "additionalProperties": false, "properties": {"type": {"const": "trace"}, "trace_id": {"type": "string", "pattern": "^[a-f0-9]{32}$"}}, "required": ["type", "trace_id"]}, {"type": "object", "additionalProperties": false, "properties": {"type": {"const": "entity"}, "kind": {"type": "string", "minLength": 1, "maxLength": 64}, "id": {"type": "string", "minLength": 1, "maxLength": 256}}, "required": ["type", "kind", "id"]}]}, "key": {"type": "string", "minLength": 1, "maxLength": 128}, "lineage_id": {"type": "string", "minLength": 1, "maxLength": 128}, "revision": {"type": "string", "pattern": "^[1-9][0-9]{0,19}$"}, "op": {"oneOf": [{"type": "object", "additionalProperties": false, "properties": {"type": {"const": "set"}, "value": {"oneOf": [{"type": "object", "additionalProperties": false, "properties": {"type": {"const": "bool"}, "value": {"type": "boolean"}}, "required": ["type", "value"]}, {"type": "object", "additionalProperties": false, "properties": {"type": {"const": "int"}, "value": {"oneOf": [{"type": "integer", "minimum": -9007199254740991, "maximum": 9007199254740991}, {"type": "object", "additionalProperties": false, "properties": {"@t": {"const": "i64"}, "v": {"type": "string", "pattern": "^-?[1-9][0-9]{0,18}$"}}, "required": ["@t", "v"]}]}}, "required": ["type", "value"]}, {"type": "object", "additionalProperties": false, "properties": {"type": {"const": "float"}, "value": {"type": "number"}}, "required": ["type", "value"]}, {"type": "object", "additionalProperties": false, "properties": {"type": {"const": "string"}, "value": {"type": "string", "maxLength": 1024}}, "required": ["type", "value"]}, {"type": "object", "additionalProperties": false, "properties": {"type": {"const": "json"}, "value": {"description": "At most 8192 serialized bytes."}}, "required": ["type", "value"]}]}, "rationale": {"type": ["string", "null"], "maxLength": 4096}, "inline_evidence": {"type": "array", "maxItems": 4, "items": {}}, "evidence_refs": {"type": "array", "maxItems": 16, "items": {}}}, "required": ["type", "value"]}, {"type": "object", "additionalProperties": false, "properties": {"type": {"const": "retract"}, "reason": {"type": ["string", "null"], "maxLength": 1024}}, "required": ["type"]}]}, "actor": {"type": ["string", "null"], "maxLength": 128}, "effective_time_ns": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}}, "required": ["assertion_id", "target", "key", "lineage_id", "revision", "op"]}
@@ -791,13 +791,13 @@ components:
       properties:
         event_id:
           type: string
-          description: Unique event identifier matching X-Clio-Delivery-Id.
+          description: Unique event identifier matching X-Vela-Delivery-Id.
           minLength: 8
           maxLength: 128
         kind:
           type: string
           enum: [alert, test]
-          description: "`test` is emitted only by `clio webhook test`."
+          description: "`test` is emitted only by `vela webhook test`."
         state:
           type: string
           enum: [firing, resolved]
@@ -905,10 +905,10 @@ components:
       properties:
         kind:
           type: string
-          enum: [log_fs, journald, victoria_logs, trace, clio]
+          enum: [log_fs, journald, victoria_logs, trace, vela, clio]
         locator:
           type: string
-          description: Stream path, systemd unit, or source name for on-demand `clio query` / `clio trace`.
+          description: Stream path, systemd unit, or source name for on-demand `vela query` / `vela trace`.
           minLength: 1
           maxLength: 512
 

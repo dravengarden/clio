@@ -1,6 +1,6 @@
 {
-  "description": "Deterministic Clio-Log-Position receipt header and GET /stats storage.synced_through proof vectors matching spec/openapi.yaml.",
-  "receipt_header_name": "Clio-Log-Position",
+  "description": "Deterministic Vela-Log-Position receipt header and GET /stats storage.synced_through proof vectors matching spec/openapi.yaml.",
+  "receipt_header_name": "Vela-Log-Position",
   "receipt_header_value": "stream=journal; epoch=0123456789abcdef0123456789abcdef; generation=2; end_byte=8192",
   "parsed_receipt": {
     "stream": "journal",

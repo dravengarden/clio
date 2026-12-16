@@ -1,16 +1,16 @@
 {
   "name": "@PACKAGE@",
   "version": "@VERSION@",
-  "description": "Prebuilt clio CLI binary for @TRIPLE@ (installed through @dravengarden/clio)",
+  "description": "Prebuilt vela CLI binary for @TRIPLE@ (installed through vela-observability)",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/dravengarden/clio.git",
+    "url": "git+https://github.com/dravengarden/vela.git",
     "directory": "packaging/npm/platform"
   },
-  "homepage": "https://dravengarden.github.io/clio/",
+  "homepage": "https://dravengarden.github.io/vela/",
   "bugs": {
-    "url": "https://github.com/dravengarden/clio/issues"
+    "url": "https://github.com/dravengarden/vela/issues"
   },
   "os": [
     "@NPM_OS@"
@@ -19,7 +19,7 @@
     "@NPM_CPU@"
   ],
   "files": [
-    "bin/clio",
+    "bin/vela",
     "LICENSE",
     "README.md"
   ],

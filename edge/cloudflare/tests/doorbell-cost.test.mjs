@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { runtime, batch, item, tokens } from "./runtime.mjs";
-import { ClioDoorbellDO } from "../../../rust/target/edge/doorbell.js";
+import { VelaDoorbellDO } from "../../../rust/target/edge/doorbell.js";
 import { uint } from "../../../rust/target/edge/cost.js";
 
 class Socket {
@@ -52,7 +52,7 @@ function setup() {
       super(body, init);
     }
   };
-  const fresh = () => new ClioDoorbellDO(ctx, rt.env);
+  const fresh = () => new VelaDoorbellDO(ctx, rt.env);
   rt.env.DOORBELL = { idFromName: (x) => x, get: () => fresh() };
   rt.env.DOORBELL_NODES = ["example/edge"];
   const upgrade = (node = "edge", role = "doorbell") =>
@@ -108,7 +108,7 @@ test("atomic cost breaker and actual settlement preserve lossless counters", asy
   assert.deepEqual(results.map((r) => r.status).sort(), [200, 429]);
   const denied = results.find((r) => r.status === 429);
   assert.ok(denied.headers.get("Retry-After"));
-  assert.ok(results.find((r) => r.ok).headers.get("X-Clio-Cost-Warning"));
+  assert.ok(results.find((r) => r.ok).headers.get("X-Vela-Cost-Warning"));
   env.LIMITS = '{"r2_class_a_ops":"2"}';
   await send(push(batch()));
   const row = db.prepare("select * from cost_windows").get();

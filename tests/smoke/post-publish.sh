@@ -17,7 +17,7 @@ fi
 if [[ " ${ecosystems[*]} " == *" all "* ]]; then
   ecosystems=(github npm pypi cargo)
 fi
-repository=${CLIO_REPOSITORY:-dravengarden/clio}
+repository=${VELA_REPOSITORY:-dravengarden/vela}
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 repo_root=$(cd "$script_dir/../.." && pwd -P)
 
@@ -27,7 +27,7 @@ trap 'rm -rf "$work_dir"' EXIT
 expect_version() {
   local output
   output=$("$@")
-  [[ $output == "clio $version" ]] || {
+  [[ $output == "vela $version" ]] || {
     printf 'unexpected version output from %s: %s\n' "$*" "$output" >&2
     exit 1
   }
@@ -47,10 +47,10 @@ smoke_github() {
   triple=$(host_triple)
   mkdir -p "$dir"
   gh release download "v$version" --repo "$repository" --dir "$dir" \
-    --pattern "clio-$version-$triple.tar.gz" --pattern "clio-$version-$triple.tar.gz.sha256"
-  (cd "$dir" && sha256sum -c "clio-$version-$triple.tar.gz.sha256")
-  tar -xzf "$dir/clio-$version-$triple.tar.gz" -C "$dir"
-  expect_version "$dir/clio-$version-$triple/clio" --version
+    --pattern "vela-$version-$triple.tar.gz" --pattern "vela-$version-$triple.tar.gz.sha256"
+  (cd "$dir" && sha256sum -c "vela-$version-$triple.tar.gz.sha256")
+  tar -xzf "$dir/vela-$version-$triple.tar.gz" -C "$dir"
+  expect_version "$dir/vela-$version-$triple/vela" --version
   # The full published asset inventory must equal the release matrix.
   gh release view "v$version" --repo "$repository" --json assets --jq '.assets[].name' |
     sort >"$dir/actual"
@@ -66,13 +66,13 @@ smoke_npm() {
   local dir=$work_dir/npm
   mkdir -p "$dir/project"
   export npm_config_cache=$dir/cache npm_config_audit=false npm_config_fund=false
-  npm exec --yes --package="@dravengarden/clio@$version" -- clio --version |
-    grep -Fxq "clio $version"
+  npm exec --yes --package="vela-observability@$version" -- vela --version |
+    grep -Fxq "vela $version"
   (
     cd "$dir/project"
     npm init -y >/dev/null
-    npm install --no-package-lock "@dravengarden/clio@$version" >/dev/null
-    expect_version node_modules/.bin/clio --version
+    npm install --no-package-lock "vela-observability@$version" >/dev/null
+    expect_version node_modules/.bin/vela --version
   )
   echo "npm smoke OK"
 }
@@ -81,10 +81,10 @@ smoke_pypi() {
   local dir=$work_dir/pypi
   mkdir -p "$dir"
   export UV_CACHE_DIR=$dir/cache UV_NO_CONFIG=1
-  uvx --from "clio-logs==$version" clio --version | grep -Fxq "clio $version"
+  uvx --from "vela-observability==$version" vela --version | grep -Fxq "vela $version"
   uv venv --quiet "$dir/venv"
-  uv pip install --quiet --python "$dir/venv/bin/python" "clio-logs==$version"
-  expect_version "$dir/venv/bin/clio" --version
+  uv pip install --quiet --python "$dir/venv/bin/python" "vela-observability==$version"
+  expect_version "$dir/venv/bin/vela" --version
   echo "pypi smoke OK"
 }
 
@@ -92,22 +92,22 @@ smoke_cargo() {
   local dir=$work_dir/cargo
   mkdir -p "$dir"
   CARGO_HOME=$dir/home CARGO_TARGET_DIR=$dir/target \
-    cargo install clio-cli --version "=$version" --locked --root "$dir/root" --quiet
-  expect_version "$dir/root/bin/clio" --version
+    cargo install vela-observability --version "=$version" --locked --root "$dir/root" --quiet
+  expect_version "$dir/root/bin/vela" --version
   mkdir -p "$dir/consumer/src"
   cat >"$dir/consumer/Cargo.toml" <<EOF
 [package]
-name = "clio-smoke"
+name = "vela-smoke"
 version = "0.0.0"
 edition = "2024"
 publish = false
 
 [dependencies]
-clio-core = "=$version"
-clio-fs = "=$version"
-clio-otlp = "=$version"
-clio-sources = "=$version"
-clio-server = "=$version"
+vela-observability-core = "=$version"
+vela-observability-fs = "=$version"
+vela-observability-otlp = "=$version"
+vela-observability-sources = "=$version"
+vela-observability-server = "=$version"
 EOF
   printf 'fn main() {}\n' >"$dir/consumer/src/main.rs"
   (cd "$dir/consumer" && CARGO_HOME=$dir/home CARGO_TARGET_DIR=$dir/target cargo build --quiet)
@@ -120,4 +120,4 @@ for ecosystem in "${ecosystems[@]}"; do
     *) printf 'unknown ecosystem: %s\n' "$ecosystem" >&2; exit 2 ;;
   esac
 done
-printf 'post-publish smoke OK for Clio %s (%s)\n' "$version" "${ecosystems[*]}"
+printf 'post-publish smoke OK for Vela %s (%s)\n' "$version" "${ecosystems[*]}"

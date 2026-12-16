@@ -1,0 +1,26 @@
+[package]
+name = "vela-observability-otlp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+readme = "../../../packaging/cargo/vela-observability-otlp.md"
+keywords = ["opentelemetry", "otlp", "logging", "observability", "telemetry"]
+categories = ["development-tools::debugging", "parser-implementations"]
+description = "OTLP/JSON logs decoding into Vela record records and resource definitions"
+
+
+[lib]
+name = "vela_otlp"
+[dependencies]
+vela-observability-core.workspace = true
+prost.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

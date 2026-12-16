@@ -1,6 +1,6 @@
 ## Summary
 
-<!-- Explain the user-visible change and why it belongs in Clio. -->
+<!-- Explain the user-visible change and why it belongs in Vela. -->
 
 ## Scope
 

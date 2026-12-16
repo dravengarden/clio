@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Build the complete release artifact set into an empty DIST directory:
 #   1. Linux CLI archives from pinned Nix (.#release, .#release-aarch64);
-#   2. the macOS archive from the release Mac (CLIO_MACOS_BUILD_HOST), or a
-#      prebuilt one copied from CLIO_MACOS_ARCHIVE_DIR;
+#   2. the macOS archive from the release Mac (VELA_MACOS_BUILD_HOST), or a
+#      prebuilt one copied from VELA_MACOS_ARCHIVE_DIR;
 #   3. npm, PyPI, and crates.io assets derived from those archives/sources;
 #   4. an exact comparison against packaging/release-matrix.json.
 #
@@ -56,18 +56,18 @@ exclude=()
 if [[ $skip_macos == 1 ]]; then
   exclude=(aarch64-apple-darwin)
 fi
-export CLIO_RELEASE_EXCLUDE_TARGETS="${exclude[*]}"
+export VELA_RELEASE_EXCLUDE_TARGETS="${exclude[*]}"
 
 x86_release=$(nix build .#release --print-out-paths --no-link -L)
 arm_release=$(nix build .#release-aarch64 --print-out-paths --no-link -L)
 install -m 0644 "$x86_release"/* "$arm_release"/* "$dist/"
 
 if [[ $skip_macos == 0 ]]; then
-  mac_archive=clio-$version-aarch64-apple-darwin.tar.gz
+  mac_archive=vela-$version-aarch64-apple-darwin.tar.gz
   # Always built from this commit on the release Mac, where its native
   # acceptance test runs; prebuilt archives are not accepted.
   signing=()
-  if [[ ${CLIO_MACOS_SIGNING:-developer-id} == adhoc ]]; then
+  if [[ ${VELA_MACOS_SIGNING:-developer-id} == adhoc ]]; then
     signing=(--adhoc)
   fi
   scripts/build-macos-release-assets-remote "${signing[@]}" "$dist"
@@ -83,4 +83,4 @@ for target in "${exclude[@]}"; do
   check_args+=(--exclude-target "$target")
 done
 scripts/release-matrix check "$version" "$dist" "${check_args[@]}"
-printf 'built Clio %s release assets in %s\n' "$version" "$dist"
+printf 'built Vela %s release assets in %s\n' "$version" "$dist"

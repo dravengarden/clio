@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/dravengarden/clio/contracts/rule-v1.json",
-  "title": "Clio RuleV1",
-  "description": "One [[compute.rules]] entry. All durations in milliseconds. Window variables use window_reducer names. Check resource and CEL constraints with clio rule check. Raw metric rules use metric_query or metric_plan. Each numeric result binds value (double). group_by selects a unique output label. Without it the full label set identifies the episode.",
+  "$id": "https://github.com/dravengarden/vela/contracts/rule-v1.json",
+  "title": "Vela RuleV1",
+  "description": "One [[compute.rules]] entry. All durations in milliseconds. Window variables use window_reducer names. Check resource and CEL constraints with vela rule check. Raw metric rules use metric_query or metric_plan. Each numeric result binds value (double). group_by selects a unique output label. Without it the full label set identifies the episode.",
   "type": "object",
   "additionalProperties": false,
   "required": [

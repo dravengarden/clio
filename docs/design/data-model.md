@@ -2,7 +2,7 @@
 description: Records the historical 0.2 design for telemetry records, metrics, and legacy row mapping.
 ---
 
-# Clio data model
+# Vela data model
 
 Status: **Draft, revision 7** (aligned with the file-based storage,
 revision 10). Part of the [design](overview.md).
@@ -22,12 +22,12 @@ specification; phase 2 pins exact releases in `docs/otel-mapping.md`.
 
 ## 2. Import fidelity
 
-- OTLP/JSON logs (`clio ingest --format otlp-json`) are stored as received:
+- OTLP/JSON logs (`vela ingest --format otlp-json`) are stored as received:
   all `LogRecord` fields, resource and scope (with attributes, dropped counts,
   schema URLs), unchanged. Unknown fields are ignored and counted; malformed
   items (invalid ids, out-of-range integers, unrepresentable values) are
   rejected and counted; valid siblings continue.
-- Clio-generated data applies Clio's limits when it is created and records
+- Vela-generated data applies Vela's limits when it is created and records
   them in `dropped_*_count`.
 
 ## 3. Values
@@ -49,8 +49,8 @@ A kvlist that itself contains the key `@t` is written as
 integers as `bigint` and writes them without going through `number`.
 
 The logging APIs accept only these value types, so a log call cannot carry
-an arbitrary object: Rust `clio_core::AttrValue` (`Str`, `Int`, `Float`,
-`Bool`, `Bytes`, `Array`), Go `clio.AttrValue` built with `StringValue`,
+an arbitrary object: Rust `vela_core::AttrValue` (`Str`, `Int`, `Float`,
+`Bool`, `Bytes`, `Array`), Go `vela.AttrValue` built with `StringValue`,
 `IntValue`, `FloatValue`, `BoolValue`, `BytesValue`, `ArrayValue`,
 TypeScript `AttrValue` (`string | number | bigint | boolean | Uint8Array` or
 an array of these; integral numbers are written as integers), and Python
@@ -83,7 +83,7 @@ TypeScript) sets `event_name`, the severity, and the attributes.
 Resource and scope are written once per file, not on every record:
 
 ```json
-{"clio_def":"res","id":2,"resource":{"attributes":{"service.name":"api","host.name":"node-1"}},"resource_schema_url":"","scope":{"name":"api.http","version":"1.4.0"},"scope_schema_url":""}
+{"vela_def":"res","id":2,"resource":{"attributes":{"service.name":"api","host.name":"node-1"}},"resource_schema_url":"","scope":{"name":"api.http","version":"1.4.0"},"scope_schema_url":""}
 ```
 
 The writer emits a definition line before the first record that references
@@ -97,7 +97,7 @@ dictionary with query-local keys.
 
 ## 6. Metrics
 
-0.2.0 stores metrics that Clio computes: delta `sum`, `gauge`, and delta
+0.2.0 stores metrics that Vela computes: delta `sum`, `gauge`, and delta
 `exp_histogram`, following the OTel data-point fields. OTLP metric import is
 deferred.
 
@@ -107,7 +107,7 @@ Interval `k` of width `I` (≥ 10 s) covers `(k·I, (k+1)·I]`, matching OTLP
 delta semantics; points carry `start_time_unix_nano = k·I` and
 `time_unix_nano = (k+1)·I`.
 
-### 6.2 Idempotent emission (`clio agg --emit-metrics`)
+### 6.2 Idempotent emission (`vela agg --emit-metrics`)
 
 - An emitter is identified by `emitter_id` plus a hash of its job definition
   (query, grouping, aggregations, names, width); reopening its stream with a
@@ -137,7 +137,7 @@ delta semantics; points carry `start_time_unix_nano = k·I` and
 
 ### 6.3 Reading metrics
 
-- `clio metrics` reports each interval in the window as `complete`,
+- `vela metrics` reports each interval in the window as `complete`,
   `partial`, `stale`, or `missing`; anything but `complete` makes the result
   `partial`.
 - Within one emitter, `sum` and `exp_histogram` add across intervals and
@@ -163,26 +163,26 @@ delta semantics; points carry `start_time_unix_nano = k·I` and
   trace hint `{"kind":"trace","query":"<trace id>"}`.
 - Trace levels: `off` (default) and `summary`. A `span summary` line
   (`"kind":"span_summary"`, trace and span ids, parent, name, kind, start,
-  duration, status, `res`, ≤ 8 allowlisted attributes) is written by the Clio
+  duration, status, `res`, ≤ 8 allowlisted attributes) is written by the Vela
   span helper into a traces stream. `sampled` and `full` are later work.
-- The writer records trace-level changes as `{"clio_policy":…}` lines in the
+- The writer records trace-level changes as `{"vela_policy":…}` lines in the
   traces stream, and query output lists those periods.
 
 ## 8. `event`
 
 `event`, `verdict`, and `evidence-ref` are unchanged. When
-`clio emit` also logs an event locally it is projected to an OTel Event:
+`vela emit` also logs an event locally it is projected to an OTel Event:
 `created_at` → `time_unix_nano`; `source` → `service.name`; `machine` →
 `host.name`; severity → `severity_number` (1/5/9/13/17/21) plus the original
-text; `event_name = "clio.event"`; title and body → body; the remaining
-fields → attributes under `clio.event.*`. Every transport checks the
+text; `event_name = "vela.event"`; title and body → body; the remaining
+fields → attributes under `vela.event.*`. Every transport checks the
 **final serialized** payload against 4 KiB and trims in a fixed order — body,
 then `attrs`, `labels`, evidence hint `query`/`locator` values, `actions` —
 and returns `payload_too_large` if the required fields alone exceed it.
 
 ## 9. Legacy rows
 
-Legacy rows (Clio 0.1, `contracts/legacy-row.json`) read from legacy
+Legacy rows (Vela 0.1, `contracts/legacy-row.json`) read from legacy
 directories are shown like `record` lines: `ts_ms` → time,
 `level` → severity, `service` → `service.name`, `msg` → body, `fields` →
 attributes, and `id`, `code`, `trace_id` → `legacy.id`, `legacy.code`,

@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/dravengarden/clio/contracts/legacy-row.json",
-  "title": "Clio Legacy Log Row (0.1, read-only)",
-  "description": "Single NDJSON line inside a Clio segmented log file (active.jsonl or *.jsonl.zst).",
+  "$id": "https://github.com/dravengarden/vela/contracts/legacy-row.json",
+  "title": "Vela Legacy Log Row (0.1, read-only)",
+  "description": "Single NDJSON line inside a Vela segmented log file (active.jsonl or *.jsonl.zst).",
   "type": "object",
   "required": ["ts_ms", "level", "service", "msg"],
   "properties": {

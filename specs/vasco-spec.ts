@@ -5,7 +5,7 @@ export default defineSpecConfig({
   visibility: "public",
   areas: {
     compute: {
-      paths: ["rust/crates/clio-compute/**", "rust/crates/clio-promql/**"],
+      paths: ["rust/crates/vela-compute/**", "rust/crates/vela-promql/**"],
       specs: [
         "specs/architecture/system.md",
         "specs/domains/compute.md",
@@ -15,12 +15,12 @@ export default defineSpecConfig({
       requireSpec: true,
     },
     cel: {
-      paths: ["rust/crates/clio-cel/**"],
+      paths: ["rust/crates/vela-cel/**"],
       specs: ["specs/architecture/system.md", "specs/domains/compute.md"],
       requireSpec: true,
     },
     core: {
-      paths: ["rust/crates/clio-core/**"],
+      paths: ["rust/crates/vela-core/**"],
       specs: [
         "specs/architecture/system.md",
         "specs/domains/records.md",
@@ -36,7 +36,7 @@ export default defineSpecConfig({
       requireSpec: true,
     },
     meta: {
-      paths: ["rust/crates/clio-meta/**"],
+      paths: ["rust/crates/vela-meta/**"],
       specs: [
         "specs/architecture/system.md",
         "specs/domains/meta-observability.md",
@@ -44,7 +44,7 @@ export default defineSpecConfig({
       requireSpec: true,
     },
     edge: {
-      paths: ["edge/**", "rust/crates/clio-wasm/**"],
+      paths: ["edge/**", "rust/crates/vela-wasm/**"],
       specs: [
         "specs/architecture/system.md",
         "specs/domains/serverless-edge.md",
@@ -56,7 +56,7 @@ export default defineSpecConfig({
       requireSpec: true,
     },
     spool: {
-      paths: ["rust/crates/clio-spool/**"],
+      paths: ["rust/crates/vela-spool/**"],
       specs: [
         "specs/architecture/system.md",
         "specs/domains/spool-and-service.md",
@@ -68,7 +68,7 @@ export default defineSpecConfig({
       requireSpec: true,
     },
     query: {
-      paths: ["rust/crates/clio-query/**"],
+      paths: ["rust/crates/vela-query/**"],
       specs: [
         "specs/architecture/system.md",
         "specs/domains/query-protocol.md",
@@ -83,7 +83,7 @@ export default defineSpecConfig({
       requireSpec: true,
     },
     mcp: {
-      paths: ["rust/crates/clio-mcp/**"],
+      paths: ["rust/crates/vela-mcp/**"],
       specs: [
         "specs/architecture/system.md",
         "specs/domains/mcp.md",
@@ -96,7 +96,7 @@ export default defineSpecConfig({
       requireSpec: true,
     },
     codec: {
-      paths: ["rust/crates/clio-otlp/**"],
+      paths: ["rust/crates/vela-otlp/**"],
       specs: [
         "specs/domains/otlp.md",
         "specs/domains/traces.md",
@@ -104,7 +104,7 @@ export default defineSpecConfig({
       requireSpec: true,
     },
     storage: {
-      paths: ["rust/crates/clio-fs/**"],
+      paths: ["rust/crates/vela-fs/**"],
       specs: [
         "specs/domains/storage.md",
         "specs/domains/query.md",
@@ -117,12 +117,12 @@ export default defineSpecConfig({
       requireSpec: true,
     },
     sources: {
-      paths: ["rust/crates/clio-sources/**"],
+      paths: ["rust/crates/vela-sources/**"],
       specs: ["specs/domains/sources.md", "specs/domains/compute.md"],
       requireSpec: true,
     },
     collector: {
-      paths: ["rust/crates/clio-server/**"],
+      paths: ["rust/crates/vela-server/**"],
       specs: [
         "specs/architecture/system.md",
         "specs/domains/otlp.md",
@@ -142,7 +142,7 @@ export default defineSpecConfig({
       requireSpec: true,
     },
     cli: {
-      paths: ["rust/crates/clio-cli/**"],
+      paths: ["rust/crates/vela-cli/**"],
       specs: [
         "specs/domains/query.md",
         "specs/domains/query-protocol.md",

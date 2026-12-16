@@ -1,0 +1,21 @@
+[package]
+name = "vela-observability-cel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Bounded offline CEL compiler for Vela telemetry plans"
+
+[lints]
+workspace = true
+
+
+[lib]
+name = "vela_cel"
+[dependencies]
+serde_json.workspace = true
+vela-observability-compute.workspace = true
+regex.workspace = true

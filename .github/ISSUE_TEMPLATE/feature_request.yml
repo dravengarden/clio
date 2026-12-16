@@ -1,5 +1,5 @@
 name: Feature request
-description: Propose a focused improvement that fits Clio's low-cost, zero-SPOF observability core.
+description: Propose a focused improvement that fits Vela's low-cost, zero-SPOF observability core.
 title: "[feature] "
 labels:
   - enhancement
@@ -7,7 +7,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Check [ROADMAP.md](https://github.com/dravengarden/clio/blob/main/ROADMAP.md) first. Clio keeps raw logs local, sends only compact signal to the cloud, and versions every contract; proposals that change a contract need a version decision.
+        Check [ROADMAP.md](https://github.com/dravengarden/vela/blob/main/ROADMAP.md) first. Vela keeps raw logs local, sends only compact signal to the cloud, and versions every contract; proposals that change a contract need a version decision.
   - type: textarea
     id: problem
     attributes:

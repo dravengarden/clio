@@ -3,7 +3,7 @@
 # scripts/build-cargo-release-assets): inventory and manifest checks
 # (internal dependencies by exact version, no path), a full
 # `cargo package --workspace` verification build whose .crate bytes must equal
-# DIST, and an install of the packaged clio-cli source with the packaged
+# DIST, and an install of the packaged vela-observability source with the packaged
 # library crates patched in (they are not on crates.io before publication).
 set -euo pipefail
 export LC_ALL=C
@@ -41,7 +41,7 @@ for field in ("description", "repository", "readme", "keywords", "categories"):
     assert package.get(field), f"{name}: missing {field}"
 for table in ("dependencies", "dev-dependencies", "build-dependencies"):
     for dep, spec in data.get(table, {}).items():
-        if not dep.startswith("clio-"):
+        if not dep.startswith("vela-observability-"):
             continue
         assert isinstance(spec, dict) and "path" not in spec, f"{name}: {dep} keeps a path"
         assert spec.get("version") == f"={version}", f"{name}: {dep} must pin ={version}"
@@ -57,7 +57,7 @@ done
 # from its packaged form and yield byte-identical .crate files.
 export CARGO_TARGET_DIR=$work_dir/target
 dirty=()
-if [[ ${CLIO_RELEASE_ALLOW_DIRTY:-} == 1 ]]; then
+if [[ ${VELA_RELEASE_ALLOW_DIRTY:-} == 1 ]]; then
   dirty=(--allow-dirty)
 fi
 (cd rust && cargo package --workspace --locked "${dirty[@]}")
@@ -73,15 +73,15 @@ done
 patches=()
 for crate in "${crates[@]}"; do
   name=${crate%-"$version".crate}
-  [[ $name == clio-cli ]] && continue
+  [[ $name == vela-observability ]] && continue
   patches+=(--config "patch.crates-io.$name.path=\"$work_dir/unpacked/$name-$version\"")
 done
-cargo install --path "$work_dir/unpacked/clio-cli-$version" \
+cargo install --path "$work_dir/unpacked/vela-observability-$version" \
   --root "$work_dir/install-root" --target-dir "$work_dir/install-target" \
   "${patches[@]}" --quiet
-[[ $("$work_dir/install-root/bin/clio" --version) == "clio $version" ]]
+[[ $("$work_dir/install-root/bin/vela" --version) == "vela $version" ]]
 installed=$(find "$work_dir/install-root/bin" -mindepth 1 -maxdepth 1 -printf '%f\n')
-[[ $installed == clio ]] || {
+[[ $installed == vela ]] || {
   printf 'cargo install produced an unexpected executable set:\n%s\n' "$installed" >&2
   exit 1
 }

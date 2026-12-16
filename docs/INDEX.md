@@ -1,15 +1,15 @@
 ---
 type: docs_index
-description: Clio OTel-native logs and metrics core — product contract, architecture, storage format, OpenTelemetry mapping, query language, operations, install and release, design records, and the agent skill.
+description: Vela OTel-native logs and metrics core — product contract, architecture, storage format, OpenTelemetry mapping, query language, operations, install and release, design records, and the agent skill.
 ---
 
 # Documentation index
 
 ## Scope
 
-Clio is a single-binary, OpenTelemetry-compatible local telemetry blackbox
-(`clio serve`) and zero-SPOF offline diagnostic CLI (`clio query`, `clio trace`,
-`clio agg`, `clio metrics`, `clio stats`, `clio config check`, `clio webhook test`).
+Vela is a single-binary, OpenTelemetry-compatible local telemetry blackbox
+(`vela serve`) and zero-SPOF offline diagnostic CLI (`vela query`, `vela trace`,
+`vela agg`, `vela metrics`, `vela stats`, `vela config check`, `vela webhook test`).
 Applications integrate with official OpenTelemetry SDKs over standard OTLP/HTTP
 with zero proprietary client SDKs. This index lists every Markdown document in the
 repository and separates the normative contract, reference material,
@@ -17,7 +17,7 @@ operations, and design records.
 
 ## Reading order
 
-1. [`README.md`](../README.md) — Overview, install, `clio serve`, and CLI quick start
+1. [`README.md`](../README.md) — Overview, install, `vela serve`, and CLI quick start
 2. [`integration.md`](integration.md) — Official OpenTelemetry SDK recipes (Rust, Go, TypeScript, Python) and signed webhooks
 3. [`design/otel-blackbox.md`](design/otel-blackbox.md) — 0.3.0 architecture, local OTLP blackbox, `RemoteSink`, and OpenAPI 3.1 contract
 3. [`architecture.md`](architecture.md) — Components, write and read paths, source chain, metrics, events, failure behaviour
@@ -48,16 +48,16 @@ operations, and design records.
 ### Operations
 
 - [`runbook.md`](runbook.md) — Inspecting and maintaining streams, retention changes, disk full, owner busy, damaged segments, legacy cutover, metric intervals, ingest, non-zero exits
-- [`install.md`](install.md) — Installing and upgrading the `clio` CLI (npm, PyPI, Cargo, GitHub Releases)
+- [`install.md`](install.md) — Installing and upgrading the `vela` CLI (npm, PyPI, Cargo, GitHub Releases)
 - [`releasing.md`](releasing.md) — Release process and artifact verification
 - [`integration.md`](integration.md) — Integrating applications via official OTel SDKs and OpenAPI 3.1 webhooks
-- [`profiles.md`](profiles.md) — Composable workload profiles (`infra-ops`, `agent-dev`, `frontier-eval`) built purely in TOML over the domain-neutral Clio binary
+- [`profiles.md`](profiles.md) — Composable workload profiles (`infra-ops`, `agent-dev`, `frontier-eval`) built purely in TOML over the domain-neutral Vela binary
 
 ### Design records
 
-Design documents explain why Clio works the way it does. Where they differ
+Design documents explain why Vela works the way it does. Where they differ
 from the documents above, the product contract and reference documents
-describe the shipped 0.3.0 behaviour (note: `product-contract.md` covers the foundational `clio-fs` storage guarantees; see `integration.md`, `design/otel-blackbox.md`, and `spec/openapi.yaml` for 0.3.0 OTLP/HTTP and remote sinks).
+describe the shipped 0.3.0 behaviour (note: `product-contract.md` covers the foundational `vela-observability-fs` storage guarantees; see `integration.md`, `design/otel-blackbox.md`, and `spec/openapi.yaml` for 0.3.0 OTLP/HTTP and remote sinks).
 
 - [`design/otel-blackbox.md`](design/otel-blackbox.md) — Local OTel blackbox redesign, `RemoteSink`, and OpenAPI 3.1 contract
 - [`design/overview.md`](design/overview.md) — Historical 0.2 design overview
@@ -68,11 +68,11 @@ describe the shipped 0.3.0 behaviour (note: `product-contract.md` covers the fou
 
 ### Package READMEs, SDK, and skill
 
-- [`../spec/openapi.yaml`](../spec/openapi.yaml) — OpenAPI 3.1 contract (`/healthz`, `/stats`, `clioAlert` webhook)
-- [`../examples/clio.toml`](../examples/clio.toml) and [`../examples/`](../examples/rust/README.md) — Reference config and official OTel SDK recipes
+- [`../spec/openapi.yaml`](../spec/openapi.yaml) — OpenAPI 3.1 contract (`/healthz`, `/stats`, `velaAlert` webhook)
+- [`../examples/vela.toml`](../examples/vela.toml) and [`../examples/`](../examples/rust/README.md) — Reference config and official OTel SDK recipes
 - [`../examples/profiles/infra-ops/README.md`](../examples/profiles/infra-ops/README.md), [`../examples/profiles/agent-dev/README.md`](../examples/profiles/agent-dev/README.md), and [`../examples/profiles/frontier-eval/README.md`](../examples/profiles/frontier-eval/README.md) — Validated Stage D workload profiles (`infra-ops`, `agent-dev`, `frontier-eval`)
-- [`../packaging/npm/clio/README.md`](../packaging/npm/clio/README.md) — npm `@dravengarden/clio` CLI launcher
-- [`../packaging/pypi/clio-logs/README.md`](../packaging/pypi/clio-logs/README.md) — PyPI `clio-logs` wheels
-- [`../packaging/cargo/clio-cli.md`](../packaging/cargo/clio-cli.md), [`clio-core.md`](../packaging/cargo/clio-core.md), [`clio-fs.md`](../packaging/cargo/clio-fs.md), [`clio-otlp.md`](../packaging/cargo/clio-otlp.md), [`clio-sources.md`](../packaging/cargo/clio-sources.md), [`clio-server.md`](../packaging/cargo/clio-server.md) — crates.io READMEs
-- [`../skills/clio/SKILL.md`](../skills/clio/SKILL.md) — Agent skill for querying, aggregating, and reading metrics with the `clio` CLI
-- [`../skills/clio/references/output.md`](../skills/clio/references/output.md) — JSON output shapes for the skill
+- [`../packaging/npm/vela-observability/README.md`](../packaging/npm/vela-observability/README.md) — npm `vela-observability` CLI launcher
+- [`../packaging/pypi/vela-observability/README.md`](../packaging/pypi/vela-observability/README.md) — PyPI `vela-observability` wheels
+- [`../packaging/cargo/vela-observability.md`](../packaging/cargo/vela-observability.md), [`vela-observability-core.md`](../packaging/cargo/vela-observability-core.md), [`vela-observability-fs.md`](../packaging/cargo/vela-observability-fs.md), [`vela-observability-otlp.md`](../packaging/cargo/vela-observability-otlp.md), [`vela-observability-sources.md`](../packaging/cargo/vela-observability-sources.md), [`vela-observability-server.md`](../packaging/cargo/vela-observability-server.md) — crates.io READMEs
+- [`../skills/vela/SKILL.md`](../skills/vela/SKILL.md) — Agent skill for querying, aggregating, and reading metrics with the `vela` CLI
+- [`../skills/vela/references/output.md`](../skills/vela/references/output.md) — JSON output shapes for the skill

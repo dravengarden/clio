@@ -6,7 +6,7 @@ set -euo pipefail
 
 usage() {
   printf '%s\n' \
-    'usage: CLIO_MACOS_BUILD_HOST=SSH_ALIAS build-macos-release-assets-remote' \
+    'usage: VELA_MACOS_BUILD_HOST=SSH_ALIAS build-macos-release-assets-remote' \
     '       [--adhoc] [--notary-profile NAME] [--signing-identity-sha1 SHA1]' \
     '       OUTPUT_DIRECTORY'
 }
@@ -44,9 +44,9 @@ done
 
 [[ $# -eq 1 ]] || { usage >&2; exit 2; }
 output_arg=$1
-host=${CLIO_MACOS_BUILD_HOST:-}
+host=${VELA_MACOS_BUILD_HOST:-}
 [[ $host =~ ^[A-Za-z0-9._-]+$ ]] || {
-  printf 'CLIO_MACOS_BUILD_HOST must be a stable SSH alias\n' >&2
+  printf 'VELA_MACOS_BUILD_HOST must be a stable SSH alias\n' >&2
   exit 2
 }
 
@@ -57,10 +57,10 @@ git diff --cached --quiet
 mkdir -p "$output_arg"
 output=$(cd "$output_arg" && pwd -P)
 version=$(scripts/release-version)
-archive_root=clio-$version-aarch64-apple-darwin
+archive_root=vela-$version-aarch64-apple-darwin
 
-remote_root=$(ssh "$host" 'mktemp -d /tmp/clio-macos-release.XXXXXX')
-[[ $remote_root =~ ^/tmp/clio-macos-release\.[A-Za-z0-9]+$ ]] || {
+remote_root=$(ssh "$host" 'mktemp -d /tmp/vela-macos-release.XXXXXX')
+[[ $remote_root =~ ^/tmp/vela-macos-release\.[A-Za-z0-9]+$ ]] || {
   printf 'remote host returned an unsafe temporary path\n' >&2
   exit 1
 }

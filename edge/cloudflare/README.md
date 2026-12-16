@@ -1,4 +1,4 @@
-# Clio on Workers
+# Vela on Workers
 
 Run `nix develop -c just check-edge` from the repository root. This builds the
 release WASM module imported by `src/index.ts`, typechecks the Worker, then
@@ -42,7 +42,7 @@ configure the `TARGETS` secret as an object mapping each allowed ID to
 `{url,token,node_id,tenant_id}`. Use verified HTTPS origins and authorized
 nodes. Request `targets: {"mode":"ids","ids":["local","live"]}` to combine
 Hub and live data for disjoint populations. Set `policy.max_bytes` per token
-to limit output. MCP uses the same reader scope and protocol as native Clio.
+to limit output. MCP uses the same reader scope and protocol as native Vela.
 
 ## Costs
 

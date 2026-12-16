@@ -681,21 +681,21 @@ def validate_spec_contract(spec: str, vec_bytes: bytes) -> None:
     reject_non_finite_values(doc, "openapi")
     assert doc.get("openapi") == "3.1.0", "OpenAPI 3.1.0 header missing"
     assert "webhooks" in doc and isinstance(doc["webhooks"], dict), "webhooks section missing"
-    webhook_desc = get_nested(doc, ["webhooks", "clioAlert", "post", "description"])
-    assert isinstance(webhook_desc, str) and "X-Clio-Delivery-Id == event_id" in webhook_desc, (
-        "delivery-id invariant missing from parsed webhooks.clioAlert.post.description"
+    webhook_desc = get_nested(doc, ["webhooks", "velaAlert", "post", "description"])
+    assert isinstance(webhook_desc, str) and "X-Vela-Delivery-Id == event_id" in webhook_desc, (
+        "delivery-id invariant missing from parsed webhooks.velaAlert.post.description"
     )
-    # Merge Path Item (`webhooks.clioAlert.parameters`) and Operation (`post.parameters`) per
+    # Merge Path Item (`webhooks.velaAlert.parameters`) and Operation (`post.parameters`) per
     # OpenAPI 3.1.0 Section 4.7.9, resolving `$ref` parameters and applying operation overrides
     # by `(in, name)` (case-insensitive for headers) before validating required parameters (R15#43).
-    path_item = get_nested(doc, ["webhooks", "clioAlert"])
-    assert isinstance(path_item, dict), "webhooks.clioAlert must be a mapping"
+    path_item = get_nested(doc, ["webhooks", "velaAlert"])
+    assert isinstance(path_item, dict), "webhooks.velaAlert must be a mapping"
     raw_path_params = path_item.get("parameters", [])
-    assert isinstance(raw_path_params, list), "webhooks.clioAlert.parameters must be a list"
-    op_post = get_nested(doc, ["webhooks", "clioAlert", "post"])
-    assert isinstance(op_post, dict), "webhooks.clioAlert.post must be a mapping"
+    assert isinstance(raw_path_params, list), "webhooks.velaAlert.parameters must be a list"
+    op_post = get_nested(doc, ["webhooks", "velaAlert", "post"])
+    assert isinstance(op_post, dict), "webhooks.velaAlert.post must be a mapping"
     raw_op_params = op_post.get("parameters", [])
-    assert isinstance(raw_op_params, list), "webhooks.clioAlert.post.parameters must be a list"
+    assert isinstance(raw_op_params, list), "webhooks.velaAlert.post.parameters must be a list"
 
     def _resolve_param(entry: Any) -> dict[str, Any]:
         assert isinstance(entry, dict), f"invalid webhook parameter entry: {entry!r}"
@@ -735,12 +735,12 @@ def validate_spec_contract(spec: str, vec_bytes: bytes) -> None:
         p["name"].lower(): p for p in webhook_params if p.get("in") == "header"
     }
     expected_header_schemas = {
-        "X-Clio-Delivery-Id": {"type": "string", "minLength": 8, "maxLength": 128},
-        "X-Clio-Timestamp": {"type": "string", "pattern": "^[0-9]{10,13}$"},
-        "X-Clio-Signature": {"type": "string", "pattern": "^sha256=[0-9a-f]{64}$"},
+        "X-Vela-Delivery-Id": {"type": "string", "minLength": 8, "maxLength": 128},
+        "X-Vela-Timestamp": {"type": "string", "pattern": "^[0-9]{10,13}$"},
+        "X-Vela-Signature": {"type": "string", "pattern": "^sha256=[0-9a-f]{64}$"},
     }
     # Reject any unexpected required webhook parameter (in any location, including inherited
-    # Path Item parameters) not sent by Clio; normalize header names case-insensitively (R16#48).
+    # Path Item parameters) not sent by Vela; normalize header names case-insensitively (R16#48).
     required_params = {
         (p["name"].lower() if p.get("in") == "header" else p.get("name"), p.get("in"))
         for p in webhook_params
@@ -779,7 +779,7 @@ def validate_spec_contract(spec: str, vec_bytes: bytes) -> None:
         doc, ["paths", "/stats", "get", "responses", "200", "content", "application/json", "schema"]
     )
     webhook_schema = get_nested(
-        doc, ["webhooks", "clioAlert", "post", "requestBody", "content", "application/json", "schema"]
+        doc, ["webhooks", "velaAlert", "post", "requestBody", "content", "application/json", "schema"]
     )
     assert isinstance(health_schema, dict) and "$ref" in health_schema, (
         "paths./healthz.get.responses.200.content.application/json.schema must declare $ref"
@@ -788,7 +788,7 @@ def validate_spec_contract(spec: str, vec_bytes: bytes) -> None:
         "paths./stats.get.responses.200.content.application/json.schema must declare $ref"
     )
     assert isinstance(webhook_schema, dict) and "$ref" in webhook_schema, (
-        "webhooks.clioAlert.post.requestBody.content.application/json.schema must declare $ref"
+        "webhooks.velaAlert.post.requestBody.content.application/json.schema must declare $ref"
     )
 
     for name in (
@@ -810,19 +810,19 @@ def validate_spec_contract(spec: str, vec_bytes: bytes) -> None:
     # Verify webhook vector HMAC, delivery ID, and full schema conformance (including nested EvidenceRef & EvidenceHint).
     v = json.loads(vec_bytes)
     hdrs = v["headers"]
-    for req_hdr in ("X-Clio-Delivery-Id", "X-Clio-Timestamp", "X-Clio-Signature"):
+    for req_hdr in ("X-Vela-Delivery-Id", "X-Vela-Timestamp", "X-Vela-Signature"):
         assert req_hdr in hdrs, f"webhook vector missing header {req_hdr}"
         validate_value(
             schemas,
             header_params[req_hdr.lower()]["schema"],
             hdrs[req_hdr],
-            f"webhooks.clioAlert.headers.{req_hdr}",
+            f"webhooks.velaAlert.headers.{req_hdr}",
         )
     # Enforce that webhook header schemas actually reject weakened/malformed runtime values (R11#25).
     neg_headers = {
-        "X-Clio-Delivery-Id": ["", "short", "x" * 129],
-        "X-Clio-Timestamp": ["123", "12345678901234", "123456789a"],
-        "X-Clio-Signature": ["sha256=deadbeef", "sha256=" + "A" * 64, "md5=" + "0" * 64],
+        "X-Vela-Delivery-Id": ["", "short", "x" * 129],
+        "X-Vela-Timestamp": ["123", "12345678901234", "123456789a"],
+        "X-Vela-Signature": ["sha256=deadbeef", "sha256=" + "A" * 64, "md5=" + "0" * 64],
     }
     for req_hdr, bad_vals in neg_headers.items():
         for bad in bad_vals:
@@ -832,19 +832,19 @@ def validate_spec_contract(spec: str, vec_bytes: bytes) -> None:
                     schemas,
                     header_params[req_hdr.lower()]["schema"],
                     bad,
-                    f"webhooks.clioAlert.headers.{req_hdr}",
+                    f"webhooks.velaAlert.headers.{req_hdr}",
                 )
             except AssertionError:
                 rejected = True
             assert rejected, (
                 f"webhook header schema for {req_hdr} is too weak: accepted invalid value {bad!r}"
             )
-    msg = hdrs["X-Clio-Timestamp"] + "." + v["raw_body"]
+    msg = hdrs["X-Vela-Timestamp"] + "." + v["raw_body"]
     sig = "sha256=" + hmac.new(v["secret"].encode(), msg.encode(), hashlib.sha256).hexdigest()
-    assert hdrs["X-Clio-Signature"] == sig, "vector HMAC mismatch"
+    assert hdrs["X-Vela-Signature"] == sig, "vector HMAC mismatch"
     body = json.loads(v["raw_body"], parse_constant=_reject_json_constant)
-    assert body["event_id"] == hdrs["X-Clio-Delivery-Id"], "delivery id mismatch"
-    validate_value(schemas, webhook_schema, body, "webhooks.clioAlert.requestBody")
+    assert body["event_id"] == hdrs["X-Vela-Delivery-Id"], "delivery id mismatch"
+    validate_value(schemas, webhook_schema, body, "webhooks.velaAlert.requestBody")
 
     # Validate representative typed HealthResponse & StatsResponse fixtures through resolved endpoint schemas.
     health_fixture = {
@@ -896,12 +896,12 @@ def check_raw_metric_contract(root: pathlib.Path, spec: str) -> None:
     for code in ("400", "408", "413", "415", "500", "503"):
         assert response[code]["x-retryable"] is (code == "503"), f"metric retryability drift for {code}"
     assert response["503"]["headers"]["Retry-After"]["schema"]["minimum"] == 1
-    assert response["200"]["headers"]["Clio-Metric-Position"] == {
-        "$ref": "#/components/headers/ClioMetricPosition"
+    assert response["200"]["headers"]["Vela-Metric-Position"] == {
+        "$ref": "#/components/headers/VelaMetricPosition"
     }
-    header = get_nested(doc, ["components", "headers", "ClioMetricPosition", "schema"])
+    header = get_nested(doc, ["components", "headers", "VelaMetricPosition", "schema"])
     vec = json.loads((root / "spec/vectors/raw-metrics.json").read_text(encoding="utf-8"))
-    validate_value(schemas, header, vec["receipt"], "Clio-Metric-Position")
+    validate_value(schemas, header, vec["receipt"], "Vela-Metric-Position")
     position = schemas["StorageStats"]["properties"]["raw_synced_through"]
     assert position == {"$ref": "#/components/schemas/RawMetricPosition"}
     wm = vec["raw_synced_through"]
@@ -914,7 +914,7 @@ def check_raw_metric_contract(root: pathlib.Path, spec: str) -> None:
     assert vec["partial_response"]["partialSuccess"]["rejectedDataPoints"] == "3"
     for bad in vec["invalid_receipts"]:
         try:
-            validate_value(schemas, header, bad, "Clio-Metric-Position")
+            validate_value(schemas, header, bad, "Vela-Metric-Position")
         except AssertionError:
             continue
         raise AssertionError(f"accepted invalid metric receipt {bad!r}")
@@ -927,21 +927,21 @@ def check_log_sync_receipt_contract(root: pathlib.Path, spec: str) -> None:
     assert isinstance(schemas, dict) and isinstance(headers, dict)
 
     logs_hdr_ref = get_nested(
-        doc, ["paths", "/v1/logs", "post", "responses", "200", "headers", "Clio-Log-Position"]
+        doc, ["paths", "/v1/logs", "post", "responses", "200", "headers", "Vela-Log-Position"]
     )
-    assert logs_hdr_ref == {"$ref": "#/components/headers/ClioLogPosition"}, (
-        f"paths./v1/logs.post.responses.200.headers.Clio-Log-Position must ref ClioLogPosition, got {logs_hdr_ref!r}"
+    assert logs_hdr_ref == {"$ref": "#/components/headers/VelaLogPosition"}, (
+        f"paths./v1/logs.post.responses.200.headers.Vela-Log-Position must ref VelaLogPosition, got {logs_hdr_ref!r}"
     )
-    hdr_schema = get_nested(headers, ["ClioLogPosition", "schema"])
-    assert isinstance(hdr_schema, dict), "components.headers.ClioLogPosition.schema missing"
+    hdr_schema = get_nested(headers, ["VelaLogPosition", "schema"])
+    assert isinstance(hdr_schema, dict), "components.headers.VelaLogPosition.schema missing"
     stats_schema = get_nested(
         doc, ["paths", "/stats", "get", "responses", "200", "content", "application/json", "schema"]
     )
     pos_schema = {"$ref": "#/components/schemas/StreamSyncPosition"}
 
     vec = json.loads((root / "spec/vectors/log-sync-receipt.json").read_text(encoding="utf-8"))
-    assert vec["receipt_header_name"] == "Clio-Log-Position"
-    validate_value(schemas, hdr_schema, vec["receipt_header_value"], "Clio-Log-Position")
+    assert vec["receipt_header_name"] == "Vela-Log-Position"
+    validate_value(schemas, hdr_schema, vec["receipt_header_value"], "Vela-Log-Position")
     validate_value(schemas, pos_schema, vec["parsed_receipt"], "parsed_receipt")
     validate_value(schemas, stats_schema, vec["stats_covering_receipt"], "stats_covering_receipt")
     for idx, wm in enumerate(vec["covering_watermarks"]):
@@ -952,10 +952,10 @@ def check_log_sync_receipt_contract(root: pathlib.Path, spec: str) -> None:
     for bad_hdr in vec["invalid_receipt_headers"]:
         rejected = False
         try:
-            validate_value(schemas, hdr_schema, bad_hdr, "Clio-Log-Position")
+            validate_value(schemas, hdr_schema, bad_hdr, "Vela-Log-Position")
         except AssertionError:
             rejected = True
-        assert rejected, f"ClioLogPosition OpenAPI schema accepted invalid header {bad_hdr!r}"
+        assert rejected, f"VelaLogPosition OpenAPI schema accepted invalid header {bad_hdr!r}"
 
     base_pos = vec["parsed_receipt"]
     neg_positions = [
@@ -1100,8 +1100,8 @@ def main() -> int:
     spec = (root / "spec/openapi.yaml").read_text(encoding="utf-8")
     vec_bytes = (root / "spec/vectors/webhook-signed.json").read_bytes()
     for crate_vec in (
-        root / "rust/crates/clio-core/src/webhook_vector.json",
-        root / "rust/crates/clio-server/src/webhook_vector.json",
+        root / "rust/crates/vela-core/src/webhook_vector.json",
+        root / "rust/crates/vela-server/src/webhook_vector.json",
     ):
         assert crate_vec.read_bytes() == vec_bytes, (
             f"{crate_vec} drifted from spec/vectors/webhook-signed.json"
@@ -1123,7 +1123,7 @@ def main() -> int:
     assert "101" in doc["paths"]["/v1/doorbell"]["get"]["responses"]
     push = doc["paths"]["/v1/relay/push"]["post"]
     assert {"application/json", "application/octet-stream", "application/zstd"} <= push["requestBody"]["content"].keys()
-    assert "X-Clio-Batch-Envelope" in str(push["parameters"])
+    assert "X-Vela-Batch-Envelope" in str(push["parameters"])
     check_plan_contract(root)
     check_stage_c_contracts(root, doc)
     rule = json.loads((root / "contracts/rule-v1.json").read_text(encoding="utf-8"))

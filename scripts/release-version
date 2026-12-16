@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Print the lockstep Clio version after checking every manifest agrees.
+"""Print the lockstep Vela version after checking every manifest agrees.
 
 Sources: rust/Cargo.toml [workspace.package] (authoritative) and every
 internal [workspace.dependencies] pin.
@@ -12,7 +12,7 @@ import sys
 import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-INTERNAL_CRATES = ("clio-core", "clio-meta", "clio-compute", "clio-cel", "clio-promql", "clio-otlp", "clio-fs", "clio-sources", "clio-query", "clio-mcp", "clio-spool", "clio-wasm", "clio-server")
+INTERNAL_CRATES = ("vela-observability-core", "vela-observability-meta", "vela-observability-compute", "vela-observability-cel", "vela-observability-promql", "vela-observability-otlp", "vela-observability-fs", "vela-observability-sources", "vela-observability-query", "vela-observability-mcp", "vela-observability-spool", "vela-observability-wasm", "vela-observability-server")
 
 
 def main() -> int:

@@ -8,7 +8,7 @@ test("native ingress identity, digest, MIME and length binding, JSON compatibili
   for (const headers of [
     { "Content-Length": "1" },
     { "Content-Type": "application/zstd" },
-    { "X-Clio-Batch-Envelope": "{" },
+    { "X-Vela-Batch-Envelope": "{" },
   ])
     assert.ok([400, 422].includes((await send(push(b, headers))).status));
   const missing = push(b);

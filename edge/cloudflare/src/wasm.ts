@@ -55,8 +55,8 @@ interface Query {
 }
 type Abi = {
   memory: WebAssembly.Memory;
-  clio_alloc(n: number): number;
-  clio_free(ptr: number, len: number): number;
+  vela_alloc(n: number): number;
+  vela_free(ptr: number, len: number): number;
 } & Record<string, (p: number, n: number) => number>;
 export class Bridge {
   private constructor(private abi: Abi) {}
@@ -67,11 +67,11 @@ export class Bridge {
   private call<T>(name: string, value: unknown): T {
     const a = this.abi,
       bytes = utf8.encode(JSON.stringify(value));
-    const ptr = a.clio_alloc(bytes.length);
+    const ptr = a.vela_alloc(bytes.length);
     check(ptr, 413, "ABI input limit");
     try {
       new Uint8Array(a.memory.buffer, ptr, bytes.length).set(bytes);
-      const out = a["clio_" + name](ptr, bytes.length);
+      const out = a["vela_" + name](ptr, bytes.length);
       check(out, 503, "ABI memory limit");
       const n = new DataView(a.memory.buffer).getUint32(out, true);
       try {
@@ -79,10 +79,10 @@ export class Bridge {
         check(!object(result) || !result.error, 422, "invalid " + name);
         return result as T;
       } finally {
-        a.clio_free(out, n + 4);
+        a.vela_free(out, n + 4);
       }
     } finally {
-      a.clio_free(ptr, bytes.length);
+      a.vela_free(ptr, bytes.length);
     }
   }
   batch(value: unknown, max: number) {

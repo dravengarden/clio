@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Build every npm CLI release tarball into DIST:
-#   - one @dravengarden/clio-<platform> package per CLI archive in DIST,
-#   - the @dravengarden/clio launcher (optionalDependencies on the above).
+#   - one vela-observability-<platform> package per CLI archive in DIST,
+#   - the vela-observability launcher (optionalDependencies on the above).
 # CLI archives must already be in DIST (scripts/build-release-assets puts them
-# there). CLIO_RELEASE_EXCLUDE_TARGETS="triple ..." skips absent targets for
+# there). VELA_RELEASE_EXCLUDE_TARGETS="triple ..." skips absent targets for
 # local partial builds only.
 set -euo pipefail
 
@@ -13,7 +13,7 @@ cd "$repo_root"
 mkdir -p "$dist"
 dist=$(cd "$dist" && pwd -P)
 version=$(scripts/release-version)
-read -r -a excluded <<<"${CLIO_RELEASE_EXCLUDE_TARGETS:-}"
+read -r -a excluded <<<"${VELA_RELEASE_EXCLUDE_TARGETS:-}"
 
 [[ $(node --version) == v22.* ]] || {
   echo "the pinned dev shell (Node.js 22) is required" >&2
@@ -48,7 +48,7 @@ is_excluded() {
 
 # 1. Platform packages, each carrying the binary from its release archive.
 for triple in x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple-darwin; do
-  archive=clio-$version-$triple.tar.gz
+  archive=vela-$version-$triple.tar.gz
   if [[ ! -f $dist/$archive ]]; then
     if is_excluded "$triple"; then
       printf 'skipping npm platform package for excluded target %s\n' "$triple" >&2
@@ -64,7 +64,7 @@ for triple in x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple
   stage=$work_dir/platform-$triple
   mkdir -p "$stage/bin" "$work_dir/extract-$triple"
   tar -xzf "$dist/$archive" -C "$work_dir/extract-$triple"
-  install -m 0755 "$work_dir/extract-$triple/clio-$version-$triple/clio" "$stage/bin/clio"
+  install -m 0755 "$work_dir/extract-$triple/vela-$version-$triple/vela" "$stage/bin/vela"
   install -m 0644 LICENSE "$stage/LICENSE"
   for template in package.json README.md; do
     sed \
@@ -75,16 +75,16 @@ for triple in x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple
       -e "s|@NPM_CPU@|$npm_cpu|g" \
       "packaging/npm/platform/$template.in" >"$stage/$template"
   done
-  pack "$stage" "dravengarden-${package#@dravengarden/}-$version.tgz"
+  pack "$stage" "${package}-$version.tgz"
 done
 
-# 2. Launcher: @dravengarden/clio.
-launcher=$work_dir/clio
+# 2. Launcher: vela-observability.
+launcher=$work_dir/vela
 mkdir -p "$launcher/bin"
-install -m 0755 packaging/npm/clio/bin/clio.js "$launcher/bin/clio.js"
-install -m 0644 packaging/npm/clio/README.md "$launcher/README.md"
+install -m 0755 packaging/npm/vela-observability/bin/vela.js "$launcher/bin/vela.js"
+install -m 0644 packaging/npm/vela-observability/README.md "$launcher/README.md"
 install -m 0644 LICENSE "$launcher/LICENSE"
-sed "s/@VERSION@/$version/g" packaging/npm/clio/package.json.in >"$launcher/package.json"
-pack "$launcher" "dravengarden-clio-$version.tgz"
+sed "s/@VERSION@/$version/g" packaging/npm/vela-observability/package.json.in >"$launcher/package.json"
+pack "$launcher" "vela-observability-$version.tgz"
 
-printf 'built npm release assets for Clio %s in %s\n' "$version" "$dist"
+printf 'built npm release assets for Vela %s in %s\n' "$version" "$dist"

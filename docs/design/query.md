@@ -2,7 +2,7 @@
 description: Records the historical query, aggregation, ingest, and performance design.
 ---
 
-# Clio query, aggregation, and ingest
+# Vela query, aggregation, and ingest
 
 Status: **Draft, revision 7** (aligned with the file-based storage,
 revision 10). Part of the [design](overview.md).
@@ -51,7 +51,7 @@ literal := "string" | number | true | false | null
 
 ## 3. Aggregation
 
-- `clio agg` groups by attributes, resource attributes, severity, event name,
+- `vela agg` groups by attributes, resource attributes, severity, event name,
   and time buckets, and computes count, sum, min, max, and an exponential
   histogram for quantiles.
 - Memory is bounded: `--max-groups` (default 10 000) with an `__overflow__`
@@ -85,7 +85,7 @@ literal := "string" | number | true | false | null
   limit, applies every remaining predicate locally, then applies the limit,
   and reports `unverified`. An adapter that caps rows before local filtering
   reports `partial`.
-- The JSON output carries no format-version field; Clio is pre-1.0 and
+- The JSON output carries no format-version field; Vela is pre-1.0 and
   consumers are updated in the same release as the output.
 
 ## 5. `log_fs` layout detection
@@ -93,12 +93,12 @@ literal := "string" | number | true | false | null
 A `log_fs` source reads both layouts in the same directory listing: store
 files (`active-<n>.jsonl`, `seg-<n>.jsonl.zst` + `.idx.json`) and legacy (0.1)
 files (`active.jsonl`, `seg-<min>-<max>-<seq>.jsonl.zst` + legacy sidecars). A plain
-NDJSON file can be queried directly with `clio query --file` (read-only;
+NDJSON file can be queried directly with `vela query --file` (read-only;
 legacy rows and `record` lines detected automatically, other JSON lines via `--map`).
 
 ## 6. OTLP logs ingest
 
-`clio ingest --stream <dir> --format otlp-json [FILE…]` reads
+`vela ingest --stream <dir> --format otlp-json [FILE…]` reads
 `ExportLogsServiceRequest` documents (one per line, as written by the OTel
 Collector file exporter, or from stdin), decodes them with bounded memory
 (line ≤ 16 MiB, nesting ≤ 32), and writes them as the stream owner.
@@ -107,7 +107,7 @@ value is an in-range integer; files containing metrics or spans are rejected
 as unsupported. The command prints counts of committed, rejected, and failed
 records.
 
-`clio query --file` (and the `ndjson_file` source) also reads Collector
+`vela query --file` (and the `ndjson_file` source) also reads Collector
 output directly: lines that are OTLP/JSON logs requests are decoded with the
 same decoder.
 

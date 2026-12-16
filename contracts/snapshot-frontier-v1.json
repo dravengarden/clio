@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/dravengarden/clio/contracts/snapshot-frontier-v1.json",
-  "title": "Clio SnapshotFrontierV1 Contract",
+  "$id": "https://github.com/dravengarden/vela/contracts/snapshot-frontier-v1.json",
+  "title": "Vela SnapshotFrontierV1 Contract",
   "description": "Reproducible read frontier. The serialized document is at most 32768 bytes and is refused, never truncated, above that.",
   "type": "object",
   "additionalProperties": false,

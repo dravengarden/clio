@@ -1,37 +1,37 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/clio-spool",
-    "crates/clio-wasm",
-    "crates/clio-compute",
-    "crates/clio-promql",
-    "crates/clio-cel",
-    "crates/clio-core",
-    "crates/clio-meta",
-    "crates/clio-fs",
-    "crates/clio-otlp",
-    "crates/clio-sources",
-    "crates/clio-server",
-    "crates/clio-query",
-    "crates/clio-mcp",
-    "crates/clio-cli",
+    "crates/vela-spool",
+    "crates/vela-wasm",
+    "crates/vela-compute",
+    "crates/vela-promql",
+    "crates/vela-cel",
+    "crates/vela-core",
+    "crates/vela-meta",
+    "crates/vela-fs",
+    "crates/vela-otlp",
+    "crates/vela-sources",
+    "crates/vela-server",
+    "crates/vela-query",
+    "crates/vela-mcp",
+    "crates/vela-cli",
 ]
 
 [workspace.package]
 version = "0.3.0"
 edition = "2024"
 license = "MIT"
-repository = "https://github.com/dravengarden/clio"
-homepage = "https://dravengarden.github.io/clio/"
+repository = "https://github.com/dravengarden/vela"
+homepage = "https://dravengarden.github.io/vela/"
 rust-version = "1.97"
 authors = ["dravengarden"]
 
 [workspace.dependencies]
-clio-spool = { path = "crates/clio-spool", version = "=0.3.0" }
-clio-wasm = { path = "crates/clio-wasm", version = "=0.3.0" }
-clio-compute = { path = "crates/clio-compute", version = "=0.3.0" }
-clio-promql = { path = "crates/clio-promql", version = "=0.3.0" }
-clio-cel = { path = "crates/clio-cel", version = "=0.3.0" }
+vela-observability-spool = { path = "crates/vela-spool", version = "=0.3.0" }
+vela-observability-wasm = { path = "crates/vela-wasm", version = "=0.3.0" }
+vela-observability-compute = { path = "crates/vela-compute", version = "=0.3.0" }
+vela-observability-promql = { path = "crates/vela-promql", version = "=0.3.0" }
+vela-observability-cel = { path = "crates/vela-cel", version = "=0.3.0" }
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 serde = { version = "1", features = ["derive", "rc"] }
@@ -54,14 +54,14 @@ rustls = { version = "0.23", default-features = false, features = ["std", "ring"
 webpki-roots = "1"
 ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
 zstd = { version = "0.13", default-features = false }
-clio-core = { path = "crates/clio-core", version = "=0.3.0" }
-clio-meta = { path = "crates/clio-meta", version = "=0.3.0" }
-clio-fs = { path = "crates/clio-fs", version = "=0.3.0" }
-clio-otlp = { path = "crates/clio-otlp", version = "=0.3.0" }
-clio-sources = { path = "crates/clio-sources", version = "=0.3.0" }
-clio-server = { path = "crates/clio-server", version = "=0.3.0" }
-clio-query = { path = "crates/clio-query", version = "=0.3.0" }
-clio-mcp = { path = "crates/clio-mcp", version = "=0.3.0" }
+vela-observability-core = { path = "crates/vela-core", version = "=0.3.0" }
+vela-observability-meta = { path = "crates/vela-meta", version = "=0.3.0" }
+vela-observability-fs = { path = "crates/vela-fs", version = "=0.3.0" }
+vela-observability-otlp = { path = "crates/vela-otlp", version = "=0.3.0" }
+vela-observability-sources = { path = "crates/vela-sources", version = "=0.3.0" }
+vela-observability-server = { path = "crates/vela-server", version = "=0.3.0" }
+vela-observability-query = { path = "crates/vela-query", version = "=0.3.0" }
+vela-observability-mcp = { path = "crates/vela-mcp", version = "=0.3.0" }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

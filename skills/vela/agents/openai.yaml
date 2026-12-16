@@ -1,0 +1,4 @@
+interface:
+  display_name: "Vela"
+  short_description: "Query, aggregate, and read metrics from Vela log streams with explicit coverage"
+  default_prompt: "Use $vela to find the errors in my service's logs from the last 30 minutes and tell me how complete the answer is."

@@ -14,7 +14,7 @@ cd "$repo_root"
 dist=$(cd "$dist" && pwd -P)
 
 mapfile -t tarballs < <(scripts/release-matrix list "$version" --registry npm)
-[[ ${tarballs[-1]} == "dravengarden-clio-$version.tgz" ]] || {
+[[ ${tarballs[-1]} == "vela-observability-$version.tgz" ]] || {
   echo 'the release matrix must list the launcher last' >&2
   exit 1
 }
@@ -68,4 +68,4 @@ for tarball in "${others[@]}"; do publish_one "$tarball"; done
 for tarball in "${others[@]}"; do wait_visible "$tarball"; done
 publish_one "$launcher"
 wait_visible "$launcher"
-printf 'npm publication OK for Clio %s\n' "$version"
+printf 'npm publication OK for Vela %s\n' "$version"

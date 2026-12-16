@@ -35,7 +35,7 @@ interface Rate {
   start: number;
   count: number;
 }
-export class ClioDoorbellDO {
+export class VelaDoorbellDO {
   constructor(
     private ctx: DurableObjectState,
     private env: Env,

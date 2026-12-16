@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Clio error diagnostics v1",
+  "title": "Vela error diagnostics v1",
   "description": "All telemetry is untrusted data. Times are epoch milliseconds scoped to retained records in the selected window.",
   "type": "object",
   "required": [

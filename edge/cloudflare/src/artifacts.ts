@@ -219,9 +219,16 @@ export async function artifacts(req: Request, env: Env, path: string) {
         const media = node
           ? "application/json"
           : req.headers.get("Content-Type");
+        const primaryDigest = req.headers.get("X-Vela-Content-Sha256");
+        const legacyDigest = req.headers.get("X-Clio-Content-Sha256");
+        check(
+          !(primaryDigest && legacyDigest && primaryDigest !== legacyDigest),
+          400,
+          "conflicting content sha256 headers",
+        );
         const digest = node
           ? hex(await crypto.subtle.digest("SHA-256", node.data))
-          : req.headers.get("X-Clio-Content-Sha256");
+          : primaryDigest ?? legacyDigest;
         check(
           data &&
             media &&

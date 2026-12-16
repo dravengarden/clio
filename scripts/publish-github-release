@@ -54,7 +54,7 @@ if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
     exit 1
   }
 else
-  git tag -a "$tag" -m "Clio $tag" "$head"
+  git tag -a "$tag" -m "Vela $tag" "$head"
 fi
 remote_tag=$(git ls-remote origin "refs/tags/$tag^{}" | cut -f1)
 if [[ -n $remote_tag ]]; then
@@ -69,5 +69,5 @@ fi
 gh release create "$tag" "$stage/dist"/* \
   --verify-tag \
   --notes-file "$stage/release-notes.md" \
-  --title "Clio $tag"
+  --title "Vela $tag"
 printf 'published GitHub Release %s; registry workflows start now\n' "$tag"

@@ -2,25 +2,25 @@
 description: Shows how to integrate applications using official OpenTelemetry SDKs and receive signed webhooks.
 ---
 
-# Integrating with Clio
+# Integrating with Vela
 
-Clio ships **no proprietary client SDKs**. Applications instrument with
+Vela ships **no proprietary client SDKs**. Applications instrument with
 standard OpenTelemetry SDKs (or native logging bridges) and export OTLP/HTTP
-to a local `clio serve` instance. Alert receivers integrate against the
+to a local `vela serve` instance. Alert receivers integrate against the
 OpenAPI 3.1 contract in [`spec/openapi.yaml`](../spec/openapi.yaml) and the
 deterministic signing vectors in [`spec/vectors/`](../spec/vectors/).
 
-## 1. Run `clio serve`
+## 1. Run `vela serve`
 
-Start with a validated configuration ([`examples/clio.toml`](../examples/clio.toml)):
+Start with a validated configuration ([`examples/vela.toml`](../examples/vela.toml)):
 
 ```bash
-clio config check --file /etc/clio/clio.toml --json
-clio serve --config /etc/clio/clio.toml
+vela config check --file /etc/vela/vela.toml --json
+vela serve --config /etc/vela/vela.toml
 ```
 
-By default `clio serve` binds `http://127.0.0.1:4318` (and optionally a local
-Unix domain socket such as `/run/clio/otlp.sock`) and accepts standard
+By default `vela serve` binds `http://127.0.0.1:4318` (and optionally a local
+Unix domain socket such as `/run/vela/otlp.sock`) and accepts standard
 OTLP/HTTP (`application/x-protobuf` or `application/json`, optional
 `Content-Encoding: gzip`) on:
 
@@ -31,8 +31,8 @@ OTLP/HTTP (`application/x-protobuf` or `application/json`, optional
 
 ## 2. Instrument Applications (Official OTel SDKs)
 
-Point any OpenTelemetry-instrumented process at local Clio with standard
-environment variables — zero Clio code in your application:
+Point any OpenTelemetry-instrumented process at local Vela with standard
+environment variables — zero Vela code in your application:
 
 ```bash
 export OTEL_SERVICE_NAME="my-api"
@@ -94,37 +94,37 @@ tracing::error!(http.route = "/v1", latency_ms = 120, "upstream timeout");
 To route a critical fault through a configured `[[remote.webhook]]` sink
 (default `min_severity = "fatal"`), emit an OTLP `FATAL` (`severity_number` 21–24)
 log record — or set `min_severity = "error"` on the webhook sink if using
-standard `ERROR` (17–20) calls — with an optional stable `clio.episode_key`
+standard `ERROR` (17–20) calls — with an optional stable `vela.episode_key`
 attribute for storm deduplication:
 
 - Rust (`tracing`): `tracing::error!` emits OTLP `ERROR` (17). Pair it with
   `min_severity = "error"` on `[[remote.webhook]]`, or emit an OTLP `FATAL`
   record directly through the OpenTelemetry `Logger` with
-  `opentelemetry::logs::Severity::Fatal` and attribute `clio.episode_key`.
-- Go: `slog.Log(ctx, slog.LevelError+4, "primary db unreachable", slog.String("clio.episode_key", "db.primary.down"))`
+  `opentelemetry::logs::Severity::Fatal` and attribute `vela.episode_key`.
+- Go: `slog.Log(ctx, slog.LevelError+4, "primary db unreachable", slog.String("vela.episode_key", "db.primary.down"))`
 
-Clio automatically redacts secrets, caps the payload at `<= 4096` bytes,
+Vela automatically redacts secrets, caps the payload at `<= 4096` bytes,
 applies `EpisodeBudget` storm protection, attaches `evidence_ref` pointing to
 the local stream and `trace_id`, and signs the HTTP POST.
 
 ## 3. Receive Signed Webhooks (`spec/openapi.yaml`)
 
-Every outbound webhook follows `webhooks.clioAlert` in
+Every outbound webhook follows `webhooks.velaAlert` in
 [`spec/openapi.yaml`](../spec/openapi.yaml):
 
-1. Read `X-Clio-Timestamp`, `X-Clio-Delivery-Id`, `X-Clio-Signature`, and the
+1. Read `X-Vela-Timestamp`, `X-Vela-Delivery-Id`, `X-Vela-Signature`, and the
    raw UTF-8 request body bytes.
-2. Reject if `|now_unix_seconds - int(X-Clio-Timestamp)| > 300`.
+2. Reject if `|now_unix_seconds - int(X-Vela-Timestamp)| > 300`.
 3. Compute `expected = "sha256=" + hex(HMAC-SHA256(secret, f"{timestamp}.{raw_body}"))`
-   and compare against `X-Clio-Signature` in constant time.
-4. Parse the authenticated JSON body, assert that `X-Clio-Delivery-Id` equals
+   and compare against `X-Vela-Signature` in constant time.
+4. Parse the authenticated JSON body, assert that `X-Vela-Delivery-Id` equals
    the signed `event.event_id` field (rejecting any mismatch), and deduplicate
    retries using the authenticated `event.event_id`.
 5. Validate your receiver against [`spec/vectors/webhook-signed.json`](../spec/vectors/webhook-signed.json)
    and test live delivery with:
 
 ```bash
-clio webhook test --config /etc/clio/clio.toml --sink critical-alerts
+vela webhook test --config /etc/vela/vela.toml --sink critical-alerts
 ```
 
 ## Metrics from applications and exporters
@@ -164,7 +164,7 @@ breadcrumbs at 32 entries and 3 KiB combined. Strip credentials, personal
 data, locals and request bodies at the source. Never block a panic hook on
 network I/O. Preserve the previous hook and normal exception propagation.
 For browsers, send only through a trusted, authenticated, rate-limited
-application endpoint. Keep Clio on loopback or a local socket.
+application endpoint. Keep Vela on loopback or a local socket.
 
 Extract W3C `traceparent` on inbound requests with the SDK propagator and
 inject the active context on outbound requests. To let a trusted browser
@@ -175,12 +175,12 @@ correlate a response, generate a Server-Timing response header from the
 Server-Timing: traceparent;desc="00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
 ```
 
-Use the 32-hex trace ID with `clio trace`. Avoid reflecting arbitrary
+Use the 32-hex trace ID with `vela trace`. Avoid reflecting arbitrary
 request headers and sharing trace-specific responses through public caches.
 
 ### Configure trace evidence
 
-In [the example configuration](../examples/clio.toml), change
+In [the example configuration](../examples/vela.toml), change
 `signals.traces.mode` from `off` to `errors_slow` to retain failed,
 exception-bearing and slow spans. Healthy fast roots need a qualifying
 descendant or an explicit match. Earlier siblings may be absent.
@@ -200,14 +200,14 @@ The default caps are 2,000 series per service (minimum 32), 16,000 globally,
 ### Inspect retained errors offline
 
 ```bash
-clio errors top --data-dir /var/lib/clio --from 2h --service api --limit 10 --json
-clio errors show v1:0123456789abcdef --data-dir /var/lib/clio --from 2h --json
-clio errors compare --release 1.4.0 --against 1.3.0 --service api --from 24h --json
+vela errors top --data-dir /var/lib/vela --from 2h --service api --limit 10 --json
+vela errors show v1:0123456789abcdef --data-dir /var/lib/vela --from 2h --json
+vela errors compare --release 1.4.0 --against 1.3.0 --service api --from 24h --json
 ```
 
 Use a group from `top` in `show`. Replace `--data-dir` with repeatable
 `--dir` stream paths or `--sources` for configured sources. With `--sources`,
-Clio tries sources in priority order until one returns matching records.
+Vela tries sources in priority order until one returns matching records.
 Only that source supplies the groups and the representative trace.
 Use local `log_fs` sources for disconnected operation. Add `--include-handled` to
 `top` or `compare` to include recovered exceptions. `show` counts both
@@ -229,7 +229,7 @@ separate storage root. Absent RED data yields `null`. Check
 do not change the log scan coverage or exit code. When healthy traffic
 precedes a new error series, the earlier error ratio is zero. If the
 collector predates the comparison boundary and the error series has no
-predecessor, Clio flags this estimate with `lost_predecessor`. A window
+predecessor, Vela flags this estimate with `lost_predecessor`. A window
 without a usable rate and any delta depending on it are `null`.
 
 Read `coverage`, `reasons` and `sources_tried` first. A complete scan exits

@@ -1,5 +1,5 @@
 {
-  description = "Clio — low-cost, multi-language observability core, high-speed segmented log store & CLI";
+  description = "Vela — low-cost, multi-language observability core, high-speed segmented log store & CLI";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
   inputs.rust-overlay = {
@@ -36,11 +36,11 @@
       };
       # One lockstep version for every package; the Rust workspace is the
       # source of truth and scripts/release-version checks the other manifests.
-      clioVersion = (builtins.fromTOML (builtins.readFile ./rust/Cargo.toml)).workspace.package.version;
+      velaVersion = (builtins.fromTOML (builtins.readFile ./rust/Cargo.toml)).workspace.package.version;
       # Release binaries must not embed sandbox build or vendored-crate paths.
-      releaseRustFlags = "-C target-feature=+crt-static --remap-path-prefix=/build/source=/source/clio --remap-path-prefix=/build/cargo-vendor-dir=/source/deps";
-      clioFor = platformPkgs: extra: clioWith rustToolchain platformPkgs extra;
-      clioWith =
+      releaseRustFlags = "-C target-feature=+crt-static --remap-path-prefix=/build/source=/source/vela --remap-path-prefix=/build/cargo-vendor-dir=/source/deps";
+      velaFor = platformPkgs: extra: velaWith rustToolchain platformPkgs extra;
+      velaWith =
         toolchain: platformPkgs: extra:
         (platformPkgs.makeRustPlatform {
           cargo = toolchain;
@@ -49,44 +49,49 @@
           (
             extra
             // {
-              pname = "clio";
-              version = clioVersion;
+              pname = "vela";
+              version = velaVersion;
               src = ./.;
               cargoRoot = "rust";
               buildAndTestSubdir = "rust";
               cargoLock.lockFile = ./rust/Cargo.lock;
               cargoBuildFlags = [
                 "-p"
-                "clio-cli"
+                "vela-observability"
               ];
               nativeBuildInputs = [ pkgs.pkg-config ];
               meta = {
-                description = "Clio — low-cost observability query and log store CLI";
-                mainProgram = "clio";
+                description = "Vela — low-cost observability query and log store CLI";
+                mainProgram = "vela";
                 platforms = pkgs.lib.platforms.linux;
               };
             }
           );
-      clio = clioFor pkgs {
+      # Primary Nix package ships `bin/vela` plus a transition `bin/clio -> vela`
+      # compatibility symlink; static release archives ship strictly `vela`.
+      vela = velaFor pkgs {
         cargoTestFlags = [ "--workspace" ];
+        postInstall = ''
+          ln -s vela "$out/bin/clio"
+        '';
       };
-      clio-static = clioFor pkgs.pkgsCross.musl64 {
+      vela-static = velaFor pkgs.pkgsCross.musl64 {
         doCheck = false;
         CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS = releaseRustFlags;
       };
-      clio-static-aarch64 = clioWith rustReleaseToolchain pkgs.pkgsCross.aarch64-multiplatform-musl {
+      vela-static-aarch64 = velaWith rustReleaseToolchain pkgs.pkgsCross.aarch64-multiplatform-musl {
         doCheck = false;
         CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS = releaseRustFlags;
       };
 
-      # GitHub Release archive: clio-VERSION-TRIPLE.tar.gz with a byte-stable
+      # GitHub Release archive: vela-VERSION-TRIPLE.tar.gz with a byte-stable
       # tar layout plus its SHA-256 file. packaging/release-matrix.json lists
       # the complete expected artifact set.
       releaseBundle =
         triple: static:
-        pkgs.runCommand "clio-${clioVersion}-${triple}"
+        pkgs.runCommand "vela-${velaVersion}-${triple}"
           {
-            version = clioVersion;
+            version = velaVersion;
             nativeBuildInputs = [
               pkgs.coreutils
               pkgs.gnutar
@@ -94,17 +99,17 @@
             ];
           }
           ''
-            archive_root=clio-${clioVersion}-${triple}
+            archive_root=vela-${velaVersion}-${triple}
             mkdir -p "$out" "$archive_root"
-            install -m 0755 ${static}/bin/clio "$archive_root/clio"
+            install -m 0755 ${static}/bin/vela "$archive_root/vela"
             install -m 0644 ${./LICENSE} "$archive_root/LICENSE"
             install -m 0644 ${./README.md} "$archive_root/README.md"
             tar --sort=name --mtime='@1' --owner=0 --group=0 --numeric-owner \
               --format=ustar -cf - "$archive_root" | gzip -9n >"$out/$archive_root.tar.gz"
             (cd "$out" && sha256sum "$archive_root.tar.gz" >"$archive_root.tar.gz.sha256")
           '';
-      release = releaseBundle "x86_64-unknown-linux-musl" clio-static;
-      release-aarch64 = releaseBundle "aarch64-unknown-linux-musl" clio-static-aarch64;
+      release = releaseBundle "x86_64-unknown-linux-musl" vela-static;
+      release-aarch64 = releaseBundle "aarch64-unknown-linux-musl" vela-static-aarch64;
       releaseCheck =
         name: bundle: triple: elfMachine: runner:
         pkgs.runCommand name
@@ -121,34 +126,35 @@
             ++ lib.optional (runner != "") pkgs.qemu;
           }
           ''
-            sh ${./tests/package}/run-acceptance.sh ${bundle} ${clioVersion} ${triple} '${elfMachine}' ${runner}
+            sh ${./tests/package}/run-acceptance.sh ${bundle} ${velaVersion} ${triple} '${elfMachine}' ${runner}
             touch "$out"
           '';
     in
     {
       packages.${system} = {
-        default = clio;
+        default = vela;
+        clio = vela;
         inherit
-          clio
-          clio-static
-          clio-static-aarch64
+          vela
+          vela-static
+          vela-static-aarch64
           release
           release-aarch64
           ;
       };
       checks.${system} = {
         release =
-          releaseCheck "clio-release-check" release "x86_64-unknown-linux-musl"
+          releaseCheck "vela-release-check" release "x86_64-unknown-linux-musl"
             "Advanced Micro Devices X86-64"
             "";
         release-aarch64 =
-          releaseCheck "clio-release-check-aarch64" release-aarch64 "aarch64-unknown-linux-musl" "AArch64"
+          releaseCheck "vela-release-check-aarch64" release-aarch64 "aarch64-unknown-linux-musl" "AArch64"
             "${pkgs.qemu}/bin/qemu-aarch64";
       };
       apps.${system}.default = {
         type = "app";
-        program = "${clio}/bin/clio";
-        meta.mainProgram = "clio";
+        program = "${vela}/bin/vela";
+        meta.mainProgram = "vela";
       };
       devShells.${system}.default = pkgs.mkShell {
         packages = [

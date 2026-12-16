@@ -8,22 +8,22 @@ cd "$repo_root"
 version=$(scripts/release-version)
 
 # Crates must be listed in dependency order; npm launcher last.
-expected_crates="clio-core-$version.crate
-clio-meta-$version.crate
-clio-compute-$version.crate
-clio-cel-$version.crate
-clio-promql-$version.crate
-clio-otlp-$version.crate
-clio-fs-$version.crate
-clio-sources-$version.crate
-clio-query-$version.crate
-clio-mcp-$version.crate
-clio-spool-$version.crate
-clio-wasm-$version.crate
-clio-server-$version.crate
-clio-cli-$version.crate"
+expected_crates="vela-observability-core-$version.crate
+vela-observability-meta-$version.crate
+vela-observability-compute-$version.crate
+vela-observability-cel-$version.crate
+vela-observability-promql-$version.crate
+vela-observability-otlp-$version.crate
+vela-observability-fs-$version.crate
+vela-observability-sources-$version.crate
+vela-observability-query-$version.crate
+vela-observability-mcp-$version.crate
+vela-observability-spool-$version.crate
+vela-observability-wasm-$version.crate
+vela-observability-server-$version.crate
+vela-observability-$version.crate"
 [[ $(scripts/release-matrix list "$version" --kind crate) == "$expected_crates" ]]
-[[ $(scripts/release-matrix list "$version" --registry npm | tail -n 1) == "dravengarden-clio-$version.tgz" ]]
+[[ $(scripts/release-matrix list "$version" --registry npm | tail -n 1) == "vela-observability-$version.tgz" ]]
 [[ $(scripts/release-matrix list "$version" --registry npm | wc -l) -eq 4 ]]
 [[ $(scripts/release-matrix list "$version" --registry github | wc -l) -eq 3 ]]
 
@@ -38,7 +38,7 @@ matrix_crates=$(scripts/release-matrix list "$version" --kind crate | sed "s/-$v
 }
 
 # The Nix release archives carry the same version (evaluation only).
-if command -v nix >/dev/null 2>&1 && [[ ${CLIO_SKIP_NIX_EVAL:-} != 1 ]]; then
+if command -v nix >/dev/null 2>&1 && [[ ${VELA_SKIP_NIX_EVAL:-} != 1 ]]; then
   [[ $(nix eval --raw .#packages.x86_64-linux.release.version 2>/dev/null) == "$version" ]]
 fi
 

@@ -4,12 +4,12 @@ description: Describes the stream and metric directory formats, recovery, and re
 
 # Storage format
 
-This document describes the on-disk layout of a Clio stream directory as
-written by Clio (`clio-fs`), and how the read-only legacy layout of Clio
+This document describes the on-disk layout of a Vela stream directory as
+written by Vela (`vela-observability-fs`), and how the read-only legacy layout of Vela
 0.1 is handled. The design rationale is in
 [design/storage.md](design/storage.md).
 
-Log payloads are plain NDJSON or zstd-compressed NDJSON, readable without Clio:
+Log payloads are plain NDJSON or zstd-compressed NDJSON, readable without Vela:
 
 ```bash
 rg 'timeout' /var/lib/myapp/logs/active-*.jsonl
@@ -47,7 +47,7 @@ creates, renames, or deletes files. Temporary files end in `.tmp`.
 | `max_bytes` | 512 MiB | ≥ 2 × `segment_bytes` |
 | `zstd_level` | 3 | 1 ..= 19 |
 
-The owner writes the defaults when the file is missing. `clio maintain
+The owner writes the defaults when the file is missing. `vela maintain
 --retain/--rotate/--segment-bytes/--max-bytes` replaces it.
 
 ### Lines
@@ -58,7 +58,7 @@ Each line is one of:
   after it in the same file:
 
   ```json
-  {"clio_def":"res","id":1,"resource":{"attributes":{"service.name":"api","host.name":"node-1"}},"scope":{"name":"api.http","version":"1.4.0"}}
+  {"vela_def":"res","id":1,"resource":{"attributes":{"service.name":"api","host.name":"node-1"}},"scope":{"name":"api.http","version":"1.4.0"}}
   ```
 
 - a **`record` line**, which references a definition through `res`:
@@ -123,7 +123,7 @@ Opening a stream as owner only removes incomplete work:
 - `active-<n>.jsonl` whose segment is complete is deleted.
 - Older active files are queued for compression. The newest is reused if it
   ends with a newline and is within the rotation limits, so short-lived
-  owners such as `clio emit` do not create a segment per run.
+  owners such as `vela emit` do not create a segment per run.
 
 ## Reading
 
@@ -135,7 +135,7 @@ and counted, and the result becomes `partial`.
 
 ## Metrics directories
 
-Metric intervals written by `clio agg --emit-metrics` live in their own
+Metric intervals written by `vela agg --emit-metrics` live in their own
 directory, never inside a log stream:
 
 ```text
@@ -152,7 +152,7 @@ deleted by the emitter. The interval schema is described in
 
 ## Legacy (0.1) compatibility
 
-Clio 0.1 wrote a different layout:
+Vela 0.1 wrote a different layout:
 
 ```text
 <dir>/
@@ -165,11 +165,11 @@ Clio 0.1 wrote a different layout:
 with legacy rows such as
 `{"ts_ms":1796028773002,"level":"error","service":"api","code":"E_TIMEOUT","msg":"upstream timeout","fields":{...}}`.
 
-- **Read-only.** `clio query`, `agg`, `tail`, and `stats` read legacy
+- **Read-only.** `vela query`, `agg`, `tail`, and `stats` read legacy
   files, including `active.jsonl` up to its last newline. Payload names are derived
   from the sidecar file name; the sidecar's `file` field is not trusted.
 - **Never written.** Opening a legacy directory as owner (an embedded writer,
-  `clio ingest`, `clio emit --dir`) or running `clio maintain` on it fails
+  `vela ingest`, `vela emit --dir`) or running `vela maintain` on it fails
   with "legacy (0.1) directory: this version only reads it; stop the 0.1
   writer and write to a new directory".
 - **No migration.** Keep the old directory as a read-only source until its
@@ -181,7 +181,7 @@ Legacy rows are shown like `record` lines; see
 
 ## Search measurement
 
-Run `cargo run --release -p clio-fs --example search` from `rust/` on
+Run `cargo run --release -p vela-observability-fs --example search` from `rust/` on
 Linux. This sample uses 2,016,000 journal rows over 14 days with the
 constrained profile and 20 samples per case. Cold runs request page
 eviction. Warm runs repeat immediately. The benchmark checks ordered

@@ -1,4 +1,4 @@
-# Clio Profile: frontier-eval — Explicit triple-key opt-in raw L0 shipping (ADR-0009)
+# Vela Profile: frontier-eval — Explicit triple-key opt-in raw L0 shipping (ADR-0009)
 #
 # BEFORE enabling this file on a worker node:
 #   1. Read the canonical node id from `<data_dir>/node-id`.
@@ -7,14 +7,14 @@
 #   3. Set `allow_raw_l0 = true` and isolated raw byte/batch caps on the Native Hub.
 #
 # Validate:
-#   clio ship check --config examples/profiles/frontier-eval/ship-l0-opt-in.toml --json
+#   vela ship check --config examples/profiles/frontier-eval/ship-l0-opt-in.toml --json
 
 profile = "generous"
-data_dir = "/var/lib/clio"
+data_dir = "/var/lib/vela"
 node_id = "eval-worker-1"
-spool_dir = "/var/lib/clio-ship"
+spool_dir = "/var/lib/vela-ship"
 hub_url = "https://eval-hub.example.org"
-bearer_token_file = "/run/secrets/clio-eval-hub-producer.token"
+bearer_token_file = "/run/secrets/vela-eval-hub-producer.token"
 eviction_policy = "drop_lowest_priority"
 priority_isolation = true
 

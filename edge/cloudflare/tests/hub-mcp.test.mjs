@@ -73,14 +73,14 @@ test("opt-in MCP transport and compact read-only tools", async () => {
   ).json();
   assert.deepEqual(
     result.tools.map((t) => t.name),
-    ["clio_describe", "clio_status", "clio_query", "clio_evidence", "clio_job"],
+    ["vela_describe", "vela_status", "vela_query", "vela_evidence", "vela_job"],
   );
   for (const tool of result.tools) {
     const msg = { method: "tools/call", id: 2, params: { name: tool.name, arguments: query } };
     const payload = (await (await send(msg)).json()).result.content;
     assert.equal(payload.length, 1);
     assert.equal(JSON.parse(payload[0].text).telemetry_untrusted, true);
-    if (tool.name === "clio_describe") assert.ok(Buffer.byteLength(payload[0].text) <= 1024);
+    if (tool.name === "vela_describe") assert.ok(Buffer.byteLength(payload[0].text) <= 1024);
   }
 });
 test("federation enforces HTTPS without redirects and rejects Hub/L0 overlap", async (t) => {

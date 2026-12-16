@@ -1,6 +1,6 @@
 # RuleV1
 
-Each `[[compute.rules]]` table in `clio.toml` has the shape in
+Each `[[compute.rules]]` table in `vela.toml` has the shape in
 [rule-v1.json](rule-v1.json). Time values are integer milliseconds. Omit
 the tables to disable live compute. The default state budget is 32 MiB.
 
@@ -30,7 +30,7 @@ severity = "error"
 actions = []
 ```
 
-Run `clio rule check --config clio.toml --json` before starting the server.
+Run `vela rule check --config vela.toml --json` before starting the server.
 Use [cel-v1](cel-v1.md) over typed fields in select and reducers. Use
 `window_reducer` variables in decisions and metric output. The numeric
 reducers accept count, count_if, sum, min, max, first and last. Set actions
@@ -53,7 +53,7 @@ Metric rules select an OTLP metric_name and temporality (`delta` or
 stored numeric type. Use sum for deltas and last for gauges. The collector
 reads closed minute snapshots at the smallest configured metric lateness.
 A later correction marks an evidence gap. Numeric emit_metric expressions
-write gauge snapshots named `clio.rule.<id>` into per-definition emitters.
+write gauge snapshots named `vela.rule.<id>` into per-definition emitters.
 A weaker recomputation preserves prior complete points as stale.
 
 A separate predicate can restrict spans before summary projection.
@@ -69,9 +69,9 @@ fields = { elapsed = { attr = "attributes.otel.span.duration_ms", type = "double
 select = "elapsed >= 10.0"
 ```
 
-Run `clio replay --config clio.toml --rule volume --since 1h --json` (pass
+Run `vela replay --config vela.toml --rule volume --since 1h --json` (pass
 `--dir <stream-dir>` to replay directly against a standalone flat LogFs stream
-directory; otherwise Clio discovers `data_dir/logs/<service>` subdirectories or
+directory; otherwise Vela discovers `data_dir/logs/<service>` subdirectories or
 flat stream files directly under `data_dir/logs`). Rule `id` accepts ASCII slugs
 (`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`) and `episode_key` also allows `:` up to 128
 characters.
@@ -107,7 +107,7 @@ input digests with timestamps, loss markers and original decisions.
 Raw input attributes are omitted. The journal rolls over at 8 MiB.
 Oversized frames above 1 MiB or failed writes create evidence gaps.
 
-`clio replay --config clio.toml --rule volume --since 1h --mode decision --json`
+`vela replay --config vela.toml --rule volume --since 1h --mode decision --json`
 returns the recorded transitions and intervals by evaluation time in
 `(since, until]`. It never delivers actions. Choose an end time covered by
 a flushed tick. Missing, damaged or expired frames, configuration changes,

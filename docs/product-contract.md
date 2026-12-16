@@ -4,18 +4,18 @@ description: Historical context for the 0.2 contract and a guide to current coll
 
 # Product contract
 
-The single normative summary for Clio 0.2 is historical. The
+The single normative summary for Vela 0.2 is historical. The
 [Living Specs](../specs/README.md) define current behavior and
 [OpenAPI](../spec/openapi.yaml) defines the HTTP contract.
 
 ## Collection and durability
 
 Applications use official OpenTelemetry SDKs. Their queueing, blocking
-and loss policies depend on the exporter. `clio serve` accepts bounded
+and loss policies depend on the exporter. `vela serve` accepts bounded
 OTLP/HTTP logs, metrics and traces on loopback by default. Unix sockets
 and explicitly authorized external binds are deployment options.
 [Linux journal acquisition](runbook.md#journal-acquisition-on-linux)
-runs separately. Explicit `clio ingest` can import logs offline.
+runs separately. Explicit `vela ingest` can import logs offline.
 
 One owner holds each stream's lock. Local log acknowledgment follows
 append. Check partial success for rejected siblings. A crash or power

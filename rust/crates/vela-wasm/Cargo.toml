@@ -1,0 +1,22 @@
+[package]
+name = "vela-observability-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Bounded JSON WebAssembly bridge for Vela protocol primitives"
+
+[lib]
+name = "vela_wasm"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+vela-observability-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

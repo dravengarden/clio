@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Build every PyPI CLI release wheel into DIST:
-#   - one clio-logs platform wheel per CLI archive in DIST.
+#   - one vela-observability platform wheel per CLI archive in DIST.
 # Builds run offline with the pinned dev-shell build backends
-# (python -m build --no-isolation). CLIO_RELEASE_EXCLUDE_TARGETS="triple ..."
+# (python -m build --no-isolation). VELA_RELEASE_EXCLUDE_TARGETS="triple ..."
 # skips absent targets for local partial builds only.
 set -euo pipefail
 
@@ -12,7 +12,7 @@ cd "$repo_root"
 mkdir -p "$dist"
 dist=$(cd "$dist" && pwd -P)
 version=$(scripts/release-version)
-read -r -a excluded <<<"${CLIO_RELEASE_EXCLUDE_TARGETS:-}"
+read -r -a excluded <<<"${VELA_RELEASE_EXCLUDE_TARGETS:-}"
 # Stable timestamps inside wheels and sdists.
 export SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}
 
@@ -31,12 +31,12 @@ is_excluded() {
   return 1
 }
 
-# 1. clio-logs platform wheels.
+# 1. vela-observability platform wheels.
 for triple in x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple-darwin; do
-  archive=clio-$version-$triple.tar.gz
+  archive=vela-$version-$triple.tar.gz
   if [[ ! -f $dist/$archive ]]; then
     if is_excluded "$triple"; then
-      printf 'skipping clio-logs wheel for excluded target %s\n' "$triple" >&2
+      printf 'skipping vela-observability wheel for excluded target %s\n' "$triple" >&2
       continue
     fi
     printf 'missing CLI archive %s in %s\n' "$archive" "$dist" >&2
@@ -45,21 +45,21 @@ for triple in x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple
   (cd "$dist" && sha256sum -c "$archive.sha256" >/dev/null)
   platform=$(scripts/release-matrix target "$triple" wheel_platform)
   stage=$work_dir/cli-$triple
-  mkdir -p "$stage/clio_logs/native" "$work_dir/extract-$triple"
-  install -m 0644 packaging/pypi/clio-logs/README.md "$stage/README.md"
-  install -m 0644 packaging/pypi/clio-logs/setup.py "$stage/setup.py"
-  install -m 0644 packaging/pypi/clio-logs/clio_logs/__init__.py "$stage/clio_logs/__init__.py"
-  install -m 0644 packaging/pypi/clio-logs/clio_logs/__main__.py "$stage/clio_logs/__main__.py"
-  install -m 0644 packaging/pypi/clio-logs/clio_logs/native/__init__.py \
-    "$stage/clio_logs/native/__init__.py"
+  mkdir -p "$stage/vela/native" "$work_dir/extract-$triple"
+  install -m 0644 packaging/pypi/vela-observability/README.md "$stage/README.md"
+  install -m 0644 packaging/pypi/vela-observability/setup.py "$stage/setup.py"
+  install -m 0644 packaging/pypi/vela-observability/vela/__init__.py "$stage/vela/__init__.py"
+  install -m 0644 packaging/pypi/vela-observability/vela/__main__.py "$stage/vela/__main__.py"
+  install -m 0644 packaging/pypi/vela-observability/vela/native/__init__.py \
+    "$stage/vela/native/__init__.py"
   install -m 0644 LICENSE "$stage/LICENSE"
-  sed "s/@VERSION@/$version/g" packaging/pypi/clio-logs/pyproject.toml.in >"$stage/pyproject.toml"
+  sed "s/@VERSION@/$version/g" packaging/pypi/vela-observability/pyproject.toml.in >"$stage/pyproject.toml"
   tar -xzf "$dist/$archive" -C "$work_dir/extract-$triple"
-  install -m 0755 "$work_dir/extract-$triple/clio-$version-$triple/clio" \
-    "$stage/clio_logs/native/clio"
-  CLIO_WHEEL_PLATFORM=$platform \
+  install -m 0755 "$work_dir/extract-$triple/vela-$version-$triple/vela" \
+    "$stage/vela/native/vela"
+  VELA_WHEEL_PLATFORM=$platform \
     python3 -m build --no-isolation --wheel --outdir "$work_dir/cli-dist-$triple" "$stage"
-  wheel=clio_logs-$version-py3-none-$platform.whl
+  wheel=vela_observability-$version-py3-none-$platform.whl
   [[ -f $work_dir/cli-dist-$triple/$wheel ]] || {
     printf 'expected wheel %s was not built\n' "$wheel" >&2
     ls "$work_dir/cli-dist-$triple" >&2
@@ -69,4 +69,4 @@ for triple in x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple
   checksum "$wheel"
 done
 
-printf 'built PyPI release assets for Clio %s in %s\n' "$version" "$dist"
+printf 'built PyPI release assets for Vela %s in %s\n' "$version" "$dist"

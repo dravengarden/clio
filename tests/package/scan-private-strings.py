@@ -13,7 +13,7 @@ through their printable strings.
 Generic patterns are listed in plain text. Owner-specific names (internal
 hostnames, fleet and control-plane names) are listed only as SHA-256 digests
 of lower-case alphanumeric tokens so that this public file does not itself
-publish them. Set CLIO_PRIVATE_STRINGS_FILE to a file outside the repository
+publish them. Set VELA_PRIVATE_STRINGS_FILE to a file outside the repository
 with one extra regular expression per line to add local-only patterns.
 """
 
@@ -75,7 +75,7 @@ MAX_MEMBER_BYTES = 256 * 1024 * 1024
 
 
 def extra_patterns() -> list[re.Pattern[bytes]]:
-    path = os.environ.get("CLIO_PRIVATE_STRINGS_FILE")
+    path = os.environ.get("VELA_PRIVATE_STRINGS_FILE")
     if not path:
         return []
     patterns = []

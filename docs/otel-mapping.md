@@ -1,12 +1,12 @@
 ---
-description: Describes the mapping between OpenTelemetry fields and Clio records, metric points, and legacy rows.
+description: Describes the mapping between OpenTelemetry fields and Vela records, metric points, and legacy rows.
 ---
 
 # OpenTelemetry mapping
 
-Clio stores logs in the OpenTelemetry (OTel) logs data model and computes
-metrics as OTel delta data points. This document maps Clio's local JSON to
-the OTel model and explains the conversions Clio performs. Rationale is in
+Vela stores logs in the OpenTelemetry (OTel) logs data model and computes
+metrics as OTel delta data points. This document maps Vela's local JSON to
+the OTel model and explains the conversions Vela performs. Rationale is in
 [design/data-model.md](design/data-model.md).
 
 ## `record` and `LogRecord`
@@ -38,7 +38,7 @@ retention — is the first non-zero of `time_unix_nano`,
 ## Resource and scope definitions
 
 ```json
-{"clio_def":"res","id":2,"resource":{"attributes":{"service.name":"api","host.name":"node-1"}},"resource_schema_url":"https://opentelemetry.io/schemas/1.26.0","scope":{"name":"api.http","version":"1.4.0"},"scope_schema_url":""}
+{"vela_def":"res","id":2,"resource":{"attributes":{"service.name":"api","host.name":"node-1"}},"resource_schema_url":"https://opentelemetry.io/schemas/1.26.0","scope":{"name":"api.http","version":"1.4.0"},"scope_schema_url":""}
 ```
 
 | Definition field | OTel field |
@@ -78,10 +78,10 @@ attribute values without passing them through `number`.
 
 ## Severity
 
-OTel severity number ranges map to Clio's six levels, which `--level`,
+OTel severity number ranges map to Vela's six levels, which `--level`,
 `level` in filters, segment indexes, and aggregation use:
 
-| OTel range | OTel name | Clio level | Number Clio writes |
+| OTel range | OTel name | Vela level | Number Vela writes |
 | --- | --- | --- | --- |
 | 1–4 | TRACE | `trace` | 1 |
 | 5–8 | DEBUG | `debug` | 5 |
@@ -105,7 +105,7 @@ journald and VictoriaLogs rows carry syslog priorities: 0–2 → `critical`,
 
 ## OTLP/JSON logs import
 
-`clio ingest --format otlp-json` reads `ExportLogsServiceRequest` documents,
+`vela ingest --format otlp-json` reads `ExportLogsServiceRequest` documents,
 one per line, as written by the OTel Collector file exporter:
 
 - `resourceLogs[].resource` and `scopeLogs[].scope` become definitions; every
@@ -122,13 +122,13 @@ one per line, as written by the OTel Collector file exporter:
 - Documents containing `resourceMetrics` or `resourceSpans` are rejected as
   unsupported. OTLP metrics and traces import is deferred.
 
-`clio query --file` and the `ndjson_file` source decode the same OTLP/JSON
+`vela query --file` and the `ndjson_file` source decode the same OTLP/JSON
 lines directly, without ingesting them.
 
 ## Query projection
 
 Query, tail, and aggregation output use a compact record shape (the same
-shape Clio 0.1 used), projected from `record`:
+shape Vela 0.1 used), projected from `record`:
 
 | Output field | Source |
 | --- | --- |
@@ -146,14 +146,14 @@ These `fields` keys are also the paths that `--where`, `--filter`, and
 
 ## Legacy rows
 
-Legacy rows (the Clio 0.1 shape, `contracts/legacy-row.json`) read from
+Legacy rows (the Vela 0.1 shape, `contracts/legacy-row.json`) read from
 legacy directories keep their shape (`ts_ms`, `level`, `service`, `code`,
 `id`, `trace_id`, `msg`, `fields`) in query output, and the 0.1 filters
-(`--where`, `--code`, `--service`) behave as in Clio 0.1.
+(`--where`, `--code`, `--service`) behave as in Vela 0.1.
 
 When a legacy row is written (`LogFsStore::write_legacy_row`,
-`clio emit --dir`, or a legacy row sent to
-`clio ingest`), it is stored as `record`:
+`vela emit --dir`, or a legacy row sent to
+`vela ingest`), it is stored as `record`:
 
 | Legacy row field | `record` |
 | --- | --- |
@@ -171,7 +171,7 @@ The projection above maps `legacy.code` and `legacy.id` back to `code` and
 
 ## Metric data points
 
-`clio agg --emit-metrics` computes OTel **delta** data points per interval.
+`vela agg --emit-metrics` computes OTel **delta** data points per interval.
 Interval `k` of width `I` (at least 10 s) covers `(k·I, (k+1)·I]`; every
 point has `start_time_unix_nano = k·I` and `time_unix_nano = (k+1)·I`.
 
@@ -181,7 +181,7 @@ point has `start_time_unix_nano = k·I` and `time_unix_nano = (k+1)·I`.
 | `<prefix>.errors` | `sum` (delta, integer) | Matching records at `error` or above |
 | `<prefix>.<metric-field>` | `exp_histogram` (delta) | Values of the numeric field |
 
-`<prefix>` defaults to `clio.logs`. Point attributes are the `--group-by`
+`<prefix>` defaults to `vela.logs`. Point attributes are the `--group-by`
 dimensions (string values). Per metric and interval at most `--max-points`
 series exist (default 2000) including one overflow series with attributes
 `{"otel.metric.overflow": true}`, the OTel cardinality-overflow convention.
@@ -190,7 +190,7 @@ One interval file:
 
 ```json
 {
-  "schema": "clio-metric-interval",
+  "schema": "vela-metric-interval",
   "emitter": "api-logs",
   "job_hash": "9c1d2e3f4a5b6c7d",
   "interval_ms": 60000,
@@ -199,7 +199,7 @@ One interval file:
   "coverage": {"complete": true, "unreadable_files": 0, "retention_gap": false},
   "computed_unix_nano": 1796051941000000000,
   "points": [
-    {"name": "clio.logs.records", "attributes": {"service": "api", "level": "error"},
+    {"name": "vela.logs.records", "attributes": {"service": "api", "level": "error"},
      "start_time_unix_nano": 1796051880000000000, "time_unix_nano": 1796051940000000000,
      "kind": "sum", "as_int": 12}
   ]
@@ -207,12 +207,12 @@ One interval file:
 ```
 
 - `sum` and `gauge` values are `{"as_int": n}` or `{"as_double": x}` flattened
-  into the point. Clio 0.2 itself emits only sums and histograms.
+  into the point. Vela 0.2 itself emits only sums and histograms.
 - `exp_histogram` points carry `scale`, `count`, `sum`, `min`, `max`,
   `zero_count`, `zero_threshold`, and `positive`/`negative` buckets
   (`offset`, `bucket_counts`), as in OTel. Recording starts at scale 20 and
   downscales to stay within 160 buckets.
-- **Reading** (`clio metrics`): within one emitter, sums add across intervals
+- **Reading** (`vela metrics`): within one emitter, sums add across intervals
   (integers in 128 bits) and histograms merge by downscaling to a common
   scale (never below −10); histograms with different `zero_threshold`s are
   not merged and are counted as `unmerged`. Different emitters are kept apart

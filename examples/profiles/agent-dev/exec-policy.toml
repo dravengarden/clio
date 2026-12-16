@@ -1,7 +1,7 @@
-# Read-only `clio exec --policy` sandbox for agent debugging with bounded artifact previews.
+# Read-only `vela exec --policy` sandbox for agent debugging with bounded artifact previews.
 version = 1
 node = "agent-workstation-1"
-data_dir = "/var/lib/clio"
+data_dir = "/var/lib/vela"
 tenant_id = "agent-dev"
 max_window_ms = 604800000
 max_bytes = 65536

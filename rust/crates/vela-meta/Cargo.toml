@@ -1,0 +1,19 @@
+[package]
+name = "vela-observability-meta"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+readme = "../../../packaging/cargo/vela-observability-meta.md"
+keywords = ["observability", "metrics", "telemetry"]
+categories = ["development-tools::debugging"]
+description = "Bounded process-local health metrics and private snapshots for Vela"
+
+
+[lib]
+name = "vela_meta"
+[lints]
+workspace = true

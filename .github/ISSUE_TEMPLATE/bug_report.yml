@@ -1,5 +1,5 @@
 name: Bug report
-description: Report a reproducible problem in the clio CLI, the log store, or an SDK.
+description: Report a reproducible problem in the vela CLI, the log store, or an SDK.
 title: "[bug] "
 labels:
   - bug
@@ -7,17 +7,17 @@ body:
   - type: markdown
     attributes:
       value: |
-        Please search existing issues first. Do not include credentials, private hostnames, internal addresses, personal paths, or unredacted log lines. Security vulnerabilities belong in the private process described by [SECURITY.md](https://github.com/dravengarden/clio/blob/main/SECURITY.md).
+        Please search existing issues first. Do not include credentials, private hostnames, internal addresses, personal paths, or unredacted log lines. Security vulnerabilities belong in the private process described by [SECURITY.md](https://github.com/dravengarden/vela/blob/main/SECURITY.md).
   - type: dropdown
     id: component
     attributes:
       label: Component
       options:
-        - clio CLI
-        - Rust crates (clio-core, clio-fs, clio-otlp, clio-sources, clio-transport)
-        - TypeScript (@dravengarden/clio-core)
-        - Go (github.com/dravengarden/clio/go)
-        - Python (clio-sdk)
+        - vela CLI
+        - Rust crates (vela-observability-core, vela-observability-fs, vela-observability-otlp, vela-observability-sources, vela-transport)
+        - TypeScript (vela-observability-core)
+        - Go (github.com/dravengarden/vela/go)
+        - Python (vela-sdk)
         - Packaging or installation
         - Documentation
     validations:
@@ -40,8 +40,8 @@ body:
   - type: input
     id: version
     attributes:
-      label: Clio version
-      placeholder: clio --version (or the SDK package version)
+      label: Vela version
+      placeholder: vela --version (or the SDK package version)
     validations:
       required: true
   - type: input
@@ -55,7 +55,7 @@ body:
     id: diagnostics
     attributes:
       label: Diagnostics
-      description: Sanitized JSON output (for example `sources_tried` and `coverage` from `clio query --json`).
+      description: Sanitized JSON output (for example `sources_tried` and `coverage` from `vela query --json`).
       render: json
     validations:
       required: false

@@ -2,13 +2,13 @@
 description: Summarizes the historical 0.2 architecture and design goals.
 ---
 
-# Clio design overview
+# Vela design overview
 
 Status: **Draft** (simplified). Implemented in 0.2.0 except where docs/ROADMAP.md lists items as planned or deferred.
 
 ## Principle
 
-Clio stores diagnostic logs. **Losing a few records in a rare failure is
+Vela stores diagnostic logs. **Losing a few records in a rare failure is
 acceptable; slowing the application, or adding complexity to prevent rare
 losses, is not.** Mechanisms exist only for common situations: process
 crashes, disk full, concurrent readers, restarts, ordinary configuration
@@ -18,7 +18,7 @@ history and were deliberately abandoned.
 
 ## AI-first API
 
-Code that uses Clio is meant to be written by AI, not by humans, so the API
+Code that uses Vela is meant to be written by AI, not by humans, so the API
 optimizes for AI correctness and efficiency over human ergonomics. Each SDK
 has one explicit, typed way to log: open a writer (Rust) or sink (Go, Node,
 Python), get a `Logger` for a `Resource` (service, resource attributes,
@@ -39,16 +39,16 @@ carry no version suffixes; the 0.1 layout and rows are called legacy.
 
 ## Goals of 0.2.0
 
-1. **OTel-native data model** for logs, Clio-computed metrics, and span
+1. **OTel-native data model** for logs, Vela-computed metrics, and span
    summaries.
 2. **No application impact:** logging never blocks or does I/O on the
    caller's thread; no `fsync` per commit.
-3. **Clio remains the local engine:** fast query, complex filtering,
+3. **Vela remains the local engine:** fast query, complex filtering,
    aggregation into metrics, rotation, compression, retention.
 4. **Simple, explicit guarantees** (storage §0): crash consistency, one copy
    of every record, idempotent metrics.
 5. **One writer per stream;** only the Rust engine writes stores, other
-   languages go through `clio ingest`.
+   languages go through `vela ingest`.
 6. **One explicit, typed logging API** per language (see above).
 7. **Top-level project standard** and public SDK releases for crates.io, npm,
    PyPI, and Go.

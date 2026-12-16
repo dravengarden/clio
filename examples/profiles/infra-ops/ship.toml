@@ -1,15 +1,15 @@
-# Clio Profile: infra-ops — L1/L2/L3-only off-host shipping
+# Vela Profile: infra-ops — L1/L2/L3-only off-host shipping
 # Raw L0 stays strictly local (I1). Alerts and episodes outrank summaries on overflow.
 #
 # Validate:
-#   clio ship check --config examples/profiles/infra-ops/ship.toml --json
+#   vela ship check --config examples/profiles/infra-ops/ship.toml --json
 
 profile = "standard"
-data_dir = "/var/lib/clio"
+data_dir = "/var/lib/vela"
 node_id = "infra-node-1"
-spool_dir = "/var/lib/clio-ship"
+spool_dir = "/var/lib/vela-ship"
 hub_url = "https://hub.example.org"
-bearer_token_file = "/run/secrets/clio-hub-producer.token"
+bearer_token_file = "/run/secrets/vela-hub-producer.token"
 eviction_policy = "drop_lowest_priority"
 priority_isolation = true
 allow_raw_relay = false

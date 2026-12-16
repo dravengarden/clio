@@ -2,7 +2,7 @@ version = 1
 
 [targets.node-a]
 via = ["local"]
-data_dir = "/var/lib/clio"
+data_dir = "/var/lib/vela"
 
 [targets.node-b]
 via = ["ssh://node-b.example.invalid"]

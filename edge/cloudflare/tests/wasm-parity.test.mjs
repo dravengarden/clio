@@ -89,13 +89,13 @@ test("fragment identity permits same-ms chunks and rejects duplicates and L0 ove
 test("ABI rejects stale, interior, out-of-range and malformed input and bounds live memory", async () => {
   const a = (await WebAssembly.instantiate(module)).exports;
   const bad = (p, n) => {
-    const out = a.clio_validate_query_v1(p, n);
+    const out = a.vela_validate_query_v1(p, n);
     const len = new DataView(a.memory.buffer).getUint32(out, true);
     const result = JSON.parse(new TextDecoder().decode(new Uint8Array(a.memory.buffer, out + 4, len)));
-    assert.equal(a.clio_free(out, len + 4), 1);
+    assert.equal(a.vela_free(out, len + 4), 1);
     return result.error;
   };
-  const p = a.clio_alloc(8);
+  const p = a.vela_alloc(8);
   assert.equal(bad(p, 8), "invalid_json");
   for (const [ptr, len] of [
     [p + 1, 1],
@@ -104,15 +104,15 @@ test("ABI rejects stale, interior, out-of-range and malformed input and bounds l
     [-1, -1],
   ])
     assert.equal(bad(ptr, len), "invalid_buffer");
-  assert.equal(a.clio_free(p, 1), 0);
-  assert.equal(a.clio_free(p, 8), 1);
-  assert.equal(a.clio_free(p, 8), 0);
+  assert.equal(a.vela_free(p, 1), 0);
+  assert.equal(a.vela_free(p, 8), 1);
+  assert.equal(a.vela_free(p, 8), 0);
   assert.equal(bad(p, 1), "invalid_buffer");
-  assert.equal(a.clio_alloc(1048577), 0);
-  const ptrs = Array.from({ length: 8 }, () => a.clio_alloc(1048576));
+  assert.equal(a.vela_alloc(1048577), 0);
+  const ptrs = Array.from({ length: 8 }, () => a.vela_alloc(1048576));
   assert.ok(ptrs.every(Boolean));
-  assert.equal(a.clio_alloc(1), 0);
-  for (const ptr of ptrs) assert.ok(a.clio_free(ptr, 1048576));
+  assert.equal(a.vela_alloc(1), 0);
+  for (const ptr of ptrs) assert.ok(a.vela_free(ptr, 1048576));
 });
 
 test("normalization expansion is capped and bridge buffers are reclaimed on error", async () => {
@@ -122,16 +122,16 @@ test("normalization expansion is capped and bridge buffers are reclaimed on erro
   const raw = new TextEncoder().encode(
     prefix + "x".repeat(1048576 - prefix.length - suffix.length) + suffix,
   );
-  const p = a.clio_alloc(raw.length);
+  const p = a.vela_alloc(raw.length);
   new Uint8Array(a.memory.buffer, p, raw.length).set(raw);
-  const out = a.clio_validate_query_v1(p, raw.length);
+  const out = a.vela_validate_query_v1(p, raw.length);
   const len = new DataView(a.memory.buffer).getUint32(out, true);
   assert.equal(
     JSON.parse(new TextDecoder().decode(new Uint8Array(a.memory.buffer, out + 4, len))).error,
     "output_limit",
   );
-  assert.equal(a.clio_free(p, raw.length), 1);
-  assert.equal(a.clio_free(out, len + 4), 1);
+  assert.equal(a.vela_free(p, raw.length), 1);
+  assert.equal(a.vela_free(out, len + 4), 1);
   for (let i = 0; i < 1100; i++) assert.throws(() => wasm.query({ v: 2 }));
   assert.ok(wasm.query(query).query_hash);
 });

@@ -3,7 +3,7 @@
 #   run-acceptance.sh RELEASE_DIRECTORY VERSION TRIPLE ELF_MACHINE [RUNNER]
 # Verifies the checksum, the exact bundle layout, static-binary hygiene, the
 # ELF architecture, private strings (when python3 is available), and runs
-# `clio --version` natively or through RUNNER (for example qemu-aarch64).
+# `vela --version` natively or through RUNNER (for example qemu-aarch64).
 set -eu
 export LC_ALL=C
 
@@ -13,7 +13,7 @@ version=${2:?$usage}
 triple=${3:?$usage}
 elf_machine=${4:?$usage}
 runner=${5:-}
-archive_root=clio-$version-$triple
+archive_root=vela-$version-$triple
 archive_name=$archive_root.tar.gz
 script_dir=$(
   CDPATH=''
@@ -35,20 +35,20 @@ top_entries=$(find "$work_dir" -mindepth 1 -maxdepth 1 -printf '%f\n')
 bundle=$work_dir/$archive_root
 expected_entries='LICENSE
 README.md
-clio'
+vela'
 actual_entries=$(find "$bundle" -mindepth 1 -printf '%P\n' | sort)
 [ "$actual_entries" = "$expected_entries" ] || {
   echo "release bundle has unexpected entries:" >&2
   printf '%s\n' "$actual_entries" >&2
   exit 1
 }
-[ -x "$bundle/clio" ] || {
+[ -x "$bundle/vela" ] || {
   echo 'release binary is not executable' >&2
   exit 1
 }
 
-"$script_dir/check-artifact-hygiene.sh" "$bundle/clio" linux-executable
-readelf -h "$bundle/clio" | grep -F "Machine:" | grep -Fq "$elf_machine" || {
+"$script_dir/check-artifact-hygiene.sh" "$bundle/vela" linux-executable
+readelf -h "$bundle/vela" | grep -F "Machine:" | grep -Fq "$elf_machine" || {
   echo "release binary has the wrong ELF architecture (expected $elf_machine)" >&2
   exit 1
 }
@@ -57,14 +57,14 @@ if command -v python3 >/dev/null 2>&1; then
 fi
 
 if [ -n "$runner" ]; then
-  actual_version=$("$runner" "$bundle/clio" --version)
-  "$runner" "$bundle/clio" --help >/dev/null
+  actual_version=$("$runner" "$bundle/vela" --version)
+  "$runner" "$bundle/vela" --help >/dev/null
 else
-  actual_version=$("$bundle/clio" --version)
-  "$bundle/clio" --help >/dev/null
+  actual_version=$("$bundle/vela" --version)
+  "$bundle/vela" --help >/dev/null
 fi
-[ "$actual_version" = "clio $version" ] || {
-  printf 'unexpected clio --version output: %s\n' "$actual_version" >&2
+[ "$actual_version" = "vela $version" ] || {
+  printf 'unexpected vela --version output: %s\n' "$actual_version" >&2
   exit 1
 }
 

@@ -2,10 +2,10 @@
 description: Records the historical distribution, packaging, and release design.
 ---
 
-# Clio SDKs, packaging, repository standard, and release
+# Vela SDKs, packaging, repository standard, and release
 
 Status: **Draft, revision 10** (simplified: the heimdall release scheme plus
-a few Clio-specific checks). Part of the [design](overview.md).
+a few Vela-specific checks). Part of the [design](overview.md).
 
 ## 1. Packages
 
@@ -13,14 +13,14 @@ One lockstep version for every package.
 
 | Ecosystem | SDK | CLI |
 |---|---|---|
-| crates.io | `clio-core`, `clio-otlp`, `clio-fs`, `clio-sources`, `clio-transport` | `clio-cli` (`cargo install clio-cli`) |
-| npm | `@dravengarden/clio-core` (entry `.` for Workers/Node/Bun; entry `./node` with the `Sink`) | `@dravengarden/clio` launcher + per-platform packages |
-| PyPI | `clio-sdk` (pure Python ≥ 3.10) | `clio-logs` (platform wheels with the binary; `clio-cli` is taken on PyPI) |
-| Go | `github.com/dravengarden/clio/go`, package `…/go/clio` | GitHub Release archives |
+| crates.io | `vela-observability-core`, `vela-observability-otlp`, `vela-observability-fs`, `vela-observability-sources`, `vela-transport` | `vela-observability` (`cargo install vela-observability`) |
+| npm | `vela-observability-core` (entry `.` for Workers/Node/Bun; entry `./node` with the `Sink`) | `vela-observability` launcher + per-platform packages |
+| PyPI | `vela-sdk` (pure Python ≥ 3.10) | `vela-observability` (platform wheels with the binary; `vela-observability` is taken on PyPI) |
+| Go | `github.com/dravengarden/vela/go`, package `…/go/vela` | GitHub Release archives |
 
 - CLI targets: `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`,
   `aarch64-apple-darwin`.
-- `clio-fs` depends only on `zstd` (as 0.1 does); the other SDKs have no
+- `vela-observability-fs` depends only on `zstd` (as 0.1 does); the other SDKs have no
   runtime dependencies.
 - npm: TypeScript is compiled to `dist/` with `.d.ts`; the launcher finds the
   platform binary or prints how to install it. PyPI CLI wheels are tagged
@@ -33,8 +33,8 @@ One lockstep version for every package.
 
   | | Open | Logger | Attributes | Typed event |
   |---|---|---|---|---|
-  | Rust | `AsyncLogWriter::open(dir, None, &WriterOptions::default())?` | `writer.logger(Resource::service("api").attr("host.name", "node-1"))` | `&[Attr::str(..), Attr::int(..)]` (`AttrValue` enum) | `impl clio_core::LogEvent` (`NAME`, `SEVERITY`, `attrs()`); `log.event(&e)` |
-  | Go | `clio.Open(clio.SinkOptions{Stream: dir})` | `sink.Logger(clio.Resource{Service: "api", Attributes: ...})` | `clio.String(..)`, `clio.Int(..)`, ... (variadic) | `clio.LogEvent` (`EventName`, `EventSeverity`, `EventAttrs`); `log.Event(e)` |
+  | Rust | `AsyncLogWriter::open(dir, None, &WriterOptions::default())?` | `writer.logger(Resource::service("api").attr("host.name", "node-1"))` | `&[Attr::str(..), Attr::int(..)]` (`AttrValue` enum) | `impl vela_core::LogEvent` (`NAME`, `SEVERITY`, `attrs()`); `log.event(&e)` |
+  | Go | `vela.Open(vela.SinkOptions{Stream: dir})` | `sink.Logger(vela.Resource{Service: "api", Attributes: ...})` | `vela.String(..)`, `vela.Int(..)`, ... (variadic) | `vela.LogEvent` (`EventName`, `EventSeverity`, `EventAttrs`); `log.Event(e)` |
   | TypeScript | `new Sink({ stream: dir })` (`./node`) | `sink.logger({ service: "api", attributes: {...} })` | `{ key: AttrValue }` | `defineEvent<A>(name, severity)`; `log.event(Type, attrs)` |
   | Python | `Sink(dir)` (context manager) | `sink.logger(Resource("api", {...}))` | `{key: value}` | frozen dataclass subclassing `LogEvent`; `log.event(e)` |
 
@@ -56,7 +56,7 @@ One lockstep version for every package.
   Rust/Go/Python, Service Binding for TS) — every network transport requires
   an explicit endpoint (the current TS default pointing at an internal URL is
   removed).
-- Storage: Rust embeds `clio-fs`; Go, Python, and Node use a `Sink`
+- Storage: Rust embeds `vela-observability-fs`; Go, Python, and Node use a `Sink`
   (storage §9), which checks the CLI version before starting.
 - Best-effort metric instruments and a span helper (`off`/`summary`).
 - Shared fixtures in `contracts/fixtures/` run in every SDK's tests; engine
@@ -67,7 +67,7 @@ One lockstep version for every package.
 
 `OpenAppendWriter` (legacy shared `active.jsonl`) is removed in 0.2.0, called
 out in the release notes. Upgrade: stop the legacy maintenance timer, stop the
-application, switch it to `clio.Open` and `sink.Logger` with a new stream, and keep
+application, switch it to `vela.Open` and `sink.Logger` with a new stream, and keep
 the old directory as a read-only source until its data expires.
 
 ## 3. Repository standard
@@ -77,7 +77,7 @@ Highlights and Known limitations), `CONTRIBUTING.md`, `SECURITY.md`,
 `ROADMAP.md`, `LICENSE` (MIT); `docs/` with `INDEX.md`,
 `product-contract.md`, `architecture.md`, `storage.md`, `otel-mapping.md`,
 `query-language.md`, `install.md`, `releasing.md`, `runbook.md`,
-`cloudflare-guide.md`, `design/`; `skills/clio/`; `.github/` with templates,
+`cloudflare-guide.md`, `design/`; `skills/vela/`; `.github/` with templates,
 Dependabot, `ci.yml` (all language gates, `cargo deny`, `actionlint`,
 `shellcheck`), `docs-pages.yml`, and `publish-{cargo,npm,pypi}.yml` with
 actions pinned by SHA; `packaging/` and `tests/` acceptance scripts that
@@ -86,10 +86,10 @@ strings (the internal URL in `ts/test/core.test.ts` is replaced).
 
 ## 4. Website
 
-Static `site/` on GitHub Pages (`https://dravengarden.github.io/clio/`), no
+Static `site/` on GitHub Pages (`https://dravengarden.github.io/vela/`), no
 build step, structured like heimdall's: hero, L0–L3 cost tiers, quick start
 per ecosystem, CLI showcase, zero-SPOF source diagram, capability matrix,
-docs, and schemas (project-relative links). A new Clio mark is offered to the
+docs, and schemas (project-relative links). A new Vela mark is offered to the
 owner as several HTML-rendered options before adoption.
 
 ## 5. Release pipeline (heimdall scheme)
@@ -112,7 +112,7 @@ owner as several HTML-rendered options before adoption.
    with `uv publish`. A job that finds the version already published with the
    same files succeeds; with different files it fails.
 6. Post-publish smoke tests install each package by exact version in a clean
-   environment and run `clio --version`; a clean Go module imports the
+   environment and run `vela --version`; a clean Go module imports the
    package.
 7. Before the first release, the owner claims every package name with a
    first manual upload where the registry requires it (crates.io, npm) and

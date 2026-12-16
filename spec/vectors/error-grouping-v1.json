@@ -3,7 +3,7 @@
     "service": "shop",
     "attributes": {
       "error.fingerprint": "  manual ",
-      "clio.episode_key": "ignore"
+      "vela.episode_key": "ignore"
     },
     "operation": "",
     "message": "",
@@ -14,7 +14,7 @@
     "service": "shop",
     "attributes": {
       "error.fingerprint": "ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
-      "clio.episode_key": " normal "
+      "vela.episode_key": " normal "
     },
     "operation": "",
     "message": "",
@@ -33,7 +33,7 @@
     "service": "shop",
     "attributes": {
       "exception.type": "Timeout",
-      "clio.exception.frames": [
+      "vela.exception.frames": [
         {
           "in_app": false,
           "module": "other",
@@ -54,7 +54,7 @@
   {
     "service": "shop",
     "attributes": {
-      "clio.exception.frames": [
+      "vela.exception.frames": [
         {
           "in_app": true,
           "module": "SRC",
@@ -86,7 +86,7 @@
     "service": "shop",
     "attributes": {
       "exception.type": "TypeError",
-      "clio.exception.frames": [
+      "vela.exception.frames": [
         {
           "in_app": true,
           "filename": "bundle.345abcde.min.js",

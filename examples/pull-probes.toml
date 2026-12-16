@@ -1,5 +1,5 @@
-socket = "/run/clio/pull.sock"
-state_dir = "/var/lib/clio-pull"
+socket = "/run/vela/pull.sock"
+state_dir = "/var/lib/vela-pull"
 
 [[probe]]
 id = "ready"

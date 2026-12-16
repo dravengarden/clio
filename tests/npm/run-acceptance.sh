@@ -4,7 +4,7 @@
 # Acceptance for the npm release tarballs in DIST (built by
 # scripts/build-npm-release-assets). Checks inventories and metadata, installs
 # the launcher with the host platform package into a clean project offline,
-# runs `clio --version`, proves the missing-platform help path, and checks
+# runs `vela --version`, proves the missing-platform help path, and checks
 # every bundled binary.
 set -euo pipefail
 export LC_ALL=C
@@ -14,7 +14,7 @@ repo_root=$(git rev-parse --show-toplevel)
 cd "$repo_root"
 dist=$(cd "$dist" && pwd -P)
 version=$(scripts/release-version)
-read -r -a excluded <<<"${CLIO_RELEASE_EXCLUDE_TARGETS:-}"
+read -r -a excluded <<<"${VELA_RELEASE_EXCLUDE_TARGETS:-}"
 exclude_args=()
 for target in "${excluded[@]}"; do
   exclude_args+=(--exclude-target "$target")
@@ -51,21 +51,21 @@ no_install_scripts() {
 }
 
 # Launcher package.
-launcher=dravengarden-clio-$version.tgz
+launcher=vela-observability-$version.tgz
 no_install_scripts "$launcher"
-[[ $(inventory "$launcher") == $'LICENSE\nREADME.md\nbin/clio.js\npackage.json' ]] || {
+[[ $(inventory "$launcher") == $'LICENSE\nREADME.md\nbin/vela.js\npackage.json' ]] || {
   printf 'launcher has unexpected files:\n%s\n' "$(inventory "$launcher")" >&2
   exit 1
 }
 node -e '
   const pkg = JSON.parse(process.argv[1]);
   const version = process.argv[2];
-  const expected = ["@dravengarden/clio-linux-x64-musl", "@dravengarden/clio-linux-arm64-musl", "@dravengarden/clio-darwin-arm64"];
+  const expected = ["vela-observability-linux-x64-musl", "vela-observability-linux-arm64-musl", "vela-observability-darwin-arm64"];
   const optional = pkg.optionalDependencies || {};
   if (JSON.stringify(Object.keys(optional).sort()) !== JSON.stringify([...expected].sort())) process.exit(1);
   if (Object.values(optional).some((spec) => spec !== version)) process.exit(1);
   if (pkg.dependencies !== undefined) process.exit(1);
-  if (pkg.bin?.clio !== "bin/clio.js") process.exit(1);
+  if (pkg.bin?.vela !== "bin/vela.js") process.exit(1);
 ' "$(manifest "$launcher")" "$version"
 
 # Platform packages: inventory, os/cpu, and binary hygiene.
@@ -73,13 +73,13 @@ host_package=
 host_tarball=
 for triple in x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple-darwin; do
   package=$(scripts/release-matrix target "$triple" npm_package)
-  tarball=dravengarden-${package#@dravengarden/}-$version.tgz
+  tarball=${package}-$version.tgz
   if [[ ! -f $dist/$tarball ]]; then
     printf 'skipping absent platform package %s\n' "$tarball" >&2
     continue
   fi
   no_install_scripts "$tarball"
-  [[ $(inventory "$tarball") == $'LICENSE\nREADME.md\nbin/clio\npackage.json' ]] || {
+  [[ $(inventory "$tarball") == $'LICENSE\nREADME.md\nbin/vela\npackage.json' ]] || {
     printf '%s has unexpected files:\n%s\n' "$tarball" "$(inventory "$tarball")" >&2
     exit 1
   }
@@ -94,13 +94,13 @@ for triple in x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple
     "$(scripts/release-matrix target "$triple" npm_cpu)"
   mkdir -p "$work_dir/extract/$triple" "$work_dir/archive/$triple"
   tar -xzf "$dist/$tarball" -C "$work_dir/extract/$triple"
-  binary=$work_dir/extract/$triple/package/bin/clio
+  binary=$work_dir/extract/$triple/package/bin/vela
   [[ -x $binary ]] || {
     printf '%s binary is not executable\n' "$tarball" >&2
     exit 1
   }
-  tar -xzf "$dist/clio-$version-$triple.tar.gz" -C "$work_dir/archive/$triple"
-  cmp "$binary" "$work_dir/archive/$triple/clio-$version-$triple/clio"
+  tar -xzf "$dist/vela-$version-$triple.tar.gz" -C "$work_dir/archive/$triple"
+  cmp "$binary" "$work_dir/archive/$triple/vela-$version-$triple/vela"
   case "$triple" in
     *-apple-darwin) tests/package/check-artifact-hygiene.sh "$binary" macos-executable ;;
     *)
@@ -132,29 +132,29 @@ node -e '
     if (fs.existsSync(`${dist}/${pairs[i + 1]}`)) overrides[pairs[i]] = `file:${dist}/${pairs[i + 1]}`;
   }
   const pkg = {
-    name: "clio-npm-acceptance",
+    name: "vela-npm-acceptance",
     version: "0.0.0",
     private: true,
     dependencies: {
-      "@dravengarden/clio": `file:${dist}/dravengarden-clio-${version}.tgz`,
+      "vela-observability": `file:${dist}/vela-observability-${version}.tgz`,
     },
     overrides,
   };
   fs.writeFileSync(`${project}/package.json`, JSON.stringify(pkg, null, 2));
 ' "$project" "$dist" "$version" \
-  @dravengarden/clio-linux-x64-musl "dravengarden-clio-linux-x64-musl-$version.tgz" \
-  @dravengarden/clio-linux-arm64-musl "dravengarden-clio-linux-arm64-musl-$version.tgz" \
-  @dravengarden/clio-darwin-arm64 "dravengarden-clio-darwin-arm64-$version.tgz"
+  vela-observability-linux-x64-musl "vela-observability-linux-x64-musl-$version.tgz" \
+  vela-observability-linux-arm64-musl "vela-observability-linux-arm64-musl-$version.tgz" \
+  vela-observability-darwin-arm64 "vela-observability-darwin-arm64-$version.tgz"
 (cd "$project" && npm install --offline --ignore-scripts --no-package-lock)
 
-[[ $("$project/node_modules/.bin/clio" --version) == "clio $version" ]]
-"$project/node_modules/.bin/clio" --help >/dev/null
-native=$(CLIO_NPM_PRINT_NATIVE_PATH=1 "$project/node_modules/.bin/clio")
-[[ $native == "$project/node_modules/$host_package/bin/clio" ]] || {
+[[ $("$project/node_modules/.bin/vela" --version) == "vela $version" ]]
+"$project/node_modules/.bin/vela" --help >/dev/null
+native=$(VELA_NPM_PRINT_NATIVE_PATH=1 "$project/node_modules/.bin/vela")
+[[ $native == "$project/node_modules/$host_package/bin/vela" ]] || {
   printf 'launcher resolved an unexpected native path: %s\n' "$native" >&2
   exit 1
 }
-for other in @dravengarden/clio-linux-arm64-musl @dravengarden/clio-darwin-arm64; do
+for other in vela-observability-linux-arm64-musl vela-observability-darwin-arm64; do
   [[ ! -e $project/node_modules/$other ]] || {
     printf 'npm installed the foreign platform package %s\n' "$other" >&2
     exit 1
@@ -163,13 +163,13 @@ done
 
 # Missing platform package: the launcher must print install help, not crash.
 rm -rf "$project/node_modules/$host_package"
-if help_output=$("$project/node_modules/.bin/clio" --version 2>&1); then
+if help_output=$("$project/node_modules/.bin/vela" --version 2>&1); then
   echo 'launcher succeeded without its platform package' >&2
   exit 1
 fi
 grep -Fq 'is not installed' <<<"$help_output"
-grep -Fq 'uv tool install clio-logs' <<<"$help_output"
-grep -Fq 'https://github.com/dravengarden/clio/releases' <<<"$help_output"
+grep -Fq 'uv tool install vela-observability' <<<"$help_output"
+grep -Fq 'https://github.com/dravengarden/vela/releases' <<<"$help_output"
 
 python3 tests/package/scan-private-strings.py "${tarballs[@]/#/$dist/}"
 printf 'npm package acceptance OK (%s tarballs)\n' "${#tarballs[@]}"

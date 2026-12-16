@@ -4,14 +4,14 @@ description: Provides operational procedures for streams, retention, metric inte
 
 # Runbook
 
-Operating procedures for Clio streams, metric intervals, and queries. Paths
+Operating procedures for Vela streams, metric intervals, and queries. Paths
 below are examples (`/var/lib/myapp/logs`); use your own. The normative
 guarantees are in [Living Specs](../specs/README.md) and the file
 layout in [storage.md](storage.md).
 
 ## Assertion writes and read-only analysis
 
-Set the independent store limits in `clio.toml` and use a separate TCP
+Set the independent store limits in `vela.toml` and use a separate TCP
 listener for durable writes. The listener and OTLP mapping queue are off by
 default. Keep token files outside the data directory. Use an
 `assertion_writer` token for normal ingestion and a separate
@@ -31,7 +31,7 @@ concurrency = 2
 deadline_ms = 5000
 
 [[assertions_api.tokens]]
-token_file = "/etc/clio/assertion-writer"
+token_file = "/etc/vela/assertion-writer"
 tenant_id = "default"
 role = "assertion_writer"
 ```
@@ -44,14 +44,14 @@ produce a conflict until a higher revision supersedes them.
 For offline work, stop the owner before running the following example.
 
 ```sh
-clio assert put --data-dir ./data <<'JSON'
+vela assert put --data-dir ./data <<'JSON'
 {"assertion_id":"check-1","target":{"type":"entity","kind":"batch","id":"42"},"key":"valid","lineage_id":"checks","revision":"1","op":{"type":"set","value":{"type":"bool","value":true}}}
 JSON
-clio inspect --data-dir ./data --operation '{"op":"assertions","mode":"latest","key":"valid"}'
+vela inspect --data-dir ./data --operation '{"op":"assertions","mode":"latest","key":"valid"}'
 ```
 
-`clio assert retract` accepts the same identifiers and an optional `reason`
-on stdin. Use `clio assert pin --pin-id NAME` with a JSON object containing
+`vela assert retract` accepts the same identifiers and an optional `reason`
+on stdin. Use `vela assert pin --pin-id NAME` with a JSON object containing
 `target`, `key` and `lineage_id`. Use `unpin --pin-id NAME` to remove it.
 Supply `--data-dir` to all offline commands. For live pin changes, include
 `pin_id` in a POST to `/v1/assertions/pins` or DELETE
@@ -65,7 +65,7 @@ decimal string `revision` and `op` (`set` or `retract`). Supply the typed
 `value` and optional `rationale` for sets. Use the write listener when the
 caller needs durable acknowledgement. OTLP mapping is asynchronous.
 
-Send a [QueryV1](../contracts/query-v1.json) to `clio exec`, the query
+Send a [QueryV1](../contracts/query-v1.json) to `vela exec`, the query
 listener or MCP. Use explicit bounds for pagination. A lookup cursor pins
 the recorded cutoff. Check coverage before interpreting latest state or
 absence. A missing store is unavailable. Compare reports reasons when a
@@ -88,16 +88,16 @@ the range or filter when a capture reports `snapshot_too_large`.
 A snapshot protects nothing from retention. Add a pin for that.
 
 ```sh
-clio snapshot capture --data-dir ./data --from 24h --pin --ttl 14d --reason "dataset 7" > frontier.json
-clio snapshot verify --data-dir ./data frontier.json
-clio pin list --data-dir ./data
-clio pin release --data-dir ./data --kind logs --stream api PIN_ID
+vela snapshot capture --data-dir ./data --from 24h --pin --ttl 14d --reason "dataset 7" > frontier.json
+vela snapshot verify --data-dir ./data frontier.json
+vela pin list --data-dir ./data
+vela pin release --data-dir ./data --kind logs --stream api PIN_ID
 ```
 
 `verify` exits 0 when reproducible, 3 when expired and 1 on errors. Offline pin
 changes need a stopped owner. For a running collector, configure `[pins_api]`
-as in [clio.toml](../examples/clio.toml) and replace `--data-dir` with
-`--api-url http://127.0.0.1:4324 --token-file /etc/clio/pin-admin`. Streams
+as in [vela.toml](../examples/vela.toml) and replace `--data-dir` with
+`--api-url http://127.0.0.1:4324 --token-file /etc/vela/pin-admin`. Streams
 belong to the host, so every pin token is an operator credential. Never issue
 one to a tenant.
 
@@ -116,7 +116,7 @@ Use `semi_join` to keep left records or traces with a matching assertion. Use
 Filter on an exact typed value, a chain state, or both.
 
 ```sh
-clio inspect --data-dir ./data --from 24h --operation '{"op":"assertions","mode":"semi_join","left":"traces","key":"verdict","value_filter":{"eq":{"type":"string","value":"rejected"},"state":"active"}}'
+vela inspect --data-dir ./data --from 24h --operation '{"op":"assertions","mode":"semi_join","left":"traces","key":"verdict","value_filter":{"eq":{"type":"string","value":"rejected"},"state":"active"}}'
 ```
 
 A fork never counts as a match. Semi join lists it under `ambiguous`. An
@@ -137,7 +137,7 @@ records can hold personal or business data that credential scrubbing keeps.
    `raw_l0_*` caps. These pools are separate from the alert pools.
 3. On the host, set the three keys shown in
    [ship.toml](../examples/ship.toml). Wildcards are refused.
-4. Run `clio ship check`, then watch `clio ship status` for rejected batches.
+4. Run `vela ship check`, then watch `vela ship status` for rejected batches.
 
 On the Edge relay, use a dedicated tenant for raw traffic. Its quota covers all
 tiers together. Set `"allow_raw_l0": false` on the tokens of the alert tenant.
@@ -150,20 +150,20 @@ answers as unverified because the Hub knows only what arrived.
 
 ## Journal acquisition on Linux
 
-Upgrade `clio serve` first. Earlier collectors cannot prove sync. Keep
+Upgrade `vela serve` first. Earlier collectors cannot prove sync. Keep
 existing v5 segments in place. New seals use v6. Reserve a stream slot for
 `journald`, enable logs, and configure the collector, for example with
-these settings in the corresponding tables of `clio.toml`.
+these settings in the corresponding tables of `vela.toml`.
 
 ```toml
 [server]
-unix_socket = "/run/clio-ingress/otlp.sock"
-unix_socket_group = "clio-ingress"
+unix_socket = "/run/vela-ingress/otlp.sock"
+unix_socket_group = "vela-ingress"
 
 [storage]
-data_dir = "/var/lib/clio"
+data_dir = "/var/lib/vela"
 # Optional, separate from ingress
-# reader_group = "clio-readers"
+# reader_group = "vela-readers"
 ```
 
 With just the socket configured, the default TCP listener is disabled.
@@ -171,7 +171,7 @@ Specify `http_listen = "127.0.0.1:4318"` under `[server]` as well if
 applications need it. Use a dedicated socket parent. Grant the collector
 the ability to assign the ingress group. Restrict parent traversal (0750)
 and socket connect (0660) to intended identities. Only the collector
-should write the parent. Run `clio config check --file /etc/clio/clio.toml`
+should write the parent. Run `vela config check --file /etc/vela/vela.toml`
 before starting serve.
 
 Private storage uses 0700 directories and 0600 files. Reader group members
@@ -186,30 +186,30 @@ private modes and remove new settings before downgrading.
 Run pull as its own UID with journal read access, ingress membership and
 a private writable state directory. Keep storage, reader membership and
 collector secrets out of that account. Use a separate file such as
-`/etc/clio/pull.toml` with one source per state directory. Set both
+`/etc/vela/pull.toml` with one source per state directory. Set both
 unit names to their actual systemd names to prevent feedback.
 
 ```toml
 source = "local"
-socket = "/run/clio-ingress/otlp.sock"
-state_dir = "/var/lib/clio-pull"
-pull_unit = "clio-pull.service"
-serve_unit = "clio.service"
+socket = "/run/vela-ingress/otlp.sock"
+state_dir = "/var/lib/vela-pull"
+pull_unit = "vela-pull.service"
+serve_unit = "vela.service"
 # Optional absolute executable path, otherwise journalctl on PATH
 # journalctl = "/usr/bin/journalctl"
 child_timeout_ms = 5000
 ```
 
 ```bash
-clio pull check --config /etc/clio/pull.toml
-clio pull --config /etc/clio/pull.toml
+vela pull check --config /etc/vela/pull.toml
+vela pull --config /etc/vela/pull.toml
 ```
 
 Check validates configuration only. The second command runs continuously,
 starting at the oldest available entry on first use. It excludes both
 units using trusted `_SYSTEMD_UNIT`, preserves event time and cursor, and
 maps the unit to `systemd.unit`. Query stored data with
-`clio query --data-dir /var/lib/clio --service journald --json`.
+`vela query --data-dir /var/lib/vela --service journald --json`.
 The read-only journald query source has no checkpoint.
 
 Each invocation of journalctl reads a prefix of up to 64 new entries
@@ -222,13 +222,13 @@ the error and collector state before restarting. Restart can duplicate
 accepted records. Avoid automatic restart loops.
 
 If the saved entry or boot cannot be verified, pull records
-`clio.pull.gap` and stops. Restore socket access if evidence is pending.
+`vela.pull.gap` and stops. Restore socket access if evidence is pending.
 After investigating the missing interval, explicitly acknowledge the gap
 and then restart acquisition.
 
 ```bash
-clio pull rebase --config /etc/clio/pull.toml --source local
-clio pull --config /etc/clio/pull.toml
+vela pull rebase --config /etc/vela/pull.toml --source local
+vela pull --config /etc/vela/pull.toml
 ```
 
 Rebase requires synced gap evidence. It resets the starting point to the
@@ -240,12 +240,12 @@ read proves no completeness.
 ## Inspect a stream
 
 ```bash
-clio stats --dir /var/lib/myapp/logs --json
-clio tail  --dir /var/lib/myapp/logs -n 20
+vela stats --dir /var/lib/myapp/logs --json
+vela tail  --dir /var/lib/myapp/logs -n 20
 ls -l /var/lib/myapp/logs
 ```
 
-`clio stats` reports the stored policy and `health`: `hot_bytes` (raw active
+`vela stats` reports the stored policy and `health`: `hot_bytes` (raw active
 files), `cold_bytes` (segments), `segment_count`, `oldest_ts_ms`,
 `newest_ts_ms`, and `actual_retention_seconds`, plus compression ratio and
 level/service counts from segment indexes. Its `written_records` and
@@ -265,12 +265,12 @@ Rotation, compression, and retention are done by the **owner**:
 | Owner | Maintenance |
 | --- | --- |
 | Rust application with `AsyncLogWriter` | Background thread: compression after rotation, retention every minute |
-| `clio ingest` (Go, Node, Python SDKs, OTLP import) | Every minute and at exit |
-| Nobody (for example a stream written only by `clio emit --dir`) | Run `clio maintain` periodically |
+| `vela ingest` (Go, Node, Python SDKs, OTLP import) | Every minute and at exit |
+| Nobody (for example a stream written only by `vela emit --dir`) | Run `vela maintain` periodically |
 
-`clio maintain` takes ownership for its run. If another process owns the
+`vela maintain` takes ownership for its run. If another process owns the
 stream it prints `owner_busy: true`, changes nothing, and exits `0`; the
-running owner does the work itself. Scheduling `clio maintain` against an
+running owner does the work itself. Scheduling `vela maintain` against an
 owned stream is therefore harmless but unnecessary.
 
 Example systemd units for a stream without a long-running owner:
@@ -280,7 +280,7 @@ Example systemd units for a stream without a long-running owner:
 [Service]
 Type=oneshot
 User=myapp
-ExecStart=/usr/local/bin/clio maintain --dir /var/lib/myapp/logs --json
+ExecStart=/usr/local/bin/vela maintain --dir /var/lib/myapp/logs --json
 
 # /etc/systemd/system/myapp-logs-maintain.timer
 [Timer]
@@ -292,20 +292,20 @@ WantedBy=timers.target
 ```
 
 Run maintenance as the same user that owns the directory. Note that
-`clio maintain` creates the directory (mode `0700`) if it does not exist.
+`vela maintain` creates the directory (mode `0700`) if it does not exist.
 
 ## Change retention or rotation
 
 ```bash
-clio maintain --dir /var/lib/myapp/logs --retain 7d --max-bytes 2147483648 --json
-clio maintain --dir /var/lib/myapp/logs --rotate 30m --segment-bytes 16777216
+vela maintain --dir /var/lib/myapp/logs --retain 7d --max-bytes 2147483648 --json
+vela maintain --dir /var/lib/myapp/logs --rotate 30m --segment-bytes 16777216
 ```
 
 The flags rewrite `policy.json` and apply it immediately. Durations accept
 `ms`, `s`, `m`, `h`, `d`. Constraints: `retain` ≥ 60 s, `rotate` between 1 s
 and `retain`, `segment-bytes` ≥ 4096, `max-bytes` ≥ 2 × `segment-bytes`.
-The flags only take effect when `clio maintain` becomes the owner; with a
-running owner, stop it, run `clio maintain` with the new flags, and restart
+The flags only take effect when `vela maintain` becomes the owner; with a
+running owner, stop it, run `vela maintain` with the new flags, and restart
 it (or pass a `Policy` when opening the Rust writer).
 
 `--force-rotate` closes and compresses the current active file now, for
@@ -324,7 +324,7 @@ files accumulate because compression cannot complete.
 1. The owner keeps running: each failed batch is dropped and counted, the
    active file is sealed, and the next batch starts a new file. No
    intervention is needed for correctness.
-2. Free space or lower the budget: `clio maintain --dir DIR --max-bytes N`
+2. Free space or lower the budget: `vela maintain --dir DIR --max-bytes N`
    (as owner) applies retention **before** compression, and if compression
    fell behind it deletes the oldest finished raw files too, keeping only the
    newest active file.
@@ -342,7 +342,7 @@ Records dropped while the disk was full are lost by design.
   `lsof /var/lib/myapp/logs/owner.lock`.
 - A stream has exactly one writer. Point additional producers at their own
   stream directories and query them together with a fan-out sources file.
-- `clio emit --dir` and `clio ingest` are meant for directories they own; do
+- `vela emit --dir` and `vela ingest` are meant for directories they own; do
   not point them at an application's stream.
 - The lock is released when the owner exits, including on a crash; there is
   no stale-lock cleanup to perform.
@@ -357,12 +357,12 @@ the loss.
 
 ## Cut over from a legacy directory
 
-Clio 0.2 reads legacy (0.1) directories but never writes or maintains them;
+Vela 0.2 reads legacy (0.1) directories but never writes or maintains them;
 opening one as owner fails with "legacy (0.1) directory".
 
 1. Stop the legacy writer and its maintenance timer (the old
-   `clio maintain --dir OLD` would now fail).
-2. Start `clio serve` on a new data directory and point official
+   `vela maintain --dir OLD` would now fail).
+2. Start `vela serve` on a new data directory and point official
    OpenTelemetry exporters at its OTLP/HTTP listener.
 3. Query both directories during the transition with a fan-out sources file:
 
@@ -377,7 +377,7 @@ opening one as owner fails with "legacy (0.1) directory".
    ```
 
    ```bash
-   clio query --sources /etc/myapp/clio-cutover.json --mode fanout --from 24h --json
+   vela query --sources /etc/myapp/vela-cutover.json --mode fanout --from 24h --json
    ```
 
 4. Nothing prunes the legacy directory any more. Once its newest data is older
@@ -388,7 +388,7 @@ opening one as owner fails with "legacy (0.1) directory".
 ### Emitting
 
 ```bash
-clio agg --dir /var/lib/myapp/logs --emit-metrics \
+vela agg --dir /var/lib/myapp/logs --emit-metrics \
   --out /var/lib/myapp/metrics --emitter api-logs \
   --interval 60s --group-by service,level --metric-field latency_ms
 ```
@@ -398,7 +398,7 @@ clio agg --dir /var/lib/myapp/logs --emit-metrics \
   `complete`. Schedule it at least once per interval width; runs further
   apart than the window leave `missing` intervals.
 - `--from`/`--to` backfill a range of closed intervals instead:
-  `clio agg ... --emit-metrics --from 6h`.
+  `vela agg ... --emit-metrics --from 6h`.
 - The emitter id is bound to its job (filters, grouping, metric field,
   prefix, width, `--max-points`) and its input streams. A changed job fails
   with "was created with a different job definition"; use a new `--emitter`.
@@ -412,8 +412,8 @@ clio agg --dir /var/lib/myapp/logs --emit-metrics \
 ### Reading
 
 ```bash
-clio metrics --dir /var/lib/myapp/metrics --from 1h
-clio metrics --dir /var/lib/myapp/metrics --emitter api-logs --name clio.logs.errors --from 24h --json
+vela metrics --dir /var/lib/myapp/metrics --from 1h
+vela metrics --dir /var/lib/myapp/metrics --emitter api-logs --name vela.logs.errors --from 24h --json
 ```
 
 Exit `0` means every interval in the window is `complete`; exit `3` means at
@@ -428,12 +428,12 @@ reason.
 
 The current, still-open interval is never emitted, and an interval that
 closed after the last emitter run is `missing` until the next run. After the
-first run only the recent window exists, so `clio metrics --from 1h` reports
+first run only the recent window exists, so `vela metrics --from 1h` reports
 older intervals as `missing` until you backfill them.
 
 ## Ingest
 
-`clio ingest --stream DIR [--format ndjson|otlp-json] [FILE...]` reads files
+`vela ingest --stream DIR [--format ndjson|otlp-json] [FILE...]` reads files
 or stdin and prints a summary on stderr when the input ends:
 
 ```json
@@ -448,7 +448,7 @@ or stdin and prints a summary on stderr when the input ends:
 To import Collector output once:
 
 ```bash
-clio ingest --stream /var/lib/otel/logs --format otlp-json /var/log/otel/logs.json
+vela ingest --stream /var/lib/otel/logs --format otlp-json /var/log/otel/logs.json
 ```
 
 ## Queries that do not exit 0
@@ -458,8 +458,8 @@ clio ingest --stream /var/lib/otel/logs --format otlp-json /var/log/otel/logs.js
 | `3` with `unverified` | Answer came from journald, VictoriaLogs, or a command | Usable; it cannot be proven complete |
 | `3` with `partial` | Unreadable files, retention gap, row cap, or a failed fan-out member | Read `reasons`; narrow `--from` to inside the retention window |
 | `1` with `unavailable` | No source answered | Inspect `sources_tried[].error`; check paths, `journalctl`, endpoints |
-| `1` otherwise | Invalid filter or configuration | Fix the message shown; `clio validate --kind sources --file FILE` |
-| `2` | Invalid command line | `clio <command> --help` |
+| `1` otherwise | Invalid filter or configuration | Fix the message shown; `vela validate --kind sources --file FILE` |
+| `2` | Invalid command line | `vela <command> --help` |
 
 ## Prometheus acquisition and metric rules
 
@@ -470,15 +470,15 @@ Only the journal adapter needs journal access. Validate both configurations
 before starting acquisition.
 
 ```bash
-clio pull check --config examples/pull-metrics.toml
-clio rule check --config examples/metric-rule.toml
-clio pull --config examples/pull-metrics.toml
+vela pull check --config examples/pull-metrics.toml
+vela rule check --config examples/metric-rule.toml
+vela pull --config examples/pull-metrics.toml
 ```
 
 The [pull example](../examples/pull-metrics.toml) expects a loopback
 exporter and a configured serve socket. Use a stable, unique target ID.
 Scrapes are staggered. Each target has one outstanding run at most.
-Review `clio metrics targets` and `clio metrics gaps` after an outage.
+Review `vela metrics targets` and `vela metrics gaps` after an outage.
 Only a complete scrape establishes membership. Failed, skipped or
 interrupted runs and stale markers alone cannot prove disappearance.
 
@@ -494,8 +494,8 @@ positive `missing_for` and `when = "missing"`. Times are milliseconds.
 Incomplete evidence breaks pending or clearing streaks and preserves firing.
 
 ```bash
-clio replay --config examples/metric-rule.toml --rule cpu-pressure --since 5m --json
-clio replay --config examples/metric-rule.toml --rule cpu-pressure --since 5m --mode decision --json
+vela replay --config examples/metric-rule.toml --rule cpu-pressure --since 5m --json
+vela replay --config examples/metric-rule.toml --rule cpu-pressure --since 5m --mode decision --json
 ```
 
 Recompute uses a pinned raw snapshot, event-time windows and observations
@@ -512,7 +512,7 @@ Pause acquisition, drain and stop the owner, and save a consistent offline
 snapshot. Upgrade offline readers first, then start the CLB2 writer.
 Keep the existing block width and store epoch. Legacy v1 blocks and the
 unchanged WAL remain readable, and routine compaction converts older
-blocks. Verify coverage with `clio metrics gaps` after restart.
+blocks. Verify coverage with `vela metrics gaps` after restart.
 
 Older readers cannot interpret CLB2. For rollback, stop acquisition and
 the owner, preserve later evidence separately, restore the whole snapshot
@@ -525,7 +525,7 @@ Use a private temporary directory on local disk and a Linux host with
 CPU PSI enabled. Run both stages from the repository root.
 
 ```bash
-nix develop -c bash -c 'cd rust && cargo build --release -p clio-cli && python3 -u crates/clio-fs/examples/metric_sizing.py target/release/clio'
+nix develop -c bash -c 'cd rust && cargo build --release -p vela-observability && python3 -u crates/vela-observability-fs/examples/metric_sizing.py target/release/vela'
 ```
 
 The reference host used Linux x86-64, an Intel Core Ultra 7 270K Plus,
@@ -574,7 +574,7 @@ setting production retention.
 
 #### Live ingestion and indexed reads
 
-The second stage uses separate `clio serve` and `clio pull` processes,
+The second stage uses separate `vela serve` and `vela pull` processes,
 loopback exporters with numeric CPU PSI captures and OTLP cgroup pushes.
 It preloads 300,000 points in 30 sparse daily cohorts at 20,356.82803801664
 points/s. During 92 seconds it recorded 22 scrapes (6 host,
@@ -610,7 +610,7 @@ positional reads of indexes and payloads.
 
 ## Optional opaque artifacts
 
-Clio stores artifact bytes exactly as supplied. Remove secrets before upload.
+Vela stores artifact bytes exactly as supplied. Remove secrets before upload.
 Keep the private domain key and index together in backups. Losing or rotating
 a key prevents reads and writes. Configure a separate listener behind TLS for
 network use. This example grants write access to one domain.
@@ -632,23 +632,23 @@ concurrency = 4
 [[artifacts_api.tokens]]
 tenant_id = "example"
 role = "artifact_writer"
-token_file = "/etc/clio/artifact-writer.token"
+token_file = "/etc/vela/artifact-writer.token"
 ```
 
 Use separate tokens for `artifact_reader` and `artifact_admin`. You can override
 the default domain with `security_domain` on an artifact token. Query tokens
 can enable `allow_artifact_evidence` for their own tenant. The local equivalent
-is `clio mcp --stdio --data-dir DATA --tenant-id example --allow-artifact-evidence`.
+is `vela mcp --stdio --data-dir DATA --tenant-id example --allow-artifact-evidence`.
 Read `data_base64` and advance to `next_offset` while `truncated` is true.
 
 For offline use, stop the artifact owner before running these commands.
 
 ```sh
-clio artifact --data-dir DATA --domain example put payload.bin
-clio artifact --data-dir DATA --domain example inspect "$artifact_id"
-clio artifact --data-dir DATA --domain example ref report --artifact-id "$artifact_id" --expires-ms "$expires_ms"
-clio artifact --data-dir DATA --domain example get "$artifact_id" > restored.bin
-clio artifact --data-dir DATA --domain example gc
+vela artifact --data-dir DATA --domain example put payload.bin
+vela artifact --data-dir DATA --domain example inspect "$artifact_id"
+vela artifact --data-dir DATA --domain example ref report --artifact-id "$artifact_id" --expires-ms "$expires_ms"
+vela artifact --data-dir DATA --domain example get "$artifact_id" > restored.bin
+vela artifact --data-dir DATA --domain example gc
 ```
 
 Register a ref before the upload lease expires for every log or remote host

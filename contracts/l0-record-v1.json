@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/dravengarden/clio/contracts/l0-record-v1.json",
-  "title": "Clio L0RecordV1 Contract",
+  "$id": "https://github.com/dravengarden/vela/contracts/l0-record-v1.json",
+  "title": "Vela L0RecordV1 Contract",
   "description": "One lossless stored record inside a raw_relay batch. Bytes keep the origin of the store that wrote them.",
   "type": "object",
   "additionalProperties": false,

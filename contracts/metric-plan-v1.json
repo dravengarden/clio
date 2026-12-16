@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/dravengarden/clio/contracts/metric-plan-v1.json",
-  "title": "Clio MetricPlanV1",
-  "description": "Topological DAG with zero-based references to earlier nodes. The final node is the result. Use clio plan check for arity, shapes and bounds. Selectors may declare kind and unit, verified against raw data before evaluation. String arguments follow expression arguments. All durations are milliseconds.",
+  "$id": "https://github.com/dravengarden/vela/contracts/metric-plan-v1.json",
+  "title": "Vela MetricPlanV1",
+  "description": "Topological DAG with zero-based references to earlier nodes. The final node is the result. Use vela plan check for arity, shapes and bounds. Selectors may declare kind and unit, verified against raw data before evaluation. String arguments follow expression arguments. All durations are milliseconds.",
   "type": "object",
   "additionalProperties": false,
   "properties": {

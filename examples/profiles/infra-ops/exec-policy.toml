@@ -1,7 +1,7 @@
-# Read-only `clio exec --policy` sandbox for SSH ForceCommand on infra-ops hosts.
+# Read-only `vela exec --policy` sandbox for SSH ForceCommand on infra-ops hosts.
 version = 1
 node = "infra-node-1"
-data_dir = "/var/lib/clio"
+data_dir = "/var/lib/vela"
 tenant_id = "ops"
 max_window_ms = 86400000
 max_bytes = 65536

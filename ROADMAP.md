@@ -1,6 +1,6 @@
-# Clio roadmap
+# Vela roadmap
 
-This is the public planning surface for Clio. It describes capability
+This is the public planning surface for Vela. It describes capability
 boundaries, not delivery dates. A feature moves to **Available** only when its
 contract, failure behaviour, and tests are documented. Every item is judged
 against the design principle: very-high-probability reliability, minimal
@@ -21,13 +21,13 @@ application impact, and no complexity for rare losses.
   background compression, and retention by age and bytes.
 - `record` (OTel `LogRecord`) with per-file resource/scope definitions;
   read-only compatibility with legacy (0.1) directories.
-- `clio query` over stores, NDJSON/OTLP files, journald, VictoriaLogs, and
+- `vela query` over stores, NDJSON/OTLP files, journald, VictoriaLogs, and
   commands with fallback and fan-out, `--filter` expressions, explicit
   coverage, and exit codes `0`/`3`/`1`.
-- `clio agg` grouping with p50/p95/p99, and idempotent metric intervals via
-  `--emit-metrics` read back by `clio metrics`.
+- `vela agg` grouping with p50/p95/p99, and idempotent metric intervals via
+  `--emit-metrics` read back by `vela metrics`.
 - OTLP/HTTP collector for logs, metrics and traces including opt-in full
-  traces. Use official OpenTelemetry SDKs. Offline `clio ingest` imports logs.
+  traces. Use official OpenTelemetry SDKs. Offline `vela ingest` imports logs.
 - Selective opt-in remote sinks, signed webhooks and delivery budgets.
 - [Standalone Linux journal acquisition](docs/runbook.md#journal-acquisition-on-linux)
   with grouped sync proof, explicit gap recovery and optional reader access.
@@ -58,7 +58,7 @@ application impact, and no complexity for rare losses.
 
 ### Store maintenance
 
-- `clio maintain --verify`, renaming damaged segments with a `~` suffix
+- `vela maintain --verify`, renaming damaged segments with a `~` suffix
   (journald style) so they are skipped without rescanning.
 - Lower OS CPU and I/O priority for background compression.
 

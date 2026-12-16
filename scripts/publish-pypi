@@ -18,7 +18,7 @@ done
 
 package_of() {
   case "$1" in
-    clio_logs-*) echo clio-logs ;;
+    vela-*) echo vela-observability ;;
     *) printf 'unknown PyPI file: %s\n' "$1" >&2; return 1 ;;
   esac
 }
@@ -51,4 +51,4 @@ for file in "${files[@]}"; do
     sleep 5
   done
 done
-printf 'PyPI publication OK for Clio %s\n' "$version"
+printf 'PyPI publication OK for Vela %s\n' "$version"

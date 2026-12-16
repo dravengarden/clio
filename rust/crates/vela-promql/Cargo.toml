@@ -1,0 +1,23 @@
+[package]
+name = "vela-observability-promql"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Strict PromQL frontend for Vela metric plans"
+
+[lints]
+workspace = true
+
+
+[lib]
+name = "vela_promql"
+[dependencies]
+vela-observability-compute.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+vela-observability-core.workspace = true

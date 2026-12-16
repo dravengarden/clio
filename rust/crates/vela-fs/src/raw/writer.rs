@@ -1,0 +1,1032 @@
+#[cfg(test)]
+pub(super) mod density;
+mod merge;
+use super::{
+    BTreeMap, BTreeSet, Deserialize, Digest, EvidenceAccess, File, Frame, Hash, Loss, MAX_FRAME,
+    MAX_MANIFEST, Manifest, Path, PathBuf, Position, ROOT, Record, Sample, Serialize, Sha256,
+    codec, fs, hash, invalid, io, secure, small,
+};
+pub use merge::Deferral;
+use std::hash::BuildHasher;
+use std::sync::{Arc, RwLock};
+
+#[derive(Debug, thiserror::Error)]
+pub enum WriteError {
+    #[error("raw write not published: {0}")]
+    Retryable(#[from] io::Error),
+    #[error("raw publication may be visible: {0}")]
+    Visible(io::Error),
+}
+
+/// Readers of /stats never wait on the storage transaction.
+#[derive(Clone, Default)]
+pub struct Watermark(Arc<RwLock<Option<Position>>>);
+impl Watermark {
+    #[must_use]
+    pub fn get(&self) -> Option<Position> {
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+    fn set(&self, m: &Manifest) {
+        *self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            (m.high > 0).then(|| m.position());
+    }
+}
+
+use std::io::{Seek, SeekFrom, Write};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Limits {
+    pub max_series: usize,
+    pub max_labels: usize,
+    pub resident_bytes: usize,
+    pub overlap_bytes: usize,
+    pub overlap_chunks: usize,
+    pub late_window_ms: u64,
+    pub block_width_ms: u64,
+}
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_series: 30_000,
+            max_labels: 100_000,
+            resident_bytes: 32 << 20,
+            overlap_bytes: 2 << 20,
+            overlap_chunks: 256,
+            late_window_ms: 3_600_000,
+            block_width_ms: 3_600_000,
+        }
+    }
+}
+impl Limits {
+    pub fn validate(&self) -> io::Result<()> {
+        if !(3_600_000..=7_200_000).contains(&self.block_width_ms)
+            || self.max_series == 0
+            || self.max_labels == 0
+            || self.overlap_bytes == 0
+            || self.overlap_chunks == 0
+            || self.late_window_ms == 0
+            || self.late_window_ms.checked_mul(1_000_000).is_none()
+            || self.overlap_bytes > self.resident_bytes
+            || self.resident_bytes < 4096
+            || self
+                .max_series
+                .saturating_mul(256)
+                .saturating_add(self.max_labels.saturating_mul(80))
+                .saturating_add(self.overlap_bytes)
+                > self.resident_bytes
+            || self.overlap_chunks > self.overlap_bytes
+        {
+            return Err(io::Error::other("inconsistent raw metric limits"));
+        }
+        Ok(())
+    }
+}
+#[derive(Default)]
+pub struct Outcome {
+    pub accepted: Vec<usize>,
+    pub rejected: u64,
+    pub reason: Option<String>,
+    pub position: Option<Position>,
+}
+
+// Count serialized bytes without allocating another copy of shared labels.
+// Charge tree nodes, the pending record and the temporary postings separately.
+fn charge(sample: &Sample) -> io::Result<usize> {
+    #[derive(Default)]
+    struct Counter(usize);
+    impl Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0 = self.0.saturating_add(buf.len());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut bytes = Counter::default();
+    serde_json::to_writer(&mut bytes, sample)?;
+    let series = &sample.series;
+    let pairs = series.resource.len() + series.labels.len() + series.scope_labels.len();
+    Ok(bytes
+        .0
+        .saturating_add(512)
+        .saturating_add(pairs.saturating_mul(128)))
+}
+
+#[derive(Default)]
+struct Catalog {
+    saturated: bool,
+    heads: BTreeMap<Hash, u64>,
+    labels: BTreeSet<Hash>,
+    services: BTreeSet<Hash>,
+    // Bound pending late contributions separately for each time partition.
+    late: BTreeMap<u64, (usize, usize)>,
+}
+impl Catalog {
+    fn bytes(&self) -> usize {
+        128 * (self.heads.len() + self.services.len() + self.late.len()) + 80 * self.labels.len()
+    }
+}
+
+// Record the old values only for keys changed by this WAL transaction.
+// Seals and promotions never mutate the catalog before publication.
+#[derive(Default)]
+struct Undo {
+    heads: BTreeMap<Hash, Option<u64>>,
+    late: BTreeMap<u64, Option<(usize, usize)>>,
+    labels: Vec<Hash>,
+    services: Vec<Hash>,
+}
+impl Undo {
+    fn restore(self, c: &mut Catalog) {
+        for (key, old) in self.heads {
+            if let Some(t) = old {
+                c.heads.insert(key, t);
+            } else {
+                c.heads.remove(&key);
+            }
+        }
+        for (key, old) in self.late {
+            if let Some(value) = old {
+                c.late.insert(key, value);
+            } else {
+                c.late.remove(&key);
+            }
+        }
+        for key in self.labels {
+            c.labels.remove(&key);
+        }
+        for key in self.services {
+            c.services.remove(&key);
+        }
+    }
+}
+
+pub struct Writer {
+    root: PathBuf,
+    access: EvidenceAccess,
+    promotion: Option<merge::Promotion>,
+    deferred: Option<Deferral>,
+    undo: Undo,
+    _owner: File,
+    m: Manifest,
+    limits: Limits,
+    catalog: Catalog,
+    needs_reload: bool,
+    watermark: Watermark,
+}
+
+#[cfg(test)]
+thread_local! {
+ pub(super) static STOP:std::cell::Cell<usize>=const {std::cell::Cell::new(0)};
+
+    pub(super) static FAIL: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+    pub(super) static CRASH: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+}
+#[cfg_attr(not(test), allow(clippy::unnecessary_wraps, unused_variables))]
+pub(crate) fn boundary(point: &str) -> io::Result<()> {
+    #[cfg(test)]
+    if STOP.get() > 0 {
+        STOP.set(STOP.get() - 1);
+        assert_ne!(STOP.get(), 0, "interrupted at {point}");
+    }
+    #[cfg(test)]
+    assert_ne!(CRASH.get(), point, "simulated interruption");
+    #[cfg(test)]
+    if FAIL.get() == point {
+        return Err(io::Error::other("injected raw publication failure"));
+    }
+    Ok(())
+}
+fn epoch() -> String {
+    let random = || std::collections::hash_map::RandomState::new().hash_one(0u64);
+    format!("{:016x}{:016x}", random(), random())
+}
+const UNCERTAIN_LOSS: &str = "uncertain OTLP loss on recovery";
+impl Manifest {
+    fn loss(&mut self, mut l: Loss) {
+        if self.losses.len() >= 254 && l.cause != UNCERTAIN_LOSS {
+            // A single conservative catch-all prevents unbounded source churn.
+            l.source = "*".into();
+            l.cause = "coalesced OTLP loss".into();
+        }
+        if let Some(old) = self
+            .losses
+            .iter_mut()
+            .find(|x| x.source == l.source && x.cause == l.cause)
+        {
+            old.from_ns = old.from_ns.min(l.from_ns);
+            old.through_ns = old.through_ns.max(l.through_ns);
+            old.count = old.count.saturating_add(l.count);
+        } else {
+            self.losses.push(l);
+        }
+    }
+    fn wal_bytes(&self) -> usize {
+        self.frames
+            .iter()
+            .filter(|f| !f.block)
+            .map(|f| f.decoded)
+            .sum()
+    }
+}
+impl Writer {
+    pub fn open(
+        dir: &Path,
+        access: EvidenceAccess,
+        limits: Limits,
+        now_ns: u64,
+    ) -> io::Result<Self> {
+        limits.validate()?;
+        let root = dir.join(ROOT);
+        secure::ensure_dir_with_access(&root, access)?;
+        secure::sync_dir(dir)?;
+        let owner = secure::open_private_file_rw(&root.join("owner.lock"), true)?;
+        owner.try_lock().map_err(io::Error::other)?;
+        let width_ns = limits.block_width_ms * 1_000_000;
+        let m = if root.join("CURRENT").try_exists()? {
+            Manifest::load(&root)?
+        } else {
+            // A missing pointer after an established incarnation must never reset high.
+            if root.join("ESTABLISHED").try_exists()?
+                || root.join("UNCERTAIN").try_exists()?
+                    && small(&root.join("UNCERTAIN"), 1)? == b"E"
+            {
+                return Err(invalid());
+            }
+            Manifest {
+                version: 1,
+                width_ns,
+                epoch: epoch(),
+                cutover_ns: now_ns,
+                ..Manifest::default()
+            }
+        };
+        if m.width_ns != width_ns {
+            return Err(io::Error::other(
+                "raw block width differs from published width",
+            ));
+        }
+        let mut w = Self {
+            root,
+            access,
+            promotion: None,
+            deferred: None,
+            undo: Undo::default(),
+            _owner: owner,
+            m,
+            limits,
+            catalog: Catalog::default(),
+            needs_reload: false,
+            watermark: Watermark::default(),
+        };
+        w.restore(now_ns, true)?;
+        Ok(w)
+    }
+
+    #[must_use]
+    pub fn watermark(&self) -> Watermark {
+        self.watermark.clone()
+    }
+    #[must_use]
+    pub fn position(&self) -> Option<Position> {
+        self.watermark.get()
+    }
+
+    // Reconcile the pointer under the original owner lock. A failed directory
+    // sync must be retried before advancing proof or unlinking old files.
+    fn reload(&mut self, now_ns: u64) -> io::Result<()> {
+        self.promotion = None;
+        self.m = if self.root.join("CURRENT").try_exists()? {
+            Manifest::load(&self.root)?
+        } else if self.watermark.get().is_none() && !self.root.join("ESTABLISHED").try_exists()? {
+            Manifest {
+                version: 1,
+                width_ns: self.m.width_ns,
+                epoch: self.m.epoch.clone(),
+                cutover_ns: self.m.cutover_ns,
+                ..Manifest::default()
+            }
+        } else {
+            return Err(invalid());
+        };
+        self.restore(now_ns, false)
+    }
+
+    fn restore(&mut self, now_ns: u64, reopening: bool) -> io::Result<()> {
+        secure::sync_dir(&self.root)?;
+        let marker = self.root.join("UNCERTAIN");
+        let pending = marker.try_exists()?;
+        let mut repair = self.rebuild()?;
+        let through = now_ns.saturating_add(300_000_000_000);
+        let from = self
+            .m
+            .frames
+            .iter()
+            .map(|f| f.max_ns)
+            .max()
+            .unwrap_or(self.m.cutover_ns)
+            .min(through);
+        // Migrate the original open-ended loss entries on the first reopen.
+        for loss in &mut self.m.losses {
+            if loss.through_ns == u64::MAX {
+                loss.through_ns = through;
+                loss.from_ns = loss.from_ns.min(through);
+                repair = true;
+            }
+        }
+        if pending && reopening {
+            self.m.loss(Loss {
+                source: "*".into(),
+                cause: UNCERTAIN_LOSS.into(),
+                from_ns: from,
+                through_ns: through,
+                count: 0,
+            });
+            repair = true;
+        }
+        if repair {
+            // Publish damage accounting before retiring any damaged frame.
+            if !pending {
+                secure::atomic_write_evidence(&marker, b"1", self.access)?;
+            }
+            self.m.generation = self.m.generation.checked_add(1).ok_or_else(invalid)?;
+            self.publish(u64::MAX).map_err(io::Error::other)?;
+        } else {
+            self.reclaim()?;
+            if pending {
+                fs::remove_file(marker)?;
+                secure::sync_dir(&self.root)?;
+            }
+            self.watermark.set(&self.m);
+        }
+        self.needs_reload = false;
+        Ok(())
+    }
+
+    fn rebuild(&mut self) -> io::Result<bool> {
+        boundary("catalog_rebuild")?;
+        let mut c = Catalog::default();
+        let mut count = 0u64;
+        let mut damaged = false;
+        for f in std::mem::take(&mut self.m.frames) {
+            let result = (|| -> io::Result<()> {
+                let mut cached: Option<(Arc<vela_core::raw::Series>, Hash)> = None;
+                for r in f.rows(&self.root)? {
+                    let r = r?;
+
+                    let s = &r.sample;
+                    let key = if let Some((series, h)) = &cached
+                        && Arc::ptr_eq(series, &s.series)
+                    {
+                        *h
+                    } else {
+                        let h = hash(&serde_json::to_vec(&s.series)?);
+                        cached = Some((s.series.clone(), h));
+                        h
+                    };
+                    if !c.heads.contains_key(&key) {
+                        if c.saturated {
+                            continue;
+                        }
+                        let labels = codec::labels(&s.series)?;
+                        let extra = labels.difference(&c.labels).count();
+                        if c.heads.len() >= self.limits.max_series
+                            || c.labels.len() + extra > self.limits.max_labels
+                            || c.bytes() + 384 + extra * 80 > self.limits.resident_bytes
+                        {
+                            // Lowering limits never invalidates published history. Keep a
+                            // bounded subset of heads and freeze cardinality until pruning.
+                            c.saturated = true;
+                            continue;
+                        }
+                        c.services.insert(hash(s.series.service.as_bytes()));
+                        c.labels.extend(labels);
+                    }
+                    let last = c.heads.entry(key).or_default();
+                    if s.event_ns < *last && !f.block {
+                        let late = c.late.entry(s.event_ns / self.m.width_ns).or_default();
+                        late.0 += 1;
+                        late.1 += charge(s)?;
+                    }
+                    *last = (*last).max(s.event_ns);
+                }
+                Ok(())
+            })();
+            match result {
+                Ok(()) => (),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::InvalidData
+                            | io::ErrorKind::UnexpectedEof
+                            | io::ErrorKind::NotFound
+                    ) =>
+                {
+                    self.m.damaged = self.m.damaged.checked_add(f.count).ok_or_else(invalid)?;
+                    self.m.loss(Loss {
+                        source: "*".into(),
+                        cause: "damaged raw frame".into(),
+                        from_ns: f.min_ns,
+                        through_ns: f.max_ns,
+                        count: f.count,
+                    });
+                    damaged = true;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+            self.m.frames.push(f.clone());
+            count = count.checked_add(f.count).ok_or_else(invalid)?;
+        }
+        if count > self.m.retained().ok_or_else(invalid)? {
+            count = self.unique(&[])?.0;
+        }
+        if Some(count) != self.m.retained() {
+            return Err(invalid());
+        }
+        if damaged {
+            // A streaming cursor can discover damage after yielding a prefix.
+            // Reconstruct heads from the remaining complete frames only.
+            drop(c);
+            self.rebuild()?;
+            return Ok(true);
+        }
+        self.catalog = c;
+        Ok(damaged)
+    }
+    fn reclaim(&self) -> io::Result<()> {
+        let live: BTreeSet<_> = self.m.frames.iter().map(Frame::name).collect();
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if self.promotion.as_ref().is_some_and(|p| p.owns(&name)) {
+                continue;
+            }
+            let generated = ["wal-", "block-", "manifest-"].iter().any(|p| {
+                name.strip_prefix(p)
+                    .is_some_and(|n| n.split('-').all(|s| s.parse::<u64>().is_ok()))
+            });
+            if generated && name != self.m.name() && !live.contains(name.as_ref())
+                || name.starts_with('.') && name.ends_with(".tmp")
+            {
+                if generated
+                    && super::Pin::slot(&entry.path()).load(std::sync::atomic::Ordering::SeqCst)
+                        != 0
+                {
+                    continue;
+                }
+                boundary("unlink")?;
+                fs::remove_file(entry.path())?;
+                boundary("unlinked")?;
+            }
+        }
+        if let Some(f) = self.m.frames.iter().rev().find(|f| !f.block) {
+            let wal = secure::open_evidence_file_rw(&self.root.join(f.name()), false, self.access)?;
+            let len = f.offset.checked_add(f.len).ok_or_else(invalid)?;
+            if wal.metadata()?.len() > len {
+                wal.set_len(len)?;
+                wal.sync_all()?;
+            }
+        }
+        boundary("reclaim_sync")?;
+        secure::sync_dir(&self.root)
+    }
+    fn admit(
+        &mut self,
+        sample: &Sample,
+        parts: &mut BTreeSet<(Hash, u64)>,
+        pending: usize,
+        max_services: usize,
+        wal_limit: usize,
+    ) -> Result<usize, &'static str> {
+        if !sample.valid()
+            || sample.series.name.is_empty()
+            || sample.series.name.len() > 256
+            || sample.series.unit.len() > 64
+            || sample.series.service.len() > 128
+        {
+            return Err("invalid raw metric");
+        }
+        let service = hash(sample.series.service.as_bytes());
+        let partition = sample.event_ns / self.m.width_ns;
+        let catalog = &mut self.catalog;
+        let limits = &self.limits;
+        if parts.len() >= 128 && !parts.contains(&(service, partition)) {
+            return Err("metric partition fanout");
+        }
+        if catalog.services.len() >= max_services && !catalog.services.contains(&service) {
+            return Err("metric service limit");
+        }
+        let mem = "raw resident byte limit";
+        let bytes = charge(sample).map_err(|_| mem)?;
+        if pending.saturating_add(bytes) > wal_limit {
+            return Err("raw WAL workspace limit");
+        }
+        if pending + bytes > MAX_FRAME / 2
+            || catalog.bytes() + pending + bytes > limits.resident_bytes
+        {
+            return Err(mem);
+        }
+        let id = hash(&serde_json::to_vec(&sample.series).map_err(|_| mem)?);
+        let last = catalog.heads.get(&id);
+        if last.is_none()
+            && (catalog.saturated
+                || catalog.heads.len() >= limits.max_series
+                || catalog.labels.len() > limits.max_labels)
+        {
+            return Err("raw series limit");
+        }
+        let labels = codec::labels(&sample.series).map_err(|_| mem)?;
+        let extra = labels.difference(&catalog.labels).count();
+        if extra > 0 && catalog.labels.len() + extra > limits.max_labels {
+            return Err("raw label limit");
+        }
+        if catalog.bytes() + pending + bytes + 384 + 80 * extra > limits.resident_bytes {
+            return Err(mem);
+        }
+        if let Some(&t) = last
+            && sample.event_ns < t
+        {
+            if t - sample.event_ns > limits.late_window_ms * 1_000_000 {
+                return Err("raw lateness limit");
+            }
+            let (n, b) = catalog.late.get(&partition).copied().unwrap_or_default();
+            if n >= limits.overlap_chunks || b + bytes > limits.overlap_bytes {
+                return Err("raw overlap limit");
+            }
+            self.undo
+                .late
+                .entry(partition)
+                .or_insert_with(|| catalog.late.get(&partition).copied());
+            catalog.late.insert(partition, (n + 1, b + bytes));
+        }
+        self.undo.heads.entry(id).or_insert(last.copied());
+        for key in labels {
+            if catalog.labels.insert(key) {
+                self.undo.labels.push(key);
+            }
+        }
+        if catalog.services.insert(service) {
+            self.undo.services.push(service);
+        }
+        parts.insert((service, partition));
+        let head = catalog.heads.entry(id).or_default();
+        *head = (*head).max(sample.event_ns);
+        Ok(bytes)
+    }
+}
+
+/// Maximum total bytes in this root during publication (including old files).
+/// The caller reserves the difference from current usage in the global budget.
+#[derive(Clone, Copy)]
+pub struct Budget {
+    pub peak: u64,
+    /// Configured metric capacity after accounting for legacy evidence.
+    /// Independent of the space temporarily available for this transaction.
+    pub cap: u64,
+    pub max_services: usize,
+    pub now_ns: u64,
+    pub cutoff_ns: u64,
+}
+
+impl Budget {
+    // Keep space for a replacement partition and both manifests, even while
+    // a reader holds the previous generation. The global reservation may be
+    // smaller than the metric cap, so bound the reserve on larger stores.
+    fn retained(self) -> u64 {
+        self.cap - self.cap.div_ceil(3).min(16 << 20)
+    }
+}
+
+impl Writer {
+    pub fn bytes(&self) -> io::Result<u64> {
+        fs::read_dir(&self.root)?.try_fold(0u64, |n, e| Ok(n.saturating_add(e?.metadata()?.len())))
+    }
+    fn under_pressure(&self, b: Budget) -> io::Result<bool> {
+        // Unpublished scratch and pinned files consume real peak space but
+        // cannot justify eviction of otherwise retained observations.
+        let live = self
+            .m
+            .frames
+            .iter()
+            .fold(0u64, |n, f| n.saturating_add(f.len));
+        Ok(live.saturating_add(serde_json::to_vec(&self.m)?.len() as u64 + 256) > b.retained())
+    }
+    fn room(&self, peak: u64, extra: usize) -> io::Result<()> {
+        #[cfg(test)]
+        density::reserve(extra as u64);
+        if self.bytes()?.saturating_add(extra as u64) > peak {
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "raw metric disk budget",
+            ));
+        }
+        Ok(())
+    }
+    fn transaction<T>(
+        &mut self,
+        b: Budget,
+        stage: impl FnOnce(&mut Self) -> io::Result<T>,
+    ) -> Result<T, WriteError> {
+        if self.needs_reload {
+            self.reload(b.now_ns)?;
+        }
+        let b = Budget {
+            peak: b.peak.min(b.cap),
+            ..b
+        };
+        // The stable retention cap is never substituted for the actual
+        // reservation. Leave the old pointer untouched on insufficient room.
+        self.room(
+            b.peak,
+            serde_json::to_vec(&self.m).map_err(io::Error::from)?.len() + 256,
+        )?;
+        let generation = self.m.generation.checked_add(1).ok_or_else(invalid)?;
+        secure::atomic_write_evidence(&self.root.join("UNCERTAIN"), b"1", self.access)?;
+        let pinned = self.m.clone();
+        self.needs_reload = true;
+        self.m.generation = generation;
+        let result = stage(self).map_err(WriteError::from).and_then(|value| {
+            if generation > 1 && Manifest::load(&self.root)?.generation != generation - 1 {
+                return Err(invalid().into());
+            }
+            self.publish(b.peak)?;
+            Ok(value)
+        });
+        let undo = std::mem::take(&mut self.undo);
+        match &result {
+            Ok(_) => {}
+            Err(WriteError::Retryable(_)) => {
+                self.m = pinned;
+                undo.restore(&mut self.catalog);
+                // Only unlink if CURRENT still points at the pinned generation.
+                // Failed cleanup leaves needs_reload set for recovery.
+                if self.rollback().is_ok() {
+                    self.needs_reload = false;
+                }
+            }
+            Err(WriteError::Visible(_)) => {
+                let _ = self.reload(b.now_ns);
+            }
+        }
+        result
+    }
+    fn rollback(&self) -> io::Result<()> {
+        let current = self.root.join("CURRENT");
+        if self.m.generation == 0 {
+            if current.try_exists()? {
+                return Err(invalid());
+            }
+        } else {
+            let m = Manifest::load(&self.root)?;
+            if m.generation != self.m.generation || m.epoch != self.m.epoch {
+                return Err(invalid());
+            }
+        }
+        self.reclaim()?;
+        fs::remove_file(self.root.join("UNCERTAIN"))?;
+        secure::sync_dir(&self.root)
+    }
+    fn publish(&mut self, peak: u64) -> Result<(), WriteError> {
+        let data = serde_json::to_vec(&self.m).map_err(io::Error::from)?;
+        if data.len() > MAX_MANIFEST {
+            return Err(
+                io::Error::new(io::ErrorKind::StorageFull, "raw manifest size limit").into(),
+            );
+        }
+        let pointer =
+            serde_json::to_vec(&(self.m.generation, hash(&data))).map_err(io::Error::from)?;
+        self.room(peak, data.len() + pointer.len() + 1)?;
+        boundary("manifest")?;
+        secure::atomic_write_evidence(&self.root.join(self.m.name()), &data, self.access)?;
+        if small(&self.root.join(self.m.name()), MAX_MANIFEST)? != data {
+            return Err(invalid().into());
+        }
+        boundary("manifest_synced")?;
+        match secure::atomic_write_evidence_checked(
+            &self.root.join("CURRENT"),
+            &pointer,
+            self.access,
+        )? {
+            secure::AtomicWriteOutcome::PublishedUnsynced(e) => return Err(WriteError::Visible(e)),
+            secure::AtomicWriteOutcome::Synced => self.watermark.set(&self.m),
+        }
+        self.finish_publication().map_err(WriteError::Visible)
+    }
+
+    fn finish_publication(&mut self) -> io::Result<()> {
+        boundary("current_synced")?;
+        if !self.root.join("ESTABLISHED").try_exists()? {
+            secure::atomic_write_evidence(&self.root.join("ESTABLISHED"), b"E", self.access)?;
+        }
+        boundary("reclaim")?;
+        self.reclaim()?;
+        boundary("reclaimed")?;
+        boundary("marker_remove")?;
+        fs::remove_file(self.root.join("UNCERTAIN"))?;
+        boundary("marker_removed")?;
+        secure::sync_dir(&self.root)?;
+        self.needs_reload = false;
+        Ok(())
+    }
+    fn write_frame(&mut self, rows: &[Record], peak: u64) -> io::Result<()> {
+        let first = rows.iter().map(|r| r.sequence).min().ok_or_else(invalid)?;
+        let last = rows.iter().map(|r| r.sequence).max().ok_or_else(invalid)?;
+        let (file, offset) = self
+            .m
+            .frames
+            .iter()
+            .rev()
+            .find(|f| !f.block)
+            .map_or(Ok((self.m.generation, 0)), |f| {
+                Ok::<_, io::Error>((f.file, f.offset.checked_add(f.len).ok_or_else(invalid)?))
+            })?;
+        let data = serde_json::to_vec(rows)?;
+        let bytes = zstd::bulk::compress(&data, 1)?;
+        let f = Frame {
+            block: false,
+            format: 1,
+            level: None,
+            generation: self.m.generation,
+            file,
+            offset,
+            len: bytes.len() as u64,
+            decoded: data.len(),
+            digest: hash(&bytes),
+            first,
+            last,
+            count: rows.len() as u64,
+            min_ns: rows
+                .iter()
+                .map(|r| r.sample.event_ns)
+                .min()
+                .ok_or_else(invalid)?,
+            max_ns: rows
+                .iter()
+                .map(|r| r.sample.event_ns)
+                .max()
+                .ok_or_else(invalid)?,
+        };
+        let path = self.root.join(f.name());
+        // Leave space for the replacement metadata as well as this frame.
+        // Earlier frames of this transaction are included in bytes().
+        let metadata = serde_json::to_vec(&self.m)?.len() + serde_json::to_vec(&f)?.len() + 256;
+        self.room(peak, bytes.len() + metadata)?;
+        {
+            let mut wal = secure::open_evidence_file_rw(&path, true, self.access)?;
+            if wal.metadata()?.len() != offset {
+                return Err(invalid());
+            }
+            wal.seek(SeekFrom::Start(offset))?;
+            boundary("wal")?;
+            let (head, tail) = bytes.split_at(bytes.len() / 2);
+            wal.write_all(head)?;
+            boundary("short_wal")?;
+            wal.write_all(tail)?;
+            boundary("wal_written")?;
+            wal.sync_all()?;
+            boundary("wal_file_synced")?;
+            secure::sync_dir(&self.root)?;
+            boundary("wal_synced")?;
+        }
+        // Release the write buffers before reading back the durable frame.
+        drop(data);
+        drop(bytes);
+        let mut actual = f.read(&self.root)?;
+        actual.sort_unstable_by_key(Record::key);
+        let mut expected: Vec<_> = rows.iter().collect();
+        expected.sort_unstable_by_key(|r| r.key());
+        // f.read already validated the row count. Compare the canonical
+        // encoding one record at a time, preserving signed zero in histograms.
+        let (mut read, mut written) = (Vec::new(), Vec::new());
+        for (row, source) in actual.iter().zip(expected) {
+            read.clear();
+            written.clear();
+            serde_json::to_writer(&mut read, row)?;
+            serde_json::to_writer(&mut written, source)?;
+            if read != written {
+                return Err(invalid());
+            }
+        }
+        self.m.frames.push(f);
+        Ok(())
+    }
+
+    /// Seal a pending WAL or advance one owner promotion slice.
+    pub fn compact(&mut self, b: Budget) -> io::Result<()> {
+        if self.needs_reload {
+            self.reload(b.now_ns)?;
+        }
+        // A maintenance error cannot have published the caller's new batch.
+        let previous = self.m.pruned;
+        let over_cap = self.under_pressure(b)?;
+        let seal = self.m.frames.iter().any(|f| !f.block);
+        let expired = self.m.frames.iter().any(|f| f.max_ns < b.cutoff_ns);
+        let job = if seal || over_cap || expired {
+            None
+        } else {
+            self.job(b.now_ns)
+        };
+        if let Some(job) = job {
+            return self.promote(b, job);
+        }
+        if over_cap || expired {
+            self.promotion = None;
+            self.reclaim()?;
+        }
+        self.transaction(b, |w| w.seal(b, over_cap))
+            .map_err(maintenance_error)?;
+        if previous == self.m.pruned {
+            if seal {
+                self.catalog.late.clear();
+            }
+        } else {
+            self.needs_reload = true;
+            self.reload(b.now_ns)?;
+        }
+        Ok(())
+    }
+
+    fn prune(&mut self, b: Budget, over_cap: bool) -> io::Result<()> {
+        self.m
+            .frames
+            .sort_by_key(|f| (!f.block, if f.block { f.max_ns } else { f.first }));
+        let mut used = self.m.frames.iter().map(|f| f.len).sum::<u64>()
+            + serde_json::to_vec(&self.m).map_or(u64::MAX / 2, |buf| buf.len() as u64)
+            + 256;
+        let mut removed = vec![];
+        let overlap = self
+            .m
+            .frames
+            .iter()
+            .map(|f| u128::from(f.count))
+            .sum::<u128>()
+            > u128::from(self.m.retained().ok_or_else(invalid)?);
+        self.m.frames.retain(|f| {
+            if f.block && (f.max_ns < b.cutoff_ns || over_cap && used > b.retained()) {
+                used -= f.len;
+                removed.push(f.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if !removed.is_empty() {
+            let (lost, through) = if overlap {
+                let (total, lost, through) = self.unique(&removed)?;
+                if Some(total) != self.m.retained() {
+                    return Err(invalid());
+                }
+                (lost, through)
+            } else {
+                (
+                    removed.iter().map(|f| f.count).sum(),
+                    removed.iter().map(|f| f.max_ns).max().unwrap(),
+                )
+            };
+            if lost > 0 {
+                self.m.pruned = self.m.pruned.checked_add(lost).ok_or_else(invalid)?;
+                self.m.pruned_through =
+                    Some(self.m.pruned_through.unwrap_or_default().max(through));
+            }
+        }
+        self.m.losses.retain(|l| l.through_ns >= b.cutoff_ns);
+        Ok(())
+    }
+
+    fn maintain_wal(&mut self, b: Budget) -> io::Result<bool> {
+        if self.needs_reload {
+            self.reload(b.now_ns)?;
+        }
+        let seal = self.m.frames.iter().any(|f| {
+            f.max_ns < b.cutoff_ns
+                || (!f.block
+                    && (f.min_ns / self.m.width_ns < b.now_ns / self.m.width_ns
+                        || f.min_ns / merge::DAY
+                            < b.now_ns
+                                .saturating_sub(self.limits.late_window_ms * 1_000_000)
+                                / merge::DAY))
+        }) || self.m.wal_bytes() >= self.limits.resident_bytes.min(4 << 20) / 4
+            || self.m.wal_bytes() as u64 > b.cap / 16
+            || self.m.frames.iter().filter(|f| !f.block).count() >= 64
+            || self.under_pressure(b)?;
+        if seal {
+            self.compact(b)?;
+        }
+        Ok(seal)
+    }
+
+    pub fn maintain(&mut self, b: Budget) -> io::Result<()> {
+        if self.maintain_wal(b)? {
+            return Ok(());
+        }
+        if let Some(job) = self.job(b.now_ns) {
+            let reserved = b.cap.div_ceil(16).min(2 << 20);
+            let stage = Budget {
+                peak: b.peak.min(b.cap).saturating_sub(reserved),
+                ..b
+            };
+            self.promote(stage, job)?;
+        } else if self.m.losses.iter().any(|l| l.through_ns < b.cutoff_ns) {
+            // Expiring loss metadata alone must not clear pending overlaps.
+            self.transaction(b, |w| {
+                w.m.losses.retain(|l| l.through_ns >= b.cutoff_ns);
+                Ok(())
+            })
+            .map_err(maintenance_error)?;
+        }
+        Ok(())
+    }
+
+    /// Inputs are streamed to avoid expanding shared request metadata before admission.
+    pub fn append(
+        &mut self,
+        points: impl IntoIterator<Item = Result<Sample, Loss>>,
+        losses: impl IntoIterator<Item = Loss>,
+        b: Budget,
+    ) -> Result<Outcome, WriteError> {
+        // Never open promotion inputs or poll a paused merge on the ingest path.
+        if let Err(e) = self.maintain_wal(b)
+            && (self.needs_reload
+                || !matches!(
+                    e.kind(),
+                    io::ErrorKind::StorageFull | io::ErrorKind::OutOfMemory
+                ))
+        {
+            return Err(e.into());
+        }
+        self.transaction(b, |w| w.stage_append(points, losses, b))
+    }
+
+    fn stage_append(
+        &mut self,
+        points: impl IntoIterator<Item = Result<Sample, Loss>>,
+        losses: impl IntoIterator<Item = Loss>,
+        b: Budget,
+    ) -> io::Result<Outcome> {
+        for loss in losses {
+            self.m.loss(loss);
+        }
+        let mut result = Outcome::default();
+        let mut rows = vec![];
+        let mut pending = self.m.wal_bytes();
+        let wal_limit = usize::try_from(b.cap / 8).unwrap_or(usize::MAX);
+        let mut partitions = BTreeSet::new();
+        for (i, item) in points.into_iter().enumerate() {
+            let loss = match item {
+                Err(loss) => loss,
+                Ok(s) => {
+                    let decision = if s.event_ns < b.cutoff_ns {
+                        Err("expired raw metric")
+                    } else if s.event_ns > b.now_ns.saturating_add(300_000_000_000) {
+                        Err("future raw metric")
+                    } else {
+                        self.admit(&s, &mut partitions, pending, b.max_services, wal_limit)
+                    };
+                    match decision {
+                        Ok(bytes) => {
+                            pending += bytes;
+                            self.m.high = self.m.high.checked_add(1).ok_or_else(invalid)?;
+                            rows.push(Record {
+                                sequence: self.m.high,
+                                sample: s,
+                            });
+                            result.accepted.push(i);
+                            continue;
+                        }
+                        Err(cause) => Loss {
+                            source: format!("{:x}", Sha256::digest(s.series.service.as_bytes())),
+                            cause: cause.into(),
+                            from_ns: s.event_ns,
+                            through_ns: s.event_ns,
+                            count: 1,
+                        },
+                    }
+                }
+            };
+            result.rejected += loss.count;
+            result.reason.get_or_insert_with(|| loss.cause.clone());
+            self.m.loss(loss);
+        }
+        if !rows.is_empty() {
+            self.write_frame(&rows, b.peak.min(b.cap))?;
+            result.position = Some(self.m.position());
+        }
+        Ok(result)
+    }
+}
+
+fn maintenance_error(e: WriteError) -> io::Error {
+    match e {
+        WriteError::Visible(e) | WriteError::Retryable(e) => e,
+    }
+}

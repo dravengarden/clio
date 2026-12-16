@@ -4,7 +4,7 @@ import { capabilities } from "./hub.js";
 import { execute } from "./query.js";
 import type { Bridge } from "./wasm.js";
 
-const tools = ["clio_describe", "clio_status", "clio_query", "clio_evidence", "clio_job"];
+const tools = ["vela_describe", "vela_status", "vela_query", "vela_evidence", "vela_job"];
 const version = "2024-11-05";
 export async function mcp(req: Request, env: Env, ctx: AuthContext, wasm: Bridge) {
   const origin = req.headers.get("Origin"),
@@ -22,7 +22,7 @@ export async function mcp(req: Request, env: Env, ctx: AuthContext, wasm: Bridge
       return reply({
         protocolVersion: version,
         capabilities: { tools: {} },
-        serverInfo: { name: "clio", version: "1" },
+        serverInfo: { name: "vela", version: "1" },
       });
     case "ping":
       return reply({});
@@ -46,10 +46,10 @@ export async function mcp(req: Request, env: Env, ctx: AuthContext, wasm: Bridge
   let payload: unknown,
     isError = false,
     cap = ctx.policy.max_bytes;
-  if (params.name === "clio_evidence" && Object.hasOwn(args, "artifact_id")) {
+  if (params.name === "vela_evidence" && Object.hasOwn(args, "artifact_id")) {
     payload = { error: "unsupported_on_edge", telemetry_untrusted: true };
     isError = true;
-  } else if (params.name === "clio_describe") {
+  } else if (params.name === "vela_describe") {
     const root = !args.topic || args.topic === "root";
     cap = root ? 1024 : 1536;
     payload = {
@@ -60,14 +60,14 @@ export async function mcp(req: Request, env: Env, ctx: AuthContext, wasm: Bridge
           ? { targets: ctx.allowed_targets }
           : capabilities(env, ctx)),
     };
-  } else if (params.name === "clio_job") {
+  } else if (params.name === "vela_job") {
     payload = { coverage: "unavailable", reasons: ["job_not_found"], telemetry_untrusted: true };
   } else {
     const now = Date.now();
     const op =
-      params.name === "clio_status" ? "status" : params.name === "clio_evidence" ? "logs" : args.op;
+      params.name === "vela_status" ? "status" : params.name === "vela_evidence" ? "logs" : args.op;
     const request =
-      params.name === "clio_query" && args.v !== undefined
+      params.name === "vela_query" && args.v !== undefined
         ? args
         : {
             v: 1,

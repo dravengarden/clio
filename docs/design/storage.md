@@ -2,19 +2,19 @@
 description: Explains the plain-file storage design, single-owner lifecycle, and legacy compatibility.
 ---
 
-# Clio storage
+# Vela storage
 
 Status: **Draft, revision 11** (plain files, modelled on journald and
 VictoriaMetrics; review round 1 applied; phase 1 implemented). Part of the [design](overview.md).
 
 ## 0. Principle and prior art
 
-Clio stores diagnostic logs. **Logs must be reliable with very high
+Vela stores diagnostic logs. **Logs must be reliable with very high
 probability, not absolutely.** Losing the last second of records on a crash
 or power loss, or a damaged file on bad hardware, is acceptable; slowing the
 application or adding machinery to prevent such rare losses is not.
 
-Two widely deployed systems make exactly this trade-off, and Clio follows
+Two widely deployed systems make exactly this trade-off, and Vela follows
 them rather than a database:
 
 - **VictoriaMetrics/VictoriaLogs** have no write-ahead log: ingested data is
@@ -69,11 +69,11 @@ NDJSON (`seg-*`), readable with `rg`, `jq`, and `zstdcat`.
 ## 2. Ownership
 
 - One owner per stream holds `flock(owner.lock)`; another writer gets
-  `stream_busy`. This removes the 0.1 data-loss race, where `clio maintain`
+  `stream_busy`. This removes the 0.1 data-loss race, where `vela maintain`
   renamed `active.jsonl` while a writer still held it: now nobody but the
   owner ever touches the active file.
-- Owners: a Rust program embedding `clio-fs`; `clio ingest` (used by the Go,
-  Python, and Node SDKs and any NDJSON/OTLP producer); `clio maintain` when no
+- Owners: a Rust program embedding `vela-observability-fs`; `vela ingest` (used by the Go,
+  Python, and Node SDKs and any NDJSON/OTLP producer); `vela maintain` when no
   other owner is running.
 - Readers take no locks.
 
@@ -111,7 +111,7 @@ For a finished `active-<n>.jsonl`:
 The background thread is rate limited (default 32 MiB/s of raw input), pauses
 while the write queue is above half full, and periodically picks up any
 finished raw file that was not compressed yet (for example after a failed
-attempt on a full disk). `clio maintain` frees space by retention before it
+attempt on a full disk). `vela maintain` frees space by retention before it
 compresses. (Lowering the OS CPU/I/O priority is planned.)
 
 ## 5. Startup recovery
@@ -128,7 +128,7 @@ Like VictoriaMetrics, startup only removes incomplete work:
 - Older `active-<n>` files (from a crashed owner, or sealed after a write
   error) are compressed in the background. The newest one is reused as the
   active file if it ends with a newline and is within the rotation limits, so
-  short-lived owners (one `clio emit` per call) do not create a segment per
+  short-lived owners (one `vela emit` per call) do not create a segment per
   run.
 
 ## 6. Reading
@@ -140,7 +140,7 @@ Like VictoriaMetrics, startup only removes incomplete work:
 - Indexes let queries skip segments by time, severity, service, and event
   name without decompressing them.
 - A segment that fails to decompress or whose checksum fails is skipped and
-  counted as unreadable (`partial`). A later `clio maintain --verify` may
+  counted as unreadable (`partial`). A later `vela maintain --verify` may
   rename such files with a `~` suffix, journald style.
 - Retention uses **effective time** (the index's newest record time), the same
   clock queries use. The owner keeps `pruned.json` with the newest effective
@@ -160,7 +160,7 @@ are dropped and counted. Budgets are approximate.
 ## 8. Metrics files
 
 Metrics live in their **own** stream directory, owned by whoever computes
-them (`clio agg --emit-metrics --out <dir>` or an SDK meter), never inside a
+them (`vela agg --emit-metrics --out <dir>` or an SDK meter), never inside a
 log stream owned by another process. Each interval is
 `<dir>/metrics/<emitter>/<interval_id>.json` (points plus the scan's
 coverage), written via write-temp-then-rename, so recomputing an interval
@@ -171,15 +171,15 @@ On shutdown the writer stops accepting records, appends everything already
 queued, lets the background thread finish its current job, and only then
 releases `owner.lock`.
 
-Every write path follows the single-owner rule: `clio emit --dir` and
-`clio ingest` fail with `stream_busy` when an application already owns the
+Every write path follows the single-owner rule: `vela emit --dir` and
+`vela ingest` fail with `stream_busy` when an application already owns the
 directory; they are meant for directories they own (for example a CLI-only
 stream).
 
-## 9. `clio ingest` (pipe owner)
+## 9. `vela ingest` (pipe owner)
 
-- The sink checks `clio --version` (at least 0.2.0) and spawns
-  `clio ingest --stream <dir>`; batches are NDJSON with a small header
+- The sink checks `vela --version` (at least 0.2.0) and spawns
+  `vela ingest --stream <dir>`; batches are NDJSON with a small header
   (`{"batch":<seq>,"lines":<n>}`) and their own definition lines; a metric
   interval batch carries the complete point set and is written as one
   interval file.
@@ -195,8 +195,8 @@ stream).
 
 ## 10. Legacy (0.1) compatibility
 
-Clio never owns or maintains a legacy directory: opening one for writing or
-`clio maintain` fails with `legacy_layout` and explains the cutover. A
+Vela never owns or maintains a legacy directory: opening one for writing or
+`vela maintain` fails with `legacy_layout` and explains the cutover. A
 `log_fs` source reads both layouts: the legacy `active.jsonl` (up to the last
 newline) and `seg-<min>-<max>-<seq>.jsonl.zst` with legacy sidecars (payload
 names derived from sidecar file names, fixing the 0.1 code that trusted
@@ -208,7 +208,7 @@ data expires.
 
 - Kill the owner at every step of sections 3–5 and 7, restart, and read:
   nothing half-written is visible; at most the last flush interval is lost;
-  interrupted retention never brings data back. (Implemented in `clio-fs`
+  interrupted retention never brings data back. (Implemented in `vela-observability-fs`
   tests for each compression step, torn lines, interrupted retention, raw
   backlog reclamation, legacy reading, corrupted segments, and the async writer.)
 - Disk full during writes and compression; readers during rotation,

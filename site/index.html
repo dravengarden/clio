@@ -4,21 +4,21 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="theme-color" content="#fbfaf6">
-    <meta name="description" content="Clio is a low-cost, OpenTelemetry-native logs and metrics core: an embedded plain-file store, zero-SPOF multi-source queries, idempotent metrics, and SDKs for Rust, Go, TypeScript, and Python.">
-    <link rel="icon" href="assets/clio-mark.svg" type="image/svg+xml">
+    <meta name="description" content="Vela is a low-cost, OpenTelemetry-native logs and metrics core: an embedded plain-file store, zero-SPOF multi-source queries, idempotent metrics, and SDKs for Rust, Go, TypeScript, and Python.">
+    <link rel="icon" href="assets/vela-mark.svg" type="image/svg+xml">
     <link rel="icon" href="assets/favicon.png" type="image/png" sizes="64x64">
     <link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
     <link rel="stylesheet" href="styles.css">
-    <title>Clio — keep the record, not the bill</title>
+    <title>Vela — keep the record, not the bill</title>
   </head>
   <body>
     <a class="skip-link" href="#main-content">Skip to content</a>
 
     <header class="site-header">
       <div class="container nav-shell">
-        <a class="brand" href="./" aria-label="Clio home">
-          <img class="brand-mark" src="assets/clio-mark.svg" alt="">
-          <span class="brand-name">Clio</span>
+        <a class="brand" href="./" aria-label="Vela home">
+          <img class="brand-mark" src="assets/vela-mark.svg" alt="">
+          <span class="brand-name">Vela</span>
         </a>
         <button class="menu-toggle" type="button" data-menu-toggle aria-expanded="false" aria-controls="site-nav" aria-label="Open navigation">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16" stroke-linecap="round" /></svg>
@@ -29,7 +29,7 @@
           <a href="#tiers">Cost tiers</a>
           <a href="#sources">Sources</a>
           <a href="#docs">Docs</a>
-          <a class="nav-github" href="https://github.com/dravengarden/clio">GitHub <span aria-hidden="true">↗</span></a>
+          <a class="nav-github" href="https://github.com/dravengarden/vela">GitHub <span aria-hidden="true">↗</span></a>
         </nav>
       </div>
     </header>
@@ -40,10 +40,10 @@
           <div class="hero-content">
             <span class="eyebrow">OpenTelemetry-native logs &amp; metrics</span>
             <h1>Keep the record.<br><em>Not the bill.</em></h1>
-            <p class="hero-lead">Clio keeps diagnostic logs on the machine that produced them, in plain NDJSON and zstd files. One binary queries them alongside journald and VictoriaLogs, turns them into metrics, and ingests OTLP logs. Only small aggregates and alerts leave the host.</p>
+            <p class="hero-lead">Vela keeps diagnostic logs on the machine that produced them, in plain NDJSON and zstd files. One binary queries them alongside journald and VictoriaLogs, turns them into metrics, and ingests OTLP logs. Only small aggregates and alerts leave the host.</p>
             <div class="hero-actions">
               <a class="button button-primary" href="#quick-start">Get started <span aria-hidden="true">→</span></a>
-              <a class="button button-quiet" href="https://github.com/dravengarden/clio/blob/main/docs/architecture.md">Read the architecture</a>
+              <a class="button button-quiet" href="https://github.com/dravengarden/vela/blob/main/docs/architecture.md">Read the architecture</a>
             </div>
             <ul class="hero-facts" aria-label="Product facts">
               <li>One static binary</li>
@@ -54,9 +54,9 @@
           </div>
           <div class="hero-mark">
             <div class="mark-frame">
-              <img src="assets/clio-mark.svg" alt="The Clio mark: lines of a record on a dark tile, with a gold cursor on the newest line">
+              <img src="assets/vela-mark.svg" alt="The Vela mark: lines of a record on a dark tile, with a gold cursor on the newest line">
             </div>
-            <p><strong>Clio is the muse of history.</strong> The lines are your records; the gold dot is the newest one.</p>
+            <p><strong>Vela is the muse of history.</strong> The lines are your records; the gold dot is the newest one.</p>
           </div>
         </div>
       </section>
@@ -65,7 +65,7 @@
         <div class="container">
           <div class="section-heading">
             <div><span class="section-kicker">Quick start</span><h2>From install to first query.</h2></div>
-            <p>One static <code>clio</code> binary runs both the local OTLP/HTTP telemetry blackbox (<code>clio serve</code>) and the offline diagnostic CLI. Applications use official OpenTelemetry SDKs — zero proprietary client SDKs.</p>
+            <p>One static <code>vela</code> binary runs both the local OTLP/HTTP telemetry blackbox (<code>vela serve</code>) and the offline diagnostic CLI. Applications use official OpenTelemetry SDKs — zero proprietary client SDKs.</p>
           </div>
           <div class="tabs" data-tabs>
             <div class="tab-list" role="tablist" aria-label="Ecosystem">
@@ -78,26 +78,26 @@
             <div class="code-card" role="tabpanel" id="panel-cli" aria-labelledby="tab-cli">
               <div class="code-card-head"><span>terminal</span><button class="copy-button" type="button" data-copy="#code-cli">Copy</button></div>
               <pre id="code-cli"><code><span class="c"># install single binary (pick one)</span>
-cargo install clio-cli --locked
-npm install --global @dravengarden/clio
-uv tool install clio-logs
+cargo install vela-observability --locked
+npm install --global vela-observability
+uv tool install vela-observability
 
 <span class="c"># terminal 1: create a minimal config, validate, and start the local OTLP/HTTP receiver</span>
-cat &lt;&lt;'EOF' &gt; /tmp/clio.toml
+cat &lt;&lt;'EOF' &gt; /tmp/vela.toml
 machine = "dev-host"
 
 [storage]
-data_dir = "/tmp/clio-data"
+data_dir = "/tmp/vela-data"
 
 [signals.traces]
 mode = "summary"
 EOF
-clio config check --file /tmp/clio.toml --json
-clio serve --config /tmp/clio.toml
+vela config check --file /tmp/vela.toml --json
+vela serve --config /tmp/vela.toml
 
 <span class="c"># terminal 2: query and correlate traces offline from the same data_dir</span>
-clio query --dir /tmp/clio-data/logs/api --from 1h --level error
-clio trace &lt;trace_id&gt; --data-dir /tmp/clio-data --json</code></pre>
+vela query --dir /tmp/vela-data/logs/api --from 1h --level error
+vela trace &lt;trace_id&gt; --data-dir /tmp/vela-data --json</code></pre>
             </div>
             <div class="code-card" role="tabpanel" id="panel-rust" aria-labelledby="tab-rust" hidden>
               <div class="code-card-head"><span>Rust · tracing + opentelemetry-otlp</span><button class="copy-button" type="button" data-copy="#code-rust">Copy</button></div>
@@ -137,7 +137,7 @@ OTEL_SERVICE_NAME=api OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318   opente
           </div>
           <div class="showcase">
             <div class="code-card dark">
-              <div class="code-card-head"><span>clio query --sources sources.json --level error --from 30m --json</span></div>
+              <div class="code-card-head"><span>vela query --sources sources.json --level error --from 30m --json</span></div>
               <pre><code>{
   <span class="k">"coverage"</span>: <span class="s">"complete"</span>,
   <span class="k">"reasons"</span>: [<span class="s">"source `victoria` failed: connection refused"</span>],
@@ -157,12 +157,12 @@ OTEL_SERVICE_NAME=api OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318   opente
             </ul>
           </div>
           <div class="command-grid">
-            <div><code>clio query</code><p>Store, NDJSON/OTLP files, journald, VictoriaLogs, or a command. Boolean <code>--filter</code> over body, severity, attributes, resource, and scope.</p></div>
-            <div><code>clio agg</code><p>Group by any field and time bucket; count, errors, p50/p95/p99 from an exponential histogram.</p></div>
-            <div><code>clio agg --emit-metrics</code><p>OTel delta intervals written by atomic replace — recomputing never double counts.</p></div>
-            <div><code>clio metrics</code><p>Adds intervals up and names every missing, partial, or stale one.</p></div>
-            <div><code>clio serve · trace</code><p>Local OTLP/HTTP Protobuf &amp; JSON receiver plus cross-service <code>clio trace &lt;trace_id&gt;</code> timeline correlation.</p></div>
-            <div><code>clio maintain · tail · stats</code><p>Rotation, compression, and retention by age and size; newest records; store health.</p></div>
+            <div><code>vela query</code><p>Store, NDJSON/OTLP files, journald, VictoriaLogs, or a command. Boolean <code>--filter</code> over body, severity, attributes, resource, and scope.</p></div>
+            <div><code>vela agg</code><p>Group by any field and time bucket; count, errors, p50/p95/p99 from an exponential histogram.</p></div>
+            <div><code>vela agg --emit-metrics</code><p>OTel delta intervals written by atomic replace — recomputing never double counts.</p></div>
+            <div><code>vela metrics</code><p>Adds intervals up and names every missing, partial, or stale one.</p></div>
+            <div><code>vela serve · trace</code><p>Local OTLP/HTTP Protobuf &amp; JSON receiver plus cross-service <code>vela trace &lt;trace_id&gt;</code> timeline correlation.</p></div>
+            <div><code>vela maintain · tail · stats</code><p>Rotation, compression, and retention by age and size; newest records; store health.</p></div>
           </div>
         </div>
       </section>
@@ -189,12 +189,12 @@ OTEL_SERVICE_NAME=api OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318   opente
             <p>Fallback uses the first source that has records, in priority order. Fan-out merges every source and reports the weakest coverage.</p>
           </div>
           <div class="source-flow" aria-label="Source fallback diagram">
-            <div class="source-node"><small>question</small><strong>clio query</strong><span>filters · window · limit</span></div>
+            <div class="source-node"><small>question</small><strong>vela query</strong><span>filters · window · limit</span></div>
             <div class="source-arrow" aria-hidden="true">→</div>
             <div class="source-stack">
               <div class="source-node remote"><small>1 · remote</small><strong>VictoriaLogs</strong><span>unverified</span></div>
               <div class="source-node remote"><small>2 · local</small><strong>journald</strong><span>unverified</span></div>
-              <div class="source-node local"><small>3 · local</small><strong>Clio store</strong><span>can prove complete</span></div>
+              <div class="source-node local"><small>3 · local</small><strong>Vela store</strong><span>can prove complete</span></div>
             </div>
             <div class="source-arrow" aria-hidden="true">→</div>
             <div class="source-node answer"><small>answer</small><strong>records + coverage</strong><span>reasons · sources_tried · exit code</span></div>
@@ -210,13 +210,13 @@ OTEL_SERVICE_NAME=api OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318   opente
           </div>
           <div class="table-wrap">
             <table class="matrix">
-              <thead><tr><th scope="col">Capability</th><th scope="col">Local Daemon (<code>clio serve</code>)</th><th scope="col">Offline CLI (<code>clio</code>)</th><th scope="col">Application SDK</th></tr></thead>
+              <thead><tr><th scope="col">Capability</th><th scope="col">Local Daemon (<code>vela serve</code>)</th><th scope="col">Offline CLI (<code>vela</code>)</th><th scope="col">Application SDK</th></tr></thead>
               <tbody>
                 <tr><th scope="row">OTLP/HTTP Logs</th><td><code>POST /v1/logs</code> (Protobuf &amp; JSON, gzip)</td><td><code>query</code>, <code>agg</code>, <code>tail</code>, <code>ingest</code></td><td>Any official OTel SDK</td></tr>
                 <tr><th scope="row">OTLP/HTTP Metrics</th><td><code>POST /v1/metrics</code> (Gauge, Delta Sum &amp; ExpHistogram)</td><td><code>metrics</code>, <code>agg --emit-metrics</code></td><td>Any official OTel SDK</td></tr>
-                <tr><th scope="row">OTLP/HTTP Traces</th><td><code>POST /v1/traces</code> (<code>off</code> / <code>errors_slow</code> / <code>summary</code> / <code>full</code>)</td><td><code>clio trace &lt;trace_id&gt;</code></td><td>Any official OTel SDK</td></tr>
+                <tr><th scope="row">OTLP/HTTP Traces</th><td><code>POST /v1/traces</code> (<code>off</code> / <code>errors_slow</code> / <code>summary</code> / <code>full</code>)</td><td><code>vela trace &lt;trace_id&gt;</code></td><td>Any official OTel SDK</td></tr>
                 <tr><th scope="row">Remote Sinks</th><td>Opt-in <code>otlp</code>, signed HMAC <code>webhook</code> (&le; 4 KiB), <code>command</code></td><td><code>config check</code>, <code>webhook test</code></td><td><code>spec/openapi.yaml</code></td></tr>
-                <tr><th scope="row">Embedded Rust store</th><td colspan="2">Workspace crates <code>clio-core</code>, <code>clio-fs</code>, <code>clio-otlp</code>, <code>clio-sources</code>, <code>clio-server</code></td><td>Optional direct embed</td></tr>
+                <tr><th scope="row">Embedded Rust store</th><td colspan="2">Workspace crates <code>vela-observability-core</code>, <code>vela-observability-fs</code>, <code>vela-observability-otlp</code>, <code>vela-observability-sources</code>, <code>vela-observability-server</code></td><td>Optional direct embed</td></tr>
               </tbody>
             </table>
           </div>
@@ -229,14 +229,14 @@ OTEL_SERVICE_NAME=api OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318   opente
             <div><span class="section-kicker">Documentation</span><h2>Go deeper when you need to.</h2></div>
           </div>
           <div class="docs-grid">
-            <a class="doc-card" href="https://github.com/dravengarden/clio/blob/main/docs/install.md"><span class="card-index">01</span><h3>Install</h3><p>Packages, archives, checksums, and upgrades.</p><span class="card-arrow">Open →</span></a>
-            <a class="doc-card" href="https://github.com/dravengarden/clio/blob/main/docs/query-language.md"><span class="card-index">02</span><h3>Query language</h3><p>Filters, sources, coverage, and exit codes.</p><span class="card-arrow">Open →</span></a>
-            <a class="doc-card" href="https://github.com/dravengarden/clio/blob/main/docs/architecture.md"><span class="card-index">03</span><h3>Architecture</h3><p>Components, write and read paths, failure behaviour.</p><span class="card-arrow">Open →</span></a>
-            <a class="doc-card" href="https://github.com/dravengarden/clio/blob/main/docs/storage.md"><span class="card-index">04</span><h3>Storage</h3><p>Plain-file layout, recovery, retention, metric intervals.</p><span class="card-arrow">Open →</span></a>
-            <a class="doc-card" href="https://github.com/dravengarden/clio/blob/main/docs/otel-mapping.md"><span class="card-index">05</span><h3>OTel mapping</h3><p><code>record</code> and metric points versus OpenTelemetry.</p><span class="card-arrow">Open →</span></a>
-            <a class="doc-card" href="https://github.com/dravengarden/clio/blob/main/docs/integration.md"><span class="card-index">06</span><h3>Integration guide</h3><p>Official OTel SDK recipes and signed webhook receivers.</p><span class="card-arrow">Open →</span></a>
-            <a class="doc-card" href="https://github.com/dravengarden/clio/blob/main/docs/runbook.md"><span class="card-index">07</span><h3>Runbook</h3><p>Operating a stream: retention, full disk, cutover.</p><span class="card-arrow">Open →</span></a>
-            <a class="doc-card" href="https://github.com/dravengarden/clio/blob/main/spec/openapi.yaml"><span class="card-index">08</span><h3>OpenAPI 3.1 spec</h3><p>Wire contract and deterministic signing vectors.</p><span class="card-arrow">Open →</span></a>
+            <a class="doc-card" href="https://github.com/dravengarden/vela/blob/main/docs/install.md"><span class="card-index">01</span><h3>Install</h3><p>Packages, archives, checksums, and upgrades.</p><span class="card-arrow">Open →</span></a>
+            <a class="doc-card" href="https://github.com/dravengarden/vela/blob/main/docs/query-language.md"><span class="card-index">02</span><h3>Query language</h3><p>Filters, sources, coverage, and exit codes.</p><span class="card-arrow">Open →</span></a>
+            <a class="doc-card" href="https://github.com/dravengarden/vela/blob/main/docs/architecture.md"><span class="card-index">03</span><h3>Architecture</h3><p>Components, write and read paths, failure behaviour.</p><span class="card-arrow">Open →</span></a>
+            <a class="doc-card" href="https://github.com/dravengarden/vela/blob/main/docs/storage.md"><span class="card-index">04</span><h3>Storage</h3><p>Plain-file layout, recovery, retention, metric intervals.</p><span class="card-arrow">Open →</span></a>
+            <a class="doc-card" href="https://github.com/dravengarden/vela/blob/main/docs/otel-mapping.md"><span class="card-index">05</span><h3>OTel mapping</h3><p><code>record</code> and metric points versus OpenTelemetry.</p><span class="card-arrow">Open →</span></a>
+            <a class="doc-card" href="https://github.com/dravengarden/vela/blob/main/docs/integration.md"><span class="card-index">06</span><h3>Integration guide</h3><p>Official OTel SDK recipes and signed webhook receivers.</p><span class="card-arrow">Open →</span></a>
+            <a class="doc-card" href="https://github.com/dravengarden/vela/blob/main/docs/runbook.md"><span class="card-index">07</span><h3>Runbook</h3><p>Operating a stream: retention, full disk, cutover.</p><span class="card-arrow">Open →</span></a>
+            <a class="doc-card" href="https://github.com/dravengarden/vela/blob/main/spec/openapi.yaml"><span class="card-index">08</span><h3>OpenAPI 3.1 spec</h3><p>Wire contract and deterministic signing vectors.</p><span class="card-arrow">Open →</span></a>
           </div>
         </div>
       </section>
@@ -244,9 +244,9 @@ OTEL_SERVICE_NAME=api OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318   opente
 
     <footer class="site-footer">
       <div class="container footer-inner">
-        <a class="footer-brand" href="./"><img src="assets/clio-mark.svg" alt="">Clio</a>
+        <a class="footer-brand" href="./"><img src="assets/vela-mark.svg" alt="">Vela</a>
         <span class="footer-copy">Low-cost, OpenTelemetry-native logs and metrics. MIT.</span>
-        <nav class="footer-links" aria-label="Footer navigation"><a href="https://github.com/dravengarden/clio/blob/main/ROADMAP.md">Roadmap</a><a href="https://github.com/dravengarden/clio/blob/main/CHANGELOG.md">Changelog</a><a href="https://github.com/dravengarden/clio">GitHub</a><a href="https://github.com/dravengarden/clio/blob/main/SECURITY.md">Security</a></nav>
+        <nav class="footer-links" aria-label="Footer navigation"><a href="https://github.com/dravengarden/vela/blob/main/ROADMAP.md">Roadmap</a><a href="https://github.com/dravengarden/vela/blob/main/CHANGELOG.md">Changelog</a><a href="https://github.com/dravengarden/vela">GitHub</a><a href="https://github.com/dravengarden/vela/blob/main/SECURITY.md">Security</a></nav>
       </div>
     </footer>
     <script src="app.js" defer></script>

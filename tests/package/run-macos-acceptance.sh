@@ -17,18 +17,18 @@ mode=${3:?$usage}
 }
 
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
-archive_root=clio-$version-aarch64-apple-darwin
+archive_root=vela-$version-aarch64-apple-darwin
 archive_name=$archive_root.tar.gz
 (cd "$release_dir" && shasum -a 256 -c "$archive_name.sha256")
 
-work_dir=$(mktemp -d "${TMPDIR:-/tmp}/clio-macos-package.XXXXXX")
+work_dir=$(mktemp -d "${TMPDIR:-/tmp}/vela-macos-package.XXXXXX")
 trap 'rm -rf "$work_dir"' EXIT
 tar -xzf "$release_dir/$archive_name" -C "$work_dir"
 bundle=$work_dir/$archive_root
 
 expected_entries='LICENSE
 README.md
-clio'
+vela'
 actual_entries=$(
   for entry in "$bundle"/*; do
     basename "$entry"
@@ -39,10 +39,10 @@ actual_entries=$(
   exit 1
 }
 
-"$script_dir/check-artifact-hygiene.sh" "$bundle/clio" macos-executable
+"$script_dir/check-artifact-hygiene.sh" "$bundle/vela" macos-executable
 python3 "$script_dir/scan-private-strings.py" "$release_dir/$archive_name"
-codesign --verify --strict "$bundle/clio" >/dev/null 2>&1
-signature=$(codesign -d --verbose=4 "$bundle/clio" 2>&1)
+codesign --verify --strict "$bundle/vela" >/dev/null 2>&1
+signature=$(codesign -d --verbose=4 "$bundle/vela" 2>&1)
 grep -Eq 'flags=.*runtime' <<<"$signature"
 if [[ $mode == developer-id ]]; then
   grep -Fq 'Authority=Developer ID Application:' <<<"$signature" || {
@@ -53,8 +53,8 @@ if [[ $mode == developer-id ]]; then
     printf 'macOS archive is missing a secure signing timestamp\n' >&2
     exit 1
   }
-  spctl --assess --type execute "$bundle/clio" >/dev/null 2>&1 || {
-    printf 'Gatekeeper rejected the packaged clio executable\n' >&2
+  spctl --assess --type execute "$bundle/vela" >/dev/null 2>&1 || {
+    printf 'Gatekeeper rejected the packaged vela executable\n' >&2
     exit 1
   }
 else
@@ -64,7 +64,7 @@ else
   }
 fi
 
-[[ $("$bundle/clio" --version) == "clio $version" ]]
-"$bundle/clio" --help >/dev/null
+[[ $("$bundle/vela" --version) == "vela $version" ]]
+"$bundle/vela" --help >/dev/null
 
 printf 'macOS %s release archive acceptance OK\n' "$mode"

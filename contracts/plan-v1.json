@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/dravengarden/clio/contracts/plan-v1.json",
-  "title": "Clio PlanV1",
-  "description": "Offline log computation. Run clio plan check for CEL type, byte length, time and memory checks.",
+  "$id": "https://github.com/dravengarden/vela/contracts/plan-v1.json",
+  "title": "Vela PlanV1",
+  "description": "Offline log computation. Run vela plan check for CEL type, byte length, time and memory checks.",
   "type": "object",
   "additionalProperties": false,
   "required": [

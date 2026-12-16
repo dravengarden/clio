@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/dravengarden/clio/contracts/evidence-ref.json",
-  "title": "Clio Evidence Reference",
+  "$id": "https://github.com/dravengarden/vela/contracts/evidence-ref.json",
+  "title": "Vela Evidence Reference",
   "description": "Backend-neutral pointer to full on-machine diagnostic evidence with multi-source fallback hints.",
   "type": "object",
   "additionalProperties": false,
@@ -58,12 +58,13 @@
               "journald",
               "victoria_logs",
               "trace",
+              "vela",
               "clio"
             ]
           },
           "locator": {
             "type": "string",
-            "description": "Stream path, systemd unit, or source name for on-demand `clio query` / `clio trace`.",
+            "description": "Stream path, systemd unit, or source name for on-demand `vela query` / `vela trace`.",
             "minLength": 1,
             "maxLength": 512
           }

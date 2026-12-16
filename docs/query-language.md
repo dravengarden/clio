@@ -4,37 +4,37 @@ description: Explains query inputs, filters, source selection, coverage, and dia
 
 # Query language and query contract
 
-This document specifies how `clio query`, Use `clio query --data-dir ./data --service api --json` to select a service
+This document specifies how `vela query`, Use `vela query --data-dir ./data --service api --json` to select a service
 or omit `--service` for all services. A single `log_fs` path can point to
 `./data`, `./data/logs` or one stream. Empty collections are complete.
 Skipped symlinks and damaged streams produce partial coverage.
 
-For full scans use `clio schema --data-dir ./data --json` or
-`clio plan run --file plan.toml --data-dir ./data --json`. These share
+For full scans use `vela schema --data-dir ./data --json` or
+`vela plan run --file plan.toml --data-dir ./data --json`. These share
 compute limits across streams and avoid the source-chain sample cap.
 
-`clio agg`, `clio tail`, and
-`clio metrics` select records, which sources they read, and how they report
-coverage and exit codes. `clio <command> --help` is the authoritative flag
+`vela agg`, `vela tail`, and
+`vela metrics` select records, which sources they read, and how they report
+coverage and exit codes. `vela <command> --help` is the authoritative flag
 list; this document must match it.
 
 ## Selecting the input
 
-`clio query` reads exactly one of the following, in this order of
+`vela query` reads exactly one of the following, in this order of
 precedence:
 
 | Input | Flag | Notes |
 | --- | --- | --- |
 | Files | `--file FILE` (repeatable) | Read-only; `.zst` decompressed on the fly; `--map` for foreign JSON |
-| Sources config | `--sources FILE` or `CLIO_SOURCES` | Chain of sources, see [Sources](#sources) |
-| Server data directory | `--data-dir DIR` | Discover `logs/<service>/` across services. Overrides `CLIO_SOURCES` and conflicts with explicit `--sources`, `--dir` or `--file` |
+| Sources config | `--sources FILE` or `VELA_SOURCES` | Chain of sources, see [Sources](#sources) |
+| Server data directory | `--data-dir DIR` | Discover `logs/<service>/` across services. Overrides `VELA_SOURCES` and conflicts with explicit `--sources`, `--dir` or `--file` |
 | Stream directory | `--dir DIR` | `log_fs` source; add `--journald-fallback` to fall back to journald |
-| Discovered config | — | First of `$XDG_CONFIG_HOME/clio/sources.json`, `~/.config/clio/sources.json`, `/etc/clio/sources.json` |
+| Discovered config | — | First of `$XDG_CONFIG_HOME/vela/sources.json`, `~/.config/vela/sources.json`, `/etc/vela/sources.json` |
 | Default | — | journald (with `--service` as the unit) |
 
-`clio agg`, `clio tail`, and `clio stats` read one stream directory
-(`--dir`, store or legacy (0.1) layout). `clio metrics` reads a metrics directory written
-by `clio agg --emit-metrics`.
+`vela agg`, `vela tail`, and `vela stats` read one stream directory
+(`--dir`, store or legacy (0.1) layout). `vela metrics` reads a metrics directory written
+by `vela agg --emit-metrics`.
 
 ## Time bounds
 
@@ -128,11 +128,11 @@ unknown bounds and remains visible even if every segment is skipped.
 ### Examples
 
 ```bash
-clio query --dir ./logs/api --filter 'level >= warning and attributes.http.route =~ "^/v1/"'
-clio query --dir ./logs/api --filter 'resource.deployment.environment.name = prod and not exists trace_id'
-clio query --dir ./logs/api --filter 'event_name = "db.timeout" or (attributes.latency_ms > 500 and service = api)'
-clio query --dir ./logs/api --filter 'scope.name = "api.http" and body =~ "(?i)timeout"'
-clio agg   --dir ./logs/api --filter 'attributes["user.tier"] = premium' --group-by http.route
+vela query --dir ./logs/api --filter 'level >= warning and attributes.http.route =~ "^/v1/"'
+vela query --dir ./logs/api --filter 'resource.deployment.environment.name = prod and not exists trace_id'
+vela query --dir ./logs/api --filter 'event_name = "db.timeout" or (attributes.latency_ms > 500 and service = api)'
+vela query --dir ./logs/api --filter 'scope.name = "api.http" and body =~ "(?i)timeout"'
+vela agg   --dir ./logs/api --filter 'attributes["user.tier"] = premium' --group-by http.route
 ```
 
 ## Output limits
@@ -162,9 +162,9 @@ reason on stderr.
 
 ## Foreign files and `--map`
 
-`clio query --file` reads, line by line:
+`vela query --file` reads, line by line:
 
-- Clio lines: legacy rows, `record`, and definition lines (so a store's
+- Vela lines: legacy rows, `record`, and definition lines (so a store's
   `active-*.jsonl` or `seg-*.jsonl.zst` can be read directly);
 - OTLP/JSON `ExportLogsServiceRequest` lines (Collector file exporter);
 - any other JSON object, whose core fields are found by `--map` or by
@@ -179,8 +179,8 @@ reason on stderr.
 | `code` | `code`, `error_code`, `event_name` |
 
 ```bash
-clio query --file app.ndjson --map time=ts,level=lvl,msg=message,service=app --level warning
-clio query --file otel-export.json --filter 'resource.k8s.pod.name =~ "^api-"' --json
+vela query --file app.ndjson --map time=ts,level=lvl,msg=message,service=app --level warning
+vela query --file otel-export.json --filter 'resource.k8s.pod.name =~ "^api-"' --json
 ```
 
 Lines longer than 16 MiB, lines that are not valid JSON, and OTLP records
@@ -199,7 +199,7 @@ A sources file selects and orders sources:
     {"name": "export", "kind": "ndjson_file", "priority": 5, "path": "/var/log/otel/logs.json", "map": {"time": "ts"}},
     {"name": "vlogs", "kind": "victoria_logs", "priority": 10, "endpoint": "https://logs.example.com"},
     {"name": "journal", "kind": "journald", "priority": 20, "unit": "myapp.service"},
-    {"name": "remote", "kind": "command", "priority": 30, "command": ["ssh", "node-1.example.test", "clio", "query", "..."], "env": {}}
+    {"name": "remote", "kind": "command", "priority": 30, "command": ["ssh", "node-1.example.test", "vela", "query", "..."], "env": {}}
   ]
 }
 ```
@@ -213,7 +213,7 @@ A sources file selects and orders sources:
 | `command` | `command` argv (no shell); optional `env` | `unverified`, or `partial` when it printed more than `--limit` matches |
 
 Sources run in ascending `priority`. Unknown fields are rejected; validate a
-file with `clio validate --kind sources --file sources.json`. A `command`
+file with `vela validate --kind sources --file sources.json`. A `command`
 source must print legacy rows (`ts_ms`, `level`, `service`, `msg`, ...;
 `contracts/legacy-row.json`).
 
@@ -274,7 +274,7 @@ Scripts should branch on the exit code first and on `coverage` and `reasons`
 second:
 
 ```bash
-clio query --sources sources.json --level error --from 30m --json > out.json
+vela query --sources sources.json --level error --from 30m --json > out.json
 case $? in
   0) echo "complete" ;;
   3) jq -r '.coverage, .reasons[]?' out.json ;;   # usable, but not proven complete
@@ -282,10 +282,10 @@ case $? in
 esac
 ```
 
-## `clio agg`
+## `vela agg`
 
 ```bash
-clio agg --dir DIR [--group-by service,level] [--bucket 5m] [--metric-field F]
+vela agg --dir DIR [--group-by service,level] [--bucket 5m] [--metric-field F]
          [--from ...] [--to ...] [--level L] [--service S] [--filter EXPR] [--top 50] [--json]
 ```
 
@@ -314,14 +314,14 @@ files instead of printing groups; see
 | `--out DIR` | — | Metrics directory (must not be inside a log stream) |
 | `--emitter ID` | — | `[A-Za-z0-9._-]{1,64}`; bound to the job definition and inputs |
 | `--interval` | `60s` | Interval width, at least `10s` |
-| `--metric-prefix` | `clio.logs` | Metric name prefix |
+| `--metric-prefix` | `vela.logs` | Metric name prefix |
 | `--max-points` | 2000 | Series per metric and interval, including the overflow series |
 | `--from` / `--to` | — | Backfill these closed intervals instead of the recent window |
 
-## `clio metrics`
+## `vela metrics`
 
 ```bash
-clio metrics --dir METRICS_DIR [--emitter ID] [--name METRIC]... [--from 1h] [--to ...] [--combine-emitters] [--json]
+vela metrics --dir METRICS_DIR [--emitter ID] [--name METRIC]... [--from 1h] [--to ...] [--combine-emitters] [--json]
 ```
 
 Reports, for every series, the summed value or merged histogram over the
@@ -330,9 +330,9 @@ window, plus `intervals_complete` and the list of `intervals_incomplete`
 only when every interval of every selected emitter is complete; otherwise
 `partial` and exit `3`.
 
-## `clio tail`
+## `vela tail`
 
-`clio tail --dir DIR [-n 50] [--json]` prints the newest `n` records of one
+`vela tail --dir DIR [-n 50] [--json]` prints the newest `n` records of one
 stream, oldest first. It applies no filters and reports no coverage.
 
 ## Raw metric queries
@@ -342,17 +342,17 @@ A range includes both endpoints when the final step lands on `--to`.
 The five-minute default lookback can be shortened with `--lookback`.
 
 ```bash
-clio metrics schema --dir /var/lib/clio --from 5m --json
-clio metrics cardinality --dir /var/lib/clio --from 5m --limit 20 --json
-clio metrics targets --dir /var/lib/clio --from 5m --json
-clio metrics gaps --dir /var/lib/clio --from 5m --json
-clio metrics query --expr 'sum by (target_id) (rate(requests_total[1m]))' --check
-clio metrics query --dir /var/lib/clio --expr 'rate(requests_total[1m])' --from 5m --step 15s --explain
-clio metrics query --dir /var/lib/clio --expr 'rate(requests_total[1m])' --from 5m --step 15s --json
+vela metrics schema --dir /var/lib/vela --from 5m --json
+vela metrics cardinality --dir /var/lib/vela --from 5m --limit 20 --json
+vela metrics targets --dir /var/lib/vela --from 5m --json
+vela metrics gaps --dir /var/lib/vela --from 5m --json
+vela metrics query --expr 'sum by (target_id) (rate(requests_total[1m]))' --check
+vela metrics query --dir /var/lib/vela --expr 'rate(requests_total[1m])' --from 5m --step 15s --explain
+vela metrics query --dir /var/lib/vela --expr 'rate(requests_total[1m])' --from 5m --step 15s --json
 ```
 
 Use `--file` for a JSON or TOML [MetricPlanV1](../contracts/metric-plan-v1.json).
-`clio capabilities` lists supported functions and limits. The evaluator
+`vela capabilities` lists supported functions and limits. The evaluator
 uses the last write at a timestamp, left-open range windows and epoch-aligned
 subqueries. For counters it includes a bounded predecessor, counts observed
 increments across resets and divides by actual elapsed seconds for `rate`.

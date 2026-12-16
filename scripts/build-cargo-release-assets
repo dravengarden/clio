@@ -2,7 +2,7 @@
 # Package every publishable crate (`cargo package --workspace`) into DIST with
 # one SHA-256 file each. The publish-cargo workflow later re-runs the same
 # command at the release tag and refuses to publish unless every .crate is
-# byte-identical. Set CLIO_RELEASE_ALLOW_DIRTY=1 only for local test builds.
+# byte-identical. Set VELA_RELEASE_ALLOW_DIRTY=1 only for local test builds.
 set -euo pipefail
 
 dist=${1:?usage: build-cargo-release-assets DIST_DIRECTORY}
@@ -17,7 +17,7 @@ trap 'rm -rf "$work_dir"' EXIT
 export CARGO_TARGET_DIR=$work_dir/target
 
 dirty=()
-if [[ ${CLIO_RELEASE_ALLOW_DIRTY:-} == 1 ]]; then
+if [[ ${VELA_RELEASE_ALLOW_DIRTY:-} == 1 ]]; then
   dirty=(--allow-dirty)
 fi
 (cd rust && cargo package --workspace --locked --no-verify "${dirty[@]}")
@@ -34,4 +34,4 @@ packaged=$(find "$CARGO_TARGET_DIR/package" -maxdepth 1 -name '*.crate' | wc -l)
   exit 1
 }
 
-printf 'built crates.io release assets for Clio %s in %s\n' "$version" "$dist"
+printf 'built crates.io release assets for Vela %s in %s\n' "$version" "$dist"

@@ -1,4 +1,4 @@
-name = "clio-edge"
+name = "vela-edge"
 main = "src/index.ts"
 compatibility_date = "2026-01-01"
 # Build with just check-edge first. Copy to wrangler.toml locally.
@@ -25,11 +25,11 @@ EMERGENCY_LIMITS = '{"worker_requests":"16","l3_alert_bytes":"32768"}'
 
 [[r2_buckets]]
 binding = "PAYLOADS"
-bucket_name = "clio-relay"
+bucket_name = "vela-relay"
 
 [[d1_databases]]
 binding = "DB"
-database_name = "clio-edge"
+database_name = "vela-edge"
 database_id = "00000000-0000-0000-0000-000000000000"
 migrations_dir = "migrations"
 
@@ -39,7 +39,7 @@ crons = ["*/5 * * * *"]
 # Enable only for opted-in nodes. Hints do not confirm durable delivery.
 # [[durable_objects.bindings]]
 # name = "DOORBELL"
-# class_name = "ClioDoorbellDO"
+# class_name = "VelaDoorbellDO"
 # [[migrations]]
 # tag = "v1"
-# new_sqlite_classes = ["ClioDoorbellDO"]
+# new_sqlite_classes = ["VelaDoorbellDO"]
