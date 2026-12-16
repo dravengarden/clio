@@ -63,8 +63,15 @@ async function handle(req: Request, env: Env, wasm: Bridge) {
   }
   return guarded(env, { path, bell: path === "doorbell" }, async (services) => {
     switch (path) {
-      case "relay/lease":
-        return lease(services, ctx);
+      case "relay/lease": {
+        const text = await req.text();
+        let excludeRaw = false;
+        if (text.trim()) {
+          const parsed = JSON.parse(text);
+          excludeRaw = Boolean(parsed && typeof parsed === "object" && parsed.exclude_raw === true);
+        }
+        return lease(services, ctx, excludeRaw);
+      }
       case "relay/ack":
         return ack(services, ctx, await read(req));
       case "usage":

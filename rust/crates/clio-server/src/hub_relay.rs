@@ -180,9 +180,15 @@ impl Store {
         }
         // An expiry failure leaves ordinary tiers working; raw imports report it.
         let expiry = self.expire();
+        let exclude_raw = drain
+            && serde_json::from_slice::<Value>(body)
+                .ok()
+                .and_then(|v| v.get("exclude_raw").and_then(Value::as_bool))
+                .unwrap_or(false);
         let mut ordinary = Pool::default();
         let mut raw_pool = Pool::default();
         let mut raw_files = vec![];
+        let mut lease_candidate: Option<(u8, PathBuf, Commit, u64)> = None;
         let mut files = fs::read_dir(&self.dir)?
             .map(|e| e.map(|e| e.path()))
             .collect::<std::io::Result<Vec<_>>>()?;
@@ -199,8 +205,9 @@ impl Store {
                 .starts_with(&format!("{tenant}~"));
             let mut raw = !self.relay && raw_name(&p).is_some();
             if self.relay {
-                let mut c: Commit = serde_json::from_slice(&fs::read(&p)?)?;
-                raw = c.batch.envelope.tier == BatchTier::RawRelay && self.cfg.isolates_raw_l0();
+                let c: Commit = serde_json::from_slice(&fs::read(&p)?)?;
+                let is_raw_tier = c.batch.envelope.tier == BatchTier::RawRelay;
+                raw = is_raw_tier && self.cfg.isolates_raw_l0();
                 let age = if raw { self.raw_age } else { self.age };
                 if now.saturating_sub(c.received_ms) >= age {
                     durable::remove(&p)?;
@@ -210,25 +217,21 @@ impl Store {
                     && own
                     && permitted(&c.receipt.node_id)
                     && c.lease.is_none_or(|(_, end)| end <= now)
+                    && (!exclude_raw || !is_raw_tier)
                 {
-                    let lease_id = self.lease_id()?;
-                    let lease_expires_ms = now
-                        .saturating_add(self.cfg.lease_ttl_ms)
-                        .min(c.received_ms.saturating_add(age));
-                    c.lease = Some((lease_id, lease_expires_ms));
-                    durable::save(&p, &serde_json::to_vec(&c)?)?;
-                    return Ok((
-                        200,
-                        json!(RelayLeaseItem {
-                            batch_id: c.receipt.batch_id,
-                            node_id: c.receipt.node_id,
-                            lease_id,
-                            lease_expires_ms,
-                            payload_sha256: c.receipt.payload_sha256,
-                            envelope: c.batch.envelope,
-                            payload_b64: c.batch.payload_b64
-                        }),
-                    ));
+                    let prio = match c.batch.envelope.tier {
+                        BatchTier::L3Alert => 0,
+                        BatchTier::L2Episode => 1,
+                        BatchTier::L1Summary => 2,
+                        BatchTier::RawRelay => 3,
+                    };
+                    if lease_candidate
+                        .as_ref()
+                        .is_none_or(|(best, ..)| prio < *best)
+                    {
+                        lease_candidate = Some((prio, p.clone(), c, age));
+                    }
+                    continue;
                 }
             }
             if raw {
@@ -241,6 +244,26 @@ impl Store {
             }
         }
         if drain {
+            if let Some((_, p, mut c, age)) = lease_candidate {
+                let lease_id = self.lease_id()?;
+                let lease_expires_ms = now
+                    .saturating_add(self.cfg.lease_ttl_ms)
+                    .min(c.received_ms.saturating_add(age));
+                c.lease = Some((lease_id, lease_expires_ms));
+                durable::save(&p, &serde_json::to_vec(&c)?)?;
+                return Ok((
+                    200,
+                    json!(RelayLeaseItem {
+                        batch_id: c.receipt.batch_id,
+                        node_id: c.receipt.node_id,
+                        lease_id,
+                        lease_expires_ms,
+                        payload_sha256: c.receipt.payload_sha256,
+                        envelope: c.batch.envelope,
+                        payload_b64: c.batch.payload_b64
+                    }),
+                ));
+            }
             return Ok((200, Value::Null));
         }
         let Ok(batch) = serde_json::from_slice::<Batch>(body) else {

@@ -1792,14 +1792,19 @@ pub(crate) fn retain_with_delta_with_access(
     }
     // Include observed payload + sidecar (`.idx.json`, `.meta.json`, `.len`) sizes in both
     // starting totals and planned debits so Bloom indexes cannot push a stream over `max_bytes` (R13#13, R14#30).
+    // Exclude pinned generations from the per-stream cap total (they are bounded by the
+    // store-wide `effective_pin_cap` and global disk cap) so granting a pin cannot force
+    // retention to delete every newly sealed unpinned generation in this stream.
     let active_bytes: u64 = listing
         .actives
         .iter()
+        .filter(|p| !pinned(p))
         .map(|p| active_generation_bytes(p))
         .sum();
     let mut total: u64 = active_bytes
         + remaining
             .iter()
+            .filter(|(p, _)| !pinned(p))
             .map(|(p, _)| segment_generation_bytes(dir, p))
             .sum::<u64>();
     if total > policy.max_bytes {

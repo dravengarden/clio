@@ -259,6 +259,7 @@ impl ShipConfig {
             .chain(files.iter().filter(|e| e.is("ready")).take(l.concurrency))
             .collect();
         let pull = due("relay-pull");
+        let exclude_raw = !due("relay-pull-raw");
         let mut progress = false;
         let replies = thread::scope(|scope| -> Result<Vec<_>> {
             let mut handles = vec![];
@@ -304,13 +305,35 @@ impl ShipConfig {
         if let Some(url) = &self.relay_pull_url
             && pull
         {
-            match self.pull(url, l, pace) {
-                Ok(Outcome::Ack) => {
+            match self.pull(url, l, pace, exclude_raw) {
+                Ok((Outcome::Ack, is_raw)) => {
                     state.retries.remove("relay-pull");
+                    if is_raw {
+                        state.retries.remove("relay-pull-raw");
+                    }
                     progress = true;
                 }
-                Ok(Outcome::Retry(n)) => defer(state, "relay-pull".into(), n),
-                Ok(Outcome::Reject) => (),
+                Ok((Outcome::Retry(n), true)) => {
+                    // Isolate raw L0 backoff so L1/L2/L3 continue draining without stalling.
+                    defer(state, "relay-pull-raw".into(), n);
+                    if !exclude_raw {
+                        match self.pull(url, l, pace, true) {
+                            Ok((Outcome::Ack, _)) => {
+                                state.retries.remove("relay-pull");
+                                progress = true;
+                            }
+                            Ok((Outcome::Retry(m), _)) => defer(state, "relay-pull".into(), m),
+                            Ok((Outcome::Reject, _)) => (),
+                            Err(e) => {
+                                defer(state, "relay-pull".into(), 0);
+                                self.save(state)?;
+                                eprintln!("relay drain: {e}");
+                            }
+                        }
+                    }
+                }
+                Ok((Outcome::Retry(n), false)) => defer(state, "relay-pull".into(), n),
+                Ok((Outcome::Reject, _)) => (),
                 Err(e) => {
                     defer(state, "relay-pull".into(), 0);
                     self.save(state)?;
@@ -326,21 +349,32 @@ impl ShipConfig {
         }
         Ok(progress)
     }
-    fn pull(&self, url: &str, l: Limits, pace: &mut Pacer) -> Result<Outcome> {
+    fn pull(
+        &self,
+        url: &str,
+        l: Limits,
+        pace: &mut Pacer,
+        exclude_raw: bool,
+    ) -> Result<(Outcome, bool)> {
         let auth = self.relay_token_file.as_deref();
+        let req_body: &[u8] = if exclude_raw {
+            br#"{"exclude_raw":true}"#
+        } else {
+            b"{}"
+        };
         let r = post(
             url,
             "/v1/relay/lease",
             auth,
-            b"{}",
+            req_body,
             l.max_batch_bytes * 2 + 4096,
             None,
         )?;
         if r.code != 200 {
-            return Ok(Outcome::Retry(r.after));
+            return Ok((Outcome::Retry(r.after), false));
         }
         if r.body.is_null() {
-            return Ok(Outcome::Reject);
+            return Ok((Outcome::Reject, false));
         }
         let mut body = r.body;
         let wire_id = body["lease_id"].clone();
@@ -354,6 +388,7 @@ impl ShipConfig {
                 && item.payload_sha256 == item.envelope.payload_sha256,
             "lease identity mismatch"
         );
+        let is_raw = item.envelope.tier == BatchTier::RawRelay;
         let ack = RelayAckRequest {
             batch_id: item.batch_id,
             node_id: item.node_id,
@@ -369,7 +404,7 @@ impl ShipConfig {
             ))?)
         ));
         if quarantine.try_exists()? {
-            return Ok(Outcome::Reject);
+            return Ok((Outcome::Reject, is_raw));
         }
         let bytes = serde_json::to_vec(&Batch {
             envelope: item.envelope,
@@ -392,10 +427,10 @@ impl ShipConfig {
                 None,
             )?;
             if r.code != 200 {
-                return Ok(Outcome::Retry(r.after));
+                return Ok((Outcome::Retry(r.after), is_raw));
             }
         }
-        Ok(result)
+        Ok((result, is_raw))
     }
 }
 #[test]

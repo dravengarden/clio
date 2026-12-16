@@ -176,17 +176,18 @@ async function abandon(db: D1Database, row: Row) {
     );
   }
 }
-export async function lease(env: Env, ctx: AuthContext) {
+export async function lease(env: Env, ctx: AuthContext, excludeRaw = false) {
   const db = env.DB;
   for (let i = 0; i < 5; i++) {
     const now = Date.now();
     const [seq] = await rows(db, `SELECT generation FROM relay_lease_seq WHERE id=1`);
+    const tierFilter = excludeRaw ? " AND json_extract(envelope_json,'$.tier')!='raw_relay'" : "";
     const [candidate] = await rows(
       db,
       `SELECT upload_id FROM relay_batches
       WHERE tenant_id=? AND node_id IN (${ctx.authorized_node_ids.map(() => "?")})
-      AND envelope_version=1 AND lease_expires_ms<=? AND expires_ms>?
-      ORDER BY lease_expires_ms,received_ms LIMIT 1`,
+      AND envelope_version=1 AND lease_expires_ms<=? AND expires_ms>?${tierFilter}
+      ORDER BY CASE WHEN json_extract(envelope_json,'$.tier')='raw_relay' THEN 1 ELSE 0 END, lease_expires_ms,received_ms LIMIT 1`,
       ctx.tenant_id,
       ...ctx.authorized_node_ids,
       now,

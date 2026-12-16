@@ -97,19 +97,32 @@ pub fn capture(
     from_ms: u64,
     to_ms: u64,
 ) -> Result<StreamFrontierV1, FsError> {
+    capture_with_hook(dir, stream_id, from_ms, to_ms, || {})
+}
+
+fn capture_with_hook(
+    dir: &Path,
+    stream_id: String,
+    from_ms: u64,
+    to_ms: u64,
+    after_list: impl FnOnce(),
+) -> Result<StreamFrontierV1, FsError> {
     let mut out = StreamFrontierV1 {
         stream_id,
         ..Default::default()
     };
-    // Read the watermark first: a prune after this point removes a captured
-    // file and is reported by verification instead.
+    // List files BEFORE reading `pruned.json`: retention always publishes `pruned.json`
+    // before unlinking a segment, so any prune that finished before listing is guaranteed
+    // visible in the watermark read afterward, while any prune after listing removes a
+    // captured generation that replay detects as missing.
+    let (files, damaged, legacy) = files(dir)?;
+    out.legacy |= legacy;
+    after_list();
     match pruned_watermark_checked(dir) {
         Ok(w) => out.pruned_through_ms = w,
         // Unattributable loss cannot be ruled out later.
         Err(_) => out.legacy = true,
     }
-    let (files, damaged, legacy) = files(dir)?;
-    out.legacy |= legacy;
     let mut captured = damaged;
     let mut tails = BTreeMap::new();
     for (&generation, source) in &files {
@@ -401,6 +414,33 @@ mod tests {
             grab(&dir, 0, 1000).generation_ranges,
             [(gens[0], gens[2])],
             "the newly created empty generation is not captured"
+        );
+    }
+
+    #[test]
+    fn capture_after_list_watermark_catches_concurrent_eviction() {
+        let root = Root::new("frontier-race");
+        let dir = root.fill("app", &[100, 200, 300], &[]);
+        let gens = numbers(&dir);
+        // Eviction happens right between listing files and reading pruned.json:
+        // gen 1 was listed (captured) AND pruned.json now reflects it -> replay must expire.
+        let evicted = std::cell::Cell::new(false);
+        let f = capture_with_hook(&dir, "logs/app".into(), 50, 400, || {
+            store::evict_oldest_segment_locked(&dir, &layout::seg_name(gens[0])).unwrap();
+            evicted.set(true);
+        })
+        .unwrap();
+        assert!(evicted.get());
+        assert!(
+            f.pruned_through_ms.is_some_and(|w| w >= 100),
+            "post-list watermark must observe eviction: {f:?}"
+        );
+        let (_, reasons) = replay(&dir, &f, 50);
+        assert!(
+            reasons
+                .iter()
+                .any(|r| r == "retention_gap" || r.starts_with("generation_missing:")),
+            "concurrent eviction must never produce reproducible snapshot: {reasons:?}"
         );
     }
 }

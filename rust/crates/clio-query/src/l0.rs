@@ -312,7 +312,7 @@ impl Stream {
             })
     }
     /// Is something missing between the batches that answer this window?
-    fn holed(&self) -> bool {
+    fn holed(&self, has_prior_expiry: bool) -> bool {
         let touched: BTreeSet<u64> = self
             .window
             .iter()
@@ -329,11 +329,14 @@ impl Stream {
             .filter(|(g, _, _)| (first..=last).contains(&g))
             .collect();
         all.sort_unstable();
+        if all.first().is_some_and(|e| e.1 != 0) && !has_prior_expiry {
+            return true;
+        }
         all.windows(2).any(|w| {
             if w[0].0 == w[1].0 {
                 w[0].2 != w[1].1
             } else {
-                w[0].0 + 1 != w[1].0
+                w[0].0 + 1 != w[1].0 || w[1].1 != 0
             }
         })
     }
@@ -491,7 +494,12 @@ pub(super) fn page(dir: &Path, tenant: &str, q: &QueryV1) -> Result<Imported> {
     if vanished || !gaps(dir, tenant, q.range.from_ms).is_empty() {
         reasons.push(RETENTION_GAP.into());
     }
-    if chosen.values().any(Stream::holed) {
+    let prior_gaps = gaps(dir, tenant, 0);
+    if chosen.iter().any(|((node, stream), s)| {
+        let prior = prior_gaps.contains(&(node.clone(), stream.clone()))
+            || prior_gaps.contains(&("*".into(), "*".into()));
+        s.holed(prior)
+    }) {
         reasons.push(SOURCE_GAP.into());
     }
     let (mut data, truncated) = page.finish(Coverage::Partial)?;
@@ -651,7 +659,12 @@ pub(super) fn aggregate(
     if l0_only && !gaps.is_empty() {
         reasons.insert(RETENTION_GAP);
     }
-    if chosen.values().any(Stream::holed) {
+    let prior_gaps = self::gaps(dir, tenant, 0);
+    if chosen.iter().any(|((node, stream), s)| {
+        let prior = prior_gaps.contains(&(node.clone(), stream.clone()))
+            || prior_gaps.contains(&("*".into(), "*".into()));
+        s.holed(prior)
+    }) {
         reasons.insert(SOURCE_GAP);
     }
     let list = |reasons: BTreeSet<&str>| reasons.into_iter().map(str::to_owned).collect();
@@ -811,9 +824,9 @@ mod tests {
             stream_id: stream.into(),
             epoch: Some(EPOCH.into()),
             start_generation: 1,
-            start_byte: from * 10,
+            start_byte: from.saturating_sub(1) * 10,
             end_generation: 1,
-            end_byte: to * 10,
+            end_byte: to.saturating_sub(1) * 10,
         }
     }
     fn envelope(
@@ -1123,6 +1136,38 @@ mod tests {
         b.commit("l0-copy", raw("n", "listed", 4, 5));
         overlap(&records, &["hub-a", "hub-b"]);
         overlap(&plain(), &["hub-a", "hub-b"]);
+    }
+
+    #[test]
+    fn missing_start_of_second_generation_reports_source_gap() {
+        let hub = Hub::new("gen-start-hole");
+        // Generation 1 starts cleanly at byte 0.
+        hub.l0("n", "s", 1, 3);
+        // Generation 2 drops its first batch [0..20) and begins at byte 20.
+        let mut items: Vec<_> = (4..6).map(|n| item("n", "s", n)).collect();
+        for rec in &mut items {
+            rec.origin.generation = "2".into();
+        }
+        let gen2_range = SourceRange {
+            stream_id: "s".into(),
+            epoch: Some(EPOCH.into()),
+            start_generation: 2,
+            start_byte: 20,
+            end_generation: 2,
+            end_byte: 40,
+        };
+        let e = envelope("n", BatchTier::RawRelay, Some(gen2_range), 4, 6);
+        hub.commit(
+            "l0-gen2",
+            Batch::seal(e, json!(items).to_string().as_bytes()),
+        );
+        let r = hub.run(&query(&json!({"op":"records"}), 1, 1000));
+        assert_eq!(r.coverage, Coverage::Partial, "{r:?}");
+        assert!(r.reasons.contains(&SOURCE_GAP.into()), "{r:?}");
+        // Even a query targeting only generation 2 detects its missing [0..20) prefix.
+        let r = hub.run(&query(&json!({"op":"records"}), 350, 1000));
+        assert_eq!(r.coverage, Coverage::Partial, "{r:?}");
+        assert!(r.reasons.contains(&SOURCE_GAP.into()), "{r:?}");
     }
     fn answer_http(ctx: &QueryContext, mut sock: std::net::TcpStream) {
         use std::io::{BufRead, BufReader, Read, Write};

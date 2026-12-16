@@ -315,3 +315,115 @@ fn raw_records_travel_to_the_hub_and_expire_explained() {
     assert_eq!(import(&alert), 200);
     rt.block_on(server.shutdown());
 }
+
+#[test]
+fn full_hub_raw_pool_does_not_stall_relay_l3_drain() {
+    let root = Root::new("relay-no-stall");
+    root.write("logs/api", &[100]);
+    let hosts = ports();
+    let [_, hub, relay] = &hosts;
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = rt
+        .block_on(clio_server::start_server(&root.config(&hosts, CAPS), None))
+        .unwrap();
+    let dir = root.0.display();
+    // Produce one valid raw_relay template batch via shipper -> relay.
+    root.ship(
+        "seed",
+        &format!("data_dir='{dir}/edge'\nnode_id='ignored'\nrelay_url='http://{relay}'\n"),
+    );
+    let template = loop {
+        let (code, leased) = call(relay, "relay/lease", "drain", Some(&json!({})));
+        assert_eq!(code, 200);
+        assert!(!leased.is_null(), "expected seeded raw_relay batch");
+        if leased["envelope"]["tier"] == "raw_relay" {
+            break json!({"envelope": leased["envelope"], "payload_b64": leased["payload_b64"]});
+        }
+        // Ack non-raw seed batches so only our explicit test batches remain.
+        let _ = call(
+            relay,
+            "relay/ack",
+            "drain",
+            Some(&json!({
+                "batch_id": leased["batch_id"],
+                "node_id": leased["node_id"],
+                "lease_id": leased["lease_id"],
+                "payload_sha256": leased["payload_sha256"],
+            })),
+        );
+    };
+    let variant = |n: u64, tier: &str| {
+        let mut b: Batch = serde_json::from_value(template.clone()).unwrap();
+        let mut items: Value =
+            serde_json::from_slice(&b.verified_bytes(1 << 20, 1 << 20).unwrap()).unwrap();
+        let r = b.envelope.source_range.as_mut().unwrap();
+        (r.start_generation, r.end_generation) = (n, n);
+        for i in items.as_array_mut().unwrap() {
+            i["origin"]["generation"] = json!(n.to_string());
+        }
+        b.envelope.tier = serde_json::from_value(json!(tier)).unwrap();
+        json!(Batch::seal(b.envelope, items.to_string().as_bytes()))
+    };
+    // Fill Hub's isolated raw L0 pool to capacity (raw_l0_tenant_max_batches=2).
+    assert_eq!(
+        call(
+            hub,
+            "import/batch",
+            "producer",
+            Some(&variant(10, "raw_relay"))
+        )
+        .0,
+        200
+    );
+    assert_eq!(
+        call(
+            hub,
+            "import/batch",
+            "producer",
+            Some(&variant(11, "raw_relay"))
+        )
+        .0,
+        200
+    );
+    assert_eq!(
+        call(
+            hub,
+            "import/batch",
+            "producer",
+            Some(&variant(12, "raw_relay"))
+        )
+        .0,
+        429
+    );
+    // Queue several raw batches plus one L3 alert in the relay (guaranteeing raw hashes sort before L3).
+    for n in 20..28 {
+        assert_eq!(
+            call(
+                relay,
+                "relay/push",
+                "producer",
+                Some(&variant(n, "raw_relay"))
+            )
+            .0,
+            200
+        );
+    }
+    let alert = variant(30, "l3_alert");
+    assert_eq!(call(relay, "relay/push", "producer", Some(&alert)).0, 200);
+    // Draining from relay to Hub must immediately deliver the L3 alert despite the full raw pool.
+    let s = root.ship(
+        "pull-no-stall",
+        &format!(
+            "relay_pull_url='http://{relay}'\nrelay_token_file='{dir}/drain'\n\
+             hub_url='http://{hub}'\n"
+        ),
+    );
+    assert_eq!(s["rejected"]["count"], 0, "{s}");
+    let (code, dup) = call(hub, "import/batch", "producer", Some(&alert));
+    assert_eq!(
+        (code, &dup["deduplicated"]),
+        (200, &json!(true)),
+        "L3 alert must drain past full Hub raw L0 pool: {dup}"
+    );
+    rt.block_on(server.shutdown());
+}

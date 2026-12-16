@@ -784,4 +784,74 @@ pub(crate) mod tests {
         });
         assert_eq!(granted.iter().filter(|ok| **ok).count(), 1);
     }
+
+    #[test]
+    fn pinned_bytes_do_not_starve_newly_sealed_generations_under_stream_cap() {
+        let root = Root::new("pins-stream-cap");
+        let now = now_epoch_ms();
+        let dir = root.fill("app", &[now - 4_000, now - 3_000], &[]);
+        let initial_gens = numbers(&dir);
+        let pinned_bytes: u64 = initial_gens
+            .iter()
+            .map(|g| {
+                let p = dir.join(layout::seg_name(*g));
+                store::segment_generation_bytes(&dir, &p)
+            })
+            .sum();
+        // Pin all existing generations, then set per-stream max_bytes right around pinned_bytes.
+        create_offline(
+            &root.0,
+            "logs",
+            "app",
+            request(initial_gens[0], *initial_gens.last().unwrap(), "hold"),
+            ROOMY,
+        )
+        .unwrap();
+        // Seal two brand-new unpinned generations.
+        let mut s = LogFsStore::open(&dir, None).unwrap();
+        for ts in [now - 2_000, now - 1_000] {
+            let rec = LogRecord {
+                time_unix_nano: Some(ts * 1_000_000),
+                received_unix_nano: ts * 1_000_000,
+                body: Some(serde_json::json!("fresh")),
+                ..Default::default()
+            };
+            s.write(&rec, Some(&Arc::new(Definition::service("app"))))
+                .unwrap();
+            s.flush().unwrap();
+            s.rotate_now(now).unwrap();
+            s.maintain(now).unwrap();
+        }
+        drop(s);
+        let after_seal = numbers(&dir);
+        assert!(after_seal.len() >= initial_gens.len() + 2, "{after_seal:?}");
+        let new_bytes: u64 = after_seal
+            .iter()
+            .filter(|g| !initial_gens.contains(g))
+            .filter_map(|g| {
+                let p = dir.join(layout::seg_name(*g));
+                p.exists()
+                    .then(|| store::segment_generation_bytes(&dir, &p))
+            })
+            .sum();
+        // Cap per-stream max_bytes below pinned_bytes + new_bytes, but above new_bytes alone.
+        let cap = new_bytes.saturating_add(4096).max(pinned_bytes);
+        let policy = Policy {
+            retain_seconds: 86_400,
+            max_bytes: cap,
+            ..Policy::default()
+        };
+        let (_, by_size, _, _) = store::retain_with_delta_with_access(
+            &dir,
+            &policy,
+            now,
+            crate::EvidenceAccess::Private,
+        )
+        .unwrap();
+        assert_eq!(
+            by_size, 0,
+            "pinned bytes must not force eviction of fresh unpinned segments"
+        );
+        assert_eq!(numbers(&dir), after_seal);
+    }
 }

@@ -128,6 +128,7 @@ integrate capture and replay across `clio-fs`, `clio-query`, `clio-exec`,
 - Verified-by: `test:rust/crates/clio-core/src/snapshot.rs::frontier_shape_and_size_fail_closed`
 - Verified-by: `test:rust/crates/clio-core/src/snapshot.rs::semantic_and_query_hash_separate_execution_from_question`
 - Verified-by: `test:rust/crates/clio-fs/src/frontier.rs::replay_reports_every_kind_of_drift`
+- Verified-by: `test:rust/crates/clio-fs/src/frontier.rs::capture_after_list_watermark_catches_concurrent_eviction`
 - Verified-by: `test:rust/crates/clio-query/src/snapshots.rs::capture_page_one_then_writes_then_replay_page_two`
 - Verified-by: `test:rust/crates/clio-query/src/snapshots.rs::federated_capture_replays_and_scopes_expiry_per_target`
 - Verified-by: `test:rust/crates/clio-query/src/snapshots.rs::pinned_historical_snapshot_outlives_later_evictions`
@@ -229,6 +230,7 @@ host-operator HTTP API, and unified CLI commands:
 - Verified-by: `test:rust/crates/clio-fs/src/pins.rs::pinned_generations_survive_every_eviction_path`
 - Verified-by: `test:rust/crates/clio-fs/src/pins.rs::expired_pins_stop_protecting_and_corrupt_pins_fail_closed`
 - Verified-by: `test:rust/crates/clio-fs/src/pins.rs::pin_budget_is_store_wide_and_excludes_other_stores`
+- Verified-by: `test:rust/crates/clio-fs/src/pins.rs::pinned_bytes_do_not_starve_newly_sealed_generations_under_stream_cap`
 - Verified-by: `test:rust/crates/clio-server/src/pins.rs::live_api_pins_open_and_idle_streams_durably`
 - Verified-by: `test:rust/crates/clio-cli/tests/snapshot_pin.rs::failed_pinned_capture_releases_what_it_created`
 - Verified-by: `test:rust/crates/clio-cli/tests/snapshot_pin.rs::pin_commands_work_offline_and_through_the_live_api`
