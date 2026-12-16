@@ -62,6 +62,9 @@ impl AuthContext {
             .as_ref()
             .is_none_or(|v| v.iter().any(|s| s == op))
     }
+    pub(crate) fn tenant_bound(&self) -> bool {
+        self.tenant.is_some()
+    }
     #[must_use]
     pub fn hub(&self) -> Option<&std::path::Path> {
         self.hub.as_deref()

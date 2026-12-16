@@ -8,6 +8,14 @@ bearer_token_file = "/etc/clio/producer.token"
 eviction_policy = "drop_lowest_priority"
 priority_isolation = true
 allow_raw_relay = false
+# Raw L0 records leave this host only with all three keys (ADR-0009). First add
+# the store's canonical node id to authorized_node_ids on each relay and Hub.
+# allow_raw_relay = true
+# raw_relay_ack_privacy = true
+# raw_relay_streams = ["logs/api", "traces/api"]
+# raw_relay_max_bytes = 134217728
+# raw_relay_max_rate_bytes_per_sec = 262144
+# raw_relay_only = false
 # Optional overrides, in bytes or bytes per second
 # max_bytes = 536870912
 # max_rate_bytes_per_sec = 1048576

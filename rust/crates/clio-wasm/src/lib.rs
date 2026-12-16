@@ -8,6 +8,7 @@ use clio_core::{
         StatusInputs, check_partition_disjointness, derive_service_status, merge_error_top_k,
         merge_log_suffix,
     },
+    snapshot::SnapshotFrontierV1,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -93,6 +94,47 @@ export!(clio_validate_query_v1, |query: QueryV1| {
         .canonical_hash(sha256_bytes)
         .map_err(|_| "invalid_hash")?;
     encode(&json!({"query":query,"query_hash":hash}))
+});
+#[derive(Deserialize)]
+struct Slice {
+    /// The caller's query before any tenant, target or projection rewrite.
+    query: QueryV1,
+    target: String,
+}
+// Verify a snapshot question once and cut the frontier one leaf may see.
+export!(clio_snapshot_slice_v1, |input: Slice| {
+    input.query.validate().map_err(|_| "invalid_query")?;
+    let semantic = input
+        .query
+        .semantic_hash(sha256_bytes)
+        .map_err(|_| "invalid_hash")?;
+    let given = input.query.snapshot.as_deref();
+    let leaf = given
+        .and_then(|s| s.slice(&input.target, sha256_bytes))
+        .transpose()
+        .map_err(|_| "invalid_snapshot")?;
+    encode(&json!({
+        "matches": given.and_then(|s| s.semantic_hash.as_ref()).is_none_or(|h| *h == semantic),
+        "semantic_hash": semantic,
+        "snapshot": leaf,
+        "unselected": given.map_or_else(Vec::new, |s| {
+            s.targets.iter().map(|t| &t.target_id).filter(|id| **id != input.target).collect()
+        }),
+    }))
+});
+#[derive(Deserialize)]
+struct Lift {
+    snapshot: SnapshotFrontierV1,
+    target: String,
+    semantic_hash: String,
+}
+export!(clio_snapshot_lift_v1, |input: Lift| {
+    encode(
+        &input
+            .snapshot
+            .lift(&input.target, input.semantic_hash, sha256_bytes)
+            .map_err(|_| "invalid_snapshot")?,
+    )
 });
 export!(clio_validate_batch_v1, |batch: BatchEnvelopeV1| {
     batch.validate(16 << 20, 64 << 20)?;

@@ -3,11 +3,24 @@ import { check, id, object, parse, read, size, type Env } from "./common.js";
 import { capabilities, scan, select } from "./hub.js";
 import type { Bridge, Partition, PartialAggregate } from "./wasm.js";
 
+const live = ["assertions", "plan", "compare"];
+type Query = ReturnType<Bridge["query"]>["query"];
+const snapshots = (q: Query) => q.snapshot !== undefined || q.capture_snapshot === true;
+/** Every feature a live leaf must advertise before it may see this query. */
+function required(q: Query) {
+  const { op, mode, value_filter } = q.operation;
+  const needs = live.includes(op) ? [op + "_v1"] : [];
+  if (op === "assertions" && (mode === "semi_join" || mode === "left_join" || value_filter !== undefined))
+    needs.push("assertion_joins_v1");
+  if (snapshots(q)) needs.push("snapshot_v1");
+  return needs;
+}
+
 async function remote(
   env: Env,
   ctx: AuthContext,
   target: string,
-  query: ReturnType<Bridge["query"]>["query"],
+  query: Query,
 ) {
   check(ctx.allowed_targets.includes(target), 403);
   const targets = parse(env.TARGETS ?? "{}");
@@ -28,7 +41,8 @@ async function remote(
   const started = Date.now();
   try {
     let exact = false;
-    const advanced = ["assertions", "plan", "compare"].includes(query.operation.op);
+    const needs = required(query),
+      advanced = needs.length > 0;
     if (advanced || query.operation.metric_field) {
       const hello = await fetch(new URL("/v1/capabilities", url), {
         redirect: "error",
@@ -38,8 +52,9 @@ async function remote(
       check(hello.ok && !hello.redirected || !advanced, 422);
       if (hello.ok) {
         const caps = await read(hello, 65536);
-        if (advanced) check(Array.isArray(caps.features) && caps.features.includes(query.operation.op + "_v1"), 422);
-        exact = Array.isArray(caps.features) && caps.features.includes("sum_exact_v1");
+        const features: unknown[] = Array.isArray(caps.features) ? caps.features : [];
+        check(needs.every((f) => features.includes(f)), 422);
+        exact = features.includes("sum_exact_v1");
       }
     }
     const response = await fetch(new URL("/v1/query", url), {
@@ -61,12 +76,75 @@ async function remote(
   }
 }
 
+/**
+ * Capture or replay a frontier on one live leaf. The Edge keeps no snapshot
+ * state: it verifies the question once, narrows the frontier to the leaf, and
+ * renames the leaf's answer back to the caller's target.
+ */
+async function reproducible(
+  env: Env,
+  ctx: AuthContext,
+  wasm: Bridge,
+  input: Record<string, unknown>,
+  query: Query,
+  query_hash: string,
+  target: string,
+) {
+  check(ctx.allowed_targets.includes(target), 403);
+  const { matches, semantic_hash, snapshot, unselected } = wasm.slice(input, target);
+  const replay = query.snapshot !== undefined;
+  if (!matches || (replay && !snapshot))
+    return {
+      v: 1,
+      op: query.operation.op,
+      query_hash,
+      coverage: "unavailable",
+      resolution: "l0",
+      as_of_ms: Date.now(),
+      population: "logs",
+      truncated: false,
+      telemetry_untrusted: true,
+      scope: { basis: "explicit", expected: 1, answered: 0, missing: [target], targets: [] },
+      reasons: ["snapshot_expired"],
+      data: {},
+      semantic_hash,
+      snapshot_status: "snapshot_expired",
+      snapshot_reasons: [matches ? target + ":target_not_in_snapshot" : "semantic_hash_mismatch"],
+    };
+  const { body } = await remote(env, ctx, target, replay ? { ...query, snapshot } : query);
+  check(body, 422, "unsupported or unavailable target");
+  const reasons = Array.isArray(body.snapshot_reasons) ? body.snapshot_reasons : [];
+  check(
+    ["reproducible", "snapshot_expired"].includes(String(body.snapshot_status)) &&
+      reasons.every((r) => typeof r === "string"),
+    422,
+    "unsupported or unavailable target",
+  );
+  const result: Record<string, unknown> = { ...body, query_hash, semantic_hash, telemetry_untrusted: true };
+  const lost = [
+    ...reasons.map((r) => target + ":" + r),
+    ...unselected.map((t) => t + ":target_not_selected"),
+  ].slice(0, 16);
+  const captured = !replay && body.snapshot !== undefined;
+  if (captured) result.snapshot = wasm.lift(body.snapshot, target, semantic_hash);
+  else if (!replay) lost.push(target + ":snapshot_missing");
+  if (lost.length || body.snapshot_status === "snapshot_expired") {
+    result.snapshot_status = "snapshot_expired";
+    result.snapshot_reasons = lost;
+    if (body.coverage !== "unavailable") result.coverage = "partial";
+    const why = Array.isArray(body.reasons) ? body.reasons : [];
+    if (!why.includes("snapshot_expired")) result.reasons = [...why, "snapshot_expired"];
+  }
+  check(size(JSON.stringify(result)) <= query.budget.max_bytes, 422, "snapshot_too_large");
+  return result;
+}
+
 export async function execute(env: Env, ctx: AuthContext, wasm: Bridge, input: Record<string, unknown>) {
   const { query, query_hash } = wasm.query({ ...input, tenant_id: ctx.tenant_id });
   const { operation, range, targets, budget } = query,
     { op, service } = operation;
   const { from_ms: from, to_ms: to } = range;
-  const advanced = ["assertions", "plan", "compare"].includes(op);
+  const advanced = required(query).length > 0;
   check(
     Number.isSafeInteger(from) &&
       Number.isSafeInteger(to) &&
@@ -88,7 +166,9 @@ export async function execute(env: Env, ctx: AuthContext, wasm: Bridge, input: R
   const local = ids.includes("local") || ids.includes(env.NODE_ID);
   if (advanced) {
     check(!local && ids.length === 1, 422, "select one live target");
-    const leaf = await remote(env, ctx, ids[0], { ...query, budget: { ...budget, max_bytes: cap } });
+    const bounded = { ...query, budget: { ...budget, max_bytes: cap } };
+    if (snapshots(query)) return reproducible(env, ctx, wasm, input, bounded, query_hash, ids[0]);
+    const leaf = await remote(env, ctx, ids[0], bounded);
     check(leaf.body && size(JSON.stringify(leaf.body)) <= cap, 422, "unsupported or unavailable target");
     return { ...leaf.body, query_hash, telemetry_untrusted: true };
   }

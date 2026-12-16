@@ -5,9 +5,40 @@ use clio_core::batch::{
     Batch, BatchImportResponse, BatchTier, RelayAckRequest, RelayLeaseItem, safe_id,
 };
 use clio_fs::{durable, now_epoch_ms};
-use clio_query::import::{Commit, decode};
+use clio_query::{
+    import::{Commit, decode},
+    l0::{self, ExpiryLedger},
+};
 use serde_json::{Value, json};
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+/// `<tenant>~l0-<received_ms>-<receipt>.batch`: a Hub's raw pool is accounted
+/// and expired from names alone.
+fn raw_name(path: &Path) -> Option<(u64, &str)> {
+    let (_, rest) = path.file_stem()?.to_str()?.split_once('~')?;
+    let (received, receipt) = rest.strip_prefix(l0::FILE_TAG)?.split_once('-')?;
+    Some((received.parse().ok()?, receipt))
+}
+#[derive(Default)]
+struct Pool {
+    own_batches: u64,
+    own_bytes: u64,
+    batches: u64,
+    bytes: u64,
+}
+impl Pool {
+    fn add(&mut self, own: bool, bytes: u64) {
+        self.batches += 1;
+        self.bytes += bytes;
+        if own {
+            self.own_batches += 1;
+            self.own_bytes += bytes;
+        }
+    }
+}
 
 pub struct Store {
     dir: PathBuf,
@@ -15,6 +46,9 @@ pub struct Store {
     cfg: Config,
     relay: bool,
     age: u64,
+    raw_age: u64,
+    /// Loaded with the first raw batch; `None` while untouched.
+    ledger: Option<ExpiryLedger>,
 }
 impl Store {
     pub fn open(cfg: &Config, relay: bool) -> Result<Self> {
@@ -32,6 +66,8 @@ impl Store {
             cfg: cfg.clone(),
             relay,
             age: crate::parse_duration_ms(&cfg.max_age).map_err(anyhow::Error::msg)?,
+            raw_age: crate::parse_duration_ms(&cfg.raw_l0_max_age).map_err(anyhow::Error::msg)?,
+            ledger: None,
         })
     }
     fn lease_id(&self) -> Result<u64> {
@@ -47,11 +83,53 @@ impl Store {
         durable::save(&p, id.to_string().as_bytes())?;
         Ok(id)
     }
-    pub fn request(&self, path: &str, scope: &Token, body: &[u8]) -> Result<(u16, Value)> {
+    fn ledger(&mut self) -> Result<&mut ExpiryLedger> {
+        if self.ledger.is_none() {
+            self.ledger = Some(ExpiryLedger::load(&self.dir)?);
+        }
+        Ok(self.ledger.as_mut().expect("loaded above"))
+    }
+    /// Drop raw Hub batches past their age. The ledger is durable before the
+    /// first unlink, so a crash leaves an explained batch, never a silent hole.
+    pub fn expire(&mut self) -> Result<()> {
+        if self.relay {
+            return Ok(());
+        }
+        let now = now_epoch_ms();
+        let mut due = vec![];
+        for entry in fs::read_dir(&self.dir)? {
+            let p = entry?.path();
+            if p.extension().is_some_and(|v| v == "batch")
+                && raw_name(&p).is_some_and(|(at, _)| now.saturating_sub(at) >= self.raw_age)
+            {
+                due.push(p);
+            }
+        }
+        if due.is_empty() {
+            return Ok(());
+        }
+        due.sort();
+        let mut next = self.ledger()?.clone();
+        for p in &due {
+            let c: Commit = serde_json::from_slice(&fs::read(p)?)?;
+            next.expire(&c.receipt.tenant_id, &c.batch.envelope, c.received_ms);
+        }
+        next.save(&self.dir)?;
+        self.ledger = Some(next);
+        for p in &due {
+            durable::remove(p)?;
+        }
+        Ok(())
+    }
+    pub fn request(&mut self, path: &str, scope: &Token, body: &[u8]) -> Result<(u16, Value)> {
         if path == "/v1/capabilities" {
             return Ok((
                 200,
-                json!({"proto":[1],"features":if self.relay{vec![]}else{vec!["source_range_v1"]}}),
+                json!({"proto":[1],"features":if self.relay || self.cfg.allow_raw_l0 != Some(true) {
+                    vec!["source_range_v1"]
+                } else {
+                    vec!["source_range_v1", "raw_l0_import_v1"]
+                }}),
             ));
         }
         let drain = match (self.relay, path) {
@@ -70,10 +148,8 @@ impl Store {
                 .is_some_and(|v| v.contains(node))
         };
         let file = |node: &str, id: &str| {
-            self.dir.join(format!(
-                "{tenant}~{}.batch",
-                clio_core::batch::digest(format!("{node}~{id}").as_bytes())
-            ))
+            self.dir
+                .join(format!("{tenant}~{}.batch", l0::receipt_id(node, id)))
         };
         let now = now_epoch_ms();
         let conflict = Ok((409, Value::Null));
@@ -102,9 +178,11 @@ impl Store {
             durable::remove(&p)?;
             return Ok((200, json!({"accepted":true})));
         }
-        let mut count = 0;
-        let mut bytes = 0;
-        let mut total = 0;
+        // An expiry failure leaves ordinary tiers working; raw imports report it.
+        let expiry = self.expire();
+        let mut ordinary = Pool::default();
+        let mut raw_pool = Pool::default();
+        let mut raw_files = vec![];
         let mut files = fs::read_dir(&self.dir)?
             .map(|e| e.map(|e| e.path()))
             .collect::<std::io::Result<Vec<_>>>()?;
@@ -119,9 +197,12 @@ impl Store {
                 .unwrap()
                 .to_string_lossy()
                 .starts_with(&format!("{tenant}~"));
+            let mut raw = !self.relay && raw_name(&p).is_some();
             if self.relay {
                 let mut c: Commit = serde_json::from_slice(&fs::read(&p)?)?;
-                if now.saturating_sub(c.received_ms) >= self.age {
+                raw = c.batch.envelope.tier == BatchTier::RawRelay && self.cfg.isolates_raw_l0();
+                let age = if raw { self.raw_age } else { self.age };
+                if now.saturating_sub(c.received_ms) >= age {
                     durable::remove(&p)?;
                     continue;
                 }
@@ -133,7 +214,7 @@ impl Store {
                     let lease_id = self.lease_id()?;
                     let lease_expires_ms = now
                         .saturating_add(self.cfg.lease_ttl_ms)
-                        .min(c.received_ms.saturating_add(self.age));
+                        .min(c.received_ms.saturating_add(age));
                     c.lease = Some((lease_id, lease_expires_ms));
                     durable::save(&p, &serde_json::to_vec(&c)?)?;
                     return Ok((
@@ -150,10 +231,13 @@ impl Store {
                     ));
                 }
             }
-            total += len;
-            if own {
-                bytes += len;
-                count += 1;
+            if raw {
+                raw_pool.add(own, len);
+                if own {
+                    raw_files.push(p);
+                }
+            } else {
+                ordinary.add(own, len);
             }
         }
         if drain {
@@ -163,13 +247,60 @@ impl Store {
             return Ok((400, Value::Null));
         };
         let e = &batch.envelope;
-        if !permitted(&e.node_id) || (!self.relay && e.tier == BatchTier::RawRelay) {
+        let raw = e.tier == BatchTier::RawRelay;
+        let admitted = if self.relay {
+            self.cfg.allow_raw_l0 != Some(false) && scope.allow_raw_l0 != Some(false)
+        } else {
+            self.cfg.allow_raw_l0 == Some(true) && scope.allow_raw_l0 == Some(true)
+        };
+        if !permitted(&e.node_id) || (raw && !admitted) {
             return Ok((403, Value::Null));
         }
-        if decode(&batch).is_err() {
+        let import_raw = raw && !self.relay;
+        if if import_raw {
+            l0::records(&batch).is_err()
+        } else {
+            decode(&batch).is_err()
+        } {
             return Ok((422, Value::Null));
         }
-        let p = file(&e.node_id, &e.batch_id);
+        let mut receipt = BatchImportResponse {
+            accepted: true,
+            deduplicated: false,
+            batch_id: e.batch_id.clone(),
+            payload_sha256: e.payload_sha256.clone(),
+            node_id: e.node_id.clone(),
+            tenant_id: tenant.clone(),
+        };
+        let id = l0::receipt_id(&e.node_id, &e.batch_id);
+        let p = if import_raw {
+            if expiry.is_err() {
+                return Ok((503, Value::Null));
+            }
+            let Ok(ledger) = self.ledger() else {
+                return Ok((503, Value::Null));
+            };
+            let known = raw_files
+                .into_iter()
+                .find(|p| raw_name(p).is_some_and(|(_, r)| r == id));
+            if known.is_none() && ledger.expired(tenant, e) {
+                // Its data is gone: acknowledge the retry and keep the gap.
+                let mut next = ledger.clone();
+                next.lose(tenant, e);
+                if next != *ledger {
+                    next.save(&self.dir)?;
+                    self.ledger = Some(next);
+                }
+                receipt.deduplicated = true;
+                return Ok((200, json!(receipt)));
+            }
+            known.unwrap_or_else(|| {
+                self.dir
+                    .join(format!("{tenant}~{}{now:013}-{id}.batch", l0::FILE_TAG))
+            })
+        } else {
+            self.dir.join(format!("{tenant}~{id}.batch"))
+        };
         if p.try_exists()? {
             let mut old: Commit = serde_json::from_slice(&fs::read(&p)?)?;
             if old.receipt.payload_sha256 != e.payload_sha256 {
@@ -179,14 +310,6 @@ impl Store {
             old.receipt.deduplicated = true;
             return Ok((200, json!(old.receipt)));
         }
-        let receipt = BatchImportResponse {
-            accepted: true,
-            deduplicated: false,
-            batch_id: e.batch_id.clone(),
-            payload_sha256: e.payload_sha256.clone(),
-            node_id: e.node_id.clone(),
-            tenant_id: tenant.clone(),
-        };
         let c = Commit {
             receipt,
             partition: e.partition(),
@@ -196,10 +319,17 @@ impl Store {
         };
         let data = serde_json::to_vec(&c)?;
         let size = data.len() as u64 + if self.relay { 48 } else { 0 };
-        if count >= self.cfg.tenant_max_batches
-            || bytes + size > self.cfg.tenant_max_bytes
-            || total + size > self.cfg.max_bytes
-        {
+        let full = if import_raw || (raw && self.cfg.isolates_raw_l0()) {
+            raw_pool.own_batches >= self.cfg.raw_l0_tenant_max_batches
+                || raw_pool.batches >= self.cfg.raw_l0_max_batches
+                || raw_pool.own_bytes + size > self.cfg.raw_l0_tenant_max_bytes
+                || raw_pool.bytes + size > self.cfg.raw_l0_max_bytes
+        } else {
+            ordinary.own_batches >= self.cfg.tenant_max_batches
+                || ordinary.own_bytes + size > self.cfg.tenant_max_bytes
+                || ordinary.bytes + size > self.cfg.max_bytes
+        };
+        if full {
             return Ok((429, Value::Null));
         }
         durable::save(&p, &data)?;

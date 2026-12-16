@@ -73,10 +73,13 @@
           "type": "string"
         },
         "mode": {
+          "type": "string",
           "enum": [
             "lookup",
             "latest",
-            "anti_join"
+            "anti_join",
+            "semi_join",
+            "left_join"
           ]
         },
         "target": {
@@ -369,6 +372,7 @@
           "maxLength": 128
         },
         "left": {
+          "type": "string",
           "enum": [
             "records",
             "traces"
@@ -493,6 +497,130 @@
         "min_samples": {
           "type": "integer",
           "minimum": 1
+        },
+        "value_filter": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "semi_join and left_join only. eq is exact typed equality; state matches the resolved chain.",
+          "properties": {
+            "eq": {
+              "type": "object",
+              "oneOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "type": {
+                      "const": "bool"
+                    },
+                    "value": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "type",
+                    "value"
+                  ]
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "type": {
+                      "const": "int"
+                    },
+                    "value": {
+                      "oneOf": [
+                        {
+                          "type": "integer",
+                          "minimum": -9007199254740991,
+                          "maximum": 9007199254740991
+                        },
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "properties": {
+                            "@t": {
+                              "const": "i64"
+                            },
+                            "v": {
+                              "type": "string",
+                              "pattern": "^-?[1-9][0-9]{0,18}$"
+                            }
+                          },
+                          "required": [
+                            "@t",
+                            "v"
+                          ]
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "type",
+                    "value"
+                  ]
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "type": {
+                      "const": "float"
+                    },
+                    "value": {
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "type",
+                    "value"
+                  ]
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "type": {
+                      "const": "string"
+                    },
+                    "value": {
+                      "type": "string",
+                      "maxLength": 1024
+                    }
+                  },
+                  "required": [
+                    "type",
+                    "value"
+                  ]
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "type": {
+                      "const": "json"
+                    },
+                    "value": {
+                      "description": "At most 8192 serialized bytes."
+                    }
+                  },
+                  "required": [
+                    "type",
+                    "value"
+                  ]
+                }
+              ]
+            },
+            "state": {
+              "type": "string",
+              "enum": [
+                "active",
+                "conflict",
+                "retracted"
+              ]
+            }
+          }
         }
       },
       "allOf": [
@@ -620,6 +748,14 @@
       "type": "string",
       "minLength": 1,
       "maxLength": 128
+    },
+    "capture_snapshot": {
+      "type": "boolean",
+      "description": "Return the reproducible frontier this page observed. Excludes cursor and snapshot."
+    },
+    "snapshot": {
+      "type": "object",
+      "description": "SnapshotFrontierV1 from an earlier capture, at most 32768 serialized bytes."
     }
   },
   "examples": [
@@ -668,6 +804,78 @@
       "range": {
         "from_ms": 1,
         "to_ms": 2
+      }
+    },
+    {
+      "v": 1,
+      "operation": {
+        "op": "records"
+      },
+      "range": {
+        "from_ms": 0,
+        "to_ms": 1000
+      },
+      "capture_snapshot": true
+    },
+    {
+      "v": 1,
+      "operation": {
+        "op": "records"
+      },
+      "range": {
+        "from_ms": 0,
+        "to_ms": 1000
+      },
+      "snapshot": {
+        "v": 1,
+        "created_ms": 1700000000000,
+        "as_of_ms": 1700000000000,
+        "targets": [
+          {
+            "target_id": "local",
+            "node_id": "node-a",
+            "streams": [
+              {
+                "stream_id": "logs/app",
+                "generation_ranges": [
+                  [
+                    1,
+                    3
+                  ],
+                  [
+                    5,
+                    5
+                  ]
+                ],
+                "max_generation": 5,
+                "max_ordinal": "41",
+                "max_ordinal_epoch": "0123456789abcdef0123456789abcdef",
+                "legacy": false
+              }
+            ]
+          }
+        ],
+        "snapshot_id": "snap_80a82bed22d969a94bd63f4483e455fa3a3efde2929f63ffc0be8db3b1dfbca2"
+      }
+    },
+    {
+      "v": 1,
+      "operation": {
+        "op": "assertions",
+        "mode": "semi_join",
+        "left": "traces",
+        "key": "verdict",
+        "value_filter": {
+          "eq": {
+            "type": "string",
+            "value": "rejected"
+          },
+          "state": "active"
+        }
+      },
+      "range": {
+        "from_ms": 0,
+        "to_ms": 1000
       }
     }
   ]

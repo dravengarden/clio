@@ -4,7 +4,7 @@ import { upload } from "./batch.js";
 import { check, read, type Env } from "./common.js";
 import { guarded, reconcile, usage } from "./cost.js";
 import { doorbell, enabled, socketNode, wake } from "./doorbell.js";
-import { capabilities, store, summaries } from "./hub.js";
+import { capabilities, store, summaries, transport } from "./hub.js";
 import { mcp } from "./mcp.js";
 import { execute } from "./query.js";
 import { ack, lease, push, sweepRelay } from "./relay.js";
@@ -32,6 +32,11 @@ async function handle(req: Request, env: Env, wasm: Bridge) {
   check(url.pathname.startsWith("/v1/") && Object.hasOwn(routes, path), 404);
   check(req.method === (["capabilities", "usage", "doorbell"].includes(path) ? "GET" : "POST"), 405);
   const role = routes[path];
+  if (path === "capabilities") {
+    const ctx = authenticate(req, env, ["query_read", "hub_import", "relay_producer", "relay_drainer"]);
+    check(ctx.role.startsWith("relay_") || env.ENABLE_HUB === true, 404);
+    if (ctx.role !== "query_read") return Response.json(transport(env, ctx));
+  }
   if (role === "query_read" || role === "hub_import") check(env.ENABLE_HUB === true, 404);
   if (path === "mcp") check(env.ENABLE_MCP === true, 404);
   if (path === "doorbell") check(env.ENABLE_DOORBELL === true, 404);

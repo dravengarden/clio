@@ -8,6 +8,7 @@ mod hub_relay;
 pub mod journal;
 mod live;
 pub mod metric_rules;
+pub mod pins;
 mod red;
 pub mod remote;
 pub mod server;

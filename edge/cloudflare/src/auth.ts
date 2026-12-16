@@ -14,6 +14,8 @@ export interface AuthContext {
   readonly authorized_node_ids: readonly string[];
   readonly allowed_targets: readonly string[];
   readonly allow_emergency_l3_alert: boolean;
+  /** An explicit `false` refuses `raw_relay` uploads for this token. */
+  readonly allow_raw_l0: boolean;
   readonly policy: Readonly<{ max_bytes: number }>;
 }
 function matches(a: string, b: string) {
@@ -25,7 +27,7 @@ function ids(a: unknown) {
   check(Array.isArray(a) && a.length <= 16 && a.every(id), 403);
   return Object.freeze([...a] as string[]);
 }
-export function authenticate(req: Request, env: Env, role: Role | "artifact"): AuthContext {
+export function authenticate(req: Request, env: Env, role: Role | "artifact" | readonly Role[]): AuthContext {
   const token = req.headers.get("Authorization")?.match(/^Bearer ([!-~]{1,256})$/i)?.[1];
   check(token && env.AUTH, 401);
   const entries = parse(env.AUTH);
@@ -35,7 +37,7 @@ export function authenticate(req: Request, env: Env, role: Role | "artifact"): A
   );
   check(found.length === 1, 401);
   const e = found[0];
-  check(object(e) && (role === "artifact" ? ["artifact_reader","artifact_writer","artifact_admin"].includes(String(e.role)) : e.role === role) && id(e.tenant_id), 403);
+  check(object(e) && (role === "artifact" ? ["artifact_reader","artifact_writer","artifact_admin"] : [role].flat()).some((r) => r === e.role) && id(e.tenant_id), 403);
   const nodes = ids(role === "artifact" ? [] : e.authorized_node_ids);
   check(nodes.length || role === "artifact" || role === "operator_usage", 403);
   const max = object(e.policy) ? (e.policy.max_bytes ?? 65536) : 65536;
@@ -45,6 +47,7 @@ export function authenticate(req: Request, env: Env, role: Role | "artifact"): A
     tenant_id: e.tenant_id,
     authorized_node_ids: nodes,
     allowed_targets: ids(e.allowed_targets ?? []),
+    allow_raw_l0: e.allow_raw_l0 !== false,
     allow_emergency_l3_alert: e.allow_emergency_l3_alert === true,
     policy: Object.freeze({ max_bytes: max }),
   });

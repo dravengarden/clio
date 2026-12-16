@@ -3588,6 +3588,7 @@ mod tests {
             artifacts_api: None,
             artifacts: None,
             assertions_api: None,
+            pins_api: None,
             assertions: None,
             hub: None,
             relay: None,

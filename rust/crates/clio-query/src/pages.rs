@@ -179,43 +179,204 @@ fn timeline(rec: &LogRecord, def: Option<&Definition>) -> TraceTimelineEntry {
         fields: row.fields,
     }
 }
+/// Where one visited record was committed.
+pub(super) struct Place<'a> {
+    pub node: &'a str,
+    pub stream: &'a str,
+    pub generation: u64,
+    pub ordinal: u64,
+    pub epoch: Option<&'a str>,
+}
+/// One bounded page of records or spans, filled by any scan of committed data.
+pub(super) struct Page<'a> {
+    q: &'a QueryV1,
+    trace: Option<&'a String>,
+    filter: Option<Filter>,
+    service: Option<&'a String>,
+    cols: Vec<&'a str>,
+    after: Option<Key>,
+    found: bool,
+    rows: BTreeMap<Key, Value>,
+    entries: Vec<TraceTimelineEntry>,
+    used: usize,
+    truncated: bool,
+    more: bool,
+}
+impl<'a> Page<'a> {
+    pub(super) fn new(q: &'a QueryV1) -> Result<Self> {
+        let after = decode(q)?;
+        let (trace, filter, service) = match &q.operation {
+            OperationV1::Trace { trace_id, .. } => (Some(trace_id), None, None),
+            OperationV1::Records {
+                filter, service, ..
+            } => (
+                None,
+                filter.as_deref().map(Filter::parse).transpose()?,
+                service.as_ref(),
+            ),
+            _ => unreachable!(),
+        };
+        Ok(Self {
+            q,
+            trace,
+            filter,
+            service,
+            cols: q.operation.record_columns(),
+            found: after.is_none(),
+            after,
+            rows: BTreeMap::new(),
+            entries: Vec::new(),
+            used: 0,
+            truncated: false,
+            more: false,
+        })
+    }
+    /// `label` names the answering node in spans; `place` is the exact origin.
+    pub(super) fn observe(
+        &mut self,
+        label: &str,
+        place: &Place<'_>,
+        rec: &LogRecord,
+        def: Option<&Definition>,
+    ) {
+        let limit = self.q.budget.max_rows as usize;
+        let ns = rec.effective_unix_nano();
+        if !(self.q.range.from_ms..self.q.range.to_ms).contains(&(ns / 1_000_000))
+            || self.trace.is_some_and(|t| rec.trace_id.as_ref() != Some(t))
+            || self.service.is_some_and(|s| rec.to_row(def).service != *s)
+        {
+            return;
+        }
+        let mut key = (
+            ns,
+            String::new(),
+            place.node.to_owned(),
+            place.stream.to_owned(),
+            place.generation,
+            place.ordinal,
+            place.epoch.map(str::to_owned),
+        );
+        if let Some(trace) = self.trace {
+            let e = timeline(rec, def);
+            key.1 = e.span_id.clone().unwrap_or_default();
+            self.found |= self.after.as_ref() == Some(&key);
+            if e.kind == "span" && self.after.as_ref().is_none_or(|a| &key > a) {
+                let meta = e.fields.get("otel.span");
+                let mut span = json!({"trace_id":trace,"span_id":e.span_id,"parent_span_id":e.parent_span_id,"node":label,"stream_id":place.stream,"service":e.service,"name":e.msg,"start_ns":ns.to_string(),"start_ms":e.ts_ms,"duration_ms":e.duration_ms.unwrap_or_default() as u64,"status":meta.and_then(|m|m.get("status")).and_then(Value::as_str).unwrap_or("unset"),"peer_service":e.fields.get("peer.service"),"lifecycle":"ended"});
+                if let Some(epoch) = &key.6 {
+                    span["origin"] = json!(OriginId {
+                        node_id: key.2.clone(),
+                        stream_id: key.3.clone(),
+                        generation: key.4.to_string(),
+                        ordinal: key.5.to_string(),
+                        epoch: epoch.clone()
+                    });
+                }
+                self.rows.insert(key, span);
+                if self.rows.len() > limit {
+                    self.rows.pop_last();
+                    self.more = true;
+                    self.truncated = true;
+                }
+            }
+            if self.entries.len() < 65536 && self.used < 16 << 20 {
+                self.used +=
+                    e.msg.len() + serde_json::to_vec(&e.fields).map_or(0, |b| b.len()) + 256;
+                self.entries.push(e);
+            } else {
+                self.truncated = true;
+            }
+            return;
+        }
+        self.found |= self.after.as_ref() == Some(&key);
+        if self.after.as_ref().is_some_and(|a| &key <= a) {
+            return;
+        }
+        let select = matches!(
+            self.q.operation,
+            OperationV1::Records {
+                select: Some(_),
+                ..
+            }
+        );
+        if let Some(value) = canonical(rec, def, &key, self.filter.as_ref(), &self.cols, select) {
+            self.used += value.to_string().len();
+            self.rows.insert(key, value);
+            while self.rows.len() > limit
+                || (self.used > self.q.budget.max_bytes as usize && self.rows.len() > 1)
+            {
+                let (_, v) = self.rows.pop_last().unwrap();
+                self.used -= v.to_string().len();
+                self.more = true;
+                self.truncated = true;
+            }
+        }
+    }
+    /// Project the page. Also returns whether anything was left out.
+    pub(super) fn finish(self, coverage: Coverage) -> Result<(Value, bool)> {
+        ensure!(self.found, "cursor_expired");
+        let (q, after, entries) = (self.q, self.after, self.entries);
+        let limit = q.budget.max_rows as usize;
+        let mut truncated = self.truncated;
+        let (order, values): (Vec<_>, Vec<_>) = self.rows.into_iter().unzip();
+        let mut data = if let Some(tid) = self.trace {
+            let mut ids = BTreeSet::new();
+            let mut conflicts = Vec::new();
+            let mut logs = Vec::new();
+            let mut hints = BTreeSet::new();
+            for e in &entries {
+                if e.kind == "span" {
+                    if let Some(id) = &e.span_id
+                        && !ids.insert(id.clone())
+                    {
+                        conflicts.push(format!("span_conflict:{tid}:{id}"));
+                    }
+                    if let Some(peer) = e.fields.get("peer.service").and_then(Value::as_str) {
+                        hints.insert(peer);
+                    }
+                } else if logs.len() < limit {
+                    logs.push(json!({"ts_ms":e.ts_ms,"service":e.service,"level":e.level,"msg":e.msg,"span_id":e.span_id,"event_name":e.code}));
+                } else {
+                    truncated = true;
+                }
+            }
+            let missing = entries
+                .iter()
+                .filter_map(|e| e.parent_span_id.clone())
+                .filter(|id| !ids.contains(id))
+                .collect();
+            let complete = coverage == Coverage::Complete && !truncated && after.is_none();
+            let integrity = Integrity::assess(
+                &entries,
+                &missing,
+                if complete { "complete" } else { "partial" },
+                truncated || after.is_some() || !conflicts.is_empty(),
+            );
+            let lifecycle = lifecycles(
+                &entries,
+                clio_fs::now_epoch_ms().min(q.range.to_ms),
+                complete,
+            );
+            json!({"trace_id":tid,"trace_completeness":integrity.trace_completeness,"integrity":integrity,"lifecycle":lifecycle,"spans":values,"logs":logs,"peer_hints":hints,"conflicts":conflicts})
+        } else if q.encoding == OutputEncoding::Rows {
+            to_columnar_rows(&self.cols, &values)
+        } else {
+            json!({"records":values})
+        };
+        data["_more"] = self.more.into();
+        data["_order"] = json!(order);
+        Ok((data, truncated))
+    }
+}
 pub(super) fn scan(ctx: &QueryContext, q: &QueryV1) -> Result<LocalExecTuple> {
-    let after = decode(q)?;
-    let mut found = after.is_none();
+    let mut page = Page::new(q)?;
     let (mut dirs, mut reasons) = resolve_log_dirs(ctx);
     let (more, issues) = resolve_trace_dirs(ctx);
     dirs.extend(more);
     dirs.sort();
     dirs.dedup();
     reasons.extend(issues);
-    let (trace, filter, service, select) = match &q.operation {
-        OperationV1::Trace { trace_id, .. } => (Some(trace_id), None, None, false),
-        OperationV1::Records {
-            filter,
-            service,
-            select,
-            ..
-        } => (
-            None,
-            filter.as_deref().map(Filter::parse).transpose()?,
-            service.as_ref(),
-            select.is_some(),
-        ),
-        _ => unreachable!(),
-    };
-    let root = super::assertions::root(ctx);
-    let node = if root.is_dir() {
-        clio_fs::assertions::node_id(root)?
-    } else {
-        ctx.node_id.clone()
-    };
-    let cols = q.operation.record_columns();
-    let mut rows = BTreeMap::<Key, Value>::new();
-    let mut entries = Vec::new();
-    let mut used = 0;
-    let mut truncated = false;
-    let mut more = false;
-    let limit = q.budget.max_rows as usize;
+    let node = super::snapshots::node_id(ctx)?;
     let mut answered = false;
     for dir in dirs {
         let stream = clio_core::batch::digest(
@@ -226,78 +387,16 @@ pub(super) fn scan(ctx: &QueryContext, q: &QueryV1) -> Result<LocalExecTuple> {
                 .as_os_str()
                 .as_encoded_bytes(),
         );
-        let result = clio_fs::compute::visit_committed(
-            &dir,
-            q.range.from_ms,
-            false,
-            |pos: &Position, rec, def| {
-                let ns = rec.effective_unix_nano();
-                if !(q.range.from_ms..q.range.to_ms).contains(&(ns / 1_000_000))
-                    || trace.is_some_and(|t| rec.trace_id.as_ref() != Some(t))
-                    || service.is_some_and(|s| rec.to_row(def).service != *s)
-                {
-                    return;
-                }
-                let mut key = (
-                    ns,
-                    String::new(),
-                    node.clone(),
-                    stream.clone(),
-                    pos.generation,
-                    pos.last_ordinal,
-                    pos.epoch.clone(),
-                );
-                if trace.is_some() {
-                    let e = timeline(rec, def);
-                    key.1 = e.span_id.clone().unwrap_or_default();
-                    found |= after.as_ref() == Some(&key);
-                    if e.kind == "span" && after.as_ref().is_none_or(|a| &key > a) {
-                        let meta = e.fields.get("otel.span");
-                        let mut span = json!({"trace_id":trace,"span_id":e.span_id,"parent_span_id":e.parent_span_id,"node":ctx.node_id,"stream_id":stream,"service":e.service,"name":e.msg,"start_ns":ns.to_string(),"start_ms":e.ts_ms,"duration_ms":e.duration_ms.unwrap_or_default() as u64,"status":meta.and_then(|m|m.get("status")).and_then(Value::as_str).unwrap_or("unset"),"peer_service":e.fields.get("peer.service"),"lifecycle":"ended"});
-                        if let Some(epoch) = &key.6 {
-                            span["origin"] = json!(OriginId {
-                                node_id: key.2.clone(),
-                                stream_id: key.3.clone(),
-                                generation: key.4.to_string(),
-                                ordinal: key.5.to_string(),
-                                epoch: epoch.clone()
-                            });
-                        }
-                        rows.insert(key, span);
-                        if rows.len() > limit {
-                            rows.pop_last();
-                            more = true;
-                            truncated = true;
-                        }
-                    }
-                    if entries.len() < 65536 && used < 16 << 20 {
-                        used += e.msg.len()
-                            + serde_json::to_vec(&e.fields).map_or(0, |b| b.len())
-                            + 256;
-                        entries.push(e);
-                    } else {
-                        truncated = true;
-                    }
-                    return;
-                }
-                found |= after.as_ref() == Some(&key);
-                if after.as_ref().is_some_and(|a| &key <= a) {
-                    return;
-                }
-                if let Some(value) = canonical(rec, def, &key, filter.as_ref(), &cols, select) {
-                    used += value.to_string().len();
-                    rows.insert(key, value);
-                    while rows.len() > limit
-                        || (used > q.budget.max_bytes as usize && rows.len() > 1)
-                    {
-                        let (_, v) = rows.pop_last().unwrap();
-                        used -= v.to_string().len();
-                        more = true;
-                        truncated = true;
-                    }
-                }
-            },
-        );
+        let result = super::snapshots::scan(ctx, q, &dir, |pos: &Position, rec, def| {
+            let place = Place {
+                node: &node,
+                stream: &stream,
+                generation: pos.generation,
+                ordinal: pos.last_ordinal,
+                epoch: pos.epoch.as_deref(),
+            };
+            page.observe(&ctx.node_id, &place, rec, def);
+        });
         match result {
             Ok(v) => {
                 answered = true;
@@ -306,7 +405,6 @@ pub(super) fn scan(ctx: &QueryContext, q: &QueryV1) -> Result<LocalExecTuple> {
             Err(_) => reasons.push("scan_error".into()),
         }
     }
-    ensure!(found, "cursor_expired");
     let coverage = if !answered {
         Coverage::Unavailable
     } else if reasons.is_empty() {
@@ -314,53 +412,7 @@ pub(super) fn scan(ctx: &QueryContext, q: &QueryV1) -> Result<LocalExecTuple> {
     } else {
         Coverage::Partial
     };
-    let (order, values): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
-    let mut data = if let Some(tid) = trace {
-        let mut ids = BTreeSet::new();
-        let mut conflicts = Vec::new();
-        let mut logs = Vec::new();
-        let mut hints = BTreeSet::new();
-        for e in &entries {
-            if e.kind == "span" {
-                if let Some(id) = &e.span_id
-                    && !ids.insert(id.clone())
-                {
-                    conflicts.push(format!("span_conflict:{tid}:{id}"));
-                }
-                if let Some(peer) = e.fields.get("peer.service").and_then(Value::as_str) {
-                    hints.insert(peer);
-                }
-            } else if logs.len() < limit {
-                logs.push(json!({"ts_ms":e.ts_ms,"service":e.service,"level":e.level,"msg":e.msg,"span_id":e.span_id,"event_name":e.code}));
-            } else {
-                truncated = true;
-            }
-        }
-        let missing = entries
-            .iter()
-            .filter_map(|e| e.parent_span_id.clone())
-            .filter(|id| !ids.contains(id))
-            .collect();
-        let complete = coverage == Coverage::Complete && !truncated && after.is_none();
-        let integrity = Integrity::assess(
-            &entries,
-            &missing,
-            if complete { "complete" } else { "partial" },
-            truncated || after.is_some() || !conflicts.is_empty(),
-        );
-        let lifecycle = lifecycles(
-            &entries,
-            clio_fs::now_epoch_ms().min(q.range.to_ms),
-            complete,
-        );
-        json!({"trace_id":tid,"trace_completeness":integrity.trace_completeness,"integrity":integrity,"lifecycle":lifecycle,"spans":values,"logs":logs,"peer_hints":hints,"conflicts":conflicts})
-    } else if q.encoding == OutputEncoding::Rows {
-        to_columnar_rows(&cols, &values)
-    } else {
-        json!({"records":values})
-    };
-    data["_more"] = more.into();
-    data["_order"] = json!(order);
+    let (data, truncated) = page.finish(coverage)?;
     Ok((data, coverage, reasons, truncated, None))
 }
 pub(super) fn finish(mut result: ResultV1<Value>, budget: QueryBudget) -> Result<ResultV1<Value>> {
@@ -461,8 +513,18 @@ pub(super) fn target(
 ) -> (String, super::TargetAttempt, Option<ResultV1<Value>>) {
     let started = std::time::Instant::now();
     let after = decode(q).ok().flatten();
-    let mut leaf = q.clone();
-    leaf.encoding = OutputEncoding::Objects;
+    let Some(mut leaf) = super::snapshots::leaf(q, &target.id) else {
+        let attempt = super::TargetAttempt {
+            target: target.id.clone(),
+            via: "snapshot".into(),
+            coverage: Coverage::Unavailable,
+            resolution: super::Resolution::L0,
+            as_of_ms: 0,
+            latency_ms: 0,
+            reason: Some("target_not_in_snapshot".into()),
+        };
+        return (target.id.clone(), attempt, None);
+    };
     let name = match &mut leaf.operation {
         OperationV1::Records { select, cursor, .. } => {
             *cursor = None;
@@ -481,16 +543,19 @@ pub(super) fn target(
                     *select = None;
                 }
             }
+            leaf.encoding = OutputEncoding::Objects;
             "records"
         }
         OperationV1::Trace { cursor, .. } => {
             *cursor = None;
+            leaf.encoding = OutputEncoding::Objects;
             "spans"
         }
-        _ => return super::run_single_target(target, q, ctx, deadline),
+        _ => return super::run_single_target(target, &leaf, ctx, deadline),
     };
     let mut found = false;
     let mut offset = 0;
+    let mut frontier = None;
     loop {
         let (id, mut attempt, res) = super::run_single_target(
             target,
@@ -501,6 +566,13 @@ pub(super) fn target(
         let Some(mut res) = res else {
             return (id, attempt, None);
         };
+        // Later leaf pages must replay the frontier page 1 captured.
+        if leaf.captures()
+            && let Some(s) = &res.snapshot
+        {
+            frontier.clone_from(&res.snapshot);
+            leaf = leaf.replaying((**s).clone());
+        }
         let mut order = vec![];
         let mut kept = vec![];
         if let Some(items) = res.data.get_mut(name).and_then(Value::as_array_mut) {
@@ -571,6 +643,9 @@ pub(super) fn target(
         if !order.is_empty() || next.is_none() {
             res.data["_order"] = json!(order);
             res.data["_found"] = found.into();
+            if frontier.is_some() {
+                res.snapshot = frontier;
+            }
             return (id, attempt, Some(res));
         }
         if next.as_deref() == leaf.operation.cursor() || started.elapsed() >= deadline {

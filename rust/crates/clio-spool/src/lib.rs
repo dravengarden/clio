@@ -1,6 +1,9 @@
 //! Standalone forwarding. Only this process mutates its private queue.
 use anyhow::{Context, Result, ensure};
-use clio_core::batch::{Batch, BatchEnvelopeV1, BatchTier, PayloadEncoding, safe_id};
+use clio_core::{
+    batch::{Batch, BatchEnvelopeV1, BatchTier, L0RecordV1, PayloadEncoding, safe_id},
+    protocol::OriginId,
+};
 use clio_fs::{durable, now_epoch_ms};
 use clio_query::targets::{token, validate_origin};
 use serde::{Deserialize, Serialize};
@@ -33,6 +36,15 @@ struct Cursor {
     #[serde(flatten)]
     pos: Position,
     revision: u64,
+}
+const ORDINARY: [BatchTier; 3] = [
+    BatchTier::L1Summary,
+    BatchTier::L2Episode,
+    BatchTier::L3Alert,
+];
+/// Gaps that lose one record, not the stream position.
+fn skips(reason: &str) -> bool {
+    reason == "oversized"
 }
 fn key(stream: &str, tier: BatchTier) -> String {
     format!("{stream}:{tier:?}")
@@ -71,6 +83,7 @@ fn enabled() -> bool {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+#[allow(clippy::struct_excessive_bools)] // Independent operator switches.
 pub struct ShipConfig {
     pub data_dir: Option<PathBuf>,
     pub node_id: Option<String>,
@@ -91,8 +104,21 @@ pub struct ShipConfig {
     pub max_rejected_bytes: Option<u64>,
     #[serde(default)]
     pub eviction_policy: Eviction,
+    /// Ship raw L0 records (ADR-0009). Needs the two confirmations below.
     #[serde(default)]
     pub allow_raw_relay: bool,
+    /// The operator accepts that raw records leave this host.
+    #[serde(default)]
+    pub raw_relay_ack_privacy: bool,
+    /// Explicit `<kind>/<stream>` list. Wildcards are refused.
+    #[serde(default)]
+    pub raw_relay_streams: Vec<String>,
+    /// Ship only the raw tier. By default it is additive.
+    #[serde(default)]
+    pub raw_relay_only: bool,
+    /// Spool share of raw batches, a quarter of `max_bytes` when omitted.
+    pub raw_relay_max_bytes: Option<u64>,
+    pub raw_relay_max_rate_bytes_per_sec: Option<u64>,
     #[serde(default = "enabled")]
     pub priority_isolation: bool,
 }
@@ -103,6 +129,8 @@ pub struct Limits {
     pub concurrency: usize,
     pub max_batch_bytes: u64,
     pub max_rejected_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_relay_max_bytes: Option<u64>,
 }
 #[derive(Default, Serialize, Deserialize)]
 struct State {
@@ -153,6 +181,59 @@ impl Entry {
             .into_owned()
     }
 }
+/// What every batch of one stream says about its origin.
+struct Source<'a> {
+    node: &'a str,
+    stream: &'a str,
+    signal: &'a str,
+}
+fn summary(row: &clio_core::Row) -> (BatchTier, Value) {
+    if let Some(key) = row.fields.get("clio.episode_key").and_then(Value::as_str) {
+        return (
+            BatchTier::L2Episode,
+            json!({"service":row.service,"episode_key":key,"state":row.fields.get("clio.episode.state").and_then(Value::as_str),"ts_ms":row.ts_ms}),
+        );
+    }
+    (
+        if row.level >= clio_core::Severity::Error {
+            BatchTier::L3Alert
+        } else {
+            BatchTier::L1Summary
+        },
+        json!({"service":row.service,"severity":row.level.as_str(),"ts_ms":row.ts_ms,"count":1}),
+    )
+}
+/// The stored record, scrubbed again in case it predates the ingest scrubber.
+fn lossless(
+    source: &Source<'_>,
+    p: &Position,
+    rec: &clio_core::LogRecord,
+    def: Option<&clio_core::Definition>,
+) -> Option<L0RecordV1> {
+    let mut record = rec.clone();
+    let mut definition = def.cloned();
+    clio_core::diagnostics::scrub_record(&mut record);
+    if let Some(changes) = definition
+        .as_mut()
+        .and_then(clio_core::diagnostics::scrub_definition)
+    {
+        changes.attach(&mut record);
+    }
+    // File-local definition numbers mean nothing elsewhere.
+    record.res = None;
+    Some(L0RecordV1 {
+        v: 1,
+        origin: OriginId {
+            node_id: source.node.into(),
+            stream_id: source.stream.into(),
+            generation: p.generation.to_string(),
+            ordinal: p.last_ordinal.to_string(),
+            epoch: p.epoch.clone()?,
+        },
+        record,
+        definition,
+    })
+}
 impl State {
     fn advance(&mut self, stream: &str, tier: BatchTier, pos: Position) -> u64 {
         let k = key(stream, tier);
@@ -184,6 +265,9 @@ impl ShipConfig {
             concurrency: self.concurrency.unwrap_or(n),
             max_batch_bytes: self.max_batch_bytes.unwrap_or(size << 10),
             max_rejected_bytes: self.max_rejected_bytes.unwrap_or(max_bytes / 8),
+            raw_relay_max_bytes: self
+                .allow_raw_relay
+                .then(|| self.raw_relay_max_bytes.unwrap_or(max_bytes / 4)),
         }
     }
     pub fn check(&self) -> Result<Limits> {
@@ -199,6 +283,31 @@ impl ShipConfig {
             self.hub_url.is_some() != self.relay_url.is_some(),
             "choose hub_url or relay_url"
         );
+        if self.allow_raw_relay {
+            ensure!(
+                self.raw_relay_ack_privacy,
+                "allow_raw_relay requires raw_relay_ack_privacy = true"
+            );
+            ensure!(
+                !self.raw_relay_streams.is_empty()
+                    && self.raw_relay_streams.iter().all(|s| {
+                        s.split_once('/')
+                            .is_some_and(|(k, v)| matches!(k, "logs" | "traces") && safe_id(v))
+                    }),
+                "raw_relay_streams must list explicit logs/<stream> or traces/<stream> entries"
+            );
+            ensure!(
+                l.raw_relay_max_bytes
+                    .is_some_and(|n| (1..=l.max_bytes).contains(&n))
+                    && self.raw_relay_max_rate_bytes_per_sec != Some(0),
+                "invalid raw relay limits"
+            );
+        } else {
+            ensure!(
+                !self.raw_relay_only,
+                "raw_relay_only requires allow_raw_relay"
+            );
+        }
         ensure!(
             !self.spool_dir.as_os_str().is_empty(),
             "empty spool directory"
@@ -325,12 +434,26 @@ impl ShipConfig {
         let (s, mut files) = self.scan()?;
         let mut active = s.ready.bytes + s.inflight.bytes + s.unknown.bytes;
         let mut rejected = s.rejected.bytes;
-        if matches!(self.eviction_policy, Eviction::DropLowestPriority) {
-            files.sort_by_key(|e| e.tier);
-        }
+        // Raw batches always go first, whatever the policy says about the rest.
+        let lowest = matches!(self.eviction_policy, Eviction::DropLowestPriority);
+        files.sort_by_key(|e| {
+            let tier = if lowest { e.tier } else { BatchTier::L1Summary };
+            (e.tier != BatchTier::RawRelay, tier)
+        });
+        let is_raw = |e: &Entry| e.tier == BatchTier::RawRelay;
+        let mut raw: u64 = files
+            .iter()
+            .filter(|e| is_raw(e) && !e.is("rejected"))
+            .map(|e| e.bytes)
+            .sum();
         for e in files {
-            if e.is("ready") && active > l.max_bytes {
+            let over = active > l.max_bytes
+                || (is_raw(&e) && l.raw_relay_max_bytes.is_some_and(|cap| raw > cap));
+            if e.is("ready") && over {
                 active -= e.bytes;
+                if is_raw(&e) {
+                    raw -= e.bytes;
+                }
                 clio_meta::emit(clio_meta::Event::Pruned(e.bytes));
                 state.evicted_batches += 1;
                 state.evicted_bytes += e.bytes;
@@ -348,38 +471,70 @@ impl ShipConfig {
             return Ok(());
         };
         let mut dirs = Vec::new();
-        if root.join("logs").is_dir() {
-            let issues = clio_fs::visit_log_streams(&root.join("logs"), None, |p| {
+        let mut add_kind = |kind: &str| -> Result<()> {
+            let issues = clio_fs::visit_log_streams(&root.join(kind), None, |p| {
                 dirs.push(p.to_owned());
                 Ok(vec![])
             })?;
             ensure!(issues.is_empty(), "incomplete source listing");
+            Ok(())
+        };
+        let wants_traces = self.allow_raw_relay
+            && self
+                .raw_relay_streams
+                .iter()
+                .any(|s| s.starts_with("traces/"));
+        if wants_traces && root.join("traces").is_dir() {
+            add_kind("traces")?;
+        }
+        if root.join("logs").is_dir() {
+            add_kind("logs")?;
         } else {
             dirs.push(root.clone());
         }
         dirs.sort();
+        // One identity on every tier, so a Hub can relate L0 to its summaries.
+        let node = if self.allow_raw_relay {
+            clio_fs::assertions::node_id(root)?
+        } else {
+            self.node_id.clone().context("missing node")?
+        };
+        ensure!(safe_id(&node), "invalid node");
         let mut listed = std::collections::BTreeSet::new();
         let mut changed = state.watermark != 0;
         for dir in dirs {
-            let stream = clio_core::batch::digest(
-                dir.strip_prefix(root)
-                    .unwrap_or(&dir)
-                    .as_os_str()
-                    .as_encoded_bytes(),
-            );
+            let name = dir.strip_prefix(root).unwrap_or(&dir);
+            let stream = clio_core::batch::digest(name.as_os_str().as_encoded_bytes());
+            listed.insert(stream.clone());
+            let raw = self.allow_raw_relay
+                && name
+                    .to_str()
+                    .is_some_and(|n| self.raw_relay_streams.iter().any(|s| s == n));
+            let traces = name.starts_with("traces");
+            let mut tiers = vec![];
+            if raw {
+                tiers.push(BatchTier::RawRelay);
+            }
+            if !self.raw_relay_only && !traces {
+                tiers.extend(ORDINARY);
+            }
+            if tiers.is_empty() {
+                continue;
+            }
+            let tiers = &tiers;
+            let source = Source {
+                node: &node,
+                stream: &stream,
+                signal: if traces { "traces" } else { "logs" },
+            };
             let mut chunks: BTreeMap<BatchTier, Chunk> = BTreeMap::new();
+            // Where the next raw chunk starts: right after the last raw record,
+            // so adjacent ranges prove that nothing between them was left out.
+            // `None` follows a lost record.
+            let mut raw_end = Some((0_u64, 0_u64));
+            let mut unaddressed = 0_u64;
             let mut failure = None;
             let mut last = None;
-            listed.insert(stream.clone());
-            let tiers: &[BatchTier] = if self.allow_raw_relay && self.relay_url.is_some() {
-                &[BatchTier::RawRelay]
-            } else {
-                &[
-                    BatchTier::L1Summary,
-                    BatchTier::L2Episode,
-                    BatchTier::L3Alert,
-                ]
-            };
             let mut prior = Vec::new();
             for &tier in tiers {
                 if let Some(c) = state.cursors.get(&key(&stream, tier)).cloned()
@@ -434,63 +589,79 @@ impl ShipConfig {
                         } else {
                             rec.received_unix_nano / 1_000_000
                         };
-                        let (tier, item) = if self.allow_raw_relay && self.relay_url.is_some() {
-                            (BatchTier::RawRelay, json!(row))
-                        } else if let Some(key) =
-                            row.fields.get("clio.episode_key").and_then(Value::as_str)
-                        {
-                            (
-                                BatchTier::L2Episode,
-                                json!({"service":row.service,"episode_key":key,"state":row.fields.get("clio.episode.state").and_then(Value::as_str),"ts_ms":row.ts_ms}),
-                            )
-                        } else {
-                            (
-                                if row.level >= clio_core::Severity::Error {
-                                    BatchTier::L3Alert
-                                } else {
-                                    BatchTier::L1Summary
-                                },
-                                json!({"service":row.service,"severity":row.level.as_str(),"ts_ms":row.ts_ms,"count":1}),
-                            )
-                        };
-
-                        let k = key(&stream, tier);
-                        if received < state.watermark
-                            || state.cursors.get(&k).is_some_and(|c| {
-                                (p.generation, p.end_byte) <= (c.pos.generation, c.pos.end_byte)
-                            })
-                        {
-                            return Ok(());
+                        let mut items = Vec::with_capacity(2);
+                        if !self.raw_relay_only && !traces {
+                            items.push(summary(&row));
                         }
-                        let n = serde_json::to_vec(&item)?.len() as u64;
-                        let chunk = chunks.entry(tier).or_default();
-                        if chunk.last.as_ref().is_some_and(|q| {
-                            q.generation != p.generation
-                                || q.epoch != p.epoch
-                                || chunk.size + n + 2 > l.max_batch_bytes
-                        }) {
-                            self.enqueue(state, &stream, tier, std::mem::take(chunk))?;
-                            self.trim(state, l)?;
-                        }
-                        if n + 2 > l.max_batch_bytes {
-                            self.gap(state, &stream, tier, "oversized", p)?;
-                            let evidence = serde_json::to_vec(
-                                &json!({"bytes":n,"sha256":clio_core::batch::digest(item.to_string().as_bytes()),"position":p}),
-                            )?;
-                            if evidence.len() as u64 <= l.max_rejected_bytes {
-                                durable::save(&self.spool_dir.join("last.quarantine"), &evidence)?;
+                        if raw {
+                            if let Some(item) = lossless(&source, p, rec, def) {
+                                items.push((BatchTier::RawRelay, json!(item)));
+                            } else {
+                                unaddressed += 1;
+                                raw_end = None;
                             }
-                            return Ok(());
                         }
-                        if chunk.items.is_empty() {
-                            chunk.start = p.start_byte;
-                            chunk.min = received;
+                        for (tier, item) in items {
+                            let is_raw = tier == BatchTier::RawRelay;
+                            let start = match raw_end {
+                                _ if !is_raw => p.start_byte,
+                                Some((g, end)) if g == p.generation => end,
+                                Some(_) => 0,
+                                None => p.start_byte,
+                            };
+                            if is_raw {
+                                raw_end = Some((p.generation, p.end_byte));
+                            }
+                            let k = key(&stream, tier);
+                            if received < state.watermark
+                                || state.cursors.get(&k).is_some_and(|c| {
+                                    (p.generation, p.end_byte) <= (c.pos.generation, c.pos.end_byte)
+                                })
+                            {
+                                continue;
+                            }
+                            let n = serde_json::to_vec(&item)?.len() as u64;
+                            let chunk = chunks.entry(tier).or_default();
+                            if chunk.last.as_ref().is_some_and(|q| {
+                                q.generation != p.generation
+                                    || q.epoch != p.epoch
+                                    || chunk.size + n + 2 > l.max_batch_bytes
+                            }) {
+                                self.enqueue(state, &source, tier, std::mem::take(chunk))?;
+                                self.trim(state, l)?;
+                            }
+                            if n + 2 > l.max_batch_bytes {
+                                self.gap(state, &stream, tier, "oversized", p)?;
+                                let evidence = serde_json::to_vec(
+                                    &json!({"bytes":n,"sha256":clio_core::batch::digest(item.to_string().as_bytes()),"position":p}),
+                                )?;
+                                if evidence.len() as u64 <= l.max_rejected_bytes {
+                                    durable::save(
+                                        &self.spool_dir.join("last.quarantine"),
+                                        &evidence,
+                                    )?;
+                                }
+                                if is_raw {
+                                    raw_end = None;
+                                }
+                                continue;
+                            }
+                            // Summaries are bounded by arrival, raw records by event time.
+                            let at = if is_raw {
+                                rec.effective_unix_nano() / 1_000_000
+                            } else {
+                                received
+                            };
+                            if chunk.items.is_empty() {
+                                chunk.start = start;
+                                chunk.min = at;
+                            }
+                            chunk.min = chunk.min.min(at);
+                            chunk.max = chunk.max.max(at);
+                            chunk.last = Some(p.clone());
+                            chunk.size += n + 1;
+                            chunk.items.push(item);
                         }
-                        chunk.min = chunk.min.min(received);
-                        chunk.max = chunk.max.max(received);
-                        chunk.last = Some(p.clone());
-                        chunk.size += n + 1;
-                        chunk.items.push(item);
                         Ok(())
                     })();
                     failure = result.err();
@@ -516,9 +687,23 @@ impl ShipConfig {
                     .gaps
                     .push(json!({"reason":"pruned","stream_id":stream,"issues":issues}));
             }
+            // Records without an epoch have no portable identity to ship.
+            if unaddressed > 0
+                && !state
+                    .gaps
+                    .iter()
+                    .any(|g| g["stream_id"] == stream && g["reason"] == "unaddressable")
+            {
+                changed = true;
+                state.loss_count += unaddressed;
+                state
+                    .gaps
+                    .push(json!({"reason":"unaddressable","stream_id":stream,
+                    "tier":BatchTier::RawRelay,"records":unaddressed}));
+            }
             for (tier, chunk) in chunks {
                 if !chunk.items.is_empty() {
-                    self.enqueue(state, &stream, tier, chunk)?;
+                    self.enqueue(state, &source, tier, chunk)?;
                 }
             }
             if let Some(p) = last {
@@ -568,7 +753,7 @@ impl ShipConfig {
             state.gaps.remove(0);
         }
         let mut reset = p.clone();
-        if reason != "oversized" {
+        if !skips(reason) {
             reset.generation = 0;
             reset.end_byte = 0;
         }
@@ -578,10 +763,11 @@ impl ShipConfig {
     fn enqueue(
         &self,
         state: &mut State,
-        stream: &str,
+        source: &Source<'_>,
         tier: BatchTier,
         chunk: Chunk,
     ) -> Result<()> {
+        let stream = source.stream;
         let pos = chunk.last.context("empty chunk")?;
         let items = &chunk.items;
         let ts = chunk.min;
@@ -600,9 +786,9 @@ impl ShipConfig {
                 source_range: Some(range),
                 v: 1,
                 batch_id: String::new(),
-                node_id: self.node_id.clone().context("missing node")?,
+                node_id: source.node.into(),
                 tier,
-                signal: "logs".into(),
+                signal: source.signal.into(),
                 created_ms: now_epoch_ms(),
                 from_ms: ts,
                 to_ms,
@@ -654,10 +840,11 @@ impl ShipConfig {
         }
         let mut state = self.status()?.state;
         let mut pace = send::Pacer::new(l.max_rate_bytes_per_sec);
+        let mut raw_pace = self.raw_relay_max_rate_bytes_per_sec.map(send::Pacer::new);
         loop {
             self.seal(&mut state, l)?;
             self.trim(&mut state, l)?;
-            let progress = self.deliver(&mut state, l, &mut pace)?;
+            let progress = self.deliver(&mut state, l, &mut pace, raw_pace.as_mut())?;
             if progress {
                 clio_meta::emit(clio_meta::Event::Relay(1));
             }
@@ -725,7 +912,11 @@ mod tests {
             ] {
                 cfg.enqueue(
                     &mut State::default(),
-                    "test",
+                    &Source {
+                        node: "n",
+                        stream: "test",
+                        signal: "logs",
+                    },
                     tier,
                     Chunk {
                         min: ts,
@@ -850,4 +1041,257 @@ fn cursor_recovery_migration_gaps_and_quarantine() {
     cfg.seal(&mut recovered, limits).unwrap();
     assert!(recovered.gaps.iter().any(|g| g["reason"] == "rollback"));
     fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(test)]
+mod raw_tests {
+    use super::*;
+    use clio_core::{Definition, LocalSink, LogRecord};
+    use std::sync::Arc;
+
+    struct Root(PathBuf);
+    impl Drop for Root {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    impl Root {
+        fn new(label: &str) -> Self {
+            let p = std::env::temp_dir().join(format!("clio-raw-{label}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(p.join("data")).unwrap();
+            fs::write(p.join("data/node-id"), "canonical").unwrap();
+            Self(p)
+        }
+        fn config(&self, extra: &str) -> ShipConfig {
+            toml::from_str(&format!(
+                "data_dir='{0}/data'\nnode_id='alias'\nspool_dir='{0}/queue'\nhub_url='https://hub.example'\n{extra}",
+                self.0.display()
+            ))
+            .unwrap()
+        }
+        fn write(&self, stream: &str, rows: &[(u64, &str)]) {
+            let mut store =
+                clio_fs::LogFsStore::open(self.0.join("data").join(stream), None).unwrap();
+            for (ms, body) in rows {
+                let rec = LogRecord {
+                    time_unix_nano: Some(ms * 1_000_000),
+                    // Events arrive long after they happened.
+                    received_unix_nano: 9_000_000_000,
+                    body: Some(json!(body)),
+                    ..Default::default()
+                };
+                store
+                    .write(&rec, Some(&Arc::new(Definition::service("api"))))
+                    .unwrap();
+            }
+            store.flush().unwrap();
+        }
+    }
+    const RAW: &str = "allow_raw_relay=true\nraw_relay_ack_privacy=true\nraw_relay_streams=['logs/api','traces/api']";
+    fn batches(cfg: &ShipConfig) -> Vec<Batch> {
+        let (_, files) = cfg.scan().unwrap();
+        let mut out: Vec<_> = files
+            .iter()
+            .map(|e| {
+                serde_json::from_slice::<LocalBatch>(&fs::read(&e.path).unwrap())
+                    .unwrap()
+                    .batch
+            })
+            .collect();
+        out.sort_by_key(|b| {
+            b.envelope
+                .source_range
+                .as_ref()
+                .map(|r| (r.stream_id.clone(), r.start_byte))
+        });
+        out
+    }
+    #[allow(clippy::trivially_copy_pass_by_ref)] // `Iterator::filter` shape.
+    fn raw(b: &&Batch) -> bool {
+        b.envelope.tier == BatchTier::RawRelay
+    }
+
+    #[test]
+    fn raw_shipping_needs_all_three_keys() {
+        let root = Root::new("keys");
+        let ok = |extra: &str| root.config(extra).check().is_ok();
+        assert!(ok(""));
+        assert!(ok(RAW));
+        for bad in [
+            "allow_raw_relay=true",
+            "allow_raw_relay=true\nraw_relay_ack_privacy=true",
+            "allow_raw_relay=true\nraw_relay_streams=['logs/api']",
+            "allow_raw_relay=true\nraw_relay_ack_privacy=true\nraw_relay_streams=[]",
+            "allow_raw_relay=true\nraw_relay_ack_privacy=true\nraw_relay_streams=['*']",
+            "allow_raw_relay=true\nraw_relay_ack_privacy=true\nraw_relay_streams=['logs/*']",
+            "allow_raw_relay=true\nraw_relay_ack_privacy=true\nraw_relay_streams=['metrics/api']",
+            "raw_relay_only=true",
+        ] {
+            assert!(!ok(bad), "{bad}");
+        }
+        assert!(!ok(&format!("{RAW}\nraw_relay_max_bytes=0")));
+        assert!(!ok(&format!("{RAW}\nmax_bytes=10\nraw_relay_max_bytes=11")));
+        let limits = json!(root.config("").check().unwrap());
+        assert!(limits.get("raw_relay_max_bytes").is_none());
+    }
+
+    #[test]
+    fn raw_batches_are_additive_lossless_and_contiguous() {
+        let root = Root::new("seal");
+        root.write(
+            "logs/api",
+            &[(5, "one"), (3, "password=hunter2"), (4, "three")],
+        );
+        root.write("logs/other", &[(6, "private")]);
+        root.write("traces/api", &[(7, "span")]);
+        root.write("traces/other", &[(8, "unlisted")]);
+        let cfg = root.config(RAW);
+        let _owner = durable::owner(&cfg.spool_dir).unwrap();
+        let mut limits = cfg.limits();
+        limits.max_batch_bytes = 700;
+        let mut state = State::default();
+        cfg.seal(&mut state, limits).unwrap();
+        let all = batches(&cfg);
+        assert!(
+            all.iter().all(|b| b.envelope.node_id == "canonical"),
+            "every tier"
+        );
+        assert!(
+            all.iter().filter(|b| !raw(b)).count() >= 2,
+            "L1 still ships"
+        );
+        let text =
+            |b: &Batch| String::from_utf8(b.verified_bytes(1 << 20, 1 << 20).unwrap()).unwrap();
+        assert!(
+            all.iter()
+                .all(|b| !text(b).contains("hunter2") && !text(b).contains("unlisted"))
+        );
+        assert!(
+            !all.iter().any(|b| text(b).contains("private")),
+            "unlisted streams stay summaries"
+        );
+        let logs = clio_core::batch::digest(b"logs/api");
+        let own: Vec<_> = all
+            .iter()
+            .filter(raw)
+            .filter(|b| b.envelope.source_range.as_ref().unwrap().stream_id == logs)
+            .collect();
+        assert!(own.len() > 1, "split by size");
+        let mut end = 0;
+        let mut seen = 0;
+        for b in &own {
+            let r = b.envelope.source_range.as_ref().unwrap();
+            assert_eq!(r.start_byte, end, "no unexplained bytes between batches");
+            end = r.end_byte;
+            for item in clio_query::l0::records(b).unwrap() {
+                assert_eq!(item.origin.ordinal, seen.to_string());
+                assert_eq!(item.definition.unwrap(), Definition::service("api"));
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, 3);
+        assert_eq!(
+            own.iter().map(|b| b.envelope.from_ms).min(),
+            Some(3),
+            "event time"
+        );
+        assert!(
+            all.iter()
+                .filter(raw)
+                .any(|b| b.envelope.signal == "traces")
+        );
+        // The next scan continues exactly where this one ended.
+        root.write("logs/api", &[(9, "four")]);
+        cfg.seal(&mut state, limits).unwrap();
+        let after = batches(&cfg);
+        assert!(after.iter().filter(raw).any(|b| {
+            let r = b.envelope.source_range.as_ref().unwrap();
+            r.stream_id == logs && r.start_byte == end
+        }));
+        let only = root.config(&format!("{RAW}\nraw_relay_only=true"));
+        for b in fs::read_dir(&cfg.spool_dir).unwrap() {
+            let p = b.unwrap().path();
+            if p.extension().is_some_and(|e| e == "ready") {
+                fs::remove_file(p).unwrap();
+            }
+        }
+        only.seal(&mut State::default(), limits).unwrap();
+        assert!(batches(&only).iter().all(|b| raw(&b)));
+    }
+
+    #[test]
+    fn raw_batches_have_their_own_pool_and_leave_first() {
+        let root = Root::new("pool");
+        root.write("logs/api", &[(1, "a"), (2, "b"), (3, "c"), (4, "d")]);
+        let cfg = root.config(RAW);
+        let _owner = durable::owner(&cfg.spool_dir).unwrap();
+        let mut limits = cfg.limits();
+        limits.max_batch_bytes = 500;
+        let mut state = State::default();
+        cfg.seal(&mut state, limits).unwrap();
+        let count = |tier: fn(&BatchTier) -> bool| {
+            cfg.scan()
+                .unwrap()
+                .1
+                .iter()
+                .filter(|e| tier(&e.tier))
+                .count()
+        };
+        let (raws, rest) = (
+            count(|t| *t == BatchTier::RawRelay),
+            count(|t| *t != BatchTier::RawRelay),
+        );
+        assert!(raws >= 2 && rest >= 1);
+        let (s, files) = cfg.scan().unwrap();
+        let raw_bytes: u64 = files
+            .iter()
+            .filter(|e| e.tier == BatchTier::RawRelay)
+            .map(|e| e.bytes)
+            .sum();
+        limits.raw_relay_max_bytes = Some(raw_bytes - 1);
+        cfg.trim(&mut state, limits).unwrap();
+        assert_eq!(count(|t| *t == BatchTier::RawRelay), raws - 1);
+        // The raw batch is the newest file, yet it goes before older summaries.
+        limits.raw_relay_max_bytes = Some(u64::MAX);
+        limits.max_bytes = s.ready.bytes - raw_bytes;
+        cfg.trim(&mut state, limits).unwrap();
+        assert_eq!(count(|t| *t == BatchTier::RawRelay), 0);
+        assert_eq!(count(|t| *t != BatchTier::RawRelay), rest);
+    }
+
+    #[test]
+    fn raw_batches_are_quarantined_where_they_are_not_accepted() {
+        use std::io::{BufRead, BufReader, Write};
+        let root = Root::new("refuse");
+        root.write("logs/api", &[(1, "a")]);
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut cfg = root.config(&format!(
+            "{RAW}\nraw_relay_only=true\npriority_isolation=false"
+        ));
+        cfg.hub_url = Some(format!("http://{}", server.local_addr().unwrap()));
+        let worker = thread::spawn(move || {
+            let (mut sock, _) = server.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&sock).read_line(&mut line).unwrap();
+            assert!(line.starts_with("GET /v1/capabilities"));
+            let body = r#"{"features":["source_range_v1"]}"#;
+            write!(
+                sock,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let s = cfg.drain(true, false).unwrap();
+        assert_eq!(
+            (s.rejected.count, s.inflight.count, s.ready.count),
+            (1, 0, 0)
+        );
+        worker.join().unwrap();
+        // Nothing listens any more: an unknown answer is retried, not refused.
+        fs::remove_dir_all(&cfg.spool_dir).unwrap();
+        let s = cfg.drain(true, false).unwrap();
+        assert_eq!((s.rejected.count, s.inflight.count), (0, 1));
+    }
 }

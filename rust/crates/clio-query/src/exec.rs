@@ -3,11 +3,11 @@
 //! with `--hello` capability advertisement and `--policy <file>` read-only
 //! enforcement (suitable for SSH `authorized_keys` `ForceCommand` sandboxing).
 
-use crate::{QueryContext, execute_local_query};
+use crate::QueryContext;
 use anyhow::{Context, Result, bail};
 use clio_core::protocol::{
-    HARD_MAX_RESULT_BYTES, PROTOCOL_VERSION, QueryBudget, QueryV1, ResultV1, StaticQuotaPolicy,
-    TargetSelector,
+    HARD_MAX_RESULT_BYTES, OperationV1, PROTOCOL_VERSION, QueryBudget, QueryV1, ResultV1,
+    StaticQuotaPolicy, TargetSelector,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -17,21 +17,48 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-fn capable(query: &QueryV1, hello: &Value) -> bool {
-    if matches!(query.operation.op_name(), "assertions" | "plan" | "compare") {
-        let feature = format!("{}_v1", query.operation.op_name());
-        return hello["features"]
-            .as_array()
-            .is_some_and(|v| v.iter().any(|s| s == &feature));
+/// Every capability a peer must advertise before it receives `query`, with
+/// the typed refusal. Empty for queries any Phase 1 peer understands.
+fn required(query: &QueryV1) -> Vec<(&'static str, &'static str)> {
+    let mut out = vec![];
+    match &query.operation {
+        OperationV1::Assertions(a) => {
+            out.push(("assertions_v1", "unsupported_operation"));
+            if a.joins() {
+                out.push(("assertion_joins_v1", "unsupported_operation"));
+            }
+        }
+        OperationV1::Plan { .. } => out.push(("plan_v1", "unsupported_operation")),
+        OperationV1::Compare(_) => out.push(("compare_v1", "unsupported_operation")),
+        OperationV1::Trace {
+            cursor: Some(_), ..
+        } => out.push(("trace_cursor_v1", "unsupported_cursor")),
+        OperationV1::Records {
+            cursor: Some(_), ..
+        } => out.push(("records", "unsupported_cursor")),
+        _ => (),
     }
-    let (key, feature) = if query.operation.op_name() == "trace" {
-        ("features", "trace_cursor_v1")
-    } else {
-        ("ops", "records")
-    };
-    hello[key]
-        .as_array()
-        .is_some_and(|v| v.iter().any(|s| s == feature))
+    if query.snapshot.is_some() || query.captures() {
+        out.push(("snapshot_v1", "unsupported_snapshot"));
+    }
+    out
+}
+/// Fail closed on the first capability the peer does not advertise.
+fn capable(query: &QueryV1, hello: &Value) -> Result<()> {
+    for (feature, refusal) in required(query) {
+        let key = if feature == "records" {
+            "ops"
+        } else {
+            "features"
+        };
+        if !hello[key]
+            .as_array()
+            .is_some_and(|v| v.iter().any(|s| s == feature))
+        {
+            bail!(refusal)
+        }
+    }
+    Ok(())
 }
 pub const MAX_EXEC_REQUEST_BYTES: usize = 65_536;
 pub const MAX_EXEC_RESPONSE_BYTES: usize = 512 * 1024;
@@ -56,6 +83,17 @@ pub const ALL_SUPPORTED_OPS: &[&str] = &[
     "job",
 ];
 
+/// Operations that accept `capture_snapshot` and `snapshot`.
+pub const SNAPSHOT_OPS: &[&str] = &[
+    "records",
+    "trace",
+    "logs",
+    "aggregate",
+    "assertions",
+    "plan",
+    "compare",
+];
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecHello {
     #[serde(default)]
@@ -63,6 +101,9 @@ pub struct ExecHello {
     pub proto: Vec<u8>,
     pub version: String,
     pub node: String,
+    /// Canonical identity of the store behind this policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_node_id: Option<String>,
     pub ops: Vec<String>,
     pub limits: ExecLimits,
 }
@@ -235,18 +276,26 @@ impl ExecPolicy {
                 "plan_v1",
                 "compare_v1",
                 "assertions_v1",
+                "assertion_joins_v1",
+                "snapshot_v1",
             ]
             .into_iter()
-            .filter(|f| {
-                f.starts_with("trace")
-                    || f.starts_with("sum")
-                    || ops.iter().any(|op| format!("{op}_v1") == *f)
+            .filter(|f| match *f {
+                "trace_cursor_v1" | "sum_exact_v1" => true,
+                "assertion_joins_v1" => ops.iter().any(|op| op == "assertions"),
+                "snapshot_v1" => ops.iter().any(|op| SNAPSHOT_OPS.contains(&op.as_str())),
+                _ => ops.iter().any(|op| format!("{op}_v1") == *f),
             })
             .map(str::to_string)
             .collect(),
             proto: vec![PROTOCOL_VERSION],
             version: version.to_owned(),
             node: self.node.clone(),
+            store_node_id: self
+                .data_dir
+                .as_deref()
+                .filter(|d| d.is_dir())
+                .and_then(|d| clio_fs::assertions::node_id(d).ok()),
             ops,
             limits: ExecLimits {
                 max_window_ms: self.max_window_ms,
@@ -282,6 +331,7 @@ pub fn serve_exec_once<R: Read, W: Write>(
     }
     let mut query: QueryV1 = serde_json::from_str(trimmed).context("decode QueryV1 JSON")?;
     query.validate().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let asked = query.clone();
     // Exec leaves execute locally only (single-level federation invariant).
     query.targets = TargetSelector::Local;
     query.tenant_id = None;
@@ -308,7 +358,9 @@ pub fn serve_exec_once<R: Read, W: Write>(
         targets: None,
         policy: Box::new(policy.to_quota_policy()),
     };
-    let result = execute_local_query(&query, &ctx)?;
+    let result = crate::snapshots::guarded(&asked, &ctx, |semantic| {
+        crate::execute_local(&query, &ctx, semantic)
+    })?;
     let line = serde_json::to_string(&result).context("encode ResultV1 JSON")?;
     writer.write_all(line.as_bytes())?;
     writer.write_all(b"\n")?;
@@ -346,20 +398,9 @@ pub fn exec_remote_ssh(
     let connect_secs = deadline.as_secs().clamp(1, 30);
     let args = ssh_exec_argv(destination, clio_bin, connect_secs);
 
-    if query.operation.cursor().is_some()
-        || matches!(query.operation.op_name(), "assertions" | "compare" | "plan")
-    {
-        let output = Command::new("ssh")
-            .args(&args)
-            .arg("--hello")
-            .stdin(Stdio::null())
-            .output()?;
-        if !output.status.success() || !capable(query, &serde_json::from_slice(&output.stdout)?) {
-            if matches!(query.operation.op_name(), "assertions" | "plan" | "compare") {
-                bail!("unsupported_operation")
-            }
-            bail!("unsupported_cursor");
-        }
+    if !required(query).is_empty() {
+        let hello = ssh_hello(&args)?;
+        capable(query, &hello)?;
     }
     let mut leaf_query = query.clone();
     leaf_query.targets = TargetSelector::Local;
@@ -437,14 +478,8 @@ pub fn exec_remote_unix(
     deadline: Duration,
 ) -> Result<ResultV1<Value>> {
     use std::os::unix::net::UnixStream;
-    if query.operation.cursor().is_some()
-        || matches!(query.operation.op_name(), "assertions" | "compare" | "plan")
-    {
-        if matches!(query.operation.op_name(), "assertions" | "plan" | "compare") {
-            bail!("unsupported_operation")
-        }
-        bail!("unsupported_cursor");
-    }
+    // This transport has no capability exchange.
+    capable(query, &Value::Null)?;
 
     let mut stream = UnixStream::connect(socket)
         .with_context(|| format!("connect unix query socket {}", socket.display()))?;
@@ -477,6 +512,68 @@ pub fn exec_remote_unix(
     Ok(result)
 }
 
+fn http_hello(agent: &ureq::Agent, origin: &str, bearer: Option<&Path>) -> Result<Value> {
+    let mut get = agent.get(format!("{origin}/v1/capabilities"));
+    if let Some(path) = bearer {
+        get = get.header(
+            "Authorization",
+            format!("Bearer {}", crate::targets::token(path)?),
+        );
+    }
+    Ok(serde_json::from_slice(
+        &get.call()?
+            .body_mut()
+            .with_config()
+            .limit(65536)
+            .read_to_vec()?,
+    )?)
+}
+/// Ask a remote leaf which store it reads. `None` is unverifiable.
+pub(crate) fn store_identity(
+    via: &crate::targets::Transport,
+    deadline: Duration,
+) -> Option<String> {
+    use crate::targets::Transport;
+    let hello = match via {
+        Transport::Http { origin, bearer } => {
+            crate::targets::validate_origin(origin, bearer.is_some()).ok()?;
+            let agent = ureq::Agent::config_builder()
+                .proxy(None)
+                .max_redirects(0)
+                .timeout_global(Some(deadline))
+                .build()
+                .new_agent();
+            http_hello(&agent, origin, bearer.as_deref()).ok()?
+        }
+        Transport::Ssh {
+            destination,
+            clio_bin,
+        } => {
+            crate::targets::validate_ssh_destination(destination).ok()?;
+            let connect_secs = deadline.as_secs().clamp(1, 30);
+            ssh_hello(&ssh_exec_argv(destination, clio_bin, connect_secs)).ok()?
+        }
+        Transport::Local { .. } | Transport::Unix { .. } => return None,
+    };
+    hello["store_node_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+fn ssh_hello(args: &[String]) -> Result<Value> {
+    let output = Command::new("ssh")
+        .args(args)
+        .arg("--hello")
+        .stdin(Stdio::null())
+        .output()?;
+    // An older peer may not know `--hello`; that is also a refusal.
+    Ok(if output.status.success() {
+        serde_json::from_slice(&output.stdout)?
+    } else {
+        Value::Null
+    })
+}
+
 pub fn exec_remote_http(
     origin: &str,
     bearer: Option<&Path>,
@@ -490,29 +587,9 @@ pub fn exec_remote_http(
         .timeout_global(Some(deadline))
         .build()
         .new_agent();
-    if query.operation.cursor().is_some()
-        || matches!(query.operation.op_name(), "assertions" | "compare" | "plan")
-    {
-        let mut get = agent.get(format!("{origin}/v1/capabilities"));
-        if let Some(path) = bearer {
-            get = get.header(
-                "Authorization",
-                format!("Bearer {}", crate::targets::token(path)?),
-            );
-        }
-        let hello: Value = serde_json::from_slice(
-            &get.call()?
-                .body_mut()
-                .with_config()
-                .limit(65536)
-                .read_to_vec()?,
-        )?;
-        if !capable(query, &hello) {
-            if matches!(query.operation.op_name(), "assertions" | "plan" | "compare") {
-                bail!("unsupported_operation")
-            }
-            bail!("unsupported_cursor");
-        }
+    if !required(query).is_empty() {
+        let hello = http_hello(&agent, origin, bearer)?;
+        capable(query, &hello)?;
     }
     let mut req = agent.post(format!("{origin}/v1/query"));
     if let Some(path) = bearer {
@@ -598,6 +675,8 @@ allowed_ops = ["status", "errors.top"]
             budget: QueryBudget::default(),
             encoding: OutputEncoding::Objects,
             tenant_id: None,
+            capture_snapshot: None,
+            snapshot: None,
         };
         let input = serde_json::to_vec(&denied_query).unwrap();
         let mut out = Vec::new();
@@ -617,11 +696,8 @@ allowed_ops = ["status", "errors.top"]
 #[test]
 fn trace_continuation_requires_explicit_feature() {
     let query:QueryV1=serde_json::from_value(serde_json::json!({"v":1,"operation":{"op":"trace","trace_id":"a".repeat(32),"cursor":"x"},"range":{"from_ms":1,"to_ms":2}})).unwrap();
-    assert!(!capable(&query, &serde_json::json!({"ops":["trace"]})));
-    assert!(capable(
-        &query,
-        &serde_json::json!(ExecPolicy::default().hello("1"))
-    ));
+    assert!(capable(&query, &serde_json::json!({"ops":["trace"]})).is_err());
+    assert!(capable(&query, &serde_json::json!(ExecPolicy::default().hello("1"))).is_ok());
 }
 
 #[test]
@@ -635,10 +711,13 @@ fn assertion_capability_negotiation() {
             serde_json::json!({"v":1,"operation":op,"range":{"from_ms":0,"to_ms":1}}),
         )
         .unwrap();
-        assert!(!capable(&query, &serde_json::json!({"ops":["records"]})));
-        assert!(capable(
-            &query,
-            &serde_json::json!(ExecPolicy::default().hello("test"))
-        ));
+        assert!(capable(&query, &serde_json::json!({"ops":["records"]})).is_err());
+        assert!(
+            capable(
+                &query,
+                &serde_json::json!(ExecPolicy::default().hello("test"))
+            )
+            .is_ok()
+        );
     }
 }

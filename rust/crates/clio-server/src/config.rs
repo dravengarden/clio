@@ -18,6 +18,8 @@ pub struct ClioConfig {
     pub artifacts_api: Option<crate::artifacts::Api>,
     pub assertions_api: Option<crate::services::Config>,
     pub assertions: Option<crate::assertions::Settings>,
+    /// Host-operator stream pins. Absent means no listener and no pin state.
+    pub pins_api: Option<crate::services::Config>,
     pub query_api: Option<crate::services::Config>,
     pub hub: Option<crate::services::Config>,
     pub relay: Option<crate::services::Config>,
@@ -262,6 +264,12 @@ pub struct StorageConfig {
     pub global_max_bytes: String,
     #[serde(default = "default_max_streams")]
     pub max_streams: usize,
+    /// Longest admissible stream pin, at most `365d`.
+    #[serde(default = "default_max_pin_ttl")]
+    pub max_pin_ttl: String,
+    /// Most bytes pins may hold; 25% of `global_max_bytes` when omitted, `0` disables pins.
+    #[serde(default)]
+    pub max_pinned_bytes: Option<String>,
     /// Optional local Unix group granted read-only (`0750`/`0640`) access to retained evidence.
     /// Writer-only state (`owner.lock`, credentials) remains strictly private (`0600`).
     #[serde(default)]
@@ -274,6 +282,8 @@ impl Default for StorageConfig {
             data_dir: default_data_dir(),
             global_max_bytes: default_global_max_bytes(),
             max_streams: default_max_streams(),
+            max_pin_ttl: default_max_pin_ttl(),
+            max_pinned_bytes: None,
             reader_group: None,
         }
     }
@@ -1074,6 +1084,15 @@ fn validate_config_and_load_secrets(
         );
     }
 
+    if let Err(e) = crate::pins::limits(cfg) {
+        report.error(
+            "storage",
+            "invalid_pin_limits",
+            e.to_string(),
+            Some("use `max_pin_ttl` up to `365d` and a `max_pinned_bytes` size"),
+        );
+    }
+
     // Signal checks.
     let logs_age_ok = check_duration_field(
         "signals.logs.max_age",
@@ -1802,6 +1821,9 @@ fn default_data_dir() -> PathBuf {
 }
 fn default_global_max_bytes() -> String {
     "2 GiB".into()
+}
+fn default_max_pin_ttl() -> String {
+    "30d".into()
 }
 fn default_max_streams() -> usize {
     64

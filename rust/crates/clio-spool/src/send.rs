@@ -28,6 +28,17 @@ impl Pacer {
         self.last = Instant::now();
     }
 }
+impl Pacer {
+    /// Time until this pool may send again, without blocking other tiers.
+    fn wait(&mut self) -> Option<Duration> {
+        self.tokens = (self.tokens + self.last.elapsed().as_secs_f64() * self.rate).min(self.rate);
+        self.last = Instant::now();
+        (self.tokens < 0.).then(|| Duration::from_secs_f64(-self.tokens / self.rate))
+    }
+    fn spend(&mut self, bytes: u64) {
+        self.tokens -= bytes as f64;
+    }
+}
 enum Outcome {
     Ack,
     Reject,
@@ -144,7 +155,7 @@ fn defer(state: &mut State, key: String, after: u64) {
         .saturating_add(jitter);
 }
 impl ShipConfig {
-    fn supports_range(&self) -> Result<bool> {
+    fn features(&self) -> Result<Vec<String>> {
         let agent = ureq::Agent::config_builder()
             .proxy(None)
             .max_redirects(0)
@@ -158,30 +169,51 @@ impl ShipConfig {
         if let Some(p) = &self.bearer_token_file {
             req = req.header("Authorization", format!("Bearer {}", token(p)?));
         }
-        let v: Value = serde_json::from_slice(
+        let mut v: Value = serde_json::from_slice(
             &req.call()?
                 .body_mut()
                 .with_config()
                 .limit(65536)
                 .read_to_vec()?,
         )?;
-        Ok(v["features"]
-            .as_array()
-            .is_some_and(|a| a.iter().any(|s| s == "source_range_v1")))
+        Ok(serde_json::from_value(v["features"].take()).unwrap_or_default())
+    }
+    /// Raw batches keep their exact provenance and go only where the operator
+    /// allowed them and the destination declares it can take them.
+    fn admits_raw(&self, e: &BatchEnvelopeV1) -> Result<bool> {
+        let listed = self.allow_raw_relay
+            && e.source_range.as_ref().is_some_and(|r| {
+                r.epoch.is_some()
+                    && self
+                        .raw_relay_streams
+                        .iter()
+                        .any(|s| clio_core::batch::digest(s.as_bytes()) == r.stream_id)
+            });
+        if !listed {
+            return Ok(false);
+        }
+        let features = self.features()?;
+        let has = |name: &str| features.iter().any(|f| f == name);
+        Ok(has("source_range_v1") && (self.hub_url.is_none() || has("raw_l0_import_v1")))
     }
     fn upload(&self, bytes: &[u8], l: Limits) -> Result<Outcome> {
         let mut b = serde_json::from_slice::<super::LocalBatch>(bytes)?.batch;
-        if b.envelope.source_range.is_some() && !self.supports_range().unwrap_or(false) {
+        if b.envelope.tier == BatchTier::RawRelay {
+            // Refuse once and keep the evidence; never retry into a 403.
+            if !self.admits_raw(&b.envelope)? {
+                return Ok(Outcome::Reject);
+            }
+        } else if b.envelope.source_range.is_some()
+            && !self
+                .features()
+                .is_ok_and(|f| f.iter().any(|f| f == "source_range_v1"))
+        {
             b.envelope.source_range = None;
         }
         let bytes = &serde_json::to_vec(&b)?;
         let payload = b
             .verified_bytes(l.max_batch_bytes, 64 << 20)
             .map_err(anyhow::Error::msg)?;
-        ensure!(
-            b.envelope.tier != BatchTier::RawRelay || self.allow_raw_relay,
-            "raw relay disabled"
-        );
         let route = if self.hub_url.is_some() {
             "/v1/import/batch"
         } else {
@@ -200,8 +232,20 @@ impl ShipConfig {
             &b.envelope,
         ))
     }
-    pub(super) fn deliver(&self, state: &mut State, l: Limits, pace: &mut Pacer) -> Result<bool> {
-        let (_, files) = self.scan()?;
+    pub(super) fn deliver(
+        &self,
+        state: &mut State,
+        l: Limits,
+        pace: &mut Pacer,
+        mut raw_pace: Option<&mut Pacer>,
+    ) -> Result<bool> {
+        let (_, mut files) = self.scan()?;
+        // A raw backlog never delays summaries, episodes or alerts.
+        files.sort_by_key(|e| e.tier == BatchTier::RawRelay);
+        let held = raw_pace.as_mut().and_then(|p| p.wait());
+        if held.is_some() {
+            files.retain(|e| e.tier != BatchTier::RawRelay || !e.is("ready"));
+        }
         let due = |key: &str| {
             state
                 .retries
@@ -226,6 +270,9 @@ impl ShipConfig {
                 }
                 let bytes = fs::read(&path)?;
                 pace.take(e.bytes);
+                if let Some(raw) = raw_pace.as_mut().filter(|_| e.tier == BatchTier::RawRelay) {
+                    raw.spend(e.bytes);
+                }
                 handles.push((e.key(), path, scope.spawn(move || self.upload(&bytes, l))));
             }
             Ok(handles
@@ -272,6 +319,11 @@ impl ShipConfig {
             }
         }
         self.save(state)?;
+        if let Some(wait) = held.filter(|_| !progress) {
+            // Only the raw rate stands between us and more work.
+            thread::sleep(wait.min(Duration::from_secs(1)));
+            return Ok(true);
+        }
         Ok(progress)
     }
     fn pull(&self, url: &str, l: Limits, pace: &mut Pacer) -> Result<Outcome> {

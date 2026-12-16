@@ -71,6 +71,83 @@ the recorded cutoff. Check coverage before interpreting latest state or
 absence. A missing store is unavailable. Compare reports reasons when a
 comparison is unsafe. Plan results remain separate per target.
 
+## Reproducible snapshots and stream pins
+
+Capture what a query read, then replay it later. Add `capture_snapshot: true`
+to a QueryV1 for `records`, `trace`, `logs`, `aggregate`, `assertions`, `plan`
+or `compare`. Keep the returned `snapshot`. Send the same query with that
+`snapshot` to read the same records. Pass `next.cursor` with it for page two.
+Change the budget or encoding freely. Any other change reports
+`semantic_hash_mismatch`.
+
+Read `snapshot_status` before using a replay. `reproducible` means every
+captured generation is present and intact. `snapshot_expired` lists reasons
+in `snapshot_reasons` and lowers coverage. A frontier is at most 32 KiB. Narrow
+the range or filter when a capture reports `snapshot_too_large`.
+
+A snapshot protects nothing from retention. Add a pin for that.
+
+```sh
+clio snapshot capture --data-dir ./data --from 24h --pin --ttl 14d --reason "dataset 7" > frontier.json
+clio snapshot verify --data-dir ./data frontier.json
+clio pin list --data-dir ./data
+clio pin release --data-dir ./data --kind logs --stream api PIN_ID
+```
+
+`verify` exits 0 when reproducible, 3 when expired and 1 on errors. Offline pin
+changes need a stopped owner. For a running collector, configure `[pins_api]`
+as in [clio.toml](../examples/clio.toml) and replace `--data-dir` with
+`--api-url http://127.0.0.1:4324 --token-file /etc/clio/pin-admin`. Streams
+belong to the host, so every pin token is an operator credential. Never issue
+one to a tenant.
+
+Every pin needs a TTL. `storage.max_pin_ttl` defaults to 30 days. Pins may hold
+at most `storage.max_pinned_bytes`, a quarter of `global_max_bytes` by default,
+and at least half of the reclaimable space stays free for new data. An active
+file counts at its full segment size. A refused pin reports
+`pin_budget_exceeded` or `pin_limit_exceeded`. Lowering the cap keeps existing
+pins and refuses new ones. A damaged `pins.json` stops eviction for that stream
+until it is repaired.
+
+## Assertion joins
+
+Use `semi_join` to keep left records or traces with a matching assertion. Use
+`left_join` to attach the latest assertion of each chain to every left item.
+Filter on an exact typed value, a chain state, or both.
+
+```sh
+clio inspect --data-dir ./data --from 24h --operation '{"op":"assertions","mode":"semi_join","left":"traces","key":"verdict","value_filter":{"eq":{"type":"string","value":"rejected"},"state":"active"}}'
+```
+
+A fork never counts as a match. Semi join lists it under `ambiguous`. An
+incomplete assertion scan leaves `matched` empty and reports `unverified`.
+Every federated target must advertise `assertion_joins_v1`.
+
+## Raw L0 off the host
+
+Summaries, episodes and alerts cover most fleets. Ship raw records only when a
+Hub must replay them. Read
+[ADR 0009](../specs/decisions/adr-0009-opt-in-l0-off-host-relay.md) first. Raw
+records can hold personal or business data that credential scrubbing keeps.
+
+1. Read the canonical node id from `<data_dir>/node-id`. Add it to
+   `authorized_node_ids` for this host's token on each relay and Hub. Raw export
+   stamps it on every tier, so alerts are refused without it.
+2. On the Hub, set `allow_raw_l0` on `[hub]` and on the token, and set all four
+   `raw_l0_*` caps. These pools are separate from the alert pools.
+3. On the host, set the three keys shown in
+   [ship.toml](../examples/ship.toml). Wildcards are refused.
+4. Run `clio ship check`, then watch `clio ship status` for rejected batches.
+
+On the Edge relay, use a dedicated tenant for raw traffic. Its quota covers all
+tiers together. Set `"allow_raw_l0": false` on the tokens of the alert tenant.
+The Edge summary Hub always refuses raw batches.
+
+The Hub drops raw batches after `raw_l0_max_age`. Queries over that time report
+`l0_hub_retention_gap`. Keep `l0-expiry.json` with the Hub data when moving it.
+Raw imports stop with `503` when it is damaged. Other tiers continue. Treat Hub
+answers as unverified because the Hub knows only what arrived.
+
 ## Journal acquisition on Linux
 
 Upgrade `clio serve` first. Earlier collectors cannot prove sync. Keep

@@ -9,11 +9,14 @@ mod compare;
 pub mod exec;
 pub mod import;
 pub mod jobs;
+pub mod l0;
 mod pages;
 mod perf;
 mod plan;
+mod snapshots;
 pub mod targets;
 pub mod trace;
+pub use snapshots::{capture_frontier, verify_frontier};
 
 use anyhow::{Result, bail};
 use clio_core::diagnostics::scrub_text;
@@ -123,6 +126,14 @@ fn apply_report_gaps(rep: &QueryReport, coverage: &mut Coverage, reasons: &mut V
 /// Execute a canonical `QueryV1` against local storage or a multi-target set
 /// resolved via `targets.toml` (`local`, `unix`, `ssh`).
 pub fn execute(query: &QueryV1, ctx: &QueryContext) -> Result<ResultV1<Value>> {
+    snapshots::guarded(query, ctx, |semantic| coordinate(query, ctx, semantic))
+}
+
+fn coordinate(
+    query: &QueryV1,
+    ctx: &QueryContext,
+    semantic: Option<String>,
+) -> Result<ResultV1<Value>> {
     let query = &ctx.bound(query);
     query.validate().map_err(|e| anyhow::anyhow!("{e}"))?;
     let effective_budget = match ctx.policy.admit(query) {
@@ -159,7 +170,7 @@ pub fn execute(query: &QueryV1, ctx: &QueryContext) -> Result<ResultV1<Value>> {
     }
 
     if matches!(query.targets, TargetSelector::Local) {
-        return execute_local_query(&bounded_query, ctx);
+        return execute_local(&bounded_query, ctx, semantic);
     }
     if let [target] = resolved.as_slice()
         && let [Transport::Local { data_dir }] = target.via.as_slice()
@@ -177,16 +188,17 @@ pub fn execute(query: &QueryV1, ctx: &QueryContext) -> Result<ResultV1<Value>> {
                 ..Default::default()
             }),
         };
-        return execute_local_query(&bounded_query, &local);
+        return execute_local(&bounded_query, &local, semantic);
     }
 
-    execute_federated(&bounded_query, &resolved, ctx)
+    execute_federated(&bounded_query, &resolved, ctx, semantic)
 }
 
 fn execute_federated(
     query: &QueryV1,
     resolved: &[ResolvedTarget],
     ctx: &QueryContext,
+    semantic: Option<String>,
 ) -> Result<ResultV1<Value>> {
     let qhash = query_hash(query)?;
     if !matches!(query.operation, OperationV1::Assertions(_)) {
@@ -204,7 +216,11 @@ fn execute_federated(
     match &mut leaf.operation {
         OperationV1::Assertions(a) => {
             assertions::resume(query, a)?;
-            if a.mode != "lookup" {
+            if a.joins() {
+                // Only the coordinator sees every variant of a chain.
+                a.value_filter = None;
+                a.candidates = Some(true);
+            } else if a.mode != "lookup" {
                 a.include_retracted = true;
             }
         }
@@ -235,7 +251,8 @@ fn execute_federated(
                             && let Some(page) = &mut result
                             && let Some(cursor) = page.next.as_ref().and_then(|n| n.cursor.clone())
                         {
-                            let mut next = leaf.clone();
+                            let mut next =
+                                snapshots::leaf(leaf, &target.id).unwrap_or_else(|| leaf.clone());
                             if let OperationV1::Assertions(a) = &mut next.operation {
                                 a.cursor = Some(cursor);
                             }
@@ -327,30 +344,33 @@ fn execute_federated(
     ) {
         (Resolution::L0, vec![])
     } else {
-        import::federation(query, &leaf_results)?
+        import::federation(query, &leaf_results, |id| {
+            identity(id, resolved, &attempts, ctx, per_target_deadline)
+        })?
     };
-    let (mut merged_data, extra_reasons, extra_truncated) =
-        if let OperationV1::Assertions(a) = &query.operation {
-            let incomplete = coverage != Coverage::Complete || truncated || answered != expected;
-            let result = assertions::merge(query, a, &leaf_results, incomplete)?;
-            if (incomplete || result.2) && answered > 0 {
-                coverage = Coverage::Partial;
-            }
-            result
-        } else if let OperationV1::Compare(c) = &query.operation {
-            (
-                compare::merge(c, &leaf_results, coverage != Coverage::Complete, truncated)?,
-                vec![],
-                false,
-            )
-        } else if matches!(
-            query.operation,
-            OperationV1::Trace { .. } | OperationV1::Records { .. }
-        ) {
-            pages::merge(query, &leaf_results, coverage)?
-        } else {
-            merge_federated_payloads(query, &leaf_results)
-        };
+    let (mut merged_data, extra_reasons, extra_truncated) = if let OperationV1::Assertions(a) =
+        &query.operation
+    {
+        let incomplete = coverage != Coverage::Complete || truncated || answered != expected;
+        let result = assertions::merge(query, a, &leaf_results, incomplete, answered == expected)?;
+        if (incomplete || result.2) && answered > 0 {
+            coverage = Coverage::Partial;
+        }
+        result
+    } else if let OperationV1::Compare(c) = &query.operation {
+        (
+            compare::merge(c, &leaf_results, coverage != Coverage::Complete, truncated)?,
+            vec![],
+            false,
+        )
+    } else if matches!(
+        query.operation,
+        OperationV1::Trace { .. } | OperationV1::Records { .. }
+    ) {
+        pages::merge(query, &leaf_results, coverage)?
+    } else {
+        merge_federated_payloads(query, &leaf_results)
+    };
     if matches!(query.operation, OperationV1::Plan { .. }) {
         merged_data["merge_mode"] = json!("per_target");
     }
@@ -358,6 +378,15 @@ fn execute_federated(
     if !partitions.is_empty() {
         merged_data["partitions"] = json!(partitions);
     }
+
+    let outcome = snapshots::federate(
+        query,
+        &leaf_results,
+        &missing,
+        semantic,
+        &mut reasons,
+        &mut coverage,
+    )?;
 
     let next = if pending.is_empty() {
         None
@@ -369,7 +398,8 @@ fn execute_federated(
         })
     };
 
-    bounded_result(
+    snapshots::bind(
+        query,
         ResultV1 {
             v: PROTOCOL_VERSION,
             op: query.operation.op_name().into(),
@@ -391,9 +421,37 @@ fn execute_federated(
             reasons,
             data: merged_data,
             next,
+            semantic_hash: None,
+            snapshot: None,
+            snapshot_status: None,
+            snapshot_reasons: vec![],
         },
-        query.budget,
+        outcome,
+        |r| bounded_result(r, query.budget),
     )
+}
+
+/// Canonical store identity behind the transport that answered for a target.
+fn identity(
+    id: &str,
+    resolved: &[ResolvedTarget],
+    attempts: &[TargetAttempt],
+    ctx: &QueryContext,
+    deadline: Duration,
+) -> Option<String> {
+    let label = &attempts.iter().find(|a| a.target == id)?.via;
+    match resolved
+        .iter()
+        .find(|t| t.id == id)?
+        .via
+        .iter()
+        .find(|v| v.label() == *label)?
+    {
+        Transport::Local { data_dir } => {
+            clio_fs::assertions::node_id(data_dir.as_ref().or(ctx.data_dir.as_ref())?).ok()
+        }
+        remote => exec::store_identity(remote, deadline),
+    }
 }
 
 fn run_single_target(
@@ -423,7 +481,7 @@ fn run_single_target(
                     targets: None,
                     policy: Box::new(StaticQuotaPolicy::default()),
                 };
-                execute_local_query(query, &local_ctx)
+                execute_local(query, &local_ctx, None)
             }
             Transport::Http { origin, bearer } => {
                 exec::exec_remote_http(origin, bearer.as_deref(), query, deadline)
@@ -532,7 +590,9 @@ fn merge_federated_payloads(
             (json!(merged), reasons, truncated)
         }
         OperationV1::Aggregate { .. }
-            if leaves.iter().all(|(_, r)| r.resolution == Resolution::L0) =>
+            if leaves
+                .iter()
+                .all(|(_, r)| matches!(r.resolution, Resolution::L0 | Resolution::Mixed)) =>
         {
             let mut groups = BTreeMap::<(Option<u64>, String), AlgebraicPartial>::new();
             for (_, res) in leaves {
@@ -635,6 +695,14 @@ fn merge_federated_payloads(
 /// Execute a validated `QueryV1` strictly against local storage (`ctx.data_dir`
 /// / `ctx.dirs`). Used directly by Mode 0 CLI, `clio exec`, and `clio-mcp`.
 pub fn execute_local_query(query: &QueryV1, ctx: &QueryContext) -> Result<ResultV1<Value>> {
+    snapshots::guarded(query, ctx, |semantic| execute_local(query, ctx, semantic))
+}
+
+fn execute_local(
+    query: &QueryV1,
+    ctx: &QueryContext,
+    semantic: Option<String>,
+) -> Result<ResultV1<Value>> {
     let query = &ctx.bound(query);
     query.validate().map_err(|e| anyhow::anyhow!("{e}"))?;
     let effective_budget = match ctx.policy.admit(query) {
@@ -644,6 +712,14 @@ pub fn execute_local_query(query: &QueryV1, ctx: &QueryContext) -> Result<Result
     let mut bounded = query.clone();
     bounded.budget = effective_budget;
     let qhash = query_hash(&bounded)?;
+    let asked = bounded.clone();
+    snapshots::admissible(ctx, &bounded)?;
+    let mut captured = None;
+    if bounded.captures() {
+        let frontier = snapshots::capture(ctx, &bounded, semantic.clone(), &[])?;
+        bounded = bounded.replaying(frontier.clone());
+        captured = Some(frontier);
+    }
     let start = Instant::now();
     let (inc_from, inc_to) = bounded
         .range
@@ -652,7 +728,7 @@ pub fn execute_local_query(query: &QueryV1, ctx: &QueryContext) -> Result<Result
     let now_ms = clio_fs::now_epoch_ms();
 
     let mut resolution = Resolution::L0;
-    let (data, coverage, reasons, truncated, authority) = if let Some(dir) =
+    let (data, mut coverage, mut reasons, truncated, authority) = if let Some(dir) =
         ctx.auth.as_ref().and_then(AuthContext::hub)
         && !matches!(
             bounded.operation,
@@ -660,13 +736,15 @@ pub fn execute_local_query(query: &QueryV1, ctx: &QueryContext) -> Result<Result
         )
         && let Some(tenant) = ctx.tenant()
     {
-        let (data, res, truncated) = import::read(dir, &tenant, &bounded)?;
-        resolution = res;
+        let mut answer = import::answer(dir, &tenant, &bounded)?;
+        resolution = answer.resolution;
+        let coverage = answer.coverage();
+        answer.reasons.insert(0, "imported_subset".into());
         (
-            data,
-            Coverage::Unverified,
-            vec!["imported_subset".into()],
-            truncated,
+            answer.data,
+            coverage,
+            answer.reasons,
+            answer.truncated,
             None,
         )
     } else {
@@ -690,6 +768,7 @@ pub fn execute_local_query(query: &QueryV1, ctx: &QueryContext) -> Result<Result
                 filter,
             } => exec_local_logs(
                 ctx,
+                &bounded,
                 service.as_deref(),
                 *level,
                 contains.as_deref(),
@@ -707,6 +786,7 @@ pub fn execute_local_query(query: &QueryV1, ctx: &QueryContext) -> Result<Result
                 filter,
             } => exec_local_aggregate(
                 ctx,
+                &bounded,
                 service.as_deref(),
                 group_by.as_deref(),
                 *bucket_ms,
@@ -798,6 +878,14 @@ pub fn execute_local_query(query: &QueryV1, ctx: &QueryContext) -> Result<Result
         }
     };
 
+    let outcome = snapshots::outcome(
+        ctx,
+        &bounded,
+        semantic,
+        captured,
+        &mut reasons,
+        &mut coverage,
+    );
     let attempt = TargetAttempt {
         target: ctx.node_id.clone(),
         via: "local".into(),
@@ -808,7 +896,8 @@ pub fn execute_local_query(query: &QueryV1, ctx: &QueryContext) -> Result<Result
         reason: reasons.first().cloned(),
     };
 
-    bounded_result(
+    snapshots::bind(
+        &asked,
         ResultV1 {
             v: PROTOCOL_VERSION,
             op: bounded.operation.op_name().into(),
@@ -838,8 +927,13 @@ pub fn execute_local_query(query: &QueryV1, ctx: &QueryContext) -> Result<Result
             reasons,
             data,
             next: None,
+            semantic_hash: None,
+            snapshot: None,
+            snapshot_status: None,
+            snapshot_reasons: vec![],
         },
-        bounded.budget,
+        outcome,
+        |r| bounded_result(r, bounded.budget),
     )
 }
 
@@ -905,6 +999,9 @@ fn bounded_result(mut result: ResultV1<Value>, budget: QueryBudget) -> Result<Re
             result.coverage = Coverage::Partial;
             result.data = match result.op.as_str() {
                 "compare" => json!({"comparable":false,"incomparable_reasons":["truncated"]}),
+                "assertions" if result.data.get("join_honesty").is_some() => {
+                    json!({"matched":[],"rows":[],"join_honesty":"unverified"})
+                }
                 "assertions" => json!({"anti_join_honesty":"unverified","state":"unknown"}),
                 _ => json!({}),
             };
@@ -1128,6 +1225,7 @@ fn configured(path: &std::path::Path, spec: &QuerySpec) -> Result<clio_core::Que
 #[allow(clippy::too_many_arguments)]
 fn exec_local_logs(
     ctx: &QueryContext,
+    query: &QueryV1,
     service: Option<&str>,
     level: Option<Severity>,
     contains: Option<&str>,
@@ -1155,6 +1253,18 @@ fn exec_local_logs(
         limit: budget.max_rows as usize,
         max_bytes: budget.max_bytes as usize,
     };
+    if query.snapshot.is_some() {
+        let (merged, reasons) = snapshots::logs(ctx, query, &spec);
+        let coverage = if resolve_log_dirs(ctx).0.is_empty() {
+            Coverage::Unavailable
+        } else if reasons.is_empty() {
+            Coverage::Complete
+        } else {
+            Coverage::Partial
+        };
+        let data = format_logs_data(&merged.rows, merged.discard_max_ts, encoding);
+        return Ok((data, coverage, reasons, merged.truncated, None));
+    }
     if let Some(path) = &ctx.sources {
         let output = configured(path, &spec)?;
         return Ok((
@@ -1208,9 +1318,63 @@ fn exec_local_logs(
     ))
 }
 
+fn aggregate_spec(
+    service: Option<&str>,
+    group_by: Option<&str>,
+    bucket_ms: Option<u64>,
+    metric_field: Option<&str>,
+    filter: Option<&str>,
+    (from_ms, to_ms): (u64, u64),
+    budget: &QueryBudget,
+) -> Result<AggregateSpec> {
+    Ok(AggregateSpec {
+        filter: QuerySpec {
+            from_ms: Some(from_ms),
+            to_ms: Some(to_ms),
+            min_level: None,
+            service: service.map(str::to_owned),
+            code: None,
+            contains: None,
+            field_equals: BTreeMap::new(),
+            filter: filter
+                .map(|expr| Filter::parse(expr).map_err(|e| anyhow::anyhow!("invalid filter: {e}")))
+                .transpose()?,
+            limit: 0,
+            max_bytes: 0,
+        },
+        group_by: vec![group_by.unwrap_or("service").to_owned()],
+        bucket_ms,
+        metric_field: metric_field.map(str::to_owned),
+        top: budget.max_groups as usize,
+    })
+}
+
+/// Algebraic groups, keyed by time bucket and dimension values.
+type Groups = BTreeMap<(Option<u64>, BTreeMap<String, String>), AlgebraicPartial>;
+fn group_rows(groups: Groups, limit: usize) -> Vec<Value> {
+    groups
+        .into_iter()
+        .take(limit)
+        .map(|((bucket_ms, key), part)| {
+            let mut group = json!({
+                "bucket_ms": bucket_ms,"sum":part.sum,"samples":part.samples,
+                "key": key,
+                "count": part.count,
+                "failures": part.failures,
+                "min": part.min,
+                "max": part.max,
+            });
+            if let Some(n) = part.sum_exact {
+                group["sum_exact"] = n.into();
+            }
+            group
+        })
+        .collect()
+}
 #[allow(clippy::too_many_arguments)]
 fn exec_local_aggregate(
     ctx: &QueryContext,
+    query: &QueryV1,
     service: Option<&str>,
     group_by: Option<&str>,
     bucket_ms: Option<u64>,
@@ -1230,36 +1394,29 @@ fn exec_local_aggregate(
             None,
         ));
     }
-    let filter = match filter_expr {
-        Some(expr) => {
-            Some(Filter::parse(expr).map_err(|e| anyhow::anyhow!("invalid filter: {e}"))?)
-        }
-        None => None,
-    };
-    let spec = AggregateSpec {
-        filter: QuerySpec {
-            from_ms: Some(inc_from),
-            to_ms: Some(inc_to),
-            min_level: None,
-            service: service.map(str::to_owned),
-            code: None,
-            contains: None,
-            field_equals: BTreeMap::new(),
-            filter,
-            limit: 0,
-            max_bytes: 0,
-        },
-        group_by: vec![group_by.unwrap_or("service").to_owned()],
+    let spec = aggregate_spec(
+        service,
+        group_by,
         bucket_ms,
-        metric_field: metric_field.map(str::to_owned),
-        top: budget.max_groups as usize,
-    };
-    let mut merged_groups: BTreeMap<(Option<u64>, BTreeMap<String, String>), AlgebraicPartial> =
-        BTreeMap::new();
+        metric_field,
+        filter_expr,
+        (inc_from, inc_to),
+        budget,
+    )?;
+    let mut merged_groups = Groups::new();
     let mut coverage = Coverage::Complete;
     let mut truncated = false;
     for dir in &dirs {
-        match aggregate_dir(dir, &spec) {
+        let report = if query.snapshot.is_some() {
+            match snapshots::aggregate(ctx, query, dir, &spec) {
+                Ok(None) => continue,
+                Ok(Some(rep)) => Ok(rep),
+                Err(e) => Err(e),
+            }
+        } else {
+            aggregate_dir(dir, &spec)
+        };
+        match report {
             Ok(rep) => {
                 if rep.coverage == Coverage::Partial {
                     coverage = Coverage::Partial;
@@ -1267,17 +1424,8 @@ fn exec_local_aggregate(
                 truncated |= rep.truncated;
                 reasons.extend(rep.reasons);
                 for g in rep.groups {
+                    let part = snapshots::partial(&g);
                     let entry = merged_groups.entry((g.bucket_ms, g.key)).or_default();
-                    let part = AlgebraicPartial {
-                        count: g.count.cast_signed(),
-                        failures: g.error_count.cast_signed(),
-                        sum: g.metric.as_ref().map_or(0.0, |m| m.sum),
-                        samples: g.metric.as_ref().map_or(0, |m| m.samples),
-                        sum_exact: g.metric.as_ref().and_then(|m| m.sum_exact.clone()),
-                        min: g.metric.as_ref().map(|m| m.min),
-                        max: g.metric.as_ref().map(|m| m.max),
-                        histogram: None,
-                    };
                     let _ = entry.merge(&part);
                 }
             }
@@ -1287,24 +1435,7 @@ fn exec_local_aggregate(
             }
         }
     }
-    let groups: Vec<Value> = merged_groups
-        .into_iter()
-        .take(budget.max_groups as usize)
-        .map(|((bucket_ms, key), part)| {
-            let mut group = json!({
-                "bucket_ms": bucket_ms,"sum":part.sum,"samples":part.samples,
-                "key": key,
-                "count": part.count,
-                "failures": part.failures,
-                "min": part.min,
-                "max": part.max,
-            });
-            if let Some(n) = part.sum_exact {
-                group["sum_exact"] = n.into();
-            }
-            group
-        })
-        .collect();
+    let groups = group_rows(merged_groups, budget.max_groups as usize);
     Ok((
         json!({ "groups": groups }),
         coverage,
@@ -1704,6 +1835,8 @@ fn exec_local_trace(
         },
         encoding: OutputEncoding::Objects,
         tenant_id: None,
+        capture_snapshot: None,
+        snapshot: None,
     };
     let mut result = pages::scan(ctx, &q)?;
     if let Some(m) = result.0.as_object_mut() {
@@ -2565,6 +2698,8 @@ pub fn assemble_evidence_packet(
         },
         encoding: OutputEncoding::Objects,
         tenant_id: ctx.tenant(),
+        capture_snapshot: None,
+        snapshot: None,
     };
 
     let res = execute(&q, ctx)?;
@@ -2681,6 +2816,8 @@ mod tests {
                 budget: QueryBudget::default(),
                 encoding: OutputEncoding::Objects,
                 tenant_id: None,
+                capture_snapshot: None,
+                snapshot: None,
             },
             &ctx,
         )
@@ -2704,6 +2841,8 @@ mod tests {
                 budget: QueryBudget::default(),
                 encoding: OutputEncoding::Objects,
                 tenant_id: None,
+                capture_snapshot: None,
+                snapshot: None,
             },
             &ctx,
         )
@@ -2725,6 +2864,8 @@ mod tests {
                 budget: QueryBudget::default(),
                 encoding: OutputEncoding::Objects,
                 tenant_id: None,
+                capture_snapshot: None,
+                snapshot: None,
             },
             &ctx,
         )
@@ -2746,6 +2887,8 @@ mod tests {
                 budget: QueryBudget::default(),
                 encoding: OutputEncoding::Objects,
                 tenant_id: None,
+                capture_snapshot: None,
+                snapshot: None,
             },
             &ctx,
         )
@@ -2869,6 +3012,8 @@ mod tests {
                 budget: QueryBudget::default(),
                 encoding: OutputEncoding::Objects,
                 tenant_id: None,
+                capture_snapshot: None,
+                snapshot: None,
             },
             &fed_ctx,
         )
@@ -2893,6 +3038,8 @@ mod tests {
                 budget: QueryBudget::default(),
                 encoding: OutputEncoding::Objects,
                 tenant_id: None,
+                capture_snapshot: None,
+                snapshot: None,
             },
             &single_ctx,
         )
@@ -2908,5 +3055,26 @@ mod tests {
         for r in [&root_a, &root_b, &root_all] {
             let _ = std::fs::remove_dir_all(r);
         }
+    }
+}
+
+#[cfg(test)]
+mod protocol_test {
+    use clio_core::{Definition, LocalSink, LogRecord};
+    /// One record per number: millisecond `n` on trace `n`.
+    pub(crate) fn record_store(dir: &std::path::Path, numbers: &[u64]) {
+        let mut store = clio_fs::LogFsStore::open(dir, None).unwrap();
+        let service = std::sync::Arc::new(Definition::service("api"));
+        for n in numbers {
+            let rec = LogRecord {
+                time_unix_nano: Some(n * 1_000_000),
+                received_unix_nano: n * 1_000_000,
+                trace_id: Some(format!("{n:032x}")),
+                attributes: serde_json::json!({ "n": n }).as_object().unwrap().clone(),
+                ..Default::default()
+            };
+            store.write(&rec, Some(&service)).unwrap();
+        }
+        store.flush().unwrap();
     }
 }

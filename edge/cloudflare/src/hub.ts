@@ -130,6 +130,9 @@ export function capabilities(env: Env, ctx: AuthContext) {
     artifacts_v1: env.ARTIFACTS_ENABLED === true,
     plan_v1: false,
     compare_v1: false,
+    assertion_joins_v1: false,
+    snapshot_v1: false,
+    raw_l0_import_v1: false,
     version: "1",
     ops,
     supported_import_encodings: ["json"],
@@ -140,6 +143,19 @@ export function capabilities(env: Env, ctx: AuthContext) {
       max_rows: 256,
       max_groups: 128,
     },
+  };
+}
+/** What a shipper or drainer negotiates. Reads no D1, R2 or Durable Object. */
+export function transport(env: Env, ctx: AuthContext) {
+  return {
+    node: env.NODE_ID,
+    proto: [1],
+    version: "1",
+    // Summaries carry no L0 source ranges; only the relay keeps envelopes whole.
+    features: ctx.role === "hub_import" ? [] : ["source_range_v1"],
+    raw_l0_import_v1: false,
+    supported_import_encodings: ["json"],
+    limits: { max_batch_bytes: maxBatch(env) },
   };
 }
 export async function scan(db: D1Database, ctx: AuthContext, from: number, to: number) {

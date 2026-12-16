@@ -1034,6 +1034,67 @@ def check_query_v1_contract(root: pathlib.Path, spec: str) -> None:
         raise AssertionError(f"QueryV1 accepted invalid payload {invalid}")
 
 
+def check_stage_c_contracts(root: pathlib.Path, doc: dict[str, Any]) -> None:
+    """Snapshot, join, pin and raw L0 contracts stay identical to their OpenAPI copies."""
+    schemas = doc["components"]["schemas"]
+
+    def contract(name: str) -> dict[str, Any]:
+        value = json.loads((root / f"contracts/{name}.json").read_text(encoding="utf-8"))
+        assert value.pop("$schema") == "https://json-schema.org/draft/2020-12/schema"
+        value.pop("$id")
+        return value
+
+    def refuses(schema: dict[str, Any], label: str, values: list[Any]) -> None:
+        for value in values:
+            try:
+                validate_value(schemas, schema, value, label)
+            except AssertionError:
+                continue
+            raise AssertionError(f"{label} accepted {value}")
+
+    frontier = contract("snapshot-frontier-v1")
+    examples = frontier.pop("examples")
+    assert frontier == schemas["SnapshotFrontierV1"], "SnapshotFrontierV1 drifted from OpenAPI"
+    for example in examples:
+        validate_value(schemas, frontier, example, "SnapshotFrontierV1")
+        body = {k: v for k, v in example.items() if k not in {"snapshot_id", "created_ms", "pin_ids"}}
+        digest = hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        assert example["snapshot_id"] == "snap_" + digest, "frontier example digest"
+    refuses(frontier, "SnapshotFrontierV1", [
+        examples[0] | change for change in ({"v": 2}, {"targets": []}, {"snapshot_id": "x"}, {"extra": 1})
+    ])
+
+    query = contract("query-v1")
+    query.pop("examples")
+    mirrored = json.loads(json.dumps(schemas["QueryV1"]))
+    assert mirrored["properties"].pop("snapshot") == {"$ref": "#/components/schemas/SnapshotFrontierV1"}
+    assert query["properties"].pop("snapshot")["type"] == "object"
+    assert query == mirrored, "QueryV1 drifted from OpenAPI"
+    operation = query["properties"]["operation"]["properties"]
+    assert {"semi_join", "left_join"} <= set(operation["mode"]["enum"])
+    assert operation["value_filter"]["additionalProperties"] is False
+
+    record = contract("l0-record-v1")
+    for example in record.pop("examples"):
+        validate_value(schemas, record, example, "L0RecordV1")
+        refuses(record, "L0RecordV1", [
+            {k: v for k, v in example.items() if k != "origin"}, example | {"v": 2}, example | {"row": {}},
+        ])
+
+    streams = doc["paths"]["/v1/pins/streams"]
+    release = doc["paths"]["/v1/pins/streams/{kind}/{stream}/{pin_id}"]
+    assert "200" in streams["get"]["responses"]
+    assert {"200", "400", "403", "404", "409", "422", "503"} <= streams["post"]["responses"].keys()
+    assert {"200", "403", "404", "503"} <= release["delete"]["responses"].keys()
+    pin = {"kind": "logs", "stream": "app", "min_generation": 1, "max_generation": 3}
+    validate_value(schemas, schemas["StreamPinRequest"], pin | {"ttl_ms": 1000}, "StreamPinRequest")
+    validate_value(schemas, schemas["StreamPin"],
+                   pin | {"pin_id": "p", "created_ms": 1, "expires_ms": 2}, "StreamPin")
+    refuses(schemas["StreamPinRequest"], "StreamPinRequest", [
+        pin, pin | {"ttl_ms": 0}, pin | {"ttl_ms": 1, "kind": "metrics"}, pin | {"ttl_ms": 1, "stream": "../x"},
+    ])
+
+
 def main() -> int:
     root = pathlib.Path(__file__).resolve().parent.parent
     spec = (root / "spec/openapi.yaml").read_text(encoding="utf-8")
@@ -1064,6 +1125,7 @@ def main() -> int:
     assert {"application/json", "application/octet-stream", "application/zstd"} <= push["requestBody"]["content"].keys()
     assert "X-Clio-Batch-Envelope" in str(push["parameters"])
     check_plan_contract(root)
+    check_stage_c_contracts(root, doc)
     rule = json.loads((root / "contracts/rule-v1.json").read_text(encoding="utf-8"))
     assert rule["$schema"] == "https://json-schema.org/draft/2020-12/schema"
     assert rule["properties"]["input"]["enum"] == ["log", "span", "metric"]

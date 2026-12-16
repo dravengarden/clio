@@ -278,8 +278,20 @@ impl McpServer {
         }
 
         if topic == "capabilities" {
+            let permits = |op: &str| self.ctx.auth.as_ref().is_none_or(|a| a.permits(op));
+            let mut features: Vec<_> = ["assertions", "plan", "compare"]
+                .into_iter()
+                .filter(|op| permits(op))
+                .map(|op| format!("{op}_v1"))
+                .collect();
+            if permits("assertions") {
+                features.push("assertion_joins_v1".into());
+            }
+            if clio_query::exec::SNAPSHOT_OPS.iter().any(|op| permits(op)) {
+                features.push("snapshot_v1".into());
+            }
             return Ok(json!({
-                "topic": "capabilities","features":(["assertions","plan","compare"].into_iter().filter(|op|self.ctx.auth.as_ref().is_none_or(|a|a.permits(op))).map(|op|format!("{op}_v1")).collect::<Vec<_>>()),
+                "topic": "capabilities","features":features,
                 "proto": [PROTOCOL_VERSION],
                 "read_only": true,
                 "encodings": ["objects", "rows"],
@@ -296,7 +308,7 @@ impl McpServer {
             return Err(json!({
                 "error": format!("unknown describe topic `{topic}`"),
                 "valid_topics": [
-                    "root", "targets", "capabilities", "status", "logs", "assertions","compare","plan","records","aggregate",
+                    "root", "targets", "capabilities", "status", "logs", "snapshot", "assertions","compare","plan","records","aggregate",
                     "metrics", "trace", "errors.top", "errors.show", "errors.compare",
                     "slow.top", "slow.show", "perf.compare", "episodes", "evidence", "job"
                 ]
@@ -340,6 +352,8 @@ impl McpServer {
             },
             encoding,
             tenant_id: self.ctx.tenant(),
+            capture_snapshot: None,
+            snapshot: None,
         };
         self.execute_query(query)
     }
@@ -390,6 +404,16 @@ impl McpServer {
             })
         })?;
 
+        let snapshot = args
+            .get("snapshot")
+            .map(|v| serde_json::from_value(v.clone()))
+            .transpose()
+            .map_err(|e| {
+                json!({
+                    "error": format!("invalid snapshot: {e}"),
+                    "stub": operation_ts_stub("snapshot").unwrap_or_default()
+                })
+            })?;
         let max_rows = args
             .get("limit")
             .and_then(Value::as_u64)
@@ -414,6 +438,8 @@ impl McpServer {
             },
             encoding,
             tenant_id: self.ctx.tenant(),
+            capture_snapshot: args.get("capture_snapshot").and_then(Value::as_bool),
+            snapshot,
         };
         self.execute_query(query)
     }
@@ -753,7 +779,17 @@ fn parse_operation(
 pub fn operation_ts_stub(topic: &str) -> Option<&'static str> {
     Some(match topic {
         "assertions" => {
-            r#"type AssertionsArgs={op:"assertions",mode:"lookup"|"latest"|"anti_join",key?:string,lineage_id?:string,as_of_recorded_ns?:string,cursor?:string,targets?:object[]}"#
+            r#"type AssertionsArgs={op:"assertions",mode:"lookup"|"latest"|"anti_join"|"semi_join"|"left_join",left?:"records"|"traces",key?:string,lineage_id?:string,value_filter?:{eq?:{type:"bool"|"int"|"float"|"string"|"json",value:unknown},state?:"active"|"retracted"|"conflict"},as_of_recorded_ns?:string,cursor?:string,targets?:object[]}
+// value_filter: joins only. semi_join -> {matched,ambiguous,unaddressable_count,join_honesty}; left_join -> {rows:{target,assertions,unmatched}[],unaddressable_count,join_honesty}
+// join_honesty "unverified": never read a missing match as absence"#
+        }
+        "snapshot" => {
+            r#"type SnapshotArgs={capture_snapshot?:true,snapshot?:SnapshotFrontierV1}
+// Add to records|trace|logs|aggregate|assertions|plan|compare. Capture returns result.snapshot
+// (<=32 KiB, else snapshot_too_large). Replay: same op, targets and absolute from_ms/to_ms plus
+// snapshot; pass next.cursor for page 2. Budget and encoding may change.
+// Result: snapshot_status "reproducible"|"snapshot_expired", snapshot_reasons?, semantic_hash.
+// Expired data is partial evidence. Pins are created by operators, never by these tools."#
         }
         "plan" => r#"type PlanArgs={op:"plan",plan:object}"#,
         "compare" => {
@@ -816,7 +852,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "topic": { "type": "string", "description": "root | targets | capabilities | <op name> | evidence | job" }
+                    "topic": { "type": "string", "description": "root | targets | capabilities | snapshot | <op name> | evidence | job" }
                 }
             }
         }),
@@ -850,7 +886,9 @@ pub fn tool_definitions() -> Vec<Value> {
                     "args": { "type": "object" },
                     "limit": { "type": "integer" },
                     "encoding": { "type": "string", "enum": ["objects", "rows"] },
-                    "max_bytes": { "type": "integer" }
+                    "max_bytes": { "type": "integer" },
+                    "capture_snapshot": { "type": "boolean" },
+                    "snapshot": { "type": "object" }
                 }
             }
         }),
@@ -1034,6 +1072,8 @@ mod tests {
             "episodes",
             "evidence",
             "job",
+            "assertions",
+            "snapshot",
         ] {
             let stub_call = srv
                 .handle_message(&json!({
@@ -1068,7 +1108,29 @@ mod tests {
             .unwrap();
         assert!(page["data"]["records"][0]["origin"]["generation"].is_string());
         assert!(operation_ts_stub("records").unwrap().contains("select"));
-        for topic in ["assertions", "plan", "compare"] {
+        // A captured frontier survives the tool boundary and replays unchanged.
+        let call = |srv: &mut McpServer, args: Value| -> Value {
+            let r = srv
+                .handle_message(&json!({"jsonrpc":"2.0","id":9,"method":"tools/call",
+                    "params":{"name":"clio_query","arguments":args}}))
+                .unwrap();
+            serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+        let to_ms = clio_fs::now_epoch_ms();
+        let mut args = json!({"op":"records","from_ms":to_ms-3_600_000,"to_ms":to_ms,"max_bytes":32768,"capture_snapshot":true});
+        let first = call(&mut srv, args.clone());
+        assert_eq!(first["snapshot_status"], "reproducible", "{first}");
+        args.as_object_mut().unwrap().remove("capture_snapshot");
+        args["snapshot"] = first["snapshot"].clone();
+        let again = call(&mut srv, args);
+        assert_eq!(again["snapshot_status"], "reproducible", "{again}");
+        assert_eq!(again["data"], first["data"]);
+        let features =
+            srv.tool_describe(&json!({"topic":"capabilities"})).unwrap()["features"].clone();
+        for f in ["snapshot_v1", "assertion_joins_v1"] {
+            assert!(features.as_array().unwrap().contains(&json!(f)));
+        }
+        for topic in ["assertions", "plan", "compare", "snapshot"] {
             assert!(operation_ts_stub(topic).unwrap().contains(topic));
         }
         assert_eq!(tool_definitions().len(), 5);

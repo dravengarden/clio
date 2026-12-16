@@ -1,0 +1,83 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/dravengarden/clio/contracts/l0-record-v1.json",
+  "title": "Clio L0RecordV1 Contract",
+  "description": "One lossless stored record inside a raw_relay batch. Bytes keep the origin of the store that wrote them.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "v",
+    "origin",
+    "record",
+    "definition"
+  ],
+  "properties": {
+    "v": {
+      "type": "integer",
+      "enum": [
+        1
+      ]
+    },
+    "origin": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "node_id",
+        "stream_id",
+        "generation",
+        "ordinal",
+        "epoch"
+      ],
+      "properties": {
+        "node_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,95}$"
+        },
+        "stream_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Must equal the envelope source_range.stream_id."
+        },
+        "generation": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]{0,19})$"
+        },
+        "ordinal": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]{0,19})$"
+        },
+        "epoch": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        }
+      }
+    },
+    "record": {
+      "type": "object",
+      "description": "The canonical stored LogRecord, after credential scrubbing."
+    },
+    "definition": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "The resolved Definition, or null when the record has none."
+    }
+  },
+  "examples": [
+    {
+      "v": 1,
+      "origin": {
+        "node_id": "node-a",
+        "stream_id": "e23ca216d98716e2b55ead785a665da4ae05a8681d382da7eba169de25c34943",
+        "epoch": "0123456789abcdef0123456789abcdef",
+        "generation": "1",
+        "ordinal": "0"
+      },
+      "record": {
+        "received_unix_nano": 1700000000000000000
+      },
+      "definition": null
+    }
+  ]
+}

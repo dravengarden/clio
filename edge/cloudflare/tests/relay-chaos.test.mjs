@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { runtime, batch, item } from "./runtime.mjs";
+import { runtime, batch, hash, item, tokens } from "./runtime.mjs";
 
 test("native ingress identity, digest, MIME and length binding, JSON compatibility", async () => {
   const { call, push, send, bucket, db, sweep } = runtime();
@@ -170,4 +170,44 @@ test("lease sequence and tenant quota reject overflow without wrapping", async (
   assert.equal(db.prepare("select lease_id from relay_batches").get().lease_id, null);
   db.exec("update tenant_quotas set bytes='18446744073709551615'");
   assert.equal((await send(push(batch({ batch_id: "b" })))).status, 429);
+});
+
+test("raw L0 relays with its provenance intact, honours per-token refusal and never imports", async () => {
+  const rt = runtime({ ENABLE_HUB: false });
+  const source_range = {
+    stream_id: hash("logs/api"),
+    epoch: "0".repeat(32),
+    start_generation: 1,
+    start_byte: 0,
+    end_generation: 1,
+    end_byte: 64,
+  };
+  const raw = batch({ tier: "raw_relay", source_range });
+  const touched = [];
+  rt.env.DB.hook = (_when, list) => touched.push(...list);
+  for (const role of ["relay_producer", "relay_drainer"]) {
+    const caps = await (await rt.call("capabilities", role)).json();
+    assert.deepEqual(caps.features, ["source_range_v1"]);
+    assert.equal(caps.raw_l0_import_v1, false);
+  }
+  assert.equal(touched.length, 0, "negotiation is free of D1 operations");
+  assert.equal((await rt.call("capabilities", "query_read")).status, 404);
+  assert.equal((await rt.call("capabilities", "doorbell")).status, 403);
+  const req = rt.push(raw);
+  assert.equal((await rt.send(req)).status, 200);
+  assert.equal(rt.bucket.stream, req.body, "the body streams through unbuffered");
+  assert.deepEqual((await rt.lease()).envelope.source_range, source_range);
+
+  const refused = tokens.map((t) => ({ ...t, allow_raw_l0: false }));
+  const strict = runtime({ AUTH: JSON.stringify(refused) });
+  assert.equal((await strict.send(strict.push(raw))).status, 403);
+  assert.equal((await strict.call("relay/push", "relay_producer", raw)).status, 403);
+  assert.equal(strict.bucket.data.size, 0);
+  assert.equal((await strict.send(strict.push(batch()))).status, 200);
+
+  const hub = runtime();
+  assert.equal((await hub.store(raw)).status, 403);
+  const caps = await (await hub.call("capabilities", "hub_import")).json();
+  assert.deepEqual([caps.features, caps.raw_l0_import_v1], [[], false]);
+  assert.equal(hub.db.prepare("select count(*) n from hub_receipts").get().n, 0);
 });

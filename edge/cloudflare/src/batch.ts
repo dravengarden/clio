@@ -18,6 +18,7 @@ export async function upload(
     const body = await read(req, Math.ceil(cap / 3) * 4 + 4096);
     const { envelope: e } = wasm.batch(body.envelope, cap);
     authorize(ctx, e.node_id);
+    check(e.tier !== "raw_relay" || ctx.allow_raw_l0, 403);
     if (hub) {
       check(e.tier !== "raw_relay", 403);
       check(e.payload_encoding === "json", 415, 'supported_import_encodings: ["json"]');
@@ -40,6 +41,7 @@ export async function upload(
   check(header && header.length <= 4096 && req.body);
   const { envelope: e } = wasm.batch(parse(header), cap);
   authorize(ctx, e.node_id);
+  check(e.tier !== "raw_relay" || ctx.allow_raw_l0, 403);
   check(
     req.headers.get("Content-Length") === String(e.encoded_bytes) &&
       (mime === "application/zstd") === (e.payload_encoding === "zstd_json"),

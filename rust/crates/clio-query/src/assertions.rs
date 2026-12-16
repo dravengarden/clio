@@ -7,7 +7,7 @@ use anyhow::{bail, ensure};
 use base64::prelude::*;
 use clio_core::{
     assertion::{TargetRef, decimal},
-    protocol::{AssertionQuery, NsRange},
+    protocol::{AssertionQuery, ChainState, NsRange},
 };
 use clio_fs::assertions::Snapshot;
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,10 +28,20 @@ pub(super) fn root(ctx: &QueryContext) -> &std::path::Path {
     }
     root
 }
-pub(super) fn snapshot(ctx: &QueryContext) -> Result<Snapshot> {
+/// Highest recorded time the query may observe.
+pub(super) fn cut(ctx: &QueryContext, q: &QueryV1) -> u64 {
+    if q.snapshot.is_none() {
+        return u64::MAX;
+    }
+    super::snapshots::assertion_frontier(q, ctx)
+        .and_then(|f| decimal(&f.last_recorded_ns))
+        .unwrap_or_default()
+}
+pub(super) fn snapshot(ctx: &QueryContext, q: &QueryV1) -> Result<Snapshot> {
     let root = root(ctx);
     ensure!(
-        root.join("assertions-v1/CURRENT").exists(),
+        root.join("assertions-v1/CURRENT").exists()
+            && (q.snapshot.is_none() || super::snapshots::assertion_frontier(q, ctx).is_some()),
         "assertions_store_not_initialized"
     );
     Ok(Snapshot::open(root)?)
@@ -103,11 +113,15 @@ pub(super) fn refs(row: &Value) -> Vec<Value> {
     targets
 }
 pub(super) fn local(ctx: &QueryContext, q: &QueryV1, a: &AssertionQuery) -> Result<LocalExecTuple> {
-    let store = match snapshot(ctx) {
+    let store = match snapshot(ctx, q) {
         Ok(s) => s,
         Err(e) => {
             return Ok((
-                json!({"anti_join_honesty":"unverified"}),
+                if a.joins() {
+                    json!({"join_honesty":"unverified","candidates_complete":false})
+                } else {
+                    json!({"anti_join_honesty":"unverified"})
+                },
                 Coverage::Unavailable,
                 vec![e.to_string()],
                 false,
@@ -127,12 +141,18 @@ pub(super) fn local(ctx: &QueryContext, q: &QueryV1, a: &AssertionQuery) -> Resu
             .unwrap_or_default()
     };
     let mut reasons = store.reasons(start);
+    let left = if a.joins() || a.mode == "anti_join" {
+        left_side(ctx, q, a)?
+    } else {
+        Left::default()
+    };
     let after = cursor(q)?;
     let cut = after
         .as_ref()
         .and_then(|c| decimal(&c.1))
         .or_else(|| a.as_of_recorded_ns.as_deref().and_then(decimal))
-        .unwrap_or(store.watermark());
+        .unwrap_or(store.watermark())
+        .min(self::cut(ctx, q));
     let end = if fallback {
         q.range.to_ms.saturating_mul(1_000_000).saturating_sub(1)
     } else {
@@ -148,7 +168,7 @@ pub(super) fn local(ctx: &QueryContext, q: &QueryV1, a: &AssertionQuery) -> Resu
     let mut truncated = false;
     let timer = std::time::Instant::now();
     let deadline = std::time::Duration::from_millis(q.budget.deadline_ms.into());
-    let limit = q.budget.max_rows as usize;
+    let limit = chain_limit(q, a);
     let mut scan = |target: Option<&TargetRef>| -> Result<()> {
         store.visit_range(
             &tenant,
@@ -200,18 +220,22 @@ pub(super) fn local(ctx: &QueryContext, q: &QueryV1, a: &AssertionQuery) -> Resu
         )?;
         Ok(())
     };
-    if a.targets.is_empty() {
+    if a.joins() && a.candidates != Some(true) && a.target.is_none() && a.targets.is_empty() {
+        // A standalone join needs only the chains of its own left side.
+        for x in &left.targets {
+            scan(Some(&serde_json::from_value(x.clone())?))?;
+        }
+    } else if a.targets.is_empty() {
         scan(a.target.as_ref())?;
     } else {
         for x in a.targets.iter().collect::<BTreeSet<_>>() {
             scan(Some(x))?;
         }
     }
-    let mut left = vec![];
-    let mut legacy = 0;
     if truncated {
         reasons.push("assertion_scan_budget".into());
     }
+    let right_complete = reasons.is_empty();
     let rows = if lookup {
         page.into_values().collect()
     } else {
@@ -220,31 +244,26 @@ pub(super) fn local(ctx: &QueryContext, q: &QueryV1, a: &AssertionQuery) -> Resu
             .flat_map(|(_, variants)| variants.into_values())
             .collect()
     };
-    if a.mode == "anti_join" {
-        let (data, c, issues, t, _) = records(ctx, q, a.service.clone(), a.filter.clone())?;
-        truncated |= t;
+    truncated |= left.truncated;
+    reasons.extend(left.reasons.iter().cloned());
+    if a.joins() {
+        let (data, issues) = join(q, a, rows, left, cut, right_complete);
+        // A fork is a property of the data, not of the scan.
+        let complete = reasons.is_empty() && !truncated && issues.iter().all(|r| r == FORK);
         reasons.extend(issues);
-        if c != Coverage::Complete {
-            reasons.push("left_incomplete".into());
-        }
-        for row in array(&data, "records") {
-            let traces = a.left.as_deref() == Some("traces");
-            if let Some(x) = refs(row)
-                .into_iter()
-                .find(|x| x["type"] == if traces { "trace" } else { "record" })
-            {
-                left.push(x);
-            } else if !traces {
-                legacy += 1;
-            }
-        }
+        let coverage = if complete {
+            Coverage::Complete
+        } else {
+            Coverage::Partial
+        };
+        return Ok((data, coverage, reasons, truncated, None));
     }
     let mut data = resolve(
         q,
         a,
         rows,
-        left,
-        legacy,
+        left.targets,
+        left.legacy,
         cut,
         !reasons.is_empty() || truncated,
     )?;
@@ -264,6 +283,161 @@ pub(super) fn local(ctx: &QueryContext, q: &QueryV1, a: &AssertionQuery) -> Resu
         truncated,
         None,
     ))
+}
+const FORK: &str = "assertion_fork_conflict";
+/// Chains are bounded by the group budget in joins, where one left row may
+/// carry several of them.
+fn chain_limit(q: &QueryV1, a: &AssertionQuery) -> usize {
+    if a.joins() {
+        q.budget.max_groups as usize
+    } else {
+        q.budget.max_rows as usize
+    }
+}
+/// Bounded left-hand telemetry of a join.
+#[derive(Default)]
+struct Left {
+    targets: Vec<Value>,
+    /// Records predating canonical origins, which nothing can refer to.
+    legacy: u64,
+    reasons: Vec<String>,
+    truncated: bool,
+}
+fn left_side(ctx: &QueryContext, q: &QueryV1, a: &AssertionQuery) -> Result<Left> {
+    let (data, coverage, reasons, truncated, _) =
+        records(ctx, q, a.service.clone(), a.filter.clone())?;
+    let mut out = Left {
+        reasons,
+        truncated,
+        ..Default::default()
+    };
+    if coverage != Coverage::Complete {
+        out.reasons.push("left_incomplete".into());
+    }
+    let traces = a.left.as_deref() == Some("traces");
+    for row in array(&data, "records") {
+        if let Some(x) = refs(row)
+            .into_iter()
+            .find(|x| x["type"] == if traces { "trace" } else { "record" })
+        {
+            out.targets.push(x);
+        } else if !traces {
+            out.legacy += 1;
+        }
+    }
+    Ok(out)
+}
+/// Does a resolved chain satisfy the filter? `state` is its default when the
+/// caller did not name one; `None` accepts every live state.
+fn accepts(chain: &Value, a: &AssertionQuery, state: Option<ChainState>) -> bool {
+    let filter = a.value_filter.as_ref();
+    let want = filter.and_then(|f| f.state).or(state);
+    want.map_or(a.include_retracted || chain["state"] != "retracted", |w| {
+        chain["state"] == w.as_str()
+    }) && filter.and_then(|f| f.eq.as_ref()).is_none_or(|eq| {
+        let eq = json!(eq);
+        array(chain, "variants")
+            .iter()
+            .any(|v| v["op"]["value"] == eq)
+    })
+}
+/// Resolve `semi_join` and `left_join` from unfiltered candidates. Forks are
+/// scoped to their own chain; an incomplete right side proves nothing.
+fn join(
+    q: &QueryV1,
+    a: &AssertionQuery,
+    rows: Vec<Value>,
+    mut left: Left,
+    cut: u64,
+    mut right_complete: bool,
+) -> (Value, Vec<String>) {
+    let mut reasons = vec![];
+    let mut chains = latest(rows);
+    if chains.len() > chain_limit(q, a) {
+        chains.truncate(chain_limit(q, a));
+        right_complete = false;
+        reasons.push("assertion_scan_budget".into());
+    }
+    left.targets.sort_by_cached_key(Value::to_string);
+    left.targets.dedup();
+    let limit = q.budget.max_rows as usize;
+    if left.targets.len() > limit {
+        left.targets.truncate(limit);
+        left.truncated = true;
+        reasons.push("row_budget".into());
+    }
+    let mut data = json!({
+        "as_of_recorded_ns":cut.to_string(),"unaddressable_count":left.legacy
+    });
+    if left.legacy > 0 {
+        reasons.push("unaddressable_records".into());
+    }
+    if a.candidates == Some(true) {
+        data["left_targets"] = json!(left.targets);
+        data["assertions"] = json!(chains);
+        data["candidates_complete"] = json!(right_complete);
+        data["join_honesty"] = json!("unverified");
+        return (data, reasons);
+    }
+    if !right_complete {
+        reasons.push("assertion_scan_incomplete".into());
+    }
+    let mut by_target = BTreeMap::<String, Vec<Value>>::new();
+    for chain in chains {
+        by_target
+            .entry(chain["target"].to_string())
+            .or_default()
+            .push(chain);
+    }
+    let of = |t: &Value| by_target.get(&t.to_string()).map_or(&[][..], Vec::as_slice);
+    let mut ambiguous = vec![];
+    if a.mode == "semi_join" {
+        let explicit = a.value_filter.as_ref().and_then(|f| f.state) == Some(ChainState::Conflict);
+        let mut matched = vec![];
+        for t in left.targets.iter().filter(|_| right_complete) {
+            if !explicit && of(t).iter().any(|c| c["state"] == "conflict") {
+                ambiguous.push(t);
+            }
+            if of(t)
+                .iter()
+                .any(|c| accepts(c, a, Some(ChainState::Active)))
+            {
+                matched.push(t);
+            }
+        }
+        data["matched"] = json!(matched);
+        data["ambiguous"] = json!(ambiguous);
+    } else {
+        let rows: Vec<_> = left
+            .targets
+            .iter()
+            .map(|t| {
+                let chains: Vec<_> = of(t)
+                    .iter()
+                    .filter(|c| !right_complete || accepts(c, a, None))
+                    .map(|c| {
+                        let mut c = c.clone();
+                        c.as_object_mut().unwrap().remove("target");
+                        if !right_complete {
+                            c["state"] = json!("unknown");
+                        }
+                        c
+                    })
+                    .collect();
+                // Absence is a claim that only a complete scan supports.
+                json!({"target":t,"unmatched":right_complete && chains.is_empty(),
+                    "assertions":chains})
+            })
+            .collect();
+        data["rows"] = json!(rows);
+    }
+    let left_complete = left.reasons.is_empty() && !left.truncated && left.legacy == 0;
+    let verified = right_complete && left_complete && ambiguous.is_empty();
+    data["join_honesty"] = json!(if verified { "verified" } else { "unverified" });
+    if !ambiguous.is_empty() {
+        reasons.push(FORK.into());
+    }
+    (data, reasons)
 }
 pub(super) fn array<'a>(v: &'a Value, k: &str) -> &'a [Value] {
     v[k].as_array().map_or(&[], Vec::as_slice)
@@ -377,6 +551,7 @@ pub(super) fn merge(
     a: &AssertionQuery,
     leaves: &[(String, ResultV1<Value>)],
     incomplete: bool,
+    answered: bool,
 ) -> Result<(Value, Vec<String>, bool)> {
     let mut rows = vec![];
     let mut left = vec![];
@@ -400,6 +575,24 @@ pub(super) fn merge(
                 rows.extend_from_slice(array(v, "variants"));
             }
         }
+    }
+    if a.joins() {
+        let right_complete = answered
+            && leaves
+                .iter()
+                .all(|(_, r)| r.data["candidates_complete"] == true);
+        let side = Left {
+            targets: left,
+            legacy,
+            reasons: vec![],
+            truncated: incomplete,
+        };
+        let (data, issues) = join(q, a, rows, side, cut, right_complete);
+        let limited = issues.iter().any(|r| r.ends_with("_budget"));
+        reasons.extend(issues);
+        let mut seen = BTreeSet::new();
+        reasons.retain(|r| seen.insert(r.clone()));
+        return Ok((data, reasons, limited));
     }
     let mut data = resolve(q, a, rows, left, legacy, cut, incomplete)?;
     if a.mode == "lookup"
@@ -489,4 +682,237 @@ pub(super) fn resume(q: &QueryV1, a: &mut AssertionQuery) -> Result<()> {
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{execute, protocol_test::record_store, targets::TargetsConfig};
+    use clio_core::{assertion::Source, protocol::TargetSelector};
+    use clio_fs::assertions::{Limits, Owner};
+    use std::{fs, path::PathBuf};
+
+    struct Node {
+        dir: PathBuf,
+        owner: Owner,
+    }
+    impl Drop for Node {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+    impl Node {
+        /// Three records on three traces, `t1`..`t3`.
+        fn new(label: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("clio-join-{label}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            record_store(&dir.join("logs/api"), &[1, 2, 3]);
+            let owner = Owner::open(&dir, Limits::default()).unwrap();
+            Self { dir, owner }
+        }
+        fn put(&mut self, id: &str, trace: u64, rev: &str, op: &Value) {
+            let r = self
+                .owner
+                .put(
+                    "default",
+                    Source::Api,
+                    vec![
+                        json!({"assertion_id":id,"target":target(trace),"key":"label",
+                        "lineage_id":"one","revision":rev,"op":op}),
+                    ],
+                )
+                .unwrap();
+            assert_eq!(r[0]["status"], "created", "{r:?}");
+        }
+        fn ctx(&self) -> QueryContext {
+            QueryContext {
+                data_dir: Some(self.dir.clone()),
+                ..Default::default()
+            }
+        }
+    }
+    fn target(n: u64) -> Value {
+        json!({"type":"trace","trace_id":format!("{n:032x}")})
+    }
+    fn set(v: i64) -> Value {
+        json!({"type":"set","value":{"type":"int","value":v}})
+    }
+    fn join_query(mode: &str, filter: Option<Value>) -> QueryV1 {
+        let mut op = json!({"op":"assertions","mode":mode,"left":"traces"});
+        if let Some(f) = filter {
+            op["value_filter"] = f;
+        }
+        serde_json::from_value(json!({"v":1,"operation":op,"budget":{"max_bytes":65536},
+            "range":{"from_ms":1,"to_ms":1000}}))
+        .unwrap()
+    }
+
+    #[test]
+    fn value_filter_is_typed_closed_and_join_only() {
+        let valid = |mode: &str, f: Value| {
+            let mut op = json!({"op":"assertions","mode":mode});
+            op["value_filter"] = f;
+            serde_json::from_value::<QueryV1>(
+                json!({"v":1,"operation":op,"range":{"from_ms":1,"to_ms":2}}),
+            )
+            .is_ok_and(|q| q.validate().is_ok())
+        };
+        for mode in ["semi_join", "left_join"] {
+            assert!(valid(mode, json!({"eq":{"type":"int","value":1}})));
+            assert!(valid(mode, json!({"state":"conflict"})));
+            assert!(!valid(mode, json!({"state":"unknown"})));
+            assert!(!valid(mode, json!({"eq":1})));
+            assert!(!valid(mode, json!({"gt":1})));
+        }
+        for mode in ["lookup", "latest", "anti_join"] {
+            assert!(!valid(mode, json!({"state":"active"})));
+        }
+        // Existing requests keep their exact wire form.
+        let q = join_query("anti_join", None);
+        assert!(!json!(q).to_string().contains("value_filter"));
+    }
+
+    #[test]
+    fn semi_join_matches_values_and_isolates_forks() {
+        let mut n = Node::new("semi");
+        n.put("a1", 1, "1", &set(7));
+        n.put("a2", 2, "1", &set(8));
+        n.put("a3", 3, "1", &set(7));
+        let run = |n: &Node, f| execute(&join_query("semi_join", f), &n.ctx()).unwrap();
+        let eq = |v: i64| Some(json!({"eq":{"type":"int","value":v}}));
+        let r = run(&n, None);
+        assert_eq!(r.data["matched"], json!([target(1), target(2), target(3)]));
+        assert_eq!(r.data["join_honesty"], "verified", "{r:?}");
+        assert_eq!(r.coverage, Coverage::Complete);
+        assert_eq!(
+            run(&n, eq(7)).data["matched"],
+            json!([target(1), target(3)])
+        );
+        // A fork on one target is ambiguous there and nowhere else.
+        n.put("a3-fork", 3, "1", &set(9));
+        n.put("a2-gone", 2, "2", &json!({"type":"retract"}));
+        let r = run(&n, eq(7));
+        assert_eq!(r.data["matched"], json!([target(1)]));
+        assert_eq!(r.data["ambiguous"], json!([target(3)]));
+        assert_eq!(r.data["join_honesty"], "unverified");
+        assert_eq!(r.reasons, [FORK]);
+        assert_eq!(r.coverage, Coverage::Complete, "the scan was complete");
+        let r = run(&n, Some(json!({"state":"conflict"})));
+        assert_eq!(r.data["matched"], json!([target(3)]));
+        assert_eq!(r.data["ambiguous"], json!([]));
+        let r = run(&n, Some(json!({"state":"retracted"})));
+        assert_eq!(r.data["matched"], json!([target(2)]));
+        // An incomplete right side never proves a match.
+        n.owner.loss("otlp_mapping_queue_loss", 1).unwrap();
+        let r = run(&n, None);
+        assert_eq!(r.data["matched"], json!([]));
+        assert_eq!(r.data["join_honesty"], "unverified");
+        assert_eq!(r.coverage, Coverage::Partial);
+    }
+
+    #[test]
+    fn left_join_attaches_chains_and_degrades_honestly() {
+        let mut n = Node::new("left");
+        n.put("a1", 1, "1", &set(7));
+        n.put("a2", 2, "1", &set(8));
+        n.put("a2-fork", 2, "1", &set(9));
+        let run = |n: &Node, f| execute(&join_query("left_join", f), &n.ctx()).unwrap();
+        let r = run(&n, None);
+        let rows = r.data["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        let row = |r: &ResultV1<Value>, t: u64| {
+            array(&r.data, "rows")
+                .iter()
+                .find(|x| x["target"] == target(t))
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(row(&r, 1)["assertions"][0]["state"], "active");
+        assert_eq!(row(&r, 2)["assertions"][0]["state"], "conflict");
+        assert_eq!(
+            row(&r, 2)["assertions"][0]["variants"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            (&row(&r, 3)["assertions"], &row(&r, 3)["unmatched"]),
+            (&json!([]), &json!(true))
+        );
+        assert_eq!(r.data["join_honesty"], "verified");
+        let r = run(&n, Some(json!({"eq":{"type":"int","value":7}})));
+        assert_eq!(row(&r, 1)["unmatched"], false);
+        assert_eq!(row(&r, 2)["unmatched"], true);
+        n.owner.loss("otlp_mapping_queue_loss", 1).unwrap();
+        let r = run(&n, None);
+        assert_eq!(row(&r, 1)["assertions"][0]["state"], "unknown");
+        assert_eq!(row(&r, 3)["unmatched"], false, "absence is unproven");
+        assert_eq!(r.data["join_honesty"], "unverified");
+        assert_eq!(r.coverage, Coverage::Partial);
+    }
+
+    #[test]
+    fn joins_report_records_that_cannot_be_addressed() {
+        let mut n = Node::new("legacy");
+        n.put("a1", 1, "1", &set(7));
+        let old = n.dir.join("logs/old");
+        fs::create_dir_all(&old).unwrap();
+        fs::write(
+            old.join("active-00000000000000000001.jsonl"),
+            "{\"received_unix_nano\":5000000}\n",
+        )
+        .unwrap();
+        let mut q = join_query("semi_join", None);
+        if let OperationV1::Assertions(a) = &mut q.operation {
+            a.left = None;
+        }
+        let r = execute(&q, &n.ctx()).unwrap();
+        assert_eq!(r.data["unaddressable_count"], 1);
+        assert_eq!(r.data["join_honesty"], "unverified");
+        assert_eq!(r.coverage, Coverage::Partial);
+    }
+
+    #[test]
+    fn coordinator_resolves_revisions_and_forks_across_targets() {
+        let mut a = Node::new("fed-a");
+        let mut b = Node::new("fed-b");
+        a.put("x", 1, "1", &set(7));
+        a.put("y", 2, "1", &set(7));
+        a.put("z", 3, "1", &set(7));
+        // The other node supersedes one chain and forks another.
+        b.put("x2", 1, "2", &json!({"type":"retract"}));
+        b.put("y2", 2, "1", &set(8));
+        let mut ctx = a.ctx();
+        let targets: TargetsConfig = serde_json::from_value(json!({"targets":{
+            "a":{"via":["local"],"data_dir":a.dir},"b":{"via":["local"],"data_dir":b.dir}}}))
+        .unwrap();
+        ctx.targets = Some(targets);
+        let fed = |mode: &str, f| {
+            let mut q = join_query(mode, f);
+            q.targets = TargetSelector::Ids {
+                ids: vec!["a".into(), "b".into()],
+            };
+            q
+        };
+        let eq = json!({"eq":{"type":"int","value":7}});
+        let r = execute(&fed("semi_join", Some(eq.clone())), &ctx).unwrap();
+        assert_eq!(r.data["matched"], json!([target(3)]), "{r:?}");
+        assert_eq!(r.data["ambiguous"], json!([target(2)]));
+        assert_eq!(r.reasons, [FORK]);
+        assert_eq!(r.coverage, Coverage::Complete);
+        let r = execute(&fed("left_join", None), &ctx).unwrap();
+        let states: Vec<_> = array(&r.data, "rows")
+            .iter()
+            .map(|x| x["assertions"][0]["state"].clone())
+            .collect();
+        assert_eq!(states, [Value::Null, json!("conflict"), json!("active")]);
+        // Losing one node leaves every verdict unproven.
+        fs::remove_file(b.dir.join("assertions-v1/CURRENT")).unwrap();
+        let r = execute(&fed("semi_join", Some(eq)), &ctx).unwrap();
+        assert_eq!(r.data["matched"], json!([]));
+        assert_eq!(r.data["join_honesty"], "unverified");
+        assert_eq!(r.coverage, Coverage::Partial);
+    }
 }

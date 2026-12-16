@@ -1037,6 +1037,20 @@ impl Drop for PendingMetricsGuard<'_> {
 }
 
 impl StreamManager {
+    /// The live writer that owns a stream, if this daemon has it open.
+    pub(crate) fn writer(&self, kind: &str, stream: &str) -> Option<Arc<AsyncLogWriter>> {
+        let pool = match kind {
+            "logs" => &self.log_streams,
+            "traces" => &self.trace_streams,
+            _ => return None,
+        };
+        pool.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .open
+            .get(stream)
+            .cloned()
+    }
+
     pub fn open(
         cfg: &ClioConfig,
         observer: Option<Arc<dyn IngestObserver>>,
@@ -7151,6 +7165,7 @@ mod tests {
             artifacts_api: None,
             artifacts: None,
             assertions_api: None,
+            pins_api: None,
             assertions: None,
             hub: None,
             relay: None,
@@ -8766,6 +8781,7 @@ max_bytes = "256KiB"
             artifacts_api: None,
             artifacts: None,
             assertions_api: None,
+            pins_api: None,
             assertions: None,
             hub: None,
             relay: None,
@@ -8774,6 +8790,8 @@ max_bytes = "256KiB"
                 data_dir: dir.clone(),
                 global_max_bytes: "24 KiB".into(),
                 max_streams: 16,
+                max_pin_ttl: "30d".into(),
+                max_pinned_bytes: None,
                 reader_group: None,
             },
             signals: crate::config::SignalsConfig {

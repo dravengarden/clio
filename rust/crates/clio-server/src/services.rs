@@ -27,7 +27,13 @@ pub struct Token {
     #[serde(default)]
     pub allow_artifact_evidence: bool,
     pub token_file: PathBuf,
+    /// Required everywhere except `[pins_api]`, whose streams belong to the host.
+    #[serde(default)]
     pub tenant_id: String,
+    /// `[pins_api]` only: `<kind>/<stream>` allowlist.
+    pub allowed_streams: Option<Vec<String>>,
+    /// Raw L0 admission: `[hub]` needs `true`, `[relay]` refuses `false`.
+    pub allow_raw_l0: Option<bool>,
     pub allowed_targets: Option<Vec<String>>,
     pub authorized_node_ids: Option<Vec<String>>,
     pub role: Option<String>,
@@ -57,6 +63,41 @@ pub struct Config {
     pub lease_ttl_ms: u64,
     pub tenant_max_bytes: u64,
     pub tenant_max_batches: u64,
+    /// `[hub]`: import raw L0 records (ADR-0009). `[relay]`: `false` refuses them.
+    pub allow_raw_l0: Option<bool>,
+    /// Separate L0 pool. Required on an L0 Hub; optional isolation on a relay.
+    pub raw_l0_max_bytes: u64,
+    pub raw_l0_tenant_max_bytes: u64,
+    pub raw_l0_max_batches: u64,
+    pub raw_l0_tenant_max_batches: u64,
+    pub raw_l0_max_age: String,
+}
+impl Config {
+    fn raw_l0_caps(&self) -> [u64; 4] {
+        [
+            self.raw_l0_max_bytes,
+            self.raw_l0_tenant_max_bytes,
+            self.raw_l0_max_batches,
+            self.raw_l0_tenant_max_batches,
+        ]
+    }
+    /// Do raw batches have their own pool?
+    pub(crate) fn isolates_raw_l0(&self) -> bool {
+        self.raw_l0_caps().iter().all(|n| *n > 0)
+    }
+    fn raw_l0_valid(&self, role: &str) -> bool {
+        let unset = self.raw_l0_caps() == [0; 4];
+        crate::parse_duration_ms(&self.raw_l0_max_age).is_ok_and(|v| v > 0)
+            && match role {
+                "hub" if self.allow_raw_l0 == Some(true) => self.isolates_raw_l0(),
+                "hub" | "relay" => unset || self.isolates_raw_l0(),
+                _ => {
+                    unset
+                        && self.allow_raw_l0.is_none()
+                        && self.tokens.iter().all(|t| t.allow_raw_l0.is_none())
+                }
+            }
+    }
 }
 impl Default for Config {
     fn default() -> Self {
@@ -77,6 +118,12 @@ impl Default for Config {
             lease_ttl_ms: 60000,
             tenant_max_bytes: 1 << 30,
             tenant_max_batches: 10000,
+            allow_raw_l0: None,
+            raw_l0_max_bytes: 0,
+            raw_l0_tenant_max_bytes: 0,
+            raw_l0_max_batches: 0,
+            raw_l0_tenant_max_batches: 0,
+            raw_l0_max_age: "24h".into(),
         }
     }
 }
@@ -84,6 +131,7 @@ fn roles(c: &ClioConfig) -> impl Iterator<Item = (&'static str, &Config)> {
     [
         ("query_api", &c.query_api),
         ("assertions_api", &c.assertions_api),
+        ("pins_api", &c.pins_api),
         ("hub", &c.hub),
         ("relay", &c.relay),
     ]
@@ -142,6 +190,23 @@ impl Caller {
         let addr: SocketAddr = cfg.listen.parse()?;
         let query = name == "query_api";
         let assertions = name == "assertions_api";
+        let pins = name == "pins_api";
+        if pins {
+            ensure!(
+                !cfg.enable_mcp
+                    && cfg.targets_file.is_none()
+                    && cfg.data_dir.is_none()
+                    && cfg.bearer_token_file.is_none()
+                    && !cfg.tokens.is_empty()
+                    && cfg.tokens.iter().all(crate::pins::valid_scope),
+                "invalid pins listener: host-scoped pin_admin or pin_reader tokens are required"
+            );
+        } else {
+            ensure!(
+                cfg.tokens.iter().all(|t| t.allowed_streams.is_none()),
+                "allowed_streams applies to pins_api only"
+            );
+        }
         if assertions {
             ensure!(
                 !cfg.enable_mcp
@@ -163,13 +228,17 @@ impl Caller {
             "invalid {name} limits"
         );
         ensure!(
+            cfg.raw_l0_valid(name),
+            "invalid {name} raw L0 limits: set every raw_l0_* cap and allow_raw_l0 together"
+        );
+        ensure!(
             cfg.bearer_token_file.is_none() || cfg.tokens.is_empty(),
             "ambiguous authentication"
         );
         if let Some(p) = &cfg.bearer_token_file {
             ensure!(!p.as_os_str().is_empty(), "empty credential path");
         }
-        if !query && !assertions {
+        if !query && !assertions && !pins {
             ensure!(
                 !cfg.enable_mcp && cfg.targets_file.is_none(),
                 "read options on batch listener"
@@ -224,13 +293,13 @@ impl Caller {
                     "invalid assertion role"
                 );
             }
-            if !cfg.tokens.is_empty() {
+            if !cfg.tokens.is_empty() && !pins {
                 ensure!(
                     safe_id(&scope.tenant_id) && !scope.token_file.as_os_str().is_empty(),
                     "invalid tenant or token"
                 );
             }
-            if !query && !assertions {
+            if !query && !assertions && !pins {
                 ensure!(
                     scope
                         .authorized_node_ids
@@ -300,6 +369,7 @@ impl Caller {
 }
 pub fn validate(c: &ClioConfig) -> Result<()> {
     crate::assertions::limits(c)?;
+    crate::pins::limits(c)?;
     let mut addrs = vec![];
     crate::artifacts::validate(c)?;
     if let Some(a) = c.server.effective_http_listen() {
@@ -330,6 +400,8 @@ pub(crate) struct Listener {
 }
 struct Service {
     assertions: Option<crate::assertions::Shared>,
+    role: &'static str,
+    pins: Option<crate::pins::Owner>,
     cfg: Config,
     callers: Vec<Caller>,
     store: Option<Mutex<Store>>,
@@ -346,13 +418,15 @@ pub(crate) async fn bind(
     for (name, cfg) in roles(c) {
         let tcp = TcpListener::bind(&cfg.listen).await?;
         let addr = tcp.local_addr()?;
-        let store = if matches!(name, "query_api" | "assertions_api") {
+        let store = if matches!(name, "query_api" | "assertions_api" | "pins_api") {
             None
         } else {
             Some(Mutex::new(Store::open(cfg, name == "relay")?))
         };
         let service = Service {
             assertions: owner.filter(|_| name == "assertions_api").cloned(),
+            role: name,
+            pins: None,
             cfg: cfg.clone(),
             callers: Caller::build(c, name, cfg)?,
             store,
@@ -382,9 +456,45 @@ fn reply(status: u16, value: &Value) -> Reply {
         .unwrap()
 }
 impl Listener {
+    /// Pins run on live writers, which open only after every listener is bound.
+    pub fn attach(&mut self, c: &ClioConfig, manager: &Arc<crate::StreamManager>) -> Result<()> {
+        if self.service.role == "pins_api" {
+            Arc::get_mut(&mut self.service)
+                .ok_or_else(|| anyhow::anyhow!("listener already running"))?
+                .pins = Some(crate::pins::Owner::new(c, manager)?);
+        }
+        Ok(())
+    }
     pub async fn run(self) {
         let slots = Arc::new(Semaphore::new(self.service.cfg.max_connections));
-        while let Ok((stream, _)) = self.tcp.accept().await {
+        // Raw records leave on time even when nobody sends anything.
+        let sweeps = self.service.role == "hub" && self.service.cfg.allow_raw_l0 == Some(true);
+        let period = Duration::from_mins(1);
+        let mut sweep = tokio::time::Instant::now();
+        loop {
+            if sweeps && sweep <= tokio::time::Instant::now() {
+                sweep = tokio::time::Instant::now() + period;
+                let service = self.service.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Some(Ok(mut store)) = service.store.as_ref().map(Mutex::lock)
+                        && let Err(e) = store.expire()
+                    {
+                        eprintln!("clio: hub L0 expiry: {e}");
+                    }
+                })
+                .await;
+            }
+            let accepted = if sweeps {
+                match tokio::time::timeout_at(sweep, self.tcp.accept()).await {
+                    Ok(accepted) => accepted,
+                    Err(_) => continue,
+                }
+            } else {
+                self.tcp.accept().await
+            };
+            let Ok((stream, _)) = accepted else {
+                return;
+            };
             let Ok(slot) = slots.clone().try_acquire_owned() else {
                 continue;
             };
@@ -431,18 +541,21 @@ impl Service {
             .position(|c| c.secret.as_deref() == auth)
             .ok_or(401u16)?;
         let path = req.uri().path().to_owned();
-        let mcp = path == "/v1/mcp" && self.store.is_none();
+        let pins = self.role == "pins_api";
+        let (method, query) = (req.method().clone(), req.uri().query().map(str::to_owned));
+        let mcp = path == "/v1/mcp" && self.store.is_none() && !pins;
         if mcp && !self.cfg.enable_mcp {
             return Err(404);
         }
-        if req.method()
-            != if self.assertions.is_some() && path.starts_with("/v1/assertions/pins/") {
-                "DELETE"
-            } else if path == "/v1/capabilities" {
-                "GET"
-            } else {
-                "POST"
-            }
+        if !pins
+            && req.method()
+                != if self.assertions.is_some() && path.starts_with("/v1/assertions/pins/") {
+                    "DELETE"
+                } else if path == "/v1/capabilities" {
+                    "GET"
+                } else {
+                    "POST"
+                }
         {
             return Err(405);
         }
@@ -490,6 +603,14 @@ impl Service {
         tokio::task::spawn_blocking(move || {
             let _guards = (work, permit);
             let c = &self.callers[caller];
+            if pins {
+                return self
+                    .pins
+                    .as_ref()
+                    .ok_or(503u16)?
+                    .request(method.as_str(), &path, query.as_deref(), &c.scope, &bytes)
+                    .map(|(code, v)| reply(code, &v));
+            }
             if let Some(owner) = &self.assertions {
                 return crate::assertions::request(owner, &path, &c.scope, &bytes)
                     .map(|v| reply(200, &v));
@@ -503,7 +624,14 @@ impl Service {
                     .map_err(|_| 500u16);
             }
             let v = match path.as_str() {
-                "/v1/capabilities" => json!(c.policy.hello(env!("CARGO_PKG_VERSION"))),
+                "/v1/capabilities" => {
+                    let mut hello = c.policy.hello(env!("CARGO_PKG_VERSION"));
+                    if c.hub.is_some() && !c.scope.tenant_id.is_empty() {
+                        // Imported batches are not snapshot-addressable.
+                        hello.features.retain(|f| f != "snapshot_v1");
+                    }
+                    json!(hello)
+                }
                 "/v1/query" => {
                     let q = serde_json::from_slice(&bytes).map_err(|_| 400u16)?;
                     let start = clio_meta::enabled().then(std::time::Instant::now);

@@ -379,6 +379,47 @@ impl Payload {
         Ok(())
     }
 }
+/// Identity of one domain's manifest, plus which of `ids` are no longer live.
+/// `None` when the domain was never created. Lock-free; never reads payloads.
+pub fn frontier(
+    root: &Path,
+    domain: &str,
+    ids: &[String],
+) -> Result<Option<(clio_core::snapshot::ArtifactFrontierV1, Vec<String>)>> {
+    let dir = root
+        .join("artifacts-v1/domains")
+        .join(hash(domain.as_bytes()));
+    if !dir.try_exists()? {
+        return Ok(None);
+    }
+    let mut attempt = 0;
+    loop {
+        // The owner may publish a new manifest and unlink the old one while
+        // this reader opens it.
+        let (generation, sha): (u64, String) = from_slice(&read(&dir.join("CURRENT"))?)?;
+        match Domain::open(dir.clone()) {
+            Ok(d) if d.h.generation == generation => {
+                let gone = ids
+                    .iter()
+                    .filter(|id| d.index.live(id).is_err())
+                    .cloned()
+                    .collect();
+                return Ok(Some((
+                    clio_core::snapshot::ArtifactFrontierV1 {
+                        manifest_generation: generation,
+                        manifest_sha256: sha,
+                        domain_key_fingerprint: d.h.domain_key_fingerprint,
+                        pinned_artifact_ids: ids.to_vec(),
+                    },
+                    gone,
+                )));
+            }
+            Err(e) if attempt == 3 => return Err(e),
+            Ok(_) if attempt == 3 => return Err(Error::other("artifact manifest is changing")),
+            _ => attempt += 1,
+        }
+    }
+}
 pub fn download(root: &Path, domain: &str, id: &str) -> Result<Download> {
     let dir = root
         .join("artifacts-v1/domains")

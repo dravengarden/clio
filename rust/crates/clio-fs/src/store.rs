@@ -9,6 +9,7 @@ use crate::fs_security;
 use crate::layout::{
     self, LOCK_FILE, StoreName, active_name, idx_name, parse_store_name, seg_name,
 };
+use crate::pins::Protected;
 use crate::{FsError, MaintainReport, POLICY_FILE, Policy, SegmentMeta, now_epoch_ms};
 use clio_core::{DecodedLine, Definition, LineDecoder, LocalSink, LogRecord, Row, SinkHealth};
 use std::collections::{BTreeMap, BTreeSet};
@@ -524,6 +525,7 @@ impl StreamCore {
             }
         }
         let pruned_watermark = read_pruned_checked(&self.dir).ok().flatten();
+        let pins = Protected::load(&self.dir, crate::now_epoch_ms());
         let mut ambiguous_gens = BTreeSet::new();
         for &n in &segments {
             if indexes.contains(&n) {
@@ -533,10 +535,11 @@ impl StreamCore {
             let active_path = self.dir.join(active_name(n));
             let disposable = (actives.contains(&n)
                 && compressed_matches_committed_raw(&seg_path, &active_path))
-                || pruned_watermark.is_some_and(|wm| {
-                    validated_segment_max_ts(&seg_path, &SegmentMeta::untrusted(seg_name(n)))
-                        .is_some_and(|max_ts| max_ts <= wm)
-                });
+                || pins.as_ref().is_ok_and(|p| !p.contains(n))
+                    && pruned_watermark.is_some_and(|wm| {
+                        validated_segment_max_ts(&seg_path, &SegmentMeta::untrusted(seg_name(n)))
+                            .is_some_and(|max_ts| max_ts <= wm)
+                    });
             if disposable {
                 let len = fs::symlink_metadata(&seg_path).map_or(0, |m| m.len());
                 if fs::remove_file(&seg_path).is_ok() {
@@ -1766,12 +1769,16 @@ pub(crate) fn retain_with_delta_with_access(
     let mut to_remove_segs: Vec<(PathBuf, u64, bool)> = Vec::new();
     let mut remaining = Vec::new();
     let mut pruned_max = None::<u64>;
+    // Pinned generations are never victims. Unreadable pins refuse every
+    // removal below, exactly as an unreadable watermark does.
+    let pins = Protected::load(dir, now_ms);
+    let pinned = |path: &Path| pins.as_ref().is_ok_and(|p| p.covers(path));
 
     for (path, meta) in listing.segments {
         // Trust sidecar `max_ts_ms` only when the full index checksum + payload tag verify;
         // otherwise always stream-validate the payload (R13#12, R14#10, R14#17).
         let trusted = meta.is_trusted_for(&path);
-        let should_check_age = !trusted || meta.max_ts_ms < cutoff;
+        let should_check_age = (!trusted || meta.max_ts_ms < cutoff) && !pinned(&path);
         if should_check_age
             && let Some(valid_max) = validated_segment_max_ts(&path, &meta)
             && valid_max < cutoff
@@ -1800,6 +1807,7 @@ pub(crate) fn retain_with_delta_with_access(
         // untrusted segment with a stale sidecar timestamp is ordered accurately (R12#11, R13#12, R14#10).
         let mut ranked: Vec<(u64, PathBuf, u64)> = remaining
             .iter()
+            .filter(|(path, _)| !pinned(path))
             .filter_map(|(path, meta)| {
                 let valid_max = validated_segment_max_ts(path, meta)?;
                 Some((valid_max, path.clone(), segment_generation_bytes(dir, path)))
@@ -1830,6 +1838,9 @@ pub(crate) fn retain_with_delta_with_access(
         if total <= policy.max_bytes {
             break;
         }
+        if pinned(path) {
+            continue;
+        }
         let len = active_generation_bytes(path);
         let mtime_ms = path
             .metadata()
@@ -1851,6 +1862,7 @@ pub(crate) fn retain_with_delta_with_access(
     if to_remove_segs.is_empty() && to_remove_raw.is_empty() {
         return Ok((0, 0, 0, 0));
     }
+    pins?;
 
     let mut added_bytes = 0_u64;
     let mut freed_bytes = 0_u64;
@@ -1888,7 +1900,7 @@ pub(crate) fn retain_with_delta_with_access(
 }
 
 /// Observed total on-disk bytes for a finalized segment generation (payload + index/meta sidecar) (R14#30).
-fn segment_generation_bytes(dir: &Path, seg_path: &Path) -> u64 {
+pub(crate) fn segment_generation_bytes(dir: &Path, seg_path: &Path) -> u64 {
     let mut total = fs::symlink_metadata(seg_path).map_or(0, |m| m.len());
     if let Some(name) = seg_path.file_name().and_then(|n| n.to_str()) {
         if let Some(StoreName::Segment(n)) = parse_store_name(name) {
@@ -1903,7 +1915,7 @@ fn segment_generation_bytes(dir: &Path, seg_path: &Path) -> u64 {
 }
 
 /// Observed total on-disk bytes for an active file generation (payload + `.len` sidecar) (R14#30).
-fn active_generation_bytes(active_path: &Path) -> u64 {
+pub(crate) fn active_generation_bytes(active_path: &Path) -> u64 {
     let payload = fs::symlink_metadata(active_path).map_or(0, |m| m.len());
     let sidecar =
         fs::symlink_metadata(layout::committed_len_path(active_path)).map_or(0, |m| m.len());
@@ -2072,9 +2084,15 @@ pub fn list_evictable_segments_dir(dir: &Path) -> Result<Vec<(u64, u64, String)>
     if is_legacy_dir(dir)? {
         return Ok(Vec::new());
     }
+    let Ok(pins) = Protected::load(dir, crate::now_epoch_ms()) else {
+        return Ok(Vec::new());
+    };
     let listing = layout::list(dir)?;
     let mut out = Vec::with_capacity(listing.segments.len());
     for (path, meta) in listing.segments {
+        if pins.covers(&path) {
+            continue;
+        }
         let Some(max_ts) = validated_segment_max_ts_cached(dir, &path, &meta) else {
             continue;
         };
@@ -2098,9 +2116,15 @@ fn pick_oldest_validated_segment(
     if is_legacy_dir(dir)? {
         return Ok(None);
     }
+    let Ok(pins) = Protected::load(dir, crate::now_epoch_ms()) else {
+        return Ok(None);
+    };
     let listing = layout::list(dir)?;
     let mut best: Option<(u64, u64, PathBuf, String)> = None;
     for (path, meta) in listing.segments {
+        if pins.covers(&path) {
+            continue;
+        }
         let Some(max_ts) = validated_segment_max_ts_cached(dir, &path, &meta) else {
             continue;
         };
@@ -2371,6 +2395,10 @@ pub fn oldest_evictable_raw_dir(
     if !include_newest {
         raws.pop();
     }
+    let Ok(pins) = Protected::load(dir, crate::now_epoch_ms()) else {
+        return Ok(None);
+    };
+    raws.retain(|p| !pins.covers(p));
     let mut best: Option<(u64, u64, String)> = None;
     for path in raws {
         let Ok((_, checked_meta)) = summarize_active_file_checked(path) else {
@@ -2440,8 +2468,9 @@ pub(crate) fn oldest_evictable_sealed_raw_in(
     dir: &Path,
     allowed_sealed_gens: &[u64],
 ) -> Option<(u64, String)> {
+    let pins = Protected::load(dir, crate::now_epoch_ms()).ok()?;
     let mut best: Option<(u64, String)> = None;
-    for &n in allowed_sealed_gens {
+    for &n in allowed_sealed_gens.iter().filter(|n| !pins.contains(**n)) {
         let name = active_name(n);
         let path = dir.join(&name);
         let Ok((_, checked_meta)) = summarize_active_file_checked(&path) else {
@@ -2469,6 +2498,7 @@ pub fn reconcile_dormant_indexless_segments(dir: &Path, _lock: &File) -> bool {
         return false;
     };
     let pruned_watermark = read_pruned_checked(dir).ok().flatten();
+    let pins = Protected::load(dir, crate::now_epoch_ms());
     let mut removed_any = false;
     for entry in entries.flatten() {
         let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
@@ -2490,10 +2520,11 @@ pub fn reconcile_dormant_indexless_segments(dir: &Path, _lock: &File) -> bool {
         let active_path = dir.join(active_name(n));
         let disposable = (active_path.exists()
             && compressed_matches_committed_raw(&seg_path, &active_path))
-            || pruned_watermark.is_some_and(|wm| {
-                validated_segment_max_ts(&seg_path, &SegmentMeta::untrusted(seg_name(n)))
-                    .is_some_and(|max_ts| max_ts <= wm)
-            });
+            || pins.as_ref().is_ok_and(|p| !p.contains(n))
+                && pruned_watermark.is_some_and(|wm| {
+                    validated_segment_max_ts(&seg_path, &SegmentMeta::untrusted(seg_name(n)))
+                        .is_some_and(|max_ts| max_ts <= wm)
+                });
         if disposable && fs::remove_file(&seg_path).is_ok() {
             removed_any = true;
         }
@@ -2593,6 +2624,9 @@ pub fn reclaimable_stream_bytes(dir: &Path, check_lock: bool) -> u64 {
     if read_pruned_checked(dir).is_err() {
         return 0;
     }
+    let Ok(pins) = Protected::load(dir, crate::now_epoch_ms()) else {
+        return 0;
+    };
     if check_lock {
         if fs_security::validate_dir_read_only(dir).is_err() {
             return 0;
@@ -2609,7 +2643,7 @@ pub fn reclaimable_stream_bytes(dir: &Path, check_lock: bool) -> u64 {
     };
     let mut bytes = 0_u64;
     for (seg_path, seg_meta) in &listing.segments {
-        if !segment_payload_valid(seg_path, seg_meta) {
+        if pins.covers(seg_path) || !segment_payload_valid(seg_path, seg_meta) {
             continue;
         }
         bytes = bytes.saturating_add(segment_generation_bytes(dir, seg_path));
@@ -2620,7 +2654,7 @@ pub fn reclaimable_stream_bytes(dir: &Path, check_lock: bool) -> u64 {
             .and_then(|n| n.to_str())
             .and_then(parse_store_name)
             .is_some_and(|sn| matches!(sn, StoreName::Active(_)));
-        if !is_store_raw {
+        if !is_store_raw || pins.covers(raw_path) {
             continue;
         }
         if summarize_active_file_checked(raw_path).is_ok() {
@@ -2719,8 +2753,11 @@ pub fn retain_unopened_age_only_with_access(
 
     // Also age-prune dormant v2 raw active files whose validated max_ts < cutoff (R15#29).
     let cutoff = now_ms.saturating_sub(retain_seconds.saturating_mul(1000));
-    if let Ok(listing) = layout::list(dir) {
+    if let (Ok(listing), Ok(pins)) = (layout::list(dir), Protected::load(dir, now_ms)) {
         for raw_path in listing.actives {
+            if pins.covers(&raw_path) {
+                continue;
+            }
             let Some(fname) = raw_path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };

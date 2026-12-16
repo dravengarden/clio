@@ -22,6 +22,7 @@ mod compute;
 mod errors;
 mod ingest;
 mod metric;
+mod pins;
 mod protocol;
 #[cfg(target_os = "linux")]
 mod pull;
@@ -86,6 +87,12 @@ enum ConfigCommand {
 enum Commands {
     /// Manage opaque, unsanitized payloads offline.
     Artifact(artifact::Args),
+    /// Capture or verify a reproducible read frontier.
+    #[command(subcommand)]
+    Snapshot(pins::Snapshot),
+    /// Manage durable retention pins on log and trace streams.
+    #[command(subcommand)]
+    Pin(pins::Pin),
     /// Forward committed summaries through a durable queue.
     #[command(subcommand)]
     Ship(ship::Action),
@@ -456,6 +463,8 @@ fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Commands::Protocol(cmd) => protocol::run(cmd, now_ms)?,
         Commands::Artifact(args) => artifact::run(args)?,
+        Commands::Snapshot(action) => pins::snapshot(action, now_ms)?,
+        Commands::Pin(action) => pins::pin(action)?,
         Commands::Ship(action) => ship::run(&action)?,
         #[cfg(target_os = "linux")]
         Commands::Pull(args) => pull::run(args)?,

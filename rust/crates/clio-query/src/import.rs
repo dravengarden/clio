@@ -1,6 +1,7 @@
 //! The receipt and the payload always have one visibility point.
 use super::{
-    Deserialize, OperationV1, QueryV1, Resolution, Result, ResultV1, Serialize, Value, bail, json,
+    Deserialize, OperationV1, QueryV1, Resolution, Result, ResultV1, Serialize, Value,
+    aggregate_spec, bail, json, l0,
 };
 use clio_core::{
     batch::{Batch, BatchImportResponse, BatchTier, PayloadEncoding},
@@ -40,7 +41,46 @@ pub fn decode(batch: &Batch) -> Result<Value> {
     }
     Ok(value)
 }
-pub(super) fn read(dir: &Path, tenant: &str, q: &QueryV1) -> Result<(Value, Resolution, bool)> {
+/// Answer from one tenant's imported batches.
+pub(super) fn answer(dir: &Path, tenant: &str, q: &QueryV1) -> Result<l0::Imported> {
+    let mut reasons = vec![];
+    match &q.operation {
+        OperationV1::Records { .. } | OperationV1::Trace { .. } => return l0::page(dir, tenant, q),
+        OperationV1::Aggregate {
+            service,
+            group_by,
+            bucket_ms,
+            metric_field,
+            filter,
+        } => {
+            let spec = aggregate_spec(
+                service.as_deref(),
+                group_by.as_deref(),
+                *bucket_ms,
+                metric_field.as_deref(),
+                filter.as_deref(),
+                q.range
+                    .to_inclusive_ms()
+                    .map_err(|e| anyhow::anyhow!("{e}"))?,
+                &q.budget,
+            )?;
+            let (answer, more) = l0::aggregate(dir, tenant, q, &spec)?;
+            if let Some(answer) = answer {
+                return Ok(answer);
+            }
+            reasons = more;
+        }
+        _ => {}
+    }
+    let (data, resolution, truncated) = read(dir, tenant, q)?;
+    Ok(l0::Imported {
+        data,
+        resolution,
+        truncated,
+        reasons,
+    })
+}
+fn read(dir: &Path, tenant: &str, q: &QueryV1) -> Result<(Value, Resolution, bool)> {
     let mut parts = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     let mut ranges = Vec::new();
@@ -61,7 +101,10 @@ pub(super) fn read(dir: &Path, tenant: &str, q: &QueryV1) -> Result<(Value, Reso
     files.sort();
     let mut truncated = false;
     for p in files {
-        let c: Commit = serde_json::from_slice(&fs::read(p)?)?;
+        let Some(bytes) = l0::read_present(&p)? else {
+            continue;
+        };
+        let c: Commit = serde_json::from_slice(&bytes)?;
         if c.receipt.tenant_id != tenant
             || c.partition.range.from_ms < q.range.from_ms
             || c.partition.range.to_ms > q.range.to_ms
@@ -148,10 +191,12 @@ pub(super) fn read(dir: &Path, tenant: &str, q: &QueryV1) -> Result<(Value, Reso
 pub(super) fn federation(
     q: &QueryV1,
     leaves: &[(String, ResultV1<Value>)],
+    identity: impl Fn(&str) -> Option<String>,
 ) -> Result<(Resolution, Vec<PartitionIdentity>)> {
     let mut parts = vec![];
     let mut resolution = None;
     let mut raw = vec![];
+    let mut l0_ranges = vec![];
     for (id, r) in leaves {
         resolution = Some(if resolution.is_none_or(|v| v == r.resolution) {
             r.resolution
@@ -159,7 +204,22 @@ pub(super) fn federation(
             Resolution::Mixed
         });
         if let Some(v) = r.data.get("partitions") {
-            parts.extend(serde_json::from_value::<Vec<PartitionIdentity>>(v.clone())?);
+            let own: Vec<PartitionIdentity> = serde_json::from_value(v.clone())?;
+            let ranges: Vec<l0::NodeRange> =
+                serde_json::from_value(r.data["l0_ranges"].clone()).unwrap_or_default();
+            // Every L0 partition must prove which source bytes it holds.
+            if own.iter().any(|p| {
+                p.resolution == Resolution::L0
+                    && !ranges.iter().any(|r| {
+                        r.node_id == p.node
+                            && Some(&r.range.stream_id) == p.stream_id.as_ref()
+                            && r.range.epoch.is_some()
+                    })
+            }) {
+                bail!("overlapping_partition");
+            }
+            l0_ranges.extend(ranges);
+            parts.extend(own);
         } else {
             raw.push((id, r));
         }
@@ -176,7 +236,20 @@ pub(super) fn federation(
                     bail!("overlapping Hub and edge partitions")
                 }
             }
+            // Aliases may differ, so compare the store's own identity too.
+            let canonical = identity(id);
+            if parts.iter().any(|p| match &canonical {
+                Some(c) => {
+                    p.node == *c
+                        && p.range.from_ms < q.range.to_ms
+                        && q.range.from_ms < p.range.to_ms
+                }
+                None => p.resolution == Resolution::L0,
+            }) {
+                bail!("overlapping_partition")
+            }
         }
+        l0::disjoint(l0_ranges)?;
         for (i, a) in parts.iter().enumerate() {
             for b in &parts[..i] {
                 if a.resolution != b.resolution {

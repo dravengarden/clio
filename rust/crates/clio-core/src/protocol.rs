@@ -5,6 +5,7 @@
 //! `wasm32-unknown-unknown`.
 
 use crate::diagnostics::Sha256Digest;
+use crate::snapshot::{SnapshotFrontierV1, SnapshotStatus};
 use crate::{Coverage, ExpHistogram, Row, Severity, SuggestedQueryRef, ValidationError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -201,7 +202,54 @@ pub struct AssertionQuery {
     pub filter: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
+    /// Applied only by the coordinator of `semi_join` and `left_join`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_filter: Option<AssertionValueFilter>,
+    /// Set by a federating coordinator: a join leaf returns its unresolved
+    /// candidate variants and left targets instead of a local verdict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidates: Option<bool>,
 }
+impl AssertionQuery {
+    /// Modes that resolve assertions against bounded left-hand telemetry.
+    #[must_use]
+    pub fn joins(&self) -> bool {
+        matches!(self.mode.as_str(), "semi_join" | "left_join")
+    }
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ChainState {
+    Active,
+    Conflict,
+    Retracted,
+}
+impl ChainState {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Conflict => "conflict",
+            Self::Retracted => "retracted",
+        }
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssertionValueFilter {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eq: Option<crate::assertion::AssertionValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<ChainState>,
+}
+impl PartialEq for AssertionValueFilter {
+    fn eq(&self, other: &Self) -> bool {
+        // Wire equality: exact typed values, never an approximate float match.
+        self.state == other.state
+            && serde_json::to_value(&self.eq).ok() == serde_json::to_value(&other.eq).ok()
+    }
+}
+impl Eq for AssertionValueFilter {}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Cohort {
@@ -462,6 +510,12 @@ pub struct QueryV1 {
     /// external metering/quota admission; never trusted from untrusted callers).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant_id: Option<String>,
+    /// Return the frontier this query executed under.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_snapshot: Option<bool>,
+    /// Replay strictly under a previously captured frontier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<Box<SnapshotFrontierV1>>,
 }
 
 impl QueryV1 {
@@ -474,6 +528,7 @@ impl QueryV1 {
         if let Some(tenant) = &self.tenant_id {
             crate::check_non_empty("tenant_id", tenant, 128)?;
         }
+        self.validate_snapshot()?;
         let invalid = ValidationError::InvalidFormat("invalid_argument");
         match &self.operation {
             OperationV1::Plan { plan } => {
@@ -483,7 +538,8 @@ impl QueryV1 {
             }
             OperationV1::Assertions(a) => {
                 use crate::assertion::decimal;
-                if !matches!(a.mode.as_str(), "lookup" | "latest" | "anti_join")
+                if !matches!(a.mode.as_str(), "lookup" | "latest" | "anti_join") && !a.joins()
+                    || (a.value_filter.is_some() || a.candidates.is_some()) && !a.joins()
                     || a.targets.len() > 256
                     || a.target.is_some() && !a.targets.is_empty()
                     || a.targets.iter().chain(&a.target).any(|t| !t.valid())
@@ -628,6 +684,15 @@ impl QueryV1 {
         if let Some(op) = value["operation"].as_object_mut() {
             op.remove("cursor");
         }
+        if let Some(query) = value.as_object_mut() {
+            query.remove("capture_snapshot");
+            // The captured content stays in the hash. The digests derived from
+            // it do not, so a leaf cursor survives the coordinator's restamp.
+            if let Some(s) = query.get_mut("snapshot").and_then(Value::as_object_mut) {
+                s.remove("snapshot_id");
+                s.remove("semantic_hash");
+            }
+        }
         let canonical = canonical_jcs_json(&value);
         let digest = sha256(canonical.as_bytes());
         Ok(format!("sha256:{}", hex_lower(&digest)))
@@ -755,6 +820,14 @@ pub struct ResultV1<T> {
     pub data: T,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<NextHandle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<Box<SnapshotFrontierV1>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_status: Option<SnapshotStatus>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub snapshot_reasons: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -956,6 +1029,21 @@ pub struct PartitionIdentity {
     pub signal: String,
     pub resolution: Resolution,
     pub range: TimeRange,
+    /// Source stream, when the producer reported one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_id: Option<String>,
+}
+impl PartitionIdentity {
+    /// Distinct explicit streams never overlap. A partition without a stream
+    /// conservatively covers every stream of its node and signal.
+    #[must_use]
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self.node == other.node
+            && self.signal == other.signal
+            && !matches!((&self.stream_id, &other.stream_id), (Some(a), Some(b)) if a != b)
+            && self.range.from_ms < other.range.to_ms
+            && other.range.from_ms < self.range.to_ms
+    }
 }
 
 /// Reject overlapping populations (e.g., Hub L1 summary + Edge L0 raw for the
@@ -966,11 +1054,7 @@ pub fn check_partition_disjointness(
 ) -> Result<(), ValidationError> {
     for (i, a) in partitions.iter().enumerate() {
         for b in &partitions[i + 1..] {
-            if a.node == b.node
-                && a.signal == b.signal
-                && a.range.from_ms < b.range.to_ms
-                && b.range.from_ms < a.range.to_ms
-            {
+            if a.overlaps(b) {
                 return Err(ValidationError::InvalidFormat("overlapping_partition"));
             }
         }
@@ -1352,6 +1436,8 @@ mod tests {
             budget: QueryBudget::default(),
             encoding: OutputEncoding::Objects,
             tenant_id: Some("tenant-a".into()),
+            capture_snapshot: None,
+            snapshot: None,
         };
         assert_eq!(q.validate(), Ok(()));
         assert_eq!(q.range.to_inclusive_ms(), Ok((1_000, 1_999)));
@@ -1481,6 +1567,7 @@ mod tests {
                 from_ms: 1_000,
                 to_ms: 2_000,
             },
+            stream_id: None,
         };
         let edge_overlap = PartitionIdentity {
             node: "node-a".into(),
@@ -1490,6 +1577,7 @@ mod tests {
                 from_ms: 1_500,
                 to_ms: 2_500,
             },
+            stream_id: None,
         };
         assert!(check_partition_disjointness(&[hub.clone(), edge_overlap]).is_err());
 
@@ -1501,6 +1589,7 @@ mod tests {
                 from_ms: 2_000,
                 to_ms: 2_500,
             },
+            stream_id: None,
         };
         assert_eq!(check_partition_disjointness(&[hub, edge_adjacent]), Ok(()));
     }

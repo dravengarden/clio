@@ -151,6 +151,7 @@ type Cache = Option<(String, Arc<Index>)>;
 static CACHE: Mutex<Cache> = Mutex::new(None);
 pub struct Snapshot {
     m: Manifest,
+    sha256: String,
     index: Arc<Index>,
     block: Option<File>,
     wal: Vec<Entry>,
@@ -189,10 +190,21 @@ impl Snapshot {
         };
         Ok(Self {
             m,
+            sha256: current.sha256,
             index,
             block,
             wal,
         })
+    }
+    /// Identity of the manifest this snapshot reads.
+    #[must_use]
+    pub fn frontier(&self) -> clio_core::snapshot::AssertionFrontierV1 {
+        clio_core::snapshot::AssertionFrontierV1 {
+            manifest_generation: self.m.generation,
+            manifest_sha256: self.sha256.clone(),
+            last_recorded_ns: self.m.last_recorded_ns.to_string(),
+            pruned_through_ns: self.m.pruned_through_ns.to_string(),
+        }
     }
     #[must_use]
     pub fn watermark(&self) -> u64 {

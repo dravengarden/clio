@@ -691,7 +691,6 @@ pub fn visit_committed_from(
     generation_floor: u64,
     mut visit: impl FnMut(&Position, &clio_core::LogRecord, Option<&clio_core::Definition>),
 ) -> Result<Vec<String>, FsError> {
-    use clio_core::Line;
     use layout::StoreName;
     let listing = layout::list(dir)?;
     let mut bad = listing.unreadable;
@@ -711,79 +710,91 @@ pub fn visit_committed_from(
         if generation < generation_floor {
             continue;
         }
-        let mut pos = Position {
-            marker_byte: 0,
-            generation,
-            epoch: None,
-            start_byte: 0,
-            end_byte: 0,
-            last_ordinal: 0,
-        };
-        let mut defs = std::collections::BTreeMap::new();
-        let mut ordinal = 0;
-        let mut read = |s: &str| {
-            pos.start_byte = pos.end_byte;
-            pos.end_byte += s.len() as u64;
-            if s.trim().is_empty() {
-                return true;
-            }
-            let rec = match clio_core::classify(s) {
-                Some(Line::Definition(id, d)) => {
-                    if defs.len() >= clio_core::MAX_FILE_DEFS {
-                        return false;
-                    }
-                    defs.insert(id, d);
-                    return true;
-                }
-                Some(Line::Epoch(epoch, start)) => {
-                    pos.marker_byte = pos.start_byte;
-                    pos.epoch = Some(epoch);
-                    ordinal = start;
-                    return true;
-                }
-                Some(Line::UnknownKind) => return true,
-                Some(Line::Legacy(r)) => {
-                    clio_core::LogRecord::from_row(&r, r.ts_ms.saturating_mul(1_000_000))
-                }
-                Some(Line::Record(r)) => r,
-                None => return false,
-            };
-            pos.last_ordinal = ordinal;
-            let Some(next) = ordinal.checked_add(1) else {
-                return false;
-            };
-            ordinal = next;
-            let def = rec.res.and_then(|id| defs.get(&id));
-            if rec.res.is_some() && def.is_none() {
-                return false;
-            }
-            visit(&pos, &rec, def);
-            true
-        };
-        let ok = if let Some(m) = meta {
-            let tagged = TaggedFile::open(&path)?;
-            let mut file = tagged.file.try_clone()?;
-            if m.trust_with(&path, || tagged.finish()) == MetaTrust::Trusted {
-                use std::io::Seek;
-                file.rewind()?;
-                lines(
-                    zstd::stream::read::Decoder::new(file)?,
-                    false,
-                    Some(m.raw_bytes),
-                    &mut read,
-                )?
-            } else {
-                false
-            }
-        } else {
-            let (file, len) = layout::open_active_bounded(&path)?;
-            if strict && len.is_none() {
-                false
-            } else {
-                lines(file, true, len, &mut read)?
-            }
-        };
+        let ok = visit_file(&path, meta.as_ref(), generation, strict, &mut visit)?;
         bad += usize::from(!ok);
     }
     Ok(reasons(dir, bad, from))
+}
+
+/// Read one generation in ordinal order. Returns `false` when it is damaged.
+pub(crate) fn visit_file(
+    path: &Path,
+    meta: Option<&super::SegmentMeta>,
+    generation: u64,
+    strict: bool,
+    mut visit: impl FnMut(&Position, &clio_core::LogRecord, Option<&clio_core::Definition>),
+) -> Result<bool, FsError> {
+    use clio_core::Line;
+    let mut pos = Position {
+        marker_byte: 0,
+        generation,
+        epoch: None,
+        start_byte: 0,
+        end_byte: 0,
+        last_ordinal: 0,
+    };
+    let mut defs = std::collections::BTreeMap::new();
+    let mut ordinal = 0;
+    let mut read = |s: &str| {
+        pos.start_byte = pos.end_byte;
+        pos.end_byte += s.len() as u64;
+        if s.trim().is_empty() {
+            return true;
+        }
+        let rec = match clio_core::classify(s) {
+            Some(Line::Definition(id, d)) => {
+                if defs.len() >= clio_core::MAX_FILE_DEFS {
+                    return false;
+                }
+                defs.insert(id, d);
+                return true;
+            }
+            Some(Line::Epoch(epoch, start)) => {
+                pos.marker_byte = pos.start_byte;
+                pos.epoch = Some(epoch);
+                ordinal = start;
+                return true;
+            }
+            Some(Line::UnknownKind) => return true,
+            Some(Line::Legacy(r)) => {
+                clio_core::LogRecord::from_row(&r, r.ts_ms.saturating_mul(1_000_000))
+            }
+            Some(Line::Record(r)) => r,
+            None => return false,
+        };
+        pos.last_ordinal = ordinal;
+        let Some(next) = ordinal.checked_add(1) else {
+            return false;
+        };
+        ordinal = next;
+        let def = rec.res.and_then(|id| defs.get(&id));
+        if rec.res.is_some() && def.is_none() {
+            return false;
+        }
+        visit(&pos, &rec, def);
+        true
+    };
+    Ok(if let Some(m) = meta {
+        let tagged = TaggedFile::open(path)?;
+        let mut file = tagged.file.try_clone()?;
+        if m.trust_with(path, || tagged.finish()) == MetaTrust::Trusted {
+            use std::io::Seek;
+            file.rewind()?;
+            lines(
+                zstd::stream::read::Decoder::new(file)?,
+                false,
+                Some(m.raw_bytes),
+                &mut read,
+            )?
+        } else {
+            false
+        }
+    } else {
+        let (file, len) = layout::open_active_bounded(path)?;
+        if strict && len.is_none() {
+            false
+        } else {
+            lines(file, true, len, &mut read)?
+        }
+    })
 }

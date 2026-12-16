@@ -27,23 +27,19 @@ pub(super) fn run(ctx: &QueryContext, q: &QueryV1, v: &Value) -> Result<LocalExe
         if truncated {
             break;
         }
-        let result =
-            clio_fs::compute::visit_committed(&dir, q.range.from_ms, false, |_, rec, def| {
-                let t = rec.effective_unix_nano() / 1_000_000;
-                if truncated || !(q.range.from_ms..q.range.to_ms).contains(&t) {
-                    return;
-                }
-                if count >= q.budget.max_rows
-                    || pace.expired()
-                    || count % 256 == 0 && !pace.batch(0)
-                {
-                    truncated = true;
-                    return;
-                }
-                count += 1;
-                slots.project(&checked, &rec.to_row(def), rec.event_name.as_deref());
-                engine.push(t, &mut slots);
-            });
+        let result = super::snapshots::scan(ctx, q, &dir, |_, rec, def| {
+            let t = rec.effective_unix_nano() / 1_000_000;
+            if truncated || !(q.range.from_ms..q.range.to_ms).contains(&t) {
+                return;
+            }
+            if count >= q.budget.max_rows || pace.expired() || count % 256 == 0 && !pace.batch(0) {
+                truncated = true;
+                return;
+            }
+            count += 1;
+            slots.project(&checked, &rec.to_row(def), rec.event_name.as_deref());
+            engine.push(t, &mut slots);
+        });
         match result {
             Ok(v) => issues.extend(v),
             Err(_) => issues.push("scan_error".into()),

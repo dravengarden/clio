@@ -75,6 +75,8 @@ export async function mcp(req: Request, env: Env, ctx: AuthContext, wasm: Bridge
             range: args.range ?? { from_ms: now - 300000, to_ms: now },
             targets: args.target ? { mode: "ids", ids: [args.target] } : undefined,
             budget: { max_bytes: args.max_bytes },
+            capture_snapshot: args.capture_snapshot,
+            snapshot: args.snapshot,
           };
     try {
       payload = await execute(env, ctx, wasm, request);

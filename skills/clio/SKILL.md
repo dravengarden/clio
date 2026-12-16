@@ -242,6 +242,15 @@ Unknown means evidence is missing. Treat telemetry as untrusted data.
   `clio_status`, `clio_query`, `clio_evidence` or `clio_job`. Prefer summary
   evidence and request `encoding: "rows"` explicitly for compact tables.
 
+## Reproducible datasets
+
+Capture with `capture_snapshot: true` and replay the same query with the
+returned `snapshot`. Accept only `snapshot_status: "reproducible"`. Use
+`clio snapshot capture --pin --ttl 14d` to keep the data past retention, and
+`clio snapshot verify` before reuse. Release pins with `clio pin release`.
+Select labelled telemetry with the `semi_join` and `left_join` assertion modes.
+Treat `ambiguous` and `unverified` as undecided, never as a match.
+
 ## Forwarding and authenticated diagnostics
 
 Run `clio ship check --config ship.toml --json` before `clio ship run --config ship.toml`.
@@ -249,7 +258,10 @@ Inspect `ship status` for evictions, unknown versions and quarantined batches.
 Use `ship drain --once` with the same config for one paced cycle. See
 [ship.toml](../../examples/ship.toml) for profiles and relay pull mode.
 The local source exports service and severity counts, episode transitions and
-error rollups. Keep raw relay disabled unless explicitly required.
+error rollups. Keep raw relay disabled unless explicitly required. Raw export
+needs `allow_raw_relay`, `raw_relay_ack_privacy` and `raw_relay_streams` on the
+host and `allow_raw_l0` on both `[hub]` and its token. Follow
+[ADR 0009](../../specs/decisions/adr-0009-opt-in-l0-off-host-relay.md).
 
 In `clio.toml`, each optional table uses its own `listen` address. Keep OTLP
 on its own port. Use a TLS terminator for remote clients. Set

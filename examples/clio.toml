@@ -12,6 +12,10 @@ max_request_bytes = "4 MiB"
 data_dir = "/tmp/clio-example"
 global_max_bytes = "2 GiB"
 max_streams = 64
+# Stream retention pins: longest TTL (at most 365d) and the bytes pins may hold
+# (25% of global_max_bytes when omitted, "0" disables pins).
+# max_pin_ttl = "30d"
+# max_pinned_bytes = "512 MiB"
 
 [signals.logs]
 enabled = true
@@ -74,3 +78,32 @@ max_memory_bytes = "4 MiB"
 # max_events_per_hour = 30
 # cooldown = "5m"
 # queue_capacity = 128
+
+# --- Optional host-operator pin listener (disabled unless configured) ---
+#
+# [pins_api]
+# listen = "127.0.0.1:4324"
+#
+# [[pins_api.tokens]]
+# token_file = "/run/secrets/clio-pin-admin"
+# role = "pin_admin"  # or "pin_reader"
+# allowed_streams = ["logs/api"]  # omit for every stream
+#
+# --- Optional raw L0 import on a Hub (ADR-0009) ---
+#
+# [hub]
+# listen = "127.0.0.1:4323"
+# data_dir = "/var/lib/clio-hub"
+# allow_raw_l0 = true
+# raw_l0_max_bytes = 1073741824
+# raw_l0_tenant_max_bytes = 268435456
+# raw_l0_max_batches = 8192
+# raw_l0_tenant_max_batches = 2048
+# raw_l0_max_age = "24h"
+#
+# [[hub.tokens]]
+# token_file = "/run/secrets/clio-hub-producer"
+# tenant_id = "team-a"
+# authorized_node_ids = ["<canonical node id>"]
+# role = "producer"
+# allow_raw_l0 = true

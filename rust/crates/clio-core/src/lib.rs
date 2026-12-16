@@ -13,6 +13,7 @@ mod metrics;
 pub mod protocol;
 pub mod raw;
 mod record;
+pub mod snapshot;
 mod webhook;
 
 pub use attr::{Attr, AttrMap, AttrValue, LogEvent, MAX_ATTR_DEPTH, Resource};

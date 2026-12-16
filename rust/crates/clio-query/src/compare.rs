@@ -168,9 +168,10 @@ fn collect(
     let mut sample = Sample::default();
     let mut states = vec![];
     if !c.assertion_keys.is_empty() || cohort.assertion_filter.is_some() {
-        match assertions::snapshot(ctx) {
+        match assertions::snapshot(ctx, query) {
             Ok(store) => {
                 reasons.extend(store.reasons(0));
+                let cut = assertions::cut(ctx, query);
                 let tenant = ctx.tenant().unwrap_or_else(|| "default".into());
                 let mut keys: BTreeSet<&str> =
                     c.assertion_keys.iter().map(String::as_str).collect();
@@ -192,21 +193,14 @@ fn collect(
                 for target in targets {
                     for k in &keys {
                         let mut rows = vec![];
-                        store.visit_range(
-                            &tenant,
-                            Some(&target),
-                            Some(k),
-                            None,
-                            0..=u64::MAX,
-                            |r| {
-                                rows.push(json!(r));
-                                if rows.len() > query.budget.max_groups as usize {
-                                    *truncated = true;
-                                    return false;
-                                }
-                                true
-                            },
-                        )?;
+                        store.visit_range(&tenant, Some(&target), Some(k), None, 0..=cut, |r| {
+                            rows.push(json!(r));
+                            if rows.len() > query.budget.max_groups as usize {
+                                *truncated = true;
+                                return false;
+                            }
+                            true
+                        })?;
                         states.extend(assertions::latest(rows));
                         if states.len() > query.budget.max_groups as usize {
                             *truncated = true;

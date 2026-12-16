@@ -12,10 +12,12 @@ pub mod assertions;
 pub mod bloom;
 pub mod compute;
 mod discovery;
+pub mod frontier;
 pub use discovery::{check_log_root, visit_log_streams};
 pub mod fs_security;
 mod layout;
 mod metrics;
+pub mod pins;
 pub mod raw;
 mod store;
 mod writer;
@@ -60,7 +62,7 @@ use thiserror::Error;
 
 pub const POLICY_FILE: &str = "policy.json";
 const MAX_SAMPLES_PER_GROUP: usize = 4096;
-const MAX_AGGREGATE_GROUPS: usize = 1024;
+pub const MAX_AGGREGATE_GROUPS: usize = 1024;
 
 #[derive(Debug, Error)]
 pub enum FsError {
@@ -1571,65 +1573,113 @@ pub(crate) fn group_key(rec: &Row, dims: &[String]) -> BTreeMap<String, String> 
     key
 }
 
+/// Bounded streaming aggregation shared by live, frontier and imported reads.
+pub struct Aggregator<'a> {
+    spec: &'a AggregateSpec,
+    groups: BTreeMap<(Option<u64>, BTreeMap<String, String>), GroupAcc>,
+    scanned_records: u64,
+    matched_records: u64,
+    dropped_group_records: u64,
+}
+impl<'a> Aggregator<'a> {
+    #[must_use]
+    pub fn new(spec: &'a AggregateSpec) -> Self {
+        Self {
+            spec,
+            groups: BTreeMap::new(),
+            scanned_records: 0,
+            matched_records: 0,
+            dropped_group_records: 0,
+        }
+    }
+    pub fn observe(&mut self, rec: &Row) {
+        self.scanned_records += 1;
+        if !self.spec.filter.matches(rec) {
+            return;
+        }
+        self.matched_records += 1;
+        let bucket = self
+            .spec
+            .bucket_ms
+            .filter(|&b| b > 0)
+            .map(|b| (rec.ts_ms / b) * b);
+        let key = group_key(rec, &self.spec.group_by);
+        let metric_field = self.spec.metric_field.as_deref();
+        let at_capacity = self.groups.len() >= MAX_AGGREGATE_GROUPS;
+        match self.groups.entry((bucket, key)) {
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                entry.get_mut().observe(rec, metric_field);
+            }
+            std::collections::btree_map::Entry::Vacant(entry) if !at_capacity => {
+                entry.insert(GroupAcc::default()).observe(rec, metric_field);
+            }
+            std::collections::btree_map::Entry::Vacant(_) => {
+                self.dropped_group_records += 1;
+            }
+        }
+    }
+    /// Order and bound the groups. `coverage` reflects `reasons` only.
+    #[must_use]
+    pub fn finish(self, mut reasons: Vec<String>) -> AggregateResult {
+        let mut out: Vec<AggregateGroup> = self
+            .groups
+            .into_iter()
+            .map(|((bucket, key), acc)| acc.finish(bucket, key))
+            .collect();
+        out.sort_by(|a, b| {
+            b.count
+                .cmp(&a.count)
+                .then_with(|| a.bucket_ms.cmp(&b.bucket_ms))
+                .then_with(|| a.key.cmp(&b.key))
+        });
+        let top_truncated = self.spec.top > 0 && out.len() > self.spec.top;
+        if top_truncated {
+            out.truncate(self.spec.top);
+        }
+        if self.dropped_group_records > 0 {
+            reasons.insert(
+                0,
+                format!(
+                    "aggregation group limit ({MAX_AGGREGATE_GROUPS}) reached; {} matching records omitted",
+                    self.dropped_group_records
+                ),
+            );
+        }
+        AggregateResult {
+            coverage: if reasons.is_empty() {
+                clio_core::Coverage::Complete
+            } else {
+                clio_core::Coverage::Partial
+            },
+            reasons,
+            truncated: top_truncated || self.dropped_group_records > 0,
+            dropped_group_records: self.dropped_group_records,
+            scanned_records: self.scanned_records,
+            matched_records: self.matched_records,
+            segments_scanned: 0,
+            segments_pruned: 0,
+            segments_unreadable: 0,
+            groups: out,
+        }
+    }
+}
+
 pub fn aggregate_dir(
     dir: impl AsRef<Path>,
     spec: &AggregateSpec,
 ) -> Result<AggregateResult, FsError> {
-    let mut groups: BTreeMap<(Option<u64>, BTreeMap<String, String>), GroupAcc> = BTreeMap::new();
-    let mut scanned_records = 0_u64;
-    let mut matched_records = 0_u64;
-    let mut dropped_group_records = 0_u64;
+    let mut acc = Aggregator::new(spec);
     let prefilter = LinePrefilter::from_query(&spec.filter);
     let counts = scan_lines_with_prefilter(
         dir.as_ref(),
         |meta| meta.matches_query(&spec.filter),
         Some(&prefilter),
         |rec, _| {
-            scanned_records += 1;
-            if !spec.filter.matches(rec) {
-                return ControlFlow::Continue(());
-            }
-            matched_records += 1;
-            let bucket = spec
-                .bucket_ms
-                .filter(|&b| b > 0)
-                .map(|b| (rec.ts_ms / b) * b);
-            let key = group_key(rec, &spec.group_by);
-            let at_capacity = groups.len() >= MAX_AGGREGATE_GROUPS;
-            match groups.entry((bucket, key)) {
-                std::collections::btree_map::Entry::Occupied(mut entry) => {
-                    entry.get_mut().observe(rec, spec.metric_field.as_deref());
-                }
-                std::collections::btree_map::Entry::Vacant(entry) if !at_capacity => {
-                    entry
-                        .insert(GroupAcc::default())
-                        .observe(rec, spec.metric_field.as_deref());
-                }
-                std::collections::btree_map::Entry::Vacant(_) => {
-                    dropped_group_records += 1;
-                }
-            }
+            acc.observe(rec);
             ControlFlow::Continue(())
         },
     )?;
-    let mut out: Vec<AggregateGroup> = groups
-        .into_iter()
-        .map(|((bucket, key), acc)| acc.finish(bucket, key))
-        .collect();
-    out.sort_by(|a, b| {
-        b.count
-            .cmp(&a.count)
-            .then_with(|| a.bucket_ms.cmp(&b.bucket_ms))
-            .then_with(|| a.key.cmp(&b.key))
-    });
-    let top_truncated = spec.top > 0 && out.len() > spec.top;
-    if top_truncated {
-        out.truncate(spec.top);
-    }
     let mut reasons = Vec::new();
-    if dropped_group_records > 0 {
-        reasons.push(format!("aggregation group limit ({MAX_AGGREGATE_GROUPS}) reached; {dropped_group_records} matching records omitted"));
-    }
     if counts.unreadable > 0 {
         reasons.push(format!("{} unreadable files", counts.unreadable));
     }
@@ -1644,20 +1694,10 @@ pub fn aggregate_dir(
         _ => {}
     }
     Ok(AggregateResult {
-        coverage: if reasons.is_empty() {
-            clio_core::Coverage::Complete
-        } else {
-            clio_core::Coverage::Partial
-        },
-        reasons,
-        truncated: top_truncated || dropped_group_records > 0,
-        dropped_group_records,
-        scanned_records,
-        matched_records,
         segments_scanned: counts.scanned,
         segments_pruned: counts.pruned,
         segments_unreadable: counts.unreadable,
-        groups: out,
+        ..acc.finish(reasons)
     })
 }
 

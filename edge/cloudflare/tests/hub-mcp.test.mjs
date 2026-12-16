@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { runtime, batch, item, query, wasm } from "./runtime.mjs";
 
 test("Hub dedicated producer scope, encoding negotiation, strict tier schemas and row caps", async () => {
@@ -158,4 +159,116 @@ test("assertions require explicit live capability before HTTPS forwarding", asyn
   ready = true;
   assert.equal((await rt.query(input)).status, 200);
   assert.equal(calls, 1);
+});
+
+const live = { live: { node_id: "other", tenant_id: "example", url: "https://example.org", token: "example" } };
+const frontier = JSON.parse(
+  readFileSync(new URL("../../../contracts/snapshot-frontier-v1.json", import.meta.url)),
+).examples[0];
+test("snapshots never run on local summaries and cost no extra D1, R2 or DO operation", async (t) => {
+  const rt = runtime();
+  const caps = await (await rt.call("capabilities", "query_read")).json();
+  for (const f of ["snapshot_v1", "assertion_joins_v1", "raw_l0_import_v1"]) assert.equal(caps[f], false);
+  const fetched = t.mock.method(globalThis, "fetch", async () => assert.fail("no remote call"));
+  const statements = [];
+  rt.env.DB.hook = (when, list) => when === "before" && statements.push(...list.map((s) => s.query));
+  for (const extra of [{ capture_snapshot: true }, { snapshot: frontier }])
+    for (const targets of [undefined, { mode: "local" }, { mode: "ids", ids: ["local", "live"] }])
+      assert.equal((await rt.query({ ...query, ...extra, targets })).status, 422);
+  assert.equal(fetched.mock.callCount(), 0);
+  assert.equal(statements.filter((q) => /hub_|relay_|artifact/.test(q)).length, 0);
+  assert.equal(rt.bucket.data.size, 0);
+  const tampered = { ...frontier, as_of_ms: frontier.as_of_ms + 1 };
+  const ids = { mode: "ids", ids: ["live"] };
+  assert.equal((await rt.query({ ...query, snapshot: tampered, targets: ids })).status, 422);
+});
+
+test("snapshot capture and replay reach only a live HTTPS leaf advertising snapshot_v1", async (t) => {
+  const rt = runtime();
+  rt.env.TARGETS = JSON.stringify(live);
+  let features = ["sum_exact_v1"],
+    answer = {},
+    sent = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    assert.equal(url.protocol, "https:");
+    assert.equal(init.redirect, "error");
+    if (url.pathname === "/v1/capabilities") return Response.json({ features });
+    sent.push(JSON.parse(init.body));
+    return Response.json({
+      v: 1, op: "records", resolution: "l0", coverage: "complete", reasons: [], data: { rows: [] }, ...answer,
+    });
+  });
+  const ask = { ...query, operation: { op: "records" }, targets: { mode: "ids", ids: ["live"] } };
+  const capture = { ...ask, capture_snapshot: true };
+  assert.equal((await rt.query(capture)).status, 422);
+  assert.equal(sent.length, 0);
+
+  features = ["snapshot_v1"];
+  assert.equal((await rt.query(capture)).status, 422, "a leaf must report its snapshot status");
+  answer = { snapshot_status: "reproducible", snapshot: frontier, next: { cursor: "page" } };
+  const first = await (await rt.query(capture)).json();
+  assert.equal(first.snapshot_status, "reproducible");
+  assert.equal(first.coverage, "complete");
+  assert.equal(first.next.cursor, "page");
+  assert.equal(first.snapshot.targets[0].target_id, "live");
+  assert.equal(first.snapshot.targets[0].node_id, frontier.targets[0].node_id);
+  assert.equal(first.snapshot.semantic_hash, first.semantic_hash);
+  assert.equal(first.query_hash, wasm.query({ ...capture, tenant_id: "example" }).query_hash);
+  assert.equal(sent.at(-1).capture_snapshot, true);
+
+  answer = { snapshot_status: "reproducible" };
+  const replay = { ...ask, snapshot: first.snapshot, budget: { max_rows: 7 } };
+  const again = await (await rt.query(replay)).json();
+  assert.equal(again.snapshot_status, "reproducible");
+  assert.equal(again.semantic_hash, first.semantic_hash);
+  const slice = sent.at(-1).snapshot;
+  assert.equal(slice.semantic_hash, undefined);
+  assert.deepEqual(slice, frontier);
+  // The leaf bound its cursor to its own stamped frontier; the slice still matches it.
+  const { tenant_id: _t, ...base } = wasm.query(sent.at(-1)).query;
+  const own = wasm.lift(frontier, "local", "sha256:" + "0".repeat(64));
+  assert.equal(
+    wasm.query({ ...base, snapshot: own }).query_hash,
+    wasm.query({ ...base, snapshot: slice }).query_hash,
+  );
+
+  answer = { snapshot_status: "snapshot_expired", snapshot_reasons: ["generation_missing"] };
+  const expired = await (await rt.query(replay)).json();
+  assert.equal(expired.coverage, "partial");
+  assert.deepEqual(expired.snapshot_reasons, ["live:generation_missing"]);
+  assert.ok(expired.reasons.includes("snapshot_expired"));
+
+  const calls = sent.length;
+  const other = await (await rt.query({ ...replay, operation: { op: "records", filter: "severity >= 17" } })).json();
+  assert.equal(other.coverage, "unavailable");
+  assert.deepEqual(other.snapshot_reasons, ["semantic_hash_mismatch"]);
+  assert.equal(sent.length, calls);
+  const denied = { ...capture, targets: { mode: "ids", ids: ["unknown"] } };
+  assert.equal((await rt.query(denied)).status, 403);
+});
+
+test("assertion joins require assertion_joins_v1 before HTTPS forwarding", async (t) => {
+  const rt = runtime();
+  rt.env.TARGETS = JSON.stringify(live);
+  let features = ["assertions_v1"],
+    calls = 0;
+  t.mock.method(globalThis, "fetch", async (url) => {
+    if (url.pathname === "/v1/capabilities") return Response.json({ features });
+    calls++;
+    return Response.json({ v: 1, op: "assertions", resolution: "l0", coverage: "complete", data: {} });
+  });
+  const ask = (operation, ids = ["live"]) =>
+    rt.query({ ...query, operation: { op: "assertions", key: "review", ...operation }, targets: { mode: "ids", ids } });
+  const value_filter = { state: "active" };
+  const joins = [
+    { mode: "semi_join", left: "records", value_filter },
+    { mode: "left_join", left: "traces" },
+  ];
+  for (const join of joins) assert.equal((await ask(join)).status, 422);
+  assert.equal(calls, 0);
+  assert.equal((await ask({ mode: "latest" })).status, 200);
+  features.push("assertion_joins_v1");
+  for (const join of joins) assert.equal((await ask(join)).status, 200);
+  assert.equal(calls, 3);
+  assert.equal((await ask(joins[0], ["local"])).status, 422);
 });

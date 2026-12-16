@@ -395,6 +395,8 @@ pub fn run(cmd: Command, now: u64) -> Result<()> {
         depth: clio_core::protocol::QueryDepth::default(),
         budget,
         tenant_id: None,
+        capture_snapshot: None,
+        snapshot: None,
     };
     let result = clio_query::execute(&query, &ctx)?;
     if options.json {

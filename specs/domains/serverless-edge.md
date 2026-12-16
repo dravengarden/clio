@@ -10,6 +10,8 @@ Enable [artifact pass-through](artifacts.md) only after applying migration 0002 
 
 Assertion, plan and cohort comparison requests can select one authorized live HTTPS target. The Worker checks the corresponding feature before forwarding and advertises no local implementation.
 
+[Snapshot and join requests](snapshots.md) follow the same rule and need `snapshot_v1` or `assertion_joins_v1` on the leaf. The Worker verifies and narrows a frontier in WASM and stores nothing. Relay tokens read transport features without a D1 operation. The summary Hub refuses raw L0, and the R2 relay passes it through under [ADR 0009](../decisions/adr-0009-opt-in-l0-off-host-relay.md).
+
 Raw `metric_field` aggregation requires live L0 targets. The Worker rejects summary targets and merges decimal sums through WASM for leaves advertising `sum_exact_v1`. Process health requires no Cloudflare storage operations.
 
 ### req-p3e001: Zero-dependency clio-wasm bridge over clio-core

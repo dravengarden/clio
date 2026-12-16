@@ -148,6 +148,7 @@ impl BatchEnvelopeV1 {
         PartitionIdentity {
             node: self.node_id.clone(),
             signal: self.signal.clone(),
+            stream_id: self.source_range.as_ref().map(|r| r.stream_id.clone()),
             range: TimeRange {
                 from_ms: self.from_ms,
                 to_ms: self.to_ms,
@@ -211,4 +212,72 @@ fn batch_golden_vector() {
 #[must_use]
 pub fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
+}
+
+/// One canonical stored record shipped off-host without loss.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct L0RecordV1 {
+    pub v: u8,
+    pub origin: crate::protocol::OriginId,
+    pub record: crate::LogRecord,
+    pub definition: Option<crate::Definition>,
+}
+impl L0RecordV1 {
+    /// The item belongs to the envelope that carries it.
+    #[must_use]
+    pub fn belongs(&self, e: &BatchEnvelopeV1) -> bool {
+        use crate::assertion::decimal;
+        let Some(range) = &e.source_range else {
+            return false;
+        };
+        let generation = decimal(&self.origin.generation);
+        self.v == 1
+            && self.origin.node_id == e.node_id
+            && self.origin.stream_id == range.stream_id
+            && range.epoch.as_deref() == Some(self.origin.epoch.as_str())
+            && generation
+                .is_some_and(|g| (range.start_generation..=range.end_generation).contains(&g))
+            && decimal(&self.origin.ordinal).is_some()
+            && (e.from_ms..e.to_ms).contains(&(self.record.effective_unix_nano() / 1_000_000))
+    }
+}
+#[test]
+fn l0_record_contract_example_round_trips_and_belongs() {
+    let schema: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../contracts/l0-record-v1.json")).unwrap();
+    let example = &schema["examples"][0];
+    let item: L0RecordV1 = serde_json::from_value(example.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&item).unwrap(), *example, "lossless");
+    let mut e = BatchEnvelopeV1 {
+        v: 1,
+        batch_id: "b".into(),
+        node_id: item.origin.node_id.clone(),
+        tier: BatchTier::RawRelay,
+        signal: "logs".into(),
+        created_ms: 1,
+        from_ms: 1_700_000_000_000,
+        to_ms: 1_700_000_000_001,
+        payload_encoding: PayloadEncoding::Json,
+        payload_sha256: digest(b"{}"),
+        encoded_bytes: 2,
+        decoded_bytes: 2,
+        item_count: 1,
+        source_range: Some(SourceRange {
+            stream_id: item.origin.stream_id.clone(),
+            epoch: Some(item.origin.epoch.clone()),
+            start_generation: 1,
+            start_byte: 0,
+            end_generation: 1,
+            end_byte: 64,
+        }),
+    };
+    assert!(item.belongs(&e));
+    e.to_ms = e.from_ms;
+    assert!(!item.belongs(&e), "event time is outside the envelope");
+    e.source_range = None;
+    assert!(!item.belongs(&e));
+    let mut unknown = example.clone();
+    unknown["row"] = serde_json::json!({});
+    assert!(serde_json::from_value::<L0RecordV1>(unknown).is_err());
 }

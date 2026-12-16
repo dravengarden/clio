@@ -9,6 +9,7 @@ export default defineSpecConfig({
       specs: [
         "specs/architecture/system.md",
         "specs/domains/compute.md",
+        "specs/domains/burn-rates.md",
         "specs/domains/spool-and-service.md",
       ],
       requireSpec: true,
@@ -130,6 +131,7 @@ export default defineSpecConfig({
         "specs/domains/metrics.md",
         "specs/domains/traces.md",
         "specs/domains/compute.md",
+        "specs/domains/burn-rates.md",
         "specs/domains/spool-and-service.md",
         "specs/domains/meta-observability.md",
         "specs/domains/assertions.md",
@@ -148,6 +150,7 @@ export default defineSpecConfig({
         "specs/domains/traces.md",
         "specs/domains/configuration.md",
         "specs/domains/compute.md",
+        "specs/domains/burn-rates.md",
         "specs/domains/spool-and-service.md",
         "specs/domains/meta-observability.md",
         "specs/domains/assertions.md",
