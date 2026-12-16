@@ -125,6 +125,14 @@ integrate capture and replay across `clio-fs`, `clio-query`, `clio-exec`,
     authorized live HTTPS leaves advertising `snapshot_v1: true`.
 
 - Verified-by: `check:check`
+- Verified-by: `test:rust/crates/clio-core/src/snapshot.rs::frontier_shape_and_size_fail_closed`
+- Verified-by: `test:rust/crates/clio-core/src/snapshot.rs::semantic_and_query_hash_separate_execution_from_question`
+- Verified-by: `test:rust/crates/clio-fs/src/frontier.rs::replay_reports_every_kind_of_drift`
+- Verified-by: `test:rust/crates/clio-query/src/snapshots.rs::capture_page_one_then_writes_then_replay_page_two`
+- Verified-by: `test:rust/crates/clio-query/src/snapshots.rs::federated_capture_replays_and_scopes_expiry_per_target`
+- Verified-by: `test:rust/crates/clio-query/src/snapshots.rs::pinned_historical_snapshot_outlives_later_evictions`
+- Verified-by: `test:rust/crates/clio-mcp/src/lib.rs::mcp_exposes_five_readonly_tools_and_enforces_discovery_size_caps`
+- Verified-by: `check:check-edge`
 
 ### req-c0p001: Bounded owner-managed durable `LogFs` retention pins (`pins.json`), host-operator `[pins_api]`, and unified `clio snapshot` / `clio pin` CLI
 
@@ -218,6 +226,12 @@ host-operator HTTP API, and unified CLI commands:
     verified HTTPS for non-loopback origins).
 
 - Verified-by: `check:check`
+- Verified-by: `test:rust/crates/clio-fs/src/pins.rs::pinned_generations_survive_every_eviction_path`
+- Verified-by: `test:rust/crates/clio-fs/src/pins.rs::expired_pins_stop_protecting_and_corrupt_pins_fail_closed`
+- Verified-by: `test:rust/crates/clio-fs/src/pins.rs::pin_budget_is_store_wide_and_excludes_other_stores`
+- Verified-by: `test:rust/crates/clio-server/src/pins.rs::live_api_pins_open_and_idle_streams_durably`
+- Verified-by: `test:rust/crates/clio-cli/tests/snapshot_pin.rs::failed_pinned_capture_releases_what_it_created`
+- Verified-by: `test:rust/crates/clio-cli/tests/snapshot_pin.rs::pin_commands_work_offline_and_through_the_live_api`
 
 ### req-c0j001: Honest bounded `semi_join` and `left_join` modes on `OperationV1::Assertions` (`assertion_joins_v1`)
 
@@ -276,3 +290,7 @@ across `clio-core`, `clio-query`, `clio-exec`, `clio-mcp`, `clio-cli`, and
     `assertion_joins_v1: true`).
 
 - Verified-by: `check:check`
+- Verified-by: `test:rust/crates/clio-query/src/assertions.rs::semi_join_matches_values_and_isolates_forks`
+- Verified-by: `test:rust/crates/clio-query/src/assertions.rs::left_join_attaches_chains_and_degrades_honestly`
+- Verified-by: `test:rust/crates/clio-query/src/assertions.rs::coordinator_resolves_revisions_and_forks_across_targets`
+- Verified-by: `check:check-edge`

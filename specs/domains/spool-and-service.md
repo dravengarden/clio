@@ -292,3 +292,8 @@ Native Hub import/query while preserving `I1` default-off local privacy:
 
 - Verified-by: `check:check`
 - Verified-by: `check:check-edge`
+- Verified-by: `test:rust/crates/clio-spool/src/lib.rs::raw_shipping_needs_all_three_keys`
+- Verified-by: `test:rust/crates/clio-spool/src/lib.rs::raw_batches_have_their_own_pool_and_leave_first`
+- Verified-by: `test:rust/crates/clio-query/src/l0.rs::aggregate_selects_one_resolution_per_stream`
+- Verified-by: `test:rust/crates/clio-query/src/l0.rs::federation_proves_l0_disjointness_by_canonical_identity`
+- Verified-by: `test:rust/crates/clio-cli/tests/raw_l0.rs::raw_records_travel_to_the_hub_and_expire_explained`
