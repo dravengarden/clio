@@ -53,8 +53,9 @@ contiguous cursor and `boot_id` together by syncing a private temporary
 file, renaming and syncing the directory after all forwarded records in
 the group have sync proof. Deliberately filtered entries may advance
 with that prefix. Honor Retry-After with bounded backoff for retryable
-failures. Stop and report ambiguous or rejected groups without advancing
-or replaying a partial success wholesale. Restart may duplicate records.
+failures. Recover from other failures under req-v7n3qk without advancing.
+Never replay a partial success wholesale. Recovery and restart may
+duplicate records.
 
 Validate the saved entry and boot before resuming exclusively after it.
 Allow a verified transition to a new boot. Detect vacuum, nearest-entry
@@ -180,3 +181,43 @@ transport through this parser. Read-only query sources remain independent.
 See [storage](../domains/storage.md), [OTLP](../domains/otlp.md),
 [query](../domains/query.md), [compute](../domains/compute.md),
 [records](../domains/records.md) and [native integration ADR](../decisions/adr-0002-otlp-native-integration.md).
+
+### req-v7n3qk: Automatic journal recovery
+
+Keep the journal worker running after a failure by rereading from the saved
+checkpoint. Never advance past an undelivered entry. Back off from 1 second,
+doubling to at most 5 minutes, and reset when the checkpoint advances. Log
+each failure with its class, without journal contents.
+
+Retry without limit when the group was certainly not accepted, including an
+unavailable collector and a failed journal read. When acceptance, sync proof
+or the checkpoint write is uncertain, retry at most 10 consecutive times from
+one checkpoint and then stop. Stop at once when the collector refuses the
+group or accepts it only in part. A journal gap always follows the gap rules
+in req-p1a5c7. Retry undelivered gap evidence under the same limits.
+
+A stopped worker must not stop other adapters. Without other adapters, exit
+with an error. Only an operator restart resumes a stopped worker.
+
+- Verified-by: `test:rust/crates/vela-cli/tests/pull.rs::journal_recovers_after_outage_and_failed_reads_without_restart`
+- Verified-by: `test:rust/crates/vela-cli/tests/pull.rs::uncertain_delivery_retries_are_bounded`
+- Verified-by: `test:rust/crates/vela-cli/tests/pull.rs::refused_groups_stop_only_the_journal_worker`
+
+### req-w4h8tz: Journal acquisition status
+
+Persist a bounded private status file in the pull state directory on every
+state change and at least every 30 seconds while the worker runs. Record the
+worker state (`running`, `retrying`, `stopped` or `gap`), the class of the
+last failure, consecutive failures and when the worker last reached the end
+of the journal with all earlier entries durably forwarded or deliberately
+excluded. Never include journal contents or cursors. Failure to write it must
+not interrupt acquisition.
+
+Provide `vela pull status --config <path> [--max-behind <duration>] [--json]`.
+Compute time behind from the clock at query time, so a dead process also
+falls behind. Default the limit to 15 minutes. Exit 0 only when the worker is
+within the limit and neither stopped nor in a gap. Exit 1 otherwise,
+including missing, damaged or future-dated status. Take no lock, connect to
+nothing and write nothing.
+
+- Verified-by: `test:rust/crates/vela-cli/tests/pull.rs::status_reports_lag_stopped_gap_and_dead_worker`
