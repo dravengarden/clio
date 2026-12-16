@@ -36,8 +36,8 @@ in directory name order. Readers require only read access and take no
 owner lock. An empty logs directory is complete. Report unreadable, damaged
 or symlink-skipped children as partial and keep readable evidence.
 
-- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::data_dir_query_and_sources`
-- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::data_dir_refuses_symlinks`
+- Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::data_dir_query_and_sources`
+- Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::data_dir_refuses_symlinks`
 
 ### req-3z7h9n: Foreign NDJSON
 
@@ -50,7 +50,7 @@ source is unavailable. Scan for newest matches irrespective of input order,
 retain the newest timestamp suffix within count and byte limits, and
 track the maximum timestamp discarded.
 
-- Verified-by: `test:rust/crates/clio-sources/src/file.rs::reads_legacy_record_and_mapped_lines_and_counts_bad_ones`
+- Verified-by: `test:rust/crates/vela-sources/src/file.rs::reads_legacy_record_and_mapped_lines_and_counts_bad_ones`
 
 ### req-p2m6x8: Fallback
 
@@ -62,8 +62,8 @@ truncated degrade the selected answer to at least partial. If every
 successful answer is empty, use the weakest coverage among those answers;
 if none answers, report unavailable.
 
-- Verified-by: `test:rust/crates/clio-sources/src/lib.rs::fallback_prefers_records_over_an_empty_complete_source`
-- Verified-by: `test:rust/crates/clio-sources/src/lib.rs::fallback_chain_recovers_when_primary_source_is_unavailable`
+- Verified-by: `test:rust/crates/vela-sources/src/lib.rs::fallback_prefers_records_over_an_empty_complete_source`
+- Verified-by: `test:rust/crates/vela-sources/src/lib.rs::fallback_chain_recovers_when_primary_source_is_unavailable`
 
 ### req-6w9t4k: Fan-out retained suffix
 
@@ -79,7 +79,7 @@ across sources that provide discard information, including when the newest
 row was too large to fit. Apply final count and serialized-byte budgets
 to the merged suffix and report truncation.
 
-- Verified-by: `test:rust/crates/clio-sources/src/lib.rs::fallback_preserves_primary_scan_cap_even_when_fallback_hits_limit`
+- Verified-by: `test:rust/crates/vela-sources/src/lib.rs::fallback_preserves_primary_scan_cap_even_when_fallback_hits_limit`
 
 ### req-4k7v2p: Shared source validation
 
@@ -89,5 +89,5 @@ non-null endpoint, and command sources require nonempty argv. Runtime
 loading and CLI validation use the same validated parser; constructing a
 chain directly also validates the configuration before creating adapters.
 
-- Verified-by: `test:rust/crates/clio-sources/src/lib.rs::source_config_schema_bounds_and_required_fields`
-- Verified-by: `test:rust/crates/clio-cli/tests/validation.rs::source_validation_matches_runtime_and_cli`
+- Verified-by: `test:rust/crates/vela-sources/src/lib.rs::source_config_schema_bounds_and_required_fields`
+- Verified-by: `test:rust/crates/vela-cli/tests/validation.rs::source_validation_matches_runtime_and_cli`

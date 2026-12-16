@@ -14,10 +14,10 @@ describes the envelope, including fields the owner supplies at admission.
 
 ### req-b0a001: Bitemporal multi-lineage Assertion model and durable `assertions-v1/` storage
 
-Define the domain-neutral `AssertionV1` model in `clio-core` (native +
+Define the domain-neutral `AssertionV1` model in `vela-core` (native +
 `wasm32`, JSON Schema 2020-12 in `contracts/assertion-v1.json`) and an opt-in
 single-owner durable store under one shared `<data_dir>/assertions-v1/` root
-in `clio-fs` (partitioned internally by `tenant_id`, with an independent
+in `vela-fs` (partitioned internally by `tenant_id`, with an independent
 `assertions.max_bytes` budget separate from `LogFs` `storage.global_max_bytes`):
 - **Canonical Model (`AssertionV1`) & Stable Store `node_id`**:
   - `assertion_id`: caller-supplied idempotency key (safe ASCII, `1..=128`
@@ -44,7 +44,7 @@ in `clio-fs` (partitioned internally by `tenant_id`, with an independent
     `inline_evidence`, and `string`/`json` values before persistence, storing
     non-leaking bounded `redaction` provenance (`"[redacted_key]"` on secret
     key names).
-- **Durable WAL + Manifest + Compacted Postings + Separate Pins (`clio-fs::assertions`)**:
+- **Durable WAL + Manifest + Compacted Postings + Separate Pins (`vela-fs::assertions`)**:
   - Single-owner `owner.lock`; lock-free readers authenticate one immutable
     `manifest-<generation>` via `CURRENT` (generation + SHA-256 digest), never
     discovering committed data by scanning EOF or directory listings.
@@ -81,9 +81,9 @@ in `clio-fs` (partitioned internally by `tenant_id`, with an independent
     fail closed on unknown required features so future Stage B1 GC sweeps can
     never silently drop assertion-referenced roots.
 
-- Verified-by: `test:rust/crates/clio-core/src/assertion.rs::assertion_wire_is_exact_closed_and_scrubbed`
-- Verified-by: `test:rust/crates/clio-fs/src/assertions.rs::assertion_snapshot_chain_retention_and_integrity`
-- Verified-by: `test:rust/crates/clio-fs/src/assertions.rs::assertion_commit_point_policy_and_pin_integrity`
+- Verified-by: `test:rust/crates/vela-core/src/assertion.rs::assertion_wire_is_exact_closed_and_scrubbed`
+- Verified-by: `test:rust/crates/vela-fs/src/assertions.rs::assertion_snapshot_chain_retention_and_integrity`
+- Verified-by: `test:rust/crates/vela-fs/src/assertions.rs::assertion_commit_point_policy_and_pin_integrity`
 - Verified-by: `check:check`
 
 ### req-b0a002: Separated authenticated Assertion API (writes & pins), CLI commands, and bounded OTLP mapping
@@ -96,7 +96,7 @@ introducing domain nouns:
   - Bind strictly to an isolated TCP or Unix listener separate from OTLP
     ingress (`:4318`) with independent connection, concurrency, body-byte
     (`<= 1 MiB`), and deadline semaphores, operating directly on the shared
-    `<data_dir>/assertions-v1/` store owned by `clio serve`.
+    `<data_dir>/assertions-v1/` store owned by `vela serve`.
   - Require explicit bearer-token authentication for non-loopback binds (fail
     closed on missing secrets/misconfiguration), binding server-side
     `tenant_id` and `role` (`"assertion_writer"` or `"assertion_admin"`) from
@@ -109,12 +109,12 @@ introducing domain nouns:
   - Expose authenticated live owner-executed pin endpoints
     `POST /v1/assertions/pins` and `DELETE /v1/assertions/pins/{pin_id}`
     (enforcing the `4,096` pin / `1 MiB` caps and durable fsync-before-ack) so
-    operators can pin and unpin chains without stopping `clio serve`.
-- **Offline Local CLI (`clio assert`)**:
-  - Provide `clio assert put`, `clio assert retract`, `clio assert compact`,
-    and `clio assert pin|unpin` operating cleanly under
+    operators can pin and unpin chains without stopping `vela serve`.
+- **Offline Local CLI (`vela assert`)**:
+  - Provide `vela assert put`, `vela assert retract`, `vela assert compact`,
+    and `vela assert pin|unpin` operating cleanly under
     `<data_dir>/assertions-v1/owner.lock` (stamping `source: "cli"` and
-    reporting busy cleanly if `clio serve` holds the lock).
+    reporting busy cleanly if `vela serve` holds the lock).
 - **Opt-In Operator-Configured OTLP-to-Assertion Mapping**:
   - Disabled by default (`signals.assertions.otlp_mappings = []`).
   - Each declared mapping rule MUST bind an explicit fixed `tenant_id` and an
@@ -131,20 +131,20 @@ introducing domain nouns:
     `"partial"` (`otlp_mapping_queue_loss`). Callers requiring durable
     fsync-before-ack use `POST /v1/assertions`.
 
-- Verified-by: `test:rust/crates/clio-server/src/services.rs::assertion_listener_auth_pins_and_mapping`
-- Verified-by: `test:rust/crates/clio-cli/tests/query_exec_mcp.rs::assertion_cli_busy_and_exec_tenant`
+- Verified-by: `test:rust/crates/vela-server/src/services.rs::assertion_listener_auth_pins_and_mapping`
+- Verified-by: `test:rust/crates/vela-cli/tests/query_exec_mcp.rs::assertion_cli_busy_and_exec_tenant`
 - Verified-by: `check:check`
 
 ### req-b0q001: Honest `OperationV1::Assertions` queries (`lookup`, `latest`, `anti_join`)
 
 Expose bitemporal assertion reads and bounded joins via `OperationV1::Assertions`
-(capability `assertions_v1`, OpenAPI `/v1/query`, `clio exec`, CLI, and
-existing 5-tool read-only `clio-mcp` via `clio_query` + `clio_describe` stub),
+(capability `assertions_v1`, OpenAPI `/v1/query`, `vela exec`, CLI, and
+existing 5-tool read-only `vela-mcp` via `vela_query` + `vela_describe` stub),
 always reading the shared `<data_dir>/assertions-v1/` root and bypassing Hub
 import paths:
 - Enforce immutable server-bound tenant scoping on every assertion read:
   `AuthContext.tenant_id` from HTTP bearer tokens or `ExecPolicy.tenant_id`
-  on `clio exec`; local CLI / `None` maps strictly to `"default"` (never
+  on `vela exec`; local CLI / `None` maps strictly to `"default"` (never
   unfiltered cross-tenant reads). If `<data_dir>/assertions-v1/` does not
   exist, return `coverage: "unavailable"` (`assertions_store_not_initialized`)
   rather than a `complete` empty set.
@@ -188,26 +188,26 @@ import paths:
   disabled (`assertions_v1: false`), while supporting federated HTTPS
   drill-down to authorized targets advertising `assertions_v1: true`.
 
-- Verified-by: `test:rust/crates/clio-query/src/pages.rs::assertion_lookup_latest_join_and_federation`
-- Verified-by: `test:rust/crates/clio-query/src/pages.rs::assertion_legacy_gap_and_comparison_honesty`
-- Verified-by: `test:rust/crates/clio-cli/tests/query_exec_mcp.rs::assertion_cli_busy_and_exec_tenant`
-- Verified-by: `test:rust/crates/clio-mcp/src/lib.rs::mcp_exposes_five_readonly_tools_and_enforces_discovery_size_caps`
+- Verified-by: `test:rust/crates/vela-query/src/pages.rs::assertion_lookup_latest_join_and_federation`
+- Verified-by: `test:rust/crates/vela-query/src/pages.rs::assertion_legacy_gap_and_comparison_honesty`
+- Verified-by: `test:rust/crates/vela-cli/tests/query_exec_mcp.rs::assertion_cli_busy_and_exec_tenant`
+- Verified-by: `test:rust/crates/vela-mcp/src/lib.rs::mcp_exposes_five_readonly_tools_and_enforces_discovery_size_caps`
 - Verified-by: `check:check`
 
 ### req-b0q002: Bounded read-only `OperationV1::Plan` and generalized Cohort `OperationV1::Compare`
 
-Extend `QueryV1`, `clio-query`, `clio exec`, HTTP `/v1/query`, CLI, and the
-existing 5-tool read-only `clio-mcp` (`clio_query` + `clio_describe` stubs,
-strictly 5 tools) with two domain-neutral analytical operations reusing Clio's
+Extend `QueryV1`, `vela-query`, `vela exec`, HTTP `/v1/query`, CLI, and the
+existing 5-tool read-only `vela-mcp` (`vela_query` + `vela_describe` stubs,
+strictly 5 tools) with two domain-neutral analytical operations reusing Vela's
 existing compute engine with zero new query DSL syntax (bypassing Hub import
 paths):
 - **Bounded Read-Only `OperationV1::Plan` (capability `plan_v1`)**:
-  - Represent the inline plan in `clio-core` as a bounded JSON `Value`
+  - Represent the inline plan in `vela-core` as a bounded JSON `Value`
     (`<= 48 KiB` serialized so complete requests always fit inside the
-    65,536-byte transport ceiling across `clio exec`, HTTP, and stdio MCP),
-    decoded into `clio_compute::PlanV1` and compiled/executed via `clio-cel`
-    (`cel-v1`) and `clio-compute` inside `clio-query`.
-  - Extend `clio-compute` integer `Sum` reduction (`reduce.rs`) to checked
+    65,536-byte transport ceiling across `vela exec`, HTTP, and stdio MCP),
+    decoded into `vela_compute::PlanV1` and compiled/executed via `vela-cel`
+    (`cel-v1`) and `vela-compute` inside `vela-query`.
+  - Extend `vela-compute` integer `Sum` reduction (`reduce.rs`) to checked
     `i128` accumulation so `OperationV1::Plan` emits exact decimal-string
     `sum_exact` alongside `count`, `count_if`, `min`, `max`, `first`, `last`,
     `histogram`, and `Track` outputs without spurious `i64` overflow.
@@ -218,7 +218,7 @@ paths):
     `[query.range.from_ms, query.range.to_ms)`, mark affected window outputs
     `coverage: "partial"` with reason `window_exceeds_query_range`.
   - Enforce effective limits as `caller QueryBudget ∩ ExecPolicy/AuthContext ∩
-    clio-compute MAX_STATE/row/CPU ceilings`. Across multi-target fan-out in
+    vela-compute MAX_STATE/row/CPU ceilings`. Across multi-target fan-out in
     Stage B0, always return explicit per-target results (`merge_mode:
     "per_target"`) rather than invalid cross-node merging.
 - **Generalized Cohort `OperationV1::Compare` (capability `compare_v1`)**:
@@ -242,9 +242,9 @@ paths):
     `>= 1`, default `1`), unresolved assertion forks on compared keys, or
     incompatible populations/histograms.
 
-- Verified-by: `test:rust/crates/clio-core/src/protocol.rs::assertion_cursor_hash_plan_size_and_cohort_scope`
-- Verified-by: `test:rust/crates/clio-query/src/pages.rs::assertion_legacy_gap_and_comparison_honesty`
-- Verified-by: `test:rust/crates/clio-mcp/src/lib.rs::mcp_exposes_five_readonly_tools_and_enforces_discovery_size_caps`
-- Verified-by: `test:rust/crates/clio-compute/src/reduce.rs::assertion_plan_sum_preserves_wide_integer`
-- Verified-by: `test:rust/crates/clio-query/src/pages.rs::assertion_plan_and_compare_end_to_end`
+- Verified-by: `test:rust/crates/vela-core/src/protocol.rs::assertion_cursor_hash_plan_size_and_cohort_scope`
+- Verified-by: `test:rust/crates/vela-query/src/pages.rs::assertion_legacy_gap_and_comparison_honesty`
+- Verified-by: `test:rust/crates/vela-mcp/src/lib.rs::mcp_exposes_five_readonly_tools_and_enforces_discovery_size_caps`
+- Verified-by: `test:rust/crates/vela-compute/src/reduce.rs::assertion_plan_sum_preserves_wide_integer`
+- Verified-by: `test:rust/crates/vela-query/src/pages.rs::assertion_plan_and_compare_end_to_end`
 - Verified-by: `check:check`

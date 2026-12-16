@@ -11,7 +11,7 @@ operational guidance and historical design records remain in
 
 ## specs/architecture
 
-- [System architecture](architecture/system.md) — Clio collector, local stores, and independent diagnostics.
+- [System architecture](architecture/system.md) — Vela collector, local stores, and independent diagnostics.
 
 ## specs/decisions
 
@@ -33,7 +33,7 @@ operational guidance and historical design records remain in
 - [Bounded compute engine](domains/compute.md) — Define domain-neutral compute plans, bounded CEL profile, tiered execution, coverage algebra, resource ceilings, and replay parity.
 - [Configuration and integration](domains/configuration.md) — Describe strict TOML defaults, preflight and standard OpenTelemetry integration.
 - [Distribution and release contracts](domains/distribution.md) — Specify release artifact inventory, native executable hygiene and publishing gates.
-- [Read-only Clio MCP](domains/mcp.md) — Specify five read-only tools, progressive discovery and bounded evidence.
+- [Read-only Vela MCP](domains/mcp.md) — Specify five read-only tools, progressive discovery and bounded evidence.
 - [Process health and self-observability](domains/meta-observability.md) — Define private process health counters, latency histograms and bounded snapshots.
 - [Metric samples, intervals and aggregation](domains/metrics.md) — Define raw sample publication, lock-free diagnostics and recomputable metric intervals.
 - [OTLP ingress](domains/otlp.md) — OTLP HTTP signal ingestion, budgets, and acknowledgment semantics.

@@ -33,15 +33,15 @@ replay-safe. The outbound OTLP client treats 500 as permanent. See
 [metrics](../domains/metrics.md) and [remote delivery](../domains/remote-sinks.md).
 
 The HTTP response mapping is implemented in
-[server.rs](../../rust/crates/clio-server/src/server.rs); the stream writer in
-[writer.rs](../../rust/crates/clio-fs/src/writer.rs) returns synchronous batch
+[server.rs](../../rust/crates/vela-server/src/server.rs); the stream writer in
+[writer.rs](../../rust/crates/vela-fs/src/writer.rs) returns synchronous batch
 outcomes. The regression test
 `round15_histogram_ingest_crash_debris_and_gauge_replay_safety` in
-[store_manager.rs](../../rust/crates/clio-server/src/store_manager.rs) checks
+[store_manager.rs](../../rust/crates/vela-server/src/store_manager.rs) checks
 the gauge-only retry case.
 
-- Verified-by: `test:rust/crates/clio-server/src/store_manager.rs::round15_histogram_ingest_crash_debris_and_gauge_replay_safety`
-- Verified-by: `test:rust/crates/clio-server/src/server.rs::otlp_http_ingests_protobuf_json_gzip_and_metrics_are_readable_offline`
+- Verified-by: `test:rust/crates/vela-server/src/store_manager.rs::round15_histogram_ingest_crash_debris_and_gauge_replay_safety`
+- Verified-by: `test:rust/crates/vela-server/src/server.rs::otlp_http_ingests_protobuf_json_gzip_and_metrics_are_readable_offline`
 
 ## Consequences
 

@@ -9,7 +9,7 @@ description: Describe strict TOML defaults, preflight and standard OpenTelemetry
 ### req-b20026: Strict schema
 
 Require a machine identifier and accept the server, storage, signals and remote tables
-in clio.toml. Reject unknown fields throughout. Numeric capacities use integer fields;
+in `vela.toml`. Reject unknown fields throughout. Numeric capacities use integer fields;
 byte sizes and durations use parsed strings. Preflight rejects invalid storage or signal
 policies and unsupported outbound options.
 
@@ -28,12 +28,12 @@ Fail closed on conflicting inheritance, unverifiable ACLs, unexpected
 write access or unsafe existing paths. Never silently widen a mask.
 
 - Verified-by: manual:Test restrictive umask, inherited ACLs, masked named writers, symlinks and reader access after rotation without write or lock privileges.
-- Verified-by: `test:rust/crates/clio-server/src/config.rs::parses_byte_sizes_and_durations`
-- Verified-by: `test:rust/crates/clio-server/src/config.rs::rejects_unknown_fields_and_missing_remote_allowlist`
-- Verified-by: `test:rust/crates/clio-server/src/config.rs::rejects_invalid_log_policy_and_unsupported_remote_options`
-- Verified-by: `test:rust/crates/clio-server/src/config.rs::reader_group_and_unix_socket_group_preflight_validation`
-- Verified-by: `test:rust/crates/clio-fs/src/fs_security.rs::evidence_access_enforces_modes_symlinks_and_live_acls`
-- Verified-by: `test:rust/crates/clio-fs/src/fs_security.rs::atomic_replace_preserves_compatible_per_file_acl_and_rejects_broadening`
+- Verified-by: `test:rust/crates/vela-server/src/config.rs::parses_byte_sizes_and_durations`
+- Verified-by: `test:rust/crates/vela-server/src/config.rs::rejects_unknown_fields_and_missing_remote_allowlist`
+- Verified-by: `test:rust/crates/vela-server/src/config.rs::rejects_invalid_log_policy_and_unsupported_remote_options`
+- Verified-by: `test:rust/crates/vela-server/src/config.rs::reader_group_and_unix_socket_group_preflight_validation`
+- Verified-by: `test:rust/crates/vela-fs/src/fs_security.rs::evidence_access_enforces_modes_symlinks_and_live_acls`
+- Verified-by: `test:rust/crates/vela-fs/src/fs_security.rs::atomic_replace_preserves_compatible_per_file_acl_and_rejects_broadening`
 
 ### req-b20027: Listener defaults
 
@@ -49,15 +49,15 @@ deny untrusted parent writes and verify ownership and modes before
 accepting connections. Fail closed without falling back to TCP.
 
 - Verified-by: manual:Check pull can connect while a reader-only identity and unrelated peers cannot.
-- Verified-by: `test:rust/crates/clio-server/src/config.rs::unix_socket_only_disables_default_tcp_listener`
-- Verified-by: `test:rust/crates/clio-server/src/config.rs::non_loopback_http_listen_requires_explicit_opt_in`
-- Verified-by: `test:rust/crates/clio-server/src/server.rs::delegated_unix_socket_fails_closed_without_tcp_fallback`
-- Verified-by: `test:rust/crates/clio-server/src/server.rs::delegated_unix_socket_validates_acl_inheritance_and_never_widens_mask`
-- Verified-by: `test:rust/crates/clio-server/src/server.rs::delegated_unix_socket_rejects_named_parent_traversal_and_stages_privately`
+- Verified-by: `test:rust/crates/vela-server/src/config.rs::unix_socket_only_disables_default_tcp_listener`
+- Verified-by: `test:rust/crates/vela-server/src/config.rs::non_loopback_http_listen_requires_explicit_opt_in`
+- Verified-by: `test:rust/crates/vela-server/src/server.rs::delegated_unix_socket_fails_closed_without_tcp_fallback`
+- Verified-by: `test:rust/crates/vela-server/src/server.rs::delegated_unix_socket_validates_acl_inheritance_and_never_widens_mask`
+- Verified-by: `test:rust/crates/vela-server/src/server.rs::delegated_unix_socket_rejects_named_parent_traversal_and_stages_privately`
 
 ### req-b20028: Storage and signals defaults
 
-Default data directory is `/var/lib/clio`, global maximum 2 GiB and maximum
+Default data directory is `/var/lib/vela`, global maximum 2 GiB and maximum
 streams 64. Logs and metrics are enabled by default. Logs retain 72 hours with
 512 MiB per-stream cap, 8 MiB segments and one-hour rotation. Metrics retain
 seven days with 256 MiB cap. Traces default to `off`, with 1,000 ms slow
@@ -77,46 +77,48 @@ series, unique labels, resident bytes, overlap chunks and late window plus a
 block width of 1–2 hours. Reject inconsistent budgets. Require explicit sizing
 for 30 days. Surface early eviction as a gap.
 
-- Verified-by: `test:rust/crates/clio-server/src/config.rs::raw_budgets_and_retention_preflight`
-- Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::byte_eviction_preserves_proof_and_records_gap`
-- Verified-by: `test:rust/crates/clio-server/src/config.rs::diagnostic_and_red_preflight`
+- Verified-by: `test:rust/crates/vela-server/src/config.rs::raw_budgets_and_retention_preflight`
+- Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::byte_eviction_preserves_proof_and_records_gap`
+- Verified-by: `test:rust/crates/vela-server/src/config.rs::diagnostic_and_red_preflight`
 
 ### req-b20029: Remote table defaults and validation
 
 Remote sinks are opt-in arrays: remote.otlp, remote.webhook and remote.command. Names
 must be unique across sink types. OTLP defaults to protobuf/gzip, 60-second flush, queue
 capacity 256 and 10 MiB/hour; preflight rejects JSON encoding and trace forwarding.
-Webhook defaults to fatal, clio.episode_key, 4 KiB payload, 30 events/hour, five-minute
-cooldown and queue capacity 128. Command defaults to fatal, 10-second timeout and queue
-capacity 128. Require valid endpoints, explicit metric allowlists or log severity,
-signing secret files for webhooks and nonempty command argv.
+Webhook defaults to fatal, `vela.episode_key` (with legacy `clio.episode_key` read
+compatibility), 4 KiB payload, 30 events/hour, five-minute cooldown and queue capacity
+128. Command defaults to fatal, 10-second timeout and queue capacity 128. Require valid
+endpoints, explicit metric allowlists or log severity, signing secret files for webhooks
+and nonempty command argv.
 
-- Verified-by: `test:rust/crates/clio-server/src/config.rs::rejects_invalid_log_policy_and_unsupported_remote_options`
-- Verified-by: `test:rust/crates/clio-server/src/config.rs::rejects_unknown_fields_and_missing_remote_allowlist`
+- Verified-by: `test:rust/crates/vela-server/src/config.rs::rejects_invalid_log_policy_and_unsupported_remote_options`
+- Verified-by: `test:rust/crates/vela-server/src/config.rs::rejects_unknown_fields_and_missing_remote_allowlist`
 
 ### req-b20030: Preflight and startup
 
-clio config check --file validates TOML, listeners, writable storage and socket parents,
-sizes, durations, remote settings and secret files. JSON reports carry ok and
-diagnostics; warnings do not by themselves fail preflight, errors exit 1. Startup uses
-the validated config and secret contents from the same load. Diagnostics must not expose
-supplied secrets, invalid endpoint credentials or raw invalid config values.
+`vela config check --file` validates TOML, listeners, writable storage and socket parents,
+sizes, durations, remote settings and secret files (reading `VELA_CONFIG` with fallback to
+`CLIO_CONFIG` when `--file` is omitted). JSON reports carry ok and diagnostics; warnings
+do not by themselves fail preflight, errors exit 1. Startup uses the validated config and
+secret contents from the same load. Diagnostics must not expose supplied secrets, invalid
+endpoint credentials or raw invalid config values.
 
-- Verified-by: `test:rust/crates/clio-server/src/config.rs::valid_config_with_secret_passes_preflight`
-- Verified-by: `test:rust/crates/clio-server/src/config.rs::round16_config_errors_never_leak_values_or_listen_secrets`
+- Verified-by: `test:rust/crates/vela-server/src/config.rs::valid_config_with_secret_passes_preflight`
+- Verified-by: `test:rust/crates/vela-server/src/config.rs::round16_config_errors_never_leak_values_or_listen_secrets`
 
 ### req-b20031: Integration contract
 
 Applications use official OpenTelemetry SDKs or standard OTLP/HTTP, not
-proprietary Clio SDKs or ingest child processes. Use `OTEL_SERVICE_NAME`,
+proprietary Vela SDKs or ingest child processes. Use `OTEL_SERVICE_NAME`,
 `OTEL_EXPORTER_OTLP_ENDPOINT`, and `OTEL_EXPORTER_OTLP_PROTOCOL` for SDK
-integration. Maintain `examples/clio.toml`, language recipes (`examples/rust`,
+integration. Maintain `examples/vela.toml`, language recipes (`examples/rust`,
 `examples/go`, `examples/python`, `examples/typescript`), `examples/targets.toml`,
 `examples/pull-probes.toml`, `examples/ship.toml`, `examples/burn-rate-rule.toml`,
 reference workload profiles (`examples/profiles/infra-ops/`,
 `examples/profiles/agent-dev/`, `examples/profiles/frontier-eval/`), and
-`skills/clio/SKILL.md` against the shipped CLI, MCP surfaces
-(`clio mcp --stdio` and optional `POST /v1/mcp`), and OpenAPI contract. The
+`skills/vela/SKILL.md` against the shipped CLI, MCP surfaces
+(`vela mcp --stdio` and optional `POST /v1/mcp`), and OpenAPI contract. The
 skill directs callers to validate configuration, prefer bounded status/incident
 workflows, use explicit diagnostic windows, and inspect coverage, resolution,
 and freshness before drawing conclusions.
@@ -139,10 +141,10 @@ Enable `include_release` under `[signals.traces.red_metrics]` to add
 `service.version` (up to 30 ASCII bytes, otherwise `unknown`).
 Use `targets.toml` for named targets (`local`, `unix://`, `ssh://`, `https://`,
 loopback `http://`) and groups, and `ship.toml` for standalone durable client
-spooling and paced recovery drain (`clio ship check|status|run|drain`).
+spooling and paced recovery drain (`vela ship check|status|run|drain`).
 
 - Verified-by: `check:check-spec`
-- Verified-by: `test:rust/crates/clio-cli/tests/pull.rs::probe_preflight_bounds_and_examples`
-- Verified-by: `test:rust/crates/clio-cli/tests/query_exec_mcp.rs::status_targets_slow_and_release_comparison`
-- Verified-by: `test:rust/crates/clio-cli/tests/query_exec_mcp.rs::mcp_stdio_read_only_bounded_session`
-- Verified-by: `test:rust/crates/clio-cli/tests/profiles.rs::reference_profiles_pass_strict_preflight_and_schema_validation`
+- Verified-by: `test:rust/crates/vela-cli/tests/pull.rs::probe_preflight_bounds_and_examples`
+- Verified-by: `test:rust/crates/vela-cli/tests/query_exec_mcp.rs::status_targets_slow_and_release_comparison`
+- Verified-by: `test:rust/crates/vela-cli/tests/query_exec_mcp.rs::mcp_stdio_read_only_bounded_session`
+- Verified-by: `test:rust/crates/vela-cli/tests/profiles.rs::reference_profiles_pass_strict_preflight_and_schema_validation`

@@ -24,10 +24,10 @@ Preserve corruption reporting, suffix order and coverage. Charge index
 and payload reads to active compute limits where applicable.
 
 - Verified-by: manual:Compare optimized and forced scans for infixes, punctuation, JSON escapes, mixed case, Unicode, unit filters and Bloom false positives.
-- Verified-by: `test:rust/crates/clio-fs/src/tests.rs::service_filter_matches_the_same_records_before_and_after_compression`
-- Verified-by: `test:rust/crates/clio-core/src/lib.rs::rfc3339_and_service_matching_work`
-- Verified-by: `test:rust/crates/clio-fs/src/tests.rs::v6_search_matches_full_scan_with_v5_missing_filters_and_raw`
-- Verified-by: `test:rust/crates/clio-fs/src/tests.rs::v6_suffix_retains_conservative_truncation_and_equal_time_order`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::service_filter_matches_the_same_records_before_and_after_compression`
+- Verified-by: `test:rust/crates/vela-core/src/lib.rs::rfc3339_and_service_matching_work`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::v6_search_matches_full_scan_with_v5_missing_filters_and_raw`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::v6_suffix_retains_conservative_truncation_and_equal_time_order`
 
 ### req-4c8n6p: Boolean filter language
 
@@ -38,9 +38,9 @@ bytes, 64 predicates and 64 membership items); malformed filters are
 rejected. Extract only necessary pruning constraints, not substitutes for
 the final row predicate.
 
-- Verified-by: `test:rust/crates/clio-core/src/filter.rs::evaluates_paths_operators_and_logic`
-- Verified-by: `test:rust/crates/clio-core/src/filter.rs::rejects_malformed_or_oversized_expressions`
-- Verified-by: `test:rust/crates/clio-core/src/filter.rs::in_operator_and_index_hints_work`
+- Verified-by: `test:rust/crates/vela-core/src/filter.rs::evaluates_paths_operators_and_logic`
+- Verified-by: `test:rust/crates/vela-core/src/filter.rs::rejects_malformed_or_oversized_expressions`
+- Verified-by: `test:rust/crates/vela-core/src/filter.rs::in_operator_and_index_hints_work`
 
 ### req-8d7k3m: Newest retained suffix
 
@@ -57,11 +57,11 @@ directory name before file and line order. Verified service metadata may
 exclude segments. Always check rows when a stream may contain multiple
 services. Explicit `--dir` and `--sources` conflict with `--data-dir`.
 
-- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::data_dir_query_and_sources`
-- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::data_dir_flat_precedence_and_conflicts`
-- Verified-by: `test:rust/crates/clio-fs/src/tests.rs::query_limit_returns_the_newest_matches`
-- Verified-by: `test:rust/crates/clio-fs/src/tests.rs::a_late_old_record_in_the_active_file_does_not_hide_newer_segments`
-- Verified-by: `test:rust/crates/clio-fs/src/tests.rs::query_dir_report_enforces_max_bytes_on_first_row_and_legacy_overflow_migrates_service`
+- Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::data_dir_query_and_sources`
+- Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::data_dir_flat_precedence_and_conflicts`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::query_limit_returns_the_newest_matches`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::a_late_old_record_in_the_active_file_does_not_hide_newer_segments`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::query_dir_report_enforces_max_bytes_on_first_row_and_legacy_overflow_migrates_service`
 
 ### req-y9r2f6: Coverage independent of result size
 
@@ -81,8 +81,8 @@ contain zero rows or be limited to the requested newest suffix.
 Trace results also carry coverage, reasons and source attempts, with
 trace-specific evidence gaps. See [sources](sources.md) for chain semantics.
 
-- Verified-by: `test:rust/crates/clio-fs/src/tests.rs::query_reports_unreadable_and_retention_gaps_as_incomplete`
-- Verified-by: `test:rust/crates/clio-sources/src/lib.rs::fallback_prefers_records_over_an_empty_complete_source`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::query_reports_unreadable_and_retention_gaps_as_incomplete`
+- Verified-by: `test:rust/crates/vela-sources/src/lib.rs::fallback_prefers_records_over_an_empty_complete_source`
 
 ### req-a5t9v3: Ordinary aggregation
 
@@ -95,7 +95,7 @@ sample reservoir). Report scan, match, pruned and unreadable
 segment counts. Sort groups by descending count then bucket and apply
 positive top limit to final groups (default 50; zero means no top limit).
 
-- Verified-by: `test:rust/crates/clio-fs/src/tests.rs::rotates_compresses_prunes_and_aggregates_with_segment_skipping`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::rotates_compresses_prunes_and_aggregates_with_segment_skipping`
 
 ### req-7n4k2v: Bounded ordinary group admission
 
@@ -108,5 +108,5 @@ independent of the final top limit. Top-only truncation is not partial
 coverage. Unreadable input and retention gaps also report partial coverage;
 the CLI exits 3 for partial aggregates.
 
-- Verified-by: `test:rust/crates/clio-fs/src/tests.rs::ordinary_aggregation_bounds_groups_and_reports_omitted_records`
-- Verified-by: `test:rust/crates/clio-cli/tests/validation.rs::aggregate_group_limit_exits_partial`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::ordinary_aggregation_bounds_groups_and_reports_omitted_records`
+- Verified-by: `test:rust/crates/vela-cli/tests/validation.rs::aggregate_group_limit_exits_partial`

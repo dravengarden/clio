@@ -9,8 +9,8 @@ description: Define bounded queries, federation, service health and release comp
 ### req-q1p001: Canonical QueryV1 and ResultV1 contract
 
 Define a versioned, domain-neutral `QueryV1` request and `ResultV1` response
-model in `clio-core` (compiling to both native Rust and `wasm32`, without
-depending on `clio-compute`) and execute it via `clio-query`. `QueryV1` uses a
+model in `vela-core` (compiling to both native Rust and `wasm32`, without
+depending on `vela-compute`) and execute it via `vela-query`. `QueryV1` uses a
 typed discriminated operation union covering `status`, `logs`, `records`,
 `aggregate`, `metrics`, `trace`, `errors.top`, `errors.show`,
 `errors.compare`, `slow.top`, `slow.show`, `perf.compare`, `episodes`,
@@ -42,21 +42,21 @@ always-decimal-string encoding for fixed 64-bit fields on `records` and
 integer precision. Reserve a server-bound `tenant_id` / `QuotaPolicy` admission
 hook boundary on the executor without implementing billing logic.
 
-- Verified-by: `test:rust/crates/clio-core/src/protocol.rs::query_v1_canonical_hash_and_half_open_bounds`
-- Verified-by: `test:rust/crates/clio-core/src/protocol.rs::columnar_rows_preserves_zero_and_false`
-- Verified-by: `test:rust/crates/clio-core/src/protocol.rs::algebraic_merge_combines_exp_histograms_and_exact_i64_counts`
-- Verified-by: `test:rust/crates/clio-cli/tests/query_exec_mcp.rs::exec_hello_policy_and_offline_roundtrip`
-- Verified-by: `test:rust/crates/clio-query/src/pages.rs::records_exact_projection_reopen_and_expiration`
-- Verified-by: `test:rust/crates/clio-query/src/pages.rs::trace_parent_pagination_and_exact_leaf_sum`
-- Verified-by: `test:rust/crates/clio-core/src/protocol.rs::records_projection_validation`
-- Verified-by: `test:rust/crates/clio-core/src/protocol.rs::exact_sum_identity_missing_and_overflow`
-- Verified-by: `test:rust/crates/clio-core/src/protocol.rs::assertion_cursor_hash_plan_size_and_cohort_scope`
-- Verified-by: `test:rust/crates/clio-query/src/exec.rs::assertion_capability_negotiation`
+- Verified-by: `test:rust/crates/vela-core/src/protocol.rs::query_v1_canonical_hash_and_half_open_bounds`
+- Verified-by: `test:rust/crates/vela-core/src/protocol.rs::columnar_rows_preserves_zero_and_false`
+- Verified-by: `test:rust/crates/vela-core/src/protocol.rs::algebraic_merge_combines_exp_histograms_and_exact_i64_counts`
+- Verified-by: `test:rust/crates/vela-cli/tests/query_exec_mcp.rs::exec_hello_policy_and_offline_roundtrip`
+- Verified-by: `test:rust/crates/vela-query/src/pages.rs::records_exact_projection_reopen_and_expiration`
+- Verified-by: `test:rust/crates/vela-query/src/pages.rs::trace_parent_pagination_and_exact_leaf_sum`
+- Verified-by: `test:rust/crates/vela-core/src/protocol.rs::records_projection_validation`
+- Verified-by: `test:rust/crates/vela-core/src/protocol.rs::exact_sum_identity_missing_and_overflow`
+- Verified-by: `test:rust/crates/vela-core/src/protocol.rs::assertion_cursor_hash_plan_size_and_cohort_scope`
+- Verified-by: `test:rust/crates/vela-query/src/exec.rs::assertion_capability_negotiation`
 - Verified-by: `check:check`
 
 ### req-q1p002: Zero-daemon remote exec, target resolver, and deterministic federation merge
 
-Provide `clio exec` speaking a length-delimited or line-framed versioned
+Provide `vela exec` speaking a length-delimited or line-framed versioned
 `QueryV1` → `ResultV1` protocol over stdin/stdout, with `--hello` capability
 negotiation (protocol versions, supported operations, limits, node identity)
 and `--policy <file>` read-only enforcement (maximum window, maximum result
@@ -67,7 +67,7 @@ arbitrary paths or `command` sources) suitable for SSH `authorized_keys`
 Provide a declarative `targets.toml` resolver supporting `local`, `unix`,
 `ssh`, and `https`/`http` transports (with optional per-target
 `bearer_token_file`) and named target groups, usable via `--target` / `--at`.
-SSH transport must always pass `BatchMode=yes`, invoke fixed `clio exec` argv
+SSH transport must always pass `BatchMode=yes`, invoke fixed `vela exec` argv
 without ever interpolating user filters, paths, or CEL expressions into a
 remote shell, and enforce bounded fan-out concurrency (default 8) and
 per-target deadlines. Remote HTTP targets carrying `bearer_token_file` require
@@ -78,14 +78,14 @@ times out or fails, return available results immediately with
 `coverage: "partial"`, explicit `missing` / `pending` targets, and per-target
 attempt reasons.
 
-Implement deterministic federation merge in `clio-core` (shared between native
+Implement deterministic federation merge in `vela-core` (shared between native
 and `wasm32`):
 - **Logs**: generalize ADR-0004 `discard_max_ts` newest-retained-suffix merge
   ordered by `(timestamp, node_id, stream_id, local_record_id)`.
 - **Metrics & Aggregates**: merge algebraic sums/counts/min/max and compatible
   OTel exponential histograms (coarsening to a common scale and reporting
   relative error); never average per-node percentiles or ratios.
-- **Errors & Top-K**: merge by versioned `clio.error.group` identity and
+- **Errors & Top-K**: merge by versioned `vela.error.group` identity and
   report `[lo, hi]` count bounds and `rank_certain` (or
   `unseen_count_upper_bound`) whenever any leaf omits lower-ranked groups.
 - **Traces**: expand from seed target via bounded BFS using peer service hints
@@ -96,18 +96,18 @@ and `wasm32`):
   window); preserve `PartitionIdentity` metadata on imported batches and
   combine coverage conservatively against `scope.expected`.
 
-- Verified-by: `test:rust/crates/clio-cli/tests/query_exec_mcp.rs::exec_hello_policy_and_offline_roundtrip`
-- Verified-by: `test:rust/crates/clio-query/src/exec.rs::ssh_argv_enforces_batch_mode_and_fixed_command`
-- Verified-by: `test:rust/crates/clio-query/src/exec.rs::exec_policy_rejects_unsafe_options_and_enforces_allowed_ops`
-- Verified-by: `test:rust/crates/clio-cli/tests/query_exec_mcp.rs::federation_retains_local_answer_on_timeout`
-- Verified-by: `test:rust/crates/clio-query/src/lib.rs::federated_merge_matches_single_partition_query_when_complete`
-- Verified-by: `test:rust/crates/clio-core/src/protocol.rs::federated_log_merge_preserves_adr0004_discard_boundary`
-- Verified-by: `test:rust/crates/clio-core/src/protocol.rs::federated_topk_reports_uncertainty_when_omitted_upper_bound_exists`
-- Verified-by: `test:rust/crates/clio-core/src/protocol.rs::partition_disjointness_rejects_hub_and_edge_overlap`
+- Verified-by: `test:rust/crates/vela-cli/tests/query_exec_mcp.rs::exec_hello_policy_and_offline_roundtrip`
+- Verified-by: `test:rust/crates/vela-query/src/exec.rs::ssh_argv_enforces_batch_mode_and_fixed_command`
+- Verified-by: `test:rust/crates/vela-query/src/exec.rs::exec_policy_rejects_unsafe_options_and_enforces_allowed_ops`
+- Verified-by: `test:rust/crates/vela-cli/tests/query_exec_mcp.rs::federation_retains_local_answer_on_timeout`
+- Verified-by: `test:rust/crates/vela-query/src/lib.rs::federated_merge_matches_single_partition_query_when_complete`
+- Verified-by: `test:rust/crates/vela-core/src/protocol.rs::federated_log_merge_preserves_adr0004_discard_boundary`
+- Verified-by: `test:rust/crates/vela-core/src/protocol.rs::federated_topk_reports_uncertainty_when_omitted_upper_bound_exists`
+- Verified-by: `test:rust/crates/vela-core/src/protocol.rs::partition_disjointness_rejects_hub_and_edge_overlap`
 
 ### req-q1p003: App health status, black-box probes, background-job freshness, and perf/release comparison
 
-Provide `clio status` deriving a deterministic `ServiceStatusV1` view
+Provide `vela status` deriving a deterministic `ServiceStatusV1` view
 (`healthy | degraded | unhealthy | unknown`) from local or federated signals,
 active episodes, probes, and freshness watermarks without requiring a separate
 status database. Explicitly distinguish `unknown` from `healthy` and separate
@@ -115,40 +115,40 @@ measurement/collector health from application health so a silent or broken
 collector never asserts that an application is healthy or down without
 evidence.
 
-Extend standalone privilege-separated `clio pull` with bounded black-box
+Extend standalone privilege-separated `vela pull` with bounded black-box
 `[[pull.probe]]` targets (`http`, `tcp`, `tls_cert`, `dns`, and
-`systemd_unit`) emitting `clio_probe_success`, `clio_probe_duration_seconds`,
-and `clio_probe_cert_expiry_seconds` over the existing restricted Unix socket
+`systemd_unit`) emitting `vela_probe_success`, `vela_probe_duration_seconds`,
+and `vela_probe_cert_expiry_seconds` over the existing restricted Unix socket
 with strict target, concurrency, timeout, and response-size caps and zero
 privileged store access. Support a generic background-job freshness profile
 (`last_success_timestamp`, completion/failure counters, schedule lag) for
 non-HTTP workloads.
 
-Provide `clio slow top`, `clio slow show <trace_id>`, and `clio compare
+Provide `vela slow top`, `vela slow show <trace_id>`, and `vela compare
 --service <svc> --release <A> --against <B>` combining opt-in bounded release
 dimensions on pre-drop span RED metrics with error-group release counts.
 Explicitly report `comparable: false` with concrete reasons whenever sample
 counts, traffic populations, or histogram schemas are insufficient for valid
 regression claims.
 
-- Verified-by: `test:rust/crates/clio-cli/tests/query_exec_mcp.rs::status_targets_slow_and_release_comparison`
-- Verified-by: `test:rust/crates/clio-cli/tests/query_exec_mcp.rs::raw_job_probe_and_release_populations`
-- Verified-by: `test:rust/crates/clio-cli/tests/pull.rs::probe_preflight_bounds_and_examples`
-- Verified-by: `test:rust/crates/clio-cli/tests/pull.rs::probes_emit_bounded_socket_gauges_and_timeout`
-- Verified-by: `test:rust/crates/clio-cli/tests/pull.rs::failed_probe_reaches_offline_status`
-- Verified-by: `test:rust/crates/clio-cli/src/pull/probe.rs::certificate_expiry_reads_utc_and_generalized_time`
-- Verified-by: `test:rust/crates/clio-server/src/config.rs::red_release_is_opt_in`
-- Verified-by: `test:rust/crates/clio-server/src/red.rs::red_release_is_bounded_and_folds_overflow`
-- Verified-by: `test:rust/crates/clio-core/src/protocol.rs::service_status_distinguishes_unknown_from_healthy`
+- Verified-by: `test:rust/crates/vela-cli/tests/query_exec_mcp.rs::status_targets_slow_and_release_comparison`
+- Verified-by: `test:rust/crates/vela-cli/tests/query_exec_mcp.rs::raw_job_probe_and_release_populations`
+- Verified-by: `test:rust/crates/vela-cli/tests/pull.rs::probe_preflight_bounds_and_examples`
+- Verified-by: `test:rust/crates/vela-cli/tests/pull.rs::probes_emit_bounded_socket_gauges_and_timeout`
+- Verified-by: `test:rust/crates/vela-cli/tests/pull.rs::failed_probe_reaches_offline_status`
+- Verified-by: `test:rust/crates/vela-cli/src/pull/probe.rs::certificate_expiry_reads_utc_and_generalized_time`
+- Verified-by: `test:rust/crates/vela-server/src/config.rs::red_release_is_opt_in`
+- Verified-by: `test:rust/crates/vela-server/src/red.rs::red_release_is_bounded_and_folds_overflow`
+- Verified-by: `test:rust/crates/vela-core/src/protocol.rs::service_status_distinguishes_unknown_from_healthy`
 
 ### req-a0f003: Honest trace correlation with capability-gated pagination and exact `sum_exact` aggregation
 
 Fix trace correlation, pagination, and exact integer aggregation across local,
 federated, and edge query engines:
 - Read canonical `otel.span.parent_id` (falling back to legacy `parent_id`) in
-  `clio-query` trace execution and share CLI `Integrity::assess` honesty logic
+  `vela-query` trace execution and share CLI `Integrity::assess` honesty logic
   so child spans preserve parent links and never falsely satisfy `has_root`.
-- Propagate per-stream `truncated` status truthfully through `clio-query`
+- Propagate per-stream `truncated` status truthfully through `vela-query`
   trace responses (never hardcoding `truncated: false` or reporting
   `complete_local` when any stream or page is truncated).
 - Support bounded cursor pagination on `OperationV1::Trace` reusing
@@ -162,10 +162,10 @@ federated, and edge query engines:
   `trace_completeness` conservatively over the full scanned trace scope (never
   reporting `complete_local` on an incomplete page).
 - Track exact `i128` integer metric sums alongside `f64` sums starting in
-  `clio-fs::GroupAcc`, serialize `sum` and optional `sum_exact` (canonical
+  `vela-fs::GroupAcc`, serialize `sum` and optional `sum_exact` (canonical
   decimal string when all observed values are exact integers without overflow)
-  from leaf `clio-query` groups, and merge `sum_exact` via checked `i128`
-  addition in `clio-core` and `clio-wasm` with explicit monoid identity: an
+  from leaf `vela-query` groups, and merge `sum_exact` via checked `i128`
+  addition in `vela-core` and `vela-wasm` with explicit monoid identity: an
   empty `AlgebraicPartial` (`samples == 0`) is the exact-zero identity, whereas
   any non-empty contributor omitting `sum_exact` (older leaf, non-integer
   float, or overflow) causes the merged group to omit `sum_exact`.
@@ -174,8 +174,8 @@ federated, and edge query engines:
   when `sum_exact_v1` is advertised) while explicitly rejecting or marking
   `L1` Hub summary-only targets as unsupported for raw `metric_field` sums.
 
-- Verified-by: `test:rust/crates/clio-query/src/pages.rs::trace_parent_pagination_and_exact_leaf_sum`
-- Verified-by: `test:rust/crates/clio-query/src/pages.rs::federated_pages_keep_global_order`
-- Verified-by: `test:rust/crates/clio-query/src/exec.rs::trace_continuation_requires_explicit_feature`
-- Verified-by: `test:rust/crates/clio-core/src/protocol.rs::exact_sum_identity_missing_and_overflow`
+- Verified-by: `test:rust/crates/vela-query/src/pages.rs::trace_parent_pagination_and_exact_leaf_sum`
+- Verified-by: `test:rust/crates/vela-query/src/pages.rs::federated_pages_keep_global_order`
+- Verified-by: `test:rust/crates/vela-query/src/exec.rs::trace_continuation_requires_explicit_feature`
+- Verified-by: `test:rust/crates/vela-core/src/protocol.rs::exact_sum_identity_missing_and_overflow`
 - Verified-by: `check:check-edge`

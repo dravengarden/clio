@@ -8,13 +8,15 @@ description: Specify release artifact inventory, native executable hygiene and p
 
 ### req-b20032: Release inventory
 
-The release matrix (`packaging/release-matrix.json`) enumerates three targets:
-x86_64 and aarch64 Linux musl and aarch64 Apple Darwin. Publish three GitHub archives,
-fourteen Cargo crates in dependency order, three npm native platform packages and one npm
-launcher (last), and three platform-specific Python wheels. Each artifact has a SHA-256
-sidecar. Full publication requires exactly the matrix inventory and verified hashes;
-Linux-only builds are not publishable. See the matrix contract test
-(`tests/release/matrix.sh`).
+The release matrix (`packaging/release-matrix.json`, schema `vela-release-matrix`) enumerates three targets:
+x86_64 and aarch64 Linux musl and aarch64 Apple Darwin. Publish three GitHub archives
+(`vela-{version}-{triple}.tar.gz`), fourteen Cargo crates in dependency order
+(`vela-observability-*` libraries and `vela-observability` CLI last), three unscoped npm
+native platform packages (`vela-observability-{linux-x64-musl,linux-arm64-musl,darwin-arm64}`)
+and one unscoped npm launcher (`vela-observability`, last), and three platform-specific
+Python wheels (`vela-observability`). Each artifact has a SHA-256 sidecar. Full publication
+requires exactly the matrix inventory and verified hashes; Linux-only builds are not
+publishable. See the matrix contract test (`tests/release/matrix.sh`).
 
 - Verified-by: `check:release-tooling-check`
 
@@ -22,11 +24,15 @@ Linux-only builds are not publishable. See the matrix contract test
 
 The authoritative version is the Rust workspace package version; every workspace crate
 inherits it and internal workspace dependencies use exact version pins. The thirteen
-internal libraries include `clio-meta`, `clio-compute`, `clio-cel`, `clio-promql`,
-`clio-query`, `clio-mcp`, `clio-spool` and `clio-wasm`. Publish `clio-cli` last. Generate
-artifact and wrapper metadata from that version. Cargo package manifests must contain
-exact inter-crate versions without workspace path dependencies. See version validation
-(`scripts/release-version`) and Cargo acceptance (`tests/cargo/run-acceptance.sh`).
+internal libraries are `vela-observability-core`, `vela-observability-meta`,
+`vela-observability-compute`, `vela-observability-cel`, `vela-observability-promql`,
+`vela-observability-otlp`, `vela-observability-fs`, `vela-observability-sources`,
+`vela-observability-query`, `vela-observability-mcp`, `vela-observability-spool`,
+`vela-observability-wasm`, and `vela-observability-server` (exposing `vela_*` Rust
+library crates). Publish `vela-observability` (installing the `vela` CLI binary) last.
+Generate artifact and wrapper metadata from that version. Cargo package manifests must
+contain exact inter-crate versions without workspace path dependencies. See version
+validation (`scripts/release-version`) and Cargo acceptance (`tests/cargo/run-acceptance.sh`).
 
 - Verified-by: `check:release-tooling-check`
 

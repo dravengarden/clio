@@ -14,13 +14,13 @@ or gzip content encoding. Unsupported media or encodings return 415.
 Malformed payloads return 400; valid requests may reject individual
 invalid items while preserving valid siblings.
 
-- Verified-by: `test:rust/crates/clio-server/src/server.rs::otlp_http_ingests_protobuf_json_gzip_and_metrics_are_readable_offline`
-- Verified-by: `test:rust/crates/clio-otlp/src/tests.rs::rejects_malformed_records_but_keeps_siblings`
+- Verified-by: `test:rust/crates/vela-server/src/server.rs::otlp_http_ingests_protobuf_json_gzip_and_metrics_are_readable_offline`
+- Verified-by: `test:rust/crates/vela-otlp/src/tests.rs::rejects_malformed_records_but_keeps_siblings`
 
 ### req-k9v2m6: Signals
 
 Decode logs into records with resource/scope definitions, normalizing OTLP
-`exception.*` log attributes into Clio's unified error diagnostic fields under
+`exception.*` log attributes into Vela's unified error diagnostic fields under
 the same subordinate size caps and pre-persistence scrubbing rules as span
 diagnostics. Metrics decode gauges and delta or cumulative sums, explicit and
 exponential histograms to raw samples in both encodings. Preserve integer
@@ -38,13 +38,13 @@ low-cardinality RED raw metrics asynchronously before policy drop without
 altering `/v1/traces` HTTP acknowledgment semantics. `summary` retains all
 spans in semantic-priority summary form and `full` retains events and links.
 
-- Verified-by: `test:rust/crates/clio-otlp/src/tests.rs::round_trips_logs_and_metrics_protobuf_preserving_types`
-- Verified-by: `test:rust/crates/clio-otlp/src/tests.rs::json_summary_rejected_and_malformed_datapoints_fail`
-- Verified-by: `test:rust/crates/clio-otlp/src/tests.rs::decodes_traces_json_preserving_events_links_in_full_mode`
-- Verified-by: `test:rust/crates/clio-otlp/src/tests.rs::native_metric_vector_json_protobuf_and_invalid_temporality`
-- Verified-by: `test:rust/crates/clio-server/src/store_manager.rs::unsupported_metric_diagnostic_lists_supported_histograms`
-- Verified-by: `test:rust/crates/clio-otlp/src/tests.rs::projection_flags_exception_json_protobuf_parity`
-- Verified-by: `test:rust/crates/clio-server/src/server.rs::red_timer_overflow_ack_and_shutdown_flush`
+- Verified-by: `test:rust/crates/vela-otlp/src/tests.rs::round_trips_logs_and_metrics_protobuf_preserving_types`
+- Verified-by: `test:rust/crates/vela-otlp/src/tests.rs::json_summary_rejected_and_malformed_datapoints_fail`
+- Verified-by: `test:rust/crates/vela-otlp/src/tests.rs::decodes_traces_json_preserving_events_links_in_full_mode`
+- Verified-by: `test:rust/crates/vela-otlp/src/tests.rs::native_metric_vector_json_protobuf_and_invalid_temporality`
+- Verified-by: `test:rust/crates/vela-server/src/store_manager.rs::unsupported_metric_diagnostic_lists_supported_histograms`
+- Verified-by: `test:rust/crates/vela-otlp/src/tests.rs::projection_flags_exception_json_protobuf_parity`
+- Verified-by: `test:rust/crates/vela-server/src/server.rs::red_timer_overflow_ack_and_shutdown_flush`
 
 ### req-2f8h5s: Bounded ingestion
 
@@ -56,7 +56,7 @@ nesting limits. Reserve aggregate in-flight memory before collection;
 over-budget bodies/decoded payloads return 413, and a body read timeout
 returns 408. Decode and ingest work runs off the asynchronous runtime.
 
-- Verified-by: `test:rust/crates/clio-otlp/src/tests.rs::bounded_json_rejects_amplification_before_tree_build`
+- Verified-by: `test:rust/crates/vela-otlp/src/tests.rs::bounded_json_rejects_amplification_before_tree_build`
 
 ### req-t5b8j3: Retryable overload and pre-commit failure
 
@@ -83,7 +83,7 @@ acknowledging accepted points. Allow bounded group sync. Classify
 uncertain publication as nonretryable. Keep log sync proof separate.
 
 For a fully accepted single-stream log batch on the pull socket return
-an additive `Clio-Log-Position` HTTP header carrying stream, epoch,
+an additive `Vela-Log-Position` HTTP header carrying stream, epoch,
 generation and exclusive end byte. Bind it to that append under writer
 serialization. Preserve standard response bodies. Withhold receipts on
 overflow routing, partial success, rejection or uncertain append.
@@ -98,13 +98,13 @@ backoff and deadline. Neither HTTP 200 alone nor remote delivery proves
 sync. Retention can still expire previously durable data.
 
 
-- Verified-by: `test:rust/crates/clio-server/src/server.rs::round14_empty_logs_json_string_partial_success_and_decode_drop_stats`
-- Verified-by: `test:rust/crates/clio-server/src/server.rs::pull_unix_socket_emits_log_position_receipt_and_stats_synced_through`
-- Verified-by: `test:rust/crates/clio-server/src/server.rs::log_sync_receipt_vector_matches_openapi_and_parser`
-- Verified-by: `test:rust/crates/clio-server/src/store_manager.rs::stream_sync_position_validates_deserialization_and_covers`
-- Verified-by: `test:rust/crates/clio-cli/src/pull/transport.rs::ambiguous_http_responses_never_confirm_acceptance`
-- Verified-by: `test:rust/crates/clio-server/src/server.rs::metric_http_retryability_matches_publication_state`
-- Verified-by: `test:rust/crates/clio-cli/tests/pull.rs::retry_then_wait_for_same_epoch_and_crash_before_checkpoint`
+- Verified-by: `test:rust/crates/vela-server/src/server.rs::round14_empty_logs_json_string_partial_success_and_decode_drop_stats`
+- Verified-by: `test:rust/crates/vela-server/src/server.rs::pull_unix_socket_emits_log_position_receipt_and_stats_synced_through`
+- Verified-by: `test:rust/crates/vela-server/src/server.rs::log_sync_receipt_vector_matches_openapi_and_parser`
+- Verified-by: `test:rust/crates/vela-server/src/store_manager.rs::stream_sync_position_validates_deserialization_and_covers`
+- Verified-by: `test:rust/crates/vela-cli/src/pull/transport.rs::ambiguous_http_responses_never_confirm_acceptance`
+- Verified-by: `test:rust/crates/vela-server/src/server.rs::metric_http_retryability_matches_publication_state`
+- Verified-by: `test:rust/crates/vela-cli/tests/pull.rs::retry_then_wait_for_same_epoch_and_crash_before_checkpoint`
 
 ### req-p2d001: Scrape translation and evidence
 
@@ -127,7 +127,7 @@ points. Establish complete membership only after all data and marker
 batches succeed and the completion point commits. Missing completion,
 lost state, partial acceptance, cap hits and skipped runs are gaps.
 Keep observed target failure queryable even when payload coverage fails.
-- Verified-by: `test:rust/crates/clio-cli/src/pull/exposition.rs::malformed_or_incomplete_families_fail_the_scrape`
-- Verified-by: `test:rust/crates/clio-cli/src/pull/exposition.rs::interleaved_histograms_group_by_timestamp_and_labels`
-- Verified-by: `test:rust/crates/clio-cli/tests/pull.rs::scrape_restart_disappearance_and_failure_offline`
-- Verified-by: `test:rust/crates/clio-cli/tests/pull.rs::metric_retry_after_then_partial_does_not_commit_membership`
+- Verified-by: `test:rust/crates/vela-cli/src/pull/exposition.rs::malformed_or_incomplete_families_fail_the_scrape`
+- Verified-by: `test:rust/crates/vela-cli/src/pull/exposition.rs::interleaved_histograms_group_by_timestamp_and_labels`
+- Verified-by: `test:rust/crates/vela-cli/tests/pull.rs::scrape_restart_disappearance_and_failure_offline`
+- Verified-by: `test:rust/crates/vela-cli/tests/pull.rs::metric_retry_after_then_partial_does_not_commit_membership`

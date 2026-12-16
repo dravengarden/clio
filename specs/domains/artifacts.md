@@ -15,9 +15,9 @@ before the upload lease expires, extending the lease by uploading again if neede
 ### req-b1c001: Domain-isolated Artifact CAS (WAL + compacted index), deterministic rollup tree manifests, pack storage, and keyed physical redaction
 
 Define the domain-neutral `ArtifactRef` and `ArtifactManifestV1` models in
-`clio-core` (native + `wasm32`, JSON Schema 2020-12 in
+`vela-core` (native + `wasm32`, JSON Schema 2020-12 in
 `contracts/artifact-v1.json`) and an opt-in single-owner store under
-`<data_dir>/artifacts-v1/` in `clio-fs`:
+`<data_dir>/artifacts-v1/` in `vela-fs`:
 - **Domain Isolation, Keyed `artifact_id` & Key Integrity**:
   - Guard the store root with one store-level `owner.lock` for independent
     `artifacts.max_bytes` accounting (separate from `LogFs` and
@@ -48,7 +48,7 @@ Define the domain-neutral `ArtifactRef` and `ArtifactManifestV1` models in
     `<= 4 KiB` decoded).
   - Separate `subtree_depth <= 8` (max `subtree_ref` nesting) from
     `base_chain_len <= 8` (consecutive `base` links), and provide a
-    deterministic balanced rollup/path-copy algorithm (`clio-core` helper +
+    deterministic balanced rollup/path-copy algorithm (`vela-core` helper +
     server `append_rollup` commit mode) that folds full 8-link chains into
     balanced `subtree_ref` nodes so sessions exceeding 256 consecutive turns
     maintain $O(1)$ amortized metadata writes and `resolved_entries <= 16,384`.
@@ -58,9 +58,9 @@ Define the domain-neutral `ArtifactRef` and `ArtifactManifestV1` models in
     counts); acyclic by construction.
 - **Pack Files & Large Object Storage**:
   - Store uploaded blobs `<= 1 MiB` inside append-only zstd-compressed pack
-    files (`pack-<gen>.clio-pack`, rotating at `64 MiB`); store blobs `> 1 MiB`
+    files (`pack-<gen>.vela-pack`, rotating at `64 MiB`); store blobs `> 1 MiB`
     (up to configurable `max_blob_bytes`, default `16 MiB`, ceiling `64 MiB`)
-    as standalone SHA-256-verified files. Require `X-Clio-Content-Sha256` on
+    as standalone SHA-256-verified files. Require `X-Vela-Content-Sha256` on
     blob uploads, verify exact digest before commit, and commit durably
     (`data/pack -> fsync -> wal/manifest -> fsync -> CURRENT rename -> dir
     fsync`) before ack.
@@ -74,13 +74,13 @@ Define the domain-neutral `ArtifactRef` and `ArtifactManifestV1` models in
     owning domain (`404` to others), and rejects denylisted re-uploads with
     `409 artifact_redacted_denylisted`.
 
-- Verified-by: `test:rust/crates/clio-core/src/artifact.rs::artifact_identity_and_canonical_manifest`
-- Verified-by: `test:rust/crates/clio-fs/src/artifacts.rs::keyed_pack_wal_rollup_and_resumable_purge`
+- Verified-by: `test:rust/crates/vela-core/src/artifact.rs::artifact_identity_and_canonical_manifest`
+- Verified-by: `test:rust/crates/vela-fs/src/artifacts.rs::keyed_pack_wal_rollup_and_resumable_purge`
 
 ### req-b1c002: Race-free, fail-closed root-ledger and Assertion-aware Artifact GC
 
 Implement conservative, fail-closed garbage collection and pack compaction in
-`clio-fs::artifacts`:
+`vela-fs::artifacts`:
 - Persist `required_gc_features` (empty in Stage B1), `root_namespaces`
   (`["ref_ledger", "assertions"]`), and `assertions_seen: bool` in every domain
   manifest. Refuse to sweep (`refused_unknown_gc_feature`) if an unknown
@@ -112,13 +112,13 @@ Implement conservative, fail-closed garbage collection and pack compaction in
   compaction headroom and unlink retired packs only after `CURRENT` swap +
   `dir fsync`.
 
-- Verified-by: `test:rust/crates/clio-fs/src/artifacts.rs::frozen_gc_retains_retracted_roots_and_ref_closure`
-- Verified-by: `test:rust/crates/clio-fs/src/artifacts.rs::keyed_pack_wal_rollup_and_resumable_purge`
+- Verified-by: `test:rust/crates/vela-fs/src/artifacts.rs::frozen_gc_retains_retracted_roots_and_ref_closure`
+- Verified-by: `test:rust/crates/vela-fs/src/artifacts.rs::keyed_pack_wal_rollup_and_resumable_purge`
 
-### req-b1c003: Streaming separated `[artifacts_api]`, CLI `clio artifact`, and bounded `clio_evidence` inspection
+### req-b1c003: Streaming separated `[artifacts_api]`, CLI `vela artifact`, and bounded `vela_evidence` inspection
 
 Expose authenticated artifact operations without touching OTLP `:4318`,
-without buffering 64 MiB blobs in RAM, and without expanding Clio's 5-tool MCP
+without buffering 64 MiB blobs in RAM, and without expanding Vela's 5-tool MCP
 surface:
 - **Separated Streaming Authenticated HTTP Listener (`[artifacts_api]`, disabled
   by default)**:
@@ -133,12 +133,13 @@ surface:
     identical `404 Not Found` for nonexistent and cross-domain IDs.
   - Endpoints:
     - `POST /v1/artifacts/blobs`: require positive `Content-Length <=
-      max_blob_bytes`, `Content-Type`, and `X-Clio-Content-Sha256` (64-char
-      lowercase hex), plus optional `X-Clio-Lease-Ttl-Ms`; stream request body
-      directly to a private temp file while computing SHA-256 (never buffering
-      in `Full<Bytes>`), verify digest match before commit, and return
-      `{ artifact_id, byte_len, media_type, lease_expires_ms, deduplicated }`
-      (`409` on denylisted content).
+      max_blob_bytes`, `Content-Type`, and `X-Vela-Content-Sha256` (64-char
+      lowercase hex; legacy `X-Clio-Content-Sha256` accepted on transition),
+      plus optional `X-Vela-Lease-Ttl-Ms` (legacy `X-Clio-Lease-Ttl-Ms`);
+      stream request body directly to a private temp file while computing
+      SHA-256 (never buffering in `Full<Bytes>`), verify digest match before
+      commit, and return `{ artifact_id, byte_len, media_type,
+      lease_expires_ms, deduplicated }` (`409` on denylisted content).
     - `POST /v1/artifacts/manifests`: canonical `ArtifactManifestV1` commit
       (supporting optional `append_rollup: true` mode), returning
       `{ artifact_id, subtree_depth, base_chain_len, resolved_entries,
@@ -153,11 +154,11 @@ surface:
       (`artifact_writer` / `artifact_admin`): durable ref-ledger root bindings.
     - `POST /v1/artifacts/gc` (`artifact_admin`): execute fail-closed GC and
       pack compaction, returning sweep/reclaim counters.
-- **Local CLI (`clio artifact`)**:
-  - Provide `clio artifact put`, `manifest`, `get`, `inspect`, `redact`,
+- **Local CLI (`vela artifact`)**:
+  - Provide `vela artifact put`, `manifest`, `get`, `inspect`, `redact`,
     `ref`, and `gc` operating cleanly under `<data_dir>/artifacts-v1/owner.lock`.
-- **Bounded `clio_evidence` Artifact Inspection (`clio-query` + `clio-mcp`)**:
-  - Extend `clio_evidence` (4th of the strictly 5 read-only MCP tools) to
+- **Bounded `vela_evidence` Artifact Inspection (`vela_query` + `vela_mcp`)**:
+  - Extend `vela_evidence` (4th of the strictly 5 read-only MCP tools) to
     accept `artifact_id` + optional `offset` and `max_bytes` (`<= 16 KiB`
     default, `<= 64 KiB` hard cap) strictly when `allow_artifact_evidence:
     true` on `AuthContext`/`ExecPolicy` (default `false`), scoped to
@@ -166,8 +167,8 @@ surface:
     overhead) and return deterministic `next_offset`, `byte_len`, `media_type`,
     `truncated`, `redacted`, and `telemetry_untrusted: true`.
 
-- Verified-by: `test:rust/crates/clio-server/src/artifacts.rs::artifact_stream_auth_range_refs_and_redaction`
-- Verified-by: `test:rust/crates/clio-cli/tests/query_exec_mcp.rs::artifact_cli_and_final_rpc_preview_budget`
+- Verified-by: `test:rust/crates/vela-server/src/artifacts.rs::artifact_stream_auth_range_refs_and_redaction`
+- Verified-by: `test:rust/crates/vela-cli/tests/query_exec_mcp.rs::artifact_cli_and_final_rpc_preview_budget`
 
 ### req-b1c004: Opt-in Cloudflare Edge R2 Artifact pass-through, cumulative quotas, and zero-break CostGuard
 
@@ -179,7 +180,7 @@ schema impact on existing deployments:
   `0002_artifacts.sql` tables, do **not** alter existing `cost_windows` columns
   or `CostGuard` keys (preserving existing `/v1/usage/reconcile` and all
   non-artifact routes intact), return `404` / `artifacts_v1: false` in
-  `/v1/capabilities`, and reject `artifact_id` in Edge `clio_evidence` with
+  `/v1/capabilities`, and reject `artifact_id` in Edge `vela_evidence` with
   explicit `unsupported_on_edge`.
 - When enabled (`ARTIFACTS_ENABLED=true`, additive migration
   `edge/cloudflare/migrations/0002_artifacts.sql`, dedicated `artifact_writer`
@@ -193,7 +194,7 @@ schema impact on existing deployments:
     `artifact_domain_quotas` via version-CAS covering pending, published, and
     retiring incarnations (releasing quota only after confirmed R2 delete).
   - `POST /v1/artifacts/blobs`: require positive `Content-Length <=
-    max_blob_bytes` and `X-Clio-Content-Sha256` (64-char lowercase hex),
+    max_blob_bytes` and `X-Vela-Content-Sha256` (64-char lowercase hex),
     compute keyed `deny_tag`, reject denylisted digests (`409`), reserve
     cumulative domain quota + `CostGuard` + unique `upload_id` in
     `artifact_pending_uploads`, stream `request.body` natively to R2 key

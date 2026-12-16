@@ -25,10 +25,10 @@ buffer arbitrary full span trees or retain unrelated siblings. `summary`
 retains all spans in summary form; `full` retains all valid spans in full form,
 subject to storage admission and retention limits.
 
-- Verified-by: `test:rust/crates/clio-server/src/server.rs::otlp_http_ingests_protobuf_json_gzip_and_metrics_are_readable_offline`
-- Verified-by: `test:rust/crates/clio-server/src/ancestors.rs::pending_capacity_expiry_refresh_and_eviction`
-- Verified-by: `test:rust/crates/clio-server/src/store_manager.rs::errors_slow_exact_ancestors_boundaries_and_predicates`
-- Verified-by: `test:rust/crates/clio-server/src/store_manager.rs::trace_http_retry_commits_ancestors_and_red_once`
+- Verified-by: `test:rust/crates/vela-server/src/server.rs::otlp_http_ingests_protobuf_json_gzip_and_metrics_are_readable_offline`
+- Verified-by: `test:rust/crates/vela-server/src/ancestors.rs::pending_capacity_expiry_refresh_and_eviction`
+- Verified-by: `test:rust/crates/vela-server/src/store_manager.rs::errors_slow_exact_ancestors_boundaries_and_predicates`
+- Verified-by: `test:rust/crates/vela-server/src/store_manager.rs::trace_http_retry_commits_ancestors_and_red_once`
 
 ### req-b20011: Span projection
 
@@ -54,10 +54,10 @@ subject to codec and record size limits. Pre-persistence PII/secret scrubbing
 applies to every persisted copy of covered fields across `Summary`,
 `Diagnostic`, and `Full` projections.
 
-- Verified-by: `test:rust/crates/clio-otlp/src/tests.rs::decodes_traces_json_preserving_events_links_in_full_mode`
-- Verified-by: `test:rust/crates/clio-otlp/src/tests.rs::projection_flags_exception_json_protobuf_parity`
-- Verified-by: `test:rust/crates/clio-otlp/src/tests.rs::semantic_summary_and_diagnostic_serialized_budgets`
-- Verified-by: `test:rust/crates/clio-server/src/store_manager.rs::disk_scrubs_full_diagnostic_and_independent_logs`
+- Verified-by: `test:rust/crates/vela-otlp/src/tests.rs::decodes_traces_json_preserving_events_links_in_full_mode`
+- Verified-by: `test:rust/crates/vela-otlp/src/tests.rs::projection_flags_exception_json_protobuf_parity`
+- Verified-by: `test:rust/crates/vela-otlp/src/tests.rs::semantic_summary_and_diagnostic_serialized_budgets`
+- Verified-by: `test:rust/crates/vela-server/src/store_manager.rs::disk_scrubs_full_diagnostic_and_independent_logs`
 
 ### req-b20012: Offline correlation
 
@@ -68,8 +68,8 @@ and present the newest bounded timeline in chronological order, spans before log
 equal timestamps. Read canonical span metadata and legacy parent fields where canonical
 metadata is absent.
 
-- Verified-by: `test:rust/crates/clio-cli/src/trace.rs::correlates_spans_and_logs_even_among_many_unrelated_rows`
-- Verified-by: `test:rust/crates/clio-cli/src/trace.rs::trace_reads_canonical_otel_span_and_legacy_parent_id_rows`
+- Verified-by: `test:rust/crates/vela-cli/src/trace.rs::correlates_spans_and_logs_even_among_many_unrelated_rows`
+- Verified-by: `test:rust/crates/vela-cli/src/trace.rs::trace_reads_canonical_otel_span_and_legacy_parent_id_rows`
 
 ### req-b20013: Honest trace coverage
 
@@ -87,10 +87,10 @@ retained spans exits `0` while reporting `coverage: "complete"` and
 unresolved known-local parents exist, zero truncation occurred, and the scan
 covers non-selective local trace retention.
 
-- Verified-by: `test:rust/crates/clio-cli/src/trace.rs::correlates_spans_and_logs_even_among_many_unrelated_rows`
-- Verified-by: `test:rust/crates/clio-cli/tests/errors.rs::trace_coverage_and_completeness_decision_table`
-- Verified-by: `test:rust/crates/clio-cli/tests/errors.rs::resolved_local_parent_and_retention_gap_while_writer_is_open`
-- Verified-by: `test:rust/crates/clio-cli/tests/errors.rs::configured_unverified_source_preserves_coverage_and_exit`
+- Verified-by: `test:rust/crates/vela-cli/src/trace.rs::correlates_spans_and_logs_even_among_many_unrelated_rows`
+- Verified-by: `test:rust/crates/vela-cli/tests/errors.rs::trace_coverage_and_completeness_decision_table`
+- Verified-by: `test:rust/crates/vela-cli/tests/errors.rs::resolved_local_parent_and_retention_gap_while_writer_is_open`
+- Verified-by: `test:rust/crates/vela-cli/tests/errors.rs::configured_unverified_source_preserves_coverage_and_exit`
 
 ### req-b20014: Cross-machine hints
 
@@ -99,29 +99,31 @@ hints where observed. A bounded additional local parent probe may resolve parent
 outside the retained timeline. These are discovery hints, not proof that an upstream
 service exists or is reachable.
 
-- Verified-by: `test:rust/crates/clio-cli/src/trace.rs::trace_extracts_cross_machine_missing_parents_peers_and_linked_traces`
-- Verified-by: `test:rust/crates/clio-cli/src/trace.rs::round15_trace_report_scrubs_protocol_relative_urls_and_resource_secrets`
+- Verified-by: `test:rust/crates/vela-cli/src/trace.rs::trace_extracts_cross_machine_missing_parents_peers_and_linked_traces`
+- Verified-by: `test:rust/crates/vela-cli/src/trace.rs::round15_trace_report_scrubs_protocol_relative_urls_and_resource_secrets`
 
 ### req-e1d001: Unified OTLP exception normalization, failure classification, and deterministic error grouping
 
 Normalize exception evidence from both OTLP span `exception` events and OTLP
 log records carrying `exception.*` attributes into `exception.type`, scrubbed
 `exception.message`, bounded `exception.stacktrace`, optional versioned
-`clio.exception.frames`, release metadata (`service.version`,
+`vela.exception.frames`, release metadata (`service.version`,
 `vcs.ref.head.revision`, `deployment.environment.name`, `build.id`,
-`debug.id`), `clio.error.is_failure`, `clio.error.group`,
-`clio.error.group_version`, and `clio.error.group_confidence`. Classify
-`clio.error.is_failure` using the single authoritative precedence table:
+`debug.id`), `vela.error.is_failure`, `vela.error.group`,
+`vela.error.group_version`, and `vela.error.group_confidence` (offline readers
+recognize legacy `clio.*` equivalents on pre-cutover segments). Classify
+`vela.error.is_failure` using the single authoritative precedence table:
 for spans, `status == Error` → `true`, `status == Ok` → `false`,
 `status == Unset` + non-empty `error.type` → `true`, `status == Unset` +
 `exception` event only → `false`; for logs, `severity_number >= 17` → `true`,
 `< 17` → `false`.
 
-Compute `clio.error.group` (`v1:<16-lowercase-hex>`) using truncated `SHA-256`
+Compute `vela.error.group` (`v1:<16-lowercase-hex>`) using truncated `SHA-256`
 over canonical NUL-delimited UTF-8 inputs verified by golden vectors in
 `spec/vectors/error-grouping-v1.json`:
 1. Explicit override (`confidence: "override"`): non-empty `error.fingerprint`,
-   else non-empty `clio.episode_key` (trimmed, ≤ 256 B);
+   else non-empty `vela.episode_key` (falling back to legacy `clio.episode_key`,
+   trimmed, ≤ 256 B);
 2. Structured in-app frames (`confidence: "high"`): `service.name`,
    `exception.type`, and up to top 3 normalized in-app frames
    (`lowercase(normalized_module_or_path) + ":" + normalized_function`, without
@@ -135,12 +137,12 @@ PII/secret scrubbing to every persisted copy of exception messages, stack
 paths, status messages, log bodies, attributes, and breadcrumbs before
 serialization.
 
-- Verified-by: `test:rust/crates/clio-core/src/diagnostics/mod.rs::failure_precedence_and_recursive_scrubbing`
-- Verified-by: `test:rust/crates/clio-core/src/diagnostics/mod.rs::exception_log_limits_and_truncation_order`
-- Verified-by: `test:rust/crates/clio-core/src/diagnostics/mod.rs::scrub_preserves_symbols_and_redacts_addresses_and_jwts`
-- Verified-by: `test:rust/crates/clio-core/src/diagnostics/mod.rs::service_slugs_keep_legacy_redaction_rules`
-- Verified-by: `test:rust/crates/clio-server/src/store_manager.rs::grouping_v1_golden_vectors`
-- Verified-by: `test:rust/crates/clio-server/src/store_manager.rs::error_logs_keep_body_and_plain_attributes_on_disk`
+- Verified-by: `test:rust/crates/vela-core/src/diagnostics/mod.rs::failure_precedence_and_recursive_scrubbing`
+- Verified-by: `test:rust/crates/vela-core/src/diagnostics/mod.rs::exception_log_limits_and_truncation_order`
+- Verified-by: `test:rust/crates/vela-core/src/diagnostics/mod.rs::scrub_preserves_symbols_and_redacts_addresses_and_jwts`
+- Verified-by: `test:rust/crates/vela-core/src/diagnostics/mod.rs::service_slugs_keep_legacy_redaction_rules`
+- Verified-by: `test:rust/crates/vela-server/src/store_manager.rs::grouping_v1_golden_vectors`
+- Verified-by: `test:rust/crates/vela-server/src/store_manager.rs::error_logs_keep_body_and_plain_attributes_on_disk`
 
 ### req-e1d002: Pre-drop low-cardinality span RED metrics
 
@@ -148,14 +150,14 @@ When `signals.traces.red_metrics.enabled` is true, aggregate valid incoming
 OTLP spans asynchronously before `errors_slow` policy drops into
 `raw-metrics-v1` CLB2 metrics under canonical synthetic identity
 `resource = { "service.name": <service> }` and
-`scope = { "name": "clio.span_red", "version": "1" }`. Emit monotonic
-`Cumulative` `Sum` (`i64`) `clio_span_calls_total` and `Cumulative` explicit
-`Histogram` `clio_span_duration_seconds` with fixed bucket bounds
+`scope = { "name": "vela.span_red", "version": "1" }`. Emit monotonic
+`Cumulative` `Sum` (`i64`) `vela_span_calls_total` and `Cumulative` explicit
+`Histogram` `vela_span_duration_seconds` with fixed bucket bounds
 `[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0]` seconds,
 anchored to collector process start time and flushed on a monotonic bounded
 interval (default `15 s`) and graceful shutdown. Restrict labels strictly to
 `{service, span_name, kind, status}`; never admit `trace_id`,
-`clio.error.group`, `user.id`, raw URLs, or `exception.message` as metric
+`vela.error.group`, `user.id`, raw URLs, or `exception.message` as metric
 labels. Count both metric identities (2 series per tuple), reserve overflow
 capacity (`span_name = "__other__"` across bounded `(kind, status)` pairs)
 before admitting ordinary tuples, enforce per-service (default `2,000`),
@@ -165,23 +167,23 @@ recent failing `[u8; 16]` `trace_id` exemplar per admitted failing tuple) caps
 prior to allocation. Record overflow drops and flush failures in `/stats` and
 the raw-metrics loss ledger without altering `/v1/traces` HTTP acknowledgment.
 
-- Verified-by: `test:rust/crates/clio-server/src/red.rs::red_preserves_http_operations_and_folds_raw_urls`
-- Verified-by: `test:rust/crates/clio-server/src/red.rs::red_storm_reserves_pairs_and_bounds_services_and_exemplars`
-- Verified-by: `test:rust/crates/clio-server/src/red.rs::red_rate_and_histogram_quantile_across_reset`
-- Verified-by: `test:rust/crates/clio-server/src/server.rs::red_timer_overflow_ack_and_shutdown_flush`
-- Verified-by: `test:rust/crates/clio-server/src/store_manager.rs::red_pre_drop_raw_identity_monotonic_restart_and_fault`
+- Verified-by: `test:rust/crates/vela-server/src/red.rs::red_preserves_http_operations_and_folds_raw_urls`
+- Verified-by: `test:rust/crates/vela-server/src/red.rs::red_storm_reserves_pairs_and_bounds_services_and_exemplars`
+- Verified-by: `test:rust/crates/vela-server/src/red.rs::red_rate_and_histogram_quantile_across_reset`
+- Verified-by: `test:rust/crates/vela-server/src/server.rs::red_timer_overflow_ack_and_shutdown_flush`
+- Verified-by: `test:rust/crates/vela-server/src/store_manager.rs::red_pre_drop_raw_identity_monotonic_restart_and_fault`
 
 ### req-e1d003: Offline error diagnostics CLI and AI incident packets
 
-Provide lock-free offline subcommands `clio errors top`,
-`clio errors show <group>`, and
-`clio errors compare --release <A> --against <B>` operating directly over
+Provide lock-free offline subcommands `vela errors top`,
+`vela errors show <group>`, and
+`vela errors compare --release <A> --against <B>` operating directly over
 LogFs streams (and optional CLB2 RED series when available) without creating a
 persistent issue-tracker state machine. Enforce bounded admission (`1,024`
 distinct groups in deterministic scan order, `32` distinct releases per group),
 continue counting admitted groups after the cap, and emit `omitted_groups`,
 `omitted_records`, and `coverage: "partial"` (CLI exit `3`) with explicit
-admission reasons whenever any group or release is omitted. `clio errors show`
+admission reasons whenever any group or release is omitted. `vela errors show`
 emits a versioned, bounded JSON incident packet (`contracts/`) containing group
 summary, release distribution, `first_observed` / `first_observed_release`
 (scoped explicitly to retained history), a scrubbed representative exception
@@ -189,15 +191,15 @@ with bounded frames and breadcrumbs, correlated trace timeline and surrounding
 same-trace logs, optional RED baseline delta, untrusted-telemetry framing
 metadata, and orthogonal `coverage` and `trace_completeness` fields.
 
-- Verified-by: `test:rust/crates/clio-cli/src/errors.rs::representative_bounds_versioned_frames_and_recent_breadcrumbs`
-- Verified-by: `test:rust/crates/clio-cli/tests/errors.rs::top_and_show_validate_schema_and_scrub_correlated_evidence`
-- Verified-by: `test:rust/crates/clio-cli/tests/errors.rs::storm_admission_keeps_counting_and_exits_partial`
-- Verified-by: `test:rust/crates/clio-cli/tests/errors.rs::compare_retained_release_counts_and_top_limit`
-- Verified-by: `test:rust/crates/clio-cli/tests/errors.rs::unavailable_and_usage_exits`
-- Verified-by: `test:rust/crates/clio-cli/tests/errors.rs::show_reads_raw_red_rate_ratio_and_latency_deltas`
-- Verified-by: `test:rust/crates/clio-cli/tests/errors.rs::show_first_error_after_observation_preserves_scan_and_ratio_jump`
-- Verified-by: `test:rust/crates/clio-cli/tests/errors.rs::show_red_loss_and_silence_are_local_to_enrichment`
-- Verified-by: `test:rust/crates/clio-cli/tests/errors.rs::mixed_sources_fallback_counts_once_and_correlates_only_the_winner`
+- Verified-by: `test:rust/crates/vela-cli/src/errors.rs::representative_bounds_versioned_frames_and_recent_breadcrumbs`
+- Verified-by: `test:rust/crates/vela-cli/tests/errors.rs::top_and_show_validate_schema_and_scrub_correlated_evidence`
+- Verified-by: `test:rust/crates/vela-cli/tests/errors.rs::storm_admission_keeps_counting_and_exits_partial`
+- Verified-by: `test:rust/crates/vela-cli/tests/errors.rs::compare_retained_release_counts_and_top_limit`
+- Verified-by: `test:rust/crates/vela-cli/tests/errors.rs::unavailable_and_usage_exits`
+- Verified-by: `test:rust/crates/vela-cli/tests/errors.rs::show_reads_raw_red_rate_ratio_and_latency_deltas`
+- Verified-by: `test:rust/crates/vela-cli/tests/errors.rs::show_first_error_after_observation_preserves_scan_and_ratio_jump`
+- Verified-by: `test:rust/crates/vela-cli/tests/errors.rs::show_red_loss_and_silence_are_local_to_enrichment`
+- Verified-by: `test:rust/crates/vela-cli/tests/errors.rs::mixed_sources_fallback_counts_once_and_correlates_only_the_winner`
 
 ### req-a1s001: Domain-neutral running-span lifecycle conventions
 
@@ -209,7 +211,7 @@ without misclassifying healthy dropped spans or incomplete scans:
   `span.heartbeat_ttl_ms`), plus optional lightweight `span.ended` markers
   persisted by the collector before `errors_slow` policy drops a healthy span
   that had lifecycle correlation.
-- Derive explicit four-state per-span lifecycle status in `clio trace` and
+- Derive explicit four-state per-span lifecycle status in `vela trace` and
   `QueryV1` `trace` responses using deterministic evaluation watermark
   `eval_ms = min(now_ms, to_ms)` (or `as_of_ms` when `to_ms` is absent) and
   bounded abandonment TTL (per-span `span.heartbeat_ttl_ms` clamped to
@@ -230,6 +232,6 @@ without misclassifying healthy dropped spans or incomplete scans:
 - Keep lifecycle status strictly orthogonal to scan `coverage` and
   `trace_completeness`.
 
-- Verified-by: `test:rust/crates/clio-server/src/store_manager.rs::errors_slow_terminal_marker_survives_policy_drop`
-- Verified-by: `test:rust/crates/clio-query/src/trace.rs::lifecycle_requires_proof_and_complete_coverage`
-- Verified-by: `test:rust/crates/clio-cli/tests/errors.rs::trace_coverage_and_completeness_decision_table`
+- Verified-by: `test:rust/crates/vela-server/src/store_manager.rs::errors_slow_terminal_marker_survives_policy_drop`
+- Verified-by: `test:rust/crates/vela-query/src/trace.rs::lifecycle_requires_proof_and_complete_coverage`
+- Verified-by: `test:rust/crates/vela-cli/tests/errors.rs::trace_coverage_and_completeness_decision_table`

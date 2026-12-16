@@ -14,14 +14,14 @@ Assertion, plan and cohort comparison requests can select one authorized live HT
 
 Raw `metric_field` aggregation requires live L0 targets. The Worker rejects summary targets and merges decimal sums through WASM for leaves advertising `sum_exact_v1`. Process health requires no Cloudflare storage operations.
 
-### req-p3e001: Zero-dependency clio-wasm bridge over clio-core
+### req-p3e001: Zero-dependency vela-wasm bridge over vela-core
 
-Provide the `clio-wasm` crate (`cdylib` targeting `wasm32-unknown-unknown` plus
-native `rlib` for unit tests) depending strictly on existing workspace crates
-(`clio-core`, `serde`, `serde_json` — zero external JS/WASM bindgen crates,
-passing `cargo deny check`). Expose a hardened linear-memory ABI (`clio_alloc`,
-`clio_free`, and versioned UTF-8 JSON entry points) executing directly on
-`clio-core`:
+Provide the `vela-observability-wasm` (`vela_wasm`) crate (`cdylib` targeting
+`wasm32-unknown-unknown` plus native `rlib` for unit tests) depending strictly on existing
+workspace crates (`vela-observability-core`, `serde`, `serde_json` — zero external JS/WASM
+bindgen crates, passing `cargo deny check`). Expose a hardened linear-memory ABI
+(`vela_alloc`, `vela_free`, and versioned UTF-8 JSON entry points) executing directly on
+`vela_core`:
 - `QueryV1` normalization, validation, and canonical RFC 8785 JCS `query_hash`.
 - `BatchEnvelopeV1` structural validation, size-bound checking, and
   `PartitionIdentity` projection.
@@ -39,9 +39,9 @@ trapping. Verify native-vs-WASM golden parity and adversarial ABI safety inside
 `just check`.
 
 - Verified-by: `check:check-edge`
-- Verified-by: `test:rust/crates/clio-wasm/src/lib.rs::golden_parity`
-- Verified-by: `test:rust/crates/clio-wasm/src/lib.rs::adversarial_abi`
-- Verified-by: `test:rust/crates/clio-core/src/metrics.rs::reject_invalid_scales_before_merge`
+- Verified-by: `test:rust/crates/vela-wasm/src/lib.rs::golden_parity`
+- Verified-by: `test:rust/crates/vela-wasm/src/lib.rs::adversarial_abi`
+- Verified-by: `test:rust/crates/vela-core/src/metrics.rs::reject_invalid_scales_before_merge`
 
 ### req-p3e002: Stateless Cloudflare Worker and R2 Forward Relay
 
@@ -51,13 +51,14 @@ Provide the zero-npm-dependency TypeScript Cloudflare Worker under
 `FWD-07` compliance:
 - **Zero-Buffer Native R2 Pass-Through (`FWD-01`)**: accept raw binary
   streaming uploads (`application/octet-stream` or `application/zstd` +
-  `X-Clio-Batch-Envelope` header) requiring a known positive
+  `X-Vela-Batch-Envelope` header, with legacy `X-Clio-Batch-Envelope` fallback
+  and conflict rejection) requiring a known positive
   `Content-Length == envelope.encoded_bytes <= max_batch_bytes`, encoding
   consistency, streaming `request.body` natively to R2 with storage-engine
   `sha256` verification, and verifying returned `R2Object.size ==
   envelope.encoded_bytes` before D1 publication without buffering bulk bytes in
   Worker JS memory or crossing any Durable Object; also accept bounded Phase 2
-  JSON `Batch` uploads for compatibility. Extend `clio-spool` with opt-in
+  JSON `Batch` uploads for compatibility. Extend `vela_spool` with opt-in
   `stream_push` mode emitting the raw streaming format.
 - **Atomic Quota Reservation & Unique Incarnations (`FWD-04`)**: enforce
   distinct producer vs drainer bearer tokens scoped to `(authenticated_tenant_id,
@@ -83,12 +84,12 @@ Provide the zero-npm-dependency TypeScript Cloudflare Worker under
   envelope versions (`v > 1`) untouched.
 
 - Verified-by: `check:check-edge`
-- Verified-by: `test:rust/crates/clio-spool/src/send.rs::stream_push_wire`
+- Verified-by: `test:rust/crates/vela-spool/src/send.rs::stream_push_wire`
 
 ### req-p3e003: Serverless Summary Hub and read-only WASM Query/MCP API
 
 Provide an opt-in Summary Hub role inside `edge/cloudflare/` sharing the same
-`clio-wasm` module (`I3`) and immutable server-bound `AuthContext` (`I6`):
+`vela_wasm` module (`I3`) and immutable server-bound `AuthContext` (`I6`):
 - **Authenticated Atomic Summary Import (`POST /v1/import/batch`)**: require a
   dedicated `import` producer token binding `(authenticated_tenant_id,
   authorized_node_ids)`, refuse `raw_relay` (`403`, `I1`), enforce bounded
@@ -107,17 +108,17 @@ Provide an opt-in Summary Hub role inside `edge/cloudflare/` sharing the same
   `PartitionIdentity` disjointness against live Edge `L0` streams.
 - **Read-Only Query & Streamable HTTP MCP**: expose `GET /v1/capabilities`,
   `POST /v1/query`, and opt-in `POST /v1/mcp` (exact 5 read-only tools:
-  `clio_describe`, `clio_status`, `clio_query`, `clio_evidence`, `clio_job`)
+  `vela_describe`, `vela_status`, `vela_query`, `vela_evidence`, `vela_job`)
   bound to an immutable server-side `AuthContext` overriding any client
   `tenant_id`. Validate `Origin` and `MCP-Protocol-Version` on `/v1/mcp`,
   return `202 Accepted` for notifications and `405 Method Not Allowed` for
-  `GET /v1/mcp`, execute validation/hashing/status/merge through `clio-wasm`,
+  `GET /v1/mcp`, execute validation/hashing/status/merge through `vela_wasm`,
   and preserve Compact JSON, discovery size caps, redaction, and
   `telemetry_untrusted: true`.
 - **Optional Federated Edge Drill-Down**: allow authorized targets configured
   with verified `https://` endpoints (rejecting plaintext `http://` and
   disabling redirects) to merge live edge `L0` results with non-overlapping Hub
-  summaries via `clio-wasm`, reporting partial coverage on timeout or failure.
+  summaries via `vela_wasm`, reporting partial coverage on timeout or failure.
 
 - Verified-by: `check:check-edge`
 

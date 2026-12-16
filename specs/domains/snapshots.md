@@ -10,10 +10,10 @@ A frontier names what a query read. It holds no data and protects none. Add a st
 
 ### req-c0s001: Honest `SnapshotFrontierV1` (`snapshot_v1`) and `semantic_hash` separation
 
-Define the domain-neutral `SnapshotFrontierV1` model in `clio-core` (native +
+Define the domain-neutral `SnapshotFrontierV1` model in `vela-core` (native +
 `wasm32`, JSON Schema 2020-12 in `contracts/snapshot-frontier-v1.json`) and
-integrate capture and replay across `clio-fs`, `clio-query`, `clio-exec`,
-`clio-mcp`, `clio-cli`, `clio-wasm`, and `edge/cloudflare`:
+integrate capture and replay across `vela-fs`, `vela-query`, `vela-exec`,
+`vela-mcp`, `vela-observability`, `vela-wasm`, and `edge/cloudflare`:
 - **Bounded Canonical Frontier Model (`SnapshotFrontierV1`)**:
   - Carry `v: 1` (`deny_unknown_fields`), deterministic `snapshot_id = "snap_" +
     hex(sha256(JCS(canonical frontier excluding snapshot_id, created_ms,
@@ -21,7 +21,7 @@ integrate capture and replay across `clio-fs`, `clio-query`, `clio-exec`,
     `pin_ids` (`<= 64` safe IDs), and deterministically sorted `targets`
     (`<= 64`, unique `target_id`).
   - Enforce a hard serialized frontier cap `MAX_SNAPSHOT_FRONTIER_BYTES =
-    32_768` (32 KiB, well inside the 65,536-byte `clio exec` / HTTP request
+    32_768` (32 KiB, well inside the 65,536-byte `vela exec` / HTTP request
     ceiling). **Never truncate a frontier**: if capture would exceed `32 KiB`,
     `budget.max_bytes`, or structural caps (`<= 64` targets, `<= 256` streams
     per target, `<= 64` generation ranges per stream), fail closed with typed
@@ -117,25 +117,25 @@ integrate capture and replay across `clio-fs`, `clio-query`, `clio-exec`,
     `snapshot_v1`. Coordinator rewrites each leaf's `"local"` `TargetFrontierV1`
     to the coordinator's resolved `target_id`, merges sorted targets, recomputes
     `snapshot_id`, and stamps coordinator `semantic_hash`.
-  - Keep `clio-mcp` strictly at 5 read-only tools (discoverable via
-    `clio_describe` topic `snapshot` / `query`).
+  - Keep `vela-mcp` strictly at 5 read-only tools (discoverable via
+    `vela_describe` topic `snapshot` / `query`).
   - Keep `edge/cloudflare` at zero extra D1/R2/DO cost (`snapshot_v1: false` for
     local summaries) while validating `SnapshotFrontierV1` and `semantic_hash`
-    in `clio-wasm` and forwarding `snapshot`/`capture_snapshot` strictly to
+    in `vela-wasm` and forwarding `snapshot`/`capture_snapshot` strictly to
     authorized live HTTPS leaves advertising `snapshot_v1: true`.
 
 - Verified-by: `check:check`
-- Verified-by: `test:rust/crates/clio-core/src/snapshot.rs::frontier_shape_and_size_fail_closed`
-- Verified-by: `test:rust/crates/clio-core/src/snapshot.rs::semantic_and_query_hash_separate_execution_from_question`
-- Verified-by: `test:rust/crates/clio-fs/src/frontier.rs::replay_reports_every_kind_of_drift`
-- Verified-by: `test:rust/crates/clio-fs/src/frontier.rs::capture_after_list_watermark_catches_concurrent_eviction`
-- Verified-by: `test:rust/crates/clio-query/src/snapshots.rs::capture_page_one_then_writes_then_replay_page_two`
-- Verified-by: `test:rust/crates/clio-query/src/snapshots.rs::federated_capture_replays_and_scopes_expiry_per_target`
-- Verified-by: `test:rust/crates/clio-query/src/snapshots.rs::pinned_historical_snapshot_outlives_later_evictions`
-- Verified-by: `test:rust/crates/clio-mcp/src/lib.rs::mcp_exposes_five_readonly_tools_and_enforces_discovery_size_caps`
+- Verified-by: `test:rust/crates/vela-core/src/snapshot.rs::frontier_shape_and_size_fail_closed`
+- Verified-by: `test:rust/crates/vela-core/src/snapshot.rs::semantic_and_query_hash_separate_execution_from_question`
+- Verified-by: `test:rust/crates/vela-fs/src/frontier.rs::replay_reports_every_kind_of_drift`
+- Verified-by: `test:rust/crates/vela-fs/src/frontier.rs::capture_after_list_watermark_catches_concurrent_eviction`
+- Verified-by: `test:rust/crates/vela-query/src/snapshots.rs::capture_page_one_then_writes_then_replay_page_two`
+- Verified-by: `test:rust/crates/vela-query/src/snapshots.rs::federated_capture_replays_and_scopes_expiry_per_target`
+- Verified-by: `test:rust/crates/vela-query/src/snapshots.rs::pinned_historical_snapshot_outlives_later_evictions`
+- Verified-by: `test:rust/crates/vela-mcp/src/lib.rs::mcp_exposes_five_readonly_tools_and_enforces_discovery_size_caps`
 - Verified-by: `check:check-edge`
 
-### req-c0p001: Bounded owner-managed durable `LogFs` retention pins (`pins.json`), host-operator `[pins_api]`, and unified `clio snapshot` / `clio pin` CLI
+### req-c0p001: Bounded owner-managed durable `LogFs` retention pins (`pins.json`), host-operator `[pins_api]`, and unified `vela snapshot` / `vela pin` CLI
 
 Provide owner-managed durable retention pins for `LogFs` streams with strict
 cross-stream admission serialization, anti-exhaustion guardrails, an opt-in
@@ -148,7 +148,7 @@ host-operator HTTP API, and unified CLI commands:
   - Serialize all `LogFs` pin admissions and releases store-wide using
     `<data_dir>/pins.lock` acquired strictly **before** any stream `owner.lock`
     (fixed lock ordering preventing cross-stream budget races and deadlocks
-    across concurrent `clio pin` CLI calls and `clio serve`).
+    across concurrent `vela pin` CLI calls and `vela serve`).
   - Require each `StreamPin` to carry unique safe `pin_id` (per stream),
     `min_generation <= max_generation`, `created_ms`, strictly finite
     `expires_ms > created_ms`, optional `reason` (`<= 256` bytes), and optional
@@ -210,35 +210,35 @@ host-operator HTTP API, and unified CLI commands:
     - `DELETE /v1/pins/streams/{kind}/{stream}/{pin_id}`
     executing live stream pin mutations through `StreamManager` under
     `pins.lock` -> stream `owner.lock` with durable fsync-before-ack.
-- **Unified Local CLI (`clio snapshot` & `clio pin`)**:
-  - Provide `clio snapshot capture` (lock-free frontier capture) and
-    `clio snapshot capture --pin --ttl <dur> [--reason <str>]`, which executes
+- **Unified Local CLI (`vela snapshot` & `vela pin`)**:
+  - Provide `vela snapshot capture` (lock-free frontier capture) and
+    `vela snapshot capture --pin --ttl <dur> [--reason <str>]`, which executes
     strictly **pin-first, capture-second, verify-under-pins**: creates LogFs
     stream pins covering **every captured generation in `generation_ranges`**
     (plus optional assertion chain pins / artifact ref bindings), captures the
     `SnapshotFrontierV1` under the active pins, verifies coverage, and rolls
     back (releases) newly created partial pins on any failure.
-  - Provide `clio snapshot verify` (lock-free offline reproducibility check
+  - Provide `vela snapshot verify` (lock-free offline reproducibility check
     returning exit code `0` reproducible, `3` `snapshot_expired`, `1` error).
-  - Provide `clio pin create`, `clio pin list`, and `clio pin release` (requiring
+  - Provide `vela pin create`, `vela pin list`, and `vela pin release` (requiring
     explicit `--kind` + `--stream`) operating under `pins.lock` -> stream
-    `owner.lock` (reporting busy cleanly if `clio serve` holds the stream lock)
+    `owner.lock` (reporting busy cleanly if `vela serve` holds the stream lock)
     or against live `[pins_api]` via `--api-url` + `--token-file` (enforcing
     verified HTTPS for non-loopback origins).
 
 - Verified-by: `check:check`
-- Verified-by: `test:rust/crates/clio-fs/src/pins.rs::pinned_generations_survive_every_eviction_path`
-- Verified-by: `test:rust/crates/clio-fs/src/pins.rs::expired_pins_stop_protecting_and_corrupt_pins_fail_closed`
-- Verified-by: `test:rust/crates/clio-fs/src/pins.rs::pin_budget_is_store_wide_and_excludes_other_stores`
-- Verified-by: `test:rust/crates/clio-fs/src/pins.rs::pinned_bytes_do_not_starve_newly_sealed_generations_under_stream_cap`
-- Verified-by: `test:rust/crates/clio-server/src/pins.rs::live_api_pins_open_and_idle_streams_durably`
-- Verified-by: `test:rust/crates/clio-cli/tests/snapshot_pin.rs::failed_pinned_capture_releases_what_it_created`
-- Verified-by: `test:rust/crates/clio-cli/tests/snapshot_pin.rs::pin_commands_work_offline_and_through_the_live_api`
+- Verified-by: `test:rust/crates/vela-fs/src/pins.rs::pinned_generations_survive_every_eviction_path`
+- Verified-by: `test:rust/crates/vela-fs/src/pins.rs::expired_pins_stop_protecting_and_corrupt_pins_fail_closed`
+- Verified-by: `test:rust/crates/vela-fs/src/pins.rs::pin_budget_is_store_wide_and_excludes_other_stores`
+- Verified-by: `test:rust/crates/vela-fs/src/pins.rs::pinned_bytes_do_not_starve_newly_sealed_generations_under_stream_cap`
+- Verified-by: `test:rust/crates/vela-server/src/pins.rs::live_api_pins_open_and_idle_streams_durably`
+- Verified-by: `test:rust/crates/vela-cli/tests/snapshot_pin.rs::failed_pinned_capture_releases_what_it_created`
+- Verified-by: `test:rust/crates/vela-cli/tests/snapshot_pin.rs::pin_commands_work_offline_and_through_the_live_api`
 
 ### req-c0j001: Honest bounded `semi_join` and `left_join` modes on `OperationV1::Assertions` (`assertion_joins_v1`)
 
-Complete Clio's bounded relational assertion joins on `OperationV1::Assertions`
-across `clio-core`, `clio-query`, `clio-exec`, `clio-mcp`, `clio-cli`, and
+Complete Vela's bounded relational assertion joins on `OperationV1::Assertions`
+across `vela-core`, `vela-query`, `vela-exec`, `vela-mcp`, `vela-observability`, and
 `edge/cloudflare` without adding new MCP tools or query DSL syntax:
 - **Typed `AssertionValueFilter` & Join Modes**:
   - Extend `AssertionQuery.mode` to accept `"semi_join"` and `"left_join"` in
@@ -286,13 +286,13 @@ across `clio-core`, `clio-query`, `clio-exec`, `clio-mcp`, `clio-cli`, and
   - Advertise `assertion_joins_v1` in `ExecHelloV1` and `/v1/capabilities`; fail
     closed when targeting a peer without `assertion_joins_v1`.
   - Document `semi_join`, `left_join`, and `value_filter` in the existing
-    `clio_describe` `assertions` stub (`<= 1.5 KiB`), preserving strictly 5
+    `vela_describe` `assertions` stub (`<= 1.5 KiB`), preserving strictly 5
     read-only MCP tools and zero extra Cloudflare D1/R2/DO cost (`edge/cloudflare`
     forwards only to authorized live HTTPS leaves advertising
     `assertion_joins_v1: true`).
 
 - Verified-by: `check:check`
-- Verified-by: `test:rust/crates/clio-query/src/assertions.rs::semi_join_matches_values_and_isolates_forks`
-- Verified-by: `test:rust/crates/clio-query/src/assertions.rs::left_join_attaches_chains_and_degrades_honestly`
-- Verified-by: `test:rust/crates/clio-query/src/assertions.rs::coordinator_resolves_revisions_and_forks_across_targets`
+- Verified-by: `test:rust/crates/vela-query/src/assertions.rs::semi_join_matches_values_and_isolates_forks`
+- Verified-by: `test:rust/crates/vela-query/src/assertions.rs::left_join_attaches_chains_and_degrades_honestly`
+- Verified-by: `test:rust/crates/vela-query/src/assertions.rs::coordinator_resolves_revisions_and_forks_across_targets`
 - Verified-by: `check:check-edge`

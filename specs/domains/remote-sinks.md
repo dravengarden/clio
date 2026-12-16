@@ -22,8 +22,8 @@ names. OTLP log, webhook and command routes require an error/fatal severity floo
 with an empty list dropping dynamic attributes by default. Sanitize outbound values and
 diagnostics; raw local records are not wholesale alert payloads.
 
-- Verified-by: `test:rust/crates/clio-server/src/remote.rs::sanitize_otlp_metric_enforces_allowlist_on_resource_and_scope_attrs`
-- Verified-by: `test:rust/crates/clio-server/src/remote.rs::text_only_severity_triggers_alert_and_redacts_nested_secrets`
+- Verified-by: `test:rust/crates/vela-server/src/remote.rs::sanitize_otlp_metric_enforces_allowlist_on_resource_and_scope_attrs`
+- Verified-by: `test:rust/crates/vela-server/src/remote.rs::text_only_severity_triggers_alert_and_redacts_nested_secrets`
 
 ### req-b20017: Transport and budgets
 
@@ -33,7 +33,7 @@ event envelope and episode cooldown and hourly event budgets; webhook event budg
 charged on successful delivery. Command sinks invoke configured argv with a bounded
 timeout rather than an implicit shell.
 
-- Verified-by: `test:rust/crates/clio-server/src/remote.rs::command_sink_returns_within_deadline_when_detached_descendant_holds_stderr`
+- Verified-by: `test:rust/crates/vela-server/src/remote.rs::command_sink_returns_within_deadline_when_detached_descendant_holds_stderr`
 
 ### req-b20018: Settlement and shutdown
 
@@ -54,9 +54,9 @@ Retryable OTLP delivery uses at most three attempts, bounded backoff and conside
 Retry-After. For metrics, a transport failure not classified as definitely before send
 is indeterminate and is not retried; logs may retry transport failures.
 
-- Verified-by: `test:rust/crates/clio-server/src/remote.rs::round8_diagnostic_text_scrubs_folded_credential_header_continuations`
-- Verified-by: `test:rust/crates/clio-server/src/remote.rs::malformed_otlp_ack_is_indeterminate_and_does_not_increment_sent`
-- Verified-by: `test:rust/crates/clio-server/src/remote.rs::retry_after_parses_all_rfc7231_dates_and_obeys_backoff_floor`
+- Verified-by: `test:rust/crates/vela-server/src/remote.rs::round8_diagnostic_text_scrubs_folded_credential_header_continuations`
+- Verified-by: `test:rust/crates/vela-server/src/remote.rs::malformed_otlp_ack_is_indeterminate_and_does_not_increment_sent`
+- Verified-by: `test:rust/crates/vela-server/src/remote.rs::retry_after_parses_all_rfc7231_dates_and_obeys_backoff_floor`
 
 ### req-b20020: Delivery observability
 
@@ -65,5 +65,5 @@ and last error via stats. Redact diagnostics rather than expose endpoint credent
 downstream response secrets. A successful local ingest is not a guarantee of remote
 delivery.
 
-- Verified-by: `test:rust/crates/clio-server/src/server.rs::stats_response_with_configured_sink_matches_openapi_schema`
-- Verified-by: `test:rust/crates/clio-server/src/remote.rs::round15_multiline_secret_linear_redaction_and_protojson_partial_success`
+- Verified-by: `test:rust/crates/vela-server/src/server.rs::stats_response_with_configured_sink_matches_openapi_schema`
+- Verified-by: `test:rust/crates/vela-server/src/remote.rs::round15_multiline_secret_linear_redaction_and_protojson_partial_success`

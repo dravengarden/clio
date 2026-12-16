@@ -10,9 +10,9 @@ Burn-rate profiles extend the [bounded compute engine](compute.md) and deliver t
 
 ### req-p2s004: Generic multi-window BurnRate alerting profiles
 
-Extend `clio-compute` with a domain-neutral, versioned multi-window SLO
+Extend `vela-compute` with a domain-neutral, versioned multi-window SLO
 `BurnRate` alerting profile (`BurnRateSpec`, usable in `RuleV1` / `PlanV1` and
-validated by `clio rule check`, `clio plan check`, and `clio replay`) without
+validated by `vela rule check`, `vela plan check`, and `vela replay`) without
 hardcoding product names or business semantics (`req-c7m2p4`, `I7`).
 
 A `BurnRateSpec` declares an `slo_target` in `(0.0, 1.0)`, `min_events >= 1`,
@@ -36,8 +36,8 @@ numerator/denominator populations, propagating `Coverage`, `population`, and
   typed `QueryV1` ops in `suggested_queries`, and `EvidenceRef`), verified for
   exact parity under virtual-clock replay.
 
-- Verified-by: `test:rust/crates/clio-compute/src/burn.rs::burn_pairs_require_verified_matching_populations`
-- Verified-by: `test:rust/crates/clio-compute/src/live.rs::burn_unknown_pauses_both_timers`
-- Verified-by: `test:rust/crates/clio-server/src/remote.rs::burn_transition_preserves_webhook_contract`
-- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::burn_rate_virtual_clock_matches_replay`
-- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::burn_plan_requires_both_windows_and_exact_population`
+- Verified-by: `test:rust/crates/vela-compute/src/burn.rs::burn_pairs_require_verified_matching_populations`
+- Verified-by: `test:rust/crates/vela-compute/src/live.rs::burn_unknown_pauses_both_timers`
+- Verified-by: `test:rust/crates/vela-server/src/remote.rs::burn_transition_preserves_webhook_contract`
+- Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::burn_rate_virtual_clock_matches_replay`
+- Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::burn_plan_requires_both_windows_and_exact_population`

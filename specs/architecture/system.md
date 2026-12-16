@@ -1,7 +1,7 @@
 ---
 type: architecture
 status: accepted
-description: Clio collector, local stores, and independent diagnostics.
+description: Vela collector, local stores, and independent diagnostics.
 ---
 
 # System architecture
@@ -12,7 +12,7 @@ The optional [assertion store](../domains/assertions.md) shares the canonical no
 
 [Snapshots and stream pins](../domains/snapshots.md) add no process, file or lock until used. Raw records leave the host only under [ADR 0009](../decisions/adr-0009-opt-in-l0-off-host-relay.md).
 
-Clio ships one Rust binary for local OTLP/HTTP collection, optional
+Vela ships one Rust binary for local OTLP/HTTP collection, optional
 standalone journal and Prometheus acquisition and offline diagnostics.
 The canonical HTTP contract is [OpenAPI](../../spec/openapi.yaml).
 
@@ -21,19 +21,19 @@ Record identity stays within local storage and authorized reads. The [process he
 ### req-6jx4ha: Native telemetry boundary
 
 Applications use OpenTelemetry SDKs to export logs, metrics and traces over
-OTLP/HTTP to `clio serve`. No Clio-specific client SDK or child-process
+OTLP/HTTP to `vela serve`. No Vela-specific client SDK or child-process
 logging wrapper is needed. The collector decodes and routes signals into
 local storage; it exposes health and statistics independently of query
 execution.
 
-- Verified-by: `test:rust/crates/clio-server/src/server.rs::otlp_http_ingests_protobuf_json_gzip_and_metrics_are_readable_offline`
+- Verified-by: `test:rust/crates/vela-server/src/server.rs::otlp_http_ingests_protobuf_json_gzip_and_metrics_are_readable_offline`
 
 ### req-p1a5c7: Privilege-separated journal acquisition
 
-Run standalone Linux `clio pull` only by explicit invocation under its
+Run standalone Linux `vela pull` only by explicit invocation under its
 own UID with journal read, socket connect and private checkpoint access.
 Use independent strict configuration without collector secrets. Grant
-no Clio store writes, owner lock, webhook or sink credentials. Never
+no Vela store writes, owner lock, webhook or sink credentials. Never
 spawn pull from serve or require either process for offline queries.
 
 Invoke `journalctl` with fixed argv without a shell or mandatory
@@ -63,50 +63,50 @@ the gap report partial coverage and a reason, conservatively widening
 unknown bounds. Never infer journal completeness from an empty read.
 
 - Verified-by: manual:Exercise reboot, vacuum, crash before checkpoint, self-logs, hung child and socket outage with separate service identities.
-- Verified-by: `test:rust/crates/clio-cli/tests/pull.rs::journal_reboot_vacuum_rebase_and_offline_coverage`
-- Verified-by: `test:rust/crates/clio-cli/tests/pull.rs::bounded_filtered_prefix_and_pending_gap_need_durable_evidence`
-- Verified-by: `test:rust/crates/clio-cli/tests/pull.rs::retry_then_wait_for_same_epoch_and_crash_before_checkpoint`
-- Verified-by: `test:rust/crates/clio-cli/tests/pull.rs::outage_hung_child_caps_and_strict_config`
+- Verified-by: `test:rust/crates/vela-cli/tests/pull.rs::journal_reboot_vacuum_rebase_and_offline_coverage`
+- Verified-by: `test:rust/crates/vela-cli/tests/pull.rs::bounded_filtered_prefix_and_pending_gap_need_durable_evidence`
+- Verified-by: `test:rust/crates/vela-cli/tests/pull.rs::retry_then_wait_for_same_epoch_and_crash_before_checkpoint`
+- Verified-by: `test:rust/crates/vela-cli/tests/pull.rs::outage_hung_child_caps_and_strict_config`
 
 ### req-r3m8vk: Local storage ownership
 
 The server's stream manager controls per-service stores under the log and
-trace roots, metric intervals and a separate raw sample store. `clio-fs` owns segmented
+trace roots, metric intervals and a separate raw sample store. `vela-fs` owns segmented
 file I/O, rotation, compression, retention and read-side scans. A stream has
 one writer at a time; explicit maintenance or ingestion must acquire
 ownership too. Readers do not acquire the writer lock.
 Apply reader-group and safe publication rules to raw evidence too.
 
-- Verified-by: `test:rust/crates/clio-fs/src/tests.rs::second_owner_is_refused_and_maintain_reports_busy`
-- Verified-by: `test:rust/crates/clio-fs/src/tests.rs::records_are_readable_before_and_after_compression_exactly_once`
-- Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::native_values_ties_schema_and_staleness_survive_restart`
-- Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::concurrent_readers_only_observe_committed_prefixes`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::second_owner_is_refused_and_maintain_reports_busy`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::records_are_readable_before_and_after_compression_exactly_once`
+- Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::native_values_ties_schema_and_staleness_survive_restart`
+- Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::concurrent_readers_only_observe_committed_prefixes`
 
 ### req-4z8q2n: Independent diagnostics
 
-`clio-query` owns the shared diagnostic query engine, target resolver,
+`vela-query` owns the shared diagnostic query engine, target resolver,
 deterministic federation merger, application status derivation, and incident
-packet assembly used identically by `clio-cli`, `clio-mcp`, and the separated
-read-only HTTP query/MCP surface in `clio-server`, while `clio-wasm` exposes
-the canonical `clio-core` validation, hashing, status, and merge primitives
+packet assembly used identically by `vela-observability`, `vela-mcp`, and the separated
+read-only HTTP query/MCP surface in `vela-server`, while `vela-wasm` exposes
+the canonical `vela-core` validation, hashing, status, and merge primitives
 to serverless edge runtimes (`edge/cloudflare`) with identical semantics.
-`clio-cli` reads local stores directly for query, trace, aggregation, metrics,
+`vela-observability` reads local stores directly for query, trace, aggregation, metrics,
 errors, status, slow-trace inspection, release comparison, tail, and statistics
 without requiring a running collector, hub, relay, serverless worker, or remote
-sink. Zero-daemon cross-machine diagnostics run over `clio exec` via SSH or
+sink. Zero-daemon cross-machine diagnostics run over `vela exec` via SSH or
 local Unix sockets without shell interpolation, while `targets.toml`
 additionally supports authenticated `https://` (and loopback `http://`)
 read-only query targets. Durable best-effort outbound spooling and paced
-recovery drain live in `clio-spool` and standalone `clio ship` without
+recovery drain live in `vela-spool` and standalone `vela ship` without
 blocking local ingestion. Multi-source queries continue to support independent
-backends via `clio-sources`; coverage, resolution, freshness, and source/target
+backends via `vela-sources`; coverage, resolution, freshness, and source/target
 attempts distinguish verified evidence from missing or unverifiable input.
 
-- Verified-by: `test:rust/crates/clio-server/src/server.rs::otlp_http_ingests_protobuf_json_gzip_and_metrics_are_readable_offline`
-- Verified-by: `test:rust/crates/clio-sources/src/lib.rs::fallback_chain_recovers_when_primary_source_is_unavailable`
-- Verified-by: `test:rust/crates/clio-cli/tests/query_exec_mcp.rs::exec_hello_policy_and_offline_roundtrip`
-- Verified-by: `test:rust/crates/clio-cli/tests/query_exec_mcp.rs::mcp_stdio_read_only_bounded_session`
-- Verified-by: `test:rust/crates/clio-query/src/lib.rs::local_query_status_errors_slow_and_perf_compare_work_offline`
+- Verified-by: `test:rust/crates/vela-server/src/server.rs::otlp_http_ingests_protobuf_json_gzip_and_metrics_are_readable_offline`
+- Verified-by: `test:rust/crates/vela-sources/src/lib.rs::fallback_chain_recovers_when_primary_source_is_unavailable`
+- Verified-by: `test:rust/crates/vela-cli/tests/query_exec_mcp.rs::exec_hello_policy_and_offline_roundtrip`
+- Verified-by: `test:rust/crates/vela-cli/tests/query_exec_mcp.rs::mcp_stdio_read_only_bounded_session`
+- Verified-by: `test:rust/crates/vela-query/src/lib.rs::local_query_status_errors_slow_and_perf_compare_work_offline`
 
 ### req-h7c5r2: Isolation and cost boundaries
 
@@ -116,26 +116,26 @@ or command execution must not block local writes or HTTP ingress. Local
 admission and retention protect bounded resources; remote delivery is not a
 condition of local acceptance.
 
-- Verified-by: `test:rust/crates/clio-server/src/remote.rs::command_sink_returns_within_deadline_when_detached_descendant_holds_stderr`
-- Verified-by: `test:rust/crates/clio-server/src/remote.rs::webhook_sink_signs_verifies_and_respects_budget_only_on_delivery`
+- Verified-by: `test:rust/crates/vela-server/src/remote.rs::command_sink_returns_within_deadline_when_detached_descendant_holds_stderr`
+- Verified-by: `test:rust/crates/vela-server/src/remote.rs::webhook_sink_signs_verifies_and_respects_budget_only_on_delivery`
 
 ### req-c7m2p4: Domain-neutral compute boundary and crate separation
 
-Clio owns generic telemetry computation primitives only and must not introduce
+Vela owns generic telemetry computation primitives only and must not introduce
 product-specific rule types or business KPIs into its public schema. Execution
-lives in `clio-compute` (pure deterministic kernel depending primarily on
-`clio-core` with virtual-clock testability) and expression compilation lives in
-`clio-cel` for row expressions and `clio-promql` for metrics, keeping parsing
+lives in `vela-compute` (pure deterministic kernel depending primarily on
+`vela-core` with virtual-clock testability) and expression compilation lives in
+`vela-cel` for row expressions and `vela-promql` for metrics, keeping parsing
 dependencies isolated from runtime execution and preserving lock-free offline
 diagnostics and isolated collector queues.
 
 - Verified-by: `check:check-spec`
-- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::published_examples_and_materialized_stale`
-- Verified-by: `test:rust/crates/clio-promql/tests/operators.rs::strict_syntax_types_and_arity`
+- Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::published_examples_and_materialized_stale`
+- Verified-by: `test:rust/crates/vela-promql/tests/operators.rs::strict_syntax_types_and_arity`
 
 ### req-p2a001: Bounded Prometheus acquisition
 
-Run opt-in `prometheus` in standalone `clio pull` under a separate UID
+Run opt-in `prometheus` in standalone `vela pull` under a separate UID
 with target access, private state and restricted Unix socket access only.
 Deny store writes, owner lock and sink credentials. Keep journal grants
 adapter-specific. Validate strict independent configuration, unique
@@ -152,27 +152,27 @@ Never retry partial or ambiguous batches wholesale. Persist bounded
 pending gap evidence across outages and restarts for later delivery.
 Defer pull `command`. Its only future role is bounded OpenMetrics stdout
 transport through this parser. Read-only query sources remain independent.
-- Verified-by: `test:rust/crates/clio-cli/tests/pull.rs::prometheus_preflight`
-- Verified-by: `test:rust/crates/clio-cli/tests/pull.rs::scrape_caps_deadline_and_recovery`
-- Verified-by: `test:rust/crates/clio-cli/tests/pull.rs::interrupted_split_and_socket_outage_persist_gaps_without_replay`
-- Verified-by: `test:rust/crates/clio-cli/tests/pull.rs::hung_target_does_not_block_other_targets_or_journal`
+- Verified-by: `test:rust/crates/vela-cli/tests/pull.rs::prometheus_preflight`
+- Verified-by: `test:rust/crates/vela-cli/tests/pull.rs::scrape_caps_deadline_and_recovery`
+- Verified-by: `test:rust/crates/vela-cli/tests/pull.rs::interrupted_split_and_socket_outage_persist_gaps_without_replay`
+- Verified-by: `test:rust/crates/vela-cli/tests/pull.rs::hung_target_does_not_block_other_targets_or_journal`
 
 ## Crate boundaries
 
-- `clio-core`: typed records, projection, filters, coverage and shared models.
-- `clio-compute`: deterministic bounded compute kernel, projections, reductions,
+- `vela-core`: typed records, projection, filters, coverage and shared models.
+- `vela-compute`: deterministic bounded compute kernel, projections, reductions,
   windows, bounded track automata, performance ceilings, and episode machine.
-- `clio-cel`: bounded standard CEL (`cel-v1`) parser, type checker, and lowering
-  frontend targeting `clio-compute`.
-- `clio-promql`: strict metric expression frontend targeting `clio-compute`.
-- `clio-otlp`: OTLP JSON and Protobuf codecs independent of HTTP serving.
-- `clio-fs`: single-owner storage and lock-free readers.
-- `clio-server`: configuration, HTTP handling, service routing, budgets and
+- `vela-cel`: bounded standard CEL (`cel-v1`) parser, type checker, and lowering
+  frontend targeting `vela-compute`.
+- `vela-promql`: strict metric expression frontend targeting `vela-compute`.
+- `vela-otlp`: OTLP JSON and Protobuf codecs independent of HTTP serving.
+- `vela-fs`: single-owner storage and lock-free readers.
+- `vela-server`: configuration, HTTP handling, service routing, budgets and
   remote sink dispatch.
-- `clio-sources`: read-only source adapters and source chains.
-- `clio-query`: [query execution and federation](../domains/query-protocol.md).
-- `clio-mcp`: [read-only MCP tools](../domains/mcp.md).
-- `clio-cli`: command entry points and diagnostic output/exit status.
+- `vela-sources`: read-only source adapters and source chains.
+- `vela-query`: [query execution and federation](../domains/query-protocol.md).
+- `vela-mcp`: [read-only MCP tools](../domains/mcp.md).
+- `vela-observability`: command entry points and diagnostic output/exit status.
 
 See [storage](../domains/storage.md), [OTLP](../domains/otlp.md),
 [query](../domains/query.md), [compute](../domains/compute.md),

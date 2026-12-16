@@ -17,8 +17,8 @@ rather than being confused with scalar tags. Attribute maps use keys as
 JSON object members. The Rust typed attribute helper supports a narrower
 closed value set than arbitrary OTLP AnyValue objects.
 
-- Verified-by: `test:rust/crates/clio-core/src/attr.rs::values_serialize_per_the_data_model`
-- Verified-by: `test:rust/crates/clio-otlp/src/tests.rs::round_trips_logs_and_metrics_protobuf_preserving_types`
+- Verified-by: `test:rust/crates/vela-core/src/attr.rs::values_serialize_per_the_data_model`
+- Verified-by: `test:rust/crates/vela-otlp/src/tests.rs::round_trips_logs_and_metrics_protobuf_preserving_types`
 
 ### req-3k7n5w: Record and definition lines
 
@@ -26,12 +26,14 @@ A stored log record carries required local receive time
 (`received_unix_nano`) and optional source/observed times, severity
 number/text, body, attributes, dropped attribute count, flags, trace/span
 IDs and event name. A `res` reference resolves against a preceding
-file-local `{"clio_def":"res","id":...}` definition containing resource and
-instrumentation scope (including schema URLs when present). Definitions
-are re-emitted on rotation; they are not query records.
+file-local `{"vela_def":"res","id":...}` definition containing resource and
+instrumentation scope (including schema URLs when present); readers MUST
+also parse legacy `{"clio_def":"res","id":...}` definitions transparently so
+pre-cutover segments remain readable offline. Definitions are re-emitted on
+rotation; they are not query records.
 
-- Verified-by: `test:rust/crates/clio-fs/src/tests.rs::files_hold_definition_lines_and_records`
-- Verified-by: `test:rust/crates/clio-fs/src/tests.rs::definitions_are_reemitted_per_file_after_rotation_and_reuse`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::files_hold_definition_lines_and_records`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::definitions_are_reemitted_per_file_after_rotation_and_reuse`
 
 ### req-v8d2j4: Query projection
 
@@ -52,7 +54,7 @@ Project to a legacy-shaped Row for filters and aggregation:
 - Event name supplies the code unless a legacy code is present, and
   supplies an event_name field if not already present.
 
-- Verified-by: `test:rust/crates/clio-core/src/record.rs::decodes_definitions_and_records_into_query_rows`
+- Verified-by: `test:rust/crates/vela-core/src/record.rs::decodes_definitions_and_records_into_query_rows`
 
 ### req-9x5m2c: Legacy compatibility
 
@@ -64,8 +66,8 @@ maps fields into attributes, id and code into `legacy.id` and
 restores string legacy id/code into their Row slots. New writes use records,
 not the old row-only storage format.
 
-- Verified-by: `test:rust/crates/clio-core/src/record.rs::legacy_row_round_trip_keeps_fields_and_code`
-- Verified-by: `test:rust/crates/clio-fs/src/tests.rs::legacy_rows_and_records_mix_in_one_file`
+- Verified-by: `test:rust/crates/vela-core/src/record.rs::legacy_row_round_trip_keeps_fields_and_code`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::legacy_rows_and_records_mix_in_one_file`
 
 ### req-6k4v8n: Legacy row length validation
 
@@ -74,11 +76,11 @@ id, code and trace_id of at most 128 characters each; absent, null and empty
 optional values are allowed. Keep the declared legacy schema bounds aligned
 with explicit Row validation.
 
-- Verified-by: `test:rust/crates/clio-core/src/lib.rs::legacy_row_length_bounds_match_schema`
+- Verified-by: `test:rust/crates/vela-core/src/lib.rs::legacy_row_length_bounds_match_schema`
 
 ### req-a0f001: Credential-scoped scrubbing, non-leaking redaction provenance, and scoped tolerant reader
 
-Scope pre-persistence scrubbing in `clio-core::diagnostics` so credential
+Scope pre-persistence scrubbing in `vela-core::diagnostics` so credential
 detection targets actual secret/credential keys and patterns without deleting
 or corrupting benign observability attributes or code text, and without
 persisting removed secret key names:
@@ -100,36 +102,37 @@ persisting removed secret key names:
   `scrub_text`, record the fixed literal placeholder `"[redacted_key]"` rather
   than the raw key name. Cap `removed_keys` at 16 entries and 512 total UTF-8
   bytes per record, counting excess removals in `removed_keys_overflow`.
-- Classify unknown future `clio_def` kinds as `Line::UnknownKind` in
-  `clio-core::record::classify` while continuing to classify malformed `"res"`
+- Classify unknown future `vela_def` kinds as `Line::UnknownKind` in
+  `vela-core::record::classify` while continuing to classify malformed `"res"`
   or `"epoch"` definitions as corrupt (`None`). Apply tolerant skipping of
-  `Line::UnknownKind` strictly in LogFs (`clio-fs`) readers; preserve
-  `parse_foreign` fallback in `clio-sources::file` for foreign NDJSON files and
-  keep rejecting unknown definitions in `clio ingest`.
+  `Line::UnknownKind` strictly in LogFs (`vela-fs`) readers; preserve
+  `parse_foreign` fallback in `vela-sources::file` for foreign NDJSON files and
+  keep rejecting unknown definitions in `vela ingest`.
 
-- Verified-by: `test:rust/crates/clio-core/src/diagnostics/mod.rs::gen_ai_openinference_golden`
-- Verified-by: `test:rust/crates/clio-core/src/record.rs::legacy_rows_mentioning_record_names_stay_legacy_and_unknown_defs_are_ignored`
-- Verified-by: `test:rust/crates/clio-fs/src/tests.rs::committed_epoch_positions_survive_sealing_and_unknown_kinds`
-- Verified-by: `test:rust/crates/clio-sources/src/file.rs::reads_legacy_record_and_mapped_lines_and_counts_bad_ones`
+- Verified-by: `test:rust/crates/vela-core/src/diagnostics/mod.rs::gen_ai_openinference_golden`
+- Verified-by: `test:rust/crates/vela-core/src/record.rs::legacy_rows_mentioning_record_names_stay_legacy_and_unknown_defs_are_ignored`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::committed_epoch_positions_survive_sealing_and_unknown_kinds`
+- Verified-by: `test:rust/crates/vela-sources/src/file.rs::reads_legacy_record_and_mapped_lines_and_counts_bad_ones`
 
 ### req-a1r001: On-disk epoch markers, immutable origin identity, and projected canonical `records` read path
 
 Persist durable stream-owner epoch markers, assign an immutable domain-neutral
 origin identity on append, and expose a bounded canonical `records` read path:
-- On stream open, reopen, rotation, or rollback in `clio-fs`, persist a
-  file-local epoch marker `{"clio_def":"epoch","epoch":"<32-hex>",
-  "start_ordinal":<u64>}` before appending records so every appended record has
-  a stable on-disk `(epoch, generation, ordinal)` that never changes across
-  restarts or generation reopens. Form `OriginId { node_id, stream_id, epoch,
-  generation, ordinal }` at local/federated read boundaries (Stage A scopes
-  `OriginId` strictly to local storage and local/federated read paths — do not
-  inject `origin` into `L1`/`L2`/`L3` summary items sent to Hub/Edge). Legacy
-  records without a preceding `"epoch"` marker **always omit** `origin`. Treat
-  producer `log.record.uid` strictly as a deduplication hint; identify spans by
+- On stream open, reopen, rotation, or rollback in `vela_fs`, persist a
+  file-local epoch marker `{"vela_def":"epoch","epoch":"<32-hex>",
+  "start_ordinal":<u64>}` (while readers also accept legacy `clio_def` epoch
+  markers) before appending records so every appended record has a stable
+  on-disk `(epoch, generation, ordinal)` that never changes across restarts or
+  generation reopens. Form `OriginId { node_id, stream_id, epoch, generation,
+  ordinal }` at local/federated read boundaries (Stage A scopes `OriginId`
+  strictly to local storage and local/federated read paths — do not inject
+  `origin` into `L1`/`L2`/`L3` summary items sent to Hub/Edge). Legacy records
+  without a preceding `"epoch"` marker **always omit** `origin`. Treat producer
+  `log.record.uid` strictly as a deduplication hint; identify spans by
   `(trace_id, span_id)` and surface duplicate span-ID collisions explicitly in
   conflicts rather than silently overwriting.
-- Implement `OperationV1::Records` in `clio-core`, `clio-query`, `clio-cli`,
-  and the existing 5-tool read-only `clio-mcp` (`clio_query` + `clio_describe`
+- Implement `OperationV1::Records` in `vela_core`, `vela_query`, `vela-cli`,
+  and the existing 5-tool read-only `vela_mcp` (`vela_query` + `vela_describe`
   compact stub, keeping strictly 5 tools) to stream canonical stored records
   in deterministic total order `(effective_ts_ns, node_id, stream_id,
   generation, ordinal)` with resolved `Definition` (`resource`, `scope`, schema
@@ -163,7 +166,7 @@ origin identity on append, and expose a bounded canonical `records` read path:
   - Under `encoding: "objects"`, always retain non-empty `redaction` provenance
     even when narrowed by `select`.
   - Under `encoding: "rows"`, enforce matching column bounds (up to 32 columns,
-    <= 128-byte column names, aligned across native `clio-core` and `clio-wasm`),
+    <= 128-byte column names, aligned across native `vela_core` and `vela_wasm`),
     map each trailing prefix glob to **one stable JSON-object column** named
     literally after the glob pattern, and **always include** the `redaction`
     column (`null` when unredacted) so columnar schemas stay identical across
@@ -171,11 +174,11 @@ origin identity on append, and expose a bounded canonical `records` read path:
 - Preserve `req-v8d2j4` legacy `Row` projection unchanged for existing `logs`
   and `aggregate` paths.
 
-- Verified-by: `test:rust/crates/clio-fs/src/tests.rs::committed_epoch_positions_survive_sealing_and_unknown_kinds`
-- Verified-by: `test:rust/crates/clio-query/src/pages.rs::records_exact_projection_reopen_and_expiration`
-- Verified-by: `test:rust/crates/clio-query/src/pages.rs::federated_pages_keep_global_order`
-- Verified-by: `test:rust/crates/clio-core/src/protocol.rs::records_projection_validation`
-- Verified-by: `test:rust/crates/clio-cli/tests/query_exec_mcp.rs::records_and_meta_report_preserve_stdout_and_private_state`
-- Verified-by: `test:rust/crates/clio-mcp/src/lib.rs::mcp_exposes_five_readonly_tools_and_enforces_discovery_size_caps`
-- Verified-by: `test:rust/crates/clio-mcp/src/lib.rs::mcp_query_evidence_and_columnar_rows_scrub_and_bound_outputs`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::committed_epoch_positions_survive_sealing_and_unknown_kinds`
+- Verified-by: `test:rust/crates/vela-query/src/pages.rs::records_exact_projection_reopen_and_expiration`
+- Verified-by: `test:rust/crates/vela-query/src/pages.rs::federated_pages_keep_global_order`
+- Verified-by: `test:rust/crates/vela-core/src/protocol.rs::records_projection_validation`
+- Verified-by: `test:rust/crates/vela-cli/tests/query_exec_mcp.rs::records_and_meta_report_preserve_stdout_and_private_state`
+- Verified-by: `test:rust/crates/vela-mcp/src/lib.rs::mcp_exposes_five_readonly_tools_and_enforces_discovery_size_caps`
+- Verified-by: `test:rust/crates/vela-mcp/src/lib.rs::mcp_query_evidence_and_columnar_rows_scrub_and_bound_outputs`
 - Verified-by: `check:check-edge`

@@ -33,10 +33,10 @@ scan. See [trace coverage](../domains/traces.md).
 
 The source-chain regression test
 `fallback_preserves_primary_scan_cap_even_when_fallback_hits_limit` in
-[clio-sources](../../rust/crates/clio-sources/src/lib.rs) exercises the byte
+[clio-sources](../../rust/crates/vela-sources/src/lib.rs) exercises the byte
 cap and equal-time discard cases as well as fallback.
 
-- Verified-by: `test:rust/crates/clio-sources/src/lib.rs::fallback_preserves_primary_scan_cap_even_when_fallback_hits_limit`
+- Verified-by: `test:rust/crates/vela-sources/src/lib.rs::fallback_preserves_primary_scan_cap_even_when_fallback_hits_limit`
 
 ## Consequences
 

@@ -14,7 +14,7 @@ The optional [assertion listener](assertions.md) binds its own socket and admiss
 
 ### req-p2s001: Durable client spool and paced recovery drain
 
-Provide the `clio-spool` crate and standalone `clio ship` (`check`, `status`,
+Provide the `vela-spool` crate and standalone `vela ship` (`check`, `status`,
 `run`, `drain`) executing outside the application and OTLP ingest critical path
 so telemetry forwarding never blocks or degrades primary workloads (`I5`,
 `FWD-06`). Read local committed telemetry read-only and advance a synced
@@ -46,13 +46,13 @@ with jitter, `Retry-After` honor, and best-effort OS scheduling/I/O priority
 isolation. Default shipping exports only allowlisted `L1` summaries, `L2`
 episodes, and `L3` critical alerts (`I1`).
 
-- Verified-by: `test:rust/crates/clio-spool/src/lib.rs::profiles_eviction_and_future_versions`
-- Verified-by: `test:rust/crates/clio-spool/src/send.rs::pacing_and_permanent_rejections`
-- Verified-by: `test:rust/crates/clio-cli/tests/ship.rs::ship_recovers_ambiguous_write_and_quarantines_partial`
+- Verified-by: `test:rust/crates/vela-spool/src/lib.rs::profiles_eviction_and_future_versions`
+- Verified-by: `test:rust/crates/vela-spool/src/send.rs::pacing_and_permanent_rejections`
+- Verified-by: `test:rust/crates/vela-cli/tests/ship.rs::ship_recovers_ambiguous_write_and_quarantines_partial`
 
 ### req-p2s002: Separated read-only Query API and Streamable HTTP MCP
 
-Extend `clio serve` with an opt-in, disabled-by-default `[query_api]` surface
+Extend `vela serve` with an opt-in, disabled-by-default `[query_api]` surface
 bound to an independent TCP or Unix listener isolated from OTLP ingress
 (`:4318`) with separate connection, body-byte, concurrency, and deadline
 semaphores so diagnostic bursts never contend with OTLP ingestion (`I5`).
@@ -62,28 +62,28 @@ authorized target scope, and read-only policy bounds) for non-loopback binds
 and fail closed on misconfiguration, missing secrets, or unauthorized requests.
 
 Propagate one immutable server-bound authenticated execution context across all
-query and MCP paths (including `clio_evidence`, `clio_job` ownership, and
+query and MCP paths (including `vela_evidence`, `vela_job` ownership, and
 federation target filtering), overriding any client-supplied `tenant_id`:
 - `GET /v1/capabilities`: returns `ExecHelloV1` version, supported operations,
   node identity, and enforced budget ceilings.
 - `POST /v1/query`: accepts canonical `QueryV1` JSON, enforces `QuotaPolicy`
   and read-only policy limits, and returns canonical `ResultV1` JSON.
 - `POST /v1/mcp` (opt-in `enable_mcp`): exposes the strictly read-only 5-tool
-  JSON-RPC 2.0 MCP surface (`clio_describe`, `clio_status`, `clio_query`,
-  `clio_evidence`, `clio_job`) with identical Compact JSON, discovery byte
+  JSON-RPC 2.0 MCP surface (`vela_describe`, `vela_status`, `vela_query`,
+  `vela_evidence`, `vela_job`) with identical Compact JSON, discovery byte
   caps, redaction, and `telemetry_untrusted: true` invariants, validating
   `Origin` (including loopback DNS-rebinding checks) and `MCP-Protocol-Version`,
   returning `202 Accepted` for JSON-RPC notifications and `405 Method Not
   Allowed` on `GET /v1/mcp`.
 
-- Verified-by: `test:rust/crates/clio-cli/tests/query_service_hub_relay.rs::listener_preflight_fails_closed`
-- Verified-by: `test:rust/crates/clio-cli/tests/query_service_hub_relay.rs::authenticated_http_requires_verified_origin`
-- Verified-by: `test:rust/crates/clio-cli/tests/query_service_hub_relay.rs::isolated_query_mcp_hub_and_fenced_relay`
+- Verified-by: `test:rust/crates/vela-cli/tests/query_service_hub_relay.rs::listener_preflight_fails_closed`
+- Verified-by: `test:rust/crates/vela-cli/tests/query_service_hub_relay.rs::authenticated_http_requires_verified_origin`
+- Verified-by: `test:rust/crates/vela-cli/tests/query_service_hub_relay.rs::isolated_query_mcp_hub_and_fenced_relay`
 
 ### req-p2s003: Atomic batch_id idempotent Hub import and self-hosted Forward Relay
 
 Define the canonical, `wasm32`-compatible `BatchEnvelopeV1` wire type in
-`clio-core` (with JSON Schema 2020-12 in `contracts/batch-envelope-v1.json`,
+`vela-core` (with JSON Schema 2020-12 in `contracts/batch-envelope-v1.json`,
 deterministic test vectors, and OpenAPI 3.1 parity in `spec/openapi.yaml`)
 carrying `v`, `batch_id`, `node_id`, `tier` (`l1_summary | l2_episode |
 l3_alert | raw_relay`), `signal`, `created_ms`, `from_ms`, `to_ms`,
@@ -91,7 +91,7 @@ l3_alert | raw_relay`), `signal`, `created_ms`, `from_ms`, `to_ms`,
 the encoded payload bytes, streamable independently of metadata for `FWD-01`
 native object pass-through), and explicit encoded/decoded byte limits.
 
-Provide two opt-in, disabled-by-default authenticated HTTP roles in `clio serve`
+Provide two opt-in, disabled-by-default authenticated HTTP roles in `vela serve`
 bound strictly to dedicated listener(s) separated from OTLP ingress (`:4318`)
 with independent connection/body/concurrency/I/O limits, distinct producer vs
 drainer token roles, and per-tenant byte/count quotas:
@@ -116,14 +116,14 @@ drainer token roles, and per-tenant byte/count quotas:
    releases expired leases for redelivery; `ack` deletes atomically only when
    the active unexpired `lease_id`, `batch_id`, and `payload_sha256` match
    (rejecting stale leases with `409 Conflict`). Support pull-draining a relay
-   into a Hub via `clio ship` (ACKing only after confirmed durable Hub import).
+   into a Hub via `vela ship` (ACKing only after confirmed durable Hub import).
 
-- Verified-by: `test:rust/crates/clio-core/src/batch.rs::batch_golden_vector`
-- Verified-by: `test:rust/crates/clio-cli/tests/query_service_hub_relay.rs::isolated_query_mcp_hub_and_fenced_relay`
+- Verified-by: `test:rust/crates/vela-core/src/batch.rs::batch_golden_vector`
+- Verified-by: `test:rust/crates/vela-cli/tests/query_service_hub_relay.rs::isolated_query_mcp_hub_and_fenced_relay`
 
 ### req-a0f002: Per-(stream, tier) durable spool cursors, capability-gated disjointness, and quarantine/gap accounting
 
-Replace the global receive-millisecond watermark in `clio-spool` with durable
+Replace the global receive-millisecond watermark in `vela-spool` with durable
 per-`(stream_id, tier)` cursors aligned with committed LogFs file boundaries:
 - Seal each batch from a **single stream** and **single tier**, reading offline
   strictly up to each active generation's committed `.len` prefix and verified
@@ -154,16 +154,16 @@ per-`(stream_id, tier)` cursors aligned with committed LogFs file boundaries:
 - Route any single source item exceeding `max_batch_bytes` to bounded
   quarantine with a durable loss/gap record instead of wedging the shipper, and
   record pruned/missing local source ranges as explicit gap markers.
-- Unify Native Hub (`clio-query::import`) and Edge Hub (`edge/cloudflare` +
-  `clio-wasm`) partition disjointness **within the same tier**, accepting
+- Unify Native Hub (`vela-query::import`) and Edge Hub (`edge/cloudflare` +
+  `vela-wasm`) partition disjointness **within the same tier**, accepting
   same-millisecond multi-batch splits with disjoint `source_range` / fragment
   batch identities while still rejecting overlapping `L0` vs `L1` populations.
 - Keep raw `L0` off-host shipping disabled by default (`I1`).
 
-- Verified-by: `test:rust/crates/clio-spool/src/lib.rs::cursor_recovery_migration_gaps_and_quarantine`
-- Verified-by: `test:rust/crates/clio-cli/tests/ship.rs::ship_recovers_ambiguous_write_and_quarantines_partial`
-- Verified-by: `test:rust/crates/clio-query/src/import.rs::same_millisecond_fragments_require_disjoint_source_ranges`
-- Verified-by: `test:rust/crates/clio-core/src/batch.rs::batch_golden_vector`
+- Verified-by: `test:rust/crates/vela-spool/src/lib.rs::cursor_recovery_migration_gaps_and_quarantine`
+- Verified-by: `test:rust/crates/vela-cli/tests/ship.rs::ship_recovers_ambiguous_write_and_quarantines_partial`
+- Verified-by: `test:rust/crates/vela-query/src/import.rs::same_millisecond_fragments_require_disjoint_source_ranges`
+- Verified-by: `test:rust/crates/vela-core/src/batch.rs::batch_golden_vector`
 - Verified-by: `check:check-edge`
 
 ### req-c0r001: Explicit opt-in L0 off-host shipping, Relay, and Native Hub import/query contract (ADR-0009, `raw_l0_import_v1`)
@@ -180,13 +180,13 @@ Native Hub import/query while preserving `I1` default-off local privacy:
     to_ms)` on `BatchEnvelopeV1`, canonical store `node_id` (`<data_dir>/node-id`),
     and mandatory `source_range` including non-empty 32-hex `epoch`.
   - Never strip `source_range` from `BatchTier::RawRelay` batches in
-    `clio-spool/src/send.rs`. Have Native `[relay]` advertise `"source_range_v1"`
+    `vela-spool/src/send.rs`. Have Native `[relay]` advertise `"source_range_v1"`
     in `/v1/capabilities`, and allow authenticated producer/drainer tokens to
     query `GET /v1/capabilities` on both Native and Edge Relays.
   - Native `[hub]` (`allow_raw_l0 = true`) MUST reject (`422`) any `RawRelay`
     batch missing `source_range`, missing `source_range.epoch`, or containing
     legacy pre-Stage-C items lacking `v: 1` and canonical `origin`.
-- **Shipper Triple-Key Opt-In, Additive Tiers & Isolated L0 Sub-Pool (`clio-spool`)**:
+- **Shipper Triple-Key Opt-In, Additive Tiers & Isolated L0 Sub-Pool (`vela-spool`)**:
   - Keep `allow_raw_relay = false` by default (`I1`).
   - When `allow_raw_relay = true`, `ShipConfig::check` MUST fail closed unless
     ALL three controls are explicitly set:
@@ -234,7 +234,7 @@ Native Hub import/query while preserving `I1` default-off local privacy:
     never trigger `429` for `l2_episode` or `l3_alert` imports.
   - Advertise `raw_l0_import_v1` in `[hub]` `/v1/capabilities` ONLY when
     `allow_raw_l0 == true`.
-- **Durable Hub L0 Expiry Ledger, Querying & Exact Disjointness (`clio-query::import`)**:
+- **Durable Hub L0 Expiry Ledger, Querying & Exact Disjointness (`vela-query::import`)**:
   - Before Native `[hub]` unlinks any expired `RawRelay` batch (`now -
     received_ms >= raw_l0_max_age`), durably persist (write-fsync-rename + dir
     fsync) `<hub_dir>/l0-expiry.json` recording per-`(tenant_id, node_id,
@@ -242,7 +242,7 @@ Native Hub import/query while preserving `I1` default-off local privacy:
     set (`<= 16,384` entries with `tombstone_evicted_through_ms`) so expired
     gaps survive restarts and retried expired batches are recognized as
     deduplicated/expired rather than accepted as fresh duplicates.
-  - Extend `clio-query::import::read` to execute `records`, `trace`, and
+  - Extend `vela-query::import::read` to execute `records`, `trace`, and
     `aggregate` over imported `l0_record_v1` `RawRelay` batches on Native Hub
     with `Resolution::L0`: select batches by **event-time overlap**
     (`batch.from_ms < q.range.to_ms && q.range.from_ms < batch.to_ms`) and
@@ -253,7 +253,7 @@ Native Hub import/query while preserving `I1` default-off local privacy:
     - Extend `PartitionIdentity` with optional `stream_id: Option<String>`
       (`skip_serializing_if = "Option::is_none"`, populated from
       `source_range.stream_id` when present) so cross-resolution disjointness in
-      `clio-core` / `clio-query::import` compares `(node, signal, stream_id,
+      `vela-core` / `vela-query::import` compares `(node, signal, stream_id,
       range)`: partitions with distinct explicit `stream_id`s are disjoint,
       while a partition omitting `stream_id` conservatively overlaps every
       stream on that `(node, signal)`.
@@ -274,7 +274,7 @@ Native Hub import/query while preserving `I1` default-off local privacy:
       selected stream tier is incomplete, and verify with both direct Hub and
       federated tests where one listed L0+L1 stream and one unlisted L1-only
       stream coexist on the same node.
-  - Enforce exact L0 disjointness in `clio-query::import::federation`:
+  - Enforce exact L0 disjointness in `vela-query::import::federation`:
     check **L0 vs L0** partitions across multiple Hubs by `(canonical_node_id,
     stream_id, epoch, source_range)` (failing closed with `overlapping_partition`
     on overlapping source ranges or missing identity), and compare Hub L0
@@ -292,8 +292,8 @@ Native Hub import/query while preserving `I1` default-off local privacy:
 
 - Verified-by: `check:check`
 - Verified-by: `check:check-edge`
-- Verified-by: `test:rust/crates/clio-spool/src/lib.rs::raw_shipping_needs_all_three_keys`
-- Verified-by: `test:rust/crates/clio-spool/src/lib.rs::raw_batches_have_their_own_pool_and_leave_first`
-- Verified-by: `test:rust/crates/clio-query/src/l0.rs::aggregate_selects_one_resolution_per_stream`
-- Verified-by: `test:rust/crates/clio-query/src/l0.rs::federation_proves_l0_disjointness_by_canonical_identity`
-- Verified-by: `test:rust/crates/clio-cli/tests/raw_l0.rs::raw_records_travel_to_the_hub_and_expire_explained`
+- Verified-by: `test:rust/crates/vela-spool/src/lib.rs::raw_shipping_needs_all_three_keys`
+- Verified-by: `test:rust/crates/vela-spool/src/lib.rs::raw_batches_have_their_own_pool_and_leave_first`
+- Verified-by: `test:rust/crates/vela-query/src/l0.rs::aggregate_selects_one_resolution_per_stream`
+- Verified-by: `test:rust/crates/vela-query/src/l0.rs::federation_proves_l0_disjointness_by_canonical_identity`
+- Verified-by: `test:rust/crates/vela-cli/tests/raw_l0.rs::raw_records_travel_to_the_hub_and_expire_explained`

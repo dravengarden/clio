@@ -23,9 +23,9 @@ one Rust model and validated by JSON Schema 2020-12 referenced from OpenAPI
   integer-division semantics match standard CEL; ratio-context integer division
   emits actionable lint `CEL_INTEGER_RATIO`.
 
-- Verified-by: `test:rust/crates/clio-cel/tests/conformance.rs::upstream`
-- Verified-by: `test:rust/crates/clio-cel/tests/conformance.rs::profile`
-- Verified-by: `test:rust/crates/clio-cel/tests/conformance.rs::rejects`
+- Verified-by: `test:rust/crates/vela-cel/tests/conformance.rs::upstream`
+- Verified-by: `test:rust/crates/vela-cel/tests/conformance.rs::profile`
+- Verified-by: `test:rust/crates/vela-cel/tests/conformance.rs::rejects`
 
 ### req-c7m4r2: Declarative typed field bindings and missing-value policies
 
@@ -36,8 +36,8 @@ required bindings to `unknown`. Missing or type-mismatched telemetry must never
 be silently coerced to `0`, `false`, or success, and type drift counts must be
 surfaced in result metadata.
 
-- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::typed_policies_and_reducers`
-- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::joint_unknowns_and_raw_membership`
+- Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::typed_policies_and_reducers`
+- Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::joint_unknowns_and_raw_membership`
 
 ### req-c7m5s6: Minimal orthogonal computation primitives
 
@@ -48,9 +48,9 @@ offsets, multi-window comparisons), `Track` (bounded per-key finite automata
 for `consecutive`, `without`, and `sequence`), and `Decide` (classifications,
 assertions, and episode transitions).
 
-- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::typed_policies_and_reducers`
-- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::track_patterns_virtual_clock_and_isolation`
-- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::aligned_windows_and_combined_cohort_dependencies`
+- Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::typed_policies_and_reducers`
+- Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::track_patterns_virtual_clock_and_isolation`
+- Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::aligned_windows_and_combined_cohort_dependencies`
 
 ### req-c7m6t9: Tiered zero-alloc execution, shared dispatch, and equivalence
 
@@ -60,7 +60,7 @@ reusable projected `RowSlots` without constructing legacy `Row` or full
 `serde_json::Value` trees for unreferenced fields:
 
 - Warm scalar predicate evaluation performs zero heap allocations.
-- Live `clio serve` compiles active rules into a shared dispatch graph that
+- Live `vela serve` compiles active rules into a shared dispatch graph that
   extracts overlapping fields, evaluates shared predicates, and updates
   equivalent reductions once per record.
 - Raw-byte prefilters are emitted only when provably necessary under JSON
@@ -69,18 +69,18 @@ reusable projected `RowSlots` without constructing legacy `Row` or full
 - Integrity verification optimizations must preserve v5 payload corruption
   detection guarantees.
 
-- Verified-by: `test:rust/crates/clio-cel/tests/alloc.rs::both_tiers_are_allocation_free`
-- Verified-by: `test:rust/crates/clio-cli/tests/live_alloc.rs::warmed_live_dispatch_does_not_allocate`
-- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::projection_escapes_and_file_local_definitions`
-- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::v5_full_payload_tag_and_pruning`
-- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::catalog_ranges_cohorts_and_parallel_differential`
+- Verified-by: `test:rust/crates/vela-cel/tests/alloc.rs::both_tiers_are_allocation_free`
+- Verified-by: `test:rust/crates/vela-cli/tests/live_alloc.rs::warmed_live_dispatch_does_not_allocate`
+- Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::projection_escapes_and_file_local_definitions`
+- Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::v5_full_payload_tag_and_pruning`
+- Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::catalog_ranges_cohorts_and_parallel_differential`
 
 ### req-c7m7v3: Machine-readable LLM introspection and diagnostics
 
-Provide `clio schema --json`, `clio capabilities --json`, `clio plan
-check|explain|run`, `clio rule check`, and `clio replay`. Compile and
+Provide `vela schema --json`, `vela capabilities --json`, `vela plan
+check|explain|run`, `vela rule check`, and `vela replay`. Compile and
 validation diagnostics emit stable error codes, source spans, and concrete
-repair suggestions. `clio schema` reports observed field paths, type
+repair suggestions. `vela schema` reports observed field paths, type
 distributions, missing counts, bounded cardinality estimates, and suggested
 `fields` bindings; raw values of arbitrary attributes are omitted by default,
 while bounded top-N values for strictly structural low-cardinality metadata
@@ -97,12 +97,12 @@ log streams through a shared catalog or reduction state under one set of
 compute limits. The source-chain row cap does not apply. Preserve structural
 event names, report child gaps as partial and keep empty collections complete.
 
-- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::data_dir_streaming_compute`
-- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::data_dir_query_and_sources`
-- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::source_filters_events_and_schema`
-- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::discover_and_run`
-- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::structural_event_and_resource_precedence`
-- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::pilot_ergonomics_kebab_range_replay_dir_and_schema`
+- Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::data_dir_streaming_compute`
+- Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::data_dir_query_and_sources`
+- Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::source_filters_events_and_schema`
+- Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::discover_and_run`
+- Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::structural_event_and_resource_precedence`
+- Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::pilot_ergonomics_kebab_range_replay_dir_and_schema`
 
 ### req-c7m8w5: Coverage algebra and evidence-preserving envelopes
 
@@ -113,10 +113,10 @@ invalid/missing required bindings, cardinality overflow, or dropped live
 compute batches must degrade reported coverage or finality explicitly rather
 than presenting partial evidence as complete.
 
-- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::victoria_schema_pushes_filters_and_preserves_unverified_coverage`
-- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::predicate_gaps_only_degrade_affected_windows`
-- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::metric_temporality_and_queue_loss`
-- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::pilot_replay_dir_isolated_and_unrecognized_extra_logs_partial`
+- Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::victoria_schema_pushes_filters_and_preserves_unverified_coverage`
+- Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::predicate_gaps_only_degrade_affected_windows`
+- Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::metric_temporality_and_queue_loss`
+- Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::pilot_replay_dir_isolated_and_unrecognized_extra_logs_partial`
 
 ### req-c7m9x7: Bounded memory admission and type-specific overflow policies
 
@@ -140,11 +140,11 @@ block local OTLP ingress:
   and `compute_budget_exceeded` on exhaustion. Never fold metric identities.
 - Active firing episodes preserve admitted identities under pressure.
 
-- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::deterministic_bounded_groups`
-- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::shared_multiwindow_and_overflow_preserve_firing`
-- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::track_patterns_virtual_clock_and_isolation`
-- Verified-by: `test:rust/crates/clio-promql/tests/operators.rs::cost_dimensions_and_runtime_exhaustion`
-- Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::metric_admission_precedes_decode_while_owner_is_live`
+- Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::deterministic_bounded_groups`
+- Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::shared_multiwindow_and_overflow_preserve_firing`
+- Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::track_patterns_virtual_clock_and_isolation`
+- Verified-by: `test:rust/crates/vela-promql/tests/operators.rs::cost_dimensions_and_runtime_exhaustion`
+- Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::metric_admission_precedes_decode_while_owner_is_live`
 
 ### req-c7n2y4: Deterministic clocks, episode lifecycle, and replay parity
 
@@ -173,31 +173,31 @@ matches and timestamped gap and unknown markers in receive order. Clock
 advancement must preserve every tick across excluded inputs, including
 during long periods without a match.
 
-- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::hysteresis_restart_loss_and_cooldown`
-- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::silence_skew_lateness_and_limits`
-- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::rule_check_and_recompute_match_virtual_clock`
-- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::durable_decisions_are_read_without_signal_history`
-- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::pilot_ergonomics_kebab_range_replay_dir_and_schema`
-- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::pilot_replay_dir_isolated_and_unrecognized_extra_logs_partial`
-- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::replay_read_only_directory_and_invalid_paths`
-- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::replay_select_preserves_clock_gaps_and_intervals`
-- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::metric_receive_order_and_episode_oracle`
-- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::metric_journal_live_restart_and_recompute`
-- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::metric_restart_warms_before_resolution`
-- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::metric_expected_keys_require_verified_membership`
+- Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::hysteresis_restart_loss_and_cooldown`
+- Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::silence_skew_lateness_and_limits`
+- Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::rule_check_and_recompute_match_virtual_clock`
+- Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::durable_decisions_are_read_without_signal_history`
+- Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::pilot_ergonomics_kebab_range_replay_dir_and_schema`
+- Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::pilot_replay_dir_isolated_and_unrecognized_extra_logs_partial`
+- Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::replay_read_only_directory_and_invalid_paths`
+- Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::replay_select_preserves_clock_gaps_and_intervals`
+- Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::metric_receive_order_and_episode_oracle`
+- Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::metric_journal_live_restart_and_recompute`
+- Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::metric_restart_warms_before_resolution`
+- Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::metric_expected_keys_require_verified_membership`
 
 ### req-c7n3z8: Pre-storage conditional span retention separation
 
 Scalar span-retention predicates execute pre-storage over available span/batch
 data and are modeled separately from post-admission replayable rules, making
 discarded-attribute replay limitations explicit and avoiding unbounded
-distributed tail-sampling buffers inside Clio.
+distributed tail-sampling buffers inside Vela.
 
-- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::pre_storage_span_filter_and_replay_limit`
+- Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::pre_storage_span_filter_and_replay_limit`
 
 ### req-c7n4k6: Configurable default performance ceilings and zero-hot-path pacing
 
-Compute execution supports configurable performance ceilings in `clio.toml`
+Compute execution supports configurable performance ceilings in `vela.toml`
 (`[compute.limits]`) and offline CLI commands (`constrained`, `standard`, and
 `performance` presets plus per-field overrides for `max_threads`,
 `max_cpu_ratio`, `max_read_bytes_per_sec`, `max_memory_bytes`, and
@@ -213,17 +213,17 @@ Compute execution supports configurable performance ceilings in `clio.toml`
   1.0`, unlimited read rate) take a zero-overhead fast path.
 - Exhausting `max_wall_ms` stops cleanly and degrades output explicitly
   (`coverage = "partial"`, reason `"compute_budget_exceeded"`).
-- `clio capabilities`, `plan explain`, and execution results report active
+- `vela capabilities`, `plan explain`, and execution results report active
   ceilings and observed `throttled_ms`.
 
-- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::source_byte_budget_and_truncation`
-- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::profiles_wall_sources_and_decision_history`
-- Verified-by: `test:rust/crates/clio-sources/src/lib.rs::fanout_reclaims_budget_and_truncates_victoria_response_cleanly`
+- Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::source_byte_budget_and_truncation`
+- Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::profiles_wall_sources_and_decision_history`
+- Verified-by: `test:rust/crates/vela-sources/src/lib.rs::fanout_reclaims_budget_and_truncates_victoria_response_cleanly`
 
 ### req-p2e001: Typed metric plans and strict frontend
 
 Accept versioned JSON/TOML `MetricPlanV1` and lower the same published
-subset through a hand-written `clio-promql` parser with zero proc-macros.
+subset through a hand-written `vela-promql` parser with zero proc-macros.
 Validate an acyclic typed DAG over `Scalar`, `InstantVector<T>`,
 `RangeVector<T>`, `Histogram` and canonical `LabelSet`. Reject unknown
 syntax, cycles, unsafe regexes and invalid types before evaluation with
@@ -247,9 +247,9 @@ nested `[d:s]` subqueries on epoch-aligned positive steps. The required operator
   `avg_over_time`, `min_over_time`, `max_over_time`, `last_over_time`,
   `present_over_time`, `quantile_over_time`, `stddev_over_time` and
   `stdvar_over_time` with equal observation weights.
-- Verified-by: `test:rust/crates/clio-promql/tests/operators.rs::strict_syntax_types_and_arity`
-- Verified-by: `test:rust/crates/clio-promql/tests/operators.rs::grouping_membership_matching_and_labels`
-- Verified-by: `test:rust/crates/clio-promql/tests/operators.rs::gauge_rollups_and_grids`
+- Verified-by: `test:rust/crates/vela-promql/tests/operators.rs::strict_syntax_types_and_arity`
+- Verified-by: `test:rust/crates/vela-promql/tests/operators.rs::grouping_membership_matching_and_labels`
+- Verified-by: `test:rust/crates/vela-promql/tests/operators.rs::gauge_rollups_and_grids`
 
 ### req-p2e002: Observed counter and distribution semantics
 
@@ -273,10 +273,10 @@ zero buckets and logarithmic interpolation for signed exponential
 buckets away from zero. Cap a classic final infinite bucket at its
 finite lower bound. Empty or incompatible distributions yield no estimate
 with a reason. Never silently discard incompatible contributions.
-- Verified-by: `test:rust/crates/clio-promql/tests/operators.rs::brute_force_observations_and_grids_v1`
-- Verified-by: `test:rust/crates/clio-promql/tests/operators.rs::brute_force_distributions_and_host_signals_v1`
-- Verified-by: `test:rust/crates/clio-promql/tests/operators.rs::distributions_and_schema_changes`
-- Verified-by: `test:rust/crates/clio-promql/tests/operators.rs::classic_reset_is_shared_before_aggregation`
+- Verified-by: `test:rust/crates/vela-promql/tests/operators.rs::brute_force_observations_and_grids_v1`
+- Verified-by: `test:rust/crates/vela-promql/tests/operators.rs::brute_force_distributions_and_host_signals_v1`
+- Verified-by: `test:rust/crates/vela-promql/tests/operators.rs::distributions_and_schema_changes`
+- Verified-by: `test:rust/crates/vela-promql/tests/operators.rs::classic_reset_is_shared_before_aggregation`
 
 ### req-p2e003: Evidence-aware absence
 
@@ -290,7 +290,7 @@ verified empty selections covering all expected targets and relevant
 ticks. A complete scrape can prove disappearance. A stale marker alone,
 push silence or failed scrape cannot. Unknown evidence cannot advance
 pending or clearing timers or resolve a firing episode.
-- Verified-by: `test:rust/crates/clio-promql/tests/operators.rs::absence_needs_complete_ticks`
-- Verified-by: `test:rust/crates/clio-promql/tests/operators.rs::stale_push_and_dependency_gaps_do_not_prove_absence`
-- Verified-by: `test:rust/crates/clio-promql/tests/operators.rs::captured_pressure_and_gap_oracle_v1`
-- Verified-by: `test:rust/crates/clio-cli/tests/compute.rs::metric_expected_keys_require_verified_membership`
+- Verified-by: `test:rust/crates/vela-promql/tests/operators.rs::absence_needs_complete_ticks`
+- Verified-by: `test:rust/crates/vela-promql/tests/operators.rs::stale_push_and_dependency_gaps_do_not_prove_absence`
+- Verified-by: `test:rust/crates/vela-promql/tests/operators.rs::captured_pressure_and_gap_oracle_v1`
+- Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::metric_expected_keys_require_verified_membership`

@@ -14,7 +14,7 @@ Only the writer or explicit ingestion/maintenance owns a stream's
 `owner.lock`; a second owner is refused. Read-side scans work with the
 owner running or absent and do not lock the stream.
 
-- Verified-by: `test:rust/crates/clio-fs/src/tests.rs::second_owner_is_refused_and_maintain_reports_busy`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::second_owner_is_refused_and_maintain_reports_busy`
 
 ### req-y4m7c2: Generation lifecycle
 
@@ -27,8 +27,8 @@ from filenames rather than trusting the index's file field. Readers select
 one representation of a generation, not both. Older layouts remain
 readable.
 
-- Verified-by: `test:rust/crates/clio-fs/src/tests.rs::records_are_readable_before_and_after_compression_exactly_once`
-- Verified-by: `test:rust/crates/clio-fs/src/tests.rs::legacy_layout_stays_readable_and_sidecar_file_field_is_not_trusted`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::records_are_readable_before_and_after_compression_exactly_once`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::legacy_layout_stays_readable_and_sidecar_file_field_is_not_trusted`
 
 ### req-8n5r3x: Committed prefix and durability
 
@@ -52,10 +52,10 @@ Never compare across epochs. Change epoch on restart, rollback or stream
 recreation to prevent reused offsets from confirming lost writes.
 
 - Verified-by: manual:Inject data, length and directory sync faults and crash across slot reuse, idle flush and rotation.
-- Verified-by: `test:rust/crates/clio-fs/src/tests.rs::len_sidecar_bounds_committed_prefix_and_prevents_reopen`
-- Verified-by: `test:rust/crates/clio-fs/src/tests.rs::grouped_sync_enforces_order_and_retains_proven_prefix_on_injected_faults`
-- Verified-by: `test:rust/crates/clio-fs/src/tests.rs::continuous_ingestion_does_not_starve_grouped_sync_deadline`
-- Verified-by: `test:rust/crates/clio-fs/src/tests.rs::reopen_unsynced_tail_syncs_before_slot_reuse_and_refuses_reuse_on_sync_fault`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::len_sidecar_bounds_committed_prefix_and_prevents_reopen`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::grouped_sync_enforces_order_and_retains_proven_prefix_on_injected_faults`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::continuous_ingestion_does_not_starve_grouped_sync_deadline`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::reopen_unsynced_tail_syncs_before_slot_reuse_and_refuses_reuse_on_sync_fault`
 
 ### req-3h6v9k: Version 6 segment indexes
 
@@ -77,10 +77,10 @@ construction with bounded scratch space. Omit unusable or incomplete
 filters entirely. Never publish a truncated set as complete.
 
 - Verified-by: manual:Mix v5 and v6, exceed the filter budget and corrupt metadata and payload independently.
-- Verified-by: `test:rust/crates/clio-fs/src/tests.rs::round15_full_digest_len_zero_recovery_corrupt_pruned_reopen_and_stats`
-- Verified-by: `test:rust/crates/clio-fs/src/tests.rs::round16_meta_integrity_mismatch_orphan_idx_and_duplicate_ledger_keys`
-- Verified-by: `test:rust/crates/clio-fs/src/tests.rs::v6_overflow_never_publishes_partial_search_sets`
-- Verified-by: `test:rust/crates/clio-fs/src/tests.rs::v6_corruption_is_reported_even_on_negative_probes`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::round15_full_digest_len_zero_recovery_corrupt_pruned_reopen_and_stats`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::round16_meta_integrity_mismatch_orphan_idx_and_duplicate_ledger_keys`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::v6_overflow_never_publishes_partial_search_sets`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::v6_corruption_is_reported_even_on_negative_probes`
 
 ### req-6p2t8d: Interrupted publication and recovery
 
@@ -91,8 +91,8 @@ of a valid replacement. Preserve conflicting or unreadable data rather
 than treating it as safely indexed. Restore file-local definitions on
 reopening an active generation.
 
-- Verified-by: `test:rust/crates/clio-fs/src/tests.rs::recovery_handles_every_interrupted_compression_step`
-- Verified-by: `test:rust/crates/clio-fs/src/tests.rs::round17_recovery_preserves_conflicts_indexless_and_enforces_line_limit`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::recovery_handles_every_interrupted_compression_step`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::round17_recovery_preserves_conflicts_indexless_and_enforces_line_limit`
 
 ### req-7q4n8m: Retention and evidence gaps
 
@@ -106,9 +106,9 @@ does not resurrect expired data. A query extending into the pruned range
 reports a coverage gap; unreadable watermark metadata is itself evidence
 of incomplete input.
 
-- Verified-by: `test:rust/crates/clio-fs/src/tests.rs::interrupted_retention_does_not_resurrect_expired_data`
-- Verified-by: `test:rust/crates/clio-fs/src/tests.rs::sealed_raw_eviction_never_unlinks_live_active_file`
-- Verified-by: `test:rust/crates/clio-fs/src/tests.rs::query_reports_unreadable_and_retention_gaps_as_incomplete`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::interrupted_retention_does_not_resurrect_expired_data`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::sealed_raw_eviction_never_unlinks_live_active_file`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::query_reports_unreadable_and_retention_gaps_as_incomplete`
 
 See [storage ADR](../decisions/adr-0001-plain-file-storage.md) for the
 durability trade-off.
@@ -191,8 +191,8 @@ unknown tags, trailing data and inconsistent lengths.
    sample validity, exact row counts and bitwise fidelity including
    signed zero, NaN payloads and stale flags.
 
-- Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::golden_mixed_store_and_pinned_reclamation`
-- Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::golden_histogram_payloads_preserve_nan_and_signed_zero`
-- Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::exact_columns_flags_predictors_and_decimal`
-- Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::corrupt_group_trailer_header_and_reauthenticated_footer`
-- Verified-by: `test:rust/crates/clio-fs/src/raw/tests.rs::manifest_rejects_invalid_format_level_and_offsets`
+- Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::golden_mixed_store_and_pinned_reclamation`
+- Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::golden_histogram_payloads_preserve_nan_and_signed_zero`
+- Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::exact_columns_flags_predictors_and_decimal`
+- Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::corrupt_group_trailer_header_and_reauthenticated_footer`
+- Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::manifest_rejects_invalid_format_level_and_offsets`
