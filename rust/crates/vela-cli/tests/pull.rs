@@ -263,6 +263,41 @@ fn retry_then_wait_for_same_epoch_and_crash_before_checkpoint() {
     }
 }
 #[test]
+fn unread_body_503_honors_retry_after_despite_connection_reset() {
+    let f = Fixture::new("early-503");
+    let l = f.listener();
+    // Exceed the socket buffer so the client also fails while still writing.
+    let big = ENTRY.replace("hello", &"x".repeat(100_000));
+    fs::write(
+        f.0.join("big"),
+        (0..8)
+            .map(|i| big.replace("\"a\"", &format!("\"a{i}\"")) + "\n")
+            .collect::<String>(),
+    )
+    .unwrap();
+    for script in [format!("echo '{ENTRY}'"), "cat big".to_owned()] {
+        f.script(&script);
+        let mut child = Running(f.pull(&[]).spawn().unwrap());
+        let start = Instant::now();
+        let busy = loop {
+            if let Ok((s, _)) = l.accept() {
+                break s;
+            }
+            assert!(start.elapsed() < Duration::from_secs(6));
+            sleep(Duration::from_millis(5));
+        };
+        sleep(Duration::from_millis(100));
+        let answered = Instant::now();
+        // Dropping a Unix socket with unread input resets the peer.
+        reply(busy, 503, "Retry-After: 1\r\n", "{}");
+        let (_retry, body) = request(&l, "POST /v1/logs");
+        assert!(answered.elapsed() >= Duration::from_secs(1));
+        assert!(!body.is_empty());
+        assert!(child.0.try_wait().unwrap().is_none());
+    }
+}
+
+#[test]
 fn outage_hung_child_caps_and_strict_config() {
     let f = Fixture::new("caps");
     f.failed("Unix socket");

@@ -31,6 +31,10 @@ shares one lockstep version.
 
 - `vela pull` no longer stops permanently at a journal entry above 128 KiB. It
   stores the entry's metadata with `journal.message_omitted` and continues.
+- `GET /stats` no longer rereads every retained segment each second while polled.
+  Disk totals refresh in the background at most once per minute.
+- `vela pull` honors `503` with `Retry-After` when a busy collector closes the
+  socket before reading the request body, instead of stopping on the reset.
 
 ## [0.3.0] - 2026-12-02
 

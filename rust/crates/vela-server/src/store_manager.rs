@@ -228,6 +228,12 @@ fn stream_in_bounded_proof_set(known: &BTreeSet<String>, stream: &str, max_strea
     stream != "_other" && known.iter().take(max_streams).any(|s| s == stream)
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DiskStats {
+    total_bytes: u64,
+    oldest_record_unix_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StorageStats {
     pub streams: usize,
@@ -6107,8 +6113,29 @@ impl StreamManager {
         Ok(())
     }
 
+    /// Scan the store for the [`StorageStats`] values that have no in-memory source.
+    /// Verifies every segment payload, so the cost grows with the retained bytes.
+    #[must_use]
+    pub(crate) fn scan_disk_stats(&self) -> DiskStats {
+        DiskStats {
+            total_bytes: storage_bytes(&self.data_dir).unwrap_or_else(|_| {
+                self.disk_acct
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .total_bytes
+            }),
+            oldest_record_unix_ms: oldest_record_ms_in_dir(&self.data_dir),
+        }
+    }
+
     #[must_use]
     pub fn stats(&self) -> StatsResponse {
+        self.stats_with_disk(self.scan_disk_stats())
+    }
+
+    /// Live counters and durable watermarks combined with an earlier disk scan.
+    #[must_use]
+    pub(crate) fn stats_with_disk(&self, disk: DiskStats) -> StatsResponse {
         let mut streams = 0_usize;
         let mut writer_errors = self.write_errors.load(Ordering::Relaxed);
         let mut synced_through = Vec::new();
@@ -6141,13 +6168,10 @@ impl StreamManager {
                 writer_errors += w.stats().sync_errors.load(Ordering::Relaxed);
             }
         }
-        let total_bytes = storage_bytes(&self.data_dir).unwrap_or_else(|_| {
-            self.disk_acct
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .total_bytes
-        });
-        let oldest = oldest_record_ms_in_dir(&self.data_dir);
+        let DiskStats {
+            total_bytes,
+            oldest_record_unix_ms: oldest,
+        } = disk;
         let now_ms = now_epoch_ms();
         let retention_hours = oldest.map(|o| now_ms.saturating_sub(o) as f64 / 3_600_000.0);
 

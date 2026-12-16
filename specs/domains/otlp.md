@@ -90,6 +90,8 @@ overflow routing, partial success, rejection or uncertain append.
 
 Expose per-stream `synced_through` positions in GET `/stats` under
 `storage`, bounded by stream admission and without journal contents.
+Report counters and watermarks live. Serve disk totals from an earlier scan
+of bounded age, so polling for proof never waits on or repeats a store scan.
 A puller or fetcher may advance a checkpoint or retire an upstream
 object only after full acceptance and a matching stream and epoch
 watermark at or beyond every associated receipt. Missing, malformed,
@@ -100,6 +102,7 @@ sync. Retention can still expire previously durable data.
 
 - Verified-by: `test:rust/crates/vela-server/src/server.rs::round14_empty_logs_json_string_partial_success_and_decode_drop_stats`
 - Verified-by: `test:rust/crates/vela-server/src/server.rs::pull_unix_socket_emits_log_position_receipt_and_stats_synced_through`
+- Verified-by: `test:rust/crates/vela-cli/tests/pull.rs::unread_body_503_honors_retry_after_despite_connection_reset`
 - Verified-by: `test:rust/crates/vela-server/src/server.rs::log_sync_receipt_vector_matches_openapi_and_parser`
 - Verified-by: `test:rust/crates/vela-server/src/store_manager.rs::stream_sync_position_validates_deserialization_and_covers`
 - Verified-by: `test:rust/crates/vela-cli/src/pull/transport.rs::ambiguous_http_responses_never_confirm_acceptance`

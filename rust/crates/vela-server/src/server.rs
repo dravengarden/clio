@@ -2,7 +2,7 @@
 //! TCP and/or a Unix domain socket.
 
 use crate::config::{VelaConfig, parse_byte_size};
-use crate::store_manager::{IngestObserver, IngestOutcome, StatsResponse, StreamManager};
+use crate::store_manager::{DiskStats, IngestObserver, IngestOutcome, StreamManager};
 use bytes::Bytes;
 use flate2::read::MultiGzDecoder;
 use http::{HeaderValue, Method, Request, Response, StatusCode, header};
@@ -37,7 +37,7 @@ const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_mins(1);
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
-const STATS_CACHE_TTL: Duration = Duration::from_secs(1);
+const DISK_STATS_TTL: Duration = Duration::from_mins(1);
 const UNIX_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 const PERMIT_UNIT_BYTES: usize = 1024;
 
@@ -76,8 +76,8 @@ impl std::ops::Deref for PayloadBuf {
 }
 
 struct StatsRefreshState {
-    cached: Option<(tokio::time::Instant, StatsResponse)>,
-    in_flight: Option<watch::Receiver<Option<Result<StatsResponse, ()>>>>,
+    cached: Option<(tokio::time::Instant, DiskStats)>,
+    in_flight: Option<watch::Receiver<Option<Result<DiskStats, ()>>>>,
 }
 
 struct AppState {
@@ -1404,55 +1404,55 @@ async fn handle_request(
     }
 }
 
-/// Serve `/stats` from a short-TTL singleflight cache owned by a detached refresh task
-/// so cancelling an HTTP request never cancels the in-flight scan or spawns duplicates (#17).
-/// Always refreshes in-memory `storage.synced_through` watermarks live without extra disk I/O.
+/// Serve `/stats` with live counters and `synced_through` watermarks. Only the disk scan is
+/// cached: pullers poll this for every batch, so a request never waits for a scan once one has
+/// completed. A detached singleflight task refreshes an expired scan, so cancelling an HTTP
+/// request never cancels it or spawns duplicates (#17).
 async fn handle_stats(state: &AppState) -> Response<Full<Bytes>> {
-    let mut rx = {
+    let (cached, mut rx) = {
         let mut guard = state
             .stats_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((captured_at, ref snapshot)) = guard.cached
-            && captured_at.elapsed() < STATS_CACHE_TTL
-        {
-            let mut fresh = snapshot.clone();
-            fresh.storage.raw_synced_through = state.manager.raw_position();
-            fresh.storage.synced_through = state.manager.synced_through_snapshot();
-            return json_response(StatusCode::OK, &fresh);
-        }
-        if let Some(existing) = &guard.in_flight {
-            existing.clone()
-        } else {
+        let cached = guard.cached.map(|(_, disk)| disk);
+        let expired = guard
+            .cached
+            .is_none_or(|(at, _)| at.elapsed() >= DISK_STATS_TTL);
+        if expired && guard.in_flight.is_none() {
             let (tx, rx) = watch::channel(None);
-            guard.in_flight = Some(rx.clone());
+            guard.in_flight = Some(rx);
             let stats_state = Arc::clone(&state.stats_state);
             let mgr = Arc::clone(&state.manager);
             tokio::spawn(async move {
-                let result = tokio::task::spawn_blocking(move || mgr.stats())
+                let result = tokio::task::spawn_blocking(move || mgr.scan_disk_stats())
                     .await
                     .map_err(|_| ());
                 {
                     let mut st = stats_state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if let Ok(ref snapshot) = result {
-                        st.cached = Some((tokio::time::Instant::now(), snapshot.clone()));
+                    if let Ok(disk) = result {
+                        st.cached = Some((tokio::time::Instant::now(), disk));
                     }
                     st.in_flight = None;
                 }
                 let _ = tx.send(Some(result));
             });
-            rx
         }
+        (cached, guard.in_flight.clone())
     };
 
-    if rx.wait_for(Option::is_some).await.is_ok()
-        && let Some(Ok(snapshot)) = rx.borrow().as_ref()
+    let mut disk = cached;
+    if disk.is_none()
+        && let Some(rx) = &mut rx
+        && rx.wait_for(Option::is_some).await.is_ok()
     {
-        return json_response(StatusCode::OK, snapshot);
+        disk = rx.borrow().and_then(Result::ok);
     }
-    plain_response(StatusCode::SERVICE_UNAVAILABLE, "stats refresh failed")
+    match disk {
+        Some(disk) => json_response(StatusCode::OK, &state.manager.stats_with_disk(disk)),
+        None => plain_response(StatusCode::SERVICE_UNAVAILABLE, "stats refresh failed"),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -3094,6 +3094,25 @@ redaction:None,
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
             assert!(covered, "idle grouped sync must cover pos2 in GET /stats");
+
+            // 2h'. Counters stay live while the disk scan behind `/stats` is cached.
+            let mut accepted = Vec::new();
+            for _ in 0..2 {
+                let (_, _, body) =
+                    unix_http_request(&pull_sock, "GET", "/stats", None, &[]).await;
+                let stats: StatsResponse = serde_json::from_slice(&body).unwrap();
+                accepted.push(stats.ingest.logs_accepted);
+                let (st, _, _) = unix_http_request(
+                    &pull_sock,
+                    "POST",
+                    "/v1/logs",
+                    Some("application/json"),
+                    single_json.as_bytes(),
+                )
+                .await;
+                assert_eq!(st, 200);
+            }
+            assert!(accepted[1] > accepted[0], "{accepted:?}");
 
             // Check reader_group permissions on data_dir if a second distinct group was available.
             if let Some((rgid, _)) = reader_group_pair {

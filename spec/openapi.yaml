@@ -403,7 +403,10 @@ paths:
       summary: Self-observability counters for ingest, storage, and remote sinks
       responses:
         "200":
-          description: Current in-process counters and storage state.
+          description: |
+            Live in-process counters and sync watermarks. `storage.total_bytes`,
+            `storage.oldest_record_unix_ms` and `storage.actual_retention_hours` come from a
+            background disk scan refreshed on demand at most once per minute.
           content:
             application/json:
               schema:

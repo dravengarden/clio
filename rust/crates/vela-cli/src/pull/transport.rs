@@ -120,11 +120,20 @@ async fn request(cfg: &Config, payload: Option<&[u8]>, metrics: bool) -> Result<
         "{path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
         body.len()
     );
-    socket.write_all(head.as_bytes()).await?;
-    socket.write_all(body).await?;
+    // A busy collector answers 503 without reading the body, then closes, which
+    // resets this socket. `parse` requires an exact Content-Length, so a complete
+    // response still counts and its Retry-After is honored.
+    let sent = async {
+        socket.write_all(head.as_bytes()).await?;
+        socket.write_all(body).await
+    }
+    .await;
     let mut raw = vec![];
-    socket.take(4_194_305).read_to_end(&mut raw).await?;
+    let received = socket.take(4_194_305).read_to_end(&mut raw).await;
     ensure!(raw.len() <= 4_194_304, "oversized collector response");
+    if let Err(error) = sent.and(received.map(drop)) {
+        return parse(&raw, payload.is_some(), metrics).map_err(|_| error.into());
+    }
     parse(&raw, payload.is_some(), metrics)
 }
 
