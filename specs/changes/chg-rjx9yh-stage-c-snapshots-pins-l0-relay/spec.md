@@ -202,11 +202,14 @@ integrate capture and replay across `clio-fs`, `clio-query`, `clio-exec`,
     range-encoded `generation_ranges: Vec<(u64, u64)>` (`<= 64` sorted disjoint
     closed inclusive intervals covering all non-empty generations overlapping
     `query.range` at capture time; empty newly-created generations with zero
-    committed records are omitted), `max_generation: u64` (`0` when no
-    committed records existed), optional decimal-string `max_ordinal` (inclusive
-    highest committed record ordinal in `max_generation`, `None` when empty),
-    optional 32-hex `max_ordinal_epoch` (the exact epoch marker owning
-    `(max_generation, max_ordinal)`, NOT merely the stream's latest active
+    committed records are omitted), `max_generation: u64` defined strictly over
+    the **captured set** (equal to the inclusive end of the last interval in
+    `generation_ranges`, or `0` when `generation_ranges` is empty — never an
+    uncaptured later stream head), optional decimal-string `max_ordinal`
+    (inclusive highest committed record ordinal within that captured
+    `max_generation`, `None` when `generation_ranges` is empty), optional 32-hex
+    `max_ordinal_epoch` (the exact epoch marker owning `(max_generation,
+    max_ordinal)` inside the captured set, NOT merely the stream's latest active
     epoch), optional `pruned_through_ms` (watermark observed at capture time),
     and `legacy: bool`.
 - **`semantic_hash`, `query_hash`, and Capture-to-Page-2 Pagination**:
@@ -238,23 +241,27 @@ integrate capture and replay across `clio-fs`, `clio-query`, `clio-exec`,
     `snapshot` explicitly (`invalid_argument` / `unsupported_snapshot_operation`)
     on unsupported live-only operations or external non-LogFs sources
     (`victoria_logs`, `journald`, `command`).
-  - On replay, enforce upper-bound cutoffs across `LogFs` reads (ignore new
-    streams absent from the frontier and ignore records with `generation >
-    max_generation` or `(generation == max_generation && ordinal >
-    max_ordinal)` or any record when `max_ordinal.is_none()`) and clamp
-    assertion reads to `min(as_of_recorded_ns, frontier.last_recorded_ns)`.
+  - On replay, restrict `LogFs` reads strictly to generations belonging to
+    `generation_ranges` (ignoring new streams absent from the frontier, ignoring
+    any generation outside `generation_ranges` including later generations
+    `> max_generation`, and within `max_generation` ignoring records with
+    `ordinal > max_ordinal` or all records when `generation_ranges` is empty)
+    and clamp assertion reads to `min(as_of_recorded_ns,
+    frontier.last_recorded_ns)`.
   - Base stream replay honesty on verifying **every captured generation in
     `generation_ranges`** is physically present on disk (raw `active-<g>.jsonl`
     or compressed `seg-<g>.jsonl.zst` passing integrity verification — preserving
     reproducibility across lossless compression via stable `origin.ordinal`),
     verifying the record at `(max_generation, max_ordinal)` still exists with
-    matching `max_ordinal_epoch` (preserving reproducibility across normal
-    restarts that append new epoch markers to the same active generation), and
-    verifying capture-time `pruned_through_ms` did not cross `query.range.from_ms`
-    (checking live `pruned.json` only when `generation_ranges` is empty or
-    unreadable). Evicting an unpinned generation *after* a pinned range advances
+    matching `max_ordinal_epoch` when `generation_ranges` is non-empty
+    (preserving reproducibility across normal restarts that append new epoch
+    markers to the same active generation), and verifying capture-time
+    `pruned_through_ms` did not cross `query.range.from_ms` (checking live
+    `pruned.json` only when `generation_ranges` is empty or unreadable).
+    Evicting unpinned generations *after* a pinned historical range advances
     live `pruned.json` for ordinary non-snapshot queries without invalidating
-    pinned snapshot replay.
+    pinned snapshot replay (verified by an automated historical-range test
+    evicting later generations).
   - Report `snapshot_status: "snapshot_expired"` with concrete
     `snapshot_reasons[]` and degraded `coverage` (`partial` or `unavailable`)
     whenever: any captured generation is missing or fails integrity checks;
@@ -300,7 +307,11 @@ host-operator HTTP API, and unified CLI commands:
   - Require each `StreamPin` to carry unique safe `pin_id` (per stream),
     `min_generation <= max_generation`, `created_ms`, strictly finite
     `expires_ms > created_ms`, optional `reason` (`<= 256` bytes), and optional
-    `snapshot_id`.
+    `snapshot_id`. Under `pins.lock` -> stream `owner.lock`, reject any pin
+    whose `max_generation` exceeds the stream's highest existing generation or
+    for which any generation in `[min_generation, max_generation]` does not
+    currently exist on disk (`invalid_argument` / `pin_generation_not_found`) so
+    pins can never reserve uncharged future generations.
   - Enforce strict safety ceilings: `<= 256` active pins per stream,
     `pins.json <= 256 KiB`, configurable `storage.max_pin_ttl` (default `"30d"`,
     hard ceiling `"365d"`), and configurable `storage.max_pinned_bytes` (default
@@ -311,9 +322,11 @@ host-operator HTTP API, and unified CLI commands:
     `effective_pin_cap = min(storage.max_pinned_bytes,
     global_max_bytes.saturating_sub(non_reclaimable_bytes) / 2)`, ensuring at
     least 50% of reclaimable `LogFs` capacity remains available for live writes.
-  - Charge any pinned unsealed `active-<g>.jsonl` generation at
-    `max(current_active_bytes, stream_policy.segment_bytes)` (or seal it before
-    pinning) so subsequent writes up to rotation cannot silently breach
+  - Charge the **full resolved existing generation set** `[min_generation,
+    max_generation]` against `effective_pin_cap`, charging sealed segments at
+    on-disk bytes and any pinned unsealed `active-<g>.jsonl` generation at
+    `max(current_active_bytes, stream_policy.segment_bytes)` (or sealing it
+    before pinning) so subsequent writes up to rotation cannot silently breach
     `effective_pin_cap`. Reject mutations exceeding TTL, count, or byte caps
     (`pin_budget_exceeded` / `pin_limit_exceeded`). If `storage.max_pinned_bytes`
     is lowered below existing unexpired pins on restart, keep existing unexpired
@@ -356,9 +369,10 @@ host-operator HTTP API, and unified CLI commands:
   - Provide `clio snapshot capture` (lock-free frontier capture) and
     `clio snapshot capture --pin --ttl <dur> [--reason <str>]`, which executes
     strictly **pin-first, capture-second, verify-under-pins**: creates LogFs
-    stream pins (plus optional assertion chain pins / artifact ref bindings),
-    captures the `SnapshotFrontierV1` under the active pins, verifies coverage,
-    and rolls back (releases) newly created partial pins on any failure.
+    stream pins covering **every captured generation in `generation_ranges`**
+    (plus optional assertion chain pins / artifact ref bindings), captures the
+    `SnapshotFrontierV1` under the active pins, verifies coverage, and rolls
+    back (releases) newly created partial pins on any failure.
   - Provide `clio snapshot verify` (lock-free offline reproducibility check
     returning exit code `0` reproducible, `3` `snapshot_expired`, `1` error).
   - Provide `clio pin create`, `clio pin list`, and `clio pin release` (requiring
@@ -460,7 +474,10 @@ Native Hub import/query while preserving `I1` default-off local privacy:
     `raw_relay_streams`. Ship `BatchTier::RawRelay` **additively** alongside
     ordinary L1/L2/L3 tiers (default `raw_relay_only = false`) so enabling L0
     never silently disables L2 episodes or L3 alerts; unlisted streams continue
-    shipping ordinary L1/L2/L3 unchanged.
+    shipping ordinary L1/L2/L3 unchanged. When `allow_raw_relay = true`, stamp
+    the **same canonical store `node_id`** (`<data_dir>/node-id`) on EVERY
+    shipped tier (`L0`, `L1`, `L2`, `L3`) so cross-tier partition identity
+    checks never miss overlaps due to node alias mismatch.
   - Enforce a dedicated L0 spool sub-pool (`raw_relay_max_bytes`, bounded within
     `max_bytes`, plus optional `raw_relay_max_rate_bytes_per_sec`): when L0
     spool usage reaches `raw_relay_max_bytes`, evict **only `.ready` `RawRelay`**
@@ -507,6 +524,20 @@ Native Hub import/query while preserving `I1` default-off local privacy:
     filter records strictly within half-open `[q.range.from_ms, q.range.to_ms)`,
     preserving canonical `OriginId`, exact `sum_exact`, and `l0_hub_retention_gap`
     whenever `l0-expiry.json` overlaps the query range or is corrupt/unreadable.
+  - **Single-Resolution Selection in Hub `aggregate` (Zero L0+L1 Double-Counting)**:
+    - Never sum `L0` and `L1` batches for the same `(node_id, signal,
+      time_range)` in either direct Hub or federated `aggregate` queries.
+    - When `OperationV1::Aggregate` specifies `filter` or `metric_field`, use
+      **L0 only** (never falling back to L1; degrade `coverage` to `"partial"`
+      with concrete reasons if L0 is incomplete or has `l0_hub_retention_gap`).
+    - When `OperationV1::Aggregate` is unfiltered without `metric_field`, select
+      strictly one resolution per `(node_id, signal)`: prefer **L0** when L0
+      batches cover the query window without `l0_hub_retention_gap` (emitting
+      only those L0 partitions); otherwise fall back to **L1 only** for that
+      `(node_id, signal)` (emitting only those L1 partitions). Report `coverage:
+      "partial"` whenever the selected tier is incomplete, and verify with both
+      direct Hub and federated tests where L0 and L1 batches coexist for the
+      same stream.
   - Enforce exact L0 disjointness in `clio-query::import::federation`:
     check **L0 vs L0** partitions across multiple Hubs by `(canonical_node_id,
     stream_id, epoch, source_range)` (failing closed with `overlapping_partition`
