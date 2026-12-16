@@ -26,4 +26,10 @@ export default defineSpecChange({
     "specs/domains/serverless-edge.md",
   ],
   created: "2026-12-16T00:27:33.842Z",
+  approved: {
+    digest: "sha256:71b3764d9bb8cd75041d7f1e440125048b8895e62b150474d7829ea551fb679e",
+    blob: "99d41da7db3b98641c633f45977fd3d1885a0e85",
+    at: "2026-12-16T01:10:09.095Z",
+    by: "draven <dravengarden@gmail.com>",
+  },
 });
