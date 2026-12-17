@@ -32,7 +32,10 @@ shares one lockstep version.
 
 ### Fixed
 
-- `vela pull` recovers from journal and delivery failures without a restart.
+-- Uncompressed OTLP Protobuf batches over about 128 KiB are stored in full. The
+  decoder rejected the last records of ordinary batches and reported them only
+  as a partial success.
+ `vela pull` recovers from journal and delivery failures without a restart.
   It stops only after 10 uncertain deliveries, a refused group or a gap.
 - `vela pull` no longer stops permanently at a journal entry above 128 KiB. It
   stores the entry's metadata with `journal.message_omitted` and continues.

@@ -52,11 +52,13 @@ Enforce configured wire body cap (default 4 MiB, validated range 1 KiB to
 64 MiB), including streaming bodies. Gzip expansion is capped at the
 smaller of four times the configured cap and 16 MiB. Decoding has a
 per-request memory budget capped at 16 MiB, item cap of 10,000 and
-nesting limits. Reserve aggregate in-flight memory before collection;
+nesting limits. The budget must hold ordinary records with short attributes
+in every encoding, so that such a batch is not partly rejected. Reserve aggregate in-flight memory before collection;
 over-budget bodies/decoded payloads return 413, and a body read timeout
 returns 408. Decode and ingest work runs off the asynchronous runtime.
 
 - Verified-by: `test:rust/crates/vela-otlp/src/tests.rs::bounded_json_rejects_amplification_before_tree_build`
+- Verified-by: `test:rust/crates/vela-server/src/server.rs::uncompressed_protobuf_logs_with_short_attributes_are_not_rejected`
 
 ### req-t5b8j3: Retryable overload and pre-commit failure
 

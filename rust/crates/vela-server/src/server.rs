@@ -1551,15 +1551,14 @@ async fn handle_otlp(
         .min(16 * 1024 * 1024);
     let decoded_cap = if is_gzip {
         expand_cap.saturating_mul(2)
-    } else if is_json {
-        // Bounded JSON parsing charges per-Value heap overhead (~10-11x wire bytes on
-        // dense OTLP attribute wrappers); scale uncompressed JSON up to 12x wire_cap while
-        // staying within the pre-budgeted per-request ceiling (`expand_cap * 2`, max 16 MiB).
+    } else {
+        // Decoding charges for heap structures, not only for wire bytes. Short attributes
+        // cost about 3-12x their size on the wire in Protobuf and in JSON. A lower factor
+        // rejects the tail of ordinary batches. Stay within the pre-budgeted per-request
+        // ceiling (`expand_cap * 2`, max 16 MiB).
         wire_cap
             .saturating_mul(12)
             .min(expand_cap.saturating_mul(2))
-    } else {
-        wire_cap.saturating_mul(2)
     }
     .clamp(256 * 1024, MAX_DECODED_BYTES);
     // Account for overlapping live buffers (#12):
@@ -4037,6 +4036,94 @@ artifacts_api:None,artifacts:None,assertions_api:None,pins_api: None,assertions:
                 "accepted pull socket batch must emit Vela-Log-Position header"
             );
 
+            srv.shutdown().await;
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    /// Official SDKs send uncompressed Protobuf by default. A batch of ordinary records with
+    /// short attributes decodes to several times its wire size and must be stored in full.
+    #[test]
+    fn uncompressed_protobuf_logs_with_short_attributes_are_not_rejected() {
+        fn field(number: u8, payload: &[u8]) -> Vec<u8> {
+            let mut out = vec![number << 3 | 2];
+            let mut len = payload.len();
+            while len > 127 {
+                out.push((len & 127) as u8 | 128);
+                len >>= 7;
+            }
+            out.push(len as u8);
+            out.extend_from_slice(payload);
+            out
+        }
+        fn attribute(key: &str, value: &str) -> Vec<u8> {
+            let value = field(2, &field(1, value.as_bytes()));
+            [field(1, key.as_bytes()), value].concat()
+        }
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(format!("vela-pb-budget-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let sock = dir.join("ingest.sock");
+            let mut cfg: VelaConfig = toml::from_str(&format!(
+                "machine = \"test-host\"\n[storage]\ndata_dir = \"{}\"\n",
+                dir.join("data").display()
+            ))
+            .unwrap();
+            cfg.server.http_listen = None;
+            cfg.server.unix_socket = Some(sock.clone());
+            let srv = start_server(&cfg, None).await.unwrap();
+
+            let records: Vec<u8> = (0..1000_u64)
+                .flat_map(|i| {
+                    let mut record = vec![1 << 3 | 1];
+                    record.extend((1_700_000_000_000_000_000 + i * 1_000_000).to_le_bytes());
+                    record.extend(field(
+                        5,
+                        &field(1, format!("handled request {i}").as_bytes()),
+                    ));
+                    for (key, value) in [
+                        ("http.request.method", "GET"),
+                        ("http.route", "/v1/cart"),
+                        ("http.response.status_code", "200"),
+                        ("duration_ms", "12"),
+                        ("user.id", "1042"),
+                        ("region", "eu"),
+                    ] {
+                        record.extend(field(6, &attribute(key, value)));
+                    }
+                    field(2, &record)
+                })
+                .collect();
+            let resource = field(1, &field(1, &attribute("service.name", "api")));
+            let payload = field(1, &[resource, field(2, &records)].concat());
+            assert!(payload.len() > 128 * 1024, "{} bytes", payload.len());
+
+            let (status, _, body) = unix_http_request(
+                &sock,
+                "POST",
+                "/v1/logs",
+                Some("application/x-protobuf"),
+                &payload,
+            )
+            .await;
+            assert_eq!(status, 200);
+            assert!(
+                body.is_empty(),
+                "partial success: {}",
+                String::from_utf8_lossy(&body)
+            );
             srv.shutdown().await;
             let _ = std::fs::remove_dir_all(&dir);
         });
