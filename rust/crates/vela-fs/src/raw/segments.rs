@@ -1,21 +1,59 @@
 //! Records of a query by series instead of by time. Every block has the records
 //! of one series together, so that nothing has to be sorted as a rule.
-use super::{Frame, IO_BYTES, Record, io, read_plan::Read, selector::Filter};
+use super::{
+    Frame, IO_BYTES, Record, block::Part, fold::Map, io, read_plan::Read, selector::Filter,
+};
 use crate::pool::with_pool;
 use std::{
-    collections::{BTreeMap, HashMap, hash_map::Entry},
+    collections::BTreeMap,
     ops::ControlFlow,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
 };
-use vela_compute::{Pacer, metric::SAMPLE_BYTES};
-use vela_core::raw::{Sample, SampleValue, Series};
+use vela_compute::{
+    Pacer,
+    metric::{Distributions, Numbers, Reading, SAMPLE_BYTES, SeriesData},
+};
+use vela_core::raw::{SampleValue, Series};
 
 /// Lists of records. Each list has one series and is not empty.
 #[derive(Default)]
-pub(super) struct Segments(Vec<Vec<Record>>);
+pub(super) struct Segments(Vec<Part>);
+impl Part {
+    fn len(&self) -> usize {
+        match self {
+            Self::Rows(rows) => rows.len(),
+            Self::Numbers { numbers, .. } => numbers.len(),
+            Self::Distributions { distributions, .. } => distributions.len(),
+        }
+    }
+    fn series(&self) -> &Arc<Series> {
+        match self {
+            Self::Rows(rows) => &rows[0].sample.series,
+            Self::Numbers { numbers, .. } => &numbers.series,
+            Self::Distributions { distributions, .. } => &distributions.series,
+        }
+    }
+    /// The keys of the first and the last record.
+    fn ends(&self) -> [(u64, u64); 2] {
+        match self {
+            Self::Rows(rows) => [rows[0].key(), rows[rows.len() - 1].key()],
+            Self::Numbers {
+                sequences,
+                numbers: Numbers { at_ns, .. },
+            }
+            | Self::Distributions {
+                sequences,
+                distributions: Distributions { at_ns, .. },
+            } => [
+                (at_ns[0], sequences[0]),
+                (at_ns[at_ns.len() - 1], sequences[1]),
+            ],
+        }
+    }
+}
 impl Segments {
     pub fn clear(&mut self) {
         self.0.clear();
@@ -27,63 +65,152 @@ impl Segments {
         let same = |a: &Record, b: &Record| Arc::ptr_eq(&a.sample.series, &b.sample.series);
         if rows.is_empty() {
         } else if rows.iter().all(|r| same(r, &rows[0])) {
-            self.0.push(rows);
+            self.0.push(Part::Rows(rows));
         } else {
+            // Requests have one or a few records of each series.
+            let mut places = Map::default();
+            let mut lists: Vec<Vec<Record>> = vec![];
             for row in rows {
-                if let Some(rows) = self.0.last_mut()
-                    && same(&rows[0], &row)
-                {
-                    rows.push(row);
-                } else {
-                    self.0.push(vec![row]);
+                let place = *places
+                    .entry(Arc::as_ptr(&row.sample.series).addr())
+                    .or_insert(lists.len());
+                if place == lists.len() {
+                    lists.push(vec![]);
                 }
+                lists[place].push(row);
             }
+            self.0.extend(lists.into_iter().map(Part::Rows));
         }
     }
     /// One ordered list for each series. The order of the lists depends on
     /// the series only and not on the blocks.
-    pub fn series(self) -> Vec<Vec<Sample>> {
-        let mut names = HashMap::new();
-        let mut series = BTreeMap::<Arc<[u8]>, Vec<Vec<Record>>>::new();
-        for rows in self.0 {
-            let s = &rows[0].sample.series;
-            // Equal series of two blocks are not always shared.
-            let name = match names.entry(Arc::as_ptr(s)) {
-                Entry::Occupied(e) => Arc::clone(e.into_mut()),
-                Entry::Vacant(e) => {
-                    let name = serde_json::to_vec(s.as_ref()).expect("series").into();
-                    Arc::clone(e.insert(name))
-                }
-            };
-            series.entry(name).or_default().push(rows);
+    pub fn series(self) -> Vec<SeriesData> {
+        let mut places = Map::default();
+        let mut shared: Vec<Vec<(usize, Part)>> = vec![];
+        for (order, part) in self.0.into_iter().enumerate() {
+            let place = *places
+                .entry(Arc::as_ptr(part.series()).addr())
+                .or_insert(shared.len());
+            if place == shared.len() {
+                shared.push(vec![]);
+            }
+            shared[place].push((order, part));
         }
-        series
-            .into_values()
-            .map(|mut parts| {
-                parts.sort_by_key(|rows| rows[0].key());
-                let ordered = parts.iter().all(|p| p.is_sorted_by_key(Record::key))
-                    && parts
-                        .windows(2)
-                        .all(|p| p[0].last().map(Record::key) < p[1].first().map(Record::key));
-                let mut out = Vec::with_capacity(parts.iter().map(Vec::len).sum());
-                if ordered {
-                    for rows in parts {
-                        out.extend(rows.into_iter().map(|r| r.sample));
-                    }
-                } else {
-                    let mut all = parts.concat();
-                    all.sort_unstable_by_key(Record::key);
-                    out.extend(all.into_iter().map(|r| r.sample));
-                }
-                out
-            })
-            .collect()
+        // Equal series of two blocks are not always shared.
+        let mut series = BTreeMap::<Vec<u8>, Vec<(usize, Part)>>::new();
+        for mut parts in shared {
+            let name = serde_json::to_vec(parts[0].1.series().as_ref()).expect("series");
+            let all = series.entry(name).or_default();
+            let merge = !all.is_empty();
+            all.append(&mut parts);
+            if merge {
+                all.sort_unstable_by_key(|(order, _)| *order);
+            }
+        }
+        let parts = |all: Vec<(usize, Part)>| all.into_iter().map(|(_, part)| part).collect();
+        series.into_values().map(|all| join(parts(all))).collect()
     }
 }
+/// All records of one series, in order. Parts are in the order of their frames
+/// and of their places in them. Of two records at the same time, the one in the
+/// later part has the later sequence: blocks are in order, and frames that share
+/// a range of sequences were read into a single part.
+fn join(mut parts: Vec<Part>) -> SeriesData {
+    for part in &mut parts {
+        if let Part::Rows(rows) = part
+            && !rows.is_sorted_by_key(Record::key)
+        {
+            rows.sort_unstable_by_key(Record::key);
+        }
+    }
+    let mut ends: Vec<_> = parts.iter().map(Part::ends).collect();
+    ends.sort_unstable();
+    let ordered = ends.windows(2).all(|p| p[0][1] < p[1][0]);
+    if ordered {
+        parts.sort_by_key(|p| p.ends()[0]);
+    }
+    let series = Arc::clone(parts[0].series());
+    let len = parts.iter().map(Part::len).sum();
+    if !Numbers::fit(&series) {
+        if let Some(mut all) = distributions(&parts, len) {
+            if !ordered {
+                all.sort();
+            }
+            return SeriesData::Distributions(all);
+        }
+        let mut all = Vec::with_capacity(len);
+        for part in parts {
+            match part {
+                Part::Rows(rows) => all.extend(rows.into_iter().map(|r| r.sample)),
+                Part::Distributions { distributions, .. } => all.extend(distributions.samples()),
+                Part::Numbers { .. } => unreachable!("the series decides"),
+            }
+        }
+        if !ordered {
+            all.sort_by_key(|s| s.event_ns);
+        }
+        return SeriesData::Samples(all);
+    }
+    let mut all = Numbers::new(series, len);
+    for part in parts {
+        match part {
+            Part::Numbers { numbers, .. } => all.extend(&numbers),
+            Part::Rows(rows) => {
+                for Record { sample, .. } in rows {
+                    // A valid sample of such a series has no distribution.
+                    let value = Reading::of(&sample.value).unwrap_or(Reading::Stale);
+                    all.push(sample.event_ns, sample.start_ns, value);
+                }
+            }
+            Part::Distributions { .. } => unreachable!("the series decides"),
+        }
+    }
+    if !ordered {
+        all.sort();
+    }
+    SeriesData::Numbers(all)
+}
 
-/// The number of records of a frame that were not selected or not of interest,
-/// and the others.
-type Rows = io::Result<(u64, Segments)>;
+/// The histograms of all parts, if they fit together.
+fn distributions(parts: &[Part], len: usize) -> Option<Distributions> {
+    let explicit = |r: &Record| match &r.sample.value {
+        SampleValue::Explicit(h) => Some((h.bounds.as_slice().into(), h.bucket_counts.len())),
+        _ => None,
+    };
+    let (bounds, width) = match &parts[0] {
+        Part::Rows(rows) => explicit(&rows[0])?,
+        Part::Distributions { distributions, .. } => {
+            (Arc::clone(&distributions.bounds), distributions.width)
+        }
+        Part::Numbers { .. } => return None,
+    };
+    let mut all = Distributions::new(Arc::clone(parts[0].series()), bounds, width, len);
+    for part in parts {
+        match part {
+            Part::Rows(rows) => {
+                for Record { sample, .. } in rows {
+                    match &sample.value {
+                        SampleValue::Explicit(h) if all.fits(&h.bounds, h.bucket_counts.len()) => {
+                            all.push(sample.event_ns, sample.start_ns, h);
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            Part::Distributions { distributions, .. }
+                if all.fits(&distributions.bounds, distributions.width) =>
+            {
+                all.extend(distributions);
+            }
+            _ => return None,
+        }
+    }
+    Some(all)
+}
+
+/// The selected records of a frame. Reading it has checked that it has as many
+/// records as the manifest says.
+type Rows = io::Result<Segments>;
 
 /// Every thread that reads has the memory of a group and of a dictionary.
 pub(super) fn threads(limits: &vela_compute::Budget) -> usize {
@@ -101,6 +228,9 @@ pub(super) fn weight(r: &Record) -> u64 {
         }
         _ => return 1,
     };
+    buckets_weight(buckets)
+}
+fn buckets_weight(buckets: usize) -> u64 {
     1 + (buckets as u64 * 8 + 128).div_ceil(SAMPLE_BYTES)
 }
 
@@ -119,41 +249,50 @@ pub(super) fn read(
         let before = IO_BYTES.get();
         let frame_bytes = read.bounds.frame_bytes;
         if !read.broken && read.bounds.samples == 0 {
-            return Some((Ok((f.count, Segments::default())), 0));
+            return Some((Ok(Segments::default()), 0));
         }
         if !pace.batch(frame_bytes as usize) {
             return None;
         }
-        let mut seen = f.count - read.bounds.samples;
         let mut out = Segments::default();
         let result = (|| {
-            for chunk in read.chunks(f, from, to)? {
-                let mut chunk = chunk?;
-                seen += chunk.len() as u64;
-                // Neighbours mostly have the same series.
-                let mut last: Option<(Arc<Series>, bool)> = None;
-                chunk.retain(|row| {
-                    if !(from..=to).contains(&row.sample.event_ns) {
-                        return false;
-                    }
-                    let Some(filter) = filter else {
-                        return true;
-                    };
-                    let series = &row.sample.series;
-                    match &last {
-                        Some((known, keep)) if Arc::ptr_eq(known, series) => *keep,
-                        _ => {
-                            let keep = filter.matches(series);
-                            last = Some((Arc::clone(series), keep));
-                            keep
+            for part in read.parts(f, from, to)? {
+                let mut part = part?;
+                if let Part::Rows(rows) = &mut part {
+                    // Neighbours mostly have the same series.
+                    let mut last: Option<(Arc<Series>, bool)> = None;
+                    rows.retain(|row| {
+                        if !(from..=to).contains(&row.sample.event_ns) {
+                            return false;
                         }
-                    }
-                });
-                let weight = chunk.iter().map(weight).sum();
+                        let Some(filter) = filter else {
+                            return true;
+                        };
+                        let series = &row.sample.series;
+                        match &last {
+                            Some((known, keep)) if Arc::ptr_eq(known, series) => *keep,
+                            _ => {
+                                let keep = filter.matches(series);
+                                last = Some((Arc::clone(series), keep));
+                                keep
+                            }
+                        }
+                    });
+                }
+                let weight = match &part {
+                    Part::Rows(rows) => rows.iter().map(weight).sum(),
+                    Part::Numbers { numbers, .. } => numbers.len() as u64,
+                    Part::Distributions {
+                        distributions: d, ..
+                    } => d.len() as u64 * buckets_weight(d.width + d.bounds.len()),
+                };
                 if live.fetch_add(weight, Ordering::Relaxed) + weight > limit {
                     return Ok(false);
                 }
-                out.add_rows(chunk);
+                match part {
+                    Part::Rows(rows) => out.add_rows(rows),
+                    columns => out.0.push(columns),
+                }
             }
             Ok(true)
         })();
@@ -163,7 +302,7 @@ pub(super) fn read(
         let bytes = IO_BYTES.get() - before;
         let extra = bytes.saturating_sub(frame_bytes);
         pace.batch(extra as usize)
-            .then(|| (result.map(|_| (seen, out)), bytes))
+            .then(|| (result.map(|_| out), bytes))
     };
     let frames: Vec<_> = units.iter().map(|(_, f)| *f).collect();
     let mut frames = frames.into_iter();
@@ -219,13 +358,15 @@ mod tests {
             ("a", 9, 6),
             ("a", 2, 7),
         ];
-        let names = |series: Vec<Vec<Sample>>| -> Vec<Vec<(String, u64)>> {
+        let names = |series: Vec<SeriesData>| -> Vec<Vec<(String, u64)>> {
             series
                 .iter()
-                .map(|s| {
-                    s.iter()
-                        .map(|s| (s.series.name.to_string(), s.event_ns))
-                        .collect()
+                .map(|s| match s {
+                    SeriesData::Numbers(n) => {
+                        let name = n.series.name.to_string();
+                        n.at_ns.iter().map(|at| (name.clone(), *at)).collect()
+                    }
+                    _ => panic!("numbers"),
                 })
                 .collect()
         };

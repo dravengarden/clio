@@ -83,6 +83,19 @@ impl<'a> Filter<'a> {
                     })
                 })
     }
+    /// As [`Filter::possible`], for the JSON of a series. Returns nothing if
+    /// it has no name or service.
+    pub fn possible_text(&self, series: &str) -> Option<bool> {
+        #[derive(serde::Deserialize)]
+        struct Head<'a> {
+            #[serde(borrow)]
+            name: std::borrow::Cow<'a, str>,
+            #[serde(borrow)]
+            service: std::borrow::Cow<'a, str>,
+        }
+        let head: Head = serde_json::from_str(series).ok()?;
+        Some(self.possible(&head.name, &head.service))
+    }
     pub fn candidate(&self, s: &Series) -> Candidate {
         if self
             .slug

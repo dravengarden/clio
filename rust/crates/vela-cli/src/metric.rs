@@ -15,7 +15,7 @@ use vela_core::{
     Coverage,
     raw::{Kind, Sample, SampleValue as V, Temporality},
 };
-use vela_fs::raw::{ROOT, metric_series};
+use vela_fs::raw::{ROOT, metric_series, metric_snapshot};
 pub fn capabilities(pace: &Pacer) -> Value {
     json!({
         "schema":"contracts/metric-plan-v1.json","version":1,"source":ROOT,"frontend":"promql-subset","commands":["schema","cardinality","targets","gaps","query"],"modes":["check","explain","run"],
@@ -258,8 +258,13 @@ fn run(
             crate::exit_with_meta(0)
         }
     } else {
-        let (snap, series, cost) =
-            metric_series(&common.dir, c, grid, &pace, explain).unwrap_or_else(|e| fail(e));
+        let (mut snap, series, cost) = if diag.is_some() {
+            let (snap, cost) =
+                metric_snapshot(&common.dir, c, grid, &pace, explain).unwrap_or_else(|e| fail(e));
+            (snap, vec![], cost)
+        } else {
+            metric_series(&common.dir, c, grid, &pace, explain).unwrap_or_else(|e| fail(e))
+        };
         // Optional sizing counters stay off the diagnostic JSON stream.
         if (std::env::var_os("VELA_METRIC_SIZING").is_some()
             || std::env::var_os("CLIO_METRIC_SIZING").is_some())
@@ -284,11 +289,12 @@ fn run(
             );
             crate::exit_with_meta(snap.coverage.exit_code())
         }
+        let records = std::mem::take(&mut snap.records);
         data = snap.evidence();
         if let Some((action, limit)) = diag {
-            let rows = series
+            let rows = records
                 .into_iter()
-                .flatten()
+                .map(|r| r.sample)
                 .filter(|s| s.event_ns >= grid.from_ms * 1_000_000);
             data.catalog(c, rows, &pace).unwrap_or_else(|e| fail(e));
             let mut stats = Metrics::new();

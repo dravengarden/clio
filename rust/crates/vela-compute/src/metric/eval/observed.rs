@@ -1,30 +1,39 @@
 //! Samples as evaluation reads them. A window of a range selector lends them.
-use super::ops::{Estimate, Rollup, rollup, seconds};
-use super::{Histogram, Point};
+use super::ops::{Estimate, Rollup, rollup, seconds, statistic};
+use super::{Histogram, Point, Reading, number};
+use crate::metric::{Distributions, Numbers, SeriesData, data::Starts, histogram::Restarts};
 use std::{borrow::Cow, cell::OnceCell};
 use vela_core::raw::{Sample, SampleValue as V};
 
+enum Source<'a> {
+    Samples(&'a [Sample]),
+    Numbers(&'a Numbers),
+    Distributions(&'a Distributions, OnceCell<Restarts>),
+}
 /// The samples of one series.
 pub(super) struct Observed<'a> {
-    samples: &'a [Sample],
-    times: Vec<u64>,
+    source: Source<'a>,
+    times: Cow<'a, [u64]>,
     pub stale: Vec<usize>,
     histograms: bool,
     points: OnceCell<Vec<Point>>,
     /// None unless all values are integers.
-    increases: OnceCell<Option<Vec<Increase>>>,
+    restarts: OnceCell<Option<Vec<Restart>>>,
 }
-/// The sums of all steps up to a sample. Integers make them exact, and the
-/// difference of two is the same as the sum of the steps between them.
+/// A sample at which a counter began again. An increase is the difference of
+/// two values and what the restarts between them hide. Integers make it exact.
 #[derive(Clone, Copy, Default)]
-struct Increase {
-    sum: i128,
-    resets: u64,
+struct Restart {
+    at: usize,
+    /// The values before this and all earlier restarts.
+    hidden: i128,
+    /// The number of restarts so far.
+    count: u64,
 }
 impl<'a> Observed<'a> {
     pub fn new(samples: &'a [Sample]) -> Self {
         Self {
-            samples,
+            source: Source::Samples(samples),
             times: samples.iter().map(|s| s.event_ns).collect(),
             stale: samples
                 .iter()
@@ -36,7 +45,76 @@ impl<'a> Observed<'a> {
                 .iter()
                 .any(|s| matches!(s.value, V::Explicit(_) | V::Exponential(_))),
             points: OnceCell::new(),
-            increases: OnceCell::new(),
+            restarts: OnceCell::new(),
+        }
+    }
+    pub fn columns(data: &'a SeriesData) -> Self {
+        let (times, stale, source) = match data {
+            SeriesData::Samples(samples) => return Self::new(samples),
+            SeriesData::Numbers(n) => {
+                let stale = |(i, x): (usize, &Reading)| (*x == Reading::Stale).then_some(i);
+                let stale = n.values.iter().enumerate().filter_map(stale).collect();
+                (&n.at_ns, stale, Source::Numbers(n))
+            }
+            SeriesData::Distributions(d) => {
+                let source = Source::Distributions(d, OnceCell::new());
+                (&d.at_ns, vec![], source)
+            }
+        };
+        Self {
+            histograms: matches!(source, Source::Distributions(..)),
+            source,
+            times: Cow::Borrowed(times),
+            stale,
+            points: OnceCell::new(),
+            restarts: OnceCell::new(),
+        }
+    }
+    /// Where the series began at a sample, and its value unless that is a
+    /// distribution.
+    fn reading(&self, i: usize) -> (u64, Option<Reading>) {
+        match &self.source {
+            Source::Samples(s) => (s[i].start_ns, Reading::of(&s[i].value)),
+            Source::Numbers(n) => (n.start_ns.at(i), Some(n.values[i])),
+            Source::Distributions(d, _) => (d.start_ns.at(i), None),
+        }
+    }
+    fn point(&self, i: usize) -> Point {
+        match &self.source {
+            Source::Samples(s) => Point::raw(&s[i]),
+            Source::Numbers(n) => Point::read(n.at_ns[i], n.start_ns.at(i), n.values[i]),
+            Source::Distributions(d, _) => {
+                let mut p = Point::read(d.at_ns[i], d.start_ns.at(i), Reading::Stale);
+                p.histogram = Some(Box::new(Histogram::sample(d, i)));
+                p
+            }
+        }
+    }
+    /// The number of buckets of some samples.
+    fn buckets(&self, lo: usize, hi: usize) -> usize {
+        let count = |s: &Sample| match &s.value {
+            V::Explicit(h) => h.bucket_counts.len(),
+            V::Exponential(h) => {
+                1 + h.positive.bucket_counts.len() + h.negative.bucket_counts.len()
+            }
+            _ => 0,
+        };
+        match &self.source {
+            Source::Samples(s) if self.histograms => s[lo..hi].iter().map(count).sum(),
+            Source::Distributions(d, _) => (hi - lo) * d.width,
+            _ => 0,
+        }
+    }
+    /// The increase of a histogram from one sample to another and the restarts
+    /// between them. None if this needs the general way.
+    fn distribution(&self, first: usize, last: usize) -> Option<(Histogram, u64)> {
+        match &self.source {
+            Source::Samples(s) if self.histograms => Histogram::increase(&s[first..=last]),
+            Source::Distributions(d, restarts) => {
+                let restarts = restarts.get_or_init(|| Restarts::new(d));
+                Some(Histogram::increase_between(d, restarts, first, last))
+            }
+            _ => None,
         }
     }
     pub fn at(&self, i: usize) -> u64 {
@@ -65,42 +143,79 @@ impl<'a> Observed<'a> {
     fn points(&self, lo: usize, hi: usize) -> Cow<'_, [Point]> {
         if self.histograms {
             // Too large to keep for the whole range.
-            return Cow::Owned(self.samples[lo..hi].iter().map(Point::raw).collect());
+            return Cow::Owned((lo..hi).map(|i| self.point(i)).collect());
         }
         let all = self
             .points
-            .get_or_init(|| self.samples.iter().map(Point::raw).collect());
+            .get_or_init(|| (0..self.times.len()).map(|i| self.point(i)).collect());
         Cow::Borrowed(&all[lo..hi])
     }
-    fn increases(&self) -> Option<&[Increase]> {
-        self.increases
+    fn restarts(&self) -> Option<&[Restart]> {
+        self.restarts
             .get_or_init(|| {
-                let mut all = Vec::with_capacity(self.samples.len());
-                let mut total = Increase::default();
-                let mut last: Option<(&Sample, i64)> = None;
-                for s in self.samples {
-                    let x = match s.value {
-                        V::Int(x) => x,
-                        // A window never goes across a marker.
-                        V::Stale => {
-                            last = None;
-                            all.push(total);
-                            continue;
+                if let Source::Numbers(n) = &self.source {
+                    let values = n.values.iter().map(|x| Some(*x));
+                    return match &n.start_ns {
+                        // Only a smaller value shows a restart.
+                        Starts::Same(_) => restarts(values.map(|x| (0, 0, x))),
+                        Starts::Each(starts) => {
+                            let times = n.at_ns.iter().zip(starts).zip(values);
+                            restarts(times.map(|((at, start), x)| (*at, *start, x)))
                         }
-                        _ => return None,
                     };
-                    if let Some((old, y)) = last {
-                        let reset = x < y || restarted(old.event_ns, old.start_ns, s.start_ns);
-                        total.sum += i128::from(x) - if reset { 0 } else { i128::from(y) };
-                        total.resets += u64::from(reset);
-                    }
-                    last = Some((s, x));
-                    all.push(total);
                 }
-                Some(all)
+                restarts((0..self.times.len()).map(|i| {
+                    let (start, x) = self.reading(i);
+                    (self.times[i], start, x)
+                }))
             })
             .as_deref()
     }
+    /// The increase from one sample to another and the restarts between them,
+    /// if all values are integers.
+    fn increase(&self, first: usize, last: usize) -> Option<(i128, u64)> {
+        let restarts = self.restarts()?;
+        let until = |i| {
+            let n = restarts.partition_point(|r| r.at <= i);
+            n.checked_sub(1)
+                .map_or_else(Restart::default, |n| restarts[n])
+        };
+        let (a, b) = (until(first), until(last));
+        let value = |i| match self.reading(i).1 {
+            Some(Reading::Int(x)) => i128::from(x),
+            _ => 0,
+        };
+        let sum = value(last) - value(first) + b.hidden - a.hidden;
+        Some((sum, b.count - a.count))
+    }
+}
+/// The restarts of a counter with these times, starts and values. None unless
+/// all values are integers.
+fn restarts(samples: impl Iterator<Item = (u64, u64, Option<Reading>)>) -> Option<Vec<Restart>> {
+    let mut all = vec![];
+    let mut total = Restart::default();
+    let mut last: Option<(u64, u64, i64)> = None;
+    for (i, (at, start, x)) in samples.enumerate() {
+        let x = match x? {
+            Reading::Int(x) => x,
+            // A window never goes across a marker.
+            Reading::Stale => {
+                last = None;
+                continue;
+            }
+            Reading::Double(_) => return None,
+        };
+        if let Some((before, old, y)) = last
+            && (x < y || restarted(before, old, start))
+        {
+            total.at = i;
+            total.hidden += i128::from(y);
+            total.count += 1;
+            all.push(total);
+        }
+        last = Some((at, start, x));
+    }
+    Some(all)
 }
 /// Whether a counter that now began at `start` restarted after a sample.
 pub(in crate::metric) fn restarted(before_ns: u64, before_start: u64, start: u64) -> bool {
@@ -125,35 +240,21 @@ impl Samples<'_> {
         match self {
             Self::One(p) => p.buckets(),
             Self::Points(p) => p.iter().map(Point::buckets).sum(),
-            Self::Window(all, lo, hi) if all.histograms => all.samples[*lo..*hi]
-                .iter()
-                .map(|s| match &s.value {
-                    V::Explicit(h) => h.bucket_counts.len(),
-                    V::Exponential(h) => {
-                        1 + h.positive.bucket_counts.len() + h.negative.bucket_counts.len()
-                    }
-                    _ => 0,
-                })
-                .sum(),
-            Self::Window(..) => 0,
+            Self::Window(all, lo, hi) => all.buckets(*lo, *hi),
         }
     }
     pub fn last(&self) -> Cow<'_, Point> {
         match self {
             Self::One(p) => Cow::Borrowed(p),
             Self::Points(p) => Cow::Borrowed(p.last().unwrap()),
-            Self::Window(all, _, hi) => Cow::Owned(Point::raw(&all.samples[hi - 1])),
+            Self::Window(all, _, hi) => Cow::Owned(all.point(hi - 1)),
         }
     }
     pub fn value(&self) -> f64 {
         match self {
             Self::One(p) => p.value,
             Self::Points(p) => p.last().unwrap().value,
-            Self::Window(all, _, hi) => match all.samples[hi - 1].value {
-                V::Int(x) => x as f64,
-                V::Double(x) => f64::from_bits(x),
-                _ => f64::NAN,
-            },
+            Self::Window(all, _, hi) => all.reading(hi - 1).1.map_or(f64::NAN, number),
         }
     }
     pub fn points(&self) -> Cow<'_, [Point]> {
@@ -185,18 +286,20 @@ impl Samples<'_> {
             && op.of_increases()
         {
             let lo = if op == Rollup::Irate { hi - 2 } else { lo };
-            if let Some(sums) = all.increases() {
+            if let Some((sum, resets)) = all.increase(lo, hi - 1) {
                 let seconds = seconds(all.times[lo], all.times[hi - 1])?;
-                let (a, b) = (sums[lo], sums[hi - 1]);
-                return op.finish(t, b.sum - a.sum, 0., b.resets - a.resets, seconds, None);
+                return op.finish(t, sum, 0., resets, seconds, None);
             }
-            if all.histograms
-                && let Some(result) = Histogram::increase(&all.samples[lo..hi])
-            {
+            if let Some((h, resets)) = all.distribution(lo, hi - 1) {
                 let seconds = seconds(all.times[lo], all.times[hi - 1])?;
-                let (h, resets) = result;
                 return op.finish(t, 0, 0., resets, seconds, Some(Box::new(h)));
             }
+        }
+        if let (Self::Window(all, lo, hi), Rollup::Statistic(stat)) = (self, op)
+            && let Source::Numbers(n) = all.source
+        {
+            let values = n.values[*lo..*hi].iter().map(|x| number(*x));
+            return statistic(stat, values.collect(), params).map(|x| Point::new(t, x));
         }
         rollup(op, &self.points(), params, t)
     }

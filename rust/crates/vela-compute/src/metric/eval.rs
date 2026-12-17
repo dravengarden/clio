@@ -2,22 +2,19 @@
 use super::{
     AGG, BINARY, BTreeMap, BTreeSet, COUNTER, Checked, Dataset, Grid, LabelSet, Node, Quality,
     Result, Shape,
-    data::label_bytes,
+    data::{Origin, Reading, label_bytes},
     error,
     histogram::{Histogram, INVALID},
 };
 use crate::{EXHAUSTED, Pacer};
 use serde::Serialize;
-use std::borrow::Cow;
-use vela_core::{
-    Coverage,
-    raw::{Sample, SampleValue as V},
-};
+use std::{borrow::Cow, collections::HashMap, sync::Arc};
+use vela_core::{Coverage, raw::Sample};
 mod labels;
 mod observed;
 mod ops;
 pub use labels::Labels;
-use labels::{Derive, Interner, Positions, without};
+use labels::{Derive, Interner, Positions, sort_key, without};
 pub(super) use observed::restarted;
 use observed::{Observed, Samples};
 use ops::Rollup;
@@ -51,17 +48,27 @@ impl Point {
         self.histogram.as_ref().map_or(0, |h| h.len())
     }
     fn raw(s: &Sample) -> Self {
-        let mut p = Self::new(s.event_ns, f64::NAN);
-        p.start_ns = s.start_ns;
-        match s.value {
-            V::Int(x) => {
-                p.integer = Some(x);
-                p.value = x as f64;
-            }
-            V::Double(x) => p.value = f64::from_bits(x),
-            _ => p.histogram = Histogram::raw(&s.value).map(Box::new),
+        let Some(x) = Reading::of(&s.value) else {
+            let mut p = Self::read(s.event_ns, s.start_ns, Reading::Stale);
+            p.histogram = Histogram::raw(&s.value).map(Box::new);
+            return p;
+        };
+        Self::read(s.event_ns, s.start_ns, x)
+    }
+    fn read(at_ns: u64, start_ns: u64, x: Reading) -> Self {
+        let mut p = Self::new(at_ns, number(x));
+        p.start_ns = start_ns;
+        if let Reading::Int(x) = x {
+            p.integer = Some(x);
         }
         p
+    }
+}
+fn number(x: Reading) -> f64 {
+    match x {
+        Reading::Stale => f64::NAN,
+        Reading::Int(x) => x as f64,
+        Reading::Double(x) => f64::from_bits(x),
     }
 }
 #[derive(Clone, Debug, Serialize)]
@@ -115,6 +122,7 @@ struct Eval<'a> {
     orders: Vec<Order>,
     /// Where the windows of each series began and ended in the last step.
     hints: Vec<Vec<[usize; 2]>>,
+    origins: Vec<Origin>,
     pace: &'a Pacer,
     q: Quality,
     work: u64,
@@ -140,7 +148,7 @@ impl Order {
         {
             self.input.clear();
             let mut sorted: Vec<_> = (0..rows.len()).collect();
-            sorted.sort_by(|a, b| rows[*a].labels.cmp(&rows[*b].labels));
+            sorted.sort_by_cached_key(|i| sort_key(&rows[*i].labels));
             if sorted
                 .windows(2)
                 .any(|p| rows[p[0]].labels.id() == rows[p[1]].labels.id())
@@ -164,20 +172,25 @@ impl Checked {
     pub fn run(&self, grid: Grid, data: &Dataset, pace: &Pacer) -> Result<Output> {
         self.admit(grid, super::Bounds::default(), pace.limits.max_memory_bytes)?;
         let mut labels = Interner::default();
-        let observed: BTreeMap<_, _> = data
+        let observed: HashMap<&LabelSet, _> = data
             .series
             .iter()
             .map(|(l, samples)| (l, Observed::new(samples)))
+            .chain(
+                data.columns
+                    .iter()
+                    .map(|(l, n)| (l.as_ref(), Observed::columns(n))),
+            )
             .collect();
         let selected = data
             .index
             .iter()
             .map(|(i, all)| {
                 let mut all: Vec<_> = all.iter().collect();
-                all.sort_unstable();
+                all.sort_by_cached_key(|l| sort_key(l));
                 let all = all
                     .into_iter()
-                    .map(|l| (labels.intern(l.clone()), &observed[l]))
+                    .map(|l| (labels.intern(Arc::clone(l)), &observed[l.as_ref()]))
                     .collect();
                 (*i, all)
             })
@@ -189,6 +202,9 @@ impl Checked {
             labels,
             orders: vec![Order::default(); self.plan.nodes.len()],
             hints: vec![vec![]; self.plan.nodes.len()],
+            origins: (0..self.plan.nodes.len())
+                .map(|i| data.origin(self, i))
+                .collect(),
             pace,
             q: Quality::new(data),
             work: 0,
@@ -497,8 +513,15 @@ impl<'a> Eval<'a> {
         }
         self.hints[i] = hints;
         self.q.population += rows.len();
-        self.data
-            .evidence(self.c, i, from, end, rows.is_empty(), instant, &mut self.q);
+        self.data.evidence(
+            self.c,
+            (i, self.origins[i]),
+            from,
+            end,
+            rows.is_empty(),
+            instant,
+            &mut self.q,
+        );
         rows
     }
     fn transform(&mut self, i: usize, mut rows: Rows<'a>, p: &[f64], t: u64) -> Rows<'a> {

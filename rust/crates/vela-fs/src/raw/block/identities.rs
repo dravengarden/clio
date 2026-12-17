@@ -1,43 +1,37 @@
 //! Series already parsed from their canonical bytes. Every block repeats its
 //! dictionary, so merges and queries meet the same series again and again.
-use super::{Hash, Series, check, hash, io, labels};
+use super::{Hash, Kind, Series, canonical, check, io, labels};
+use crate::raw::fold::{Map, fingerprint};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     sync::{Arc, Mutex, PoisonError},
 };
 
 /// For the whole process, whatever the number of streams.
 const MAX_BYTES: usize = 2 << 20;
 
-pub(super) struct Identity {
-    pub series: Arc<Series>,
-    pub labels: Vec<Hash>,
+/// What a series takes in memory, by the length of its canonical text.
+pub(in crate::raw) fn parsed_bytes(text: usize) -> usize {
+    256 + text * 4
 }
-impl Identity {
-    /// Accept only the canonical encoding.
-    fn parse(bytes: &[u8]) -> io::Result<Self> {
-        let series: Series = serde_json::from_slice(bytes)?;
-        check(serde_json::to_vec(&series)? == bytes)?;
-        Ok(Self {
-            labels: labels(&series)?,
-            series: Arc::new(series),
-        })
-    }
-    // Parsed labels hold each string in an allocation of its own.
-    fn charge(&self, bytes: usize) -> usize {
-        256 + bytes * 4 + self.labels.len() * (size_of::<Hash>() + 96)
-    }
+
+/// Accept only the canonical encoding.
+fn parse(bytes: &[u8]) -> io::Result<Series> {
+    let series: Series = serde_json::from_slice(bytes)?;
+    check(canonical::whole(bytes).is_some() || serde_json::to_vec(&series)? == bytes)?;
+    Ok(series)
 }
 
 #[derive(Default)]
 struct Cache {
-    known: HashMap<Box<[u8]>, Arc<Identity>>,
+    known: Map<Box<[u8]>, Arc<Series>>,
     used: usize,
     refused: usize,
 }
 impl Cache {
-    fn insert(&mut self, bytes: &[u8], identity: &Arc<Identity>) {
-        let charge = identity.charge(bytes.len());
+    fn insert(&mut self, bytes: &[u8], series: &Arc<Series>) {
+        // Parsed labels hold each string in an allocation of its own.
+        let charge = parsed_bytes(bytes.len()) + series.labels.len() * 96;
         if self.used + charge > MAX_BYTES {
             // Keep what is there until as many others were wanted. Reading one
             // large dictionary repeatedly then still finds a part of it.
@@ -47,7 +41,11 @@ impl Cache {
             }
             *self = Self::default();
         }
-        if self.known.insert(bytes.into(), identity.clone()).is_none() {
+        if self
+            .known
+            .insert(bytes.into(), Arc::clone(series))
+            .is_none()
+        {
             self.used += charge;
         }
     }
@@ -58,18 +56,20 @@ static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
 /// What the checks of a dictionary and of its postings need to know about a
 /// series. It takes a small part of the space of the parsed series, so that
 /// even a large dictionary fits.
+#[derive(Clone)]
 struct Facts {
     name: Arc<str>,
     service: Arc<str>,
+    exponential: bool,
     /// Places in `Memo::labels`.
     labels: Box<[u32]>,
 }
-/// The facts by the digest of the canonical bytes.
-#[derive(Default)]
+/// The facts by the fingerprint of the canonical bytes.
+#[derive(Default, Clone)]
 struct Memo {
-    facts: HashMap<Hash, Facts>,
+    facts: Map<u128, Facts>,
     labels: Vec<Hash>,
-    places: HashMap<Hash, u32>,
+    places: Map<Hash, u32>,
     names: HashSet<Arc<str>>,
     used: usize,
     refused: usize,
@@ -77,17 +77,20 @@ struct Memo {
 /// For the whole process: about 30,000 series.
 const MAX_MEMO_BYTES: usize = 4 << 20;
 impl Memo {
-    fn insert(&mut self, id: Hash, identity: &Identity) {
-        let s = &identity.series;
-        let new = |labels: &HashMap<Hash, u32>| {
-            let labels = identity.labels.iter().filter(|h| !labels.contains_key(*h));
+    fn insert(&mut self, fresh: &Fresh) {
+        if self.facts.contains_key(&fresh.checked.id) {
+            return;
+        }
+        let Checked { name, service, .. } = &fresh.checked;
+        let new = |labels: &Map<Hash, u32>| {
+            let labels = fresh.labels.iter().filter(|h| !labels.contains_key(*h));
             labels.count()
         };
         // Both tables of labels, and the table and allocations of the facts.
         let charge = 144
-            + identity.labels.len() * 4
+            + fresh.labels.len() * 4
             + new(&self.places) * 120
-            + [&s.name, &s.service]
+            + [name, service]
                 .into_iter()
                 .filter(|s| !self.names.contains(*s))
                 .map(|s| 64 + s.len())
@@ -107,8 +110,8 @@ impl Memo {
             self.names.insert(Arc::clone(text));
             Arc::clone(text)
         };
-        let (name, service) = (shared(&s.name), shared(&s.service));
-        let labels = identity
+        let (name, service) = (shared(name), shared(service));
+        let labels = fresh
             .labels
             .iter()
             .map(|label| {
@@ -122,70 +125,136 @@ impl Memo {
         let facts = Facts {
             name,
             service,
+            exponential: fresh.checked.exponential,
             labels,
         };
-        self.facts.insert(id, facts);
+        self.facts.insert(fresh.checked.id, facts);
     }
 }
-static MEMO: Mutex<Option<Memo>> = Mutex::new(None);
+static MEMO: Mutex<Option<Arc<Memo>>> = Mutex::new(None);
 
 /// A series whose canonical bytes were checked.
+#[derive(Clone)]
 pub(super) struct Checked {
-    pub id: Hash,
+    /// The fingerprint of the bytes.
+    pub id: u128,
+    /// Whether the values are exponential histograms.
+    pub exponential: bool,
     pub name: Arc<str>,
     pub service: Arc<str>,
 }
-/// Check the canonical bytes of a series and visit its label keys.
-pub(super) fn facts(bytes: &[u8], mut label: impl FnMut(&Hash)) -> io::Result<Checked> {
-    let id = hash(bytes);
-    #[cfg(test)]
-    let remember = !super::COLLIDE.get();
-    #[cfg(not(test))]
-    let remember = true;
-    let lock = || MEMO.lock().unwrap_or_else(PoisonError::into_inner);
-    if remember
-        && let Some(memo) = lock().as_ref()
-        && let Some(known) = memo.facts.get(&id)
-    {
-        for &place in &known.labels {
-            label(&memo.labels[place as usize]);
+/// Facts that the memo does not have yet.
+struct Fresh {
+    checked: Checked,
+    labels: Vec<Hash>,
+}
+impl Fresh {
+    fn new(id: u128, bytes: &[u8]) -> io::Result<Self> {
+        let (name, service, exponential, labels) = if let Some(s) = canonical::whole(bytes) {
+            (s.name.into(), s.service.into(), s.exponential, s.keys())
+        } else {
+            let s = parse(bytes)?;
+            let exponential = matches!(s.kind, Kind::Exponential(_));
+            let labels = labels(&s)?;
+            (s.name, s.service, exponential, labels)
+        };
+        Ok(Self {
+            checked: Checked {
+                id,
+                exponential,
+                name,
+                service,
+            },
+            labels,
+        })
+    }
+}
+/// Checks the series of one dictionary after the other. Several threads do so
+/// at a time, so this looks at a copy of the memo that does not change and adds
+/// what is new at the end.
+pub(super) struct Checker {
+    memo: Arc<Memo>,
+    fresh: Vec<Fresh>,
+}
+/// Facts that are kept until they are added.
+const MAX_FRESH: usize = 4096;
+impl Checker {
+    pub fn new() -> Self {
+        let mut memo = MEMO.lock().unwrap_or_else(PoisonError::into_inner);
+        Self {
+            memo: Arc::clone(memo.get_or_insert_default()),
+            fresh: vec![],
         }
-        return Ok(Checked {
-            id,
-            name: Arc::clone(&known.name),
-            service: Arc::clone(&known.service),
-        });
     }
-    let parsed = Identity::parse(bytes)?;
-    if remember {
-        lock().get_or_insert_with(Memo::default).insert(id, &parsed);
+    /// Check the canonical bytes of a series and visit its label keys.
+    pub fn facts(&mut self, bytes: &[u8], label: impl FnMut(&Hash)) -> io::Result<Checked> {
+        let id = fingerprint(bytes);
+        #[cfg(test)]
+        if super::COLLIDE.get() {
+            let fresh = Fresh::new(id, bytes)?;
+            fresh.labels.iter().for_each(label);
+            return Ok(fresh.checked);
+        }
+        if let Some(known) = self.memo.facts.get(&id) {
+            let labels = known.labels.iter();
+            labels
+                .map(|place| &self.memo.labels[*place as usize])
+                .for_each(label);
+            return Ok(Checked {
+                id,
+                exponential: known.exponential,
+                name: Arc::clone(&known.name),
+                service: Arc::clone(&known.service),
+            });
+        }
+        let fresh = Fresh::new(id, bytes)?;
+        fresh.labels.iter().for_each(label);
+        let checked = fresh.checked.clone();
+        self.fresh.push(fresh);
+        if self.fresh.len() >= MAX_FRESH {
+            self.publish();
+        }
+        Ok(checked)
     }
-    parsed.labels.iter().for_each(label);
-    Ok(Checked {
-        id,
-        name: Arc::clone(&parsed.series.name),
-        service: Arc::clone(&parsed.series.service),
-    })
+    fn publish(&mut self) {
+        if self.fresh.is_empty() {
+            return;
+        }
+        // Mostly nobody else looks at the memo now. Otherwise it is copied.
+        self.memo = Arc::default();
+        let mut memo = MEMO.lock().unwrap_or_else(PoisonError::into_inner);
+        let memo = memo.get_or_insert_default();
+        let all = Arc::make_mut(memo);
+        for fresh in self.fresh.drain(..) {
+            all.insert(&fresh);
+        }
+        self.memo = Arc::clone(memo);
+    }
+}
+impl Drop for Checker {
+    fn drop(&mut self) {
+        self.publish();
+    }
 }
 
 /// The shared copy of the series with these canonical bytes, if there is one.
 pub(in crate::raw) fn known(bytes: &[u8]) -> Option<Arc<Series>> {
     let cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    let identity = cache.as_ref()?.known.get(bytes)?;
-    Some(Arc::clone(&identity.series))
+    cache.as_ref()?.known.get(bytes).cloned()
 }
 
-/// A pure function of `bytes`, so entries never become stale.
-pub(super) fn identity(bytes: &[u8]) -> io::Result<Arc<Identity>> {
+/// The series with these canonical bytes. It depends on nothing else, so
+/// entries never become stale.
+pub(in crate::raw) fn series(bytes: &[u8]) -> io::Result<Arc<Series>> {
     #[cfg(test)]
     if super::COLLIDE.get() {
-        return Identity::parse(bytes).map(Arc::new);
+        return parse(bytes).map(Arc::new);
     }
     let lock = || CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(found) = lock().as_ref().and_then(|c| c.known.get(bytes).cloned()) {
         return Ok(found);
     }
-    let parsed = Arc::new(Identity::parse(bytes)?);
+    let parsed = Arc::new(parse(bytes)?);
     lock()
         .get_or_insert_with(Cache::default)
         .insert(bytes, &parsed);
@@ -207,14 +276,13 @@ mod tests {
         let mut cache = Cache::default();
         for i in (0..20_000).chain(0..20_000) {
             let bytes = bytes(i);
-            let parsed = Arc::new(Identity::parse(&bytes).unwrap());
+            let parsed = Arc::new(parse(&bytes).unwrap());
             cache.insert(&bytes, &parsed);
             assert!(cache.used <= MAX_BYTES);
         }
         assert!(cache.known.len() > 100);
         for (bytes, kept) in &cache.known {
-            let fresh = Identity::parse(bytes).unwrap();
-            assert_eq!((&fresh.series, &fresh.labels), (&kept.series, &kept.labels));
+            assert_eq!(parse(bytes).unwrap(), **kept);
         }
     }
 
@@ -223,30 +291,34 @@ mod tests {
         let mut memo = Memo::default();
         for i in (0..60_000).chain(0..60_000) {
             let bytes = bytes(i);
-            memo.insert(hash(&bytes), &Identity::parse(&bytes).unwrap());
+            memo.insert(&Fresh::new(fingerprint(&bytes), &bytes).unwrap());
             assert!(memo.used <= MAX_MEMO_BYTES);
         }
         assert!(memo.facts.len() > 1000);
-        for i in 0..50 {
-            let bytes = bytes(i % 25);
-            let fresh = Identity::parse(&bytes).unwrap();
-            let mut seen = vec![];
-            let known = facts(&bytes, |label| seen.push(*label)).unwrap();
-            assert_eq!(seen, fresh.labels);
-            assert_eq!(known.id, hash(&bytes));
-            assert_eq!(known.name, fresh.series.name);
-            assert_eq!(known.service, fresh.series.service);
+        for round in 0..2 {
+            let mut checker = Checker::new();
+            for i in 0..50 {
+                let bytes = bytes(i % 25);
+                let fresh = parse(&bytes).unwrap();
+                let mut seen = vec![];
+                let known = checker.facts(&bytes, |label| seen.push(*label));
+                let known = known.unwrap();
+                assert_eq!(seen, labels(&fresh).unwrap());
+                assert_eq!(known.id, fingerprint(&bytes));
+                assert_eq!((known.name, known.service), (fresh.name, fresh.service));
+            }
+            assert!(round == 0 || checker.fresh.is_empty());
         }
         let mut other = bytes(0);
         other.push(b' ');
-        assert!(facts(&other, |_| ()).is_err());
+        assert!(Checker::new().facts(&other, |_| ()).is_err());
     }
 
     #[test]
     fn other_encodings_of_a_known_series_are_refused() {
         let mut bytes = bytes(0);
-        identity(&bytes).unwrap();
+        series(&bytes).unwrap();
         bytes.push(b' ');
-        assert!(identity(&bytes).is_err());
+        assert!(series(&bytes).is_err());
     }
 }

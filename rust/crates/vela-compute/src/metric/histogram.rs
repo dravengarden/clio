@@ -1,12 +1,12 @@
-use super::eval::restarted;
-use serde::Serialize;
-use std::collections::BTreeMap;
+use super::{Distributions, eval::restarted};
+use serde::{Serialize, Serializer};
+use std::sync::Arc;
 use vela_core::raw::{Sample, SampleValue as V};
 pub(super) const INVALID: &str = "incompatible_histogram";
 type Result<T> = std::result::Result<T, &'static str>;
 #[derive(Clone, Debug, PartialEq, Serialize)]
 enum Layout {
-    Explicit(Vec<f64>),
+    Explicit(Arc<[f64]>),
     Exponential(i32, f64),
 }
 #[derive(Clone, Debug, Serialize)]
@@ -18,11 +18,40 @@ struct Bin {
     #[serde(skip)]
     exact: u128,
 }
+/// Bins by key, in order.
+#[derive(Clone, Debug, Default)]
+struct Bins(Vec<(i64, Bin)>);
+impl Bins {
+    fn find(&self, key: i64) -> std::result::Result<usize, usize> {
+        self.0.binary_search_by_key(&key, |(k, _)| *k)
+    }
+    fn get(&self, key: i64) -> Option<&Bin> {
+        self.find(key).ok().map(|i| &self.0[i].1)
+    }
+    fn insert(&mut self, key: i64, bin: Bin) {
+        match self.find(key) {
+            Ok(i) => self.0[i].1 = bin,
+            Err(i) => self.0.insert(i, (key, bin)),
+        }
+    }
+    fn values(&self) -> impl Iterator<Item = &Bin> {
+        self.0.iter().map(|(_, b)| b)
+    }
+    /// Whether both have the same keys, so that they can be read side by side.
+    fn match_keys(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len() && self.0.iter().zip(&other.0).all(|(a, b)| a.0 == b.0)
+    }
+}
+impl Serialize for Bins {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.collect_map(self.0.iter().map(|(k, b)| (k, b)))
+    }
+}
 /// Signed exponential indices leave key zero for the zero bucket.
 #[derive(Clone, Debug, Serialize)]
 pub struct Histogram {
     layout: Layout,
-    bins: BTreeMap<i64, Bin>,
+    bins: Bins,
     pub count: f64,
     pub sum: Option<f64>,
     #[serde(skip)]
@@ -30,10 +59,10 @@ pub struct Histogram {
 }
 impl Histogram {
     pub(super) fn len(&self) -> usize {
-        self.bins.len()
+        self.bins.0.len()
     }
     pub(super) fn raw(v: &V) -> Option<Self> {
-        let mut bins = BTreeMap::new();
+        let mut bins = Bins::default();
         let mut add = |key, low, high, log, count: u64| {
             bins.insert(
                 key,
@@ -52,7 +81,7 @@ impl Histogram {
                     let (low, high) = Self::explicit_range(&h.bounds, i);
                     add(i64::try_from(i).unwrap(), low, high, false, *c);
                 }
-                (Layout::Explicit(h.bounds.clone()), h.count, h.sum)
+                (Layout::Explicit(h.bounds.as_slice().into()), h.count, h.sum)
             }
             V::Exponential(h) => {
                 let z = h.zero_threshold;
@@ -136,29 +165,74 @@ impl Histogram {
             resets += u64::from(reset);
             old = new;
         }
-        let bins = counts
-            .into_iter()
-            .enumerate()
-            .map(|(i, exact)| {
-                let (low, high) = Self::explicit_range(&first.bounds, i);
-                let bin = Bin {
-                    low,
-                    high,
-                    log: false,
-                    count: exact as f64,
-                    exact,
-                };
-                (i64::try_from(i).unwrap(), bin)
-            })
-            .collect();
-        let h = Self {
-            layout: Layout::Explicit(first.bounds.clone()),
-            bins,
+        let bounds = first.bounds.as_slice().into();
+        Some((Self::exact(&bounds, &counts, count, sum), resets))
+    }
+    fn exact(bounds: &Arc<[f64]>, counts: &[u128], count: u128, sum: Option<f64>) -> Self {
+        let bin = |(i, exact): (usize, &u128)| {
+            let (low, high) = Self::explicit_range(bounds, i);
+            let bin = Bin {
+                low,
+                high,
+                log: false,
+                count: *exact as f64,
+                exact: *exact,
+            };
+            (i64::try_from(i).unwrap(), bin)
+        };
+        Self {
+            layout: Layout::Explicit(Arc::clone(bounds)),
+            bins: Bins(counts.iter().enumerate().map(bin).collect()),
             count: count as f64,
             sum,
             exact: count,
-        };
-        Some((h, resets))
+        }
+    }
+    /// One sample of many.
+    pub(super) fn sample(all: &Distributions, i: usize) -> Self {
+        let counts: Vec<_> = all.buckets(i).iter().copied().map(u128::from).collect();
+        Self::exact(&all.bounds, &counts, all.counts[i].into(), all.sums[i])
+    }
+    /// The same as [`Self::increase`] over the samples from `first` to `last`.
+    pub(super) fn increase_between(
+        all: &Distributions,
+        restarts: &Restarts,
+        first: usize,
+        last: usize,
+    ) -> (Self, u64) {
+        let (a, b) = (restarts.until(first), restarts.until(last));
+        let mut counts = Vec::with_capacity(all.width);
+        // Differences of hidden counts are never negative.
+        for k in 0..all.width {
+            let seen = u128::from(all.buckets(last)[k]) + restarts.hidden(b, k + 1);
+            counts.push(seen - u128::from(all.buckets(first)[k]) - restarts.hidden(a, k + 1));
+        }
+        let seen = u128::from(all.counts[last]) + restarts.hidden(b, 0);
+        let count = seen - u128::from(all.counts[first]) - restarts.hidden(a, 0);
+        // The order in which floating point numbers are added matters.
+        let mut next = a;
+        let mut sum = None;
+        for i in first + 1..=last {
+            let new = all.sums[i];
+            let step = if restarts.at.get(next) == Some(&i) {
+                next += 1;
+                new
+            } else {
+                new.zip(all.sums[i - 1]).map(|(a, b)| a - b)
+            };
+            sum = if i == first + 1 {
+                step
+            } else {
+                sum.zip(step).map(|(a, b): (f64, f64)| a + b)
+            };
+            if sum.is_none() {
+                break;
+            }
+        }
+        (
+            Self::exact(&all.bounds, &counts, count, sum),
+            (b - a) as u64,
+        )
     }
     fn explicit_range(bounds: &[f64], i: usize) -> (f64, f64) {
         let high = bounds.get(i).copied().unwrap_or(f64::INFINITY);
@@ -171,7 +245,7 @@ impl Histogram {
             return Err(INVALID);
         }
         let mut bounds = vec![];
-        let mut bins = BTreeMap::new();
+        let mut bins = Bins::default();
         let mut count = 0.;
         for (i, (high, x)) in pairs.into_iter().enumerate() {
             if high.is_nan()
@@ -201,7 +275,7 @@ impl Histogram {
         Ok(Self {
             bins,
             count,
-            layout: Layout::Explicit(bounds),
+            layout: Layout::Explicit(bounds.into()),
             sum: None,
             exact: 0,
         })
@@ -210,17 +284,12 @@ impl Histogram {
         if self.layout != old.layout {
             return Err(INVALID);
         }
-        if restart
-            || self.exact < old.exact
-            || old
-                .bins
-                .iter()
-                .any(|(k, b)| self.bins.get(k).map_or(0, |v| v.exact) < b.exact)
-        {
+        let fell = |(k, b): &(i64, Bin)| self.bins.get(*k).map_or(0, |v| v.exact) < b.exact;
+        if restart || self.exact < old.exact || old.bins.0.iter().any(fell) {
             return Ok(true);
         }
-        for (k, b) in &mut self.bins {
-            b.exact -= old.bins.get(k).map_or(0, |x| x.exact);
+        for (k, b) in &mut self.bins.0 {
+            b.exact -= old.bins.get(*k).map_or(0, |x| x.exact);
             b.count = b.exact as f64;
         }
         self.sum = self.sum.zip(old.sum).map(|(a, b)| a - b);
@@ -232,8 +301,11 @@ impl Histogram {
         if self.layout != other.layout {
             return Err(INVALID);
         }
-        for (k, b) in &other.bins {
-            if let Some(x) = self.bins.get_mut(k) {
+        let aligned = self.bins.match_keys(&other.bins);
+        for (i, (k, b)) in other.bins.0.iter().enumerate() {
+            let place = if aligned { Ok(i) } else { self.bins.find(*k) };
+            if let Ok(i) = place {
+                let x = &mut self.bins.0[i].1;
                 x.exact = x.exact.checked_add(b.exact).ok_or("arithmetic_overflow")?;
                 x.count = if exact {
                     x.exact as f64
@@ -259,7 +331,7 @@ impl Histogram {
     pub(super) fn divide(&mut self, d: f64) {
         self.count /= d;
         self.sum = self.sum.map(|s| s / d);
-        for b in self.bins.values_mut() {
+        for (_, b) in &mut self.bins.0 {
             b.count /= d;
         }
     }
@@ -270,7 +342,7 @@ impl Histogram {
         if op == "histogram_sum" {
             return self.sum.ok_or("histogram_sum_unknown");
         }
-        if self.count <= 0. || self.bins.is_empty() {
+        if self.count <= 0. || self.bins.0.is_empty() {
             return Err("empty_histogram");
         }
         if op == "histogram_fraction" {
@@ -311,5 +383,52 @@ impl Histogram {
             rank -= b.count;
         }
         Err(INVALID)
+    }
+}
+
+/// Where a series of histograms began again, and the counts that this hides.
+pub(super) struct Restarts {
+    at: Vec<usize>,
+    /// For each restart, the sums before it and all earlier ones: of the count
+    /// and of each bucket.
+    hidden: Vec<u128>,
+    width: usize,
+}
+impl Restarts {
+    pub(super) fn new(all: &Distributions) -> Self {
+        let width = all.width + 1;
+        let mut found = Self {
+            at: vec![],
+            hidden: vec![],
+            width,
+        };
+        for i in 1..all.at_ns.len() {
+            let (old, new) = (all.buckets(i - 1), all.buckets(i));
+            if restarted(all.at_ns[i - 1], all.start_ns.at(i - 1), all.start_ns.at(i))
+                || all.counts[i] < all.counts[i - 1]
+                || new.iter().zip(old).any(|(new, old)| new < old)
+            {
+                let before = found.hidden.len().checked_sub(width);
+                for k in 0..width {
+                    let last = if k == 0 {
+                        all.counts[i - 1]
+                    } else {
+                        old[k - 1]
+                    };
+                    let sum = before.map_or(0, |before| found.hidden[before + k]);
+                    found.hidden.push(sum + u128::from(last));
+                }
+                found.at.push(i);
+            }
+        }
+        found
+    }
+    /// The number of restarts up to a sample.
+    fn until(&self, i: usize) -> usize {
+        self.at.partition_point(|at| *at <= i)
+    }
+    fn hidden(&self, restarts: usize, k: usize) -> u128 {
+        let row = restarts.checked_sub(1);
+        row.map_or(0, |row| self.hidden[row * self.width + k])
     }
 }

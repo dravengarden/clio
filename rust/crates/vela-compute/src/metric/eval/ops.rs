@@ -139,7 +139,7 @@ pub(super) fn binary<'a>(
     }
     Ok(rows)
 }
-fn statistic(op: &str, mut xs: Vec<f64>, p: &[f64]) -> Estimate<f64> {
+pub(super) fn statistic(op: &str, mut xs: Vec<f64>, p: &[f64]) -> Estimate<f64> {
     let len = xs.len() as f64;
     let mean = || xs.iter().sum::<f64>() / len;
     Ok(match op {
@@ -471,7 +471,7 @@ pub(super) fn rollup(op: Rollup, xs: &[Point], params: &[f64], t: u64) -> Estima
 pub(super) fn classic_resets(i: usize, rows: &mut Rows, names: &mut Interner, q: &mut Quality) {
     let mut groups = BTreeMap::<usize, Vec<usize>>::new();
     for (j, r) in rows.iter().enumerate() {
-        if r.labels.contains_key("le") {
+        if r.labels.is_bucket() {
             let key = names.derive(i, Derive::Bucketless, &r.labels, |l| without(l, "le"));
             groups.entry(key.id()).or_default().push(j);
         }

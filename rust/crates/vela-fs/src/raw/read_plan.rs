@@ -3,17 +3,18 @@
 use super::{Bounds, Frame, Path, Record, block, invalid, io};
 use crate::pool::with_pool;
 use std::{
-    collections::{BTreeMap, BinaryHeap, HashMap, HashSet},
+    collections::{BTreeMap, BinaryHeap, HashMap, hash_map::Entry},
     ops::ControlFlow,
     sync::Arc,
 };
 use vela_compute::Pacer;
+use vela_core::raw::Series;
 
 // Retain the earliest runs across all candidate frames. If they don't fit,
 // resume strictly after the last tuple in the next authenticated index pass.
 type Span = (u64, u64, usize);
 const MAX_SPANS: usize = 65536;
-// SHA-256 plus hash table control bytes, spare capacity and growth.
+// A fingerprint and a pointer plus hash table control bytes, spare capacity and growth.
 const ID_BYTES: usize = 96;
 #[derive(Default)]
 struct Spans {
@@ -53,6 +54,36 @@ pub(super) struct Read {
 impl Read {
     pub fn in_batch(&self, f: &Frame, lo: u64, hi: u64) -> bool {
         lo == 1 || (self.full && f.last >= lo && f.first <= hi)
+    }
+    fn open(
+        &self,
+        f: &Frame,
+        (from, to): (u64, u64),
+        filter: Option<(&super::selector::Filter, &block::Known)>,
+        visit: impl FnMut(u64, u64),
+    ) -> io::Result<block::View> {
+        let (file, _) = self.pinned.as_ref().ok_or_else(invalid)?;
+        let intersects = f.min_ns <= to && f.max_ns >= from;
+        let partial = intersects && (filter.is_some() || f.min_ns < from || f.max_ns > to);
+        block::View::open(file.try_clone()?, f, partial, intersects, filter, visit)
+    }
+    /// Records that the filter may select, by series. Only for frames that share
+    /// no sequence with others.
+    pub fn parts(
+        &mut self,
+        f: &Frame,
+        from: u64,
+        to: u64,
+    ) -> io::Result<Box<dyn Iterator<Item = io::Result<block::Part>> + Send>> {
+        if !self.broken
+            && !self.full
+            && self.rows.is_none()
+            && let Some(index) = self.binary.take()
+        {
+            return Ok(Box::new(index.parts(f, from, to)?));
+        }
+        let chunks = self.chunks(f, from, to)?;
+        Ok(Box::new(chunks.map(|rows| rows.map(block::Part::Rows))))
     }
     /// Records in the order of the frame, in lists that are not empty.
     pub fn chunks(
@@ -97,7 +128,7 @@ pub(super) struct Plan {
     pub evidence: u64,
     pub workspace_bytes: u64,
     /// The selected series of the blocks, without those of other frames.
-    identities: HashSet<super::Hash>,
+    identities: block::Known,
 }
 impl Plan {
     pub fn prepare(
@@ -115,8 +146,8 @@ impl Plan {
             return None;
         }
         let mut reads = Vec::with_capacity(frames.len());
-        let mut scratch = 0;
-        let mut identities = HashSet::new();
+        let (mut scratch, mut sorting) = (0, 0);
+        let mut identities = block::Known::default();
         let mut evidence = 0;
         let mut high = 0;
         let mut union = 0u128;
@@ -150,19 +181,111 @@ impl Plan {
                 ..Read::default()
             });
         }
+        let threads = pace.map_or(1, |p| super::segments::threads(&p.limits));
+        // Keeps an index. Returns false when a limit does not permit that.
+        let mut opened = |f: &Frame,
+                          read: &mut Read,
+                          index: io::Result<block::View>,
+                          identities: &mut block::Known| {
+            let mut index = match index {
+                Ok(index) => index,
+                Err(e) if e.kind() == io::ErrorKind::OutOfMemory => return false,
+                Err(_) => {
+                    read.broken = true;
+                    return true;
+                }
+            };
+            let mut exhausted = false;
+            index.collect_series(from, to, |found| {
+                if max_series.is_none_or(|max| identities.len() as u64 > max) {
+                    return false;
+                }
+                if identities.len() >= limit / ID_BYTES {
+                    exhausted = true;
+                    return false;
+                }
+                match identities.entry(found.id) {
+                    // Keep one copy of each series.
+                    Entry::Occupied(known) => found.series = Arc::clone(known.get()),
+                    Entry::Vacant(new) => {
+                        new.insert(Arc::clone(&found.series));
+                        evidence += u64::from(found.evidence);
+                        held += super::block::parsed_bytes(found.size);
+                    }
+                }
+                true
+            });
+            if exhausted || pace.is_some_and(|p| !p.batch(index.index_bytes() as usize)) {
+                return false;
+            }
+            let (resident, work) = index.memory();
+            scratch = scratch.max(threads * (work + resident));
+            if read.candidate || f.min_ns <= to && f.max_ns >= from {
+                held += resident;
+                if held > limit {
+                    return false;
+                }
+                read.binary = Some(index);
+            }
+            true
+        };
+        // No sequences have to be compared for most blocks, so that the order
+        // in which they are opened does not matter.
+        let alone: Vec<_> = reads
+            .iter_mut()
+            .zip(frames)
+            .filter(|(read, f)| f.format == 2 && !read.candidate && !read.broken)
+            .collect();
+        let mut alone = alone.into_iter();
+        // Blocks mostly have the same series. The first one to be read checks
+        // them for all others.
+        if threads > 1
+            && let Some((read, f)) = alone.next()
+        {
+            let index = read.open(f, (from, to), filter.map(|f| (f, &identities)), |_, _| ());
+            if !opened(f, read, index, &mut identities) {
+                return None;
+            }
+        }
+        // What the first block has is enough for the others, most of the time.
+        let known = identities.clone();
+        let hints = filter.map(|f| (f, &known));
+        let complete = with_pool(
+            threads.min(alone.len().max(1)),
+            2 * threads,
+            || (),
+            |(), (read, f): (&mut Read, &Frame)| {
+                let before = super::IO_BYTES.get();
+                let index = read.open(f, (from, to), hints, |_, _| ());
+                let bytes = super::IO_BYTES.replace(before) - before;
+                (read, f, index, bytes)
+            },
+            |pool| {
+                let mut accept = |(read, f, index, bytes): (&mut Read, &Frame, _, u64)| {
+                    super::account_read(bytes as usize);
+                    if opened(f, read, index, &mut identities) {
+                        ControlFlow::Continue(())
+                    } else {
+                        ControlFlow::Break(())
+                    }
+                };
+                for unit in alone {
+                    pool.push(unit, &mut accept)?;
+                }
+                pool.finish(&mut accept)
+            },
+        );
+        if complete.is_break() {
+            return None;
+        }
         loop {
             for (i, (f, read)) in frames.iter().zip(&mut reads).enumerate() {
-                if read.broken || spans.after.0 > 0 && (!read.candidate || f.last < spans.after.0) {
+                if read.broken || !read.candidate || f.last < spans.after.0 {
                     continue;
                 }
                 if f.format == 2 {
-                    let intersects = f.min_ns <= to && f.max_ns >= from;
-                    let partial =
-                        intersects && (filter.is_some() || f.min_ns < from || f.max_ns > to);
                     let visit = |a, b| {
-                        if read.candidate {
-                            spans.add((a, b, i));
-                        }
+                        spans.add((a, b, i));
                     };
                     if let Some(index) = &read.binary {
                         if pace.is_some_and(|p| !p.batch(index.index_bytes() as usize)) {
@@ -172,69 +295,30 @@ impl Plan {
                             return None;
                         }
                     } else {
-                        match block::View::open(
-                            read.pinned.as_ref()?.0.try_clone().ok()?,
-                            f,
-                            partial,
-                            intersects,
-                            filter,
-                            visit,
-                        ) {
-                            Ok(mut index) => {
-                                let mut exhausted = false;
-                                index.collect_series(from, to, |found| {
-                                    if max_series.is_none_or(|max| identities.len() as u64 > max) {
-                                        return false;
-                                    }
-                                    if identities.len() >= limit / ID_BYTES {
-                                        exhausted = true;
-                                        return false;
-                                    }
-                                    if identities.insert(found.id) && found.evidence {
-                                        evidence += 1;
-                                    }
-                                    true
-                                });
-                                if exhausted {
-                                    return None;
-                                }
-                                if pace.is_some_and(|p| !p.batch(index.index_bytes() as usize)) {
-                                    return None;
-                                }
-                                let (resident, work) = index.memory();
-                                scratch = scratch.max(work + resident);
-                                if intersects || read.candidate {
-                                    held += resident;
-                                    if held > limit {
-                                        return None;
-                                    }
-                                    read.binary = Some(index);
-                                }
-                            }
-                            Err(e) if e.kind() == io::ErrorKind::OutOfMemory => return None,
-                            Err(_) => read.broken = true,
-                        }
-                    }
-                } else if read.candidate {
-                    if f.block {
-                        // v1 blocks have no authenticated run list.
-                        if pace.is_some_and(|p| !p.batch(f.len as usize)) {
+                        let hints = filter.map(|f| (f, &identities));
+                        let index = read.open(f, (from, to), hints, visit);
+                        if !opened(f, read, index, &mut identities) {
                             return None;
                         }
-                        match f.read_file(&read.pinned.as_ref()?.0) {
-                            Ok(rows) => {
-                                for r in rows {
-                                    spans.add((r.sequence, r.sequence, i));
-                                }
-                            }
-                            Err(_) => read.broken = true,
-                        }
-                    } else {
-                        spans.add((f.first, f.last, i));
                     }
+                } else if f.block {
+                    // v1 blocks have no authenticated run list.
+                    if pace.is_some_and(|p| !p.batch(f.len as usize)) {
+                        return None;
+                    }
+                    match f.read_file(&read.pinned.as_ref()?.0) {
+                        Ok(rows) => {
+                            for r in rows {
+                                spans.add((r.sequence, r.sequence, i));
+                            }
+                        }
+                        Err(_) => read.broken = true,
+                    }
+                } else {
+                    spans.add((f.first, f.last, i));
                 }
             }
-            scratch = scratch.max(spans.batch.capacity() * size_of::<Span>());
+            sorting = sorting.max(spans.batch.capacity() * size_of::<Span>());
             for (a, b, i) in std::mem::take(&mut spans.batch).into_sorted_vec() {
                 spans.after = (a, b, i);
                 if reads[i].broken {
@@ -294,7 +378,7 @@ impl Plan {
         Some(Self {
             series,
             evidence,
-            workspace_bytes: (held + scratch + identities.len() * ID_BYTES) as u64,
+            workspace_bytes: (held + scratch.max(sorting) + identities.len() * ID_BYTES) as u64,
             reads,
             duplicates,
             union,
@@ -330,22 +414,31 @@ impl Plan {
             .filter(|(_, f)| filter.is_none_or(|filter| f.decoded <= filter.memory / 8))
             .collect();
         let mut series = HashMap::new();
+        let known = &self.identities;
         with_pool(
             threads.clamp(1, units.len().max(1)),
             units.len().max(1),
             || (),
             |(), (read, f): (&mut Read, &Frame)| {
                 let (file, _) = read.pinned.as_ref()?;
-                let mut rows = f.read_file(file).ok()?;
-                let mut series = HashMap::new();
-                rows.retain(|r| {
-                    let s = &r.sample.series;
-                    (from..=to).contains(&r.sample.event_ns)
-                        && series
-                            .entry(Arc::as_ptr(s).addr())
-                            .or_insert_with(|| (Arc::clone(s), filter.is_none_or(|f| f.matches(s))))
-                            .1
-                });
+                let (mut rows, series) =
+                    f.select(file, (from, to), filter, known).or_else(|| {
+                        // In another form. This also finds out whether it is damaged.
+                        let mut rows = f.read_file(file).ok()?;
+                        let mut series = HashMap::new();
+                        rows.retain(|r| {
+                            let s = &r.sample.series;
+                            (from..=to).contains(&r.sample.event_ns)
+                                && series
+                                    .entry(Arc::as_ptr(s).addr())
+                                    .or_insert_with(|| {
+                                        (Arc::clone(s), filter.is_none_or(|f| f.matches(s)))
+                                    })
+                                    .1
+                        });
+                        let series = series.into_values().filter(|(_, selected)| *selected);
+                        Some((rows, series.map(|(s, _)| s).collect()))
+                    })?;
                 rows.shrink_to_fit();
                 let counted = if f.min_ns <= to && f.max_ns >= from {
                     f.count
@@ -360,10 +453,10 @@ impl Plan {
                 Some((counted, series))
             },
             |pool| {
-                let mut accept = |found| {
+                let mut accept = |found: Option<(u64, Vec<Arc<Series>>)>| {
                     if let Some((counted, found)) = found {
                         self.series = self.series.saturating_sub(counted);
-                        series.extend(found);
+                        series.extend(found.into_iter().map(|s| (Arc::as_ptr(&s).addr(), s)));
                     }
                     ControlFlow::Continue(())
                 };
@@ -373,10 +466,14 @@ impl Plan {
                 let _ = pool.finish(&mut accept);
             },
         );
-        for (s, _) in series.values().filter(|(_, selected)| *selected) {
+        // Those of the blocks are counted already.
+        let counted = self.identities.values().map(|s| Arc::as_ptr(s).addr());
+        counted.for_each(|place| drop(series.remove(&place)));
+        for s in series.values() {
             if let Ok(text) = serde_json::to_vec(s.as_ref())
-                && self.identities.insert(super::hash(&text))
+                && let Entry::Vacant(new) = self.identities.entry(super::fold::fingerprint(&text))
             {
+                new.insert(Arc::clone(s));
                 self.series += 1;
                 self.evidence += u64::from(filter.is_some_and(|f| f.only_evidence(s)));
             }

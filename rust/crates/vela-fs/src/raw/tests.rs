@@ -901,6 +901,146 @@ fn a_query_pays_for_the_series_that_it_selects() {
     }
 }
 
+/// Stores with late, repeated and stale samples, restarts and changing bounds,
+/// partly in blocks and partly in the log. What a query reads by series is what
+/// the records of the whole store say.
+#[test]
+fn series_of_a_query_are_those_of_all_records() {
+    use vela_compute::{
+        Limits as ComputeLimits,
+        metric::{MetricPlanV1, Reading, SeriesData},
+    };
+    let mut state = 7u64;
+    let mut random = move |n: u64| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) % n
+    };
+    let mut kinds = [0; 3];
+    for round in 0..40 {
+        let d = Temp::new();
+        let mut w = d.writer();
+        for batch in 0..6 {
+            let mut rows = vec![];
+            for _ in 0..=random(300) {
+                let which = random(9);
+                let most = if random(5) == 0 { 60 } else { 3 };
+                let late = random(most);
+                let at = (100 + batch * 60 - late.min(90)) * 1_000_000;
+                let marker = random(40) == 0;
+                let histogram = |random: &mut dyn FnMut(u64) -> u64, odd: bool| {
+                    let bounds = if odd { vec![1.] } else { vec![1., 2.5] };
+                    let counts: Vec<_> = (0..=bounds.len()).map(|_| random(300)).collect();
+                    V::Explicit(Box::new(vela_core::ExplicitHistogram {
+                        count: counts.iter().sum(),
+                        sum: (random(5) > 0).then(|| random(99) as f64 * 0.1),
+                        min: (random(2) > 0).then_some(0.5),
+                        max: None,
+                        bounds,
+                        bucket_counts: counts,
+                    }))
+                };
+                let value = match which {
+                    _ if marker => V::Stale,
+                    0..3 => V::Int(random(1000).cast_signed() - 300),
+                    3 => V::Double((random(1000) as f64 * 0.01).to_bits()),
+                    4 => V::Double((random(1000) as f64).sqrt().to_bits()),
+                    5 => V::Int(5),
+                    // Only some stores have a series whose bounds change.
+                    6 => histogram(&mut random, round % 3 == 0 && batch == 3),
+                    _ => histogram(&mut random, false),
+                };
+                let mut s = sample(at, value);
+                s.start_ns = if random(30) == 0 { at - 1 } else { 1 };
+                let series = Arc::make_mut(&mut s.series);
+                series.name = format!("m{}", which % 2).into();
+                series
+                    .labels
+                    .insert("which".into(), which.to_string().into());
+                if which >= 6 {
+                    series.kind = Kind::Explicit(Temporality::Cumulative);
+                }
+                rows.push(s);
+            }
+            append(&mut w, rows);
+            if batch < 5 && random(2) == 0 {
+                w.compact(B).unwrap();
+            }
+        }
+        for name in ["m0", "m1", "m.*"] {
+            let op = if name == "m.*" { "=~" } else { "=" };
+            let plan: MetricPlanV1 =
+                serde_json::from_value(serde_json::json!({"version": 1, "nodes": [{
+                    "op": "select",
+                    "matchers": [{"key": "__name__", "op": op, "value": name}],
+                }]}))
+                .unwrap();
+            let plan = plan.check().unwrap();
+            let grid = Grid {
+                from_ms: 450 + random(60),
+                to_ms: 520 + random(60),
+                step_ms: 1,
+            };
+            let from = (grid.from_ms.saturating_sub(plan.lookbehind())) * 1_000_000;
+            let within = from..=grid.to_ms * 1_000_000;
+            let mut limits = ComputeLimits::default().resolve().unwrap();
+            limits.max_threads = 1 + random(4) as usize;
+            let pace = Pacer::new(limits, false);
+            let (_, found, _) = metric_series(&d.0, &plan, grid, &pace, false).unwrap();
+            let mut expected = BTreeMap::<_, Vec<_>>::new();
+            for Record { sample: s, .. } in d.read().records {
+                if within.contains(&s.event_ns) && (op == "=~" || *s.series.name == *name) {
+                    let key = serde_json::to_string(&s.series).unwrap();
+                    let value = match s.value {
+                        V::Explicit(mut h) => {
+                            (h.min, h.max) = (None, None);
+                            V::Explicit(h)
+                        }
+                        other => other,
+                    };
+                    let all = expected.entry(key).or_default();
+                    all.push((s.event_ns, s.start_ns, value));
+                }
+            }
+            let parts = |s: &Sample| (s.event_ns, s.start_ns, s.value.clone());
+            let found: Vec<_> = found
+                .iter()
+                .map(|data| match data {
+                    SeriesData::Samples(all) => {
+                        kinds[0] += 1;
+                        let without = |s: &Sample| {
+                            let mut s = s.clone();
+                            if let V::Explicit(h) = &mut s.value {
+                                (h.min, h.max) = (None, None);
+                            }
+                            parts(&s)
+                        };
+                        (&all[0].series, all.iter().map(without).collect::<Vec<_>>())
+                    }
+                    SeriesData::Numbers(n) => {
+                        kinds[1] += 1;
+                        let value = |x| match x {
+                            Reading::Stale => V::Stale,
+                            Reading::Int(x) => V::Int(x),
+                            Reading::Double(x) => V::Double(x),
+                        };
+                        let at = |i| (n.at_ns[i], n.start_ns.at(i), value(n.values[i]));
+                        (&n.series, (0..n.len()).map(at).collect())
+                    }
+                    SeriesData::Distributions(all) => {
+                        kinds[2] += 1;
+                        (&all.series, all.samples().map(|s| parts(&s)).collect())
+                    }
+                })
+                .map(|(s, all)| (serde_json::to_string(s).unwrap(), all))
+                .collect();
+            assert_eq!(found, expected.into_iter().collect::<Vec<_>>());
+        }
+    }
+    assert!(kinds.iter().all(|n| *n > 20), "{kinds:?}");
+}
+
 #[test]
 fn compaction_faults_preserve_late_sequence_ledger() {
     for stage in [

@@ -7,9 +7,10 @@ use std::{collections::HashMap, ops::Deref, sync::Arc};
 pub struct Labels(Arc<Shared>);
 #[derive(Debug)]
 struct Shared {
-    set: LabelSet,
+    set: Arc<LabelSet>,
     id: usize,
     bytes: usize,
+    bucket: bool,
 }
 impl Labels {
     /// Equal exactly for equal label sets of one [`Interner`], and dense.
@@ -19,6 +20,25 @@ impl Labels {
     pub(super) fn bytes(&self) -> usize {
         self.0.bytes
     }
+    /// Whether there is a label `le`.
+    pub(super) fn is_bucket(&self) -> bool {
+        self.0.bucket
+    }
+}
+/// Orders label sets as they order themselves, with a single comparison.
+pub(super) fn sort_key(set: &LabelSet) -> Vec<u8> {
+    let mut key = Vec::with_capacity(set.iter().map(|(k, v)| k.len() + v.len() + 4).sum());
+    for text in set.iter().flat_map(|(k, v)| [k, v]) {
+        for (i, part) in text.as_bytes().split(|b| *b == 0).enumerate() {
+            if i > 0 {
+                key.extend([0, 1]);
+            }
+            key.extend(part);
+        }
+        // A text is before those that it begins.
+        key.extend([0, 0]);
+    }
+    key
 }
 impl Deref for Labels {
     type Target = LabelSet;
@@ -47,7 +67,7 @@ const DERIVES: usize = 3;
 
 #[derive(Default)]
 pub(super) struct Interner {
-    sets: HashMap<LabelSet, Labels>,
+    sets: HashMap<Arc<LabelSet>, Labels>,
     derived: Vec<Vec<Option<Labels>>>,
     /// What the sets occupy.
     pub(super) bytes: u64,
@@ -56,13 +76,15 @@ impl Interner {
     pub(super) fn len(&self) -> usize {
         self.sets.len()
     }
-    pub(super) fn intern(&mut self, set: LabelSet) -> Labels {
+    pub(super) fn intern(&mut self, set: impl Into<Arc<LabelSet>>) -> Labels {
+        let set = set.into();
         if let Some(l) = self.sets.get(&set) {
             return l.clone();
         }
         let bytes = label_bytes(&set);
         let l = Labels(Arc::new(Shared {
-            set: set.clone(),
+            set: Arc::clone(&set),
+            bucket: set.contains_key("le"),
             id: self.sets.len(),
             bytes,
         }));
@@ -123,5 +145,31 @@ impl Positions {
     }
     pub(super) fn get(&self, l: &Labels) -> Option<usize> {
         self.0.get(l.id()).copied().filter(|at| *at != usize::MAX)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sort_keys_order_label_sets() {
+        let words = [
+            "", "\0", "\0\0", "\0a", "\u{1}", "a", "a\0", "a\0b", "ab", "b", "\u{e9}",
+        ];
+        let mut sets = vec![LabelSet::new()];
+        for (i, k) in words.iter().enumerate() {
+            for v in words {
+                let mut set = LabelSet::from([((*k).into(), v.into())]);
+                sets.push(set.clone());
+                set.insert(words[(i + 4) % words.len()].into(), v.into());
+                sets.push(set);
+            }
+        }
+        for a in &sets {
+            for b in &sets {
+                assert_eq!(sort_key(a).cmp(&sort_key(b)), a.cmp(b), "{a:?} {b:?}");
+            }
+        }
     }
 }

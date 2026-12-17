@@ -3,6 +3,8 @@
 //! follows EOF or directory listings to discover committed data.
 mod block;
 mod codec;
+mod fold;
+mod inflate;
 mod read_plan;
 mod segments;
 mod selector;
@@ -16,16 +18,19 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
-    io::{self, Read},
+    io,
     ops::ControlFlow,
     path::{Path, PathBuf},
-    sync::atomic::AtomicU64,
+    sync::{Arc, atomic::AtomicU64},
 };
 use vela_compute::{
     EXHAUSTED, Pacer,
-    metric::{Bounds, Checked, Cost, Error, Grid, SAMPLE_BYTES},
+    metric::{Bounds, Checked, Cost, Error, Grid, SAMPLE_BYTES, SeriesData},
 };
-use vela_core::{Coverage, raw::Sample};
+use vela_core::{
+    Coverage,
+    raw::{Sample, Series},
+};
 #[cfg(test)]
 pub(crate) use writer::boundary;
 pub use writer::{Budget, Deferral, Limits, Outcome, Watermark, WriteError, Writer, take_written};
@@ -187,31 +192,61 @@ impl Frame {
         let file = secure::open_regular_file_read(&root.join(self.name()))?;
         self.read_file(&file)
     }
-    fn read_file(&self, file: &File) -> io::Result<Vec<Record>> {
+    /// The authenticated content of the frame.
+    fn read_data(&self, file: &File) -> io::Result<inflate::Lease> {
         if self.decoded > MAX_FRAME
             || self.len > MAX_FRAME as u64
             || self.block && file.metadata()?.len() != self.len
         {
             return Err(invalid());
         }
-        let buf = pread(file, self.offset, self.len as usize)?;
-        if hash(&buf) != self.digest {
+        let mut frame = inflate::lease()?;
+        frame.read(file, self.offset, self.len as usize)?;
+        if hash(&frame.compressed) != self.digest {
             return Err(invalid());
         }
-        let mut decoder = zstd::stream::read::Decoder::new(buf.as_slice())?;
-        decoder.window_log_max(25)?;
-        let mut data = Vec::with_capacity(self.decoded + 1);
-        decoder
-            .take(self.decoded as u64 + 1)
-            .read_to_end(&mut data)?;
-        drop(buf);
-        if data.len() != self.decoded {
-            return Err(invalid());
-        }
+        frame.run(self.decoded)?;
+        Ok(frame)
+    }
+    /// The records of a WAL frame that a query selects, and their series.
+    /// Returns nothing if the frame has to be read in full.
+    fn select(
+        &self,
+        file: &File,
+        (from, to): (u64, u64),
+        filter: Option<&Filter>,
+        known: &block::Known,
+    ) -> Option<(Vec<Record>, Vec<Arc<Series>>)> {
+        let frame = self.read_data(file).ok()?;
+        let found = wal::select(&frame.data, (from, to), |text, parts| {
+            let Some(filter) = filter else {
+                return Some(Some(block::series(text.as_bytes()).ok()?));
+            };
+            let possible = match parts {
+                Some(parts) => filter.possible(parts.name, parts.service),
+                None => filter.possible_text(text)?,
+            };
+            if !possible {
+                return Some(None);
+            }
+            // What is known was selected before.
+            if let Some(series) = known.get(&fold::fingerprint(text.as_bytes())) {
+                return Some(Some(Arc::clone(series)));
+            }
+            let series = block::series(text.as_bytes()).ok()?;
+            Some(filter.matches(&series).then_some(series))
+        })?;
+        (found.count == self.count
+            && found.sequences == (self.first, self.last)
+            && found.times == (self.min_ns, self.max_ns))
+            .then_some((found.rows, found.series))
+    }
+    fn read_file(&self, file: &File) -> io::Result<Vec<Record>> {
+        let frame = self.read_data(file)?;
         let rows: Vec<Record> = if self.block {
-            codec::unpack(&data)?
+            codec::unpack(&frame.data)?
         } else {
-            wal::parse(&data)?
+            wal::parse(&frame.data)?
         };
         if rows.len() as u64 != self.count
             || rows.iter().any(|r| !r.sample.valid())
@@ -329,21 +364,27 @@ fn account_read(n: usize) {
     IO_BYTES.set(IO_BYTES.get().saturating_add(n as u64));
 }
 fn pread(file: &File, offset: u64, n: usize) -> io::Result<Vec<u8>> {
+    let mut data = vec![];
+    pread_into(file, offset, n, &mut data)?;
+    Ok(data)
+}
+fn pread_into(file: &File, offset: u64, n: usize, data: &mut Vec<u8>) -> io::Result<()> {
     account_read(n);
-    let mut data = vec![0; n];
+    data.clear();
+    data.resize(n, 0);
     #[cfg(unix)]
-    std::os::unix::fs::FileExt::read_exact_at(file, &mut data, offset)?;
+    std::os::unix::fs::FileExt::read_exact_at(file, data, offset)?;
     #[cfg(not(unix))]
     {
         use std::io::Seek;
         let mut f = file.try_clone()?;
         let saved = f.stream_position()?;
         f.seek(io::SeekFrom::Start(offset))?;
-        let result = f.read_exact(&mut data);
+        let result = f.read_exact(data);
         f.seek(io::SeekFrom::Start(saved))?;
         result?;
     }
-    Ok(data)
+    Ok(())
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -473,8 +514,6 @@ pub fn metric_snapshot(
 ) -> Result<(Snapshot, Option<Cost>), Error> {
     snapshot(data_dir, plan, grid, pace, explain, None)
 }
-/// The samples of each series, ordered by time and sequence.
-pub type SeriesSamples = Vec<Vec<Sample>>;
 /// As [`metric_snapshot`], but the samples come apart from the snapshot and
 /// by series.
 pub fn metric_series(
@@ -483,7 +522,7 @@ pub fn metric_series(
     grid: Grid,
     pace: &Pacer,
     explain: bool,
-) -> Result<(Snapshot, SeriesSamples, Option<Cost>), Error> {
+) -> Result<(Snapshot, Vec<SeriesData>, Option<Cost>), Error> {
     let mut segments = Segments::default();
     let (view, cost) = snapshot(data_dir, plan, grid, pace, explain, Some(&mut segments))?;
     Ok((view, segments.series(), cost))
@@ -819,8 +858,8 @@ fn scan(
                     exhausted = true;
                     return ControlFlow::Break(());
                 };
-                if let Ok((skipped, rows)) = unit {
-                    retained += u128::from(skipped);
+                if let Ok(rows) = unit {
+                    retained += u128::from(frame.count);
                     segments.add(rows);
                 } else {
                     damaged = true;

@@ -50,11 +50,14 @@ shares one lockstep version.
   records in place and makes both search indexes in one pass over the text.
 - Segments are compressed with the fast strategy of zstd at level 3 and take 3%
   to 14% less space. They remain ordinary zstd files.
-- `vela metrics query` is about three times as fast for gauges and more than ten
-  times as fast for rates over many series. It reads blocks with several threads.
-  With thousands of series in each block, checking the series of the blocks took
-  most of the time. Queries of a host with 10,000 series take a third to a tenth
-  of it. The process remembers up to 4 MiB of facts about series that it checked.
+- `vela metrics query` is about five times as fast for gauges and more than twenty
+  times as fast for rates and quantiles over many series. It reads blocks with
+  several threads, and only the columns that a query evaluates. Counters and
+  histograms are evaluated from these columns, and records that are not in a
+  block yet are parsed only if the query selects them. Queries of a host with
+  10,000 series take at most a third of the time. The process
+  remembers up to 4 MiB of facts about series that it checked. Results are
+  unchanged.
 - Metric ingest needs less than a third of the CPU time, and accepts more than
   twice as many points per second from one sender. Labels are parsed and written
   once, and blocks are made from the records in memory. The write-ahead log grows

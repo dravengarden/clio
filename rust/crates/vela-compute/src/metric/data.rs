@@ -6,9 +6,255 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, sync::Arc};
 use vela_core::{
-    Coverage,
+    Coverage, ExplicitHistogram,
     raw::{Kind, Sample, SampleValue as V},
 };
+
+/// A value that is not a distribution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reading {
+    Stale,
+    Int(i64),
+    /// IEEE 754 bits.
+    Double(u64),
+}
+impl Reading {
+    #[must_use]
+    pub fn of(value: &V) -> Option<Self> {
+        match value {
+            V::Stale => Some(Self::Stale),
+            V::Int(x) => Some(Self::Int(*x)),
+            V::Double(x) => Some(Self::Double(*x)),
+            _ => None,
+        }
+    }
+}
+/// Where the intervals of samples began. It mostly stays the same.
+#[derive(Debug)]
+pub enum Starts {
+    Same(u64),
+    Each(Vec<u64>),
+}
+impl Starts {
+    #[must_use]
+    pub fn at(&self, i: usize) -> u64 {
+        match self {
+            Self::Same(x) => *x,
+            Self::Each(all) => all[i],
+        }
+    }
+    fn pick(&mut self, order: &[usize]) {
+        if let Self::Each(all) = self {
+            *all = order.iter().map(|&i| all[i]).collect();
+        }
+    }
+    /// Append `n` starts to the `len` that are here.
+    fn extend(&mut self, len: usize, other: &Self, n: usize) {
+        match (&mut *self, other) {
+            (Self::Same(a), Self::Same(b)) if len == 0 || a == b => *a = *b,
+            _ => {
+                if let Self::Same(x) = *self {
+                    *self = Self::Each(vec![x; len]);
+                }
+                let Self::Each(all) = self else {
+                    unreachable!()
+                };
+                match other {
+                    Self::Same(x) => all.resize(len + n, *x),
+                    Self::Each(more) => all.extend(more),
+                }
+            }
+        }
+    }
+}
+/// The samples of one series of numbers by column, ordered by event time and
+/// committed sequence. Columns are of equal length.
+#[derive(Debug)]
+pub struct Numbers {
+    pub series: Arc<Series>,
+    pub at_ns: Vec<u64>,
+    pub start_ns: Starts,
+    pub values: Vec<Reading>,
+}
+impl Numbers {
+    /// Whether a series can be read by column. Evidence of scrapes is looked
+    /// at sample by sample.
+    #[must_use]
+    pub fn fit(series: &Series) -> bool {
+        matches!(series.kind, Kind::Gauge | Kind::Sum { .. }) && !evidence(series)
+    }
+    #[must_use]
+    pub fn new(series: Arc<Series>, capacity: usize) -> Self {
+        Self {
+            series,
+            at_ns: Vec::with_capacity(capacity),
+            start_ns: Starts::Same(0),
+            values: Vec::with_capacity(capacity),
+        }
+    }
+    /// Append later samples of the same series.
+    pub fn extend(&mut self, other: &Self) {
+        self.start_ns
+            .extend(self.at_ns.len(), &other.start_ns, other.len());
+        self.at_ns.extend(&other.at_ns);
+        self.values.extend(&other.values);
+    }
+    pub fn push(&mut self, at_ns: u64, start_ns: u64, value: Reading) {
+        self.start_ns
+            .extend(self.at_ns.len(), &Starts::Same(start_ns), 1);
+        self.at_ns.push(at_ns);
+        self.values.push(value);
+    }
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.at_ns.len()
+    }
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.at_ns.is_empty()
+    }
+    fn pick(&mut self, order: &[usize]) {
+        self.start_ns.pick(order);
+        self.at_ns = order.iter().map(|&i| self.at_ns[i]).collect();
+        self.values = order.iter().map(|&i| self.values[i]).collect();
+    }
+    /// Order the samples by time. Those of the same time stay as they are.
+    pub fn sort(&mut self) {
+        self.pick(&by_time(&self.at_ns));
+    }
+}
+/// The samples of one series of explicit histograms by column, ordered as
+/// [`Numbers`] are. All have the same bounds.
+#[derive(Debug)]
+pub struct Distributions {
+    pub series: Arc<Series>,
+    pub at_ns: Vec<u64>,
+    pub start_ns: Starts,
+    pub counts: Vec<u64>,
+    pub sums: Vec<Option<f64>>,
+    pub bounds: Arc<[f64]>,
+    /// The number of buckets of a sample.
+    pub width: usize,
+    /// Of all samples, one after the other.
+    pub bucket_counts: Vec<u64>,
+}
+impl Distributions {
+    #[must_use]
+    pub fn new(series: Arc<Series>, bounds: Arc<[f64]>, width: usize, capacity: usize) -> Self {
+        Self {
+            series,
+            at_ns: Vec::with_capacity(capacity),
+            start_ns: Starts::Same(0),
+            counts: Vec::with_capacity(capacity),
+            sums: Vec::with_capacity(capacity),
+            bounds,
+            width,
+            bucket_counts: Vec::with_capacity(capacity * width),
+        }
+    }
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.at_ns.len()
+    }
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.at_ns.is_empty()
+    }
+    /// The bucket counts of a sample.
+    #[must_use]
+    pub fn buckets(&self, i: usize) -> &[u64] {
+        &self.bucket_counts[i * self.width..(i + 1) * self.width]
+    }
+    /// Whether samples with these bounds and buckets belong here.
+    #[must_use]
+    pub fn fits(&self, bounds: &[f64], width: usize) -> bool {
+        let bits = |x: &f64| x.to_bits();
+        self.width == width && self.bounds.iter().map(bits).eq(bounds.iter().map(bits))
+    }
+    /// Append later samples of the same series, which have to fit.
+    pub fn extend(&mut self, other: &Self) {
+        self.start_ns
+            .extend(self.at_ns.len(), &other.start_ns, other.len());
+        self.at_ns.extend(&other.at_ns);
+        self.counts.extend(&other.counts);
+        self.sums.extend(&other.sums);
+        self.bucket_counts.extend(&other.bucket_counts);
+    }
+    pub fn push(&mut self, at_ns: u64, start_ns: u64, h: &ExplicitHistogram) {
+        self.start_ns
+            .extend(self.at_ns.len(), &Starts::Same(start_ns), 1);
+        self.at_ns.push(at_ns);
+        self.counts.push(h.count);
+        self.sums.push(h.sum);
+        self.bucket_counts.extend(&h.bucket_counts);
+    }
+    /// As samples. Nothing but what a query evaluates is known.
+    pub fn samples(&self) -> impl Iterator<Item = Sample> + '_ {
+        (0..self.len()).map(|i| Sample {
+            series: Arc::clone(&self.series),
+            start_ns: self.start_ns.at(i),
+            event_ns: self.at_ns[i],
+            received_ns: self.at_ns[i],
+            explicit_time: true,
+            flags: 0,
+            value: V::Explicit(Box::new(ExplicitHistogram {
+                count: self.counts[i],
+                sum: self.sums[i],
+                min: None,
+                max: None,
+                bounds: self.bounds.to_vec(),
+                bucket_counts: self.buckets(i).to_vec(),
+            })),
+        })
+    }
+    /// Take the samples at these places, in this order.
+    fn pick(&mut self, order: &[usize]) {
+        let buckets = order.iter().flat_map(|&i| self.buckets(i)).copied();
+        self.bucket_counts = buckets.collect();
+        self.start_ns.pick(order);
+        self.at_ns = order.iter().map(|&i| self.at_ns[i]).collect();
+        self.counts = order.iter().map(|&i| self.counts[i]).collect();
+        self.sums = order.iter().map(|&i| self.sums[i]).collect();
+    }
+    pub fn sort(&mut self) {
+        self.pick(&by_time(&self.at_ns));
+    }
+}
+/// The places of samples in the order of their times. Those of the same time
+/// stay as they are.
+fn by_time(at_ns: &[u64]) -> Vec<usize> {
+    let mut order: Vec<_> = (0..at_ns.len()).collect();
+    order.sort_by_key(|&i| at_ns[i]);
+    order
+}
+/// The places of the samples that count: of those at the same time, the last
+/// one. Nothing if all do.
+fn distinct(at_ns: &[u64]) -> Option<Vec<usize>> {
+    let later = |i: &usize| at_ns.get(i + 1) != Some(&at_ns[*i]);
+    let all = at_ns.windows(2).all(|w| w[0] != w[1]);
+    (!all).then(|| (0..at_ns.len()).filter(later).collect())
+}
+/// The samples of one series. A list of samples is ordered as [`Numbers`] are.
+#[derive(Debug)]
+pub enum SeriesData {
+    Samples(Vec<Sample>),
+    Numbers(Numbers),
+    Distributions(Distributions),
+}
+impl SeriesData {
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Samples(s) => s.len(),
+            Self::Numbers(n) => n.len(),
+            Self::Distributions(d) => d.len(),
+        }
+    }
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Gap {
@@ -110,7 +356,7 @@ struct Known {
     /// Keeps the address, which is the key, from being used again.
     _series: Arc<Series>,
     /// Present until the first sample decides about the series.
-    labels: Option<LabelSet>,
+    labels: Option<Arc<LabelSet>>,
     size: usize,
     target: Option<String>,
     slot: Option<usize>,
@@ -122,15 +368,23 @@ impl Known {
             _series: Arc::clone(series),
             size: label_bytes(&l),
             target: target(series, &l).cloned(),
-            labels: Some(l),
+            labels: Some(Arc::new(l)),
             slot: None,
         }
     }
 }
 
-/// Whether a sample tells about the scrape itself.
-fn evidence(s: &Sample) -> bool {
-    s.series.name.as_ref() == "up" || s.series.name.starts_with("scrape_")
+/// Whether the samples of a series tell about the scrape itself.
+fn evidence(s: &Series) -> bool {
+    s.name.as_ref() == "up" || s.name.starts_with("scrape_")
+}
+
+fn collision() -> super::Error {
+    error(
+        "METRIC_IDENTITY",
+        [0, 0],
+        "disambiguate colliding or incompatible series",
+    )
 }
 
 /// What one call of [`Dataset::load`] keeps. The series move to
@@ -151,13 +405,13 @@ struct Load<'a> {
 }
 impl Load<'_> {
     /// Samples of one series share it, so its labels are projected once.
-    fn identity(&mut self, s: &Sample) -> &mut Known {
-        let series = Arc::as_ptr(&s.series);
+    fn identity(&mut self, s: &Arc<Series>) -> &mut Known {
+        let series = Arc::as_ptr(s);
         if self.current.0 != series {
             let next = self.identities.len();
             let i = *self.known.entry(series).or_insert(next);
             if i == next {
-                let known = Known::new(&s.series);
+                let known = Known::new(s);
                 self.bytes = self.bytes.saturating_add(known.size);
                 self.identities.push(known);
             }
@@ -168,15 +422,23 @@ impl Load<'_> {
 }
 #[derive(Default)]
 struct Slots {
-    by_labels: BTreeMap<LabelSet, usize>,
-    all: Vec<(LabelSet, Vec<Sample>)>,
+    by_labels: HashMap<Arc<LabelSet>, usize>,
+    all: Vec<(Arc<LabelSet>, SeriesData)>,
 }
 impl Slots {
-    fn add(&mut self, l: LabelSet, points: Vec<Sample>) -> usize {
-        self.by_labels.insert(l.clone(), self.all.len());
+    fn add(&mut self, l: Arc<LabelSet>, points: SeriesData) -> usize {
+        self.by_labels.insert(Arc::clone(&l), self.all.len());
         self.all.push((l, points));
         self.all.len() - 1
     }
+}
+
+/// Where the series of a selector come from.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Origin {
+    push: bool,
+    /// Scrapes can tell whether samples are missing.
+    pull: bool,
 }
 
 #[derive(Debug, Default)]
@@ -187,18 +449,25 @@ pub struct Dataset {
     pub exhausted: bool,
     pub sources_tried: Vec<String>,
     pub unavailable: bool,
-    pub(super) index: BTreeMap<usize, Vec<LabelSet>>,
+    /// Series that are not in `series`. None is a list of samples.
+    pub(super) columns: HashMap<Arc<LabelSet>, SeriesData>,
+    pub(super) index: BTreeMap<usize, Vec<Arc<LabelSet>>>,
     pub(super) regex_work: u64,
     pub(super) retained_bytes: u64,
 }
 impl Dataset {
+    /// The labels of all series.
+    fn labels(&self) -> impl Iterator<Item = &LabelSet> {
+        let columns = self.columns.keys().map(AsRef::as_ref);
+        self.series.keys().chain(columns)
+    }
     /// A populated vector can still be missing an expected group.
     /// A push sibling cannot prove the absent group was scraped.
     #[must_use]
     pub fn proves_membership(&self, target: Option<&str>) -> bool {
         !self.targets.is_empty()
             && target.is_none_or(|id| self.targets.contains_key(id))
-            && self.series.keys().all(|l| {
+            && self.labels().all(|l| {
                 l.get("__scope__").is_some_and(|s| s == "vela.pull")
                     && l.get("__service__").is_some_and(|s| s == "prometheus")
                     && l.get("target_id")
@@ -229,7 +498,7 @@ impl Dataset {
     pub fn load_series(
         &mut self,
         c: &Checked,
-        series: Vec<Vec<Sample>>,
+        series: Vec<SeriesData>,
         pace: &Pacer,
     ) -> Result<Vec<MetricType>> {
         self.fill(c, pace, false, |data, load| {
@@ -238,6 +507,15 @@ impl Dataset {
                     data.exhausted = true;
                     break;
                 }
+                let samples = match samples {
+                    SeriesData::Samples(samples) => samples,
+                    columns => {
+                        if !data.add_columns(load, columns)? {
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                };
                 let Err(samples) = data.add_series(load, samples)? else {
                     continue;
                 };
@@ -294,7 +572,12 @@ impl Dataset {
             bytes: 0,
         };
         let result = rows(self, &mut load);
-        self.series.extend(load.slots.all);
+        for (l, points) in load.slots.all {
+            match points {
+                SeriesData::Samples(s) => drop(self.series.insert(Arc::unwrap_or_clone(l), s)),
+                columns => drop(self.columns.insert(l, columns)),
+            }
+        }
         result?;
         self.retained_bytes = load.bytes as u64;
         self.finish_ticks();
@@ -310,9 +593,9 @@ impl Dataset {
         let Some(first) = samples.first() else {
             return Ok(Ok(()));
         };
-        let target = load.identity(first).target.clone();
+        let target = load.identity(&first.series).target.clone();
         let histograms = matches!(first.series.kind, Kind::Explicit(_) | Kind::Exponential(_));
-        let simple = !(histograms || target.is_some() && evidence(first))
+        let simple = !(histograms || target.is_some() && evidence(&first.series))
             && samples
                 .windows(2)
                 .all(|w| w[0].event_ns < w[1].event_ns && Arc::ptr_eq(&w[0].series, &w[1].series));
@@ -323,7 +606,7 @@ impl Dataset {
         if !simple
             || bytes > load.max_bytes
             || load.samples + count as u64 > load.c.plan.limits.max_scanned_samples
-            || load.identity(first).slot.is_some()
+            || load.identity(&first.series).slot.is_some()
         {
             return Ok(Err(samples));
         }
@@ -332,8 +615,8 @@ impl Dataset {
         }
         let before = std::mem::replace(&mut load.bytes, bytes);
         load.samples += count as u64;
-        if self.select(load, first)?
-            && let Some(slot) = load.identity(first).slot
+        if self.select(load, &first.series)?
+            && let Some(slot) = load.identity(&first.series).slot
         {
             let points = &mut load.slots.all[slot].1;
             if !points.is_empty() {
@@ -342,9 +625,63 @@ impl Dataset {
                 load.bytes = before;
                 return Ok(Err(samples));
             }
-            *points = samples;
+            *points = SeriesData::Samples(samples);
         }
         Ok(Ok(()))
+    }
+    /// Takes all samples of a series at once. Returns false when a limit does
+    /// not permit that. The answer is truncated then, so none of them count.
+    fn add_columns(&mut self, load: &mut Load, mut columns: SeriesData) -> Result<bool> {
+        let (series, width) = match &columns {
+            SeriesData::Samples(_) => unreachable!("samples are not columns"),
+            SeriesData::Numbers(n) => (Arc::clone(&n.series), 0),
+            SeriesData::Distributions(d) => (Arc::clone(&d.series), d.width),
+        };
+        let count = columns.len() as u64;
+        if count == 0 {
+            return Ok(true);
+        }
+        if let Some(id) = &load.identity(&series).target
+            && !self.targets.contains_key(id)
+        {
+            self.targets.insert(id.clone(), BTreeMap::new());
+        }
+        let limits = &load.c.plan.limits;
+        let bytes = count.saturating_mul(SAMPLE_BYTES + width as u64 * 48);
+        load.bytes = load.bytes.saturating_add(bytes as usize);
+        load.buckets = load.buckets.saturating_add(count * width as u64);
+        load.samples = load.samples.saturating_add(count);
+        if load.bytes > load.max_bytes
+            || load.buckets > limits.max_histogram_buckets
+            || load.samples > limits.max_scanned_samples
+        {
+            self.exhausted = true;
+            return Ok(false);
+        }
+        if !self.select(load, &series)? {
+            return Ok(false);
+        }
+        if let Some(slot) = load.identity(&series).slot {
+            let points = &mut load.slots.all[slot].1;
+            if !points.is_empty() {
+                return Err(collision());
+            }
+            match &mut columns {
+                SeriesData::Samples(_) => {}
+                SeriesData::Numbers(n) => {
+                    if let Some(places) = distinct(&n.at_ns) {
+                        n.pick(&places);
+                    }
+                }
+                SeriesData::Distributions(d) => {
+                    if let Some(places) = distinct(&d.at_ns) {
+                        d.pick(&places);
+                    }
+                }
+            }
+            *points = columns;
+        }
+        Ok(true)
     }
     /// Returns false when a limit does not permit more samples.
     fn add(&mut self, load: &mut Load, s: Sample) -> Result<bool> {
@@ -356,7 +693,7 @@ impl Dataset {
             }
             _ => 0,
         };
-        let known = load.identity(&s);
+        let known = load.identity(&s.series);
         if let Some(id) = &known.target {
             self.observe_target(&s, id);
         }
@@ -370,20 +707,18 @@ impl Dataset {
             return Ok(false);
         }
         load.samples += 1;
-        if !self.select(load, &s)? {
+        if !self.select(load, &s.series)? {
             return Ok(false);
         }
-        let Some(slot) = load.identity(&s).slot else {
+        let Some(slot) = load.identity(&s.series).slot else {
             return Ok(true);
         };
-        let points = &mut load.slots.all[slot].1;
+        let SeriesData::Samples(points) = &mut load.slots.all[slot].1 else {
+            return Err(collision());
+        };
         if let Some(last) = points.last() {
             if !Arc::ptr_eq(&last.series, &s.series) && last.series != s.series {
-                return Err(error(
-                    "METRIC_IDENTITY",
-                    [0, 0],
-                    "disambiguate colliding or incompatible series",
-                ));
+                return Err(collision());
             }
             if last.event_ns == s.event_ns {
                 points.pop();
@@ -394,7 +729,7 @@ impl Dataset {
     }
     /// Find out where the samples of a series belong. Returns false when a
     /// limit does not permit more samples.
-    fn select(&mut self, load: &mut Load, s: &Sample) -> Result<bool> {
+    fn select(&mut self, load: &mut Load, s: &Arc<Series>) -> Result<bool> {
         let c = load.c;
         let known = load.identity(s);
         let size = known.size;
@@ -405,11 +740,15 @@ impl Dataset {
             return Ok(true);
         };
         // Another identity can project to the same labels.
-        let mut slot = load.slots.by_labels.get(&l).copied();
+        let mut slot = load.slots.by_labels.get(&*l).copied();
         if slot.is_none()
-            && let Some((l, points)) = self.series.remove_entry(&l)
+            && let Some((l, points)) = self.series.remove_entry(&*l)
         {
-            slot = Some(load.slots.add(l, points));
+            slot = Some(load.slots.add(Arc::new(l), SeriesData::Samples(points)));
+        } else if slot.is_none()
+            && let Some((l, columns)) = self.columns.remove_entry(&*l)
+        {
+            slot = Some(load.slots.add(l, columns));
         }
         if slot.is_none() {
             let mut keep = false;
@@ -431,7 +770,7 @@ impl Dataset {
                     break;
                 }
                 if c.matches(i, &l) {
-                    let meta = (s.series.kind, s.series.unit.to_string());
+                    let meta = (s.kind, s.unit.to_string());
                     if !load.diagnostic
                         && load
                             .catalog
@@ -449,20 +788,20 @@ impl Dataset {
                         self.exhausted = true;
                         return Ok(false);
                     }
-                    self.index.entry(i).or_default().push(l.clone());
+                    self.index.entry(i).or_default().push(Arc::clone(&l));
                     keep = true;
                 }
             }
             if !keep {
                 return Ok(true);
             }
-            if (self.series.len() + load.slots.all.len()) as u64
+            if (self.series.len() + self.columns.len() + load.slots.all.len()) as u64
                 >= c.plan.limits.max_selected_series
             {
                 self.exhausted = true;
                 return Ok(false);
             }
-            slot = Some(load.slots.add(l, vec![]));
+            slot = Some(load.slots.add(l, SeriesData::Samples(vec![])));
         }
         load.identity(s).slot = slot;
         Ok(true)
@@ -479,7 +818,7 @@ impl Dataset {
             } else {
                 self.targets.entry(id.to_owned()).or_default()
             };
-            if evidence(s) {
+            if evidence(&s.series) {
                 let tick = ticks.entry(s.event_ns).or_insert_with(|| {
                     added = true;
                     Tick::default()
@@ -534,11 +873,32 @@ impl Dataset {
             }
         }
     }
+    pub(super) fn origin(&self, c: &Checked, i: usize) -> Origin {
+        let labels = || self.index.get(&i).into_iter().flatten();
+        // A successful pull cannot certify a push series, nor a different
+        // service. A stale push marker by itself is never proof of absence.
+        let push = labels().any(|l| {
+            l.get("__scope__").is_none_or(|s| s != "vela.pull")
+                || l.get("__service__").is_none_or(|s| s != "prometheus")
+        });
+        let other = c.plan.nodes[i].matchers.iter().any(|m| {
+            m.op == "="
+                && matches!(m.key.as_str(), "__service__" | "__scope__")
+                && m.value
+                    != if m.key == "__service__" {
+                        "prometheus"
+                    } else {
+                        "vela.pull"
+                    }
+        });
+        let pull = !other && (!push || labels().any(|l| l.contains_key("target_id")));
+        Origin { push, pull }
+    }
     #[allow(clippy::too_many_arguments)]
     pub(super) fn evidence(
         &self,
         c: &Checked,
-        i: usize,
+        (i, origin): (usize, Origin),
         from: u64,
         to: u64,
         empty: bool,
@@ -558,30 +918,7 @@ impl Dataset {
                 })
         };
         let mut known = false;
-        // A successful pull cannot certify a push series, nor a different
-        // service. A stale push marker by itself is never proof of absence.
-        let push = self.index.get(&i).into_iter().flatten().any(|l| {
-            l.get("__scope__").is_none_or(|s| s != "vela.pull")
-                || l.get("__service__").is_none_or(|s| s != "prometheus")
-        });
-        let other = n.matchers.iter().any(|m| {
-            m.op == "="
-                && matches!(m.key.as_str(), "__service__" | "__scope__")
-                && m.value
-                    != if m.key == "__service__" {
-                        "prometheus"
-                    } else {
-                        "vela.pull"
-                    }
-        });
-        let pull = !other
-            && (!push
-                || self
-                    .index
-                    .get(&i)
-                    .into_iter()
-                    .flatten()
-                    .any(|l| l.contains_key("target_id")));
+        let Origin { push, pull } = origin;
         if empty && push {
             q.note(Coverage::Unverified, "push_silence");
         }

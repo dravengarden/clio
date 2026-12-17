@@ -12,7 +12,15 @@ pub(super) fn put(mut n: u64, out: &mut Vec<u8>) {
     }
     out.push(n as u8);
 }
+#[inline]
 pub(super) fn get(bytes: &mut &[u8]) -> io::Result<u64> {
+    if let [b @ 0..128, rest @ ..] = *bytes {
+        *bytes = rest;
+        return Ok(u64::from(*b));
+    }
+    get_long(bytes)
+}
+fn get_long(bytes: &mut &[u8]) -> io::Result<u64> {
     let mut n = 0;
     for shift in (0..64).step_by(7) {
         let (&b, rest) = bytes.split_first().ok_or_else(invalid)?;
