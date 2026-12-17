@@ -1572,6 +1572,21 @@ enum Failed {
     Final(StatusCode, i32, String),
 }
 
+/// Read what is left of a request without keeping it. If the connection closed
+/// earlier, the sender would see a reset instead of the answer, and could give
+/// up instead of sending the request again.
+async fn discard_body(mut body: Incoming, max_bytes: usize) {
+    let mut left = max_bytes;
+    let _ = tokio::time::timeout(BODY_READ_TIMEOUT, async {
+        while left > 0
+            && let Some(Ok(frame)) = body.frame().await
+        {
+            left = left.saturating_sub(frame.data_ref().map_or(0, Bytes::len));
+        }
+    })
+    .await;
+}
+
 /// Ask for the whole request again later.
 fn refuse(is_json: bool, refused: Refused) -> Response<Full<Bytes>> {
     let (status, code, msg, wait) = match refused {
@@ -1687,6 +1702,7 @@ async fn handle_otlp(
     let Ok(budget_permit) =
         Arc::clone(&state.body_budget_kib).try_acquire_many_owned(reserve_units)
     else {
+        discard_body(req.into_body(), state.max_request_bytes).await;
         return otlp_error_response(
             is_json,
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1698,11 +1714,15 @@ async fn handle_otlp(
     let limits = &state.manager.limits;
     let memory = match limits.hold_memory(reserve_bytes) {
         Ok(memory) => memory,
-        Err(refused) => return refuse(is_json, refused),
+        Err(refused) => {
+            discard_body(req.into_body(), state.max_request_bytes).await;
+            return refuse(is_json, refused);
+        }
     };
     if let Some(len) = declared_len
         && let Err(refused) = limits.receive(len)
     {
+        discard_body(req.into_body(), state.max_request_bytes).await;
         return refuse(is_json, refused);
     }
 

@@ -144,7 +144,7 @@ async fn request(
         "{path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
         body.len()
     );
-    // A busy collector answers 503 without reading the body, then closes, which
+    // An older collector answers 503 without reading the body, then closes, which
     // resets this socket. `parse` requires an exact Content-Length, so a complete
     // response still counts and its Retry-After is honored.
     let sent = async {

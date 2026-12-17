@@ -747,6 +747,22 @@ mod tests {
     }
 
     #[test]
+    fn a_sender_gets_the_refusal_and_not_a_reset() {
+        let dir = Dir::new("large");
+        let config = dir.config("max_ingest_bytes_per_sec = '100'");
+        with_server(&config, |_, url| {
+            assert_eq!(send(url, &logs(0, 1)).0, 200);
+            let large = logs(1, 4000);
+            assert!(large.len() > 600_000, "{}", large.len());
+            for _ in 0..20 {
+                let (status, wait) = send(url, &large);
+                assert_eq!(status, 429);
+                assert!(wait.unwrap() >= 1);
+            }
+        });
+    }
+
+    #[test]
     fn write_rate_refuses_whole_requests() {
         refuses_whole_requests("max_write_bytes_per_sec = '64 KiB'", |stats| {
             stats.max_write_bytes_per_sec
