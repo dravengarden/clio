@@ -1282,9 +1282,9 @@ struct SegmentSummaryBuilder {
     services: BTreeSet<String>,
     services_bytes: usize,
     services_overflow: bool,
-    trace_hashes: HashSet<(u64, u64)>,
-    span_hashes: HashSet<(u64, u64)>,
-    code_hashes: HashSet<(u64, u64)>,
+    trace_hashes: crate::bloom::HashKeys,
+    span_hashes: crate::bloom::HashKeys,
+    code_hashes: crate::bloom::HashKeys,
     trace_overflow: bool,
     span_overflow: bool,
     code_overflow: bool,
@@ -1319,9 +1319,9 @@ impl SegmentSummaryBuilder {
             services: BTreeSet::new(),
             services_bytes: 0,
             services_overflow: false,
-            trace_hashes: HashSet::new(),
-            span_hashes: HashSet::new(),
-            code_hashes: HashSet::new(),
+            trace_hashes: crate::bloom::HashKeys::default(),
+            span_hashes: crate::bloom::HashKeys::default(),
+            code_hashes: crate::bloom::HashKeys::default(),
             trace_overflow: false,
             span_overflow: false,
             code_overflow: false,
@@ -1776,12 +1776,15 @@ pub(crate) fn retain_with_delta_with_access(
 
     for (path, meta) in listing.segments {
         // Trust sidecar `max_ts_ms` only when the full index checksum + payload tag verify;
-        // otherwise always stream-validate the payload (R13#12, R14#10, R14#17).
-        let trusted = meta.is_trusted_for(&path);
-        let should_check_age = (!trusted || meta.max_ts_ms < cutoff) && !pinned(&path);
-        if should_check_age
-            && let Some(valid_max) = validated_segment_max_ts(&path, &meta)
-            && valid_max < cutoff
+        // otherwise stream-validate the payload (R13#12, R14#10, R14#17). Retention runs after
+        // every seal, so a file that has not changed is not read again just to keep it. The
+        // payload is always checked again before it is removed.
+        let expired = |max: &u64| *max < cutoff;
+        if !pinned(&path)
+            && validated_segment_max_ts_cached(dir, &path, &meta)
+                .as_ref()
+                .is_some_and(expired)
+            && let Some(valid_max) = validated_segment_max_ts(&path, &meta).filter(expired)
         {
             let obs_len = segment_generation_bytes(dir, &path);
             pruned_max = Some(pruned_max.map_or(valid_max, |m: u64| m.max(valid_max)));
@@ -1810,19 +1813,23 @@ pub(crate) fn retain_with_delta_with_access(
     if total > policy.max_bytes {
         // Rank size-eviction candidates by validated payload timestamps so a pre-upgrade or
         // untrusted segment with a stale sidecar timestamp is ordered accurately (R12#11, R13#12, R14#10).
-        let mut ranked: Vec<(u64, PathBuf, u64)> = remaining
+        let mut ranked: Vec<(u64, &PathBuf, &SegmentMeta)> = remaining
             .iter()
             .filter(|(path, _)| !pinned(path))
             .filter_map(|(path, meta)| {
-                let valid_max = validated_segment_max_ts(path, meta)?;
-                Some((valid_max, path.clone(), segment_generation_bytes(dir, path)))
+                let valid_max = validated_segment_max_ts_cached(dir, path, meta)?;
+                Some((valid_max, path, meta))
             })
             .collect();
-        ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        for (valid_max, path, obs_bytes) in ranked {
+        ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+        for (_, path, meta) in ranked {
             if total <= policy.max_bytes {
                 break;
             }
+            let Some(valid_max) = validated_segment_max_ts(path, meta) else {
+                continue;
+            };
+            let (path, obs_bytes) = (path.clone(), segment_generation_bytes(dir, path));
             pruned_max = Some(pruned_max.map_or(valid_max, |m: u64| m.max(valid_max)));
             to_remove_segs.push((path, obs_bytes, false));
             total = total.saturating_sub(obs_bytes);
@@ -2056,7 +2063,8 @@ fn validated_segment_max_ts(path: &Path, meta: &SegmentMeta) -> Option<u64> {
 }
 
 fn validated_segment_max_ts_cached(dir: &Path, path: &Path, meta: &SegmentMeta) -> Option<u64> {
-    const MAX_CACHE_ENTRIES: usize = 4096;
+    // Enough for 50 GiB of segments. A store above the limit is read again in full.
+    const MAX_CACHE_ENTRIES: usize = 64 * 1024;
     let Some(seg_id) = file_identity(path) else {
         return validated_segment_max_ts(path, meta);
     };

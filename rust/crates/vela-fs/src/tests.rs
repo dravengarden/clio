@@ -252,6 +252,39 @@ fn retention_reclaims_a_raw_backlog_but_keeps_the_newest_file() {
 }
 
 #[test]
+fn retention_reads_an_unchanged_segment_only_once() {
+    let tmp = TempDir::new("retain-once");
+    let dir = &tmp.0;
+    let mut store = LogFsStore::open(dir, None).expect("open");
+    for n in 0..6 {
+        store.write_legacy_row(&rec(n, T0)).expect("write");
+        store.rotate_now(T0).expect("rotate");
+    }
+    drop(store);
+    let reads = |policy: &Policy, now: u64| {
+        let before = crate::TAGS_COMPUTED.get();
+        let removed = store::retain(dir, policy, now).expect("retain");
+        (removed, crate::TAGS_COMPUTED.get() - before)
+    };
+    let keep = Policy::default();
+    assert_eq!(reads(&keep, T0), ((0, 0), 6));
+    assert_eq!(reads(&keep, T0), ((0, 0), 0), "nothing changed");
+
+    // A segment that expires is checked again before it is removed.
+    let now = T0 + 2500 + keep.retain_seconds * 1000;
+    assert_eq!(reads(&keep, now), ((3, 0), 3));
+
+    // Damage is noticed, and a damaged segment is never removed.
+    let damaged = dir.join(seg_name(4));
+    let len = fs::metadata(&damaged).expect("segment").len();
+    let file = File::options().write(true).open(&damaged).expect("open");
+    file.set_len(len / 2).expect("truncate");
+    let later = now + 60_000;
+    assert_eq!(reads(&keep, later).0, (2, 0));
+    assert!(damaged.exists());
+}
+
+#[test]
 fn legacy_layout_stays_readable_and_sidecar_file_field_is_not_trusted() {
     let tmp = TempDir::new("legacy");
     let dir = &tmp.0;

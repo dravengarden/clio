@@ -1983,10 +1983,8 @@ impl StreamManager {
         let mut observer_events: Vec<(Arc<str>, PathBuf, Arc<Definition>, LogRecord)> = Vec::new();
         for (dest_key, group) in grouped {
             let stream_res = per_stream_reserved.get(&dest_key).copied().unwrap_or(0);
-            let items: Vec<(Arc<Definition>, LogRecord)> = group
-                .iter()
-                .map(|(_, d, r)| (Arc::clone(d), r.clone()))
-                .collect();
+            let (services, items): (Vec<_>, Vec<_>) =
+                group.into_iter().map(|(s, d, r)| (s, (d, r))).unzip();
             let commit = CommitGuard::enter(&self.disk_acct);
             if let Ok((stream_dir, outcomes, written_bytes, open_freed, log_pos)) = self
                 .write_batch_to_pool(
@@ -2010,7 +2008,9 @@ impl StreamManager {
                     &mut disk_guard,
                 );
                 let mut all_group_accepted = true;
-                for ((service, def, record), item_out) in group.into_iter().zip(outcomes) {
+                for ((service, (def, record)), item_out) in
+                    services.into_iter().zip(items).zip(outcomes)
+                {
                     match item_out {
                         WriteOutcome::Accepted => {
                             self.logs_accepted.fetch_add(1, Ordering::Relaxed);
@@ -2055,7 +2055,7 @@ impl StreamManager {
             } else {
                 drop(commit);
                 disk_guard.release(stream_res);
-                let n = group.len() as u64;
+                let n = services.len() as u64;
                 self.logs_dropped.fetch_add(n, Ordering::Relaxed);
                 outcome.storage_failed += n;
                 outcome.set_error("failed to open local log stream");

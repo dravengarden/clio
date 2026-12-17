@@ -1,9 +1,11 @@
 //! Shared normalization for OTLP logs and projected spans.
 mod budget;
+mod scan;
 use crate::{Definition, LogRecord};
 pub use budget::{Projection, project};
 use regex::{Captures, Regex};
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 type Fields = Map<String, Value>;
@@ -53,9 +55,46 @@ static SECRET: LazyLock<Regex> = LazyLock::new(|| {
 
 #[must_use]
 pub(crate) fn sensitive(k: &str) -> bool {
+    use std::{cell::RefCell, collections::HashMap};
+    // Attribute keys repeat from record to record. Long keys are not worth
+    // keeping, and a full table starts again.
+    const MAX_KEYS: usize = 512;
+    const MAX_KEY_BYTES: usize = 64;
+    thread_local! {
+        static KNOWN: RefCell<HashMap<Box<str>, bool>> = RefCell::default();
+    }
+    if k.len() > MAX_KEY_BYTES {
+        return is_sensitive(k);
+    }
+    KNOWN.with_borrow_mut(|known| {
+        if let Some(&answer) = known.get(k) {
+            return answer;
+        }
+        if known.len() >= MAX_KEYS {
+            known.clear();
+        }
+        let answer = is_sensitive(k);
+        known.insert(k.into(), answer);
+        answer
+    })
+}
+fn is_sensitive(k: &str) -> bool {
     SENSITIVE.is_match(k) || SECRET.is_match(k) || scrub_text(k) != k
 }
+#[must_use]
 pub fn scrub_text(s: &str) -> String {
+    scrubbed(s).into_owned()
+}
+fn scrubbed(s: &str) -> Cow<'_, str> {
+    match scan::suspect(s) {
+        scan::Suspect::Nothing => Cow::Borrowed(s),
+        scan::Suspect::Ipv4 => scan::scrub_ipv4(s),
+        scan::Suspect::Anything => Cow::Owned(scrub_every_rule(s)),
+    }
+}
+/// Apply every rule in order. [`scan::suspect`] decides which text needs it, so
+/// a new rule here also needs its necessary condition there.
+fn scrub_every_rule(s: &str) -> String {
     // Only consider entire tokens. A parser alone accepts fragments of
     // namespaced identifiers such as the d:: in std::io.
     static IPV6: LazyLock<Regex> = LazyLock::new(|| {
@@ -82,7 +121,7 @@ pub fn scrub_text(s: &str) -> String {
             }
         })
     } else {
-        std::borrow::Cow::Borrowed(clean.as_str())
+        Cow::Borrowed(clean.as_str())
     };
     SECRET.replace_all(&clean, "[REDACTED]").into_owned()
 }
@@ -110,11 +149,12 @@ impl Redaction {
         }
     }
     fn rewrite(&mut self, s: &mut String) {
-        let clean = scrub_text(s);
-        if *s != clean {
-            self.rewritten_values += 1;
-            *s = clean;
-        }
+        let clean = match scrubbed(s) {
+            Cow::Owned(clean) if *s != clean => clean,
+            _ => return,
+        };
+        self.rewritten_values += 1;
+        *s = clean;
     }
 }
 pub fn scrub_fields(fields: &mut Fields) {

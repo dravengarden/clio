@@ -245,6 +245,8 @@ impl TaggedFile {
         }
     }
     fn finish(mut self) -> io::Result<(u64, String)> {
+        #[cfg(test)]
+        TAGS_COMPUTED.set(TAGS_COMPUTED.get() + 1);
         io::copy(&mut self, &mut io::sink())?;
         if self.read != self.len {
             return Err(io::Error::new(
@@ -263,6 +265,12 @@ impl io::Read for TaggedFile {
         Ok(n)
     }
 }
+#[cfg(test)]
+thread_local! {
+    /// Whole payloads read by this thread.
+    pub(crate) static TAGS_COMPUTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn compute_payload_tag(path: &Path) -> io::Result<(u64, String)> {
     TaggedFile::open(path)?.finish()
 }

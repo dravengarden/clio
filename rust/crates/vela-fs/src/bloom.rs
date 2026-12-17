@@ -215,9 +215,30 @@ impl SearchIndex {
     }
 }
 
+/// Distinct [`double_hash`] values. They are mixed already, so the set does not
+/// hash them again. Every set is limited to [`MAX_BLOOM_KEYS`], which also limits
+/// the cost of keys chosen to collide.
+pub(crate) type HashKeys =
+    std::collections::HashSet<(u64, u64), std::hash::BuildHasherDefault<MixedHasher>>;
+
+#[derive(Default)]
+pub(crate) struct MixedHasher(u64);
+
+impl std::hash::Hasher for MixedHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        self.0 = fnv1a64(bytes, self.0);
+    }
+    fn write_u64(&mut self, value: u64) {
+        self.0 = self.0.rotate_left(32) ^ value;
+    }
+}
+
 #[derive(Default)]
 struct Keys {
-    hashes: std::collections::HashSet<(u64, u64)>,
+    hashes: HashKeys,
     overflow: bool,
 }
 
@@ -237,11 +258,32 @@ impl Keys {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct SearchBuilder {
     units: Keys,
     tokens: Keys,
     fragments: Keys,
+    /// Fragments already in `fragments`, one bit for each of 36^3.
+    seen: Box<[u64; (36_usize * 36 * 36).div_ceil(64)]>,
+}
+
+impl Default for SearchBuilder {
+    fn default() -> Self {
+        Self {
+            units: Keys::default(),
+            tokens: Keys::default(),
+            fragments: Keys::default(),
+            seen: Box::new([0; (36_usize * 36 * 36).div_ceil(64)]),
+        }
+    }
+}
+
+/// Position of an ASCII letter or digit, ignoring case, among 36.
+fn alphanumeric_index(b: u8) -> usize {
+    usize::from(if b.is_ascii_digit() {
+        b - b'0'
+    } else {
+        b.to_ascii_lowercase().wrapping_sub(b'a').min(25) + 10
+    })
 }
 
 impl SearchBuilder {
@@ -273,7 +315,14 @@ impl SearchBuilder {
                 if self.fragments.overflow {
                     break;
                 }
-                self.fragments.insert(double_hash_ascii_lower(window));
+                let index = window
+                    .iter()
+                    .fold(0, |index, &b| index * 36 + alphanumeric_index(b));
+                let (word, bit) = (&mut self.seen[index / 64], 1_u64 << (index % 64));
+                if *word & bit == 0 {
+                    *word |= bit;
+                    self.fragments.insert(double_hash_ascii_lower(window));
+                }
             }
         }
     }

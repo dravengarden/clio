@@ -20,7 +20,11 @@ pub struct Field {
 impl Field {
     fn add(&mut self, ty: &'static str, value: &Value, structural: bool) {
         self.present += 1;
-        *self.types.entry(ty.into()).or_default() += 1;
+        if let Some(count) = self.types.get_mut(ty) {
+            *count += 1;
+        } else {
+            self.types.insert(ty.into(), 1);
+        }
         self.zone(value);
         if self.distinct.len() <= 128 {
             let mut h = DefaultHasher::new();
@@ -35,8 +39,10 @@ impl Field {
             {
                 self.top.clear();
                 self.omit = true;
+            } else if let Some(count) = self.top.get_mut(s) {
+                *count += 1;
             } else {
-                *self.top.entry(s.to_owned()).or_default() += 1;
+                self.top.insert(s.to_owned(), 1);
             }
         }
     }
@@ -77,6 +83,12 @@ pub struct Catalog {
     pub capped: bool,
     seal: u64,
 }
+fn field_mut<'a>(fields: &'a mut BTreeMap<String, Field>, name: &str) -> &'a mut Field {
+    if !fields.contains_key(name) {
+        fields.insert(name.to_owned(), Field::default());
+    }
+    fields.get_mut(name).expect("inserted above")
+}
 impl Catalog {
     pub(crate) fn observe(&mut self, row: &vela_core::Row, event: Option<&str>) {
         let Self {
@@ -94,14 +106,17 @@ impl Catalog {
             ("msg", Some(row.msg.as_str())),
         ] {
             if let Some(s) = text {
-                fields.entry(name.into()).or_default().add(
-                    "string",
-                    &Value::from(s),
-                    matches!(name, "service" | "level" | "event_name"),
-                );
+                let structural = matches!(name, "service" | "level" | "event_name");
+                let field = field_mut(fields, name);
+                if structural || field.distinct.len() <= 128 {
+                    field.add("string", &Value::from(s), structural);
+                } else {
+                    // Only the type still counts for this value.
+                    field.add("string", &Value::Null, false);
+                }
             }
         }
-        fields.entry("ts_ms".into()).or_default().add(
+        field_mut(fields, "ts_ms").add(
             if i64::try_from(row.ts_ms).is_ok() {
                 "int"
             } else {
@@ -110,12 +125,14 @@ impl Catalog {
             &row.ts_ms.into(),
             false,
         );
+        let mut path = String::from("attributes.");
         for (k, v) in &row.fields {
             if k.len() > 256 || k.is_empty() {
                 *capped = true;
                 continue;
             }
-            let path = format!("attributes.{k}");
+            path.truncate("attributes.".len());
+            path.push_str(k);
             if fields.len() >= 512 && !fields.contains_key(&path) {
                 *capped = true;
                 continue;
@@ -130,7 +147,7 @@ impl Catalog {
                 Value::Object(_) => "object",
                 Value::Array(_) => "array",
             };
-            fields.entry(path).or_default().add(ty, v, false);
+            field_mut(fields, &path).add(ty, v, false);
         }
     }
     pub(super) fn merge(&mut self, other: Self) {

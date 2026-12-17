@@ -34,8 +34,14 @@ shares one lockstep version.
   million records a text search took a fifth of the time and a lookup by trace
   id half. Results and the stored format are unchanged.
 
+- Log ingest needs about half the CPU time. Attribute names and ordinary text
+  skip the redaction rules that cannot match them, with the same output.
+
 ### Fixed
 
+- `vela serve` no longer reads every retained segment again after each rotation
+  and on each sweep. The cost grew with the amount of stored data. Only a
+  segment that changed, or is about to be removed, is read.
 - Uncompressed OTLP Protobuf batches over about 128 KiB are stored in full. The
   decoder rejected the last records of ordinary batches and reported them only
   as a partial success.

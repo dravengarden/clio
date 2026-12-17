@@ -727,7 +727,7 @@ impl AsyncLogWriter {
             };
 
             let mut out = Bounded {
-                buf: Vec::with_capacity(256),
+                buf: Vec::with_capacity(512),
                 cap: self.handle.max_record_bytes,
                 overflowed: false,
             };
