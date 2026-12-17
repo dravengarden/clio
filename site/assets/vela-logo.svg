@@ -8,5 +8,5 @@
   <circle cx="14.37" cy="9.03" r="3.15" fill="url(#hl)"/><circle cx="14.37" cy="9.03" r="1.18" fill="#fff"/>
   <circle cx="32.79" cy="5.10" r="3.50" fill="url(#hl)"/><circle cx="32.79" cy="5.10" r="1.25" fill="#fff"/>
   <circle cx="42.16" cy="12.14" r="5.60" fill="url(#hl)"/><circle cx="42.16" cy="12.14" r="1.70" fill="#fff"/>
-  <path transform="translate(79 4.36) scale(0.84)" d="M4 9L15.5 33L27 9M59 9H42.5V33H59M42.5 21H56M76 9V33H91.5M100 33L111.5 9L123 33" fill="none" stroke="#eef2ff" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path transform="translate(79 6.96) scale(0.84)" d="M4 9L15.5 33L27 9M59 9H42.5V33H59M42.5 21H56M76 9V33H91.5M100 33L111.5 9L123 33" fill="none" stroke="#eef2ff" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>
