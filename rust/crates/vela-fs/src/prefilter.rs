@@ -40,11 +40,12 @@ impl Needle {
     }
 }
 
-/// ASCII case-insensitive search that jumps between occurrences of the byte
-/// expected to be rarest in a stored record.
+/// ASCII case-insensitive search. Looks at many places at a time for the two
+/// bytes that are expected to be the rarest in a stored record.
 struct IgnoreCase {
     lower: Vec<u8>,
-    rare: usize,
+    /// Their places in `lower`.
+    rare: [usize; 2],
 }
 
 impl IgnoreCase {
@@ -53,26 +54,40 @@ impl IgnoreCase {
             b"zqxjkwvyhgfbpm#@!%&*+=;<>?~^|$()[]/9876543210dculsnroatie_.-:, ";
         let lower = text.to_ascii_lowercase().into_bytes();
         let rank = |b: u8| RARE_FIRST.iter().position(|&r| r == b).unwrap_or(0);
-        let rare = (0..lower.len())
-            .min_by_key(|&i| rank(lower[i]))
-            .unwrap_or(0);
-        Self { lower, rare }
+        let mut places: Vec<_> = (0..lower.len()).collect();
+        places.sort_by_key(|&i| rank(lower[i]));
+        let first = places.first().copied().unwrap_or(0);
+        Self {
+            rare: [first, places.get(1).copied().unwrap_or(first)],
+            lower,
+        }
     }
 
     fn is_in(&self, hay: &[u8]) -> bool {
+        const STEP: usize = 32;
+        // Letters differ by this bit only. Other bytes can look equal too, and
+        // are told apart later.
+        const CASE: u8 = 0x20;
         let Some(last_start) = hay.len().checked_sub(self.lower.len()) else {
             return false;
         };
-        // Only search where the rare byte leaves room for the whole needle.
-        let window = &hay[self.rare..=last_start + self.rare];
-        let byte = self.lower[self.rare];
-        let matches =
-            |start: usize| hay[start..start + self.lower.len()].eq_ignore_ascii_case(&self.lower);
-        if byte.is_ascii_alphabetic() {
-            memchr::memchr2_iter(byte, byte.to_ascii_uppercase(), window).any(matches)
-        } else {
-            memchr::memchr_iter(byte, window).any(matches)
-        }
+        let columns = self.rare.map(|at| &hay[at..=last_start + at]);
+        let bytes = self.rare.map(|at| self.lower[at] | CASE);
+        let rare = |a: u8, b: u8| (a | CASE) ^ bytes[0] | (b | CASE) ^ bytes[1] == 0;
+        let matches = |start: usize| {
+            rare(columns[0][start], columns[1][start])
+                && hay[start..start + self.lower.len()].eq_ignore_ascii_case(&self.lower)
+        };
+        let (first, tail) = columns[0].as_chunks::<STEP>();
+        let (second, _) = columns[1].as_chunks::<STEP>();
+        let found = first.iter().zip(second).enumerate().any(|(i, (a, b))| {
+            let hits = a
+                .iter()
+                .zip(b)
+                .fold(0, |n, (a, b)| n | u8::from(rare(*a, *b)));
+            hits != 0 && (i * STEP..(i + 1) * STEP).any(matches)
+        });
+        found || (last_start + 1 - tail.len()..=last_start).any(matches)
     }
 }
 
@@ -267,6 +282,17 @@ impl FilePrefilter<'_> {
         self.check_time = self.filter.reaches_beyond(ts_bounds);
     }
 
+    /// Whether no line of `text` can match, unless it has an escape. `text` must
+    /// follow the lines that were offered so far.
+    pub(crate) fn none_might_match(&self, text: &[u8]) -> bool {
+        let lacks = |needle: Option<&Needle>| needle.is_some_and(|needle| !needle.is_in(text));
+        let mut groups = self.filter.groups.iter();
+        (groups.any(|group| !group.iter().any(|needle| needle.is_in(text)))
+            || lacks(self.contains)
+            || lacks(self.required))
+            && self.filter.definition.find(text).is_none()
+    }
+
     pub(crate) fn line_might_match(&mut self, line: &str) -> bool {
         let hay = line.as_bytes();
         // An escape can spell any needle, and any key, in another way.
@@ -397,6 +423,22 @@ mod tests {
                     expected,
                     "{hay:?} {needle:?}"
                 );
+            }
+        }
+        // At every place of a longer text, with bytes that look like it.
+        for needle in ["e6-F0", "a", "Pool", "a[b", "@K"] {
+            let search = IgnoreCase::new(needle);
+            for len in needle.len()..100 {
+                let hay = "e6\u{d}f0 A{B `k poo a]b,".repeat(5).into_bytes();
+                assert_eq!(search.is_in(&hay), needle == "a");
+                let mut hay = vec![b'{'; len];
+                assert!(!search.is_in(&hay));
+                for at in 0..=len - needle.len() {
+                    hay.fill(b'K');
+                    hay[at..at + needle.len()].copy_from_slice(needle.as_bytes());
+                    hay[at].make_ascii_uppercase();
+                    assert!(search.is_in(&hay), "{needle} {at} {len}");
+                }
             }
         }
     }

@@ -13,6 +13,8 @@ use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
+mod plain;
+
 /// One stored log record (`OTel` log data model, natural JSON values).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct LogRecord {
@@ -556,8 +558,16 @@ impl LineDecoder {
     /// [`Self::decode_classified`].
     #[must_use]
     pub fn is_intact_record(&self, line: &str) -> bool {
-        serde_json::from_str::<Skimmed>(line)
-            .is_ok_and(|rec| rec.res.is_none_or(|id| self.defs.contains_key(&id)))
+        self.is_plain_record(line)
+            || serde_json::from_str::<Skimmed>(line)
+                .is_ok_and(|rec| rec.res.is_none_or(|id| self.defs.contains_key(&id)))
+    }
+
+    /// As [`Self::is_intact_record`], but only for lines in the form that writers
+    /// use and without any escape.
+    #[must_use]
+    pub fn is_plain_record(&self, line: &str) -> bool {
+        plain::record(line).is_some_and(|res| res.is_none_or(|id| self.defs.contains_key(&id)))
     }
 
     /// The definition that `id` has now.
@@ -1110,6 +1120,65 @@ mod tests {
         ] {
             assert!(!dec.is_intact_record(other), "{other}");
         }
+    }
+
+    #[test]
+    fn plain_lines_are_records_for_the_parser() {
+        let mut read = 0;
+        let mut check = |line: &[u8], must: bool| {
+            let Ok(line) = std::str::from_utf8(line) else {
+                return;
+            };
+            let plain = plain::record(line);
+            assert!(plain.is_some() || !must, "{line}");
+            if let Some(res) = plain {
+                let parsed = serde_json::from_str::<Skimmed>(line);
+                assert_eq!(parsed.map(|r| r.res).ok(), Some(res), "{line}");
+                read += 1;
+            }
+        };
+        let full = LogRecord {
+            redaction: Some(Box::new(crate::diagnostics::Redaction {
+                policy_version: 1,
+                removed_keys: vec!["a".into(), "b".into()],
+                removed_keys_overflow: 1,
+                rewritten_values: 2,
+            })),
+            time_unix_nano: Some(1_797_506_774_300_000_000),
+            observed_time_unix_nano: Some(0),
+            received_unix_nano: 1_797_506_774_300_000_000,
+            severity_number: Some(17),
+            severity_text: Some("ERROR".into()),
+            body: Some(serde_json::json!({"a": [1, -2, 0.25, null, true, "x", [], {}]})),
+            attributes: serde_json::from_str(r#"{"k":{"n":[false]},"é":"12345678"}"#).unwrap(),
+            dropped_attributes_count: 1,
+            trace_id: Some("3896a11b6bdf63f2cd998e481919ba64".into()),
+            span_id: Some("01".into()),
+            flags: 1,
+            event_name: Some("e".into()),
+            res: Some(1),
+            vela_service_id: Some("s".into()),
+        };
+        let short = LogRecord {
+            received_unix_nano: 5,
+            body: Some("a text of more than eight bytes".into()),
+            ..LogRecord::default()
+        };
+        for record in [full, short, LogRecord::default()] {
+            let line = serde_json::to_vec(&record).unwrap();
+            check(&line, true);
+            for at in 0..=line.len() {
+                for &byte in b"\"\\{}[],:0e.-x \x00\x1f\x7f\xc3" {
+                    let mut other = line.clone();
+                    other.insert(at, byte);
+                    check(&other, false);
+                    other.drain(at + 1..(at + 2 + usize::from(byte) % 4).min(other.len()));
+                    check(&other, false);
+                }
+                check(&line[..at], false);
+            }
+        }
+        assert!(read > 1000, "{read}");
     }
 
     #[test]

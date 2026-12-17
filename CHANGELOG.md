@@ -58,6 +58,9 @@ shares one lockstep version.
   10,000 series take at most a third of the time. The process
   remembers up to 4 MiB of facts about series that it checked. Results are
   unchanged.
+- Log queries check the lines of a file that is not a segment yet several times as
+  fast. Where no line can match, they search the text as a whole. A trace id
+  lookup takes about a third less CPU time.
 - Queries measure how long their work takes and what starting a thread costs on
   the machine, and start another thread only if it saves twice that. `max_threads`
   is the most they use. Small queries need less CPU time, and slow cores of a

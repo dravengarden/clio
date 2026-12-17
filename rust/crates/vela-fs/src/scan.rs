@@ -259,6 +259,8 @@ impl<'a> Open<'a> {
             self.decoding.define(line);
         }
         self.defined = part.before.len() + part.own;
+        let filter = self.decoding.filter.as_ref();
+        let none = filter.is_some_and(|filter| filter.none_might_match(&part.text));
         let mut start = 0;
         for end in memchr::memchr_iter(b'\n', &part.text) {
             let line = &part.text[start..=end];
@@ -270,7 +272,9 @@ impl<'a> Open<'a> {
             if line.is_empty() {
                 continue;
             }
-            if let Some(item) = self.decoding.line(line, false, pick, found) {
+            if none && self.decoding.decoder.is_plain_record(line) {
+                found.passed += 1;
+            } else if let Some(item) = self.decoding.line(line, false, pick, found) {
                 found.picked.push((found.lines, item));
             }
             found.lines += 1;
@@ -791,16 +795,19 @@ mod tests {
             let id = 1 + u32::from(number > 1700 && number % 2 == 1);
             let text = if number % 500 == 0 {
                 "mentions \"vela_def\" and _def\" in its text"
+            } else if number == 4321 {
+                "number 4321 of them"
             } else {
                 "an ordinary text of some length that repeats, as most of them do"
             };
             lines.push(record(number, id, text));
         }
         let path = dir.join(layout::active_name(1));
-        let read = |threads| {
-            let report = query_dir_paced(&dir, &all(), &pace(&limits(threads))).unwrap();
+        let query = |threads, spec: &QuerySpec| {
+            let report = query_dir_paced(&dir, spec, &pace(&limits(threads))).unwrap();
             (report.records, report.unreadable)
         };
+        let read = |threads| query(threads, &all());
         let check = |lines: &[String], unreadable| {
             let mut decoder = LineDecoder::default();
             let expected: Vec<Row> = lines.iter().filter_map(|l| decoder.decode(l)).collect();
@@ -809,6 +816,15 @@ mod tests {
                 let (records, bad) = read(threads);
                 assert!(records == expected, "{threads} threads");
                 assert_eq!(bad, unreadable, "{threads} threads");
+                // Most parts have none of these, and some have no definition.
+                for text in ["number 4321 OF", "From-5099", "nowhere", "mentions"] {
+                    let mut spec = all();
+                    spec.contains = Some(text.into());
+                    let (records, bad) = query(threads, &spec);
+                    let expected = expected.iter().filter(|row| spec.matches(row));
+                    assert!(records.iter().eq(expected), "{text}");
+                    assert_eq!(bad, unreadable, "{text}");
+                }
             }
         };
         std::fs::write(&path, lines.join("\n") + "\n").unwrap();
