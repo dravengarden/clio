@@ -272,9 +272,12 @@ the sequence runs. Treat partial coverage as a gap.
 
 ### Compaction and retention
 
-The owner seals committed WAL prefixes into L0 by event partition.
-Eight seals or a closed partition trigger L1, combining the seals with
-any existing L1 for that window. The configured one- or two-hour width
+The owner seals committed WAL prefixes into L0 by event partition, once the
+WAL holds 4 MiB of decoded records (less with a small resident limit) or a
+partition ends. Eight seals or a closed partition trigger L1, combining the
+seals with any existing L1 for that window. A closed partition that still
+receives records waits until none arrived for 30 seconds, so a backfill is
+not merged again after each request. The configured one- or two-hour width
 stays fixed. After midnight UTC plus lateness, maintenance merges the
 day into L2, splitting windows that cross midnight. Accepted backfill
 can reopen a day. Maintenance yields between batches and can defer work

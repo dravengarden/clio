@@ -750,6 +750,47 @@ fn stale_ends_minute_group_without_gap() {
 }
 
 #[test]
+fn past_partitions_wait_for_more_records_before_they_merge() {
+    const HOUR: u64 = 3_600_000_000_000;
+    const SECOND: u64 = 1_000_000_000;
+    let d = Temp::new();
+    let mut w = d.writer();
+    w.quiet_ns = 30 * SECOND;
+    let mut b = Budget {
+        now_ns: 5 * HOUR,
+        ..B
+    };
+    let seals = |d: &Temp| {
+        let m = d.manifest();
+        let level = |l| m.frames.iter().filter(|f| f.level == l).count();
+        (level(None), level(Some(0)), level(Some(1)))
+    };
+    for i in 1..=10 {
+        b.now_ns += 10 * SECOND;
+        w.append([Ok(point(HOUR + i))], [], b).unwrap();
+        w.maintain(b).unwrap();
+    }
+    assert_eq!(seals(&d), (10, 0, 0));
+    b.now_ns += 29 * SECOND;
+    w.maintain(b).unwrap();
+    assert_eq!(seals(&d), (10, 0, 0));
+    b.now_ns += SECOND;
+    w.maintain(b).unwrap();
+    assert_eq!(seals(&d), (0, 1, 0));
+    while w.pending_promotion(b.now_ns) {
+        w.maintain(b).unwrap();
+    }
+    assert_eq!(seals(&d), (0, 0, 1));
+    assert_eq!(d.read().records.len(), 10);
+    // A new owner does not know when the last record came.
+    b.now_ns += SECOND;
+    w.append([Ok(point(HOUR + 20))], [], b).unwrap();
+    drop(w);
+    d.writer().maintain(b).unwrap();
+    assert_eq!(seals(&d), (0, 1, 1));
+}
+
+#[test]
 fn metric_admission_precedes_decode_while_owner_is_live() {
     use vela_compute::{Limits as ComputeLimits, metric::MetricPlanV1};
     let d = Temp::new();
@@ -789,6 +830,27 @@ fn metric_admission_precedes_decode_while_owner_is_live() {
             .iter()
             .any(|g| g.from_ns == 100 && g.through_ns == 200)
     );
+}
+
+#[test]
+fn records_of_a_wal_frame_are_not_each_a_series() {
+    use vela_compute::{Limits as ComputeLimits, metric::MetricPlanV1};
+    let d = Temp::new();
+    let mut w = d.writer();
+    append(&mut w, (1..=200).map(|i| point(i * 1_000_000)).collect());
+    assert!(d.manifest().frames.iter().all(|f| !f.block));
+    let pace = Pacer::new(ComputeLimits::default().resolve().unwrap(), false);
+    let mut plan: MetricPlanV1 = serde_json::from_str(r#"{"version":1,"nodes":[{"op":"select","matchers":[{"key":"__name__","op":"=","value":"requests"}]}]}"#).unwrap();
+    // One series over 200 steps, not 200 series.
+    plan.limits.max_output_samples = 1000;
+    let grid = Grid {
+        from_ms: 1,
+        to_ms: 200,
+        step_ms: 1,
+    };
+    let (snap, cost) = metric_snapshot(&d.0, &plan.check().unwrap(), grid, &pace, false).unwrap();
+    assert_eq!(snap.records.len(), 200);
+    assert_eq!(cost.unwrap().bounds.series, 1);
 }
 
 #[test]

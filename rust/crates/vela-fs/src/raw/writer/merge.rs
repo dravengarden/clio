@@ -3,7 +3,7 @@ use super::{Budget, Frame, Manifest, Record, Writer, boundary, fs, invalid, io};
 use crate::raw::block;
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, BinaryHeap},
+    collections::{BTreeMap, BinaryHeap, HashMap, hash_map::Entry},
     path::PathBuf,
     sync::Arc,
     task::{Context, Poll, Waker},
@@ -12,6 +12,8 @@ use vela_core::raw::Series;
 
 pub(super) const DAY: u64 = 86_400_000_000_000;
 const FAN_IN: usize = 4;
+/// All seals of a window and its existing block, if there is the memory.
+const MAX_FAN_IN: usize = 9;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Job {
     start: u64,
@@ -38,7 +40,7 @@ impl Job {
     }
 }
 impl Manifest {
-    pub(super) fn job(&self, now: u64, late: u64) -> Option<Job> {
+    pub(super) fn job(&self, now: u64, late: u64, quiet: impl Fn(u64) -> bool) -> Option<Job> {
         let mut seals = BTreeMap::new();
         let mut day = None;
         for f in self.frames.iter().filter(|f| f.block) {
@@ -57,15 +59,19 @@ impl Manifest {
             }
         }
         let closed = |t| Job::new(t, DAY, 2).end < now.saturating_sub(late);
-        let daily = day.filter(|&t| closed(t)).map(|t| Job::new(t, DAY, 2));
+        let daily = day
+            .filter(|&t| closed(t))
+            .map(|t| Job::new(t, DAY, 2))
+            .filter(|d| (d.start / self.width_ns..=d.end / self.width_ns).all(&quiet));
         for (part, (n, min)) in seals {
+            let quiet = quiet(part);
             let part = Job::new(part * self.width_ns, self.width_ns, 1);
             if let Some(d) = daily
                 && d.end < part.start
             {
                 return Some(d);
             }
-            if n >= 8 || part.end < now || closed(min) {
+            if n >= 8 || quiet && (part.end < now || closed(min)) {
                 return Some(part);
             }
         }
@@ -82,24 +88,36 @@ fn key(r: &Record) -> io::Result<Key> {
         serde_json::to_vec(s)?.into(),
     ))
 }
-fn sort(rows: Vec<Record>) -> io::Result<Vec<Record>> {
-    let mut keyed = rows
-        .into_iter()
-        .map(|r| Ok((key(&r)?, r)))
-        .collect::<io::Result<Vec<_>>>()?;
-    keyed.sort_unstable_by(|a, b| (&a.0, a.1.key()).cmp(&(&b.0, b.1.key())));
-    // Share one copy of each series, which the block writer then encodes once.
-    let mut shared: Option<(Key, Arc<Series>)> = None;
-    Ok(keyed
-        .into_iter()
-        .map(|(key, mut r)| {
-            match &shared {
-                Some((known, series)) if *known == key => r.sample.series = series.clone(),
-                _ => shared = Some((key, r.sample.series.clone())),
-            }
-            r
-        })
-        .collect())
+/// By series, time and sequence. Equal series share one copy afterwards, which
+/// the block writer then encodes once.
+fn sort(mut rows: Vec<Record>) -> io::Result<Vec<Record>> {
+    let mut places = HashMap::<*const Series, usize>::new();
+    let mut keys = vec![];
+    for r in &rows {
+        if let Entry::Vacant(e) = places.entry(Arc::as_ptr(&r.sample.series)) {
+            e.insert(keys.len());
+            keys.push((key(r)?, keys.len(), r.sample.series.clone()));
+        }
+    }
+    keys.sort_unstable_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+    let mut ranks = vec![0; keys.len()];
+    let mut shared: Vec<&Arc<Series>> = vec![];
+    for (i, (key, place, series)) in keys.iter().enumerate() {
+        if i == 0 || keys[i - 1].0 != *key {
+            shared.push(series);
+        }
+        ranks[*place] = shared.len() - 1;
+    }
+    let mut ranked: Vec<_> = rows
+        .drain(..)
+        .map(|r| (ranks[places[&Arc::as_ptr(&r.sample.series)]], r))
+        .collect();
+    ranked.sort_unstable_by_key(|(rank, r)| (*rank, r.key()));
+    rows.extend(ranked.into_iter().map(|(rank, mut r)| {
+        r.sample.series = Arc::clone(shared[rank]);
+        r
+    }));
+    Ok(rows)
 }
 type HeapEntry = Reverse<(Key, (u64, u64), usize)>;
 enum Input {
@@ -193,20 +211,23 @@ impl Stage {
         .await?
         .ok_or_else(invalid)
     }
-    async fn merge(&mut self, inputs: &[Frame], job: Job) -> io::Result<Frame> {
+    fn estimate(&self, inputs: &[Frame]) -> usize {
         // Account for legacy whole-frame decoders separately. CLB2
         // cursors retain a group, a footer decoder and sequence pages.
-        let mut estimate = self.catalog.saturating_add(6 << 20);
-        for f in inputs {
-            let charge = if f.format == 1 {
-                f.decoded.saturating_mul(4)
-            } else {
-                let pages = (f.last / 4096 - f.first / 4096 + 1).min(8192).min(f.count);
-                (2 << 20) + pages as usize * 640
-            };
-            estimate = estimate.saturating_add(charge);
-        }
-        if estimate > self.memory {
+        inputs
+            .iter()
+            .map(|f| {
+                if f.format == 1 {
+                    f.decoded.saturating_mul(4)
+                } else {
+                    let pages = (f.last / 4096 - f.first / 4096 + 1).min(8192).min(f.count);
+                    (2 << 20) + pages as usize * 640
+                }
+            })
+            .fold(self.catalog.saturating_add(6 << 20), usize::saturating_add)
+    }
+    async fn merge(&mut self, inputs: &[Frame], job: Job) -> io::Result<Frame> {
+        if self.estimate(inputs) > self.memory {
             return Err(io::Error::new(
                 io::ErrorKind::OutOfMemory,
                 "raw merge workspace limit",
@@ -263,7 +284,9 @@ impl Stage {
                 outputs.push(remainder);
             }
         }
-        while inputs.len() > FAN_IN {
+        while inputs.len() > FAN_IN
+            && (inputs.len() > MAX_FAN_IN || self.estimate(&inputs) > self.memory)
+        {
             let mut runs = vec![];
             for batch in inputs.chunks(FAN_IN) {
                 if batch.len() == 1 {
@@ -349,7 +372,10 @@ impl Promotion {
 }
 impl Writer {
     pub(super) fn job(&self, now: u64) -> Option<Job> {
-        self.m.job(now, self.limits.late_window_ms * 1_000_000)
+        self.m
+            .job(now, self.limits.late_window_ms * 1_000_000, |part| {
+                self.quiet(part, now)
+            })
     }
     pub const WAL_WORKSPACE: u64 = 32 << 20;
     /// True when another bounded owner slice can advance compaction.
@@ -373,13 +399,24 @@ impl Writer {
     pub(super) fn seal(&mut self, b: Budget, over_cap: bool) -> io::Result<()> {
         let w = self;
         let mut parts = BTreeMap::<u64, Vec<Record>>::new();
-        for f in w.m.frames.iter().filter(|f| !f.block) {
-            for r in f.read(&w.root)? {
-                parts
-                    .entry(r.sample.event_ns / w.m.width_ns)
-                    .or_default()
-                    .push(r);
+        // The records were compared with the file when it was written.
+        let mut wal = std::mem::take(&mut w.wal);
+        let committed = || w.m.frames.iter().filter(|f| !f.block);
+        let (first, last) = (committed().next(), committed().next_back());
+        if wal.len() as u64 != committed().map(|f| f.count).sum::<u64>()
+            || wal.first().map(|r| r.sequence) != first.map(|f| f.first)
+            || wal.last().map(|r| r.sequence) != last.map(|f| f.last)
+        {
+            wal.clear();
+            for f in committed() {
+                wal.append(&mut f.read(&w.root)?);
             }
+        }
+        for r in wal {
+            parts
+                .entry(r.sample.event_ns / w.m.width_ns)
+                .or_default()
+                .push(r);
         }
         w.m.frames.retain(|f| f.block);
         for (i, rows) in parts.into_values().enumerate() {

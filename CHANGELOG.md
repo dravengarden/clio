@@ -48,9 +48,12 @@ shares one lockstep version.
   skip the redaction rules that cannot match them, with the same output.
 - `vela metrics query` is about three times as fast for gauges and more than ten
   times as fast for rates over many series. It reads blocks with several threads.
-- Metric ingest needs about 40% less CPU time. A merge no longer parses the
-  labels of a series again for every block, and a publication no longer parses
-  the previous manifest. The process keeps up to 2 MiB of parsed labels.
+- Metric ingest needs less than a third of the CPU time, and accepts more than
+  twice as many points per second from one sender. Labels are parsed and written
+  once, and blocks are made from the records in memory. The write-ahead log grows
+  to 4 MiB of records, from 1 MiB, before it becomes a block. Records for past
+  hours are merged once none arrived for 30 seconds, not after every request. The
+  process keeps up to 2 MiB of parsed labels. The stored format is unchanged.
 - New segments get a block index, `seg-<n>.blocks`. Queries read only the parts
   of a segment that can match, and count by service and level from the index. On
   2 million records, a trace id lookup went from 101 to 17 ms, the newest errors
@@ -77,6 +80,7 @@ shares one lockstep version.
   about ten times too high, and stopped at the memory limit because it counted the
   labels of a series again for every sample. Queries over some hundred series
   with windows of an hour, and quantiles over as many histograms, now answer.
+  Recent records, not yet in a block, no longer count as one series each.
 - `vela serve` no longer reads every retained segment again after each rotation
   and on each sweep. The cost grew with the amount of stored data. Only a
   segment that changed, or is about to be removed, is read.

@@ -8,6 +8,7 @@ use super::{
     hash, invalid, io, pread, secure,
     writer::boundary,
 };
+pub(super) use identities::known;
 use identities::{Identity, identity};
 use std::{
     collections::BTreeMap,
@@ -23,6 +24,10 @@ use vela_core::raw::Series;
 const TARGET: usize = 128 << 10;
 const MAX_GROUP: usize = 256 << 10;
 
+/// The series with these canonical bytes.
+pub(super) fn series(bytes: &[u8]) -> io::Result<Arc<Series>> {
+    identity(bytes).map(|i| Arc::clone(&i.series))
+}
 fn check(ok: bool) -> io::Result<()> {
     if ok { Ok(()) } else { Err(invalid()) }
 }

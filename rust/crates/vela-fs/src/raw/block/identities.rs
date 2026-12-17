@@ -55,6 +55,13 @@ impl Cache {
 
 static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
 
+/// The shared copy of the series with these canonical bytes, if there is one.
+pub(in crate::raw) fn known(bytes: &[u8]) -> Option<Arc<Series>> {
+    let cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    let identity = cache.as_ref()?.known.get(bytes)?;
+    Some(Arc::clone(&identity.series))
+}
+
 /// A pure function of `bytes`, so entries never become stale.
 pub(super) fn identity(bytes: &[u8]) -> io::Result<Arc<Identity>> {
     #[cfg(test)]

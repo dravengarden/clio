@@ -35,7 +35,7 @@ vela-observability-cel = { path = "crates/vela-cel", version = "=0.3.0" }
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 thiserror = "2"
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode"] }
 bytes = "1"

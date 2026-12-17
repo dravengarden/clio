@@ -9,6 +9,7 @@ use super::{
 pub use merge::Deferral;
 use std::hash::BuildHasher;
 use std::sync::{Arc, RwLock};
+use vela_core::raw::Series;
 
 #[derive(Debug, thiserror::Error)]
 pub enum WriteError {
@@ -96,28 +97,13 @@ pub struct Outcome {
     pub position: Option<Position>,
 }
 
-// Count serialized bytes without allocating another copy of shared labels.
-// Charge tree nodes, the pending record and the temporary postings separately.
-fn charge(sample: &Sample) -> io::Result<usize> {
-    #[derive(Default)]
-    struct Counter(usize);
-    impl Write for Counter {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.0 = self.0.saturating_add(buf.len());
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut bytes = Counter::default();
-    serde_json::to_writer(&mut bytes, sample)?;
-    let series = &sample.series;
+// Charge tree nodes, the pending record and the temporary postings separately
+// from the serialized bytes.
+fn charge(series: &Series, sample_len: usize) -> usize {
     let pairs = series.resource.len() + series.labels.len() + series.scope_labels.len();
-    Ok(bytes
-        .0
+    sample_len
         .saturating_add(512)
-        .saturating_add(pairs.saturating_mul(128)))
+        .saturating_add(pairs.saturating_mul(128))
 }
 
 #[derive(Default)]
@@ -177,6 +163,11 @@ pub struct Writer {
     undo: Undo,
     _owner: File,
     m: Manifest,
+    /// The records of the WAL frames, unless they have to be read.
+    wal: Vec<Record>,
+    /// When records last arrived for an event partition, for a short time.
+    touched: BTreeMap<u64, u64>,
+    pub(super) quiet_ns: u64,
     limits: Limits,
     catalog: Catalog,
     needs_reload: bool,
@@ -294,6 +285,9 @@ impl Writer {
             undo: Undo::default(),
             _owner: owner,
             m,
+            wal: vec![],
+            touched: BTreeMap::new(),
+            quiet_ns: QUIET_NS,
             limits,
             catalog: Catalog::default(),
             needs_reload: false,
@@ -316,6 +310,7 @@ impl Writer {
     // sync must be retried before advancing proof or unlinking old files.
     fn reload(&mut self, now_ns: u64) -> io::Result<()> {
         self.promotion = None;
+        self.wal.clear();
         self.m = if self.root.join("CURRENT").try_exists()? {
             Manifest::load(&self.root)?
         } else if self.watermark.get().is_none() && !self.root.join("ESTABLISHED").try_exists()? {
@@ -426,7 +421,7 @@ impl Writer {
                     if s.event_ns < *last && !f.block {
                         let late = c.late.entry(s.event_ns / self.m.width_ns).or_default();
                         late.0 += 1;
-                        late.1 += charge(s)?;
+                        late.1 += charge(&s.series, encoded_len(s)?);
                     }
                     *last = (*last).max(s.event_ns);
                 }
@@ -515,11 +510,12 @@ impl Writer {
     fn admit(
         &mut self,
         sample: &Sample,
+        text: &super::wal::Text,
         parts: &mut BTreeSet<(Hash, u64)>,
         pending: usize,
         max_services: usize,
         wal_limit: usize,
-    ) -> Result<usize, &'static str> {
+    ) -> Result<(usize, Option<Arc<Series>>), &'static str> {
         if !sample.valid()
             || sample.series.name.is_empty()
             || sample.series.name.len() > 256
@@ -539,7 +535,7 @@ impl Writer {
             return Err("metric service limit");
         }
         let mem = "raw resident byte limit";
-        let bytes = charge(sample).map_err(|_| mem)?;
+        let bytes = charge(&sample.series, text.sample_len());
         if pending.saturating_add(bytes) > wal_limit {
             return Err("raw WAL workspace limit");
         }
@@ -548,7 +544,7 @@ impl Writer {
         {
             return Err(mem);
         }
-        let id = hash(&serde_json::to_vec(&sample.series).map_err(|_| mem)?);
+        let id = hash(text.series());
         let last = catalog.heads.get(&id);
         if last.is_none()
             && (catalog.saturated
@@ -598,9 +594,13 @@ impl Writer {
         parts.insert((service, partition));
         let head = catalog.heads.entry(id).or_default();
         *head = (*head).max(sample.event_ns);
-        Ok(bytes)
+        Ok((bytes, super::block::known(text.series())))
     }
 }
+
+/// How long a past partition waits for more records before it is sealed and
+/// merged, unless there is enough to do so anyway.
+const QUIET_NS: u64 = if cfg!(test) { 0 } else { 30_000_000_000 };
 
 /// Maximum total bytes in this root during publication (including old files).
 /// The caller reserves the difference from current usage in the global budget.
@@ -628,7 +628,13 @@ impl Writer {
     /// Memory of the index of series and of the manifest, roughly.
     #[must_use]
     pub fn resident_bytes(&self) -> usize {
-        self.catalog.bytes() + self.m.frames.len() * size_of::<Frame>()
+        let wal = if self.wal.is_empty() {
+            0
+        } else {
+            // The text is larger than the records.
+            self.m.wal_bytes()
+        };
+        self.catalog.bytes() + self.m.frames.len() * size_of::<Frame>() + wal
     }
     pub fn bytes(&self) -> io::Result<u64> {
         fs::read_dir(&self.root)?.try_fold(0u64, |n, e| Ok(n.saturating_add(e?.metadata()?.len())))
@@ -672,6 +678,7 @@ impl Writer {
         let generation = self.m.generation.checked_add(1).ok_or_else(invalid)?;
         secure::atomic_write_evidence(&self.root.join("UNCERTAIN"), b"1", self.access)?;
         let pinned = self.m.clone();
+        let wal = self.wal.len();
         self.needs_reload = true;
         self.m.generation = generation;
         let result = stage(self).map_err(WriteError::from).and_then(|value| {
@@ -686,6 +693,7 @@ impl Writer {
             Ok(_) => {}
             Err(WriteError::Retryable(_)) => {
                 self.m = pinned;
+                self.wal.truncate(wal);
                 undo.restore(&mut self.catalog);
                 // Only unlink if CURRENT still points at the pinned generation.
                 // Failed cleanup leaves needs_reload set for recovery.
@@ -758,7 +766,7 @@ impl Writer {
         self.needs_reload = false;
         Ok(())
     }
-    fn write_frame(&mut self, rows: &[Record], peak: u64) -> io::Result<()> {
+    fn write_frame(&mut self, rows: &[Record], data: &[u8], peak: u64) -> io::Result<()> {
         let first = rows.iter().map(|r| r.sequence).min().ok_or_else(invalid)?;
         let last = rows.iter().map(|r| r.sequence).max().ok_or_else(invalid)?;
         let (file, offset) = self
@@ -770,8 +778,7 @@ impl Writer {
             .map_or(Ok((self.m.generation, 0)), |f| {
                 Ok::<_, io::Error>((f.file, f.offset.checked_add(f.len).ok_or_else(invalid)?))
             })?;
-        let data = serde_json::to_vec(rows)?;
-        let bytes = zstd::bulk::compress(&data, 1)?;
+        let bytes = zstd::bulk::compress(data, 1)?;
         let f = Frame {
             block: false,
             format: 1,
@@ -919,12 +926,13 @@ impl Writer {
         let seal = self.m.frames.iter().any(|f| {
             f.max_ns < b.cutoff_ns
                 || (!f.block
+                    && self.quiet(f.min_ns / self.m.width_ns, b.now_ns)
                     && (f.min_ns / self.m.width_ns < b.now_ns / self.m.width_ns
                         || f.min_ns / merge::DAY
                             < b.now_ns
                                 .saturating_sub(self.limits.late_window_ms * 1_000_000)
                                 / merge::DAY))
-        }) || self.m.wal_bytes() >= self.limits.resident_bytes.min(4 << 20) / 4
+        }) || self.m.wal_bytes() >= self.limits.resident_bytes.min(16 << 20) / 4
             || self.m.wal_bytes() as u64 > b.cap / 16
             || self.m.frames.iter().filter(|f| !f.block).count() >= 64
             || self.under_pressure(b)?;
@@ -932,6 +940,14 @@ impl Writer {
             self.compact(b)?;
         }
         Ok(seal)
+    }
+
+    /// Whether a past partition no longer receives records. Those that arrive
+    /// late or all at once would otherwise be merged after every request.
+    fn quiet(&self, partition: u64, now_ns: u64) -> bool {
+        self.touched
+            .get(&partition)
+            .is_none_or(|t| !(*t..t.saturating_add(self.quiet_ns)).contains(&now_ns))
     }
 
     pub fn maintain(&mut self, b: Budget) -> io::Result<()> {
@@ -987,23 +1003,36 @@ impl Writer {
         }
         let mut result = Outcome::default();
         let mut rows = vec![];
+        let mut text = super::wal::Text::default();
         let mut pending = self.m.wal_bytes();
         let wal_limit = usize::try_from(b.cap / 8).unwrap_or(usize::MAX);
         let mut partitions = BTreeSet::new();
         for (i, item) in points.into_iter().enumerate() {
             let loss = match item {
                 Err(loss) => loss,
-                Ok(s) => {
+                Ok(mut s) => {
+                    let before = text.len();
                     let decision = if s.event_ns < b.cutoff_ns {
                         Err("expired raw metric")
                     } else if s.event_ns > b.now_ns.saturating_add(300_000_000_000) {
                         Err("future raw metric")
                     } else {
-                        self.admit(&s, &mut partitions, pending, b.max_services, wal_limit)
+                        text.push(self.m.high.checked_add(1).ok_or_else(invalid)?, &s)?;
+                        self.admit(
+                            &s,
+                            &text,
+                            &mut partitions,
+                            pending,
+                            b.max_services,
+                            wal_limit,
+                        )
                     };
                     match decision {
-                        Ok(bytes) => {
+                        Ok((bytes, shared)) => {
                             pending += bytes;
+                            if let Some(series) = shared {
+                                s.series = series;
+                            }
                             self.m.high = self.m.high.checked_add(1).ok_or_else(invalid)?;
                             rows.push(Record {
                                 sequence: self.m.high,
@@ -1012,13 +1041,21 @@ impl Writer {
                             result.accepted.push(i);
                             continue;
                         }
-                        Err(cause) => Loss {
-                            source: format!("{:x}", Sha256::digest(s.series.service.as_bytes())),
-                            cause: cause.into(),
-                            from_ns: s.event_ns,
-                            through_ns: s.event_ns,
-                            count: 1,
-                        },
+                        Err(cause) => {
+                            if text.len() > before {
+                                text.pop();
+                            }
+                            Loss {
+                                source: format!(
+                                    "{:x}",
+                                    Sha256::digest(s.series.service.as_bytes())
+                                ),
+                                cause: cause.into(),
+                                from_ns: s.event_ns,
+                                through_ns: s.event_ns,
+                                count: 1,
+                            }
+                        }
                     }
                 }
             };
@@ -1027,7 +1064,14 @@ impl Writer {
             self.m.loss(loss);
         }
         if !rows.is_empty() {
-            self.write_frame(&rows, b.peak.min(b.cap))?;
+            let quiet = self.quiet_ns;
+            self.touched
+                .retain(|_, t| (*t..t.saturating_add(quiet)).contains(&b.now_ns));
+            for (_, partition) in partitions {
+                self.touched.insert(partition, b.now_ns);
+            }
+            self.write_frame(&rows, &text.finish(), b.peak.min(b.cap))?;
+            self.wal.append(&mut rows);
             result.position = Some(self.m.position());
         }
         Ok(result)

@@ -1,7 +1,12 @@
 //! Choose groups only after authenticating their directory and reconciling
 //! sequence intervals. An event-time exclusion never hides a duplicate.
 use super::{Bounds, Frame, Path, Record, block, invalid, io};
-use std::collections::{BTreeMap, BinaryHeap, HashSet};
+use crate::pool::with_pool;
+use std::{
+    collections::{BTreeMap, BinaryHeap, HashMap, HashSet},
+    ops::ControlFlow,
+    sync::Arc,
+};
 use vela_compute::Pacer;
 
 // Retain the earliest runs across all candidate frames. If they don't fit,
@@ -40,6 +45,8 @@ pub(super) struct Read {
     pub broken: bool,
     candidate: bool,
     binary: Option<block::View>,
+    /// Already decoded.
+    rows: Option<Vec<Record>>,
     pinned: Option<(super::File, super::Pin)>,
 }
 
@@ -57,7 +64,9 @@ impl Read {
         if self.broken {
             return Err(invalid());
         }
-        if let Some(index) = self.binary.take() {
+        if let Some(rows) = self.rows.take() {
+            Ok(Box::new(std::iter::once(Ok(rows))))
+        } else if let Some(index) = self.binary.take() {
             Ok(Box::new(index.chunks(f, from, to, self.full)?))
         } else {
             let (file, _) = self.pinned.as_ref().ok_or_else(invalid)?;
@@ -85,6 +94,8 @@ pub(super) struct Plan {
     pub union: u128,
     pub series: u64,
     pub workspace_bytes: u64,
+    /// The selected series of the blocks, without those of other frames.
+    identities: HashSet<super::Hash>,
 }
 impl Plan {
     pub fn prepare(
@@ -279,7 +290,80 @@ impl Plan {
             reads,
             duplicates,
             union,
+            identities,
         })
+    }
+    /// What a single pass reads at most.
+    pub fn scan_bounds(&self) -> Bounds {
+        let mut all = Bounds::default();
+        for read in &self.reads {
+            all.samples = all.samples.saturating_add(read.bounds.samples);
+            all.decoded_bytes = all.decoded_bytes.saturating_add(read.bounds.decoded_bytes);
+        }
+        all
+    }
+    /// A WAL frame has no directory of its series, so that each of its records
+    /// counts as a series at first. Decode the frames, which the query does
+    /// anyway, and count the series that they add to those of the blocks.
+    pub fn count_wal_series(
+        &mut self,
+        frames: &[Frame],
+        (from, to): (u64, u64),
+        filter: Option<&super::selector::Filter>,
+        threads: usize,
+    ) {
+        let selected = |f: &Frame| !f.block && f.format == 1 && f.min_ns <= to && f.max_ns >= from;
+        let units: Vec<_> = self
+            .reads
+            .iter_mut()
+            .zip(frames)
+            .filter(|(read, f)| !read.broken && selected(f))
+            .collect();
+        // The records stay in memory until they are read.
+        let decoded: usize = units.iter().map(|(_, f)| f.decoded).sum();
+        if filter.is_some_and(|f| decoded > f.memory / 8) {
+            return;
+        }
+        let mut series = HashMap::new();
+        with_pool(
+            threads.clamp(1, units.len().max(1)),
+            units.len().max(1),
+            || (),
+            |(), (read, f): (&mut Read, &Frame)| {
+                let (file, _) = read.pinned.as_ref()?;
+                read.rows = f.read_file(file).ok();
+                let mut series = HashMap::new();
+                for r in read.rows.iter().flatten() {
+                    if (from..=to).contains(&r.sample.event_ns) {
+                        series
+                            .entry(Arc::as_ptr(&r.sample.series).addr())
+                            .or_insert_with(|| Arc::clone(&r.sample.series));
+                    }
+                }
+                Some((f.count, series))
+            },
+            |pool| {
+                let mut accept = |found| {
+                    if let Some((count, found)) = found {
+                        self.series = self.series.saturating_sub(count);
+                        series.extend(found);
+                    }
+                    ControlFlow::Continue(())
+                };
+                for unit in units {
+                    let _ = pool.push(unit, &mut accept);
+                }
+                let _ = pool.finish(&mut accept);
+            },
+        );
+        for s in series.values() {
+            if filter.is_none_or(|f| f.matches(s))
+                && let Ok(text) = serde_json::to_vec(s.as_ref())
+                && self.identities.insert(super::hash(&text))
+            {
+                self.series += 1;
+            }
+        }
     }
 }
 

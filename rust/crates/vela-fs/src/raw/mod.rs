@@ -6,6 +6,7 @@ mod codec;
 mod read_plan;
 mod segments;
 mod selector;
+mod wal;
 use segments::Segments;
 use selector::Filter;
 mod writer;
@@ -209,7 +210,7 @@ impl Frame {
         let rows: Vec<Record> = if self.block {
             codec::unpack(&data)?
         } else {
-            serde_json::from_slice(&data)?
+            wal::parse(&data)?
         };
         if rows.len() as u64 != self.count
             || rows.iter().any(|r| !r.sample.valid())
@@ -630,13 +631,7 @@ fn scan(
             losses: vec![],
         };
         m.frames.sort_unstable_by_key(|f| f.first);
-        let Some(read_plan::Plan {
-            mut reads,
-            duplicates,
-            union,
-            series,
-            workspace_bytes,
-        }) = read_plan::Plan::prepare(
+        let Some(mut read_plan) = read_plan::Plan::prepare(
             &root,
             &m.frames,
             from_ns,
@@ -644,11 +639,28 @@ fn scan(
             query.map(|(_, _, p, _)| p),
             filter,
             query.map(|(c, ..)| c.plan.limits.max_selected_series),
-        )
-        else {
+        ) else {
             view.gap(EXHAUSTED);
             return Ok((view, None));
         };
+        if let (Some((plan, _, pace, false)), None) = (query, &visit) {
+            // Only after the limits that do not depend on the series.
+            plan.check_scan(read_plan.scan_bounds())?;
+            read_plan.count_wal_series(
+                &m.frames,
+                (from_ns, through_ns),
+                filter,
+                pace.limits.max_threads,
+            );
+        }
+        let read_plan::Plan {
+            mut reads,
+            duplicates,
+            union,
+            series,
+            workspace_bytes,
+            ..
+        } = read_plan;
         let overlap = !duplicates.is_empty();
         let mut damaged = reads.iter().any(|r| r.broken);
         if Some(union) != m.retained().map(u128::from) {
