@@ -44,8 +44,9 @@ pub enum SampleValue {
     Int(i64),
     /// IEEE 754 bits preserve signed zero and NaN payloads across JSON and binary codecs.
     Double(u64),
-    Explicit(ExplicitHistogram),
-    Exponential(ExpHistogram),
+    /// Boxed, so that a number does not take the space of a distribution.
+    Explicit(Box<ExplicitHistogram>),
+    Exponential(Box<ExpHistogram>),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

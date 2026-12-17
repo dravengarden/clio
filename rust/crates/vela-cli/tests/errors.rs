@@ -384,7 +384,7 @@ fn show_with_red(observations: &[(u64, &str, i64, u64)], losses: Vec<Loss>) -> V
                 kind: Kind::Explicit(Cumulative),
                 ..series
             }),
-            value: SampleValue::Explicit(ExplicitHistogram {
+            value: SampleValue::Explicit(Box::new(ExplicitHistogram {
                 count: n,
                 sum: None,
                 min: None,
@@ -395,7 +395,7 @@ fn show_with_red(observations: &[(u64, &str, i64, u64)], losses: Vec<Loss>) -> V
                 } else {
                     vec![0, n, 0]
                 },
-            }),
+            })),
             ..sample
         });
     }

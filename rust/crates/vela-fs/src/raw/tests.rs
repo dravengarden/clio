@@ -93,14 +93,14 @@ fn native_values_ties_schema_and_staleness_survive_restart() {
     for bound in [1., 2.] {
         let mut s = sample(
             15,
-            V::Explicit(vela_core::ExplicitHistogram {
+            V::Explicit(Box::new(vela_core::ExplicitHistogram {
                 bounds: vec![bound],
                 bucket_counts: vec![u64::MAX, 0],
                 sum: None,
                 min: Some(0.),
                 max: None,
                 count: u64::MAX,
-            }),
+            })),
         );
         Arc::make_mut(&mut s.series).kind = Kind::Explicit(Temporality::Cumulative);
         samples.push(s);
@@ -108,7 +108,7 @@ fn native_values_ties_schema_and_staleness_survive_restart() {
     for (scale, zero_threshold) in [(1, 0.), (2, 0.), (2, 0.1)] {
         let mut s = sample(
             16,
-            V::Exponential(vela_core::ExpHistogram {
+            V::Exponential(Box::new(vela_core::ExpHistogram {
                 count: 4,
                 scale,
                 zero_threshold,
@@ -124,7 +124,7 @@ fn native_values_ties_schema_and_staleness_survive_restart() {
                     offset: 4,
                     bucket_counts: vec![1],
                 },
-            }),
+            })),
         );
         Arc::make_mut(&mut s.series).kind = Kind::Exponential(Temporality::Delta);
         samples.push(s);
@@ -1473,7 +1473,7 @@ fn golden_histogram_payloads_preserve_nan_and_signed_zero() {
     let nan = f64::from_bits(0x7ff8_0000_0000_0042);
     let mut exp = sample(
         10,
-        V::Exponential(vela_core::ExpHistogram {
+        V::Exponential(Box::new(vela_core::ExpHistogram {
             count: 5,
             scale: -2,
             zero_count: 1,
@@ -1489,19 +1489,19 @@ fn golden_histogram_payloads_preserve_nan_and_signed_zero() {
                 offset: 2,
                 bucket_counts: vec![1],
             },
-        }),
+        })),
     );
     Arc::make_mut(&mut exp.series).kind = Kind::Exponential(Temporality::Delta);
     let mut explicit = sample(
         10,
-        V::Explicit(vela_core::ExplicitHistogram {
+        V::Explicit(Box::new(vela_core::ExplicitHistogram {
             count: 2,
             sum: Some(-0.),
             min: None,
             max: Some(1.),
             bounds: vec![0.5],
             bucket_counts: vec![1, 1],
-        }),
+        })),
     );
     Arc::make_mut(&mut explicit.series).kind = Kind::Explicit(Temporality::Cumulative);
     for (sample, payload) in [

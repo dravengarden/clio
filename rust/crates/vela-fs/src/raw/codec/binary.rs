@@ -41,15 +41,15 @@ fn buckets(b: &mut &[u8]) -> io::Result<Buckets> {
 }
 fn histogram(b: &mut &[u8], kind: Kind) -> io::Result<V> {
     Ok(match kind {
-        Kind::Explicit(_) => V::Explicit(ExplicitHistogram {
+        Kind::Explicit(_) => V::Explicit(Box::new(ExplicitHistogram {
             count: get(b)?,
             sum: optional(b)?,
             min: optional(b)?,
             max: optional(b)?,
             bounds: list(b, vela_core::MAX_EXPLICIT_HISTOGRAM_BOUNDS, float)?,
             bucket_counts: list(b, vela_core::MAX_EXPLICIT_HISTOGRAM_BOUNDS + 1, get)?,
-        }),
-        Kind::Exponential(_) => V::Exponential(ExpHistogram {
+        })),
+        Kind::Exponential(_) => V::Exponential(Box::new(ExpHistogram {
             scale: signed(b)?,
             count: get(b)?,
             sum: float(b)?,
@@ -59,7 +59,7 @@ fn histogram(b: &mut &[u8], kind: Kind) -> io::Result<V> {
             zero_threshold: float(b)?,
             positive: buckets(b)?,
             negative: buckets(b)?,
-        }),
+        })),
         _ => return Err(invalid()),
     })
 }

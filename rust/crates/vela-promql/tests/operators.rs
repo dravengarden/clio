@@ -260,14 +260,14 @@ fn distributions_and_schema_changes() {
     let mut p = point("h", "a", 9, 0);
     Arc::make_mut(&mut p.series).kind = Kind::Explicit(Temporality::Cumulative);
     let hist = |a, b| {
-        V::Explicit(ExplicitHistogram {
+        V::Explicit(Box::new(ExplicitHistogram {
             count: a + b,
             bounds: vec![2.],
             bucket_counts: vec![a, b],
             sum: Some(6.),
             min: None,
             max: None,
-        })
+        }))
     };
     p.value = hist(5, 1);
     let mut next = p.clone();
@@ -298,7 +298,7 @@ fn distributions_and_schema_changes() {
     };
     h.positive.bucket_counts = vec![2];
     h.negative.bucket_counts = vec![2];
-    p.value = V::Exponential(h);
+    p.value = V::Exponential(Box::new(h));
     expect(
         &[p],
         &[
@@ -618,7 +618,7 @@ fn brute_force_distributions_and_host_signals_v1() {
         ..Default::default()
     };
     hist.positive.bucket_counts = vec![3, 5, 2];
-    distribution.value = V::Exponential(hist);
+    distribution.value = V::Exponential(Box::new(hist));
     for rank in 1..=10 {
         let q = f64::from(rank) / 10.;
         let (lower, upper, fraction) = if rank <= 3 {
@@ -750,4 +750,52 @@ fn quoted_otlp_names_lower_to_checked_matchers() {
     ] {
         assert!(compile(expr).is_err(), "{expr}");
     }
+}
+
+#[test]
+fn loading_does_not_depend_on_shared_series() {
+    let c = compile("sum(rate(c[15s])) * on() sum(g)").unwrap();
+    let pace = || Pacer::new(Limits::default().resolve().unwrap(), false);
+    // Interleaved series, each sample with its own copy of the identity.
+    let copies: Vec<Sample> = (1..=15)
+        .flat_map(|t| {
+            ["a", "b"]
+                .into_iter()
+                .flat_map(move |id| ["c", "g", "other"].map(|name| point(name, id, t, 3)))
+        })
+        .collect();
+    let mut known: Vec<Arc<_>> = vec![];
+    let shared: Vec<Sample> = copies
+        .iter()
+        .cloned()
+        .map(|mut s| {
+            if let Some(series) = known.iter().find(|k| ***k == *s.series) {
+                s.series = Arc::clone(series);
+            } else {
+                known.push(Arc::clone(&s.series));
+            }
+            s
+        })
+        .collect();
+    let load = |parts: &[&[Sample]]| {
+        let mut d = Dataset::default();
+        for part in parts {
+            d.load(&c, part.iter().cloned(), &pace()).unwrap();
+        }
+        d.series
+    };
+    let expected = load(&[&copies]);
+    assert_eq!(expected.len(), 4);
+    assert!(expected.values().all(|points| points.len() == 15));
+    assert_eq!(load(&[&shared]), expected);
+    assert_eq!(load(&[&shared[..40], &copies[40..]]), expected);
+
+    // Different identities with equal labels are refused, shared or not.
+    let mut clash = shared;
+    Arc::make_mut(&mut clash.last_mut().unwrap().series).name = "c".into();
+    Arc::make_mut(&mut clash.last_mut().unwrap().series).unit = "s".into();
+    let error = Dataset::default()
+        .load(&c, clash, &pace())
+        .expect_err("collision");
+    assert_eq!(error.code, "METRIC_IDENTITY");
 }

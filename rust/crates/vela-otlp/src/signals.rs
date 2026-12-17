@@ -2238,14 +2238,14 @@ impl OtlpMetricPoint {
                 histogram,
             } => (
                 Kind::Explicit(temp(temporality)?),
-                SampleValue::Explicit(histogram.clone()),
+                SampleValue::Explicit(Box::new(histogram.clone())),
             ),
             OtlpMetricData::ExpHistogram {
                 temporality,
                 histogram,
             } => (
                 Kind::Exponential(temp(temporality)?),
-                SampleValue::Exponential(histogram.clone()),
+                SampleValue::Exponential(Box::new(histogram.clone())),
             ),
         };
         let id = &self.stream_identity;

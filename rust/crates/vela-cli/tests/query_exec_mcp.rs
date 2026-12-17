@@ -332,14 +332,14 @@ fn raw_job_probe_and_release_populations() {
                 "service.version",
                 v,
                 time,
-                SampleValue::Explicit(ExplicitHistogram {
+                SampleValue::Explicit(Box::new(ExplicitHistogram {
                     count,
                     sum: None,
                     min: None,
                     max: None,
                     bounds: vec![0.1, 1.],
                     bucket_counts: vec![count, 0, 0],
-                }),
+                })),
             ));
         }
     }

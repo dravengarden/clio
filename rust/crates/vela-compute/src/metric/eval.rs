@@ -25,7 +25,7 @@ pub struct Point {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub integer: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub histogram: Option<Histogram>,
+    pub histogram: Option<Box<Histogram>>,
     pub value: f64,
 }
 impl Point {
@@ -48,7 +48,7 @@ impl Point {
                 p.value = x as f64;
             }
             V::Double(x) => p.value = f64::from_bits(x),
-            _ => p.histogram = Histogram::raw(&s.value),
+            _ => p.histogram = Histogram::raw(&s.value).map(Box::new),
         }
         p
     }
@@ -94,6 +94,8 @@ pub struct Output {
 struct Eval<'a> {
     c: &'a Checked,
     data: &'a Dataset,
+    /// Series of each selector, ordered by labels.
+    selected: BTreeMap<usize, Vec<(&'a LabelSet, &'a [Sample])>>,
     pace: &'a Pacer,
     q: Quality,
     work: u64,
@@ -107,6 +109,15 @@ impl Checked {
         let mut e = Eval {
             c: self,
             data,
+            selected: data
+                .index
+                .iter()
+                .map(|(i, all)| {
+                    let mut all: Vec<_> = all.iter().map(|l| (l, &*data.series[l])).collect();
+                    all.sort_unstable_by_key(|(l, _)| *l);
+                    (*i, all)
+                })
+                .collect(),
             pace,
             q: Quality::new(data),
             work: 0,
@@ -155,7 +166,7 @@ fn size(rows: &Rows) -> u64 {
                 + 128
                 + r.samples
                     .iter()
-                    .map(|p| 192 + p.histogram.as_ref().map_or(0, Histogram::len) * 128)
+                    .map(|p| 192 + p.histogram.as_ref().map_or(0, |h| h.len()) * 128)
                     .sum::<usize>()) as u64
         })
         .sum()
@@ -323,6 +334,10 @@ impl Eval<'_> {
             self.stopped = true;
             return Ok(vec![]);
         }
+        if op == "select" {
+            // Ordered and distinct already.
+            return Ok(rows);
+        }
         rows.sort_by(|a, b| a.labels.cmp(&b.labels));
         if rows.windows(2).any(|p| p[0].labels == p[1].labels) {
             return Err(error(
@@ -342,8 +357,8 @@ impl Eval<'_> {
         };
         let mut rows = vec![];
         let mut count = 0;
-        for l in self.data.index.get(&i).into_iter().flatten() {
-            let all = &self.data.series[l];
+        for k in 0..self.selected.get(&i).map_or(0, Vec::len) {
+            let (l, all) = self.selected[&i][k];
             let hi = all.partition_point(|s| s.event_ns <= end);
             let mut lo = all[..hi].partition_point(|s| s.event_ns <= start);
             if instant || pre {

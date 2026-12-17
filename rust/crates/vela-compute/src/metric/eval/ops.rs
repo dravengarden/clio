@@ -228,7 +228,11 @@ pub(super) fn distribution(op: &str, input: Rows, p: &[f64], t: u64, q: &mut Qua
             classic.entry(l).or_default().push((le, x));
         }
     }
-    native.extend(classic.into_iter().map(|(l, v)| (l, Histogram::classic(v))));
+    native.extend(
+        classic
+            .into_iter()
+            .map(|(l, v)| (l, Histogram::classic(v).map(Box::new))),
+    );
     native
         .into_iter()
         .filter_map(|(l, h)| match h.and_then(|v| v.estimate(op, p)) {
@@ -310,7 +314,7 @@ pub(super) fn rollup(op: &str, xs: &[Point], params: &[f64], t: u64) -> Estimate
     let mut integer = 0i128;
     let mut double = 0.;
     let mut resets = 0;
-    let mut hist: Option<Histogram> = None;
+    let mut hist: Option<Box<Histogram>> = None;
     for w in xs.windows(2) {
         let (a, b) = (&w[0], &w[1]);
         let restart = b.distribution_reset

@@ -91,7 +91,7 @@ pub(super) fn read(
                 reasons.insert("histogram_schema_mismatch".into());
             }
         } else {
-            pop.hist = Some(h);
+            pop.hist = Some(*h);
         }
     }
     if previous.is_empty() {

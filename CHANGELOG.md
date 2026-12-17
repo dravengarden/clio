@@ -36,6 +36,8 @@ shares one lockstep version.
 
 - Log ingest needs about half the CPU time. Attribute names and ordinary text
   skip the redaction rules that cannot match them, with the same output.
+- `vela metrics query` is about twice as fast for gauges and four times as fast
+  for rates over many series.
 
 ### Fixed
 

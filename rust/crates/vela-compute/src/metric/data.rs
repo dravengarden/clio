@@ -2,6 +2,10 @@ use super::{BTreeMap, BTreeSet, Checked, LabelSet, MetricType, Result, Series, e
 use crate::{EXHAUSTED, Pacer};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    sync::Arc,
+};
 use vela_core::{
     Coverage,
     raw::{Sample, SampleValue as V},
@@ -95,6 +99,55 @@ pub fn labels(s: &Series) -> LabelSet {
     l
 }
 
+/// The scrape target of a series that `vela pull` collected.
+fn target<'a>(s: &Series, l: &'a LabelSet) -> Option<&'a String> {
+    (s.scope == "vela.pull" && s.service.as_ref() == "prometheus")
+        .then(|| l.get("target_id"))
+        .flatten()
+}
+
+/// What [`Dataset::ingest`] has learned about one shared [`Series`].
+struct Known {
+    /// Keeps the address, which is the key, from being used again.
+    _series: Arc<Series>,
+    /// Present until the first sample decides about the series.
+    labels: Option<LabelSet>,
+    size: usize,
+    target: Option<String>,
+    slot: Option<usize>,
+}
+impl Known {
+    fn new(series: &Arc<Series>) -> Self {
+        let l = labels(series);
+        Self {
+            _series: Arc::clone(series),
+            size: label_bytes(&l),
+            target: target(series, &l).cloned(),
+            labels: Some(l),
+            slot: None,
+        }
+    }
+}
+
+/// Series under construction. They move to [`Dataset::series`] at the end.
+#[derive(Default)]
+struct Loaded {
+    known: HashMap<*const Series, Known>,
+    slots: Slots,
+}
+#[derive(Default)]
+struct Slots {
+    by_labels: BTreeMap<LabelSet, usize>,
+    all: Vec<(LabelSet, Vec<Sample>)>,
+}
+impl Slots {
+    fn add(&mut self, l: LabelSet, points: Vec<Sample>) -> usize {
+        self.by_labels.insert(l.clone(), self.all.len());
+        self.all.push((l, points));
+        self.all.len() - 1
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Dataset {
     pub series: BTreeMap<LabelSet, Vec<Sample>>,
@@ -146,6 +199,20 @@ impl Dataset {
         pace: &Pacer,
         diagnostic: bool,
     ) -> Result<Vec<MetricType>> {
+        let mut loaded = Loaded::default();
+        let result = self.ingest_rows(c, rows, pace, diagnostic, &mut loaded);
+        self.series.extend(loaded.slots.all);
+        result
+    }
+    fn ingest_rows(
+        &mut self,
+        c: &Checked,
+        rows: impl IntoIterator<Item = Sample>,
+        pace: &Pacer,
+        diagnostic: bool,
+        loaded: &mut Loaded,
+    ) -> Result<Vec<MetricType>> {
+        let Loaded { known, slots } = loaded;
         let mut catalog = BTreeMap::new();
         let mut buckets = 0u64;
         let mut bytes = 0usize;
@@ -158,8 +225,12 @@ impl Dataset {
                 self.exhausted = true;
                 break;
             }
-            let l = labels(&s.series);
-            let size = label_bytes(&l);
+            // Samples of one series share it, so its labels are projected once.
+            let known = match known.entry(Arc::as_ptr(&s.series)) {
+                Entry::Occupied(e) => e.into_mut(),
+                Entry::Vacant(e) => e.insert(Known::new(&s.series)),
+            };
+            let size = known.size;
             let b = match &s.value {
                 V::Explicit(h) => h.bucket_counts.len(),
                 V::Exponential(h) => {
@@ -180,59 +251,78 @@ impl Dataset {
                 self.exhausted = true;
                 break;
             }
-            self.observe_tick(&s, &l);
-            if !self.series.contains_key(&l) {
-                let mut keep = false;
-                for (i, n) in c
-                    .plan
-                    .nodes
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, n)| n.op == "select")
+            if let Some(id) = &known.target {
+                self.observe_target(&s, id);
+            }
+            if known.slot.is_none()
+                && let Some(l) = known.labels.take()
+            {
+                // Another identity can project to the same labels.
+                known.slot = slots.by_labels.get(&l).copied();
+                if known.slot.is_none()
+                    && let Some((l, points)) = self.series.remove_entry(&l)
                 {
-                    for m in n.matchers.iter().filter(|m| m.op.ends_with('~')) {
-                        self.regex_work = self.regex_work.saturating_add(
-                            (l.get(&m.key).map_or(0, String::len) + 1) as u64
-                                * (m.value.len() + 1) as u64,
-                        );
+                    known.slot = Some(slots.add(l, points));
+                }
+                if known.slot.is_none() {
+                    let mut keep = false;
+                    for (i, n) in c
+                        .plan
+                        .nodes
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, n)| n.op == "select")
+                    {
+                        for m in n.matchers.iter().filter(|m| m.op.ends_with('~')) {
+                            self.regex_work = self.regex_work.saturating_add(
+                                (l.get(&m.key).map_or(0, String::len) + 1) as u64
+                                    * (m.value.len() + 1) as u64,
+                            );
+                        }
+                        if self.regex_work > c.plan.limits.max_regex_work {
+                            self.exhausted = true;
+                            break;
+                        }
+                        if c.matches(i, &l) {
+                            let meta = (s.series.kind, s.series.unit.to_string());
+                            if !diagnostic
+                                && catalog
+                                    .insert(i, meta.clone())
+                                    .is_some_and(|old| old != meta)
+                            {
+                                return Err(error(
+                                    "METRIC_TYPE",
+                                    n.span,
+                                    "select one compatible kind, unit and temporality",
+                                ));
+                            }
+                            bytes = bytes.saturating_add(size);
+                            if bytes > max_bytes {
+                                self.exhausted = true;
+                                return c.infer(&catalog);
+                            }
+                            self.index.entry(i).or_default().push(l.clone());
+                            keep = true;
+                        }
                     }
-                    if self.regex_work > c.plan.limits.max_regex_work {
+                    if !keep {
+                        continue;
+                    }
+                    if (self.series.len() + slots.all.len()) as u64
+                        >= c.plan.limits.max_selected_series
+                    {
                         self.exhausted = true;
                         break;
                     }
-                    if c.matches(i, &l) {
-                        let meta = (s.series.kind, s.series.unit.to_string());
-                        if !diagnostic
-                            && catalog
-                                .insert(i, meta.clone())
-                                .is_some_and(|old| old != meta)
-                        {
-                            return Err(error(
-                                "METRIC_TYPE",
-                                n.span,
-                                "select one compatible kind, unit and temporality",
-                            ));
-                        }
-                        bytes = bytes.saturating_add(size);
-                        if bytes > max_bytes {
-                            self.exhausted = true;
-                            return c.infer(&catalog);
-                        }
-                        self.index.entry(i).or_default().push(l.clone());
-                        keep = true;
-                    }
-                }
-                if !keep {
-                    continue;
-                }
-                if self.series.len() as u64 >= c.plan.limits.max_selected_series {
-                    self.exhausted = true;
-                    break;
+                    known.slot = Some(slots.add(l, vec![]));
                 }
             }
-            let points = self.series.entry(l).or_default();
+            let Some(slot) = known.slot else {
+                continue;
+            };
+            let points = &mut slots.all[slot].1;
             if let Some(last) = points.last() {
-                if last.series != s.series {
+                if !Arc::ptr_eq(&last.series, &s.series) && last.series != s.series {
                     return Err(error(
                         "METRIC_IDENTITY",
                         [0, 0],
@@ -251,12 +341,16 @@ impl Dataset {
     }
     /// Returns true when a new scheduled tick was allocated.
     pub fn observe_tick(&mut self, s: &Sample, l: &LabelSet) -> bool {
+        target(&s.series, l).is_some_and(|id| self.observe_target(s, id))
+    }
+    fn observe_target(&mut self, s: &Sample, id: &str) -> bool {
         let mut added = false;
-        if s.series.scope == "vela.pull"
-            && s.series.service.as_ref() == "prometheus"
-            && let Some(id) = l.get("target_id")
         {
-            let ticks = self.targets.entry(id.clone()).or_default();
+            let ticks = if let Some(ticks) = self.targets.get_mut(id) {
+                ticks
+            } else {
+                self.targets.entry(id.to_owned()).or_default()
+            };
             if s.series.name.as_ref() == "up" || s.series.name.starts_with("scrape_") {
                 let tick = ticks.entry(s.event_ns).or_insert_with(|| {
                     added = true;

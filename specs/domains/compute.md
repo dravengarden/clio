@@ -249,6 +249,7 @@ nested `[d:s]` subqueries on epoch-aligned positive steps. The required operator
   `avg_over_time`, `min_over_time`, `max_over_time`, `last_over_time`,
   `present_over_time`, `quantile_over_time`, `stddev_over_time` and
   `stdvar_over_time` with equal observation weights.
+- Verified-by: `test:rust/crates/vela-promql/tests/operators.rs::loading_does_not_depend_on_shared_series`
 - Verified-by: `test:rust/crates/vela-promql/tests/operators.rs::strict_syntax_types_and_arity`
 - Verified-by: `test:rust/crates/vela-promql/tests/operators.rs::grouping_membership_matching_and_labels`
 - Verified-by: `test:rust/crates/vela-promql/tests/operators.rs::gauge_rollups_and_grids`
