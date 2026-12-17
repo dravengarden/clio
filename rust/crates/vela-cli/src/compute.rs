@@ -121,7 +121,7 @@ impl Scan {
         } else {
             ChainMode::Fallback
         };
-        let mut q = chain.query_paced(&spec, Some(pace), mode);
+        let mut q = chain.query_paced(&spec, pace, mode);
         if q.truncated {
             q.coverage = q.coverage.max(Coverage::Partial);
         }
@@ -138,6 +138,7 @@ impl Scan {
 
 use vela_compute::{Limits, Pacer, Size};
 #[derive(Args, Default)]
+#[group(id = "compute-limits")]
 pub struct Options {
     #[arg(long)]
     profile: Option<String>,
@@ -153,7 +154,26 @@ pub struct Options {
     max_wall_ms: Option<u64>,
 }
 impl Options {
+    /// For someone who is waiting for the answer, unless other limits are given.
+    pub fn interactive(&self) -> Pacer {
+        self.pacer(Some(self.interactive_limits()))
+    }
+    /// The same limits for [`vela_query::QueryContext`].
+    pub fn interactive_limits(&self) -> Limits {
+        let limits = self.limits(Some(Limits {
+            profile: Some("interactive".into()),
+            ..Default::default()
+        }));
+        if let Err(e) = limits.resolve() {
+            invalid_limit(&e);
+        }
+        limits
+    }
     fn pacer(&self, base: Option<Limits>) -> Pacer {
+        let limits = self.limits(base).resolve();
+        Pacer::new(limits.unwrap_or_else(|e| invalid_limit(&e)), false)
+    }
+    fn limits(&self, base: Option<Limits>) -> Limits {
         let mut l = base.unwrap_or_default();
         if let Some(p) = &self.profile {
             l = Limits {
@@ -174,7 +194,7 @@ impl Options {
             .clone()
             .map(Size::Text)
             .or(l.max_memory_bytes);
-        Pacer::new(l.resolve().unwrap_or_else(|e| invalid_limit(&e)), false)
+        l
     }
 }
 fn invalid_limit(s: &str) -> ! {
@@ -228,7 +248,7 @@ pub fn capabilities(options: &Offline) {
         .extend(json!(pace.limits).as_object().unwrap().clone());
     let profile = json!({
         "metrics":crate::metric::capabilities(&pace),
-        "rules":"contracts/rule-v1.json","replay":["recompute","decision"],"track":["sequence","consecutive","without"],"populations":true,"profiles":["constrained","standard","performance"],"throttled_ms":0,"active_limits":pace.limits,"version":1,"profile":"cel-v1","source":"log_fs","schema":"contracts/plan-v1.json",
+        "rules":"contracts/rule-v1.json","replay":["recompute","decision"],"track":["sequence","consecutive","without"],"populations":true,"profiles":["constrained","standard","interactive","performance"],"throttled_ms":0,"active_limits":pace.limits,"version":1,"profile":"cel-v1","source":"log_fs","schema":"contracts/plan-v1.json",
         "types":["bool","int","double","string","bytes","duration","timestamp"],
         "functions":["size","contains","startsWith","endsWith","double","bytes","duration","timestamp"],
         "reducers":["count","count_if","sum","min","max","first","last","histogram"],

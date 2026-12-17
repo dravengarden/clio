@@ -6,8 +6,9 @@ pub use vela_query::trace::Truncation;
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use vela_compute::Pacer;
 use vela_core::{Coverage, Filter, QuerySpec, Row};
-use vela_fs::query_dir_report;
+use vela_fs::query_dir_paced;
 use vela_sources::{ChainMode, SourceChain, SourcesConfig};
 
 use vela_query::trace::{Integrity, TraceTimelineEntry, lifecycles};
@@ -47,6 +48,7 @@ fn canonical(row: &Row) -> bool {
 /// directories and optional `sources.json`) for records matching `trace_id`.
 const MAX_LOCAL_SPAN_IDS: usize = 65_536;
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_trace(
     trace_id: &str,
     data_dir: &Path,
@@ -55,6 +57,7 @@ pub fn run_trace(
     from_ms: Option<u64>,
     to_ms: Option<u64>,
     limit: usize,
+    pace: &Pacer,
 ) -> TraceReport {
     let target = trace_id.trim().to_ascii_lowercase();
     let effective_limit = limit.max(1);
@@ -62,7 +65,7 @@ pub fn run_trace(
     if let Some(path) = sources_path {
         streams.load(path);
     }
-    correlate(&target, streams, from_ms, to_ms, effective_limit)
+    correlate(&target, streams, from_ms, to_ms, effective_limit, pace)
 }
 
 #[derive(Clone, Default)]
@@ -205,12 +208,12 @@ fn is_trace_stream(d: &Path) -> bool {
 
 /// Keep configured adapters under the same time and memory limits for
 /// aggregation and for the representative trace lookup.
-pub fn configured_query(chain: &SourceChain, spec: &QuerySpec) -> vela_core::QueryResult {
-    let limits = vela_compute::Limits::default()
-        .resolve()
-        .expect("valid default limits");
-    let pace = vela_compute::Pacer::new(limits, false);
-    let mut result = chain.query_paced(spec, Some(&pace), ChainMode::Fallback);
+pub fn configured_query(
+    chain: &SourceChain,
+    spec: &QuerySpec,
+    pace: &Pacer,
+) -> vela_core::QueryResult {
+    let mut result = chain.query_paced(spec, pace, ChainMode::Fallback);
     if pace.expired() {
         result.truncated = true;
         pace.report(&mut result.reasons);
@@ -224,6 +227,7 @@ pub fn correlate(
     from_ms: Option<u64>,
     to_ms: Option<u64>,
     effective_limit: usize,
+    pace: &Pacer,
 ) -> TraceReport {
     let Streams {
         dirs,
@@ -283,7 +287,7 @@ pub fn correlate(
     for (dir, is_trace_dir) in dirs {
         let label = dir.display().to_string();
         sources_tried.push(label.clone());
-        match query_dir_report(&dir, &spec) {
+        match query_dir_paced(&dir, &spec, pace) {
             Ok(report) => {
                 succeeded_sources += 1;
                 dropped |= report.truncated || report.retention_gap;
@@ -293,6 +297,9 @@ pub fn correlate(
                         "{label}: incomplete scan (unreadable={}, retention_gap={}, pull_gap={}, truncated={})",
                         report.unreadable, report.retention_gap, report.pull_gap, report.truncated
                     ));
+                    if report.out_of_time {
+                        reasons.push(format!("{label}: {}", vela_compute::EXHAUSTED));
+                    }
                 }
                 for row in report.records {
                     if row
@@ -326,7 +333,7 @@ pub fn correlate(
     if let Some((label, cfg)) = config {
         match cfg.build_chain() {
             Ok(chain) => {
-                let res = configured_query(&chain, &spec);
+                let res = configured_query(&chain, &spec, pace);
                 for attempt in &res.sources_tried {
                     sources_tried.push(format!("{} ({:?})", attempt.name, attempt.status));
                     if attempt.truncated {
@@ -997,6 +1004,7 @@ mod tests {
             None,
             None,
             2,
+            &vela_fs::interactive(),
         );
         assert_eq!(report.coverage, "complete");
         assert_eq!(report.spans, 1);
@@ -1018,6 +1026,7 @@ mod tests {
             None,
             None,
             10,
+            &vela_fs::interactive(),
         );
         assert_eq!(missing.coverage, "unavailable");
         assert!(!missing.reasons.is_empty());
@@ -1085,7 +1094,16 @@ mod tests {
             store.flush().expect("flush");
         }
 
-        let report = run_trace(trace_id, &dir, &[], None, None, None, 100);
+        let report = run_trace(
+            trace_id,
+            &dir,
+            &[],
+            None,
+            None,
+            None,
+            100,
+            &vela_fs::interactive(),
+        );
         assert_eq!(report.spans, 2);
         assert_eq!(
             report.entries[0].parent_span_id.as_deref(),
@@ -1147,7 +1165,16 @@ mod tests {
         )]);
         drop(w);
 
-        let report = run_trace(tid, &dir, &[], None, None, None, 50);
+        let report = run_trace(
+            tid,
+            &dir,
+            &[],
+            None,
+            None,
+            None,
+            50,
+            &vela_fs::interactive(),
+        );
         assert_eq!(report.spans, 1);
         assert_eq!(report.missing_parent_span_ids, vec!["1111222233334444"]);
         assert!(report.remote_peers.contains(&"ledger-db".to_owned()));
@@ -1204,7 +1231,16 @@ mod tests {
         )]);
         drop(lw);
 
-        let report2 = run_trace(tid, &dir, &[], None, None, None, 50);
+        let report2 = run_trace(
+            tid,
+            &dir,
+            &[],
+            None,
+            None,
+            None,
+            50,
+            &vela_fs::interactive(),
+        );
         assert_eq!(
             report2.missing_parent_span_ids,
             vec!["1111222233334444"],
@@ -1259,7 +1295,7 @@ mod tests {
             },
         )]);
         drop(tw);
-        let lim1 = run_trace(tid, &dir, &[], None, None, None, 1);
+        let lim1 = run_trace(tid, &dir, &[], None, None, None, 1, &vela_fs::interactive());
         assert!(
             lim1.missing_parent_span_ids.is_empty(),
             "local parent truncated by --limit 1 must be resolved via bounded span probe: {:?}",
@@ -1313,7 +1349,16 @@ mod tests {
         let _ = tw.write_batch_sync(&[(std::sync::Arc::new(def), rec)]);
         drop(tw);
 
-        let rep = run_trace(tid, &dir, &[], None, None, None, 10);
+        let rep = run_trace(
+            tid,
+            &dir,
+            &[],
+            None,
+            None,
+            None,
+            10,
+            &vela_fs::interactive(),
+        );
         let rendered = serde_json::to_string(&rep).unwrap();
         for leaked in [
             "supersecret",
@@ -1373,7 +1418,16 @@ mod tests {
         w.flush();
         drop(w);
 
-        let rep = run_trace(tid, &dir, &[], None, None, None, 10);
+        let rep = run_trace(
+            tid,
+            &dir,
+            &[],
+            None,
+            None,
+            None,
+            10,
+            &vela_fs::interactive(),
+        );
         let rendered = serde_json::to_string(&rep).unwrap();
         for leaked in ["proto_rel_secret", "body_rel_secret", "res_pw_99"] {
             assert!(

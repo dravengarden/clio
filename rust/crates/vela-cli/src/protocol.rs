@@ -179,6 +179,8 @@ impl Store {
 pub struct Options {
     #[command(flatten)]
     store: Store,
+    #[command(flatten)]
+    limits: crate::compute::Options,
     #[arg(long, visible_alias = "at", value_delimiter = ',')]
     target: Vec<String>,
     #[arg(long)]
@@ -318,6 +320,7 @@ pub fn run(cmd: Command, now: u64) -> Result<()> {
         } => {
             let mut ctx = store.context()?;
             ctx.node_id = node;
+            ctx.limits = Some(crate::compute::Options::default().interactive_limits());
             if allow_artifact_evidence {
                 let policy = ExecPolicy {
                     allow_artifact_evidence: true,
@@ -375,7 +378,8 @@ pub fn run(cmd: Command, now: u64) -> Result<()> {
             "24h",
         ),
     };
-    let ctx = options.store.context()?;
+    let mut ctx = options.store.context()?;
+    ctx.limits = Some(options.limits.interactive_limits());
     let query = QueryV1 {
         v: PROTOCOL_VERSION,
         operation,

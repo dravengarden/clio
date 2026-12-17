@@ -396,7 +396,7 @@ fn tail_returns_the_newest_records_in_order() {
         }
     }
     store.flush().expect("flush");
-    let ids: Vec<String> = tail_dir(dir, 15)
+    let ids: Vec<String> = tail_dir(dir, 15, &interactive())
         .expect("tail")
         .into_iter()
         .filter_map(|r| r.id)
@@ -2325,8 +2325,9 @@ fn ordinary_aggregation_bounds_groups_and_reports_omitted_records() {
     assert!(result.truncated);
     assert!(result.reasons[0].contains("aggregation group limit"));
     let mut accumulator = GroupAcc::default();
+    let seen = spec.observed(&row).unwrap();
     for _ in 0..=MAX_SAMPLES_PER_GROUP {
-        accumulator.observe(&row, Some("latency_ms"), 1);
+        accumulator.add(&seen, 1);
     }
     assert_eq!(accumulator.reservoir.len(), MAX_SAMPLES_PER_GROUP);
     let top = aggregate_dir(&tmp.0, &AggregateSpec { top: 1, ..spec }).unwrap();
@@ -3384,8 +3385,10 @@ fn committed_epoch_positions_survive_sealing_and_unknown_kinds() {
     store.flush().unwrap();
     let scan = || {
         let mut seen = vec![];
-        let issues =
-            compute::visit_committed(&tmp.0, 0, true, |p, _, _| seen.push(p.clone())).unwrap();
+        let issues = compute::visit_committed(&tmp.0, 0, true, &interactive(), |p, _, _| {
+            seen.push(p.clone());
+        })
+        .unwrap();
         assert!(issues.is_empty(), "{issues:?}");
         seen
     };

@@ -71,7 +71,18 @@ impl Limits {
                 0,
                 256 << 20,
             ),
-            _ => return Err("choose constrained, standard or performance".into()),
+            // For someone who is waiting for the answer.
+            "interactive" => (
+                std::thread::available_parallelism()
+                    .map_or(1, usize::from)
+                    .min(4),
+                1.,
+                0,
+                256 << 20,
+            ),
+            _ => {
+                return Err("choose constrained, standard, interactive or performance".into());
+            }
         };
         let b = Budget {
             profile: profile.into(),

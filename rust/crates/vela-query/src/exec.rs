@@ -357,6 +357,7 @@ pub fn serve_exec_once<R: Read, W: Write>(
         sources: policy.sources.clone(),
         targets: None,
         policy: Box::new(policy.to_quota_policy()),
+        limits: None,
     };
     let result = crate::snapshots::guarded(&asked, &ctx, |semantic| {
         crate::execute_local(&query, &ctx, semantic)

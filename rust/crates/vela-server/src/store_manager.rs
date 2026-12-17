@@ -7391,7 +7391,7 @@ mod tests {
             assert_eq!(mgr.ingest_logs(vec![(def.clone(), r)]).accepted, 1);
         }
         mgr.flush_all();
-        let rows = vela_fs::tail_dir(dir.join("logs/shop"), 10).unwrap();
+        let rows = vela_fs::tail_dir(dir.join("logs/shop"), 10, &vela_fs::interactive()).unwrap();
         assert_eq!(rows.len(), records.len());
         for row in rows {
             let a = row.fields;
@@ -7430,7 +7430,7 @@ mod tests {
         let out = mgr.ingest_traces(vec![diagnostic_span(1, 0)]);
         assert_eq!(out.accepted, 1);
         mgr.flush_all();
-        let rows = vela_fs::tail_dir(dir.join("traces/shop"), 2).unwrap();
+        let rows = vela_fs::tail_dir(dir.join("traces/shop"), 2, &vela_fs::interactive()).unwrap();
         assert_eq!(rows[0].fields["event_name"], "span.ended");
         drop(mgr);
         fs::remove_dir_all(dir).unwrap();
@@ -7487,7 +7487,7 @@ mod tests {
         assert_eq!(post(&retry).unwrap().status(), 200);
         assert_eq!(post(&root("root")).unwrap().status(), 200);
         assert!(rt.block_on(srv.shutdown()).drained_cleanly);
-        let rows = vela_fs::tail_dir(dir.join("traces/shop"), 10).unwrap();
+        let rows = vela_fs::tail_dir(dir.join("traces/shop"), 10, &vela_fs::interactive()).unwrap();
         assert_eq!(rows.len(), 3);
         for name in ["leaf", "GET /checkout", "root"] {
             assert!(rows.iter().any(|r| r.msg == name));
@@ -7666,7 +7666,7 @@ mod tests {
                     .unwrap()
                     .rotated
             );
-            let rows = vela_fs::tail_dir(&stream, 10).unwrap();
+            let rows = vela_fs::tail_dir(&stream, 10, &vela_fs::interactive()).unwrap();
             assert_eq!(rows.len(), if signal == "logs" { 1 } else { 2 });
             let compressed = serde_json::to_string(&rows).unwrap();
             assert!(compressed.contains("Timeout"));

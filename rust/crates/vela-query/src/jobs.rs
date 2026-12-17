@@ -64,13 +64,14 @@ pub(super) fn scan(
     to: u64,
     name: &str,
 ) -> Option<vela_fs::raw::Snapshot> {
-    use vela_compute::{Limits, Pacer, metric::Grid};
+    use vela_compute::metric::Grid;
     let root = ctx
         .data_dir
         .as_deref()
         .unwrap_or(Path::new("/var/lib/vela"));
     let plan = vela_promql::compile(name).ok()?;
-    let pace = Pacer::new(Limits::default().resolve().ok()?, false);
+    let limits = ctx.limits.clone().unwrap_or_default();
+    let pace = vela_compute::Pacer::new(limits.resolve().ok()?, false);
     // Include the final millisecond, then remove lookbehind and the exclusive endpoint.
     let grid = Grid {
         from_ms: from,

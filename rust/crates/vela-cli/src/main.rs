@@ -5,8 +5,8 @@ use std::io::Read;
 use std::path::PathBuf;
 use vela_core::{Filter, QuerySpec, Row, Severity, WebhookEvent};
 use vela_fs::{
-    AggregateSpec, MetricJob, MetricsQuery, Policy, aggregate_dir, maintain_dir, now_epoch_ms,
-    read_metrics, stats_dir, tail_dir,
+    AggregateSpec, MetricJob, MetricsQuery, Policy, aggregate_dir_paced, maintain_dir,
+    now_epoch_ms, read_metrics_paced, stats_dir, stats_dir_paced, tail_dir,
 };
 use vela_server::{
     DeliveryOutcome, RemotePipeline, check_config_file, load_and_check_config_file,
@@ -170,6 +170,8 @@ enum Commands {
         limit: usize,
         #[arg(long, default_value_t = 262_144)]
         max_bytes: usize,
+        #[command(flatten)]
+        limits: compute::Options,
         #[arg(long)]
         json: bool,
     },
@@ -196,6 +198,8 @@ enum Commands {
         filter: Option<String>,
         #[arg(long, default_value_t = 50)]
         top: usize,
+        #[command(flatten)]
+        limits: compute::Options,
         #[arg(long)]
         json: bool,
         /// Write metric interval files instead of printing groups.
@@ -237,6 +241,8 @@ enum Commands {
         /// Add series of different emitters together.
         #[arg(long)]
         combine_emitters: bool,
+        #[command(flatten)]
+        limits: compute::Options,
         #[arg(long)]
         json: bool,
     },
@@ -244,6 +250,8 @@ enum Commands {
     Stats {
         #[arg(long)]
         dir: PathBuf,
+        #[command(flatten)]
+        limits: compute::Options,
         #[arg(long)]
         json: bool,
     },
@@ -253,6 +261,8 @@ enum Commands {
         dir: PathBuf,
         #[arg(short = 'n', long, default_value_t = 50)]
         lines: usize,
+        #[command(flatten)]
+        limits: compute::Options,
         #[arg(long)]
         json: bool,
     },
@@ -310,6 +320,8 @@ enum Commands {
         to: Option<String>,
         #[arg(long, default_value_t = 500)]
         limit: usize,
+        #[command(flatten)]
+        limits: compute::Options,
         #[arg(long)]
         json: bool,
     },
@@ -532,6 +544,7 @@ fn run(cli: Cli) -> Result<()> {
             field_filters,
             limit,
             max_bytes,
+            limits,
             json,
         } => {
             let min_level = level
@@ -588,8 +601,9 @@ fn run(cli: Cli) -> Result<()> {
                 )));
                 c
             };
-            let result = chain.query(
+            let result = chain.query_limited(
                 &spec,
+                &limits.interactive(),
                 match mode {
                     ModeArg::Fallback => ChainMode::Fallback,
                     ModeArg::Fanout => ChainMode::FanOut,
@@ -637,6 +651,7 @@ fn run(cli: Cli) -> Result<()> {
             service,
             filter,
             top,
+            limits,
             json,
             emit_metrics,
             out,
@@ -680,7 +695,7 @@ fn run(cli: Cli) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&report)?);
                 return Ok(());
             }
-            let res = aggregate_dir(
+            let res = aggregate_dir_paced(
                 &dir,
                 &AggregateSpec {
                     filter: spec,
@@ -689,6 +704,7 @@ fn run(cli: Cli) -> Result<()> {
                     metric_field,
                     top,
                 },
+                &limits.interactive(),
             )?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&res)?);
@@ -724,9 +740,9 @@ fn run(cli: Cli) -> Result<()> {
                 crate::exit_with_meta(res.coverage.exit_code());
             }
         }
-        Commands::Stats { dir, json } => {
+        Commands::Stats { dir, limits, json } => {
             one_stream(&dir)?;
-            let st = stats_dir(&dir)?;
+            let st = stats_dir_paced(&dir, &limits.interactive())?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&st)?);
             } else {
@@ -741,9 +757,14 @@ fn run(cli: Cli) -> Result<()> {
                 );
             }
         }
-        Commands::Tail { dir, lines, json } => {
+        Commands::Tail {
+            dir,
+            lines,
+            limits,
+            json,
+        } => {
             one_stream(&dir)?;
-            let recs = tail_dir(&dir, lines)?;
+            let recs = tail_dir(&dir, lines, &limits.interactive())?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&recs)?);
             } else {
@@ -915,6 +936,7 @@ fn run(cli: Cli) -> Result<()> {
             from,
             to,
             limit,
+            limits,
             json,
         } => {
             let (from_ms, to_ms) = diagnostic_window(from.as_deref(), to.as_deref(), now_ms);
@@ -926,6 +948,7 @@ fn run(cli: Cli) -> Result<()> {
                 from_ms,
                 to_ms,
                 limit,
+                &limits.interactive(),
             );
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -1052,9 +1075,10 @@ fn run(cli: Cli) -> Result<()> {
             from,
             to,
             combine_emitters,
+            limits,
             json,
         } => {
-            let report = read_metrics(
+            let report = read_metrics_paced(
                 &dir.context("metrics requires --dir")?,
                 &MetricsQuery {
                     emitter,
@@ -1063,6 +1087,7 @@ fn run(cli: Cli) -> Result<()> {
                     to_ms: parse_ts_bound(to.as_deref(), now_ms)?.unwrap_or(now_ms),
                     combine_emitters,
                 },
+                &limits.interactive(),
             )?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);

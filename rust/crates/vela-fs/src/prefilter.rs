@@ -8,7 +8,7 @@
 use memchr::memmem;
 use serde::de::{Deserializer as _, IgnoredAny, MapAccess, Visitor};
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use vela_core::{QuerySpec, Severity, severity_from_number};
 
 /// Printable ASCII without `"` or `\` appears verbatim inside JSON strings.
@@ -76,6 +76,24 @@ impl IgnoreCase {
     }
 }
 
+/// A lower bound that rises while threads use it.
+#[derive(Debug)]
+pub struct Least(AtomicU64);
+
+impl Least {
+    #[must_use]
+    pub fn new(least: f64) -> Self {
+        Self(AtomicU64::new(least.to_bits()))
+    }
+    pub fn set(&self, least: f64) {
+        self.0.store(least.to_bits(), Relaxed);
+    }
+    #[must_use]
+    pub fn get(&self) -> f64 {
+        f64::from_bits(self.0.load(Relaxed))
+    }
+}
+
 /// What every record of interest to a [`crate::visit_dir`] caller has. It only
 /// saves work: the caller can still be shown records without it.
 #[derive(Debug, Clone, Copy)]
@@ -85,14 +103,14 @@ pub enum Need<'a> {
     Text(&'a str),
     /// A number under this key, at any depth, that is at least as large. The
     /// caller may raise the bound while it sees records.
-    AtLeast(&'a str, &'a Cell<f64>),
+    AtLeast(&'a str, &'a Least),
 }
 
 /// `"key":` in a line and the least number wanted after it.
 #[derive(Clone, Copy)]
 struct AtLeast<'a> {
     key: &'a memmem::Finder<'static>,
-    least: &'a Cell<f64>,
+    least: &'a Least,
 }
 
 impl AtLeast<'_> {
@@ -119,7 +137,7 @@ pub(crate) struct LinePrefilter<'n> {
     /// Text the caller needs in a record. A definition line can also supply it.
     required: Option<Needle>,
     /// A key with its least number. A definition line can also supply it.
-    at_least: Option<(memmem::Finder<'static>, &'n Cell<f64>)>,
+    at_least: Option<(memmem::Finder<'static>, &'n Least)>,
     number_key: &'n str,
     min_level: Option<Severity>,
     from_ms: Option<u64>,
@@ -513,7 +531,7 @@ mod tests {
 
     #[test]
     fn needs_only_skip_records_without_them() {
-        let least = Cell::new(100.0);
+        let least = Least::new(100.0);
         let base = LinePrefilter::from_query(&QuerySpec::default());
         let number = base.needing(Need::AtLeast("took", &least));
         let mut file = number.file((0, u64::MAX));

@@ -4,7 +4,7 @@ use super::Summary;
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, path::Path};
 use vela_compute::{
-    Limits, Pacer,
+    Pacer,
     metric::{Grid, Step},
 };
 use vela_core::{
@@ -28,7 +28,7 @@ impl Quality {
 }
 
 // Metric availability never changes the source scan or its exit code.
-pub(super) fn baseline(root: &Path, group: &Summary) -> Option<Value> {
+pub(super) fn baseline(root: &Path, group: &Summary, pace: &Pacer) -> Option<Value> {
     let root = root
         .parent()
         .filter(|_| root.file_name().is_some_and(|n| n == ROOT))
@@ -41,7 +41,7 @@ pub(super) fn baseline(root: &Path, group: &Summary) -> Option<Value> {
         reasons: BTreeSet::new(),
     };
     let empty = || json!({"before":null,"after":null,"delta":null});
-    let mut packet = match evaluate(root, group, &mut quality) {
+    let mut packet = match evaluate(root, group, &mut quality, pace) {
         Ok(Some(value)) => value,
         Ok(None) if quality.coverage == Coverage::Complete => return None,
         Ok(None) => empty(),
@@ -83,7 +83,12 @@ fn error_origin(first: &Sample, boundary: u64, quality: &mut Quality) -> Option<
     Some(zero)
 }
 
-fn evaluate(root: &Path, g: &Summary, quality: &mut Quality) -> Result<Option<Value>, String> {
+fn evaluate(
+    root: &Path,
+    g: &Summary,
+    quality: &mut Quality,
+    pace: &Pacer,
+) -> Result<Option<Value>, String> {
     let Some(end) = g
         .first_observed
         .checked_add(WINDOW)
@@ -96,11 +101,10 @@ fn evaluate(root: &Path, g: &Summary, quality: &mut Quality) -> Result<Option<Va
         to_ms: end,
         step_ms: WINDOW,
     };
-    let pace = Pacer::new(Limits::default().resolve()?, false);
     let mut query = |expr: &str| -> Result<Vec<Step>, String> {
         let plan = vela_promql::compile(expr).map_err(|e| e.code.to_owned())?;
         let (snap, _) =
-            metric_snapshot(root, &plan, grid, &pace, false).map_err(|e| e.code.to_owned())?;
+            metric_snapshot(root, &plan, grid, pace, false).map_err(|e| e.code.to_owned())?;
         let matches_service = |s: &Sample| {
             s.series.scope == "vela.span_red"
                 && s.series.scope_version == "1"
@@ -116,7 +120,7 @@ fn evaluate(root: &Path, g: &Summary, quality: &mut Quality) -> Result<Option<Va
             .into_iter()
             .map(|r| r.sample)
             .filter(matches_service);
-        data.load(&plan, samples, &pace)
+        data.load(&plan, samples, pace)
             .map_err(|e| e.code.to_owned())?;
         let mut steps = Vec::new();
         for at in [grid.from_ms, grid.to_ms] {
@@ -139,7 +143,7 @@ fn evaluate(root: &Path, g: &Summary, quality: &mut Quality) -> Result<Option<Va
                         ..grid
                     },
                     &data,
-                    &pace,
+                    pace,
                 )
                 .map_err(|e| e.code.to_owned())?;
             quality.note(out.coverage, out.reasons);

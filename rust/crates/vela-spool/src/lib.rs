@@ -560,6 +560,7 @@ impl ShipConfig {
                 0,
                 true,
                 floor.map_or(0, |x| x.0),
+                &vela_fs::compute::fast(),
                 |p, rec, def| {
                     if failure.is_some() {
                         return;

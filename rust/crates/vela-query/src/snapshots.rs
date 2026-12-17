@@ -286,7 +286,7 @@ pub(super) fn scan(
     visit: impl FnMut(&Position, &LogRecord, Option<&Definition>),
 ) -> std::result::Result<Vec<String>, FsError> {
     if q.snapshot.is_none() {
-        return vela_fs::compute::visit_committed(dir, q.range.from_ms, false, visit);
+        return vela_fs::compute::visit_committed(dir, q.range.from_ms, false, &ctx.pacer(), visit);
     }
     let Some(stream) = stream(ctx, q, dir) else {
         return Ok(vec![]);

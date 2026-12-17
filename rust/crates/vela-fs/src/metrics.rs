@@ -2,14 +2,11 @@
 //! streams, one file per emitter and interval, replaced atomically so an
 //! interval can never be counted twice.
 
-use crate::{
-    FsError, atomic_write_json, fs_security, group_key, pruned_watermark_checked, scan_lines,
-};
+use crate::{FsError, Need, atomic_write_json, fs_security, group_key, pruned_watermark_checked};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use vela_core::{
     DataPoint, ExpHistogram, ExplicitHistogram, Number, PointValue, QuerySpec, Severity,
@@ -469,42 +466,35 @@ fn emit_chunk(
             unreadable += 1;
             continue;
         }
-        let counts = scan_lines(
-            input,
-            |meta| meta.matches_query(&spec),
-            |rec, _| {
-                if !spec.matches(rec) {
-                    return ControlFlow::Continue(());
-                }
-                let k = rec.ts_ms.saturating_sub(1) / width;
-                if !wanted.contains(&k) {
-                    return ControlFlow::Continue(());
-                }
-                report.records_matched += 1;
-                let groups = acc.entry(k).or_default();
-                let mut key = group_key(rec, &job.group_by);
-                // Bound memory while scanning: new series beyond the cap go
-                // to the overflow series.
-                if !groups.contains_key(&key) && groups.len() >= cap - 1 {
-                    key = overflow_key();
-                }
-                let series = groups.entry(key).or_default();
-                series.records += 1;
-                if rec.level >= Severity::Error {
-                    series.errors += 1;
-                }
-                if let Some(field) = &job.metric_field
-                    && let Some(v) = rec.fields.get(field).and_then(Value::as_f64)
-                {
-                    series
-                        .hist
-                        .get_or_insert_with(ExpHistogram::default)
-                        .record(v);
-                }
-                ControlFlow::Continue(())
-            },
-        )?;
-        unreadable += counts.unreadable;
+        let pace = crate::compute::fast();
+        let gaps = crate::query::visit_files(input, Some(&spec), Need::Nothing, &pace, |rec| {
+            let k = rec.ts_ms.saturating_sub(1) / width;
+            if !wanted.contains(&k) {
+                return;
+            }
+            report.records_matched += 1;
+            let groups = acc.entry(k).or_default();
+            let mut key = group_key(rec, &job.group_by);
+            // Bound memory while scanning: new series beyond the cap go
+            // to the overflow series.
+            if !groups.contains_key(&key) && groups.len() >= cap - 1 {
+                key = overflow_key();
+            }
+            let series = groups.entry(key).or_default();
+            series.records += 1;
+            if rec.level >= Severity::Error {
+                series.errors += 1;
+            }
+            if let Some(field) = &job.metric_field
+                && let Some(v) = rec.fields.get(field).and_then(Value::as_f64)
+            {
+                series
+                    .hist
+                    .get_or_insert_with(ExpHistogram::default)
+                    .record(v);
+            }
+        })?;
+        unreadable += gaps.unreadable;
         match pruned_watermark_checked(input) {
             Ok(Some(p)) => {
                 pruned_until = Some(pruned_until.map_or(p, |q: u64| q.max(p)));
@@ -1190,6 +1180,13 @@ pub fn valid_interval(file: &IntervalFile, job: &JobRecord, k: u64) -> bool {
 
 /// Read interval files in `[from_ms, to_ms)` and add them up per series.
 pub fn read_metrics(dir: &Path, q: &MetricsQuery) -> Result<MetricsReport, FsError> {
+    read_metrics_paced(dir, q, &crate::interactive())
+}
+pub fn read_metrics_paced(
+    dir: &Path,
+    q: &MetricsQuery,
+    pace: &vela_compute::Pacer,
+) -> Result<MetricsReport, FsError> {
     let nested = dir.join("metrics");
     let root = if matches!(
         fs::symlink_metadata(&nested),
@@ -1369,8 +1366,13 @@ pub fn read_metrics(dir: &Path, q: &MetricsQuery) -> Result<MetricsReport, FsErr
                 status,
                 reason,
             };
-            let file = match read_interval_checked(&edir, k) {
+            let file = match read_interval_paced(&edir, k, Some(pace)) {
                 Ok(Some(f)) => f,
+                _ if pace.expired() => {
+                    let reason = vela_compute::EXHAUSTED.to_owned();
+                    incomplete.push(state(IntervalStatus::Partial, Some(reason)));
+                    break;
+                }
                 Ok(None) => {
                     // After cutover an absent OTLP interval is expected. Still read any
                     // real file in full, including a minute straddling the transition.

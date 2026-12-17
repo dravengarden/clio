@@ -1,11 +1,12 @@
 //! Every query gives the same answer with the block index, without it, and
-//! with a damaged one.
+//! with a damaged one, on any number of threads.
 use serde_json::{Value, json};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::{cell::Cell, fs};
 use vela_core::{Definition, Filter, LocalSink, LogRecord, QuerySpec, Severity};
-use vela_fs::{AggregateSpec, LogFsStore, Need};
+use vela_fs::compute::{Limits, Pacer};
+use vela_fs::{AggregateSpec, Least, LogFsStore, Need};
 
 const T0: u64 = 4_102_444_800_000;
 const RECORDS: u64 = 6000;
@@ -161,9 +162,24 @@ fn answers(dir: &Path) -> Vec<Value> {
     })
 }
 
+fn limits(threads: usize) -> Pacer {
+    let limits = Limits {
+        profile: Some("performance".into()),
+        max_threads: Some(threads),
+        ..Default::default()
+    };
+    Pacer::new(limits.resolve().unwrap(), false)
+}
+
 fn query_answers(dir: &Path, spec: &QuerySpec) -> Vec<Value> {
+    let one = answers_on(dir, spec, &limits(1));
+    assert_eq!(one, answers_on(dir, spec, &limits(4)), "{spec:?}");
+    one
+}
+
+fn answers_on(dir: &Path, spec: &QuerySpec, pace: &Pacer) -> Vec<Value> {
     let mut out = Vec::new();
-    let report = vela_fs::query_dir_report(dir, spec).unwrap();
+    let report = vela_fs::query_dir_paced(dir, spec, pace).unwrap();
     out.push(json!([
         report.records,
         report.truncated,
@@ -173,10 +189,10 @@ fn query_answers(dir: &Path, spec: &QuerySpec) -> Vec<Value> {
     for need in [
         Need::Nothing,
         Need::Text("pool"),
-        Need::AtLeast("duration_ms", &Cell::new(5000.0)),
+        Need::AtLeast("duration_ms", &Least::new(5000.0)),
     ] {
         let mut rows = Vec::new();
-        let report = vela_fs::visit_dir(dir, spec, need, |row| {
+        let report = vela_fs::visit_dir(dir, spec, need, pace, |row| {
             let long = row.fields.get("duration_ms").is_some_and(Value::is_object);
             let text = json!(row).to_string().contains("pool");
             if match need {
@@ -205,7 +221,7 @@ fn query_answers(dir: &Path, spec: &QuerySpec) -> Vec<Value> {
             metric_field: metric_field.map(str::to_owned),
             top: 0,
         };
-        let mut result = vela_fs::aggregate_dir(dir, &spec).unwrap();
+        let mut result = vela_fs::aggregate_dir_paced(dir, &spec, pace).unwrap();
         // How much was read is the only difference.
         result.segments_pruned = 0;
         result.segments_scanned = 0;
@@ -238,14 +254,7 @@ fn plans() -> Vec<vela_compute::PhysicalPlan> {
 fn plan_answers(dir: &Path, plan: &vela_compute::PhysicalPlan) -> Vec<Value> {
     let mut out = Vec::new();
     for threads in [1, 4] {
-        let pace = || {
-            let limits = vela_fs::compute::Limits {
-                profile: Some("performance".into()),
-                max_threads: Some(threads),
-                ..Default::default()
-            };
-            vela_fs::compute::Pacer::new(limits.resolve().unwrap(), false)
-        };
+        let pace = || limits(threads);
         let all = vela_fs::compute::limited_scan(dir, plan, &pace()).unwrap();
         if threads == 1 {
             assert_eq!(

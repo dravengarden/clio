@@ -9,7 +9,7 @@ pub(super) fn run(ctx: &QueryContext, q: &QueryV1, v: &Value) -> Result<LocalExe
     let checked = vela_cel::check(p).map_err(|_| invalid())?;
     let limits = vela_compute::Limits {
         max_wall_ms: Some(q.budget.deadline_ms.into()),
-        ..Default::default()
+        ..ctx.limits.clone().unwrap_or_default()
     }
     .resolve()
     .map_err(|_| invalid())?;

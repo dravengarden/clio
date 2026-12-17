@@ -22,7 +22,6 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -40,8 +39,8 @@ use vela_core::{
     Coverage, EvidenceRef, ExpHistogram, Filter, QuerySpec, Row, Severity, SuggestedQueryRef,
 };
 use vela_fs::{
-    AggregateSpec, MetricsQuery, Need, QueryReport, aggregate_dir, query_dir_report, read_metrics,
-    visit_dir,
+    AggregateSpec, Least, MetricsQuery, Need, QueryReport, aggregate_dir_paced, query_dir_paced,
+    read_metrics_paced, visit_dir,
 };
 
 pub const DEFAULT_EVIDENCE_MAX_BYTES: usize = 16_384;
@@ -61,6 +60,19 @@ pub struct QueryContext {
     pub sources: Option<PathBuf>,
     pub targets: Option<TargetsConfig>,
     pub policy: Box<dyn QuotaPolicy>,
+    /// For reading stored data. Without them, one thread reads as fast as it can.
+    pub limits: Option<vela_compute::Limits>,
+}
+
+impl QueryContext {
+    fn pacer(&self) -> vela_compute::Pacer {
+        self.limits
+            .as_ref()
+            .and_then(|limits| limits.resolve().ok())
+            .map_or_else(vela_fs::compute::fast, |budget| {
+                vela_compute::Pacer::new(budget, false)
+            })
+    }
 }
 
 impl Default for QueryContext {
@@ -74,6 +86,7 @@ impl Default for QueryContext {
             sources: None,
             targets: None,
             policy: Box::new(StaticQuotaPolicy::default()),
+            limits: None,
         }
     }
 }
@@ -125,6 +138,13 @@ fn apply_report_gaps(rep: &QueryReport, coverage: &mut Coverage, reasons: &mut V
     if rep.pull_gap {
         *coverage = Coverage::Partial;
         reasons.push(vela_fs::PULL_GAP_REASON.into());
+    }
+    if rep.out_of_time {
+        *coverage = Coverage::Partial;
+        let reason = vela_compute::EXHAUSTED;
+        if !reasons.iter().any(|r| r == reason) {
+            reasons.push(reason.into());
+        }
     }
 }
 
@@ -221,6 +241,7 @@ fn coordinate(
                 max_budget: effective_budget,
                 ..Default::default()
             }),
+            limits: ctx.limits.clone(),
         };
         return execute_local(&bounded_query, &local, semantic);
     }
@@ -514,6 +535,7 @@ fn run_single_target(
                     sources: ctx.sources.clone(),
                     targets: None,
                     policy: Box::new(StaticQuotaPolicy::default()),
+                    limits: ctx.limits.clone(),
                 };
                 execute_local(query, &local_ctx, None)
             }
@@ -1247,14 +1269,18 @@ struct ServiceAccum {
     hist: ExpHistogram,
 }
 
-fn configured(path: &std::path::Path, spec: &QuerySpec) -> Result<vela_core::QueryResult> {
+fn configured(
+    ctx: &QueryContext,
+    path: &std::path::Path,
+    spec: &QuerySpec,
+) -> Result<vela_core::QueryResult> {
     let config = vela_sources::SourcesConfig::load(path)?;
     if config.sources.iter().any(|s| s.kind == "command") {
         bail!("command sources disabled for protocol queries");
     }
     Ok(config
         .build_chain()?
-        .query(spec, vela_sources::ChainMode::Fallback))
+        .query_limited(spec, &ctx.pacer(), vela_sources::ChainMode::Fallback))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1301,7 +1327,7 @@ fn exec_local_logs(
         return Ok((data, coverage, reasons, merged.truncated, None));
     }
     if let Some(path) = &ctx.sources {
-        let output = configured(path, &spec)?;
+        let output = configured(ctx, path, &spec)?;
         return Ok((
             format_logs_data(&output.records, None, encoding),
             output.coverage,
@@ -1322,8 +1348,9 @@ fn exec_local_logs(
     }
     let mut parts = Vec::new();
     let mut coverage = Coverage::Complete;
+    let pace = ctx.pacer();
     for dir in &dirs {
-        match query_dir_report(dir, &spec) {
+        match query_dir_paced(dir, &spec, &pace) {
             Ok(rep) => {
                 apply_report_gaps(&rep, &mut coverage, &mut reasons);
                 parts.push(LogPartition {
@@ -1441,6 +1468,7 @@ fn exec_local_aggregate(
     let mut merged_groups = Groups::new();
     let mut coverage = Coverage::Complete;
     let mut truncated = false;
+    let pace = ctx.pacer();
     for dir in &dirs {
         let report = if query.snapshot.is_some() {
             match snapshots::aggregate(ctx, query, dir, &spec) {
@@ -1449,7 +1477,7 @@ fn exec_local_aggregate(
                 Err(e) => Err(e),
             }
         } else {
-            aggregate_dir(dir, &spec)
+            aggregate_dir_paced(dir, &spec, &pace)
         };
         match report {
             Ok(rep) => {
@@ -1500,7 +1528,7 @@ fn exec_local_metrics(
         to_ms: inc_to,
         combine_emitters: false,
     };
-    let report = match read_metrics(&metrics_dir, &mq) {
+    let report = match read_metrics_paced(&metrics_dir, &mq, &ctx.pacer()) {
         Ok(r) => r,
         Err(e) => {
             return (
@@ -1659,7 +1687,7 @@ fn exec_local_status(
         }
     };
     if let Some(path) = &ctx.sources {
-        match configured(path, &spec) {
+        match configured(ctx, path, &spec) {
             Ok(output) => {
                 coverage = output.coverage;
                 if output.truncated {
@@ -1675,8 +1703,9 @@ fn exec_local_status(
             }
         }
     }
+    let pace = ctx.pacer();
     for dir in log_dirs.iter().chain(trace_dirs.iter()) {
-        match visit_dir(dir, &spec, Need::Nothing, &mut observe) {
+        match visit_dir(dir, &spec, Need::Nothing, &pace, &mut observe) {
             Ok(rep) => {
                 apply_report_gaps(&rep, &mut coverage, &mut reasons);
             }
@@ -1932,8 +1961,9 @@ fn exec_local_errors_top(
     let mut omitted_records = 0i64;
     let mut coverage = Coverage::Complete;
 
+    let pace = ctx.pacer();
     for dir in &dirs {
-        let report = visit_dir(dir, &spec, Need::Text(ERROR_GROUP_TEXT), |row| {
+        let report = visit_dir(dir, &spec, Need::Text(ERROR_GROUP_TEXT), &pace, |row| {
             let Some(group_id) = error_group(row) else {
                 return;
             };
@@ -2055,8 +2085,9 @@ fn exec_local_errors_show(
     let mut first_trace: Option<(u64, String)> = None;
     let mut coverage = Coverage::Complete;
 
+    let pace = ctx.pacer();
     for dir in &dirs {
-        let report = visit_dir(dir, &spec, Need::Text(group), |row| {
+        let report = visit_dir(dir, &spec, Need::Text(group), &pace, |row| {
             if error_group(row) != Some(group) {
                 return;
             }
@@ -2282,7 +2313,7 @@ fn exec_local_slow_top(
     let spec = range_spec(service, inc_from, inc_to);
     let mut slow = Slowest::new(limit);
     // Once enough long spans are known, only longer ones need decoding.
-    let least = Cell::new(threshold_ms as f64);
+    let least = Least::new(threshold_ms as f64);
     let need = if threshold_ms > 0 {
         Need::AtLeast("duration_ms", &least)
     } else {
@@ -2290,8 +2321,9 @@ fn exec_local_slow_top(
         Need::Text(SPAN_TEXT)
     };
     let mut coverage = Coverage::Complete;
+    let pace = ctx.pacer();
     for dir in &dirs {
-        let report = visit_dir(dir, &spec, need, |row| {
+        let report = visit_dir(dir, &spec, need, &pace, |row| {
             let Some(meta) = row.fields.get("otel.span") else {
                 return;
             };
@@ -2424,8 +2456,9 @@ fn exec_local_perf_compare(
         Coverage::Complete
     };
 
+    let pace = ctx.pacer();
     for dir in &dirs {
-        let report = visit_dir(dir, &spec, Need::Text(SPAN_TEXT), |row| {
+        let report = visit_dir(dir, &spec, Need::Text(SPAN_TEXT), &pace, |row| {
             let Some(meta) = row.fields.get("otel.span") else {
                 return;
             };
@@ -2588,8 +2621,9 @@ fn exec_local_episodes(
     let mut by_key: BTreeMap<String, (u64, bool, Value)> = BTreeMap::new();
     let mut unkept = false;
     let mut coverage = Coverage::Complete;
+    let pace = ctx.pacer();
     for dir in &dirs {
-        let report = visit_dir(dir, &spec, Need::Nothing, |row| {
+        let report = visit_dir(dir, &spec, Need::Nothing, &pace, |row| {
             let key = text_field(row, ["vela.episode_key", "clio.episode_key"])
                 .or_else(|| error_group(row))
                 .unwrap_or(&row.service);

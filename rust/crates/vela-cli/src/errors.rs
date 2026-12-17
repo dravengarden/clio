@@ -32,6 +32,8 @@ pub struct Input {
     /// Compact machine-readable output.
     #[arg(long)]
     json: bool,
+    #[command(flatten)]
+    limits: crate::compute::Options,
 }
 
 #[derive(Subcommand)]
@@ -312,6 +314,7 @@ fn scan_one(
     streams: &Streams,
     spec: &QuerySpec,
     need: vela_fs::Need<'_>,
+    pace: &vela_compute::Pacer,
     mut accept: impl FnMut(&Row),
 ) -> Scan {
     if let Some((label, cfg)) = &streams.config {
@@ -325,7 +328,7 @@ fn scan_one(
                 };
             }
         };
-        let result = trace::configured_query(&chain, spec);
+        let result = trace::configured_query(&chain, spec, pace);
         let mut coverage = result.coverage;
         let mut reasons = result.reasons;
         if result.truncated || result.sources_tried.iter().any(|s| s.truncated) {
@@ -350,10 +353,15 @@ fn scan_one(
     for (dir, _) in &streams.dirs {
         let label = dir.display().to_string();
         sources.push(label.clone());
-        match vela_fs::compute::visit_matching(dir, spec, need, &mut accept) {
-            Ok(issues) => {
+        match vela_fs::visit_dir(dir, spec, need, pace, &mut accept) {
+            Ok(report) => {
                 answered = true;
-                reasons.extend(issues.into_iter().map(|s| format!("{label}: {s}")));
+                reasons.extend(
+                    report
+                        .reasons()
+                        .into_iter()
+                        .map(|s| format!("{label}: {s}")),
+                );
             }
             Err(e) => reasons.push(format!("{label}: {e}")),
         }
@@ -375,18 +383,23 @@ fn scan_one(
     }
 }
 
-fn scan(input: &Input, spec: &QuerySpec, mut accept: impl FnMut(&Row)) -> (Scan, Streams) {
+fn scan(
+    input: &Input,
+    spec: &QuerySpec,
+    pace: &vela_compute::Pacer,
+    mut accept: impl FnMut(&Row),
+) -> (Scan, Streams) {
     let Some(path) = &input.sources else {
         let streams = trace::discover(input.root(), &input.dirs);
         // Text in the key of every error group, current or legacy.
         let need = vela_fs::Need::Text("error.group");
-        return (scan_one(&streams, spec, need, accept), streams);
+        return (scan_one(&streams, spec, need, pace, accept), streams);
     };
     let mut streams = Streams::default();
     streams.load(path);
     let Some((label, mut cfg)) = streams.config.take() else {
         return (
-            scan_one(&streams, spec, vela_fs::Need::Nothing, accept),
+            scan_one(&streams, spec, vela_fs::Need::Nothing, pace, accept),
             streams,
         );
     };
@@ -419,7 +432,7 @@ fn scan(input: &Input, spec: &QuerySpec, mut accept: impl FnMut(&Row)) -> (Scan,
                 reasons: source.reasons.clone(),
             }
         } else {
-            scan_one(&source, spec, vela_fs::Need::Nothing, |row| {
+            scan_one(&source, spec, vela_fs::Need::Nothing, pace, |row| {
                 // Fallback selects on QuerySpec records, before grouping.
                 matched = true;
                 accept(row);
@@ -468,7 +481,8 @@ pub fn run(cmd: &Command, now: u64) -> anyhow::Result<()> {
         ..Default::default()
     };
     let mut agg = Aggregate::default();
-    let (mut result, streams) = scan(input, &spec, |row| agg.observe(cmd, row));
+    let pace = input.limits.interactive();
+    let (mut result, streams) = scan(input, &spec, &pace, |row| agg.observe(cmd, row));
     if !agg.rejected.is_empty() || agg.lower_bound {
         result.reasons.insert(0, "group_admission_limit".into());
     }
@@ -542,10 +556,10 @@ pub fn run(cmd: &Command, now: u64) -> anyhow::Result<()> {
             if let Some(g) = group
                 && let Some(root) = metrics_dir.as_deref().or_else(|| input.root())
             {
-                packet["red_baseline"] = red::baseline(root, g).unwrap_or(Value::Null);
+                packet["red_baseline"] = red::baseline(root, g, &pace).unwrap_or(Value::Null);
             }
             if let Some(id) = agg.representative.as_ref().and_then(trace_id) {
-                let mut report = trace::correlate(&id, streams, from_ms, to_ms, 64);
+                let mut report = trace::correlate(&id, streams, from_ms, to_ms, 64, &pace);
                 if report.coverage == "partial" || report.coverage == "unavailable" {
                     result.coverage = Coverage::Partial;
                 } else if report.coverage == "unverified" && result.coverage == Coverage::Complete {

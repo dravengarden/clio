@@ -58,33 +58,20 @@ impl LogFsSource {
     /// Records, output truncation, and whether input was incomplete (unreadable
     /// files or a window reaching into data already removed by retention).
     pub fn query_ex(&self, spec: &QuerySpec) -> Result<(Vec<Row>, bool, bool), SourceError> {
-        self.query_streams(spec, None, &mut vec![])
+        self.query_streams(spec, &vela_fs::interactive(), &mut vec![])
             .map(|(recs, trunc, inc, _)| (recs, trunc, inc))
     }
 
     fn query_streams(
         &self,
         spec: &QuerySpec,
-        pace: Option<&Pacer>,
+        pace: &Pacer,
         reasons: &mut Vec<String>,
     ) -> Result<(Vec<Row>, bool, bool, Option<u64>), SourceError> {
         let mut suffix = LogSuffix::default();
         let mut truncated = false;
-        let issues = vela_fs::visit_log_streams(&self.dir, pace, |dir| {
-            if let Some(pace) = pace {
-                return vela_fs::compute::filtered_history(
-                    dir,
-                    spec.from_ms.unwrap_or(0),
-                    pace,
-                    spec,
-                    |row, _, _| {
-                        if spec.matches(row) {
-                            suffix.push(row.clone(), spec);
-                        }
-                    },
-                );
-            }
-            let report = vela_fs::query_dir_report(dir, spec)?;
+        let issues = vela_fs::visit_log_streams(&self.dir, Some(pace), |dir| {
+            let report = vela_fs::query_dir_paced(dir, spec, pace)?;
             truncated |= report.truncated;
             if let Some(t) = report.discarded_max_ts {
                 // This stream follows all previous ones at equal timestamps.
@@ -98,18 +85,9 @@ impl LogFsSource {
                 }
                 suffix.discard = Some(t.max(suffix.discard.unwrap_or(0)));
             }
+            let gaps = report.reasons();
             for row in report.records {
                 suffix.push(row, spec);
-            }
-            let mut gaps = vec![];
-            if report.unreadable > 0 {
-                gaps.push(format!("{} unreadable or damaged files", report.unreadable));
-            }
-            if report.pull_gap {
-                gaps.push(vela_fs::PULL_GAP_REASON.into());
-            }
-            if report.retention_gap {
-                gaps.push("requested range overlaps pruned data".into());
             }
             Ok(gaps)
         })
@@ -956,6 +934,7 @@ impl AnySource {
         &self,
         spec: &QuerySpec,
         pace: Option<&Pacer>,
+        local: &Pacer,
         file: Option<&Path>,
         reasons: &mut Vec<String>,
     ) -> Result<(Vec<Row>, bool, bool, Option<u64>), SourceError> {
@@ -972,7 +951,7 @@ impl AnySource {
                     }
                     return src.query_ex_with_discard(spec);
                 }
-                Self::LogFs(src) => return src.query_streams(spec, Some(pace), reasons),
+                Self::LogFs(src) => return src.query_streams(spec, pace, reasons),
                 Self::VictoriaLogs(src) => {
                     return src
                         .snapshot(spec, Some(pace))
@@ -990,7 +969,7 @@ impl AnySource {
             }
         }
         match self {
-            Self::LogFs(s) => s.query_streams(spec, None, reasons),
+            Self::LogFs(s) => s.query_streams(spec, local, reasons),
             Self::NdjsonFile(s) => s.query_ex_with_discard(spec),
             _ => self.query_ex(spec).map(|(r, t, inc)| (r, t, inc, None)),
         }
@@ -1188,15 +1167,24 @@ impl SourceChain {
 
     #[must_use]
     pub fn query(&self, spec: &QuerySpec, mode: ChainMode) -> QueryResult {
-        self.query_paced(spec, None, mode)
+        self.query_limited(spec, &vela_fs::interactive(), mode)
+    }
+    /// [`Self::query`] within limits for reading local stores.
+    #[must_use]
+    pub fn query_limited(&self, spec: &QuerySpec, local: &Pacer, mode: ChainMode) -> QueryResult {
+        self.query_sources(spec, None, local, mode)
     }
     /// Bounded compute snapshots retain acquisition order for ties and
     /// propagate any truncation, including an incomplete fallback source.
     #[must_use]
-    pub fn query_paced(
+    pub fn query_paced(&self, spec: &QuerySpec, pace: &Pacer, mode: ChainMode) -> QueryResult {
+        self.query_sources(spec, Some(pace), pace, mode)
+    }
+    fn query_sources(
         &self,
         spec: &QuerySpec,
         pace: Option<&Pacer>,
+        local: &Pacer,
         mode: ChainMode,
     ) -> QueryResult {
         let mut attempts = Vec::new();
@@ -1223,18 +1211,19 @@ impl SourceChain {
             vec![]
         };
         for (index, src) in self.sources.iter().enumerate() {
-            if pace.is_some_and(Pacer::expired) {
+            if local.expired() {
                 break;
             }
-            let mut local = spec.clone();
+            let mut spec = spec.clone();
             if pace.is_some() && mode == ChainMode::FanOut {
                 let rem_sources = accessible[index..].iter().filter(|&&ok| ok).count().max(1);
-                local.limit = (remaining_limit / rem_sources).max(1);
-                local.max_bytes = (remaining_bytes / rem_sources).max(1);
+                spec.limit = (remaining_limit / rem_sources).max(1);
+                spec.max_bytes = (remaining_bytes / rem_sources).max(1);
             }
             match src.query_chain_ex(
-                &local,
+                &spec,
                 pace,
+                local,
                 self.files.get(&index).map(PathBuf::as_path),
                 &mut reasons,
             ) {
@@ -1839,7 +1828,7 @@ mod tests {
                 max_bytes: 900,
                 ..QuerySpec::default()
             },
-            Some(&pace),
+            &pace,
             ChainMode::FanOut,
         );
         let vl_attempt = truncated_res
@@ -1862,7 +1851,7 @@ mod tests {
                 max_bytes: 16 * 1024,
                 ..QuerySpec::default()
             },
-            Some(&pace),
+            &pace,
             ChainMode::FanOut,
         );
         let vl_full = full_res

@@ -3,15 +3,15 @@
 mod catalog;
 mod project;
 use super::{
-    FsError, MAX_OFFLINE_LINE_BYTES, MetaTrust, TaggedFile,
+    FsError, MetaTrust, TaggedFile,
     blocks::{Block, Blocks},
-    layout, pruned_watermark_checked, read_bounded_line, scan_lines,
+    layout, pruned_watermark_checked,
+    scan::{MAX_OFFLINE_LINE_BYTES, read_bounded_line},
 };
 pub use catalog::{Catalog, CatalogBuilder};
 use std::io::Read;
 use std::{
     io::{self, BufReader},
-    ops::ControlFlow,
     path::Path,
 };
 use vela_compute::{Engine, Output, PhysicalPlan};
@@ -47,16 +47,6 @@ fn catalog(
     mut visit: impl FnMut(&Row, Option<&str>),
 ) -> Result<Vec<String>, FsError> {
     history(dir, lower, &fast(), |row, event, _| visit(row, event))
-}
-/// [`crate::visit_dir`], with the gaps in words.
-pub fn visit_matching(
-    dir: &Path,
-    spec: &QuerySpec,
-    need: crate::Need<'_>,
-    visit: impl FnMut(&Row),
-) -> Result<Vec<String>, FsError> {
-    let unreadable = crate::scan_matching(dir, spec, need, visit)?;
-    Ok(reasons(dir, unreadable, spec.from_ms.unwrap_or(0)))
 }
 fn decode_file(
     path: &Path,
@@ -447,7 +437,7 @@ fn matching_history(
                         pace,
                         |n, _| wanted(path, n),
                         |r, e, t| {
-                            size += 512 + super::serialized_row_bytes(&r) * 4;
+                            size += 512 + crate::query::serialized_row_bytes(&r) * 4;
                             batch.push((r, e, t));
                             if size >= 131_072 {
                                 let _ = tx.send(std::mem::take(&mut batch));
@@ -516,16 +506,12 @@ pub fn reference_scan(dir: &Path, p: &PhysicalPlan) -> Result<Output, FsError> {
         })?;
         return Ok(engine.finish(issues));
     }
-    let counts = scan_lines(
-        dir,
-        |_| true,
-        |row, _| {
-            slots.project(p, row, None);
-            engine.push(row.ts_ms, &mut slots);
-            ControlFlow::Continue(())
-        },
-    )?;
-    Ok(engine.finish(reasons(dir, counts.unreadable, from(p))))
+    let unreadable = crate::query::visit_files(dir, None, crate::Need::Nothing, &fast(), |row| {
+        slots.project(p, row, None);
+        engine.push(row.ts_ms, &mut slots);
+    })?
+    .unreadable;
+    Ok(engine.finish(reasons(dir, unreadable, from(p))))
 }
 fn from(p: &PhysicalPlan) -> u64 {
     p.logical.ranges.values().map(|r| r.0).min().unwrap()
@@ -613,7 +599,7 @@ fn scan(
         lines(Meter(file, pace, true), true, len, visit)
     }
 }
-pub(super) fn verified(path: &Path, m: &super::SegmentMeta, pace: &Pacer) -> bool {
+pub(crate) fn verified(path: &Path, m: &super::SegmentMeta, pace: &Pacer) -> bool {
     m.trust_with(path, || {
         let mut file = TaggedFile::open(path)?;
         let mut block = vec![0; 65536];
@@ -621,7 +607,9 @@ pub(super) fn verified(path: &Path, m: &super::SegmentMeta, pace: &Pacer) -> boo
         file.finish()
     }) == MetaTrust::Trusted
 }
-fn fast() -> Pacer {
+/// One thread without a limit.
+#[must_use]
+pub fn fast() -> Pacer {
     Pacer::new(
         vela_compute::Limits {
             profile: Some("performance".into()),
@@ -868,9 +856,10 @@ pub fn visit_committed(
     dir: &Path,
     from: u64,
     strict: bool,
+    pace: &Pacer,
     visit: impl FnMut(&Position, &vela_core::LogRecord, Option<&vela_core::Definition>),
 ) -> Result<Vec<String>, FsError> {
-    visit_committed_from(dir, from, strict, 0, visit)
+    visit_committed_from(dir, from, strict, 0, pace, visit)
 }
 
 /// Check the stored marker rather than comparing the newest writer epoch.
@@ -900,6 +889,7 @@ pub fn visit_committed_from(
     from: u64,
     strict: bool,
     generation_floor: u64,
+    pace: &Pacer,
     mut visit: impl FnMut(&Position, &vela_core::LogRecord, Option<&vela_core::Definition>),
 ) -> Result<Vec<String>, FsError> {
     use layout::StoreName;
@@ -921,10 +911,15 @@ pub fn visit_committed_from(
         if generation < generation_floor {
             continue;
         }
-        let ok = visit_file(&path, meta.as_ref(), generation, strict, &mut visit)?;
-        bad += usize::from(!ok);
+        let ok = visit_file(&path, meta.as_ref(), generation, strict, pace, &mut visit);
+        if pace.expired() {
+            break;
+        }
+        bad += usize::from(!ok?);
     }
-    Ok(reasons(dir, bad, from))
+    let mut reasons = reasons(dir, bad, from);
+    pace.report(&mut reasons);
+    Ok(reasons)
 }
 
 /// Read one generation in ordinal order. Returns `false` when it is damaged.
@@ -933,6 +928,7 @@ pub(crate) fn visit_file(
     meta: Option<&super::SegmentMeta>,
     generation: u64,
     strict: bool,
+    pace: &Pacer,
     mut visit: impl FnMut(&Position, &vela_core::LogRecord, Option<&vela_core::Definition>),
 ) -> Result<bool, FsError> {
     use vela_core::Line;
@@ -986,13 +982,18 @@ pub(crate) fn visit_file(
         true
     };
     Ok(if let Some(m) = meta {
-        let tagged = TaggedFile::open(path)?;
+        let mut tagged = TaggedFile::open(path)?;
         let mut file = tagged.file.try_clone()?;
+        io::copy(&mut Meter(&mut tagged, pace, true), &mut io::sink())?;
         if m.trust_with(path, || tagged.finish()) == MetaTrust::Trusted {
             use std::io::Seek;
             file.rewind()?;
             lines(
-                zstd::stream::read::Decoder::new(file)?,
+                Meter(
+                    zstd::stream::read::Decoder::new(Meter(file, pace, true))?,
+                    pace,
+                    false,
+                ),
                 false,
                 Some(m.raw_bytes),
                 &mut read,
@@ -1005,7 +1006,7 @@ pub(crate) fn visit_file(
         if strict && len.is_none() {
             false
         } else {
-            lines(file, true, len, &mut read)?
+            lines(Meter(file, pace, true), true, len, &mut read)?
         }
     })
 }

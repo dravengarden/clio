@@ -13,7 +13,6 @@ mod tests;
 use crate::bloom::{double_hash, double_hash_ascii_lower, splitmix64};
 use crate::{SegmentMeta, checks::Checks, fs_security, layout};
 pub(crate) use build::{BlocksBuilder, compress};
-use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -191,7 +190,7 @@ pub(crate) struct Block {
 
 impl Block {
     /// Can a record here have a number of at least `least` under `key`?
-    pub(crate) fn can_reach(&self, key: &str, least: &Cell<f64>) -> bool {
+    pub(crate) fn can_reach(&self, key: &str, least: &crate::Least) -> bool {
         key != LONGEST_KEY || self.longest >= least.get()
     }
 

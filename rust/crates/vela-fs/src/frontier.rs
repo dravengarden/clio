@@ -74,7 +74,14 @@ fn read_generation(
         };
         // Opening precedes the first visit, so a retry never repeats records.
         match path.symlink_metadata() {
-            Ok(_) => match visit_file(path, meta.as_ref(), generation, false, &mut *visit) {
+            Ok(_) => match visit_file(
+                path,
+                meta.as_ref(),
+                generation,
+                false,
+                &crate::compute::fast(),
+                &mut *visit,
+            ) {
                 Err(FsError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(_) => return Ok(Some(false)),
                 Ok(ok) => return Ok(Some(ok)),
