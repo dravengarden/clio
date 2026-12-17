@@ -176,16 +176,17 @@ impl<'a> Projection<'a> {
                 true
             }
             Some(Line::Record(rec)) => {
-                let row = rec.to_row(None);
-                self.row.project(self.plan, &row, rec.event_name.as_deref());
-                let definition = rec.res.and_then(|id| self.defs.get(&id));
+                let (event, res) = (rec.event_name.clone(), rec.res);
+                let row = rec.into_row(None);
+                self.row.project(self.plan, &row, event.as_deref());
+                let definition = res.and_then(|id| self.defs.get(&id));
                 if let Some(def) = definition {
                     for (i, v) in def {
                         self.row.0[*i] = v.clone();
                     }
                 }
                 push(row.ts_ms, &mut self.row);
-                rec.res.is_none() || definition.is_some()
+                res.is_none() || definition.is_some()
             }
             None => false,
         }

@@ -39,6 +39,8 @@ shares one lockstep version.
   skip the redaction rules that cannot match them, with the same output.
 - `vela metrics query` is about twice as fast for gauges and four times as fast
   for rates over many series.
+- Reading a stored record no longer copies it. Compressing a segment and every
+  query that parses records needs less CPU time.
 
 ### Fixed
 

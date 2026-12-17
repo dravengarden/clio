@@ -191,6 +191,13 @@ impl LogRecord {
     /// Project into the [`Row`] shape used by query and aggregation.
     #[must_use]
     pub fn to_row(&self, def: Option<&Definition>) -> Row {
+        self.clone().into_row(def)
+    }
+
+    /// [`Self::to_row`] without copying the record.
+    #[must_use]
+    pub fn into_row(self, def: Option<&Definition>) -> Row {
+        let ts_ms = self.effective_unix_nano() / 1_000_000;
         let level = self
             .severity_number
             .filter(|&n| n > 0)
@@ -201,16 +208,12 @@ impl LogRecord {
                     .and_then(|t| Severity::parse(&t.to_ascii_lowercase()))
             })
             .unwrap_or(Severity::Info);
-        let msg = match &self.body {
+        let msg = match self.body {
             None => String::new(),
-            Some(Value::String(s)) => s.clone(),
+            Some(Value::String(s)) => s,
             Some(other) => other.to_string(),
         };
-        let mut fields: BTreeMap<String, Value> = self
-            .attributes
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
+        let mut fields: BTreeMap<String, Value> = self.attributes.into_iter().collect();
         // Fields that came from a legacy row go back to their row slots.
         let id = match fields.remove(LEGACY_ID_KEY) {
             Some(Value::String(s)) => Some(s),
@@ -253,12 +256,12 @@ impl LogRecord {
                 }
             }
         }
-        if let Some(span) = &self.span_id {
+        if let Some(span) = self.span_id {
             // Canonical OTLP span_id is authoritative over any app attribute of the same name.
-            fields.insert("span_id".into(), Value::from(span.as_str()));
+            fields.insert("span_id".into(), Value::from(span));
         }
         Row {
-            ts_ms: self.effective_unix_nano() / 1_000_000,
+            ts_ms,
             id,
             level,
             service: def
@@ -266,10 +269,10 @@ impl LogRecord {
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or("unknown")
                 .to_owned(),
-            code: code.or_else(|| self.event_name.clone()),
-            trace_id: self.trace_id.clone(),
+            code: code.or(self.event_name),
+            trace_id: self.trace_id,
             msg,
-            vela_service_id: self.vela_service_id.clone(),
+            vela_service_id: self.vela_service_id,
             fields,
         }
     }
@@ -392,9 +395,9 @@ impl LineDecoder {
                 let def = rec.res.and_then(|id| self.defs.get(&id));
                 if rec.res.is_some() && def.is_none() {
                     self.unresolved += 1;
-                    return DecodedLine::UnresolvedRow(rec.to_row(None));
+                    return DecodedLine::UnresolvedRow(rec.into_row(None));
                 }
-                DecodedLine::Row(rec.to_row(def))
+                DecodedLine::Row(rec.into_row(def))
             }
             Some(Line::UnknownKind | Line::Epoch(..)) => DecodedLine::Empty,
             Some(Line::Legacy(row)) => DecodedLine::Row(row),
@@ -435,7 +438,7 @@ impl LineDecoder {
                 if rec.res.is_some() && def.is_none() {
                     self.unresolved += 1;
                 }
-                Some(rec.to_row(def))
+                Some(rec.into_row(def))
             }
         }
     }
