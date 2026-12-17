@@ -5,10 +5,13 @@ use crate::pool::with_pool;
 use std::{
     collections::{BTreeMap, HashMap, hash_map::Entry},
     ops::ControlFlow,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
-use vela_compute::Pacer;
-use vela_core::raw::{Sample, Series};
+use vela_compute::{Pacer, metric::SAMPLE_BYTES};
+use vela_core::raw::{Sample, SampleValue, Series};
 
 /// Lists of records. Each list has one series and is not empty.
 #[derive(Default)]
@@ -82,13 +85,34 @@ impl Segments {
 /// and the others.
 type Rows = io::Result<(u64, Segments)>;
 
+/// Every thread that reads has the memory of a group and of a dictionary.
+pub(super) fn threads(limits: &vela_compute::Budget) -> usize {
+    limits
+        .max_threads
+        .min(limits.max_memory_bytes / (8 << 20))
+        .max(1)
+}
+/// What a record takes in memory, in samples that have a number.
+pub(super) fn weight(r: &Record) -> u64 {
+    let buckets = match &r.sample.value {
+        SampleValue::Explicit(h) => h.bucket_counts.len() + h.bounds.len(),
+        SampleValue::Exponential(h) => {
+            h.positive.bucket_counts.len() + h.negative.bucket_counts.len()
+        }
+        _ => return 1,
+    };
+    1 + (buckets as u64 * 8 + 128).div_ceil(SAMPLE_BYTES)
+}
+
 /// Read frames that share no sequences, with several threads if the limits
-/// permit it. `accept` gets them in order, or nothing when the budget is spent.
+/// permit it. `accept` gets them in order, or nothing when the budget is spent
+/// or the records in `live` weigh more than the limit.
 pub(super) fn read(
     units: Vec<(Read, &Frame)>,
     (from, to): (u64, u64),
     filter: Option<&Filter>,
     pace: &Pacer,
+    (live, limit): (&AtomicU64, u64),
     mut accept: impl FnMut(&Frame, Option<Rows>) -> ControlFlow<()>,
 ) {
     let one = |(), (mut read, f): (Read, &Frame)| {
@@ -125,23 +149,25 @@ pub(super) fn read(
                         }
                     }
                 });
+                let weight = chunk.iter().map(weight).sum();
+                if live.fetch_add(weight, Ordering::Relaxed) + weight > limit {
+                    return Ok(false);
+                }
                 out.add_rows(chunk);
             }
-            Ok(())
+            Ok(true)
         })();
+        if matches!(result, Ok(false)) {
+            return None;
+        }
         let bytes = IO_BYTES.get() - before;
         let extra = bytes.saturating_sub(frame_bytes);
         pace.batch(extra as usize)
-            .then(|| (result.map(|()| (seen, out)), bytes))
+            .then(|| (result.map(|_| (seen, out)), bytes))
     };
     let frames: Vec<_> = units.iter().map(|(_, f)| *f).collect();
     let mut frames = frames.into_iter();
-    // Every thread that reads has the memory of a group and of a dictionary.
-    let threads = pace
-        .limits
-        .max_threads
-        .min(pace.limits.max_memory_bytes / (8 << 20))
-        .clamp(1, units.len().max(1));
+    let threads = threads(&pace.limits).min(units.len().max(1));
     with_pool(
         threads,
         units.len(),

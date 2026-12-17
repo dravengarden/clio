@@ -9,12 +9,13 @@ use super::{
     writer::boundary,
 };
 pub(super) use identities::known;
-use identities::{Identity, identity};
+use identities::{Identity, facts, identity};
 use std::{
     collections::BTreeMap,
+    hash::BuildHasher,
     io::{Read, Write},
     sync::{
-        Arc,
+        Arc, LazyLock,
         atomic::{AtomicU64, Ordering},
     },
     task::Poll,
@@ -61,11 +62,16 @@ fn number(r: &mut impl Read) -> io::Result<u64> {
     Err(invalid())
 }
 fn string(r: &mut impl Read) -> io::Result<Vec<u8>> {
+    let mut bytes = vec![];
+    read_string(r, &mut bytes)?;
+    Ok(bytes)
+}
+fn read_string(r: &mut impl Read, bytes: &mut Vec<u8>) -> io::Result<()> {
     let n = usize_of(number(r)?)?;
     check(n <= MAX_FRAME)?;
-    let mut bytes = vec![0; n];
-    r.read_exact(&mut bytes)?;
-    Ok(bytes)
+    bytes.clear();
+    bytes.resize(n, 0);
+    r.read_exact(bytes)
 }
 pub(super) fn label(domain: u8, key: &[u8], value: &[u8]) -> Hash {
     #[cfg(test)]
@@ -92,19 +98,47 @@ fn labels(s: &Series) -> io::Result<Vec<Hash>> {
     Ok(keys)
 }
 // A commutative commitment to (hash, id) pairs lets validation stream
-// dictionary order and inverted order with constant posting memory.
+// dictionary order and inverted order with constant posting memory. It never
+// leaves the process, whose random secrets make other pairs with an equal sum
+// as unlikely as a collision of 128 bits.
 #[derive(Default, PartialEq)]
-struct Commitment([u64; 4]);
+struct Commitment([u64; 2]);
 impl Commitment {
-    fn add(&mut self, key: Hash, id: u64) {
-        let digest = Sha256::new()
-            .chain_update(key)
-            .chain_update(id.to_le_bytes())
-            .finalize();
-        for (word, b) in self.0.iter_mut().zip(digest.chunks_exact(8)) {
-            *word = word.wrapping_add(u64::from_le_bytes(b.try_into().unwrap()));
+    fn add(&mut self, key: &Hash, id: u64) {
+        static SECRETS: LazyLock<[u64; 4]> = LazyLock::new(|| {
+            let random = std::hash::RandomState::new();
+            std::array::from_fn(|i| random.hash_one(i))
+        });
+        let fold = |a: u64, b: u64| {
+            let x = u128::from(a) * u128::from(b);
+            x as u64 ^ (x >> 64) as u64
+        };
+        let secrets = &*SECRETS;
+        let word =
+            |i: usize| u64::from_le_bytes(key[i * 8..i * 8 + 8].try_into().unwrap()) ^ secrets[i];
+        let (a, b) = (fold(word(0) ^ id, word(1)), fold(word(2), word(3) ^ id));
+        for (sum, x) in self.0.iter_mut().zip([
+            fold(a ^ secrets[2], b ^ secrets[3] ^ id),
+            fold(b ^ secrets[0], a.rotate_left(32) ^ secrets[1]),
+        ]) {
+            *sum = sum.wrapping_add(x);
         }
     }
+}
+/// A series that a filter selects.
+#[derive(Clone, Copy)]
+pub(super) struct Found {
+    pub id: Hash,
+    pub evidence: bool,
+}
+/// How much of a footer is checked. Its digest always is.
+#[derive(Clone, Copy)]
+enum Check<'a> {
+    /// The order, and the sequence runs. For a footer whose dictionary and
+    /// postings are not used, or were checked before.
+    Runs,
+    /// The postings against the dictionary too.
+    All(Option<&'a Filter<'a>>),
 }
 #[derive(Clone, Default)]
 struct Group {
@@ -297,9 +331,14 @@ fn index(
     f: &Frame,
     offset: u64,
     size: u64,
-    filter: Option<&Filter>,
+    depth: Check,
     mut span: impl FnMut(u64, u64) -> io::Result<()>,
-) -> io::Result<(Vec<Group>, Hash, Vec<Option<Hash>>)> {
+) -> io::Result<(Vec<Group>, Hash, Vec<Option<Found>>)> {
+    let filter = match depth {
+        Check::Runs => None,
+        Check::All(filter) => filter,
+    };
+    let postings = matches!(depth, Check::All(_));
     for x in bounds(f) {
         check(number(r)? == x)?;
     }
@@ -309,7 +348,7 @@ fn index(
     let mut identities = vec![];
     if let Some(hints) = filter {
         let count = usize_of(n)?;
-        if count > hints.memory / (size_of::<Candidate>() + size_of::<Option<Hash>>()) {
+        if count > hints.memory / (size_of::<Candidate>() + size_of::<Option<Found>>()) {
             return Err(io::ErrorKind::OutOfMemory.into());
         }
         identities
@@ -321,19 +360,33 @@ fn index(
     }
     let mut expected = Commitment::default();
     let mut prev = None;
+    let mut bytes = vec![];
     for id in 0..n {
-        let (known, bytes) = entry(r)?;
-        let s = &known.series;
+        read_string(r, &mut bytes)?;
+        if !postings {
+            continue;
+        }
+        let s = facts(&bytes, |label| expected.add(label, id))?;
         if let Some(hints) = filter {
-            let candidate = hints.candidate(s);
-            identities.push((!matches!(candidate, Candidate::Skip)).then(|| hash(&bytes)));
+            let (candidate, found) = if hints.possible(&s.name, &s.service) {
+                let series = &identity(&bytes)?.series;
+                let found = Found {
+                    id: s.id,
+                    evidence: hints.only_evidence(series),
+                };
+                (hints.candidate(series), Some(found))
+            } else {
+                (Candidate::Skip, None)
+            };
+            identities.push(found.filter(|_| !matches!(candidate, Candidate::Skip)));
             candidates.push(candidate);
         }
-        let key = (s.name.clone(), s.service.clone(), bytes);
-        check(prev.as_ref().is_none_or(|p| p < &key))?;
-        prev = Some(key);
-        for &h in &known.labels {
-            expected.add(h, id);
+        if let Some((name, service, last)) = &mut prev {
+            check((&*name, &*service, &*last) < (&s.name, &s.service, &bytes))?;
+            (*name, *service) = (s.name, s.service);
+            std::mem::swap(last, &mut bytes);
+        } else {
+            prev = Some((s.name, s.service, std::mem::take(&mut bytes)));
         }
     }
     let mut actual = Commitment::default();
@@ -350,7 +403,9 @@ fn index(
             check(i == 0 || delta > 0)?;
             id = id.checked_add(delta).ok_or_else(invalid)?;
             check(id < n)?;
-            actual.add(key, id);
+            if postings {
+                actual.add(&key, id);
+            }
             if let Some(hints) = filter {
                 hints.posting(&mut candidates[id as usize], &key);
             }
@@ -458,14 +513,14 @@ struct Index {
     size: u64,
     groups: Vec<Group>,
     scratch: usize,
-    identities: Vec<Option<Hash>>,
+    identities: Vec<Option<Found>>,
     runs: Hash,
 }
 impl Index {
     fn read(
         file: &File,
         f: &Frame,
-        filter: Option<&Filter>,
+        depth: Check,
         span: impl FnMut(u64, u64) -> io::Result<()>,
     ) -> io::Result<Self> {
         check(file.metadata()?.len() == f.len && f.len >= 32)?;
@@ -492,7 +547,7 @@ impl Index {
             f,
             offset,
             size,
-            filter,
+            depth,
             span,
         )?;
         Ok(Self {
@@ -500,7 +555,7 @@ impl Index {
             len,
             size,
             groups,
-            scratch: identities.capacity() * (size_of::<Candidate>() + size_of::<Option<Hash>>()),
+            scratch: identities.capacity() * (size_of::<Candidate>() + size_of::<Option<Found>>()),
             identities,
             runs,
         })
@@ -524,11 +579,17 @@ impl View {
         file: File,
         f: &Frame,
         collect: bool,
+        intersects: bool,
         filter: Option<&Filter>,
         mut visit: impl FnMut(u64, u64),
     ) -> io::Result<Self> {
         let mut spans = vec![];
-        let index = Index::read(&file, f, filter, |start, end| {
+        let depth = if intersects {
+            Check::All(filter)
+        } else {
+            Check::Runs
+        };
+        let index = Index::read(&file, f, depth, |start, end| {
             visit(start, end);
             if collect && spans.len() <= 1024 {
                 spans.push((start, end));
@@ -543,7 +604,7 @@ impl View {
     }
     // Only contribute authenticated candidates from time-intersecting groups.
     // Drop block-local IDs immediately, even when overlap checks pin this view.
-    pub fn collect_series(&mut self, from: u64, to: u64, mut add: impl FnMut(Hash) -> bool) {
+    pub fn collect_series(&mut self, from: u64, to: u64, mut add: impl FnMut(Found) -> bool) {
         let ids = std::mem::take(&mut self.index.identities);
         if ids.is_empty() {
             return;
@@ -559,7 +620,7 @@ impl View {
         }
     }
     pub fn revisit(&self, f: &Frame, mut visit: impl FnMut(u64, u64)) -> io::Result<()> {
-        Index::read(&self.file, f, None, |start, end| {
+        Index::read(&self.file, f, Check::Runs, |start, end| {
             visit(start, end);
             Ok(())
         })?;
@@ -613,7 +674,7 @@ impl View {
 
 impl Cursor {
     pub(super) fn open(file: File, f: &Frame) -> io::Result<Self> {
-        let index = Index::read(&file, f, None, |_, _| Ok(()))?;
+        let index = Index::read(&file, f, Check::All(None), |_, _| Ok(()))?;
         Self::indexed(file, f, index)
     }
     fn indexed(file: File, f: &Frame, index: Index) -> io::Result<Self> {
@@ -729,7 +790,7 @@ impl Cursor {
                 .is_some_and(|(_, runs)| runs.is_empty())
             {
                 let mut ids = self.seen.ids().peekable();
-                Index::read(&self.file, &self.frame, None, |start, end| {
+                Index::read(&self.file, &self.frame, Check::Runs, |start, end| {
                     while let Some(id) = ids.next_if(|&id| id <= end) {
                         check(id >= start)?;
                     }
@@ -747,7 +808,7 @@ impl Cursor {
             let low = self.next_page;
             self.seen.0.clear();
             let file = self.file.try_clone()?;
-            let mut index = Index::read(&file, &self.frame, None, |_, _| Ok(()))?;
+            let mut index = Index::read(&file, &self.frame, Check::Runs, |_, _| Ok(()))?;
             let selection = self.selection.take();
             if let Some((groups, _)) = &selection {
                 index.groups.clone_from(groups);
@@ -1231,7 +1292,9 @@ pub(super) async fn stream(
                 }
                 var(&mut dictionary, key.2.len() as u64)?;
                 dictionary.write_all(&key.2)?;
-                for h in &identity(&key.2)?.labels {
+                let mut labels = vec![];
+                facts(&key.2, |label| labels.push(*label))?;
+                for h in &labels {
                     let mut pair = [0; 36];
                     pair[..32].copy_from_slice(h);
                     pair[32..]

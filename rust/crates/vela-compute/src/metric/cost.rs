@@ -42,10 +42,17 @@ pub struct Bounds {
     pub workspace_bytes: u64,
     /// Distinct candidate identities across all selected frames.
     pub series: u64,
+    /// Those of them that only tell whether scrapes were complete. They are
+    /// read, but no node of the plan selects them.
+    #[serde(skip)]
+    pub evidence: u64,
     pub samples: u64,
     pub decoded_bytes: u64,
     pub frame_bytes: u64,
 }
+/// What a sample takes in memory while it is read, loaded and evaluated. The
+/// labels of its series and the buckets of a histogram are charged apart.
+pub const SAMPLE_BYTES: u64 = 256;
 impl Bounds {
     /// Resident input charge before allocating evaluation and output vectors.
     #[must_use]
@@ -54,7 +61,7 @@ impl Bounds {
             .saturating_mul(5)
             .saturating_add(self.frame_bytes)
             .saturating_add(self.workspace_bytes)
-            .saturating_add(self.samples.saturating_mul(1024))
+            .saturating_add(self.samples.saturating_mul(SAMPLE_BYTES))
     }
 }
 #[derive(Debug, Serialize)]
@@ -162,7 +169,7 @@ impl Checked {
             {
                 1
             } else if op == "select" {
-                b.series.max(1)
+                b.series.saturating_sub(b.evidence).max(1)
             } else if op == "or" {
                 widths[n.args[0]].saturating_add(widths[n.args[1]])
             } else {

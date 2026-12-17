@@ -1,4 +1,6 @@
-use super::{BTreeMap, BTreeSet, Checked, LabelSet, MetricType, Result, Series, error};
+use super::{
+    BTreeMap, BTreeSet, Checked, LabelSet, MetricType, Result, Series, cost::SAMPLE_BYTES, error,
+};
 use crate::{EXHAUSTED, Pacer};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -315,7 +317,9 @@ impl Dataset {
                 .windows(2)
                 .all(|w| w[0].event_ns < w[1].event_ns && Arc::ptr_eq(&w[0].series, &w[1].series));
         let count = samples.len();
-        let bytes = load.bytes.saturating_add(count.saturating_mul(512));
+        let bytes = load
+            .bytes
+            .saturating_add(count.saturating_mul(SAMPLE_BYTES as usize));
         if !simple
             || bytes > load.max_bytes
             || load.samples + count as u64 > load.c.plan.limits.max_scanned_samples
@@ -357,7 +361,7 @@ impl Dataset {
             self.observe_target(&s, id);
         }
         load.buckets = load.buckets.saturating_add(b as u64);
-        load.bytes = load.bytes.saturating_add(512 + b * 48);
+        load.bytes = load.bytes.saturating_add(SAMPLE_BYTES as usize + b * 48);
         if load.bytes > load.max_bytes
             || load.buckets > limits.max_histogram_buckets
             || load.samples >= limits.max_scanned_samples

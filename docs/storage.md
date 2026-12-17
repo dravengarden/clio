@@ -262,6 +262,7 @@ manifest SHA-256 covers the header, compressed footer and trailer. Each
 directory entry authenticates its compressed group separately.
 
 Readers validate footer postings against the dictionary before using them.
+They use only the sequence runs of a block outside the requested time.
 Exact name, service and point-label predicates narrow the series IDs.
 The group must intersect both those IDs and the requested time including
 lookback and offsets. Readers also fetch scrape evidence and verify any

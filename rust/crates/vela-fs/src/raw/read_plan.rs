@@ -45,7 +45,7 @@ pub(super) struct Read {
     pub broken: bool,
     candidate: bool,
     binary: Option<block::View>,
-    /// Already decoded.
+    /// Already decoded and selected.
     rows: Option<Vec<Record>>,
     pinned: Option<(super::File, super::Pin)>,
 }
@@ -65,7 +65,7 @@ impl Read {
             return Err(invalid());
         }
         if let Some(rows) = self.rows.take() {
-            Ok(Box::new(std::iter::once(Ok(rows))))
+            Ok(Box::new((!rows.is_empty()).then_some(Ok(rows)).into_iter()))
         } else if let Some(index) = self.binary.take() {
             Ok(Box::new(index.chunks(f, from, to, self.full)?))
         } else {
@@ -93,6 +93,8 @@ pub(super) struct Plan {
     pub duplicates: BTreeMap<u64, u64>,
     pub union: u128,
     pub series: u64,
+    /// Those of them that no node of the plan selects.
+    pub evidence: u64,
     pub workspace_bytes: u64,
     /// The selected series of the blocks, without those of other frames.
     identities: HashSet<super::Hash>,
@@ -115,6 +117,7 @@ impl Plan {
         let mut reads = Vec::with_capacity(frames.len());
         let mut scratch = 0;
         let mut identities = HashSet::new();
+        let mut evidence = 0;
         let mut high = 0;
         let mut union = 0u128;
         let mut spans = Spans::default();
@@ -173,12 +176,13 @@ impl Plan {
                             read.pinned.as_ref()?.0.try_clone().ok()?,
                             f,
                             partial,
-                            filter.filter(|_| intersects),
+                            intersects,
+                            filter,
                             visit,
                         ) {
                             Ok(mut index) => {
                                 let mut exhausted = false;
-                                index.collect_series(from, to, |id| {
+                                index.collect_series(from, to, |found| {
                                     if max_series.is_none_or(|max| identities.len() as u64 > max) {
                                         return false;
                                     }
@@ -186,7 +190,9 @@ impl Plan {
                                         exhausted = true;
                                         return false;
                                     }
-                                    identities.insert(id);
+                                    if identities.insert(found.id) && found.evidence {
+                                        evidence += 1;
+                                    }
                                     true
                                 });
                                 if exhausted {
@@ -272,6 +278,7 @@ impl Plan {
                 }
                 read.bounds = Bounds {
                     series: f.count,
+                    evidence: 0,
                     workspace_bytes: 0,
                     samples: f.count,
                     decoded_bytes: f.decoded as u64,
@@ -286,6 +293,7 @@ impl Plan {
         held += repeated.min(8192) as usize * 128;
         Some(Self {
             series,
+            evidence,
             workspace_bytes: (held + scratch + identities.len() * ID_BYTES) as u64,
             reads,
             duplicates,
@@ -303,27 +311,24 @@ impl Plan {
         all
     }
     /// A WAL frame has no directory of its series, so that each of its records
-    /// counts as a series at first. Decode the frames, which the query does
-    /// anyway, and count the series that they add to those of the blocks.
-    pub fn count_wal_series(
+    /// counts as a selected one of a series of its own at first. Decode the
+    /// frames, which the query does anyway, and keep what it selects.
+    pub fn select_wal(
         &mut self,
         frames: &[Frame],
         (from, to): (u64, u64),
         filter: Option<&super::selector::Filter>,
         threads: usize,
     ) {
-        let selected = |f: &Frame| !f.block && f.format == 1 && f.min_ns <= to && f.max_ns >= from;
         let units: Vec<_> = self
             .reads
             .iter_mut()
             .zip(frames)
-            .filter(|(read, f)| !read.broken && selected(f))
+            // Overlapping frames are compared as a whole.
+            .filter(|(read, f)| !f.block && f.format == 1 && !read.broken && !read.full)
+            // The decoded records of a frame are in memory at once.
+            .filter(|(_, f)| filter.is_none_or(|filter| f.decoded <= filter.memory / 8))
             .collect();
-        // The records stay in memory until they are read.
-        let decoded: usize = units.iter().map(|(_, f)| f.decoded).sum();
-        if filter.is_some_and(|f| decoded > f.memory / 8) {
-            return;
-        }
         let mut series = HashMap::new();
         with_pool(
             threads.clamp(1, units.len().max(1)),
@@ -331,21 +336,33 @@ impl Plan {
             || (),
             |(), (read, f): (&mut Read, &Frame)| {
                 let (file, _) = read.pinned.as_ref()?;
-                read.rows = f.read_file(file).ok();
+                let mut rows = f.read_file(file).ok()?;
                 let mut series = HashMap::new();
-                for r in read.rows.iter().flatten() {
-                    if (from..=to).contains(&r.sample.event_ns) {
-                        series
-                            .entry(Arc::as_ptr(&r.sample.series).addr())
-                            .or_insert_with(|| Arc::clone(&r.sample.series));
-                    }
-                }
-                Some((f.count, series))
+                rows.retain(|r| {
+                    let s = &r.sample.series;
+                    (from..=to).contains(&r.sample.event_ns)
+                        && series
+                            .entry(Arc::as_ptr(s).addr())
+                            .or_insert_with(|| (Arc::clone(s), filter.is_none_or(|f| f.matches(s))))
+                            .1
+                });
+                rows.shrink_to_fit();
+                let counted = if f.min_ns <= to && f.max_ns >= from {
+                    f.count
+                } else {
+                    0
+                };
+                read.bounds.samples = rows.len() as u64;
+                // Only the parts of the kept records remain.
+                read.bounds.decoded_bytes =
+                    (f.decoded as u64 * read.bounds.samples).div_ceil(f.count.max(1));
+                read.rows = Some(rows);
+                Some((counted, series))
             },
             |pool| {
                 let mut accept = |found| {
-                    if let Some((count, found)) = found {
-                        self.series = self.series.saturating_sub(count);
+                    if let Some((counted, found)) = found {
+                        self.series = self.series.saturating_sub(counted);
                         series.extend(found);
                     }
                     ControlFlow::Continue(())
@@ -356,12 +373,12 @@ impl Plan {
                 let _ = pool.finish(&mut accept);
             },
         );
-        for s in series.values() {
-            if filter.is_none_or(|f| f.matches(s))
-                && let Ok(text) = serde_json::to_vec(s.as_ref())
+        for (s, _) in series.values().filter(|(_, selected)| *selected) {
+            if let Ok(text) = serde_json::to_vec(s.as_ref())
                 && self.identities.insert(super::hash(&text))
             {
                 self.series += 1;
+                self.evidence += u64::from(filter.is_some_and(|f| f.only_evidence(s)));
             }
         }
     }

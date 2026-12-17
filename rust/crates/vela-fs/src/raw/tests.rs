@@ -853,6 +853,54 @@ fn records_of_a_wal_frame_are_not_each_a_series() {
     assert_eq!(cost.unwrap().bounds.series, 1);
 }
 
+/// A host has thousands of series. A query of one of them fits in the memory of
+/// the `constrained` profile, before and after the records become a block.
+#[test]
+fn a_query_pays_for_the_series_that_it_selects() {
+    use vela_compute::{Limits as ComputeLimits, metric::MetricPlanV1};
+    let d = Temp::new();
+    let mut w = d.writer();
+    let others = (0..20_000).map(|i| {
+        let mut s = point(i % 100 * 1_000_000 + 20);
+        Arc::make_mut(&mut s.series).name = format!("other_{}", i % 2000).into();
+        s
+    });
+    for chunk in others.collect::<Vec<_>>().chunks(5000) {
+        append(&mut w, chunk.to_vec());
+    }
+    append(&mut w, (1..=100).map(|i| point(i * 1_000_000)).collect());
+    let mut limits = ComputeLimits::default().resolve().unwrap();
+    limits.max_memory_bytes = 32 << 20;
+    limits.max_threads = 1;
+    let pace = Pacer::new(limits, false);
+    let plan: MetricPlanV1 = serde_json::from_str(r#"{"version":1,"nodes":[{"op":"select","matchers":[{"key":"__name__","op":"=","value":"requests"}]}]}"#).unwrap();
+    let plan = plan.check().unwrap();
+    let grid = Grid {
+        from_ms: 1,
+        to_ms: 100,
+        step_ms: 1,
+    };
+    let ask = |explain| {
+        let (view, series, cost) = metric_series(&d.0, &plan, grid, &pace, explain).unwrap();
+        assert_eq!(view.reasons, ["raw history before cutover unavailable"]);
+        (series, cost.unwrap())
+    };
+    for sealed in [false, true] {
+        if sealed {
+            w.compact(B).unwrap();
+        }
+        assert_eq!(d.manifest().frames.iter().all(|f| f.block), sealed);
+        let (series, cost) = ask(false);
+        assert_eq!(series.len(), 1);
+        assert_eq!(series[0].len(), 100);
+        assert_eq!(cost.bounds.series, 1);
+        assert!(sealed || cost.bounds.samples == 100);
+        let (none, explained) = ask(true);
+        assert!(none.is_empty());
+        assert_eq!(explained.intermediate_bytes, cost.intermediate_bytes);
+    }
+}
+
 #[test]
 fn compaction_faults_preserve_late_sequence_ledger() {
     for stage in [
@@ -1484,10 +1532,10 @@ fn streamed_time_window_keeps_scan_limits_and_bounds_retained_rows() {
     use vela_compute::{Limits as ComputeLimits, metric::MetricPlanV1};
     let d = Temp::new();
     let mut w = d.writer();
-    let mut samples = vec![point(10); 1000];
+    let mut samples = vec![point(10); 5000];
     samples.push(point(50_000_000));
     samples.push(point(60_000_000));
-    assert_eq!(append(&mut w, samples).accepted.len(), 1002);
+    assert_eq!(append(&mut w, samples).accepted.len(), 5002);
     w.compact(B).unwrap();
     let mut plan:MetricPlanV1=serde_json::from_str(r#"{"version":1,"lookback_ms":1,"nodes":[{"op":"select","matchers":[{"key":"__name__","op":"=","value":"requests"}]}]}"#).unwrap();
     plan.limits.max_intermediate_bytes = 1 << 20;
@@ -1501,7 +1549,7 @@ fn streamed_time_window_keeps_scan_limits_and_bounds_retained_rows() {
     for explain in [true, false] {
         let (snap, cost) = metric_snapshot(&d.0, &checked, grid, &pace, explain).unwrap();
         let cost = cost.unwrap();
-        assert_eq!(cost.bounds.samples, 1002);
+        assert_eq!(cost.bounds.samples, 5002);
         let f = &d.manifest().frames[0];
         let bytes = fs::read(d.0.join(ROOT).join(f.name())).unwrap();
         let footer = u64::from_le_bytes(bytes[bytes.len() - 8..].try_into().unwrap());
@@ -1521,7 +1569,7 @@ fn streamed_time_window_keeps_scan_limits_and_bounds_retained_rows() {
             .code,
         "max_intermediate_bytes"
     );
-    plan.limits.max_scanned_samples = 1000;
+    plan.limits.max_scanned_samples = 5000;
     assert_eq!(
         metric_snapshot(&d.0, &plan.check().unwrap(), grid, &pace, false)
             .unwrap_err()

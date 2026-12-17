@@ -348,6 +348,7 @@ fn cost_dimensions_and_runtime_exhaustion() {
     let bounds = Bounds {
         workspace_bytes: 0,
         series: 3,
+        evidence: 0,
         samples: 10,
         decoded_bytes: 1024,
         frame_bytes: 128,

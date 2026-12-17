@@ -19,10 +19,11 @@ use std::{
     io::{self, Read},
     ops::ControlFlow,
     path::{Path, PathBuf},
+    sync::atomic::AtomicU64,
 };
 use vela_compute::{
     EXHAUSTED, Pacer,
-    metric::{Bounds, Checked, Cost, Error, Grid},
+    metric::{Bounds, Checked, Cost, Error, Grid, SAMPLE_BYTES},
 };
 use vela_core::{Coverage, raw::Sample};
 #[cfg(test)]
@@ -555,6 +556,8 @@ pub fn visit_diagnostic(
 // before reading payloads. Keep the full compressed and decoded charges.
 struct WindowBudget {
     scan: Bounds,
+    /// As `scan`, but without what is not kept in memory.
+    held: Bounds,
     limit: u64,
     live: u64,
     rejected: Error,
@@ -564,15 +567,20 @@ impl WindowBudget {
         plan: &Checked,
         grid: Grid,
         scan: Bounds,
-        live: u64,
+        live: Bounds,
         memory: usize,
         rejected: Error,
     ) -> Result<(Self, Cost), Error> {
-        let admit = |samples| plan.admit(grid, Bounds { samples, ..scan }, memory);
-        let Ok(mut cost) = admit(live) else {
+        let held = Bounds {
+            decoded_bytes: live.decoded_bytes,
+            workspace_bytes: live.workspace_bytes,
+            ..scan
+        };
+        let admit = |samples| plan.admit(grid, Bounds { samples, ..held }, memory);
+        let Ok(mut cost) = admit(live.samples) else {
             return Err(rejected);
         };
-        let (mut lo, mut hi) = (live, scan.samples);
+        let (mut lo, mut hi) = (live.samples, scan.samples);
         while hi - lo > 1 {
             let mid = lo + (hi - lo) / 2;
             if let Ok(next) = admit(mid) {
@@ -586,12 +594,26 @@ impl WindowBudget {
         Ok((
             Self {
                 scan,
+                held,
                 limit: lo,
-                live,
+                live: live.samples,
                 rejected,
             },
             cost,
         ))
+    }
+    fn settle(&self, plan: &Checked, grid: Grid, memory: usize) -> Result<Cost, Error> {
+        let samples = self.live;
+        let mut actual = plan.admit(
+            grid,
+            Bounds {
+                samples,
+                ..self.held
+            },
+            memory,
+        )?;
+        actual.bounds = self.scan;
+        Ok(actual)
     }
 }
 fn scan(
@@ -643,10 +665,10 @@ fn scan(
             view.gap(EXHAUSTED);
             return Ok((view, None));
         };
-        if let (Some((plan, _, pace, false)), None) = (query, &visit) {
+        if let (Some((plan, _, pace, _)), None) = (query, &visit) {
             // Only after the limits that do not depend on the series.
             plan.check_scan(read_plan.scan_bounds())?;
-            read_plan.count_wal_series(
+            read_plan.select_wal(
                 &m.frames,
                 (from_ns, through_ns),
                 filter,
@@ -658,6 +680,7 @@ fn scan(
             duplicates,
             union,
             series,
+            evidence,
             workspace_bytes,
             ..
         } = read_plan;
@@ -678,6 +701,7 @@ fn scan(
         if let Some((plan, grid, pace, _)) = query {
             let mut b = Bounds {
                 series,
+                evidence,
                 workspace_bytes,
                 ..Bounds::default()
             };
@@ -706,7 +730,8 @@ fn scan(
                 available = memory.saturating_sub(b.input_bytes() as usize);
                 cost = Some(charge);
             } else {
-                let mut live = 0u64;
+                // Groups of blocks are decoded one at a time by each thread.
+                let mut live = Bounds::default();
                 for (lo, hi) in read_plan::batches(&duplicates) {
                     for (f, read) in m.frames.iter().zip(&reads) {
                         if !read.in_batch(f, lo, hi) {
@@ -715,8 +740,13 @@ fn scan(
                         b.samples = b.samples.saturating_add(read.bounds.samples);
                         b.decoded_bytes = b.decoded_bytes.saturating_add(read.bounds.decoded_bytes);
                         b.frame_bytes = b.frame_bytes.max(read.bounds.frame_bytes);
-                        if !partial(f) {
-                            live = live.saturating_add(read.bounds.samples);
+                        if partial(f) {
+                            live.workspace_bytes =
+                                live.workspace_bytes.max(read.bounds.workspace_bytes);
+                        } else {
+                            live.samples = live.samples.saturating_add(read.bounds.samples);
+                            live.decoded_bytes =
+                                live.decoded_bytes.saturating_add(read.bounds.decoded_bytes);
                         }
                     }
                     // Reject a large repeated range as soon as a pass exceeds the limits.
@@ -727,8 +757,14 @@ fn scan(
                 cost = Some(match plan.admit(grid, b, memory) {
                     Ok(cost) => cost,
                     Err(e)
-                        if e.code == "max_intermediate_bytes" && !overlap && live < b.samples =>
+                        if matches!(e.code, "max_intermediate_bytes" | "max_window_samples")
+                            && !overlap
+                            && live.samples < b.samples =>
                     {
+                        live.workspace_bytes = live
+                            .workspace_bytes
+                            .saturating_mul(segments::threads(&pace.limits) as u64)
+                            .saturating_add(b.workspace_bytes);
                         let (budget, cost) = WindowBudget::reserve(plan, grid, b, live, memory, e)?;
                         window = Some(budget);
                         cost
@@ -763,16 +799,22 @@ fn scan(
             return Ok((view, cost));
         }
         let mut retained = 0u128;
-        if let (Some(segments), Some((_, _, pace, _)), false, false, None) =
-            (&mut segments, query, explain, overlap, &window)
+        if let (Some(segments), Some((plan, grid, pace, _)), false) =
+            (&mut segments, query, overlap)
         {
+            let limit = window.as_ref().map_or_else(
+                || pace.limits.max_memory_bytes as u64 / SAMPLE_BYTES,
+                |budget| budget.limit,
+            );
+            let live = AtomicU64::new(0);
             let units = reads
                 .iter_mut()
                 .map(std::mem::take)
                 .zip(&m.frames)
                 .collect();
             let mut exhausted = false;
-            segments::read(units, (from_ns, through_ns), filter, pace, |frame, unit| {
+            let scope = (from_ns, through_ns);
+            segments::read(units, scope, filter, pace, (&live, limit), |frame, unit| {
                 let Some(unit) = unit else {
                     exhausted = true;
                     return ControlFlow::Break(());
@@ -786,6 +828,16 @@ fn scan(
                 }
                 ControlFlow::Continue(())
             });
+            if let Some(mut budget) = window {
+                budget.live = live.into_inner();
+                if budget.live > budget.limit {
+                    return Err(budget.rejected);
+                }
+                cost = Some(budget.settle(plan, grid, pace.limits.max_memory_bytes)?);
+            }
+            if explain {
+                segments.clear();
+            }
             if exhausted {
                 view.gap(EXHAUSTED);
                 return Ok((view, cost));
@@ -854,7 +906,7 @@ fn scan(
                             if let Some(budget) = &mut window
                                 && partial(f)
                             {
-                                budget.live += 1;
+                                budget.live += segments::weight(&row);
                                 if budget.live > budget.limit {
                                     return Ok(());
                                 }
@@ -903,16 +955,7 @@ fn scan(
             damaged = true;
         }
         if let (Some(budget), Some((plan, grid, pace, _))) = (window, query) {
-            let mut actual = plan.admit(
-                grid,
-                Bounds {
-                    samples: budget.live,
-                    ..budget.scan
-                },
-                pace.limits.max_memory_bytes,
-            )?;
-            actual.bounds = budget.scan;
-            cost = Some(actual);
+            cost = Some(budget.settle(plan, grid, pace.limits.max_memory_bytes)?);
         }
 
         if let Some(segments) = &mut segments {

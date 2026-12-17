@@ -7,6 +7,27 @@ struct Branch<'a> {
     terms: Vec<(&'a str, &'a str)>,
     keys: Vec<Hash>,
 }
+impl Branch<'_> {
+    /// Whether a value that is not a string had to be converted, if all match.
+    fn matches(&self, s: &Series) -> Option<bool> {
+        let mut coerced = false;
+        self.terms
+            .iter()
+            .all(|&(k, v)| match k {
+                "__name__" => s.name.as_ref() == v,
+                "__service__" => s.service.as_ref() == v,
+                _ => s.labels.get(k).is_some_and(|x| {
+                    if let Some(text) = x.as_str() {
+                        text == v
+                    } else {
+                        coerced = true;
+                        x.to_string().as_str() == v
+                    }
+                }),
+            })
+            .then_some(coerced)
+    }
+}
 pub(super) struct Filter<'a> {
     branches: Vec<Branch<'a>>,
     slug: Option<&'a str>,
@@ -46,6 +67,22 @@ impl<'a> Filter<'a> {
             memory: 16 << 20,
         }
     }
+    /// False only for a name and service whose series are all skipped, so that
+    /// most of them need not be parsed.
+    pub fn possible(&self, name: &str, service: &str) -> bool {
+        self.branches.is_empty()
+            || self.evidence
+                && service == "prometheus"
+                && (name == "up" || name.starts_with("scrape_"))
+            || !self.evidence_only
+                && self.branches.iter().any(|b| {
+                    b.terms.iter().all(|&(k, v)| match k {
+                        "__name__" => name == v,
+                        "__service__" => service == v,
+                        _ => true,
+                    })
+                })
+    }
     pub fn candidate(&self, s: &Series) -> Candidate {
         if self
             .slug
@@ -67,19 +104,7 @@ impl<'a> Filter<'a> {
             return Candidate::Skip;
         }
         for (i, b) in self.branches.iter().enumerate() {
-            let mut coerced = false;
-            if b.terms.iter().all(|&(k, v)| match k {
-                "__name__" => s.name.as_ref() == v,
-                "__service__" => s.service.as_ref() == v,
-                _ => s.labels.get(k).is_some_and(|x| {
-                    if let Some(text) = x.as_str() {
-                        text == v
-                    } else {
-                        coerced = true;
-                        x.to_string().as_str() == v
-                    }
-                }),
-            }) {
+            if let Some(coerced) = b.matches(s) {
                 return if coerced || b.keys.is_empty() {
                     Candidate::Keep
                 } else {
@@ -98,6 +123,11 @@ impl<'a> Filter<'a> {
                 *c = Candidate::Keep;
             }
         }
+    }
+    /// Whether a series that matches is read for the state of scrapes only.
+    pub fn only_evidence(&self, s: &Series) -> bool {
+        !self.branches.is_empty()
+            && (self.evidence_only || !self.branches.iter().any(|b| b.matches(s).is_some()))
     }
     pub fn matches(&self, s: &Series) -> bool {
         !matches!(self.candidate(s), Candidate::Skip)

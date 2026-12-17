@@ -48,6 +48,9 @@ shares one lockstep version.
   skip the redaction rules that cannot match them, with the same output.
 - `vela metrics query` is about three times as fast for gauges and more than ten
   times as fast for rates over many series. It reads blocks with several threads.
+  With thousands of series in each block, checking the series of the blocks took
+  most of the time. Queries of a host with 10,000 series take a third to a tenth
+  of it. The process remembers up to 4 MiB of facts about series that it checked.
 - Metric ingest needs less than a third of the CPU time, and accepts more than
   twice as many points per second from one sender. Labels are parsed and written
   once, and blocks are made from the records in memory. The write-ahead log grows
@@ -81,6 +84,10 @@ shares one lockstep version.
   labels of a series again for every sample. Queries over some hundred series
   with windows of an hour, and quantiles over as many histograms, now answer.
   Recent records, not yet in a block, no longer count as one series each.
+- The memory estimate of `vela metrics query` charged a query for all series that
+  share a part of a block with the selected ones, and 1 KiB for each sample. The
+  `constrained` profile, which is the default in a pipe, refused one gauge over
+  some hours. It now charges what the query keeps, 256 bytes for each number.
 - `vela serve` no longer reads every retained segment again after each rotation
   and on each sweep. The cost grew with the amount of stored data. Only a
   segment that changed, or is about to be removed, is read.
