@@ -1,13 +1,15 @@
 //! Choose groups only after authenticating their directory and reconciling
 //! sequence intervals. An event-time exclusion never hides a duplicate.
 use super::{Bounds, Frame, Path, Record, block, invalid, io};
-use crate::pool::with_pool;
 use std::{
     collections::{BTreeMap, BinaryHeap, HashMap, hash_map::Entry},
     ops::ControlFlow,
     sync::Arc,
 };
-use vela_compute::Pacer;
+use vela_compute::{
+    Pacer,
+    pool::{Speed, with_pool},
+};
 use vela_core::raw::Series;
 
 // Retain the earliest runs across all candidate frames. If they don't fit,
@@ -118,6 +120,10 @@ pub(super) fn each(chunk: io::Result<Vec<Record>>) -> impl Iterator<Item = io::R
     };
     rows.into_iter().map(Ok).chain(error)
 }
+
+/// For the bytes of blocks whose index is read, and of text in WAL frames.
+static OPEN: Speed = Speed::new(3_000);
+static SELECT: Speed = Speed::new(500);
 
 pub(super) struct Plan {
     pub reads: Vec<Read>,
@@ -253,6 +259,7 @@ impl Plan {
         let complete = with_pool(
             threads.min(alone.len().max(1)),
             2 * threads,
+            &OPEN,
             || (),
             |(), (read, f): (&mut Read, &Frame)| {
                 let before = super::IO_BYTES.get();
@@ -270,7 +277,7 @@ impl Plan {
                     }
                 };
                 for unit in alone {
-                    pool.push(unit, &mut accept)?;
+                    pool.push(unit.1.len, unit, &mut accept)?;
                 }
                 pool.finish(&mut accept)
             },
@@ -418,6 +425,7 @@ impl Plan {
         with_pool(
             threads.clamp(1, units.len().max(1)),
             units.len().max(1),
+            &SELECT,
             || (),
             |(), (read, f): (&mut Read, &Frame)| {
                 let (file, _) = read.pinned.as_ref()?;
@@ -461,7 +469,7 @@ impl Plan {
                     ControlFlow::Continue(())
                 };
                 for unit in units {
-                    let _ = pool.push(unit, &mut accept);
+                    let _ = pool.push(unit.1.decoded as u64, unit, &mut accept);
                 }
                 let _ = pool.finish(&mut accept);
             },

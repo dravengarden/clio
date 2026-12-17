@@ -2,6 +2,8 @@
 mod burn;
 pub use burn::*;
 pub mod metric;
+#[doc(hidden)]
+pub mod pool;
 mod track;
 pub use track::*;
 mod limits;

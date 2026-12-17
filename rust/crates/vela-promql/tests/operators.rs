@@ -807,3 +807,85 @@ fn loading_does_not_depend_on_shared_series() {
         .expect_err("collision");
     assert_eq!(error.code, "METRIC_IDENTITY");
 }
+#[test]
+fn answers_do_not_depend_on_the_number_of_threads() {
+    let mut rows = vec![];
+    for id in 0..49u64 {
+        for t in 0..420 {
+            // Some series begin late or have gaps, and some restart.
+            if t < id * 3 || (t / 40 + id) % 11 == 0 {
+                continue;
+            }
+            for name in ["c", "g"] {
+                let x = t * (id + 1) % 700;
+                let mut p = point(name, &id.to_string(), t, x.cast_signed());
+                let labels = &mut Arc::make_mut(&mut p.series).labels;
+                labels.insert("group".into(), json!((id % 5).to_string()));
+                if id % 16 == 1 && t % 90 == 0 {
+                    p.value = V::Stale;
+                }
+                rows.push(p);
+            }
+        }
+    }
+    let grid = Grid {
+        from_ms: 5000,
+        to_ms: 410_000,
+        step_ms: 1000,
+    };
+    let run = |plan: &MetricPlanV1, threads| {
+        let limits = Limits {
+            profile: Some("performance".into()),
+            max_threads: Some(threads),
+            ..Limits::default()
+        };
+        let pace = Pacer::new(limits.resolve().unwrap(), false);
+        let c = plan.clone().check()?;
+        let mut d = Dataset::default();
+        d.load(&c, rows.iter().cloned(), &pace)?;
+        c.run(grid, &d, &pace)
+    };
+    let mut truncated = [0; 4];
+    let mut refused = 0;
+    for expr in [
+        "sum by(group)(rate(c[20s]))",
+        "topk(3, g)",
+        "max_over_time(sum by(group)(g)[10s:2s])",
+        "avg by(group)(g) / on(group) count by(group)(increase(c[9s]))",
+        "label_replace(g, \"id\", \"x$1\", \"id\", \"(.*)\")",
+        "g > 300",
+        // Two series have equal labels, from a certain step on.
+        "label_replace(g, \"id\", \"17\", \"id\", \"40\")",
+    ] {
+        let mut plan = compile(expr).unwrap().plan;
+        let all = plan.limits.clone();
+        for (limit, truncated) in truncated.iter_mut().enumerate() {
+            for part in [1, 8, 60] {
+                plan.limits = all.clone();
+                let l = &mut plan.limits;
+                match limit {
+                    0 => {}
+                    1 => l.max_output_samples = 300 * part,
+                    2 => l.max_intermediate_bytes = (2 << 20) + (part << 18),
+                    _ => l.max_evaluation_steps = 5000 + 1000 * part,
+                }
+                match (run(&plan, 1), run(&plan, 4)) {
+                    (Ok(one), Ok(out)) => {
+                        assert!(json!(one) == json!(out), "{expr} {limit} {part}");
+                        *truncated += usize::from(one.truncated);
+                    }
+                    (Err(one), Err(e)) => {
+                        assert_eq!(one.code, e.code);
+                        refused += 1;
+                    }
+                    (one, out) => panic!("{expr} {limit} {part}: {one:?} {out:?}"),
+                }
+                if limit == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    assert!(truncated[0] == 0 && truncated[1..].iter().all(|n| *n > 2));
+    assert!(refused > 0);
+}

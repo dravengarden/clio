@@ -4,7 +4,7 @@ use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::Read,
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
 use vela_compute::{
@@ -323,8 +323,9 @@ fn run(
             .unwrap_or_else(|e| fail(e));
     }
     let out = c.run(grid, &data, &pace).unwrap_or_else(|e| fail(e));
-    let mut stdout = std::io::stdout().lock();
-    if serde_json::to_writer(&mut stdout, &out).is_err() {
+    // Standard output by itself writes a kilobyte at a time.
+    let mut stdout = std::io::BufWriter::with_capacity(1 << 16, std::io::stdout().lock());
+    if serde_json::to_writer(&mut stdout, &out).is_err() || stdout.flush().is_err() {
         crate::exit_with_meta(1)
     }
     drop(stdout);

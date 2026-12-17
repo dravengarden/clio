@@ -17,6 +17,14 @@ impl Labels {
     pub(super) fn id(&self) -> usize {
         self.0.id
     }
+    /// The same labels with a count of references of their own. Threads that
+    /// share one wait for each other.
+    pub(super) fn copy(&self) -> Self {
+        Self(Arc::new(Shared {
+            set: Arc::clone(&self.0.set),
+            ..*self.0
+        }))
+    }
     pub(super) fn bytes(&self) -> usize {
         self.0.bytes
     }
@@ -73,6 +81,18 @@ pub(super) struct Interner {
     pub(super) bytes: u64,
 }
 impl Interner {
+    /// A copy for another thread, which need not derive the same again.
+    pub(super) fn copy(&self) -> Self {
+        let copy = |known: &Vec<Option<Labels>>| {
+            let known = known.iter().map(|l| l.as_ref().map(Labels::copy));
+            known.collect()
+        };
+        Self {
+            sets: self.sets.clone(),
+            derived: self.derived.iter().map(copy).collect(),
+            bytes: self.bytes,
+        }
+    }
     pub(super) fn len(&self) -> usize {
         self.sets.len()
     }

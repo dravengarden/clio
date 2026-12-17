@@ -3,7 +3,6 @@
 use super::{
     Frame, IO_BYTES, Record, block::Part, fold::Map, io, read_plan::Read, selector::Filter,
 };
-use crate::pool::with_pool;
 use std::{
     collections::BTreeMap,
     ops::ControlFlow,
@@ -15,6 +14,7 @@ use std::{
 use vela_compute::{
     Pacer,
     metric::{Distributions, Numbers, Reading, SAMPLE_BYTES, SeriesData},
+    pool::{Speed, with_pool},
 };
 use vela_core::raw::{SampleValue, Series};
 
@@ -219,6 +219,8 @@ pub(super) fn threads(limits: &vela_compute::Budget) -> usize {
         .min(limits.max_memory_bytes / (8 << 20))
         .max(1)
 }
+/// For records.
+static SPEED: Speed = Speed::new(25_000);
 /// What a record takes in memory, in samples that have a number.
 pub(super) fn weight(r: &Record) -> u64 {
     let buckets = match &r.sample.value {
@@ -310,6 +312,7 @@ pub(super) fn read(
     with_pool(
         threads,
         units.len(),
+        &SPEED,
         || (),
         |(), unit| {
             let before = IO_BYTES.get();
@@ -329,7 +332,8 @@ pub(super) fn read(
                 )
             };
             for unit in units {
-                if pool.push(unit, &mut accept).is_break() {
+                let records = unit.0.bounds.samples;
+                if pool.push(records, unit, &mut accept).is_break() {
                     return;
                 }
             }

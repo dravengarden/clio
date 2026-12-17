@@ -58,6 +58,12 @@ shares one lockstep version.
   10,000 series take at most a third of the time. The process
   remembers up to 4 MiB of facts about series that it checked. Results are
   unchanged.
+- Queries measure how long their work takes and what starting a thread costs on
+  the machine, and start another thread only if it saves twice that. `max_threads`
+  is the most they use. Small queries need less CPU time, and slow cores of a
+  hybrid CPU get less of the work. `vela metrics query` also evaluates the steps
+  of a range with several threads. The answer, and where it ends if a limit is
+  reached, do not depend on their number.
 - Metric ingest needs less than a third of the CPU time, and accepts more than
   twice as many points per second from one sender. Labels are parsed and written
   once, and blocks are made from the records in memory. The write-ahead log grows

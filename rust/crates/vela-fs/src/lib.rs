@@ -20,7 +20,6 @@ pub mod fs_security;
 mod layout;
 mod metrics;
 pub mod pins;
-mod pool;
 mod prefilter;
 mod query;
 pub mod raw;

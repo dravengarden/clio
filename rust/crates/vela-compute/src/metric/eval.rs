@@ -6,9 +6,17 @@ use super::{
     error,
     histogram::{Histogram, INVALID},
 };
-use crate::{EXHAUSTED, Pacer};
+use crate::{
+    EXHAUSTED, Pacer,
+    pool::{Speed, with_pool},
+};
 use serde::Serialize;
-use std::{borrow::Cow, collections::HashMap, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    ops::{ControlFlow, Range},
+    sync::Arc,
+};
 use vela_core::{Coverage, raw::Sample};
 mod labels;
 mod observed;
@@ -116,7 +124,7 @@ type Selected<'a> = Vec<(Labels, &'a Observed<'a>)>;
 struct Eval<'a> {
     c: &'a Checked,
     data: &'a Dataset,
-    selected: &'a BTreeMap<usize, Selected<'a>>,
+    selected: Arc<BTreeMap<usize, Selected<'a>>>,
     labels: Interner,
     /// The last input order of each node and the order by labels.
     orders: Vec<Order>,
@@ -128,6 +136,7 @@ struct Eval<'a> {
     work: u64,
     regex: u64,
     bytes: u64,
+    max_bytes: u64,
     stopped: bool,
 }
 #[derive(Clone, Default)]
@@ -168,6 +177,40 @@ impl Order {
         true
     }
 }
+/// What all steps of a query share.
+struct Input<'a> {
+    c: &'a Checked,
+    data: &'a Dataset,
+    selected: BTreeMap<usize, Selected<'a>>,
+    labels: Interner,
+    origins: Vec<Origin>,
+    pace: &'a Pacer,
+}
+/// What a query has used of the limits that count all steps.
+#[derive(Clone, Copy, Default)]
+struct Used {
+    work: u64,
+    regex: u64,
+    bytes: u64,
+    output: u64,
+}
+impl Used {
+    /// An upper bound of what two parts use one after the other, if `start` is
+    /// what both began with.
+    fn then(self, next: Self, start: Self) -> Self {
+        let add = |a: u64, b: u64, start: u64| a.saturating_add(b.saturating_sub(start));
+        Self {
+            work: add(self.work, next.work, start.work),
+            regex: add(self.regex, next.regex, start.regex),
+            bytes: add(self.bytes, next.bytes, start.bytes),
+            output: add(self.output, next.output, start.output),
+        }
+    }
+}
+/// For the windows of selected series.
+static SPEED: Speed = Speed::new(200_000);
+/// Enough windows for a thread to take at a time.
+const WINDOWS: u64 = 1024;
 impl Checked {
     pub fn run(&self, grid: Grid, data: &Dataset, pace: &Pacer) -> Result<Output> {
         self.admit(grid, super::Bounds::default(), pace.limits.max_memory_bytes)?;
@@ -182,7 +225,7 @@ impl Checked {
                     .map(|(l, n)| (l.as_ref(), Observed::columns(n))),
             )
             .collect();
-        let selected = data
+        let selected: BTreeMap<usize, Selected> = data
             .index
             .iter()
             .map(|(i, all)| {
@@ -195,41 +238,174 @@ impl Checked {
                 (*i, all)
             })
             .collect();
-        let mut e = Eval {
+        let steps = (grid.to_ms - grid.from_ms) / grid.step_ms + 1;
+        let windows = selected.values().map(Vec::len).sum::<usize>() as u64 * steps;
+        let input = Input {
             c: self,
             data,
-            selected: &selected,
+            selected,
             labels,
-            orders: vec![Order::default(); self.plan.nodes.len()],
-            hints: vec![vec![]; self.plan.nodes.len()],
             origins: (0..self.plan.nodes.len())
                 .map(|i| data.origin(self, i))
                 .collect(),
             pace,
-            q: Quality::new(data),
-            work: 0,
-            regex: data.regex_work,
-            bytes: 0,
-            stopped: data.exhausted,
         };
-        let mut out = Output {
+        // Threads would not keep to a share of the CPU time.
+        let threads = if pace.limits.max_cpu_ratio < 1. {
+            1
+        } else {
+            pace.limits.max_threads
+        };
+        let mut out = None;
+        if threads > 1 && windows > 2 * WINDOWS {
+            out = input.parallel(grid, steps, windows / steps, threads);
+        }
+        let mut out = out.unwrap_or_else(|| {
+            let mut eval = input.evaluator(input.labels.copy());
+            input.steps(&mut eval, grid, 0..steps).0
+        })?;
+        out.throttled_ms = pace.throttled_ms();
+        Ok(out)
+    }
+}
+impl<'a> Input<'a> {
+    /// Evaluates several parts of the grid at a time. Returns nothing if the
+    /// query could reach a limit that counts all steps, so that the answer ends
+    /// at the same step for any number of threads.
+    fn parallel(
+        &self,
+        grid: Grid,
+        steps: u64,
+        width: u64,
+        threads: usize,
+    ) -> Option<Result<Output>> {
+        // Every step needs the labels that the first one derives.
+        let mut eval = self.evaluator(self.labels.copy());
+        let first = self.steps(&mut eval, grid, 0..1);
+        let labels = eval.labels;
+        let mut all = self.output();
+        let start = self.start();
+        let mut used = start;
+        let mut error = None;
+        let mut limited = false;
+        let mut accept = |(part, more): (Result<Output>, Used)| {
+            used = used.then(more, start);
+            let part = match part {
+                _ if self.exceeded(used) => {
+                    limited = true;
+                    return ControlFlow::Break(());
+                }
+                Ok(part) => part,
+                Err(e) => {
+                    error = Some(e);
+                    return ControlFlow::Break(());
+                }
+            };
+            if part.truncated && !self.pace.expired() {
+                limited = true;
+                return ControlFlow::Break(());
+            }
+            all.coverage = all.coverage.max(part.coverage);
+            all.reasons.extend(part.reasons);
+            all.steps.extend(part.steps);
+            all.truncated = part.truncated;
+            if part.truncated {
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        };
+        if accept(first).is_continue() {
+            let size = WINDOWS.div_ceil(width);
+            // All parts are in the answer, so none has to wait for the others.
+            let _ = with_pool(
+                threads,
+                usize::MAX,
+                &SPEED,
+                || self.evaluator(labels.copy()),
+                |eval, part| self.steps(eval, grid, part),
+                |pool| {
+                    let mut from = 1;
+                    while from < steps {
+                        let to = steps.min(from + size);
+                        pool.push((to - from) * width, from..to, &mut accept)?;
+                        from = to;
+                    }
+                    pool.finish(&mut accept)
+                },
+            );
+        }
+        (!limited).then(|| error.map_or(Ok(all), Err))
+    }
+    fn output(&self) -> Output {
+        Output {
             coverage: Coverage::Complete,
             reasons: BTreeSet::new(),
             steps: vec![],
-            sources_tried: data.sources_tried.clone(),
+            sources_tried: self.data.sources_tried.clone(),
             truncated: false,
             throttled_ms: 0,
-        };
-        let mut output = 0;
-        let mut retained = data.retained_bytes;
+        }
+    }
+    fn start(&self) -> Used {
+        Used {
+            regex: self.data.regex_work,
+            bytes: self.data.retained_bytes,
+            ..Used::default()
+        }
+    }
+    fn max_bytes(&self) -> u64 {
+        let limit = self.c.plan.limits.max_intermediate_bytes;
+        limit.min(self.pace.limits.max_memory_bytes as u64)
+    }
+    fn exceeded(&self, used: Used) -> bool {
+        let limits = &self.c.plan.limits;
+        used.work > limits.max_evaluation_steps
+            || used.regex > limits.max_regex_work
+            || used.bytes > self.max_bytes()
+            || used.output > limits.max_output_samples
+    }
+    fn evaluator(&self, labels: Interner) -> Eval<'a> {
+        let nodes = self.c.plan.nodes.len();
+        let own = |all: &Selected<'a>| all.iter().map(|(l, data)| (l.copy(), *data)).collect();
+        let selected = self.selected.iter().map(|(i, all)| (*i, own(all)));
+        Eval {
+            c: self.c,
+            data: self.data,
+            selected: Arc::new(selected.collect()),
+            labels,
+            orders: vec![Order::default(); nodes],
+            hints: vec![vec![]; nodes],
+            origins: self.origins.clone(),
+            pace: self.pace,
+            q: Quality::new(self.data),
+            work: 0,
+            regex: 0,
+            bytes: 0,
+            max_bytes: self.max_bytes(),
+            stopped: self.data.exhausted,
+        }
+    }
+    /// Evaluates some steps of the grid, one after the other.
+    fn steps(&self, e: &mut Eval<'a>, grid: Grid, steps: Range<u64>) -> (Result<Output>, Used) {
+        let (c, data) = (self.c, self.data);
+        let mut used = self.start();
+        (e.work, e.regex) = (used.work, used.regex);
+        let mut out = self.output();
+        let mut retained = used.bytes;
         // The input has been counted with its labels.
         let interned = e.labels.bytes;
-        for k in 0..=(grid.to_ms - grid.from_ms) / grid.step_ms {
+        for k in steps {
             let t = grid.from_ms + k * grid.step_ms;
             e.bytes = retained.saturating_add(e.labels.bytes - interned);
-            let rows = e.eval(self.plan.nodes.len() - 1, t * 1_000_000, false)?;
-            output += rows.iter().map(|r| r.samples.len() as u64).sum::<u64>();
-            if e.stopped || output > self.plan.limits.max_output_samples || !pace.batch(0) {
+            let rows = e.eval(c.plan.nodes.len() - 1, t * 1_000_000, false);
+            (used.work, used.regex) = (e.work, e.regex);
+            used.bytes = used.bytes.max(e.bytes);
+            let rows = match rows {
+                Ok(rows) => rows,
+                Err(error) => return (Err(error), used),
+            };
+            used.output += rows.iter().map(|r| r.samples.len() as u64).sum::<u64>();
+            if e.stopped || used.output > c.plan.limits.max_output_samples || !self.pace.batch(0) {
                 out.truncated = true;
                 out.coverage = out.coverage.max(Coverage::Partial);
                 out.reasons.insert(EXHAUSTED.into());
@@ -250,8 +426,10 @@ impl Checked {
                     .collect(),
             });
         }
-        out.throttled_ms = pace.throttled_ms();
-        Ok(out)
+        // What later steps would begin with.
+        let end = retained.saturating_add(e.labels.bytes - interned);
+        used.bytes = used.bytes.max(end);
+        (Ok(out), used)
     }
 }
 fn size(rows: &Rows) -> u64 {
@@ -272,13 +450,7 @@ impl<'a> Eval<'a> {
     }
     fn count(&mut self, amount: u64) -> bool {
         self.bytes = self.bytes.saturating_add(amount);
-        self.stopped |= self.bytes
-            > self
-                .c
-                .plan
-                .limits
-                .max_intermediate_bytes
-                .min(self.pace.limits.max_memory_bytes as u64);
+        self.stopped |= self.bytes > self.max_bytes;
         !self.stopped
     }
     fn eval(&mut self, i: usize, t: u64, pre: bool) -> Result<Rows<'a>> {
@@ -465,7 +637,8 @@ impl<'a> Eval<'a> {
         } else {
             start.saturating_add(1)
         };
-        let selected = self.selected.get(&i).map_or(&[][..], Vec::as_slice);
+        let selected = Arc::clone(&self.selected);
+        let selected = selected.get(&i).map_or(&[][..], Vec::as_slice);
         let mut rows = Vec::with_capacity(selected.len());
         let mut count = 0;
         let mut hints = std::mem::take(&mut self.hints[i]);

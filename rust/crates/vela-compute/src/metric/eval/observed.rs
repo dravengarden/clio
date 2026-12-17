@@ -2,13 +2,13 @@
 use super::ops::{Estimate, Rollup, rollup, seconds, statistic};
 use super::{Histogram, Point, Reading, number};
 use crate::metric::{Distributions, Numbers, SeriesData, data::Starts, histogram::Restarts};
-use std::{borrow::Cow, cell::OnceCell};
+use std::{borrow::Cow, sync::OnceLock};
 use vela_core::raw::{Sample, SampleValue as V};
 
 enum Source<'a> {
     Samples(&'a [Sample]),
     Numbers(&'a Numbers),
-    Distributions(&'a Distributions, OnceCell<Restarts>),
+    Distributions(&'a Distributions, OnceLock<Restarts>),
 }
 /// The samples of one series.
 pub(super) struct Observed<'a> {
@@ -16,9 +16,9 @@ pub(super) struct Observed<'a> {
     times: Cow<'a, [u64]>,
     pub stale: Vec<usize>,
     histograms: bool,
-    points: OnceCell<Vec<Point>>,
+    points: OnceLock<Vec<Point>>,
     /// None unless all values are integers.
-    restarts: OnceCell<Option<Vec<Restart>>>,
+    restarts: OnceLock<Option<Vec<Restart>>>,
 }
 /// A sample at which a counter began again. An increase is the difference of
 /// two values and what the restarts between them hide. Integers make it exact.
@@ -44,8 +44,8 @@ impl<'a> Observed<'a> {
             histograms: samples
                 .iter()
                 .any(|s| matches!(s.value, V::Explicit(_) | V::Exponential(_))),
-            points: OnceCell::new(),
-            restarts: OnceCell::new(),
+            points: OnceLock::new(),
+            restarts: OnceLock::new(),
         }
     }
     pub fn columns(data: &'a SeriesData) -> Self {
@@ -57,7 +57,7 @@ impl<'a> Observed<'a> {
                 (&n.at_ns, stale, Source::Numbers(n))
             }
             SeriesData::Distributions(d) => {
-                let source = Source::Distributions(d, OnceCell::new());
+                let source = Source::Distributions(d, OnceLock::new());
                 (&d.at_ns, vec![], source)
             }
         };
@@ -66,8 +66,8 @@ impl<'a> Observed<'a> {
             source,
             times: Cow::Borrowed(times),
             stale,
-            points: OnceCell::new(),
-            restarts: OnceCell::new(),
+            points: OnceLock::new(),
+            restarts: OnceLock::new(),
         }
     }
     /// Where the series began at a sample, and its value unless that is a

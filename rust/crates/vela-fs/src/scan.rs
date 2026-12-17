@@ -2,7 +2,6 @@
 //! in which order, does not depend on their number.
 
 use crate::blocks::{Block, BlockReader, Blocks};
-use crate::pool::{Pool, with_pool};
 use crate::prefilter::{FilePrefilter, LinePrefilter};
 use crate::{MetaTrust, SegmentMeta, TAG_LANES, compute, fs_security, layout};
 use std::collections::{BTreeSet, VecDeque};
@@ -11,6 +10,7 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use vela_compute::Pacer;
+use vela_compute::pool::{Pool, Speed, with_pool};
 use vela_core::{DecodedLine, LineDecoder, Row};
 
 /// One read covers many lines, so that few of them straddle two reads.
@@ -84,6 +84,14 @@ pub(crate) trait Visit<T> {
     fn passed(&mut self, _records: u64) {}
     /// A picked record, the order of its file, and its line there.
     fn accept(&mut self, order: (u8, u64), line: u64, item: T) -> ControlFlow<()>;
+}
+
+/// For compressed bytes.
+static SPEED: Speed = Speed::new(5_000);
+/// Text is searched several times as fast as it is decompressed.
+const TEXT: u64 = 4;
+fn weight(block: &Block) -> u64 {
+    block.stored_bytes() as u64
 }
 
 /// What a scan could not read.
@@ -424,6 +432,7 @@ pub(crate) fn scan<T: Send, V: Visit<T>>(
     let _ = with_pool(
         limits.max_threads.min(window),
         window,
+        &SPEED,
         || None,
         |open: &mut Option<Open<'_>>, (file, unit)| {
             let open = match open {
@@ -520,7 +529,11 @@ impl<'a, P, V> Scan<'_, 'a, P, V> {
             pool.finish(&mut |found| self.accept(found))?;
             return self.segment(number, meta);
         };
-        for at in self.visitor.select(blocks) {
+        let selected = self.visitor.select(blocks);
+        let matching = selected.iter().map(|&at| &blocks.parts[at]);
+        let matching = matching.filter(|b| self.prefilter.is_none_or(|f| f.can_match(b)));
+        pool.expect(matching.map(weight).sum());
+        for at in selected {
             let block = &blocks.parts[at];
             if !self.visitor.wants(block) {
                 continue;
@@ -532,9 +545,11 @@ impl<'a, P, V> Scan<'_, 'a, P, V> {
             if !self.pace.batch(block.stored_bytes()) {
                 break;
             }
-            pool.push((number, Unit::Block(blocks, at)), &mut |found| {
-                self.accept(found)
-            })?;
+            pool.push(
+                weight(block),
+                (number, Unit::Block(blocks, at)),
+                &mut |found| self.accept(found),
+            )?;
         }
         ControlFlow::Continue(())
     }
@@ -559,8 +574,12 @@ impl<'a, P, V> Scan<'_, 'a, P, V> {
                 return ControlFlow::Continue(());
             }
         };
+        pool.expect(parts.expected.unwrap_or(0) / TEXT);
         while let Some(part) = parts.next(self.spare.pop().unwrap_or_default(), self.pace) {
-            pool.push((number, Unit::Part(part)), &mut |found| self.accept(found))?;
+            let weight = part.text.len() as u64 / TEXT;
+            pool.push(weight, (number, Unit::Part(part)), &mut |found| {
+                self.accept(found)
+            })?;
         }
         if !parts.intact() && !self.pace.expired() {
             self.damaged.insert(number);
