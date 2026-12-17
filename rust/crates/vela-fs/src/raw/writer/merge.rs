@@ -423,6 +423,7 @@ impl Writer {
             let f = w.seal_partition(b, i as u64 + 1, sort(rows)?.into_iter().map(Ok))?;
             w.m.frames.push(f);
         }
+        w.used.set(None);
         boundary("compacted")?;
         w.prune(b, over_cap)
     }
@@ -474,7 +475,10 @@ impl Writer {
             return Ok(());
         }
         self.deferred = None;
+        // This writes files at any time.
+        self.used.set(None);
         let result = self.advance(b, job);
+        self.used.set(None);
         if let Err(e) = &result
             && !self.needs_reload
             && matches!(

@@ -25,17 +25,25 @@ struct StoredSample<'a> {
     value: SampleValue,
 }
 
-/// A JSON array of records under construction. Admission needs the text of the
-/// series and the length of the sample, so the text is made only once.
+/// A JSON array of records under construction. Admission needs the length of the
+/// sample.
 #[derive(Default)]
 pub(super) struct Text {
     data: Vec<u8>,
-    /// Where the last record and its series are.
+    /// Where the last record and its sample start.
     last: usize,
-    series: std::ops::Range<usize>,
+    sample: usize,
 }
 impl Text {
-    pub fn push(&mut self, sequence: u64, sample: &Sample) -> io::Result<()> {
+    /// With room for this many bytes.
+    pub fn with_capacity(len: usize) -> Self {
+        Self {
+            data: Vec::with_capacity(len),
+            ..Self::default()
+        }
+    }
+    /// `series` is the text of the series.
+    pub fn push(&mut self, sequence: u64, sample: &Sample, series: &[u8]) -> io::Result<()> {
         /// The fields of [`Sample`] after the series.
         #[derive(Serialize)]
         struct Rest<'a> {
@@ -51,10 +59,11 @@ impl Text {
         data.push(if data.is_empty() { b'[' } else { b',' });
         data.extend(b"{\"sequence\":");
         serde_json::to_writer(&mut *data, &sequence)?;
-        data.extend(b",\"sample\":{\"series\":");
-        let start = data.len();
-        serde_json::to_writer(&mut *data, &sample.series)?;
-        self.series = start..data.len();
+        data.extend(b",\"sample\":");
+        self.sample = data.len();
+        data.extend(b"{\"series\":");
+        data.extend(series);
+        let rest = data.len();
         serde_json::to_writer(
             &mut *data,
             &Rest {
@@ -66,21 +75,14 @@ impl Text {
                 value: &sample.value,
             },
         )?;
-        data[self.series.end] = b',';
+        data[rest] = b',';
         data.push(b'}');
         Ok(())
-    }
-    /// The canonical text of the last series.
-    pub fn series(&self) -> &[u8] {
-        &self.data[self.series.clone()]
     }
     /// The length of the last sample.
     pub fn sample_len(&self) -> usize {
         // Up to the brace of the record.
-        self.data.len() - 1 - (self.series.start - b"{\"series\":".len())
-    }
-    pub fn len(&self) -> usize {
-        self.data.len()
+        self.data.len() - 1 - self.sample
     }
     /// Take the last record away.
     pub fn pop(&mut self) {
@@ -326,11 +328,10 @@ mod tests {
         let data = serde_json::to_vec(&rows).unwrap();
         let mut text = Text::default();
         for r in &rows {
-            text.push(7, &rows[9].sample).unwrap();
-            text.pop();
-            text.push(r.sequence, &r.sample).unwrap();
             let series = serde_json::to_vec(&r.sample.series).unwrap();
-            assert_eq!(text.series(), series);
+            text.push(7, &rows[9].sample, &series).unwrap();
+            text.pop();
+            text.push(r.sequence, &r.sample, &series).unwrap();
             let sample = serde_json::to_vec(&r.sample).unwrap();
             assert_eq!(text.sample_len(), sample.len());
         }
@@ -379,7 +380,8 @@ mod tests {
                 }
                 _ => SampleValue::Int(-5),
             };
-            text.push(i + 9, &sample).unwrap();
+            text.push(i + 9, &sample, &serde_json::to_vec(&sample.series).unwrap())
+                .unwrap();
             rows.push(Record {
                 sequence: i + 9,
                 sample,

@@ -2713,6 +2713,33 @@ pub fn verify_private_file_fd(file: &File, path: &Path, enforce_mode: bool) -> i
     verify_evidence_file_fd(file, path, EvidenceAccess::Private, enforce_mode, false)
 }
 
+/// Open a directory by a path that must not contain symlinks with one system call,
+/// if the kernel supports this.
+#[cfg(target_os = "linux")]
+fn open_dir_no_symlinks(dir: &Path) -> Option<File> {
+    use std::os::unix::{ffi::OsStrExt, io::FromRawFd};
+    use std::path::Component;
+
+    if dir.components().any(|c| matches!(c, Component::ParentDir)) {
+        return None;
+    }
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64;
+    how.resolve = libc::RESOLVE_NO_SYMLINKS;
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            &raw const how,
+            size_of::<libc::open_how>(),
+        )
+    };
+    let fd = i32::try_from(fd).ok().filter(|fd| *fd >= 0)?;
+    Some(unsafe { File::from_raw_fd(fd) })
+}
+
 #[cfg(unix)]
 fn open_dir_nofollow_walk(dir: &Path) -> io::Result<File> {
     use std::ffi::CString;
@@ -2720,6 +2747,11 @@ fn open_dir_nofollow_walk(dir: &Path) -> io::Result<File> {
     use std::os::unix::io::{AsRawFd, FromRawFd};
     use std::path::Component;
 
+    // Whatever the reason for a failure, the walk finds and describes it.
+    #[cfg(target_os = "linux")]
+    if let Some(file) = open_dir_no_symlinks(dir) {
+        return Ok(file);
+    }
     let norm = normalize_macos_os_prefix(dir);
     let open_root = |root: &str| -> io::Result<File> {
         let c = CString::new(root)

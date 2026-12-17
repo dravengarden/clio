@@ -32,7 +32,12 @@ fn list<T>(
     if n > limit as u64 || n > b.len() as u64 {
         return Err(invalid());
     }
-    (0..n).map(|_| read(b)).collect()
+    // Not more than the limit.
+    let mut all = Vec::with_capacity(n as usize);
+    for _ in 0..n {
+        all.push(read(b)?);
+    }
+    Ok(all)
 }
 fn buckets(b: &mut &[u8]) -> io::Result<Buckets> {
     Ok(Buckets {
@@ -102,39 +107,42 @@ fn payload(values: Values, out: &mut Vec<u8>) {
         }
         Values::Histograms(v) => {
             out.push(4);
-            for h in v {
-                match h {
-                    V::Explicit(x) => {
-                        put(x.count, out);
-                        for f in [x.sum, x.min, x.max] {
-                            out.push(u8::from(f.is_some()));
-                            if let Some(n) = f {
-                                out.extend(n.to_le_bytes());
-                            }
-                        }
-                        put(x.bounds.len() as u64, out);
-                        for f in x.bounds {
-                            out.extend(f.to_le_bytes());
-                        }
-                        counts(&x.bucket_counts, out);
-                    }
-                    V::Exponential(x) => {
-                        put(zig(x.scale.into()), out);
-                        put(x.count, out);
-                        for f in [x.sum, x.min, x.max] {
-                            out.extend(f.to_le_bytes());
-                        }
-                        put(x.zero_count, out);
-                        out.extend(x.zero_threshold.to_le_bytes());
-                        for side in [&x.positive, &x.negative] {
-                            put(zig(side.offset.into()), out);
-                            counts(&side.bucket_counts, out);
-                        }
-                    }
-                    _ => unreachable!(),
-                }
+            for h in &v {
+                distribution(h, out);
             }
         }
+    }
+}
+fn distribution(h: &V, out: &mut Vec<u8>) {
+    match h {
+        V::Explicit(x) => {
+            put(x.count, out);
+            for f in [x.sum, x.min, x.max] {
+                out.push(u8::from(f.is_some()));
+                if let Some(n) = f {
+                    out.extend(n.to_le_bytes());
+                }
+            }
+            put(x.bounds.len() as u64, out);
+            for f in &x.bounds {
+                out.extend(f.to_le_bytes());
+            }
+            counts(&x.bucket_counts, out);
+        }
+        V::Exponential(x) => {
+            put(zig(x.scale.into()), out);
+            put(x.count, out);
+            for f in [x.sum, x.min, x.max] {
+                out.extend(f.to_le_bytes());
+            }
+            put(x.zero_count, out);
+            out.extend(x.zero_threshold.to_le_bytes());
+            for side in [&x.positive, &x.negative] {
+                put(zig(side.offset.into()), out);
+                counts(&side.bucket_counts, out);
+            }
+        }
+        _ => unreachable!(),
     }
 }
 fn pack(items: impl Iterator<Item = u32>, width: u32, out: &mut Vec<u8>) {
@@ -208,7 +216,15 @@ pub(in crate::raw) fn chunk(id: u64, rows: &[Record]) -> Vec<u8> {
             .leading_zeros();
     out.push(width as u8);
     pack(rows.iter().map(|r| r.sample.flags), width, &mut out);
-    payload(encode(&rows.iter().collect::<Vec<_>>()), &mut out);
+    if matches!(rows[0].sample.value, V::Explicit(_) | V::Exponential(_)) {
+        // As `Values::Histograms`, without a copy.
+        out.push(4);
+        for r in rows {
+            distribution(&r.sample.value, &mut out);
+        }
+    } else {
+        payload(encode(&rows.iter().collect::<Vec<_>>()), &mut out);
+    }
     out
 }
 fn column(b: &mut &[u8], n: usize, out: &mut Vec<u64>) -> io::Result<()> {

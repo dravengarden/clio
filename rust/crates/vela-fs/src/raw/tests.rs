@@ -65,7 +65,9 @@ pub(super) fn point(t: u64) -> Sample {
     sample(t, V::Int(1))
 }
 fn append(w: &mut Writer, rows: Vec<Sample>) -> Outcome {
-    w.append(rows.into_iter().map(Ok), [], B).unwrap()
+    let outcome = w.append(rows.into_iter().map(Ok), [], B).unwrap();
+    assert_eq!(w.used().unwrap(), w.bytes().unwrap());
+    outcome
 }
 
 #[test]
@@ -511,7 +513,7 @@ fn full_disk_and_bounded_loss_ledger_are_visible_offline() {
         through_ns: i + 10,
         count: 1,
     });
-    w.append([], losses, B).unwrap();
+    w.append::<Sample>([], losses, B).unwrap();
     let view = d.read();
     assert!(view.losses.len() <= 256);
     assert_eq!(view.losses.iter().map(|l| l.count).sum::<u64>(), 400);

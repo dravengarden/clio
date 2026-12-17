@@ -6,6 +6,7 @@
 
 use crate::config::{TraceMode, VelaConfig, parse_byte_size, parse_duration_ms};
 use crate::limits::{Limits, LimitsStats};
+use crate::series_cache::{Points, SeriesCache};
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use serde_json::Value;
@@ -855,6 +856,7 @@ fn scrub_definitions<T>(batch: &mut [(Arc<Definition>, T)]) -> ServiceCache {
 pub struct StreamManager {
     pub(crate) limits: Arc<Limits>,
     raw: Mutex<raw::Writer>,
+    series: Mutex<SeriesCache>,
     raw_watermark: raw::Watermark,
     compute: Option<crate::live::Worker>,
     retention: Option<(vela_compute::Retention, vela_compute::Program)>,
@@ -1225,6 +1227,7 @@ impl StreamManager {
             limits: Arc::clone(&limits),
             raw_watermark: raw.watermark(),
             raw: Mutex::new(raw),
+            series: Mutex::default(),
             retention,
             compute: None,
             data_dir,
@@ -2597,7 +2600,7 @@ impl StreamManager {
             .raw
             .lock()
             .map_err(|_| std::io::Error::other("raw writer unavailable"))?;
-        let before = writer.bytes()?;
+        let before = writer.used()?;
         let legacy = dir_bytes(&self.data_dir.join("metrics"))?;
         let cap = self.metrics_max_bytes.saturating_sub(legacy);
         let workspace = if promotion {
@@ -2633,7 +2636,7 @@ impl StreamManager {
             },
         );
         self.limits.wrote(raw::take_written());
-        let after = match writer.bytes() {
+        let after = match writer.used() {
             Ok(bytes) => bytes,
             Err(error) => {
                 self.mark_disk_acct_dirty();
@@ -2668,6 +2671,11 @@ impl StreamManager {
             return out;
         }
         let result = self.with_raw_budget(false, |writer, budget| {
+            let mut series = self
+                .series
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut samples = Points::new(&mut series);
             let input = points.iter().map(|point| {
                 let time = point.time_unix_nano;
                 let reject = |cause: &str| raw::Loss {
@@ -2683,7 +2691,7 @@ impl StreamManager {
                 if time > budget.now_ns.saturating_add(300_000_000_000) {
                     return Err(reject("future raw metric"));
                 }
-                point.raw_sample().ok_or_else(|| {
+                samples.sample(point).ok_or_else(|| {
                     reject("expected gauge, delta or cumulative sum, explicit or exponential histogram")
                 })
             });
@@ -7997,7 +8005,7 @@ mod tests {
             stream_identity: Arc::default(),
             name: Arc::from("metric"),
             unit: Arc::from("1"),
-            attributes: BTreeMap::new(),
+            attributes: vela_otlp::Attributes::default(),
             start_time_unix_nano: ts_ns - 1_000_000,
             has_explicit_time: true,
             flags: 0,
@@ -8044,7 +8052,7 @@ mod tests {
             stream_identity: Arc::default(),
             name: Arc::from("req.count"),
             unit: Arc::from("1"),
-            attributes: BTreeMap::new(),
+            attributes: vela_otlp::Attributes::default(),
             start_time_unix_nano: 0,
             has_explicit_time: true,
             flags: 0,
@@ -8119,7 +8127,10 @@ mod tests {
             stream_identity: Arc::default(),
             name: Arc::from("http.requests"),
             unit: Arc::from("1"),
-            attributes: BTreeMap::from([("route".into(), Value::String("/pay".into()))]),
+            attributes: vela_otlp::Attributes::from([(
+                "route".into(),
+                Value::String("/pay".into()),
+            )]),
             start_time_unix_nano: start_ns,
             has_explicit_time: true,
             flags: 0,
@@ -8254,7 +8265,7 @@ mod tests {
                     stream_identity: Arc::default(),
                     name: Arc::from(format!("m.{i}")),
                     unit: Arc::from("1"),
-                    attributes: BTreeMap::new(),
+                    attributes: vela_otlp::Attributes::default(),
                     start_time_unix_nano: now_ns,
                     has_explicit_time: true,
                     flags: 0,
@@ -8297,7 +8308,7 @@ mod tests {
             stream_identity: Arc::default(),
             name: Arc::from("req.count"),
             unit: Arc::from("1"),
-            attributes: std::collections::BTreeMap::new(),
+            attributes: vela_otlp::Attributes::default(),
             start_time_unix_nano: 0,
             has_explicit_time: true,
             flags: 0,
@@ -8320,7 +8331,7 @@ mod tests {
                 stream_identity: Arc::default(),
                 name: Arc::from("req.count"),
                 unit: Arc::from("1"),
-                attributes: std::collections::BTreeMap::new(),
+                attributes: vela_otlp::Attributes::default(),
                 start_time_unix_nano: 0,
                 has_explicit_time: true,
                 flags: 0,
@@ -8372,7 +8383,7 @@ max_bytes = "256KiB"
             stream_identity: Arc::default(),
             name: Arc::from("cpu"),
             unit: Arc::from("1"),
-            attributes: std::collections::BTreeMap::new(),
+            attributes: vela_otlp::Attributes::default(),
             start_time_unix_nano: 0,
             has_explicit_time: true,
             flags: 0,
@@ -8396,7 +8407,7 @@ max_bytes = "256KiB"
             stream_identity: Arc::default(),
             name: Arc::from("req"),
             unit: Arc::from("1"),
-            attributes: std::collections::BTreeMap::new(),
+            attributes: vela_otlp::Attributes::default(),
             start_time_unix_nano: 0,
             has_explicit_time: true,
             flags: 0,
@@ -8414,7 +8425,7 @@ max_bytes = "256KiB"
                 stream_identity: Arc::default(),
                 name: Arc::from("req"),
                 unit: Arc::from("1"),
-                attributes: std::collections::BTreeMap::new(),
+                attributes: vela_otlp::Attributes::default(),
                 start_time_unix_nano: 0,
                 has_explicit_time: true,
                 flags: 0,
@@ -8516,7 +8527,7 @@ max_bytes = "256KiB"
             stream_identity: Arc::default(),
             name: Arc::from("req"),
             unit: Arc::from("1"),
-            attributes: BTreeMap::new(),
+            attributes: vela_otlp::Attributes::default(),
             start_time_unix_nano: k * METRIC_INTERVAL_MS * 1_000_000,
             has_explicit_time: true,
             flags: 0,
@@ -8623,7 +8634,7 @@ max_bytes = "256KiB"
             stream_identity: Arc::default(),
             name: Arc::from("cpu"),
             unit: Arc::from(""),
-            attributes: BTreeMap::new(),
+            attributes: vela_otlp::Attributes::default(),
             start_time_unix_nano: 0,
             has_explicit_time: true,
             flags: 0,
@@ -8645,7 +8656,7 @@ max_bytes = "256KiB"
             stream_identity: Arc::default(),
             name: Arc::from("cpu"),
             unit: Arc::from(""),
-            attributes: BTreeMap::new(),
+            attributes: vela_otlp::Attributes::default(),
             start_time_unix_nano: 0,
             has_explicit_time: true,
             flags: 0,
@@ -8724,7 +8735,7 @@ max_bytes = "256KiB"
             stream_identity: Arc::default(),
             name: Arc::from("cpu"),
             unit: Arc::from(""),
-            attributes: BTreeMap::new(),
+            attributes: vela_otlp::Attributes::default(),
             start_time_unix_nano: 0,
             has_explicit_time: true,
             flags: 0,
@@ -8756,7 +8767,7 @@ max_bytes = "256KiB"
             stream_identity: Arc::default(),
             name: Arc::from("cpu"),
             unit: Arc::from(""),
-            attributes: BTreeMap::new(),
+            attributes: vela_otlp::Attributes::default(),
             start_time_unix_nano: 0,
             has_explicit_time: true,
             flags: 0,
@@ -8851,7 +8862,7 @@ max_bytes = "256KiB"
             stream_identity: Arc::default(),
             name: Arc::from("bad_gauge"),
             unit: Arc::from(""),
-            attributes: huge_attrs,
+            attributes: huge_attrs.into(),
             start_time_unix_nano: 0,
             has_explicit_time: true,
             flags: 0,
@@ -8873,7 +8884,7 @@ max_bytes = "256KiB"
             stream_identity: Arc::default(),
             name: Arc::from("ok_gauge"),
             unit: Arc::from(""),
-            attributes: BTreeMap::new(),
+            attributes: vela_otlp::Attributes::default(),
             start_time_unix_nano: 0,
             has_explicit_time: true,
             flags: 0,
@@ -8953,7 +8964,7 @@ max_bytes = "256KiB"
                     stream_identity: Arc::default(),
                     name: Arc::from("ok_gauge"),
                     unit: Arc::from(""),
-                    attributes: BTreeMap::new(),
+                    attributes: vela_otlp::Attributes::default(),
                     start_time_unix_nano: 0,
                     has_explicit_time: true,
                     flags: 0,
@@ -8967,7 +8978,7 @@ max_bytes = "256KiB"
                     stream_identity: Arc::default(),
                     name: Arc::from("ok_overflow_gauge"),
                     unit: Arc::from(""),
-                    attributes: BTreeMap::new(),
+                    attributes: vela_otlp::Attributes::default(),
                     start_time_unix_nano: 0,
                     has_explicit_time: true,
                     flags: 0,
@@ -8981,7 +8992,7 @@ max_bytes = "256KiB"
                     stream_identity: Arc::default(),
                     name: Arc::from("oversized_overflow_gauge"),
                     unit: Arc::from(""),
-                    attributes: huge_attrs,
+                    attributes: huge_attrs.into(),
                     start_time_unix_nano: 0,
                     has_explicit_time: true,
                     flags: 0,
@@ -9053,7 +9064,7 @@ max_bytes = "256KiB"
                 stream_identity: Arc::default(),
                 name: Arc::from("bad_nan_gauge"),
                 unit: Arc::from(""),
-                attributes: BTreeMap::new(),
+                attributes: vela_otlp::Attributes::default(),
                 start_time_unix_nano: 0,
                 has_explicit_time: true,
                 flags: 0,
@@ -9070,7 +9081,7 @@ max_bytes = "256KiB"
                 stream_identity: Arc::default(),
                 name: Arc::from("bad_both_sum"),
                 unit: Arc::from(""),
-                attributes: BTreeMap::new(),
+                attributes: vela_otlp::Attributes::default(),
                 start_time_unix_nano: 0,
                 has_explicit_time: true,
                 flags: 0,
@@ -9239,7 +9250,7 @@ max_bytes = "256KiB"
                 stream_identity: Arc::default(),
                 name: Arc::from("http_latency_ms"),
                 unit: Arc::from("ms"),
-                attributes: BTreeMap::new(),
+                attributes: vela_otlp::Attributes::default(),
                 start_time_unix_nano: ts_ns.saturating_sub(1_000_000),
                 has_explicit_time: true,
                 flags: 0,
@@ -9256,7 +9267,7 @@ max_bytes = "256KiB"
                 stream_identity: Arc::default(),
                 name: Arc::from("http_latency_ms"),
                 unit: Arc::from("ms"),
-                attributes: BTreeMap::new(),
+                attributes: vela_otlp::Attributes::default(),
                 start_time_unix_nano: ts_ns.saturating_sub(500_000),
                 has_explicit_time: true,
                 flags: 0,
@@ -9307,7 +9318,7 @@ max_bytes = "256KiB"
                 stream_identity: Arc::default(),
                 name: Arc::from("cpu_pct"),
                 unit: Arc::from("%"),
-                attributes: BTreeMap::new(),
+                attributes: vela_otlp::Attributes::default(),
                 start_time_unix_nano: 0,
                 has_explicit_time: true,
                 flags: 0,
@@ -9321,7 +9332,7 @@ max_bytes = "256KiB"
                 stream_identity: Arc::default(),
                 name: Arc::from("cpu_pct"),
                 unit: Arc::from("%"),
-                attributes: BTreeMap::new(),
+                attributes: vela_otlp::Attributes::default(),
                 start_time_unix_nano: 0,
                 has_explicit_time: true,
                 flags: 0,
@@ -9335,7 +9346,7 @@ max_bytes = "256KiB"
                 stream_identity: Arc::default(),
                 name: Arc::from("cpu_pct"),
                 unit: Arc::from("%"),
-                attributes: BTreeMap::new(),
+                attributes: vela_otlp::Attributes::default(),
                 start_time_unix_nano: 0,
                 has_explicit_time: true,
                 flags: 0,

@@ -3,7 +3,8 @@
 
 use crate::bounded_json::{MAX_JSON_DEPTH, parse_json_bounded};
 use crate::{
-    DecodeError, MAX_DEFINITION_BYTES, MAX_LINE_BYTES, decode_kvs, decode_resource, decode_scope,
+    Attributes, DecodeError, MAX_DEFINITION_BYTES, MAX_LINE_BYTES, decode_kvs, decode_resource,
+    decode_scope,
 };
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -589,7 +590,7 @@ pub struct OtlpMetricPoint {
     pub has_explicit_time: bool,
     pub received_unix_nano: u64,
     pub flags: u32,
-    pub attributes: BTreeMap<String, Value>,
+    pub attributes: Attributes,
     pub data: OtlpMetricData,
 }
 
@@ -2205,9 +2206,22 @@ impl OtlpMetricPoint {
     /// Preserve the native type and identity. A stale marker carries no numeric value.
     #[must_use]
     pub fn raw_sample(&self) -> Option<vela_core::raw::Sample> {
-        use vela_core::raw::{
-            FLAG_NO_RECORDED_VALUE, Kind, Sample, SampleValue, Series, Temporality,
-        };
+        let (kind, value) = self.raw_value()?;
+        Some(vela_core::raw::Sample {
+            series: Arc::new(self.raw_series(kind)),
+            start_ns: self.start_time_unix_nano,
+            event_ns: self.time_unix_nano,
+            received_ns: self.received_unix_nano,
+            explicit_time: self.has_explicit_time,
+            flags: self.flags,
+            value,
+        })
+    }
+
+    /// What [`Self::raw_sample`] has as kind of its series and as value.
+    #[must_use]
+    pub fn raw_value(&self) -> Option<(vela_core::raw::Kind, vela_core::raw::SampleValue)> {
+        use vela_core::raw::{FLAG_NO_RECORDED_VALUE, Kind, SampleValue, Temporality};
         let stale = self.flags & FLAG_NO_RECORDED_VALUE != 0;
         let temp = |t: &AggregationTemporality| match t {
             AggregationTemporality::Delta => Some(Temporality::Delta),
@@ -2248,27 +2262,25 @@ impl OtlpMetricPoint {
                 SampleValue::Exponential(Box::new(histogram.clone())),
             ),
         };
+        Some((kind, if stale { SampleValue::Stale } else { value }))
+    }
+
+    /// The series of [`Self::raw_sample`].
+    #[must_use]
+    pub fn raw_series(&self, kind: vela_core::raw::Kind) -> vela_core::raw::Series {
         let id = &self.stream_identity;
-        Some(Sample {
-            series: Arc::new(Series {
-                service: self.service.clone(),
-                resource: id.resource_attributes.clone(),
-                resource_schema: id.resource_schema_url.clone(),
-                scope: id.scope_name.clone(),
-                scope_version: id.scope_version.clone(),
-                scope_labels: id.scope_attributes.clone(),
-                scope_schema: id.scope_schema_url.clone(),
-                name: self.name.clone(),
-                unit: self.unit.clone(),
-                labels: self.attributes.clone(),
-                kind,
-            }),
-            start_ns: self.start_time_unix_nano,
-            event_ns: self.time_unix_nano,
-            received_ns: self.received_unix_nano,
-            explicit_time: self.has_explicit_time,
-            flags: self.flags,
-            value: if stale { SampleValue::Stale } else { value },
-        })
+        vela_core::raw::Series {
+            service: self.service.clone(),
+            resource: id.resource_attributes.clone(),
+            resource_schema: id.resource_schema_url.clone(),
+            scope: id.scope_name.clone(),
+            scope_version: id.scope_version.clone(),
+            scope_labels: id.scope_attributes.clone(),
+            scope_schema: id.scope_schema_url.clone(),
+            name: self.name.clone(),
+            unit: self.unit.clone(),
+            labels: (*self.attributes).clone(),
+            kind,
+        }
     }
 }

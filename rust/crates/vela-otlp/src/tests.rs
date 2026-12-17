@@ -318,7 +318,7 @@ fn outbound_metrics_protobuf_preserves_resource_and_scope_identity() {
         flags: 0,
         received_unix_nano: 0,
         time_unix_nano: 20,
-        attributes: std::collections::BTreeMap::new(),
+        attributes: Attributes::default(),
         data: OtlpMetricData::Gauge(vela_core::Number::int(7)),
     };
     let wire = encode_metrics_protobuf(&[pt]);
@@ -394,7 +394,7 @@ fn unnamed_json_metric_attributes_each_point_timestamp_and_bounds_rejected_meta(
             stream_identity: Arc::default(),
             name: Arc::from(""),
             unit: Arc::from(""),
-            attributes: std::collections::BTreeMap::new(),
+            attributes: Attributes::default(),
             start_time_unix_nano: 0,
             has_explicit_time: true,
             flags: 0,
@@ -426,7 +426,7 @@ fn round8_pb_metrics_budget_charges_first_resource_metadata_and_validates_skippe
         stream_identity: Arc::default(),
         name: Arc::from("x".repeat(400)),
         unit: Arc::from("u".repeat(200)),
-        attributes: std::collections::BTreeMap::new(),
+        attributes: Attributes::default(),
         start_time_unix_nano: 0,
         has_explicit_time: true,
         flags: 0,
@@ -1200,4 +1200,91 @@ fn semantic_summary_and_diagnostic_serialized_budgets() {
             <= 8192
     );
     assert!(serde_json::to_vec(&a["vela.breadcrumbs"]).unwrap().len() <= 3072);
+}
+
+#[test]
+fn known_attributes_change_neither_points_nor_rejections() {
+    use std::collections::BTreeMap;
+    fn field(tag: u8, bytes: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag << 3 | 2];
+        prost::encoding::encode_varint(bytes.len() as u64, &mut out);
+        out.extend(bytes);
+        out
+    }
+    let pair = |tag: u8, key: &str, value: &str| {
+        let value = field(2, &field(1, value.as_bytes()));
+        field(tag, &[field(1, key.as_bytes()), value].concat())
+    };
+    let time = [&[3 << 3 | 1][..], &7_000_000_000_u64.to_le_bytes()].concat();
+    let number = [&[6 << 3 | 1][..], &5_u64.to_le_bytes()].concat();
+    let request = |points: &[u8], data: u8| {
+        let data = field(data, &[points, &[2 << 3, 2]].concat());
+        let metric = field(2, &[field(1, b"m"), data].concat());
+        field(1, &field(2, &metric))
+    };
+    // The attributes are in one run, in two runs with a repeated key, or without a key.
+    let dp = |parts: &[&[u8]]| field(1, &parts.concat());
+    let sum = request(
+        &[
+            dp(&[&pair(7, "a", "known-1"), &pair(7, "b", "2"), &time, &number]),
+            dp(&[&pair(7, "a", "known-1"), &pair(7, "b", "2"), &number, &time]),
+            dp(&[
+                &pair(7, "a", "known-1"),
+                &time,
+                &pair(7, "a", "3"),
+                &pair(7, "c", "4"),
+                &number,
+            ]),
+            dp(&[&pair(7, "", "known-2"), &time, &number]),
+        ]
+        .concat(),
+        7,
+    );
+    let count = [&[4 << 3 | 1][..], &0_u64.to_le_bytes()].concat();
+    let histogram = request(&dp(&[&pair(9, "", "known-2"), &time, &count]), 9);
+
+    let content = |decoded: &DecodedMetrics| {
+        let points = decoded.points.iter();
+        let attributes: Vec<BTreeMap<String, Value>> =
+            points.map(|p| (*p.attributes).clone()).collect();
+        (attributes, decoded.rejected, decoded.rejected_meta.clone())
+    };
+    let decode =
+        |wire: &[u8], budget| decode_metrics_protobuf_with_budget(wire, 9, budget).unwrap();
+    let pairs = |pairs: &[(&str, &str)]| -> BTreeMap<String, Value> {
+        let pairs = pairs.iter();
+        pairs.map(|(k, v)| ((*k).into(), (*v).into())).collect()
+    };
+    let first = content(&decode(&sum, MAX_DECODED_BYTES));
+    let expected = vec![
+        pairs(&[("a", "known-1"), ("b", "2")]),
+        pairs(&[("a", "known-1"), ("b", "2")]),
+        pairs(&[("a", "3"), ("c", "4")]),
+        pairs(&[]),
+    ];
+    assert_eq!(first, (expected, 0, vec![]));
+    let again = decode(&sum, MAX_DECODED_BYTES);
+    assert_eq!(content(&again), first);
+    let names: Vec<_> = again.points.iter().map(|p| p.attributes.name()).collect();
+    assert!(names[0].is_some() && names[0] == names[1] && names[2].is_none());
+    // A histogram keeps an empty key.
+    let kept = content(&decode(&histogram, MAX_DECODED_BYTES)).0;
+    assert_eq!(kept, [pairs(&[("", "known-2")])]);
+
+    // Whatever the budget, it does not matter whether the attributes are known.
+    for budget in (0..1500).step_by(7) {
+        let text = format!("new-{budget:03}");
+        let fresh: Vec<u8> = {
+            let text = text.as_bytes();
+            let mut wire = sum.clone();
+            while let Some(at) = wire.windows(7).position(|w| w == b"known-1") {
+                wire[at..at + 7].copy_from_slice(&text[..7]);
+            }
+            wire
+        };
+        let (known, fresh) = (decode(&sum, budget), decode(&fresh, budget));
+        assert_eq!(known.points.len(), fresh.points.len(), "{budget}");
+        assert_eq!(content(&known).1, content(&fresh).1, "{budget}");
+        assert_eq!(content(&known).2, content(&fresh).2, "{budget}");
+    }
 }

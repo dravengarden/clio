@@ -3009,12 +3009,9 @@ fn sanitize_otlp_metric(
     pt.unit = Arc::from(redact_str(&pt.unit));
     pt.attributes = pt
         .attributes
-        .into_iter()
-        .filter(|(k, _)| allow_attributes.contains(k) && !is_sensitive_key(k))
-        .map(|(k, v)| {
-            let rv = redact_json_value(&v, Some(&k));
-            (k, rv)
-        })
+        .iter()
+        .filter(|(k, _)| allow_attributes.contains(*k) && !is_sensitive_key(k))
+        .map(|(k, v)| (k.clone(), redact_json_value(v, Some(k))))
         .collect();
     let id = &pt.stream_identity;
     if !id.is_empty() {
@@ -3717,7 +3714,7 @@ mod tests {
             }),
             name: Arc::from("http.requests"),
             unit: Arc::from("1"),
-            attributes: BTreeMap::from([
+            attributes: vela_otlp::Attributes::from([
                 ("env".into(), serde_json::json!("prod")),
                 ("user.email".into(), serde_json::json!("alice@example.com")),
             ]),
@@ -3993,7 +3990,7 @@ mod tests {
             stream_identity: Arc::default(),
             name: Arc::from("lat https://u:name_secret@host/m"),
             unit: Arc::from("ms Bearer eyJhbGciOiJIUzI1NiJ9.unit_secret"),
-            attributes: std::collections::BTreeMap::new(),
+            attributes: vela_otlp::Attributes::default(),
             start_time_unix_nano: 0,
             has_explicit_time: true,
             flags: 0,

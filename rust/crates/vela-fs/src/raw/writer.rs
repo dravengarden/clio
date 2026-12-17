@@ -4,9 +4,14 @@ mod merge;
 use super::{
     BTreeMap, BTreeSet, Deserialize, Digest, EvidenceAccess, File, Frame, Hash, Loss, MAX_FRAME,
     MAX_MANIFEST, Manifest, Path, PathBuf, Position, ROOT, Record, Sample, Serialize, Sha256,
-    codec, fs, hash, invalid, io, secure, small,
+    codec,
+    fold::Map,
+    fs, hash,
+    identity::{Identity, Incoming},
+    invalid, io, secure, small,
 };
 pub use merge::Deferral;
+use std::cell::Cell;
 use std::hash::BuildHasher;
 use std::sync::{Arc, RwLock};
 use vela_core::raw::Series;
@@ -109,7 +114,7 @@ fn charge(series: &Series, sample_len: usize) -> usize {
 #[derive(Default)]
 struct Catalog {
     saturated: bool,
-    heads: BTreeMap<Hash, u64>,
+    heads: Map<Hash, u64>,
     labels: BTreeSet<Hash>,
     services: BTreeSet<Hash>,
     // Bound pending late contributions separately for each time partition.
@@ -125,7 +130,7 @@ impl Catalog {
 // Seals and promotions never mutate the catalog before publication.
 #[derive(Default)]
 struct Undo {
-    heads: BTreeMap<Hash, Option<u64>>,
+    heads: Map<Hash, Option<u64>>,
     late: BTreeMap<u64, Option<(usize, usize)>>,
     labels: Vec<Hash>,
     services: Vec<Hash>,
@@ -172,6 +177,12 @@ pub struct Writer {
     catalog: Catalog,
     needs_reload: bool,
     watermark: Watermark,
+    /// Bytes in the directory, if nothing changed it since they were counted.
+    used: Cell<Option<u64>>,
+    /// The length of the encoded manifest, unless it changed since.
+    encoded: Cell<Option<usize>>,
+    /// What to reserve for the text of a frame.
+    text: usize,
 }
 
 thread_local! {
@@ -292,6 +303,9 @@ impl Writer {
             catalog: Catalog::default(),
             needs_reload: false,
             watermark: Watermark::default(),
+            used: Cell::new(None),
+            encoded: Cell::new(None),
+            text: 0,
         };
         w.restore(now_ns, true)?;
         Ok(w)
@@ -310,6 +324,7 @@ impl Writer {
     // sync must be retried before advancing proof or unlinking old files.
     fn reload(&mut self, now_ns: u64) -> io::Result<()> {
         self.promotion = None;
+        self.encoded.set(None);
         self.wal.clear();
         self.m = if self.root.join("CURRENT").try_exists()? {
             Manifest::load(&self.root)?
@@ -470,12 +485,27 @@ impl Writer {
         Ok(damaged)
     }
     fn reclaim(&self) -> io::Result<()> {
+        self.remove_old()?;
+        boundary("reclaim_sync")?;
+        secure::sync_dir(&self.root)
+    }
+    fn remove_old(&self) -> io::Result<()> {
+        self.used.set(None);
+        let mut used = Some(0u64);
         let live: BTreeSet<_> = self.m.frames.iter().map(Frame::name).collect();
         for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
             let name = entry.file_name();
             let name = name.to_string_lossy();
+            let keep = |used: &mut Option<u64>| -> io::Result<()> {
+                if name != "UNCERTAIN" {
+                    let len = entry.metadata()?.len();
+                    *used = used.map(|n| n.saturating_add(len));
+                }
+                Ok(())
+            };
             if self.promotion.as_ref().is_some_and(|p| p.owns(&name)) {
+                keep(&mut used)?;
                 continue;
             }
             let generated = ["wal-", "block-", "manifest-"].iter().any(|p| {
@@ -489,11 +519,14 @@ impl Writer {
                     && super::Pin::slot(&entry.path()).load(std::sync::atomic::Ordering::SeqCst)
                         != 0
                 {
+                    keep(&mut used)?;
                     continue;
                 }
                 boundary("unlink")?;
                 fs::remove_file(entry.path())?;
                 boundary("unlinked")?;
+            } else {
+                keep(&mut used)?;
             }
         }
         if let Some(f) = self.m.frames.iter().rev().find(|f| !f.block) {
@@ -502,20 +535,21 @@ impl Writer {
             if wal.metadata()?.len() > len {
                 wal.set_len(len)?;
                 wal.sync_all()?;
+                used = None;
             }
         }
-        boundary("reclaim_sync")?;
-        secure::sync_dir(&self.root)
+        self.used.set(used);
+        Ok(())
     }
     fn admit(
         &mut self,
         sample: &Sample,
-        text: &super::wal::Text,
+        identity: &Identity,
+        sample_len: usize,
         parts: &mut BTreeSet<(Hash, u64)>,
         pending: usize,
-        max_services: usize,
-        wal_limit: usize,
-    ) -> Result<(usize, Option<Arc<Series>>), &'static str> {
+        b: Budget,
+    ) -> Result<usize, &'static str> {
         if !sample.valid()
             || sample.series.name.is_empty()
             || sample.series.name.len() > 256
@@ -524,18 +558,19 @@ impl Writer {
         {
             return Err("invalid raw metric");
         }
-        let service = hash(sample.series.service.as_bytes());
+        let service = identity.service;
         let partition = sample.event_ns / self.m.width_ns;
         let catalog = &mut self.catalog;
         let limits = &self.limits;
         if parts.len() >= 128 && !parts.contains(&(service, partition)) {
             return Err("metric partition fanout");
         }
-        if catalog.services.len() >= max_services && !catalog.services.contains(&service) {
+        if catalog.services.len() >= b.max_services && !catalog.services.contains(&service) {
             return Err("metric service limit");
         }
         let mem = "raw resident byte limit";
-        let bytes = charge(&sample.series, text.sample_len());
+        let bytes = charge(&sample.series, sample_len);
+        let wal_limit = usize::try_from(b.cap / 8).unwrap_or(usize::MAX);
         if pending.saturating_add(bytes) > wal_limit {
             return Err("raw WAL workspace limit");
         }
@@ -544,7 +579,7 @@ impl Writer {
         {
             return Err(mem);
         }
-        let id = hash(text.series());
+        let id = identity.id;
         let last = catalog.heads.get(&id);
         if last.is_none()
             && (catalog.saturated
@@ -594,7 +629,7 @@ impl Writer {
         parts.insert((service, partition));
         let head = catalog.heads.entry(id).or_default();
         *head = (*head).max(sample.event_ns);
-        Ok((bytes, super::block::known(text.series())))
+        Ok(bytes)
     }
 }
 
@@ -636,6 +671,21 @@ impl Writer {
         };
         self.catalog.bytes() + self.m.frames.len() * size_of::<Frame>() + wal
     }
+    /// Bytes in the directory. Counts them only if they are not known.
+    pub fn used(&self) -> io::Result<u64> {
+        if let Some(used) = self.used.get() {
+            return Ok(used);
+        }
+        let used = self.bytes()?;
+        self.used.set(Some(used));
+        Ok(used)
+    }
+    /// A file of this length was added. What it replaces still counts.
+    fn added(&self, len: usize) {
+        let used = self.used.get();
+        self.used
+            .set(used.map(|used| used.saturating_add(len as u64)));
+    }
     pub fn bytes(&self) -> io::Result<u64> {
         fs::read_dir(&self.root)?.try_fold(0u64, |n, e| Ok(n.saturating_add(e?.metadata()?.len())))
     }
@@ -647,12 +697,21 @@ impl Writer {
             .frames
             .iter()
             .fold(0u64, |n, f| n.saturating_add(f.len));
-        Ok(live.saturating_add(encoded_len(&self.m)? as u64 + 256) > b.retained())
+        Ok(live.saturating_add(self.manifest_len()? as u64 + 256) > b.retained())
+    }
+    /// Only until a transaction changes the manifest.
+    fn manifest_len(&self) -> io::Result<usize> {
+        if let Some(len) = self.encoded.get() {
+            return Ok(len);
+        }
+        let len = encoded_len(&self.m)?;
+        self.encoded.set(Some(len));
+        Ok(len)
     }
     fn room(&self, peak: u64, extra: usize) -> io::Result<()> {
         #[cfg(test)]
         density::reserve(extra as u64);
-        if self.bytes()?.saturating_add(extra as u64) > peak {
+        if self.used()?.saturating_add(extra as u64) > peak {
             return Err(io::Error::new(
                 io::ErrorKind::StorageFull,
                 "raw metric disk budget",
@@ -674,21 +733,26 @@ impl Writer {
         };
         // The stable retention cap is never substituted for the actual
         // reservation. Leave the old pointer untouched on insufficient room.
-        self.room(b.peak, encoded_len(&self.m)? + 256)?;
+        self.room(b.peak, self.manifest_len()? + 256)?;
+        self.encoded.set(None);
         let generation = self.m.generation.checked_add(1).ok_or_else(invalid)?;
-        secure::atomic_write_evidence(&self.root.join("UNCERTAIN"), b"1", self.access)?;
+        self.mark_uncertain()?;
         let pinned = self.m.clone();
         let wal = self.wal.len();
         self.needs_reload = true;
         self.m.generation = generation;
         let result = stage(self).map_err(WriteError::from).and_then(|value| {
-            if generation > 1 && Manifest::current(&self.root)?.0 != generation - 1 {
+            if generation > 1 && Manifest::pointer(&self.root)?.0 != generation - 1 {
                 return Err(invalid().into());
             }
             self.publish(b.peak)?;
             Ok(value)
         });
         let undo = std::mem::take(&mut self.undo);
+        if result.is_err() {
+            self.used.set(None);
+            self.encoded.set(None);
+        }
         match &result {
             Ok(_) => {}
             Err(WriteError::Retryable(_)) => {
@@ -706,6 +770,16 @@ impl Writer {
             }
         }
         result
+    }
+    /// That the file exists is all that counts, also if it is there already.
+    fn mark_uncertain(&self) -> io::Result<()> {
+        match secure::create_evidence_file_excl(&self.root.join("UNCERTAIN"), self.access) {
+            Ok(mut file) => file.write_all(b"1")?,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        self.added(1);
+        secure::sync_dir(&self.root)
     }
     fn rollback(&self) -> io::Result<()> {
         let current = self.root.join("CURRENT");
@@ -734,6 +808,7 @@ impl Writer {
             serde_json::to_vec(&(self.m.generation, hash(&data))).map_err(io::Error::from)?;
         self.room(peak, data.len() + pointer.len() + 1)?;
         boundary("manifest")?;
+        self.added(data.len() + pointer.len());
         secure::atomic_write_evidence(&self.root.join(self.m.name()), &data, self.access)?;
         wrote(data.len() + pointer.len());
         if small(&self.root.join(self.m.name()), MAX_MANIFEST)? != data {
@@ -748,6 +823,7 @@ impl Writer {
             secure::AtomicWriteOutcome::PublishedUnsynced(e) => return Err(WriteError::Visible(e)),
             secure::AtomicWriteOutcome::Synced => self.watermark.set(&self.m),
         }
+        self.encoded.set(Some(data.len()));
         self.finish_publication().map_err(WriteError::Visible)
     }
 
@@ -757,7 +833,7 @@ impl Writer {
             secure::atomic_write_evidence(&self.root.join("ESTABLISHED"), b"E", self.access)?;
         }
         boundary("reclaim")?;
-        self.reclaim()?;
+        self.remove_old()?;
         boundary("reclaimed")?;
         boundary("marker_remove")?;
         fs::remove_file(self.root.join("UNCERTAIN"))?;
@@ -820,10 +896,10 @@ impl Writer {
             boundary("short_wal")?;
             wal.write_all(tail)?;
             wrote(bytes.len());
+            self.added(bytes.len());
             boundary("wal_written")?;
             wal.sync_all()?;
-            boundary("wal_file_synced")?;
-            secure::sync_dir(&self.root)?;
+            // The directory is synced with the manifest, before CURRENT refers to it.
             boundary("wal_synced")?;
         }
         // Read the durable frame back. Equal bytes hold equal records.
@@ -973,9 +1049,9 @@ impl Writer {
     }
 
     /// Inputs are streamed to avoid expanding shared request metadata before admission.
-    pub fn append(
+    pub fn append<P: Into<Incoming>>(
         &mut self,
-        points: impl IntoIterator<Item = Result<Sample, Loss>>,
+        points: impl IntoIterator<Item = Result<P, Loss>>,
         losses: impl IntoIterator<Item = Loss>,
         b: Budget,
     ) -> Result<Outcome, WriteError> {
@@ -992,9 +1068,9 @@ impl Writer {
         self.transaction(b, |w| w.stage_append(points, losses, b))
     }
 
-    fn stage_append(
+    fn stage_append<P: Into<Incoming>>(
         &mut self,
-        points: impl IntoIterator<Item = Result<Sample, Loss>>,
+        points: impl IntoIterator<Item = Result<P, Loss>>,
         losses: impl IntoIterator<Item = Loss>,
         b: Budget,
     ) -> io::Result<Outcome> {
@@ -1003,59 +1079,52 @@ impl Writer {
         }
         let mut result = Outcome::default();
         let mut rows = vec![];
-        let mut text = super::wal::Text::default();
+        // Requests mostly resemble each other.
+        let mut text = super::wal::Text::with_capacity(self.text);
         let mut pending = self.m.wal_bytes();
-        let wal_limit = usize::try_from(b.cap / 8).unwrap_or(usize::MAX);
         let mut partitions = BTreeSet::new();
         for (i, item) in points.into_iter().enumerate() {
             let loss = match item {
                 Err(loss) => loss,
-                Ok(mut s) => {
-                    let before = text.len();
-                    let decision = if s.event_ns < b.cutoff_ns {
-                        Err("expired raw metric")
-                    } else if s.event_ns > b.now_ns.saturating_add(300_000_000_000) {
-                        Err("future raw metric")
+                Ok(point) => {
+                    let point: Incoming = point.into();
+                    let s = point.sample();
+                    let (service, time) = (Arc::clone(&s.series.service), s.event_ns);
+                    let cause = if time < b.cutoff_ns {
+                        "expired raw metric"
+                    } else if time > b.now_ns.saturating_add(300_000_000_000) {
+                        "future raw metric"
                     } else {
-                        text.push(self.m.high.checked_add(1).ok_or_else(invalid)?, &s)?;
-                        self.admit(
-                            &s,
-                            &text,
+                        let sequence = self.m.high.checked_add(1).ok_or_else(invalid)?;
+                        let (sample, identity) = point.identified()?;
+                        text.push(sequence, &sample, &identity.text)?;
+                        match self.admit(
+                            &sample,
+                            &identity,
+                            text.sample_len(),
                             &mut partitions,
                             pending,
-                            b.max_services,
-                            wal_limit,
-                        )
-                    };
-                    match decision {
-                        Ok((bytes, shared)) => {
-                            pending += bytes;
-                            if let Some(series) = shared {
-                                s.series = series;
+                            b,
+                        ) {
+                            Ok(bytes) => {
+                                pending += bytes;
+                                self.m.high = sequence;
+                                rows.push(Record { sequence, sample });
+                                result.accepted.push(i);
+                                continue;
                             }
-                            self.m.high = self.m.high.checked_add(1).ok_or_else(invalid)?;
-                            rows.push(Record {
-                                sequence: self.m.high,
-                                sample: s,
-                            });
-                            result.accepted.push(i);
-                            continue;
-                        }
-                        Err(cause) => {
-                            if text.len() > before {
+                            Err(cause) => {
                                 text.pop();
-                            }
-                            Loss {
-                                source: format!(
-                                    "{:x}",
-                                    Sha256::digest(s.series.service.as_bytes())
-                                ),
-                                cause: cause.into(),
-                                from_ns: s.event_ns,
-                                through_ns: s.event_ns,
-                                count: 1,
+                                cause
                             }
                         }
+                    };
+                    Loss {
+                        source: format!("{:x}", Sha256::digest(service.as_bytes())),
+                        cause: cause.into(),
+                        from_ns: time,
+                        through_ns: time,
+                        count: 1,
                     }
                 }
             };
@@ -1070,7 +1139,9 @@ impl Writer {
             for (_, partition) in partitions {
                 self.touched.insert(partition, b.now_ns);
             }
-            self.write_frame(&rows, &text.finish(), b.peak.min(b.cap))?;
+            let text = text.finish();
+            self.text = (text.len() + text.len() / 8).min(1 << 20);
+            self.write_frame(&rows, &text, b.peak.min(b.cap))?;
             self.wal.append(&mut rows);
             result.position = Some(self.m.position());
         }

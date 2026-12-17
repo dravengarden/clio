@@ -4,6 +4,7 @@
 mod block;
 mod codec;
 mod fold;
+mod identity;
 mod inflate;
 mod read_plan;
 mod segments;
@@ -13,6 +14,7 @@ use segments::Segments;
 use selector::Filter;
 mod writer;
 use crate::{EvidenceAccess, fs_security as secure};
+pub use identity::{Identity, Incoming};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -303,10 +305,13 @@ impl Manifest {
             sequence: self.high,
         }
     }
+    /// The published generation and the digest of its manifest.
+    fn pointer(root: &Path) -> io::Result<(u64, Hash)> {
+        Ok(serde_json::from_slice(&small(&root.join("CURRENT"), 512)?)?)
+    }
     /// The published generation and its verified bytes.
     fn current(root: &Path) -> io::Result<(u64, Vec<u8>)> {
-        let pointer = small(&root.join("CURRENT"), 512)?;
-        let (generation, digest): (u64, Hash) = serde_json::from_slice(&pointer)?;
+        let (generation, digest) = Self::pointer(root)?;
         let data = small(&root.join(format!("manifest-{generation}")), MAX_MANIFEST)?;
         if hash(&data) != digest {
             return Err(invalid());

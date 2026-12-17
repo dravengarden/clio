@@ -12,6 +12,7 @@ pub mod metric_rules;
 pub mod pins;
 mod red;
 pub mod remote;
+mod series_cache;
 pub mod server;
 pub mod services;
 pub mod store_manager;

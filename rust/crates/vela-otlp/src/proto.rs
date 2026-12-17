@@ -2,6 +2,7 @@
 //! `prost::encoding` so Vela supports standard `application/x-protobuf`
 //! OTLP/HTTP without pulling `protoc`, `tonic`, or duplicate `syn` versions.
 
+use crate::attributes;
 use crate::estimate_metric_point_bytes;
 use crate::signals::{
     AggregationTemporality, DecodedMetrics, DecodedSpans, MAX_DECODED_BYTES, MAX_ITEMS_PER_REQUEST,
@@ -10,7 +11,7 @@ use crate::signals::{
     finish_metric_stream_fingerprint, hash_resource_fingerprint_seed,
     service_name_from_resource_map,
 };
-use crate::{DecodeError, Decoded, MAX_DEFINITION_BYTES, MAX_DEPTH, MAX_LINE_BYTES};
+use crate::{Attributes, DecodeError, Decoded, MAX_DEFINITION_BYTES, MAX_DEPTH, MAX_LINE_BYTES};
 use prost::encoding::{self, DecodeContext, WireType};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -416,6 +417,80 @@ fn decode_kv(
         }
     }
     Ok((key, val_state.into_value(budget)?))
+}
+
+/// Attributes of a metric point. Repeated field `tag` of the message starts at `first`
+/// and mostly continues without others in between, so take the whole run at once.
+/// The bytes include the tag, as points of different kinds differ in details.
+struct PointAttributes {
+    pairs: BTreeMap<String, Value>,
+    shared: Option<Attributes>,
+    keep_empty: bool,
+}
+impl PointAttributes {
+    fn new(keep_empty: bool) -> Self {
+        Self {
+            pairs: BTreeMap::new(),
+            shared: None,
+            keep_empty,
+        }
+    }
+    /// `first` is the message from the key of the first field of the run on, and `buf`
+    /// what follows that key.
+    fn read<'a>(
+        &mut self,
+        tag: u32,
+        first: &'a [u8],
+        buf: &mut &'a [u8],
+        budget: &mut DecodeBudget,
+    ) -> Result<(), ProtoErr> {
+        decode_len_delimited(buf)?;
+        loop {
+            let mut next = *buf;
+            if next.is_empty()
+                || encoding::decode_key(&mut next)? != (tag, WireType::LengthDelimited)
+            {
+                break;
+            }
+            decode_len_delimited(&mut next)?;
+            *buf = next;
+        }
+        let run = &first[..first.len() - buf.len()];
+        if self.shared.is_none() && self.pairs.is_empty() {
+            let limit = budget.remaining;
+            let (attributes, cost) = attributes::decoded(run, || {
+                let mut own = DecodeBudget::new(limit);
+                let mut pairs = BTreeMap::new();
+                decode_point_attributes(run, self.keep_empty, &mut pairs, &mut own)?;
+                Ok::<_, ProtoErr>((pairs, own.spent(limit)))
+            })?;
+            budget.charge(cost)?;
+            self.shared = Some(attributes);
+            return Ok(());
+        }
+        if let Some(shared) = self.shared.take() {
+            self.pairs.clone_from(&shared);
+        }
+        decode_point_attributes(run, self.keep_empty, &mut self.pairs, budget)
+    }
+    fn finish(self) -> Attributes {
+        self.shared.unwrap_or_else(|| self.pairs.into())
+    }
+}
+fn decode_point_attributes(
+    mut run: &[u8],
+    keep_empty: bool,
+    pairs: &mut BTreeMap<String, Value>,
+    budget: &mut DecodeBudget,
+) -> Result<(), ProtoErr> {
+    while !run.is_empty() {
+        encoding::decode_key(&mut run)?;
+        let (key, value) = decode_kv(decode_len_delimited(&mut run)?, 0, budget)?;
+        if keep_empty || !key.is_empty() {
+            pairs.insert(key, value);
+        }
+    }
+    Ok(())
 }
 
 fn decode_kvlist_value(
@@ -2755,7 +2830,7 @@ fn decode_number_container_pb(
     let ctx = DecodeContext::default();
     let mut temporality = AggregationTemporality::Unspecified;
     let mut is_monotonic = false;
-    let mut has_dps = false;
+    let mut points = 0;
 
     for_each_metric_arm_slice(metric_buf, arm_tag, arm_start, |buf| {
         let mut scan = buf;
@@ -2765,7 +2840,7 @@ fn decode_number_container_pb(
                 1 => {
                     require_ld(wire, "protobuf field")?;
                     let _ = decode_len_delimited(&mut scan)?;
-                    has_dps = true;
+                    points += 1;
                 }
                 2 if is_sum => {
                     let mut t = 0_i32;
@@ -2780,9 +2855,11 @@ fn decode_number_container_pb(
         }
         Ok(())
     })?;
-    if !has_dps {
+    if points == 0 {
         return Ok(());
     }
+    let room = MAX_ITEMS_PER_REQUEST.saturating_sub(out.points.len());
+    out.points.reserve(points.min(room));
 
     for_each_metric_arm_slice(metric_buf, arm_tag, arm_start, |buf| {
         let mut scan = buf;
@@ -2849,7 +2926,7 @@ fn decode_number_container_pb(
     Ok(())
 }
 
-type NumberDp = (u64, u64, bool, u32, BTreeMap<String, Value>, Number);
+type NumberDp = (u64, u64, bool, u32, Attributes, Number);
 
 fn decode_number_dp_pb(
     mut dp: &[u8],
@@ -2858,12 +2935,13 @@ fn decode_number_dp_pb(
 ) -> Result<Option<NumberDp>, ProtoErr> {
     budget.charge(96)?;
     let ctx = DecodeContext::default();
-    let mut attrs = BTreeMap::new();
+    let mut attrs = PointAttributes::new(false);
     let mut start_ns = 0_u64;
     let mut raw_time_ns = 0_u64;
     let mut num: Option<Number> = None;
     let mut flags = 0_u32;
     while !dp.is_empty() {
+        let field = dp;
         let (dtag, dwire) = encoding::decode_key(&mut dp)?;
         match dtag {
             2 => encoding::fixed64::merge(dwire, &mut start_ns, &mut dp, ctx.clone())?,
@@ -2888,10 +2966,7 @@ fn decode_number_dp_pb(
             }
             7 => {
                 require_ld(dwire, "datapoint field")?;
-                let (k, v) = decode_kv(decode_len_delimited(&mut dp)?, 0, budget)?;
-                if !k.is_empty() {
-                    attrs.insert(k, v);
-                }
+                attrs.read(7, field, &mut dp, budget)?;
             }
             8 => encoding::uint32::merge(dwire, &mut flags, &mut dp, ctx.clone())?,
             _ => encoding::skip_field(dwire, dtag, &mut dp, ctx.clone())?,
@@ -2909,7 +2984,16 @@ fn decode_number_dp_pb(
     } else {
         received_unix_nano
     };
-    Ok(num.map(|val| (start_ns, time_ns, has_explicit_time, flags, attrs, val)))
+    Ok(num.map(|val| {
+        (
+            start_ns,
+            time_ns,
+            has_explicit_time,
+            flags,
+            attrs.finish(),
+            val,
+        )
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3010,19 +3094,9 @@ fn decode_explicit_hist_dp_pb(
     mut buf: &[u8],
     received_unix_nano: u64,
     budget: &mut DecodeBudget,
-) -> Result<
-    Option<(
-        u64,
-        u64,
-        bool,
-        u32,
-        BTreeMap<String, Value>,
-        ExplicitHistogram,
-    )>,
-    ProtoErr,
-> {
+) -> Result<Option<(u64, u64, bool, u32, Attributes, ExplicitHistogram)>, ProtoErr> {
     let ctx = DecodeContext::default();
-    let mut attrs = BTreeMap::new();
+    let mut attrs = PointAttributes::new(true);
     let mut start_ns = 0_u64;
     let mut ts_ns = 0_u64;
     let mut count = 0_u64;
@@ -3035,13 +3109,12 @@ fn decode_explicit_hist_dp_pb(
     let mut invalid = false;
 
     while !buf.is_empty() {
+        let field = buf;
         let (tag, wire) = encoding::decode_key(&mut buf)?;
         match tag {
             9 => {
                 require_ld(wire, "HistogramDataPoint.attributes")?;
-                let kv = decode_len_delimited(&mut buf)?;
-                let (k, v) = decode_kv(kv, 0, budget)?;
-                attrs.insert(k, v);
+                attrs.read(9, field, &mut buf, budget)?;
             }
             2 => encoding::fixed64::merge(wire, &mut start_ns, &mut buf, ctx.clone())?,
             3 => encoding::fixed64::merge(wire, &mut ts_ns, &mut buf, ctx.clone())?,
@@ -3059,6 +3132,8 @@ fn decode_explicit_hist_dp_pb(
                             "unaligned packed fixed64 in HistogramDataPoint.bucket_counts".into(),
                         ));
                     }
+                    bucket_counts
+                        .reserve((packed.len() / 8).min(MAX_EXPLICIT_HISTOGRAM_BOUNDS + 1));
                     while !packed.is_empty() {
                         let mut v = 0_u64;
                         encoding::fixed64::merge(
@@ -3099,6 +3174,7 @@ fn decode_explicit_hist_dp_pb(
                             "unaligned packed double in HistogramDataPoint.explicit_bounds".into(),
                         ));
                     }
+                    bounds.reserve((packed.len() / 8).min(MAX_EXPLICIT_HISTOGRAM_BOUNDS));
                     while !packed.is_empty() {
                         let mut v = 0.0_f64;
                         encoding::double::merge(
@@ -3183,7 +3259,7 @@ fn decode_explicit_hist_dp_pb(
         eff_ts,
         has_explicit_time,
         flags,
-        attrs,
+        attrs.finish(),
         histogram,
     )))
 }
@@ -3289,7 +3365,7 @@ fn decode_exp_hist_container_pb(
     Ok(())
 }
 
-type ExpHistDp = (u64, u64, bool, u32, BTreeMap<String, Value>, ExpHistogram);
+type ExpHistDp = (u64, u64, bool, u32, Attributes, ExpHistogram);
 
 fn decode_exp_hist_dp_pb(
     mut dp: &[u8],
@@ -3298,7 +3374,7 @@ fn decode_exp_hist_dp_pb(
 ) -> Result<Option<ExpHistDp>, ProtoErr> {
     budget.charge(128)?;
     let ctx = DecodeContext::default();
-    let mut attrs = BTreeMap::new();
+    let mut attrs = PointAttributes::new(false);
     let mut start_ns = 0_u64;
     let mut raw_time_ns = 0_u64;
     let mut count = 0_u64;
@@ -3314,14 +3390,12 @@ fn decode_exp_hist_dp_pb(
     let mut flags = 0_u32;
 
     while !dp.is_empty() {
+        let field = dp;
         let (dtag, dwire) = encoding::decode_key(&mut dp)?;
         match dtag {
             1 => {
                 require_ld(dwire, "datapoint field")?;
-                let (k, v) = decode_kv(decode_len_delimited(&mut dp)?, 0, budget)?;
-                if !k.is_empty() {
-                    attrs.insert(k, v);
-                }
+                attrs.read(1, field, &mut dp, budget)?;
             }
             2 => encoding::fixed64::merge(dwire, &mut start_ns, &mut dp, ctx.clone())?,
             3 => encoding::fixed64::merge(dwire, &mut raw_time_ns, &mut dp, ctx.clone())?,
@@ -3386,7 +3460,7 @@ fn decode_exp_hist_dp_pb(
         time_ns,
         has_explicit_time,
         flags,
-        attrs,
+        attrs.finish(),
         ExpHistogram {
             count,
             sum: sum.unwrap_or(f64::NAN),
@@ -3681,7 +3755,7 @@ fn encode_number_dp(pt: &OtlpMetricPoint, num: &Number) -> Vec<u8> {
     } else if let Some(f) = num.as_double {
         encoding::double::encode(4, &f, &mut dp);
     }
-    for (k, v) in &pt.attributes {
+    for (k, v) in pt.attributes.iter() {
         encode_kv(k, v, 7, &mut dp);
     }
     dp
@@ -3739,7 +3813,7 @@ pub fn encode_metrics_protobuf(points: &[OtlpMetricPoint]) -> Vec<u8> {
                 if pt.flags != 0 {
                     encoding::uint32::encode(10, &pt.flags, &mut dp);
                 }
-                for (k, v) in &pt.attributes {
+                for (k, v) in pt.attributes.iter() {
                     encode_kv(k, v, 1, &mut dp);
                 }
                 if pt.start_time_unix_nano > 0 {
@@ -3787,7 +3861,7 @@ pub fn encode_metrics_protobuf(points: &[OtlpMetricPoint]) -> Vec<u8> {
                 if pt.flags != 0 {
                     encoding::uint32::encode(10, &pt.flags, &mut dp);
                 }
-                for (k, v) in &pt.attributes {
+                for (k, v) in pt.attributes.iter() {
                     encode_kv(k, v, 9, &mut dp);
                 }
                 if pt.start_time_unix_nano > 0 {

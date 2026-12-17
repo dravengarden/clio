@@ -7,10 +7,12 @@
 //! be stored wrongly: a malformed log record is rejected and counted, and its
 //! valid siblings continue.
 
+mod attributes;
 pub mod bounded_json;
 pub mod proto;
 pub mod signals;
 
+pub use attributes::Attributes;
 pub use bounded_json::{MAX_JSON_DEPTH, parse_json_bounded, parse_json_bounded_strict_numbers};
 pub use proto::{
     decode_logs_protobuf, decode_logs_protobuf_with_budget, decode_metrics_protobuf,
