@@ -184,16 +184,22 @@ impl Sequences {
         })
     }
     fn insert(&mut self, n: u64) -> io::Result<()> {
-        check(n > 0)?;
-        let page = self.0.entry(n / 4096).or_default();
-        check(page.count < 4096)?;
-        let word = &mut page.words.get_or_insert_with(|| Box::new([0; 64]))[(n as usize / 64) % 64];
-        let bit = 1 << (n % 64);
-        check(*word & bit == 0)?;
-        *word |= bit;
-        page.count += 1;
-        if page.count == 4096 {
-            page.words = None;
+        self.extend(n / 4096, [n])
+    }
+    /// Add sequences that are all on one page.
+    fn extend(&mut self, page: u64, all: impl IntoIterator<Item = u64>) -> io::Result<()> {
+        let page = self.0.entry(page).or_default();
+        for n in all {
+            check(n > 0 && page.count < 4096)?;
+            let words = page.words.get_or_insert_with(|| Box::new([0; 64]));
+            let word = &mut words[(n as usize / 64) % 64];
+            let bit = 1 << (n % 64);
+            check(*word & bit == 0)?;
+            *word |= bit;
+            page.count += 1;
+            if page.count == 4096 {
+                page.words = None;
+            }
         }
         Ok(())
     }
@@ -580,13 +586,13 @@ impl View {
         }
         bounds
     }
-    pub fn rows(
+    pub fn chunks(
         mut self,
         f: &Frame,
         from: u64,
         to: u64,
         full: bool,
-    ) -> io::Result<impl Iterator<Item = io::Result<Record>> + use<>> {
+    ) -> io::Result<impl Iterator<Item = io::Result<Vec<Record>>> + use<>> {
         let all = self.index.groups.len();
         self.index
             .groups
@@ -596,7 +602,7 @@ impl View {
         if let Some(groups) = selected {
             cursor.selection = Some((groups, self.spans));
         }
-        Ok(std::iter::from_fn(move || cursor.next().transpose()))
+        Ok(std::iter::from_fn(move || cursor.next_rows().transpose()))
     }
 }
 
@@ -676,6 +682,9 @@ impl Cursor {
         self.expected = g;
         Ok(())
     }
+    pub(super) fn chunks(mut self) -> impl Iterator<Item = io::Result<Vec<Record>>> {
+        std::iter::from_fn(move || self.next_rows().transpose())
+    }
     pub(super) fn next(&mut self) -> io::Result<Option<Record>> {
         let allowance = Allowance::default();
         allowance.complete(self.read_row(&allowance))
@@ -687,6 +696,23 @@ impl Cursor {
         if let Some(row) = self.advance()? {
             return Ok(Some(row));
         }
+        self.finish(allowance).await?;
+        Ok(None)
+    }
+    /// The next chunk. It has one series, and it is not empty.
+    fn next_rows(&mut self) -> io::Result<Option<Vec<Record>>> {
+        if self.done {
+            return Ok(None);
+        }
+        let rows = self.advance_rows()?;
+        if rows.is_none() {
+            let allowance = Allowance::default();
+            allowance.complete(self.finish(&allowance))?;
+        }
+        Ok(rows)
+    }
+    /// Check the sequences after the last row.
+    async fn finish(&mut self, allowance: &Allowance) -> io::Result<()> {
         // Readers cannot write scratch. For large, sparse blocks use another
         // bounded pass over the same pinned inode, carrying a run across pages.
         let mut h = Sha256::new();
@@ -738,64 +764,75 @@ impl Cursor {
         if self.selection.is_none() {
             check(Hash::from(h.finalize()) == self.runs)?;
         }
-        Ok(None)
+        Ok(())
     }
     fn advance(&mut self) -> io::Result<Option<Record>> {
+        if self.rows.len() == 0 {
+            let Some(rows) = self.advance_rows()? else {
+                return Ok(None);
+            };
+            self.rows = rows.into_iter();
+        }
+        Ok(self.rows.next())
+    }
+    /// Decode and check one chunk.
+    fn advance_rows(&mut self) -> io::Result<Option<Vec<Record>>> {
         if self.done {
             return Ok(None);
         }
-        if self.rows.len() == 0 {
-            if self.chunks == 0 {
-                let (a, e) = (&self.actual, &self.expected);
-                check(
-                    self.pos == self.data.len()
-                        && (a.lo, a.hi, a.min, a.max, a.count)
-                            == (e.lo, e.hi, e.min, e.max, e.count),
-                )?;
-                let Some(g) = self.groups.next() else {
-                    self.done = true;
-                    return Ok(None);
-                };
-                self.load(g)?;
-            }
-            let mut b = &self.data[self.pos..];
-            let id = get(&mut b)?;
-            if self.series.is_none() || id != self.id {
-                check(id == self.id + u64::from(self.series.is_some()) && id <= self.expected.hi)?;
-                self.series = Some(entry(&mut self.dict)?.0.series.clone());
-                self.id = id;
-                self.last = None;
-            }
-            self.rows = binary::decode_chunk(
-                &mut b,
-                self.series.as_ref().unwrap(),
-                self.expected
-                    .count
-                    .checked_sub(self.actual.count)
-                    .ok_or_else(invalid)?,
-            )?
-            .into_iter();
-            self.pos = self.data.len() - b.len();
-            self.chunks -= 1;
+        if self.chunks == 0 {
+            let (a, e) = (&self.actual, &self.expected);
+            check(
+                self.pos == self.data.len()
+                    && (a.lo, a.hi, a.min, a.max, a.count) == (e.lo, e.hi, e.min, e.max, e.count),
+            )?;
+            let Some(g) = self.groups.next() else {
+                self.done = true;
+                return Ok(None);
+            };
+            self.load(g)?;
         }
-        let row = self.rows.next().ok_or_else(invalid)?;
-        check(self.last.is_none_or(|k| k < row.key()))?;
-        self.last = Some(row.key());
-        if let Some((_, runs)) = &self.selection
-            && !runs.is_empty()
-        {
-            let i = runs.partition_point(|&(_, end)| end < row.sequence);
-            check(runs.get(i).is_some_and(|&(start, _)| start <= row.sequence))?;
+        let mut b = &self.data[self.pos..];
+        let id = get(&mut b)?;
+        if self.series.is_none() || id != self.id {
+            check(id == self.id + u64::from(self.series.is_some()) && id <= self.expected.hi)?;
+            self.series = Some(entry(&mut self.dict)?.0.series.clone());
+            self.id = id;
+            self.last = None;
         }
-        self.actual.add(self.id, &row);
-        let page = row.sequence / 4096;
-        if (self.low_page..self.next_page).contains(&page) {
-            self.seen.insert(row.sequence)?;
-            if self.seen.0.len() > 8192 {
-                self.next_page = self.seen.0.pop_last().unwrap().0;
+        let rows = binary::decode_chunk(
+            &mut b,
+            self.series.as_ref().unwrap(),
+            self.expected
+                .count
+                .checked_sub(self.actual.count)
+                .ok_or_else(invalid)?,
+        )?;
+        check(!rows.is_empty())?;
+        self.pos = self.data.len() - b.len();
+        self.chunks -= 1;
+        for row in &rows {
+            check(self.last.is_none_or(|k| k < row.key()))?;
+            self.last = Some(row.key());
+            if let Some((_, runs)) = &self.selection
+                && !runs.is_empty()
+            {
+                let i = runs.partition_point(|&(_, end)| end < row.sequence);
+                check(runs.get(i).is_some_and(|&(start, _)| start <= row.sequence))?;
+            }
+            self.actual.add(self.id, row);
+        }
+        // A series mostly has several sequences in a row on one page.
+        for rows in rows.chunk_by(|a, b| a.sequence / 4096 == b.sequence / 4096) {
+            let page = rows[0].sequence / 4096;
+            if (self.low_page..self.next_page).contains(&page) {
+                self.seen.extend(page, rows.iter().map(|r| r.sequence))?;
+                if self.seen.0.len() > 8192 {
+                    self.next_page = self.seen.0.pop_last().unwrap().0;
+                }
             }
         }
-        Ok(Some(row))
+        Ok(Some(rows))
     }
 }
 

@@ -47,27 +47,36 @@ impl Read {
     pub fn in_batch(&self, f: &Frame, lo: u64, hi: u64) -> bool {
         lo == 1 || (self.full && f.last >= lo && f.first <= hi)
     }
-    pub fn rows(
+    /// Records in the order of the frame, in lists that are not empty.
+    pub fn chunks(
         &mut self,
         f: &Frame,
         from: u64,
         to: u64,
-    ) -> io::Result<Box<dyn Iterator<Item = io::Result<Record>> + Send>> {
+    ) -> io::Result<Box<dyn Iterator<Item = io::Result<Vec<Record>>> + Send>> {
         if self.broken {
             return Err(invalid());
         }
         if let Some(index) = self.binary.take() {
-            Ok(Box::new(index.rows(f, from, to, self.full)?))
+            Ok(Box::new(index.chunks(f, from, to, self.full)?))
         } else {
             let (file, _) = self.pinned.as_ref().ok_or_else(invalid)?;
             if f.format == 2 {
-                let mut cur = block::Cursor::open(file.try_clone()?, f)?;
-                Ok(Box::new(std::iter::from_fn(move || cur.next().transpose())))
+                let cursor = block::Cursor::open(file.try_clone()?, f)?;
+                Ok(Box::new(cursor.chunks()))
             } else {
-                Ok(Box::new(f.read_file(file)?.into_iter().map(Ok)))
+                Ok(Box::new(std::iter::once(f.read_file(file))))
             }
         }
     }
+}
+
+pub(super) fn each(chunk: io::Result<Vec<Record>>) -> impl Iterator<Item = io::Result<Record>> {
+    let (rows, error) = match chunk {
+        Ok(rows) => (rows, None),
+        Err(e) => (vec![], Some(Err(e))),
+    };
+    rows.into_iter().map(Ok).chain(error)
 }
 
 pub(super) struct Plan {

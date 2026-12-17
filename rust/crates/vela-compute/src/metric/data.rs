@@ -2,13 +2,10 @@ use super::{BTreeMap, BTreeSet, Checked, LabelSet, MetricType, Result, Series, e
 use crate::{EXHAUSTED, Pacer};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::{
-    collections::{HashMap, hash_map::Entry},
-    sync::Arc,
-};
+use std::{collections::HashMap, sync::Arc};
 use vela_core::{
     Coverage,
-    raw::{Sample, SampleValue as V},
+    raw::{Kind, Sample, SampleValue as V},
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -129,11 +126,43 @@ impl Known {
     }
 }
 
-/// Series under construction. They move to [`Dataset::series`] at the end.
-#[derive(Default)]
-struct Loaded {
-    known: HashMap<*const Series, Known>,
+/// Whether a sample tells about the scrape itself.
+fn evidence(s: &Sample) -> bool {
+    s.series.name.as_ref() == "up" || s.series.name.starts_with("scrape_")
+}
+
+/// What one call of [`Dataset::load`] keeps. The series move to
+/// [`Dataset::series`] at the end.
+struct Load<'a> {
+    c: &'a Checked,
+    diagnostic: bool,
+    max_bytes: usize,
+    known: HashMap<*const Series, usize>,
+    identities: Vec<Known>,
+    /// The series of the last sample.
+    current: (*const Series, usize),
     slots: Slots,
+    catalog: BTreeMap<usize, (Kind, String)>,
+    samples: u64,
+    buckets: u64,
+    bytes: usize,
+}
+impl Load<'_> {
+    /// Samples of one series share it, so its labels are projected once.
+    fn identity(&mut self, s: &Sample) -> &mut Known {
+        let series = Arc::as_ptr(&s.series);
+        if self.current.0 != series {
+            let next = self.identities.len();
+            let i = *self.known.entry(series).or_insert(next);
+            if i == next {
+                let known = Known::new(&s.series);
+                self.bytes = self.bytes.saturating_add(known.size);
+                self.identities.push(known);
+            }
+            self.current = (series, i);
+        }
+        &mut self.identities[self.current.1]
+    }
 }
 #[derive(Default)]
 struct Slots {
@@ -175,7 +204,8 @@ impl Dataset {
             })
     }
 
-    /// Input must be ordered by (event time, committed sequence).
+    /// The samples of each series must be ordered by (event time, committed
+    /// sequence). The order of the series among each other is free.
     pub fn load(
         &mut self,
         c: &Checked,
@@ -192,6 +222,32 @@ impl Dataset {
     ) -> Result<()> {
         self.ingest(c, rows, pace, true).map(|_| ())
     }
+    /// As [`Dataset::load`]. No list has samples of more than one series, and
+    /// no series is in more than one list.
+    pub fn load_series(
+        &mut self,
+        c: &Checked,
+        series: Vec<Vec<Sample>>,
+        pace: &Pacer,
+    ) -> Result<Vec<MetricType>> {
+        self.fill(c, pace, false, |data, load| {
+            for samples in series {
+                if !pace.batch(0) {
+                    data.exhausted = true;
+                    break;
+                }
+                let Err(samples) = data.add_series(load, samples)? else {
+                    continue;
+                };
+                for s in samples {
+                    if !data.add(load, s)? {
+                        return Ok(());
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
     fn ingest(
         &mut self,
         c: &Checked,
@@ -199,145 +255,213 @@ impl Dataset {
         pace: &Pacer,
         diagnostic: bool,
     ) -> Result<Vec<MetricType>> {
-        let mut loaded = Loaded::default();
-        let result = self.ingest_rows(c, rows, pace, diagnostic, &mut loaded);
-        self.series.extend(loaded.slots.all);
-        result
+        self.fill(c, pace, diagnostic, |data, load| {
+            for (j, s) in rows.into_iter().enumerate() {
+                if j % 128 == 0 && !pace.batch(0) {
+                    data.exhausted = true;
+                    break;
+                }
+                if !data.add(load, s)? {
+                    break;
+                }
+            }
+            Ok(())
+        })
     }
-    fn ingest_rows(
+    fn fill(
         &mut self,
         c: &Checked,
-        rows: impl IntoIterator<Item = Sample>,
         pace: &Pacer,
         diagnostic: bool,
-        loaded: &mut Loaded,
+        rows: impl FnOnce(&mut Self, &mut Load) -> Result<()>,
     ) -> Result<Vec<MetricType>> {
-        let Loaded { known, slots } = loaded;
-        let mut catalog = BTreeMap::new();
-        let mut buckets = 0u64;
-        let mut bytes = 0usize;
-        let max_bytes = pace
-            .limits
-            .max_memory_bytes
-            .min(c.plan.limits.max_intermediate_bytes as usize);
-        for (j, s) in rows.into_iter().enumerate() {
-            if j % 128 == 0 && !pace.batch(0) {
-                self.exhausted = true;
-                break;
-            }
-            // Samples of one series share it, so its labels are projected once.
-            let known = match known.entry(Arc::as_ptr(&s.series)) {
-                Entry::Occupied(e) => e.into_mut(),
-                Entry::Vacant(e) => e.insert(Known::new(&s.series)),
-            };
-            let size = known.size;
-            let b = match &s.value {
-                V::Explicit(h) => h.bucket_counts.len(),
-                V::Exponential(h) => {
-                    1 + h.positive.bucket_counts.len() + h.negative.bucket_counts.len()
-                }
-                _ => 0,
-            };
-            buckets = buckets.saturating_add(b as u64);
-            bytes = bytes.saturating_add(size + 512 + b * 48);
-            if bytes
-                > pace
-                    .limits
-                    .max_memory_bytes
-                    .min(c.plan.limits.max_intermediate_bytes as usize)
-                || buckets > c.plan.limits.max_histogram_buckets
-                || j as u64 >= c.plan.limits.max_scanned_samples
-            {
-                self.exhausted = true;
-                break;
-            }
-            if let Some(id) = &known.target {
-                self.observe_target(&s, id);
-            }
-            if known.slot.is_none()
-                && let Some(l) = known.labels.take()
-            {
-                // Another identity can project to the same labels.
-                known.slot = slots.by_labels.get(&l).copied();
-                if known.slot.is_none()
-                    && let Some((l, points)) = self.series.remove_entry(&l)
-                {
-                    known.slot = Some(slots.add(l, points));
-                }
-                if known.slot.is_none() {
-                    let mut keep = false;
-                    for (i, n) in c
-                        .plan
-                        .nodes
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, n)| n.op == "select")
-                    {
-                        for m in n.matchers.iter().filter(|m| m.op.ends_with('~')) {
-                            self.regex_work = self.regex_work.saturating_add(
-                                (l.get(&m.key).map_or(0, String::len) + 1) as u64
-                                    * (m.value.len() + 1) as u64,
-                            );
-                        }
-                        if self.regex_work > c.plan.limits.max_regex_work {
-                            self.exhausted = true;
-                            break;
-                        }
-                        if c.matches(i, &l) {
-                            let meta = (s.series.kind, s.series.unit.to_string());
-                            if !diagnostic
-                                && catalog
-                                    .insert(i, meta.clone())
-                                    .is_some_and(|old| old != meta)
-                            {
-                                return Err(error(
-                                    "METRIC_TYPE",
-                                    n.span,
-                                    "select one compatible kind, unit and temporality",
-                                ));
-                            }
-                            bytes = bytes.saturating_add(size);
-                            if bytes > max_bytes {
-                                self.exhausted = true;
-                                return c.infer(&catalog);
-                            }
-                            self.index.entry(i).or_default().push(l.clone());
-                            keep = true;
-                        }
-                    }
-                    if !keep {
-                        continue;
-                    }
-                    if (self.series.len() + slots.all.len()) as u64
-                        >= c.plan.limits.max_selected_series
-                    {
-                        self.exhausted = true;
-                        break;
-                    }
-                    known.slot = Some(slots.add(l, vec![]));
-                }
-            }
-            let Some(slot) = known.slot else {
-                continue;
-            };
-            let points = &mut slots.all[slot].1;
-            if let Some(last) = points.last() {
-                if !Arc::ptr_eq(&last.series, &s.series) && last.series != s.series {
-                    return Err(error(
-                        "METRIC_IDENTITY",
-                        [0, 0],
-                        "disambiguate colliding or incompatible series",
-                    ));
-                }
-                if last.event_ns == s.event_ns {
-                    points.pop();
-                }
-            }
-            points.push(s);
-        }
-        self.retained_bytes = bytes as u64;
+        let mut load = Load {
+            c,
+            diagnostic,
+            max_bytes: pace
+                .limits
+                .max_memory_bytes
+                .min(c.plan.limits.max_intermediate_bytes as usize),
+            known: HashMap::new(),
+            identities: vec![],
+            current: (std::ptr::null(), 0),
+            slots: Slots::default(),
+            catalog: BTreeMap::new(),
+            samples: 0,
+            buckets: 0,
+            bytes: 0,
+        };
+        let result = rows(self, &mut load);
+        self.series.extend(load.slots.all);
+        result?;
+        self.retained_bytes = load.bytes as u64;
         self.finish_ticks();
-        c.infer(&catalog)
+        c.infer(&load.catalog)
+    }
+    /// Takes all samples of a series at once, or returns them if they have to
+    /// be looked at one by one.
+    fn add_series(
+        &mut self,
+        load: &mut Load,
+        samples: Vec<Sample>,
+    ) -> Result<std::result::Result<(), Vec<Sample>>> {
+        let Some(first) = samples.first() else {
+            return Ok(Ok(()));
+        };
+        let target = load.identity(first).target.clone();
+        let histograms = matches!(first.series.kind, Kind::Explicit(_) | Kind::Exponential(_));
+        let simple = !(histograms || target.is_some() && evidence(first))
+            && samples
+                .windows(2)
+                .all(|w| w[0].event_ns < w[1].event_ns && Arc::ptr_eq(&w[0].series, &w[1].series));
+        let count = samples.len();
+        let bytes = load.bytes.saturating_add(count.saturating_mul(512));
+        if !simple
+            || bytes > load.max_bytes
+            || load.samples + count as u64 > load.c.plan.limits.max_scanned_samples
+            || load.identity(first).slot.is_some()
+        {
+            return Ok(Err(samples));
+        }
+        if let Some(id) = target {
+            self.targets.entry(id).or_default();
+        }
+        let before = std::mem::replace(&mut load.bytes, bytes);
+        load.samples += count as u64;
+        if self.select(load, first)?
+            && let Some(slot) = load.identity(first).slot
+        {
+            let points = &mut load.slots.all[slot].1;
+            if !points.is_empty() {
+                // Another identity has the same labels.
+                load.samples -= count as u64;
+                load.bytes = before;
+                return Ok(Err(samples));
+            }
+            *points = samples;
+        }
+        Ok(Ok(()))
+    }
+    /// Returns false when a limit does not permit more samples.
+    fn add(&mut self, load: &mut Load, s: Sample) -> Result<bool> {
+        let limits = &load.c.plan.limits;
+        let b = match &s.value {
+            V::Explicit(h) => h.bucket_counts.len(),
+            V::Exponential(h) => {
+                1 + h.positive.bucket_counts.len() + h.negative.bucket_counts.len()
+            }
+            _ => 0,
+        };
+        let known = load.identity(&s);
+        if let Some(id) = &known.target {
+            self.observe_target(&s, id);
+        }
+        load.buckets = load.buckets.saturating_add(b as u64);
+        load.bytes = load.bytes.saturating_add(512 + b * 48);
+        if load.bytes > load.max_bytes
+            || load.buckets > limits.max_histogram_buckets
+            || load.samples >= limits.max_scanned_samples
+        {
+            self.exhausted = true;
+            return Ok(false);
+        }
+        load.samples += 1;
+        if !self.select(load, &s)? {
+            return Ok(false);
+        }
+        let Some(slot) = load.identity(&s).slot else {
+            return Ok(true);
+        };
+        let points = &mut load.slots.all[slot].1;
+        if let Some(last) = points.last() {
+            if !Arc::ptr_eq(&last.series, &s.series) && last.series != s.series {
+                return Err(error(
+                    "METRIC_IDENTITY",
+                    [0, 0],
+                    "disambiguate colliding or incompatible series",
+                ));
+            }
+            if last.event_ns == s.event_ns {
+                points.pop();
+            }
+        }
+        points.push(s);
+        Ok(true)
+    }
+    /// Find out where the samples of a series belong. Returns false when a
+    /// limit does not permit more samples.
+    fn select(&mut self, load: &mut Load, s: &Sample) -> Result<bool> {
+        let c = load.c;
+        let known = load.identity(s);
+        let size = known.size;
+        if known.slot.is_some() {
+            return Ok(true);
+        }
+        let Some(l) = known.labels.take() else {
+            return Ok(true);
+        };
+        // Another identity can project to the same labels.
+        let mut slot = load.slots.by_labels.get(&l).copied();
+        if slot.is_none()
+            && let Some((l, points)) = self.series.remove_entry(&l)
+        {
+            slot = Some(load.slots.add(l, points));
+        }
+        if slot.is_none() {
+            let mut keep = false;
+            for (i, n) in c
+                .plan
+                .nodes
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| n.op == "select")
+            {
+                for m in n.matchers.iter().filter(|m| m.op.ends_with('~')) {
+                    self.regex_work = self.regex_work.saturating_add(
+                        (l.get(&m.key).map_or(0, String::len) + 1) as u64
+                            * (m.value.len() + 1) as u64,
+                    );
+                }
+                if self.regex_work > c.plan.limits.max_regex_work {
+                    self.exhausted = true;
+                    break;
+                }
+                if c.matches(i, &l) {
+                    let meta = (s.series.kind, s.series.unit.to_string());
+                    if !load.diagnostic
+                        && load
+                            .catalog
+                            .insert(i, meta.clone())
+                            .is_some_and(|old| old != meta)
+                    {
+                        return Err(error(
+                            "METRIC_TYPE",
+                            n.span,
+                            "select one compatible kind, unit and temporality",
+                        ));
+                    }
+                    load.bytes = load.bytes.saturating_add(size);
+                    if load.bytes > load.max_bytes {
+                        self.exhausted = true;
+                        return Ok(false);
+                    }
+                    self.index.entry(i).or_default().push(l.clone());
+                    keep = true;
+                }
+            }
+            if !keep {
+                return Ok(true);
+            }
+            if (self.series.len() + load.slots.all.len()) as u64
+                >= c.plan.limits.max_selected_series
+            {
+                self.exhausted = true;
+                return Ok(false);
+            }
+            slot = Some(load.slots.add(l, vec![]));
+        }
+        load.identity(s).slot = slot;
+        Ok(true)
     }
     /// Returns true when a new scheduled tick was allocated.
     pub fn observe_tick(&mut self, s: &Sample, l: &LabelSet) -> bool {
@@ -351,7 +475,7 @@ impl Dataset {
             } else {
                 self.targets.entry(id.to_owned()).or_default()
             };
-            if s.series.name.as_ref() == "up" || s.series.name.starts_with("scrape_") {
+            if evidence(s) {
                 let tick = ticks.entry(s.event_ns).or_insert_with(|| {
                     added = true;
                     Tick::default()

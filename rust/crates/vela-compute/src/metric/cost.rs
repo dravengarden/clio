@@ -210,24 +210,25 @@ impl Checked {
                 .saturating_add(width.saturating_mul(mult).saturating_mul(384))
                 .saturating_add(patterns.saturating_mul(131_072));
         }
-        // Each encoded numeric bucket consumes at least one JSON digit.
-        // A classic bucket consumes a whole sample. Recheck actual decoded
-        // counts at runtime, including histogram-valued selectors.
-        let histogram_buckets = if self.plan.nodes.iter().any(|n| {
+        // Each encoded numeric bucket has at least one byte, which gives an
+        // upper bound. It can be many times the actual number, so refuse only
+        // what cannot fit: a histogram has a bucket, and a classic bucket is a
+        // sample. Loading counts the actual buckets and stops at the limit.
+        let (fewest, histogram_buckets) = if self.plan.nodes.iter().any(|n| {
             n.op.starts_with("histogram_")
                 || matches!(
                     n.kind,
                     Some(super::Kind::Explicit(_) | super::Kind::Exponential(_))
                 )
         }) {
-            b.decoded_bytes.max(b.samples)
+            (b.samples, b.decoded_bytes.max(b.samples))
         } else {
-            0
+            (0, 0)
         };
         check(
             last,
             "max_histogram_buckets",
-            histogram_buckets,
+            fewest,
             l.max_histogram_buckets,
         )?;
         let output = if self.types[last].shape == Shape::RangeVector {

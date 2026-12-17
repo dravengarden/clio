@@ -376,6 +376,13 @@ fn cost_dimensions_and_runtime_exhaustion() {
         assert!(err.estimate.unwrap() > 0);
         assert!(!err.suggestion.is_empty());
     }
+    // Encoded bytes are an upper bound of the buckets and no reason to refuse.
+    let wide = Bounds {
+        decoded_bytes: 8_000_000,
+        ..bounds
+    };
+    let checked = compile("histogram_quantile(.5,h)").unwrap();
+    assert!(checked.admit(grid, wide, 256 << 20).is_ok());
     let mut plan = vela_promql::parse("x{id=~\".+\"}").unwrap();
     plan.limits.max_regex_work = 10;
     let checked = plan.check().unwrap();
@@ -460,7 +467,7 @@ fn oracle_value(expr: &str, input: &[Sample], expected: f64, labels: &[(&str, &s
         panic!("{expr}: {step:?}")
     };
     assert_eq!(
-        row.labels,
+        *row.labels,
         labels
             .iter()
             .map(|&(k, v)| (k.to_string(), v.to_string()))

@@ -1,6 +1,7 @@
+use super::eval::restarted;
 use serde::Serialize;
 use std::collections::BTreeMap;
-use vela_core::raw::SampleValue as V;
+use vela_core::raw::{Sample, SampleValue as V};
 pub(super) const INVALID: &str = "incompatible_histogram";
 type Result<T> = std::result::Result<T, &'static str>;
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -48,12 +49,7 @@ impl Histogram {
         let (layout, count, sum) = match v {
             V::Explicit(h) => {
                 for (i, c) in h.bucket_counts.iter().enumerate() {
-                    let high = h.bounds.get(i).copied().unwrap_or(f64::INFINITY);
-                    let low = if i == 0 {
-                        high.min(0.)
-                    } else {
-                        h.bounds[i - 1]
-                    };
+                    let (low, high) = Self::explicit_range(&h.bounds, i);
                     add(i64::try_from(i).unwrap(), low, high, false, *c);
                 }
                 (Layout::Explicit(h.bounds.clone()), h.count, h.sum)
@@ -90,6 +86,84 @@ impl Histogram {
             sum,
             exact: u128::from(count),
         })
+    }
+    /// The increase over a window of a cumulative series and its resets. The
+    /// same as [`Self::difference`] of each step and [`Self::add`], without a
+    /// histogram for every sample. None if the window needs the general way.
+    pub(super) fn increase<'a>(window: &'a [Sample]) -> Option<(Self, u64)> {
+        let explicit = |s: &'a Sample| match &s.value {
+            V::Explicit(h) => Some(&**h),
+            _ => None,
+        };
+        let first = explicit(&window[0])?;
+        let mut old = first;
+        let mut counts = vec![0u128; first.bucket_counts.len()];
+        let (mut count, mut sum, mut resets) = (0u128, None, 0);
+        for (i, w) in window.windows(2).enumerate() {
+            let new = explicit(&w[1])?;
+            if new.bounds != first.bounds || new.bucket_counts.len() != counts.len() {
+                return None;
+            }
+            let reset = restarted(w[0].event_ns, w[0].start_ns, w[1].start_ns)
+                || new.count < old.count
+                || new
+                    .bucket_counts
+                    .iter()
+                    .zip(&old.bucket_counts)
+                    .any(|(new, old)| new < old);
+            let step = if reset {
+                count += u128::from(new.count);
+                for (c, new) in counts.iter_mut().zip(&new.bucket_counts) {
+                    *c += u128::from(*new);
+                }
+                new.sum
+            } else {
+                count += u128::from(new.count - old.count);
+                for ((c, new), old) in counts
+                    .iter_mut()
+                    .zip(&new.bucket_counts)
+                    .zip(&old.bucket_counts)
+                {
+                    *c += u128::from(new - old);
+                }
+                new.sum.zip(old.sum).map(|(a, b)| a - b)
+            };
+            sum = if i == 0 {
+                step
+            } else {
+                sum.zip(step).map(|(a, b): (f64, f64)| a + b)
+            };
+            resets += u64::from(reset);
+            old = new;
+        }
+        let bins = counts
+            .into_iter()
+            .enumerate()
+            .map(|(i, exact)| {
+                let (low, high) = Self::explicit_range(&first.bounds, i);
+                let bin = Bin {
+                    low,
+                    high,
+                    log: false,
+                    count: exact as f64,
+                    exact,
+                };
+                (i64::try_from(i).unwrap(), bin)
+            })
+            .collect();
+        let h = Self {
+            layout: Layout::Explicit(first.bounds.clone()),
+            bins,
+            count: count as f64,
+            sum,
+            exact: count,
+        };
+        Some((h, resets))
+    }
+    fn explicit_range(bounds: &[f64], i: usize) -> (f64, f64) {
+        let high = bounds.get(i).copied().unwrap_or(f64::INFINITY);
+        let low = if i == 0 { high.min(0.) } else { bounds[i - 1] };
+        (low, high)
     }
     pub(super) fn classic(mut pairs: Vec<(f64, f64)>) -> Result<Self> {
         pairs.sort_by(|a, b| a.0.total_cmp(&b.0));

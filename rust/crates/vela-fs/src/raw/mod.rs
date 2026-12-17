@@ -4,7 +4,9 @@
 mod block;
 mod codec;
 mod read_plan;
+mod segments;
 mod selector;
+use segments::Segments;
 use selector::Filter;
 mod writer;
 use crate::{EvidenceAccess, fs_security as secure};
@@ -14,6 +16,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{self, Read},
+    ops::ControlFlow,
     path::{Path, PathBuf},
 };
 use vela_compute::{
@@ -352,6 +355,18 @@ pub struct Snapshot {
     pub losses: Vec<Loss>,
 }
 impl Snapshot {
+    fn damage(&mut self, f: &Frame, query: bool) {
+        self.gap("missing or damaged raw frame");
+        if query {
+            self.losses.push(Loss {
+                source: "*".into(),
+                cause: "missing or damaged raw frame".into(),
+                from_ns: f.min_ns,
+                through_ns: f.max_ns,
+                count: f.count,
+            });
+        }
+    }
     /// Preserve localized gaps when evaluating multiple ticks on one snapshot.
     #[must_use]
     pub fn evidence(&self) -> vela_compute::metric::Dataset {
@@ -433,9 +448,17 @@ pub(crate) fn scoped(
             false,
         )
     });
-    scan(data_dir, from_ns, through_ns, None, filter.as_ref(), None)
-        .expect("no admission without plan")
-        .0
+    scan(
+        data_dir,
+        from_ns,
+        through_ns,
+        None,
+        filter.as_ref(),
+        None,
+        None,
+    )
+    .expect("no admission without plan")
+    .0
 }
 
 /// Admission and execution share the same authenticated manifest, including on retries.
@@ -445,6 +468,31 @@ pub fn metric_snapshot(
     grid: Grid,
     pace: &Pacer,
     explain: bool,
+) -> Result<(Snapshot, Option<Cost>), Error> {
+    snapshot(data_dir, plan, grid, pace, explain, None)
+}
+/// The samples of each series, ordered by time and sequence.
+pub type SeriesSamples = Vec<Vec<Sample>>;
+/// As [`metric_snapshot`], but the samples come apart from the snapshot and
+/// by series.
+pub fn metric_series(
+    data_dir: &Path,
+    plan: &Checked,
+    grid: Grid,
+    pace: &Pacer,
+    explain: bool,
+) -> Result<(Snapshot, SeriesSamples, Option<Cost>), Error> {
+    let mut segments = Segments::default();
+    let (view, cost) = snapshot(data_dir, plan, grid, pace, explain, Some(&mut segments))?;
+    Ok((view, segments.series(), cost))
+}
+fn snapshot(
+    data_dir: &Path,
+    plan: &Checked,
+    grid: Grid,
+    pace: &Pacer,
+    explain: bool,
+    segments: Option<&mut Segments>,
 ) -> Result<(Snapshot, Option<Cost>), Error> {
     plan.admit(grid, Bounds::default(), pace.limits.max_memory_bytes)?;
     let mut filter = Filter::new(plan.equalities(), None, true);
@@ -460,6 +508,7 @@ pub fn metric_snapshot(
         Some((plan, grid, pace, explain)),
         Some(&filter),
         None,
+        segments,
     )?;
     if let Some(c) = &mut cost {
         c.bytes_read = IO_BYTES.get() - before;
@@ -491,6 +540,7 @@ pub fn visit_diagnostic(
         Some((plan, grid, pace, false)),
         Some(&filter),
         Some(&mut visit),
+        None,
     ) {
         Ok((view, _)) => Ok(Some(view)),
         Err(e) if e.code == "METRIC_REORDER" => Ok(None),
@@ -550,6 +600,7 @@ fn scan(
     query: Option<(&Checked, Grid, &Pacer, bool)>,
     filter: Option<&Filter>,
     mut visit: Option<&mut dyn FnMut(Sample, usize) -> bool>,
+    mut segments: Option<&mut Segments>,
 ) -> Result<(Snapshot, Option<Cost>), Error> {
     let mut cost = None;
     let root = data_dir.join(ROOT);
@@ -566,6 +617,9 @@ fn scan(
         let Ok(mut m) = Manifest::load(&root) else {
             continue;
         };
+        if let Some(s) = &mut segments {
+            s.clear();
+        }
         let mut view = Snapshot {
             records: vec![],
             coverage: Coverage::Complete,
@@ -697,6 +751,44 @@ fn scan(
             return Ok((view, cost));
         }
         let mut retained = 0u128;
+        if let (Some(segments), Some((_, _, pace, _)), false, false, None) =
+            (&mut segments, query, explain, overlap, &window)
+        {
+            let units = reads
+                .iter_mut()
+                .map(std::mem::take)
+                .zip(&m.frames)
+                .collect();
+            let mut exhausted = false;
+            segments::read(units, (from_ns, through_ns), filter, pace, |frame, unit| {
+                let Some(unit) = unit else {
+                    exhausted = true;
+                    return ControlFlow::Break(());
+                };
+                if let Ok((skipped, rows)) = unit {
+                    retained += u128::from(skipped);
+                    segments.add(rows);
+                } else {
+                    damaged = true;
+                    view.damage(frame, true);
+                }
+                ControlFlow::Continue(())
+            });
+            if exhausted {
+                view.gap(EXHAUSTED);
+                return Ok((view, cost));
+            }
+            if Some(retained) != m.retained().map(u128::from) {
+                view.gap("missing raw sequences");
+                damaged = true;
+            }
+            if !damaged {
+                return Ok((view, cost));
+            }
+            view.synced_through = None;
+            answer = view;
+            continue;
+        }
         for (lo, hi) in read_plan::batches(&duplicates) {
             let mut seen = BTreeMap::new();
             let mut conflicts = BTreeSet::new();
@@ -721,9 +813,9 @@ fn scan(
                 retained += u128::from(f.count - read.bounds.samples);
                 let mut ordered = true;
                 let result = (|| -> io::Result<()> {
-                    for row in read.rows(f, from_ns, through_ns)? {
+                    let chunks = read.chunks(f, from_ns, through_ns)?;
+                    for row in chunks.flat_map(read_plan::each) {
                         let row = row?;
-
                         let repeated = duplicates
                             .range(..=row.sequence)
                             .next_back()
@@ -787,16 +879,7 @@ fn scan(
                     view.records.truncate(start);
                     retained = before;
                     damaged = true;
-                    view.gap("missing or damaged raw frame");
-                    if query.is_some() {
-                        view.losses.push(Loss {
-                            source: "*".into(),
-                            cause: "missing or damaged raw frame".into(),
-                            from_ns: f.min_ns,
-                            through_ns: f.max_ns,
-                            count: f.count,
-                        });
-                    }
+                    view.damage(f, query.is_some());
                 }
             }
             if !conflicts.is_empty() {
@@ -820,7 +903,11 @@ fn scan(
             cost = Some(actual);
         }
 
-        view.records.sort_unstable_by_key(Record::key);
+        if let Some(segments) = &mut segments {
+            segments.add_rows(std::mem::take(&mut view.records));
+        } else {
+            view.records.sort_unstable_by_key(Record::key);
+        }
         if !damaged {
             return Ok((view, cost));
         }

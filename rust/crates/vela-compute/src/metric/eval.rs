@@ -1,19 +1,27 @@
 #![allow(clippy::many_single_char_names)]
 use super::{
-    AGG, BINARY, BTreeMap, BTreeSet, COUNTER, Checked, Dataset, GAUGE, Grid, LabelSet, Node,
-    Quality, ROLLUP, Result, Shape,
+    AGG, BINARY, BTreeMap, BTreeSet, COUNTER, Checked, Dataset, Grid, LabelSet, Node, Quality,
+    Result, Shape,
     data::label_bytes,
     error,
     histogram::{Histogram, INVALID},
 };
 use crate::{EXHAUSTED, Pacer};
 use serde::Serialize;
+use std::borrow::Cow;
 use vela_core::{
     Coverage,
     raw::{Sample, SampleValue as V},
 };
+mod labels;
+mod observed;
 mod ops;
-use ops::{aggregate, binary, distribution, rollup};
+pub use labels::Labels;
+use labels::{Derive, Interner, Positions, without};
+pub(super) use observed::restarted;
+use observed::{Observed, Samples};
+use ops::Rollup;
+use ops::{aggregate, binary, distribution};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Point {
@@ -39,6 +47,9 @@ impl Point {
             histogram: None,
         }
     }
+    fn buckets(&self) -> usize {
+        self.histogram.as_ref().map_or(0, |h| h.len())
+    }
     fn raw(s: &Sample) -> Self {
         let mut p = Self::new(s.event_ns, f64::NAN);
         p.start_ns = s.start_ns;
@@ -55,32 +66,34 @@ impl Point {
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct Row {
-    pub labels: LabelSet,
+    pub labels: Labels,
     pub samples: Vec<Point>,
 }
-type Rows = Vec<Row>;
-impl Row {
-    fn single(labels: LabelSet, p: Point) -> Self {
+/// A row during evaluation. A selection lends its samples.
+struct Series<'a> {
+    labels: Labels,
+    samples: Samples<'a>,
+}
+type Rows<'a> = Vec<Series<'a>>;
+impl Series<'_> {
+    fn single(labels: Labels, p: Point) -> Self {
         Self {
             labels,
-            samples: vec![p],
+            samples: Samples::One(p),
         }
     }
-    fn point(&self) -> &Point {
-        self.samples.last().unwrap()
+    fn point(&self) -> Cow<'_, Point> {
+        self.samples.last()
     }
     fn value(&self) -> f64 {
-        self.point().value
+        self.samples.value()
     }
-}
-fn scalar(t: u64, x: f64) -> Rows {
-    vec![Row::single(LabelSet::new(), Point::new(t, x))]
 }
 #[derive(Debug, Serialize)]
 pub struct Step {
     pub at_ms: u64,
     pub quality: Quality,
-    pub rows: Rows,
+    pub rows: Vec<Row>,
 }
 #[derive(Debug, Serialize)]
 pub struct Output {
@@ -91,11 +104,17 @@ pub struct Output {
     pub truncated: bool,
     pub throttled_ms: u64,
 }
+/// Series of one selector, ordered by labels.
+type Selected<'a> = Vec<(Labels, &'a Observed<'a>)>;
 struct Eval<'a> {
     c: &'a Checked,
     data: &'a Dataset,
-    /// Series of each selector, ordered by labels.
-    selected: BTreeMap<usize, Vec<(&'a LabelSet, &'a [Sample])>>,
+    selected: &'a BTreeMap<usize, Selected<'a>>,
+    labels: Interner,
+    /// The last input order of each node and the order by labels.
+    orders: Vec<Order>,
+    /// Where the windows of each series began and ended in the last step.
+    hints: Vec<Vec<[usize; 2]>>,
     pace: &'a Pacer,
     q: Quality,
     work: u64,
@@ -103,21 +122,73 @@ struct Eval<'a> {
     bytes: u64,
     stopped: bool,
 }
+#[derive(Clone, Default)]
+struct Order {
+    input: Vec<usize>,
+    /// Empty if the input is in order.
+    sorted: Vec<usize>,
+}
+impl Order {
+    /// Sorts by labels. Steps mostly repeat the series of the step before, so
+    /// their order is known. Returns false if two rows have equal labels.
+    fn apply(&mut self, rows: &mut Rows) -> bool {
+        if !self
+            .input
+            .iter()
+            .copied()
+            .eq(rows.iter().map(|r| r.labels.id()))
+        {
+            self.input.clear();
+            let mut sorted: Vec<_> = (0..rows.len()).collect();
+            sorted.sort_by(|a, b| rows[*a].labels.cmp(&rows[*b].labels));
+            if sorted
+                .windows(2)
+                .any(|p| rows[p[0]].labels.id() == rows[p[1]].labels.id())
+            {
+                return false;
+            }
+            self.input.extend(rows.iter().map(|r| r.labels.id()));
+            if sorted.is_sorted() {
+                sorted.clear();
+            }
+            self.sorted = sorted;
+        }
+        if !self.sorted.is_empty() {
+            let mut input: Vec<_> = std::mem::take(rows).into_iter().map(Some).collect();
+            rows.extend(self.sorted.iter().map(|i| input[*i].take().unwrap()));
+        }
+        true
+    }
+}
 impl Checked {
     pub fn run(&self, grid: Grid, data: &Dataset, pace: &Pacer) -> Result<Output> {
         self.admit(grid, super::Bounds::default(), pace.limits.max_memory_bytes)?;
+        let mut labels = Interner::default();
+        let observed: BTreeMap<_, _> = data
+            .series
+            .iter()
+            .map(|(l, samples)| (l, Observed::new(samples)))
+            .collect();
+        let selected = data
+            .index
+            .iter()
+            .map(|(i, all)| {
+                let mut all: Vec<_> = all.iter().collect();
+                all.sort_unstable();
+                let all = all
+                    .into_iter()
+                    .map(|l| (labels.intern(l.clone()), &observed[l]))
+                    .collect();
+                (*i, all)
+            })
+            .collect();
         let mut e = Eval {
             c: self,
             data,
-            selected: data
-                .index
-                .iter()
-                .map(|(i, all)| {
-                    let mut all: Vec<_> = all.iter().map(|l| (l, &*data.series[l])).collect();
-                    all.sort_unstable_by_key(|(l, _)| *l);
-                    (*i, all)
-                })
-                .collect(),
+            selected: &selected,
+            labels,
+            orders: vec![Order::default(); self.plan.nodes.len()],
+            hints: vec![vec![]; self.plan.nodes.len()],
             pace,
             q: Quality::new(data),
             work: 0,
@@ -135,9 +206,11 @@ impl Checked {
         };
         let mut output = 0;
         let mut retained = data.retained_bytes;
+        // The input has been counted with its labels.
+        let interned = e.labels.bytes;
         for k in 0..=(grid.to_ms - grid.from_ms) / grid.step_ms {
             let t = grid.from_ms + k * grid.step_ms;
-            e.bytes = retained;
+            e.bytes = retained.saturating_add(e.labels.bytes - interned);
             let rows = e.eval(self.plan.nodes.len() - 1, t * 1_000_000, false)?;
             output += rows.iter().map(|r| r.samples.len() as u64).sum::<u64>();
             if e.stopped || output > self.plan.limits.max_output_samples || !pace.batch(0) {
@@ -152,7 +225,13 @@ impl Checked {
             out.steps.push(Step {
                 at_ms: t,
                 quality: std::mem::replace(&mut e.q, Quality::new(data)),
-                rows,
+                rows: rows
+                    .into_iter()
+                    .map(|r| Row {
+                        labels: r.labels,
+                        samples: r.samples.into_points(),
+                    })
+                    .collect(),
             });
         }
         out.throttled_ms = pace.throttled_ms();
@@ -162,20 +241,20 @@ impl Checked {
 fn size(rows: &Rows) -> u64 {
     rows.iter()
         .map(|r| {
-            (label_bytes(&r.labels)
-                + 128
-                + r.samples
-                    .iter()
-                    .map(|p| 192 + p.histogram.as_ref().map_or(0, |h| h.len()) * 128)
-                    .sum::<usize>()) as u64
+            (r.labels.bytes() + 128 + r.samples.len() * 192 + r.samples.buckets() * 128) as u64
         })
         .sum()
 }
-fn remove_name(l: &mut LabelSet) {
-    l.remove("__name__");
-}
-impl Eval<'_> {
+impl<'a> Eval<'a> {
+    fn scalar(&mut self, t: u64, x: f64) -> Rows<'a> {
+        let labels = self.labels.intern(LabelSet::new());
+        vec![Series::single(labels, Point::new(t, x))]
+    }
     fn charge(&mut self, amount: u64) -> bool {
+        self.stopped |= self.pace.expired();
+        self.count(amount)
+    }
+    fn count(&mut self, amount: u64) -> bool {
         self.bytes = self.bytes.saturating_add(amount);
         self.stopped |= self.bytes
             > self
@@ -183,11 +262,10 @@ impl Eval<'_> {
                 .plan
                 .limits
                 .max_intermediate_bytes
-                .min(self.pace.limits.max_memory_bytes as u64)
-            || self.pace.expired();
+                .min(self.pace.limits.max_memory_bytes as u64);
         !self.stopped
     }
-    fn eval(&mut self, i: usize, t: u64, pre: bool) -> Result<Rows> {
+    fn eval(&mut self, i: usize, t: u64, pre: bool) -> Result<Rows<'a>> {
         if self.stopped {
             return Ok(vec![]);
         }
@@ -199,12 +277,13 @@ impl Eval<'_> {
         };
         let start = end.saturating_sub(n.window_ms * 1_000_000);
         let mut rows = match op {
-            "literal" => scalar(t, n.number.unwrap()),
-            "time" => scalar(t, t as f64 / 1e9),
+            "literal" => self.scalar(t, n.number.unwrap()),
+            "time" => self.scalar(t, t as f64 / 1e9),
             "select" => self.select(i, start, end, pre),
             "subquery" => {
                 let stride = n.resolution_ms * 1_000_000;
-                let mut map = BTreeMap::<LabelSet, Vec<Point>>::new();
+                let mut found = Positions::new(&self.labels);
+                let mut all: Vec<(Labels, Vec<Point>)> = vec![];
                 let mut count = 0;
                 let first = if pre {
                     start / stride
@@ -219,15 +298,26 @@ impl Eval<'_> {
                     if at < start.saturating_sub(self.c.plan.lookback_ms * 1_000_000) {
                         continue;
                     }
-                    let mut series = self.eval(n.args[0], at, false)?;
+                    let series = self.eval(n.args[0], at, false)?;
                     if pre {
-                        let present: BTreeSet<_> = series.iter().map(|r| &r.labels).collect();
-                        map.retain(|l, _| present.contains(l));
+                        // A series that is absent here starts again.
+                        let mut present = Positions::new(&self.labels);
+                        for r in &series {
+                            let _ = present.get_or_set(&r.labels, 0);
+                        }
+                        for (l, points) in &mut all {
+                            if present.get(l).is_none() {
+                                points.clear();
+                            }
+                        }
                     }
-                    for r in series.drain(..) {
-                        let mut p = r.point().clone();
+                    for r in series {
+                        let mut p = r.point().into_owned();
                         p.at_ns = at;
-                        map.entry(r.labels).or_default().push(p);
+                        match found.get_or_set(&r.labels, all.len()) {
+                            Ok(k) => all[k].1.push(p),
+                            Err(_) => all.push((r.labels, vec![p])),
+                        }
                         count += 1;
                     }
                     if count > self.c.plan.limits.max_window_samples || self.stopped {
@@ -236,13 +326,16 @@ impl Eval<'_> {
                     }
                 }
                 if pre {
-                    map.retain(|_, points| points.last().is_some_and(|p| p.at_ns > start));
-                    if map.values().any(|points| points[0].at_ns > start) {
+                    all.retain(|(_, points)| points.last().is_some_and(|p| p.at_ns > start));
+                    if all.iter().any(|(_, points)| points[0].at_ns > start) {
                         self.q.note(Coverage::Partial, "lost_predecessor");
                     }
                 }
-                map.into_iter()
-                    .map(|(labels, samples)| Row { labels, samples })
+                all.into_iter()
+                    .map(|(labels, samples)| Series {
+                        labels,
+                        samples: Samples::Points(samples),
+                    })
                     .collect()
             }
             _ => {
@@ -265,7 +358,7 @@ impl Eval<'_> {
                     .iter()
                     .zip(&n.args)
                     .filter(|(_, a)| self.c.types[**a].shape == Shape::Scalar)
-                    .map(|(v, _)| v.first().map_or(f64::NAN, Row::value))
+                    .map(|(v, _)| v.first().map_or(f64::NAN, Series::value))
                     .collect();
                 if BINARY.contains(&op) {
                     let right = args.pop().unwrap();
@@ -278,7 +371,7 @@ impl Eval<'_> {
                         self.stopped = true;
                         return Ok(vec![]);
                     }
-                    binary(n, left, right, scalars, t)?
+                    binary(i, n, left, right, scalars, t, &mut self.labels)?
                 } else {
                     let v = n
                         .args
@@ -287,12 +380,12 @@ impl Eval<'_> {
                         .unwrap_or(0);
                     let mut input = args.swap_remove(v);
                     if COUNTER.contains(&op) {
-                        ops::classic_resets(&mut input, &mut self.q);
+                        ops::classic_resets(i, &mut input, &mut self.labels, &mut self.q);
                     }
                     if AGG.contains(&op) {
-                        aggregate(n, input, &params, t, &mut self.q)
+                        aggregate(i, n, input, &params, t, &mut self.labels, &mut self.q)
                     } else if op.starts_with("histogram_") {
-                        distribution(op, input, &params, t, &mut self.q)
+                        distribution(i, op, input, &params, t, &mut self.labels, &mut self.q)
                     } else if matches!(op, "absent" | "absent_over_time") {
                         if input.is_empty() && self.q.coverage == Coverage::Complete {
                             let mut labels = LabelSet::new();
@@ -302,21 +395,23 @@ impl Eval<'_> {
                                     labels.insert(m.key.clone(), m.value.clone());
                                 }
                             }
-                            vec![Row::single(labels, Point::new(t, 1.))]
+                            vec![Series::single(
+                                self.labels.intern(labels),
+                                Point::new(t, 1.),
+                            )]
                         } else {
                             vec![]
                         }
-                    } else if COUNTER.contains(&op) || ROLLUP.contains(&op) || GAUGE.contains(&op) {
+                    } else if let Some(rollup) = Rollup::new(op) {
                         input
                             .into_iter()
-                            .filter_map(|mut r| {
-                                remove_name(&mut r.labels);
-                                match rollup(op, &r.samples, &params, t) {
-                                    Ok(p) => Some(Row::single(r.labels, p)),
-                                    Err(reason) => {
-                                        self.q.note(Coverage::Partial, reason);
-                                        None
-                                    }
+                            .filter_map(|r| match r.samples.rollup(rollup, &params, t) {
+                                Ok(p) => {
+                                    Some(Series::single(self.labels.nameless(i, &r.labels), p))
+                                }
+                                Err(reason) => {
+                                    self.q.note(Coverage::Partial, reason);
+                                    None
                                 }
                             })
                             .collect()
@@ -338,8 +433,7 @@ impl Eval<'_> {
             // Ordered and distinct already.
             return Ok(rows);
         }
-        rows.sort_by(|a, b| a.labels.cmp(&b.labels));
-        if rows.windows(2).any(|p| p[0].labels == p[1].labels) {
+        if !self.orders[i].apply(&mut rows) {
             return Err(error(
                 "METRIC_DUPLICATE",
                 n.span,
@@ -348,71 +442,70 @@ impl Eval<'_> {
         }
         Ok(rows)
     }
-    fn select(&mut self, i: usize, start: u64, end: u64, pre: bool) -> Rows {
+    fn select(&mut self, i: usize, start: u64, end: u64, pre: bool) -> Rows<'a> {
         let instant = self.c.plan.nodes[i].window_ms == 0;
         let from = if instant || pre {
             start.saturating_sub(self.c.plan.lookback_ms * 1_000_000)
         } else {
             start.saturating_add(1)
         };
-        let mut rows = vec![];
+        let selected = self.selected.get(&i).map_or(&[][..], Vec::as_slice);
+        let mut rows = Vec::with_capacity(selected.len());
         let mut count = 0;
-        for k in 0..self.selected.get(&i).map_or(0, Vec::len) {
-            let (l, all) = self.selected[&i][k];
-            let hi = all.partition_point(|s| s.event_ns <= end);
-            let mut lo = all[..hi].partition_point(|s| s.event_ns <= start);
+        let mut hints = std::mem::take(&mut self.hints[i]);
+        hints.resize(selected.len(), [0; 2]);
+        for (k, (labels, all)) in selected.iter().enumerate() {
+            let hi = all.until(end, hints[k][1]);
+            let mut lo = all.until(start, hints[k][0]).min(hi);
+            hints[k] = [lo, hi];
             if instant || pre {
                 lo = lo.saturating_sub(1);
             }
-            let mut slice = &all[lo..hi];
-            if slice.first().is_some_and(|s| s.event_ns < from) {
-                slice = &slice[1..];
+            if lo < hi && all.at(lo) < from {
+                lo += 1;
             }
-            if let Some(j) = slice.iter().rposition(|s| matches!(s.value, V::Stale)) {
-                slice = &slice[j + 1..];
-                if pre && !slice.is_empty() {
+            // A marker ends what was before it.
+            if let Some(j) = all.stale.iter().rfind(|j| **j < hi)
+                && *j >= lo
+            {
+                lo = j + 1;
+                if pre && lo < hi {
                     self.q.note(Coverage::Partial, "stale_boundary");
                 }
             }
-            if slice.is_empty() || pre && slice.last().unwrap().event_ns <= start {
+            if lo == hi || pre && all.at(hi - 1) <= start {
                 continue;
             }
-            if pre && slice[0].event_ns > start {
+            if pre && all.at(lo) > start {
                 self.q.note(Coverage::Partial, "lost_predecessor");
             }
-            count += slice.len() as u64;
-            if !instant && count > self.c.plan.limits.max_window_samples || !self.charge(0) {
+            count += (hi - lo) as u64;
+            if !instant && count > self.c.plan.limits.max_window_samples
+                || k % 64 == 0 && self.pace.expired()
+            {
                 self.stopped = true;
                 break;
             }
-            let allocation = slice.iter().fold(label_bytes(l) + 128, |total, s| {
-                let buckets = match &s.value {
-                    V::Explicit(h) => h.bucket_counts.len(),
-                    V::Exponential(h) => {
-                        1 + h.positive.bucket_counts.len() + h.negative.bucket_counts.len()
-                    }
-                    _ => 0,
-                };
-                total.saturating_add(192 + buckets * 128)
-            });
-            if !self.charge(allocation as u64) {
+            // The samples are counted with the input.
+            if !self.count((labels.bytes() + 128) as u64) {
                 break;
             }
-            rows.push(Row {
-                labels: l.clone(),
-                samples: slice.iter().map(Point::raw).collect(),
+            rows.push(Series {
+                labels: labels.clone(),
+                samples: Samples::Window(all, lo, hi),
             });
         }
+        self.hints[i] = hints;
         self.q.population += rows.len();
         self.data
             .evidence(self.c, i, from, end, rows.is_empty(), instant, &mut self.q);
         rows
     }
-    fn transform(&mut self, i: usize, mut rows: Rows, p: &[f64], t: u64) -> Rows {
+    fn transform(&mut self, i: usize, mut rows: Rows<'a>, p: &[f64], t: u64) -> Rows<'a> {
         let n = &self.c.plan.nodes[i];
         let op = n.op.as_str();
         if op == "scalar" {
-            return scalar(
+            return self.scalar(
                 t,
                 if rows.len() == 1 {
                     rows[0].value()
@@ -422,7 +515,7 @@ impl Eval<'_> {
             );
         }
         if op == "vector" {
-            return scalar(t, p[0]);
+            return self.scalar(t, p[0]);
         }
         if op == "clamp" && p[0] > p[1] {
             return vec![];
@@ -464,11 +557,11 @@ impl Eval<'_> {
                     self.stopped = true;
                     break;
                 }
-                if value.is_empty() {
-                    r.labels.remove(&s[0]);
-                } else {
-                    r.labels.insert(s[0].clone(), value);
+                let mut labels = without(&r.labels, &s[0]);
+                if !value.is_empty() {
+                    labels.insert(s[0].clone(), value);
                 }
+                r.labels = self.labels.intern(labels);
                 continue;
             }
             let x = r.value();
@@ -486,8 +579,8 @@ impl Eval<'_> {
                 "timestamp" => r.point().at_ns as f64 / 1e9,
                 _ => unreachable!(),
             };
-            remove_name(&mut r.labels);
-            r.samples = vec![Point::new(t, y)];
+            r.labels = self.labels.nameless(i, &r.labels);
+            r.samples = Samples::One(Point::new(t, y));
         }
         rows
     }

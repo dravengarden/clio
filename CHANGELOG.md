@@ -46,8 +46,8 @@ shares one lockstep version.
   less with `--service`.
 - Log ingest needs about half the CPU time. Attribute names and ordinary text
   skip the redaction rules that cannot match them, with the same output.
-- `vela metrics query` is about twice as fast for gauges and four times as fast
-  for rates over many series.
+- `vela metrics query` is about three times as fast for gauges and more than ten
+  times as fast for rates over many series. It reads blocks with several threads.
 - Metric ingest needs about 40% less CPU time. A merge no longer parses the
   labels of a series again for every block, and a publication no longer parses
   the previous manifest. The process keeps up to 2 MiB of parsed labels.
@@ -73,6 +73,10 @@ shares one lockstep version.
   stream, and all but `status` and `compare` still claimed `complete` coverage.
 - `vela agg`, `vela stats` and `vela tail` refuse a directory that holds several
   streams. They reported an empty stream with `complete` coverage.
+- `vela metrics query` refused histograms by an estimate of their buckets that was
+  about ten times too high, and stopped at the memory limit because it counted the
+  labels of a series again for every sample. Queries over some hundred series
+  with windows of an hour, and quantiles over as many histograms, now answer.
 - `vela serve` no longer reads every retained segment again after each rotation
   and on each sweep. The cost grew with the amount of stored data. Only a
   segment that changed, or is about to be removed, is read.
