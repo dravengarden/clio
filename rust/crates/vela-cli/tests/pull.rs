@@ -926,6 +926,12 @@ fn hung_target_does_not_block_other_targets_or_journal() {
     while fast.accept().is_ok() {}
     expose(&fast, "live 7\n");
     let _next = scrape(&fast);
+    for _ in 0..500 {
+        if f.state().contains("\"cursor\":\"a\"") {
+            break;
+        }
+        sleep(Duration::from_millis(20));
+    }
     assert!(f.state().contains("\"cursor\":\"a\""));
     drop(pull);
     drop(srv);
