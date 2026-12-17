@@ -8,6 +8,7 @@ use std::{
     sync::Arc,
     task::{Context, Poll, Waker},
 };
+use vela_core::raw::Series;
 
 pub(super) const DAY: u64 = 86_400_000_000_000;
 const FAN_IN: usize = 4;
@@ -87,7 +88,18 @@ fn sort(rows: Vec<Record>) -> io::Result<Vec<Record>> {
         .map(|r| Ok((key(&r)?, r)))
         .collect::<io::Result<Vec<_>>>()?;
     keyed.sort_unstable_by(|a, b| (&a.0, a.1.key()).cmp(&(&b.0, b.1.key())));
-    Ok(keyed.into_iter().map(|(_, r)| r).collect())
+    // Share one copy of each series, which the block writer then encodes once.
+    let mut shared: Option<(Key, Arc<Series>)> = None;
+    Ok(keyed
+        .into_iter()
+        .map(|(key, mut r)| {
+            match &shared {
+                Some((known, series)) if *known == key => r.sample.series = series.clone(),
+                _ => shared = Some((key, r.sample.series.clone())),
+            }
+            r
+        })
+        .collect())
 }
 type HeapEntry = Reverse<(Key, (u64, u64), usize)>;
 enum Input {
@@ -400,7 +412,7 @@ impl Writer {
         Ok(b.peak
             .min(b.cap)
             .saturating_sub(self.bytes()?)
-            .saturating_sub(serde_json::to_vec(&self.m)?.len() as u64 + 768))
+            .saturating_sub(super::encoded_len(&self.m)? as u64 + 768))
     }
     #[must_use]
     pub fn compaction_deferral(&self) -> Option<&Deferral> {

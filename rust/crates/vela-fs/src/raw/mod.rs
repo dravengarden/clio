@@ -263,13 +263,18 @@ impl Manifest {
             sequence: self.high,
         }
     }
-    fn load(root: &Path) -> io::Result<Self> {
+    /// The published generation and its verified bytes.
+    fn current(root: &Path) -> io::Result<(u64, Vec<u8>)> {
         let pointer = small(&root.join("CURRENT"), 512)?;
         let (generation, digest): (u64, Hash) = serde_json::from_slice(&pointer)?;
         let data = small(&root.join(format!("manifest-{generation}")), MAX_MANIFEST)?;
         if hash(&data) != digest {
             return Err(invalid());
         }
+        Ok((generation, data))
+    }
+    fn load(root: &Path) -> io::Result<Self> {
+        let (generation, data) = Self::current(root)?;
         let m: Self = serde_json::from_slice(&data)?;
         if m.version != 1
             || m.generation != generation

@@ -1,4 +1,5 @@
 //! Immutable CLB2 blocks. Group data is independent of the footer stream.
+mod identities;
 mod spill;
 use super::selector::{Candidate, Filter};
 use super::{
@@ -7,6 +8,7 @@ use super::{
     hash, invalid, io, pread, secure,
     writer::boundary,
 };
+use identities::{Identity, identity};
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
@@ -275,11 +277,9 @@ fn footer(file: &File, offset: u64, len: u64, decoded: u64) -> io::Result<Footer
         z.take(decoded.checked_add(1).ok_or_else(invalid)?),
     ))
 }
-fn identity(r: &mut Footer) -> io::Result<(Arc<Series>, Vec<u8>)> {
+fn entry(r: &mut Footer) -> io::Result<(Arc<Identity>, Vec<u8>)> {
     let bytes = string(r)?;
-    let s: Series = serde_json::from_slice(&bytes)?;
-    check(serde_json::to_vec(&s)? == bytes)?;
-    Ok((Arc::new(s), bytes))
+    Ok((identity(&bytes)?, bytes))
 }
 fn index(
     r: &mut Footer,
@@ -311,16 +311,17 @@ fn index(
     let mut expected = Commitment::default();
     let mut prev = None;
     for id in 0..n {
-        let (s, bytes) = identity(r)?;
+        let (known, bytes) = entry(r)?;
+        let s = &known.series;
         if let Some(hints) = filter {
-            let candidate = hints.candidate(&s);
+            let candidate = hints.candidate(s);
             identities.push((!matches!(candidate, Candidate::Skip)).then(|| hash(&bytes)));
             candidates.push(candidate);
         }
         let key = (s.name.clone(), s.service.clone(), bytes);
         check(prev.as_ref().is_none_or(|p| p < &key))?;
         prev = Some(key);
-        for h in labels(&s)? {
+        for &h in &known.labels {
             expected.add(h, id);
         }
     }
@@ -761,7 +762,7 @@ impl Cursor {
             let id = get(&mut b)?;
             if self.series.is_none() || id != self.id {
                 check(id == self.id + u64::from(self.series.is_some()) && id <= self.expected.hi)?;
-                self.series = Some(identity(&mut self.dict)?.0);
+                self.series = Some(entry(&mut self.dict)?.0.series.clone());
                 self.id = id;
                 self.last = None;
             }
@@ -1187,9 +1188,9 @@ pub(super) async fn stream(
                 }
                 var(&mut dictionary, key.2.len() as u64)?;
                 dictionary.write_all(&key.2)?;
-                for h in labels(s)? {
+                for h in &identity(&key.2)?.labels {
                     let mut pair = [0; 36];
-                    pair[..32].copy_from_slice(&h);
+                    pair[..32].copy_from_slice(h);
                     pair[32..]
                         .copy_from_slice(&u32::try_from(n).map_err(|_| invalid())?.to_be_bytes());
                     posts.pending.push(pair);

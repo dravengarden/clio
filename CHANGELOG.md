@@ -39,6 +39,9 @@ shares one lockstep version.
   skip the redaction rules that cannot match them, with the same output.
 - `vela metrics query` is about twice as fast for gauges and four times as fast
   for rates over many series.
+- Metric ingest needs about 40% less CPU time. A merge no longer parses the
+  labels of a series again for every block, and a publication no longer parses
+  the previous manifest. The process keeps up to 2 MiB of parsed labels.
 - Reading a stored record no longer copies it. Compressing a segment and every
   query that parses records needs less CPU time.
 

@@ -61,7 +61,7 @@ fn sample(t: u64, value: V) -> Sample {
         }),
     }
 }
-fn point(t: u64) -> Sample {
+pub(super) fn point(t: u64) -> Sample {
     sample(t, V::Int(1))
 }
 fn append(w: &mut Writer, rows: Vec<Sample>) -> Outcome {

@@ -545,7 +545,12 @@ impl Writer {
         {
             return Err("raw series limit");
         }
-        let labels = codec::labels(&sample.series).map_err(|_| mem)?;
+        // The labels of a known series are in the catalog already.
+        let labels = if last.is_some() {
+            BTreeSet::new()
+        } else {
+            codec::labels(&sample.series).map_err(|_| mem)?
+        };
         let extra = labels.difference(&catalog.labels).count();
         if extra > 0 && catalog.labels.len() + extra > limits.max_labels {
             return Err("raw label limit");
@@ -619,7 +624,7 @@ impl Writer {
             .frames
             .iter()
             .fold(0u64, |n, f| n.saturating_add(f.len));
-        Ok(live.saturating_add(serde_json::to_vec(&self.m)?.len() as u64 + 256) > b.retained())
+        Ok(live.saturating_add(encoded_len(&self.m)? as u64 + 256) > b.retained())
     }
     fn room(&self, peak: u64, extra: usize) -> io::Result<()> {
         #[cfg(test)]
@@ -646,17 +651,14 @@ impl Writer {
         };
         // The stable retention cap is never substituted for the actual
         // reservation. Leave the old pointer untouched on insufficient room.
-        self.room(
-            b.peak,
-            serde_json::to_vec(&self.m).map_err(io::Error::from)?.len() + 256,
-        )?;
+        self.room(b.peak, encoded_len(&self.m)? + 256)?;
         let generation = self.m.generation.checked_add(1).ok_or_else(invalid)?;
         secure::atomic_write_evidence(&self.root.join("UNCERTAIN"), b"1", self.access)?;
         let pinned = self.m.clone();
         self.needs_reload = true;
         self.m.generation = generation;
         let result = stage(self).map_err(WriteError::from).and_then(|value| {
-            if generation > 1 && Manifest::load(&self.root)?.generation != generation - 1 {
+            if generation > 1 && Manifest::current(&self.root)?.0 != generation - 1 {
                 return Err(invalid().into());
             }
             self.publish(b.peak)?;
@@ -779,7 +781,7 @@ impl Writer {
         let path = self.root.join(f.name());
         // Leave space for the replacement metadata as well as this frame.
         // Earlier frames of this transaction are included in bytes().
-        let metadata = serde_json::to_vec(&self.m)?.len() + serde_json::to_vec(&f)?.len() + 256;
+        let metadata = encoded_len(&self.m)? + encoded_len(&f)? + 256;
         self.room(peak, bytes.len() + metadata)?;
         {
             let mut wal = secure::open_evidence_file_rw(&path, true, self.access)?;
@@ -798,24 +800,12 @@ impl Writer {
             secure::sync_dir(&self.root)?;
             boundary("wal_synced")?;
         }
-        // Release the write buffers before reading back the durable frame.
-        drop(data);
-        drop(bytes);
-        let mut actual = f.read(&self.root)?;
-        actual.sort_unstable_by_key(Record::key);
-        let mut expected: Vec<_> = rows.iter().collect();
-        expected.sort_unstable_by_key(|r| r.key());
-        // f.read already validated the row count. Compare the canonical
-        // encoding one record at a time, preserving signed zero in histograms.
-        let (mut read, mut written) = (Vec::new(), Vec::new());
-        for (row, source) in actual.iter().zip(expected) {
-            read.clear();
-            written.clear();
-            serde_json::to_writer(&mut read, row)?;
-            serde_json::to_writer(&mut written, source)?;
-            if read != written {
-                return Err(invalid());
-            }
+        // Read the durable frame back. Equal bytes hold equal records.
+        let file = secure::open_regular_file_read(&path)?;
+        if super::pread(&file, offset, bytes.len())? != bytes
+            || zstd::bulk::decompress(&bytes, data.len())? != data
+        {
+            return Err(invalid());
         }
         self.m.frames.push(f);
         Ok(())
@@ -861,7 +851,7 @@ impl Writer {
             .frames
             .sort_by_key(|f| (!f.block, if f.block { f.max_ns } else { f.first }));
         let mut used = self.m.frames.iter().map(|f| f.len).sum::<u64>()
-            + serde_json::to_vec(&self.m).map_or(u64::MAX / 2, |buf| buf.len() as u64)
+            + encoded_len(&self.m).map_or(u64::MAX / 2, |len| len as u64)
             + 256;
         let mut removed = vec![];
         let overlap = self
@@ -1023,6 +1013,23 @@ impl Writer {
         }
         Ok(result)
     }
+}
+
+/// The length of `value` as JSON, without keeping the text.
+fn encoded_len(value: &impl Serialize) -> io::Result<usize> {
+    struct Count(usize);
+    impl Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, value)?;
+    Ok(count.0)
 }
 
 fn maintenance_error(e: WriteError) -> io::Error {
