@@ -148,3 +148,48 @@ spooling and paced recovery drain (`vela ship check|status|run|drain`).
 - Verified-by: `test:rust/crates/vela-cli/tests/query_exec_mcp.rs::status_targets_slow_and_release_comparison`
 - Verified-by: `test:rust/crates/vela-cli/tests/query_exec_mcp.rs::mcp_stdio_read_only_bounded_session`
 - Verified-by: `test:rust/crates/vela-cli/tests/profiles.rs::reference_profiles_pass_strict_preflight_and_schema_validation`
+
+### req-rm5h9d: Process resource limits
+
+Accept an optional `[limits]` table with the fields `max_threads`,
+`max_memory_bytes`, `max_connections`, `max_ingest_bytes_per_sec`,
+`max_write_bytes_per_sec`, `background_bytes_per_sec` and
+`background_cpu_ratio`. Keep the previous behavior for an absent field. Preflight
+rejects a value that could never accept the largest allowed request.
+
+Enforce a limit before doing the work. Refuse ingest with a retryable status and
+`Retry-After`, never by accepting and dropping records. Decide for the whole
+request before its first visible write, and never answer with a retryable status
+after one. Reserve threads and memory for writers, sync and reclamation, so that
+a request waiting for them cannot block them. Background work yields
+before ingest is refused. Space reclamation is never delayed by these limits.
+
+Count requests in flight, queued records, caches and resident indexes toward
+`max_memory_bytes`, and state that it is not a process ceiling. Report every
+limit, its current use and how often it was reached.
+
+- Verified-by: `test:rust/crates/vela-server/src/limits.rs::ingest_rate_refuses_whole_requests`
+- Verified-by: `test:rust/crates/vela-server/src/limits.rs::write_rate_refuses_whole_requests`
+- Verified-by: `test:rust/crates/vela-server/src/limits.rs::a_sender_gets_the_refusal_and_not_a_reset`
+- Verified-by: `test:rust/crates/vela-server/src/limits.rs::memory_is_counted_and_refused`
+- Verified-by: `test:rust/crates/vela-server/src/limits.rs::connections_over_the_limit_are_closed`
+- Verified-by: `test:rust/crates/vela-server/src/limits.rs::one_thread_still_serves_everything`
+- Verified-by: `test:rust/crates/vela-server/src/limits.rs::background_work_yields_before_ingest_is_refused`
+- Verified-by: `test:rust/crates/vela-server/src/limits.rs::an_estimate_is_replaced_by_what_was_written`
+- Verified-by: `test:rust/crates/vela-server/src/limits.rs::absent_fields_change_nothing_and_wrong_ones_are_named`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::space_is_reclaimed_while_compression_waits`
+- Verified-by: `test:rust/crates/vela-cli/tests/limits.rs::capabilities_show_the_limits_of_a_server`
+
+### req-rq2j6k: Limits for every stored-data query
+
+Every command that scans stored logs, spans or metrics accepts the same thread,
+CPU, read rate, memory and time options as compute commands. Interactive
+commands default to at most 4 threads without a rate limit. Reaching the time
+limit returns `partial` with a reason. The number of threads never changes a
+result.
+
+- Verified-by: `test:rust/crates/vela-cli/tests/limits.rs::every_command_takes_limits_and_says_when_time_is_up`
+- Verified-by: `test:rust/crates/vela-cli/tests/blocks.rs::answers_do_not_depend_on_the_block_index`
+- Verified-by: `test:rust/crates/vela-server/src/limits.rs::a_remote_query_uses_the_compute_limits`
+- Verified-by: `test:rust/crates/vela-fs/src/scan.rs::a_time_limit_is_a_gap_and_not_damage`
+- Verified-by: `test:rust/crates/vela-fs/src/scan.rs::parts_of_an_active_file_add_up_to_it`
