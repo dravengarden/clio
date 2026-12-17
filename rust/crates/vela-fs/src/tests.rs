@@ -319,6 +319,7 @@ fn legacy_layout_stays_readable_and_sidecar_file_field_is_not_trusted() {
         code_bloom: None,
         search: None,
         payload_tag: None,
+        blocks: None,
         meta_checksum: None,
         catalog: None,
     };
@@ -2325,7 +2326,7 @@ fn ordinary_aggregation_bounds_groups_and_reports_omitted_records() {
     assert!(result.reasons[0].contains("aggregation group limit"));
     let mut accumulator = GroupAcc::default();
     for _ in 0..=MAX_SAMPLES_PER_GROUP {
-        accumulator.observe(&row, Some("latency_ms"));
+        accumulator.observe(&row, Some("latency_ms"), 1);
     }
     assert_eq!(accumulator.reservoir.len(), MAX_SAMPLES_PER_GROUP);
     let top = aggregate_dir(&tmp.0, &AggregateSpec { top: 1, ..spec }).unwrap();

@@ -9,7 +9,9 @@
 //! See `docs/design/storage.md`.
 
 pub mod assertions;
+mod blocks;
 pub mod bloom;
+mod checks;
 pub mod compute;
 mod discovery;
 pub mod frontier;
@@ -24,6 +26,7 @@ mod store;
 mod writer;
 
 pub use bloom::BloomIndex;
+pub use checks::{Verification, VerifyReport, verify_dir};
 pub use fs_security::EvidenceAccess;
 pub use layout::{Listing, Source, list as list_dir};
 pub use metrics::{
@@ -188,6 +191,9 @@ pub struct SegmentMeta {
     /// 128-bit digest binding this index to its `.jsonl.zst` payload's length and full contents (R14#10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload_tag: Option<String>,
+    /// The verified block index, if this was read from it instead.
+    #[serde(skip)]
+    pub(crate) blocks: Option<std::sync::Arc<blocks::Blocks>>,
     /// 64-bit integrity checksum over the entire `SegmentMeta` (version, generation filename,
     /// timestamps, counts, services, presence flags, Bloom digests, and `payload_tag`) (R14#10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -626,6 +632,7 @@ impl SegmentMeta {
             search: None,
             payload_tag: None,
             meta_checksum: None,
+            blocks: None,
             catalog: None,
         }
     }
@@ -731,16 +738,90 @@ pub(crate) fn scan_lines(
     keep: impl Fn(&SegmentMeta) -> bool,
     visit: impl FnMut(&Row, usize) -> ControlFlow<()>,
 ) -> Result<ScanCounts, FsError> {
-    scan_lines_with_prefilter(dir, keep, None, visit)
+    scan_lines_with_prefilter(dir, keep, None, |_, _| false, visit)
 }
 
+/// Decode `numbers`, some blocks of one segment, in that order. `wanted` can
+/// still refuse a block when its turn comes, and `visit` gets the block and the
+/// line number in the segment. Returns whether all blocks that were read are
+/// intact, or breaks when `visit` does.
+fn scan_blocks(
+    blocks: &blocks::Blocks,
+    numbers: impl Iterator<Item = usize>,
+    prefilter: Option<&LinePrefilter<'_>>,
+    skipped_records: &mut u64,
+    mut wanted: impl FnMut(&blocks::Block) -> bool,
+    mut visit: impl FnMut(Row, u64, usize) -> ControlFlow<()>,
+) -> io::Result<(bool, ControlFlow<()>)> {
+    let mut reader = blocks.reader()?;
+    let mut decoder = LineDecoder::default();
+    let mut filter = prefilter.map(|filter| filter.file((0, u64::MAX)));
+    let mut intact = true;
+    for number in numbers {
+        let block = &blocks.parts[number];
+        if !wanted(block) || !prefilter.is_none_or(|filter| filter.can_match(block)) {
+            *skipped_records += block.records;
+            continue;
+        }
+        let Ok(text) = reader.read(number) else {
+            intact = false;
+            continue;
+        };
+        if text.reset {
+            decoder = LineDecoder::default();
+            filter = prefilter.map(|filter| filter.file((0, u64::MAX)));
+        }
+        for line in text.definitions {
+            if let Some(filter) = &mut filter {
+                filter.line_might_match(line);
+            }
+            let _ = decoder.decode_classified(line);
+        }
+        if let Some(filter) = &mut filter {
+            filter.enter((block.min_ts_ms, block.max_ts_ms));
+        }
+        for (at, line) in text.lines.lines().enumerate() {
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(filter) = &mut filter
+                && !filter.line_might_match(line)
+            {
+                *skipped_records += 1;
+                continue;
+            }
+            match decoder.decode_classified(line) {
+                DecodedLine::Empty | DecodedLine::Definition => {}
+                DecodedLine::Row(row) => {
+                    if visit(row, block.first_line + at as u64, line.len()).is_break() {
+                        return Ok((intact, ControlFlow::Break(())));
+                    }
+                }
+                // Sealing refuses both, so the index or the payload is wrong.
+                DecodedLine::UnresolvedRow(row) => {
+                    intact = false;
+                    if visit(row, block.first_line + at as u64, line.len()).is_break() {
+                        return Ok((intact, ControlFlow::Break(())));
+                    }
+                }
+                DecodedLine::Corrupt => intact = false,
+            }
+        }
+    }
+    Ok((intact, ControlFlow::Continue(())))
+}
+
+/// [`scan_lines`], without what `selection` excludes, and without the blocks
+/// that `counted` has already accounted for.
 fn scan_lines_with_prefilter(
     dir: &Path,
     keep: impl Fn(&SegmentMeta) -> bool,
-    prefilter: Option<&LinePrefilter<'_>>,
+    selection: Option<(&QuerySpec, &LinePrefilter<'_>)>,
+    mut counted: impl FnMut(&blocks::Blocks, &blocks::Block) -> bool,
     mut visit: impl FnMut(&Row, usize) -> ControlFlow<()>,
 ) -> Result<ScanCounts, FsError> {
-    let listing = layout::list(dir)?;
+    let prefilter = selection.map(|(_, filter)| filter);
+    let listing = layout::list_for_query(dir, None)?;
     let mut counts = ScanCounts {
         unreadable: listing.unreadable,
         ..ScanCounts::default()
@@ -748,9 +829,53 @@ fn scan_lines_with_prefilter(
     let mut line_bytes = Vec::with_capacity(4096);
     let mut trusts = std::collections::VecDeque::new();
     for (index, (path, meta)) in listing.segments.iter().enumerate() {
+        if let Some(blocks) = &meta.blocks {
+            let mut selected = match selection {
+                _ if !keep(meta) => Vec::new(),
+                Some((spec, _)) => blocks.select(spec),
+                None => vec![true; blocks.parts.len()],
+            };
+            if !selected.contains(&true) {
+                counts.pruned += 1;
+                continue;
+            }
+            for (block, _) in blocks.parts.iter().zip(&selected).filter(|(_, s)| !**s) {
+                counts.skipped_records += block.records;
+            }
+            for (block, selected) in blocks.parts.iter().zip(&mut selected) {
+                *selected = *selected && !counted(blocks, block);
+            }
+            if !selected.contains(&true) {
+                counts.scanned += 1;
+                continue;
+            }
+            let numbers = (0..selected.len()).filter(|&number| selected[number]);
+            let read = scan_blocks(
+                blocks,
+                numbers,
+                prefilter.filter(|filter| filter.is_active()),
+                &mut counts.skipped_records,
+                |_| true,
+                |row, _, len| visit(&row, len),
+            );
+            match read {
+                Ok((intact, flow)) => {
+                    counts.scanned += 1;
+                    counts.unreadable += usize::from(!intact);
+                    if flow.is_break() {
+                        return Ok(counts);
+                    }
+                }
+                // Removed by retention after listing: nothing to read.
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => counts.unreadable += 1,
+            }
+            continue;
+        }
         if trusts.is_empty() {
             let ahead: Vec<_> = listing.segments[index..]
                 .iter()
+                .filter(|(_, meta)| meta.blocks.is_none())
                 .take(TAG_LANES)
                 .map(|(path, meta)| (meta, path.as_path()))
                 .collect();
@@ -848,10 +973,21 @@ fn scan_lines_with_prefilter(
         };
         counts.scanned += 1;
         let mut decoder = LineDecoder::default();
+        let mut filter = prefilter
+            .filter(|filter| filter.is_active())
+            .map(|filter| filter.file((0, u64::MAX)));
         let mut file_corrupt = false;
         let mut stopped = false;
         let ok = stream_store_file_lines(&sf, |line| {
             if stopped {
+                return;
+            }
+            // Nobody has checked these lines yet, so skipping must not hide damage.
+            if let Some(filter) = &mut filter
+                && !filter.line_might_match(line)
+                && decoder.is_intact_record(line)
+            {
+                counts.skipped_records += 1;
                 return;
             }
             match decoder.decode_classified(line) {
@@ -1054,63 +1190,128 @@ struct RowRank {
     line_idx: usize,
 }
 
-fn compact_newest(
-    newest: &mut Vec<(RowRank, Row, usize)>,
+/// The newest matching records, within the limits of a query.
+struct Newest {
     limit: usize,
     max_bytes: usize,
-    truncated: &mut bool,
-    discarded_max_rank: &mut Option<RowRank>,
-) {
-    newest.sort_by_key(|(rank, _, _)| *rank);
-    if newest.len() > limit {
-        let drop_end = newest.len() - limit;
-        let max_dropped = newest[drop_end - 1].0;
-        *discarded_max_rank =
-            Some(discarded_max_rank.map_or(max_dropped, |cur| cur.max(max_dropped)));
-        newest.drain(..drop_end);
-        *truncated = true;
-    }
-    let mut sum = 0_usize;
-    let mut keep_from = newest.len();
-    while keep_from > 0 {
-        let sz = newest[keep_from - 1].2.saturating_add(2);
-        if sum.saturating_add(sz) > max_bytes {
-            *truncated = true;
-            break;
+    rows: Vec<(RowRank, Row, usize)>,
+    held_bytes: usize,
+    truncated: bool,
+    /// Everything up to this rank is left out.
+    discarded: Option<RowRank>,
+}
+
+impl Newest {
+    fn new(spec: &QuerySpec) -> Self {
+        Self {
+            limit: if spec.limit == 0 { 200 } else { spec.limit },
+            max_bytes: if spec.max_bytes == 0 {
+                256 * 1024
+            } else {
+                spec.max_bytes
+            },
+            rows: Vec::new(),
+            held_bytes: 0,
+            truncated: false,
+            discarded: None,
         }
-        sum = sum.saturating_add(sz);
-        keep_from -= 1;
     }
-    if keep_from > 0 {
-        let max_dropped = newest[keep_from - 1].0;
-        *discarded_max_rank =
-            Some(discarded_max_rank.map_or(max_dropped, |cur| cur.max(max_dropped)));
-        newest.drain(..keep_from);
+
+    fn offer(&mut self, rank: RowRank, row: Row) {
+        if self.discarded.is_some_and(|cut| rank <= cut) {
+            self.truncated = true;
+            return;
+        }
+        let bytes = serialized_row_bytes(&row);
+        self.held_bytes = self.held_bytes.saturating_add(bytes);
+        self.rows.push((rank, row, bytes));
+        if self.rows.len() >= self.limit.saturating_mul(2).max(64)
+            || self.held_bytes > self.max_bytes.saturating_mul(2).max(64 * 1024)
+        {
+            self.compact();
+        }
+    }
+
+    /// Keep only what still fits.
+    fn compact(&mut self) {
+        self.rows.sort_by_key(|(rank, _, _)| *rank);
+        let mut sum = 0_usize;
+        let mut keep_from = self.rows.len();
+        while keep_from > self.rows.len().saturating_sub(self.limit) {
+            sum = sum.saturating_add(self.rows[keep_from - 1].2.saturating_add(2));
+            if sum > self.max_bytes {
+                break;
+            }
+            keep_from -= 1;
+        }
+        if keep_from > 0 {
+            self.truncated = true;
+            self.discarded = self.discarded.max(Some(self.rows[keep_from - 1].0));
+            self.rows.drain(..keep_from);
+        }
+        self.held_bytes = self.rows.iter().map(|(_, _, bytes)| *bytes).sum();
+    }
+
+    /// No record up to `ts_ms` can be kept, if it is older than those seen so
+    /// far in the order of files and lines. Call [`Self::compact`] first.
+    fn excludes(&self, ts_ms: u64) -> bool {
+        self.discarded.is_some_and(|cut| ts_ms <= cut.ts_ms)
+            || (self.rows.len() >= self.limit
+                && self
+                    .rows
+                    .first()
+                    .is_some_and(|(rank, _, _)| ts_ms <= rank.ts_ms))
     }
 }
 
 pub fn query_dir_report(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<QueryReport, FsError> {
     let dir = dir.as_ref();
-    let limit = if spec.limit == 0 { 200 } else { spec.limit };
-    let max_bytes = if spec.max_bytes == 0 {
-        256 * 1024
-    } else {
-        spec.max_bytes
-    };
-    let listing = layout::list(dir)?;
+    let listing = layout::list_for_query(dir, None)?;
     let mut unreadable = listing.unreadable;
-    let mut newest: Vec<(RowRank, Row, usize)> = Vec::new();
-    let mut truncated = false;
+    let newest = std::cell::RefCell::new(Newest::new(spec));
     let prefilter = LinePrefilter::from_query(spec);
-    let mut discarded_max_rank: Option<RowRank> = None;
     let files = newest_first_files(&listing);
     let mut trusts = std::collections::VecDeque::new();
     for (index, file) in files.iter().enumerate() {
+        let file_order = file.file_order;
+        if let Some(blocks) = file.meta.as_ref().and_then(|meta| meta.blocks.as_ref()) {
+            let selected = blocks.select(spec);
+            let read = scan_blocks(
+                blocks,
+                (0..selected.len()).rev().filter(|&n| selected[n]),
+                prefilter.is_active().then_some(&prefilter),
+                &mut 0,
+                // Read on until it is certain that a record is left out.
+                |block| {
+                    let mut newest = newest.borrow_mut();
+                    newest.compact();
+                    !(newest.truncated && newest.excludes(block.max_ts_ms))
+                },
+                |row, line, _| {
+                    if spec.matches(&row) {
+                        let rank = RowRank {
+                            ts_ms: row.ts_ms,
+                            file_order,
+                            line_idx: line as usize,
+                        };
+                        newest.borrow_mut().offer(rank, row);
+                    }
+                    ControlFlow::Continue(())
+                },
+            );
+            match read {
+                Ok((intact, _)) => unreadable += usize::from(!intact),
+                Err(_) => unreadable += 1,
+            }
+            newest.borrow_mut().compact();
+            continue;
+        }
         let trust = if file.meta.is_some() {
             if trusts.is_empty() {
                 let ahead: Vec<_> = files[index..]
                     .iter()
                     .filter_map(|file| Some((file.meta.as_ref()?, file.path.as_path())))
+                    .filter(|(meta, _)| meta.blocks.is_none())
                     .take(TAG_LANES)
                     .collect();
                 trusts.extend(SegmentMeta::trust_for_all(&ahead));
@@ -1119,17 +1320,16 @@ pub fn query_dir_report(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<Query
         } else {
             MetaTrust::LegacyUnsealed
         };
-        let validated_v4 = trust == MetaTrust::Trusted;
+        let trusted = trust == MetaTrust::Trusted;
         if let Some(meta) = &file.meta
-            && validated_v4
+            && trusted
         {
             if !meta.matches_base(spec) {
                 continue;
             }
-            if discarded_max_rank.is_some_and(|cut| meta.max_ts_ms <= cut.ts_ms)
-                || (newest.len() >= limit && meta.max_ts_ms <= newest[newest.len() - limit].0.ts_ms)
-            {
-                truncated = true;
+            let mut newest = newest.borrow_mut();
+            if newest.excludes(meta.max_ts_ms) {
+                newest.truncated = true;
                 continue;
             }
             // Keep v5 suffix truncation accounting even when v6 could
@@ -1141,22 +1341,24 @@ pub fn query_dir_report(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<Query
         let mut file_prefilter = file
             .meta
             .as_ref()
-            .filter(|_| file.compressed && validated_v4 && prefilter.is_active())
+            .filter(|_| file.compressed && trusted && prefilter.is_active())
             .map(|meta| prefilter.file((meta.min_ts_ms, meta.max_ts_ms)));
+        let checked = file_prefilter.is_some();
+        if !file.compressed && prefilter.is_active() {
+            file_prefilter = Some(prefilter.file((0, u64::MAX)));
+        }
         let mut decoder = LineDecoder::default();
         // Count a sealed-index integrity mismatch once for this segment even if remaining
         // zstd lines still parse cleanly (R16#21).
         let mut file_corrupt = trust == MetaTrust::IntegrityMismatch;
-        let compact_threshold = limit.saturating_mul(2).max(64);
-        let mut held_projected_bytes: usize = newest.iter().map(|(_, _, b)| *b).sum();
-        let byte_compact_cap = max_bytes.saturating_mul(2).max(64 * 1024);
         let mut line_idx = 0_usize;
-        let file_order = file.file_order;
         let ok = stream_store_file_lines(file, |line| {
             let cur_line = line_idx;
             line_idx = line_idx.saturating_add(1);
             if let Some(filter) = &mut file_prefilter
                 && !filter.line_might_match(line)
+                // Nobody has checked the lines of an active file yet.
+                && (checked || decoder.is_intact_record(line))
             {
                 return;
             }
@@ -1172,25 +1374,7 @@ pub fn query_dir_report(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<Query
                             file_order,
                             line_idx: cur_line,
                         };
-                        if discarded_max_rank.is_some_and(|cut| rank <= cut) {
-                            truncated = true;
-                            return;
-                        }
-                        let row_bytes = serialized_row_bytes(&r);
-                        held_projected_bytes = held_projected_bytes.saturating_add(row_bytes);
-                        newest.push((rank, r, row_bytes));
-                        if newest.len() >= compact_threshold
-                            || held_projected_bytes > byte_compact_cap
-                        {
-                            compact_newest(
-                                &mut newest,
-                                limit,
-                                max_bytes,
-                                &mut truncated,
-                                &mut discarded_max_rank,
-                            );
-                            held_projected_bytes = newest.iter().map(|(_, _, b)| *b).sum();
-                        }
+                        newest.borrow_mut().offer(rank, r);
                     }
                 }
                 DecodedLine::Corrupt => {
@@ -1204,18 +1388,13 @@ pub fn query_dir_report(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<Query
         if file_corrupt || !ok {
             unreadable += 1;
         }
-        compact_newest(
-            &mut newest,
-            limit,
-            max_bytes,
-            &mut truncated,
-            &mut discarded_max_rank,
-        );
+        newest.borrow_mut().compact();
     }
+    let newest = newest.into_inner();
     Ok(QueryReport {
-        records: newest.into_iter().map(|(_, r, _)| r).collect(),
-        truncated,
-        discarded_max_ts: discarded_max_rank.map(|r| r.ts_ms),
+        records: newest.rows.into_iter().map(|(_, r, _)| r).collect(),
+        truncated: newest.truncated,
+        discarded_max_ts: newest.discarded.map(|r| r.ts_ms),
         ..gap_report(dir, spec, unreadable)
     })
 }
@@ -1265,7 +1444,8 @@ pub(crate) fn scan_matching(
     let counts = scan_lines_with_prefilter(
         dir,
         |meta| meta.matches_query(spec),
-        Some(&prefilter),
+        Some((spec, &prefilter)),
+        |_, _| false,
         |row, _| {
             if spec.matches(row) {
                 visit(row);
@@ -1502,10 +1682,10 @@ struct GroupAcc {
 }
 
 impl GroupAcc {
-    fn observe(&mut self, rec: &Row, metric_field: Option<&str>) {
-        self.count += 1;
+    fn observe(&mut self, rec: &Row, metric_field: Option<&str>, n: u64) {
+        self.count += n;
         if rec.level >= Severity::Error {
-            self.error_count += 1;
+            self.error_count += n;
         }
         if let Some(field) = metric_field
             && let Some(val) = rec.fields.get(field).and_then(serde_json::Value::as_f64)
@@ -1621,11 +1801,39 @@ impl<'a> Aggregator<'a> {
         }
     }
     pub fn observe(&mut self, rec: &Row) {
-        self.scanned_records += 1;
+        self.observe_many(rec, 1);
+    }
+    /// Can all records of `block` be counted from the index?
+    fn counts_alone(&self, block: &blocks::Block) -> bool {
+        let spec = self.spec;
+        let filter = &spec.filter;
+        spec.metric_field.is_none()
+            && spec
+                .group_by
+                .iter()
+                .all(|dim| dim == "service" || dim == "level")
+            && filter.code.is_none()
+            && filter.contains.is_none()
+            && filter.filter.is_none()
+            && filter.field_equals.is_empty()
+            && block
+                .within(
+                    filter.from_ms.unwrap_or(0),
+                    filter.to_ms.unwrap_or(u64::MAX),
+                )
+                .is_some()
+            && spec
+                .bucket_ms
+                .filter(|&b| b > 0)
+                .is_none_or(|b| block.min_ts_ms / b == block.max_ts_ms / b)
+    }
+    /// Account for `n` records that are like `rec`, except for its metric.
+    fn observe_many(&mut self, rec: &Row, n: u64) {
+        self.scanned_records += n;
         if !self.spec.filter.matches(rec) {
             return;
         }
-        self.matched_records += 1;
+        self.matched_records += n;
         let bucket = self
             .spec
             .bucket_ms
@@ -1636,13 +1844,15 @@ impl<'a> Aggregator<'a> {
         let at_capacity = self.groups.len() >= MAX_AGGREGATE_GROUPS;
         match self.groups.entry((bucket, key)) {
             std::collections::btree_map::Entry::Occupied(mut entry) => {
-                entry.get_mut().observe(rec, metric_field);
+                entry.get_mut().observe(rec, metric_field, n);
             }
             std::collections::btree_map::Entry::Vacant(entry) if !at_capacity => {
-                entry.insert(GroupAcc::default()).observe(rec, metric_field);
+                entry
+                    .insert(GroupAcc::default())
+                    .observe(rec, metric_field, n);
             }
             std::collections::btree_map::Entry::Vacant(_) => {
-                self.dropped_group_records += 1;
+                self.dropped_group_records += n;
             }
         }
     }
@@ -1696,17 +1906,35 @@ pub fn aggregate_dir(
     dir: impl AsRef<Path>,
     spec: &AggregateSpec,
 ) -> Result<AggregateResult, FsError> {
-    let mut acc = Aggregator::new(spec);
     let prefilter = LinePrefilter::from_query(&spec.filter);
-    let counts = scan_lines_with_prefilter(
-        dir.as_ref(),
-        |meta| meta.matches_query(&spec.filter),
-        Some(&prefilter),
-        |rec, _| {
-            acc.observe(rec);
-            ControlFlow::Continue(())
-        },
-    )?;
+    let scan = |use_counts: bool| {
+        let acc = std::cell::RefCell::new(Aggregator::new(spec));
+        let counts = scan_lines_with_prefilter(
+            dir.as_ref(),
+            |meta| meta.matches_query(&spec.filter),
+            Some((&spec.filter, &prefilter)),
+            |blocks, block| {
+                let mut acc = acc.borrow_mut();
+                let counted = use_counts && acc.counts_alone(block);
+                if counted {
+                    for (row, n) in blocks.count_rows(block) {
+                        acc.observe_many(&row, n);
+                    }
+                }
+                counted
+            },
+            |rec, _| {
+                acc.borrow_mut().observe(rec);
+                ControlFlow::Continue(())
+            },
+        );
+        counts.map(|counts| (acc.into_inner(), counts))
+    };
+    let (mut acc, mut counts) = scan(true)?;
+    if acc.dropped_group_records > 0 {
+        // Which groups come first, and are kept, depends on every record.
+        (acc, counts) = scan(false)?;
+    }
     acc.scanned_records += counts.skipped_records;
     let mut reasons = Vec::new();
     if counts.unreadable > 0 {

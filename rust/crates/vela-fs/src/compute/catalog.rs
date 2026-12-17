@@ -2,7 +2,7 @@ use super::super::SegmentMeta;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     hash::{DefaultHasher, Hash, Hasher},
     path::Path,
 };
@@ -18,6 +18,17 @@ pub struct Field {
     omit: bool,
 }
 impl Field {
+    /// Count a value of a structural field that [`Self::add`] has seen before.
+    fn add_again(&mut self, s: &str) -> bool {
+        let Some(count) = self.top.get_mut(s) else {
+            return false;
+        };
+        *count += 1;
+        self.present += 1;
+        *self.types.get_mut("string").expect("has text") += 1;
+        true
+    }
+
     fn add(&mut self, ty: &'static str, value: &Value, structural: bool) {
         self.present += 1;
         if let Some(count) = self.types.get_mut(ty) {
@@ -83,21 +94,41 @@ pub struct Catalog {
     pub capped: bool,
     seal: u64,
 }
-fn field_mut<'a>(fields: &'a mut BTreeMap<String, Field>, name: &str) -> &'a mut Field {
-    if !fields.contains_key(name) {
-        fields.insert(name.to_owned(), Field::default());
-    }
-    fields.get_mut(name).expect("inserted above")
+/// Builds a [`Catalog`]. Records of one stream mostly have the same fields in
+/// the same order, so each field is first looked for where the last one was.
+#[derive(Default)]
+pub struct CatalogBuilder {
+    fields: Vec<(Box<str>, Field)>,
+    places: HashMap<Box<str>, usize>,
+    total: u64,
+    capped: bool,
 }
-impl Catalog {
+impl CatalogBuilder {
+    /// The field `prefix` + `name`. `None` if it is new and there are too many.
+    fn field(&mut self, at: &mut usize, prefix: &str, name: &str) -> Option<&mut Field> {
+        let expected = self
+            .fields
+            .get(*at)
+            .is_some_and(|(have, _)| have.strip_prefix(prefix) == Some(name));
+        if !expected {
+            let path: Box<str> = [prefix, name].concat().into();
+            *at = if let Some(&place) = self.places.get(&path) {
+                place
+            } else if self.fields.len() >= 512 && !prefix.is_empty() {
+                return None;
+            } else {
+                self.places.insert(path.clone(), self.fields.len());
+                self.fields.push((path, Field::default()));
+                self.fields.len() - 1
+            };
+        }
+        *at += 1;
+        Some(&mut self.fields[*at - 1].1)
+    }
+
     pub(crate) fn observe(&mut self, row: &vela_core::Row, event: Option<&str>) {
-        let Self {
-            fields,
-            total,
-            capped,
-            ..
-        } = self;
-        *total += 1;
+        self.total += 1;
+        let mut at = 0;
         for (name, text) in [
             ("service", Some(row.service.as_str())),
             ("level", Some(row.level.as_str())),
@@ -105,9 +136,13 @@ impl Catalog {
             ("trace_id", row.trace_id.as_deref()),
             ("msg", Some(row.msg.as_str())),
         ] {
-            if let Some(s) = text {
+            if let Some(s) = text
+                && let Some(field) = self.field(&mut at, "", name)
+            {
                 let structural = matches!(name, "service" | "level" | "event_name");
-                let field = field_mut(fields, name);
+                if structural && field.add_again(s) {
+                    continue;
+                }
                 if structural || field.distinct.len() <= 128 {
                     field.add("string", &Value::from(s), structural);
                 } else {
@@ -116,25 +151,13 @@ impl Catalog {
                 }
             }
         }
-        field_mut(fields, "ts_ms").add(
-            if i64::try_from(row.ts_ms).is_ok() {
-                "int"
-            } else {
-                "uint"
-            },
-            &row.ts_ms.into(),
-            false,
-        );
-        let mut path = String::from("attributes.");
+        if let Some(field) = self.field(&mut at, "", "ts_ms") {
+            let int = i64::try_from(row.ts_ms).is_ok();
+            field.add(if int { "int" } else { "uint" }, &row.ts_ms.into(), false);
+        }
         for (k, v) in &row.fields {
             if k.len() > 256 || k.is_empty() {
-                *capped = true;
-                continue;
-            }
-            path.truncate("attributes.".len());
-            path.push_str(k);
-            if fields.len() >= 512 && !fields.contains_key(&path) {
-                *capped = true;
+                self.capped = true;
                 continue;
             }
             let ty = match v {
@@ -147,9 +170,34 @@ impl Catalog {
                 Value::Object(_) => "object",
                 Value::Array(_) => "array",
             };
-            field_mut(fields, &path).add(ty, v, false);
+            if let Some(field) = self.field(&mut at, "attributes.", k) {
+                field.add(ty, v, false);
+            } else {
+                self.capped = true;
+            }
         }
     }
+
+    /// Source chains expose the compatibility code as the event name.
+    pub fn observe_source(&mut self, row: &vela_core::Row) {
+        self.observe(row, row.code.as_deref());
+    }
+
+    #[must_use]
+    pub fn finish(self) -> Catalog {
+        Catalog {
+            fields: self
+                .fields
+                .into_iter()
+                .map(|(name, field)| (name.into(), field))
+                .collect(),
+            total: self.total,
+            capped: self.capped,
+            seal: 0,
+        }
+    }
+}
+impl Catalog {
     pub(super) fn merge(&mut self, other: Self) {
         self.total += other.total;
         self.capped |= other.capped;

@@ -292,7 +292,7 @@ level/service counts from segment indexes. Its `written_records` and
 Go, Node, and Python sinks).
 
 A healthy stream contains `owner.lock`, `policy.json`, one or a few
-`active-<n>.jsonl` files, and `seg-<n>.jsonl.zst` / `seg-<n>.idx.json` pairs.
+`active-<n>.jsonl` files, and `seg-<n>.jsonl.zst` / `seg-<n>.idx.json` pairs, most with a `seg-<n>.blocks`.
 Lingering `*.tmp` files or a segment without an index are cleaned up by the
 next owner start.
 
@@ -390,8 +390,19 @@ Records dropped while the disk was full are lost by design.
 A segment that fails to decompress or fails its checksum is skipped, counted,
 and makes queries over it `partial` (`source ... is missing input`). It is
 not repaired. Retention deletes it in time; to remove it earlier, stop the
-owner and delete both `seg-<n>.jsonl.zst` and `seg-<n>.idx.json`, accepting
-the loss.
+owner and delete `seg-<n>.jsonl.zst`, `seg-<n>.idx.json` and `seg-<n>.blocks`,
+accepting the loss.
+
+A query reports damage in what it reads. `vela serve` reads every segment once a
+day, writes damaged ones to its log, and makes queries over them `partial`. To
+check a stream that has no server:
+
+```bash
+vela maintain --dir /var/lib/myapp/logs --verify --json
+```
+
+`verified.damaged` lists the damaged file numbers, and the command exits with an
+error if there are any. After you restore a file from a backup, run it again.
 
 ## Cut over from a legacy directory
 

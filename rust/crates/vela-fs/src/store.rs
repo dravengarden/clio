@@ -5,6 +5,7 @@
 //! then compressed and deleted. Now only the process holding `owner.lock`
 //! creates, renames, or deletes files, and the active file is never renamed.
 
+use crate::blocks::BlocksBuilder;
 use crate::fs_security;
 use crate::layout::{
     self, LOCK_FILE, StoreName, active_name, idx_name, parse_store_name, seg_name,
@@ -485,6 +486,7 @@ impl StreamCore {
         let mut actives = BTreeSet::new();
         let mut segments = BTreeSet::new();
         let mut indexes = BTreeSet::new();
+        let mut blocks = Vec::new();
         let mut max_n = 0_u64;
         for entry in fs::read_dir(&self.dir)? {
             let entry = entry?;
@@ -514,6 +516,8 @@ impl StreamCore {
                 None => {
                     if name == HALTED_FILE {
                         self.halted = true;
+                    } else if let Some(n) = layout::parse_blocks_name(&name) {
+                        blocks.push(n);
                     } else if let Some(n) = layout::parse_quarantine_name(&name) {
                         max_n = max_n.max(n);
                     } else if let Some(stem) = name.strip_suffix(".len")
@@ -548,6 +552,11 @@ impl StreamCore {
             } else {
                 ambiguous_gens.insert(n);
             }
+        }
+        for n in blocks {
+            self.open_freed_bytes = self
+                .open_freed_bytes
+                .saturating_add(remove_orphan_blocks(&self.dir, n));
         }
         let mut open_raw = Vec::new();
         for &n in &actives {
@@ -1289,6 +1298,8 @@ struct SegmentSummaryBuilder {
     span_overflow: bool,
     code_overflow: bool,
     decoder: LineDecoder,
+    catalog: crate::compute::CatalogBuilder,
+    blocks: BlocksBuilder,
 }
 
 impl SegmentSummaryBuilder {
@@ -1313,8 +1324,9 @@ impl SegmentSummaryBuilder {
                 code_bloom: None,
                 search: None,
                 payload_tag: None,
+                blocks: None,
                 meta_checksum: None,
-                catalog: Some(crate::compute::Catalog::default()),
+                catalog: None,
             },
             services: BTreeSet::new(),
             services_bytes: 0,
@@ -1326,6 +1338,8 @@ impl SegmentSummaryBuilder {
             span_overflow: false,
             code_overflow: false,
             decoder: LineDecoder::default(),
+            catalog: crate::compute::CatalogBuilder::default(),
+            blocks: BlocksBuilder::default(),
         }
     }
 
@@ -1340,25 +1354,28 @@ impl SegmentSummaryBuilder {
         } else {
             None
         };
+        if let vela_core::Line::Definition(id, _) = &decoded {
+            self.blocks.definition(*id, line);
+        }
         let Some(rec) = self.decoder.accept(decoded) else {
             return Ok(());
         };
         if self.decoder.unresolved() > 0 {
             return Err(());
         }
-        if let Some(c) = &mut self.meta.catalog {
-            c.observe(&rec, event.as_deref());
-        }
+        self.catalog.observe(&rec, event.as_deref());
 
         self.search.observe(&rec);
+        self.blocks.record(&rec);
         self.meta.min_ts_ms = self.meta.min_ts_ms.min(rec.ts_ms);
         self.meta.max_ts_ms = self.meta.max_ts_ms.max(rec.ts_ms);
         self.meta.record_count += 1;
-        *self
-            .meta
-            .level_counts
-            .entry(rec.level.as_str().to_owned())
-            .or_insert(0) += 1;
+        let level = rec.level.as_str();
+        if let Some(count) = self.meta.level_counts.get_mut(level) {
+            *count += 1;
+        } else {
+            self.meta.level_counts.insert(level.to_owned(), 1);
+        }
         if !self.services_overflow && !self.services.contains(&rec.service) {
             let next_bytes = self.services_bytes.saturating_add(rec.service.len());
             if self.services.len() >= MAX_INDEX_SERVICES_COUNT
@@ -1419,11 +1436,12 @@ impl SegmentSummaryBuilder {
         Ok(())
     }
 
-    fn finish(mut self) -> SegmentMeta {
+    fn finish(mut self) -> (SegmentMeta, BlocksBuilder) {
         if self.meta.record_count == 0 {
             self.meta.min_ts_ms = 0;
         }
         self.meta.search = self.search.finish();
+        self.meta.catalog = Some(self.catalog.finish());
         self.meta.services = if self.services_overflow {
             Vec::new()
         } else {
@@ -1447,15 +1465,16 @@ impl SegmentSummaryBuilder {
                 self.code_hashes.len(),
             );
         }
-        self.meta
+        (self.meta, self.blocks)
     }
 }
 
 /// Stream-validate and summarize the committed prefix of `active-<n>.jsonl` in O(1) RAM (R16#18).
-fn summarize_active_file_checked(path: &Path) -> io::Result<(u64, SegmentMeta)> {
+fn summarize_active_file_checked(path: &Path) -> io::Result<(u64, SegmentMeta, BlocksBuilder)> {
     let prefix_len = committed_active_prefix_len(path)?;
     if prefix_len == 0 {
-        return Ok((0, SegmentSummaryBuilder::new(0).finish()));
+        let (meta, blocks) = SegmentSummaryBuilder::new(0).finish();
+        return Ok((0, meta, blocks));
     }
     let f = fs_security::open_private_file_read(path)?;
     let mut reader = BufReader::new(f.take(prefix_len));
@@ -1485,6 +1504,7 @@ fn summarize_active_file_checked(path: &Path) -> io::Result<(u64, SegmentMeta)> 
                 "active file contains corrupt or unresolved line",
             )
         })?;
+        builder.blocks.end_line(n);
     }
     if read_total != prefix_len {
         return Err(io::Error::new(
@@ -1492,7 +1512,8 @@ fn summarize_active_file_checked(path: &Path) -> io::Result<(u64, SegmentMeta)> 
             "active file truncated during streaming summary",
         ));
     }
-    Ok((prefix_len, builder.finish()))
+    let (meta, blocks) = builder.finish();
+    Ok((prefix_len, meta, blocks))
 }
 
 /// Unlink raw active file FIRST, sync directory (propagating any error!), and only then
@@ -1546,8 +1567,8 @@ pub(crate) fn compress_with_delta_budgeted_with_access(
     access: fs_security::EvidenceAccess,
 ) -> Result<bool, FsError> {
     let active = dir.join(active_name(n));
-    let (prefix_len, mut meta) = match summarize_active_file_checked(&active) {
-        Ok(pair) => pair,
+    let (prefix_len, mut meta, mut blocks) = match summarize_active_file_checked(&active) {
+        Ok(summary) => summary,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(err) => return Err(err.into()),
     };
@@ -1581,10 +1602,22 @@ pub(crate) fn compress_with_delta_budgeted_with_access(
         .map_or(64 * 1024, |v| v.len() as u64)
         .saturating_add(256);
     let raw_len = prefix_len;
-    let zstd_upper = raw_len.saturating_add(raw_len / 64).saturating_add(4096);
+    let cuts = blocks.finish();
+    let zstd_upper = raw_len
+        .saturating_add(raw_len / 64)
+        .saturating_add(4096 + 64 * cuts.len() as u64);
     let workspace_upper = zstd_upper.saturating_add(idx_upper);
+    let mut blocks = Some(blocks);
     let budget_guard = if let Some(hook) = disk_budget {
-        let Some(g) = hook.try_reserve(workspace_upper) else {
+        let with_blocks = blocks.as_ref().map_or(0, BlocksBuilder::upper_bound);
+        let guard = hook
+            .try_reserve(workspace_upper.saturating_add(with_blocks))
+            .or_else(|| {
+                // The block index is optional. The segment is not.
+                blocks = None;
+                hook.try_reserve(workspace_upper)
+            });
+        let Some(g) = guard else {
             return Ok(false);
         };
         Some(g)
@@ -1595,27 +1628,16 @@ pub(crate) fn compress_with_delta_budgeted_with_access(
     let res = (|| -> Result<(u64, u64), FsError> {
         let seg = dir.join(seg_name(n));
         let mut pinned = fs_security::create_pinned_evidence_temp_file(&seg, access)?;
-        let out = pinned
+        let mut out = pinned
             .file
             .take()
             .ok_or_else(|| FsError::Io(io::Error::other("missing pinned temp file handle")))?;
-        let written = (|| -> io::Result<()> {
-            let src = fs_security::open_private_file_read(&active)?;
-            let mut limited = src.take(prefix_len);
-            let mut enc = zstd::stream::write::Encoder::new(out, zstd_level)?;
-            enc.include_checksum(true)?;
-            let copied = io::copy(&mut limited, &mut enc)?;
-            if copied != prefix_len {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "active file truncated during streaming compression",
-                ));
-            }
-            enc.finish()?.sync_all()
-        })();
-        if let Err(err) = written {
-            return Err(err.into());
-        }
+        // An active file that became shorter fails as an unexpected end. The
+        // comparison below catches any other change.
+        let src = fs_security::open_private_file_read(&active)?;
+        let frames = crate::blocks::compress(src.take(prefix_len), &cuts, zstd_level, &mut out)?;
+        out.sync_all()?;
+        drop(out);
         // Stream-verify the compressed copy byte-for-byte against the committed raw prefix (R16#18).
         if !compressed_matches_committed_raw(&pinned.path, &active) {
             return Err(FsError::Io(io::Error::other("compressed segment mismatch")));
@@ -1624,16 +1646,30 @@ pub(crate) fn compress_with_delta_budgeted_with_access(
             fs_security::AtomicWriteOutcome::Synced => {}
             fs_security::AtomicWriteOutcome::PublishedUnsynced(err) => return Err(err.into()),
         }
+        let sealed_ms = now_epoch_ms();
         meta.seal_for_segment(&seg)?;
         let idx = dir.join(idx_name(n));
+        // Before the index, which completes the segment. A crash in between
+        // leaves a file that no later segment matches.
+        let blocks_path = dir.join(layout::blocks_name(n));
+        let blocks_len = blocks
+            .and_then(|blocks| blocks.encode(&meta, &frames, sealed_ms))
+            .filter(|bytes| fs_security::atomic_write_evidence(&blocks_path, bytes, access).is_ok())
+            .map_or(0, |bytes| bytes.len() as u64);
         if let Err(err) = crate::atomic_write_json_with_access(&idx, &meta, access) {
+            let _ = fs::remove_file(&blocks_path);
             let _ = fs::remove_file(&seg);
             return Err(err);
         }
         let idx_len = idx.metadata().map_or(0, |m| m.len());
         let removed_raw = remove_active_and_sidecar(&active)?;
         sync_dir(dir);
-        Ok((meta.compressed_bytes.saturating_add(idx_len), removed_raw))
+        Ok((
+            meta.compressed_bytes
+                .saturating_add(idx_len)
+                .saturating_add(blocks_len),
+            removed_raw,
+        ))
     })();
 
     match res {
@@ -1678,7 +1714,7 @@ fn summarize_checked(bytes: &[u8]) -> Result<SegmentMeta, ()> {
         let line = std::str::from_utf8(raw_line).map_err(|_| ())?;
         builder.feed_line(line)?;
     }
-    Ok(builder.finish())
+    Ok(builder.finish().0)
 }
 
 /// Retire any duplicate raw `active-<n>.jsonl` for generation `n`, unlink the finalized
@@ -1708,13 +1744,16 @@ fn remove_segment_checked(dir: &Path, payload: &Path) -> Result<u64, FsError> {
         Err(err) => return Err(err.into()),
     }
 
-    let sidecar = if let Some(StoreName::Segment(n)) = parse_store_name(name) {
-        Some(payload.with_file_name(idx_name(n)))
+    let sidecars = if let Some(StoreName::Segment(n)) = parse_store_name(name) {
+        vec![idx_name(n), layout::blocks_name(n)]
     } else {
         name.strip_suffix(".jsonl.zst")
-            .map(|stem| payload.with_file_name(format!("{stem}.meta.json")))
+            .map(|stem| format!("{stem}.meta.json"))
+            .into_iter()
+            .collect()
     };
-    if let Some(sc) = sidecar {
+    for sc in sidecars {
+        let sc = payload.with_file_name(sc);
         // Measure strictly with `symlink_metadata` so unlinking a symlink sidecar never credits
         // its referent's size toward the global cap (R15#12).
         let sc_len = match fs::symlink_metadata(&sc) {
@@ -1729,6 +1768,20 @@ fn remove_segment_checked(dir: &Path, payload: &Path) -> Result<u64, FsError> {
         }
     }
     Ok(freed)
+}
+
+/// Remove the block index of a segment that is gone or was never completed, such
+/// as one reclaimed by an older version. The caller owns the stream.
+pub(crate) fn remove_orphan_blocks(dir: &Path, n: u64) -> u64 {
+    let path = dir.join(layout::blocks_name(n));
+    let exists = |name: String| dir.join(name).symlink_metadata().is_ok();
+    let Ok(file) = fs::symlink_metadata(&path) else {
+        return 0;
+    };
+    if exists(seg_name(n)) && exists(idx_name(n)) || fs::remove_file(&path).is_err() {
+        return 0;
+    }
+    file.len()
 }
 
 /// Delete the oldest segments past `retain_seconds` or while over `max_bytes`.
@@ -1860,7 +1913,7 @@ pub(crate) fn retain_with_delta_with_access(
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map_or(now_ms, |d| d.as_millis() as u64);
-        let Ok((_, checked_meta)) = summarize_active_file_checked(path) else {
+        let Ok((_, checked_meta, _)) = summarize_active_file_checked(path) else {
             // Corrupt complete line in raw file: keep file so readers report unreadable (#23).
             continue;
         };
@@ -1916,8 +1969,10 @@ pub(crate) fn segment_generation_bytes(dir: &Path, seg_path: &Path) -> u64 {
     let mut total = fs::symlink_metadata(seg_path).map_or(0, |m| m.len());
     if let Some(name) = seg_path.file_name().and_then(|n| n.to_str()) {
         if let Some(StoreName::Segment(n)) = parse_store_name(name) {
-            total = total
-                .saturating_add(fs::symlink_metadata(dir.join(idx_name(n))).map_or(0, |m| m.len()));
+            for sidecar in [idx_name(n), layout::blocks_name(n)] {
+                total = total
+                    .saturating_add(fs::symlink_metadata(dir.join(sidecar)).map_or(0, |m| m.len()));
+            }
         } else if let Some(stem) = name.strip_suffix(".jsonl.zst") {
             let meta_path = dir.join(format!("{stem}.meta.json"));
             total = total.saturating_add(fs::symlink_metadata(meta_path).map_or(0, |m| m.len()));
@@ -2414,7 +2469,7 @@ pub fn oldest_evictable_raw_dir(
     raws.retain(|p| !pins.covers(p));
     let mut best: Option<(u64, u64, String)> = None;
     for path in raws {
-        let Ok((_, checked_meta)) = summarize_active_file_checked(path) else {
+        let Ok((_, checked_meta, _)) = summarize_active_file_checked(path) else {
             continue;
         };
         let len = active_generation_bytes(path);
@@ -2486,7 +2541,7 @@ pub(crate) fn oldest_evictable_sealed_raw_in(
     for &n in allowed_sealed_gens.iter().filter(|n| !pins.contains(**n)) {
         let name = active_name(n);
         let path = dir.join(&name);
-        let Ok((_, checked_meta)) = summarize_active_file_checked(&path) else {
+        let Ok((_, checked_meta, _)) = summarize_active_file_checked(&path) else {
             continue;
         };
         let mtime_ms = path
@@ -2777,7 +2832,7 @@ pub fn retain_unopened_age_only_with_access(
             if !matches!(layout::parse_store_name(fname), Some(StoreName::Active(_))) {
                 continue;
             }
-            let Ok((_, summary)) = summarize_active_file_checked(&raw_path) else {
+            let Ok((_, summary, _)) = summarize_active_file_checked(&raw_path) else {
                 continue;
             };
             let max_ts = summary.max_ts_ms;

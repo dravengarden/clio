@@ -527,7 +527,7 @@ pub fn schema(scan: &Scan, options: &Offline) -> Result<()> {
             &pace,
             pace.limits.max_memory_bytes.saturating_sub(4 << 20),
         )?;
-        let mut catalog = vela_fs::compute::Catalog::default();
+        let mut catalog = vela_fs::compute::CatalogBuilder::default();
         for batch in q.records.chunks(256) {
             if !pace.batch(0) {
                 break;
@@ -536,7 +536,12 @@ pub fn schema(scan: &Scan, options: &Offline) -> Result<()> {
                 catalog.observe_source(row);
             }
         }
-        (catalog, q.reasons, json!(q.sources_tried), q.coverage)
+        (
+            catalog.finish(),
+            q.reasons,
+            json!(q.sources_tried),
+            q.coverage,
+        )
     } else {
         let (catalog, reasons) = if let Some(root) = &scan.data_dir {
             vela_fs::compute::data_schema(root, &pace, &spec)

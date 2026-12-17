@@ -1,9 +1,9 @@
 //! Skip stored lines that cannot match a query before parsing them as JSON.
 //!
 //! A skipped line is never reported, so every test here is a necessary
-//! condition: when in doubt, the line is parsed. The caller uses the filter only
-//! on trusted sealed segments. Sealing refuses damaged lines and unresolved
-//! definitions, so skipping cannot hide either of them there.
+//! condition: when in doubt, the line is parsed. Sealing refuses damaged lines and
+//! unresolved definitions, so skipping cannot hide either of them in a trusted
+//! segment. In an active file, the caller also checks every skipped line.
 
 use memchr::memmem;
 use serde::de::{Deserializer as _, IgnoredAny, MapAccess, Visitor};
@@ -120,6 +120,7 @@ pub(crate) struct LinePrefilter<'n> {
     required: Option<Needle>,
     /// A key with its least number. A definition line can also supply it.
     at_least: Option<(memmem::Finder<'static>, &'n Cell<f64>)>,
+    number_key: &'n str,
     min_level: Option<Severity>,
     from_ms: Option<u64>,
     to_ms: Option<u64>,
@@ -159,6 +160,7 @@ impl<'n> LinePrefilter<'n> {
                 .map(|text| Needle::new(text, true)),
             required: None,
             at_least: None,
+            number_key: "",
             min_level: min_level.filter(|&level| level > Severity::Trace),
             from_ms: spec.from_ms,
             to_ms: spec.to_ms,
@@ -174,6 +176,7 @@ impl<'n> LinePrefilter<'n> {
                 self.required = Some(Needle::new(text, false));
             }
             Need::AtLeast(key, least) if is_verbatim_in_json(key) => {
+                self.number_key = key;
                 let key = format!("\"{key}\":");
                 self.at_least = Some((memmem::Finder::new(key.as_bytes()).into_owned(), least));
             }
@@ -192,12 +195,18 @@ impl<'n> LinePrefilter<'n> {
             || self.to_ms.is_some()
     }
 
+    /// Can a record in `block` have the number that the caller needs?
+    pub(crate) fn can_match(&self, block: &crate::blocks::Block) -> bool {
+        self.at_least
+            .as_ref()
+            .is_none_or(|(_, least)| block.can_reach(self.number_key, least))
+    }
+
     /// State for one file, whose lines must be offered in order.
     /// `ts_bounds` are the trusted oldest and newest times in the file.
     pub(crate) fn file(&self, ts_bounds: (u64, u64)) -> FilePrefilter<'_> {
         FilePrefilter {
-            check_time: self.from_ms.is_some_and(|from| ts_bounds.0 < from)
-                || self.to_ms.is_some_and(|to| ts_bounds.1 > to),
+            check_time: self.reaches_beyond(ts_bounds),
             filter: self,
             contains: self.contains.as_ref(),
             required: self.required.as_ref(),
@@ -206,6 +215,10 @@ impl<'n> LinePrefilter<'n> {
                 .as_ref()
                 .map(|(key, least)| AtLeast { key, least }),
         }
+    }
+
+    fn reaches_beyond(&self, (oldest, newest): (u64, u64)) -> bool {
+        self.from_ms.is_some_and(|from| oldest < from) || self.to_ms.is_some_and(|to| newest > to)
     }
 
     fn excluded_by_header(&self, line: &str, check_time: bool) -> bool {
@@ -231,6 +244,11 @@ pub(crate) struct FilePrefilter<'a> {
 }
 
 impl FilePrefilter<'_> {
+    /// The next lines are from a part of the file with these times.
+    pub(crate) fn enter(&mut self, ts_bounds: (u64, u64)) {
+        self.check_time = self.filter.reaches_beyond(ts_bounds);
+    }
+
     pub(crate) fn line_might_match(&mut self, line: &str) -> bool {
         let hay = line.as_bytes();
         // An escape can spell any needle, and any key, in another way.

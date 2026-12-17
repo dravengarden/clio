@@ -3,10 +3,11 @@
 mod catalog;
 mod project;
 use super::{
-    FsError, MAX_OFFLINE_LINE_BYTES, MetaTrust, TaggedFile, layout, pruned_watermark_checked,
-    read_bounded_line, scan_lines,
+    FsError, MAX_OFFLINE_LINE_BYTES, MetaTrust, TaggedFile,
+    blocks::{Block, Blocks},
+    layout, pruned_watermark_checked, read_bounded_line, scan_lines,
 };
-pub use catalog::Catalog;
+pub use catalog::{Catalog, CatalogBuilder};
 use std::io::Read;
 use std::{
     io::{self, BufReader},
@@ -61,10 +62,11 @@ fn decode_file(
     path: &Path,
     meta: Option<&super::SegmentMeta>,
     pace: &Pacer,
+    wanted: impl Fn(usize, &Block) -> bool,
     mut visit: impl FnMut(Row, Option<String>, u64),
 ) -> bool {
     let mut decoder = vela_core::LineDecoder::default();
-    let ok = scan(path, meta, pace, |s| {
+    let read = |s: &str| {
         if s.trim().is_empty() {
             return true;
         }
@@ -81,9 +83,101 @@ fn decode_file(
             visit(row, event, t);
         }
         true
-    })
-    .unwrap_or(false);
+    };
+    let ok = match meta.and_then(|meta| meta.blocks.as_ref()) {
+        Some(blocks) => scan_blocks(blocks, pace, wanted, read),
+        None => scan(path, meta, pace, read).unwrap_or(false),
+    };
     ok && decoder.unresolved() == 0
+}
+/// Read those blocks that `wanted` accepts. Returns whether all are intact.
+fn scan_blocks(
+    blocks: &Blocks,
+    pace: &Pacer,
+    wanted: impl Fn(usize, &Block) -> bool,
+    mut visit: impl FnMut(&str) -> bool,
+) -> bool {
+    let Ok(mut reader) = blocks.reader() else {
+        return false;
+    };
+    let mut intact = true;
+    for (number, block) in blocks.parts.iter().enumerate() {
+        if !wanted(number, block) {
+            continue;
+        }
+        if !pace.batch(block.stored_bytes()) {
+            return false;
+        }
+        let Ok(text) = reader.read(number) else {
+            intact = false;
+            continue;
+        };
+        // They replace all that apply here, so older ones do no harm.
+        for line in text.definitions {
+            intact &= visit(line);
+        }
+        for lines in text.lines.split_inclusive('\n').enumerate() {
+            // Decoding takes most of the time.
+            if lines.0 % 256 == 255 && !pace.batch(0) {
+                return false;
+            }
+            intact &= visit(lines.1);
+        }
+    }
+    intact && pace.batch(0)
+}
+/// Can a plan use the counts by service and level instead of the records?
+fn uses_counts(p: &PhysicalPlan, engine: &Engine<'_>) -> bool {
+    engine.ignores_time()
+        && p.logical
+            .plan
+            .fields
+            .values()
+            .all(|b| b.attr == "service" || b.attr == "level")
+}
+/// The windows of `p` that all records of `block` are in. `None` if only some
+/// of them are in one, or in the wanted time.
+fn windows(p: &PhysicalPlan, block: &Block, from_ms: u64, to_ms: u64) -> Option<u64> {
+    if !block.within(from_ms, to_ms)? {
+        return Some(0);
+    }
+    let mut windows = 0;
+    for (i, &(from, to)) in p.logical.ranges.values().enumerate() {
+        windows |= u64::from(block.within(from, to)?) << i;
+    }
+    Some(windows)
+}
+/// Push all records of those blocks whose counts suffice.
+fn push_counts(
+    segments: &[(std::path::PathBuf, super::SegmentMeta)],
+    p: &PhysicalPlan,
+    spec: &QuerySpec,
+    engine: &mut Engine<'_>,
+) {
+    let (from_ms, to_ms) = bounds(spec);
+    let mut slots = p.row();
+    for blocks in segments.iter().filter_map(|(_, m)| m.blocks.as_ref()) {
+        let mut counts = std::collections::BTreeMap::new();
+        for block in &blocks.parts {
+            if let Some(windows) = windows(p, block, from_ms, to_ms).filter(|&w| w != 0) {
+                for (row, n) in blocks.count_rows(block) {
+                    counts
+                        .entry((windows, row.service.clone(), row.level))
+                        .or_insert((row, 0))
+                        .1 += n;
+                }
+            }
+        }
+        for (row, n) in counts.into_values() {
+            if spec.matches(&row) {
+                slots.project(p, &row, None);
+                engine.push_many(row.ts_ms, &mut slots, n);
+            }
+        }
+    }
+}
+fn bounds(spec: &QuerySpec) -> (u64, u64) {
+    (spec.from_ms.unwrap_or(0), spec.to_ms.unwrap_or(u64::MAX))
 }
 fn ordered<T: Send + Sync, R: Send>(
     chunk: &[T],
@@ -101,13 +195,6 @@ fn ordered<T: Send + Sync, R: Send>(
         }
     });
 }
-impl Catalog {
-    /// Source chains expose the compatibility code as the event name.
-    pub fn observe_source(&mut self, row: &Row) {
-        self.observe(row, row.code.as_deref());
-    }
-}
-
 fn has_filters(spec: &QuerySpec) -> bool {
     spec.service.is_some()
         || spec.contains.is_some()
@@ -156,12 +243,32 @@ fn scan_into<'a>(
     }
     let mut slots = p.row();
     let lower = spec.from_ms.unwrap_or(0).max(from(p));
-    filtered_history(dir, lower, pace, spec, |row, event, _| {
-        if spec.matches(row) {
-            slots.project(p, row, event);
-            engine.push(row.ts_ms, &mut slots);
-        }
-    })
+    // A condition on anything but service, level and time needs the records.
+    let counting = uses_counts(p, engine)
+        && spec.contains.is_none()
+        && spec.code.is_none()
+        && spec.field_equals.is_empty()
+        && spec.filter.is_none();
+    let mut listing = layout::list_for_query(dir, Some(pace))?;
+    if counting {
+        push_counts(&listing.segments, p, spec, engine);
+    }
+    let (from_ms, to_ms) = bounds(spec);
+    let wanted = |block: &Block| !counting || windows(p, block, from_ms, to_ms).is_none();
+    Ok(matching_history(
+        dir,
+        &mut listing,
+        lower,
+        pace,
+        spec,
+        wanted,
+        |row, event, _| {
+            if spec.matches(row) {
+                slots.project(p, row, event);
+                engine.push(row.ts_ms, &mut slots);
+            }
+        },
+    ))
 }
 
 pub fn data_schema(
@@ -190,7 +297,7 @@ pub fn filtered_schema(
     let lower = spec.from_ms.unwrap_or(0);
     let upper = spec.to_ms.unwrap_or(u64::MAX);
     let time_only = !has_filters(spec);
-    let observe = |catalog: &mut Catalog, row: &Row, event: Option<&str>| {
+    let observe = |catalog: &mut CatalogBuilder, row: &Row, event: Option<&str>| {
         if spec.matches(row) {
             catalog.observe(row, event);
         }
@@ -222,11 +329,17 @@ pub fn filtered_schema(
                 {
                     return (c, true);
                 }
-                let mut c = Catalog::default();
-                let ok = decode_file(path, Some(m), pace, |r, e, _| {
-                    observe(&mut c, &r, e.as_deref());
-                });
-                (c, ok)
+                let mut c = CatalogBuilder::default();
+                let ok = decode_file(
+                    path,
+                    Some(m),
+                    pace,
+                    |_, _| true,
+                    |r, e, _| {
+                        observe(&mut c, &r, e.as_deref());
+                    },
+                );
+                (c.finish(), ok)
             },
             |(c, ok)| {
                 fields.merge(c);
@@ -238,9 +351,17 @@ pub fn filtered_schema(
         if pace.expired() {
             break;
         }
-        let ok = decode_file(&path, None, pace, |r, e, _| {
-            observe(&mut fields, &r, e.as_deref());
-        });
+        let mut c = CatalogBuilder::default();
+        let ok = decode_file(
+            &path,
+            None,
+            pace,
+            |_, _| true,
+            |r, e, _| {
+                observe(&mut c, &r, e.as_deref());
+            },
+        );
+        fields.merge(c.finish());
         unreadable += usize::from(!ok && !pace.expired());
     }
     Ok((fields, reasons(dir, unreadable, lower)))
@@ -261,13 +382,49 @@ pub fn filtered_history(
     lower: u64,
     pace: &Pacer,
     spec: &QuerySpec,
-    mut visit: impl FnMut(&Row, Option<&str>, u64),
+    visit: impl FnMut(&Row, Option<&str>, u64),
 ) -> Result<Vec<String>, FsError> {
     dir.read_dir()?;
-    let mut listing = layout::list_paced(dir, Some(pace))?;
-    listing
-        .segments
-        .retain(|(path, m)| !pace.expired() && (m.matches_query(spec) || !verified(path, m, pace)));
+    let mut listing = layout::list_for_query(dir, Some(pace))?;
+    Ok(matching_history(
+        dir,
+        &mut listing,
+        lower,
+        pace,
+        spec,
+        |_| true,
+        visit,
+    ))
+}
+fn matching_history(
+    dir: &Path,
+    listing: &mut layout::Listing,
+    lower: u64,
+    pace: &Pacer,
+    spec: &QuerySpec,
+    wanted: impl Fn(&Block) -> bool + Sync,
+    mut visit: impl FnMut(&Row, Option<&str>, u64),
+) -> Vec<String> {
+    let mut selected = std::collections::HashMap::new();
+    listing.segments.retain(|(path, m)| {
+        if pace.expired() {
+            return false;
+        }
+        let Some(blocks) = &m.blocks else {
+            return m.matches_query(spec) || !verified(path, m, pace);
+        };
+        let mut keep = blocks.select(spec);
+        for (keep, block) in keep.iter_mut().zip(&blocks.parts) {
+            *keep = *keep && wanted(block);
+        }
+        let any = keep.contains(&true);
+        if any {
+            selected.insert(path.clone(), keep);
+        }
+        any
+    });
+    let selected = &selected;
+    let wanted = |path: &Path, number: usize| selected.get(path).is_none_or(|keep| keep[number]);
     let mut unreadable = listing.unreadable;
     let workers = pace
         .limits
@@ -284,14 +441,20 @@ pub fn filtered_history(
                 let task = scope.spawn(move || {
                     let mut batch = Vec::new();
                     let mut size = 0;
-                    let ok = decode_file(path, Some(m), pace, |r, e, t| {
-                        size += 512 + super::serialized_row_bytes(&r) * 4;
-                        batch.push((r, e, t));
-                        if size >= 131_072 {
-                            let _ = tx.send(std::mem::take(&mut batch));
-                            size = 0;
-                        }
-                    });
+                    let ok = decode_file(
+                        path,
+                        Some(m),
+                        pace,
+                        |n, _| wanted(path, n),
+                        |r, e, t| {
+                            size += 512 + super::serialized_row_bytes(&r) * 4;
+                            batch.push((r, e, t));
+                            if size >= 131_072 {
+                                let _ = tx.send(std::mem::take(&mut batch));
+                                size = 0;
+                            }
+                        },
+                    );
                     if !batch.is_empty() {
                         let _ = tx.send(batch);
                     }
@@ -300,7 +463,13 @@ pub fn filtered_history(
                 tasks.push((rx, task));
             }
             let (path, m) = &chunk[0];
-            let ok = decode_file(path, Some(m), pace, |r, e, t| visit(&r, e.as_deref(), t));
+            let ok = decode_file(
+                path,
+                Some(m),
+                pace,
+                |n, _| wanted(path, n),
+                |r, e, t| visit(&r, e.as_deref(), t),
+            );
             unreadable += usize::from(!ok && !pace.expired());
             for (rx, task) in tasks {
                 for batch in rx {
@@ -314,14 +483,20 @@ pub fn filtered_history(
             }
         });
     }
-    for path in listing.actives {
+    for path in &listing.actives {
         if pace.expired() {
             break;
         }
-        let ok = decode_file(&path, None, pace, |r, e, t| visit(&r, e.as_deref(), t));
+        let ok = decode_file(
+            path,
+            None,
+            pace,
+            |_, _| true,
+            |r, e, t| visit(&r, e.as_deref(), t),
+        );
         unreadable += usize::from(!ok && !pace.expired());
     }
-    Ok(reasons(dir, unreadable, lower))
+    reasons(dir, unreadable, lower)
 }
 pub fn reference_scan(dir: &Path, p: &PhysicalPlan) -> Result<Output, FsError> {
     dir.read_dir()?;
@@ -461,15 +636,31 @@ fn fast() -> Pacer {
 pub fn optimized_scan(dir: &Path, p: &PhysicalPlan) -> Result<Output, FsError> {
     limited_scan(dir, p, &fast())
 }
+/// Which records to project.
+#[derive(Clone, Copy)]
+struct Scope {
+    from_ms: Option<u64>,
+    to_ms: Option<u64>,
+    /// [`push_counts`] has accounted for the blocks that it can.
+    counted: bool,
+}
+impl Scope {
+    fn includes(self, p: &PhysicalPlan, block: &Block) -> bool {
+        let (from_ms, to_ms) = (self.from_ms.unwrap_or(0), self.to_ms.unwrap_or(u64::MAX));
+        block.within(from_ms, to_ms) != Some(false)
+            && p.intersects(block.min_ts_ms, block.max_ts_ms)
+            && !(self.counted && windows(p, block, from_ms, to_ms).is_some())
+    }
+}
 fn project_file_range(
     path: &Path,
     m: Option<&super::SegmentMeta>,
     p: &PhysicalPlan,
     pace: &Pacer,
-    from_ms: Option<u64>,
-    to_ms: Option<u64>,
+    scope: Scope,
     mut push: impl FnMut(u64, &mut vela_compute::RowSlots),
 ) -> bool {
+    let Scope { from_ms, to_ms, .. } = scope;
     if let Some(m) = m {
         let out_of_range =
             from_ms.is_some_and(|lo| m.max_ts_ms < lo) || to_ms.is_some_and(|hi| m.min_ts_ms > hi);
@@ -478,21 +669,24 @@ fn project_file_range(
             || (p.track.is_none()
                 && p.predicate.as_ref().is_some_and(|v| !v.tests.is_empty())
                 && Catalog::load(path, m, pace).is_some_and(|c| c.excludes(p))))
-            && verified(path, m, pace)
+            && (m.blocks.is_some() || verified(path, m, pace))
         {
             return true;
         }
     }
     let mut projection = project::Projection::new(p);
-    scan(path, m, pace, |s| {
+    let read = |s: &str| {
         projection.line(s, &mut |t, slots| {
             if from_ms.is_some_and(|lo| t < lo) || to_ms.is_some_and(|hi| t > hi) {
                 return;
             }
             push(t, slots);
         })
-    })
-    .unwrap_or(false)
+    };
+    match m.and_then(|m| m.blocks.as_ref()) {
+        Some(blocks) => scan_blocks(blocks, pace, |_, block| scope.includes(p, block), read),
+        None => scan(path, m, pace, read).unwrap_or(false),
+    }
 }
 pub fn limited_scan(dir: &Path, p: &PhysicalPlan, pace: &Pacer) -> Result<Output, FsError> {
     limited_scan_range(dir, p, pace, None, None)
@@ -519,8 +713,29 @@ fn project_into<'a>(
     engine: &mut Engine<'a>,
 ) -> Result<Vec<String>, FsError> {
     dir.read_dir()?;
-    let listing = layout::list_paced(dir, Some(pace))?;
+    let mut listing = layout::list_for_query(dir, Some(pace))?;
     let mut damaged = listing.unreadable;
+    let counted = uses_counts(p, engine);
+    if counted {
+        let spec = QuerySpec {
+            from_ms,
+            to_ms,
+            ..QuerySpec::default()
+        };
+        push_counts(&listing.segments, p, &spec, engine);
+    }
+    let what = Scope {
+        from_ms,
+        to_ms,
+        counted,
+    };
+    // Do not spend a thread on a segment without anything to read.
+    listing.segments.retain(|(_, m)| {
+        m.blocks.as_ref().is_none_or(|blocks| {
+            let mut parts = blocks.parts.iter();
+            parts.any(|block| what.includes(p, block))
+        })
+    });
     let local = engine.mergeable();
     let workers = pace.limits.max_threads.min(
         1 + pace
@@ -546,21 +761,15 @@ fn project_into<'a>(
                     .map(|(path, m)| {
                         scope.spawn(move || {
                             let mut partial = Engine::new(p);
-                            let ok = project_file_range(
-                                path,
-                                Some(m),
-                                p,
-                                pace,
-                                from_ms,
-                                to_ms,
-                                |t, row| partial.push(t, row),
-                            );
+                            let ok = project_file_range(path, Some(m), p, pace, what, |t, row| {
+                                partial.push(t, row);
+                            });
                             (partial, ok)
                         })
                     })
                     .collect();
                 let (path, m) = &chunk[0];
-                if !project_file_range(path, Some(m), p, pace, from_ms, to_ms, |t, row| {
+                if !project_file_range(path, Some(m), p, pace, what, |t, row| {
                     engine.push(t, row);
                 }) && !pace.expired()
                 {
@@ -579,27 +788,26 @@ fn project_into<'a>(
                 let task = scope.spawn(move || {
                     let mut batch = Vec::new();
                     let mut size = 0;
-                    let ok =
-                        project_file_range(path, Some(m), p, pace, from_ms, to_ms, |t, row| {
-                            size += 24
-                                + row.0.len() * 40
-                                + row
-                                    .0
-                                    .iter()
-                                    .map(|s| {
-                                        if let vela_compute::Scalar::String(v) = s {
-                                            v.len()
-                                        } else {
-                                            0
-                                        }
-                                    })
-                                    .sum::<usize>();
-                            batch.push((t, row.clone()));
-                            if size >= 128 * 1024 {
-                                let _ = tx.send(std::mem::take(&mut batch));
-                                size = 0;
-                            }
-                        });
+                    let ok = project_file_range(path, Some(m), p, pace, what, |t, row| {
+                        size += 24
+                            + row.0.len() * 40
+                            + row
+                                .0
+                                .iter()
+                                .map(|s| {
+                                    if let vela_compute::Scalar::String(v) = s {
+                                        v.len()
+                                    } else {
+                                        0
+                                    }
+                                })
+                                .sum::<usize>();
+                        batch.push((t, row.clone()));
+                        if size >= 128 * 1024 {
+                            let _ = tx.send(std::mem::take(&mut batch));
+                            size = 0;
+                        }
+                    });
                     if !batch.is_empty() {
                         let _ = tx.send(batch);
                     }
@@ -608,7 +816,7 @@ fn project_into<'a>(
                 pending.push((rx, task));
             }
             let (path, m) = &chunk[0];
-            if !project_file_range(path, Some(m), p, pace, from_ms, to_ms, |t, row| {
+            if !project_file_range(path, Some(m), p, pace, what, |t, row| {
                 engine.push(t, row);
             }) && !pace.expired()
             {
@@ -632,7 +840,7 @@ fn project_into<'a>(
         if pace.expired() {
             break;
         }
-        if !project_file_range(&path, None, p, pace, from_ms, to_ms, |t, row| {
+        if !project_file_range(&path, None, p, pace, what, |t, row| {
             engine.push(t, row);
         }) && !pace.expired()
         {

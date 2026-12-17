@@ -3,6 +3,8 @@
 //! Store layout (written by this crate):
 //! - `active-<n>.jsonl` — appended by the single owner, never renamed
 //! - `seg-<n>.jsonl.zst` + `seg-<n>.idx.json` — the index rename completes a segment
+//! - `seg-<n>.blocks` — optional, see [`crate::blocks`]
+//! - `checks.json` — when segments were last verified, see [`crate::checks`]
 //!
 //! Legacy (0.1, read-only): `active.jsonl` and `seg-<min>-<max>-<seq>.jsonl.zst` with
 //! `.meta.json` sidecars. Payload names are always derived from the sidecar's own
@@ -34,6 +36,11 @@ pub(crate) fn idx_name(n: u64) -> String {
 }
 
 #[must_use]
+pub(crate) fn blocks_name(n: u64) -> String {
+    format!("seg-{n:020}.blocks")
+}
+
+#[must_use]
 pub(crate) fn quarantine_name(n: u64) -> String {
     format!("torn-{n:020}.quarantine")
 }
@@ -42,6 +49,13 @@ pub(crate) fn quarantine_name(n: u64) -> String {
 pub(crate) fn parse_quarantine_name(name: &str) -> Option<u64> {
     name.strip_prefix("torn-")?
         .strip_suffix(".quarantine")
+        .and_then(parse_number)
+}
+
+#[must_use]
+pub(crate) fn parse_blocks_name(name: &str) -> Option<u64> {
+    name.strip_prefix("seg-")?
+        .strip_suffix(".blocks")
         .and_then(parse_number)
 }
 
@@ -149,9 +163,35 @@ pub(crate) fn read_meta(path: &Path) -> Option<SegmentMeta> {
 pub fn list(dir: &Path) -> Result<Listing, FsError> {
     list_paced(dir, None)
 }
+/// [`list`] for a query. The metadata of a recently verified segment comes from
+/// its block index, which has to be used to read it.
+pub(crate) fn list_for_query(
+    dir: &Path,
+    pace: Option<&vela_compute::Pacer>,
+) -> Result<Listing, FsError> {
+    let checks = crate::checks::Checks::load(dir);
+    let mut listing = list_with(dir, pace, |n| {
+        crate::blocks::Blocks::open(dir, n, &checks, pace)
+    })?;
+    listing.unreadable += usize::from(checks.unreadable);
+    for (path, meta) in &mut listing.segments {
+        if meta.blocks.is_none() && checks.found_damaged(path) {
+            // Read what is left of it, and report it whatever this read finds.
+            meta.meta_checksum = None;
+        }
+    }
+    Ok(listing)
+}
 pub(crate) fn list_paced(
     dir: &Path,
     pace: Option<&vela_compute::Pacer>,
+) -> Result<Listing, FsError> {
+    list_with(dir, pace, |_| None)
+}
+fn list_with(
+    dir: &Path,
+    pace: Option<&vela_compute::Pacer>,
+    blocks: impl Fn(u64) -> Option<SegmentMeta>,
 ) -> Result<Listing, FsError> {
     let read_meta = |path: &Path| {
         let data = crate::compute::bounded(path, MAX_INDEX_FILE_BYTES, pace).ok()?;
@@ -250,7 +290,12 @@ pub(crate) fn list_paced(
         }
         let seg = seg_name(*n);
         let seg_path = dir.join(&seg);
-        if let Some(meta) = read_meta(&dir.join(idx_name(*n))) {
+        // Both copies have to be compared in full when a raw one is left.
+        if !actives_set.contains(n)
+            && let Some(meta) = blocks(*n)
+        {
+            listing.segments.push((seg_path, meta));
+        } else if let Some(meta) = read_meta(&dir.join(idx_name(*n))) {
             if actives_set.contains(n) {
                 // Conflicting preserved raw + sealed generation must report incomplete coverage
                 // and keep an intact raw copy readable if the sealed copy fails trust or is shorter (R17#2).

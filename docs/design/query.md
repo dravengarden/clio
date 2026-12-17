@@ -36,7 +36,9 @@ literal := "string" | number | true | false | null
 ## 2. Performance
 
 - **Pruning:** segments whose index (time range, severity counts, services,
-  event names) cannot match are skipped without decompressing them.
+  event names) cannot match are skipped without decompressing them. In others,
+  only the blocks that can match are read. Counts by service and level need no
+  records at all.
 - **Byte prefilter:** for `--contains` and string equality on the body or an
   attribute that every match must satisfy (a pure `and` chain), lines that do
   not contain the literal bytes are skipped before JSON parsing, using the

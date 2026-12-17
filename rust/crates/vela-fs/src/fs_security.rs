@@ -4081,6 +4081,7 @@ fn is_vela_atomic_target_stem(stem: &str) -> bool {
             | "pruned.json"
             | "pins.json"
             | "pull.gap"
+            | "checks.json"
             | "pruned_metrics.json"
             | "job.json"
             | "metrics_loss.json"
@@ -4093,6 +4094,7 @@ fn is_vela_atomic_target_stem(stem: &str) -> bool {
     if let Some(rest) = stem.strip_prefix("seg-").and_then(|s| {
         s.strip_suffix(".jsonl.zst")
             .or_else(|| s.strip_suffix(".idx.json"))
+            .or_else(|| s.strip_suffix(".blocks"))
     }) {
         return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
     }

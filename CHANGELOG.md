@@ -20,6 +20,8 @@ shares one lockstep version.
 - Validated reference configuration profiles outside Core under
   `examples/profiles/` (`infra-ops`, `agent-dev`, `frontier-eval`) and
   `docs/profiles.md`.
+- `vela maintain --verify` reads every sealed segment in full and reports the
+  damaged ones.
 - `vela pull status` reports how far journal acquisition is behind and exits 1
   when it is late, stopped or in a gap.
 
@@ -42,6 +44,17 @@ shares one lockstep version.
 - Metric ingest needs about 40% less CPU time. A merge no longer parses the
   labels of a series again for every block, and a publication no longer parses
   the previous manifest. The process keeps up to 2 MiB of parsed labels.
+- New segments get a block index, `seg-<n>.blocks`. Queries read only the parts
+  of a segment that can match, and count by service and level from the index. On
+  2 million records, a trace id lookup went from 101 to 17 ms, the newest errors
+  of a service from 92 to 18 ms, a rare phrase from 476 to 40 ms and a count by
+  service from 376 to 16 ms. Among 800,000 spans, one trace went from 84 to 18 ms
+  and the 20 slowest spans from 286 to 33 ms. Segments take about 2% more space,
+  ingest no more CPU time. Existing segments are read as before, and older
+  versions can read new ones.
+- A query reports damage in the parts of a segment that it reads, no longer in
+  all segments. `vela serve` reads every segment in full once a day, and queries
+  over a damaged one are `partial` from then on.
 - Reading a stored record no longer copies it. Compressing a segment and every
   query that parses records needs less CPU time.
 

@@ -27,6 +27,12 @@ impl Population {
         self.excluded += p.excluded;
         self.unknown += p.unknown;
     }
+    fn times(&mut self, n: u64) {
+        self.matched *= n;
+        self.valid *= n;
+        self.excluded *= n;
+        self.unknown *= n;
+    }
 }
 #[derive(Default, Serialize)]
 struct Drift {
@@ -170,6 +176,33 @@ fn merge(plan: &PhysicalPlan, target: &mut Group, from: Group) {
                 a.add_exact(n);
             } else if let Some(v) = b.value {
                 a.fold(r.op, b.time, v);
+            }
+        }
+    }
+}
+/// Turn the state after one row into that after `n` rows like it.
+fn times(plan: &PhysicalPlan, group: &mut Group, n: u64) {
+    for window in group {
+        for pop in window.qualified.iter_mut().chain(&mut window.post) {
+            pop.times(n);
+        }
+        for (state, r) in window
+            .reductions
+            .iter_mut()
+            .zip(plan.logical.plan.reduce.values())
+        {
+            state.pop.times(n);
+            for bucket in &mut state.buckets {
+                *bucket *= n;
+            }
+            if matches!(r.op, Op::Count | Op::CountIf)
+                && let Some(S::Int(one)) = state.value
+            {
+                state.value = i64::try_from(n)
+                    .ok()
+                    .and_then(|n| one.checked_mul(n))
+                    .map(S::Int);
+                state.failed |= state.value.is_none();
             }
         }
     }
@@ -357,6 +390,32 @@ impl<'a> Engine<'a> {
                 .reduce
                 .values()
                 .all(|r| r.op != Op::Sum)
+    }
+    /// Whether [`Self::push_many`] can stand for rows that differ only in time.
+    #[must_use]
+    pub fn ignores_time(&self) -> bool {
+        self.mergeable()
+            && self
+                .plan
+                .logical
+                .plan
+                .reduce
+                .values()
+                .all(|r| !matches!(r.op, Op::First | Op::Last))
+    }
+    /// [`Self::push`] for `n` equal rows.
+    pub fn push_many(&mut self, t: u64, row: &mut RowSlots, n: u64) {
+        let mut one = Engine::new(self.plan);
+        one.push(t, row);
+        one.selection.times(n);
+        for drift in &mut one.drift {
+            drift.missing *= n;
+            drift.invalid *= n;
+        }
+        for group in one.groups.values_mut().chain(&mut one.overflow) {
+            times(self.plan, group, n);
+        }
+        self.append(one);
     }
     pub fn append(&mut self, other: Self) {
         assert!(std::ptr::eq(self.plan, other.plan) && self.mergeable());

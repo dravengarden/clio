@@ -94,6 +94,10 @@ impossible `--contains` substrings. They check required three-byte
 fragments within ASCII alphanumeric runs. A recorded journal gap has
 unknown bounds and remains visible even if every segment is skipped.
 
+Segments with a [block index](storage.md#block-index-seg-nblocks) are pruned in
+blocks of about 256 KiB by all of these conditions and by time. A `--contains`
+text narrows the search if it has at least three ASCII letters in a row.
+
 ### Paths
 
 | Path | Value |

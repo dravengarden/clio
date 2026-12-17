@@ -6,7 +6,8 @@
 //! the [`Row`] shape; [`LogRecord::to_row`] maps a `record` line into it.
 
 use crate::{Row, Severity};
-use serde::{Deserialize, Serialize};
+use serde::de::{Error as _, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
@@ -410,6 +411,15 @@ impl LineDecoder {
         self.accept(classify(line)?)
     }
 
+    /// Whether `line` is an intact `record` with a known definition, found out
+    /// without building its [`Row`]. `false` leaves the answer to
+    /// [`Self::decode_classified`].
+    #[must_use]
+    pub fn is_intact_record(&self, line: &str) -> bool {
+        serde_json::from_str::<Skimmed>(line)
+            .is_ok_and(|rec| rec.res.is_none_or(|id| self.defs.contains_key(&id)))
+    }
+
     /// Records seen whose `res` named no known definition.
     #[must_use]
     pub fn def_count(&self) -> usize {
@@ -444,6 +454,90 @@ impl LineDecoder {
     }
 }
 
+/// Accepts only what [`LogRecord`] accepts, and keeps almost nothing.
+#[derive(Deserialize)]
+#[allow(dead_code)] // Each field is there for its type.
+struct Skimmed<'a> {
+    vela_def: Option<Refused>,
+    clio_def: Option<Refused>,
+    redaction: Option<crate::diagnostics::Redaction>,
+    time_unix_nano: Option<u64>,
+    observed_time_unix_nano: Option<u64>,
+    received_unix_nano: u64,
+    severity_number: Option<u8>,
+    severity_text: Option<&'a str>,
+    body: Option<Skipped>,
+    #[serde(default)]
+    attributes: SkippedMap,
+    #[serde(default)]
+    dropped_attributes_count: u32,
+    trace_id: Option<&'a str>,
+    span_id: Option<&'a str>,
+    #[serde(default)]
+    flags: u32,
+    event_name: Option<&'a str>,
+    res: Option<u32>,
+    vela_service_id: Option<&'a str>,
+}
+
+struct Refused;
+impl<'de> Deserialize<'de> for Refused {
+    fn deserialize<D: Deserializer<'de>>(_: D) -> Result<Self, D::Error> {
+        Err(D::Error::custom("not a plain record"))
+    }
+}
+
+/// Any JSON value, as strictly checked as a [`Value`]. `IgnoredAny` accepts
+/// numbers out of range and lone surrogates.
+struct Skipped;
+impl<'de> Deserialize<'de> for Skipped {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(SkipVisitor)
+    }
+}
+
+#[derive(Default)]
+struct SkippedMap;
+impl<'de> Deserialize<'de> for SkippedMap {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_map(SkipVisitor).map(|_| Self)
+    }
+}
+
+struct SkipVisitor;
+impl<'de> Visitor<'de> for SkipVisitor {
+    type Value = Skipped;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("any value")
+    }
+    fn visit_unit<E>(self) -> Result<Skipped, E> {
+        Ok(Skipped)
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<Skipped, E> {
+        Ok(Skipped)
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<Skipped, E> {
+        Ok(Skipped)
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<Skipped, E> {
+        Ok(Skipped)
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<Skipped, E> {
+        Ok(Skipped)
+    }
+    fn visit_str<E>(self, _: &str) -> Result<Skipped, E> {
+        Ok(Skipped)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Skipped, A::Error> {
+        while items.next_element::<Skipped>()?.is_some() {}
+        Ok(Skipped)
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Skipped, A::Error> {
+        while map.next_entry::<Skipped, Skipped>()?.is_some() {}
+        Ok(Skipped)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -472,6 +566,45 @@ mod tests {
         assert_eq!(out.service, "api");
         assert_eq!(out.code.as_deref(), Some("db.timeout"));
         assert_eq!(out.msg, "boom");
+    }
+
+    #[test]
+    fn intact_records_are_those_that_decode() {
+        let mut dec = LineDecoder::default();
+        let _ = dec.decode(&Definition::service("api").to_line(1));
+        let full = r#"{"redaction":{"policy_version":1,"removed_keys":["a"],"removed_keys_overflow":0,"rewritten_values":2},"time_unix_nano":5,"observed_time_unix_nano":null,"received_unix_nano":6,"severity_number":17,"severity_text":"ERROR","body":{"a":[1,-2,1.5e3,null,true,"x"]},"attributes":{"k":{"n":[]}},"dropped_attributes_count":1,"trace_id":"00","span_id":"01","flags":1,"event_name":"e","res":1,"vela_service_id":"s","later":[1]}"#;
+        assert!(dec.is_intact_record(full));
+        assert!(dec.is_intact_record(r#"{"received_unix_nano":6}"#));
+        // Whatever one changed byte does, nothing but a record passes.
+        let mut line = full.as_bytes().to_vec();
+        let mut passed = 0;
+        for at in 0..line.len() {
+            let kept = line[at];
+            for byte in *b"\"{}[],:0e-x " {
+                line[at] = byte;
+                let text = std::str::from_utf8(&line).unwrap();
+                if dec.is_intact_record(text) {
+                    passed += 1;
+                    let decoded = dec.decode_classified(text);
+                    assert!(matches!(decoded, DecodedLine::Row(_)), "{text}");
+                }
+            }
+            line[at] = kept;
+        }
+        assert!(passed > 1000, "{passed}");
+        for other in [
+            r#"{"received_unix_nano":6,"res":2}"#,
+            r#"{"received_unix_nano":6,"body":1e999}"#,
+            r#"{"received_unix_nano":6,"body":"\ud800"}"#,
+            r#"{"received_unix_nano":6,"attributes":null}"#,
+            r#"{"received_unix_nano":6,"received_unix_nano":6}"#,
+            r#"{"received_unix_nano":6,"vela_def":"res","id":1}"#,
+            r#"{"ts_ms":1,"level":"info","service":"a","msg":"m"}"#,
+            r#"{"received_unix_nano":6"#,
+            "",
+        ] {
+            assert!(!dec.is_intact_record(other), "{other}");
+        }
     }
 
     #[test]

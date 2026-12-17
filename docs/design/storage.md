@@ -60,6 +60,8 @@ ingest.
   active-<n>.jsonl                # current file, appended by the owner
   seg-<n>.jsonl.zst               # finished file, compressed, immutable
   seg-<n>.idx.json                # index; its presence marks the segment complete
+  seg-<n>.blocks                  # what each block of the segment contains
+  checks.json                     # when segments were last read in full
 ```
 
 `<n>` is a 20-digit increasing file number. Only the owner creates, renames,
@@ -101,12 +103,16 @@ NDJSON (`seg-*`), readable with `rg`, `jq`, and `zstdcat`.
 
 For a finished `active-<n>.jsonl`:
 
-1. Compress it to `seg-<n>.jsonl.zst.tmp` (zstd with content checksum),
-   ignoring a trailing partial line; `fsync`; rename to `seg-<n>.jsonl.zst`.
-2. Write `seg-<n>.idx.json.tmp` (record count, effective and received time
+1. Compress it to `seg-<n>.jsonl.zst.tmp`, ignoring a trailing partial line;
+   `fsync`; rename to `seg-<n>.jsonl.zst`. A new zstd frame with its own
+   checksum starts about every 256 KiB of raw text. The frames together are
+   still one ordinary `.zst` file.
+2. Write `seg-<n>.blocks` the same way. It says what each of these blocks
+   contains (see below). It is left out when there is no room for it.
+3. Write `seg-<n>.idx.json.tmp` (record count, effective and received time
    range, severity counts, services, event names), `fsync`, rename to
    `seg-<n>.idx.json`. **The index rename completes the segment.**
-3. Delete `active-<n>.jsonl`; `fsync` the directory.
+4. Delete `active-<n>.jsonl`; `fsync` the directory.
 
 The background thread is rate limited (default 32 MiB/s of raw input), pauses
 while the write queue is above half full, and periodically picks up any
@@ -123,7 +129,7 @@ Like VictoriaMetrics, startup only removes incomplete work:
   interrupted (the raw file is still there and is compressed again) or
   retention was interrupted after removing the index (the data had expired and
   must not come back).
-- `active-<n>.jsonl` with a complete segment is deleted (step 3 was
+- `active-<n>.jsonl` with a complete segment is deleted (step 4 was
   interrupted).
 - Older `active-<n>` files (from a crashed owner, or sealed after a write
   error) are compressed in the background. The newest one is reused as the
@@ -137,15 +143,32 @@ Like VictoriaMetrics, startup only removes incomplete work:
   exists, otherwise `active-<n>.jsonl` up to its last newline. If an active
   file disappears during the scan, that file number's segment is read instead
   (it was just compressed); a vanished segment was removed by retention.
-- Indexes let queries skip segments by time, severity, service, and event
-  name without decompressing them.
-- A segment that fails to decompress or whose checksum fails is skipped and
-  counted as unreadable (`partial`). A later `vela maintain --verify` may
-  rename such files with a `~` suffix, journald style.
-- Retention uses **effective time** (the index's newest record time), the same
-  clock queries use. The owner keeps `pruned.json` with the newest effective
-  time ever pruned; a window starting at or before it is `partial`
-  (`retention`).
+- `seg-<n>.blocks` lets queries read only the blocks that can match. For each
+  block it holds the time range, the number of records by service and level,
+  filters for trace ids, span ids, event names and words, and the longest span
+  duration. It also holds the resource definitions, so that a block can be
+  decoded without the ones before it.
+- Counts by service and level come from the index alone, for blocks that lie
+  completely inside the time range.
+- Without a usable block index, a reader verifies the whole segment against
+  `seg-<n>.idx.json` and reads it, as older versions do.
+- A block or segment whose checksum fails is skipped and counted as unreadable
+  (`partial`).
+
+A query cannot see damage in a block that it skips. Readers therefore skip
+blocks only for 3 days after a segment was sealed or last read in full, and not
+when the file changed since then. `vela serve` reads every segment once a day
+at a limited rate, and `vela maintain --verify` does it on demand. `checks.json`
+holds the result. A damaged segment makes queries `partial` from then on, until
+a later check finds it intact.
+
+Every line of an active file is checked as it is read, but only lines that can
+match are parsed into records.
+
+Retention uses **effective time** (the index's newest record time), the same
+clock queries use. The owner keeps `pruned.json` with the newest effective
+time ever pruned; a window starting at or before it is `partial`
+(`retention`).
 
 ## 7. Retention and budget
 

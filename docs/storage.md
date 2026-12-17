@@ -28,6 +28,8 @@ zstdcat /var/lib/myapp/logs/seg-*.jsonl.zst | jq -c 'select(.severity_number >= 
   active-<n>.jsonl                  # current or not-yet-compressed file (plain NDJSON)
   seg-<n>.jsonl.zst                 # finished file, zstd with content checksum, immutable
   seg-<n>.idx.json                  # index; its presence marks the segment complete
+  seg-<n>.blocks                    # what each block of the segment contains
+  checks.json                       # when segments were last read in full
 ```
 
 `<n>` is a 20-digit, zero-padded, increasing file number. Only the owner
@@ -80,6 +82,24 @@ filters for exact units and ASCII-folded tokens and their three-byte
 fragments. Positive probes require a normal scan. Short needles or
 omitted filters fall back to scanning.
 
+### Block index (`seg-<n>.blocks`)
+
+A segment consists of independent zstd frames of about 256 KiB of raw text, each
+with a checksum. This binary file says what each frame contains, so that a query
+reads only those that can match. It holds nothing that is not in the segment or
+its index. You can delete it: queries then take longer and return the same.
+Older versions of Vela ignore it.
+
+It is not written when there is no disk space for it, or when it would be larger
+than both 64 KiB and a quarter of the segment.
+
+### `checks.json`
+
+Lists when each segment was last read in full, and which were damaged. `vela
+serve` reads every segment once a day, and `vela maintain --verify` on demand.
+Queries skip blocks only in segments that were sealed or read in full within the
+last 3 days, and did not change since. They verify other segments completely.
+
 ### `pruned.json`
 
 Records the newest effective time (ms) that retention has removed. A query
@@ -105,7 +125,8 @@ stream's `owner.lock`. Readers take neither lock. See
 3. **Rotate.** At `segment_bytes` or `rotate_seconds`, `fsync` and close the
    active file and open `active-<n+1>.jsonl`.
 4. **Compress.** Write `seg-<n>.jsonl.zst.tmp` (ignoring a trailing partial
-   line), `fsync`, rename; write `seg-<n>.idx.json.tmp`, `fsync`, rename
+   line), `fsync`, rename; do the same for `seg-<n>.blocks`; write
+   `seg-<n>.idx.json.tmp`, `fsync`, rename
    (this completes the segment); delete `active-<n>.jsonl`; `fsync` the
    directory.
 5. **Retain.** Delete the oldest segments (index first, then data) whose

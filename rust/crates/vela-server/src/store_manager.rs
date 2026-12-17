@@ -5037,6 +5037,72 @@ impl StreamManager {
         }
     }
 
+    /// Every log and trace stream that this version writes to.
+    pub(crate) fn verifiable_streams(&self) -> Vec<(&'static str, PathBuf)> {
+        ["logs", "traces"]
+            .into_iter()
+            .flat_map(|kind| {
+                Self::list_stream_dirs(&self.data_dir.join(kind))
+                    .into_iter()
+                    .filter(|dir| !is_legacy_stream_dir(dir).unwrap_or(true))
+                    .map(move |dir| (kind, dir))
+            })
+            .collect()
+    }
+
+    /// Save the results of a verification as the owner of its stream. `false`
+    /// means to try again later.
+    pub(crate) fn save_verification(
+        &self,
+        kind: &str,
+        verification: &mut vela_fs::Verification,
+    ) -> bool {
+        let dir = verification.dir().to_path_buf();
+        let Some(slug) = dir.file_name().and_then(|name| name.to_str()) else {
+            return false;
+        };
+        let pool = if kind == "logs" {
+            &self.log_streams
+        } else {
+            &self.trace_streams
+        };
+        // An open writer owns the stream until it is dropped. Keep a closed
+        // stream closed meanwhile, so that its next writer finds it unlocked.
+        let mut _writer = None;
+        let mut opening = None;
+        match Self::acquire_dest_open_lock(pool, slug) {
+            Err(()) => return false,
+            Ok(Ok(writer)) => _writer = Some(writer),
+            Ok(Err(lock)) => opening = Some(lock),
+        }
+        let saved = (|| {
+            let _opening = opening.as_ref().map(|lock| {
+                lock.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            });
+            let _owner = match &opening {
+                Some(_) => Some(vela_fs::try_lock_stream_dir(&dir).ok()?),
+                None => None,
+            };
+            let space =
+                self.try_reserve_watermark_workspace_mode(verification.save_bytes(), false)?;
+            let commit = CommitGuard::enter(&self.disk_acct);
+            if let Ok((added, removed)) = verification.save(self.evidence_access) {
+                commit.commit_delta(added, removed);
+            } else {
+                drop(commit);
+                self.mark_disk_acct_dirty();
+                return None;
+            }
+            drop(space);
+            Some(())
+        })();
+        if let Some(lock) = &opening {
+            Self::release_dest_open_lock(pool, slug, lock);
+        }
+        saved.is_some()
+    }
+
     fn enforce_global_cap_locked(
         &self,
         protected_metrics: &HashSet<PathBuf>,
@@ -7218,6 +7284,81 @@ mod tests {
         s.start_time_unix_nano = s.received_unix_nano - 5_000_000;
         s.end_time_unix_nano = s.received_unix_nano;
         (Arc::new(Definition::service("shop")), s)
+    }
+
+    #[test]
+    fn sealed_segments_are_read_again_once_they_are_due() {
+        use vela_core::LocalSink;
+        let dir = std::env::temp_dir().join(format!("vela-verify-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let now = now_epoch_ms();
+        let record = LogRecord {
+            received_unix_nano: now * 1_000_000,
+            body: Some("pool".into()),
+            ..LogRecord::default()
+        };
+        let mut segments = Vec::new();
+        for (stream, damage) in [("open", false), ("dormant", true)] {
+            let path = dir.join("logs").join(stream);
+            let mut store = vela_fs::LogFsStore::open(&path, None).unwrap();
+            let def = Arc::new(Definition::service(stream));
+            store.write(&record, Some(&def)).unwrap();
+            store.flush().unwrap();
+            store.rotate_now(now).unwrap();
+            drop(store);
+            let (segment, _) = vela_fs::list_dir(&path).unwrap().segments.remove(0);
+            if damage {
+                let mut bytes = fs::read(&segment).unwrap();
+                let middle = bytes.len() / 2;
+                bytes[middle] ^= 1;
+                fs::write(&segment, bytes).unwrap();
+            }
+            // Verified two days ago.
+            let old = now - 2 * 24 * 3_600_000;
+            let file = format!(r#"{{"version":1,"checked":[[1,1,{old}]],"damaged":[]}}"#);
+            fs::write(path.join("checks.json"), file).unwrap();
+            segments.push(path);
+        }
+        let mgr = Arc::new(StreamManager::open(&test_cfg(&dir), None).unwrap());
+        let def = Arc::new(Definition::service("open"));
+        assert_eq!(mgr.ingest_logs(vec![(def, record)]).accepted, 1);
+        let pass = |mgr: &Arc<StreamManager>| {
+            let mut verifier = crate::verify::Verifier::new(Arc::clone(mgr));
+            let mut wait = verifier.step();
+            for _ in 0..100 {
+                let next = verifier.step();
+                if next == wait {
+                    return;
+                }
+                if next > Duration::ZERO {
+                    assert!(next < Duration::from_secs(1), "{next:?}");
+                }
+                wait = wait.max(next);
+            }
+            panic!("the pass does not end");
+        };
+        pass(&mgr);
+        let checks = |path: &Path| -> serde_json::Value {
+            serde_json::from_slice(&fs::read(path.join("checks.json")).unwrap()).unwrap()
+        };
+        for (path, key, other) in [
+            (&segments[0], "checked", "damaged"),
+            (&segments[1], "damaged", "checked"),
+        ] {
+            let checks = checks(path);
+            let found = checks[key][0].as_array().unwrap();
+            assert!(found.last().unwrap().as_u64().unwrap() >= now, "{checks}");
+            assert_eq!(checks[other], serde_json::json!([]), "{checks}");
+        }
+        let total = mgr.disk_acct.lock().unwrap().total_bytes;
+        assert_eq!(total, mgr.scan_disk_stats().total_bytes);
+
+        // Nothing is due any more.
+        let before = fs::read(segments[0].join("checks.json")).unwrap();
+        pass(&mgr);
+        assert_eq!(before, fs::read(segments[0].join("checks.json")).unwrap());
+        mgr.close_writers();
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
