@@ -3369,3 +3369,42 @@ fn committed_epoch_positions_survive_sealing_and_unknown_kinds() {
     assert_eq!(seen.len(), 2);
     assert!(seen[1].epoch.is_none());
 }
+
+#[test]
+fn grouped_payload_tags_equal_single_file_tags() {
+    let dir = TempDir::new("grouped-tags");
+    fs::create_dir_all(&dir.0).unwrap();
+    let block = 64 * 1024;
+    let sizes = [
+        3 * block,
+        2 * block + 1,
+        5 * block,
+        2 * block,
+        0,
+        7,
+        block - 1,
+        4 * block,
+        block,
+    ];
+    let mut paths: Vec<_> = sizes
+        .iter()
+        .enumerate()
+        .map(|(n, &size)| {
+            let path = dir.0.join(format!("payload-{n}"));
+            let bytes: Vec<u8> = (0..size)
+                .map(|i| (i * 31 + i / 251 + n * 7) as u8)
+                .collect();
+            fs::write(&path, bytes).unwrap();
+            path
+        })
+        .collect();
+    paths.insert(5, dir.0.join("missing"));
+    let paths: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+    for count in 0..=paths.len() {
+        let grouped = crate::compute_payload_tags(&paths[..count]);
+        assert_eq!(grouped.len(), count);
+        for (path, tag) in paths.iter().zip(grouped) {
+            assert_eq!(tag.ok(), crate::compute_payload_tag(path).ok(), "{path:?}");
+        }
+    }
+}

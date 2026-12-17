@@ -74,6 +74,8 @@ reusable projected `RowSlots` without constructing legacy `Row` or full
 - Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::projection_escapes_and_file_local_definitions`
 - Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::v5_full_payload_tag_and_pruning`
 - Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::catalog_ranges_cohorts_and_parallel_differential`
+- Verified-by: `test:rust/crates/vela-fs/src/prefilter.rs::skipped_lines_never_match`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::grouped_payload_tags_equal_single_file_tags`
 
 ### req-c7m7v3: Machine-readable LLM introspection and diagnostics
 

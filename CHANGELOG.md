@@ -29,13 +29,17 @@ shares one lockstep version.
   `raw_relay_streams`, and stamps the canonical node id on every shipped tier.
   Authorize that id on relay and Hub tokens first. Raw batches now carry
   `l0_record_v1` items instead of rows.
+- Log queries and `vela agg` skip stored lines that cannot match before parsing
+  them, and check the integrity of several segments at a time. On a corpus of 2
+  million records a text search took a fifth of the time and a lookup by trace
+  id half. Results and the stored format are unchanged.
 
 ### Fixed
 
--- Uncompressed OTLP Protobuf batches over about 128 KiB are stored in full. The
+- Uncompressed OTLP Protobuf batches over about 128 KiB are stored in full. The
   decoder rejected the last records of ordinary batches and reported them only
   as a partial success.
- `vela pull` recovers from journal and delivery failures without a restart.
+- `vela pull` recovers from journal and delivery failures without a restart.
   It stops only after 10 uncertain deliveries, a refused group or a gap.
 - `vela pull` no longer stops permanently at a journal entry above 128 KiB. It
   stores the entry's metadata with `journal.message_omitted` and continues.

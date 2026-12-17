@@ -397,7 +397,7 @@ fn b64_encode(input: &[u8]) -> String {
     out
 }
 
-fn b64_val(b: u8) -> Option<u8> {
+const fn b64_val(b: u8) -> Option<u8> {
     match b {
         b'A'..=b'Z' => Some(b - b'A'),
         b'a'..=b'z' => Some(b - b'a' + 26),
@@ -408,13 +408,37 @@ fn b64_val(b: u8) -> Option<u8> {
     }
 }
 
+/// [`b64_val`] for every byte, with the top bit set for invalid characters.
+static B64: [u8; 256] = {
+    let mut table = [0x80_u8; 256];
+    let mut byte = 0;
+    while byte < 256 {
+        if let Some(value) = b64_val(byte as u8) {
+            table[byte] = value;
+        }
+        byte += 1;
+    }
+    table
+};
+
 fn b64_decode(input: &str) -> Option<Vec<u8>> {
     let bytes = input.as_bytes();
     if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
         return None;
     }
     let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
-    for (idx, chunk) in bytes.chunks_exact(4).enumerate() {
+    // Only the last group can be padded. Invalid characters set the top bit.
+    let (body, _) = bytes.split_at(bytes.len() - 4);
+    let mut invalid = 0_u8;
+    for chunk in body.chunks_exact(4) {
+        let [a, b, c, d] = [chunk[0], chunk[1], chunk[2], chunk[3]].map(|x| B64[usize::from(x)]);
+        invalid |= a | b | c | d;
+        out.extend_from_slice(&[(a << 2) | (b >> 4), (b << 4) | (c >> 2), (c << 6) | d]);
+    }
+    if invalid & 0x80 != 0 {
+        return None;
+    }
+    for (idx, chunk) in bytes.chunks_exact(4).enumerate().skip(body.len() / 4) {
         let is_last = (idx + 1) * 4 == bytes.len();
         let a = b64_val(chunk[0])?;
         let b = b64_val(chunk[1])?;

@@ -1,0 +1,412 @@
+//! Skip stored lines that cannot match a query before parsing them as JSON.
+//!
+//! A skipped line is never reported, so every test here is a necessary
+//! condition: when in doubt, the line is parsed. The caller uses the filter only
+//! on trusted sealed segments. Sealing refuses damaged lines and unresolved
+//! definitions, so skipping cannot hide either of them there.
+
+use memchr::memmem;
+use serde::de::{Deserializer as _, IgnoredAny, MapAccess, Visitor};
+use std::borrow::Cow;
+use vela_core::{QuerySpec, Severity, severity_from_number};
+
+/// Printable ASCII without `"` or `\` appears verbatim inside JSON strings.
+fn is_verbatim_in_json(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| (0x20..=0x7e).contains(&b) && b != b'"' && b != b'\\')
+}
+
+enum Needle {
+    Exact(Box<memmem::Finder<'static>>),
+    IgnoreCase(IgnoreCase),
+}
+
+impl Needle {
+    fn new(text: &str, ignore_case: bool) -> Self {
+        if ignore_case && text.bytes().any(|b| b.is_ascii_alphabetic()) {
+            Self::IgnoreCase(IgnoreCase::new(text))
+        } else {
+            Self::Exact(Box::new(memmem::Finder::new(text.as_bytes()).into_owned()))
+        }
+    }
+
+    fn is_in(&self, hay: &[u8]) -> bool {
+        match self {
+            Self::Exact(finder) => finder.find(hay).is_some(),
+            Self::IgnoreCase(needle) => needle.is_in(hay),
+        }
+    }
+}
+
+/// ASCII case-insensitive search that jumps between occurrences of the byte
+/// expected to be rarest in a stored record.
+struct IgnoreCase {
+    lower: Vec<u8>,
+    rare: usize,
+}
+
+impl IgnoreCase {
+    fn new(text: &str) -> Self {
+        const RARE_FIRST: &[u8] =
+            b"zqxjkwvyhgfbpm#@!%&*+=;<>?~^|$()[]/9876543210dculsnroatie_.-:, ";
+        let lower = text.to_ascii_lowercase().into_bytes();
+        let rank = |b: u8| RARE_FIRST.iter().position(|&r| r == b).unwrap_or(0);
+        let rare = (0..lower.len())
+            .min_by_key(|&i| rank(lower[i]))
+            .unwrap_or(0);
+        Self { lower, rare }
+    }
+
+    fn is_in(&self, hay: &[u8]) -> bool {
+        let Some(last_start) = hay.len().checked_sub(self.lower.len()) else {
+            return false;
+        };
+        // Only search where the rare byte leaves room for the whole needle.
+        let window = &hay[self.rare..=last_start + self.rare];
+        let byte = self.lower[self.rare];
+        let matches =
+            |start: usize| hay[start..start + self.lower.len()].eq_ignore_ascii_case(&self.lower);
+        if byte.is_ascii_alphabetic() {
+            memchr::memchr2_iter(byte, byte.to_ascii_uppercase(), window).any(matches)
+        } else {
+            memchr::memchr_iter(byte, window).any(matches)
+        }
+    }
+}
+
+/// Conditions that hold for every line of every file.
+pub(crate) struct LinePrefilter {
+    /// Every group needs one of its needles.
+    groups: Vec<Vec<Needle>>,
+    /// `--contains`. A definition line can satisfy it for later records.
+    contains: Option<Needle>,
+    min_level: Option<Severity>,
+    from_ms: Option<u64>,
+    to_ms: Option<u64>,
+    definition: memmem::Finder<'static>,
+}
+
+impl LinePrefilter {
+    pub(crate) fn from_query(spec: &QuerySpec) -> Self {
+        let mut groups = Vec::new();
+        let mut push = |values: &[String], ignore_case: bool| {
+            if !values.is_empty() && values.iter().all(|v| is_verbatim_in_json(v)) {
+                groups.push(values.iter().map(|v| Needle::new(v, ignore_case)).collect());
+            }
+        };
+        if let Some(code) = &spec.code {
+            push(std::slice::from_ref(code), false);
+        }
+        let mut min_level = spec.min_level;
+        if let Some(filter) = &spec.filter {
+            let hints = filter.index_hints();
+            for (values, ignore_case) in [
+                (&hints.trace_ids, true),
+                (&hints.span_ids, true),
+                (&hints.codes, false),
+                (&hints.event_names, false),
+            ] {
+                push(values.as_deref().unwrap_or_default(), ignore_case);
+            }
+            min_level = min_level.max(hints.min_level);
+        }
+        Self {
+            groups,
+            contains: spec
+                .contains
+                .as_deref()
+                .filter(|text| is_verbatim_in_json(text))
+                .map(|text| Needle::new(text, true)),
+            min_level: min_level.filter(|&level| level > Severity::Trace),
+            from_ms: spec.from_ms,
+            to_ms: spec.to_ms,
+            definition: memmem::Finder::new(b"def\"").into_owned(),
+        }
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        !self.groups.is_empty()
+            || self.contains.is_some()
+            || self.min_level.is_some()
+            || self.from_ms.is_some()
+            || self.to_ms.is_some()
+    }
+
+    /// State for one file, whose lines must be offered in order.
+    pub(crate) fn file(&self) -> FilePrefilter<'_> {
+        FilePrefilter {
+            filter: self,
+            contains: self.contains.as_ref(),
+        }
+    }
+
+    fn excluded_by_header(&self, line: &str) -> bool {
+        if self.min_level.is_none() && self.from_ms.is_none() && self.to_ms.is_none() {
+            return false;
+        }
+        Header::read(line).is_some_and(|header| {
+            self.min_level.is_some_and(|min| header.level < min)
+                || self.from_ms.is_some_and(|from| header.ts_ms < from)
+                || self.to_ms.is_some_and(|to| header.ts_ms > to)
+        })
+    }
+}
+
+pub(crate) struct FilePrefilter<'a> {
+    filter: &'a LinePrefilter,
+    /// Cleared once a definition could supply the text to later records.
+    contains: Option<&'a Needle>,
+}
+
+impl FilePrefilter<'_> {
+    pub(crate) fn line_might_match(&mut self, line: &str) -> bool {
+        let hay = line.as_bytes();
+        // An escape can spell any needle, and any key, in another way.
+        let escaped = memchr::memchr(b'\\', hay).is_some();
+        if self.filter.definition.find(hay).is_some() {
+            if escaped || self.contains.is_some_and(|needle| needle.is_in(hay)) {
+                self.contains = None;
+            }
+            return true;
+        }
+        if escaped {
+            return true;
+        }
+        self.filter
+            .groups
+            .iter()
+            .all(|group| group.iter().any(|needle| needle.is_in(hay)))
+            && self.contains.is_none_or(|needle| needle.is_in(hay))
+            && !self.filter.excluded_by_header(line)
+    }
+}
+
+/// Effective time and level of a `record` line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Header {
+    ts_ms: u64,
+    level: Severity,
+}
+
+impl Header {
+    /// Read only as far as the writer's leading fields. `None` means that the
+    /// full decoder must decide.
+    fn read(line: &str) -> Option<Self> {
+        #[derive(serde::Deserialize)]
+        struct Key<'a>(#[serde(borrow)] Cow<'a, str>);
+
+        struct Fields<'a>(&'a mut Option<Header>);
+        impl<'de> Visitor<'de> for Fields<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a stored record")
+            }
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+                let (mut time, mut received) = (0_u64, false);
+                while let Some(Key(key)) = map.next_key()? {
+                    match key.as_ref() {
+                        "time_unix_nano" => time = map.next_value()?,
+                        "received_unix_nano" => {
+                            map.next_value::<u64>()?;
+                            received = true;
+                        }
+                        "severity_number" => {
+                            let number: u8 = map.next_value()?;
+                            // Otherwise the level or the time comes from another field.
+                            if received && time > 0 && number > 0 {
+                                *self.0 = Some(Header {
+                                    ts_ms: time / 1_000_000,
+                                    level: severity_from_number(number),
+                                });
+                            }
+                            return Ok(());
+                        }
+                        // Not the writer's field order.
+                        "body" | "attributes" => return Ok(()),
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let mut header = None;
+        // Stopping before the end of the object is an error to `serde_json`.
+        let _ = serde_json::Deserializer::from_str(line).deserialize_map(Fields(&mut header));
+        header
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vela_core::{Definition, Filter, LineDecoder, LogRecord};
+
+    #[test]
+    fn ignore_case_search_agrees_with_lowercase_contains() {
+        let hays = [
+            "",
+            "a",
+            "xyz",
+            "Connection POOL exhausted",
+            "aaab",
+            "pool",
+            "poo",
+            "oolp",
+        ];
+        let needles = [
+            "a",
+            "POOL",
+            "pool ex",
+            "Exhausted",
+            "ab",
+            "aab",
+            "zz",
+            "9",
+            "connection pool exhausted!",
+        ];
+        for hay in hays {
+            for needle in needles {
+                let expected = hay
+                    .to_ascii_lowercase()
+                    .contains(&needle.to_ascii_lowercase());
+                assert_eq!(
+                    Needle::new(needle, true).is_in(hay.as_bytes()),
+                    expected,
+                    "{hay:?} {needle:?}"
+                );
+            }
+        }
+    }
+
+    /// Skipping must never change the result of a full decode.
+    #[test]
+    fn skipped_lines_never_match() {
+        let mut lines = vec![Definition::service("api").to_line(1)];
+        let mut tagged = Definition::service("api");
+        tagged.resource.as_mut().unwrap()["attributes"]["zone"] = "Pool-West".into();
+        let mut number = 0_u64;
+        for res in [1, 2] {
+            if res == 2 {
+                lines.push(tagged.to_line(2));
+            }
+            for body in [
+                serde_json::json!("pool is ready"),
+                serde_json::json!("idle"),
+                serde_json::json!("quote \" pOOl \u{1f600}"),
+                serde_json::json!({"nested": ["pool", 1.5]}),
+                serde_json::json!("nothing here, def\" either"),
+            ] {
+                for severity_number in [None, Some(0), Some(9), Some(17)] {
+                    for time_unix_nano in [None, Some(0), Some(5_000_000), Some(9_000_000)] {
+                        for (key, value) in
+                            [("note", "POOL"), ("severity_number", "17"), ("x", "y")]
+                        {
+                            number += 1;
+                            let record = LogRecord {
+                                time_unix_nano,
+                                observed_time_unix_nano: number
+                                    .is_multiple_of(2)
+                                    .then_some(8_000_000),
+                                received_unix_nano: 7_000_000,
+                                severity_number,
+                                severity_text: number.is_multiple_of(3).then(|| "ERROR".into()),
+                                body: Some(body.clone()),
+                                attributes: [(key.to_owned(), value.into())].into_iter().collect(),
+                                trace_id: Some(format!("{:032x}", number % 7)),
+                                event_name: number.is_multiple_of(5).then(|| "pool.event".into()),
+                                res: Some(res),
+                                ..LogRecord::default()
+                            };
+                            lines.push(serde_json::to_string(&record).unwrap());
+                        }
+                    }
+                }
+            }
+        }
+        lines.push(r#"{"ts_ms":5,"level":"error","service":"old","msg":"pool"}"#.into());
+        lines.push(r#"{"ts_ms":5,"level":"info","service":"old","msg":"pool"}"#.into());
+
+        let base = QuerySpec::default();
+        let filter = |text: &str| Some(Filter::parse(text).unwrap());
+        let specs = [
+            QuerySpec {
+                contains: Some("pool".into()),
+                ..base.clone()
+            },
+            QuerySpec {
+                contains: Some("POOL-west".into()),
+                ..base.clone()
+            },
+            QuerySpec {
+                contains: Some("pool \u{e9}".into()),
+                ..base.clone()
+            },
+            QuerySpec {
+                contains: Some("\"".into()),
+                ..base.clone()
+            },
+            QuerySpec {
+                min_level: Some(Severity::Error),
+                ..base.clone()
+            },
+            QuerySpec {
+                from_ms: Some(6),
+                ..base.clone()
+            },
+            QuerySpec {
+                to_ms: Some(6),
+                ..base.clone()
+            },
+            QuerySpec {
+                code: Some("pool.event".into()),
+                ..base.clone()
+            },
+            QuerySpec {
+                filter: filter(
+                    "level >= error and trace_id = \"00000000000000000000000000000003\"",
+                ),
+                ..base.clone()
+            },
+            QuerySpec {
+                filter: filter("level < error or trace_id = \"00000000000000000000000000000003\""),
+                ..base.clone()
+            },
+            QuerySpec {
+                contains: Some("pool".into()),
+                min_level: Some(Severity::Error),
+                from_ms: Some(8),
+                ..base
+            },
+        ];
+        for spec in specs {
+            let prefilter = LinePrefilter::from_query(&spec);
+            let mut file = prefilter.file();
+            let mut full = LineDecoder::default();
+            let mut filtered = LineDecoder::default();
+            let (mut expected, mut actual, mut skipped) = (0, 0, 0);
+            for line in &lines {
+                expected += usize::from(full.decode(line).is_some_and(|row| spec.matches(&row)));
+                if file.line_might_match(line) {
+                    actual +=
+                        usize::from(filtered.decode(line).is_some_and(|row| spec.matches(&row)));
+                } else {
+                    skipped += 1;
+                }
+            }
+            assert_eq!(actual, expected, "{spec:?}");
+            assert!(
+                expected > 0 || spec.contains.is_some(),
+                "{spec:?} matches nothing"
+            );
+            assert_eq!(
+                skipped > 0,
+                prefilter.is_active(),
+                "{spec:?} skipped {skipped}"
+            );
+        }
+    }
+}

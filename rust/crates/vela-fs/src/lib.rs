@@ -18,6 +18,7 @@ pub mod fs_security;
 mod layout;
 mod metrics;
 pub mod pins;
+mod prefilter;
 pub mod raw;
 mod store;
 mod writer;
@@ -51,6 +52,7 @@ pub use writer::{
     WriterStats,
 };
 
+use prefilter::LinePrefilter;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, BufReader};
@@ -222,6 +224,26 @@ impl TaggedFile {
             self.h2 = self.h2.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         }
     }
+    /// Mix one block of equal size into each lane.
+    fn mix_blocks(lanes: &mut [&mut Self; TAG_LANES], blocks: &[u8]) {
+        let size = blocks.len() / TAG_LANES;
+        let (a, rest) = blocks.split_at(size);
+        let (b, rest) = rest.split_at(size);
+        let (c, d) = rest.split_at(size);
+        let mut h1 = lanes.each_ref().map(|lane| lane.h1);
+        let mut h2 = lanes.each_ref().map(|lane| lane.h2);
+        for (((&a, &b), &c), &d) in a.iter().zip(b).zip(c).zip(d) {
+            for (lane, byte) in [a, b, c, d].into_iter().enumerate() {
+                let byte = u64::from(byte);
+                h1[lane] = (h1[lane] ^ byte).wrapping_mul(0x0100_0000_01b3);
+                h2[lane] = (h2[lane].rotate_left(7) ^ byte).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            }
+        }
+        for (lane, (h1, h2)) in lanes.iter_mut().zip(h1.into_iter().zip(h2)) {
+            lane.h1 = h1;
+            lane.h2 = h2;
+        }
+    }
     fn finish(mut self) -> io::Result<(u64, String)> {
         io::copy(&mut self, &mut io::sink())?;
         if self.read != self.len {
@@ -243,6 +265,45 @@ impl io::Read for TaggedFile {
 }
 pub(crate) fn compute_payload_tag(path: &Path) -> io::Result<(u64, String)> {
     TaggedFile::open(path)?.finish()
+}
+
+/// Files whose payload tags are computed together.
+const TAG_LANES: usize = 4;
+
+/// The same tags as [`compute_payload_tag`], for several files at a time. Each
+/// step of a tag waits for the previous one, so a processor has room to advance
+/// other files meanwhile. This takes one thread.
+fn compute_payload_tags(paths: &[&Path]) -> Vec<io::Result<(u64, String)>> {
+    use std::io::Read as _;
+    const BLOCK: usize = 64 * 1024;
+    let mut tags = Vec::with_capacity(paths.len());
+    let mut blocks = vec![0_u8; TAG_LANES * BLOCK];
+    for group in paths.chunks(TAG_LANES) {
+        let mut files: Vec<_> = group.iter().map(|path| TaggedFile::open(path)).collect();
+        if let [Ok(a), Ok(b), Ok(c), Ok(d)] = files.as_mut_slice() {
+            let mut lanes = [a, b, c, d];
+            // Unequal ends, short reads and errors are left to `finish`.
+            while lanes
+                .iter()
+                .all(|f| f.len - f.read.min(f.len) >= BLOCK as u64)
+            {
+                let mut full = true;
+                for (file, block) in lanes.iter_mut().zip(blocks.chunks_exact_mut(BLOCK)) {
+                    full &= file.file.read_exact(block).is_ok();
+                }
+                if !full {
+                    // The file shrank. Its length no longer matches `read`.
+                    break;
+                }
+                TaggedFile::mix_blocks(&mut lanes, &blocks);
+                for file in &mut lanes {
+                    file.read += BLOCK as u64;
+                }
+            }
+        }
+        tags.extend(files.into_iter().map(|file| file?.finish()));
+    }
+    tags
 }
 
 fn deserialize_opt_bloom<'de, D>(deserializer: D) -> Result<Option<BloomIndex>, D::Error>
@@ -357,6 +418,25 @@ impl SegmentMeta {
     pub(crate) fn trust_for(&self, seg_path: &Path) -> MetaTrust {
         self.trust_with(seg_path, || compute_payload_tag(seg_path))
     }
+    /// [`Self::trust_for`] for several segments, in order.
+    fn trust_for_all(segments: &[(&Self, &Path)]) -> Vec<MetaTrust> {
+        let tagged: Vec<&Path> = segments
+            .iter()
+            .filter(|(meta, _)| meta.payload_tag.is_some())
+            .map(|(_, path)| *path)
+            .collect();
+        let mut tags = compute_payload_tags(&tagged).into_iter();
+        segments
+            .iter()
+            .map(|(meta, path)| {
+                let tag = meta.payload_tag.as_ref().and_then(|_| tags.next());
+                meta.trust_with(path, || {
+                    tag.unwrap_or_else(|| Err(io::ErrorKind::NotFound.into()))
+                })
+            })
+            .collect()
+    }
+
     fn trust_with(
         &self,
         seg_path: &Path,
@@ -629,152 +709,14 @@ pub(crate) struct ScanCounts {
     pub(crate) scanned: usize,
     pub(crate) pruned: usize,
     pub(crate) unreadable: usize,
+    /// Records that the prefilter excluded without decoding them.
+    pub(crate) skipped_records: u64,
 }
 
 /// Visit every record of a directory once: segments whose index passes `keep`,
 /// then active files. Each file is decoded with its own definitions (legacy rows
 /// and `record` lines). The visitor gets the record and its stored line length. Unreadable
 /// files are skipped and counted.
-/// Zero-allocation raw-line byte prefilter for validated v4 compressed segments.
-///
-/// Only needles guaranteed to appear verbatim in JSON (printable ASCII without `"` or `\`)
-/// are included so skipping non-matching lines BEFORE `serde_json` never produces false negatives.
-struct LinePrefilter {
-    /// Conjunctive list of disjunctive needle groups (each group has `(needle_bytes, case_insensitive)`).
-    groups: Vec<Vec<(Vec<u8>, bool)>>,
-}
-
-impl LinePrefilter {
-    fn from_query(spec: &QuerySpec) -> Self {
-        let mut groups: Vec<Vec<(Vec<u8>, bool)>> = Vec::new();
-        let is_safe_json_literal = |s: &str| -> bool {
-            !s.is_empty()
-                && s.bytes()
-                    .all(|b| (0x20..=0x7e).contains(&b) && b != b'"' && b != b'\\')
-        };
-        if let Some(code) = &spec.code
-            && is_safe_json_literal(code)
-        {
-            groups.push(vec![(code.as_bytes().to_vec(), false)]);
-        }
-        // NOTE: Do NOT push down `spec.contains` to raw record lines because `--contains` also
-        // matches resource/scope attributes inherited from separate definition lines (R11#4).
-        let mut push_group = |vals: &[String], ci: bool| {
-            if !vals.is_empty() && vals.iter().all(|v| is_safe_json_literal(v)) {
-                groups.push(
-                    vals.iter()
-                        .map(|v| {
-                            (
-                                if ci {
-                                    v.to_ascii_lowercase().into_bytes()
-                                } else {
-                                    v.as_bytes().to_vec()
-                                },
-                                ci,
-                            )
-                        })
-                        .collect(),
-                );
-            }
-        };
-        if let Some(filter) = &spec.filter {
-            let hints = filter.index_hints();
-            if let Some(tids) = &hints.trace_ids {
-                push_group(tids, true);
-            }
-            if let Some(sids) = &hints.span_ids {
-                push_group(sids, true);
-            }
-            if let Some(codes) = &hints.codes {
-                push_group(codes, false);
-            }
-            if let Some(events) = &hints.event_names {
-                push_group(events, false);
-            }
-        }
-        Self { groups }
-    }
-
-    #[inline]
-    fn is_active(&self) -> bool {
-        !self.groups.is_empty()
-    }
-
-    #[inline]
-    fn line_might_match(&self, line: &str) -> bool {
-        let hay = line.as_bytes();
-        // Always decode per-file definition lines AND any line containing JSON backslash escapes
-        // (e.g. `\uXXXX` in raw/legacy JSON copied verbatim during compression, R11#4).
-        if hay.contains(&b'\\')
-            || bytes_contains(hay, b"\"vela_def\"")
-            || bytes_contains(hay, b"\"clio_def\"")
-            || bytes_contains(hay, b"\"def\"")
-        {
-            return true;
-        }
-        self.groups.iter().all(|group| {
-            group.iter().any(|(needle, ci)| {
-                if *ci {
-                    bytes_contains_ascii_ci(hay, needle)
-                } else {
-                    bytes_contains(hay, needle)
-                }
-            })
-        })
-    }
-}
-
-#[inline]
-fn bytes_contains(hay: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-    if needle.len() > hay.len() {
-        return false;
-    }
-    let first = needle[0];
-    let last = needle[needle.len() - 1];
-    let end = hay.len() - needle.len() + 1;
-    let mut i = 0;
-    while i < end {
-        if hay[i] == first
-            && hay[i + needle.len() - 1] == last
-            && &hay[i..i + needle.len()] == needle
-        {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-#[inline]
-fn bytes_contains_ascii_ci(hay: &[u8], lower_needle: &[u8]) -> bool {
-    if lower_needle.is_empty() {
-        return true;
-    }
-    if lower_needle.len() > hay.len() {
-        return false;
-    }
-    let first = lower_needle[0];
-    let last = lower_needle[lower_needle.len() - 1];
-    let end = hay.len() - lower_needle.len() + 1;
-    let mut i = 0;
-    while i < end {
-        if hay[i].to_ascii_lowercase() == first
-            && hay[i + lower_needle.len() - 1].to_ascii_lowercase() == last
-            && hay[i..i + lower_needle.len()]
-                .iter()
-                .zip(lower_needle.iter())
-                .all(|(a, b)| a.to_ascii_lowercase() == *b)
-        {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
 pub(crate) fn scan_lines(
     dir: &Path,
     keep: impl Fn(&SegmentMeta) -> bool,
@@ -795,8 +737,17 @@ fn scan_lines_with_prefilter(
         ..ScanCounts::default()
     };
     let mut line_bytes = Vec::with_capacity(4096);
-    for (path, meta) in &listing.segments {
-        let trust = meta.trust_for(path);
+    let mut trusts = std::collections::VecDeque::new();
+    for (index, (path, meta)) in listing.segments.iter().enumerate() {
+        if trusts.is_empty() {
+            let ahead: Vec<_> = listing.segments[index..]
+                .iter()
+                .take(TAG_LANES)
+                .map(|(path, meta)| (meta, path.as_path()))
+                .collect();
+            trusts.extend(SegmentMeta::trust_for_all(&ahead));
+        }
+        let trust = trusts.pop_front().unwrap_or(MetaTrust::IntegrityMismatch);
         let trusted_index = trust == MetaTrust::Trusted;
         // Never prune pre-upgrade, unknown-version, or integrity-mismatched segments (R10#25, R14#10).
         if trusted_index && !keep(meta) {
@@ -818,7 +769,8 @@ fn scan_lines_with_prefilter(
             continue;
         };
         let use_prefilter = trusted_index && prefilter.is_some_and(LinePrefilter::is_active);
-        let mut reader = BufReader::new(zst);
+        let mut file_prefilter = prefilter.filter(|_| use_prefilter).map(LinePrefilter::file);
+        let mut reader = BufReader::with_capacity(SCAN_BUFFER_BYTES, zst);
         let mut decoder = LineDecoder::default();
         // Count a sealed-index integrity mismatch once for this segment even if its zstd stream
         // still parses cleanly (R16#21).
@@ -844,10 +796,10 @@ fn scan_lines_with_prefilter(
             if line.is_empty() {
                 continue;
             }
-            if use_prefilter
-                && let Some(pf) = prefilter
-                && !pf.line_might_match(line)
+            if let Some(filter) = &mut file_prefilter
+                && !filter.line_might_match(line)
             {
+                counts.skipped_records += 1;
                 continue;
             }
             match decoder.decode_classified(line) {
@@ -1140,11 +1092,22 @@ pub fn query_dir_report(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<Query
     let mut truncated = false;
     let prefilter = LinePrefilter::from_query(spec);
     let mut discarded_max_rank: Option<RowRank> = None;
-    for file in newest_first_files(&listing) {
-        let trust = file
-            .meta
-            .as_ref()
-            .map_or(MetaTrust::LegacyUnsealed, |m| m.trust_for(&file.path));
+    let files = newest_first_files(&listing);
+    let mut trusts = std::collections::VecDeque::new();
+    for (index, file) in files.iter().enumerate() {
+        let trust = if file.meta.is_some() {
+            if trusts.is_empty() {
+                let ahead: Vec<_> = files[index..]
+                    .iter()
+                    .filter_map(|file| Some((file.meta.as_ref()?, file.path.as_path())))
+                    .take(TAG_LANES)
+                    .collect();
+                trusts.extend(SegmentMeta::trust_for_all(&ahead));
+            }
+            trusts.pop_front().unwrap_or(MetaTrust::IntegrityMismatch)
+        } else {
+            MetaTrust::LegacyUnsealed
+        };
         let validated_v4 = trust == MetaTrust::Trusted;
         if let Some(meta) = &file.meta
             && validated_v4
@@ -1165,6 +1128,7 @@ pub fn query_dir_report(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<Query
             }
         }
         let use_prefilter = file.compressed && validated_v4 && prefilter.is_active();
+        let mut file_prefilter = use_prefilter.then(|| prefilter.file());
         let mut decoder = LineDecoder::default();
         // Count a sealed-index integrity mismatch once for this segment even if remaining
         // zstd lines still parse cleanly (R16#21).
@@ -1174,10 +1138,12 @@ pub fn query_dir_report(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<Query
         let byte_compact_cap = max_bytes.saturating_mul(2).max(64 * 1024);
         let mut line_idx = 0_usize;
         let file_order = file.file_order;
-        let ok = stream_store_file_lines(&file, |line| {
+        let ok = stream_store_file_lines(file, |line| {
             let cur_line = line_idx;
             line_idx = line_idx.saturating_add(1);
-            if use_prefilter && !prefilter.line_might_match(line) {
+            if let Some(filter) = &mut file_prefilter
+                && !filter.line_might_match(line)
+            {
                 return;
             }
             match decoder.decode_classified(line) {
@@ -1293,6 +1259,9 @@ fn newest_first_files(listing: &layout::Listing) -> Vec<StoreFile> {
     files
 }
 
+/// One read covers many lines, so that few of them straddle two reads.
+const SCAN_BUFFER_BYTES: usize = 64 * 1024;
+
 /// Maximum single line size read by offline readers before draining and marking the file
 /// unreadable, bounding per-line allocation against hostile or corrupt streams (R16#30).
 const MAX_OFFLINE_LINE_BYTES: usize = 2 * 1024 * 1024;
@@ -1351,7 +1320,7 @@ fn stream_store_file_lines(file: &StoreFile, mut on_line: impl FnMut(&str)) -> b
         let Ok(zst) = zstd::stream::read::Decoder::new(f) else {
             return false;
         };
-        let mut reader = BufReader::new(zst);
+        let mut reader = BufReader::with_capacity(SCAN_BUFFER_BYTES, zst);
         let mut buf = Vec::with_capacity(4096);
         let mut all_valid = true;
         loop {
@@ -1680,6 +1649,7 @@ pub fn aggregate_dir(
             ControlFlow::Continue(())
         },
     )?;
+    acc.scanned_records += counts.skipped_records;
     let mut reasons = Vec::new();
     if counts.unreadable > 0 {
         reasons.push(format!("{} unreadable files", counts.unreadable));
@@ -2071,6 +2041,7 @@ pub fn probe_matching_span_ids(
                 }
             }
         };
+        let mut file_prefilter = use_prefilter.then(|| prefilter.file());
         loop {
             if *max_lines_budget == 0 || *max_bytes_budget == 0 {
                 res.incomplete = true;
@@ -2103,7 +2074,9 @@ pub fn probe_matching_span_ids(
             if line.is_empty() {
                 continue;
             }
-            if use_prefilter && !prefilter.line_might_match(line) {
+            if let Some(filter) = &mut file_prefilter
+                && !filter.line_might_match(line)
+            {
                 continue;
             }
             match decoder.decode_classified(line) {

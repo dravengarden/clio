@@ -22,6 +22,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 getrandom = "0.2"
+memchr.workspace = true
 thiserror.workspace = true
 zstd.workspace = true
 
