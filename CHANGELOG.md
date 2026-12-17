@@ -22,6 +22,13 @@ shares one lockstep version.
   `docs/profiles.md`.
 - `vela maintain --verify` reads every sealed segment in full and reports the
   damaged ones.
+- `[limits]` in `vela.toml` bounds the threads, memory, connections, ingest rate,
+  write rate and background work of `vela serve`. Every field is optional, and
+  requests over a limit are refused as a whole with `Retry-After`. `GET /stats`
+  and `vela capabilities` show each limit, its use and how often it was reached.
+- Every command that reads stored data accepts the compute limit options, and
+  the profile `interactive` with up to 4 threads is the default where someone
+  waits for the answer. `vela serve` uses `[compute.limits]` for remote queries.
 - `vela pull status` reports how far journal acquisition is behind and exits 1
   when it is late, stopped or in a gap.
 

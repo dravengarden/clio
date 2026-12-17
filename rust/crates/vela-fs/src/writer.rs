@@ -41,6 +41,16 @@ pub trait DiskBudgetHook: Send + Sync {
     /// replacement) BEFORE performing retention unlinks so concurrent reconciliations cannot
     /// double-debit reclaimed bytes and watermark temp writes are accounted for (R11#7, R12#10).
     fn begin_mutation(&self, workspace_bytes: u64) -> Option<Box<dyn DiskBudgetGuard>>;
+    /// Start compressing one file, if it is its turn after `waited`. The turn
+    /// ends when the result is dropped. Retention never asks.
+    fn start_background(&self, _waited: Duration) -> Option<Box<dyn std::any::Any + Send>> {
+        Some(Box::new(()))
+    }
+    /// How long to rest after compressing `bytes`, which took `cpu`. `None`
+    /// means to use [`WriterOptions::compress_bytes_per_sec`].
+    fn rest(&self, _bytes: u64, _cpu: Duration) -> Option<Duration> {
+        None
+    }
 }
 
 #[derive(Clone)]
@@ -1450,9 +1460,19 @@ impl Background {
     /// index BEFORE touching disk and settling net deltas atomically (R10#19, R11#7, R11#8).
     fn compress_throttled(&self, n: u64) {
         let mut next_retain = Instant::now();
-        while self.stats.queued_bytes.load(Ordering::Relaxed) > self.queue_limit / 2
-            && !self.stopping()
-        {
+        let mut asked = None;
+        let mut turn = None;
+        while !self.stopping() {
+            if self.stats.queued_bytes.load(Ordering::Relaxed) <= self.queue_limit / 2 {
+                let waited = asked.get_or_insert_with(Instant::now).elapsed();
+                turn = match &self.disk_budget {
+                    Some(hook) => hook.start_background(waited),
+                    None => Some(Box::new(()) as Box<_>),
+                };
+                if turn.is_some() {
+                    break;
+                }
+            }
             // Compression waits, but space reclamation must not.
             if Instant::now() >= next_retain {
                 let _guard = self
@@ -1464,6 +1484,10 @@ impl Background {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+        if self.stopping() {
+            return;
+        }
+        let cpu = vela_compute::cpu_time(true);
         let raw = self
             .dir
             .join(crate::layout::active_name(n))
@@ -1483,7 +1507,13 @@ impl Background {
             );
             self.run_retain();
         }
-        let pause = Duration::from_secs_f64(raw as f64 / self.rate as f64);
+        drop(turn);
+        let cpu = vela_compute::cpu_time(true).saturating_sub(cpu);
+        let pause = self
+            .disk_budget
+            .as_ref()
+            .and_then(|hook| hook.rest(raw, cpu))
+            .unwrap_or_else(|| Duration::from_secs_f64(raw as f64 / self.rate as f64));
         let until = Instant::now() + pause;
         while Instant::now() < until && !self.stopping() {
             std::thread::sleep(Duration::from_millis(50).min(pause));

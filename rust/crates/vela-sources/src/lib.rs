@@ -1192,6 +1192,7 @@ impl SourceChain {
         // (records, truncated, coverage, discarded_max_ts) of each successful source, in order.
         let mut answers: Vec<(Vec<Row>, bool, Coverage, Option<u64>)> = Vec::new();
         let mut failed = false;
+        let mut out_of_time = false;
         let mut remaining_limit = if spec.limit == 0 { 200 } else { spec.limit };
         let mut remaining_bytes = if spec.max_bytes == 0 {
             256 * 1024
@@ -1212,6 +1213,7 @@ impl SourceChain {
         };
         for (index, src) in self.sources.iter().enumerate() {
             if local.expired() {
+                out_of_time = true;
                 break;
             }
             let mut spec = spec.clone();
@@ -1284,7 +1286,7 @@ impl SourceChain {
         if self.sources.is_empty() {
             reasons.push("no sources are configured".to_owned());
         }
-        let (mut records, mut truncated, coverage) = if answers.is_empty() {
+        let (mut records, mut truncated, mut coverage) = if answers.is_empty() {
             (Vec::new(), false, Coverage::Unavailable)
         } else if mode == ChainMode::Fallback {
             // The first answer with records, in priority order. Sources often
@@ -1349,6 +1351,15 @@ impl SourceChain {
             let records: Vec<Row> = tagged.into_iter().map(|(_, _, r)| r).collect();
             (records, truncated, coverage)
         };
+        if out_of_time {
+            coverage = Coverage::Partial;
+            if !reasons
+                .iter()
+                .any(|r| r.contains(vela_fs::compute::EXHAUSTED))
+            {
+                reasons.push(vela_fs::compute::EXHAUSTED.to_owned());
+            }
+        }
         if coverage == Coverage::Unverified {
             reasons.push("remote sources cannot prove completeness".to_owned());
         }

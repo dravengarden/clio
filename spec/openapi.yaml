@@ -428,6 +428,18 @@ paths:
           headers:
             Vela-Log-Position:
               $ref: "#/components/headers/VelaLogPosition"
+        "429":
+          description: "`limits.max_ingest_bytes_per_sec` or `limits.max_write_bytes_per_sec` reached. Nothing was stored. Retry the same request."
+          x-retryable: true
+          headers:
+            Retry-After:
+              description: Minimum delay in seconds before retrying.
+              schema:
+                type: integer
+                minimum: 1
+        "503":
+          description: Memory, admission or storage unavailable before anything was stored. Retry with backoff.
+          x-retryable: true
 
   /v1/metrics:
     post:
@@ -459,6 +471,15 @@ paths:
         "415":
           description: Unsupported content type or content encoding.
           x-retryable: false
+        "429":
+          description: "`limits.max_ingest_bytes_per_sec` or `limits.max_write_bytes_per_sec` reached. Nothing was stored. Retry the same request."
+          x-retryable: true
+          headers:
+            Retry-After:
+              description: Minimum delay in seconds before retrying.
+              schema:
+                type: integer
+                minimum: 1
         "500":
           description: Nonretryable INTERNAL on uncertain publication.
           x-retryable: false
@@ -489,6 +510,15 @@ paths:
           description: Request or decoded payload exceeds configured limit.
         "415":
           description: Unsupported content type or content encoding.
+        "429":
+          description: "`limits.max_ingest_bytes_per_sec` or `limits.max_write_bytes_per_sec` reached. Nothing was stored. Retry the same request."
+          x-retryable: true
+          headers:
+            Retry-After:
+              description: Minimum delay in seconds before retrying.
+              schema:
+                type: integer
+                minimum: 1
         "503":
           description: Trace collection disabled or admission temporarily unavailable.
 
@@ -626,10 +656,61 @@ components:
           $ref: "#/components/schemas/IngestStats"
         storage:
           $ref: "#/components/schemas/StorageStats"
+        limits:
+          $ref: "#/components/schemas/LimitsStats"
         remote_sinks:
           type: array
           items:
             $ref: "#/components/schemas/RemoteSinkStats"
+
+    LimitsStats:
+      type: object
+      additionalProperties: false
+      description: The `[limits]` of the server. `max_memory_bytes` counts requests, queues, caches and indexes. It is not a ceiling for the process.
+      required:
+        - max_threads
+        - max_memory_bytes
+        - max_connections
+        - max_ingest_bytes_per_sec
+        - max_write_bytes_per_sec
+        - background_bytes_per_sec
+        - background_cpu_ratio
+      properties:
+        max_threads:
+          $ref: "#/components/schemas/LimitUse"
+        max_memory_bytes:
+          $ref: "#/components/schemas/LimitUse"
+        max_connections:
+          $ref: "#/components/schemas/LimitUse"
+        max_ingest_bytes_per_sec:
+          $ref: "#/components/schemas/LimitUse"
+        max_write_bytes_per_sec:
+          $ref: "#/components/schemas/LimitUse"
+        background_bytes_per_sec:
+          $ref: "#/components/schemas/LimitUse"
+        background_cpu_ratio:
+          $ref: "#/components/schemas/LimitUse"
+
+    LimitUse:
+      type: object
+      additionalProperties: false
+      required:
+        - limit
+        - used
+        - reached
+      properties:
+        limit:
+          type: [number, "null"]
+          minimum: 0
+          description: "`null` means no limit."
+        used:
+          type: number
+          minimum: 0
+          description: Use now, or during the last second for a rate. Background CPU counts cores.
+        reached:
+          type: integer
+          minimum: 0
+          description: How often work was refused or had to wait.
 
     IngestStats:
       type: object

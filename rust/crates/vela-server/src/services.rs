@@ -169,6 +169,7 @@ pub fn secrets(c: &VelaConfig) -> Vec<(String, PathBuf)> {
     out
 }
 struct Caller {
+    limits: Option<vela_compute::Limits>,
     secret: Option<String>,
     scope: Token,
     policy: ExecPolicy,
@@ -178,13 +179,15 @@ struct Caller {
 }
 impl Caller {
     fn context(&self) -> vela_query::QueryContext {
-        AuthContext::bind(
+        let mut context = AuthContext::bind(
             (!self.scope.tenant_id.is_empty()).then(|| self.scope.tenant_id.clone()),
             self.scope.allowed_targets.clone(),
             self.policy.clone(),
             self.hub.clone(),
             self.catalog.clone(),
-        )
+        );
+        context.limits.clone_from(&self.limits);
+        context
     }
     fn build(c: &VelaConfig, name: &str, cfg: &Config) -> Result<Vec<Self>> {
         let addr: SocketAddr = cfg.listen.parse()?;
@@ -345,17 +348,20 @@ impl Caller {
             policy.allowed_ops.clone_from(&scope.allowed_ops);
             ExecPolicy::parse_toml(&toml::to_string(&policy)?)?;
             let hub = c.hub.as_ref().and_then(|h| h.data_dir.clone());
-            let ctx = AuthContext::bind(
+            let limits = crate::limits::for_queries(c);
+            let mut ctx = AuthContext::bind(
                 (!scope.tenant_id.is_empty()).then(|| scope.tenant_id.clone()),
                 scope.allowed_targets.clone(),
                 policy.clone(),
                 hub.clone(),
                 catalog.clone(),
             );
+            ctx.limits.clone_from(&limits);
             let mcp = Mutex::new(
                 McpServer::new(ctx, env!("CARGO_PKG_VERSION")).with_max_bytes(policy.max_bytes),
             );
             callers.push(Self {
+                limits,
                 secret,
                 scope,
                 policy,
@@ -399,6 +405,9 @@ pub(crate) struct Listener {
     service: Arc<Service>,
 }
 struct Service {
+    /// Absent until the store is open.
+    limits: Option<Arc<crate::limits::Limits>>,
+    query_memory: usize,
     assertions: Option<crate::assertions::Shared>,
     role: &'static str,
     pins: Option<crate::pins::Owner>,
@@ -424,6 +433,12 @@ pub(crate) async fn bind(
             Some(Mutex::new(Store::open(cfg, name == "relay")?))
         };
         let service = Service {
+            limits: None,
+            query_memory: if name == "query_api" {
+                crate::limits::query_memory(c)
+            } else {
+                0
+            },
             assertions: owner.filter(|_| name == "assertions_api").cloned(),
             role: name,
             pins: None,
@@ -431,7 +446,11 @@ pub(crate) async fn bind(
             callers: Caller::build(c, name, cfg)?,
             store,
             addr,
-            work: Arc::new(Semaphore::new(cfg.concurrency)),
+            work: Arc::new(Semaphore::new(
+                c.limits
+                    .max_threads
+                    .map_or(cfg.concurrency, |n| cfg.concurrency.min(n)),
+            )),
             body: Arc::new(Semaphore::new(
                 cfg.max_body_bytes.div_ceil(1024) * cfg.concurrency,
             )),
@@ -458,10 +477,11 @@ fn reply(status: u16, value: &Value) -> Reply {
 impl Listener {
     /// Pins run on live writers, which open only after every listener is bound.
     pub fn attach(&mut self, c: &VelaConfig, manager: &Arc<crate::StreamManager>) -> Result<()> {
-        if self.service.role == "pins_api" {
-            Arc::get_mut(&mut self.service)
-                .ok_or_else(|| anyhow::anyhow!("listener already running"))?
-                .pins = Some(crate::pins::Owner::new(c, manager)?);
+        let service = Arc::get_mut(&mut self.service)
+            .ok_or_else(|| anyhow::anyhow!("listener already running"))?;
+        service.limits = Some(Arc::clone(&manager.limits));
+        if service.role == "pins_api" {
+            service.pins = Some(crate::pins::Owner::new(c, manager)?);
         }
         Ok(())
     }
@@ -505,11 +525,18 @@ impl Listener {
                 let handler = service_fn(move |req| {
                     let s = service.clone();
                     async move {
-                        Ok::<_, std::convert::Infallible>(
-                            s.handle(req)
-                                .await
-                                .unwrap_or_else(|code| reply(code, &Value::Null)),
-                        )
+                        Ok::<_, std::convert::Infallible>(s.handle(req).await.unwrap_or_else(
+                            |code| {
+                                let mut reply = reply(code, &Value::Null);
+                                if code == 503 {
+                                    reply.headers_mut().insert(
+                                        http::header::RETRY_AFTER,
+                                        http::HeaderValue::from_static("1"),
+                                    );
+                                }
+                                reply
+                            },
+                        ))
                     }
                 });
                 let mut http = hyper::server::conn::http1::Builder::new();
@@ -595,13 +622,27 @@ impl Service {
             .clone()
             .try_acquire_many_owned(limit.div_ceil(1024) as u32)
             .map_err(|_| 429u16)?;
+        // Pins free space, so they never wait for memory.
+        let memory = match &self.limits {
+            Some(limits) if !pins => Some(
+                limits
+                    .hold_memory(limit + self.query_memory)
+                    .map_err(|_| 503u16)?,
+            ),
+            _ => None,
+        };
         let bytes = Limited::new(req.into_body(), limit)
             .collect()
             .await
             .map_err(|_| 413u16)?
             .to_bytes();
         tokio::task::spawn_blocking(move || {
-            let _guards = (work, permit);
+            let _guards = (
+                work,
+                permit,
+                memory,
+                self.limits.as_ref().map(crate::limits::Limits::work),
+            );
             let c = &self.callers[caller];
             if pins {
                 return self

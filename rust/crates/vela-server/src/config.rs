@@ -25,6 +25,9 @@ pub struct VelaConfig {
     pub relay: Option<crate::services::Config>,
     #[serde(default)]
     pub compute: vela_compute::ComputeConfig,
+    /// How much of the host the server may use.
+    #[serde(default)]
+    pub limits: crate::limits::LimitsConfig,
     pub machine: String,
     #[serde(default)]
     pub server: ServerConfig,
@@ -845,6 +848,14 @@ fn validate_config_and_load_secrets(
 ) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
     if let Err(e) = crate::services::validate(cfg) {
         report.error("services", "invalid_listener", e.to_string(), None);
+    }
+    if let Err((field, why)) = crate::limits::check(cfg) {
+        report.error(
+            format!("limits.{field}"),
+            "invalid_limit",
+            why,
+            Some("raise the limit, or lower server.max_request_bytes"),
+        );
     }
     if let Err(d) = crate::metric_rules::compile(&cfg.compute, 0) {
         report.compute_error("compute", d);

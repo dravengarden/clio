@@ -2116,6 +2116,18 @@ impl IngestObserver for RemotePipeline {
         }
     }
 
+    fn queued_bytes(&self) -> u64 {
+        let logs = self.otlp_logs.iter().map(|r| &r.metrics);
+        let metrics = self.otlp_metrics.iter().map(|r| &r.metrics);
+        let hooks = self.webhooks.iter().map(|r| &r.metrics);
+        let commands = self.commands.iter().map(|r| &r.metrics);
+        logs.chain(metrics)
+            .chain(hooks)
+            .chain(commands)
+            .map(|m| m.queued_bytes.load(Ordering::Relaxed))
+            .sum()
+    }
+
     fn sink_stats(&self) -> Vec<RemoteSinkStats> {
         let mut out = Vec::new();
         for r in &self.otlp_logs {
@@ -3583,6 +3595,7 @@ mod tests {
         std::fs::write(&secret_file, "test-signing-secret").unwrap();
 
         let cfg = VelaConfig {
+            limits: crate::limits::LimitsConfig::default(),
             compute: vela_compute::ComputeConfig::default(),
             query_api: None,
             artifacts_api: None,

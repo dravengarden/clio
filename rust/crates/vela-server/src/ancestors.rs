@@ -41,6 +41,10 @@ pub(crate) struct Pending {
     ttl: u64,
     hash: RandomState,
 }
+/// Memory of a table with `n` entries.
+pub(crate) fn memory(n: usize) -> usize {
+    size_of::<Pending>() + (n + 1) * (size_of::<Slot>() + 4)
+}
 pub(crate) fn valid_capacity(n: usize) -> bool {
     n > 0 && n < (4_194_304 - size_of::<Pending>() - 128) / (size_of::<Slot>() + 4)
 }

@@ -2,7 +2,8 @@
 //! TCP and/or a Unix domain socket.
 
 use crate::config::{VelaConfig, parse_byte_size};
-use crate::store_manager::{DiskStats, IngestObserver, IngestOutcome, StreamManager};
+use crate::limits::Refused;
+use crate::store_manager::{DiskStats, IngestObserver, IngestOutcome, Slice, StreamManager};
 use bytes::Bytes;
 use flate2::read::MultiGzDecoder;
 use http::{HeaderValue, Method, Request, Response, StatusCode, header};
@@ -31,7 +32,6 @@ use vela_otlp::{
     encode_rpc_status_protobuf,
 };
 
-const MAX_CONCURRENT_CONNECTIONS: usize = 128;
 const MAX_HTTP2_CONCURRENT_STREAMS: u32 = 32;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -44,6 +44,7 @@ const PERMIT_UNIT_BYTES: usize = 1024;
 // Standard google.rpc.Code values for OTLP/HTTP Status responses.
 const RPC_INVALID_ARGUMENT: i32 = 3;
 const RPC_DEADLINE_EXCEEDED: i32 = 4;
+const RPC_RESOURCE_EXHAUSTED: i32 = 8;
 const RPC_INTERNAL: i32 = 13;
 const RPC_UNAVAILABLE: i32 = 14;
 
@@ -86,6 +87,8 @@ struct AppState {
     manager: Arc<StreamManager>,
     max_request_bytes: usize,
     body_budget_kib: Arc<Semaphore>,
+    /// For `limits.max_threads`.
+    request_slots: Option<Arc<Semaphore>>,
     accepting: Arc<AtomicBool>,
     active_requests: Arc<AtomicUsize>,
     requests_drained: Arc<Notify>,
@@ -336,6 +339,7 @@ pub async fn start_server(
         manager: Arc::clone(&manager),
         max_request_bytes,
         body_budget_kib: Arc::new(Semaphore::new(budget_units)),
+        request_slots: manager.limits.request_slots(),
         accepting: Arc::clone(&accepting),
         active_requests: Arc::clone(&active_requests),
         requests_drained: Arc::clone(&requests_drained),
@@ -344,7 +348,6 @@ pub async fn start_server(
             in_flight: None,
         })),
     });
-    let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let mut accept_tasks = Vec::new();
@@ -358,7 +361,7 @@ pub async fn start_server(
 
     if let Some((listener, _)) = tcp_bound {
         let st = Arc::clone(&state);
-        let conns = Arc::clone(&conn_limit);
+        let limits = Arc::clone(&manager.limits);
         let rx = shutdown_rx.clone();
         let active_c = Arc::clone(&active_connections);
         let drained_c = Arc::clone(&connections_drained);
@@ -367,7 +370,7 @@ pub async fn start_server(
                 let Ok((stream, _)) = listener.accept().await else {
                     continue;
                 };
-                let Ok(permit) = Arc::clone(&conns).try_acquire_owned() else {
+                let Some(permit) = limits.connect() else {
                     drop(stream);
                     continue;
                 };
@@ -392,7 +395,7 @@ pub async fn start_server(
     #[cfg(unix)]
     let (bound_unix, unix_identity) = if let Some((listener, sock, ident)) = unix_bound {
         let st = Arc::clone(&state);
-        let conns = Arc::clone(&conn_limit);
+        let limits = Arc::clone(&manager.limits);
         let rx = shutdown_rx.clone();
         let active_c = Arc::clone(&active_connections);
         let drained_c = Arc::clone(&connections_drained);
@@ -401,7 +404,7 @@ pub async fn start_server(
                 let Ok((stream, _)) = listener.accept().await else {
                     continue;
                 };
-                let Ok(permit) = Arc::clone(&conns).try_acquire_owned() else {
+                let Some(permit) = limits.connect() else {
                     drop(stream);
                     continue;
                 };
@@ -490,12 +493,19 @@ pub async fn start_server(
             let mut slices = tokio::time::interval(Duration::from_millis(500));
             slices.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut deferred = false;
+            // Since when a slice of metric compaction waits for its turn.
+            let mut waiting: Option<std::time::Instant> = None;
+            let mut resting = tokio::time::Instant::now();
             while !*rx.borrow() {
                 let now = slices.tick().await;
                 let sweep = now >= next_sweep;
                 if sweep {
                     next_sweep = now + Duration::from_mins(1);
-                } else if deferred {
+                }
+                if mgr.limits.limits_memory() {
+                    mgr.measure_memory();
+                }
+                if !sweep && (deferred || now < resting) {
                     continue;
                 }
                 if *rx.borrow() {
@@ -503,17 +513,26 @@ pub async fn start_server(
                 }
                 let m = Arc::clone(&mgr);
                 let guard = CounterGuard::enter(&active_m, &drained_m);
-                deferred = !tokio::task::spawn_blocking(move || {
+                let waited = waiting
+                    .get_or_insert_with(std::time::Instant::now)
+                    .elapsed();
+                let slice = tokio::task::spawn_blocking(move || {
                     let _guard = guard;
                     if sweep {
                         m.enforce_global_cap();
-                        true
-                    } else {
-                        m.drain_raw_slice()
+                        return Slice::Done(Duration::ZERO);
                     }
+                    m.drain_raw_slice(waited)
                 })
                 .await
-                .unwrap_or(false);
+                .unwrap_or(Slice::Failed);
+                deferred = matches!(slice, Slice::Failed);
+                if !matches!(slice, Slice::Waits) {
+                    waiting = None;
+                }
+                if let Slice::Done(rest) = slice {
+                    resting = now + rest;
+                }
             }
         }));
     }
@@ -1496,6 +1515,93 @@ impl SignalPath {
     }
 }
 
+/// How much memory one request may use.
+#[derive(Clone, Copy)]
+pub(crate) struct RequestMemory {
+    expand_cap: usize,
+    decoded_cap: usize,
+    pub(crate) total: usize,
+}
+
+pub(crate) fn request_memory(
+    max_request_bytes: usize,
+    wire_bytes: usize,
+    is_gzip: bool,
+    is_json: bool,
+) -> RequestMemory {
+    let wire_cap = wire_bytes.max(PERMIT_UNIT_BYTES).min(max_request_bytes);
+    let expand_cap = max_request_bytes.saturating_mul(4).min(16 * 1024 * 1024);
+    let decoded_cap = if is_gzip {
+        expand_cap.saturating_mul(2)
+    } else {
+        // Decoding charges for heap structures, not only for wire bytes. Short attributes
+        // cost about 3-12x their size on the wire in Protobuf and in JSON. A lower factor
+        // rejects the tail of ordinary batches. Stay within the pre-budgeted per-request
+        // ceiling (`expand_cap * 2`, max 16 MiB).
+        wire_cap
+            .saturating_mul(12)
+            .min(expand_cap.saturating_mul(2))
+    }
+    .clamp(256 * 1024, MAX_DECODED_BYTES);
+    // Account for overlapping live buffers (#12):
+    // - Multi-frame collection can hold chunks + contiguous wire bytes (`wire_cap * 2`).
+    // - JSON decoding retains the bounded JSON tree alongside the decoded output (`decoded_cap * 2`).
+    let decode_peak = if is_json {
+        decoded_cap.saturating_mul(2)
+    } else {
+        decoded_cap
+    };
+    let wire_peak = wire_cap.saturating_mul(2);
+    let total = if is_gzip {
+        wire_peak
+            .saturating_add(expand_cap)
+            .max(expand_cap.saturating_add(decode_peak))
+    } else {
+        wire_peak.saturating_add(decode_peak)
+    };
+    RequestMemory {
+        expand_cap,
+        decoded_cap,
+        total,
+    }
+}
+
+enum Failed {
+    /// Send the same request again later.
+    Later(Refused),
+    Final(StatusCode, i32, String),
+}
+
+/// Ask for the whole request again later.
+fn refuse(is_json: bool, refused: Refused) -> Response<Full<Bytes>> {
+    let (status, code, msg, wait) = match refused {
+        Refused::Memory => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            RPC_UNAVAILABLE,
+            "limits.max_memory_bytes reached",
+            Duration::ZERO,
+        ),
+        Refused::Ingest(wait) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            RPC_RESOURCE_EXHAUSTED,
+            "limits.max_ingest_bytes_per_sec reached",
+            wait,
+        ),
+        Refused::Write(wait) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            RPC_RESOURCE_EXHAUSTED,
+            "limits.max_write_bytes_per_sec reached",
+            wait,
+        ),
+    };
+    let mut response = otlp_error_response(is_json, status, code, msg, true);
+    let seconds = wait.as_secs_f64().ceil().max(1.0) as u64;
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+    response
+}
+
 #[allow(clippy::too_many_lines)]
 async fn handle_otlp(
     state: &AppState,
@@ -1566,41 +1672,16 @@ async fn handle_otlp(
 
     // Reserve aggregate in-flight memory budget covering simultaneously live wire, expanded,
     // and decoded buffers BEFORE collecting the body (#2).
-    let wire_cap = declared_len
-        .unwrap_or(state.max_request_bytes)
-        .clamp(PERMIT_UNIT_BYTES, state.max_request_bytes);
-    let expand_cap = state
-        .max_request_bytes
-        .saturating_mul(4)
-        .min(16 * 1024 * 1024);
-    let decoded_cap = if is_gzip {
-        expand_cap.saturating_mul(2)
-    } else {
-        // Decoding charges for heap structures, not only for wire bytes. Short attributes
-        // cost about 3-12x their size on the wire in Protobuf and in JSON. A lower factor
-        // rejects the tail of ordinary batches. Stay within the pre-budgeted per-request
-        // ceiling (`expand_cap * 2`, max 16 MiB).
-        wire_cap
-            .saturating_mul(12)
-            .min(expand_cap.saturating_mul(2))
-    }
-    .clamp(256 * 1024, MAX_DECODED_BYTES);
-    // Account for overlapping live buffers (#12):
-    // - Multi-frame collection can hold chunks + contiguous wire bytes (`wire_cap * 2`).
-    // - JSON decoding retains the bounded JSON tree alongside the decoded output (`decoded_cap * 2`).
-    let decode_peak = if is_json {
-        decoded_cap.saturating_mul(2)
-    } else {
-        decoded_cap
-    };
-    let wire_peak = wire_cap.saturating_mul(2);
-    let reserve_bytes = if is_gzip {
-        wire_peak
-            .saturating_add(expand_cap)
-            .max(expand_cap.saturating_add(decode_peak))
-    } else {
-        wire_peak.saturating_add(decode_peak)
-    };
+    let RequestMemory {
+        expand_cap,
+        decoded_cap,
+        total: reserve_bytes,
+    } = request_memory(
+        state.max_request_bytes,
+        declared_len.unwrap_or(state.max_request_bytes),
+        is_gzip,
+        is_json,
+    );
     let reserve_units =
         u32::try_from(reserve_bytes.div_ceil(PERMIT_UNIT_BYTES)).unwrap_or(u32::MAX);
     let Ok(budget_permit) =
@@ -1614,6 +1695,16 @@ async fn handle_otlp(
             true,
         );
     };
+    let limits = &state.manager.limits;
+    let memory = match limits.hold_memory(reserve_bytes) {
+        Ok(memory) => memory,
+        Err(refused) => return refuse(is_json, refused),
+    };
+    if let Some(len) = declared_len
+        && let Err(refused) = limits.receive(len)
+    {
+        return refuse(is_json, refused);
+    }
 
     let collected = match tokio::time::timeout(
         BODY_READ_TIMEOUT,
@@ -1651,27 +1742,50 @@ async fn handle_otlp(
         }
     };
 
+    if declared_len.is_none()
+        && let Err(refused) = limits.receive(collected.len())
+    {
+        return refuse(is_json, refused);
+    }
+    limits.received(collected.len());
+
+    // Writers, sync and reclamation never need one of these slots.
+    let slot = match &state.request_slots {
+        Some(slots) => {
+            if slots.available_permits() == 0 {
+                limits.waited_for_thread();
+            }
+            Arc::clone(slots).acquire_owned().await.ok()
+        }
+        None => None,
+    };
+    let limits = Arc::clone(limits);
+
     // Move BOTH `budget_permit` and `req_guard` into `spawn_blocking` so gzip expansion runs
     // off the Tokio runtime AND shutdown/admission wait until ingestion finishes (#2, #14).
     let received_ns = now_epoch_ms().saturating_mul(1_000_000);
     let mgr = Arc::clone(&state.manager);
     let mapping = state.mapping.clone();
     let ingest_res = tokio::task::spawn_blocking(move || {
-        let _permit = budget_permit;
+        let _permit = (budget_permit, memory, slot, limits.work());
         let _guard = req_guard;
 
         let payload = if is_gzip {
             let expanded = match decompress_gzip_bounded(&collected, expand_cap) {
                 Ok(bytes) => bytes,
                 Err(DecompressError::TooLarge) => {
-                    return Err((
+                    return Err(Failed::Final(
                         StatusCode::PAYLOAD_TOO_LARGE,
                         RPC_INVALID_ARGUMENT,
                         "decompressed gzip payload exceeds limit".to_owned(),
                     ));
                 }
                 Err(DecompressError::Invalid(msg)) => {
-                    return Err((StatusCode::BAD_REQUEST, RPC_INVALID_ARGUMENT, msg));
+                    return Err(Failed::Final(
+                        StatusCode::BAD_REQUEST,
+                        RPC_INVALID_ARGUMENT,
+                        msg,
+                    ));
                 }
             };
             drop(collected);
@@ -1679,14 +1793,16 @@ async fn handle_otlp(
         } else {
             PayloadBuf::Identity(collected)
         };
+        // Nothing is visible yet, so the whole request can still come again.
+        let _store = limits.store(payload.len()).map_err(Failed::Later)?;
 
         let map_decode_err = |err: DecodeError| match err {
-            DecodeError::TooLarge => (
+            DecodeError::TooLarge => Failed::Final(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 RPC_INVALID_ARGUMENT,
                 "decoded OTLP payload exceeds memory limit".to_owned(),
             ),
-            other => (
+            other => Failed::Final(
                 StatusCode::BAD_REQUEST,
                 RPC_INVALID_ARGUMENT,
                 other.to_string(),
@@ -1697,7 +1813,7 @@ async fn handle_otlp(
             SignalPath::Logs => {
                 let decoded = if is_json {
                     let s = std::str::from_utf8(&payload).map_err(|_| {
-                        (
+                        Failed::Final(
                             StatusCode::BAD_REQUEST,
                             RPC_INVALID_ARGUMENT,
                             "invalid UTF-8".to_owned(),
@@ -1753,7 +1869,7 @@ async fn handle_otlp(
             SignalPath::Traces => {
                 let decoded = if is_json {
                     let s = std::str::from_utf8(&payload).map_err(|_| {
-                        (
+                        Failed::Final(
                             StatusCode::BAD_REQUEST,
                             RPC_INVALID_ARGUMENT,
                             "invalid UTF-8".to_owned(),
@@ -1775,7 +1891,8 @@ async fn handle_otlp(
 
     let (decode_rejected, outcome) = match ingest_res {
         Ok(Ok(pair)) => pair,
-        Ok(Err((status, rpc_code, msg))) => {
+        Ok(Err(Failed::Later(refused))) => return refuse(is_json, refused),
+        Ok(Err(Failed::Final(status, rpc_code, msg))) => {
             return otlp_error_response(is_json, status, rpc_code, &msg, false);
         }
         Err(_) if matches!(signal, SignalPath::Metrics) => {
@@ -2149,6 +2266,7 @@ mod tests {
             let dir = std::env::temp_dir().join(format!("vela-serve-test-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             let cfg = VelaConfig {
+                limits: crate::limits::LimitsConfig::default(),
                 compute: vela_compute::ComputeConfig::default(),
                 query_api: None,
 artifacts_api:None,artifacts:None,assertions_api:None,pins_api: None,assertions:None,
@@ -2618,6 +2736,8 @@ redaction:None,
             "IngestStats",
             "StorageStats",
             "RemoteSinkStats",
+            "LimitsStats",
+            "LimitUse",
         ] {
             let sc = schemas
                 .get(name)
@@ -2629,7 +2749,11 @@ redaction:None,
             assert!(!sc.properties.is_empty(), "{name} properties not parsed");
         }
 
+        let mut limits = crate::limits::LimitsStats::default();
+        limits.max_memory_bytes.limit = Some(1e8);
+        limits.background_cpu_ratio.limit = Some(0.5);
         let stats = StatsResponse {
+            limits,
             uptime_seconds: 12,
             ingest: crate::store_manager::IngestStats {
                 logs_accepted: 10,
@@ -2697,6 +2821,7 @@ redaction:None,
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let cfg = VelaConfig {
+                limits: crate::limits::LimitsConfig::default(),
                 compute: vela_compute::ComputeConfig::default(),
                 query_api: None,
 artifacts_api:None,artifacts:None,assertions_api:None,pins_api: None,assertions:None,
@@ -2885,6 +3010,7 @@ artifacts_api:None,artifacts:None,assertions_api:None,pins_api: None,assertions:
             // 1. Private Unix socket default uses 0600 mode (no group access).
             let priv_sock = base.join("priv-run/otlp.sock");
             let priv_cfg = VelaConfig {
+                limits: crate::limits::LimitsConfig::default(),
                 compute: vela_compute::ComputeConfig::default(),
                 query_api: None,
 artifacts_api:None,artifacts:None,assertions_api:None,pins_api: None,assertions:None,
@@ -2924,6 +3050,7 @@ artifacts_api:None,artifacts:None,assertions_api:None,pins_api: None,assertions:
             let pull_sock = base.join("pull-run/otlp.sock");
             let data_dir = base.join("pull-data");
             let cfg = VelaConfig {
+                limits: crate::limits::LimitsConfig::default(),
                 compute: vela_compute::ComputeConfig::default(),
                 query_api: None,
 artifacts_api:None,artifacts:None,assertions_api:None,pins_api: None,assertions:None,
@@ -3210,6 +3337,7 @@ redaction:None,
             std::fs::create_dir(&bad_parent).unwrap();
             std::fs::set_permissions(&bad_parent, std::fs::Permissions::from_mode(0o755)).unwrap();
             let cfg_bad_parent = VelaConfig {
+                limits: crate::limits::LimitsConfig::default(),
                 compute: vela_compute::ComputeConfig::default(),
                 query_api: None,
                 artifacts_api: None,
@@ -3248,6 +3376,7 @@ redaction:None,
             std::fs::create_dir(&good_parent).unwrap();
             std::fs::set_permissions(&good_parent, std::fs::Permissions::from_mode(0o700)).unwrap();
             let cfg_same_group = VelaConfig {
+                limits: crate::limits::LimitsConfig::default(),
                 compute: vela_compute::ComputeConfig::default(),
                 query_api: None,
                 artifacts_api: None,
@@ -3458,6 +3587,7 @@ redaction:None,
             if set_def_acl(&ro_dir, &ro_def) {
                 let bad_sock = ro_dir.join("otlp.sock");
                 let bad_cfg = VelaConfig {
+                    limits: crate::limits::LimitsConfig::default(),
                     compute: vela_compute::ComputeConfig::default(),
                     query_api: None,
 artifacts_api:None,artifacts:None,assertions_api:None,pins_api: None,assertions:None,
@@ -3507,6 +3637,7 @@ artifacts_api:None,artifacts:None,assertions_api:None,pins_api: None,assertions:
                 assert!(set_def_acl(&masked_dir, &masked_def));
                 let masked_sock = masked_dir.join("otlp.sock");
                 let masked_cfg = VelaConfig {
+                    limits: crate::limits::LimitsConfig::default(),
                     compute: vela_compute::ComputeConfig::default(),
                     query_api: None,
 artifacts_api:None,artifacts:None,assertions_api:None,pins_api: None,assertions:None,
@@ -3571,6 +3702,7 @@ artifacts_api:None,artifacts:None,assertions_api:None,pins_api: None,assertions:
             std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o640)).unwrap();
 
             let cfg = VelaConfig {
+                limits: crate::limits::LimitsConfig::default(),
                 compute: vela_compute::ComputeConfig::default(),
                 query_api: None,
                 artifacts_api: None,
@@ -3685,6 +3817,7 @@ artifacts_api:None,artifacts:None,assertions_api:None,pins_api: None,assertions:
                 );
                 let bad_sock = bad_parent.join("otlp.sock");
                 let bad_cfg = VelaConfig {
+                    limits: crate::limits::LimitsConfig::default(),
                     compute: vela_compute::ComputeConfig::default(),
                     query_api: None,
                     artifacts_api: None,
@@ -3725,6 +3858,7 @@ artifacts_api:None,artifacts:None,assertions_api:None,pins_api: None,assertions:
             let ok_parent = base.join("clean-run");
             let ok_sock = ok_parent.join("otlp.sock");
             let ok_cfg = VelaConfig {
+                limits: crate::limits::LimitsConfig::default(),
                 compute: vela_compute::ComputeConfig::default(),
                 query_api: None,
                 artifacts_api: None,
@@ -3791,6 +3925,7 @@ artifacts_api:None,artifacts:None,assertions_api:None,pins_api: None,assertions:
             ));
             let _ = std::fs::remove_dir_all(&base);
             let cfg = VelaConfig {
+                limits: crate::limits::LimitsConfig::default(),
                 compute: vela_compute::ComputeConfig::default(),
                 query_api: None,
                 artifacts_api: None,
@@ -3922,6 +4057,7 @@ artifacts_api:None,artifacts:None,assertions_api:None,pins_api: None,assertions:
             );
 
             let cfg = VelaConfig {
+                limits: crate::limits::LimitsConfig::default(),
                 compute: vela_compute::ComputeConfig::default(),
                 query_api: None,
                 artifacts_api: None,
@@ -3981,6 +4117,7 @@ artifacts_api:None,artifacts:None,assertions_api:None,pins_api: None,assertions:
             }
             let sock = dir.join("ingest.sock");
             let cfg = VelaConfig {
+                limits: crate::limits::LimitsConfig::default(),
                 compute: vela_compute::ComputeConfig::default(),
                 query_api: None,
 artifacts_api:None,artifacts:None,assertions_api:None,pins_api: None,assertions:None,

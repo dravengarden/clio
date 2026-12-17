@@ -690,8 +690,14 @@ fn run(cli: Cli) -> Result<()> {
                 job.metric_field = metric_field;
                 job.max_points_per_metric = max_points;
                 job.filter = spec.clone();
-                let report =
-                    vela_fs::emit_metrics(&[dir], &out, &job, now_ms, spec.from_ms, spec.to_ms)?;
+                let report = vela_fs::emit_metrics_paced(
+                    &[dir],
+                    &out,
+                    &job,
+                    now_ms,
+                    (spec.from_ms, spec.to_ms),
+                    &limits.interactive(),
+                )?;
                 println!("{}", serde_json::to_string_pretty(&report)?);
                 return Ok(());
             }
@@ -756,6 +762,10 @@ fn run(cli: Cli) -> Result<()> {
                     st.health.actual_retention_seconds
                 );
             }
+            if !st.reasons.is_empty() {
+                eprintln!("# partial: {}", st.reasons.join("; "));
+                crate::exit_with_meta(vela_core::Coverage::Partial.exit_code());
+            }
         }
         Commands::Tail {
             dir,
@@ -764,7 +774,8 @@ fn run(cli: Cli) -> Result<()> {
             json,
         } => {
             one_stream(&dir)?;
-            let recs = tail_dir(&dir, lines, &limits.interactive())?;
+            let report = tail_dir(&dir, lines, &limits.interactive())?;
+            let recs = &report.records;
             if json {
                 println!("{}", serde_json::to_string_pretty(&recs)?);
             } else {
@@ -777,6 +788,10 @@ fn run(cli: Cli) -> Result<()> {
                         rec.msg
                     );
                 }
+            }
+            if report.out_of_time {
+                eprintln!("# partial: {}", report.reasons().join("; "));
+                crate::exit_with_meta(vela_core::Coverage::Partial.exit_code());
             }
         }
         Commands::Maintain {
@@ -872,7 +887,12 @@ fn run(cli: Cli) -> Result<()> {
                     &[&loaded.config.storage.data_dir],
                 )?;
             }
-            let rt = tokio::runtime::Builder::new_multi_thread()
+            let mut runtime = tokio::runtime::Builder::new_multi_thread();
+            if let Some(most) = loaded.config.limits.max_threads {
+                let cores = std::thread::available_parallelism().map_or(1, usize::from);
+                runtime.worker_threads(most.min(cores));
+            }
+            let rt = runtime
                 .enable_all()
                 .build()
                 .context("build tokio runtime")?;

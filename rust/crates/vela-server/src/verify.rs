@@ -5,8 +5,8 @@ use crate::StreamManager;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
-use vela_fs::{Verification, WriterOptions};
+use std::time::{Duration, Instant};
+use vela_fs::Verification;
 
 /// Look for segments that are due this often.
 const PASS: Duration = Duration::from_mins(10);
@@ -15,7 +15,8 @@ pub(crate) struct Verifier {
     manager: Arc<StreamManager>,
     streams: VecDeque<(&'static str, PathBuf)>,
     current: Option<(&'static str, Verification)>,
-    bytes_per_sec: u64,
+    /// Since when the next segment waits for its turn.
+    waiting: Option<Instant>,
 }
 
 impl Verifier {
@@ -24,7 +25,7 @@ impl Verifier {
             manager,
             streams: VecDeque::new(),
             current: None,
-            bytes_per_sec: WriterOptions::default().compress_bytes_per_sec,
+            waiting: None,
         }
     }
 
@@ -37,8 +38,16 @@ impl Verifier {
                 self.current = None;
                 return Duration::from_secs(5);
             }
+            let limits = &self.manager.limits;
+            let waited = self.waiting.get_or_insert_with(Instant::now).elapsed();
+            let Some(_turn) = limits.start_background_read(waited) else {
+                return Duration::from_millis(500);
+            };
+            self.waiting = None;
+            let cpu = vela_compute::cpu_time(true);
             if let Some(bytes) = verification.step() {
-                return Duration::from_secs_f64(bytes as f64 / self.bytes_per_sec as f64);
+                let cpu = vela_compute::cpu_time(true).saturating_sub(cpu);
+                return limits.rest(bytes, cpu);
             }
             let damaged = verification.report().damaged.len();
             if damaged > 0 {

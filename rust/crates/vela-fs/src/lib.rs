@@ -35,11 +35,11 @@ pub use layout::{Listing, Source, list as list_dir};
 pub use metrics::{
     Coverage, EmitReport, HistogramSummary, INTERVAL_SCHEMA_V2, IntervalFile, IntervalState,
     IntervalStatus, JobRecord, METRICS_LOSS_FILE, MetricJob, MetricLossLedger, MetricsQuery,
-    MetricsReport, OTLP_INGEST_JOB_HASH, SeriesSummary, emit_metrics, ensure_otlp_job_record,
-    ensure_otlp_job_record_locked, ensure_otlp_job_record_locked_checked, is_otlp_emitter_dir,
-    lock_metrics_emitter, metric_minute, metric_minute_paced, normalize_legacy_otlp_point,
-    publish_rule, read_metric_loss_ledger, read_metrics, read_metrics_paced, valid_interval,
-    validate_otlp_job_record, write_metric_loss_ledger,
+    MetricsReport, OTLP_INGEST_JOB_HASH, SeriesSummary, emit_metrics, emit_metrics_paced,
+    ensure_otlp_job_record, ensure_otlp_job_record_locked, ensure_otlp_job_record_locked_checked,
+    is_otlp_emitter_dir, lock_metrics_emitter, metric_minute, metric_minute_paced,
+    normalize_legacy_otlp_point, publish_rule, read_metric_loss_ledger, read_metrics,
+    read_metrics_paced, valid_interval, validate_otlp_job_record, write_metric_loss_ledger,
 };
 pub use store::LogFsStore;
 pub use store::{
@@ -668,6 +668,9 @@ pub struct StoreStats {
     pub compression_ratio: f64,
     pub level_counts_in_cold: BTreeMap<String, u64>,
     pub services_in_cold: Vec<String>,
+    /// Why the numbers are too low. Empty if everything was counted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasons: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -750,6 +753,7 @@ pub fn stats_dir_paced(dir: impl AsRef<Path>, pace: &Pacer) -> Result<StoreStats
     let mut level_counts_in_cold = BTreeMap::new();
     let mut services = BTreeSet::new();
     let mut health = health;
+    let mut out_of_time = false;
     for (path, meta) in &listing.segments {
         let actual_comp = std::fs::symlink_metadata(path)
             .ok()
@@ -778,6 +782,7 @@ pub fn stats_dir_paced(dir: impl AsRef<Path>, pace: &Pacer) -> Result<StoreStats
                 services.insert(s);
             }
         } else {
+            out_of_time |= pace.expired();
             health.store_errors = health.store_errors.saturating_add(1);
         }
     }
@@ -795,6 +800,11 @@ pub fn stats_dir_paced(dir: impl AsRef<Path>, pace: &Pacer) -> Result<StoreStats
         compression_ratio,
         level_counts_in_cold,
         services_in_cold: services.into_iter().collect(),
+        reasons: if out_of_time {
+            vec![vela_compute::EXHAUSTED.into()]
+        } else {
+            vec![]
+        },
     })
 }
 

@@ -23,7 +23,7 @@ use vela_compute::{
 use vela_core::{Coverage, raw::Sample};
 #[cfg(test)]
 pub(crate) use writer::boundary;
-pub use writer::{Budget, Deferral, Limits, Outcome, Watermark, WriteError, Writer};
+pub use writer::{Budget, Deferral, Limits, Outcome, Watermark, WriteError, Writer, take_written};
 
 pub const ROOT: &str = "raw-metrics-v1";
 type Hash = [u8; 32];

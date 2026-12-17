@@ -6,6 +6,7 @@ pub mod assertions;
 pub mod config;
 mod hub_relay;
 pub mod journal;
+pub mod limits;
 mod live;
 pub mod metric_rules;
 pub mod pins;

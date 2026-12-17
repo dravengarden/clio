@@ -55,6 +55,9 @@ logs/<svc>/, traces/<svc>/, metrics/, raw-metrics-v1/")]
 4. Local `vela-observability-fs` writers append batches, group syncs on a timer and at rotation, compress cold
    segments with rate-limited zstd, and enforce both per-stream and
    `storage.global_max_bytes` caps.
+5. Optional [`[limits]`](runbook.md#limit-memory-cpu-disk-and-network) bound
+   threads, memory, connections and rates. A request is refused as a whole before
+   step 4, and background work waits before that happens.
 
 The [standalone pull process](runbook.md#journal-acquisition-on-linux)
 holds its own checkpoints and only needs journal permissions for journal acquisition. Only serve writes the

@@ -14,8 +14,8 @@ use std::{
     io::{self, BufReader},
     path::Path,
 };
+pub use vela_compute::{EXHAUSTED, Limits, Pacer};
 use vela_compute::{Engine, Output, PhysicalPlan};
-pub use vela_compute::{Limits, Pacer};
 use vela_core::{QuerySpec, Row};
 
 fn reasons(dir: &Path, unreadable: usize, from: u64) -> Vec<String> {

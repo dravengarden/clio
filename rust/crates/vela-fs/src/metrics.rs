@@ -308,6 +308,20 @@ pub fn emit_metrics(
     from_ms: Option<u64>,
     to_ms: Option<u64>,
 ) -> Result<EmitReport, FsError> {
+    let pace = crate::compute::fast();
+    emit_metrics_paced(inputs, out, job, now_ms, (from_ms, to_ms), &pace)
+}
+
+/// Intervals that were not read completely in time say so, and the next run
+/// computes them again.
+pub fn emit_metrics_paced(
+    inputs: &[PathBuf],
+    out: &Path,
+    job: &MetricJob,
+    now_ms: u64,
+    (from_ms, to_ms): (Option<u64>, Option<u64>),
+    pace: &vela_compute::Pacer,
+) -> Result<EmitReport, FsError> {
     job.validate()?;
     // The job is bound to its inputs: the same emitter must not switch streams.
     let mut canonical: Vec<String> = inputs
@@ -418,6 +432,7 @@ pub fn emit_metrics(
             &dir,
             chunk,
             computed_unix_nano,
+            pace,
             &mut report,
         )?;
     }
@@ -435,6 +450,7 @@ fn inputs_dedup(inputs: &[PathBuf]) -> Vec<PathBuf> {
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_chunk(
     inputs: &[PathBuf],
     job: &MetricJob,
@@ -442,6 +458,7 @@ fn emit_chunk(
     dir: &Path,
     ks: &[u64],
     computed_unix_nano: u64,
+    pace: &vela_compute::Pacer,
     report: &mut EmitReport,
 ) -> Result<(), FsError> {
     let width = job.interval_ms;
@@ -466,8 +483,7 @@ fn emit_chunk(
             unreadable += 1;
             continue;
         }
-        let pace = crate::compute::fast();
-        let gaps = crate::query::visit_files(input, Some(&spec), Need::Nothing, &pace, |rec| {
+        let gaps = crate::query::visit_files(input, Some(&spec), Need::Nothing, pace, |rec| {
             let k = rec.ts_ms.saturating_sub(1) / width;
             if !wanted.contains(&k) {
                 return;
@@ -494,7 +510,7 @@ fn emit_chunk(
                     .record(v);
             }
         })?;
-        unreadable += gaps.unreadable;
+        unreadable += gaps.unreadable + usize::from(gaps.out_of_time);
         match pruned_watermark_checked(input) {
             Ok(Some(p)) => {
                 pruned_until = Some(pruned_until.map_or(p, |q: u64| q.max(p)));

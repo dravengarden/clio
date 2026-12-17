@@ -235,6 +235,32 @@ impl Offline {
         self.options.pacer(base)
     }
 }
+/// The `[limits]` of a server.
+fn server_limits(config: Option<&Path>) -> serde_json::Value {
+    #[derive(serde::Deserialize, Default)]
+    #[serde(default)]
+    struct File {
+        limits: vela_server::limits::LimitsConfig,
+        server: vela_server::config::ServerConfig,
+    }
+    let Some(path) = config else {
+        // Without a configuration, do not ask whichever server listens here.
+        let nowhere = vela_server::config::ServerConfig {
+            http_listen: Some(String::new()),
+            ..Default::default()
+        };
+        return vela_server::limits::report(
+            &vela_server::limits::LimitsConfig::default(),
+            &nowhere,
+        )
+        .unwrap_or_default();
+    };
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| unavailable(e));
+    toml::from_str::<File>(&text)
+        .map_err(|e| e.message().to_owned())
+        .and_then(|file| vela_server::limits::report(&file.limits, &file.server))
+        .unwrap_or_else(|e| invalid_limit(&e))
+}
 pub fn capabilities(options: &Offline) {
     let pace = options.pacer();
     let mut limits = json!({
@@ -252,7 +278,8 @@ pub fn capabilities(options: &Offline) {
         "types":["bool","int","double","string","bytes","duration","timestamp"],
         "functions":["size","contains","startsWith","endsWith","double","bytes","duration","timestamp"],
         "reducers":["count","count_if","sum","min","max","first","last","histogram"],
-        "limits":limits
+        "limits":limits,
+        "server":server_limits(options.config.as_deref())
     });
     println!("{profile}");
 }

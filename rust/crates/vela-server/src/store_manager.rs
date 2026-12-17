@@ -5,6 +5,7 @@
 //! `signals.metrics.*`, and `storage.global_max_bytes`, and tracks `/stats`.
 
 use crate::config::{TraceMode, VelaConfig, parse_byte_size, parse_duration_ms};
+use crate::limits::{Limits, LimitsStats};
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use serde_json::Value;
@@ -40,6 +41,9 @@ use vela_fs::{
 #[cfg(test)]
 use vela_otlp::{AggregationTemporality, OtlpMetricData};
 const METRIC_INTERVAL_MS: u64 = 60_000;
+/// What an open stream holds without records: file buffers and the index of the
+/// active file.
+const WRITER_MEMORY: u64 = 64 * 1024;
 /// Bounded headroom held back from regular write admission so background retention's `pruned.json`
 /// replacement never exceeds `global_max_bytes` at a full cap (R13#14).
 const RETENTION_WATERMARK_RESERVE: u64 = 1024;
@@ -78,6 +82,8 @@ pub struct StatsResponse {
     pub uptime_seconds: u64,
     pub ingest: IngestStats,
     pub storage: StorageStats,
+    #[serde(default)]
+    pub limits: LimitsStats,
     pub remote_sinks: Vec<RemoteSinkStats>,
 }
 
@@ -321,9 +327,23 @@ pub trait IngestObserver: Send + Sync {
     );
     fn on_metric(&self, point: &Arc<OtlpMetricPoint>);
     fn sink_stats(&self) -> Vec<RemoteSinkStats>;
+    /// Records that wait for a remote sink.
+    fn queued_bytes(&self) -> u64 {
+        0
+    }
 }
 
 pub use vela_core::sanitize_service_slug;
+
+/// What became of one slice of metric compaction.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Slice {
+    /// Rest this long before the next one.
+    Done(Duration),
+    /// It is not its turn yet.
+    Waits,
+    Failed,
+}
 
 struct StreamPool {
     open: BTreeMap<String, Arc<AsyncLogWriter>>,
@@ -410,6 +430,7 @@ impl Drop for DiskReservation {
 /// Leaf-level atomic disk accounting holding BOTH committed `total_bytes` and `reserved_bytes`
 /// under one lock so admission never mixes snapshots across concurrent transfers (R10#9).
 struct DiskAccounting {
+    limits: Arc<Limits>,
     total_bytes: u64,
     reserved_bytes: u64,
     /// Dedicated watermark workspace reserved for over-quota reclamation (capped at
@@ -539,6 +560,7 @@ impl<'a> CommitGuard<'a> {
             .acct
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.limits.wrote(added_bytes);
         if added_bytes > 0 || removed_bytes > 0 {
             g.total_bytes = g
                 .total_bytes
@@ -630,6 +652,7 @@ impl DiskBudgetGuard for BgBudgetGuard {
                 .acct
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.limits.wrote(added);
             g.total_bytes = g.total_bytes.saturating_add(added).saturating_sub(removed);
             release_bg_bytes_locked(&mut g, &mut self.bytes, self.is_watermark);
             g.in_flight_commits = g.in_flight_commits.saturating_sub(1);
@@ -672,6 +695,7 @@ impl Drop for BgBudgetGuard {
 /// Coordinates `AsyncLogWriter` compression & retention with `StreamManager`'s global disk cap
 /// and atomic accounting generation (R10#19, R11#7, R11#8, R17#6, R17#9).
 struct ManagerDiskHook {
+    limits: Arc<Limits>,
     acct: Arc<Mutex<DiskAccounting>>,
     global_max_bytes: u64,
     global_cap_exceeded: Arc<AtomicBool>,
@@ -679,6 +703,15 @@ struct ManagerDiskHook {
 }
 
 impl DiskBudgetHook for ManagerDiskHook {
+    fn start_background(&self, waited: Duration) -> Option<Box<dyn std::any::Any + Send>> {
+        let turn = self.limits.start_background(waited)?;
+        Some(Box::new(turn))
+    }
+
+    fn rest(&self, bytes: u64, cpu: Duration) -> Option<Duration> {
+        Some(self.limits.rest(bytes, cpu))
+    }
+
     fn try_reserve(&self, bytes: u64) -> Option<Box<dyn DiskBudgetGuard>> {
         let write_cap = write_admission_cap(self.global_max_bytes);
         if bytes > write_cap || self.writers_closed.load(Ordering::Acquire) {
@@ -819,6 +852,7 @@ fn scrub_definitions<T>(batch: &mut [(Arc<Definition>, T)]) -> ServiceCache {
 }
 
 pub struct StreamManager {
+    pub(crate) limits: Arc<Limits>,
     raw: Mutex<raw::Writer>,
     raw_watermark: raw::Watermark,
     compute: Option<crate::live::Worker>,
@@ -859,6 +893,8 @@ pub struct StreamManager {
     last_cap_check_ms: AtomicU64,
     writers_closed: Arc<AtomicBool>,
     synced_metrics_pruned_wm: AtomicU64,
+    /// See [`Self::measure_memory`].
+    resident: Mutex<[u64; 5]>,
     dormant_sweep_cursor: AtomicUsize,
     observer: Option<Arc<dyn IngestObserver>>,
     observer_closed: AtomicBool,
@@ -902,6 +938,11 @@ impl MetricsRetentionIndex {
         }
         self.dirty = !complete;
         complete
+    }
+
+    fn memory(&self) -> usize {
+        // Each entry holds its path twice.
+        self.entries.len() * (2 * size_of::<(PathBuf, MetricIntervalEntry)>() + 256)
     }
 
     fn ensure_fresh(&mut self, metrics_root: &Path) -> bool {
@@ -1064,6 +1105,7 @@ impl StreamManager {
         let traces = &cfg.signals.traces;
         traces.validate_limits(cfg.signals.metrics.enabled)?;
         cfg.validate_secret_isolation()?;
+        let limits = Limits::new(cfg)?;
         let evidence_access = cfg.resolve_evidence_access()?;
         let data_dir = cfg.storage.data_dir.clone();
         if matches!(evidence_access, EvidenceAccess::ReaderGroup(_))
@@ -1175,6 +1217,7 @@ impl StreamManager {
             })
             .transpose()?;
         let mut mgr = Self {
+            limits: Arc::clone(&limits),
             raw_watermark: raw.watermark(),
             raw: Mutex::new(raw),
             retention,
@@ -1246,6 +1289,7 @@ impl StreamManager {
             watermark_lock: Mutex::new(()),
             global_cap_exceeded: Arc::new(AtomicBool::new(false)),
             disk_acct: Arc::new(Mutex::new(DiskAccounting {
+                limits,
                 total_bytes: init_total,
                 reserved_bytes: 0,
                 watermark_reserved_bytes: 0,
@@ -1259,6 +1303,7 @@ impl StreamManager {
             last_cap_check_ms: AtomicU64::new(0),
             writers_closed: Arc::new(AtomicBool::new(false)),
             synced_metrics_pruned_wm: AtomicU64::new(0),
+            resident: Mutex::new([0; 5]),
             dormant_sweep_cursor: AtomicUsize::new(0),
             observer,
             observer_closed: AtomicBool::new(false),
@@ -2548,6 +2593,7 @@ impl StreamManager {
         };
         let guard = CommitGuard::enter(&self.disk_acct);
         let now = now_epoch_ms();
+        let _ = raw::take_written();
         let result = work(
             &mut writer,
             raw::Budget {
@@ -2560,6 +2606,7 @@ impl StreamManager {
                     .saturating_mul(1_000_000),
             },
         );
+        self.limits.wrote(raw::take_written());
         let after = match writer.bytes() {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -4939,16 +4986,50 @@ impl StreamManager {
 
     /// Give an idle owner time to drain pending daily work between WAL
     /// commits, releasing the writer and disk reservation after each slice.
-    pub(crate) fn drain_raw_slice(&self) -> bool {
+    pub(crate) fn drain_raw_slice(&self, waited: Duration) -> Slice {
         if !self
             .raw
             .try_lock()
             .is_ok_and(|w| w.pending_promotion(now_epoch_ms().saturating_mul(1_000_000)))
         {
-            return true;
+            return Slice::Done(Duration::ZERO);
         }
-        self.with_raw_budget(true, |w, b| Ok(w.maintain(b)?))
-            .is_ok()
+        let Some(_turn) = self.limits.start_background(waited) else {
+            return Slice::Waits;
+        };
+        let cpu = vela_compute::cpu_time(true);
+        if self
+            .with_raw_budget(true, |w, b| Ok(w.maintain(b)?))
+            .is_err()
+        {
+            return Slice::Failed;
+        }
+        let cpu = vela_compute::cpu_time(true).saturating_sub(cpu);
+        Slice::Done(self.limits.rest(0, cpu))
+    }
+
+    /// Count what queues, caches and indexes hold, for `limits.max_memory_bytes`.
+    /// Records in the queue of a writer belong to a request, which holds memory
+    /// for them until they are stored.
+    pub(crate) fn measure_memory(&self) {
+        // An unavailable part keeps its last value through `resident`.
+        let mut sizes = self
+            .resident
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Ok(raw) = self.raw.try_lock() {
+            sizes[0] = raw.resident_bytes() as u64;
+        }
+        if let Ok(metrics) = self.metrics_state.try_lock() {
+            sizes[1] = metrics.index.memory() as u64;
+        }
+        for (size, pool) in [(2, &self.log_streams), (3, &self.trace_streams)] {
+            if let Ok(pool) = pool.try_lock() {
+                sizes[size] = pool.open.len() as u64 * WRITER_MEMORY;
+            }
+        }
+        sizes[4] = self.observer.as_ref().map_or(0, |o| o.queued_bytes());
+        self.limits.measured(sizes.iter().sum());
     }
 
     pub fn enforce_global_cap(&self) -> bool {
@@ -6261,6 +6342,10 @@ impl StreamManager {
                 synced_through,
                 raw_synced_through: self.raw_position(),
             },
+            limits: {
+                self.measure_memory();
+                self.limits.stats()
+            },
             remote_sinks: self
                 .observer
                 .as_ref()
@@ -6281,6 +6366,7 @@ impl StreamManager {
             channel_capacity: 64,
             evidence_access: self.evidence_access,
             disk_budget: Some(Arc::new(ManagerDiskHook {
+                limits: Arc::clone(&self.limits),
                 acct: Arc::clone(&self.disk_acct),
                 global_max_bytes: self.global_max_bytes,
                 global_cap_exceeded: Arc::clone(&self.global_cap_exceeded),
@@ -7250,6 +7336,7 @@ mod tests {
 
     fn test_cfg(dir: &Path) -> VelaConfig {
         VelaConfig {
+            limits: crate::limits::LimitsConfig::default(),
             compute: vela_compute::ComputeConfig::default(),
             query_api: None,
             artifacts_api: None,
@@ -7391,7 +7478,9 @@ mod tests {
             assert_eq!(mgr.ingest_logs(vec![(def.clone(), r)]).accepted, 1);
         }
         mgr.flush_all();
-        let rows = vela_fs::tail_dir(dir.join("logs/shop"), 10, &vela_fs::interactive()).unwrap();
+        let rows = vela_fs::tail_dir(dir.join("logs/shop"), 10, &vela_fs::interactive())
+            .unwrap()
+            .records;
         assert_eq!(rows.len(), records.len());
         for row in rows {
             let a = row.fields;
@@ -7430,7 +7519,9 @@ mod tests {
         let out = mgr.ingest_traces(vec![diagnostic_span(1, 0)]);
         assert_eq!(out.accepted, 1);
         mgr.flush_all();
-        let rows = vela_fs::tail_dir(dir.join("traces/shop"), 2, &vela_fs::interactive()).unwrap();
+        let rows = vela_fs::tail_dir(dir.join("traces/shop"), 2, &vela_fs::interactive())
+            .unwrap()
+            .records;
         assert_eq!(rows[0].fields["event_name"], "span.ended");
         drop(mgr);
         fs::remove_dir_all(dir).unwrap();
@@ -7487,7 +7578,9 @@ mod tests {
         assert_eq!(post(&retry).unwrap().status(), 200);
         assert_eq!(post(&root("root")).unwrap().status(), 200);
         assert!(rt.block_on(srv.shutdown()).drained_cleanly);
-        let rows = vela_fs::tail_dir(dir.join("traces/shop"), 10, &vela_fs::interactive()).unwrap();
+        let rows = vela_fs::tail_dir(dir.join("traces/shop"), 10, &vela_fs::interactive())
+            .unwrap()
+            .records;
         assert_eq!(rows.len(), 3);
         for name in ["leaf", "GET /checkout", "root"] {
             assert!(rows.iter().any(|r| r.msg == name));
@@ -7666,7 +7759,9 @@ mod tests {
                     .unwrap()
                     .rotated
             );
-            let rows = vela_fs::tail_dir(&stream, 10, &vela_fs::interactive()).unwrap();
+            let rows = vela_fs::tail_dir(&stream, 10, &vela_fs::interactive())
+                .unwrap()
+                .records;
             assert_eq!(rows.len(), if signal == "logs" { 1 } else { 2 });
             let compressed = serde_json::to_string(&rows).unwrap();
             assert!(compressed.contains("Timeout"));
@@ -8941,6 +9036,7 @@ max_bytes = "256KiB"
         fs::write(&legacy_file, vec![b'x'; 2048]).unwrap();
 
         let cfg = VelaConfig {
+            limits: crate::limits::LimitsConfig::default(),
             compute: vela_compute::ComputeConfig::default(),
             query_api: None,
             artifacts_api: None,

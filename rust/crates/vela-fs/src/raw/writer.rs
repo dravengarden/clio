@@ -183,6 +183,18 @@ pub struct Writer {
     watermark: Watermark,
 }
 
+thread_local! {
+    static WRITTEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+pub(super) fn wrote(bytes: usize) {
+    WRITTEN.set(WRITTEN.get() + bytes as u64);
+}
+/// Bytes that this thread wrote to metric stores since the last call.
+#[must_use]
+pub fn take_written() -> u64 {
+    WRITTEN.take()
+}
+
 #[cfg(test)]
 thread_local! {
  pub(super) static STOP:std::cell::Cell<usize>=const {std::cell::Cell::new(0)};
@@ -613,6 +625,11 @@ impl Budget {
 }
 
 impl Writer {
+    /// Memory of the index of series and of the manifest, roughly.
+    #[must_use]
+    pub fn resident_bytes(&self) -> usize {
+        self.catalog.bytes() + self.m.frames.len() * size_of::<Frame>()
+    }
     pub fn bytes(&self) -> io::Result<u64> {
         fs::read_dir(&self.root)?.try_fold(0u64, |n, e| Ok(n.saturating_add(e?.metadata()?.len())))
     }
@@ -710,6 +727,7 @@ impl Writer {
         self.room(peak, data.len() + pointer.len() + 1)?;
         boundary("manifest")?;
         secure::atomic_write_evidence(&self.root.join(self.m.name()), &data, self.access)?;
+        wrote(data.len() + pointer.len());
         if small(&self.root.join(self.m.name()), MAX_MANIFEST)? != data {
             return Err(invalid().into());
         }
@@ -794,6 +812,7 @@ impl Writer {
             wal.write_all(head)?;
             boundary("short_wal")?;
             wal.write_all(tail)?;
+            wrote(bytes.len());
             boundary("wal_written")?;
             wal.sync_all()?;
             boundary("wal_file_synced")?;

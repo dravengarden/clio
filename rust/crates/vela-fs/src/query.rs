@@ -373,12 +373,21 @@ impl Visit<Row> for Tail {
 
 /// The last `n` records, read newest file first so a small request does not
 /// decompress the whole store.
-pub fn tail_dir(dir: impl AsRef<Path>, n: usize, pace: &Pacer) -> Result<Vec<Row>, FsError> {
+pub fn tail_dir(dir: impl AsRef<Path>, n: usize, pace: &Pacer) -> Result<QueryReport, FsError> {
     let n = n.max(1);
     let listing = layout::list_for_query(dir.as_ref(), Some(pace))?;
     let mut out: Vec<Row> = Vec::new();
+    let mut missed = Gaps {
+        unreadable: listing.unreadable,
+        // The listing may have stopped early.
+        out_of_time: pace.expired(),
+    };
     for file in scan::newest_first(listing) {
-        if out.len() >= n || pace.expired() {
+        if out.len() >= n {
+            break;
+        }
+        if pace.expired() {
+            missed.out_of_time = true;
             break;
         }
         let mut tail = Tail {
@@ -386,10 +395,17 @@ pub fn tail_dir(dir: impl AsRef<Path>, n: usize, pace: &Pacer) -> Result<Vec<Row
             rows: std::collections::VecDeque::new(),
         };
         let gaps = scan::scan(&[file], None, pace, Some, &mut tail);
+        missed.unreadable += gaps.unreadable;
+        missed.out_of_time |= gaps.out_of_time;
         if gaps.unreadable == 0 {
             tail.rows.extend(std::mem::take(&mut out));
             out = tail.rows.into();
         }
     }
-    Ok(out)
+    Ok(QueryReport {
+        records: out,
+        unreadable: missed.unreadable,
+        out_of_time: missed.out_of_time,
+        ..QueryReport::default()
+    })
 }

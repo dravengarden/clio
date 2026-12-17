@@ -827,6 +827,7 @@ impl Write for Sink<'_> {
         #[cfg(test)]
         super::writer::density::reserve(b.len() as u64);
         self.file.write_all(b)?;
+        super::writer::wrote(b.len());
         boundary("block_written")?;
         self.left.store(remaining, Ordering::Relaxed);
         self.hash.update(b);

@@ -398,6 +398,7 @@ fn tail_returns_the_newest_records_in_order() {
     store.flush().expect("flush");
     let ids: Vec<String> = tail_dir(dir, 15, &interactive())
         .expect("tail")
+        .records
         .into_iter()
         .filter_map(|r| r.id)
         .collect();
@@ -3444,4 +3445,76 @@ fn grouped_payload_tags_equal_single_file_tags() {
             assert_eq!(tag.ok(), crate::compute_payload_tag(path).ok(), "{path:?}");
         }
     }
+}
+
+/// Limits delay compression, but never the reclamation of space.
+#[test]
+fn space_is_reclaimed_while_compression_waits() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct Guard;
+    impl crate::DiskBudgetGuard for Guard {
+        fn settle(self: Box<Self>, _: u64, _: u64) {}
+        fn mark_dirty(self: Box<Self>) {}
+    }
+    #[derive(Default)]
+    struct Hook(AtomicBool);
+    impl crate::DiskBudgetHook for Hook {
+        fn try_reserve(&self, _: u64) -> Option<Box<dyn crate::DiskBudgetGuard>> {
+            Some(Box::new(Guard))
+        }
+        fn begin_mutation(&self, _: u64) -> Option<Box<dyn crate::DiskBudgetGuard>> {
+            Some(Box::new(Guard))
+        }
+        fn start_background(&self, _: Duration) -> Option<Box<dyn std::any::Any + Send>> {
+            self.0.load(Ordering::Relaxed).then(|| Box::new(()) as _)
+        }
+        fn rest(&self, _: u64, _: Duration) -> Option<Duration> {
+            Some(Duration::ZERO)
+        }
+    }
+    let tmp = TempDir::new("waits");
+    let dir = tmp.0.join("stream");
+    let hook = Arc::new(Hook::default());
+    let policy = Policy {
+        segment_bytes: 4096,
+        max_bytes: 32 * 1024,
+        ..Policy::default()
+    };
+    let options = WriterOptions {
+        maintain_interval: Duration::from_millis(50),
+        disk_budget: Some(hook.clone()),
+        ..WriterOptions::default()
+    };
+    let writer = AsyncLogWriter::open(&dir, Some(policy), &options).unwrap();
+    let def = Arc::new(Definition::service("svc"));
+    let files = |suffix: &str| -> Vec<u64> {
+        fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_str().unwrap().ends_with(suffix))
+            .filter_map(|e| Some(e.metadata().ok()?.len()))
+            .collect()
+    };
+    let mut n = 0;
+    let mut write = |count: usize| {
+        for _ in 0..count {
+            n += 1;
+            let record = sample_log_record(&format!("{} {n}", "x".repeat(500)), now_epoch_ms());
+            let (out, _) = writer.write_batch_sync(&[(Arc::clone(&def), record)]);
+            assert_eq!(out, [WriteOutcome::Accepted]);
+        }
+    };
+    let until = |done: &dyn Fn() -> bool| {
+        let start = std::time::Instant::now();
+        while !done() {
+            assert!(start.elapsed() < Duration::from_secs(30), "timeout");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    write(200);
+    until(&|| files(".jsonl").iter().sum::<u64>() <= 32 * 1024);
+    assert!(files(".zst").is_empty());
+    hook.0.store(true, Ordering::Relaxed);
+    write(20);
+    until(&|| !files(".zst").is_empty());
 }

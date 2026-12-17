@@ -114,8 +114,10 @@ impl Limits {
         Ok(b)
     }
 }
+/// CPU time of this thread or of the process.
+#[must_use]
 #[cfg(unix)]
-fn cpu(thread: bool) -> Duration {
+pub fn cpu_time(thread: bool) -> Duration {
     let mut t = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -133,8 +135,9 @@ fn cpu(thread: bool) -> Duration {
     }
     Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
 }
+#[must_use]
 #[cfg(not(unix))]
-fn cpu(_: bool) -> Duration {
+pub fn cpu_time(_: bool) -> Duration {
     Duration::ZERO
 }
 
@@ -151,7 +154,7 @@ impl Pacer {
     pub fn new(limits: Budget, thread: bool) -> Self {
         Self {
             initial: if limits.max_cpu_ratio < 1. {
-                cpu(thread)
+                cpu_time(thread)
             } else {
                 Duration::ZERO
             },
@@ -192,7 +195,9 @@ impl Pacer {
             due = n as f64 / b.max_read_bytes_per_sec as f64;
         }
         if b.max_cpu_ratio < 1. {
-            let work = cpu(self.thread).saturating_sub(self.initial).as_secs_f64();
+            let work = cpu_time(self.thread)
+                .saturating_sub(self.initial)
+                .as_secs_f64();
             due = due.max(
                 work / (b.max_cpu_ratio
                     * if self.thread {
