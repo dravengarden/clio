@@ -22,6 +22,7 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -39,13 +40,17 @@ use vela_core::{
     Coverage, EvidenceRef, ExpHistogram, Filter, QuerySpec, Row, Severity, SuggestedQueryRef,
 };
 use vela_fs::{
-    AggregateSpec, MetricsQuery, QueryReport, aggregate_dir, query_dir_report, read_metrics,
+    AggregateSpec, MetricsQuery, Need, QueryReport, aggregate_dir, query_dir_report, read_metrics,
+    visit_dir,
 };
 
 pub const DEFAULT_EVIDENCE_MAX_BYTES: usize = 16_384;
 pub const HARD_EVIDENCE_MAX_BYTES: usize = 65_536;
 const MAX_ERROR_GROUPS: usize = 1_024;
 const MAX_RELEASES_PER_GROUP: usize = 32;
+const MAX_STATUS_SERVICES: usize = 4_096;
+const MAX_EPISODES: usize = 2_048;
+const MAX_COMPARED_OPERATIONS: usize = 16_384;
 
 pub struct QueryContext {
     pub auth: Option<AuthContext>,
@@ -121,6 +126,35 @@ fn apply_report_gaps(rep: &QueryReport, coverage: &mut Coverage, reasons: &mut V
         *coverage = Coverage::Partial;
         reasons.push(vela_fs::PULL_GAP_REASON.into());
     }
+}
+
+/// Everything in a time range, for operations that rank or count what they see.
+fn range_spec(service: Option<&str>, from_ms: u64, to_ms: u64) -> QuerySpec {
+    QuerySpec {
+        from_ms: Some(from_ms),
+        to_ms: Some(to_ms),
+        service: service.map(str::to_owned),
+        ..QuerySpec::default()
+    }
+}
+
+/// Text in every record that carries an error group, current or legacy.
+const ERROR_GROUP_TEXT: &str = "error.group";
+/// Text in every span record.
+const SPAN_TEXT: &str = "otel.span";
+
+fn text_field<'a>(row: &'a Row, keys: [&str; 2]) -> Option<&'a str> {
+    let [key, other] = keys;
+    let value = row.fields.get(key).or_else(|| row.fields.get(other))?;
+    value.as_str()
+}
+
+fn error_group(row: &Row) -> Option<&str> {
+    text_field(row, ["vela.error.group", "clio.error.group"])
+}
+
+fn release_of(row: &Row) -> Option<&str> {
+    text_field(row, ["resource.service.version", "service.version"])
 }
 
 /// Execute a canonical `QueryV1` against local storage or a multi-target set
@@ -1209,6 +1243,7 @@ struct ServiceAccum {
     crit: bool,
     warn: bool,
     release: Option<String>,
+    release_ts: u64,
     hist: ExpHistogram,
 }
 
@@ -1560,56 +1595,67 @@ fn exec_local_status(
         max_bytes: 2 * 1024 * 1024,
     };
 
-    let mut observe = |records: Vec<Row>| {
-        for row in records {
-            let svc = row.service.clone();
-            let entry = per_service.entry(svc).or_default();
-            if let Some(key) = row
-                .fields
-                .get("vela.episode_key")
-                .or_else(|| row.fields.get("clio.episode_key"))
-                .and_then(Value::as_str)
-            {
-                if entry.episodes.get(key).is_none_or(|e| e.0 <= row.ts_ms) {
-                    entry.episodes.insert(
-                        key.to_owned(),
-                        (
-                            row.ts_ms,
-                            row.fields.get("vela.episode.state").and_then(Value::as_str)
-                                != Some("resolved"),
-                            row.level,
-                        ),
-                    );
-                }
-                entry.latest_ts = entry.latest_ts.max(row.ts_ms);
-                continue;
+    // Names come from the stored records, so bound how many are kept.
+    let mut unkept = false;
+    let mut observe = |row: &Row| {
+        if !per_service.contains_key(&row.service) {
+            if per_service.len() >= MAX_STATUS_SERVICES {
+                unkept = true;
+                return;
             }
-            entry.requests += 1;
-            if row.level >= Severity::Error {
-                entry.failures += 1;
-            }
-            if row.level >= Severity::Critical {
-                entry.crit = true;
-            } else if row.level == Severity::Error {
-                entry.warn = true;
+            per_service.insert(row.service.clone(), ServiceAccum::default());
+        }
+        let Some(entry) = per_service.get_mut(&row.service) else {
+            return;
+        };
+        if let Some(key) = row
+            .fields
+            .get("vela.episode_key")
+            .or_else(|| row.fields.get("clio.episode_key"))
+            .and_then(Value::as_str)
+        {
+            let known = entry.episodes.get(key);
+            if known.is_none() && entry.episodes.len() >= MAX_EPISODES {
+                unkept = true;
+            } else if known.is_none_or(|e| e.0 <= row.ts_ms) {
+                entry.episodes.insert(
+                    key.to_owned(),
+                    (
+                        row.ts_ms,
+                        row.fields.get("vela.episode.state").and_then(Value::as_str)
+                            != Some("resolved"),
+                        row.level,
+                    ),
+                );
             }
             entry.latest_ts = entry.latest_ts.max(row.ts_ms);
-            if let Some(rel) = row
-                .fields
-                .get("resource.service.version")
-                .or_else(|| row.fields.get("service.version"))
-                .and_then(Value::as_str)
-            {
+            return;
+        }
+        entry.requests += 1;
+        if row.level >= Severity::Error {
+            entry.failures += 1;
+        }
+        if row.level >= Severity::Critical {
+            entry.crit = true;
+        } else if row.level == Severity::Error {
+            entry.warn = true;
+        }
+        entry.latest_ts = entry.latest_ts.max(row.ts_ms);
+        if row.ts_ms >= entry.release_ts
+            && let Some(rel) = release_of(row)
+        {
+            entry.release_ts = row.ts_ms;
+            if entry.release.as_deref() != Some(rel) {
                 entry.release = Some(rel.to_owned());
             }
-            if let Some(dur) = row
-                .fields
-                .get("otel.span")
-                .and_then(|s| s.get("duration_ms"))
-                .and_then(Value::as_f64)
-            {
-                entry.hist.record(dur);
-            }
+        }
+        if let Some(dur) = row
+            .fields
+            .get("otel.span")
+            .and_then(|s| s.get("duration_ms"))
+            .and_then(Value::as_f64)
+        {
+            entry.hist.record(dur);
         }
     };
     if let Some(path) = &ctx.sources {
@@ -1621,7 +1667,7 @@ fn exec_local_status(
                     reasons.push("status_scan_truncated".into());
                 }
                 reasons.extend(output.reasons);
-                observe(output.records);
+                output.records.iter().for_each(&mut observe);
             }
             Err(e) => {
                 coverage = Coverage::Unavailable;
@@ -1630,20 +1676,20 @@ fn exec_local_status(
         }
     }
     for dir in log_dirs.iter().chain(trace_dirs.iter()) {
-        match query_dir_report(dir, &spec) {
+        match visit_dir(dir, &spec, Need::Nothing, &mut observe) {
             Ok(rep) => {
                 apply_report_gaps(&rep, &mut coverage, &mut reasons);
-                if rep.truncated {
-                    coverage = Coverage::Partial;
-                    reasons.push("status_scan_truncated".into());
-                }
-                observe(rep.records);
             }
             Err(e) => {
                 coverage = Coverage::Partial;
                 reasons.push(format!("status_scan_error:{}:{e}", dir.display()));
             }
         }
+    }
+
+    if unkept {
+        coverage = Coverage::Partial;
+        reasons.push("status_cardinality_exceeded".into());
     }
 
     let window_ms = inc_to.saturating_sub(inc_from) + 1;
@@ -1687,6 +1733,7 @@ fn exec_local_status(
             crit,
             warn,
             release,
+            release_ts: _,
             hist,
         } = acc;
         let mut latest_ts = latest_ts;
@@ -1877,18 +1924,7 @@ fn exec_local_errors_top(
         );
     }
 
-    let spec = QuerySpec {
-        from_ms: Some(inc_from),
-        to_ms: Some(inc_to),
-        min_level: None,
-        service: service.map(str::to_owned),
-        code: None,
-        contains: None,
-        field_equals: BTreeMap::new(),
-        filter: None,
-        limit: 8_192,
-        max_bytes: 4 * 1024 * 1024,
-    };
+    let spec = range_spec(service, inc_from, inc_to);
 
     let mut counts: BTreeMap<String, (i64, String, String, u64, BTreeSet<String>)> =
         BTreeMap::new();
@@ -1897,64 +1933,52 @@ fn exec_local_errors_top(
     let mut coverage = Coverage::Complete;
 
     for dir in &dirs {
-        match query_dir_report(dir, &spec) {
-            Ok(rep) => {
-                apply_report_gaps(&rep, &mut coverage, &mut reasons);
-                for row in rep.records {
-                    let Some(group_id) = row
-                        .fields
-                        .get("vela.error.group")
-                        .or_else(|| row.fields.get("clio.error.group"))
-                        .and_then(Value::as_str)
-                    else {
-                        continue;
-                    };
-                    let is_failure = row
-                        .fields
-                        .get("vela.error.is_failure")
-                        .or_else(|| row.fields.get("clio.error.is_failure"))
-                        .and_then(Value::as_bool)
-                        .unwrap_or(row.level >= Severity::Error);
-                    if !include_handled && !is_failure {
-                        continue;
-                    }
-                    let row_rel = row
-                        .fields
-                        .get("resource.service.version")
-                        .or_else(|| row.fields.get("service.version"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown");
-                    if let Some(want_rel) = release
-                        && row_rel != want_rel
-                    {
-                        continue;
-                    }
-                    if let Some(entry) = counts.get_mut(group_id) {
-                        entry.0 += 1;
-                        entry.3 = entry.3.max(row.ts_ms);
-                        if entry.4.len() < MAX_RELEASES_PER_GROUP {
-                            entry.4.insert(row_rel.to_owned());
-                        }
-                    } else if counts.len() < MAX_ERROR_GROUPS {
-                        let mut rels = BTreeSet::new();
-                        rels.insert(row_rel.to_owned());
-                        counts.insert(
-                            group_id.to_owned(),
-                            (
-                                1,
-                                row.service.clone(),
-                                sanitize_untrusted_text(&row.msg, 256),
-                                row.ts_ms,
-                                rels,
-                            ),
-                        );
-                    } else {
-                        omitted_groups += 1;
-                        omitted_records += 1;
-                        coverage = Coverage::Partial;
-                    }
-                }
+        let report = visit_dir(dir, &spec, Need::Text(ERROR_GROUP_TEXT), |row| {
+            let Some(group_id) = error_group(row) else {
+                return;
+            };
+            let is_failure = row
+                .fields
+                .get("vela.error.is_failure")
+                .or_else(|| row.fields.get("clio.error.is_failure"))
+                .and_then(Value::as_bool)
+                .unwrap_or(row.level >= Severity::Error);
+            if !include_handled && !is_failure {
+                return;
             }
+            let row_rel = release_of(row).unwrap_or("unknown");
+            if let Some(want_rel) = release
+                && row_rel != want_rel
+            {
+                return;
+            }
+            if let Some(entry) = counts.get_mut(group_id) {
+                entry.0 += 1;
+                entry.3 = entry.3.max(row.ts_ms);
+                if entry.4.len() < MAX_RELEASES_PER_GROUP {
+                    entry.4.insert(row_rel.to_owned());
+                }
+            } else if counts.len() < MAX_ERROR_GROUPS {
+                let mut rels = BTreeSet::new();
+                rels.insert(row_rel.to_owned());
+                counts.insert(
+                    group_id.to_owned(),
+                    (
+                        1,
+                        row.service.clone(),
+                        sanitize_untrusted_text(&row.msg, 256),
+                        row.ts_ms,
+                        rels,
+                    ),
+                );
+            } else {
+                omitted_groups += 1;
+                omitted_records += 1;
+                coverage = Coverage::Partial;
+            }
+        });
+        match report {
+            Ok(rep) => apply_report_gaps(&rep, &mut coverage, &mut reasons),
             Err(e) => {
                 coverage = Coverage::Partial;
                 reasons.push(format!("errors_scan_error:{}:{e}", dir.display()));
@@ -2022,66 +2046,38 @@ fn exec_local_errors_show(
         );
     }
 
-    let spec = QuerySpec {
-        from_ms: Some(inc_from),
-        to_ms: Some(inc_to),
-        min_level: None,
-        service: service.map(str::to_owned),
-        code: None,
-        contains: None,
-        field_equals: BTreeMap::new(),
-        filter: None,
-        limit: 4_096,
-        max_bytes: 2 * 1024 * 1024,
-    };
+    let spec = range_spec(service, inc_from, inc_to);
     let mut count = 0i64;
     let mut first_seen: Option<u64> = None;
     let mut last_seen: Option<u64> = None;
     let mut releases: BTreeMap<String, i64> = BTreeMap::new();
-    let mut representative: Option<Value> = None;
-    let mut rep_trace_id: Option<String> = None;
+    let mut newest: Option<Row> = None;
+    let mut first_trace: Option<(u64, String)> = None;
     let mut coverage = Coverage::Complete;
 
     for dir in &dirs {
-        match query_dir_report(dir, &spec) {
-            Ok(rep) => {
-                apply_report_gaps(&rep, &mut coverage, &mut reasons);
-                for row in rep.records {
-                    if row
-                        .fields
-                        .get("vela.error.group")
-                        .or_else(|| row.fields.get("clio.error.group"))
-                        .and_then(Value::as_str)
-                        != Some(group)
-                    {
-                        continue;
-                    }
-                    count += 1;
-                    first_seen = Some(first_seen.map_or(row.ts_ms, |f| f.min(row.ts_ms)));
-                    last_seen = Some(last_seen.map_or(row.ts_ms, |l| l.max(row.ts_ms)));
-                    let rel = row
-                        .fields
-                        .get("service.version")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown")
-                        .to_owned();
-                    if releases.contains_key(&rel) || releases.len() < MAX_RELEASES_PER_GROUP {
-                        *releases.entry(rel).or_default() += 1;
-                    }
-                    if rep_trace_id.is_none() {
-                        rep_trace_id.clone_from(&row.trace_id);
-                    }
-                    representative = Some(json!({
-                        "ts_ms": row.ts_ms,
-                        "service": row.service,
-                        "level": row.level.as_str(),
-                        "trace_id": row.trace_id,
-                        "msg": sanitize_untrusted_text(&row.msg, 512),
-                        "exception_type": row.fields.get("exception.type").and_then(Value::as_str).map(|s| sanitize_untrusted_text(s, 128)),
-                        "exception_message": row.fields.get("exception.message").and_then(Value::as_str).map(|s| sanitize_untrusted_text(s, 512)),
-                    }));
-                }
+        let report = visit_dir(dir, &spec, Need::Text(group), |row| {
+            if error_group(row) != Some(group) {
+                return;
             }
+            count += 1;
+            first_seen = Some(first_seen.map_or(row.ts_ms, |f| f.min(row.ts_ms)));
+            last_seen = Some(last_seen.map_or(row.ts_ms, |l| l.max(row.ts_ms)));
+            let rel = release_of(row).unwrap_or("unknown").to_owned();
+            if releases.contains_key(&rel) || releases.len() < MAX_RELEASES_PER_GROUP {
+                *releases.entry(rel).or_default() += 1;
+            }
+            if let Some(trace) = &row.trace_id
+                && first_trace.as_ref().is_none_or(|first| row.ts_ms < first.0)
+            {
+                first_trace = Some((row.ts_ms, trace.clone()));
+            }
+            if newest.as_ref().is_none_or(|seen| row.ts_ms >= seen.ts_ms) {
+                newest = Some(row.clone());
+            }
+        });
+        match report {
+            Ok(rep) => apply_report_gaps(&rep, &mut coverage, &mut reasons),
             Err(e) => {
                 coverage = Coverage::Partial;
                 reasons.push(format!("errors_show_error:{}:{e}", dir.display()));
@@ -2089,6 +2085,21 @@ fn exec_local_errors_show(
         }
     }
 
+    let representative = newest.map(|row| {
+        let text = |key: &str, max: usize| {
+            let value = row.fields.get(key).and_then(Value::as_str)?;
+            Some(sanitize_untrusted_text(value, max))
+        };
+        json!({
+            "ts_ms": row.ts_ms,
+            "service": row.service,
+            "level": row.level.as_str(),
+            "trace_id": row.trace_id,
+            "msg": sanitize_untrusted_text(&row.msg, 512),
+            "exception_type": text("exception.type", 128),
+            "exception_message": text("exception.message", 512),
+        })
+    });
     (
         json!({
             "group": group,
@@ -2099,7 +2110,7 @@ fn exec_local_errors_show(
             "first_observed_scope": "retained_history",
             "releases": releases,
             "representative": representative,
-            "trace_id": rep_trace_id,
+            "trace_id": first_trace.map(|first| first.1),
         }),
         coverage,
         reasons,
@@ -2201,6 +2212,54 @@ fn exec_local_errors_compare(
     )
 }
 
+/// The `limit` longest spans of a stream of any length. Of two equally long
+/// spans, the one seen first ranks higher.
+struct Slowest {
+    limit: usize,
+    spans: Vec<(u64, Value)>,
+    /// Set once `limit` spans are known to last at least this long.
+    floor: Option<u64>,
+    dropped: bool,
+}
+
+impl Slowest {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            spans: Vec::new(),
+            floor: None,
+            dropped: false,
+        }
+    }
+
+    fn offer(&mut self, duration_ms: u64, span: impl FnOnce() -> Value) {
+        if self.limit == 0 || self.floor.is_some_and(|floor| duration_ms <= floor) {
+            self.dropped = true;
+            return;
+        }
+        self.spans.push((duration_ms, span()));
+        if self.spans.len() >= self.limit.saturating_mul(2).max(64) {
+            self.keep_longest();
+        }
+    }
+
+    fn keep_longest(&mut self) {
+        self.spans.sort_by_key(|span| std::cmp::Reverse(span.0));
+        self.dropped |= self.spans.len() > self.limit;
+        self.spans.truncate(self.limit);
+        if self.spans.len() == self.limit {
+            self.floor = self.spans.last().map(|span| span.0);
+        }
+    }
+
+    /// The spans, and whether others were left out.
+    fn finish(mut self) -> (Vec<Value>, bool) {
+        self.keep_longest();
+        let spans = self.spans.into_iter().map(|(_, span)| span).collect();
+        (spans, self.dropped)
+    }
+}
+
 fn exec_local_slow_top(
     ctx: &QueryContext,
     service: Option<&str>,
@@ -2220,58 +2279,56 @@ fn exec_local_slow_top(
             None,
         );
     }
-    let spec = QuerySpec {
-        from_ms: Some(inc_from),
-        to_ms: Some(inc_to),
-        min_level: None,
-        service: service.map(str::to_owned),
-        code: None,
-        contains: None,
-        field_equals: BTreeMap::new(),
-        filter: None,
-        limit: 8_192,
-        max_bytes: 4 * 1024 * 1024,
+    let spec = range_spec(service, inc_from, inc_to);
+    let mut slow = Slowest::new(limit);
+    // Once enough long spans are known, only longer ones need decoding.
+    let least = Cell::new(threshold_ms as f64);
+    let need = if threshold_ms > 0 {
+        Need::AtLeast("duration_ms", &least)
+    } else {
+        // A span without a duration counts as 0 ms.
+        Need::Text(SPAN_TEXT)
     };
-    let mut slow: Vec<(u64, Value)> = Vec::new();
     let mut coverage = Coverage::Complete;
     for dir in &dirs {
-        match query_dir_report(dir, &spec) {
-            Ok(rep) => {
-                apply_report_gaps(&rep, &mut coverage, &mut reasons);
-                for row in rep.records {
-                    let Some(meta) = row.fields.get("otel.span") else {
-                        continue;
-                    };
-                    let dur_f = meta
-                        .get("duration_ms")
-                        .and_then(Value::as_f64)
-                        .unwrap_or(0.0);
-                    let dur = dur_f.max(0.0) as u64;
-                    if dur < threshold_ms {
-                        continue;
-                    }
-                    slow.push((
-                        dur,
-                        json!({
-                            "trace_id": row.trace_id,
-                            "service": row.service,
-                            "span": sanitize_untrusted_text(&row.msg, 256),
-                            "duration_ms": dur,
-                            "ts_ms": row.ts_ms,
-                            "status": meta.get("status").and_then(Value::as_str).unwrap_or("unset"),
-                        }),
-                    ));
-                }
+        let report = visit_dir(dir, &spec, need, |row| {
+            let Some(meta) = row.fields.get("otel.span") else {
+                return;
+            };
+            let dur_f = meta
+                .get("duration_ms")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let dur = dur_f.max(0.0) as u64;
+            if dur < threshold_ms {
+                return;
             }
+            slow.offer(dur, || {
+                json!({
+                    "trace_id": row.trace_id,
+                    "service": row.service,
+                    "span": sanitize_untrusted_text(&row.msg, 256),
+                    "duration_ms": dur,
+                    "ts_ms": row.ts_ms,
+                    "status": meta.get("status").and_then(Value::as_str).unwrap_or("unset"),
+                })
+            });
+            // Skipped spans are not counted, so first know that some are left out.
+            if slow.dropped
+                && let Some(floor) = slow.floor
+            {
+                least.set((threshold_ms as f64).max(floor as f64));
+            }
+        });
+        match report {
+            Ok(rep) => apply_report_gaps(&rep, &mut coverage, &mut reasons),
             Err(e) => {
                 coverage = Coverage::Partial;
                 reasons.push(format!("slow_scan_error:{}:{e}", dir.display()));
             }
         }
     }
-    slow.sort_by_key(|b| std::cmp::Reverse(b.0));
-    let truncated = slow.len() > limit;
-    let items: Vec<Value> = slow.into_iter().take(limit).map(|(_, v)| v).collect();
+    let (items, truncated) = slow.finish();
     let data = if encoding == OutputEncoding::Rows {
         to_columnar_rows(
             &[
@@ -2343,18 +2400,17 @@ fn exec_local_perf_compare(
         incomparable_reasons.push("invalid_release_dimension".into());
     }
     let mut operations = [BTreeSet::new(), BTreeSet::new()];
-    let spec = QuerySpec {
-        from_ms: Some(inc_from),
-        to_ms: Some(inc_to),
-        min_level: None,
-        service: Some(service.to_owned()),
-        code: None,
-        contains: None,
-        field_equals: BTreeMap::new(),
-        filter: None,
-        limit: 16_384,
-        max_bytes: 8 * 1024 * 1024,
+    let mut unkept = false;
+    let mut add_operation = |side: usize, name: &str| {
+        let names: &mut BTreeSet<String> = &mut operations[side];
+        if names.contains(name) {
+        } else if names.len() < MAX_COMPARED_OPERATIONS {
+            names.insert(name.to_owned());
+        } else {
+            unkept = true;
+        }
     };
+    let spec = range_spec(Some(service), inc_from, inc_to);
 
     let mut target_hist = ExpHistogram::default();
     let mut baseline_hist = ExpHistogram::default();
@@ -2369,56 +2425,50 @@ fn exec_local_perf_compare(
     };
 
     for dir in &dirs {
-        match query_dir_report(dir, &spec) {
-            Ok(rep) => {
-                if rep.truncated {
-                    coverage = Coverage::Partial;
-                    incomparable_reasons.push("truncated_population".into());
+        let report = visit_dir(dir, &spec, Need::Text(SPAN_TEXT), |row| {
+            let Some(meta) = row.fields.get("otel.span") else {
+                return;
+            };
+            let Some(ver) = release_of(row) else {
+                return;
+            };
+            let Some(dur) = meta
+                .get("duration_ms")
+                .and_then(Value::as_f64)
+                .filter(|v| *v >= 0.)
+            else {
+                return;
+            };
+            let is_err = meta.get("status").and_then(Value::as_str) == Some("error")
+                || row.level >= Severity::Error;
+            if ver == release {
+                add_operation(0, &row.msg);
+                target_count += 1;
+                if is_err {
+                    target_errors += 1;
                 }
-                apply_report_gaps(&rep, &mut coverage, &mut reasons);
-                for row in rep.records {
-                    let Some(meta) = row.fields.get("otel.span") else {
-                        continue;
-                    };
-                    let Some(ver) = row
-                        .fields
-                        .get("resource.service.version")
-                        .or_else(|| row.fields.get("service.version"))
-                        .and_then(Value::as_str)
-                    else {
-                        continue;
-                    };
-                    let Some(dur) = meta
-                        .get("duration_ms")
-                        .and_then(Value::as_f64)
-                        .filter(|v| *v >= 0.)
-                    else {
-                        continue;
-                    };
-                    let is_err = meta.get("status").and_then(Value::as_str) == Some("error")
-                        || row.level >= Severity::Error;
-                    if ver == release {
-                        operations[0].insert(row.msg.clone());
-                        target_count += 1;
-                        if is_err {
-                            target_errors += 1;
-                        }
-                        target_hist.record(dur);
-                    } else if ver == against {
-                        operations[1].insert(row.msg.clone());
-                        baseline_count += 1;
-                        if is_err {
-                            baseline_errors += 1;
-                        }
-                        baseline_hist.record(dur);
-                    }
+                target_hist.record(dur);
+            } else if ver == against {
+                add_operation(1, &row.msg);
+                baseline_count += 1;
+                if is_err {
+                    baseline_errors += 1;
                 }
+                baseline_hist.record(dur);
             }
+        });
+        match report {
+            Ok(rep) => apply_report_gaps(&rep, &mut coverage, &mut reasons),
             Err(e) => {
                 coverage = Coverage::Partial;
                 reasons.push(format!("perf_compare_error:{}:{e}", dir.display()));
             }
         }
+    }
+
+    if unkept {
+        coverage = Coverage::Partial;
+        incomparable_reasons.push("truncated_population".into());
     }
 
     if let Some(r) = &red {
@@ -2490,6 +2540,28 @@ fn exec_local_perf_compare(
     )
 }
 
+fn keep_newest_episodes(by_key: &mut BTreeMap<String, (u64, bool, Value)>) {
+    let mut times: Vec<u64> = by_key.values().map(|episode| episode.0).collect();
+    times.sort_unstable_by(|a, b| b.cmp(a));
+    let Some(&oldest) = times.get(MAX_EPISODES - 1) else {
+        return;
+    };
+    // Several episodes can share the oldest time that is kept.
+    let mut spare = times[..MAX_EPISODES]
+        .iter()
+        .filter(|&&ts| ts == oldest)
+        .count();
+    by_key.retain(|_, episode| match episode.0.cmp(&oldest) {
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Equal => {
+            let keep = spare > 0;
+            spare = spare.saturating_sub(1);
+            keep
+        }
+    });
+}
+
 fn exec_local_episodes(
     ctx: &QueryContext,
     service: Option<&str>,
@@ -2508,63 +2580,70 @@ fn exec_local_episodes(
         );
     }
     let spec = QuerySpec {
-        from_ms: Some(inc_from),
-        to_ms: Some(inc_to),
         min_level: Some(Severity::Error),
-        service: service.map(str::to_owned),
-        code: None,
-        contains: None,
-        field_equals: BTreeMap::new(),
-        filter: None,
-        limit: 2_048,
-        max_bytes: 1024 * 1024,
+        ..range_spec(service, inc_from, inc_to)
     };
-    let mut by_key: BTreeMap<String, Value> = BTreeMap::new();
+    // Resolved episodes stay here until the end, so that an older record seen
+    // later cannot open one again.
+    let mut by_key: BTreeMap<String, (u64, bool, Value)> = BTreeMap::new();
+    let mut unkept = false;
     let mut coverage = Coverage::Complete;
     for dir in &dirs {
-        match query_dir_report(dir, &spec) {
-            Ok(rep) => {
-                apply_report_gaps(&rep, &mut coverage, &mut reasons);
-                for row in rep.records {
-                    let key = row
-                        .fields
-                        .get("vela.episode_key")
-                        .or_else(|| row.fields.get("clio.episode_key"))
-                        .or_else(|| row.fields.get("vela.error.group"))
-                        .or_else(|| row.fields.get("clio.error.group"))
-                        .and_then(Value::as_str)
-                        .unwrap_or(&row.service)
-                        .to_owned();
-                    let state = row
-                        .fields
-                        .get("vela.episode.state")
-                        .and_then(Value::as_str)
-                        .unwrap_or("firing");
-                    if open_only && state == "resolved" {
-                        by_key.remove(&key);
-                        continue;
-                    }
-                    by_key.insert(
-                        key.clone(),
-                        json!({
-                            "episode_key": key,
-                            "service": row.service,
-                            "state": state,
-                            "severity": row.level.as_str(),
-                            "updated_ms": row.ts_ms,
-                            "summary": sanitize_untrusted_text(&row.msg, 256),
-                        }),
-                    );
-                }
+        let report = visit_dir(dir, &spec, Need::Nothing, |row| {
+            let key = text_field(row, ["vela.episode_key", "clio.episode_key"])
+                .or_else(|| error_group(row))
+                .unwrap_or(&row.service);
+            if by_key.get(key).is_some_and(|seen| seen.0 > row.ts_ms) {
+                return;
             }
+            let state = row
+                .fields
+                .get("vela.episode.state")
+                .and_then(Value::as_str)
+                .unwrap_or("firing");
+            by_key.insert(
+                key.to_owned(),
+                (
+                    row.ts_ms,
+                    state == "resolved",
+                    json!({
+                        "episode_key": key,
+                        "service": row.service,
+                        "state": state,
+                        "severity": row.level.as_str(),
+                        "updated_ms": row.ts_ms,
+                        "summary": sanitize_untrusted_text(&row.msg, 256),
+                    }),
+                ),
+            );
+            if by_key.len() >= 2 * MAX_EPISODES {
+                unkept = true;
+                keep_newest_episodes(&mut by_key);
+            }
+        });
+        match report {
+            Ok(rep) => apply_report_gaps(&rep, &mut coverage, &mut reasons),
             Err(e) => {
                 coverage = Coverage::Partial;
                 reasons.push(format!("episodes_scan_error:{}:{e}", dir.display()));
             }
         }
     }
+    if by_key.len() > MAX_EPISODES {
+        unkept = true;
+        keep_newest_episodes(&mut by_key);
+    }
+    if unkept {
+        coverage = Coverage::Partial;
+        reasons.push("episode_cap_exceeded".into());
+    }
+    let episodes: Vec<Value> = by_key
+        .into_values()
+        .filter(|(_, resolved, _)| !(open_only && *resolved))
+        .map(|(_, _, episode)| episode)
+        .collect();
     (
-        json!({ "episodes": by_key.into_values().collect::<Vec<_>>() }),
+        json!({ "episodes": episodes }),
         coverage,
         reasons,
         false,
@@ -2928,6 +3007,158 @@ mod tests {
         assert_eq!(packet["evidence"]["count"], 1);
         assert!(!packet.to_string().contains("secret123"));
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The interesting records are the oldest of more than any row limit.
+    #[test]
+    fn rankings_and_counts_see_the_whole_range() {
+        const RECORDS: u64 = 20_000;
+        let root = make_temp_dir("whole-range");
+        let start = vela_fs::now_epoch_ms() - 60_000;
+        let policy = Policy {
+            segment_bytes: 1024 * 1024,
+            ..Policy::default()
+        };
+        let mut logs = LogFsStore::open(root.join("logs/api"), Some(policy.clone())).unwrap();
+        let mut traces = LogFsStore::open(root.join("traces/api"), Some(policy)).unwrap();
+        for number in 0..RECORDS {
+            let mut row = Row {
+                ts_ms: start + number,
+                id: None,
+                level: Severity::Error,
+                service: "api".into(),
+                code: None,
+                trace_id: Some(format!("{number:032x}")),
+                msg: "GET /checkout".into(),
+                vela_service_id: None,
+                fields: BTreeMap::new(),
+            };
+            let (group, episode) = if number < 3 {
+                ("v1:old", "old")
+            } else {
+                ("v1:new", "new")
+            };
+            row.fields.insert("vela.error.group".into(), json!(group));
+            if number == 1 || number == RECORDS - 1 {
+                row.fields.insert("vela.episode_key".into(), json!(episode));
+            }
+            logs.write_legacy_row(&row).unwrap();
+            let release = if number < 100 { "r1" } else { "r2" };
+            let duration_ms = if number < 3 {
+                5_000 - number
+            } else {
+                10 + number % 2_000
+            };
+            row.fields = BTreeMap::from([
+                ("service.version".into(), json!(release)),
+                (
+                    "otel.span".into(),
+                    json!({ "duration_ms": duration_ms, "status": "ok" }),
+                ),
+            ]);
+            traces.write_legacy_row(&row).unwrap();
+        }
+        drop((logs, traces));
+        let ctx = QueryContext {
+            data_dir: Some(root.clone()),
+            ..QueryContext::default()
+        };
+        let (from, to) = (start, start + RECORDS);
+        let objects = OutputEncoding::Objects;
+
+        for threshold in [0, 1_000, 4_999] {
+            let (data, coverage, reasons, truncated, _) =
+                exec_local_slow_top(&ctx, Some("api"), threshold, 2, from, to, objects);
+            assert_eq!((coverage, reasons), (Coverage::Complete, vec![]));
+            assert_eq!(data["spans"][0]["duration_ms"], 5_000, "{threshold}");
+            assert_eq!(data["spans"][1]["duration_ms"], 4_999, "{threshold}");
+            assert_eq!(truncated, threshold < 4_999);
+        }
+        // 103 spans last this long.
+        for (limit, left_out) in [(102, true), (103, false), (500, false)] {
+            let (data, _, _, truncated, _) =
+                exec_local_slow_top(&ctx, None, 2_000, limit, from, to, objects);
+            assert_eq!(data["spans"].as_array().unwrap().len(), limit.min(103));
+            assert_eq!(truncated, left_out, "{limit}");
+        }
+
+        let (data, coverage, ..) =
+            exec_local_errors_top(&ctx, None, None, 5, false, from, to, objects);
+        assert_eq!(coverage, Coverage::Complete);
+        assert_eq!(data["groups"][0]["count"], RECORDS - 3);
+        assert_eq!(data["groups"][1]["group"], "v1:old");
+        assert_eq!(data["groups"][1]["count"], 3);
+
+        let (data, coverage, ..) = exec_local_errors_show(&ctx, "v1:old", None, from, to);
+        assert_eq!(coverage, Coverage::Complete);
+        assert_eq!(data["count"], 3);
+        assert_eq!(data["first_observed_ms"], start);
+        assert_eq!(data["trace_id"], format!("{:032x}", 0));
+        assert_eq!(data["representative"]["ts_ms"], start + 2);
+
+        let (data, ..) = exec_local_status(&ctx, Some("api"), from, to, to, objects);
+        let status = &data["services"][0];
+        assert_eq!(status["coverage"], "complete");
+        assert_eq!(status["red"]["requests"], 2 * RECORDS - 2);
+        assert_eq!(status["release"], "r2");
+
+        let (data, coverage, ..) = exec_local_perf_compare(&ctx, "api", "r2", "r1", 30, from, to);
+        assert_eq!(coverage, Coverage::Complete);
+        assert_eq!(data["samples"], json!([RECORDS - 100, 100]));
+
+        let (data, coverage, ..) = exec_local_episodes(&ctx, None, false, from, to);
+        assert_eq!(coverage, Coverage::Complete);
+        assert!(data.to_string().contains(r#""episode_key":"old""#));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn episodes_keep_the_newest_and_stay_resolved() {
+        for at_once in [1, 4, 5, 3_000] {
+            let mut by_key: BTreeMap<String, _> = (0..MAX_EPISODES + 10)
+                .map(|n| {
+                    (
+                        format!("{n:05}"),
+                        ((n / at_once) as u64, false, Value::Null),
+                    )
+                })
+                .collect();
+            keep_newest_episodes(&mut by_key);
+            assert_eq!(by_key.len(), MAX_EPISODES, "{at_once}");
+            assert_eq!(by_key.contains_key("00005"), at_once == 3_000, "{at_once}");
+        }
+
+        let root = make_temp_dir("episodes");
+        let mut logs = LogFsStore::open(root.join("logs/api"), Some(Policy::default())).unwrap();
+        let start = vela_fs::now_epoch_ms() - 1_000;
+        // The resolving record arrives before an older one that fired.
+        for (ts_ms, state) in [(start + 2, "resolved"), (start + 1, "firing")] {
+            logs.write_legacy_row(&Row {
+                ts_ms,
+                id: None,
+                level: Severity::Error,
+                service: "api".into(),
+                code: None,
+                trace_id: None,
+                msg: "db down".into(),
+                vela_service_id: None,
+                fields: BTreeMap::from([
+                    ("vela.episode_key".into(), json!("db")),
+                    ("vela.episode.state".into(), json!(state)),
+                ]),
+            })
+            .unwrap();
+        }
+        drop(logs);
+        let ctx = QueryContext {
+            data_dir: Some(root.clone()),
+            ..QueryContext::default()
+        };
+        for (open_only, expected) in [(true, 0), (false, 1)] {
+            let (data, ..) = exec_local_episodes(&ctx, None, open_only, start, start + 10);
+            assert_eq!(data["episodes"].as_array().unwrap().len(), expected);
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

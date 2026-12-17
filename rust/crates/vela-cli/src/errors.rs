@@ -308,7 +308,12 @@ struct Scan {
     sources: Vec<String>,
 }
 
-fn scan_one(streams: &Streams, spec: &QuerySpec, mut accept: impl FnMut(&Row)) -> Scan {
+fn scan_one(
+    streams: &Streams,
+    spec: &QuerySpec,
+    need: vela_fs::Need<'_>,
+    mut accept: impl FnMut(&Row),
+) -> Scan {
     if let Some((label, cfg)) = &streams.config {
         let chain = match cfg.build_chain() {
             Ok(chain) => chain,
@@ -345,11 +350,7 @@ fn scan_one(streams: &Streams, spec: &QuerySpec, mut accept: impl FnMut(&Row)) -
     for (dir, _) in &streams.dirs {
         let label = dir.display().to_string();
         sources.push(label.clone());
-        match vela_fs::compute::visit_history(dir, spec.from_ms.unwrap_or(0), |row, _, _| {
-            if spec.matches(row) {
-                accept(row);
-            }
-        }) {
+        match vela_fs::compute::visit_matching(dir, spec, need, &mut accept) {
             Ok(issues) => {
                 answered = true;
                 reasons.extend(issues.into_iter().map(|s| format!("{label}: {s}")));
@@ -377,12 +378,17 @@ fn scan_one(streams: &Streams, spec: &QuerySpec, mut accept: impl FnMut(&Row)) -
 fn scan(input: &Input, spec: &QuerySpec, mut accept: impl FnMut(&Row)) -> (Scan, Streams) {
     let Some(path) = &input.sources else {
         let streams = trace::discover(input.root(), &input.dirs);
-        return (scan_one(&streams, spec, accept), streams);
+        // Text in the key of every error group, current or legacy.
+        let need = vela_fs::Need::Text("error.group");
+        return (scan_one(&streams, spec, need, accept), streams);
     };
     let mut streams = Streams::default();
     streams.load(path);
     let Some((label, mut cfg)) = streams.config.take() else {
-        return (scan_one(&streams, spec, accept), streams);
+        return (
+            scan_one(&streams, spec, vela_fs::Need::Nothing, accept),
+            streams,
+        );
     };
     cfg.sources.sort_by_key(|entry| entry.priority);
     let mut scan = Scan {
@@ -413,7 +419,7 @@ fn scan(input: &Input, spec: &QuerySpec, mut accept: impl FnMut(&Row)) -> (Scan,
                 reasons: source.reasons.clone(),
             }
         } else {
-            scan_one(&source, spec, |row| {
+            scan_one(&source, spec, vela_fs::Need::Nothing, |row| {
                 // Fallback selects on QuerySpec records, before grouping.
                 matched = true;
                 accept(row);

@@ -53,6 +53,7 @@ pub use writer::{
 };
 
 use prefilter::LinePrefilter;
+pub use prefilter::Need;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, BufReader};
@@ -736,7 +737,7 @@ pub(crate) fn scan_lines(
 fn scan_lines_with_prefilter(
     dir: &Path,
     keep: impl Fn(&SegmentMeta) -> bool,
-    prefilter: Option<&LinePrefilter>,
+    prefilter: Option<&LinePrefilter<'_>>,
     mut visit: impl FnMut(&Row, usize) -> ControlFlow<()>,
 ) -> Result<ScanCounts, FsError> {
     let listing = layout::list(dir)?;
@@ -777,7 +778,9 @@ fn scan_lines_with_prefilter(
             continue;
         };
         let use_prefilter = trusted_index && prefilter.is_some_and(LinePrefilter::is_active);
-        let mut file_prefilter = prefilter.filter(|_| use_prefilter).map(LinePrefilter::file);
+        let mut file_prefilter = prefilter
+            .filter(|_| use_prefilter)
+            .map(|filter| filter.file((meta.min_ts_ms, meta.max_ts_ms)));
         let mut reader = BufReader::with_capacity(SCAN_BUFFER_BYTES, zst);
         let mut decoder = LineDecoder::default();
         // Count a sealed-index integrity mismatch once for this segment even if its zstd stream
@@ -1135,8 +1138,11 @@ pub fn query_dir_report(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<Query
                 continue;
             }
         }
-        let use_prefilter = file.compressed && validated_v4 && prefilter.is_active();
-        let mut file_prefilter = use_prefilter.then(|| prefilter.file());
+        let mut file_prefilter = file
+            .meta
+            .as_ref()
+            .filter(|_| file.compressed && validated_v4 && prefilter.is_active())
+            .map(|meta| prefilter.file((meta.min_ts_ms, meta.max_ts_ms)));
         let mut decoder = LineDecoder::default();
         // Count a sealed-index integrity mismatch once for this segment even if remaining
         // zstd lines still parse cleanly (R16#21).
@@ -1206,24 +1212,68 @@ pub fn query_dir_report(dir: impl AsRef<Path>, spec: &QuerySpec) -> Result<Query
             &mut discarded_max_rank,
         );
     }
-    let records = newest.into_iter().map(|(_, r, _)| r).collect();
-    let retention_gap = match pruned_watermark_checked(dir) {
-        Ok(Some(pruned)) => spec.from_ms.is_none_or(|from| from <= pruned),
-        Ok(None) => false,
-        Err(_) => {
-            // Corrupt/unreadable `pruned.json` must never report complete coverage (R15#13).
-            unreadable += 1;
-            false
-        }
-    };
     Ok(QueryReport {
-        records,
+        records: newest.into_iter().map(|(_, r, _)| r).collect(),
         truncated,
+        discarded_max_ts: discarded_max_rank.map(|r| r.ts_ms),
+        ..gap_report(dir, spec, unreadable)
+    })
+}
+
+/// A report without records that says what a scan of `dir` could not see.
+fn gap_report(dir: &Path, spec: &QuerySpec, unreadable: usize) -> QueryReport {
+    let (retention_gap, unreadable) = match pruned_watermark_checked(dir) {
+        Ok(Some(pruned)) => (spec.from_ms.is_none_or(|from| from <= pruned), unreadable),
+        Ok(None) => (false, unreadable),
+        // Corrupt/unreadable `pruned.json` must never report complete coverage (R15#13).
+        Err(_) => (false, unreadable + 1),
+    };
+    QueryReport {
         unreadable,
         retention_gap,
         pull_gap: has_pull_gap(dir),
-        discarded_max_ts: discarded_max_rank.map(|r| r.ts_ms),
-    })
+        ..QueryReport::default()
+    }
+}
+
+/// Show `visit` every record that matches `spec`, whatever `spec.limit` and
+/// `spec.max_bytes` say, and keep none of them. Use this for rankings and
+/// counts: [`query_dir_report`] only sees the newest records.
+///
+/// Sealed files come first, oldest first, then active files. Files can overlap
+/// in time, so compare `ts_ms` where the order of records matters.
+///
+/// `need` lets the scan skip records that `visit` would ignore anyway.
+pub fn visit_dir(
+    dir: impl AsRef<Path>,
+    spec: &QuerySpec,
+    need: Need<'_>,
+    visit: impl FnMut(&Row),
+) -> Result<QueryReport, FsError> {
+    let unreadable = scan_matching(dir.as_ref(), spec, need, visit)?;
+    Ok(gap_report(dir.as_ref(), spec, unreadable))
+}
+
+/// [`visit_dir`], but return only the number of unreadable files.
+pub(crate) fn scan_matching(
+    dir: &Path,
+    spec: &QuerySpec,
+    need: Need<'_>,
+    mut visit: impl FnMut(&Row),
+) -> Result<usize, FsError> {
+    let prefilter = LinePrefilter::from_query(spec).needing(need);
+    let counts = scan_lines_with_prefilter(
+        dir,
+        |meta| meta.matches_query(spec),
+        Some(&prefilter),
+        |row, _| {
+            if spec.matches(row) {
+                visit(row);
+            }
+            ControlFlow::Continue(())
+        },
+    )?;
+    Ok(counts.unreadable)
 }
 
 /// One readable store file in newest-first order.
@@ -2049,7 +2099,13 @@ pub fn probe_matching_span_ids(
                 }
             }
         };
-        let mut file_prefilter = use_prefilter.then(|| prefilter.file());
+        let mut file_prefilter = use_prefilter.then(|| {
+            let bounds = file
+                .meta
+                .as_ref()
+                .map(|meta| (meta.min_ts_ms, meta.max_ts_ms));
+            prefilter.file(bounds.unwrap_or((0, u64::MAX)))
+        });
         loop {
             if *max_lines_budget == 0 || *max_bytes_budget == 0 {
                 res.incomplete = true;

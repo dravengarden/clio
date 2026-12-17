@@ -33,7 +33,8 @@ shares one lockstep version.
   them, and check the integrity of several segments at a time. On a corpus of 2
   million records a text search took a fifth of the time and a lookup by trace
   id half. Results and the stored format are unchanged.
-
+- `vela errors top` and `vela errors show` take about a fifth of the time, and
+  less with `--service`.
 - Log ingest needs about half the CPU time. Attribute names and ordinary text
   skip the redaction rules that cannot match them, with the same output.
 - `vela metrics query` is about twice as fast for gauges and four times as fast
@@ -41,6 +42,10 @@ shares one lockstep version.
 
 ### Fixed
 
+- `vela slow top`, `vela status`, `vela compare` and the `errors.top`,
+  `errors.show` and `episodes` query operations read every record in the
+  requested range. They saw only the newest 2,048 to 16,384 records of each
+  stream, and all but `status` and `compare` still claimed `complete` coverage.
 - `vela serve` no longer reads every retained segment again after each rotation
   and on each sweep. The cost grew with the amount of stored data. Only a
   segment that changed, or is about to be removed, is read.

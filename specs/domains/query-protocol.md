@@ -131,7 +131,12 @@ Explicitly report `comparable: false` with concrete reasons whenever sample
 counts, traffic populations, or histogram schemas are insufficient for valid
 regression claims.
 
+Rankings, counts, episodes and status cover every stored record in the requested
+range, not a newest suffix. When a cardinality bound leaves something out, the
+result is `partial` with a reason.
+
 - Verified-by: `test:rust/crates/vela-cli/tests/query_exec_mcp.rs::status_targets_slow_and_release_comparison`
+- Verified-by: `test:rust/crates/vela-query/src/lib.rs::rankings_and_counts_see_the_whole_range`
 - Verified-by: `test:rust/crates/vela-cli/tests/query_exec_mcp.rs::raw_job_probe_and_release_populations`
 - Verified-by: `test:rust/crates/vela-cli/tests/pull.rs::probe_preflight_bounds_and_examples`
 - Verified-by: `test:rust/crates/vela-cli/tests/pull.rs::probes_emit_bounded_socket_gauges_and_timeout`

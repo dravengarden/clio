@@ -45,14 +45,17 @@ fn catalog(
     lower: u64,
     mut visit: impl FnMut(&Row, Option<&str>),
 ) -> Result<Vec<String>, FsError> {
-    visit_history(dir, lower, |row, event, _| visit(row, event))
+    history(dir, lower, &fast(), |row, event, _| visit(row, event))
 }
-pub fn visit_history(
+/// [`crate::visit_dir`], with the gaps in words.
+pub fn visit_matching(
     dir: &Path,
-    lower: u64,
-    mut visit: impl FnMut(&Row, Option<&str>, u64),
+    spec: &QuerySpec,
+    need: crate::Need<'_>,
+    visit: impl FnMut(&Row),
 ) -> Result<Vec<String>, FsError> {
-    history(dir, lower, &fast(), |r, e, t| visit(r, e, t))
+    let unreadable = crate::scan_matching(dir, spec, need, visit)?;
+    Ok(reasons(dir, unreadable, spec.from_ms.unwrap_or(0)))
 }
 fn decode_file(
     path: &Path,

@@ -8,6 +8,7 @@
 use memchr::memmem;
 use serde::de::{Deserializer as _, IgnoredAny, MapAccess, Visitor};
 use std::borrow::Cow;
+use std::cell::Cell;
 use vela_core::{QuerySpec, Severity, severity_from_number};
 
 /// Printable ASCII without `"` or `\` appears verbatim inside JSON strings.
@@ -75,19 +76,57 @@ impl IgnoreCase {
     }
 }
 
+/// What every record of interest to a [`crate::visit_dir`] caller has. It only
+/// saves work: the caller can still be shown records without it.
+#[derive(Debug, Clone, Copy)]
+pub enum Need<'a> {
+    Nothing,
+    /// Text in one of its keys or values.
+    Text(&'a str),
+    /// A number under this key, at any depth, that is at least as large. The
+    /// caller may raise the bound while it sees records.
+    AtLeast(&'a str, &'a Cell<f64>),
+}
+
+/// `"key":` in a line and the least number wanted after it.
+#[derive(Clone, Copy)]
+struct AtLeast<'a> {
+    key: &'a memmem::Finder<'static>,
+    least: &'a Cell<f64>,
+}
+
+impl AtLeast<'_> {
+    fn is_in(self, hay: &[u8]) -> bool {
+        let least = self.least.get();
+        self.key.find_iter(hay).any(|at| {
+            let rest = &hay[at + self.key.needle().len()..];
+            let end = rest.iter().position(|b| matches!(b, b',' | b'}' | b']'));
+            let number = end.and_then(|end| std::str::from_utf8(&rest[..end]).ok());
+            // Anything but a plain number is for the decoder to judge.
+            number
+                .and_then(|text| text.parse::<f64>().ok())
+                .is_none_or(|number| number >= least)
+        })
+    }
+}
+
 /// Conditions that hold for every line of every file.
-pub(crate) struct LinePrefilter {
+pub(crate) struct LinePrefilter<'n> {
     /// Every group needs one of its needles.
     groups: Vec<Vec<Needle>>,
     /// `--contains`. A definition line can satisfy it for later records.
     contains: Option<Needle>,
+    /// Text the caller needs in a record. A definition line can also supply it.
+    required: Option<Needle>,
+    /// A key with its least number. A definition line can also supply it.
+    at_least: Option<(memmem::Finder<'static>, &'n Cell<f64>)>,
     min_level: Option<Severity>,
     from_ms: Option<u64>,
     to_ms: Option<u64>,
     definition: memmem::Finder<'static>,
 }
 
-impl LinePrefilter {
+impl<'n> LinePrefilter<'n> {
     pub(crate) fn from_query(spec: &QuerySpec) -> Self {
         let mut groups = Vec::new();
         let mut push = |values: &[String], ignore_case: bool| {
@@ -118,31 +157,59 @@ impl LinePrefilter {
                 .as_deref()
                 .filter(|text| is_verbatim_in_json(text))
                 .map(|text| Needle::new(text, true)),
+            required: None,
+            at_least: None,
             min_level: min_level.filter(|&level| level > Severity::Trace),
             from_ms: spec.from_ms,
             to_ms: spec.to_ms,
-            definition: memmem::Finder::new(b"def\"").into_owned(),
+            // The underscore keeps ids that end in "def" out.
+            definition: memmem::Finder::new(b"_def\"").into_owned(),
         }
+    }
+
+    /// Also skip records that lack what the caller needs.
+    pub(crate) fn needing(mut self, need: Need<'n>) -> Self {
+        match need {
+            Need::Text(text) if is_verbatim_in_json(text) => {
+                self.required = Some(Needle::new(text, false));
+            }
+            Need::AtLeast(key, least) if is_verbatim_in_json(key) => {
+                let key = format!("\"{key}\":");
+                self.at_least = Some((memmem::Finder::new(key.as_bytes()).into_owned(), least));
+            }
+            _ => {}
+        }
+        self
     }
 
     pub(crate) fn is_active(&self) -> bool {
         !self.groups.is_empty()
             || self.contains.is_some()
+            || self.required.is_some()
+            || self.at_least.is_some()
             || self.min_level.is_some()
             || self.from_ms.is_some()
             || self.to_ms.is_some()
     }
 
     /// State for one file, whose lines must be offered in order.
-    pub(crate) fn file(&self) -> FilePrefilter<'_> {
+    /// `ts_bounds` are the trusted oldest and newest times in the file.
+    pub(crate) fn file(&self, ts_bounds: (u64, u64)) -> FilePrefilter<'_> {
         FilePrefilter {
+            check_time: self.from_ms.is_some_and(|from| ts_bounds.0 < from)
+                || self.to_ms.is_some_and(|to| ts_bounds.1 > to),
             filter: self,
             contains: self.contains.as_ref(),
+            required: self.required.as_ref(),
+            at_least: self
+                .at_least
+                .as_ref()
+                .map(|(key, least)| AtLeast { key, least }),
         }
     }
 
-    fn excluded_by_header(&self, line: &str) -> bool {
-        if self.min_level.is_none() && self.from_ms.is_none() && self.to_ms.is_none() {
+    fn excluded_by_header(&self, line: &str, check_time: bool) -> bool {
+        if self.min_level.is_none() && !check_time {
             return false;
         }
         Header::read(line).is_some_and(|header| {
@@ -154,9 +221,13 @@ impl LinePrefilter {
 }
 
 pub(crate) struct FilePrefilter<'a> {
-    filter: &'a LinePrefilter,
+    filter: &'a LinePrefilter<'a>,
+    /// The file reaches beyond the wanted time range.
+    check_time: bool,
     /// Cleared once a definition could supply the text to later records.
     contains: Option<&'a Needle>,
+    required: Option<&'a Needle>,
+    at_least: Option<AtLeast<'a>>,
 }
 
 impl FilePrefilter<'_> {
@@ -165,8 +236,18 @@ impl FilePrefilter<'_> {
         // An escape can spell any needle, and any key, in another way.
         let escaped = memchr::memchr(b'\\', hay).is_some();
         if self.filter.definition.find(hay).is_some() {
-            if escaped || self.contains.is_some_and(|needle| needle.is_in(hay)) {
-                self.contains = None;
+            for text in [&mut self.contains, &mut self.required] {
+                if escaped || text.is_some_and(|needle| needle.is_in(hay)) {
+                    *text = None;
+                }
+            }
+            // Later records inherit the number, so their own lines lack it.
+            if escaped
+                || self
+                    .at_least
+                    .is_some_and(|number| number.key.find(hay).is_some())
+            {
+                self.at_least = None;
             }
             return true;
         }
@@ -178,7 +259,9 @@ impl FilePrefilter<'_> {
             .iter()
             .all(|group| group.iter().any(|needle| needle.is_in(hay)))
             && self.contains.is_none_or(|needle| needle.is_in(hay))
-            && !self.filter.excluded_by_header(line)
+            && self.required.is_none_or(|needle| needle.is_in(hay))
+            && self.at_least.is_none_or(|number| number.is_in(hay))
+            && !self.filter.excluded_by_header(line, self.check_time)
     }
 }
 
@@ -384,7 +467,7 @@ mod tests {
         ];
         for spec in specs {
             let prefilter = LinePrefilter::from_query(&spec);
-            let mut file = prefilter.file();
+            let mut file = prefilter.file((0, u64::MAX));
             let mut full = LineDecoder::default();
             let mut filtered = LineDecoder::default();
             let (mut expected, mut actual, mut skipped) = (0, 0, 0);
@@ -408,5 +491,41 @@ mod tests {
                 "{spec:?} skipped {skipped}"
             );
         }
+    }
+
+    #[test]
+    fn needs_only_skip_records_without_them() {
+        let least = Cell::new(100.0);
+        let base = LinePrefilter::from_query(&QuerySpec::default());
+        let number = base.needing(Need::AtLeast("took", &least));
+        let mut file = number.file((0, u64::MAX));
+        assert!(!file.line_might_match(r#"{"a":{"took":99.9},"b":1}"#));
+        assert!(!file.line_might_match(r#"{"a":{"took_more":500}}"#));
+        assert!(file.line_might_match(r#"{"a":{"took":99.9},"b":{"took":1e2}}"#));
+        assert!(file.line_might_match(r#"{"a":{"took":"soon"}}"#));
+        least.set(200.0);
+        assert!(!file.line_might_match(r#"{"a":{"took":100}}"#));
+        assert!(file.line_might_match(r#"{"vela_def":"res","id":1,"took":1}"#));
+        assert!(file.line_might_match(r#"{"a":"inherits the number","res":1}"#));
+
+        let base = LinePrefilter::from_query(&QuerySpec::default());
+        let text = base.needing(Need::Text("error.group"));
+        let mut file = text.file((0, u64::MAX));
+        assert!(!file.line_might_match(r#"{"a":1}"#));
+        assert!(file.line_might_match(r#"{"vela.error.group":"v1:0"}"#));
+    }
+
+    /// One id in 4096 ends in `def`, which is not the end of a definition key.
+    #[test]
+    fn ids_are_not_definitions() {
+        let spec = QuerySpec {
+            contains: Some("pool".into()),
+            ..QuerySpec::default()
+        };
+        let prefilter = LinePrefilter::from_query(&spec);
+        let mut file = prefilter.file((0, u64::MAX));
+        assert!(!file.line_might_match(r#"{"body":"idle","span_id":"0123456789abcdef"}"#));
+        assert!(file.line_might_match(r#"{"body":"pool","span_id":"0123456789abcdef"}"#));
+        assert!(!file.line_might_match(r#"{"body":"idle"}"#));
     }
 }
