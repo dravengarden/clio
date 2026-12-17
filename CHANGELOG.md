@@ -48,6 +48,8 @@ shares one lockstep version.
   `errors.show` and `episodes` query operations read every record in the
   requested range. They saw only the newest 2,048 to 16,384 records of each
   stream, and all but `status` and `compare` still claimed `complete` coverage.
+- `vela agg`, `vela stats` and `vela tail` refuse a directory that holds several
+  streams. They reported an empty stream with `complete` coverage.
 - `vela serve` no longer reads every retained segment again after each rotation
   and on each sweep. The cost grew with the amount of stored data. Only a
   segment that changed, or is about to be removed, is read.

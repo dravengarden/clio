@@ -454,6 +454,18 @@ fn read_input(file: Option<&PathBuf>) -> Result<String> {
     }
 }
 
+/// `agg`, `stats` and `tail` read one stream. Its parent would look empty.
+fn one_stream(dir: &std::path::Path) -> anyhow::Result<()> {
+    if let Ok(Some(stream)) = vela_fs::stream_inside(dir) {
+        bail!(
+            "{} holds several streams; name one, such as {}",
+            dir.display(),
+            stream.display()
+        );
+    }
+    Ok(())
+}
+
 static REPORT: std::sync::OnceLock<(std::time::Instant, bool)> = std::sync::OnceLock::new();
 fn report(code: i32) {
     if let Some((start, enabled)) = REPORT.get()
@@ -648,6 +660,7 @@ fn run(cli: Cli) -> Result<()> {
                 filter: filter.as_deref().map(Filter::parse).transpose()?,
                 ..QuerySpec::default()
             };
+            one_stream(&dir)?;
             if emit_metrics {
                 let (Some(out), Some(emitter)) = (out, emitter) else {
                     bail!("--emit-metrics needs --out and --emitter");
@@ -708,6 +721,7 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Commands::Stats { dir, json } => {
+            one_stream(&dir)?;
             let st = stats_dir(&dir)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&st)?);
@@ -724,6 +738,7 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Commands::Tail { dir, lines, json } => {
+            one_stream(&dir)?;
             let recs = tail_dir(&dir, lines)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&recs)?);

@@ -78,10 +78,13 @@ Usage errors use exit code 2. Query results expose coverage, reasons when
 present, source attempts, records, byte count and truncation. Output
 truncation alone does not imply missing input; a complete answer can
 contain zero rows or be limited to the requested newest suffix.
+Commands that read one stream refuse a directory of streams instead of
+answering that it is empty.
 Trace results also carry coverage, reasons and source attempts, with
 trace-specific evidence gaps. See [sources](sources.md) for chain semantics.
 
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::query_reports_unreadable_and_retention_gaps_as_incomplete`
+- Verified-by: `test:rust/crates/vela-cli/tests/validation.rs::single_stream_commands_refuse_a_collection`
 - Verified-by: `test:rust/crates/vela-sources/src/lib.rs::fallback_prefers_records_over_an_empty_complete_source`
 
 ### req-a5t9v3: Ordinary aggregation

@@ -36,6 +36,29 @@ fn stream_marker(dir: &Path, pace: Option<&Pacer>) -> io::Result<bool> {
     Ok(false)
 }
 
+/// The first stream inside `dir`, when `dir` is not a stream itself. A command
+/// for one stream would report an empty one there.
+pub fn stream_inside(dir: &Path) -> io::Result<Option<std::path::PathBuf>> {
+    if stream_marker(dir, None)? {
+        return Ok(None);
+    }
+    let mut streams = Vec::new();
+    for parent in [dir.to_path_buf(), dir.join("logs")] {
+        let Ok(entries) = parent.read_dir() else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir())
+                && stream_marker(&path, None).unwrap_or(false)
+            {
+                streams.push(path);
+            }
+        }
+    }
+    Ok(streams.into_iter().min())
+}
+
 /// Visit streams in directory-name order. A failure opening the input itself
 /// is fatal. Once a collection is open, preserve evidence from healthy peers.
 pub fn visit_log_streams(

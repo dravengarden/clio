@@ -33,7 +33,8 @@ precedence:
 | Default | — | journald (with `--service` as the unit) |
 
 `vela agg`, `vela tail`, and `vela stats` read one stream directory
-(`--dir`, store or legacy (0.1) layout). `vela metrics` reads a metrics directory written
+(`--dir`, store or legacy (0.1) layout) and refuse a directory that holds
+several. `vela metrics` reads a metrics directory written
 by `vela agg --emit-metrics`.
 
 ## Time bounds

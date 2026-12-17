@@ -78,3 +78,34 @@ fn aggregate_group_limit_exits_partial() {
     assert_eq!(result["dropped_group_records"], 1);
     assert_eq!(result["groups"].as_array().unwrap().len(), 1024);
 }
+
+/// The parent of a stream used to answer with a complete count of zero.
+#[test]
+fn single_stream_commands_refuse_a_collection() {
+    let data = std::env::temp_dir().join(format!("vela-collection-{}", std::process::id()));
+    let stream = data.join("logs/api");
+    std::fs::create_dir_all(&stream).unwrap();
+    std::fs::write(
+        stream.join("active.jsonl"),
+        "{\"ts_ms\":1,\"level\":\"info\",\"service\":\"api\",\"msg\":\"\"}\n",
+    )
+    .unwrap();
+    let run = |command: &str, dir: &std::path::Path| {
+        Command::new(env!("CARGO_BIN_EXE_vela"))
+            .args([command, "--dir"])
+            .arg(dir)
+            .arg("--json")
+            .output()
+            .unwrap()
+    };
+    for command in ["agg", "stats", "tail"] {
+        assert!(run(command, &stream).status.success(), "{command}");
+        for parent in [data.join("logs"), data.clone()] {
+            let output = run(command, &parent);
+            assert!(!output.status.success(), "{command}");
+            assert!(output.stdout.is_empty(), "{command}");
+            assert!(String::from_utf8_lossy(&output.stderr).contains("logs/api"));
+        }
+    }
+    std::fs::remove_dir_all(data).unwrap();
+}
