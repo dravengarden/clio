@@ -283,6 +283,32 @@ fn estimate_def_bytes(def: &Definition) -> u64 {
     serde_json::to_vec(def).map_or(256, |v| v.len() as u64)
 }
 
+/// A record as it is stored, apart from the reference to its definition.
+#[derive(Debug)]
+pub struct StoredLine(Vec<u8>);
+impl StoredLine {
+    /// Fails with [`WriteOutcome::TooLarge`] after at most `max_bytes`.
+    pub fn new(record: &vela_core::LogRecord, max_bytes: usize) -> Result<Self, WriteOutcome> {
+        thread_local! {
+            static BUFFER: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        BUFFER.with_borrow_mut(|buffer| {
+            buffer.clear();
+            let fits = record.write_json(buffer, max_bytes);
+            let line = fits.then(|| Self(buffer.as_slice().into()));
+            // A thread need not keep the space for a rare large record.
+            buffer.shrink_to(64 * 1024);
+            line.ok_or(WriteOutcome::TooLarge)
+        })
+    }
+
+    /// The most that it takes in a store, with `,"res":4294967295` and a newline.
+    #[must_use]
+    pub fn max_disk_bytes(&self) -> u64 {
+        self.0.len() as u64 + 20
+    }
+}
+
 struct Bounded {
     buf: Vec<u8>,
     cap: usize,
@@ -690,12 +716,39 @@ impl AsyncLogWriter {
         &self,
         items: &[(Arc<Definition>, vela_core::LogRecord)],
     ) -> (Vec<WriteOutcome>, u64, Option<LogPosition>) {
+        let max_bytes = self.handle.max_record_bytes;
+        self.write_lines(items.iter().map(|(def, record)| {
+            let line = || StoredLine::new(record, max_bytes);
+            (Arc::clone(def), line)
+        }))
+    }
+
+    /// [`Self::write_batch_sync_with_position`] for records that are serialized
+    /// already.
+    #[must_use]
+    pub fn write_lines_sync(
+        &self,
+        items: Vec<(Arc<Definition>, StoredLine)>,
+    ) -> (Vec<WriteOutcome>, u64, Option<LogPosition>) {
+        let max_bytes = self.handle.max_record_bytes;
+        self.write_lines(items.into_iter().map(|(def, line)| {
+            let fits = line.0.len() <= max_bytes;
+            let line = move || fits.then_some(line).ok_or(WriteOutcome::TooLarge);
+            (def, line)
+        }))
+    }
+
+    fn write_lines<L: FnOnce() -> Result<StoredLine, WriteOutcome>>(
+        &self,
+        items: impl ExactSizeIterator<Item = (Arc<Definition>, L)>,
+    ) -> (Vec<WriteOutcome>, u64, Option<LogPosition>) {
+        let count = items.len();
         let stats = &self.handle.stats;
-        let mut outcomes = vec![WriteOutcome::QueueFull; items.len()];
+        let mut outcomes = vec![WriteOutcome::QueueFull; count];
         if stats.closed.load(Ordering::Acquire) {
             stats
                 .dropped_closed
-                .fetch_add(items.len() as u64, Ordering::Relaxed);
+                .fetch_add(count as u64, Ordering::Relaxed);
             outcomes.fill(WriteOutcome::Closed);
             return (outcomes, 0, None);
         }
@@ -705,14 +758,14 @@ impl AsyncLogWriter {
             usize,
             Result<Arc<DefCharge>, WriteOutcome>,
         > = std::collections::HashMap::new();
-        let mut pending: Vec<Pending> = Vec::with_capacity(items.len());
-        let mut pending_indices: Vec<usize> = Vec::with_capacity(items.len());
+        let mut pending: Vec<Pending> = Vec::with_capacity(count);
+        let mut pending_indices: Vec<usize> = Vec::with_capacity(count);
         let mut batch_line_bytes = 0_u64;
 
-        for (idx, (def, record)) in items.iter().enumerate() {
-            let ptr = Arc::as_ptr(def) as usize;
+        for (idx, (def, line)) in items.enumerate() {
+            let ptr = Arc::as_ptr(&def) as usize;
             let charge_res = def_charges.entry(ptr).or_insert_with(|| {
-                let dbytes = estimate_def_bytes(def);
+                let dbytes = estimate_def_bytes(&def);
                 if dbytes > self.handle.max_record_bytes as u64 {
                     stats.dropped_too_large.fetch_add(1, Ordering::Relaxed);
                     return Err(WriteOutcome::TooLarge);
@@ -736,22 +789,18 @@ impl AsyncLogWriter {
                 }
             };
 
-            let mut out = Bounded {
-                buf: Vec::with_capacity(512),
-                cap: self.handle.max_record_bytes,
-                overflowed: false,
-            };
-            if serde_json::to_writer(&mut out, record).is_err() {
-                if out.overflowed {
-                    stats.dropped_too_large.fetch_add(1, Ordering::Relaxed);
-                    outcomes[idx] = WriteOutcome::TooLarge;
-                } else {
-                    stats.dropped_invalid.fetch_add(1, Ordering::Relaxed);
-                    outcomes[idx] = WriteOutcome::Invalid;
+            let line = match line() {
+                Ok(StoredLine(line)) => line,
+                Err(outcome) => {
+                    let dropped = match outcome {
+                        WriteOutcome::TooLarge => &stats.dropped_too_large,
+                        _ => &stats.dropped_invalid,
+                    };
+                    dropped.fetch_add(1, Ordering::Relaxed);
+                    outcomes[idx] = outcome;
+                    continue;
                 }
-                continue;
-            }
-            let line = out.buf;
+            };
             let len = line.len() as u64 + 1;
             let before = stats.queued_bytes.fetch_add(len, Ordering::AcqRel);
             if before + len > self.handle.max_queued_bytes {
@@ -762,7 +811,7 @@ impl AsyncLogWriter {
             }
             batch_line_bytes = batch_line_bytes.saturating_add(len);
             pending.push(Pending {
-                def: DefRef::Def(Arc::clone(def)),
+                def: DefRef::Def(def),
                 line,
                 _def_charge: Some(def_charge),
             });
@@ -775,7 +824,7 @@ impl AsyncLogWriter {
             return (outcomes, 0, None);
         }
 
-        let all_admitted = pending_indices.len() == items.len();
+        let all_admitted = pending_indices.len() == count;
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
         match self
             .handle

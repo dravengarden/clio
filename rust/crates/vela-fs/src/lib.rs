@@ -26,6 +26,7 @@ mod query;
 pub mod raw;
 mod scan;
 mod store;
+mod summary;
 mod writer;
 
 pub use bloom::BloomIndex;
@@ -54,8 +55,8 @@ pub use store::{
     try_lock_stream_dir,
 };
 pub use writer::{
-    AsyncLogWriter, DiskBudgetGuard, DiskBudgetHook, Logger, WriteOutcome, WriterOptions,
-    WriterStats,
+    AsyncLogWriter, DiskBudgetGuard, DiskBudgetHook, Logger, StoredLine, WriteOutcome,
+    WriterOptions, WriterStats,
 };
 
 use prefilter::LinePrefilter;

@@ -1,12 +1,15 @@
 use super::super::SegmentMeta;
+use crate::summary::{Record, fields_of};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    borrow::Borrow,
     collections::{BTreeMap, BTreeSet, HashMap},
     hash::{DefaultHasher, Hash, Hasher},
     path::Path,
 };
 use vela_compute::{Code, PhysicalPlan, Scalar};
+use vela_core::FieldView;
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Field {
     pub min: Option<Value>,
@@ -17,45 +20,96 @@ pub struct Field {
     pub top: BTreeMap<String, u64>,
     omit: bool,
 }
-impl Field {
-    /// Count a value of a structural field that [`Self::add`] has seen before.
-    fn add_again(&mut self, s: &str) -> bool {
-        let Some(count) = self.top.get_mut(s) else {
-            return false;
-        };
-        *count += 1;
-        self.present += 1;
-        *self.types.get_mut("string").expect("has text") += 1;
-        true
+/// Names of [`Field::types`], in the order of [`Building::types`].
+const TYPES: [&str; 8] = [
+    "string", "null", "bool", "int", "double", "uint", "object", "array",
+];
+const TEXT: usize = 0;
+fn type_of(value: &Value) -> usize {
+    match value {
+        Value::String(_) => TEXT,
+        Value::Null => 1,
+        Value::Bool(_) => 2,
+        Value::Number(n) if n.is_i64() => 3,
+        Value::Number(n) if n.is_f64() => 4,
+        Value::Number(_) => 5,
+        Value::Object(_) => 6,
+        Value::Array(_) => 7,
+    }
+}
+
+/// A [`Field`] whose frequent counts are cheap.
+#[derive(Default)]
+struct Building {
+    field: Field,
+    types: [u64; TYPES.len()],
+}
+impl Building {
+    /// `count` more records have a value of this type.
+    fn count(&mut self, ty: usize, count: u64) {
+        self.types[ty] += count;
     }
 
-    fn add(&mut self, ty: &'static str, value: &Value, structural: bool) {
-        self.present += 1;
-        if let Some(count) = self.types.get_mut(ty) {
-            *count += 1;
-        } else {
-            self.types.insert(ty.into(), 1);
-        }
-        self.zone(value);
-        if self.distinct.len() <= 128 {
+    /// Note a value, apart from its count.
+    fn value(&mut self, value: &Value) {
+        self.field.zone(value);
+        if self.open() {
             let mut h = DefaultHasher::new();
             value.hash(&mut h);
-            self.distinct.insert(h.finish());
+            self.field.distinct.insert(h.finish());
         }
-        if structural && !self.omit {
-            let s = value.as_str().unwrap();
-            if s.len() > 128
-                || s.chars().any(char::is_control)
-                || (self.top.len() >= 128 && !self.top.contains_key(s))
-            {
-                self.top.clear();
-                self.omit = true;
-            } else if let Some(count) = self.top.get_mut(s) {
-                *count += 1;
-            } else {
-                self.top.insert(s.to_owned(), 1);
+    }
+    /// Whether the value of a text still matters.
+    fn open(&self) -> bool {
+        self.field.distinct.len() <= 128
+    }
+    fn text(&mut self, text: &str) {
+        if self.open() {
+            self.value(&Value::from(text));
+        }
+    }
+
+    /// Note a value, whose type this is.
+    fn view(&mut self, value: &FieldView) -> usize {
+        match value {
+            FieldView::Text(text) => {
+                self.text(text);
+                TEXT
+            }
+            FieldView::Other(value) => {
+                self.value(value);
+                type_of(value)
             }
         }
+    }
+
+    fn structural(&mut self, text: &str) {
+        self.count(TEXT, 1);
+        if let Some(count) = self.field.top.get_mut(text) {
+            *count += 1;
+            return;
+        }
+        self.text(text);
+        if self.field.omit {
+            return;
+        }
+        if text.len() > 128 || text.chars().any(char::is_control) || self.field.top.len() >= 128 {
+            self.field.top.clear();
+            self.field.omit = true;
+        } else {
+            self.field.top.insert(text.to_owned(), 1);
+        }
+    }
+
+    fn finish(mut self) -> Field {
+        self.field.present = self.types.iter().sum();
+        self.field.types = TYPES
+            .into_iter()
+            .zip(self.types)
+            .filter(|&(_, count)| count > 0)
+            .map(|(ty, count)| (ty.to_owned(), count))
+            .collect();
+        self.field
     }
 }
 
@@ -98,14 +152,18 @@ pub struct Catalog {
 /// the same order, so each field is first looked for where the last one was.
 #[derive(Default)]
 pub struct CatalogBuilder {
-    fields: Vec<(Box<str>, Field)>,
+    fields: Vec<(Box<str>, Building)>,
     places: HashMap<Box<str>, usize>,
     total: u64,
     capped: bool,
 }
+/// Distinct fields of a catalog. Attributes after that are left out.
+const MAX_FIELDS: usize = 512;
+
 impl CatalogBuilder {
-    /// The field `prefix` + `name`. `None` if it is new and there are too many.
-    fn field(&mut self, at: &mut usize, prefix: &str, name: &str) -> Option<&mut Field> {
+    /// Where the field `prefix` + `name` is. `None` if it is new and there are
+    /// too many.
+    fn field(&mut self, at: &mut usize, prefix: &str, name: &str) -> Option<usize> {
         let expected = self
             .fields
             .get(*at)
@@ -114,67 +172,88 @@ impl CatalogBuilder {
             let path: Box<str> = [prefix, name].concat().into();
             *at = if let Some(&place) = self.places.get(&path) {
                 place
-            } else if self.fields.len() >= 512 && !prefix.is_empty() {
+            } else if self.fields.len() >= MAX_FIELDS && !prefix.is_empty() {
                 return None;
             } else {
                 self.places.insert(path.clone(), self.fields.len());
-                self.fields.push((path, Field::default()));
+                self.fields.push((path, Building::default()));
                 self.fields.len() - 1
             };
         }
         *at += 1;
-        Some(&mut self.fields[*at - 1].1)
+        Some(*at - 1)
+    }
+
+    fn attribute(&mut self, at: &mut usize, name: &str) -> Option<usize> {
+        let place = (!name.is_empty() && name.len() <= 256)
+            .then(|| self.field(at, "attributes.", name))
+            .flatten();
+        self.capped |= place.is_none();
+        place
     }
 
     pub(crate) fn observe(&mut self, row: &vela_core::Row, event: Option<&str>) {
+        self.record(&Record::of(row, event), &fields_of(row));
+    }
+
+    pub(crate) fn record<K: Borrow<str>>(&mut self, record: &Record, fields: &[(K, FieldView)]) {
         self.total += 1;
         let mut at = 0;
         for (name, text) in [
-            ("service", Some(row.service.as_str())),
-            ("level", Some(row.level.as_str())),
-            ("event_name", event),
-            ("trace_id", row.trace_id.as_deref()),
-            ("msg", Some(row.msg.as_str())),
+            ("service", Some(record.service)),
+            ("level", Some(record.level.as_str())),
+            ("event_name", record.event),
+            ("trace_id", record.trace_id),
+            ("msg", Some(record.msg)),
         ] {
-            if let Some(s) = text
-                && let Some(field) = self.field(&mut at, "", name)
+            if let Some(text) = text
+                && let Some(place) = self.field(&mut at, "", name)
             {
-                let structural = matches!(name, "service" | "level" | "event_name");
-                if structural && field.add_again(s) {
-                    continue;
-                }
-                if structural || field.distinct.len() <= 128 {
-                    field.add("string", &Value::from(s), structural);
+                let field = &mut self.fields[place].1;
+                if matches!(name, "service" | "level" | "event_name") {
+                    field.structural(text);
                 } else {
-                    // Only the type still counts for this value.
-                    field.add("string", &Value::Null, false);
+                    field.count(TEXT, 1);
+                    field.text(text);
                 }
             }
         }
-        if let Some(field) = self.field(&mut at, "", "ts_ms") {
-            let int = i64::try_from(row.ts_ms).is_ok();
-            field.add(if int { "int" } else { "uint" }, &row.ts_ms.into(), false);
+        if let Some(place) = self.field(&mut at, "", "ts_ms") {
+            let field = &mut self.fields[place].1;
+            let ts_ms = record.ts_ms.into();
+            field.count(type_of(&ts_ms), 1);
+            field.value(&ts_ms);
         }
-        for (k, v) in &row.fields {
-            if k.len() > 256 || k.is_empty() {
-                self.capped = true;
-                continue;
+        for (name, value) in fields {
+            if let Some(place) = self.attribute(&mut at, name.borrow()) {
+                let field = &mut self.fields[place].1;
+                let ty = field.view(value);
+                field.count(ty, 1);
             }
-            let ty = match v {
-                Value::Null => "null",
-                Value::Bool(_) => "bool",
-                Value::String(_) => "string",
-                Value::Number(n) if n.is_i64() => "int",
-                Value::Number(n) if n.is_f64() => "double",
-                Value::Number(_) => "uint",
-                Value::Object(_) => "object",
-                Value::Array(_) => "array",
-            };
-            if let Some(field) = self.field(&mut at, "attributes.", k) {
-                field.add(ty, v, false);
-            } else {
-                self.capped = true;
-            }
+        }
+    }
+
+    /// Whether a record can have `count` fields more without being left out.
+    pub(crate) fn has_room(&self, count: usize) -> bool {
+        self.fields.len() + count + 6 <= MAX_FIELDS
+    }
+
+    /// Note fields that many records have with the same value. [`Self::repeat`]
+    /// counts them.
+    pub(crate) fn places(&mut self, fields: &[(String, FieldView)]) -> Vec<(usize, usize)> {
+        let mut at = 0;
+        fields
+            .iter()
+            .filter_map(|(name, value)| {
+                let place = self.attribute(&mut at, name)?;
+                Some((place, self.fields[place].1.view(value)))
+            })
+            .collect()
+    }
+    /// `records` had the fields at these [`Self::places`].
+    pub(crate) fn repeat(&mut self, places: &[(usize, usize)], records: u64) {
+        for &(at, ty) in places {
+            self.fields[at].1.count(ty, records);
         }
     }
 
@@ -189,7 +268,7 @@ impl CatalogBuilder {
             fields: self
                 .fields
                 .into_iter()
-                .map(|(name, field)| (name.into(), field))
+                .map(|(name, field)| (name.into(), field.finish()))
                 .collect(),
             total: self.total,
             capped: self.capped,

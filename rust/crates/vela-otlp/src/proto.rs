@@ -104,24 +104,25 @@ fn decode_string_bounded(
     Ok(s.to_owned())
 }
 
-fn decode_bytes_bounded(
+fn decode_bytes_bounded<'a>(
     wire: WireType,
-    buf: &mut &[u8],
+    buf: &mut &'a [u8],
     budget: &mut DecodeBudget,
-) -> Result<Vec<u8>, ProtoErr> {
+) -> Result<&'a [u8], ProtoErr> {
     if wire != WireType::LengthDelimited {
         return Err(ProtoErr::Wire("expected length-delimited bytes".into()));
     }
     let raw = decode_len_delimited(buf)?;
     budget.charge(24_usize.saturating_add(raw.len()))?;
-    Ok(raw.to_vec())
+    Ok(raw)
 }
 
 fn lower_hex(bytes: &[u8]) -> String {
+    let digit = |half: u8| char::from(b"0123456789abcdef"[usize::from(half)]);
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{b:02x}");
+        out.push(digit(b >> 4));
+        out.push(digit(b & 15));
     }
     out
 }
@@ -851,8 +852,8 @@ fn decode_log_record_pb(
     let mut attributes = Map::new();
     let mut dropped_attributes_count = 0_u32;
     let mut flags = 0_u32;
-    let mut trace_id = Vec::new();
-    let mut span_id = Vec::new();
+    let mut trace_id: &[u8] = &[];
+    let mut span_id: &[u8] = &[];
     let mut event_name = String::new();
 
     while !buf.is_empty() {
@@ -903,9 +904,9 @@ fn decode_log_record_pb(
         .contains(&severity_number)
         .then_some(severity_number as u8);
     let trace_hex =
-        (trace_id.len() == 16 && trace_id.iter().any(|&b| b != 0)).then(|| lower_hex(&trace_id));
+        (trace_id.len() == 16 && trace_id.iter().any(|&b| b != 0)).then(|| lower_hex(trace_id));
     let span_hex =
-        (span_id.len() == 8 && span_id.iter().any(|&b| b != 0)).then(|| lower_hex(&span_id));
+        (span_id.len() == 8 && span_id.iter().any(|&b| b != 0)).then(|| lower_hex(span_id));
 
     Ok(LogRecord {
         redaction: None,
@@ -1225,10 +1226,10 @@ fn decode_span_pb(
 ) -> Result<Option<OtlpSpan>, ProtoErr> {
     budget.charge(128)?;
     let ctx = DecodeContext::default();
-    let mut trace_id = Vec::new();
-    let mut span_id = Vec::new();
+    let mut trace_id: &[u8] = &[];
+    let mut span_id: &[u8] = &[];
     let mut trace_state = String::new();
-    let mut parent_span_id = Vec::new();
+    let mut parent_span_id: &[u8] = &[];
     let mut name = String::new();
     let mut kind = 0_i32;
     let mut start_time_unix_nano = 0_u64;
@@ -1325,10 +1326,10 @@ fn decode_span_pb(
         return Ok(None);
     }
     Ok(Some(OtlpSpan {
-        trace_id: lower_hex(&trace_id),
-        span_id: lower_hex(&span_id),
+        trace_id: lower_hex(trace_id),
+        span_id: lower_hex(span_id),
         parent_span_id: (!parent_span_id.is_empty() && parent_span_id.iter().any(|&b| b != 0))
-            .then(|| lower_hex(&parent_span_id)),
+            .then(|| lower_hex(parent_span_id)),
         trace_state: (!trace_state.is_empty()).then_some(trace_state),
         name,
         kind: SpanKind::from_proto(kind),
@@ -1391,8 +1392,8 @@ fn decode_span_link_pb(
 ) -> Result<Option<SpanLink>, ProtoErr> {
     budget.charge(64)?;
     let ctx = DecodeContext::default();
-    let mut trace_id = Vec::new();
-    let mut span_id = Vec::new();
+    let mut trace_id: &[u8] = &[];
+    let mut span_id: &[u8] = &[];
     let mut trace_state = String::new();
     let mut attributes = Map::new();
     let mut dropped_attributes_count = 0_u32;
@@ -1428,8 +1429,8 @@ fn decode_span_link_pb(
         return Ok(None);
     }
     Ok(Some(SpanLink {
-        trace_id: lower_hex(&trace_id),
-        span_id: lower_hex(&span_id),
+        trace_id: lower_hex(trace_id),
+        span_id: lower_hex(span_id),
         trace_state: (!trace_state.is_empty()).then_some(trace_state),
         attributes,
         dropped_attributes_count,

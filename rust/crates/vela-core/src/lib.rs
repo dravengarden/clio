@@ -24,8 +24,8 @@ pub use metrics::{
     PointValue, compare_numbers_total,
 };
 pub use record::{
-    DecodedLine, Definition, LegacyRowView, Line, LineDecoder, LogRecord, MAX_FILE_DEFS, classify,
-    severity_from_number, severity_number,
+    DecodedLine, Definition, FieldView, LegacyRowView, Line, LineDecoder, LogRecord, MAX_FILE_DEFS,
+    RowView, classify, severity_from_number, severity_number,
 };
 pub use webhook::{
     AlertSeverity, AlertState, DeliveryTier, EvidenceHint, EvidenceHintKind, EvidenceRef,

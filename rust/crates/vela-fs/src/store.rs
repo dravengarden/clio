@@ -11,9 +11,9 @@ use crate::layout::{
     self, LOCK_FILE, StoreName, active_name, idx_name, parse_store_name, seg_name,
 };
 use crate::pins::Protected;
+use crate::summary::SummaryBuilder;
 use crate::{FsError, MaintainReport, POLICY_FILE, Policy, SegmentMeta, now_epoch_ms};
-use std::collections::{BTreeMap, BTreeSet};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -1280,206 +1280,17 @@ fn compressed_matches_committed_raw(seg_path: &Path, active_path: &Path) -> bool
     }
 }
 
-/// Maximum retained exact service-name bytes per segment index before failing open (R17#17).
-const MAX_INDEX_SERVICES_BYTES: usize = 64 * 1024;
-const MAX_INDEX_SERVICES_COUNT: usize = 256;
-
-#[allow(clippy::struct_excessive_bools)]
-struct SegmentSummaryBuilder {
-    meta: SegmentMeta,
-    search: crate::bloom::SearchBuilder,
-    services: BTreeSet<String>,
-    services_bytes: usize,
-    services_overflow: bool,
-    trace_hashes: crate::bloom::HashKeys,
-    span_hashes: crate::bloom::HashKeys,
-    code_hashes: crate::bloom::HashKeys,
-    trace_overflow: bool,
-    span_overflow: bool,
-    code_overflow: bool,
-    decoder: LineDecoder,
-    catalog: crate::compute::CatalogBuilder,
-    blocks: BlocksBuilder,
-}
-
-impl SegmentSummaryBuilder {
-    fn new(raw_bytes: u64) -> Self {
-        Self {
-            search: crate::bloom::SearchBuilder::default(),
-            meta: SegmentMeta {
-                version: crate::CURRENT_INDEX_VERSION,
-                file: String::new(),
-                min_ts_ms: u64::MAX,
-                max_ts_ms: 0,
-                record_count: 0,
-                raw_bytes,
-                compressed_bytes: 0,
-                level_counts: BTreeMap::new(),
-                services: Vec::new(),
-                has_traces: false,
-                has_spans: false,
-                has_codes: false,
-                trace_bloom: None,
-                span_bloom: None,
-                code_bloom: None,
-                search: None,
-                payload_tag: None,
-                blocks: None,
-                meta_checksum: None,
-                catalog: None,
-            },
-            services: BTreeSet::new(),
-            services_bytes: 0,
-            services_overflow: false,
-            trace_hashes: crate::bloom::HashKeys::default(),
-            span_hashes: crate::bloom::HashKeys::default(),
-            code_hashes: crate::bloom::HashKeys::default(),
-            trace_overflow: false,
-            span_overflow: false,
-            code_overflow: false,
-            decoder: LineDecoder::default(),
-            catalog: crate::compute::CatalogBuilder::default(),
-            blocks: BlocksBuilder::default(),
-        }
-    }
-
-    fn feed_line(&mut self, line: &str) -> Result<(), ()> {
-        let max_keys = crate::bloom::MAX_BLOOM_KEYS;
-        if line.trim().is_empty() {
-            return Ok(());
-        }
-        let decoded = vela_core::classify(line).ok_or(())?;
-        let event = if let vela_core::Line::Record(r) = &decoded {
-            r.event_name.clone()
-        } else {
-            None
-        };
-        if let vela_core::Line::Definition(id, _) = &decoded {
-            self.blocks.definition(*id, line);
-        }
-        let Some(rec) = self.decoder.accept(decoded) else {
-            return Ok(());
-        };
-        if self.decoder.unresolved() > 0 {
-            return Err(());
-        }
-        self.catalog.observe(&rec, event.as_deref());
-
-        self.search.observe(&rec);
-        self.blocks.record(&rec);
-        self.meta.min_ts_ms = self.meta.min_ts_ms.min(rec.ts_ms);
-        self.meta.max_ts_ms = self.meta.max_ts_ms.max(rec.ts_ms);
-        self.meta.record_count += 1;
-        let level = rec.level.as_str();
-        if let Some(count) = self.meta.level_counts.get_mut(level) {
-            *count += 1;
-        } else {
-            self.meta.level_counts.insert(level.to_owned(), 1);
-        }
-        if !self.services_overflow && !self.services.contains(&rec.service) {
-            let next_bytes = self.services_bytes.saturating_add(rec.service.len());
-            if self.services.len() >= MAX_INDEX_SERVICES_COUNT
-                || next_bytes > MAX_INDEX_SERVICES_BYTES
-            {
-                self.services_overflow = true;
-                self.services.clear();
-                self.services_bytes = 0;
-            } else {
-                self.services_bytes = next_bytes;
-                self.services.insert(rec.service);
-            }
-        }
-        if let Some(tid) = rec.trace_id.as_deref() {
-            self.meta.has_traces = true;
-            if !self.trace_overflow {
-                self.trace_hashes
-                    .insert(crate::bloom::double_hash_ascii_lower(tid.as_bytes()));
-                if self.trace_hashes.len() > max_keys {
-                    self.trace_overflow = true;
-                    self.trace_hashes.clear();
-                }
-            }
-        }
-        if let Some(sid) = rec.fields.get("span_id").and_then(|v| v.as_str()) {
-            self.meta.has_spans = true;
-            if !self.span_overflow {
-                self.span_hashes
-                    .insert(crate::bloom::double_hash_ascii_lower(sid.as_bytes()));
-                if self.span_hashes.len() > max_keys {
-                    self.span_overflow = true;
-                    self.span_hashes.clear();
-                }
-            }
-        }
-        if let Some(code) = rec.code.as_deref() {
-            self.meta.has_codes = true;
-            if !self.code_overflow {
-                self.code_hashes
-                    .insert(crate::bloom::double_hash(code.as_bytes()));
-                if self.code_hashes.len() > max_keys {
-                    self.code_overflow = true;
-                    self.code_hashes.clear();
-                }
-            }
-        }
-        if let Some(ev) = rec.fields.get("event_name").and_then(|v| v.as_str()) {
-            self.meta.has_codes = true;
-            if !self.code_overflow {
-                self.code_hashes
-                    .insert(crate::bloom::double_hash(ev.as_bytes()));
-                if self.code_hashes.len() > max_keys {
-                    self.code_overflow = true;
-                    self.code_hashes.clear();
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn finish(mut self) -> (SegmentMeta, BlocksBuilder) {
-        if self.meta.record_count == 0 {
-            self.meta.min_ts_ms = 0;
-        }
-        self.meta.search = self.search.finish();
-        self.meta.catalog = Some(self.catalog.finish());
-        self.meta.services = if self.services_overflow {
-            Vec::new()
-        } else {
-            self.services.into_iter().collect()
-        };
-        if !self.trace_overflow {
-            self.meta.trace_bloom = crate::BloomIndex::from_hashes(
-                self.trace_hashes.iter().copied(),
-                self.trace_hashes.len(),
-            );
-        }
-        if !self.span_overflow {
-            self.meta.span_bloom = crate::BloomIndex::from_hashes(
-                self.span_hashes.iter().copied(),
-                self.span_hashes.len(),
-            );
-        }
-        if !self.code_overflow {
-            self.meta.code_bloom = crate::BloomIndex::from_hashes(
-                self.code_hashes.iter().copied(),
-                self.code_hashes.len(),
-            );
-        }
-        (self.meta, self.blocks)
-    }
-}
-
 /// Stream-validate and summarize the committed prefix of `active-<n>.jsonl` in O(1) RAM (R16#18).
 fn summarize_active_file_checked(path: &Path) -> io::Result<(u64, SegmentMeta, BlocksBuilder)> {
     let prefix_len = committed_active_prefix_len(path)?;
     if prefix_len == 0 {
-        let (meta, blocks) = SegmentSummaryBuilder::new(0).finish();
+        let (meta, blocks) = SummaryBuilder::new(0).finish();
         return Ok((0, meta, blocks));
     }
     let f = fs_security::open_private_file_read(path)?;
     let mut reader = BufReader::new(f.take(prefix_len));
     let mut line_buf = Vec::with_capacity(4096);
-    let mut builder = SegmentSummaryBuilder::new(prefix_len);
+    let mut builder = SummaryBuilder::new(prefix_len);
     let mut read_total = 0_u64;
     loop {
         line_buf.clear();
@@ -1498,13 +1309,12 @@ fn summarize_active_file_checked(path: &Path) -> io::Result<(u64, SegmentMeta, B
         let line = std::str::from_utf8(&line_buf)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 active line"))?
             .trim_end_matches(['\r', '\n']);
-        builder.feed_line(line).map_err(|()| {
+        builder.line(line, n).map_err(|()| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 "active file contains corrupt or unresolved line",
             )
         })?;
-        builder.blocks.end_line(n);
     }
     if read_total != prefix_len {
         return Err(io::Error::new(
@@ -1706,13 +1516,13 @@ pub(crate) fn compress_with_access(
 /// populating v4 Bloom indexes for O(1) cold-segment pruning on `trace_id`, `span_id`, and `code`.
 #[cfg(test)]
 fn summarize_checked(bytes: &[u8]) -> Result<SegmentMeta, ()> {
-    let mut builder = SegmentSummaryBuilder::new(bytes.len() as u64);
+    let mut builder = SummaryBuilder::new(bytes.len() as u64);
     for raw_line in bytes.split(|&b| b == b'\n') {
         if raw_line.is_empty() {
             continue;
         }
         let line = std::str::from_utf8(raw_line).map_err(|_| ())?;
-        builder.feed_line(line)?;
+        builder.line(line, raw_line.len() + 1)?;
     }
     Ok(builder.finish().0)
 }

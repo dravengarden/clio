@@ -44,8 +44,12 @@ shares one lockstep version.
   id half. Results and the stored format are unchanged.
 - `vela errors top` and `vela errors show` take about a fifth of the time, and
   less with `--service`.
-- Log ingest needs about half the CPU time. Attribute names and ordinary text
-  skip the redaction rules that cannot match them, with the same output.
+- Log ingest needs about a third of the CPU time, and trace ingest two thirds.
+  Attribute names and ordinary text skip the redaction rules that cannot match
+  them, with the same output. A record is written as JSON once. Sealing reads
+  records in place and makes both search indexes in one pass over the text.
+- Segments are compressed with the fast strategy of zstd at level 3 and take 3%
+  to 14% less space. They remain ordinary zstd files.
 - `vela metrics query` is about three times as fast for gauges and more than ten
   times as fast for rates over many series. It reads blocks with several threads.
   With thousands of series in each block, checking the series of the blocks took

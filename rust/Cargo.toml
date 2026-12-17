@@ -64,6 +64,10 @@ vela-observability-server = { path = "crates/vela-server", version = "=0.3.0" }
 vela-observability-query = { path = "crates/vela-query", version = "=0.3.0" }
 vela-observability-mcp = { path = "crates/vela-mcp", version = "=0.3.0" }
 
+[profile.release]
+codegen-units = 1
+lto = "fat"
+
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }

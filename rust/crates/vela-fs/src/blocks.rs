@@ -84,11 +84,9 @@ fn damaged() -> io::Error {
 }
 
 // Text search looks at runs of letters and their three-letter parts.
-const FRAGMENTS: usize = 26 * 26 * 26;
 
-fn letter_runs(text: &str) -> impl Iterator<Item = &[u8]> {
-    text.as_bytes()
-        .split(|b| !b.is_ascii_alphabetic())
+fn letter_runs(text: &[u8]) -> impl Iterator<Item = &[u8]> {
+    text.split(|b| !b.is_ascii_alphabetic())
         .filter(|run| !run.is_empty())
 }
 /// The position of each three-letter part of a run among all of them.
@@ -106,7 +104,7 @@ fn fragment_hash(at: usize) -> Hash {
 /// What every text that contains `needle` has. The first and last run of the
 /// needle can be a part of a longer one there, so only the others are whole.
 fn needle_hashes(needle: &str) -> Vec<Hash> {
-    let mut hashes: Vec<Hash> = letter_runs(needle)
+    let mut hashes: Vec<Hash> = letter_runs(needle.as_bytes())
         .flat_map(fragments)
         .map(fragment_hash)
         .collect();

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -19,10 +19,11 @@ use std::time::{Duration, Instant};
 use vela_core::{Definition, LogRecord};
 use vela_fs::{
     AsyncLogWriter, DiskBudgetGuard, DiskBudgetHook, EvidenceAccess, FsError, IntervalFile,
-    JobRecord, LogPosition, OTLP_INGEST_JOB_HASH, Policy, SegmentMeta, WriteOutcome, WriterOptions,
-    evict_oldest_raw_with_delta_and_lock_access, evict_oldest_segment_with_delta_and_lock_access,
-    has_committed_stream_data, is_legacy_stream_dir, list_evictable_segments_dir, now_epoch_ms,
-    oldest_evictable_raw_dir, reclaimable_stream_bytes, reconcile_dormant_indexless_segments,
+    JobRecord, LogPosition, OTLP_INGEST_JOB_HASH, Policy, SegmentMeta, StoredLine, WriteOutcome,
+    WriterOptions, evict_oldest_raw_with_delta_and_lock_access,
+    evict_oldest_segment_with_delta_and_lock_access, has_committed_stream_data,
+    is_legacy_stream_dir, list_evictable_segments_dir, now_epoch_ms, oldest_evictable_raw_dir,
+    reclaimable_stream_bytes, reconcile_dormant_indexless_segments,
     retain_unopened_age_only_with_access, stream_has_watermark, stream_watermark_covers,
     try_lock_stream_dir, valid_interval, validate_otlp_job_record,
 };
@@ -909,7 +910,11 @@ pub struct StreamManager {
     write_errors: AtomicU64,
 }
 
-type GroupedLogs = BTreeMap<Arc<str>, Vec<(Arc<str>, Arc<Definition>, LogRecord)>>;
+/// Each with its record, if something needs that once the line is stored.
+type GroupedLogs =
+    BTreeMap<Arc<str>, Vec<(Arc<str>, Arc<Definition>, StoredLine, Option<LogRecord>)>>;
+
+type GroupedSpans = BTreeMap<Arc<str>, Vec<(Arc<Definition>, StoredLine, Option<LogRecord>)>>;
 
 /// Incremental in-memory index of retained OTLP metric interval files so ingestion does NOT
 /// walk and sort the entire metrics directory tree per bucket under `metrics_state` (R14#19).
@@ -1694,7 +1699,11 @@ impl StreamManager {
         slug: &Arc<str>,
         record: &mut LogRecord,
         max_record_bytes: usize,
-    ) -> Result<(Arc<str>, u64), RecordPrepError> {
+    ) -> Result<(Arc<str>, StoredLine), RecordPrepError> {
+        // Stored as is later, so that a record is serialized only once.
+        let stored = |record: &LogRecord| {
+            StoredLine::new(record, max_record_bytes).map_err(|_| RecordPrepError::Rejected)
+        };
         let redacted_id = slug
             .strip_prefix("_enc-redacted-")
             .map(|hex| format!("redacted-{hex}"));
@@ -1705,9 +1714,8 @@ impl StreamManager {
             } else {
                 None
             };
-            let rec_bytes = exact_record_disk_bytes(record, max_record_bytes)
-                .map_err(|_| RecordPrepError::Rejected)?;
-            return Ok((Arc::clone(dest), rec_bytes));
+            let line = stored(record)?;
+            return Ok((Arc::clone(dest), line));
         }
 
         let (closed, already_known, has_slot) = {
@@ -1726,16 +1734,14 @@ impl StreamManager {
 
         if !already_known && !has_slot {
             record.vela_service_id = redacted_id;
-            let rec_bytes = exact_record_disk_bytes(record, max_record_bytes)
-                .map_err(|_| RecordPrepError::Rejected)?;
+            let line = stored(record)?;
             let dest: Arc<str> = Arc::from("_other");
             dest_cache.insert(Arc::clone(slug), Arc::clone(&dest));
-            return Ok((dest, rec_bytes));
+            return Ok((dest, line));
         }
 
         record.vela_service_id = None;
-        let rec_bytes = exact_record_disk_bytes(record, max_record_bytes)
-            .map_err(|_| RecordPrepError::Rejected)?;
+        let line = stored(record)?;
 
         let dest_key = {
             let mut pool = pool_mutex
@@ -1762,13 +1768,12 @@ impl StreamManager {
 
         if dest_key.as_ref() == "_other" && redacted_id.is_some() {
             record.vela_service_id = redacted_id;
-            let tagged_bytes = exact_record_disk_bytes(record, max_record_bytes)
-                .map_err(|_| RecordPrepError::Rejected)?;
+            let line = stored(record)?;
             dest_cache.insert(Arc::clone(slug), Arc::clone(&dest_key));
-            return Ok((dest_key, tagged_bytes));
+            return Ok((dest_key, line));
         }
         dest_cache.insert(Arc::clone(slug), Arc::clone(&dest_key));
-        Ok((dest_key, rec_bytes))
+        Ok((dest_key, line))
     }
 
     /// Synchronously ingest decoded OTLP log records into per-service local streams,
@@ -1831,6 +1836,8 @@ impl StreamManager {
         let mut eligible_count = 0_u64;
 
         let mut batch = batch;
+        let keep_records = self.observer.is_some() || self.compute.is_some();
+        let mut pull_gap = false;
         let def_cache = scrub_definitions(&mut batch);
         for (def, mut record) in batch {
             if matches!(
@@ -1879,7 +1886,11 @@ impl StreamManager {
                 &mut record,
                 max_record_bytes,
             ) {
-                Ok((dest_key, rec_bytes)) => {
+                Ok((dest_key, line)) => {
+                    let rec_bytes = line.max_disk_bytes();
+                    pull_gap |= unix
+                        && dest_key.as_ref() == "journald"
+                        && record.event_name.as_deref() == Some("vela.pull.gap");
                     let entry = stream_bytes
                         .entry(Arc::clone(&dest_key))
                         .or_insert((0, 0, 0));
@@ -1895,10 +1906,12 @@ impl StreamManager {
                     exact_growth = exact_growth.saturating_add(rec_bytes);
                     entry.0 = entry.0.saturating_add(rec_bytes);
                     entry.2 = entry.2.saturating_add(1);
-                    grouped
-                        .entry(dest_key)
-                        .or_default()
-                        .push((service, def, record));
+                    grouped.entry(dest_key).or_default().push((
+                        service,
+                        def,
+                        line,
+                        keep_records.then_some(record),
+                    ));
                     eligible_count += 1;
                 }
                 Err(RecordPrepError::Rejected) => {
@@ -2028,8 +2041,14 @@ impl StreamManager {
         let mut observer_events: Vec<(Arc<str>, PathBuf, Arc<Definition>, LogRecord)> = Vec::new();
         for (dest_key, group) in grouped {
             let stream_res = per_stream_reserved.get(&dest_key).copied().unwrap_or(0);
-            let (services, items): (Vec<_>, Vec<_>) =
-                group.into_iter().map(|(s, d, r)| (s, (d, r))).unzip();
+            let (records, lines): (Vec<_>, Vec<_>) = group
+                .into_iter()
+                .map(|(service, def, line, record)| {
+                    let record = record.map(|record| (service, Arc::clone(&def), record));
+                    (record, (def, line))
+                })
+                .unzip();
+            let count = records.len() as u64;
             let commit = CommitGuard::enter(&self.disk_acct);
             if let Ok((stream_dir, outcomes, written_bytes, open_freed, log_pos)) = self
                 .write_batch_to_pool(
@@ -2037,11 +2056,8 @@ impl StreamManager {
                     "logs",
                     &dest_key,
                     &self.logs_policy,
-                    unix && dest_key.as_ref() == "journald"
-                        && items
-                            .iter()
-                            .any(|(_, r)| r.event_name.as_deref() == Some("vela.pull.gap")),
-                    &items,
+                    pull_gap && dest_key.as_ref() == "journald",
+                    lines,
                     pinned_writers.remove(&dest_key),
                 )
             {
@@ -2053,14 +2069,12 @@ impl StreamManager {
                     &mut disk_guard,
                 );
                 let mut all_group_accepted = true;
-                for ((service, (def, record)), item_out) in
-                    services.into_iter().zip(items).zip(outcomes)
-                {
+                for (record, item_out) in records.into_iter().zip(outcomes) {
                     match item_out {
                         WriteOutcome::Accepted => {
                             self.logs_accepted.fetch_add(1, Ordering::Relaxed);
                             outcome.accepted += 1;
-                            if (self.observer.is_some() || self.compute.is_some())
+                            if let Some((service, def, record)) = record
                                 && !self.observer_closed.load(Ordering::Acquire)
                             {
                                 observer_events.push((service, stream_dir.clone(), def, record));
@@ -2100,9 +2114,8 @@ impl StreamManager {
             } else {
                 drop(commit);
                 disk_guard.release(stream_res);
-                let n = services.len() as u64;
-                self.logs_dropped.fetch_add(n, Ordering::Relaxed);
-                outcome.storage_failed += n;
+                self.logs_dropped.fetch_add(count, Ordering::Relaxed);
+                outcome.storage_failed += count;
                 outcome.set_error("failed to open local log stream");
             }
         }
@@ -2237,7 +2250,7 @@ impl StreamManager {
         let mut stream_def_uses: HashMap<(Arc<str>, usize), (u64, u64)> = HashMap::new();
         let mut stream_bytes: HashMap<Arc<str>, (u64, u64, u64)> = HashMap::new();
         let mut stream_def_counts: HashMap<Arc<str>, usize> = HashMap::new();
-        let mut grouped: BTreeMap<Arc<str>, Vec<(Arc<Definition>, LogRecord)>> = BTreeMap::new();
+        let mut grouped: GroupedSpans = BTreeMap::new();
         let mut kept_count = 0_u64;
         let mut exact_growth = 0_u64;
 
@@ -2299,7 +2312,8 @@ impl StreamManager {
                 &mut record,
                 max_record_bytes,
             ) {
-                Ok((dest_key, rec_bytes)) => {
+                Ok((dest_key, line)) => {
+                    let rec_bytes = line.max_disk_bytes();
                     let entry = stream_bytes
                         .entry(Arc::clone(&dest_key))
                         .or_insert((0, 0, 0));
@@ -2315,7 +2329,11 @@ impl StreamManager {
                     exact_growth = exact_growth.saturating_add(rec_bytes);
                     entry.0 = entry.0.saturating_add(rec_bytes);
                     entry.2 = entry.2.saturating_add(1);
-                    grouped.entry(dest_key).or_default().push((def, record));
+                    grouped.entry(dest_key).or_default().push((
+                        def,
+                        line,
+                        self.compute.is_some().then_some(record),
+                    ));
                     kept_count += 1;
                 }
                 Err(RecordPrepError::Rejected) => {
@@ -2439,7 +2457,15 @@ impl StreamManager {
             return outcome;
         };
 
-        for (dest_key, items) in grouped {
+        for (dest_key, group) in grouped {
+            let (records, lines): (Vec<_>, Vec<_>) = group
+                .into_iter()
+                .map(|(def, line, record)| {
+                    let record = record.map(|record| (Arc::clone(&def), record));
+                    (record, (def, line))
+                })
+                .unzip();
+            let count = records.len() as u64;
             let stream_res = per_stream_reserved.get(&dest_key).copied().unwrap_or(0);
             let commit = CommitGuard::enter(&self.disk_acct);
             if let Ok((_, outcomes, written_bytes, open_freed, _)) = self.write_batch_to_pool(
@@ -2448,7 +2474,7 @@ impl StreamManager {
                 &dest_key,
                 &self.traces_policy,
                 false,
-                &items,
+                lines,
                 pinned_writers.remove(&dest_key),
             ) {
                 commit.commit_delta_releasing(
@@ -2457,10 +2483,10 @@ impl StreamManager {
                     stream_res.max(written_bytes),
                     &mut disk_guard,
                 );
-                for (item_out, (def, record)) in outcomes.into_iter().zip(items) {
+                for (item_out, record) in outcomes.into_iter().zip(records) {
                     match item_out {
                         WriteOutcome::Accepted => {
-                            if let Some(worker) = &self.compute {
+                            if let (Some(worker), Some((def, record))) = (&self.compute, record) {
                                 worker.send(vela_compute::Signal::Span, def, Arc::new(record));
                             }
                             self.traces_accepted.fetch_add(1, Ordering::Relaxed);
@@ -2484,9 +2510,9 @@ impl StreamManager {
             } else {
                 drop(commit);
                 disk_guard.release(stream_res);
-                let n = items.len() as u64;
-                self.traces_dropped_overflow.fetch_add(n, Ordering::Relaxed);
-                outcome.storage_failed += n;
+                self.traces_dropped_overflow
+                    .fetch_add(count, Ordering::Relaxed);
+                outcome.storage_failed += count;
                 outcome.set_error("failed to open local trace stream");
             }
         }
@@ -6569,7 +6595,7 @@ impl StreamManager {
         dest_key: &str,
         policy: &Policy,
         pull_gap: bool,
-        items: &[(Arc<Definition>, LogRecord)],
+        items: Vec<(Arc<Definition>, StoredLine)>,
         pinned_writer: Option<(Arc<AsyncLogWriter>, bool)>,
     ) -> Result<PoolBatchWriteResult, ()> {
         let mut open_added = 0_u64;
@@ -6661,7 +6687,7 @@ impl StreamManager {
         {
             (vec![WriteOutcome::WriteError; items.len()], 0, None)
         } else {
-            writer.write_batch_sync_with_position(items)
+            writer.write_lines_sync(items)
         };
         let mut uncommitted: Option<Arc<AsyncLogWriter>> = None;
         {
@@ -6759,59 +6785,9 @@ fn saturating_sub_atomic(atom: &AtomicU64, delta: u64) {
     }
 }
 
-struct BoundedByteCounter {
-    len: usize,
-    cap: usize,
-    overflowed: bool,
-}
-
-impl Write for BoundedByteCounter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let Some(next) = self.len.checked_add(buf.len()) else {
-            self.overflowed = true;
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::WriteZero,
-                "record exceeds max_record_bytes",
-            ));
-        };
-        if next > self.cap {
-            self.overflowed = true;
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::WriteZero,
-                "record exceeds max_record_bytes",
-            ));
-        }
-        self.len = next;
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 /// Exact serialized NDJSON disk byte length for a `Definition` line (#8).
 fn exact_def_disk_bytes(def: &Definition) -> u64 {
     def.to_line(u32::MAX).len() as u64 + 1
-}
-
-/// Validate and compute exact serialized NDJSON disk bytes for a `LogRecord` (including
-/// `,"res":<u32>\n` overhead) without allocating or touching disk caps (#8, #10).
-fn exact_record_disk_bytes(rec: &LogRecord, max_record_bytes: usize) -> Result<u64, WriteOutcome> {
-    let mut counter = BoundedByteCounter {
-        len: 0,
-        cap: max_record_bytes,
-        overflowed: false,
-    };
-    if serde_json::to_writer(&mut counter, rec).is_err() {
-        return Err(if counter.overflowed {
-            WriteOutcome::TooLarge
-        } else {
-            WriteOutcome::Invalid
-        });
-    }
-    // Account for `,"res":4294967295\n` added by `StreamCore` when appending.
-    Ok(counter.len as u64 + 20)
 }
 
 /// (name, kind, canonical attributes JSON, canonical `stream_meta` JSON, histogram `zero_threshold` bits)

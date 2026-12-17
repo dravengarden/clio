@@ -294,7 +294,15 @@ pub fn project(
     let failure = signal.failure(&r.attributes);
     scrub_record(r);
     let mut attrs = std::mem::take(&mut r.attributes);
-    attrs.retain(|k, _| !k.starts_with("vela.error.") && !k.starts_with("clio.error."));
+    let reserved = |k: &str| k.starts_with("vela.error.") || k.starts_with("clio.error.");
+    let (mut any_reserved, mut any_exception) = (false, false);
+    for k in attrs.keys() {
+        any_reserved |= reserved(k);
+        any_exception |= exception(k);
+    }
+    if any_reserved {
+        attrs.retain(|k, _| !reserved(k));
+    }
     let mut meta = if span && let Some(Value::Object(m)) = attrs.remove("otel.span") {
         m
     } else {
@@ -305,9 +313,8 @@ pub fn project(
         _ => vec![],
     };
     let event = events.iter().find(|e| e["name"] == "exception");
-    let has_exception = event.is_some()
-        || attrs.keys().any(|k| exception(k))
-        || !text(&attrs, "error.type").trim().is_empty();
+    let has_exception =
+        event.is_some() || any_exception || !text(&attrs, "error.type").trim().is_empty();
     let evidence = failure || has_exception;
     if !span && !evidence {
         r.attributes = attrs;

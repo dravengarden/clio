@@ -258,82 +258,50 @@ impl Keys {
     }
 }
 
-pub(crate) struct SearchBuilder {
-    units: Keys,
-    tokens: Keys,
-    fragments: Keys,
-    /// Fragments already in `fragments`, one bit for each of 36^3.
-    seen: Box<[u64; (36_usize * 36 * 36).div_ceil(64)]>,
-}
+/// Three-character parts of words of ASCII letters and digits: 36^3 bits.
+pub(crate) type Fragments = [u64; (36_usize * 36 * 36).div_ceil(64)];
+pub(crate) const NO_FRAGMENTS: Fragments = [0; (36_usize * 36 * 36).div_ceil(64)];
 
-impl Default for SearchBuilder {
-    fn default() -> Self {
-        Self {
-            units: Keys::default(),
-            tokens: Keys::default(),
-            fragments: Keys::default(),
-            seen: Box::new([0; (36_usize * 36 * 36).div_ceil(64)]),
-        }
-    }
-}
-
-/// Position of an ASCII letter or digit, ignoring case, among 36.
-fn alphanumeric_index(b: u8) -> usize {
-    usize::from(if b.is_ascii_digit() {
-        b - b'0'
-    } else {
-        b.to_ascii_lowercase().wrapping_sub(b'a').min(25) + 10
+/// The three characters, among 36, of each part in `fragments`. Digits are
+/// first.
+pub(crate) fn parts(fragments: &Fragments) -> impl Iterator<Item = [u8; 3]> + '_ {
+    fragments.iter().enumerate().flat_map(|(word, &bits)| {
+        (0..64)
+            .filter(move |bit| bits >> bit & 1 == 1)
+            .map(move |bit| {
+                let at = word * 64 + bit;
+                [at / (36 * 36), at / 36 % 36, at % 36].map(|c| c as u8)
+            })
     })
 }
 
+#[derive(Default)]
+pub(crate) struct SearchBuilder {
+    units: Keys,
+    tokens: Keys,
+}
+
 impl SearchBuilder {
-    pub(crate) fn observe(&mut self, row: &vela_core::Row) {
-        if let Some(unit) = row.fields.get("systemd.unit") {
-            // QuerySpec compares non-strings using their JSON representation.
-            if let Some(s) = unit.as_str() {
-                self.units.insert(double_hash(s.as_bytes()));
-            } else {
-                let mut hash = KeyHash::new();
-                if serde_json::to_writer(&mut hash, unit).is_ok() {
-                    self.units.insert(hash.finish());
-                } else {
-                    self.units.omit();
-                }
-            }
-        }
-        let values = std::iter::once(row.msg.as_str())
-            .chain(row.code.as_deref())
-            .chain(row.fields.values().filter_map(serde_json::Value::as_str));
-        for run in values.flat_map(runs) {
-            if self.tokens.overflow && self.fragments.overflow {
-                break;
-            }
-            if !self.tokens.overflow {
-                self.tokens.insert(double_hash_ascii_lower(run));
-            }
-            for window in run.windows(usize::from(WIDTH)) {
-                if self.fragments.overflow {
-                    break;
-                }
-                let index = window
-                    .iter()
-                    .fold(0, |index, &b| index * 36 + alphanumeric_index(b));
-                let (word, bit) = (&mut self.seen[index / 64], 1_u64 << (index % 64));
-                if *word & bit == 0 {
-                    *word |= bit;
-                    self.fragments.insert(double_hash_ascii_lower(window));
-                }
-            }
-        }
+    pub(crate) fn unit(&mut self, hash: (u64, u64)) {
+        self.units.insert(hash);
+    }
+    /// The [`double_hash_ascii_lower`] of one of the [`runs`] of a text.
+    pub(crate) fn token(&mut self, hash: (u64, u64)) {
+        self.tokens.insert(hash);
     }
 
-    pub(crate) fn finish(self) -> Option<Box<SearchIndex>> {
+    pub(crate) fn finish(self, seen: &Fragments) -> Option<Box<SearchIndex>> {
+        let mut fragments = Keys::default();
+        for part in parts(seen) {
+            let part = part.map(|c| if c < 10 { b'0' + c } else { b'a' + c - 10 });
+            fragments.insert(double_hash(&part));
+        }
         let index = SearchIndex {
             tokenizer: TOKENIZER,
             width: WIDTH,
             units: self.units.finish(),
             tokens: self.tokens.finish(),
-            fragments: self.fragments.finish(),
+            fragments: fragments.finish(),
         };
         index
             .filters()
@@ -366,12 +334,18 @@ pub(crate) fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-// Stream serialized JSON equality keys without allocating a second copy.
+/// Two FNV-1a hashes with different starts, finished by [`mixed`].
+pub(crate) const KEY_SEED: (u64, u64) = (0xcbf2_9ce4_8422_2325, 0x8422_2325_cbf2_9ce4);
+pub(crate) const KEY_PRIME: u64 = 0x0100_0000_01b3;
+pub(crate) fn mixed(h1: u64, h2: u64) -> (u64, u64) {
+    (splitmix64(h1), splitmix64(h2) | 1)
+}
+
 struct KeyHash(u64, u64);
 
 impl KeyHash {
     fn new() -> Self {
-        Self(0xcbf2_9ce4_8422_2325, 0x8422_2325_cbf2_9ce4)
+        Self(KEY_SEED.0, KEY_SEED.1)
     }
 
     fn update(&mut self, bytes: &[u8]) {
@@ -380,17 +354,7 @@ impl KeyHash {
     }
 
     fn finish(self) -> (u64, u64) {
-        (splitmix64(self.0), splitmix64(self.1) | 1)
-    }
-}
-
-impl std::io::Write for KeyHash {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.update(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
+        mixed(self.0, self.1)
     }
 }
 
@@ -402,16 +366,15 @@ pub(crate) fn double_hash(bytes: &[u8]) -> (u64, u64) {
 
 /// Compute `double_hash` over ASCII-lowercased bytes without allocating a temporary `String` (R17#17).
 pub(crate) fn double_hash_ascii_lower(bytes: &[u8]) -> (u64, u64) {
-    let mut h1 = 0xcbf2_9ce4_8422_2325_u64;
-    let mut h2 = 0x8422_2325_cbf2_9ce4_u64;
+    let (mut h1, mut h2) = KEY_SEED;
     for &b in bytes {
         let lb = u64::from(b.to_ascii_lowercase());
         h1 ^= lb;
-        h1 = h1.wrapping_mul(0x0100_0000_01b3);
+        h1 = h1.wrapping_mul(KEY_PRIME);
         h2 ^= lb;
-        h2 = h2.wrapping_mul(0x0100_0000_01b3);
+        h2 = h2.wrapping_mul(KEY_PRIME);
     }
-    (splitmix64(h1), splitmix64(h2) | 1)
+    mixed(h1, h2)
 }
 
 const B64_ENC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

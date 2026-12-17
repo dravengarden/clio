@@ -6,9 +6,11 @@
 //! the [`Row`] shape; [`LogRecord::to_row`] maps a `record` line into it.
 
 use crate::{Row, Severity};
+use serde::de::value::{MapAccessDeserializer, SeqAccessDeserializer};
 use serde::de::{Error as _, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 /// One stored log record (`OTel` log data model, natural JSON values).
@@ -58,6 +60,8 @@ pub const LEGACY_ID_KEY: &str = "legacy.id";
 /// Attribute holding a legacy row code after conversion to `record`.
 pub const LEGACY_CODE_KEY: &str = "legacy.code";
 
+const UNKNOWN_SERVICE: &str = "unknown";
+
 /// Resource and instrumentation scope shared by many records.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Definition {
@@ -92,6 +96,33 @@ impl Definition {
             .get("attributes")?
             .get("service.name")?
             .as_str()
+    }
+
+    /// [`Row::service`] of the records with this definition.
+    #[must_use]
+    pub fn row_service(&self) -> &str {
+        self.service_name()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(UNKNOWN_SERVICE)
+    }
+
+    /// What the records with this definition have in [`Row::fields`] because of
+    /// it: resource attributes (besides `service.name`, which is the service)
+    /// and the scope are visible to filters as `resource.<key>` and
+    /// `scope.name`/`scope.version`.
+    pub fn row_fields(&self) -> impl Iterator<Item = (String, &Value)> {
+        let attributes = self.resource.as_ref().and_then(|r| r.get("attributes"));
+        let resource = attributes
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter(|(k, _)| *k != "service.name")
+            .map(|(k, v)| (format!("resource.{k}"), v));
+        let scope = ["name", "version"].into_iter().filter_map(|key| {
+            let value = self.scope.as_ref()?.get(key)?;
+            Some((format!("scope.{key}"), value))
+        });
+        resource.chain(scope)
     }
 
     /// The definition line for `id`, with `vela_def` as the first key.
@@ -179,6 +210,15 @@ pub fn severity_number(s: Severity) -> u8 {
     }
 }
 
+/// The severity of a record. The number wins over the text.
+fn severity(number: Option<u8>, text: Option<&str>) -> Severity {
+    number
+        .filter(|&n| n > 0)
+        .map(severity_from_number)
+        .or_else(|| text.and_then(|t| Severity::parse(&t.to_ascii_lowercase())))
+        .unwrap_or(Severity::Info)
+}
+
 impl LogRecord {
     /// Effective time: source time, else observed time, else receive time.
     #[must_use]
@@ -187,6 +227,54 @@ impl LogRecord {
             .filter(|&t| t > 0)
             .or(self.observed_time_unix_nano.filter(|&t| t > 0))
             .unwrap_or(self.received_unix_nano)
+    }
+
+    /// Append the JSON of `self` to `out`, the same as `serde_json` writes.
+    /// `false` once it takes more than `max` bytes, with a part of it written.
+    #[must_use]
+    pub fn write_json(&self, out: &mut Vec<u8>, max: usize) -> bool {
+        let start = out.len();
+        out.push(b'{');
+        if let Some(redaction) = &self.redaction {
+            out.extend(b"\"redaction\":");
+            json::other(out, redaction);
+            out.push(b',');
+        }
+        json::number(out, "time_unix_nano", self.time_unix_nano);
+        json::number(out, "observed_time_unix_nano", self.observed_time_unix_nano);
+        json::number(out, "received_unix_nano", Some(self.received_unix_nano));
+        json::number(out, "severity_number", self.severity_number);
+        json::text(out, "severity_text", self.severity_text.as_deref());
+        if let Some(body) = &self.body {
+            out.extend(b"\"body\":");
+            json::value(out, body);
+            out.push(b',');
+        }
+        if !self.attributes.is_empty() {
+            out.extend(b"\"attributes\":{");
+            for (name, value) in &self.attributes {
+                json::member(out, name, value);
+                if out.len() - start > max {
+                    return false;
+                }
+            }
+            *out.last_mut().expect("has a comma") = b'}';
+            out.push(b',');
+        }
+        let nonzero = |n: u32| (n != 0).then_some(n);
+        json::number(
+            out,
+            "dropped_attributes_count",
+            nonzero(self.dropped_attributes_count),
+        );
+        json::text(out, "trace_id", self.trace_id.as_deref());
+        json::text(out, "span_id", self.span_id.as_deref());
+        json::number(out, "flags", nonzero(self.flags));
+        json::text(out, "event_name", self.event_name.as_deref());
+        json::number(out, "res", self.res);
+        json::text(out, "vela_service_id", self.vela_service_id.as_deref());
+        *out.last_mut().expect("received_unix_nano is always there") = b'}';
+        out.len() - start <= max
     }
 
     /// Project into the [`Row`] shape used by query and aggregation.
@@ -199,16 +287,7 @@ impl LogRecord {
     #[must_use]
     pub fn into_row(self, def: Option<&Definition>) -> Row {
         let ts_ms = self.effective_unix_nano() / 1_000_000;
-        let level = self
-            .severity_number
-            .filter(|&n| n > 0)
-            .map(severity_from_number)
-            .or_else(|| {
-                self.severity_text
-                    .as_deref()
-                    .and_then(|t| Severity::parse(&t.to_ascii_lowercase()))
-            })
-            .unwrap_or(Severity::Info);
+        let level = severity(self.severity_number, self.severity_text.as_deref());
         let msg = match self.body {
             None => String::new(),
             Some(Value::String(s)) => s,
@@ -237,25 +316,9 @@ impl LogRecord {
                 .entry("event_name".into())
                 .or_insert_with(|| Value::from(name.as_str()));
         }
-        // Resource attributes (besides `service.name`, which is the service)
-        // and the scope are visible to filters as `resource.<key>` and
-        // `scope.name`/`scope.version`.
         if let Some(def) = def {
-            if let Some(Value::Object(attrs)) =
-                def.resource.as_ref().and_then(|r| r.get("attributes"))
-            {
-                for (k, v) in attrs {
-                    if k != "service.name" {
-                        // The definition is authoritative for `resource.*`.
-                        fields.insert(format!("resource.{k}"), v.clone());
-                    }
-                }
-            }
-            for key in ["name", "version"] {
-                if let Some(v) = def.scope.as_ref().and_then(|s| s.get(key)) {
-                    fields.insert(format!("scope.{key}"), v.clone());
-                }
-            }
+            // The definition is authoritative for `resource.*`.
+            fields.extend(def.row_fields().map(|(k, v)| (k, v.clone())));
         }
         if let Some(span) = self.span_id {
             // Canonical OTLP span_id is authoritative over any app attribute of the same name.
@@ -266,9 +329,7 @@ impl LogRecord {
             id,
             level,
             service: def
-                .and_then(Definition::service_name)
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("unknown")
+                .map_or(UNKNOWN_SERVICE, Definition::row_service)
                 .to_owned(),
             code: code.or(self.event_name),
             trace_id: self.trace_id,
@@ -300,6 +361,85 @@ impl LogRecord {
             attributes,
             trace_id: rec.trace_id.clone(),
             ..Self::default()
+        }
+    }
+}
+
+/// The parts of [`LogRecord::write_json`]. Members end with a comma.
+mod json {
+    use serde::Serialize;
+    use serde_json::Value;
+
+    pub(super) fn other(out: &mut Vec<u8>, value: &impl Serialize) {
+        serde_json::to_writer(out, value).expect("is representable and memory does not fail");
+    }
+    fn name(out: &mut Vec<u8>, name: &str) {
+        out.push(b'"');
+        out.extend(name.as_bytes());
+        out.extend(b"\":");
+    }
+    pub(super) fn number(out: &mut Vec<u8>, key: &str, number: Option<impl Serialize>) {
+        if let Some(number) = number {
+            name(out, key);
+            other(out, &number);
+            out.push(b',');
+        }
+    }
+    pub(super) fn text(out: &mut Vec<u8>, key: &str, text: Option<&str>) {
+        if let Some(text) = text {
+            name(out, key);
+            string(out, text);
+            out.push(b',');
+        }
+    }
+    pub(super) fn member(out: &mut Vec<u8>, key: &str, member: &Value) {
+        string(out, key);
+        out.push(b':');
+        value(out, member);
+        out.push(b',');
+    }
+
+    pub(super) fn value(out: &mut Vec<u8>, value: &Value) {
+        match value {
+            Value::String(text) => string(out, text),
+            Value::Object(map) if !map.is_empty() => {
+                out.push(b'{');
+                for (name, value) in map {
+                    member(out, name, value);
+                }
+                *out.last_mut().expect("has a comma") = b'}';
+            }
+            Value::Array(items) if !items.is_empty() => {
+                out.push(b'[');
+                for item in items {
+                    self::value(out, item);
+                    out.push(b',');
+                }
+                *out.last_mut().expect("has a comma") = b']';
+            }
+            _ => other(out, value),
+        }
+    }
+
+    /// Text mostly has nothing to escape, which eight bytes at a time tell.
+    fn string(out: &mut Vec<u8>, text: &str) {
+        const ONES: u64 = u64::MAX / 255;
+        let plain = |word: &[u8]| {
+            let word = u64::from_le_bytes(word.try_into().expect("has eight bytes"));
+            let below = |word: u64, limit: u64| word.wrapping_sub(ONES * limit) & !word;
+            let is = |byte: u8| below(word ^ (ONES * u64::from(byte)), 1);
+            (below(word, 32) | is(b'"') | is(b'\\')) & (ONES * 128) == 0
+        };
+        let words = text.as_bytes().chunks_exact(8);
+        let rest = words.remainder();
+        let escaped = |b: &u8| *b < 32 || matches!(b, b'"' | b'\\');
+        if words.clone().all(plain) && !rest.iter().any(escaped) {
+            out.reserve(text.len() + 2);
+            out.push(b'"');
+            out.extend(text.as_bytes());
+            out.push(b'"');
+        } else {
+            other(out, &text);
         }
     }
 }
@@ -420,6 +560,12 @@ impl LineDecoder {
             .is_ok_and(|rec| rec.res.is_none_or(|id| self.defs.contains_key(&id)))
     }
 
+    /// The definition that `id` has now.
+    #[must_use]
+    pub fn definition(&self, id: u32) -> Option<&Definition> {
+        self.defs.get(&id)
+    }
+
     /// Records seen whose `res` named no known definition.
     #[must_use]
     pub fn def_count(&self) -> usize {
@@ -451,6 +597,221 @@ impl LineDecoder {
                 Some(rec.into_row(def))
             }
         }
+    }
+}
+
+/// A value of [`Row::fields`] that need not own its text.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FieldView<'a> {
+    Text(Cow<'a, str>),
+    /// Never a [`Value::String`].
+    Other(Cow<'a, Value>),
+}
+impl<'a> From<&'a Value> for FieldView<'a> {
+    fn from(value: &'a Value) -> Self {
+        match value {
+            Value::String(text) => Self::Text(Cow::Borrowed(text)),
+            other => Self::Other(Cow::Borrowed(other)),
+        }
+    }
+}
+impl FieldView<'_> {
+    #[must_use]
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Text(text) => Some(text),
+            Self::Other(_) => None,
+        }
+    }
+    #[must_use]
+    pub fn into_owned(self) -> FieldView<'static> {
+        match self {
+            Self::Text(text) => FieldView::Text(Cow::Owned(text.into_owned())),
+            Self::Other(value) => FieldView::Other(Cow::Owned(value.into_owned())),
+        }
+    }
+}
+
+/// The [`Row`] of a plain stored `record`, mostly borrowed from its line and
+/// without the part that comes from its definition.
+#[derive(Debug)]
+pub struct RowView<'a> {
+    /// The definition, whose [`Definition::row_service`] and
+    /// [`Definition::row_fields`] complete the row.
+    pub res: u32,
+    pub ts_ms: u64,
+    pub level: Severity,
+    /// Also [`Row::code`].
+    pub event_name: Option<Cow<'a, str>>,
+    pub trace_id: Option<Cow<'a, str>>,
+    pub msg: Cow<'a, str>,
+    /// Distinct names, in any order. None is one that a definition can have.
+    pub fields: Vec<(Cow<'a, str>, FieldView<'a>)>,
+}
+impl<'a> RowView<'a> {
+    /// `None` says nothing about the line, which [`classify`] has to judge.
+    #[must_use]
+    pub fn parse(line: &'a str) -> Option<Self> {
+        if !line.contains("\"received_unix_nano\"") {
+            return None;
+        }
+        let rec: PlainRecord = serde_json::from_str(line).ok()?;
+        let times = LogRecord {
+            time_unix_nano: rec.time_unix_nano,
+            observed_time_unix_nano: rec.observed_time_unix_nano,
+            received_unix_nano: rec.received_unix_nano,
+            ..LogRecord::default()
+        };
+        let mut fields = rec.attributes.0;
+        let event_name = rec.event_name.map(|text| text.0);
+        for (name, text) in [
+            ("event_name", event_name.clone()),
+            ("span_id", rec.span_id.map(|text| text.0)),
+        ] {
+            fields.extend(text.map(|text| (Cow::Borrowed(name), FieldView::Text(text))));
+        }
+        Some(Self {
+            res: rec.res?,
+            ts_ms: times.effective_unix_nano() / 1_000_000,
+            level: severity(
+                rec.severity_number,
+                rec.severity_text.as_ref().map(|t| &*t.0),
+            ),
+            event_name,
+            trace_id: rec.trace_id.map(|text| text.0),
+            msg: match rec.body {
+                None => Cow::Borrowed(""),
+                Some(FieldView::Text(text)) => text,
+                Some(FieldView::Other(value)) => Cow::Owned(value.to_string()),
+            },
+            fields,
+        })
+    }
+}
+
+/// What [`LogRecord`] accepts, without members that have another meaning.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)] // Some fields are there for their type.
+struct PlainRecord<'a> {
+    redaction: Option<crate::diagnostics::Redaction>,
+    time_unix_nano: Option<u64>,
+    observed_time_unix_nano: Option<u64>,
+    received_unix_nano: u64,
+    severity_number: Option<u8>,
+    #[serde(borrow)]
+    severity_text: Option<Text<'a>>,
+    #[serde(borrow)]
+    body: Option<FieldView<'a>>,
+    #[serde(borrow, default)]
+    attributes: PlainAttributes<'a>,
+    #[serde(default)]
+    dropped_attributes_count: u32,
+    #[serde(borrow)]
+    trace_id: Option<Text<'a>>,
+    #[serde(borrow)]
+    span_id: Option<Text<'a>>,
+    #[serde(default)]
+    flags: u32,
+    #[serde(borrow)]
+    event_name: Option<Text<'a>>,
+    res: Option<u32>,
+    #[serde(borrow)]
+    vela_service_id: Option<Text<'a>>,
+}
+
+struct Text<'a>(Cow<'a, str>);
+impl<'de: 'a, 'a> Deserialize<'de> for Text<'a> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct TextVisitor;
+        impl<'de> Visitor<'de> for TextVisitor {
+            type Value = Text<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a string")
+            }
+            fn visit_borrowed_str<E>(self, text: &'de str) -> Result<Text<'de>, E> {
+                Ok(Text(Cow::Borrowed(text)))
+            }
+            fn visit_str<E>(self, text: &str) -> Result<Text<'de>, E> {
+                Ok(Text(Cow::Owned(text.to_owned())))
+            }
+        }
+        d.deserialize_str(TextVisitor)
+    }
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for FieldView<'a> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct ValueVisitor;
+        fn other<'a>(value: impl Into<Value>) -> FieldView<'a> {
+            FieldView::Other(Cow::Owned(value.into()))
+        }
+        impl<'de> Visitor<'de> for ValueVisitor {
+            type Value = FieldView<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("any value")
+            }
+            fn visit_borrowed_str<E>(self, text: &'de str) -> Result<Self::Value, E> {
+                Ok(FieldView::Text(Cow::Borrowed(text)))
+            }
+            fn visit_str<E>(self, text: &str) -> Result<Self::Value, E> {
+                Ok(FieldView::Text(Cow::Owned(text.to_owned())))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(other(()))
+            }
+            fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(other(value))
+            }
+            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(other(value))
+            }
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(other(value))
+            }
+            fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E> {
+                Ok(other(value))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, items: A) -> Result<Self::Value, A::Error> {
+                Value::deserialize(SeqAccessDeserializer::new(items)).map(other)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                Value::deserialize(MapAccessDeserializer::new(map)).map(other)
+            }
+        }
+        d.deserialize_any(ValueVisitor)
+    }
+}
+
+/// Attributes in the order in which a [`Map`] is written, and none that
+/// [`LogRecord::into_row`] treats specially or that another member can replace.
+#[derive(Default)]
+struct PlainAttributes<'a>(Vec<(Cow<'a, str>, FieldView<'a>)>);
+impl<'de: 'a, 'a> Deserialize<'de> for PlainAttributes<'a> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct AttributesVisitor;
+        impl<'de> Visitor<'de> for AttributesVisitor {
+            type Value = PlainAttributes<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("attributes")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut out: Vec<(Cow<'de, str>, FieldView<'de>)> = Vec::with_capacity(16);
+                while let Some((Text(name), value)) = map.next_entry::<Text, FieldView>()? {
+                    let plain = !matches!(
+                        &*name,
+                        LEGACY_ID_KEY | LEGACY_CODE_KEY | "event_name" | "span_id"
+                    ) && !name.starts_with("resource.")
+                        && !name.starts_with("scope.");
+                    if !plain || out.last().is_some_and(|(last, _)| *last >= name) {
+                        return Err(A::Error::custom("not a plain record"));
+                    }
+                    out.push((name, value));
+                }
+                Ok(PlainAttributes(out))
+            }
+        }
+        d.deserialize_map(AttributesVisitor)
     }
 }
 
@@ -566,6 +927,150 @@ mod tests {
         assert_eq!(out.service, "api");
         assert_eq!(out.code.as_deref(), Some("db.timeout"));
         assert_eq!(out.msg, "boom");
+    }
+
+    #[test]
+    fn written_json_is_the_serialized_record() {
+        let texts = [
+            "",
+            "a",
+            "1234567",
+            "12345678",
+            "123456789012345678",
+            "q\"",
+            "back\\slash",
+            "\u{7f}",
+            "line\nbreak and more",
+            "\u{1}",
+            "é日本語 text",
+            "12345678\t",
+            "\u{1f}2345678",
+            " !#[]",
+        ];
+        let mut values: Vec<Value> = texts.iter().map(|t| Value::from(*t)).collect();
+        values.extend([
+            Value::Null,
+            true.into(),
+            (-5).into(),
+            u64::MAX.into(),
+            0.1.into(),
+            1e300.into(),
+            serde_json::json!({}),
+            serde_json::json!([]),
+            serde_json::json!({"a\"b": [1, {"c": "d\n"}, []], "e": {}}),
+        ]);
+        let mut records = vec![LogRecord::default()];
+        for (i, value) in values.iter().enumerate() {
+            let text = Some(texts[i % texts.len()].to_owned());
+            records.push(LogRecord {
+                redaction: (i % 2 == 0).then(|| {
+                    Box::new(crate::diagnostics::Redaction {
+                        removed_keys: vec!["k\"".into()],
+                        ..Default::default()
+                    })
+                }),
+                time_unix_nano: Some(i as u64),
+                observed_time_unix_nano: (i % 3 == 0).then_some(u64::MAX),
+                received_unix_nano: 7,
+                severity_number: Some(9),
+                severity_text: text.clone(),
+                body: Some(value.clone()),
+                attributes: texts[..i.min(texts.len())]
+                    .iter()
+                    .map(|name| ((*name).to_owned(), value.clone()))
+                    .collect(),
+                dropped_attributes_count: i as u32,
+                trace_id: text.clone(),
+                span_id: text.clone(),
+                flags: i as u32,
+                event_name: text.clone(),
+                res: Some(3),
+                vela_service_id: text,
+            });
+        }
+        for record in records {
+            let expected = serde_json::to_vec(&record).unwrap();
+            let mut out = b"before".to_vec();
+            assert!(record.write_json(&mut out, expected.len()));
+            assert_eq!(
+                String::from_utf8_lossy(&out[6..]),
+                String::from_utf8_lossy(&expected)
+            );
+            assert!(!record.write_json(&mut out, expected.len() - 1));
+        }
+    }
+
+    /// A view has to complete to exactly the row that `classify` leads to.
+    #[test]
+    fn a_row_view_is_the_row_of_a_plain_record() {
+        let mut def = Definition::service("api");
+        def.resource.as_mut().unwrap()["attributes"]["host.name"] = "h1".into();
+        def.scope = Some(Map::from_iter([("name".into(), "lib".into())]));
+        let mut decoder = LineDecoder::default();
+        assert!(decoder.decode(&def.to_line(1)).is_none());
+        let row_of = |view: RowView| Row {
+            ts_ms: view.ts_ms,
+            id: None,
+            level: view.level,
+            service: def.row_service().into(),
+            code: view.event_name.map(Into::into),
+            trace_id: view.trace_id.map(Into::into),
+            msg: view.msg.into(),
+            vela_service_id: None,
+            fields: view
+                .fields
+                .into_iter()
+                .map(|(name, value)| {
+                    let value = match value {
+                        FieldView::Text(text) => Value::from(text),
+                        FieldView::Other(value) => value.into_owned(),
+                    };
+                    (name.into_owned(), value)
+                })
+                .chain(def.row_fields().map(|(name, value)| (name, value.clone())))
+                .collect(),
+        };
+        for (plain, members) in [
+            (true, r#""body":"a \"b\" \u00e9","severity_number":17"#),
+            (
+                true,
+                r#""body":{"z":1,"a":[null,1.5]},"severity_text":"WARN""#,
+            ),
+            (
+                true,
+                r#""body":null,"time_unix_nano":0,"observed_time_unix_nano":5000000"#,
+            ),
+            (
+                true,
+                r#""event_name":"paid","span_id":"ab","trace_id":"CD","attributes":{"a":1,"b":-2,"c":1.25,"d":true,"e":null,"f":[1,{"g":"h"}],"i":"j\n"}"#,
+            ),
+            (false, r#""attributes":{"b":1,"a":2}"#),
+            (false, r#""attributes":{"a":1,"a":2}"#),
+            (false, r#""attributes":{"legacy.code":"x"}"#),
+            (false, r#""attributes":{"legacy.id":"x"}"#),
+            (false, r#""attributes":{"resource.host.name":"x"}"#),
+            (false, r#""attributes":{"scope.name":"x"}"#),
+            (false, r#""attributes":{"span_id":"x"},"span_id":"y""#),
+            (false, r#""attributes":{"event_name":"x"},"event_name":"y""#),
+            (false, r#""unknown":1"#),
+        ] {
+            let line = format!(r#"{{"received_unix_nano":7000000,{members},"res":1}}"#);
+            let row = decoder.decode(&line).expect("a record");
+            let view = RowView::parse(&line);
+            assert_eq!(view.is_some(), plain, "{line}");
+            if let Some(view) = view {
+                assert_eq!(row_of(view), row, "{line}");
+            }
+        }
+        for line in [
+            r#"{"received_unix_nano":1}"#,
+            r#"{"received_unix_nano":1,"res":1,"attributes":null}"#,
+            r#"{"received_unix_nano":1,"received_unix_nano":2,"res":1}"#,
+            r#"{"vela_def":"res","id":1,"received_unix_nano":1,"res":1}"#,
+            r#"{"ts_ms":1,"level":"info","service":"a","msg":"m"}"#,
+        ] {
+            assert!(RowView::parse(line).is_none(), "{line}");
+        }
     }
 
     #[test]

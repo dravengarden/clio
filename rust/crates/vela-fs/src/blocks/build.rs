@@ -1,20 +1,40 @@
 //! Writing a block index, and the payload that it describes.
 
 use super::{
-    FRAGMENTS, Hash, KINDS, Kind, LONGEST_KEY, MAGIC, bits, damaged, digest, fragment_hash,
-    fragments, letter_runs,
+    Hash, KINDS, Kind, LONGEST_KEY, MAGIC, bits, damaged, digest, fragment_hash, letter_runs,
 };
 use crate::SegmentMeta;
-use crate::bloom::{double_hash, double_hash_ascii_lower};
+use crate::bloom::{
+    Fragments, KEY_PRIME, KEY_SEED, NO_FRAGMENTS, SearchBuilder, double_hash,
+    double_hash_ascii_lower, mixed, parts,
+};
 use serde_json::Value;
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, Read, Write};
-use vela_core::Row;
+use vela_core::{FieldView, Severity};
+use zstd::zstd_safe::{CParameter, Strategy};
 
 /// A block ends with the first line that reaches this size.
 const BLOCK_BYTES: usize = 256 * 1024;
 /// Distinct keys of one filter before it is omitted.
 const MAX_KEYS: usize = 64 * 1024;
+
+/// The position of a character among letters and digits, ignoring case.
+const PLACES: [u8; 256] = {
+    let mut places = [OTHER as u8; 256];
+    let mut at = 0;
+    while at < 26 {
+        if at < 10 {
+            places[b'0' as usize + at] = at as u8;
+        }
+        places[b'a' as usize + at] = at as u8 + 10;
+        places[b'A' as usize + at] = at as u8 + 10;
+        at += 1;
+    }
+    places
+};
+const OTHER: usize = 255;
 
 #[derive(Default)]
 struct KeySet {
@@ -74,7 +94,8 @@ pub(crate) struct BlocksBuilder {
     done: Vec<Draft>,
     open: Draft,
     keys: [KeySet; KINDS.len()],
-    fragments: Box<[u64; FRAGMENTS.div_ceil(64)]>,
+    /// Of the open block, and of all blocks before it.
+    fragments: Box<[Fragments; 2]>,
     services: HashMap<String, u32>,
     definitions: HashMap<Box<str>, u32>,
     defined: Vec<(u32, u32, u32)>,
@@ -86,7 +107,7 @@ impl Default for BlocksBuilder {
             done: Vec::new(),
             open: Draft::default(),
             keys: Default::default(),
-            fragments: Box::new([0; FRAGMENTS.div_ceil(64)]),
+            fragments: Box::new([NO_FRAGMENTS; 2]),
             services: HashMap::new(),
             definitions: HashMap::new(),
             defined: Vec::new(),
@@ -129,47 +150,119 @@ impl BlocksBuilder {
         }
     }
 
-    pub(crate) fn record(&mut self, row: &Row) {
+    /// The number of `service` among those that have records.
+    pub(crate) fn service(&mut self, service: &str) -> u32 {
+        number_of(&mut self.services, service)
+    }
+
+    /// The position of the block that the next line belongs to.
+    pub(crate) fn current(&self) -> usize {
+        self.done.len()
+    }
+
+    /// A record, whose keys, fields and other text are reported on their own.
+    pub(crate) fn record(&mut self, ts_ms: u64, service: u32, level: Severity) {
         let open = &mut self.open;
         open.records += 1;
-        open.min_ts_ms = open.min_ts_ms.min(row.ts_ms);
-        open.max_ts_ms = open.max_ts_ms.max(row.ts_ms);
-        for (key, value) in &row.fields {
-            open.longest = open.longest.max(longest(key, value));
-        }
-        let service = number_of(&mut self.services, &row.service);
+        open.min_ts_ms = open.min_ts_ms.min(ts_ms);
+        open.max_ts_ms = open.max_ts_ms.max(ts_ms);
         *open
             .counts
-            .entry((service, vela_core::severity_number(row.level)))
+            .entry((service, vela_core::severity_number(level)))
             .or_insert(0) += 1;
+    }
 
-        let [traces, spans, codes, units, text] = &mut self.keys;
-        let field = |name| row.fields.get(name).and_then(Value::as_str);
-        if let Some(id) = &row.trace_id {
-            traces.insert(double_hash_ascii_lower(id.as_bytes()));
-        }
-        if let Some(id) = field("span_id") {
-            spans.insert(double_hash_ascii_lower(id.as_bytes()));
-        }
-        for code in row.code.as_deref().into_iter().chain(field("event_name")) {
-            codes.insert(double_hash(code.as_bytes()));
-        }
-        // `QuerySpec` compares other values with their JSON text.
-        match row.fields.get("systemd.unit") {
-            Some(Value::String(unit)) => units.insert(double_hash(unit.as_bytes())),
-            Some(unit) => units.insert(double_hash(unit.to_string().as_bytes())),
-            None => {}
-        }
-        // Every value that `QuerySpec::contains` looks at.
-        let values = std::iter::once(row.msg.as_str())
-            .chain(row.code.as_deref())
-            .chain(row.fields.values().filter_map(Value::as_str));
-        for run in values.flat_map(letter_runs) {
-            text.insert(double_hash_ascii_lower(run));
-            for at in fragments(run) {
-                self.fragments[at / 64] |= 1 << (at % 64);
+    pub(crate) fn trace(&mut self, id: Hash) {
+        self.keys[Kind::Trace as usize].insert(id);
+    }
+    pub(crate) fn span(&mut self, id: Hash) {
+        self.keys[Kind::Span as usize].insert(id);
+    }
+    pub(crate) fn code(&mut self, code: Hash) {
+        self.keys[Kind::Code as usize].insert(code);
+    }
+
+    /// Fields of records, also for the index of the whole generation.
+    pub(crate) fn fields<K: Borrow<str>>(
+        &mut self,
+        fields: &[(K, FieldView<'_>)],
+        search: &mut SearchBuilder,
+    ) {
+        for (key, value) in fields {
+            let key = key.borrow();
+            if key == "systemd.unit" {
+                // `QuerySpec` compares other values with their JSON text.
+                let unit = match value {
+                    FieldView::Text(unit) => double_hash(unit.as_bytes()),
+                    FieldView::Other(unit) => double_hash(unit.to_string().as_bytes()),
+                };
+                self.keys[Kind::Unit as usize].insert(unit);
+                search.unit(unit);
             }
+            let most = match value {
+                FieldView::Text(text) => {
+                    self.text(text, search);
+                    if key != LONGEST_KEY {
+                        continue;
+                    }
+                    f64::INFINITY
+                }
+                FieldView::Other(value) => longest(key, value),
+            };
+            self.open.longest = self.open.longest.max(most);
         }
+    }
+
+    /// Text that `QuerySpec::contains` looks at, also for the index of the
+    /// whole generation. One pass finds the words of letters and digits for
+    /// the latter, and the runs of letters for this one.
+    pub(crate) fn text(&mut self, text: &str, search: &mut SearchBuilder) {
+        let bytes = text.as_bytes();
+        let mut at = 0;
+        while at < bytes.len() {
+            let start = at;
+            let (mut h1, mut h2) = KEY_SEED;
+            let mut last = [0; 2];
+            let mut digits = false;
+            while let Some(&byte) = bytes.get(at) {
+                let place = usize::from(PLACES[usize::from(byte)]);
+                if place == OTHER {
+                    break;
+                }
+                digits |= place < 10;
+                let lower = u64::from(byte.to_ascii_lowercase());
+                h1 = (h1 ^ lower).wrapping_mul(KEY_PRIME);
+                h2 = (h2 ^ lower).wrapping_mul(KEY_PRIME);
+                if at >= start + 2 {
+                    let part = (last[0] * 36 + last[1]) * 36 + place;
+                    self.fragments[0][part / 64] |= 1 << (part % 64);
+                }
+                last = [last[1], place];
+                at += 1;
+            }
+            if at > start {
+                let keys = &mut self.keys[Kind::Text as usize];
+                let word = mixed(h1, h2);
+                search.token(word);
+                if digits {
+                    for run in letter_runs(&bytes[start..at]) {
+                        keys.insert(double_hash_ascii_lower(run));
+                    }
+                } else {
+                    keys.insert(word);
+                }
+            }
+            at += 1;
+        }
+    }
+
+    /// The parts of all text so far.
+    pub(crate) fn all_fragments(&mut self) -> &Fragments {
+        let [open, all] = &mut *self.fragments;
+        for (all, open) in all.iter_mut().zip(open) {
+            *all |= *open;
+        }
+        all
     }
 
     /// Account for a stored line of `len` bytes, after its content.
@@ -182,13 +275,15 @@ impl BlocksBuilder {
     }
 
     fn end_block(&mut self) {
-        for (word, bits) in self.fragments.iter_mut().enumerate() {
-            while *bits != 0 {
-                let at = word * 64 + bits.trailing_zeros() as usize;
+        self.all_fragments();
+        for part in parts(&self.fragments[0]) {
+            // Only of letters, among which it has another position.
+            if let [Some(a), Some(b), Some(c)] = part.map(|c| c.checked_sub(10)) {
+                let at = [a, b, c].iter().fold(0, |at, &c| at * 26 + usize::from(c));
                 self.keys[Kind::Text as usize].insert(fragment_hash(at));
-                *bits &= *bits - 1;
             }
         }
+        self.fragments[0] = NO_FRAGMENTS;
         let mut block = std::mem::take(&mut self.open);
         for kind in KINDS {
             block.filters[kind as usize] = self.keys[kind as usize].take_filter(kind);
@@ -307,6 +402,13 @@ pub(crate) fn compress(
 ) -> io::Result<Vec<Frame>> {
     let mut encoder = zstd::bulk::Compressor::new(level)?;
     encoder.include_checksum(true)?;
+    if (2..=3).contains(&level) {
+        // Lines of JSON repeat long strings. The strategy that these levels
+        // have by default also looks for short ones, which costs time and
+        // makes blocks of this size larger.
+        encoder.set_parameter(CParameter::Strategy(Strategy::ZSTD_fast))?;
+        encoder.set_parameter(CParameter::MinMatch(7))?;
+    }
     let (mut block, mut packed) = (Vec::new(), Vec::new());
     cuts.iter()
         .map(|&len| {

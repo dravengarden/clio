@@ -53,15 +53,33 @@ static SECRET: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+/// For a small bounded table of short keys, where chosen collisions cost little.
+#[derive(Default)]
+struct KeyHasher(u64);
+impl std::hash::Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        self.0 ^ self.0 >> 32
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.0 = (self.0.rotate_left(23) ^ u64::from_le_bytes(word))
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+    }
+}
+
 #[must_use]
 pub(crate) fn sensitive(k: &str) -> bool {
-    use std::{cell::RefCell, collections::HashMap};
+    use std::{cell::RefCell, collections::HashMap, hash::BuildHasherDefault};
     // Attribute keys repeat from record to record. Long keys are not worth
     // keeping, and a full table starts again.
     const MAX_KEYS: usize = 512;
     const MAX_KEY_BYTES: usize = 64;
     thread_local! {
-        static KNOWN: RefCell<HashMap<Box<str>, bool>> = RefCell::default();
+        static KNOWN: RefCell<HashMap<Box<str>, bool, BuildHasherDefault<KeyHasher>>> =
+            RefCell::default();
     }
     if k.len() > MAX_KEY_BYTES {
         return is_sensitive(k);
@@ -170,12 +188,29 @@ fn clean_fields(fields: &mut Fields, edits: &mut Redaction) {
     {
         edits.remove("value");
     }
+    let body_holder =
+        |k: &str| k.eq_ignore_ascii_case("request") || k.eq_ignore_ascii_case("response");
+    // Most fields lose nothing but text. Removing costs more than all the rest.
+    let mut special = None;
+    for (k, v) in fields.iter_mut() {
+        if sensitive(k) || body_holder(k) {
+            special = Some(k.clone());
+            break;
+        }
+        scrub(v, edits);
+    }
+    let Some(special) = special else {
+        return;
+    };
     fields.retain(|k, v| {
+        if *k < special {
+            return true;
+        }
         if sensitive(k) {
             edits.remove(k);
             return false;
         }
-        if (k.eq_ignore_ascii_case("request") || k.eq_ignore_ascii_case("response"))
+        if body_holder(k)
             && let Some(m) = v.as_object_mut()
         {
             m.retain(|key, _| {

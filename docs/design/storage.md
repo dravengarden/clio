@@ -106,7 +106,9 @@ For a finished `active-<n>.jsonl`:
 1. Compress it to `seg-<n>.jsonl.zst.tmp`, ignoring a trailing partial line;
    `fsync`; rename to `seg-<n>.jsonl.zst`. A new zstd frame with its own
    checksum starts about every 256 KiB of raw text. The frames together are
-   still one ordinary `.zst` file.
+   still one ordinary `.zst` file. Levels 2 and 3 use the `fast` strategy of
+   zstd with matches of 7 bytes or more: records repeat long keys and values, so
+   that this is both faster and smaller than the defaults of these levels.
 2. Write `seg-<n>.blocks` the same way. It says what each of these blocks
    contains (see below). It is left out when there is no room for it.
 3. Write `seg-<n>.idx.json.tmp` (record count, effective and received time
