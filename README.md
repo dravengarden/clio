@@ -1,99 +1,144 @@
-<p align="center"><img src="site/assets/vela-mark.svg" width="96" height="96" alt="Vela"></p>
+# Vela
 
-<h1 align="center">Vela</h1>
+<p><a href="https://dravengarden.github.io/vela/"><img src="site/assets/vela-sky.jpg" width="100%" alt="Vela. Observability that tells you what it can't see. The constellation Vela in the night sky."></a></p>
 
-<p align="center">
-  A single-binary, ultra-low-cost, 100% OpenTelemetry-compatible local
-  telemetry blackbox and zero-SPOF diagnostic CLI.
-</p>
+Vela keeps OpenTelemetry logs, metrics and traces on the machine that produced
+them. One binary collects them and answers questions about them. Every answer
+says which sources replied and whether evidence is missing, so "no errors
+found" is never confused with "could not look".
 
-<p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-132A62.svg" alt="MIT license"></a>
-  <img src="https://img.shields.io/badge/engine-Rust-132A62.svg" alt="Rust engine">
-  <img src="https://img.shields.io/badge/protocol-OTLP%2FHTTP-3476E8.svg" alt="OTLP/HTTP">
-  <img src="https://img.shields.io/badge/contract-OpenAPI%203.1-20B779.svg" alt="OpenAPI 3.1">
-</p>
+[Website](https://dravengarden.github.io/vela/) ·
+[Get started](https://dravengarden.github.io/vela/docs/getting-started/) ·
+[Documentation](https://dravengarden.github.io/vela/docs/) ·
+[Changelog](CHANGELOG.md)
 
-Vela keeps raw logs, metrics, and optional traces on the machine that produced
-them, in plain NDJSON and zstd files you can read with `rg`, `jq`, and
-`zstdcat`. Applications use **official OpenTelemetry SDKs** with zero Vela
-lock-in; one static `vela` binary receives standard OTLP/HTTP (`vela serve`),
-queries local files, journald, VictoriaLogs, or commands without requiring a
-running daemon (`vela query`, `vela trace`, `vela agg`, `vela metrics`), and
-forwards only explicitly allowlisted metrics or signed critical alert webhooks
-(`spec/openapi.yaml`).
+## Answers that admit what is missing
 
-Website: <https://dravengarden.github.io/vela/>
+In this example, release 1.4.0 looks far slower than 1.3.0. Part of the traffic
+was never recorded, so Vela reports the numbers but refuses to call them a
+comparison, and exits 3:
 
-## Design Principles
+```console
+$ vela compare --service checkout --release 1.4.0 --against 1.3.0 --from 1h --json
+"p95_ms": [5588.2, 235.9],
+"errors": [68, 0],
+"samples": [600, 600],
+"comparable": false,
+"incomparable_reasons": ["incomplete_population"]
+```
 
-- **100% standard OpenTelemetry ingress, zero proprietary SDKs.** Point any
-  Rust (`tracing`), Go (`slog`), Python (`logging`), Node.js, or edge app at
-  `OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318`. Switch backends anytime
-  by changing one environment variable.
-- **Zero default cloud cost.** Raw telemetry (`L0`) stays local under strict
-  age and byte budgets (zstd cold segments, 6x-15x compression). Remote sinks
-  are off by default and enforce explicit metric allowlists or critical-only
-  alert policies with storm budgets (`<= 4 KiB` redacted payloads).
-- **Minimal machine impact.** Very-high-probability reliability without WAL or
-  per-record `fsync`: losing ~1 s on crash is acceptable; slowing applications
-  or running a heavy database is not.
-- **Zero-SPOF diagnosis for humans and AI.** `vela query`, `vela trace`,
-  `vela agg`, and `vela metrics` read disk directly even when `vela serve` is
-  stopped, fall back across multiple sources, and always report `coverage`,
-  `reasons`, and `sources_tried`.
-- **OpenAPI 3.1 + Skills instead of SDK maintenance.** Vela ships
-  [`spec/openapi.yaml`](spec/openapi.yaml), deterministic signing vectors in
-  [`spec/vectors/`](spec/vectors/), 20-line official SDK recipes in
-  [`examples/`](examples/), and an agent skill in [`skills/vela/`](skills/vela/).
+Queries report coverage the same way, so a script or an agent can act on the
+exit code alone:
+
+| What happened to the evidence | `coverage` | Exit code |
+| --- | --- | --- |
+| Every source needed for the answer was read in full | `complete` | 0 |
+| A file was damaged, or a source in a combined query did not reply | `partial` | 3 |
+| Another system answered and cannot prove that it sent everything | `unverified` | 3 |
+| No source could be read | `unavailable` | 1 |
+
+A result cut short by a limit also exits 3. The output above is shortened.
+
+## What you can ask
+
+These commands read files directly. They take no locks and work when the
+collector is stopped.
+
+| Question | Command |
+| --- | --- |
+| Is the service healthy, and is its telemetry arriving? | `vela status` |
+| Which errors are most common, and which are new in this release? | `vela errors top`, `vela errors compare` |
+| Did latency or the error rate change between releases? | `vela compare` |
+| Which operations are slow? | `vela slow top` |
+| What happened to this request? | `vela trace <trace_id>` |
+| Which records match this filter? | `vela query`, `vela agg`, `vela metrics` |
+| When would this alert have fired? | `vela replay` |
+| Can I get the same answer again later? | `vela snapshot`, `vela pin` |
+
+`vela query` can also read journald, VictoriaLogs, NDJSON files or the output
+of a command, either as fallbacks or combined. See the
+[query language](docs/query-language.md).
 
 ## Install
 
-One static CLI binary for Linux (`x86_64`, `aarch64`) and macOS (Apple silicon):
+Vela is not on crates.io, npm or PyPI yet, and release 0.3.0 predates the
+rename from Clio: its command is called `clio`. For now, build from source with
+Rust 1.97 or newer and a C compiler:
 
 ```bash
-cargo install vela-observability --locked        # crates.io
-npm install --global vela-observability
-uv tool install vela-observability              # or: pip install vela-observability
-vela --version
+cargo install --locked --git https://github.com/dravengarden/vela vela-observability
 ```
 
-## Quick Start
+Vela runs on Linux (x86_64, aarch64) and macOS (Apple silicon). Collecting from
+journald needs Linux. See [docs/install.md](docs/install.md).
+
+## Quick start
+
+Start the collector from a checkout of this repository:
 
 ```bash
-# Terminal 1: validate examples/vela.toml (data_dir = "/tmp/vela-example") and run the OTLP receiver
-vela config check --file examples/vela.toml --json
+vela config check --file examples/vela.toml
 vela serve --config examples/vela.toml
 ```
 
+Run an application that uses an official OpenTelemetry SDK, then ask about it:
+
 ```bash
-# Terminal 2: point any official OTel SDK application at local Vela, then query offline
-OTEL_SERVICE_NAME=api OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 ./my-app
+OTEL_SERVICE_NAME=api OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf \
+  OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 ./my-app
 
-# Query, aggregate, and correlate traces directly from data_dir (works even after vela serve stops)
-vela query --dir /tmp/vela-example/logs/api --from 30m --level error --json
-vela trace 4bf92f3577b34da6a3ce929d0e0e4736 --data-dir /tmp/vela-example --json
-vela agg --dir /tmp/vela-example/logs/api --from 1h --group-by service --metric-field latency_ms --json
-vela metrics --dir /tmp/vela-example --from 1h --json
-
-# Optional: test a signed alert webhook once configured in your vela.toml
-vela webhook test --config examples/vela.toml --sink critical-alerts
+vela status --data-dir /tmp/vela-example --service api --from 30m --json
+vela query --data-dir /tmp/vela-example --service api --from 30m --level error --json
 ```
+
+The example configuration leaves traces off. Set `mode = "errors_slow"` or
+`"full"` under `[signals.traces]` to use `vela trace` and `vela slow`.
+
+There is no Vela SDK. To move to another backend, change the endpoint. The
+[integration guide](docs/integration.md) has examples for Rust, Go, TypeScript
+and Python.
+
+## How it works
+
+1. **Collect.** `vela serve` receives OTLP/HTTP. `vela pull` is an optional
+   separate process for the systemd journal, Prometheus endpoints and probes.
+2. **Store.** Logs and traces are NDJSON files, compressed with zstd, which
+   `rg`, `jq` and `zstdcat` can read. Limits on age and size bound the disk use.
+3. **Ask.** The commands above, or `vela mcp` for an agent. It exposes five
+   read-only tools, and `vela exec` offers the same bounded queries over SSH.
+4. **Alert.** Rules use a bounded expression language, a strict PromQL subset or
+   SLO burn rates. Alerts go to a signed webhook.
+
+Nothing leaves the machine by default. Webhooks, metric export and `vela ship`
+each need their own configuration, and sending raw records needs further
+consent from both the sender and the receiving hub.
+
+[`examples/profiles/`](examples/profiles/) has starting configurations for
+production hosts, agent development and repeatable evaluations.
+
+## Limits
+
+- There is no dashboard.
+- A crash can lose about the last second of acknowledged logs. Vela does not
+  sync every record to disk, so that it does not slow the application down.
+- Delivery is not exactly once. A retry can store a record twice.
+- Stored evidence is not redacted. Protect the data directory like the
+  application itself.
+- Vela is before 1.0, and formats can change between releases.
 
 ## Documentation
 
-| Document | Purpose |
+| Document | Use it to |
 | --- | --- |
-| [docs/integration.md](docs/integration.md) | Official OTel SDK recipes (Rust, Go, TS, Python) & webhook verification |
-| [spec/openapi.yaml](spec/openapi.yaml) | OpenAPI 3.1 contract (`/healthz`, `/stats`, signed `velaAlert` webhook) |
-| [docs/design/otel-blackbox.md](docs/design/otel-blackbox.md) | Complete local OTel blackbox redesign & architecture rationale |
-| [docs/architecture.md](docs/architecture.md) | Components, OTLP ingress, local store, `RemoteSink`, failure behaviour |
-| [docs/product-contract.md](docs/product-contract.md) | Normative guarantees and non-guarantees |
-| [docs/query-language.md](docs/query-language.md) | Filters, sources, coverage, and exit codes |
-| [docs/storage.md](docs/storage.md) | On-disk layout (current and read-only legacy 0.1) |
-| [docs/install.md](docs/install.md) | Installation, checksums, and upgrades |
-| [skills/vela/SKILL.md](skills/vela/SKILL.md) | AI agent skill for integrating with and diagnosing via Vela |
-| [docs/INDEX.md](docs/INDEX.md) | Index of every Markdown document |
+| [Get started](docs/getting-started.md) | Store a first record and read an answer |
+| [Integration](docs/integration.md) | Connect an application and verify webhooks |
+| [Runbook](docs/runbook.md) | Operate Vela as a service |
+| [Profiles](docs/profiles.md) | Choose a starting configuration |
+| [Query language](docs/query-language.md) | Write filters and read results |
+| [Architecture](docs/architecture.md) and [storage](docs/storage.md) | Understand the components and file formats |
+| [Living specs](specs/README.md) | Check what Vela guarantees |
+| [OpenAPI](spec/openapi.yaml) | Use the HTTP API and webhook contract |
+| [Agent skill](skills/vela/SKILL.md) | Teach a coding agent to use Vela |
 
 ## Development
 
@@ -102,6 +147,7 @@ nix develop -c just check
 nix develop -c just release-tooling-check
 ```
 
-## License
+See [CONTRIBUTING.md](CONTRIBUTING.md). Report vulnerabilities as described in
+[SECURITY.md](SECURITY.md).
 
-[MIT](LICENSE).
+[MIT](LICENSE)

@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark">
+    <meta name="theme-color" content="#070b16">
+    <meta name="description" content="Documentation for Vela: install it, connect an application, ask questions and operate it.">
+    <link rel="icon" href="../assets/vela-stars-icon.svg" type="image/svg+xml">
+    <link rel="preload" href="../assets/fonts/geologica.woff2" as="font" type="font/woff2" crossorigin>
+    <link rel="stylesheet" href="../styles.css">
+    <title>Documentation | Vela</title>
+  </head>
+  <body class="hub" data-root="../">
+    <a class="skip-link" href="#content">Skip to content</a>
+    <div class="hub-sky">
+      <canvas data-sky="band" data-seed="23" aria-hidden="true"></canvas>
+      <header class="site-header wrap">
+        <a class="brand" href="../"><img src="../assets/vela-wordmark.svg" alt="Vela" width="167" height="40"></a>
+        <nav aria-label="Primary">
+          <a class="wide" href="../#ask">Commands</a>
+          <a class="wide" href="../#how">How it works</a>
+          <a href="./" aria-current="page">Docs</a>
+          <a href="https://github.com/dravengarden/vela">GitHub</a>
+        </nav>
+      </header>
+      <div class="wrap hub-head">
+        <h1>Documentation</h1>
+        <p>New to Vela? <a href="getting-started/">Store your first record and read an answer</a>.</p>
+        <button type="button" class="search-open" data-search-open>Search the documentation <kbd>/</kbd></button>
+      </div>
+    </div>
+    <main id="content" class="wrap hub-groups">{{groups}}</main>
+    <dialog class="search" data-search-dialog aria-label="Search the documentation">
+      <input type="search" placeholder="Search the documentation" aria-label="Search the documentation" autocomplete="off" spellcheck="false">
+      <ol aria-live="polite"></ol>
+    </dialog>
+    <footer class="site-footer wrap">
+      <p>Vela is a constellation: the sails of the ship Argo. MIT licensed.</p>
+      <nav aria-label="Footer">
+        <a href="changelog/">Changelog</a>
+        <a href="security/">Security</a>
+        <a href="https://github.com/dravengarden/vela/blob/main/spec/openapi.yaml">OpenAPI</a>
+        <a href="https://github.com/dravengarden/vela/blob/main/skills/vela/SKILL.md">Agent skill</a>
+      </nav>
+    </footer>
+    <script src="../sky.js" defer></script>
+    <script src="../app.js" defer></script>
+  </body>
+</html>

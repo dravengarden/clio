@@ -5,6 +5,9 @@ on:
     branches: [main]
     paths:
       - "site/**"
+      - "docs/**"
+      - "*.md"
+      - "scripts/build-site"
       - ".github/workflows/docs-pages.yml"
   workflow_dispatch:
 
@@ -32,12 +35,11 @@ jobs:
       - name: Configure Pages
         uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
 
-      - name: Assemble static site
-        run: |
-          set -euo pipefail
-          test -f site/index.html
-          mkdir _site
-          cp -R site/. _site/
+      - name: Install Nix
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+
+      - name: Build site
+        run: nix develop -c scripts/build-site _site
 
       - name: Upload static site
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0

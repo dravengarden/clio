@@ -15,6 +15,16 @@ the same lockstep version.
 | CLI | `vela-observability` (source build) | `vela-observability` | `vela-observability` | `vela-VERSION-TRIPLE.tar.gz` |
 | Rust workspace crates | `vela-observability-core`, `vela-observability-otlp`, `vela-observability-fs`, `vela-observability-sources`, `vela-observability-server` | — | — | — |
 
+> **Current availability.** The crates.io, npm and PyPI packages are not
+> published yet, and release 0.3.0 predates the rename from Clio: its archives
+> are named `clio-*` and contain a `clio` command. Until the next release, build
+> from the repository. The other sections describe the channels from that
+> release on.
+>
+> ```bash
+> cargo install --locked --git https://github.com/dravengarden/vela vela-observability
+> ```
+
 ## Supported CLI platforms
 
 | Target | Binary | Channels |

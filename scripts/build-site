@@ -1,0 +1,341 @@
+#!/usr/bin/env python3
+"""Build the website: copy site/ and render the Markdown documents.
+
+Usage: scripts/build-site OUTPUT_DIR
+
+The build fails when a document links to a missing file or heading. Links to
+files without a page on the site go to GitHub. Each Mermaid
+block has a drawing at site/assets/diagrams/<hash of the block>.svg. The hash
+makes the build fail when the block changes and its drawing does not.
+"""
+
+import hashlib
+import html
+import json
+import os
+import posixpath
+import re
+import shutil
+import sys
+from pathlib import Path
+
+from markdown_it import MarkdownIt
+from pygments import highlight
+from pygments.formatters import HtmlFormatter
+from pygments.lexer import RegexLexer, bygroups
+from pygments.lexers import get_lexer_by_name
+from pygments.token import Comment, Keyword, Name, Operator, Punctuation, String, Text
+from pygments.util import ClassNotFound
+
+ROOT = Path(__file__).resolve().parent.parent
+REPO = "https://github.com/dravengarden/vela"
+# (group, [(source, address below docs/, menu title, summary)])
+NAV = [
+    ("Start", [
+        ("docs/getting-started.md", "getting-started", "Get started", "Store a first record and read an answer."),
+        ("docs/install.md", "install", "Install", "Platforms, channels and upgrades."),
+        ("docs/integration.md", "integration", "Connect an application", "OpenTelemetry setup for Rust, Go, TypeScript and Python, and signed webhooks."),
+        ("docs/profiles.md", "profiles", "Configuration profiles", "Starting points for hosts, agents and evaluations."),
+    ]),
+    ("Use and operate", [
+        ("docs/query-language.md", "query-language", "Query language", "Filters, sources, coverage and exit codes."),
+        ("docs/runbook.md", "runbook", "Runbook", "Retention, snapshots, journal collection, metric rules and recovery."),
+    ]),
+    ("Reference", [
+        ("docs/architecture.md", "architecture", "Architecture", "Components, and the paths that data takes."),
+        ("docs/storage.md", "storage", "Storage format", "Every file in a data directory."),
+        ("docs/otel-mapping.md", "otel-mapping", "OpenTelemetry mapping", "How OpenTelemetry fields become Vela records."),
+        ("docs/product-contract.md", "product-contract", "Product contract", "What the collector does and does not guarantee."),
+    ]),
+    ("Project", [
+        ("CHANGELOG.md", "changelog", "Changelog", "What changed in each release."),
+        ("ROADMAP.md", "roadmap", "Roadmap", "What is available, planned and out of scope."),
+        ("SECURITY.md", "security", "Security", "Threat model and how to report a problem."),
+        ("CONTRIBUTING.md", "contributing", "Contributing", "How to build, test and propose a change."),
+        ("docs/releasing.md", "releasing", "Releasing", "How a release is built and published."),
+    ]),
+    ("Design history", [
+        ("docs/design/otel-blackbox.md", "design/otel-blackbox", "OpenTelemetry redesign", "Why 0.3.0 moved to standard OpenTelemetry."),
+        ("docs/design/overview.md", "design/overview", "0.2 overview", "Goals of the first public design."),
+        ("docs/design/storage.md", "design/storage", "0.2 storage", "Why plain files, and who owns them."),
+        ("docs/design/data-model.md", "design/data-model", "0.2 data model", "Records, metrics and legacy rows."),
+        ("docs/design/query.md", "design/query", "0.2 query", "Filters, aggregation and performance."),
+        ("docs/design/release.md", "design/release", "0.2 release", "Packaging and distribution."),
+    ]),
+]
+PAGES = {source: (slug, title) for _, items in NAV for source, slug, title, _ in items}
+# Documents that have an equivalent page outside NAV.
+ALIASES = {"README.md": "", "docs/INDEX.md": "docs/"}
+MARKDOWN = MarkdownIt("commonmark", {"html": False}).enable(["table", "strikethrough"])
+errors = []
+
+
+def github_slug(text, seen):
+    slug = re.sub(r"[^\w\- ]", "", text.strip().lower()).replace(" ", "-")
+    count = seen.get(slug, 0)
+    seen[slug] = count + 1
+    return f"{slug}-{count}" if count else slug
+
+
+def plain(inline):
+    parts = []
+    for token in inline.children or []:
+        if token.type in ("text", "code_inline"):
+            parts.append(token.content)
+        elif token.type in ("softbreak", "hardbreak"):
+            parts.append(" ")
+    return "".join(parts).strip()
+
+
+def load(source):
+    text = (ROOT / source).read_text(encoding="utf-8")
+    text = re.sub(r"\A---\n.*?\n---\n", "", text, flags=re.S)
+    tokens = MARKDOWN.parse(text)
+    seen, headings = {}, []
+    for index, token in enumerate(tokens):
+        if token.type == "heading_open":
+            title = plain(tokens[index + 1])
+            token.attrSet("id", github_slug(title, seen))
+            headings.append((int(token.tag[1]), token.attrGet("id"), title))
+    return tokens, headings
+
+
+def rewrite(source, href, prefix, anchors):
+    """Point a repository link at its page on the site, or at GitHub."""
+    if re.match(r"[a-z]+:", href):
+        return href
+    path, _, fragment = href.partition("#")
+    target = posixpath.normpath(posixpath.join(posixpath.dirname(source), path)) if path else source
+    suffix = f"#{fragment}" if fragment else ""
+    if target in PAGES:
+        if fragment and fragment not in anchors[target]:
+            errors.append(f"{source}: no heading for {href}")
+        return (f"{prefix}docs/{PAGES[target][0]}/" if path else "") + suffix
+    if target in ALIASES:
+        return prefix + ALIASES[target] + (suffix if fragment == "limits" else "")
+    if not (ROOT / target).exists():
+        errors.append(f"{source}: missing link target {href}")
+    kind = "tree" if (ROOT / target).is_dir() else "blob"
+    return f"{REPO}/{kind}/main/{target}{suffix}"
+
+
+class ShellLexer(RegexLexer):
+    """Shell commands. The Pygments lexer leaves commands and options plain."""
+
+    tokens = {
+        "root": [
+            (r"#.*", Comment),
+            (r"\$ ", Comment),
+            (r"[\s;&|(){}]+", Punctuation),
+            (r"(?:if|then|else|elif|fi|for|do|done|while|case|esac|export|set|trap)\b", Keyword),
+            (r"(\w+)(=)", bygroups(Name.Variable, Operator), "value"),
+            (r"[^\s;&|()]+", Name.Function, "arguments"),
+        ],
+        "value": [(r"(?=[\s;])", Text, "#pop"), (r"\$\(", Punctuation, ("#pop", "root")), (r"(?=\))", Text, "#pop")],
+        "arguments": [
+            (r"\\\n", String.Escape),
+            (r"\n|&&|\|\|?|;|\)", Punctuation, "#pop"),
+            (r"(?<=\s)#.*", Comment),
+            (r"(?<=\s)--?[A-Za-z][\w-]*", Name.Attribute),
+            (r"\$\(", Punctuation, "root"),
+            (r"\d?(?:>>?|<<?)(?:&\d)?", Operator),
+            (r"[^\S\n]+", Text),
+            (r"[=&]", Operator),
+        ],
+    }
+    words = [
+        (r"'[^']*'", String),
+        (r'"(?:\\.|[^"\\])*"', String),
+        (r"\$\{[^}]*\}|\$\w+", Name.Variable),
+    ]
+    tokens["value"] += words + [(r"[^\s;\"'$)]+", String), (r"\$", Text)]
+    tokens["arguments"] += words + [(r"(?:\\.|[^\s;&|()\"'$<>=\\])+", Text), (r".", Text)]
+
+
+class OutlineLexer(RegexLexer):
+    """File trees, grammars and plain output: comments, tree lines and quotes."""
+
+    tokens = {
+        "root": [
+            (r"(?:(?<=\s)|^)#.*", Comment),
+            (r"[─│├└▶▼▲◀┌┐┘┤┬┴┼]+", Comment),
+            (r"^(\s*)([\w-]+)(\s*)(:=)", bygroups(Text, Name.Tag, Text, Operator)),
+            (r'"[^"\n]*"', String),
+            (r"<[\w-]+>", Name.Variable),
+            (r"\s+|[^\s\"<]+|.", Text),
+        ],
+    }
+    flags = re.M
+
+
+LEXERS = {"sh": ShellLexer, "bash": ShellLexer, "console": ShellLexer, "text": OutlineLexer, "": OutlineLexer}
+HEREDOC = re.compile(r"(?P<command>[^\n]*<<'?(?P<end>[A-Z]+)'?[^\n]*\n)(?P<body>.*?\n)(?P=end)(?=\n|\Z)", re.S)
+
+
+def paint(code, language):
+    """Return highlighted HTML. A heredoc takes the language of its file name."""
+    if LEXERS.get(language) is ShellLexer and (match := HEREDOC.search(code)):
+        name = re.search(r"\.(toml|json|py|yaml)\b", match["command"])
+        return (
+            paint(code[:match.start("body")], language)
+            + paint(match["body"], name[1] if name else "text")
+            + f'<span class="c">{match["end"]}</span>'
+            + paint(code[match.end():], language))
+    if language == "http":
+        language = "yaml"  # The HTTP lexer wants a request line before the headers.
+    try:
+        lexer = LEXERS[language] if language in LEXERS else get_lexer_by_name(language).__class__
+    except ClassNotFound:
+        lexer = OutlineLexer
+    body = highlight(code, lexer(stripnl=False, ensurenl=False), HtmlFormatter(nowrap=True))
+    if language == "toml":
+        body = body.replace('<span class="n">', '<span class="nt">')
+    # The formatter always ends its output with a newline.
+    return body if code.endswith("\n") else body.removesuffix("\n")
+
+
+def paint_page(page):
+    """Highlight each <code data-lang> of a hand-written page, keeping <mark>."""
+    def block(match):
+        parts = re.split(r"(</?mark>)", match[2])
+        return "<code>" + "".join(
+            part if part in ("<mark>", "</mark>") else paint(html.unescape(part), match[1]) if part else ""
+            for part in parts) + "</code>"
+    text = page.read_text(encoding="utf-8")
+    for code in re.findall(r"<pre[^>]*><code>", text):
+        errors.append(f"{page.name}: a code block has no data-lang")
+    page.write_text(re.sub(r'<code data-lang="(\w+)">(.*?)</code>', block, text, flags=re.S), encoding="utf-8")
+
+
+def code_block(source, token):
+    language = (token.info.split() or [""])[0]
+    if language == "mermaid":
+        name = hashlib.sha256(token.content.encode()).hexdigest()[:12]
+        svg = ROOT / f"site/assets/diagrams/{name}.svg"
+        if not svg.exists():
+            errors.append(f"{source}: the Mermaid block changed; update its drawing and save it as {svg.relative_to(ROOT)}")
+            return ""
+        return f'<div class="diagram" tabindex="0" role="region" aria-label="Diagram">{svg.read_text(encoding="utf-8")}</div>\n'
+    body = paint(token.content, language)
+    return (
+        '<div class="code"><button type="button" data-copy>Copy</button>'
+        f'<pre tabindex="0"><code>{body}</code></pre></div>\n'
+    )
+
+
+def render(source, tokens, prefix, anchors):
+    rules = MARKDOWN.renderer.rules
+    rules["fence"] = rules["code_block"] = lambda items, index, options, env: code_block(source, items[index])
+    for token in tokens:
+        for child in token.children or []:
+            if child.type == "link_open":
+                child.attrSet("href", rewrite(source, child.attrGet("href"), prefix, anchors))
+    body = MARKDOWN.renderer.render(tokens, MARKDOWN.options, {})
+    body = re.sub(
+        r'<(h[2-4]) id="([^"]+)">(.*?)</\1>',
+        r'<\1 id="\2">\3 <a class="anchor" href="#\2" aria-label="Link to this section">#</a></\1>', body, flags=re.S)
+    body = body.replace("<table>", '<div class="table-scroll" tabindex="0" role="region" aria-label="Table"><table>')
+    return body.replace("</table>", "</table></div>")
+
+
+def search_entries(slug, title, tokens):
+    entries, current = [], [title, "", []]
+    for index, token in enumerate(tokens):
+        if token.type == "heading_open":
+            if token.tag != "h1":
+                entries.append(current)
+                current = [plain(tokens[index + 1]), token.attrGet("id"), []]
+        elif token.type == "inline" and tokens[index - 1].type != "heading_open":
+            current[2].append(plain(token))
+        elif token.type == "fence" and not token.info.startswith("mermaid"):
+            current[2].append(token.content)
+    entries.append(current)
+    return [
+        {"p": title, "h": heading, "u": f"{slug}/" + (f"#{anchor}" if anchor else ""),
+         "x": re.sub(r"\s+", " ", " ".join(text))[:1500]}
+        for heading, anchor, text in entries
+    ]
+
+
+def menu(prefix, active):
+    parts = []
+    for group, items in NAV:
+        links = "".join(
+            f'<li><a href="{prefix}docs/{slug}/"{" aria-current=page" if slug == active else ""}>{html.escape(title)}</a></li>'
+            for _, slug, title, _ in items)
+        parts.append(f"<h2>{html.escape(group)}</h2><ul>{links}</ul>")
+    return "".join(parts)
+
+
+def fill(template, values):
+    # One pass, so that document text that looks like a placeholder is kept.
+    return re.sub(r"\{\{(\w+)\}\}", lambda match: values[match.group(1)], template)
+
+
+def check_links(out):
+    for page in out.rglob("*.html"):
+        for href in re.findall(r'(?:href|src)="([^"#:]+)(?:#[^"]*)?"', page.read_text(encoding="utf-8")):
+            if href.startswith("/vela/"):
+                target = out / href[len("/vela/"):]
+            else:
+                target = Path(os.path.normpath(page.parent / href))
+            if not (target / "index.html" if target.is_dir() else target).exists():
+                errors.append(f"{page.relative_to(out)}: broken link {href}")
+
+
+def main():
+    if len(sys.argv) != 2:
+        sys.exit(__doc__)
+    out = Path(sys.argv[1])
+    shutil.copytree(ROOT / "site", out, dirs_exist_ok=True, ignore=shutil.ignore_patterns("templates", "diagrams"))
+    paint_page(out / "index.html")
+    page_template = (ROOT / "site/templates/page.html").read_text(encoding="utf-8")
+    hub_template = (ROOT / "site/templates/hub.html").read_text(encoding="utf-8")
+
+    documents = {source: load(source) for source in PAGES}
+    anchors = {source: {item[1] for item in headings} for source, (_, headings) in documents.items()}
+    order = [item for _, items in NAV for item in items]
+    index = []
+
+    for position, (source, slug, title, summary) in enumerate(order):
+        tokens, headings = documents[source]
+        prefix = "../" * (slug.count("/") + 2)
+        index += search_entries(slug, title, tokens)
+        toc = "".join(
+            f'<li class="l{level}"><a href="#{anchor}">{html.escape(text)}</a></li>'
+            for level, anchor, text in headings if level in (2, 3))
+        steps = []
+        for label, other in (("Previous", position - 1), ("Next", position + 1)):
+            if 0 <= other < len(order):
+                steps.append(
+                    f'<a class="{label.lower()}" href="{prefix}docs/{order[other][1]}/">'
+                    f"<span>{label}</span>{html.escape(order[other][2])}</a>")
+        notice = ""
+        if slug.startswith("design/"):
+            notice = '<p class="notice">This is a historical design record. The reference pages describe how Vela works now.</p>'
+        target = out / "docs" / slug / "index.html"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(fill(page_template, {
+            "root": prefix, "title": html.escape(title), "summary": html.escape(summary),
+            "menu": menu(prefix, slug), "toc": toc, "notice": notice,
+            "body": render(source, tokens, prefix, anchors), "steps": "".join(steps),
+            "source": f"{REPO}/blob/main/{source}",
+        }), encoding="utf-8")
+
+    groups = "".join(
+        f"<section><h2>{html.escape(group)}</h2><ul>" + "".join(
+            f'<li><a href="{slug}/">{html.escape(title)}</a><p>{html.escape(summary)}</p></li>'
+            for _, slug, title, summary in items) + "</ul></section>"
+        for group, items in NAV)
+    (out / "docs/index.html").write_text(fill(hub_template, {"groups": groups}), encoding="utf-8")
+    (out / "docs/search.json").write_text(
+        json.dumps(index, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+
+    check_links(out)
+    if errors:
+        sys.exit("\n".join(sorted(set(errors))))
+    print(f"built {len(order) + 2} pages and {len(index)} search entries")
+
+
+if __name__ == "__main__":
+    main()

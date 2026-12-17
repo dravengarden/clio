@@ -3,252 +3,283 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="theme-color" content="#fbfaf6">
-    <meta name="description" content="Vela is a low-cost, OpenTelemetry-native logs and metrics core: an embedded plain-file store, zero-SPOF multi-source queries, idempotent metrics, and SDKs for Rust, Go, TypeScript, and Python.">
-    <link rel="icon" href="assets/vela-mark.svg" type="image/svg+xml">
-    <link rel="icon" href="assets/favicon.png" type="image/png" sizes="64x64">
+    <meta name="color-scheme" content="dark">
+    <meta name="theme-color" content="#070b16">
+    <meta name="description" content="Vela stores OpenTelemetry logs, metrics and traces on the machine that produced them, and answers questions about them with explicit evidence coverage.">
+    <meta property="og:title" content="Vela: observability that tells you what it can’t see">
+    <meta property="og:description" content="Local OpenTelemetry storage and diagnosis in one binary. Every answer says which sources replied and what is missing.">
+    <meta property="og:type" content="website">
+    <meta property="og:url" content="https://dravengarden.github.io/vela/">
+    <meta property="og:image" content="https://dravengarden.github.io/vela/assets/vela-sky.jpg">
+    <meta name="twitter:card" content="summary_large_image">
+    <link rel="icon" href="assets/vela-stars-icon.svg" type="image/svg+xml">
+    <link rel="icon" href="assets/vela-stars-icon.png" type="image/png" sizes="64x64">
     <link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
+    <link rel="preload" href="assets/fonts/geologica.woff2" as="font" type="font/woff2" crossorigin>
     <link rel="stylesheet" href="styles.css">
-    <title>Vela — keep the record, not the bill</title>
+    <noscript><style>.coverage, .questions { display: none } .ask, .answers { display: block } .answers > div[hidden] { display: block; margin-top: 48px } [data-copy] { display: none }</style></noscript>
+    <title>Vela: observability that tells you what it can’t see</title>
   </head>
-  <body>
-    <a class="skip-link" href="#main-content">Skip to content</a>
-
-    <header class="site-header">
-      <div class="container nav-shell">
-        <a class="brand" href="./" aria-label="Vela home">
-          <img class="brand-mark" src="assets/vela-mark.svg" alt="">
-          <span class="brand-name">Vela</span>
-        </a>
-        <button class="menu-toggle" type="button" data-menu-toggle aria-expanded="false" aria-controls="site-nav" aria-label="Open navigation">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16" stroke-linecap="round" /></svg>
-        </button>
-        <nav class="nav-links" id="site-nav" data-site-nav aria-label="Primary navigation">
-          <a href="#quick-start">Quick start</a>
-          <a href="#cli">CLI</a>
-          <a href="#tiers">Cost tiers</a>
-          <a href="#sources">Sources</a>
-          <a href="#docs">Docs</a>
-          <a class="nav-github" href="https://github.com/dravengarden/vela">GitHub <span aria-hidden="true">↗</span></a>
+  <body class="home">
+    <a class="skip-link" href="#main">Skip to content</a>
+    <div class="hero">
+      <canvas data-sky aria-hidden="true"></canvas>
+      <svg data-constellation role="img" aria-label="The constellation Vela"></svg>
+      <header class="site-header wrap">
+        <a class="brand" href="./"><img src="assets/vela-wordmark.svg" alt="Vela" width="167" height="40"></a>
+        <nav aria-label="Primary">
+          <a class="wide" href="#ask">Commands</a>
+          <a class="wide" href="#how">How it works</a>
+          <a href="docs/">Docs</a>
+          <a href="https://github.com/dravengarden/vela">GitHub</a>
         </nav>
+      </header>
+      <div class="hero-copy wrap">
+        <h1>Observability that tells you what it can’t see</h1>
+        <p>Vela keeps OpenTelemetry logs, metrics and traces on the machine that made them. Every answer says which sources replied and what is missing.</p>
+        <div class="actions"><a class="button" href="#install">Install Vela</a><a href="docs/getting-started/">Get started</a></div>
       </div>
-    </header>
+    </div>
 
-    <main id="main-content">
-      <section class="hero">
-        <div class="container hero-grid">
-          <div class="hero-content">
-            <span class="eyebrow">OpenTelemetry-native logs &amp; metrics</span>
-            <h1>Keep the record.<br><em>Not the bill.</em></h1>
-            <p class="hero-lead">Vela keeps diagnostic logs on the machine that produced them, in plain NDJSON and zstd files. One binary queries them alongside journald and VictoriaLogs, turns them into metrics, and ingests OTLP logs. Only small aggregates and alerts leave the host.</p>
-            <div class="hero-actions">
-              <a class="button button-primary" href="#quick-start">Get started <span aria-hidden="true">→</span></a>
-              <a class="button button-quiet" href="https://github.com/dravengarden/vela/blob/main/docs/architecture.md">Read the architecture</a>
-            </div>
-            <ul class="hero-facts" aria-label="Product facts">
-              <li>One static binary</li>
-              <li>No daemon, no database</li>
-              <li><code>log</code> p99 ≈ 1.3 µs</li>
-              <li>Linux &amp; macOS</li>
-            </ul>
-          </div>
-          <div class="hero-mark">
-            <div class="mark-frame">
-              <img src="assets/vela-mark.svg" alt="The Vela mark: lines of a record on a dark tile, with a gold cursor on the newest line">
-            </div>
-            <p><strong>Vela is the muse of history.</strong> The lines are your records; the gold dot is the newest one.</p>
-          </div>
+    <main id="main">
+      <section class="section split coverage wrap" aria-labelledby="coverage-title">
+        <div>
+          <h2 id="coverage-title">One question, five kinds of evidence</h2>
+          <p>The same command, run against a demo service while different things were broken. A script or an agent can act on the exit code alone.</p>
+          <p><a href="docs/query-language/#coverage-and-exit-codes">How coverage works</a></p>
         </div>
+        <div class="panel term" data-evidence></div>
       </section>
 
-      <section class="section quick-start" id="quick-start">
-        <div class="container">
-          <div class="section-heading">
-            <div><span class="section-kicker">Quick start</span><h2>From install to first query.</h2></div>
-            <p>One static <code>vela</code> binary runs both the local OTLP/HTTP telemetry blackbox (<code>vela serve</code>) and the offline diagnostic CLI. Applications use official OpenTelemetry SDKs — zero proprietary client SDKs.</p>
-          </div>
-          <div class="tabs" data-tabs>
-            <div class="tab-list" role="tablist" aria-label="Ecosystem">
-              <button role="tab" id="tab-cli" aria-controls="panel-cli" aria-selected="true">CLI</button>
-              <button role="tab" id="tab-rust" aria-controls="panel-rust" aria-selected="false">Rust (OTel)</button>
-              <button role="tab" id="tab-go" aria-controls="panel-go" aria-selected="false">Go (OTel)</button>
-              <button role="tab" id="tab-ts" aria-controls="panel-ts" aria-selected="false">Node / TS (OTel)</button>
-              <button role="tab" id="tab-py" aria-controls="panel-py" aria-selected="false">Python (OTel)</button>
-            </div>
-            <div class="code-card" role="tabpanel" id="panel-cli" aria-labelledby="tab-cli">
-              <div class="code-card-head"><span>terminal</span><button class="copy-button" type="button" data-copy="#code-cli">Copy</button></div>
-              <pre id="code-cli"><code><span class="c"># install single binary (pick one)</span>
-cargo install vela-observability --locked
-npm install --global vela-observability
-uv tool install vela-observability
-
-<span class="c"># terminal 1: create a minimal config, validate, and start the local OTLP/HTTP receiver</span>
-cat &lt;&lt;'EOF' &gt; /tmp/vela.toml
-machine = "dev-host"
-
-[storage]
-data_dir = "/tmp/vela-data"
-
-[signals.traces]
-mode = "summary"
-EOF
-vela config check --file /tmp/vela.toml --json
-vela serve --config /tmp/vela.toml
-
-<span class="c"># terminal 2: query and correlate traces offline from the same data_dir</span>
-vela query --dir /tmp/vela-data/logs/api --from 1h --level error
-vela trace &lt;trace_id&gt; --data-dir /tmp/vela-data --json</code></pre>
-            </div>
-            <div class="code-card" role="tabpanel" id="panel-rust" aria-labelledby="tab-rust" hidden>
-              <div class="code-card-head"><span>Rust · tracing + opentelemetry-otlp</span><button class="copy-button" type="button" data-copy="#code-rust">Copy</button></div>
-              <pre id="code-rust"><code><span class="c">// Export via standard OTLP/HTTP to http://127.0.0.1:4318 (see examples/rust/README.md)</span>
-OTEL_SERVICE_NAME=api OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 ./target/release/api
-
-<span class="c">// Application code uses standard tracing macros:</span>
-tracing::error!(http.route = "/v1", latency_ms = 120, "upstream timeout");</code></pre>
-            </div>
-            <div class="code-card" role="tabpanel" id="panel-go" aria-labelledby="tab-go" hidden>
-              <div class="code-card-head"><span>Go · log/slog + official OTel SDK</span><button class="copy-button" type="button" data-copy="#code-go">Copy</button></div>
-              <pre id="code-go"><code>exp, _ := otlploghttp.New(ctx) // honors OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
-lp := sdklog.NewLoggerProvider(sdklog.WithProcessor(sdklog.NewBatchProcessor(exp)))
-defer lp.Shutdown(ctx)
-slog.SetDefault(otelslog.NewLogger("api", otelslog.WithLoggerProvider(lp)))
-slog.ErrorContext(ctx, "upstream timeout", slog.String("http.route", "/v1"), slog.Int64("latency_ms", 120))</code></pre>
-            </div>
-            <div class="code-card" role="tabpanel" id="panel-ts" aria-labelledby="tab-ts" hidden>
-              <div class="code-card-head"><span>Node.js · @opentelemetry/auto-instrumentations-node</span><button class="copy-button" type="button" data-copy="#code-ts">Copy</button></div>
-              <pre id="code-ts"><code>npm install @opentelemetry/auto-instrumentations-node @opentelemetry/exporter-logs-otlp-proto
-OTEL_SERVICE_NAME=api OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318   node --require @opentelemetry/auto-instrumentations-node/register dist/server.js</code></pre>
-            </div>
-            <div class="code-card" role="tabpanel" id="panel-py" aria-labelledby="tab-py" hidden>
-              <div class="code-card-head"><span>Python · opentelemetry-instrument</span><button class="copy-button" type="button" data-copy="#code-py">Copy</button></div>
-              <pre id="code-py"><code>pip install opentelemetry-distro opentelemetry-exporter-otlp
-OTEL_SERVICE_NAME=api OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318   opentelemetry-instrument python app.py</code></pre>
-            </div>
-          </div>
+      <section class="section wrap" id="ask">
+        <div class="section-head">
+          <h2>Start with the question</h2>
+          <p>These commands read files directly, so they work when the collector is stopped. The output comes from the demo service and is shortened.</p>
         </div>
-      </section>
-
-      <section class="section section-tint" id="cli">
-        <div class="container">
-          <div class="section-heading">
-            <div><span class="section-kicker">CLI</span><h2>Answers that say how complete they are.</h2></div>
-            <p>Every query reports which sources answered and its coverage. Scripts branch on the exit code.</p>
+        <div class="ask" data-tabs>
+          <div class="questions" role="tablist" aria-label="Questions" aria-orientation="vertical">
+            <button role="tab" id="t-status" aria-controls="p-status" aria-selected="true">Is the service healthy?</button>
+            <button role="tab" id="t-compare" aria-controls="p-compare" aria-selected="false" tabindex="-1">Did the release break it?</button>
+            <button role="tab" id="t-errors" aria-controls="p-errors" aria-selected="false" tabindex="-1">Which errors are new?</button>
+            <button role="tab" id="t-trace" aria-controls="p-trace" aria-selected="false" tabindex="-1">What happened to this request?</button>
+            <button role="tab" id="t-snapshot" aria-controls="p-snapshot" aria-selected="false" tabindex="-1">Will I get this answer again?</button>
           </div>
-          <div class="showcase">
-            <div class="code-card dark">
-              <div class="code-card-head"><span>vela query --sources sources.json --level error --from 30m --json</span></div>
-              <pre><code>{
-  <span class="k">"coverage"</span>: <span class="s">"complete"</span>,
-  <span class="k">"reasons"</span>: [<span class="s">"source `victoria` failed: connection refused"</span>],
-  <span class="k">"truncated"</span>: false,
-  <span class="k">"sources_tried"</span>: [
-    { <span class="k">"name"</span>: <span class="s">"victoria"</span>, <span class="k">"status"</span>: <span class="s">"error"</span> },
-    { <span class="k">"name"</span>: <span class="s">"disk"</span>, <span class="k">"status"</span>: <span class="s">"ok"</span>, <span class="k">"records"</span>: 3 }
-  ],
-  <span class="k">"records"</span>: [ … ]
+          <div class="answers">
+            <div role="tabpanel" id="p-status" aria-labelledby="t-status" tabindex="0">
+              <pre class="cmd"><code data-lang="sh">vela status --service checkout --from 1h --json</code></pre>
+              <pre><code data-lang="json">"coverage": "complete",
+"services": [{
+  "service": "checkout",
+  "release": "1.4.0",
+  "state": "degraded",
+  "measurement_health": "healthy",
+  "red": { "requests": 328, "failures": 102, "p95_ms": 5003.0 },
+  "reasons": ["warning_episode_open"]
+}]</code></pre>
+              <p>Service health and measurement health are separate. If telemetry stops arriving, the state is unknown, not healthy.</p>
+            </div>
+            <div role="tabpanel" id="p-compare" aria-labelledby="t-compare" tabindex="0" hidden>
+              <pre class="cmd"><code data-lang="sh">vela compare --service checkout --release 1.4.0 --against 1.3.0 --from 1h --json</code></pre>
+              <pre><code data-lang="json">"p95_ms": [5588.2, 235.9],
+"errors": [68, 0],
+"samples": [600, 600],
+<mark>"comparable": false,
+"incomparable_reasons": ["incomplete_population"]</mark></code></pre>
+              <p>The numbers look conclusive. Vela still exits 3, because part of the population was never recorded.</p>
+            </div>
+            <div role="tabpanel" id="p-errors" aria-labelledby="t-errors" tabindex="0" hidden>
+              <pre class="cmd"><code data-lang="sh">vela errors compare --service checkout --release 1.4.0 --against 1.3.0 --from 1h --json</code></pre>
+              <pre><code data-lang="json">"coverage": "complete",
+"groups": [{
+  "group": "v1:d3950e7b10aeebb5",
+  "exception_type": "TimeoutError",
+  "classification": "new_in_release",
+  "release_count": 34,
+  "against_count": 0,
+  "trace_ids": ["3685708fd594a6861aa73f181e657dc5", …]
+}]</code></pre>
+              <p>Errors are grouped without a central service. Each group links to the traces that show it.</p>
+            </div>
+            <div role="tabpanel" id="p-trace" aria-labelledby="t-trace" tabindex="0" hidden>
+              <pre class="cmd"><code data-lang="sh">vela trace 8648f768686b7b1c59790ceb3c1de0aa --json</code></pre>
+              <pre><code data-lang="json">"coverage": "complete",
+<mark>"trace_completeness": "unverified",</mark>
+"remote_peers": ["payments", "payments.example"],
+"entries": [
+  { "kind": "span", "msg": "POST /checkout", "duration_ms": 5003.0 },
+  { "kind": "span", "msg": "charge card", "duration_ms": 4999.0 },
+  { "kind": "log", "msg": "checkout failed: payments timed out" }
+]</code></pre>
+              <p>Spans and logs share one timeline. The peers tell you which host to ask next.</p>
+            </div>
+            <div role="tabpanel" id="p-snapshot" aria-labelledby="t-snapshot" tabindex="0" hidden>
+              <pre class="cmd"><code data-lang="sh">vela snapshot capture --pin --ttl 14d</code></pre>
+              <pre><code data-lang="json">"snapshot": {
+  "snapshot_id": "snap_246348ce67b05a6c37829aff849de128…",
+  "targets": [{ "streams": [
+    { "stream_id": "logs/checkout", "max_ordinal": "223" },
+    { "stream_id": "traces/checkout", "max_ordinal": "103" }
+  ] }]
 }</code></pre>
+              <p>A snapshot fixes what a query may read, and a pin keeps that data past its normal retention. Replays report <code>reproducible</code> or <code>snapshot_expired</code>.</p>
             </div>
-            <ul class="outcome-list">
-              <li><span class="pill ok">0</span><div><strong>complete</strong><p>Nothing is known to be missing — even when a fallback answered after the primary failed.</p></div></li>
-              <li><span class="pill warn">3</span><div><strong>unverified</strong><p>Remote sources (journald, VictoriaLogs, commands) cannot prove completeness.</p></div></li>
-              <li><span class="pill warn">3</span><div><strong>partial</strong><p>Unreadable files, retention, or a backend row cap removed some input.</p></div></li>
-              <li><span class="pill bad">1</span><div><strong>unavailable</strong><p>No source answered.</p></div></li>
-            </ul>
-          </div>
-          <div class="command-grid">
-            <div><code>vela query</code><p>Store, NDJSON/OTLP files, journald, VictoriaLogs, or a command. Boolean <code>--filter</code> over body, severity, attributes, resource, and scope.</p></div>
-            <div><code>vela agg</code><p>Group by any field and time bucket; count, errors, p50/p95/p99 from an exponential histogram.</p></div>
-            <div><code>vela agg --emit-metrics</code><p>OTel delta intervals written by atomic replace — recomputing never double counts.</p></div>
-            <div><code>vela metrics</code><p>Adds intervals up and names every missing, partial, or stale one.</p></div>
-            <div><code>vela serve · trace</code><p>Local OTLP/HTTP Protobuf &amp; JSON receiver plus cross-service <code>vela trace &lt;trace_id&gt;</code> timeline correlation.</p></div>
-            <div><code>vela maintain · tail · stats</code><p>Rotation, compression, and retention by age and size; newest records; store health.</p></div>
           </div>
         </div>
       </section>
 
-      <section class="section" id="tiers">
-        <div class="container">
-          <div class="section-heading">
-            <div><span class="section-kicker">Cost tiers</span><h2>Raw logs stay home. Signals travel.</h2></div>
-            <p>Each tier is smaller than the one before it, so the expensive part never leaves the machine.</p>
-          </div>
-          <div class="tier-grid">
-            <article class="tier"><span class="tier-tag">L0</span><h3>Raw logs</h3><p>Local stream directories, queried on demand. Plain files, rotated, compressed, and expired by age and size.</p></article>
-            <article class="tier"><span class="tier-tag">L1</span><h3>Metrics</h3><p>Low-cardinality metric intervals computed locally; small enough to upload as bounded aggregates.</p></article>
-            <article class="tier"><span class="tier-tag">L2</span><h3>State changes</h3><p>Compact <code>event</code> (≤ 4 KiB) with an <code>evidence_ref</code> pointing back to L0.</p></article>
-            <article class="tier tier-accent"><span class="tier-tag">L3</span><h3>Critical faults</h3><p>Events routed to an alert path, deduplicated per episode and capped per window.</p></article>
-          </div>
+      <section class="section wrap" id="how">
+        <div class="section-head">
+          <h2>Standard telemetry in, plain files on disk</h2>
+          <p>There is no Vela SDK. Point any official OpenTelemetry SDK at port 4318, and change one environment variable if you ever leave.</p>
         </div>
+        <ol class="path">
+          <li>
+            <h3>Collect</h3>
+            <p>Applications send logs, metrics and traces over OTLP/HTTP.</p>
+            <p>An optional process, <code>vela pull</code>, reads the systemd journal and Prometheus endpoints, and probes HTTP, DNS, TCP, certificates and units. It can run under its own account with no access to stored data.</p>
+          </li>
+          <li>
+            <h3>Store</h3>
+            <p>Logs and traces are NDJSON, compressed with zstd. Limits on age and size bound the disk use, and <code>rg</code>, <code>jq</code> and <code>zstdcat</code> can read every file.</p>
+            <pre class="tree"><code data-lang="text">/var/lib/vela
+├─ logs/checkout/
+│  ├─ active-…42.jsonl
+│  └─ seg-…41.jsonl.zst
+├─ traces/checkout/
+└─ raw-metrics-v1/</code></pre>
+          </li>
+          <li>
+            <h3>Ask</h3>
+            <p>Readers take no locks and need no running server. They can also read journald, VictoriaLogs, other files or any command.</p>
+            <p>Plans use one thread, and a quarter of its time, unless you raise the limit.</p>
+          </li>
+        </ol>
       </section>
 
-      <section class="section section-tint" id="sources">
-        <div class="container">
-          <div class="section-heading">
-            <div><span class="section-kicker">Zero single point of failure</span><h2>When one source is down, ask the next.</h2></div>
-            <p>Fallback uses the first source that has records, in priority order. Fan-out merges every source and reports the weakest coverage.</p>
-          </div>
-          <div class="source-flow" aria-label="Source fallback diagram">
-            <div class="source-node"><small>question</small><strong>vela query</strong><span>filters · window · limit</span></div>
-            <div class="source-arrow" aria-hidden="true">→</div>
-            <div class="source-stack">
-              <div class="source-node remote"><small>1 · remote</small><strong>VictoriaLogs</strong><span>unverified</span></div>
-              <div class="source-node remote"><small>2 · local</small><strong>journald</strong><span>unverified</span></div>
-              <div class="source-node local"><small>3 · local</small><strong>Vela store</strong><span>can prove complete</span></div>
-            </div>
-            <div class="source-arrow" aria-hidden="true">→</div>
-            <div class="source-node answer"><small>answer</small><strong>records + coverage</strong><span>reasons · sources_tried · exit code</span></div>
-          </div>
+      <section class="section split wrap">
+        <div>
+          <h2>Give an agent evidence, not a shell</h2>
+          <p>An agent gets five read-only MCP tools with size limits. Results mark telemetry as untrusted data and carry the same coverage fields, so a missing log is not read as “no errors”.</p>
+          <p>For other machines, <code>vela exec</code> runs as an SSH forced command. Its policy limits the operations, time window and result size, and refuses arbitrary paths.</p>
         </div>
+        <div class="panel"><pre><code data-lang="json">{
+  "mcpServers": {
+    "vela": {
+      "command": "vela",
+      "args": ["mcp", "--stdio", "--data-dir", "/var/lib/vela"]
+    }
+  }
+}</code>
+
+<code data-lang="text">vela_describe   vela_status   vela_query
+vela_evidence   vela_job</code></pre></div>
       </section>
 
-      <section class="section" id="capabilities">
-        <div class="container">
-          <div class="section-heading">
-            <div><span class="section-kicker">Capabilities</span><h2>What 0.3.0 ships.</h2></div>
-            <p>One static binary handles local OTLP/HTTP ingest, bounded plain-file retention, offline diagnosis, and optional signed remote uploads.</p>
-          </div>
-          <div class="table-wrap">
-            <table class="matrix">
-              <thead><tr><th scope="col">Capability</th><th scope="col">Local Daemon (<code>vela serve</code>)</th><th scope="col">Offline CLI (<code>vela</code>)</th><th scope="col">Application SDK</th></tr></thead>
+      <section class="section split flip wrap">
+        <div>
+          <h2>Test an alert on yesterday’s data</h2>
+          <p>Rules use a bounded expression language, a strict PromQL subset or SLO burn rates. <code>vela replay</code> runs a rule against retained history and shows when it would have fired, without sending anything.</p>
+          <p>Live alerts go to a signed webhook of at most 4 KiB, with a reference back to the local evidence.</p>
+        </div>
+        <div class="panel"><pre><code data-lang="toml">[[compute.rules]]
+version = 1
+id = "checkout-errors"
+input = "log"
+step_ms = 60000
+windows = { recent = { width_ms = 300000 } }
+fields = { level = { attr = "level", type = "string" } }
+when = "recent_total &gt;= 5 &amp;&amp; recent_bad * 10 &gt; recent_total"
+
+[compute.rules.reduce]
+bad = { op = "count_if", expr = "level == 'error'" }
+total = { op = "count" }
+
+</code><code data-lang="sh">$ vela replay --config vela.toml \
+    --rule checkout-errors --since 24h --json</code></pre></div>
+      </section>
+
+      <section class="section wrap" id="limits">
+        <div class="section-head">
+          <h2>Nothing leaves the machine unless you ask</h2>
+          <p>Forwarding is off by default. Each step below is a separate setting.</p>
+        </div>
+        <div class="limits">
+          <table>
+              <caption class="visually-hidden">Optional forwarding</caption>
+              <thead><tr><th scope="col">Setting</th><th scope="col">What is sent</th></tr></thead>
               <tbody>
-                <tr><th scope="row">OTLP/HTTP Logs</th><td><code>POST /v1/logs</code> (Protobuf &amp; JSON, gzip)</td><td><code>query</code>, <code>agg</code>, <code>tail</code>, <code>ingest</code></td><td>Any official OTel SDK</td></tr>
-                <tr><th scope="row">OTLP/HTTP Metrics</th><td><code>POST /v1/metrics</code> (Gauge, Delta Sum &amp; ExpHistogram)</td><td><code>metrics</code>, <code>agg --emit-metrics</code></td><td>Any official OTel SDK</td></tr>
-                <tr><th scope="row">OTLP/HTTP Traces</th><td><code>POST /v1/traces</code> (<code>off</code> / <code>errors_slow</code> / <code>summary</code> / <code>full</code>)</td><td><code>vela trace &lt;trace_id&gt;</code></td><td>Any official OTel SDK</td></tr>
-                <tr><th scope="row">Remote Sinks</th><td>Opt-in <code>otlp</code>, signed HMAC <code>webhook</code> (&le; 4 KiB), <code>command</code></td><td><code>config check</code>, <code>webhook test</code></td><td><code>spec/openapi.yaml</code></td></tr>
-                <tr><th scope="row">Embedded Rust store</th><td colspan="2">Workspace crates <code>vela-observability-core</code>, <code>vela-observability-fs</code>, <code>vela-observability-otlp</code>, <code>vela-observability-sources</code>, <code>vela-observability-server</code></td><td>Optional direct embed</td></tr>
+                <tr><th scope="row">Signed webhook</th><td>Alerts, fatal only unless you lower the threshold</td></tr>
+                <tr><th scope="row">OTLP export</th><td>Metrics you name, within an hourly byte limit</td></tr>
+                <tr><th scope="row"><code>vela ship</code></th><td>Summaries and error groups, to a hub or an edge relay you run</td></tr>
+                <tr><th scope="row">Raw relay</th><td>Raw records. The sender, the hub and its token must each allow it</td></tr>
               </tbody>
             </table>
+          <div class="panel caveats">
+            <h3>Know before you choose it</h3>
+            <ul>
+              <li>There is no dashboard. Vela is a command line, an HTTP query API and an MCP server.</li>
+              <li>A crash can lose the last moments of acknowledged logs. Vela does not sync every record to disk.</li>
+              <li>Delivery is not exactly once. Retries can store a record twice.</li>
+              <li>Stored evidence is not redacted. Protect the data directory like the application itself.</li>
+              <li>Vela is before 1.0, and formats can change between releases.</li>
+            </ul>
           </div>
         </div>
       </section>
 
-      <section class="section docs-section section-tint" id="docs">
-        <div class="container">
-          <div class="section-heading">
-            <div><span class="section-kicker">Documentation</span><h2>Go deeper when you need to.</h2></div>
+      <section class="section wrap" id="profiles">
+        <div class="section-head">
+          <h2>Pick a starting configuration</h2>
+          <p>All three use the same binary. They differ in what is kept and for how long. <a href="docs/profiles/">Compare them in full</a>.</p>
+        </div>
+        <div class="table-scroll" tabindex="0" role="region" aria-label="Configuration profiles">
+          <table class="profiles">
+            <thead><tr><th scope="col">Profile</th><th scope="col">For</th><th scope="col">Traces recorded</th><th scope="col">Logs kept</th><th scope="col">Disk limit</th></tr></thead>
+            <tbody>
+              <tr><th scope="row"><a href="https://github.com/dravengarden/vela/tree/main/examples/profiles/infra-ops">infra-ops</a></th><td>Production hosts and incident triage</td><td>Errors and slow requests</td><td>3 days</td><td>2 GiB</td></tr>
+              <tr><th scope="row"><a href="https://github.com/dravengarden/vela/tree/main/examples/profiles/agent-dev">agent-dev</a></th><td>Tracing long-running agents locally</td><td>All</td><td>7 days</td><td>8 GiB</td></tr>
+              <tr><th scope="row"><a href="https://github.com/dravengarden/vela/tree/main/examples/profiles/frontier-eval">frontier-eval</a></th><td>Repeatable evaluations with several graders</td><td>All</td><td>30 days</td><td>16 GiB</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="install" id="install">
+        <canvas data-sky="band" data-seed="41" data-rise="true" aria-hidden="true"></canvas>
+        <div class="split wrap">
+          <div>
+            <h2>Install Vela</h2>
+            <p>Build from source with a Rust toolchain. Vela runs on Linux and macOS. Collecting from journald needs Linux.</p>
+            <p>Packages for crates.io, npm and PyPI are not published yet. Release 0.3.0 predates the rename and still installs the command as <code>clio</code>.</p>
+            <div class="actions"><a class="button" href="docs/getting-started/">Get started</a><a href="docs/integration/">Connect an application</a></div>
           </div>
-          <div class="docs-grid">
-            <a class="doc-card" href="https://github.com/dravengarden/vela/blob/main/docs/install.md"><span class="card-index">01</span><h3>Install</h3><p>Packages, archives, checksums, and upgrades.</p><span class="card-arrow">Open →</span></a>
-            <a class="doc-card" href="https://github.com/dravengarden/vela/blob/main/docs/query-language.md"><span class="card-index">02</span><h3>Query language</h3><p>Filters, sources, coverage, and exit codes.</p><span class="card-arrow">Open →</span></a>
-            <a class="doc-card" href="https://github.com/dravengarden/vela/blob/main/docs/architecture.md"><span class="card-index">03</span><h3>Architecture</h3><p>Components, write and read paths, failure behaviour.</p><span class="card-arrow">Open →</span></a>
-            <a class="doc-card" href="https://github.com/dravengarden/vela/blob/main/docs/storage.md"><span class="card-index">04</span><h3>Storage</h3><p>Plain-file layout, recovery, retention, metric intervals.</p><span class="card-arrow">Open →</span></a>
-            <a class="doc-card" href="https://github.com/dravengarden/vela/blob/main/docs/otel-mapping.md"><span class="card-index">05</span><h3>OTel mapping</h3><p><code>record</code> and metric points versus OpenTelemetry.</p><span class="card-arrow">Open →</span></a>
-            <a class="doc-card" href="https://github.com/dravengarden/vela/blob/main/docs/integration.md"><span class="card-index">06</span><h3>Integration guide</h3><p>Official OTel SDK recipes and signed webhook receivers.</p><span class="card-arrow">Open →</span></a>
-            <a class="doc-card" href="https://github.com/dravengarden/vela/blob/main/docs/runbook.md"><span class="card-index">07</span><h3>Runbook</h3><p>Operating a stream: retention, full disk, cutover.</p><span class="card-arrow">Open →</span></a>
-            <a class="doc-card" href="https://github.com/dravengarden/vela/blob/main/spec/openapi.yaml"><span class="card-index">08</span><h3>OpenAPI 3.1 spec</h3><p>Wire contract and deterministic signing vectors.</p><span class="card-arrow">Open →</span></a>
-          </div>
+          <div class="panel code"><button type="button" data-copy>Copy</button><pre><code data-lang="sh">cargo install --locked \
+  --git https://github.com/dravengarden/vela vela-observability
+
+cat &gt; vela.toml &lt;&lt;'EOF'
+machine = "dev"
+[storage]
+data_dir = "/tmp/vela-data"
+[signals.traces]
+mode = "errors_slow"
+EOF
+
+vela config check --file vela.toml
+vela serve --config vela.toml</code></pre></div>
         </div>
       </section>
     </main>
 
-    <footer class="site-footer">
-      <div class="container footer-inner">
-        <a class="footer-brand" href="./"><img src="assets/vela-mark.svg" alt="">Vela</a>
-        <span class="footer-copy">Low-cost, OpenTelemetry-native logs and metrics. MIT.</span>
-        <nav class="footer-links" aria-label="Footer navigation"><a href="https://github.com/dravengarden/vela/blob/main/ROADMAP.md">Roadmap</a><a href="https://github.com/dravengarden/vela/blob/main/CHANGELOG.md">Changelog</a><a href="https://github.com/dravengarden/vela">GitHub</a><a href="https://github.com/dravengarden/vela/blob/main/SECURITY.md">Security</a></nav>
-      </div>
+    <footer class="site-footer wrap">
+      <p>Vela is a constellation: the sails of the ship Argo. MIT licensed.</p>
+      <nav aria-label="Footer">
+        <a href="docs/changelog/">Changelog</a>
+        <a href="docs/security/">Security</a>
+        <a href="https://github.com/dravengarden/vela/blob/main/spec/openapi.yaml">OpenAPI</a>
+        <a href="https://github.com/dravengarden/vela/blob/main/skills/vela/SKILL.md">Agent skill</a>
+      </nav>
     </footer>
+    <script src="sky.js" defer></script>
     <script src="app.js" defer></script>
   </body>
 </html>

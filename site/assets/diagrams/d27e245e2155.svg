@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 940 440" role="img" aria-label="Applications send OTLP to vela serve. It writes a local store that the command line reads, and can forward through a RemoteSink.">
+  <defs><marker id="tip" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto"><path d="M1 1 7 4 1 7"/></marker></defs>
+  <path d="M210 42C280 42 290 112 346 112" marker-end="url(#tip)"/>
+  <path d="M210 96C270 96 290 119 346 119" marker-end="url(#tip)"/>
+  <path d="M210 150C270 150 290 127 346 127" marker-end="url(#tip)"/>
+  <path d="M210 204C280 204 290 134 346 134" marker-end="url(#tip)"/>
+  <path d="M480 123H606" marker-end="url(#tip)"/>
+  <path d="M800 164V218" marker-end="url(#tip)"/>
+  <path d="M600 253H666" marker-end="url(#tip)"/>
+  <path d="M370 154C300 220 300 330 326 378" class="optional" marker-end="url(#tip)"/>
+  <path d="M500 377C590 377 610 335 676 335" class="optional" marker-end="url(#tip)"/>
+  <path d="M500 380C580 380 600 378 676 378" class="optional" marker-end="url(#tip)"/>
+  <path d="M500 389C590 389 610 421 676 421" class="optional" marker-end="url(#tip)"/>
+  <rect x="10" y="20" width="200" height="44" rx="10"/>
+  <text x="110" y="47" text-anchor="middle" class="name">Rust: tracing</text>
+  <rect x="10" y="74" width="200" height="44" rx="10"/>
+  <text x="110" y="101" text-anchor="middle" class="name">Go: slog</text>
+  <rect x="10" y="128" width="200" height="44" rx="10"/>
+  <text x="110" y="155" text-anchor="middle" class="name">TypeScript, Workers</text>
+  <rect x="10" y="182" width="200" height="44" rx="10"/>
+  <text x="110" y="209" text-anchor="middle" class="name">Python: logging</text>
+  <rect x="350" y="92" width="130" height="62" rx="10"/>
+  <text x="415" y="128" text-anchor="middle" class="name">vela serve</text>
+  <rect x="610" y="82" width="320" height="82" rx="10" class="store"/>
+  <text x="770" y="109" text-anchor="middle" class="name">Local store</text>
+  <text x="770" y="128" text-anchor="middle">logs/&lt;svc&gt;/  metrics/  traces/&lt;svc&gt;/</text>
+  <text x="770" y="147" text-anchor="middle">active.jsonl, seg.jsonl.zst, index</text>
+  <rect x="670" y="222" width="260" height="62" rx="10"/>
+  <text x="800" y="248.5" text-anchor="middle" class="name">vela query, agg, trace</text>
+  <text x="800" y="267.5" text-anchor="middle">direct disk read, no daemon</text>
+  <rect x="340" y="222" width="260" height="62" rx="10"/>
+  <text x="470" y="248.5" text-anchor="middle" class="name">Other sources</text>
+  <text x="470" y="267.5" text-anchor="middle">journald, VictoriaLogs, NDJSON</text>
+  <rect x="330" y="352" width="170" height="62" rx="10"/>
+  <text x="415" y="378.5" text-anchor="middle" class="name">RemoteSink</text>
+  <text x="415" y="397.5" text-anchor="middle">filter, redact, budget</text>
+  <rect x="680" y="318" width="250" height="34" rx="10"/>
+  <text x="805" y="340" text-anchor="middle" class="name">OTLP backend</text>
+  <rect x="680" y="361" width="250" height="34" rx="10"/>
+  <text x="805" y="383" text-anchor="middle" class="name">Webhook or alert router</text>
+  <rect x="680" y="404" width="250" height="34" rx="10"/>
+  <text x="805" y="426" text-anchor="middle" class="name">External adapter</text>
+  <text x="250" y="20" text-anchor="middle">OTLP/HTTP</text>
+  <text x="245" y="330" text-anchor="middle">optional</text>
+</svg>

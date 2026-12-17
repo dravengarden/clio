@@ -1,5 +1,5 @@
 {
-  description = "Vela — low-cost, multi-language observability core, high-speed segmented log store & CLI";
+  description = "Vela: local OpenTelemetry storage and diagnosis with explicit evidence coverage";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
   inputs.rust-overlay = {
@@ -61,7 +61,7 @@
               ];
               nativeBuildInputs = [ pkgs.pkg-config ];
               meta = {
-                description = "Vela — low-cost observability query and log store CLI";
+                description = "Local OpenTelemetry storage and diagnosis";
                 mainProgram = "vela";
                 platforms = pkgs.lib.platforms.linux;
               };
@@ -181,6 +181,9 @@
             ps.setuptools
             ps.wheel
             ps.twine
+            # Documentation site (scripts/build-site).
+            ps.markdown-it-py
+            ps.pygments
           ]))
         ];
       };

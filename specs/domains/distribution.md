@@ -71,6 +71,8 @@ installation and the shipped version. See
 
 CI runs just check and just release-tooling-check. Workflows pin actions by full commit
 SHA, disable checkout credential persistence and deploy site/ for documentation.
+scripts/build-site renders the Markdown documents into the static site and fails on
+a link to a missing file or heading. The site loads no third-party resources.
 Registry publication workflows run only on published non-prerelease tags, download
 matrix assets and verify sidecars; use trusted publishing in the release environment,
 not long-lived registry tokens. Crates publication is gated on trusted publishing being
@@ -88,10 +90,3 @@ core crate still builds for wasm32-unknown-unknown.
 
 - Verified-by: `check:release-tooling-check`
 - Verified-by: `check:check-rust`
-
-## Non-normative notes
-
-The top-level README describes one static CLI binary across Linux and macOS.
-This is release-description drift: the Mach-O acceptance rules allow system
-libraries, and Cargo builds from source. The executable distinction above is
-the verified release contract.

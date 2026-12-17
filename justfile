@@ -30,7 +30,7 @@ build-cli:
 
 # Static release gate: cargo deny, shellcheck, actionlint, private strings in
 # the tree, and the release/workflow contracts. Runs in CI.
-release-tooling-check: deny lint-shell lint-workflows scan-private test-release-contracts
+release-tooling-check: deny lint-shell lint-workflows scan-private test-release-contracts site-check
 
 deny:
     cargo deny --manifest-path rust/Cargo.toml check --config deny.toml
@@ -41,11 +41,22 @@ lint-shell:
 lint-workflows:
     actionlint
 
+# Build the website and check its links.
+site-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    out=$(mktemp -d); trap 'rm -rf "$out"' EXIT
+    scripts/build-site "$out"
+
+# Build the website into a directory for a local preview.
+site-build out:
+    scripts/build-site {{out}}
+
 scan-private:
     python3 tests/package/scan-private-strings.py --tree .
 
 test-release-contracts:
-    python3 -c 'import sys; [compile(open(p, encoding="utf-8").read(), p, "exec") for p in sys.argv[1:]]' scripts/release-matrix scripts/release-version scripts/registry-state scripts/create-release-archive.py tests/package/scan-private-strings.py packaging/pypi/vela-observability/setup.py packaging/pypi/vela-observability/vela/__init__.py
+    python3 -c 'import sys; [compile(open(p, encoding="utf-8").read(), p, "exec") for p in sys.argv[1:]]' scripts/release-matrix scripts/release-version scripts/registry-state scripts/create-release-archive.py scripts/build-site tests/package/scan-private-strings.py packaging/pypi/vela-observability/setup.py packaging/pypi/vela-observability/vela/__init__.py
     node --check packaging/npm/vela-observability/bin/vela.js
     scripts/release-version >/dev/null
     tests/release/workflows.sh

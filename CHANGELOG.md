@@ -1,6 +1,7 @@
 # Changelog
 
-All notable changes to Clio are documented here. Clio is pre-1.0; this file
+All notable changes to Vela are documented here. Vela was called Clio up to
+0.3.0, and is pre-1.0; this file
 records release-level changes. Every CLI distribution channel (GitHub Release archives, crates.io, npm, PyPI)
 shares one lockstep version.
 
@@ -9,9 +10,9 @@ shares one lockstep version.
 ### Added
 
 - Reproducible reads with `capture_snapshot` and `snapshot`, and
-  `clio snapshot capture|verify`. Results state `reproducible` or
+  `vela snapshot capture|verify`. Results state `reproducible` or
   `snapshot_expired` with reasons.
-- Durable log and trace stream pins with `clio pin create|list|release` and the
+- Durable log and trace stream pins with `vela pin create|list|release` and the
   opt-in, host-scoped `[pins_api]`.
 - `semi_join` and `left_join` assertion modes with typed `value_filter`.
 - Opt-in raw L0 export, relay and Hub import under ADR-0009, with separate

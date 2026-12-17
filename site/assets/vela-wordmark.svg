@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Vela" viewBox="0 0 184 44">
+  <defs><radialGradient id="hl"><stop offset="0" stop-color="#a9c4ff" stop-opacity=".75"/><stop offset=".4" stop-color="#7f9bff" stop-opacity=".25"/><stop offset="1" stop-color="#7f9bff" stop-opacity="0"/></radialGradient></defs>
+  <path d="M61.58 24.07L50.35 36.41M44.73 38.85L27.30 38.60M22.12 37.08L7.62 27.99M6.47 23.63L13.07 11.42M17.03 8.46L30.05 5.68M35.03 6.78L39.54 10.17M45.18 13.42L60.69 20.00" fill="none" stroke="#b4c6ff" stroke-width="0.9" stroke-opacity="0.8" stroke-linecap="round"/>
+  <circle cx="64.00" cy="21.40" r="7.00" fill="url(#hl)"/><circle cx="64.00" cy="21.40" r="2.00" fill="#fff"/>
+  <circle cx="48.09" cy="38.90" r="5.95" fill="url(#hl)"/><circle cx="48.09" cy="38.90" r="1.77" fill="#fff"/>
+  <circle cx="24.50" cy="38.56" r="3.50" fill="url(#hl)"/><circle cx="24.50" cy="38.56" r="1.25" fill="#fff"/>
+  <circle cx="5.00" cy="26.35" r="4.76" fill="url(#hl)"/><circle cx="5.00" cy="26.35" r="1.52" fill="#fff"/>
+  <circle cx="14.37" cy="9.03" r="3.15" fill="url(#hl)"/><circle cx="14.37" cy="9.03" r="1.18" fill="#fff"/>
+  <circle cx="32.79" cy="5.10" r="3.50" fill="url(#hl)"/><circle cx="32.79" cy="5.10" r="1.25" fill="#fff"/>
+  <circle cx="42.16" cy="12.14" r="5.60" fill="url(#hl)"/><circle cx="42.16" cy="12.14" r="1.70" fill="#fff"/>
+  <path transform="translate(79 4.36) scale(0.84)" d="M4 9L15.5 33L27 9M59 9H42.5V33H59M42.5 21H56M76 9V33H91.5M100 33L111.5 9L123 33" fill="none" stroke="#eef2ff" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

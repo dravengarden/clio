@@ -18,11 +18,12 @@ operations, and design records.
 ## Reading order
 
 1. [`README.md`](../README.md) — Overview, install, `vela serve`, and CLI quick start
-2. [`integration.md`](integration.md) — Official OpenTelemetry SDK recipes (Rust, Go, TypeScript, Python) and signed webhooks
-3. [`design/otel-blackbox.md`](design/otel-blackbox.md) — 0.3.0 architecture, local OTLP blackbox, `RemoteSink`, and OpenAPI 3.1 contract
-3. [`architecture.md`](architecture.md) — Components, write and read paths, source chain, metrics, events, failure behaviour
-4. [`query-language.md`](query-language.md) — Filters, sources, output, coverage, and exit codes
-5. [`runbook.md`](runbook.md) — Prometheus acquisition, metric rules and sizing, Linux journal acquisition, operating streams, retention, full disk, owner busy, legacy cutover, metric intervals
+2. [`getting-started.md`](getting-started.md) — Install, store a first record, and read coverage
+3. [`integration.md`](integration.md) — Official OpenTelemetry SDK recipes (Rust, Go, TypeScript, Python) and signed webhooks
+4. [`design/otel-blackbox.md`](design/otel-blackbox.md) — 0.3.0 architecture, local OTLP blackbox, `RemoteSink`, and OpenAPI 3.1 contract
+5. [`architecture.md`](architecture.md) — Components, write and read paths, source chain, metrics, events, failure behaviour
+6. [`query-language.md`](query-language.md) — Filters, sources, output, coverage, and exit codes
+7. [`runbook.md`](runbook.md) — Prometheus acquisition, metric rules and sizing, Linux journal acquisition, operating streams, retention, full disk, owner busy, legacy cutover, metric intervals
 
 ## Documents
 
@@ -47,6 +48,7 @@ operations, and design records.
 
 ### Operations
 
+- [`getting-started.md`](getting-started.md) — First record, first query, and how to read coverage
 - [`runbook.md`](runbook.md) — Inspecting and maintaining streams, retention changes, disk full, owner busy, damaged segments, legacy cutover, metric intervals, ingest, non-zero exits
 - [`install.md`](install.md) — Installing and upgrading the `vela` CLI (npm, PyPI, Cargo, GitHub Releases)
 - [`releasing.md`](releasing.md) — Release process and artifact verification

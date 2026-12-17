@@ -177,7 +177,7 @@ Do this once, before the first release, with the owner's accounts.
 
 1. **GitHub**: create the environment `release` (optionally with required
    reviewers) and enable GitHub Pages with "GitHub Actions" as the source
-   (`docs-pages.yml` deploys `site/`).
+   (`docs-pages.yml` builds `site/` and the documents with `scripts/build-site`).
 2. **npm**: create or confirm the `@dravengarden` scope. npm trusted
    publishing can only be configured for an existing package, so publish the
    first release's tarballs manually from the verified release directory
