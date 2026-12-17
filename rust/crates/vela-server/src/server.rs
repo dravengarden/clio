@@ -1915,22 +1915,14 @@ async fn handle_otlp(
         Ok(Err(Failed::Final(status, rpc_code, msg))) => {
             return otlp_error_response(is_json, status, rpc_code, &msg, false);
         }
-        Err(_) if matches!(signal, SignalPath::Metrics) => {
+        // Some of it may be stored, so the sender must not repeat it.
+        Err(_) => {
             return otlp_error_response(
                 is_json,
                 StatusCode::INTERNAL_SERVER_ERROR,
                 RPC_INTERNAL,
-                "uncertain metric publication",
+                "ingest worker failed, the request may be stored in part",
                 false,
-            );
-        }
-        Err(_) => {
-            return otlp_error_response(
-                is_json,
-                StatusCode::SERVICE_UNAVAILABLE,
-                RPC_UNAVAILABLE,
-                "ingest worker failed",
-                true,
             );
         }
     };
