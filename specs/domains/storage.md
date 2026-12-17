@@ -197,3 +197,65 @@ unknown tags, trailing data and inconsistent lengths.
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::exact_columns_flags_predictors_and_decimal`
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::corrupt_group_trailer_header_and_reauthenticated_footer`
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::manifest_rejects_invalid_format_level_and_offsets`
+
+### req-bk7x2m: Block index for sealed segments
+
+Compress a sealed generation as independent zstd frames, each with a content
+checksum, cut at line boundaries near 256 KiB of raw text and at most one record
+larger. The concatenation remains a valid `.zst` file that decompresses to the
+exact bytes of the raw generation. With the definitions in the block index, a
+block decodes without any other block.
+
+Publish `seg-<n>.blocks` before the version 6 index, which remains complete and
+remains the commit marker. Bind the file to its payload by the payload hash and
+length of that index. A missing, damaged, unknown or mismatched block index
+never hides a record: read the segment through the version 6 index instead.
+Reserve and charge its size as part of the generation, publish it with evidence
+access, and omit it when there is no room.
+Bound every allocation made while reading the file before trusting its lengths.
+
+Filters may have false positives and never false negatives. Omit a filter that
+would be incomplete. Build text filters from every maximal run of ASCII letters
+in every value that text search reads, and prune only on fragments that any match
+must contain, or on a run that is delimited on both sides in the search text.
+
+- Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::every_block_decodes_alone_with_its_own_definitions`
+- Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::a_search_text_can_start_and_end_within_words`
+- Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::no_damage_to_the_index_changes_an_answer_or_panics`
+- Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::an_index_of_another_payload_is_not_used`
+- Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::without_room_a_segment_is_sealed_without_an_index`
+
+### req-bq4n8t: Block selection and answers from counts
+
+Skip a block only when the trusted block index proves that none of its records
+match. Verify the frame checksum of each block that is read, and report a
+mismatch as unreadable while returning records from the other blocks. Results,
+order, truncation and coverage equal those of a full scan, except that damage in
+a skipped block is reported under req-bv6c3w.
+
+Answer counts by service and level, with an optional time range, from the index
+for blocks that lie wholly inside the range. Decode the others. Never mix the two
+for the same block. Replay and verification of a snapshot read whole generations.
+
+- Verified-by: `test:rust/crates/vela-cli/tests/blocks.rs::answers_do_not_depend_on_the_block_index`
+- Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::damage_in_one_block_leaves_the_others`
+- Verified-by: `test:rust/crates/vela-core/src/record.rs::intact_records_are_those_that_decode`
+
+### req-bv6c3w: Periodic verification of sealed segments
+
+`vela serve` rereads every sealed segment once a day within the background read
+limit, also after a restart, and checks it against the index. `vela maintain
+--verify` does the same on demand. Record the time of each check durably, and a
+damaged generation before reporting it.
+
+Skip blocks only within 3 days of the seal or the last recorded check. Verify the
+whole payload otherwise, and when the record is missing, unreadable or in the
+future. If the record of damage cannot be read, report `partial`. A query whose range can include a recorded generation
+reports `partial` with a reason, even when no block of it was read. Remove the
+record when the generation is reclaimed.
+
+- Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::damage_in_one_block_leaves_the_others`
+- Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::trust_ends_three_days_after_the_last_check`
+- Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::checks_are_due_once_a_day_and_forget_reclaimed_segments`
+- Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::only_the_owner_verifies`
+- Verified-by: `test:rust/crates/vela-server/src/store_manager.rs::sealed_segments_are_read_again_once_they_are_due`
