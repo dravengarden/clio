@@ -32,14 +32,9 @@ use vela_fs::{fs_security, raw};
 use vela_otlp::{OtlpMetricPoint, OtlpSpan, SpanProjection, service_name_from_def};
 
 #[cfg(test)]
-use std::sync::Weak;
-#[cfg(test)]
 use vela_core::{DataPoint, Number, PointValue};
 #[cfg(test)]
-use vela_fs::{
-    Coverage, INTERVAL_SCHEMA_V2, IntervalStatus, METRICS_LOSS_FILE, is_otlp_emitter_dir,
-    normalize_legacy_otlp_point, read_metric_loss_ledger,
-};
+use vela_fs::{Coverage, IntervalStatus};
 #[cfg(test)]
 use vela_otlp::{AggregationTemporality, OtlpMetricData};
 const METRIC_INTERVAL_MS: u64 = 60_000;
@@ -49,8 +44,6 @@ const WRITER_MEMORY: u64 = 64 * 1024;
 /// Bounded headroom held back from regular write admission so background retention's `pruned.json`
 /// replacement never exceeds `global_max_bytes` at a full cap (R13#14).
 const RETENTION_WATERMARK_RESERVE: u64 = 1024;
-#[cfg(test)]
-const MAX_POINTS_PER_INTERVAL: usize = 2_000;
 /// Temporary watermark file workspace reserved during stream segment/raw evictions (R16#23).
 const STREAM_WM_TEMP_BYTES: u64 = 1024;
 /// Dedicated preallocated watermark workspace budget permitted strictly for over-quota reclamation
@@ -59,17 +52,9 @@ const RECLAMATION_WM_BUDGET: u64 = 16 * 1024;
 
 const MAX_INTERVAL_FILE_BYTES: usize = 4 * 1024 * 1024;
 #[cfg(test)]
-const MAX_METRIC_NAME_BYTES: usize = 256;
-#[cfg(test)]
-const MAX_METRIC_UNIT_BYTES: usize = 64;
-#[cfg(test)]
-const MAX_SERVICE_NAME_BYTES: usize = 128;
-#[cfg(test)]
 use vela_core::raw::add_numbers_exact;
 #[cfg(test)]
 const MAX_METRIC_BUCKETS_PER_REQUEST: usize = 128;
-#[cfg(test)]
-const MAX_METRIC_FUTURE_SKEW_MS: u64 = 300_000;
 const METRICS_PRUNED_FILE: &str = "pruned_metrics.json";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -398,18 +383,6 @@ impl DiskReservation {
             }
         }
     }
-
-    /// Split `amount` reserved bytes into a separate reservation guard without touching `disk_acct` (R15#1).
-    #[cfg(test)]
-    fn split(&mut self, amount: u64) -> DiskReservation {
-        let take = amount.min(self.bytes);
-        self.bytes -= take;
-        DiskReservation {
-            acct: Arc::clone(&self.acct),
-            bytes: take,
-            is_watermark: self.is_watermark,
-        }
-    }
 }
 
 impl Drop for DiskReservation {
@@ -521,19 +494,6 @@ impl<'a> CommitGuard<'a> {
             acct,
             finished: false,
         }
-    }
-    #[cfg(test)]
-    fn commit_add(mut self, written_bytes: u64) {
-        let mut g = self
-            .acct
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if written_bytes > 0 {
-            g.total_bytes = g.total_bytes.saturating_add(written_bytes);
-            g.write_gen = g.write_gen.wrapping_add(1);
-        }
-        g.in_flight_commits = g.in_flight_commits.saturating_sub(1);
-        self.finished = true;
     }
 
     fn commit_delta(mut self, added: u64, removed: u64) {
@@ -935,12 +895,6 @@ pub struct StreamManager {
     logs_policy: Policy,
     traces_policy: Policy,
     started_at: Instant,
-    /// Lock hierarchy: always acquire `evict_lock` (Level 1) BEFORE any Level 2 lock
-    /// (`log_streams`, `trace_streams`, `metrics_state`). Never hold two Level 2 locks at once (#1).
-    /// In-process per-emitter serialization for OTLP metric ingestion so concurrent requests
-    /// to the same emitter wait cleanly while external `owner.lock` holders fail fast (R7#6).
-    #[cfg(test)]
-    metric_emitter_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
     evict_lock: Mutex<()>,
     log_streams: Mutex<StreamPool>,
     trace_streams: Mutex<StreamPool>,
@@ -1034,117 +988,21 @@ impl MetricsRetentionIndex {
             self.total_bytes = self.total_bytes.saturating_sub(prev.len);
         }
     }
-    #[cfg(test)]
-    fn oldest_end_ms(&self) -> Option<u64> {
-        self.by_end.first().map(|(end_ms, _)| *end_ms)
-    }
 }
 
 struct MetricsState {
-    #[cfg(test)]
-    emitters: BTreeSet<String>,
-    /// In-flight requests referencing emitters not yet committed on disk (`job.json`) (R9#14).
-    #[cfg(test)]
-    provisional_refs: HashMap<String, usize>,
-    /// Emitters whose directory was freshly created from `NotFound` by this daemon before first commit (R17#1).
-    #[cfg(test)]
-    created_dirs: HashSet<String>,
     index: MetricsRetentionIndex,
-    /// Set when `metrics_loss.json` was renamed into place but parent directory sync failed (R15#6).
-    #[cfg(test)]
-    loss_ledger_sync_dirty: bool,
-    /// Active in-flight `legacy_ingest_metrics` destination interval paths protected against concurrent eviction (R15#5).
-    active_pending_paths: HashMap<PathBuf, usize>,
-    /// Active in-flight `legacy_ingest_metrics` earliest interval end timestamps (`end_ms`) (R15#5).
-    active_pending_cutoffs: BTreeMap<u64, usize>,
 }
 
 impl MetricsState {
+    #[allow(clippy::unused_self)]
     fn is_path_protected(&self, path: &Path, local: &HashSet<PathBuf>) -> bool {
-        local.contains(path) || self.active_pending_paths.contains_key(path)
+        local.contains(path)
     }
 
+    #[allow(clippy::unused_self)]
     fn effective_max_evict_end_ms(&self, local_cap: Option<u64>) -> Option<u64> {
-        let active_min = self.active_pending_cutoffs.keys().next().copied();
-        match (local_cap, active_min) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        }
-    }
-}
-
-#[cfg(test)]
-struct PendingMetricsGuard<'a> {
-    state: &'a Mutex<MetricsState>,
-    paths: Vec<PathBuf>,
-    cutoff_ms: Option<u64>,
-}
-
-#[cfg(test)]
-impl<'a> PendingMetricsGuard<'a> {
-    fn register(
-        state: &'a Mutex<MetricsState>,
-        paths: Vec<PathBuf>,
-        cutoff_ms: Option<u64>,
-    ) -> Self {
-        let mut g = state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for p in &paths {
-            *g.active_pending_paths.entry(p.clone()).or_insert(0) += 1;
-        }
-        if let Some(c) = cutoff_ms {
-            *g.active_pending_cutoffs.entry(c).or_insert(0) += 1;
-        }
-        Self {
-            state,
-            paths,
-            cutoff_ms,
-        }
-    }
-
-    fn release_path(&mut self, path: &Path) {
-        if let Some(pos) = self.paths.iter().position(|p| p == path) {
-            let removed = self.paths.swap_remove(pos);
-            let mut g = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(cnt) = g.active_pending_paths.get_mut(&removed) {
-                *cnt = cnt.saturating_sub(1);
-                if *cnt == 0 {
-                    g.active_pending_paths.remove(&removed);
-                }
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-impl Drop for PendingMetricsGuard<'_> {
-    fn drop(&mut self) {
-        let mut g = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for p in self.paths.drain(..) {
-            if let Some(cnt) = g.active_pending_paths.get_mut(&p) {
-                *cnt = cnt.saturating_sub(1);
-                if *cnt == 0 {
-                    g.active_pending_paths.remove(&p);
-                }
-            }
-        }
-        if let Some(c) = self.cutoff_ms.take()
-            && let Some(cnt) = g.active_pending_cutoffs.get_mut(&c)
-        {
-            *cnt = cnt.saturating_sub(1);
-            if *cnt == 0 {
-                g.active_pending_cutoffs.remove(&c);
-            }
-        }
+        local_cap
     }
 }
 
@@ -1219,22 +1077,6 @@ impl StreamManager {
         };
         let known_logs = seed_stream_names(&logs_root);
         let known_traces = seed_stream_names(&traces_root);
-
-        #[cfg(test)]
-        let mut existing_emitters = BTreeSet::new();
-        #[cfg(test)]
-        if let Ok(entries) = fs::read_dir(&metrics_root) {
-            for entry in entries.flatten() {
-                if entry.file_type().ok().is_some_and(|ft| ft.is_dir())
-                    && let Some(name) = entry.file_name().to_str()
-                    && name.starts_with("otlp-")
-                    && name != "otlp-_other"
-                    && dir_has_committed_metric_data(&entry.path())
-                {
-                    existing_emitters.insert(name.to_owned());
-                }
-            }
-        }
 
         let global_max_bytes = parse_byte_size(&cfg.storage.global_max_bytes)?;
         let metrics_max_age_ms = parse_duration_ms(&cfg.signals.metrics.max_age)?;
@@ -1319,8 +1161,6 @@ impl StreamManager {
             logs_policy,
             traces_policy,
             started_at: Instant::now(),
-            #[cfg(test)]
-            metric_emitter_locks: Mutex::new(HashMap::new()),
             log_streams: Mutex::new(StreamPool {
                 open: BTreeMap::new(),
                 known: known_logs,
@@ -1338,18 +1178,7 @@ impl StreamManager {
                 closed: false,
             }),
             metrics_state: Mutex::new(MetricsState {
-                #[cfg(test)]
-                emitters: existing_emitters,
-                #[cfg(test)]
-                provisional_refs: HashMap::new(),
-                #[cfg(test)]
-                created_dirs: HashSet::new(),
                 index: init_metric_index,
-                #[cfg(test)]
-                loss_ledger_sync_dirty: metrics_root.join(METRICS_LOSS_FILE).exists()
-                    && fs_security::sync_dir(&metrics_root).is_err(),
-                active_pending_paths: HashMap::new(),
-                active_pending_cutoffs: BTreeMap::new(),
             }),
             evict_lock: Mutex::new(()),
             _metrics_file_lock: lock_file,
@@ -1611,39 +1440,6 @@ impl StreamManager {
             }
         }
         all_ok
-    }
-
-    /// Atomically top up an existing `DiskReservation` by `shortfall` bytes without double-reserving
-    /// already-held space (R13#10).
-    #[cfg(test)]
-    fn try_top_up_reservation_fast(&self, res: &mut DiskReservation, shortfall: u64) -> bool {
-        if shortfall == 0 {
-            return true;
-        }
-        let write_cap = write_admission_cap(self.global_max_bytes);
-        if self.writers_closed.load(Ordering::Acquire) {
-            return false;
-        }
-        let mut g = self
-            .disk_acct
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !g.needs_reconcile
-            && g.pending_unlink_sync_dirs.is_empty()
-            && !self.global_cap_exceeded.load(Ordering::Acquire)
-            && !self.writers_closed.load(Ordering::Acquire)
-            && g.total_bytes
-                .saturating_add(g.reserved_bytes)
-                .saturating_add(g.evict_pending_bytes)
-                .saturating_add(shortfall)
-                <= write_cap
-        {
-            g.reserved_bytes = g.reserved_bytes.saturating_add(shortfall);
-            res.bytes = res.bytes.saturating_add(shortfall);
-            true
-        } else {
-            false
-        }
     }
 
     /// Reserve `incoming_bytes` after evicting under `evict_lock` (Level 1), keeping `incoming_bytes`
@@ -2914,1655 +2710,6 @@ impl StreamManager {
         out
     }
 
-    /// Pre-cutover fixture. Ingest decoded OTLP metric points into `vela metrics`-compatible delta interval files.
-    #[cfg(test)]
-    pub fn legacy_ingest_metrics(&self, points: Vec<OtlpMetricPoint>) -> IngestOutcome {
-        self.legacy_ingest_metrics_with_rejects(points, Vec::new())
-    }
-
-    /// Ingest decoded OTLP metric points along with attributable decode rejections `(service, time_unix_nano)`
-    /// so any interval with decode-time losses persists `IntervalStatus::Partial` (#22).
-    #[cfg(test)]
-    pub fn legacy_ingest_metrics_with_rejects(
-        &self,
-        points: Vec<OtlpMetricPoint>,
-        decode_rejects: Vec<(Arc<str>, u64)>,
-    ) -> IngestOutcome {
-        self.legacy_ingest_metrics_with_rejects_full(points, decode_rejects, false)
-    }
-
-    #[cfg(test)]
-    fn release_provisional_metric_emitters(&self, provisional: &HashSet<String>) {
-        if provisional.is_empty() {
-            return;
-        }
-        let mut state = self
-            .metrics_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for emitter in provisional {
-            if let Some(cnt) = state.provisional_refs.get_mut(emitter) {
-                *cnt = cnt.saturating_sub(1);
-                if *cnt == 0 {
-                    state.provisional_refs.remove(emitter);
-                    let created_here = state.created_dirs.remove(emitter);
-                    let edir = self.data_dir.join("metrics").join(emitter);
-                    if !dir_has_committed_metric_data(&edir) {
-                        // Never unlink `owner.lock` in a directory this attempt did not create (R17#1).
-                        if created_here {
-                            let _ = fs::remove_file(edir.join("owner.lock"));
-                            let _ = fs::remove_dir(&edir);
-                            let _ = fs_security::sync_dir(&self.data_dir.join("metrics"));
-                        }
-                        state.emitters.remove(emitter);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Ingest decoded OTLP metric points with decode rejection attribution and overflow flag (#17, #18).
-    #[allow(clippy::too_many_lines)]
-    #[cfg(test)]
-    pub fn legacy_ingest_metrics_with_rejects_full(
-        &self,
-        points: Vec<OtlpMetricPoint>,
-        decode_rejects: Vec<(Arc<str>, u64)>,
-        decode_rejects_overflow: bool,
-    ) -> IngestOutcome {
-        let mut outcome = IngestOutcome::default();
-        if !self.metrics_enabled
-            || (points.is_empty() && decode_rejects.is_empty() && !decode_rejects_overflow)
-        {
-            outcome.dropped_by_policy = points.len() as u64;
-            return outcome;
-        }
-        if self.writers_closed.load(Ordering::Acquire) {
-            let n = points.len() as u64;
-            self.metrics_dropped.fetch_add(n, Ordering::Relaxed);
-            outcome.storage_failed += n.max(1);
-            outcome.retryable_storage_failure = true;
-            outcome.set_error("local metric writer closed");
-            return outcome;
-        }
-
-        let current_ms = now_epoch_ms();
-        let now_ns = current_ms.saturating_mul(1_000_000).max(1);
-        let interval_ns = METRIC_INTERVAL_MS * 1_000_000;
-        let cutoff_ms = current_ms.saturating_sub(self.metrics_max_age_ms);
-        let future_limit_ms = current_ms.saturating_add(MAX_METRIC_FUTURE_SKEW_MS);
-
-        // Phase 1a: validate service length and compute slugs ONCE per shared Arc<str> OUTSIDE
-        // `metrics_state` so oversized or repeated service names never stall ingestion/eviction (#6).
-        let mut ptr_slug_cache: HashMap<usize, Option<String>> = HashMap::new();
-        let mut str_slug_cache: HashMap<String, String> = HashMap::new();
-        let mut resolve_slug = |svc: &Arc<str>| -> Option<String> {
-            let ptr = Arc::as_ptr(svc).cast::<u8>() as usize;
-            if let Some(cached) = ptr_slug_cache.get(&ptr) {
-                return cached.clone();
-            }
-            if svc.len() > MAX_SERVICE_NAME_BYTES {
-                ptr_slug_cache.insert(ptr, None);
-                return None;
-            }
-            let slug = if let Some(s) = str_slug_cache.get(svc.as_ref()) {
-                s.clone()
-            } else {
-                let s = sanitize_service_slug(svc);
-                str_slug_cache.insert(svc.to_string(), s.clone());
-                s
-            };
-            ptr_slug_cache.insert(ptr, Some(slug.clone()));
-            Some(slug)
-        };
-
-        let mut pending_rejects: Vec<(String, u64)> = Vec::new();
-        for (svc, raw_ts_ns) in decode_rejects {
-            let ts_ns = if raw_ts_ns == 0 { now_ns } else { raw_ts_ns };
-            let k = ts_ns.saturating_sub(1) / interval_ns;
-            let interval_end_ms = k.saturating_add(1).saturating_mul(METRIC_INTERVAL_MS);
-            if interval_end_ms < cutoff_ms || interval_end_ms > future_limit_ms {
-                continue;
-            }
-            if let Some(slug) = resolve_slug(&svc) {
-                pending_rejects.push((slug, k));
-            }
-        }
-
-        let mut pending_points: Vec<(String, u64, OtlpMetricPoint)> = Vec::new();
-        let mut pending_point_rejects: Vec<(String, u64, &'static str)> = Vec::new();
-        for pt in points {
-            let ts_ns = if pt.time_unix_nano == 0 {
-                now_ns
-            } else {
-                pt.time_unix_nano
-            };
-            let k = ts_ns.saturating_sub(1) / interval_ns;
-            let interval_end_ms = k.saturating_add(1).saturating_mul(METRIC_INTERVAL_MS);
-            if interval_end_ms < cutoff_ms {
-                self.metrics_dropped.fetch_add(1, Ordering::Relaxed);
-                outcome.rejected += 1;
-                outcome.set_error("metric data point is older than signals.metrics.max_age");
-                continue;
-            }
-            if interval_end_ms > future_limit_ms {
-                self.metrics_dropped.fetch_add(1, Ordering::Relaxed);
-                outcome.rejected += 1;
-                outcome.set_error("metric data point timestamp is too far in the future");
-                continue;
-            }
-            let Some(slug) = resolve_slug(&pt.service) else {
-                let reason = "metric name, unit, or service exceeds metadata length bounds";
-                self.metrics_dropped.fetch_add(1, Ordering::Relaxed);
-                outcome.rejected += 1;
-                outcome.set_error(reason);
-                continue;
-            };
-            if pt.name.len() > MAX_METRIC_NAME_BYTES || pt.unit.len() > MAX_METRIC_UNIT_BYTES {
-                let reason = "metric name, unit, or service exceeds metadata length bounds";
-                self.metrics_dropped.fetch_add(1, Ordering::Relaxed);
-                outcome.rejected += 1;
-                outcome.set_error(reason);
-                pending_point_rejects.push((slug, k, reason));
-                continue;
-            }
-            let valid_num = |n: &vela_core::Number| -> bool {
-                match (n.as_int, n.as_double) {
-                    (Some(_), None) => true,
-                    (None, Some(d)) => d.is_finite(),
-                    _ => false,
-                }
-            };
-            let supported = match &pt.data {
-                OtlpMetricData::Gauge(n) => valid_num(n),
-                OtlpMetricData::Sum {
-                    value, temporality, ..
-                } => *temporality == AggregationTemporality::Delta && valid_num(value),
-                OtlpMetricData::ExpHistogram {
-                    histogram,
-                    temporality,
-                } => *temporality == AggregationTemporality::Delta && histogram.is_valid(),
-                OtlpMetricData::Histogram {
-                    histogram,
-                    temporality,
-                } => *temporality == AggregationTemporality::Delta && histogram.is_valid(),
-            };
-            if !supported {
-                let reason = "only gauge and delta-temporality sum/explicit-bucket histogram/exponential-histogram data points are supported";
-                self.metrics_dropped.fetch_add(1, Ordering::Relaxed);
-                outcome.rejected += 1;
-                outcome.set_error(reason);
-                pending_point_rejects.push((slug, k, reason));
-                continue;
-            }
-            pending_points.push((slug, k, pt));
-        }
-
-        // Phase 1b: map validated slugs to emitters under `metrics_state` ONLY (fast O(1) lookup, #6).
-        // Only writable points may provisionally claim new `max_streams` slots; rejection-only
-        // services without a committed emitter record conservative time-range loss markers so
-        // rejected traffic cannot exhaust `max_streams` or miss `otlp-_other` overflow (R9#6, R9#14).
-        let mut grouped: BTreeMap<(String, u64), Vec<OtlpMetricPoint>> = BTreeMap::new();
-        let mut pre_rejections: BTreeMap<(String, u64), String> = BTreeMap::new();
-        let mut provisional_emitters: HashSet<String> = HashSet::new();
-        let mut tentative_overflow_buckets: HashSet<(String, u64)> = HashSet::new();
-        let mut uncommitted_loss_ranges: Vec<(u64, u64)> = Vec::new();
-        {
-            let mut state = self
-                .metrics_state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut slug_to_emitter: HashMap<String, (String, bool)> = HashMap::new();
-            for (slug, k, pt) in pending_points {
-                let (emitter, is_tentative_overflow) =
-                    if let Some(entry) = slug_to_emitter.get(&slug) {
-                        entry.clone()
-                    } else {
-                        let candidate = format!("otlp-{slug}");
-                        let entry = if state.emitters.contains(&candidate) {
-                            if state.provisional_refs.contains_key(&candidate)
-                                && provisional_emitters.insert(candidate.clone())
-                            {
-                                *state.provisional_refs.entry(candidate.clone()).or_insert(0) += 1;
-                            }
-                            (candidate, false)
-                        } else if state.emitters.len() < self.max_streams {
-                            state.emitters.insert(candidate.clone());
-                            if provisional_emitters.insert(candidate.clone()) {
-                                *state.provisional_refs.entry(candidate.clone()).or_insert(0) += 1;
-                            }
-                            (candidate, false)
-                        } else {
-                            // Overflow while provisional slots are in-flight is tentative: a failed
-                            // provisional claim can later free a dedicated slot for this service (R10#13).
-                            ("otlp-_other".to_owned(), !state.provisional_refs.is_empty())
-                        };
-                        slug_to_emitter.insert(slug, entry.clone());
-                        entry
-                    };
-                if is_tentative_overflow {
-                    tentative_overflow_buckets.insert((emitter.clone(), k));
-                }
-                grouped.entry((emitter, k)).or_default().push(pt);
-            }
-            for (slug, k) in pending_rejects {
-                let candidate = format!("otlp-{slug}");
-                let resolved = slug_to_emitter
-                    .get(&slug)
-                    .and_then(|(em, tent)| (!*tent).then(|| em.clone()))
-                    .or_else(|| {
-                        (state.emitters.contains(&candidate)
-                            && !state.provisional_refs.contains_key(&candidate))
-                        .then_some(candidate)
-                    });
-                if let Some(emitter) = resolved {
-                    pre_rejections.entry((emitter, k)).or_insert_with(|| {
-                        "one or more metric points in interval were rejected during OTLP decode"
-                            .into()
-                    });
-                } else {
-                    uncommitted_loss_ranges.push((
-                        k.saturating_mul(METRIC_INTERVAL_MS),
-                        k.saturating_add(1).saturating_mul(METRIC_INTERVAL_MS),
-                    ));
-                }
-            }
-            for (slug, k, reason) in pending_point_rejects {
-                let candidate = format!("otlp-{slug}");
-                let resolved = slug_to_emitter
-                    .get(&slug)
-                    .and_then(|(em, tent)| (!*tent).then(|| em.clone()))
-                    .or_else(|| {
-                        (state.emitters.contains(&candidate)
-                            && !state.provisional_refs.contains_key(&candidate))
-                        .then_some(candidate)
-                    });
-                if let Some(emitter) = resolved {
-                    pre_rejections
-                        .entry((emitter, k))
-                        .or_insert_with(|| reason.to_owned());
-                } else {
-                    uncommitted_loss_ranges.push((
-                        k.saturating_mul(METRIC_INTERVAL_MS),
-                        k.saturating_add(1).saturating_mul(METRIC_INTERVAL_MS),
-                    ));
-                }
-            }
-        }
-
-        let mut all_buckets_vec: Vec<(String, u64)> = grouped
-            .keys()
-            .cloned()
-            .chain(pre_rejections.keys().cloned())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        // Bound per-request interval fan-out, preferring newest intervals (#18), and persist
-        // dropped buckets / overflow ranges into `metrics_loss.json` BEFORE writing any sibling
-        // bucket so already-complete intervals are never falsely reported as Complete (R7#12, R9#4, R9#6).
-        let mut dropped_loss_buckets: Vec<(String, u64)> = Vec::new();
-        if all_buckets_vec.len() > MAX_METRIC_BUCKETS_PER_REQUEST {
-            all_buckets_vec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            let overflow_buckets = all_buckets_vec.split_off(MAX_METRIC_BUCKETS_PER_REQUEST);
-            for key in overflow_buckets {
-                pre_rejections.remove(&key);
-                if let Some(dropped_pts) = grouped.remove(&key) {
-                    let n = dropped_pts.len() as u64;
-                    self.metrics_dropped.fetch_add(n, Ordering::Relaxed);
-                    outcome.rejected += n;
-                    outcome.set_error(
-                        "metric request exceeded maximum distinct interval buckets per request",
-                    );
-                }
-                dropped_loss_buckets.push(key);
-            }
-            all_buckets_vec.sort();
-        }
-        if decode_rejects_overflow {
-            for key in &all_buckets_vec {
-                pre_rejections.entry(key.clone()).or_insert_with(|| {
-                    "OTLP metric decode rejection metadata overflowed; interval may be incomplete"
-                        .into()
-                });
-            }
-        }
-        let mut pre_loss_buckets: Vec<(String, u64)> = Vec::new();
-        let mut exact_uncommitted_ranges: Vec<(u64, u64)> = uncommitted_loss_ranges;
-        for (em, bk) in &dropped_loss_buckets {
-            if !tentative_overflow_buckets.contains(&(em.clone(), *bk))
-                && self
-                    .data_dir
-                    .join("metrics")
-                    .join(em)
-                    .join("job.json")
-                    .exists()
-            {
-                pre_loss_buckets.push((em.clone(), *bk));
-            } else {
-                exact_uncommitted_ranges.push((
-                    bk.saturating_mul(METRIC_INTERVAL_MS),
-                    bk.saturating_add(1).saturating_mul(METRIC_INTERVAL_MS),
-                ));
-            }
-        }
-        let mut unattributed_ranges: Vec<(u64, u64)> = Vec::new();
-        if decode_rejects_overflow {
-            let mut lo = current_ms.saturating_sub(self.metrics_max_age_ms);
-            let mut hi = current_ms.saturating_add(MAX_METRIC_FUTURE_SKEW_MS);
-            for &(_, bk) in all_buckets_vec.iter().chain(dropped_loss_buckets.iter()) {
-                lo = lo.min(bk.saturating_mul(METRIC_INTERVAL_MS));
-                hi = hi.max(bk.saturating_add(1).saturating_mul(METRIC_INTERVAL_MS));
-            }
-            unattributed_ranges.push((lo, hi));
-        }
-        let pre_loss_buckets: Vec<(String, u64)> = pre_loss_buckets
-            .into_iter()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        let pre_loss_ranges: Vec<(u64, u64)> = {
-            let mut sorted = exact_uncommitted_ranges.clone();
-            sorted.extend_from_slice(&unattributed_ranges);
-            sorted.sort_unstable();
-            let mut merged: Vec<(u64, u64)> = Vec::new();
-            for (lo, hi) in sorted {
-                if let Some(last) = merged.last_mut()
-                    && lo <= last.1
-                {
-                    last.1 = last.1.max(hi);
-                } else {
-                    merged.push((lo, hi));
-                }
-            }
-            merged
-        };
-        if all_buckets_vec.is_empty() && pre_loss_buckets.is_empty() && pre_loss_ranges.is_empty() {
-            self.release_provisional_metric_emitters(&provisional_emitters);
-            return outcome;
-        }
-
-        let metrics_root = self.data_dir.join("metrics");
-        let durable_ledger = match read_metric_loss_ledger(&metrics_root) {
-            Ok(l) => l,
-            Err(err) => {
-                self.release_provisional_metric_emitters(&provisional_emitters);
-                let remaining: u64 = grouped.values().map(|v| v.len() as u64).sum();
-                self.write_errors.fetch_add(1, Ordering::Relaxed);
-                self.metrics_dropped.fetch_add(remaining, Ordering::Relaxed);
-                outcome.storage_failed += remaining.max(1);
-                outcome.retryable_storage_failure = true;
-                outcome.set_error(format!("read metric loss ledger: {err}"));
-                return outcome;
-            }
-        };
-        let mut pre_merged_ledger = durable_ledger.clone().unwrap_or_default();
-        for (em, bk) in &pre_loss_buckets {
-            pre_merged_ledger.record_bucket(em, *bk, METRIC_INTERVAL_MS);
-        }
-        for &(lo, hi) in &pre_loss_ranges {
-            pre_merged_ledger.record_range(lo, hi);
-        }
-        let loss_sync_dirty = self
-            .metrics_state
-            .lock()
-            .map_or(true, |g| g.loss_ledger_sync_dirty);
-        let pre_loss_has_entries = !pre_loss_buckets.is_empty() || !pre_loss_ranges.is_empty();
-        let pre_loss_ledger_unchanged = pre_loss_has_entries
-            && durable_ledger
-                .as_ref()
-                .is_some_and(|d| *d == pre_merged_ledger);
-        let pre_loss_sync_only = pre_loss_ledger_unchanged && loss_sync_dirty;
-        let pre_loss_is_noop =
-            !pre_loss_has_entries || (pre_loss_ledger_unchanged && !loss_sync_dirty);
-        if all_buckets_vec.is_empty() && pre_loss_is_noop {
-            self.release_provisional_metric_emitters(&provisional_emitters);
-            return outcome;
-        }
-        let (pre_loss_buckets, pre_loss_ranges) = if pre_loss_is_noop {
-            (Vec::new(), Vec::new())
-        } else {
-            (pre_loss_buckets, pre_loss_ranges)
-        };
-
-        let earliest_end_ms = all_buckets_vec
-            .iter()
-            .map(|(_, k)| k.saturating_add(1).saturating_mul(METRIC_INTERVAL_MS))
-            .chain(
-                pre_loss_buckets
-                    .iter()
-                    .map(|(_, k)| k.saturating_add(1).saturating_mul(METRIC_INTERVAL_MS)),
-            )
-            .chain(exact_uncommitted_ranges.iter().map(|&(_, hi)| hi))
-            .chain(unattributed_ranges.iter().map(|&(lo, _)| lo))
-            .min();
-
-        let pre_encoded_len = serde_json::to_vec(&pre_merged_ledger).map_or(0, |v| v.len() as u64);
-        let mut worst_case_ledger = pre_merged_ledger;
-        for (em, bk) in &all_buckets_vec {
-            worst_case_ledger.record_bucket(em, *bk, METRIC_INTERVAL_MS);
-        }
-        let worst_encoded_len =
-            serde_json::to_vec(&worst_case_ledger).map_or(0, |v| v.len() as u64);
-        let existing_loss_len =
-            fs::symlink_metadata(metrics_root.join(METRICS_LOSS_FILE)).map_or(0, |m| m.len());
-        let has_pre_loss = !pre_loss_buckets.is_empty() || !pre_loss_ranges.is_empty();
-        let need_loss_headroom = has_pre_loss || !all_buckets_vec.is_empty();
-        let loss_headroom_bytes = if need_loss_headroom {
-            let net_growth = worst_encoded_len.saturating_sub(existing_loss_len);
-            worst_encoded_len
-                .saturating_add(net_growth)
-                .saturating_add(1024)
-        } else {
-            0
-        };
-        let pre_protected_paths: HashSet<PathBuf> = all_buckets_vec
-            .iter()
-            .map(|(em, k)| {
-                self.data_dir
-                    .join("metrics")
-                    .join(em)
-                    .join(format!("{k:020}.json"))
-            })
-            .collect();
-        // Register pending paths & earliest cutoff in `MetricsState` for concurrent eviction safety (R15#5).
-        let mut pending_metrics_guard = PendingMetricsGuard::register(
-            &self.metrics_state,
-            pre_protected_paths.iter().cloned().collect(),
-            earliest_end_ms,
-        );
-        // Reserve upfront ONLY for the actual `pre_merged_ledger` (never unvalidated sibling
-        // buckets, R16#4), and require ZERO disk reservation for a sync-only equal-ledger retry (R16#10).
-        let mut pre_loss_reservation: Option<DiskReservation> = if has_pre_loss
-            && !pre_loss_sync_only
-        {
-            let pre_need = pre_encoded_len
-                .saturating_add(pre_encoded_len.saturating_sub(existing_loss_len))
-                .saturating_add(512);
-            let Some(res) = self.try_reserve_disk_fast(pre_need).or_else(|| {
-                self.try_reserve_disk_evict(pre_need, &pre_protected_paths, earliest_end_ms, None)
-            }) else {
-                drop(pending_metrics_guard);
-                self.release_provisional_metric_emitters(&provisional_emitters);
-                let remaining: u64 = grouped.values().map(|v| v.len() as u64).sum();
-                self.write_errors.fetch_add(1, Ordering::Relaxed);
-                self.metrics_dropped.fetch_add(remaining, Ordering::Relaxed);
-                outcome.storage_failed += remaining.max(1);
-                outcome.retryable_storage_failure = true;
-                outcome.set_error("insufficient disk headroom for metric loss ledger");
-                return outcome;
-            };
-            Some(res)
-        } else if loss_headroom_bytes > 0 {
-            self.try_reserve_disk_fast(loss_headroom_bytes)
-        } else {
-            None
-        };
-        if (!pre_loss_buckets.is_empty() || !pre_loss_ranges.is_empty())
-            && let Err(err) = self.record_metric_loss(
-                &pre_loss_buckets,
-                &pre_loss_ranges,
-                Some(&mut pre_loss_reservation),
-            )
-        {
-            drop(pre_loss_reservation);
-            self.release_provisional_metric_emitters(&provisional_emitters);
-            let remaining: u64 = grouped.values().map(|v| v.len() as u64).sum();
-            self.metrics_dropped.fetch_add(remaining, Ordering::Relaxed);
-            outcome.storage_failed += remaining.max(1);
-            outcome.retryable_storage_failure = true;
-            outcome.set_error(err);
-            return outcome;
-        }
-
-        let mut succeeded_for_observer: Vec<Arc<OtlpMetricPoint>> = Vec::new();
-        let mut any_replay_sensitive_commit = false;
-        let mut pending_bucket_paths: HashSet<PathBuf> = all_buckets_vec
-            .iter()
-            .map(|(em, k)| {
-                self.data_dir
-                    .join("metrics")
-                    .join(em)
-                    .join(format!("{k:020}.json"))
-            })
-            .collect();
-        let mut pending_bucket_ends: BTreeMap<(String, u64), u64> = all_buckets_vec
-            .iter()
-            .map(|(em, k)| {
-                (
-                    (em.clone(), *k),
-                    k.saturating_add(1).saturating_mul(METRIC_INTERVAL_MS),
-                )
-            })
-            .collect();
-        let mut remaining_buckets: BTreeSet<(String, u64)> =
-            all_buckets_vec.iter().cloned().collect();
-        for (emitter, k) in all_buckets_vec {
-            remaining_buckets.remove(&(emitter.clone(), k));
-            let bucket = grouped.remove(&(emitter.clone(), k)).unwrap_or_default();
-            let pre_reason = pre_rejections.remove(&(emitter.clone(), k));
-            let dir = self.data_dir.join("metrics").join(&emitter);
-            let path = dir.join(format!("{k:020}.json"));
-            let job_path = dir.join("job.json");
-            let start_ns = k.saturating_mul(interval_ns);
-            let interval_end_ms = k.saturating_add(1).saturating_mul(METRIC_INTERVAL_MS);
-
-            let bucket_has_points = !bucket.is_empty();
-            let is_tentative_bucket = tentative_overflow_buckets.contains(&(emitter.clone(), k));
-            let mut bucket_needs_loss = pre_reason.is_some();
-            let mut bucket_had_rejected = pre_reason.is_some();
-            let mut tentative_loss_published = false;
-            let mut bucket_synced = false;
-            let mut bucket_wrote = false;
-            let storage_failed_before = outcome.storage_failed;
-
-            let inproc_emitter_mutex = self.emitter_inproc_lock(&emitter);
-            let _inproc_guard = inproc_emitter_mutex
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-            'bucket: {
-                let dir_exists = match fs::symlink_metadata(&dir) {
-                    Ok(_) => true,
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
-                    Err(err) => {
-                        let n = bucket.len() as u64;
-                        if n > 0 {
-                            self.write_errors.fetch_add(1, Ordering::Relaxed);
-                            self.metrics_dropped.fetch_add(n, Ordering::Relaxed);
-                            outcome.storage_failed += n;
-                            outcome.set_error(format!(
-                                "inspect metric emitter directory `{}`: {err}",
-                                dir.display()
-                            ));
-                        }
-                        break 'bucket;
-                    }
-                };
-
-                if !dir_exists && bucket.is_empty() {
-                    break 'bucket;
-                }
-
-                let mut emitter_lock: Option<File> = if dir_exists {
-                    if let Err(err) = validate_otlp_job_record(&dir, &emitter, METRIC_INTERVAL_MS) {
-                        let n = bucket.len() as u64;
-                        if n > 0 {
-                            self.write_errors.fetch_add(1, Ordering::Relaxed);
-                            self.metrics_dropped.fetch_add(n, Ordering::Relaxed);
-                            outcome.storage_failed += n;
-                            outcome.set_error(format!(
-                            "existing metric job `{}` is invalid or owned by non-OTLP emitter: {err}",
-                            job_path.display()
-                        ));
-                        }
-                        break 'bucket;
-                    }
-                    match lock_metrics_emitter_with_access(&dir, self.evidence_access) {
-                        Ok(guard) => Some(guard),
-                        Err(err) => {
-                            let n = bucket.len() as u64;
-                            if n > 0 {
-                                self.write_errors.fetch_add(1, Ordering::Relaxed);
-                                self.metrics_dropped.fetch_add(n, Ordering::Relaxed);
-                                outcome.storage_failed += n;
-                                outcome.set_error(format!(
-                                    "lock OTLP metric emitter `{emitter}`: {err}"
-                                ));
-                            }
-                            break 'bucket;
-                        }
-                    }
-                } else {
-                    None
-                };
-
-                let mut pre_reservation: Option<DiskReservation> = None;
-                let mut retries = 0_u8;
-
-                loop {
-                    let mut state = self
-                        .metrics_state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if self.writers_closed.load(Ordering::Acquire) {
-                        let n = bucket.len() as u64;
-                        self.metrics_dropped.fetch_add(n, Ordering::Relaxed);
-                        outcome.storage_failed += n.max(1);
-                        outcome.retryable_storage_failure = true;
-                        outcome.set_error("local metric writer closed");
-                        break;
-                    }
-
-                    // Revalidate `job.json` under the emitter lock (#14, #16).
-                    let job_exists = match validate_otlp_job_record(
-                        &dir,
-                        &emitter,
-                        METRIC_INTERVAL_MS,
-                    ) {
-                        Ok(exists) => exists,
-                        Err(err) => {
-                            let n = bucket.len() as u64;
-                            if n > 0 {
-                                self.write_errors.fetch_add(1, Ordering::Relaxed);
-                                self.metrics_dropped.fetch_add(n, Ordering::Relaxed);
-                                outcome.storage_failed += n;
-                                outcome.set_error(format!(
-                                "existing metric job `{}` is invalid or owned by non-OTLP emitter: {err}",
-                                job_path.display()
-                            ));
-                            }
-                            break;
-                        }
-                    };
-
-                    let interval_start_ms = k.saturating_mul(METRIC_INTERVAL_MS);
-                    let fresh_interval_state = || match self.read_metrics_pruned_watermark() {
-                        Err(_) => (
-                            0_u64,
-                            Vec::new(),
-                            IntervalStatus::Partial,
-                            Coverage {
-                                complete: false,
-                                unreadable_files: 1,
-                                retention_gap: true,
-                                pruned_until_ms: None,
-                            },
-                            Some("metrics pruned watermark is unreadable".into()),
-                        ),
-                        Ok(on_disk_wm) => {
-                            let cached_wm = self.synced_metrics_pruned_wm.load(Ordering::Acquire);
-                            let pruned_wm = match (on_disk_wm, cached_wm) {
-                                (Some(a), b) if b > 0 => Some(a.max(b)),
-                                (Some(a), _) => Some(a),
-                                (None, b) if b > 0 => Some(b),
-                                (None, _) => None,
-                            };
-                            if pruned_wm.is_some_and(|wm| interval_end_ms <= wm) {
-                                (
-                                0_u64,
-                                Vec::new(),
-                                IntervalStatus::Partial,
-                                Coverage {
-                                    complete: false,
-                                    unreadable_files: 0,
-                                    retention_gap: true,
-                                    pruned_until_ms: pruned_wm,
-                                },
-                                Some(
-                                    "interval was previously pruned by metric retention or global cap"
-                                        .into(),
-                                ),
-                            )
-                            } else if self.metric_loss_affects(
-                                &emitter,
-                                k,
-                                interval_start_ms,
-                                interval_end_ms,
-                            ) {
-                                (
-                                    0_u64,
-                                    Vec::new(),
-                                    IntervalStatus::Partial,
-                                    Coverage {
-                                        complete: false,
-                                        unreadable_files: 0,
-                                        retention_gap: false,
-                                        pruned_until_ms: None,
-                                    },
-                                    Some("metrics loss recorded for interval".into()),
-                                )
-                            } else {
-                                (
-                                    0_u64,
-                                    Vec::new(),
-                                    IntervalStatus::Complete,
-                                    Coverage {
-                                        complete: true,
-                                        unreadable_files: 0,
-                                        retention_gap: false,
-                                        pruned_until_ms: None,
-                                    },
-                                    None,
-                                )
-                            }
-                        }
-                    };
-
-                    // Always check for an existing target file under the emitter lock even when
-                    // `job.json` is absent (preserve orphaned files for recovery!), and validate
-                    // existing intervals with the exact same `valid_interval` validator used by
-                    // `read_metrics` (#13, #16, R7#14).
-                    let expected_job = JobRecord {
-                        emitter: emitter.clone(),
-                        job_hash: OTLP_INGEST_JOB_HASH.into(),
-                        interval_ms: METRIC_INTERVAL_MS,
-                    };
-                    let (
-                        existing_file_len,
-                        existing_points,
-                        mut interval_status,
-                        mut interval_coverage,
-                        mut stale_reason,
-                    ) = if job_exists {
-                        match read_private_file_bounded(&path, MAX_INTERVAL_FILE_BYTES) {
-                            Ok(bytes) => {
-                                let len = bytes.len() as u64;
-                                match serde_json::from_slice::<IntervalFile>(&bytes) {
-                                    Ok(mut existing) => {
-                                        if !valid_interval(&existing, &expected_job, k) {
-                                            let n = bucket.len() as u64;
-                                            if n > 0 {
-                                                self.write_errors.fetch_add(1, Ordering::Relaxed);
-                                                self.metrics_dropped
-                                                    .fetch_add(n, Ordering::Relaxed);
-                                                outcome.storage_failed += n;
-                                                outcome.set_error(format!(
-                                                "existing metric interval `{}` failed interval validation; preserving for recovery",
-                                                path.display()
-                                            ));
-                                            }
-                                            break;
-                                        }
-                                        let allow_legacy = existing.schema != INTERVAL_SCHEMA_V2
-                                            && existing
-                                                .points
-                                                .iter()
-                                                .all(|p| p.stream_meta.is_empty());
-                                        let mut legacy_ambiguous = false;
-                                        if allow_legacy {
-                                            let schema = existing.schema.clone();
-                                            for dp in &mut existing.points {
-                                                if normalize_legacy_otlp_point(
-                                                    &schema, &emitter, dp,
-                                                ) {
-                                                    legacy_ambiguous = true;
-                                                }
-                                            }
-                                        }
-                                        if legacy_ambiguous {
-                                            existing.status = IntervalStatus::Partial;
-                                            existing.coverage.complete = false;
-                                            if existing.stale_reason.is_none() {
-                                                existing.stale_reason = Some(
-                                                "legacy v1 interval contains ambiguous vela.unit attribute"
-                                                    .into(),
-                                            );
-                                            }
-                                        }
-                                        (
-                                            len,
-                                            existing.points,
-                                            existing.status,
-                                            existing.coverage,
-                                            existing.stale_reason,
-                                        )
-                                    }
-                                    Err(err) => {
-                                        let n = bucket.len() as u64;
-                                        if n > 0 {
-                                            self.write_errors.fetch_add(1, Ordering::Relaxed);
-                                            self.metrics_dropped.fetch_add(n, Ordering::Relaxed);
-                                            outcome.storage_failed += n;
-                                            outcome.set_error(format!(
-                                            "existing metric interval `{}` is unreadable: {err}",
-                                            path.display()
-                                        ));
-                                        }
-                                        break;
-                                    }
-                                }
-                            }
-                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                                fresh_interval_state()
-                            }
-                            Err(err) => {
-                                let n = bucket.len() as u64;
-                                if n > 0 {
-                                    self.write_errors.fetch_add(1, Ordering::Relaxed);
-                                    self.metrics_dropped.fetch_add(n, Ordering::Relaxed);
-                                    outcome.storage_failed += n;
-                                    outcome.set_error(format!(
-                                        "read metric interval `{}`: {err}",
-                                        path.display()
-                                    ));
-                                }
-                                break;
-                            }
-                        }
-                    } else {
-                        match fs::symlink_metadata(&path) {
-                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                                fresh_interval_state()
-                            }
-                            Ok(_) => {
-                                let n = bucket.len() as u64;
-                                if n > 0 {
-                                    self.write_errors.fetch_add(1, Ordering::Relaxed);
-                                    self.metrics_dropped.fetch_add(n, Ordering::Relaxed);
-                                    outcome.storage_failed += n;
-                                    outcome.set_error(format!(
-                                    "existing orphaned metric interval `{}` without job.json; preserving for recovery",
-                                    path.display()
-                                ));
-                                }
-                                break;
-                            }
-                            Err(err) => {
-                                let n = bucket.len() as u64;
-                                if n > 0 {
-                                    self.write_errors.fetch_add(1, Ordering::Relaxed);
-                                    self.metrics_dropped.fetch_add(n, Ordering::Relaxed);
-                                    outcome.storage_failed += n;
-                                    outcome.set_error(format!(
-                                        "inspect metric interval `{}`: {err}",
-                                        path.display()
-                                    ));
-                                }
-                                break;
-                            }
-                        }
-                    };
-
-                    let mut series_map: BTreeMap<SeriesMergeKey, DataPoint> = BTreeMap::new();
-                    let mut series_json_lens: BTreeMap<SeriesMergeKey, usize> = BTreeMap::new();
-                    let mut points_json_bytes = 256_usize;
-                    let mut existing_merge_failed: Option<&'static str> = None;
-                    for dp in existing_points {
-                        let key = series_merge_key(&dp);
-                        if let Err(err) = merge_data_point(&mut series_map, key.clone(), dp) {
-                            existing_merge_failed = Some(err);
-                            break;
-                        }
-                        if let Some(cur) = series_map.get(&key) {
-                            let len = serde_json::to_vec(cur).map_or(0, |b| b.len() + 1);
-                            let prev = series_json_lens.insert(key, len).unwrap_or(0);
-                            points_json_bytes =
-                                points_json_bytes.saturating_sub(prev).saturating_add(len);
-                        }
-                    }
-                    if let Some(merge_err) = existing_merge_failed {
-                        let n = bucket.len() as u64;
-                        self.write_errors.fetch_add(1, Ordering::Relaxed);
-                        self.metrics_dropped.fetch_add(n, Ordering::Relaxed);
-                        outcome.storage_failed += n.max(1);
-                        outcome.set_error(format!(
-                            "existing metric interval `{}` merge failed ({merge_err}); preserving original file",
-                            path.display()
-                        ));
-                        if self
-                            .record_metric_loss_locked(
-                                &mut state,
-                                &[(emitter.clone(), k)],
-                                &[],
-                                Some(&mut pre_loss_reservation),
-                            )
-                            .is_err()
-                        {
-                            bucket_needs_loss = true;
-                        }
-                        break;
-                    }
-
-                    let is_other_emitter = emitter == "otlp-_other";
-                    let mut bucket_accepted: Vec<Arc<OtlpMetricPoint>> =
-                        Vec::with_capacity(bucket.len());
-                    let mut local_rejected = 0_u64;
-                    let mut local_error: Option<String> = None;
-                    let mut lost_in_interval = pre_reason.is_some();
-                    if let Some(reason) = &pre_reason
-                        && stale_reason.is_none()
-                    {
-                        stale_reason = Some(reason.clone());
-                    }
-
-                    for pt in &bucket {
-                        let ts_ns = if pt.time_unix_nano == 0 {
-                            now_ns
-                        } else {
-                            pt.time_unix_nano
-                        };
-                        let (value, non_monotonic) = match &pt.data {
-                            OtlpMetricData::Gauge(n) => (PointValue::Gauge(*n), false),
-                            OtlpMetricData::Sum {
-                                value,
-                                is_monotonic,
-                                ..
-                            } => (PointValue::Sum(*value), !*is_monotonic),
-                            OtlpMetricData::ExpHistogram { histogram, .. } => {
-                                (PointValue::ExpHistogram(histogram.clone()), false)
-                            }
-                            OtlpMetricData::Histogram { histogram, .. } => {
-                                (PointValue::Histogram(histogram.clone()), false)
-                            }
-                        };
-
-                        let attrs: serde_json::Map<String, Value> = pt
-                            .attributes
-                            .iter()
-                            .map(|(k, v)| (k.clone(), v.clone()))
-                            .collect();
-                        let mut stream_meta = serde_json::Map::new();
-                        if is_other_emitter {
-                            stream_meta
-                                .insert("service".into(), Value::String(pt.service.to_string()));
-                        }
-                        if !pt.stream_fingerprint.is_empty() {
-                            stream_meta.insert(
-                                "stream".into(),
-                                Value::String(pt.stream_fingerprint.to_string()),
-                            );
-                        }
-                        if !pt.unit.is_empty() {
-                            stream_meta.insert("unit".into(), Value::String(pt.unit.to_string()));
-                        }
-                        if non_monotonic {
-                            stream_meta.insert("monotonic".into(), Value::Bool(false));
-                        }
-
-                        let dp = DataPoint {
-                            name: pt.name.to_string(),
-                            attributes: attrs,
-                            stream_meta,
-                            start_time_unix_nano: start_ns,
-                            time_unix_nano: ts_ns,
-                            value,
-                        };
-                        let key = series_merge_key(&dp);
-                        let prev_dp = series_map.get(&key).cloned();
-                        let prev_len = series_json_lens.get(&key).copied().unwrap_or(0);
-                        if prev_dp.is_none() && series_map.len() >= MAX_POINTS_PER_INTERVAL {
-                            local_rejected += 1;
-                            if local_error.is_none() {
-                                local_error = Some("metric interval series cap exceeded".into());
-                            }
-                            lost_in_interval = true;
-                            continue;
-                        }
-                        match merge_data_point(&mut series_map, key.clone(), dp) {
-                            Ok(()) => {
-                                let new_dp_len = series_map
-                                    .get(&key)
-                                    .and_then(|cur| serde_json::to_vec(cur).ok())
-                                    .map_or(MAX_INTERVAL_FILE_BYTES + 1, |b| b.len() + 1);
-                                let projected = points_json_bytes
-                                    .saturating_sub(prev_len)
-                                    .saturating_add(new_dp_len);
-                                if projected > MAX_INTERVAL_FILE_BYTES {
-                                    if let Some(old) = prev_dp {
-                                        series_map.insert(key, old);
-                                    } else {
-                                        series_map.remove(&key);
-                                    }
-                                    local_rejected += 1;
-                                    if local_error.is_none() {
-                                        local_error = Some(
-                                            "metric interval serialized byte cap exceeded".into(),
-                                        );
-                                    }
-                                    lost_in_interval = true;
-                                    continue;
-                                }
-                                points_json_bytes = projected;
-                                series_json_lens.insert(key, new_dp_len);
-                                bucket_accepted.push(Arc::new(pt.clone()));
-                            }
-                            Err(reason) => {
-                                local_rejected += 1;
-                                if local_error.is_none() {
-                                    local_error = Some(reason.into());
-                                }
-                                lost_in_interval = true;
-                            }
-                        }
-                    }
-
-                    if lost_in_interval || local_rejected > 0 {
-                        bucket_needs_loss = true;
-                        bucket_had_rejected = true;
-                    }
-                    if lost_in_interval {
-                        interval_status = IntervalStatus::Partial;
-                        interval_coverage.complete = false;
-                        if stale_reason.is_none() {
-                            stale_reason =
-                                Some("some series or points in interval were rejected".into());
-                        }
-                    }
-
-                    if bucket_accepted.is_empty() && (!lost_in_interval || !job_exists) {
-                        if local_rejected > 0 {
-                            self.metrics_dropped
-                                .fetch_add(local_rejected, Ordering::Relaxed);
-                            outcome.rejected += local_rejected;
-                            if let Some(e) = local_error {
-                                outcome.set_error(e);
-                            }
-                        }
-                        // Uncommitted emitter with zero admitted points must not create `job.json`
-                        // or claim a permanent `max_streams` slot; fall through to conservative
-                        // time-range loss marker (R10#14).
-                        break;
-                    }
-
-                    let file = IntervalFile {
-                        schema: INTERVAL_SCHEMA_V2.into(),
-                        emitter: emitter.clone(),
-                        job_hash: OTLP_INGEST_JOB_HASH.into(),
-                        interval_ms: METRIC_INTERVAL_MS,
-                        k,
-                        status: interval_status,
-                        stale_reason,
-                        coverage: interval_coverage,
-                        computed_unix_nano: now_ns,
-                        points: series_map.into_values().collect(),
-                    };
-
-                    let encoded = match serde_json::to_vec(&file) {
-                        Ok(b) => b,
-                        Err(err) => {
-                            let n = bucket_accepted.len() as u64;
-                            self.write_errors.fetch_add(1, Ordering::Relaxed);
-                            self.metrics_dropped
-                                .fetch_add(n + local_rejected, Ordering::Relaxed);
-                            outcome.rejected += local_rejected;
-                            outcome.storage_failed += n;
-                            outcome.set_error(format!("serialize metric interval: {err}"));
-                            break;
-                        }
-                    };
-                    let new_len = encoded.len() as u64;
-                    if encoded.len() > MAX_INTERVAL_FILE_BYTES || new_len > self.metrics_max_bytes {
-                        let n = bucket_accepted.len() as u64;
-                        self.metrics_dropped
-                            .fetch_add(n + local_rejected, Ordering::Relaxed);
-                        outcome.rejected += n + local_rejected;
-                        outcome.set_error(
-                        "metric interval exceeds serialized interval cap or signals.metrics.max_bytes",
-                    );
-                        break;
-                    }
-
-                    // Reserve full temporary replacement workspace (old + tmp coexist, #8) + new job.json (#14).
-                    let workspace_bytes = new_len.saturating_add(if job_exists { 0 } else { 1024 });
-
-                    // Create and pin new metric emitter directory BEFORE any destructive eviction
-                    // so read-only parents or racing external owners fail before evicting history (R16#5).
-                    if emitter_lock.is_none() {
-                        let existed_before_create = !matches!(
-                            fs::symlink_metadata(&dir),
-                            Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
-                        );
-                        if let Err(err) =
-                            ensure_evidence_dir(&dir, self.evidence_access).and_then(|()| {
-                                fs_security::sync_dir(&self.data_dir.join("metrics")).map_err(|e| {
-                                    format!(
-                                        "sync metrics root after creating emitter `{emitter}`: {e}"
-                                    )
-                                })
-                            })
-                        {
-                            let n = bucket_accepted.len() as u64;
-                            self.write_errors.fetch_add(1, Ordering::Relaxed);
-                            self.metrics_dropped
-                                .fetch_add(n + local_rejected, Ordering::Relaxed);
-                            outcome.rejected += local_rejected;
-                            outcome.storage_failed += n;
-                            outcome.set_error(err);
-                            drop(pre_reservation);
-                            break;
-                        }
-                        if !existed_before_create {
-                            state.created_dirs.insert(emitter.clone());
-                        }
-                        match lock_metrics_emitter_with_access(&dir, self.evidence_access) {
-                            Ok(guard) => {
-                                emitter_lock = Some(guard);
-                            }
-                            Err(err) => {
-                                let n = bucket_accepted.len() as u64;
-                                self.write_errors.fetch_add(1, Ordering::Relaxed);
-                                self.metrics_dropped
-                                    .fetch_add(n + local_rejected, Ordering::Relaxed);
-                                outcome.rejected += local_rejected;
-                                outcome.storage_failed += n;
-                                outcome.set_error(format!(
-                                    "lock OTLP metric emitter `{emitter}`: {err}"
-                                ));
-                                drop(pre_reservation);
-                                break;
-                            }
-                        }
-                        if validate_otlp_job_record(&dir, &emitter, METRIC_INTERVAL_MS).is_err()
-                            || !matches!(
-                                fs::symlink_metadata(&path),
-                                Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
-                            )
-                        {
-                            let n = bucket_accepted.len() as u64;
-                            self.write_errors.fetch_add(1, Ordering::Relaxed);
-                            self.metrics_dropped
-                                .fetch_add(n + local_rejected, Ordering::Relaxed);
-                            outcome.rejected += local_rejected;
-                            outcome.storage_failed += n;
-                            outcome.set_error(format!(
-                                "metric emitter `{emitter}` changed concurrently during creation"
-                            ));
-                            drop(pre_reservation);
-                            break;
-                        }
-                    }
-
-                    let locked_dest_ref = emitter_lock.as_ref().map(|_| dir.as_path());
-                    let effective_cutoff_end_ms = pending_bucket_ends
-                        .values()
-                        .copied()
-                        .min()
-                        .unwrap_or(interval_end_ms)
-                        .min(interval_end_ms);
-                    let Some((metric_victims, plan_victim_locks)) = self
-                        .plan_metric_headroom_locked(
-                            &mut state,
-                            current_ms,
-                            &pending_bucket_paths,
-                            effective_cutoff_end_ms,
-                            workspace_bytes,
-                            locked_dest_ref,
-                        )
-                    else {
-                        let n = bucket_accepted.len() as u64;
-                        self.metrics_dropped
-                            .fetch_add(n + local_rejected, Ordering::Relaxed);
-                        outcome.rejected += local_rejected;
-                        outcome.storage_failed += n;
-                        outcome.set_error("signals.metrics.max_bytes cap exceeded");
-                        break;
-                    };
-
-                    let held_loss_res = pre_loss_reservation.as_ref().map_or(0, |r| r.bytes);
-                    let missing_loss_res = loss_headroom_bytes.saturating_sub(held_loss_res);
-                    let have_global_res = missing_loss_res == 0
-                        && pre_reservation
-                            .as_ref()
-                            .is_some_and(|r| r.bytes >= workspace_bytes);
-                    if !have_global_res {
-                        let total_needed = workspace_bytes.saturating_add(missing_loss_res);
-                        if let Some(mut guard) = self.try_reserve_disk_fast(total_needed) {
-                            if missing_loss_res > 0 {
-                                let mut extra = guard.split(missing_loss_res);
-                                if let Some(existing) = pre_loss_reservation.as_mut() {
-                                    existing.bytes = existing.bytes.saturating_add(extra.bytes);
-                                    extra.bytes = 0;
-                                } else {
-                                    pre_loss_reservation = Some(extra);
-                                }
-                            }
-                            pre_reservation = Some(guard);
-                        } else if retries < 2 {
-                            drop(plan_victim_locks);
-                            drop(pre_reservation.take());
-                            drop(state);
-                            let Some(mut guard) = self.try_reserve_disk_evict(
-                                total_needed,
-                                &pending_bucket_paths,
-                                Some(effective_cutoff_end_ms),
-                                locked_dest_ref,
-                            ) else {
-                                let n = bucket_accepted.len() as u64;
-                                self.metrics_dropped
-                                    .fetch_add(n + local_rejected, Ordering::Relaxed);
-                                outcome.rejected += local_rejected;
-                                outcome.storage_failed += n;
-                                outcome.set_error("local storage global_max_bytes cap exceeded");
-                                break;
-                            };
-                            if missing_loss_res > 0 {
-                                let mut extra = guard.split(missing_loss_res);
-                                if let Some(existing) = pre_loss_reservation.as_mut() {
-                                    existing.bytes = existing.bytes.saturating_add(extra.bytes);
-                                    extra.bytes = 0;
-                                } else {
-                                    pre_loss_reservation = Some(extra);
-                                }
-                            }
-                            pre_reservation = Some(guard);
-                            retries += 1;
-                            continue;
-                        } else {
-                            drop(plan_victim_locks);
-                            let n = bucket_accepted.len() as u64;
-                            self.metrics_dropped
-                                .fetch_add(n + local_rejected, Ordering::Relaxed);
-                            outcome.rejected += local_rejected;
-                            outcome.storage_failed += n;
-                            outcome.set_error("local storage global_max_bytes cap exceeded");
-                            break;
-                        }
-                    }
-
-                    let commit = CommitGuard::enter(&self.disk_acct);
-                    let (_reclaimed, wm_ok) = self.apply_metric_victims_locked(
-                        &mut state,
-                        &metric_victims,
-                        &pending_bucket_paths,
-                        Some(effective_cutoff_end_ms),
-                        Some(&dir),
-                        &plan_victim_locks,
-                        false,
-                    );
-                    drop(plan_victim_locks);
-                    if !wm_ok
-                        || (!metric_victims.is_empty()
-                            && self
-                                .estimated_metrics_bytes
-                                .load(Ordering::Acquire)
-                                .saturating_add(workspace_bytes)
-                                > self.metrics_max_bytes)
-                    {
-                        drop(commit);
-                        let n = bucket_accepted.len() as u64;
-                        self.write_errors.fetch_add(1, Ordering::Relaxed);
-                        self.metrics_dropped
-                            .fetch_add(n + local_rejected, Ordering::Relaxed);
-                        outcome.rejected += local_rejected;
-                        outcome.storage_failed += n;
-                        outcome.set_error(if wm_ok {
-                        "failed to reclaim enough metric headroom under signals.metrics.max_bytes"
-                    } else {
-                        "failed to publish durable metrics pruned watermark"
-                    });
-                        drop(pre_reservation);
-                        break;
-                    }
-
-                    let mut extra_job_bytes = 0_u64;
-                    if !job_exists {
-                        match ensure_otlp_job_record_locked_with_access(
-                            &dir,
-                            &emitter,
-                            METRIC_INTERVAL_MS,
-                            self.evidence_access,
-                        ) {
-                            Ok(fs_security::AtomicWriteOutcome::Synced) => {
-                                extra_job_bytes = job_path.metadata().map_or(0, |m| m.len());
-                            }
-                            Ok(fs_security::AtomicWriteOutcome::PublishedUnsynced(sync_err)) => {
-                                // `job.json` is visible on disk; charge its visible bytes explicitly
-                                // and do NOT promote the emitter slot (no interval committed, R11#14).
-                                let job_len = job_path.metadata().map_or(0, |m| m.len());
-                                if job_len > 0 {
-                                    commit.commit_add(job_len);
-                                } else {
-                                    drop(commit);
-                                }
-                                let n = bucket_accepted.len() as u64;
-                                self.write_errors.fetch_add(1, Ordering::Relaxed);
-                                self.metrics_dropped
-                                    .fetch_add(n + local_rejected, Ordering::Relaxed);
-                                outcome.rejected += local_rejected;
-                                outcome.storage_failed += n;
-                                outcome.set_error(format!(
-                                    "sync OTLP metric job directory `{}`: {sync_err}",
-                                    dir.display()
-                                ));
-                                drop(pre_reservation);
-                                break;
-                            }
-                            Err(err) => {
-                                drop(commit);
-                                let n = bucket_accepted.len() as u64;
-                                self.write_errors.fetch_add(1, Ordering::Relaxed);
-                                self.metrics_dropped
-                                    .fetch_add(n + local_rejected, Ordering::Relaxed);
-                                outcome.rejected += local_rejected;
-                                outcome.storage_failed += n;
-                                outcome.set_error(format!(
-                                    "prepare OTLP metric job `{emitter}`: {err}"
-                                ));
-                                drop(pre_reservation);
-                                break;
-                            }
-                        }
-                    }
-
-                    if local_rejected > 0 {
-                        bucket_had_rejected = true;
-                        self.metrics_dropped
-                            .fetch_add(local_rejected, Ordering::Relaxed);
-                        outcome.rejected += local_rejected;
-                        if let Some(e) = local_error {
-                            outcome.set_error(e);
-                        }
-                    }
-
-                    // For tentative overflow (`otlp-_other` while provisional slots exist) with
-                    // rejected points, durably publish the cross-emitter conservative loss marker
-                    // BEFORE publishing the `_other` interval so no crash/failure gap can leave a
-                    // later dedicated emitter interval falsely Complete (R12#7).
-                    if is_tentative_bucket && bucket_had_rejected {
-                        let range = [(
-                            k.saturating_mul(METRIC_INTERVAL_MS),
-                            k.saturating_add(1).saturating_mul(METRIC_INTERVAL_MS),
-                        )];
-                        if let Err(loss_err) = self.record_metric_loss_locked(
-                            &mut state,
-                            &[],
-                            &range,
-                            Some(&mut pre_loss_reservation),
-                        ) {
-                            if !job_exists && extra_job_bytes > 0 {
-                                let _ = fs::remove_file(&job_path);
-                                let _ = fs_security::sync_dir(&dir);
-                                if job_path.exists() {
-                                    commit.commit_add(extra_job_bytes);
-                                } else {
-                                    drop(commit);
-                                }
-                            } else {
-                                drop(commit);
-                            }
-                            let n = bucket_accepted.len() as u64;
-                            self.write_errors.fetch_add(1, Ordering::Relaxed);
-                            self.metrics_dropped.fetch_add(n, Ordering::Relaxed);
-                            outcome.storage_failed += n.max(1);
-                            if any_replay_sensitive_commit {
-                                outcome.nonretryable_storage_failure = true;
-                            } else {
-                                outcome.retryable_storage_failure = true;
-                            }
-                            outcome.set_error(loss_err);
-                            drop(pre_reservation);
-                            break;
-                        }
-                        tentative_loss_published = true;
-                    }
-
-                    match fs_security::atomic_write_evidence_checked(
-                        &path,
-                        &encoded,
-                        self.evidence_access,
-                    ) {
-                        Ok(fs_security::AtomicWriteOutcome::Synced) => {
-                            bucket_synced = true;
-                            bucket_wrote = true;
-                            if bucket_accepted.iter().any(|p| {
-                                !matches!(p.data, OtlpMetricData::Gauge(_)) || !p.has_explicit_time
-                            }) {
-                                any_replay_sensitive_commit = true;
-                            }
-                            state.index.upsert(MetricIntervalEntry {
-                                end_ms: interval_end_ms,
-                                k,
-                                path: path.clone(),
-                                len: new_len,
-                                evictable: true,
-                            });
-                            if new_len >= existing_file_len {
-                                self.estimated_metrics_bytes
-                                    .fetch_add(new_len - existing_file_len, Ordering::AcqRel);
-                            } else {
-                                saturating_sub_atomic(
-                                    &self.estimated_metrics_bytes,
-                                    existing_file_len - new_len,
-                                );
-                            }
-                            commit.commit_replace_releasing(
-                                new_len,
-                                existing_file_len,
-                                extra_job_bytes,
-                                pre_reservation.as_mut(),
-                            );
-                            if provisional_emitters.remove(&emitter) {
-                                state.provisional_refs.remove(&emitter);
-                                state.created_dirs.remove(&emitter);
-                                state.emitters.insert(emitter.clone());
-                            }
-                            let n = bucket_accepted.len() as u64;
-                            self.metrics_accepted.fetch_add(n, Ordering::Relaxed);
-                            outcome.accepted += n;
-                            if let Some(worker) = &self.compute {
-                                worker.metric_committed(interval_end_ms);
-                            }
-                            succeeded_for_observer.extend(bucket_accepted);
-                        }
-                        Ok(fs_security::AtomicWriteOutcome::PublishedUnsynced(sync_err)) => {
-                            // Directory sync failed after rename: merged deltas are already visible
-                            // on disk! Account visible bytes, mark nonretryable (HTTP 500) so an
-                            // OTLP retry cannot double-count sums/histograms, and record durable
-                            // loss so crash-lost updates never appear Complete (R10#3, R11#1).
-                            bucket_wrote = true;
-                            bucket_needs_loss = true;
-                            if bucket_accepted.iter().any(|p| {
-                                !matches!(p.data, OtlpMetricData::Gauge(_)) || !p.has_explicit_time
-                            }) {
-                                any_replay_sensitive_commit = true;
-                                outcome.nonretryable_storage_failure = true;
-                            } else if any_replay_sensitive_commit {
-                                outcome.nonretryable_storage_failure = true;
-                            } else {
-                                outcome.retryable_storage_failure = true;
-                            }
-                            state.index.upsert(MetricIntervalEntry {
-                                end_ms: interval_end_ms,
-                                k,
-                                path: path.clone(),
-                                len: new_len,
-                                evictable: true,
-                            });
-                            if new_len >= existing_file_len {
-                                self.estimated_metrics_bytes
-                                    .fetch_add(new_len - existing_file_len, Ordering::AcqRel);
-                            } else {
-                                saturating_sub_atomic(
-                                    &self.estimated_metrics_bytes,
-                                    existing_file_len - new_len,
-                                );
-                            }
-                            commit.commit_replace_releasing(
-                                new_len,
-                                existing_file_len,
-                                extra_job_bytes,
-                                pre_reservation.as_mut(),
-                            );
-                            if provisional_emitters.remove(&emitter) {
-                                state.provisional_refs.remove(&emitter);
-                                state.created_dirs.remove(&emitter);
-                                state.emitters.insert(emitter.clone());
-                            }
-                            let n = bucket_accepted.len() as u64;
-                            self.write_errors.fetch_add(1, Ordering::Relaxed);
-                            self.metrics_dropped.fetch_add(n, Ordering::Relaxed);
-                            outcome.storage_failed += n.max(1);
-                            outcome.set_error(format!(
-                                "sync metric interval directory `{}`: {sync_err}",
-                                dir.display()
-                            ));
-                        }
-                        Err(err) => {
-                            if !job_exists && extra_job_bytes > 0 {
-                                let _ = fs::remove_file(&job_path);
-                                let _ = fs_security::sync_dir(&dir);
-                                if job_path.exists() {
-                                    commit.commit_add(extra_job_bytes);
-                                } else {
-                                    drop(commit);
-                                }
-                            } else {
-                                drop(commit);
-                            }
-                            let n = bucket_accepted.len() as u64;
-                            self.write_errors.fetch_add(1, Ordering::Relaxed);
-                            self.metrics_dropped.fetch_add(n, Ordering::Relaxed);
-                            outcome.storage_failed += n;
-                            outcome.set_error(format!(
-                                "write metric interval `{}`: {err}",
-                                path.display()
-                            ));
-                        }
-                    }
-                    drop(pre_reservation);
-                    break;
-                }
-                drop(emitter_lock);
-            } // end 'bucket
-            if bucket_has_points && !bucket_wrote {
-                bucket_needs_loss = true;
-            }
-            // Persist durable loss when a bucket failed to sync OR when a tentative overflow bucket
-            // had rejected points not yet published before commit (R10#13, R11#12, R12#7).
-            if ((bucket_needs_loss && !bucket_synced)
-                || (is_tentative_bucket && bucket_had_rejected))
-                && !tentative_loss_published
-            {
-                let loss_res = if !is_tentative_bucket && dir_has_committed_metric_data(&dir) {
-                    self.record_metric_loss(
-                        &[(emitter.clone(), k)],
-                        &[],
-                        Some(&mut pre_loss_reservation),
-                    )
-                } else {
-                    self.record_metric_loss(
-                        &[],
-                        &[(
-                            k.saturating_mul(METRIC_INTERVAL_MS),
-                            k.saturating_add(1).saturating_mul(METRIC_INTERVAL_MS),
-                        )],
-                        Some(&mut pre_loss_reservation),
-                    )
-                };
-                if let Err(loss_err) = loss_res {
-                    if outcome.storage_failed == storage_failed_before {
-                        outcome.storage_failed += 1;
-                    }
-                    if any_replay_sensitive_commit {
-                        outcome.nonretryable_storage_failure = true;
-                    } else {
-                        outcome.retryable_storage_failure = true;
-                    }
-                    outcome.set_error(loss_err);
-                }
-            }
-            // Classify any bucket storage failure (including pre-rename write errors where the
-            // loss marker succeeded) at the bucket boundary so a later bucket cannot turn a
-            // pre-visible retryable 503 into 200 partialSuccess (R12#1, R13#6).
-            pending_bucket_paths.remove(&path);
-            pending_bucket_ends.remove(&(emitter.clone(), k));
-            pending_metrics_guard.release_path(&path);
-            if outcome.storage_failed > storage_failed_before {
-                if any_replay_sensitive_commit {
-                    outcome.nonretryable_storage_failure = true;
-                } else {
-                    outcome.retryable_storage_failure = true;
-                    break;
-                }
-            }
-            if outcome.retryable_storage_failure && !any_replay_sensitive_commit {
-                break;
-            }
-        }
-        // Count points in unvisited buckets after an early retryable break and persist durable
-        // coverage loss markers for EVERY outstanding bucket from the original union (including
-        // rejection-only buckets), using conservative time ranges when emitter routing is
-        // provisional (R15#32, R16#25, R17#8).
-        if !grouped.is_empty() || !remaining_buckets.is_empty() {
-            let unvisited: u64 = grouped.values().map(|v| v.len() as u64).sum();
-            if unvisited > 0 {
-                self.metrics_dropped.fetch_add(unvisited, Ordering::Relaxed);
-                outcome.storage_failed += unvisited;
-            }
-            for key in grouped.keys() {
-                remaining_buckets.insert(key.clone());
-            }
-            if !remaining_buckets.is_empty() {
-                let mut committed_buckets = Vec::new();
-                let mut provisional_ranges = Vec::new();
-                for (em, bk) in &remaining_buckets {
-                    let edir = self.data_dir.join("metrics").join(em);
-                    let is_provisional = tentative_overflow_buckets.contains(&(em.clone(), *bk))
-                        || provisional_emitters.contains(em)
-                        || !dir_has_committed_metric_data(&edir);
-                    if is_provisional {
-                        provisional_ranges.push((
-                            bk.saturating_mul(METRIC_INTERVAL_MS),
-                            bk.saturating_add(1).saturating_mul(METRIC_INTERVAL_MS),
-                        ));
-                    } else {
-                        committed_buckets.push((em.clone(), *bk));
-                    }
-                }
-                let loss_res = self.record_metric_loss(
-                    &committed_buckets,
-                    &provisional_ranges,
-                    Some(&mut pre_loss_reservation),
-                );
-                if loss_res.is_err() {
-                    let min_start = remaining_buckets
-                        .iter()
-                        .map(|(_, bk)| bk.saturating_mul(METRIC_INTERVAL_MS))
-                        .min()
-                        .unwrap_or(0);
-                    let max_end = remaining_buckets
-                        .iter()
-                        .map(|(_, bk)| bk.saturating_add(1).saturating_mul(METRIC_INTERVAL_MS))
-                        .max()
-                        .unwrap_or(min_start);
-                    let _ = self.record_metric_loss(
-                        &[],
-                        &[(min_start, max_end)],
-                        Some(&mut pre_loss_reservation),
-                    );
-                }
-            }
-        }
-        // Final request-wide invariant: NEVER return retryable 503 if ANY replay-sensitive delta committed (R12#1, R14#11).
-        if any_replay_sensitive_commit && outcome.retryable_storage_failure {
-            outcome.retryable_storage_failure = false;
-            outcome.nonretryable_storage_failure = true;
-        }
-        drop(pre_loss_reservation);
-        self.release_provisional_metric_emitters(&provisional_emitters);
-
-        // Never forward points to remote observers when returning a storage failure (R10#5, R11#1).
-        if !outcome.retryable_storage_failure
-            && !outcome.nonretryable_storage_failure
-            && let Some(obs) = &self.observer
-            && !self.observer_closed.load(Ordering::Acquire)
-        {
-            let _gate = self
-                .observer_gate
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !self.observer_closed.load(Ordering::Acquire) {
-                for pt in &succeeded_for_observer {
-                    obs.on_metric(pt);
-                }
-            }
-        }
-        outcome
-    }
-
-    /// Prune already-expired OTLP metric intervals and PLAN (without unlinking!) which
-    /// strictly older (`end_ms < incoming_end_ms`) intervals would free enough room for
-    /// `workspace_bytes`. Returns `None` without unlinking any non-expired interval if
-    /// eligible victims cannot cover the shortfall (#15, #21).
-    /// Weak-referenced per-emitter in-process lock cache so failed admissions cannot grow
-    /// heap memory independently of `max_streams` (R10#10).
-    #[cfg(test)]
-    fn emitter_inproc_lock(&self, emitter: &str) -> Arc<Mutex<()>> {
-        let mut map = self
-            .metric_emitter_locks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(existing) = map.get(emitter).and_then(Weak::upgrade) {
-            return existing;
-        }
-        if map.len() > self.max_streams.saturating_mul(2).max(16) {
-            map.retain(|_, w| w.strong_count() > 0);
-        }
-        let lock = Arc::new(Mutex::new(()));
-        map.insert(emitter.to_owned(), Arc::downgrade(&lock));
-        lock
-    }
-
     /// Read the durable metrics pruned watermark. Returns `Ok(None)` only when absent;
     /// unreadable or malformed watermark files fail closed with `Err` (R9#10).
     fn read_metrics_pruned_watermark(&self) -> Result<Option<u64>, String> {
@@ -4646,208 +2793,6 @@ impl StreamManager {
         }
     }
 
-    /// Persist `metrics_loss.json` with bounded disk reservation and checked publication
-    /// accounting (visible bytes are always charged even when dir sync fails, R9#15, R10#17).
-    #[cfg(test)]
-    fn record_metric_loss(
-        &self,
-        dropped_buckets: &[(String, u64)],
-        overflow_ranges: &[(u64, u64)],
-        mut pre_res: Option<&mut Option<DiskReservation>>,
-    ) -> Result<(), String> {
-        for attempt in 0..2_u8 {
-            let mut guard = self
-                .metrics_state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match self.record_metric_loss_locked(
-                &mut guard,
-                dropped_buckets,
-                overflow_ranges,
-                pre_res.as_deref_mut(),
-            ) {
-                Ok(()) => return Ok(()),
-                Err(err)
-                    if attempt == 0 && err.contains("global_max_bytes") && pre_res.is_some() =>
-                {
-                    drop(guard);
-                    let metrics_root = self.data_dir.join("metrics");
-                    let mut ledger = read_metric_loss_ledger(&metrics_root)
-                        .ok()
-                        .flatten()
-                        .unwrap_or_default();
-                    for (emitter, k) in dropped_buckets {
-                        ledger.record_bucket(emitter, *k, METRIC_INTERVAL_MS);
-                    }
-                    for &(from_ms, to_ms) in overflow_ranges {
-                        ledger.record_range(from_ms, to_ms);
-                    }
-                    let needed = serde_json::to_vec(&ledger).map_or(0, |v| v.len() as u64);
-                    let held = pre_res
-                        .as_deref()
-                        .and_then(Option::as_ref)
-                        .map_or(0, |r| r.bytes);
-                    let shortfall = needed.saturating_sub(held);
-                    if shortfall == 0 {
-                        return Err(err);
-                    }
-                    let Some(mut extra) =
-                        self.try_reserve_disk_evict(shortfall, &HashSet::new(), None, None)
-                    else {
-                        return Err(err);
-                    };
-                    if let Some(slot) = pre_res.as_deref_mut() {
-                        if let Some(existing) = slot.as_mut() {
-                            existing.bytes = existing.bytes.saturating_add(extra.bytes);
-                            extra.bytes = 0;
-                        } else {
-                            *slot = Some(extra);
-                        }
-                    }
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        Err("local storage global_max_bytes cap exceeded for metrics loss ledger".into())
-    }
-
-    /// Same as [`Self::record_metric_loss`] when the caller already holds `metrics_state` (R13#1).
-    #[cfg(test)]
-    fn record_metric_loss_locked(
-        &self,
-        state_guard: &mut MetricsState,
-        dropped_buckets: &[(String, u64)],
-        overflow_ranges: &[(u64, u64)],
-        mut pre_res: Option<&mut Option<DiskReservation>>,
-    ) -> Result<(), String> {
-        if self.writers_closed.load(Ordering::Acquire) {
-            return Err("local metric writer closed".into());
-        }
-        let metrics_root = self.data_dir.join("metrics");
-        let existing_opt = match read_metric_loss_ledger(&metrics_root) {
-            Ok(l) => l,
-            Err(err) => {
-                self.write_errors.fetch_add(1, Ordering::Relaxed);
-                return Err(format!("read metric loss ledger: {err}"));
-            }
-        };
-        let mut ledger = existing_opt.clone().unwrap_or_default();
-        for (emitter, k) in dropped_buckets {
-            ledger.record_bucket(emitter, *k, METRIC_INTERVAL_MS);
-        }
-        for &(from_ms, to_ms) in overflow_ranges {
-            ledger.record_range(from_ms, to_ms);
-        }
-        if existing_opt.as_ref().is_some_and(|cur| *cur == ledger) {
-            if state_guard.loss_ledger_sync_dirty {
-                match fs_security::sync_dir(&metrics_root) {
-                    Ok(()) => {
-                        state_guard.loss_ledger_sync_dirty = false;
-                        return Ok(());
-                    }
-                    Err(sync_err) => {
-                        self.write_errors.fetch_add(1, Ordering::Relaxed);
-                        return Err(format!("sync metric loss ledger dir: {sync_err}"));
-                    }
-                }
-            }
-            return Ok(());
-        }
-        let encoded = serde_json::to_vec(&ledger).map_err(|err| {
-            self.write_errors.fetch_add(1, Ordering::Relaxed);
-            format!("serialize metric loss ledger: {err}")
-        })?;
-        let loss_path = metrics_root.join(METRICS_LOSS_FILE);
-        let old_len = fs::symlink_metadata(&loss_path).map_or(0, |m| m.len());
-        let new_len = encoded.len() as u64;
-        let mut local_res: Option<DiskReservation> = None;
-        let has_pre = pre_res.as_deref().is_some_and(Option::is_some);
-        let use_pre = if let Some(Some(r)) = pre_res.as_deref_mut() {
-            if r.bytes >= new_len {
-                true
-            } else {
-                let shortfall = new_len.saturating_sub(r.bytes);
-                self.try_top_up_reservation_fast(r, shortfall)
-            }
-        } else {
-            false
-        };
-        if !use_pre {
-            if has_pre {
-                self.write_errors.fetch_add(1, Ordering::Relaxed);
-                return Err(
-                    "local storage global_max_bytes cap exceeded for metrics loss ledger".into(),
-                );
-            }
-            let Some(res) = self.try_reserve_disk_fast(new_len) else {
-                self.write_errors.fetch_add(1, Ordering::Relaxed);
-                return Err(
-                    "local storage global_max_bytes cap exceeded for metrics loss ledger".into(),
-                );
-            };
-            local_res = Some(res);
-        }
-        ensure_evidence_dir(&metrics_root, self.evidence_access).inspect_err(|_| {
-            self.write_errors.fetch_add(1, Ordering::Relaxed);
-        })?;
-        let commit = CommitGuard::enter(&self.disk_acct);
-        let release_res = |commit: CommitGuard<'_>,
-                           pre: Option<&mut Option<DiskReservation>>,
-                           mut local: Option<DiskReservation>| {
-            if use_pre && let Some(Some(r)) = pre {
-                // Only release the net growth from the shared pre-reservation so remaining
-                // buckets in the same request keep their reserved headroom.
-                let mut g = commit
-                    .acct
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if new_len >= old_len {
-                    let growth = new_len - old_len;
-                    g.total_bytes = g.total_bytes.saturating_add(growth);
-                    r.release_locked(&mut g, growth);
-                } else {
-                    g.total_bytes = g.total_bytes.saturating_sub(old_len - new_len);
-                }
-                g.write_gen = g.write_gen.wrapping_add(1);
-                g.in_flight_commits = g.in_flight_commits.saturating_sub(1);
-                let mut c = commit;
-                c.finished = true;
-                return;
-            }
-            commit.commit_replace_releasing(new_len, old_len, 0, local.as_mut());
-        };
-        match fs_security::atomic_write_evidence_checked(&loss_path, &encoded, self.evidence_access)
-        {
-            Ok(fs_security::AtomicWriteOutcome::Synced) => {
-                state_guard.loss_ledger_sync_dirty = false;
-                release_res(commit, pre_res, local_res);
-                Ok(())
-            }
-            Ok(fs_security::AtomicWriteOutcome::PublishedUnsynced(sync_err)) => {
-                // Account visible bytes and require a subsequent dir sync before any no-op ack (R10#17, R15#6).
-                state_guard.loss_ledger_sync_dirty = true;
-                release_res(commit, pre_res, local_res);
-                self.write_errors.fetch_add(1, Ordering::Relaxed);
-                Err(format!("sync metric loss ledger dir: {sync_err}"))
-            }
-            Err(err) => {
-                drop(commit);
-                self.write_errors.fetch_add(1, Ordering::Relaxed);
-                Err(format!("write metric loss ledger: {err}"))
-            }
-        }
-    }
-
-    #[cfg(test)]
-    fn metric_loss_affects(&self, emitter: &str, k: u64, start_ms: u64, end_ms: u64) -> bool {
-        let metrics_root = self.data_dir.join("metrics");
-        match read_metric_loss_ledger(&metrics_root) {
-            Ok(Some(ledger)) => ledger.affects(emitter, k, start_ms, end_ms),
-            Ok(None) => false,
-            Err(_) => true,
-        }
-    }
-
     fn unlink_metric_victim(
         &self,
         end_ms: u64,
@@ -4892,139 +2837,6 @@ impl StreamManager {
             return MetricVictimUnlink::SyncFailed;
         }
         MetricVictimUnlink::Reclaimed(actual_len)
-    }
-
-    #[cfg(test)]
-    fn plan_metric_headroom_locked(
-        &self,
-        state: &mut MetricsState,
-        now_ms: u64,
-        protected_paths: &HashSet<PathBuf>,
-        incoming_end_ms: u64,
-        workspace_bytes: u64,
-        locked_dest_dir: Option<&Path>,
-    ) -> Option<PlannedMetricHeadroom> {
-        if self.writers_closed.load(Ordering::Acquire) {
-            return None;
-        }
-        let metrics_root = self.data_dir.join("metrics");
-        if !state.index.ensure_fresh(&metrics_root) {
-            return None;
-        }
-        let cutoff_ms = now_ms.saturating_sub(self.metrics_max_age_ms);
-
-        let has_expired = state
-            .index
-            .oldest_end_ms()
-            .is_some_and(|oldest| oldest < cutoff_ms);
-        if !has_expired
-            && state.index.total_bytes.saturating_add(workspace_bytes) <= self.metrics_max_bytes
-        {
-            self.estimated_metrics_bytes
-                .store(state.index.total_bytes, Ordering::Release);
-            return Some((Vec::new(), HashMap::new()));
-        }
-
-        let no_locks: HashMap<PathBuf, File> = HashMap::new();
-        let mut watermark_failed = false;
-        if has_expired {
-            let expired_keys: Vec<(u64, PathBuf)> = state
-                .index
-                .by_end
-                .iter()
-                .take_while(|(end_ms, _)| *end_ms < cutoff_ms)
-                .cloned()
-                .collect();
-            for (end_ms, ep) in expired_keys {
-                if watermark_failed {
-                    break;
-                }
-                let Some(entry) = state.index.entries.get(&ep) else {
-                    continue;
-                };
-                if !entry.evictable || state.is_path_protected(&ep, protected_paths) {
-                    continue;
-                }
-                let commit = CommitGuard::enter(&self.disk_acct);
-                match self.unlink_metric_victim(end_ms, &ep, locked_dest_dir, &no_locks) {
-                    MetricVictimUnlink::Reclaimed(actual_len) => {
-                        state.index.remove(&ep);
-                        commit.commit_remove(actual_len);
-                    }
-                    MetricVictimUnlink::WatermarkFailed => {
-                        drop(commit);
-                        watermark_failed = true;
-                    }
-                    MetricVictimUnlink::SyncFailed => {
-                        state.index.dirty = true;
-                        drop(commit);
-                        watermark_failed = true;
-                    }
-                    MetricVictimUnlink::Skipped => {
-                        drop(commit);
-                    }
-                }
-            }
-        }
-        let total_bytes = state.index.total_bytes;
-        self.estimated_metrics_bytes
-            .store(total_bytes, Ordering::Release);
-
-        if total_bytes.saturating_add(workspace_bytes) <= self.metrics_max_bytes {
-            return Some((Vec::new(), HashMap::new()));
-        }
-        if watermark_failed {
-            return None;
-        }
-        let target = self.metrics_max_bytes.saturating_sub(workspace_bytes);
-        let mut planned_total = total_bytes;
-        let mut victims = Vec::new();
-        let mut held_locks: HashMap<PathBuf, File> = HashMap::new();
-        let effective_cap = state
-            .effective_max_evict_end_ms(Some(incoming_end_ms))
-            .unwrap_or(incoming_end_ms);
-        let ordered_paths: Vec<PathBuf> = state
-            .index
-            .by_end
-            .iter()
-            .take_while(|(end_ms, _)| *end_ms < effective_cap)
-            .map(|(_, p)| p.clone())
-            .collect();
-        for ep in ordered_paths {
-            if planned_total <= target {
-                break;
-            }
-            let Some(entry) = state.index.entries.get(&ep) else {
-                continue;
-            };
-            if !entry.evictable
-                || state.is_path_protected(&ep, protected_paths)
-                || entry.end_ms >= effective_cap
-            {
-                continue;
-            }
-            let Some(vdir) = ep.parent() else {
-                continue;
-            };
-            let Some(vemitter) = vdir.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if locked_dest_dir != Some(vdir) && !held_locks.contains_key(vdir) {
-                let Ok(lock) = lock_metrics_emitter_with_access(vdir, self.evidence_access) else {
-                    continue;
-                };
-                held_locks.insert(vdir.to_path_buf(), lock);
-            }
-            let Some(actual_len) =
-                validate_otlp_interval_file_for_eviction(vdir, vemitter, &ep, entry.k)
-            else {
-                continue;
-            };
-            planned_total = planned_total.saturating_sub(actual_len);
-            victims.push((entry.end_ms, ep, actual_len));
-        }
-        (planned_total.saturating_add(workspace_bytes) <= self.metrics_max_bytes)
-            .then_some((victims, held_locks))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6906,9 +4718,6 @@ enum RecordPrepError {
     Closed,
 }
 
-#[cfg(test)]
-type PlannedMetricHeadroom = (Vec<(u64, PathBuf, u64)>, HashMap<PathBuf, File>);
-
 enum MetricVictimUnlink {
     Reclaimed(u64),
     Skipped,
@@ -6971,19 +4780,6 @@ fn exact_def_disk_bytes(def: &Definition) -> u64 {
 /// (name, kind, canonical attributes JSON, canonical `stream_meta` JSON, histogram `zero_threshold` bits)
 #[cfg(test)]
 type SeriesMergeKey = (String, &'static str, String, String, u64);
-
-#[cfg(test)]
-fn series_merge_key(dp: &DataPoint) -> SeriesMergeKey {
-    let (kind, thresh) = match &dp.value {
-        PointValue::Sum(_) => ("sum", 0),
-        PointValue::Gauge(_) => ("gauge", 0),
-        PointValue::ExpHistogram(h) => ("exp_histogram", h.zero_threshold.to_bits()),
-        PointValue::Histogram(h) => ("histogram", h.bounds_hash()),
-    };
-    let attrs = Value::Object(dp.attributes.clone()).to_string();
-    let meta = Value::Object(dp.stream_meta.clone()).to_string();
-    (dp.name.clone(), kind, attrs, meta, thresh)
-}
 
 #[cfg(test)]
 fn merge_data_point(
@@ -7064,88 +4860,10 @@ fn lock_metrics_emitter_with_access(
     }
 }
 
-#[cfg(test)]
-fn ensure_otlp_job_record_locked_with_access(
-    emitter_dir: &Path,
-    emitter: &str,
-    interval_ms: u64,
-    access: EvidenceAccess,
-) -> Result<fs_security::AtomicWriteOutcome, FsError> {
-    if !emitter.starts_with("otlp-") {
-        return Err(FsError::InvalidJob(format!(
-            "OTLP metric emitter `{emitter}` must start with `otlp-`"
-        )));
-    }
-    if interval_ms < 10_000 {
-        return Err(FsError::InvalidJob("interval must be at least 10s".into()));
-    }
-    let path = emitter_dir.join("job.json");
-    let record = JobRecord {
-        emitter: emitter.to_owned(),
-        job_hash: OTLP_INGEST_JOB_HASH.to_owned(),
-        interval_ms,
-    };
-    let encoded = serde_json::to_vec_pretty(&record)?;
-    match fs_security::write_new_evidence_excl_checked(&path, &encoded, access) {
-        Ok(outcome) => Ok(outcome),
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            let existing: JobRecord =
-                serde_json::from_slice(&fs_security::read_private_file(&path)?)?;
-            if existing.emitter == emitter
-                && existing.job_hash == OTLP_INGEST_JOB_HASH
-                && existing.interval_ms == interval_ms
-            {
-                Ok(fs_security::AtomicWriteOutcome::Synced)
-            } else {
-                Err(FsError::InvalidJob(format!(
-                    "emitter `{emitter}` already has a conflicting job.json (job_hash={}, interval_ms={})",
-                    existing.job_hash, existing.interval_ms
-                )))
-            }
-        }
-        Err(err) => Err(err.into()),
-    }
-}
-
 /// Reuse `vela_fs::has_committed_stream_data` so dual-slot checksummed `.len` sidecars and
 /// published `(seg, idx)` pairs are validated identically to readers (R11#15, R12#13, R13#11).
 fn dir_has_committed_stream_data(dir: &Path) -> bool {
     has_committed_stream_data(dir)
-}
-
-/// Return `true` only when an OTLP metric emitter directory has a valid `job.json` AND at least
-/// one regular file containing a valid committed `IntervalFile` (R11#14, R14#32).
-#[cfg(test)]
-fn dir_has_committed_metric_data(dir: &Path) -> bool {
-    let Some(emitter) = dir.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    if !is_otlp_emitter_dir(dir)
-        || validate_otlp_job_record(dir, emitter, METRIC_INTERVAL_MS).is_err()
-    {
-        return false;
-    }
-    let expected_job = JobRecord {
-        emitter: emitter.to_owned(),
-        job_hash: OTLP_INGEST_JOB_HASH.into(),
-        interval_ms: METRIC_INTERVAL_MS,
-    };
-    let Ok(entries) = fs::read_dir(dir) else {
-        return false;
-    };
-    entries.flatten().any(|e| {
-        let path = e.path();
-        if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() > 0) {
-            return false;
-        }
-        let Some(k) = parse_interval_k(&path) else {
-            return false;
-        };
-        read_private_file_bounded(&path, MAX_INTERVAL_FILE_BYTES)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<IntervalFile>(&b).ok())
-            .is_some_and(|f| valid_interval(&f, &expected_job, k))
-    })
 }
 
 fn list_subdir_paths(root: &Path) -> Vec<PathBuf> {
@@ -7447,22 +5165,6 @@ fn count_bytes(path: &Path, root: bool) -> std::io::Result<u64> {
         }
     }
     Ok(sum)
-}
-
-/// Read a private regular file with a hard byte bound BEFORE JSON deserialization (R14#36).
-#[cfg(test)]
-fn read_private_file_bounded(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
-    use std::io::Read as _;
-    let file = fs_security::open_private_file_read(path)?;
-    let mut buf = Vec::new();
-    file.take((max_bytes + 1) as u64).read_to_end(&mut buf)?;
-    if buf.len() > max_bytes {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "file exceeds configured byte cap",
-        ));
-    }
-    Ok(buf)
 }
 
 fn oldest_record_ms_in_dir(data_dir: &Path) -> Option<u64> {
@@ -8318,42 +6020,49 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let cfg = test_cfg(&dir);
         let mgr = StreamManager::open(&cfg, None).unwrap();
-        let ts_ns = now_epoch_ms() * 1_000_000;
-        let out = mgr.legacy_ingest_metrics(vec![OtlpMetricPoint {
-            service: Arc::from("svc"),
-            stream_fingerprint: Arc::from(""),
-            stream_identity: Arc::default(),
-            name: Arc::from("metric"),
-            unit: Arc::from("1"),
-            attributes: vela_otlp::Attributes::default(),
-            start_time_unix_nano: ts_ns - 1_000_000,
-            has_explicit_time: true,
-            flags: 0,
-            received_unix_nano: 0,
-            time_unix_nano: ts_ns,
-            data: OtlpMetricData::Histogram {
-                histogram: vela_core::ExplicitHistogram {
-                    bounds: vec![10.0],
-                    bucket_counts: vec![1, 0],
-                    count: 1,
-                    sum: Some(5.0),
-                    min: Some(5.0),
-                    max: Some(5.0),
-                },
-                temporality: AggregationTemporality::Cumulative,
+        let now_ns = now_epoch_ms() * 1_000_000;
+        // Gauges, both sum temporalities and both histogram kinds (with
+        // cumulative temporality) are stored; a summary is rejected.
+        let body = r#"{"resourceMetrics":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"svc"}}]},"scopeMetrics":[{"metrics":[
+            {"name":"g","gauge":{"dataPoints":[{"timeUnixNano":"TS","asInt":"1"}]}},
+            {"name":"d","sum":{"aggregationTemporality":1,"isMonotonic":true,"dataPoints":[{"timeUnixNano":"TS","asInt":"2"}]}},
+            {"name":"c","sum":{"aggregationTemporality":2,"isMonotonic":true,"dataPoints":[{"startTimeUnixNano":"ST","timeUnixNano":"TS","asInt":"3"}]}},
+            {"name":"h","histogram":{"aggregationTemporality":2,"dataPoints":[{"startTimeUnixNano":"ST","timeUnixNano":"TS","count":"1","sum":5,"bucketCounts":["1","0"],"explicitBounds":[10]}]}},
+            {"name":"e","exponentialHistogram":{"aggregationTemporality":2,"dataPoints":[{"startTimeUnixNano":"ST","timeUnixNano":"TS","count":"1","sum":5,"scale":0,"zeroCount":"0","positive":{"offset":2,"bucketCounts":["1"]}}]}},
+            {"name":"s","summary":{"dataPoints":[{"timeUnixNano":"TS","count":"1","sum":5}]}}
+        ]}]}]}"#
+            .replace("ST", &(now_ns - 1_000_000).to_string())
+            .replace("TS", &now_ns.to_string());
+        let decoded = vela_otlp::decode_metrics_json(&body, now_ns).unwrap();
+        assert_eq!(decoded.points.len(), 5);
+        assert_eq!(decoded.rejected, 1);
+        let out = mgr.ingest_decoded_metrics(decoded, now_ns);
+        assert_eq!(out.accepted, 5, "{:?}", out.error_message);
+        assert_eq!(out.storage_failed, 0);
+        let report = vela_fs::read_metrics(
+            &dir,
+            &vela_fs::MetricsQuery {
+                from_ms: now_epoch_ms() - 120_000,
+                to_ms: now_epoch_ms() + 120_000,
+                ..vela_fs::MetricsQuery::default()
             },
-        }]);
-        assert_eq!(out.rejected, 1);
-        assert_eq!(out.accepted, 0);
-        let message = out.error_message.unwrap();
-        for supported in [
-            "gauge",
-            "delta-temporality sum",
-            "explicit-bucket histogram",
-            "exponential-histogram",
-        ] {
-            assert!(message.contains(supported), "{message}");
-        }
+        )
+        .unwrap();
+        let raw = report.raw.unwrap();
+        let mut names: Vec<_> = raw
+            .records
+            .iter()
+            .map(|r| r.sample.series.name.to_string())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["c", "d", "e", "g", "h"]);
+        assert!(
+            raw.losses
+                .iter()
+                .any(|l| l.cause == "OTLP decode rejection" && l.count == 1),
+            "{:?}",
+            raw.losses
+        );
         drop(mgr);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -8380,9 +6089,11 @@ mod tests {
             time_unix_nano: 1_700_000_000_000_000_000, // years old
             data: OtlpMetricData::Gauge(Number::int(1)),
         };
-        let out = mgr.legacy_ingest_metrics(vec![expired_pt]);
+        let out = mgr.ingest_metrics(vec![expired_pt]);
         assert_eq!(out.accepted, 0);
         assert_eq!(out.rejected, 1);
+        assert_eq!(out.error_message.as_deref(), Some("expired raw metric"));
+        assert_eq!(mgr.raw_position(), None, "nothing was committed");
         assert!(
             !dir.join("metrics/otlp-ancient-svc").exists(),
             "expired interval must not create emitter dir"
@@ -8462,22 +6173,10 @@ mod tests {
                 is_monotonic: true,
             },
         };
-        let out =
-            mgr.legacy_ingest_metrics_with_rejects(vec![pt], vec![(Arc::from("billing"), ts_ns)]);
-        assert_eq!(out.accepted, 1);
-
-        let updated: IntervalFile =
-            serde_json::from_slice(&fs::read(&path).unwrap()).expect("read updated interval");
-        assert_eq!(updated.schema, INTERVAL_SCHEMA_V2);
-        assert_eq!(updated.status, IntervalStatus::Partial);
-        assert_eq!(
-            updated.points.len(),
-            1,
-            "legacy v1 and v2 must merge into 1 series"
-        );
-        assert_eq!(updated.points[0].value, PointValue::Sum(Number::int(15)));
-        // Cut over without mutating the legacy interval or manufacturing samples.
         let before = fs::read(&path).unwrap();
+        let out = mgr.ingest_metrics_with_rejects(vec![pt], vec![(Arc::from("billing"), ts_ns)]);
+        assert_eq!(out.accepted, 1);
+        // Raw ingest cuts over without mutating the legacy interval or manufacturing samples.
         let mut newer=vela_otlp::decode_metrics_json(r#"{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"new","gauge":{"dataPoints":[{"asInt":"22"}]}}]}]}]}"#,ts_ns).unwrap();
         let accepted = mgr.ingest_metrics(std::mem::take(&mut newer.points));
         assert_eq!(accepted.accepted, 1);
@@ -8493,12 +6192,21 @@ mod tests {
             },
         )
         .unwrap();
+        // The legacy v1 interval normalizes to one series and keeps its value.
         assert_eq!(report.series.len(), 1);
-        assert_eq!(report.series[0].value, Some(Value::from(15)));
+        assert_eq!(report.series[0].value, Some(Value::from(10)));
+        // The attributable decode rejection marks the raw answer partial.
         let raw = report.raw.unwrap();
-        assert_eq!(raw.records.len(), 1);
+        assert_eq!(raw.records.len(), 2);
         assert_eq!(raw.coverage, vela_core::Coverage::Partial);
         assert!(raw.reasons.iter().any(|reason| reason.contains("cutover")));
+        assert!(
+            raw.losses.iter().any(|l| &*l.source == "billing"
+                && l.cause == "OTLP decode rejection"
+                && l.count == 1),
+            "{:?}",
+            raw.losses
+        );
         drop(mgr);
         let reopened = StreamManager::open(&cfg, None).unwrap();
         assert_eq!(reopened.raw_position(), accepted.metric_position);
@@ -8593,7 +6301,7 @@ mod tests {
                     time_unix_nano: now_ns + i * 60_000_000_000,
                     data: OtlpMetricData::Gauge(Number::int(i.cast_signed())),
                 };
-                let _ = m1.legacy_ingest_metrics(vec![pt]);
+                let _ = m1.ingest_metrics(vec![pt]);
             }
         });
         let t2 = std::thread::spawn(move || {
@@ -8618,6 +6326,7 @@ mod tests {
         cfg.storage.global_max_bytes = "64MiB".into();
         cfg.signals.metrics.max_bytes = "10MiB".into();
         cfg.signals.metrics.max_age = "365d".into();
+        cfg.storage.max_streams = 2 * MAX_METRIC_BUCKETS_PER_REQUEST;
         let mgr = StreamManager::open(&cfg, None).expect("manager");
 
         let now_ms = now_epoch_ms();
@@ -8636,17 +6345,22 @@ mod tests {
             time_unix_nano: (now_ms + 3_600_000) * 1_000_000,
             data: OtlpMetricData::Gauge(vela_core::Number::int(1)),
         };
-        let out_future = mgr.legacy_ingest_metrics(vec![future_pt]);
+        let out_future = mgr.ingest_metrics(vec![future_pt]);
         assert_eq!(out_future.accepted, 0);
         assert_eq!(out_future.rejected, 1);
+        assert_eq!(
+            out_future.error_message.as_deref(),
+            Some("future raw metric")
+        );
         assert!(!dir.join("metrics").join("otlp-future-svc").exists());
 
-        // 2. Request spanning > MAX_METRIC_BUCKETS_PER_REQUEST distinct buckets caps fan-out.
+        // 2. Request spanning > MAX_METRIC_BUCKETS_PER_REQUEST distinct service/time
+        // partitions caps fan-out.
         let mut pts = Vec::new();
         for i in 0..(MAX_METRIC_BUCKETS_PER_REQUEST + 10) {
-            let ts_ms = now_ms.saturating_sub((i as u64) * METRIC_INTERVAL_MS);
+            let ts_ms = now_ms;
             pts.push(OtlpMetricPoint {
-                service: Arc::from("fanout-svc"),
+                service: Arc::from(format!("fanout-svc-{i}")),
                 stream_fingerprint: Arc::from(""),
                 stream_identity: Arc::default(),
                 name: Arc::from("req.count"),
@@ -8660,9 +6374,17 @@ mod tests {
                 data: OtlpMetricData::Gauge(vela_core::Number::int(i64::try_from(i).unwrap())),
             });
         }
-        let out_fanout = mgr.legacy_ingest_metrics(pts);
-        assert_eq!(out_fanout.accepted as usize, MAX_METRIC_BUCKETS_PER_REQUEST);
+        let out_fanout = mgr.ingest_metrics(pts);
+        assert_eq!(
+            out_fanout.accepted as usize, MAX_METRIC_BUCKETS_PER_REQUEST,
+            "{:?}",
+            out_fanout.error_message
+        );
         assert_eq!(out_fanout.rejected, 10);
+        assert_eq!(
+            out_fanout.error_message.as_deref(),
+            Some("metric partition fanout")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -8690,93 +6412,8 @@ max_bytes = "256KiB"
         let mgr = StreamManager::open(&cfg, None).expect("open");
 
         let now_ms = now_epoch_ms();
-        let k = (now_ms / METRIC_INTERVAL_MS).saturating_sub(2);
 
-        // 1. Orphaned interval file without job.json is preserved (never overwritten, R7#14).
-        let orphan_dir = dir.join("metrics").join("otlp-orphan-svc");
-        std::fs::create_dir_all(&orphan_dir).unwrap();
-        let orphan_path = orphan_dir.join(format!("{k:020}.json"));
-        std::fs::write(&orphan_path, br#"{"preserved":"orphan"}"#).unwrap();
-        let out_orphan = mgr.legacy_ingest_metrics(vec![OtlpMetricPoint {
-            service: Arc::from("orphan-svc"),
-            stream_fingerprint: Arc::from(""),
-            stream_identity: Arc::default(),
-            name: Arc::from("cpu"),
-            unit: Arc::from("1"),
-            attributes: vela_otlp::Attributes::default(),
-            start_time_unix_nano: 0,
-            has_explicit_time: true,
-            flags: 0,
-            received_unix_nano: 0,
-            time_unix_nano: (k * METRIC_INTERVAL_MS + 1000) * 1_000_000,
-            data: OtlpMetricData::Gauge(vela_core::Number::int(7)),
-        }]);
-        assert_eq!(out_orphan.accepted, 0);
-        assert_eq!(out_orphan.storage_failed, 1);
-        assert_eq!(
-            std::fs::read(&orphan_path).unwrap(),
-            br#"{"preserved":"orphan"}"#
-        );
-
-        // 2. Complete interval affected by fan-out drop is reported Partial via metrics_loss.json (R7#12).
-        let base_k =
-            (now_ms / METRIC_INTERVAL_MS).saturating_sub(MAX_METRIC_BUCKETS_PER_REQUEST as u64 + 5);
-        let first_out = mgr.legacy_ingest_metrics(vec![OtlpMetricPoint {
-            service: Arc::from("loss-svc"),
-            stream_fingerprint: Arc::from(""),
-            stream_identity: Arc::default(),
-            name: Arc::from("req"),
-            unit: Arc::from("1"),
-            attributes: vela_otlp::Attributes::default(),
-            start_time_unix_nano: 0,
-            has_explicit_time: true,
-            flags: 0,
-            received_unix_nano: 0,
-            time_unix_nano: (base_k * METRIC_INTERVAL_MS + 1000) * 1_000_000,
-            data: OtlpMetricData::Gauge(vela_core::Number::int(1)),
-        }]);
-        assert_eq!(first_out.accepted, 1);
-        let mut fanout_pts = Vec::new();
-        for i in 0..=(MAX_METRIC_BUCKETS_PER_REQUEST as u64 + 5) {
-            let bk = base_k + i;
-            fanout_pts.push(OtlpMetricPoint {
-                service: Arc::from("loss-svc"),
-                stream_fingerprint: Arc::from(""),
-                stream_identity: Arc::default(),
-                name: Arc::from("req"),
-                unit: Arc::from("1"),
-                attributes: vela_otlp::Attributes::default(),
-                start_time_unix_nano: 0,
-                has_explicit_time: true,
-                flags: 0,
-                received_unix_nano: 0,
-                time_unix_nano: (bk * METRIC_INTERVAL_MS + 2000) * 1_000_000,
-                data: OtlpMetricData::Gauge(vela_core::Number::int(2)),
-            });
-        }
-        let _ = mgr.legacy_ingest_metrics(fanout_pts);
-        let report = vela_fs::read_metrics(
-            &dir,
-            &vela_fs::MetricsQuery {
-                emitter: Some("otlp-loss-svc".into()),
-                from_ms: base_k * METRIC_INTERVAL_MS,
-                to_ms: (base_k + 1) * METRIC_INTERVAL_MS,
-                names: Vec::new(),
-                combine_emitters: false,
-            },
-        )
-        .expect("read_metrics");
-        assert_eq!(
-            report.intervals_complete, 0,
-            "dropped bucket must not stay Complete"
-        );
-        assert_eq!(report.intervals_incomplete.len(), 1);
-        assert_eq!(
-            report.intervals_incomplete[0].status,
-            IntervalStatus::Partial
-        );
-
-        // 3. close_writers closes pool admission so late log writes cannot reopen writers (R7#21).
+        // close_writers closes pool admission so late log writes cannot reopen writers (R7#21).
         mgr.close_writers();
         let late = mgr.ingest_logs(vec![(
             Arc::new(Definition::service("late-svc")),
@@ -8839,8 +6476,8 @@ max_bytes = "256KiB"
         assert_eq!(rej_out.accepted, 0);
         assert_eq!(rej_out.rejected, 1);
 
-        // R8#12: overflow-only metric rejection (empty points & empty decode_rejects) persists
-        // `metrics_loss.json` so existing Complete intervals read back as Partial.
+        // R8#12: an overflow-only metric rejection (no points, no attributable
+        // decode rejects) persists a loss, so the raw answer reads back Partial.
         let pt = OtlpMetricPoint {
             service: Arc::from("svc-m"),
             stream_fingerprint: Arc::from("fp1"),
@@ -8855,23 +6492,23 @@ max_bytes = "256KiB"
             time_unix_nano: ts_ns,
             data: OtlpMetricData::Gauge(Number::int(1)),
         };
-        assert_eq!(mgr.legacy_ingest_metrics(vec![pt]).accepted, 1);
-        let ov = mgr.legacy_ingest_metrics_with_rejects_full(Vec::new(), Vec::new(), true);
+        assert_eq!(mgr.ingest_metrics(vec![pt]).accepted, 1);
+        let ov = mgr.ingest_metrics_with_rejects_full(Vec::new(), Vec::new(), true);
         assert_eq!(ov.storage_failed, 0);
-        let mrep = vela_fs::read_metrics(
-            &dir,
-            &vela_fs::MetricsQuery {
-                from_ms: k * METRIC_INTERVAL_MS,
-                to_ms: (k + 1) * METRIC_INTERVAL_MS,
-                ..vela_fs::MetricsQuery::default()
-            },
-        )
-        .expect("read metrics");
-        assert_eq!(mrep.intervals_incomplete.len(), 1);
-        assert_eq!(mrep.intervals_incomplete[0].status, IntervalStatus::Partial);
+        let raw = vela_fs::raw::read_raw(&dir, ts_ns - 1, ts_ns + 1);
+        assert_eq!(raw.records.len(), 1);
+        assert_eq!(raw.coverage, vela_core::Coverage::Partial);
+        assert!(
+            raw.losses
+                .iter()
+                .any(|l| l.cause == "unattributed OTLP decode rejection"),
+            "{:?}",
+            raw.losses
+        );
 
         // R8#9: invalid/corrupt metric interval file must NOT be deleted by age/size/global retention.
         let em_dir = dir.join("metrics").join("otlp-svc-m");
+        fs::create_dir_all(&em_dir).unwrap();
         let corrupt_path = em_dir.join(format!("{:020}.json", 1_u64));
         fs::write(
             &corrupt_path,
@@ -8882,14 +6519,6 @@ max_bytes = "256KiB"
         assert!(
             corrupt_path.exists(),
             "corrupt interval must be preserved by retention"
-        );
-
-        // R8#15: decode-rejection-only for brand-new emitter must not create phantom emitter dir.
-        let _ = mgr
-            .legacy_ingest_metrics_with_rejects(Vec::new(), vec![(Arc::from("brand-new"), ts_ns)]);
-        assert!(
-            !dir.join("metrics").join("otlp-brand-new").exists(),
-            "brand-new rejected emitter must not create phantom dir"
         );
 
         // R8#10: after close_writers, late log/trace requests must not evict retained files.
@@ -8935,68 +6564,6 @@ max_bytes = "256KiB"
         let now_ms = now_epoch_ms();
         let cur_k = now_ms / METRIC_INTERVAL_MS;
         let ts_ns = cur_k * METRIC_INTERVAL_MS * 1_000_000 + 5_000_000;
-
-        // R9#14 & R9#6: rejection-only request for a brand-new service must NOT consume a
-        // `max_streams` slot and must record a conservative time-range loss marker that affects
-        // future writes even if the service later overflows into `otlp-_other`.
-        let rej_only =
-            mgr.legacy_ingest_metrics_with_rejects(vec![], vec![(Arc::from("ghost-svc"), ts_ns)]);
-        assert_eq!(rej_only.accepted, 0);
-        assert_eq!(rej_only.storage_failed, 0);
-        assert!(
-            !dir.join("metrics").join("otlp-ghost-svc").exists(),
-            "rejection-only request must not create emitter dir"
-        );
-        // Real service "real-a" can still claim the sole dedicated max_streams=1 slot.
-        let ok_a = mgr.legacy_ingest_metrics(vec![OtlpMetricPoint {
-            service: Arc::from("real-a"),
-            stream_fingerprint: Arc::from(""),
-            stream_identity: Arc::default(),
-            name: Arc::from("cpu"),
-            unit: Arc::from(""),
-            attributes: vela_otlp::Attributes::default(),
-            start_time_unix_nano: 0,
-            has_explicit_time: true,
-            flags: 0,
-            received_unix_nano: 0,
-            time_unix_nano: ts_ns,
-            data: OtlpMetricData::Gauge(Number::int(1)),
-        }]);
-        assert_eq!(ok_a.accepted, 1);
-        assert!(
-            dir.join("metrics")
-                .join("otlp-real-a")
-                .join("job.json")
-                .exists()
-        );
-        // Now "ghost-svc" overflows to `otlp-_other` and inherits Partial from the range marker!
-        let ok_ghost = mgr.legacy_ingest_metrics(vec![OtlpMetricPoint {
-            service: Arc::from("ghost-svc"),
-            stream_fingerprint: Arc::from(""),
-            stream_identity: Arc::default(),
-            name: Arc::from("cpu"),
-            unit: Arc::from(""),
-            attributes: vela_otlp::Attributes::default(),
-            start_time_unix_nano: 0,
-            has_explicit_time: true,
-            flags: 0,
-            received_unix_nano: 0,
-            time_unix_nano: ts_ns,
-            data: OtlpMetricData::Gauge(Number::int(2)),
-        }]);
-        assert_eq!(ok_ghost.accepted, 1);
-        let ghost_iv_bytes = fs::read(
-            dir.join("metrics")
-                .join("otlp-_other")
-                .join(format!("{cur_k:020}.json")),
-        )
-        .expect("ghost overflow interval");
-        let ghost_iv: IntervalFile = serde_json::from_slice(&ghost_iv_bytes).expect("parse iv");
-        assert_eq!(
-            ghost_iv.status,
-            IntervalStatus::Partial,
-            "conservative range loss marker must mark future otlp-_other interval Partial"
-        );
 
         // R9#13: rejected log batch for a new service must release its provisional `max_streams` slot.
         let mut big_cfg = test_cfg(&dir.join("logs-slot"));
@@ -9047,41 +6614,9 @@ max_bytes = "256KiB"
                 .is_err(),
             "corrupt watermark must refuse overwrite"
         );
-        let prev_k = cur_k - 1;
-        let prev_ts_ns = prev_k * METRIC_INTERVAL_MS * 1_000_000 + 5_000_000;
-        let ok_prev = mgr.legacy_ingest_metrics(vec![OtlpMetricPoint {
-            service: Arc::from("real-a"),
-            stream_fingerprint: Arc::from(""),
-            stream_identity: Arc::default(),
-            name: Arc::from("cpu"),
-            unit: Arc::from(""),
-            attributes: vela_otlp::Attributes::default(),
-            start_time_unix_nano: 0,
-            has_explicit_time: true,
-            flags: 0,
-            received_unix_nano: 0,
-            time_unix_nano: prev_ts_ns,
-            data: OtlpMetricData::Gauge(Number::int(3)),
-        }]);
-        assert_eq!(ok_prev.accepted, 1);
-        let prev_iv: IntervalFile = serde_json::from_slice(
-            &fs::read(
-                dir.join("metrics")
-                    .join("otlp-real-a")
-                    .join(format!("{prev_k:020}.json")),
-            )
-            .expect("prev iv"),
-        )
-        .expect("parse prev iv");
-        assert_eq!(
-            prev_iv.status,
-            IntervalStatus::Partial,
-            "unreadable pruned watermark must mark fresh interval Partial"
-        );
-
         // R9#4 & R9#11: after close_writers, metric ingestion returns retryable_storage_failure.
         mgr.close_writers();
-        let closed_out = mgr.legacy_ingest_metrics(vec![OtlpMetricPoint {
+        let closed_out = mgr.ingest_metrics(vec![OtlpMetricPoint {
             service: Arc::from("real-a"),
             stream_fingerprint: Arc::from(""),
             stream_identity: Arc::default(),
@@ -9169,58 +6704,6 @@ max_bytes = "256KiB"
             "republished watermark must preserve cached floor"
         );
 
-        // R10#14: an uncommitted metric emitter whose points are all rejected (e.g. exceeding
-        // MAX_INTERVAL_FILE_BYTES) must NOT create job.json or claim a permanent slot.
-        let mut huge_attrs = BTreeMap::new();
-        huge_attrs.insert(
-            "blob".to_string(),
-            Value::String("x".repeat(MAX_INTERVAL_FILE_BYTES + 1024)),
-        );
-        let bad_out = mgr.legacy_ingest_metrics(vec![OtlpMetricPoint {
-            service: Arc::from("ghost-svc"),
-            stream_fingerprint: Arc::from(""),
-            stream_identity: Arc::default(),
-            name: Arc::from("bad_gauge"),
-            unit: Arc::from(""),
-            attributes: huge_attrs.into(),
-            start_time_unix_nano: 0,
-            has_explicit_time: true,
-            flags: 0,
-            received_unix_nano: 0,
-            time_unix_nano: ts_ns,
-            data: OtlpMetricData::Gauge(Number::int(1)),
-        }]);
-        assert_eq!(bad_out.accepted, 0);
-        assert!(
-            !dir.join("metrics")
-                .join("otlp-ghost-svc")
-                .join("job.json")
-                .exists(),
-            "zero-accepted uncommitted emitter must not write job.json"
-        );
-        let good_out = mgr.legacy_ingest_metrics(vec![OtlpMetricPoint {
-            service: Arc::from("real-metric-svc"),
-            stream_fingerprint: Arc::from(""),
-            stream_identity: Arc::default(),
-            name: Arc::from("ok_gauge"),
-            unit: Arc::from(""),
-            attributes: vela_otlp::Attributes::default(),
-            start_time_unix_nano: 0,
-            has_explicit_time: true,
-            flags: 0,
-            received_unix_nano: 0,
-            time_unix_nano: ts_ns,
-            data: OtlpMetricData::Gauge(Number::int(42)),
-        }]);
-        assert_eq!(good_out.accepted, 1);
-        assert!(
-            dir.join("metrics")
-                .join("otlp-real-metric-svc")
-                .join("job.json")
-                .exists(),
-            "real-metric-svc must claim the dedicated metric emitter slot"
-        );
-
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -9268,62 +6751,6 @@ max_bytes = "256KiB"
                 dir.join("logs").join("_other").exists(),
                 "_other stream must receive overflowed second-svc logs"
             );
-
-            // R13#1: tentative overflow metric bucket with both an accepted point and a rejected
-            // point while a provisional emitter holds the sole max_streams slot must record the
-            // metric loss ledger entry without deadlocking on metrics_state.
-            let mut huge_attrs = BTreeMap::new();
-            huge_attrs.insert(
-                "blob".to_string(),
-                Value::String("x".repeat(MAX_INTERVAL_FILE_BYTES + 1024)),
-            );
-            let m_out = mgr.legacy_ingest_metrics(vec![
-                OtlpMetricPoint {
-                    service: Arc::from("provisional-svc"),
-                    stream_fingerprint: Arc::from(""),
-                    stream_identity: Arc::default(),
-                    name: Arc::from("ok_gauge"),
-                    unit: Arc::from(""),
-                    attributes: vela_otlp::Attributes::default(),
-                    start_time_unix_nano: 0,
-                    has_explicit_time: true,
-                    flags: 0,
-                    received_unix_nano: 0,
-                    time_unix_nano: ts_ns,
-                    data: OtlpMetricData::Gauge(Number::int(1)),
-                },
-                OtlpMetricPoint {
-                    service: Arc::from("overflow-svc"),
-                    stream_fingerprint: Arc::from(""),
-                    stream_identity: Arc::default(),
-                    name: Arc::from("ok_overflow_gauge"),
-                    unit: Arc::from(""),
-                    attributes: vela_otlp::Attributes::default(),
-                    start_time_unix_nano: 0,
-                    has_explicit_time: true,
-                    flags: 0,
-                    received_unix_nano: 0,
-                    time_unix_nano: ts_ns,
-                    data: OtlpMetricData::Gauge(Number::int(2)),
-                },
-                OtlpMetricPoint {
-                    service: Arc::from("overflow-svc"),
-                    stream_fingerprint: Arc::from(""),
-                    stream_identity: Arc::default(),
-                    name: Arc::from("oversized_overflow_gauge"),
-                    unit: Arc::from(""),
-                    attributes: huge_attrs.into(),
-                    start_time_unix_nano: 0,
-                    has_explicit_time: true,
-                    flags: 0,
-                    received_unix_nano: 0,
-                    time_unix_nano: ts_ns,
-                    data: OtlpMetricData::Gauge(Number::int(3)),
-                },
-            ]);
-            assert_eq!(m_out.accepted, 2);
-            assert_eq!(m_out.rejected, 1);
-            assert_eq!(m_out.storage_failed, 0);
         }
 
         let _ = fs::remove_dir_all(&dir);
@@ -9373,51 +6800,7 @@ max_bytes = "256KiB"
         };
         let mgr = StreamManager::open(&cfg, None).expect("manager");
 
-        // R14#35: invalid empty / NaN Number on Gauge and Sum is rejected at admission.
         let now_ns = now_epoch_ms().saturating_mul(1_000_000);
-        let bad_num_out = mgr.legacy_ingest_metrics(vec![
-            OtlpMetricPoint {
-                service: Arc::from("num-svc"),
-                stream_fingerprint: Arc::from(""),
-                stream_identity: Arc::default(),
-                name: Arc::from("bad_nan_gauge"),
-                unit: Arc::from(""),
-                attributes: vela_otlp::Attributes::default(),
-                start_time_unix_nano: 0,
-                has_explicit_time: true,
-                flags: 0,
-                received_unix_nano: 0,
-                time_unix_nano: now_ns,
-                data: OtlpMetricData::Gauge(Number {
-                    as_int: None,
-                    as_double: Some(f64::NAN),
-                }),
-            },
-            OtlpMetricPoint {
-                service: Arc::from("num-svc"),
-                stream_fingerprint: Arc::from(""),
-                stream_identity: Arc::default(),
-                name: Arc::from("bad_both_sum"),
-                unit: Arc::from(""),
-                attributes: vela_otlp::Attributes::default(),
-                start_time_unix_nano: 0,
-                has_explicit_time: true,
-                flags: 0,
-                received_unix_nano: 0,
-                time_unix_nano: now_ns,
-                data: OtlpMetricData::Sum {
-                    value: Number {
-                        as_int: Some(1),
-                        as_double: Some(1.0),
-                    },
-                    temporality: AggregationTemporality::Delta,
-                    is_monotonic: true,
-                },
-            },
-        ]);
-        assert_eq!(bad_num_out.accepted, 0);
-        assert_eq!(bad_num_out.rejected, 2);
-
         // R14#2: locked destination stream on slow path must NOT evict another stream's history.
         let def_hist = Arc::new(Definition::service("hist-svc"));
         for i in 0..8 {
@@ -9542,7 +6925,7 @@ max_bytes = "256KiB"
             "unrelated third-party .tmp file must NOT be deleted by startup debris reaping"
         );
 
-        // R15#39: explicit-bucket Histogram ingest merges cleanly and is readable offline via read_metrics.
+        // R15#39: explicit-bucket histogram ingest is accepted on the raw path.
         let now_ms = now_epoch_ms();
         let ts_ns = now_ms.saturating_mul(1_000_000);
         let h1 = vela_core::ExplicitHistogram {
@@ -9561,7 +6944,7 @@ max_bytes = "256KiB"
             min: Some(25.0),
             max: Some(60.0),
         };
-        let out = mgr.legacy_ingest_metrics(vec![
+        let out = mgr.ingest_metrics(vec![
             OtlpMetricPoint {
                 service: Arc::from("hist-app"),
                 stream_fingerprint: Arc::from(""),
@@ -9601,88 +6984,61 @@ max_bytes = "256KiB"
         assert_eq!(out.rejected, 0);
         assert_eq!(out.storage_failed, 0);
 
-        let read_out = vela_fs::read_metrics(
-            &dir,
-            &vela_fs::MetricsQuery {
-                emitter: Some("otlp-hist-app".into()),
-                names: vec!["http_latency_ms".into()],
-                from_ms: now_ms.saturating_sub(120_000),
-                to_ms: now_ms.saturating_add(120_000),
-                combine_emitters: false,
-            },
-        )
-        .expect("read_metrics histogram");
-        assert_eq!(read_out.series.len(), 1);
-        assert_eq!(read_out.series[0].kind, "histogram");
-        let hs = read_out.series[0]
-            .histogram
-            .as_ref()
-            .expect("histogram summary");
-        assert_eq!(hs.count, 5);
-        assert!((hs.sum.expect("sum") - 150.0).abs() < 1e-6);
-        assert!((hs.min.expect("min") - 5.0).abs() < 1e-6);
-        assert!((hs.max.expect("max") - 60.0).abs() < 1e-6);
-        assert!(hs.relative_error.is_none());
+        // Both histograms are stored as exact raw samples, readable offline.
+        let raw = vela_fs::raw::read_raw(&dir, 0, u64::MAX);
+        let mut hists: Vec<_> = raw
+            .records
+            .iter()
+            .filter(|r| &*r.sample.series.name == "http_latency_ms")
+            .map(|r| match &r.sample.value {
+                vela_core::raw::SampleValue::Explicit(h) => (h.count, h.sum, h.min, h.max),
+                other => panic!("unexpected sample {other:?}"),
+            })
+            .collect();
+        hists.sort_by_key(|h| h.0);
+        assert_eq!(
+            hists,
+            [
+                (2, Some(85.0), Some(25.0), Some(60.0)),
+                (3, Some(65.0), Some(5.0), Some(40.0))
+            ]
+        );
 
-        // R15#31 & R15#32: Gauge-only commit in bucket 0 followed by pre-commit failure in bucket 1
-        // stays retryable (503) AND counts unvisited bucket 2 in storage_failed.
-        let b1_dir = dir.join("metrics/otlp-gauge-b1");
-        fs::create_dir_all(&b1_dir).unwrap();
-        let b1_lock = vela_fs::lock_metrics_emitter(&b1_dir).expect("external lock on b1");
-        let gauge_out = mgr.legacy_ingest_metrics(vec![
-            OtlpMetricPoint {
-                service: Arc::from("gauge-b0"),
-                stream_fingerprint: Arc::from(""),
-                stream_identity: Arc::default(),
-                name: Arc::from("cpu_pct"),
-                unit: Arc::from("%"),
-                attributes: vela_otlp::Attributes::default(),
-                start_time_unix_nano: 0,
-                has_explicit_time: true,
-                flags: 0,
-                received_unix_nano: 0,
-                time_unix_nano: ts_ns,
-                data: OtlpMetricData::Gauge(Number::int(42)),
-            },
-            OtlpMetricPoint {
-                service: Arc::from("gauge-b1"),
-                stream_fingerprint: Arc::from(""),
-                stream_identity: Arc::default(),
-                name: Arc::from("cpu_pct"),
-                unit: Arc::from("%"),
-                attributes: vela_otlp::Attributes::default(),
-                start_time_unix_nano: 0,
-                has_explicit_time: true,
-                flags: 0,
-                received_unix_nano: 0,
-                time_unix_nano: ts_ns,
-                data: OtlpMetricData::Gauge(Number::int(43)),
-            },
-            OtlpMetricPoint {
-                service: Arc::from("gauge-b2"),
-                stream_fingerprint: Arc::from(""),
-                stream_identity: Arc::default(),
-                name: Arc::from("cpu_pct"),
-                unit: Arc::from("%"),
-                attributes: vela_otlp::Attributes::default(),
-                start_time_unix_nano: 0,
-                has_explicit_time: true,
-                flags: 0,
-                received_unix_nano: 0,
-                time_unix_nano: ts_ns,
-                data: OtlpMetricData::Gauge(Number::int(44)),
-            },
-        ]);
-        drop(b1_lock);
-        assert_eq!(gauge_out.accepted, 1, "bucket 0 gauge commits");
+        // ADR-0003: a gauge-only request whose commit made nothing visible
+        // stays retryable (503) and accounts every point, and the retry
+        // commits it.
+        let gauges = || {
+            ["gauge-b0", "gauge-b1", "gauge-b2"]
+                .into_iter()
+                .zip(42..)
+                .map(|(service, v)| OtlpMetricPoint {
+                    service: Arc::from(service),
+                    stream_fingerprint: Arc::from(""),
+                    stream_identity: Arc::default(),
+                    name: Arc::from("cpu_pct"),
+                    unit: Arc::from("%"),
+                    attributes: vela_otlp::Attributes::default(),
+                    start_time_unix_nano: 0,
+                    has_explicit_time: true,
+                    flags: 0,
+                    received_unix_nano: 0,
+                    time_unix_nano: ts_ns,
+                    data: OtlpMetricData::Gauge(Number::int(v)),
+                })
+                .collect::<Vec<_>>()
+        };
+        let available =
+            write_admission_cap(mgr.global_max_bytes) - mgr.disk_acct.lock().unwrap().total_bytes;
+        let hold = mgr.try_reserve_disk_fast(available).unwrap();
+        let gauge_out = mgr.ingest_metrics(gauges());
+        drop(hold);
+        assert_eq!(gauge_out.accepted, 0);
         assert!(
             gauge_out.retryable_storage_failure && !gauge_out.nonretryable_storage_failure,
-            "gauge-only commit followed by pre-commit lock failure must remain retryable"
+            "a gauge-only commit that made nothing visible must remain retryable"
         );
-        assert_eq!(
-            gauge_out.storage_failed, 2,
-            "both failed bucket 1 and unvisited bucket 2 must be accounted in storage_failed"
-        );
+        assert_eq!(gauge_out.storage_failed, 3);
+        assert_eq!(mgr.ingest_metrics(gauges()).accepted, 3);
 
         drop(mgr);
         let _ = fs::remove_dir_all(&dir);
