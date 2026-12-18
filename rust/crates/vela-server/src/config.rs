@@ -832,7 +832,7 @@ pub fn load_and_check_config_file(
 /// Sections that 0.4 deleted together with off-host raw export.
 const REMOVED_SECTIONS: [&str; 2] = ["hub", "relay"];
 /// Listener keys that only `[hub]` and `[relay]` read.
-const REMOVED_LISTENER_FIELDS: [&str; 10] = [
+const REMOVED_LISTENER_FIELDS: [&str; 11] = [
     "max_bytes",
     "max_age",
     "lease_ttl_ms",
@@ -843,6 +843,7 @@ const REMOVED_LISTENER_FIELDS: [&str; 10] = [
     "raw_l0_tenant_max_bytes",
     "raw_l0_max_batches",
     "raw_l0_tenant_max_batches",
+    "raw_l0_max_age",
 ];
 const REMOVED_TOKEN_FIELDS: [&str; 2] = ["allow_raw_l0", "authorized_node_ids"];
 const REMOVED_HINT: &str = "the self-hosted Hub, relay and raw L0 export were removed in 0.4: \

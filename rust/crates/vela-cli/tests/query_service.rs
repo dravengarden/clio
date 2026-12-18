@@ -194,6 +194,11 @@ fn removed_hub_and_relay_settings_fail_with_a_migration_message() {
             "query_api.tokens[0].authorized_node_ids",
             "removed_field",
         ),
+        (
+            "[pins_api]\nlisten='127.0.0.1:4321'\nraw_l0_max_age='24h'",
+            "pins_api.raw_l0_max_age",
+            "removed_field",
+        ),
     ] {
         let path = root.join("vela.toml");
         fs::write(&path, format!("machine='edge'\n{body}\n")).unwrap();
@@ -225,11 +230,9 @@ fn removed_hub_and_relay_settings_fail_with_a_migration_message() {
             .output()
             .unwrap();
         assert!(!serve.status.success(), "{body}");
-        assert!(
-            String::from_utf8_lossy(&serve.stderr).contains("removed in 0.4")
-                || String::from_utf8_lossy(&serve.stdout).contains("removed in 0.4"),
-            "{serve:?}"
-        );
+        let stderr = String::from_utf8_lossy(&serve.stderr);
+        assert!(stderr.contains("removed in 0.4"), "{serve:?}");
+        assert!(stderr.contains("vela uplink"), "{serve:?}");
     }
     fs::remove_dir_all(root).unwrap();
 }

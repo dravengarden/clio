@@ -865,6 +865,9 @@ fn run(cli: Cli) -> Result<()> {
                             "[{:?}] {} ({}): {}",
                             diag.severity, diag.field, diag.code, diag.message
                         );
+                        if let Some(hint) = &diag.hint {
+                            eprintln!("  hint: {hint}");
+                        }
                     }
                     bail!("configuration check failed for {}", config.display());
                 }

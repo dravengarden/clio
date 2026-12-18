@@ -128,9 +128,9 @@ loopback `http://`) and groups.
 ### MODIFIED req-a1m001 @ sha256:d51f829ea9f0: Privilege-separated, zero-dependency `vela-meta` self-observability plane
 
 Provide a dedicated zero-extra-dependency workspace crate `vela-meta`
-(`rust/crates/vela-meta`) for bounded Vela self-observability covering five
-golden KPI groups (ingest/drop, query/latency, delivery, storage/retention,
-and health/budget) without coupling to business telemetry pipelines:
+(`rust/crates/vela-meta`) for bounded Vela self-observability covering four
+golden KPI groups (ingest/drop, query/latency, storage/retention, and
+health/budget) without coupling to business telemetry pipelines:
 - `vela-meta` must not depend on `vela-fs` or `vela-server`, and must never
   write into business telemetry `data_dir` or OTLP ingest queues.
 - Define strictly bounded, constant-memory typed atomic counters, fixed-bucket

@@ -857,39 +857,6 @@ pub fn visit_committed(
     from: u64,
     strict: bool,
     pace: &Pacer,
-    visit: impl FnMut(&Position, &vela_core::LogRecord, Option<&vela_core::Definition>),
-) -> Result<Vec<String>, FsError> {
-    visit_committed_from(dir, from, strict, 0, pace, visit)
-}
-
-/// Check the stored marker rather than comparing the newest writer epoch.
-/// A later reopen can append another marker without invalidating this one.
-pub fn checkpoint_present(dir: &Path, pos: &Position) -> io::Result<bool> {
-    use std::io::{BufRead, Seek, SeekFrom};
-    let path = dir.join(layout::active_name(pos.generation));
-    if !path.try_exists()? {
-        return dir.join(layout::idx_name(pos.generation)).try_exists();
-    }
-    let (file, len) = layout::open_active_bounded(&path)?;
-    if len.is_none_or(|end| end < pos.end_byte) {
-        return Ok(false);
-    }
-    let Some(epoch) = &pos.epoch else {
-        return Ok(true);
-    };
-    let mut f = file.into_inner();
-    f.seek(SeekFrom::Start(pos.marker_byte))?;
-    let mut s = String::new();
-    BufReader::new(f.take(pos.end_byte.saturating_sub(pos.marker_byte).min(256)))
-        .read_line(&mut s)?;
-    Ok(matches!(vela_core::classify(&s),Some(vela_core::Line::Epoch(e,_)) if e==*epoch))
-}
-pub fn visit_committed_from(
-    dir: &Path,
-    from: u64,
-    strict: bool,
-    generation_floor: u64,
-    pace: &Pacer,
     mut visit: impl FnMut(&Position, &vela_core::LogRecord, Option<&vela_core::Definition>),
 ) -> Result<Vec<String>, FsError> {
     use layout::StoreName;
@@ -908,9 +875,6 @@ pub fn visit_committed_from(
     files.sort_by_key(|(p, _)| generation(p));
     for (path, meta) in files {
         let generation = generation(&path).unwrap_or(0);
-        if generation < generation_floor {
-            continue;
-        }
         let ok = visit_file(&path, meta.as_ref(), generation, strict, pace, &mut visit);
         if pace.expired() {
             break;
