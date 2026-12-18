@@ -444,11 +444,13 @@ impl Blocks {
     /// Filters of one kind, for all blocks. `None` when they are damaged.
     fn section(&self, kind: Kind, pace: Option<&vela_compute::Pacer>) -> Option<Vec<u8>> {
         let (at, len, check) = self.sections[kind as usize];
+        // Past its deadline, a query reads no more filters: it keeps every
+        // block, and reports the exhausted budget as it would anyway.
+        if pace.is_some_and(|pace| pace.expired() || !pace.batch(len)) {
+            return None;
+        }
         #[cfg(test)]
         tests::SECTIONS_READ.set(tests::SECTIONS_READ.get() + 1);
-        if let Some(pace) = pace {
-            pace.batch(len);
-        }
         let mut file = fs_security::open_regular_file_read(&self.index).ok()?;
         file.seek(SeekFrom::Start(at)).ok()?;
         let mut bytes = vec![0; len];

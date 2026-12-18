@@ -800,6 +800,20 @@ fn a_selection_reads_each_filter_once_at_its_pace() {
     let spec = equal("a", "3");
     blocks.select(&spec, Some(&pace));
     assert!(pace.throttled_ms() >= 100, "{}", pace.throttled_ms());
+
+    // Past its deadline, a selection reads nothing and keeps every block.
+    let limits = vela_compute::Limits {
+        profile: Some("performance".into()),
+        max_wall_ms: Some(1),
+        ..Default::default()
+    };
+    let pace = vela_compute::Pacer::new(limits.resolve().unwrap(), false);
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    assert!(pace.expired());
+    let before = SECTIONS_READ.get();
+    let keep = blocks.select(&spec, Some(&pace));
+    assert_eq!(SECTIONS_READ.get(), before);
+    assert!(keep.iter().all(|&keep| keep));
 }
 
 #[test]
