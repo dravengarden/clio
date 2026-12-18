@@ -678,3 +678,39 @@ fn a_block_index_is_used_only_with_a_trusted_segment_index() {
     fs::write(&path, &intact).unwrap();
     assert!(open(&dir).is_some());
 }
+
+/// Wants every block when it is selected, and none once it was read.
+#[derive(Default)]
+struct Late(std::collections::HashSet<*const Block>);
+impl crate::scan::Visit<()> for Late {
+    fn select(&mut self, blocks: &Blocks) -> Vec<usize> {
+        (0..blocks.parts.len()).rev().collect()
+    }
+    fn wants(&mut self, block: &Block) -> bool {
+        self.0.insert(std::ptr::from_ref(block))
+    }
+    fn accept(&mut self, _: (u8, u64), _: u64, (): ()) -> std::ops::ControlFlow<()> {
+        std::ops::ControlFlow::Continue(())
+    }
+}
+
+fn scan_with(listing: layout::Listing, visitor: &mut Late) -> usize {
+    let files = crate::scan::newest_first(listing);
+    let pace = crate::compute::fast();
+    crate::scan::scan(&files, None, &pace, |_| Some(()), visitor).unreadable
+}
+
+#[test]
+fn damage_in_a_block_that_was_read_is_reported_even_when_not_needed() {
+    let dir = compressed("late");
+    let blocks = open(&dir).unwrap();
+    let listing = || layout::list_for_query(&dir, None).unwrap();
+    assert_eq!(scan_with(listing(), &mut Late::default()), 0);
+    let path = dir.join(layout::seg_name(5));
+    let mut bytes = fs::read(&path).unwrap();
+    let hit = &blocks.parts[1];
+    bytes[hit.offset as usize + hit.len / 2] ^= 4;
+    rot(&dir, &bytes);
+    assert!(open(&dir).is_some());
+    assert_eq!(scan_with(listing(), &mut Late::default()), 1);
+}

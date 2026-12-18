@@ -493,6 +493,10 @@ impl<'a, P, V> Scan<'_, 'a, P, V> {
     where
         V: Visit<T>,
     {
+        // Damage in what was read counts, even when the answer no longer needs it.
+        if found.damaged {
+            self.damaged.insert(found.file);
+        }
         let mut base = 0;
         if let Some(block) = found.block {
             // It was read before the visitor knew enough.
@@ -506,9 +510,6 @@ impl<'a, P, V> Scan<'_, 'a, P, V> {
             base = self.line.1;
             self.line.1 += found.lines;
             self.spare.push(found.spare);
-        }
-        if found.damaged {
-            self.damaged.insert(found.file);
         }
         self.visitor.passed(found.passed);
         let order = self.files[found.file].order;
