@@ -245,10 +245,10 @@ complete.
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::round16_meta_integrity_mismatch_orphan_idx_and_duplicate_ledger_keys`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::v6_overflow_never_publishes_partial_search_sets`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::v6_corruption_is_reported_even_on_negative_probes`
-- Verified-by: manual:Planned test rust/crates/vela-fs/src/tests.rs::trust_reads_only_the_seal_trailer
-- Verified-by: manual:Planned test rust/crates/vela-fs/src/tests.rs::a_same_length_payload_of_another_seal_is_not_trusted
-- Verified-by: manual:Planned test rust/crates/vela-fs/src/tests.rs::frames_without_a_content_checksum_are_unreadable
-- Verified-by: manual:Planned test rust/crates/vela-fs/src/tests.rs::v6_segments_keep_their_payload_tag_check
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::trust_reads_only_the_seal_trailer`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::a_same_length_payload_of_another_seal_is_not_trusted`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::frames_without_a_content_checksum_are_unreadable`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::v6_segments_keep_their_payload_tag_check`
 
 ### MODIFIED req-bk7x2m @ sha256:092250162d83: Block index for sealed segments
 
@@ -293,11 +293,11 @@ enough.
 - Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::no_damage_to_the_index_changes_an_answer_or_panics`
 - Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::an_index_of_another_payload_is_not_used`
 - Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::without_room_a_segment_is_sealed_without_an_index`
-- Verified-by: manual:Planned test rust/crates/vela-fs/src/blocks/tests.rs::the_seal_trailer_is_skipped_by_decoders
-- Verified-by: manual:Planned test rust/crates/vela-fs/src/blocks/tests.rs::value_filters_never_exclude_a_matching_block
-- Verified-by: manual:Planned test rust/crates/vela-fs/src/blocks/tests.rs::nested_and_typed_values_are_reachable_by_equality
-- Verified-by: manual:Planned test rust/crates/vela-fs/src/blocks/tests.rs::keys_over_budget_are_marked_and_never_pruned
-- Verified-by: manual:Planned test rust/crates/vela-fs/src/blocks/tests.rs::value_filters_are_dropped_before_the_index_is_omitted
+- Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::the_seal_trailer_is_skipped_by_decoders`
+- Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::value_filters_never_exclude_a_matching_block`
+- Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::nested_and_typed_values_are_reachable_by_equality`
+- Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::keys_over_budget_are_marked_and_never_pruned`
+- Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::value_filters_are_dropped_before_the_index_is_omitted`
 
 ### MODIFIED req-bq4n8t @ sha256:3fb62ee31b36: Block selection and answers from counts
 
@@ -314,7 +314,7 @@ for the same block. Replay and verification of a snapshot read whole generations
 - Verified-by: `test:rust/crates/vela-cli/tests/blocks.rs::answers_do_not_depend_on_the_block_index`
 - Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::damage_in_one_block_leaves_the_others`
 - Verified-by: `test:rust/crates/vela-core/src/record.rs::intact_records_are_those_that_decode`
-- Verified-by: manual:Planned test rust/crates/vela-cli/tests/blocks.rs::damage_in_a_skipped_block_does_not_change_a_complete_answer
+- Verified-by: `test:rust/crates/vela-cli/tests/blocks.rs::damage_in_a_skipped_block_does_not_change_a_complete_answer`
 
 ### MODIFIED req-bv6c3w @ sha256:a4be3c93d327: On-demand verification of sealed segments
 
@@ -326,9 +326,9 @@ and exits with an error when it finds one. It records nothing. `vela serve`
 does not reread sealed segments, and readers ignore a `checks.json` file left
 by an earlier version.
 
-- Verified-by: manual:Planned test rust/crates/vela-fs/src/blocks/tests.rs::verify_reads_every_frame_and_records_nothing
-- Verified-by: manual:Planned test rust/crates/vela-cli/tests/blocks.rs::maintain_verify_reports_damage_while_the_owner_runs
-- Verified-by: manual:Planned test rust/crates/vela-fs/src/tests.rs::a_leftover_checks_file_is_ignored
+- Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::verify_reads_every_frame_and_records_nothing`
+- Verified-by: `test:rust/crates/vela-cli/tests/blocks.rs::maintain_verify_reports_damage_while_the_owner_runs`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::a_leftover_checks_file_is_ignored`
 
 ### MODIFIED req-m5h8z2 @ sha256:e416190a5838: Row predicates
 
@@ -354,8 +354,8 @@ limits where applicable.
 - Verified-by: `test:rust/crates/vela-core/src/lib.rs::rfc3339_and_service_matching_work`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::v6_search_matches_full_scan_with_v5_missing_filters_and_raw`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::v6_suffix_retains_conservative_truncation_and_equal_time_order`
-- Verified-by: manual:Planned test rust/crates/vela-fs/src/tests.rs::attribute_equality_matches_full_scan_with_and_without_value_filters
-- Verified-by: manual:Planned test rust/crates/vela-cli/tests/blocks.rs::absent_attribute_values_prune_every_block
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::attribute_equality_matches_full_scan_with_and_without_value_filters`
+- Verified-by: `test:rust/crates/vela-cli/tests/blocks.rs::absent_attribute_values_prune_every_block`
 
 ### MODIFIED req-4c8n6p @ sha256:9d36aa848241: Boolean filter language
 
@@ -371,7 +371,7 @@ disjunctions over different keys yield none.
 - Verified-by: `test:rust/crates/vela-core/src/filter.rs::evaluates_paths_operators_and_logic`
 - Verified-by: `test:rust/crates/vela-core/src/filter.rs::rejects_malformed_or_oversized_expressions`
 - Verified-by: `test:rust/crates/vela-core/src/filter.rs::in_operator_and_index_hints_work`
-- Verified-by: manual:Planned test rust/crates/vela-core/src/filter.rs::attribute_equality_hints_are_necessary_constraints
+- Verified-by: `test:rust/crates/vela-core/src/filter.rs::attribute_equality_hints_are_necessary_constraints`
 
 ### MODIFIED req-c7m6t9 @ sha256:a396f53429ea: Tiered zero-alloc execution, shared dispatch, and equivalence
 
@@ -397,7 +397,7 @@ reusable projected `RowSlots` without constructing legacy `Row` or full
 - Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::v5_full_payload_tag_and_pruning`
 - Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::catalog_ranges_cohorts_and_parallel_differential`
 - Verified-by: `test:rust/crates/vela-fs/src/prefilter.rs::skipped_lines_never_match`
-- Verified-by: manual:Planned test rust/crates/vela-fs/src/tests.rs::trust_reads_only_the_seal_trailer
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::trust_reads_only_the_seal_trailer`
 
 ## Verification
 
