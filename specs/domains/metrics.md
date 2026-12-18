@@ -126,8 +126,11 @@ Identify series by canonical resource, scope, metric name, unit, point
 labels, kind, monotonicity and temporality. Reserve memory and cardinality
 before interning labels or extending heads, indexes or overlap buffers.
 Reject excess raw series with durable loss accounting. Never merge into
-`__overflow__`. Bound out-of-order writes by lateness, bytes and overlap
-chunk count per partition. Reject excess with a reason. Sort by event
+`__overflow__`. Bound samples older than the newest of their series by
+the late window. Bound samples older than the newest sealed sample of their
+series, which overlap sealed blocks, by bytes and count per partition until
+the next seal. Samples out of order only within the WAL are sorted when it
+is sealed and are not overlap. Reject excess with a reason. Sort by event
 time then write sequence. Keep timestamp ties distinct in storage.
 
 Append checksummed WAL records with strictly increasing store-wide write
@@ -192,6 +195,8 @@ ignore abandoned outputs and clean orphans after validation.
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::pruning_publishes_gaps_and_never_reuses_sequences`
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::bounded_admission_and_recovery_do_not_fold_identities`
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::in_order_seals_keep_disjoint_blocks_immutable`
+- Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::reordering_within_the_wal_is_not_overlap`
+- Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::unset_overlap_bounds_fit_the_resident_budget`
 
 ### req-p2b002: Lock-free raw snapshot
 
