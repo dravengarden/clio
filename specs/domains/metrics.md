@@ -259,3 +259,24 @@ health, duration, sample and missed counts) and `vela metrics gaps`
 URLs and secrets by default, including errors. Report limits, truncation,
 coverage, reasons and source attempts with standard diagnostic exits.
 - Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::raw_metric_cli_diagnostics_plans_and_privacy`
+
+### req-g7c4m2: Group commit of concurrent metric requests
+
+Commit concurrent raw metric requests as one transaction with a single WAL
+sync and a single publication. Never delay a request to collect others; a
+group holds only requests already waiting. Bound a group to 16 requests,
+the frames remaining before the seal threshold and one transaction's WAL
+workspace. Stage each request in its own frame with per-request limits, and
+order members by their earliest sample time, ties in arrival order, so
+that cumulative limits, including the out-of-order overlap limit, apply as
+if they had been committed one by one in that order. Give each request its own accepted and
+rejected counts and the group's committed position. On a failure before
+visibility, roll back and commit the members one by one. On uncertain
+publication or a leader panic, answer every unanswered member as
+non-retryable.
+
+- Verified-by: test:rust/crates/vela-fs/src/raw/tests.rs::group_commit_matches_sequential_commits
+- Verified-by: test:rust/crates/vela-fs/src/raw/tests.rs::group_commit_isolates_retryable_failures
+- Verified-by: test:rust/crates/vela-server/src/store_manager.rs::concurrent_metric_requests_share_publication
+- Verified-by: test:rust/crates/vela-server/src/store_manager.rs::group_leader_panic_answers_followers
+- Verified-by: test:rust/crates/vela-server/src/store_manager.rs::group_commit_orders_members_by_earliest_sample
