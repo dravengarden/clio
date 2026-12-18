@@ -96,6 +96,19 @@ pub(crate) fn read(path: &Path) -> io::Result<(u64, Option<Trailer>)> {
     Ok((len, trailer))
 }
 
+/// Whether the payload at `path` ends with what starts a seal trailer: its
+/// skippable frame magic and size, whatever lengths it records.
+pub(crate) fn has_seal(path: &Path) -> io::Result<bool> {
+    let mut file = crate::fs_security::open_regular_file_read(path)?;
+    let Some(at) = file.metadata()?.len().checked_sub(LEN) else {
+        return Ok(false);
+    };
+    file.seek(SeekFrom::Start(at))?;
+    let mut head = [0; 8];
+    file.read_exact(&mut head)?;
+    Ok(head[..4] == MAGIC.to_le_bytes() && head[4..] == CONTENT.to_le_bytes())
+}
+
 /// Whether a zstd frame starts with this header and has a content checksum.
 pub(crate) fn has_checksum(frame: &[u8]) -> bool {
     frame.len() > 4 && frame[..4] == ZSTD_MAGIC.to_le_bytes() && frame[4] & CHECKSUM_FLAG != 0

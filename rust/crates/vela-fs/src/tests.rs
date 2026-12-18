@@ -4364,6 +4364,14 @@ fn span_probes_never_count_ids_of_a_sealed_payload_without_a_trusted_index() {
         let found = probe();
         assert!(found.found.is_empty() && found.incomplete);
     }
+
+    // An index that cannot be read, and a trailer with a wrong length.
+    let mut payload = fs::read(&seg).unwrap();
+    let end = payload.len();
+    payload[end - 8..].copy_from_slice(&u64::MAX.to_le_bytes());
+    fs::write(&seg, &payload).unwrap();
+    let found = probe();
+    assert!(found.found.is_empty() && found.incomplete);
 }
 
 #[test]

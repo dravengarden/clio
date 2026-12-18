@@ -1777,8 +1777,9 @@ fn probe_reader(path: &Path, meta: &SegmentMeta, trust: MetaTrust) -> Option<Box
         return Some(Box::new(BufReader::new(frames)));
     }
     // Without a trusted index, a sealed payload cannot be checked: zstd
-    // accepts its frames without content checksums.
-    if meta.version >= 7 || seal::read(path).is_ok_and(|(_, trailer)| trailer.is_some()) {
+    // accepts its frames without content checksums. A damaged trailer still
+    // marks a sealed payload, and a tail that cannot be read may be one.
+    if meta.version >= 7 || seal::has_seal(path).unwrap_or(true) {
         return None;
     }
     let zst = zstd::stream::read::Decoder::new(file).ok()?;
