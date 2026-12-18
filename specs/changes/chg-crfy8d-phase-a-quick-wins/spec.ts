@@ -15,4 +15,11 @@ export default defineSpecChange({
     at: "2026-12-18T14:48:13.668Z",
     by: "draven <dravengarden@gmail.com>",
   },
+  amendments: [
+    {
+      reason: "Defer the planner item: reproduction shows the cost model constants, not WAL series counting, cause the refusal; anchor implemented tests",
+      at: "2026-12-18T16:11:19.759Z",
+      priorDigest: "sha256:91859bf712b339b48646b6de31bad9de800f6a9267bd8457b79626ac954e1730",
+    },
+  ],
 });

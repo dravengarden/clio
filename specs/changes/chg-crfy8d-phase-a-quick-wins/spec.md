@@ -134,34 +134,18 @@ finds it on demand. Snapshot replay (req-c0s001) already reads whole generations
 so "passing integrity verification" there now means: trusted version 7 index plus
 every frame decoded with checksums. That requirement needs no text change.
 
-### 3. Metric planner admission estimate (no requirement change)
+### 3. Metric planner admission estimate (deferred)
 
-req-c7m9x7 already specifies "candidate series × inclusive steps per node". The
-audit saw `sum by (pool) (rate(...[1m]))` and `max by (pool)` over 4k series ×
-20 min refused with `max_intermediate_bytes` (estimate 216 MB against the 32 MiB
-CLI memory cap), although the store held only 500k samples. Reading the code:
-
-- `MetricLimits::admit` (`vela-compute/src/metric/cost.rs`) does derive widths
-  from `Bounds::series`. It is not a static worst case.
-- `read_plan.rs` counts every record of an unindexed format-1 WAL frame as its
-  own candidate series (`series += f.count`) and charges all frame samples
-  regardless of the query range, until `select_wal` decodes the frame. Frames
-  larger than `filter.memory / 8` are never decoded for selection, and the batch
-  loop admits before that correction. With freshly ingested data (all in the WAL,
-  before seal) the "candidate series" number becomes the number of samples.
-- On top of that, every input sample is charged `SAMPLE_BYTES = 256` and every
-  node-width × window entry 384 bytes.
-
-Counting WAL records as series contradicts "candidate series" in req-c7m9x7, so
-this is a **spec-conformance bug** (Tier 1) fixed in this package without a delta:
-
-- count WAL candidates by distinct series identity (decode for selection first,
-  within the existing memory share, or bound by the series of indexed frames when
-  the WAL cannot be decoded);
-- clip sample bounds to `[from − lookbehind, to]` with frame extrema;
-- admit after that correction.
-
-The constants stay. Phase E (binary WAL with series refs) removes the root cause.
+The audit saw `sum by (pool)` over 4k series × 20 min refused with
+`max_intermediate_bytes` (estimate about 208 MB against a 32 MiB cap).
+Reproduction during implementation showed that the candidate series count is
+correct (4,000); the refusal comes from the per-sample and per-entry constants of
+the cost model in `vela-compute/src/metric/cost.rs` at the default 1 minute step.
+Fixing it changes the admission cost model under req-c7m9x7, so it moves to a
+later change together with the minor defects found on the way (`visit_diagnostic`
+does not use `select_wal`, WAL frames above `memory/8` are never decoded for
+selection, and WAL frames outside the range still count samples). This package
+makes no planner change.
 
 ### 4. Delete the test-only legacy metric ingest
 
@@ -181,9 +165,7 @@ production behavior and deleted otherwise. No behavior change; no delta.
 
 ### Test anchors
 
-`manual:Planned test <identity>` anchors name the tests that the implementation
-adds. The implementation commit turns each into a `test:` anchor under the same
-identity. Existing tests that keep their names but change their assertions:
+Every planned test now exists and is anchored with `test:`. Existing tests that keep their names but change their assertions:
 
 - `damage_in_one_block_leaves_the_others`: a query that needs only intact blocks
   is now complete;
@@ -403,7 +385,5 @@ reusable projected `RowSlots` without constructing legacy `Row` or full
 
 - Verified-by: check:check
 - Verified-by: check:release-tooling-check
-- Verified-by: manual:Planned test rust/crates/vela-fs/src/raw/tests.rs::wal_records_are_admitted_by_series_not_by_record
-- Verified-by: manual:Planned test rust/crates/vela-cli/tests/compute.rs::sum_by_over_thousands_of_series_is_admitted
 - Verified-by: test:rust/crates/vela-server/src/store_manager.rs::unsupported_metric_diagnostic_lists_supported_histograms
 - Verified-by: manual:Rerun the audit query and search benches; require `--where user.id=<absent>` at most 20 ms, an absent-needle search with `read_B` equal to index bytes only, and block index growth at most 2 B/record.
