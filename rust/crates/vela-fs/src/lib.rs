@@ -1543,16 +1543,9 @@ pub fn probe_matching_span_ids(
         // Charge compressed payload bytes against the shared byte budget BEFORE full-file
         // digest verification so multi-directory probes stay bounded even when Bloom skips (R16#31).
         let trust = if let Some(meta) = &file.meta {
-            let seg_len = std::fs::symlink_metadata(&file.path)
-                .ok()
-                .filter(std::fs::Metadata::is_file)
-                .map(|m| m.len());
-            if let Some(len) = seg_len {
-                if len > *max_bytes_budget as u64 {
-                    res.incomplete = true;
-                    break;
-                }
-                *max_bytes_budget = max_bytes_budget.saturating_sub(len as usize);
+            if !charge_payload(&file.path, max_bytes_budget) {
+                res.incomplete = true;
+                break;
             }
             meta.trust_for(&file.path)
         } else {
@@ -1605,6 +1598,10 @@ pub fn probe_matching_span_ids(
                         res.incomplete = true;
                         continue;
                     };
+                    if !charge_payload(&seg_path, max_bytes_budget) {
+                        res.incomplete = true;
+                        break;
+                    }
                     if let Some((reader, trusted)) = replacement_reader(&seg_path) {
                         if !trusted {
                             // Its index could not be trusted.
@@ -1718,8 +1715,9 @@ pub fn probe_matching_span_ids(
             }
         }
         if deferred {
-            // The rest of the payload has to pass its checksums too.
-            if !failed && io::copy(&mut reader, &mut io::sink()).is_ok() {
+            // The rest of the payload has to pass its checksums too, within
+            // the same byte budget.
+            if !failed && drain(&mut reader, max_bytes_budget) {
                 for id in pending {
                     remaining.remove(&id);
                     res.found.insert(id);
@@ -1730,6 +1728,38 @@ pub fn probe_matching_span_ids(
         }
     }
     Ok(res)
+}
+
+/// Charge the compressed size of the payload at `path` to `budget`. `false`
+/// when it does not fit.
+fn charge_payload(path: &Path, budget: &mut usize) -> bool {
+    let len = std::fs::symlink_metadata(path)
+        .ok()
+        .filter(std::fs::Metadata::is_file)
+        .map_or(0, |m| m.len());
+    if len > *budget as u64 {
+        return false;
+    }
+    *budget -= len as usize;
+    true
+}
+
+/// Read the rest of `reader`, charging what it decodes to `budget`. `false`
+/// when it does not end within the budget or fails.
+fn drain(reader: &mut dyn BufRead, budget: &mut usize) -> bool {
+    loop {
+        let n = match reader.fill_buf() {
+            Ok([]) => return true,
+            Ok(buf) => buf.len(),
+            Err(_) => return false,
+        };
+        if n > *budget {
+            *budget = 0;
+            return false;
+        }
+        *budget -= n;
+        reader.consume(n);
+    }
 }
 
 /// The lines of a segment for a span probe. A version 7 payload is read only

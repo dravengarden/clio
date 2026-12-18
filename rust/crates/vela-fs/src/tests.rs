@@ -4336,3 +4336,38 @@ fn span_probes_never_count_ids_of_a_sealed_payload_without_a_trusted_index() {
         assert!(found.found.is_empty() && found.incomplete);
     }
 }
+
+#[test]
+fn span_probes_verify_the_rest_of_a_payload_within_their_byte_budget() {
+    let tmp = TempDir::new("span-probe-budget");
+    let dir = &tmp.0;
+    let trace = "ab".repeat(16);
+    let lines = rows_lines((0..2000).map(|i| {
+        let mut row = rec(i, T0);
+        row.trace_id = Some(trace.clone());
+        row.fields
+            .insert("span_id".into(), json!(format!("{i:016x}")));
+        row
+    }));
+    let meta = sealed_v7(dir, 1, &lines);
+    // In the first line.
+    let wanted: BTreeSet<String> = [format!("{:016x}", 0)].into();
+    let probe = |budget: usize| {
+        let (mut lines, mut bytes) = (1_000_000, budget);
+        let found =
+            probe_matching_span_ids(dir, &trace, &wanted, None, None, &mut lines, &mut bytes)
+                .unwrap();
+        (found, bytes)
+    };
+    let (found, left) = probe(1 << 30);
+    assert_eq!((found.found, found.incomplete), (wanted.clone(), false));
+    // The whole payload was charged, compressed and decoded.
+    assert_eq!(
+        (1 << 30) - left,
+        (meta.compressed_bytes + meta.raw_bytes) as usize
+    );
+    // Room for the payload and the first lines only.
+    let (found, left) = probe(meta.compressed_bytes as usize + 10_000);
+    assert!(found.found.is_empty() && found.incomplete);
+    assert_eq!(left, 0);
+}
