@@ -299,21 +299,31 @@ fn list_with(
                     |p| crate::compute::verified(&seg_path, &meta, p),
                 );
                 // Trusting a version 7 index reads no frame, so the sealed
-                // copy has to be compared with the raw one before it hides it.
-                let differs = trusted
-                    && raw_len == Some(meta.raw_bytes)
-                    && meta.version >= 7
-                    && !sealed_matches_raw(&seg_path, &active_path, &meta, pace);
-                if !trusted || raw_len != Some(meta.raw_bytes) || differs {
-                    listing.unreadable += 1;
-                }
-                if !trusted || raw_len.is_none_or(|len| len > meta.raw_bytes) || differs {
-                    conflict_actives.insert(*n);
-                }
-                // The raw copy has all that the sealed one should have, and
-                // reading both would repeat what the sealed one has intact.
-                if differs {
-                    continue;
+                // copy has to be read in full before it hides the raw one.
+                let copy = if trusted && raw_len == Some(meta.raw_bytes) && meta.version >= 7 {
+                    Some(compare_sealed(&seg_path, &active_path, &meta, pace))
+                } else {
+                    None
+                };
+                match copy {
+                    // Only the sealed copy has checksums: when they all pass,
+                    // it is the one to read, also if the raw one differs.
+                    Some(SealedCopy::Verified) => listing.unreadable += 1,
+                    Some(SealedCopy::Damaged) => {
+                        // Reading both would repeat what the sealed one has
+                        // before its damage.
+                        listing.unreadable += 1;
+                        conflict_actives.insert(*n);
+                        continue;
+                    }
+                    Some(SealedCopy::SameAsRaw) | None => {
+                        if !trusted || raw_len != Some(meta.raw_bytes) {
+                            listing.unreadable += 1;
+                        }
+                        if !trusted || raw_len.is_none_or(|len| len > meta.raw_bytes) {
+                            conflict_actives.insert(*n);
+                        }
+                    }
                 }
             }
             listing.segments.push((seg_path, meta));
@@ -356,41 +366,63 @@ fn list_with(
     Ok(listing)
 }
 
-/// Whether the frames of the sealed copy at `seg_path` all verify and decode
-/// to exactly the first `meta.raw_bytes` bytes of the raw copy at `active_path`.
-fn sealed_matches_raw(
+/// What a full read of a sealed copy found, with a raw copy of the same length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SealedCopy {
+    /// Every frame and the trailer verify, and the text is the raw copy's.
+    SameAsRaw,
+    /// Every frame and the trailer verify, and the raw copy differs or could
+    /// not be read.
+    Verified,
+    /// A frame, the trailer or the length does not verify.
+    Damaged,
+}
+
+/// Read the sealed copy at `seg_path` through its frames, and compare it with
+/// the raw copy at `active_path` while that can be read.
+fn compare_sealed(
     seg_path: &Path,
     active_path: &Path,
     meta: &SegmentMeta,
     pace: Option<&vela_compute::Pacer>,
-) -> bool {
-    let compare = || -> io::Result<bool> {
-        let Some(expected) = meta.expected_trailer() else {
-            return Ok(false);
-        };
-        let sealed = fs_security::open_regular_file_read(seg_path)?;
-        let raw = fs_security::open_regular_file_read(active_path)?;
-        let sealed: Box<dyn Read> = match pace {
-            Some(pace) => Box::new(crate::compute::metered(sealed, pace, true)),
-            None => Box::new(sealed),
-        };
-        let len = meta.raw_bytes;
-        let mut decoded = crate::seal::Frames::new(sealed, expected)?.take(len + 1);
-        let mut raw = raw.take(len);
-        let (mut a, mut b) = (vec![0; 65536], vec![0; 65536]);
-        loop {
-            let n = raw.read(&mut a)?;
-            if n == 0 {
-                // Nothing may follow, and the trailer has to be read.
-                return Ok(raw.limit() == 0 && decoded.read(&mut b[..1])? == 0);
-            }
-            decoded.read_exact(&mut b[..n])?;
-            if a[..n] != b[..n] {
-                return Ok(false);
-            }
-        }
+) -> SealedCopy {
+    let Some(expected) = meta.expected_trailer() else {
+        return SealedCopy::Damaged;
     };
-    compare().unwrap_or(false)
+    let Ok(sealed) = fs_security::open_regular_file_read(seg_path) else {
+        return SealedCopy::Damaged;
+    };
+    let sealed: Box<dyn Read> = match pace {
+        Some(pace) => Box::new(crate::compute::metered(sealed, pace, true)),
+        None => Box::new(sealed),
+    };
+    let Ok(mut decoded) = crate::seal::Frames::new(sealed, expected) else {
+        return SealedCopy::Damaged;
+    };
+    let mut raw = fs_security::open_regular_file_read(active_path)
+        .ok()
+        .map(|raw| raw.take(meta.raw_bytes));
+    let (mut a, mut b) = (vec![0; 65536], vec![0; 65536]);
+    let (mut same, mut len) = (raw.is_some(), 0_u64);
+    loop {
+        let n = match decoded.read(&mut b) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => return SealedCopy::Damaged,
+        };
+        len += n as u64;
+        same = same
+            && raw
+                .as_mut()
+                .is_some_and(|raw| raw.read_exact(&mut a[..n]).is_ok() && a[..n] == b[..n]);
+    }
+    if len != meta.raw_bytes {
+        SealedCopy::Damaged
+    } else if same {
+        SealedCopy::SameAsRaw
+    } else {
+        SealedCopy::Verified
+    }
 }
 
 /// The completed segment that replaced a store active file, if any.

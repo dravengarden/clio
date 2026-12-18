@@ -4206,6 +4206,35 @@ fn a_damaged_sealed_copy_never_hides_its_raw_generation() {
 }
 
 #[test]
+fn a_verified_sealed_copy_is_read_instead_of_a_damaged_raw_one() {
+    let tmp = TempDir::new("raw-damaged");
+    let dir = &tmp.0;
+    let lines = rows_lines((0..2000).map(|i| rec(i, T0)));
+    sealed_v7(dir, 1, &lines);
+    // A raw copy of the same length, with one record that no longer parses.
+    let mut raw = (lines.join("\n") + "\n").into_bytes();
+    let at = raw.len() / 2;
+    let start = at - raw[..at].iter().rev().position(|&b| b == b'\n').unwrap();
+    assert_eq!(raw[start], b'{');
+    raw[start] = b'x';
+    fs::write(dir.join(active_name(1)), &raw).unwrap();
+    let all = QuerySpec {
+        limit: 10_000,
+        max_bytes: 1 << 30,
+        ..QuerySpec::default()
+    };
+    let report = query_dir_report(dir, &all).unwrap();
+    let ids = report.records.iter().filter_map(|row| row.id.clone());
+    let ids = ids.collect::<BTreeSet<_>>().len();
+    let agg = aggregate_dir(dir, &AggregateSpec::default()).unwrap();
+    assert_eq!(
+        (report.records.len(), ids, agg.matched_records),
+        (2000, 2000, 2000)
+    );
+    assert!(report.unreadable > 0 && agg.segments_unreadable > 0);
+}
+
+#[test]
 fn a_sealed_copy_without_frame_checksums_never_hides_its_raw_generation() {
     let tmp = TempDir::new("sealed-unchecked");
     let dir = &tmp.0;
