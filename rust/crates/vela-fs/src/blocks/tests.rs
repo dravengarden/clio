@@ -801,3 +801,57 @@ fn a_selection_reads_each_filter_once_at_its_pace() {
     blocks.select(&spec, Some(&pace));
     assert!(pace.throttled_ms() >= 100, "{}", pace.throttled_ms());
 }
+
+#[test]
+fn a_block_longer_than_any_block_is_never_read() {
+    let dir = std::env::temp_dir().join(format!("vela-blocks-long-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    drop(LogFsStore::open(&dir, None).unwrap());
+    let dir = Stream(dir);
+    let mut raw = Definition::service("api").to_line(1) + "\n";
+    for i in 0..6000 {
+        raw += &line(i);
+        raw += "\n";
+    }
+    fs::write(dir.join(layout::active_name(5)), raw).unwrap();
+    assert!(compress(&dir, 5, 3).unwrap());
+    let wanted = query(&dir, "item1234 ").records;
+    assert_eq!(wanted.len(), 1);
+
+    // Claim all raw bytes for the first block and none for the others: the
+    // total still matches the segment, behind a right digest.
+    let parts: Vec<_> = open(&dir)
+        .unwrap()
+        .parts
+        .iter()
+        .map(|b| (b.len, b.raw_len))
+        .collect();
+    let total: usize = parts.iter().map(|&(_, raw_len)| raw_len).sum();
+    assert!(total as u64 > MAX_BLOCK_RAW_BYTES);
+    let path = dir.join(layout::blocks_name(5));
+    let mut file = fs::read(&path).unwrap();
+    let mut len = u64::from_le_bytes(file[8..16].try_into().unwrap()) as usize + 16;
+    for (n, &(packed, raw_len)) in parts.iter().enumerate() {
+        let encode = |raw_len: usize| {
+            let mut out = Vec::new();
+            build::put(&mut out, packed as u64);
+            build::put(&mut out, raw_len as u64);
+            out
+        };
+        let (old, new) = (encode(raw_len), encode(if n == 0 { total } else { 0 }));
+        let at = file[..len]
+            .windows(old.len())
+            .position(|w| w == old)
+            .unwrap();
+        file.splice(at..at + old.len(), new.iter().copied());
+        len = len + new.len() - old.len();
+    }
+    file[8..16].copy_from_slice(&((len - 16) as u64).to_le_bytes());
+    let check = digest(&file[..len]).to_le_bytes();
+    file[len..len + 8].copy_from_slice(&check);
+    fs::write(&path, file).unwrap();
+
+    assert!(open(&dir).is_none());
+    let report = query(&dir, "item1234 ");
+    assert_eq!((report.records, report.unreadable), (wanted, 0));
+}

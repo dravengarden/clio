@@ -24,6 +24,9 @@ const MAGIC: &[u8; 8] = b"VELABLK\x02";
 /// Larger files, and headers, are not read.
 const MAX_FILE_BYTES: u64 = 64 << 20;
 const MAX_HEADER_BYTES: u64 = 16 << 20;
+/// Raw bytes of one block: it ends with the first line that reaches
+/// [`build::BLOCK_BYTES`], and no stored line is longer than a record line.
+const MAX_BLOCK_RAW_BYTES: u64 = (build::BLOCK_BYTES + crate::MAX_RECORD_LINE_BYTES) as u64;
 /// The field whose largest value is kept for each block.
 const LONGEST_KEY: &str = "duration_ms";
 /// The span id of a record. Value filters leave its text to the `Span` filter,
@@ -359,6 +362,11 @@ impl Blocks {
                 let level = u8::try_from(level).map_err(|_| damaged())?;
                 Ok((service, vela_core::severity_from_number(level), count))
             })?;
+            // A block ends with the first line that reaches its size, and
+            // sealing refuses longer lines.
+            if raw_len > MAX_BLOCK_RAW_BYTES {
+                return Err(damaged());
+            }
             let mut block = Block {
                 offset,
                 len: usize::try_from(len).map_err(|_| damaged())?,
@@ -728,6 +736,8 @@ impl BlockReader<'_> {
     pub(crate) fn read(&mut self, number: usize) -> io::Result<Text<'_>> {
         let index = self.index;
         let block = &index.parts[number];
+        self.packed.clear();
+        self.packed.try_reserve(block.len).map_err(|_| damaged())?;
         self.packed.resize(block.len, 0);
         self.file.seek(SeekFrom::Start(block.offset))?;
         self.file.read_exact(&mut self.packed)?;
@@ -735,7 +745,7 @@ impl BlockReader<'_> {
             return Err(damaged());
         }
         self.raw.clear();
-        self.raw.reserve(block.raw_len);
+        self.raw.try_reserve(block.raw_len).map_err(|_| damaged())?;
         // This also compares the content with the checksum.
         self.decoder
             .decompress_to_buffer(&self.packed, &mut self.raw)?;

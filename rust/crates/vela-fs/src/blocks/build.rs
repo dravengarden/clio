@@ -17,7 +17,7 @@ use vela_core::{FieldView, Severity};
 use zstd::zstd_safe::{CParameter, Strategy};
 
 /// A block ends with the first line that reaches this size.
-const BLOCK_BYTES: usize = 256 * 1024;
+pub(super) const BLOCK_BYTES: usize = 256 * 1024;
 /// Distinct keys of one filter before it is omitted.
 const MAX_KEYS: usize = 64 * 1024;
 /// Distinct values of a field in a block before they are left out.
