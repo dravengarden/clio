@@ -12,7 +12,6 @@ The [artifact listener](artifacts.md) authenticates opaque transfers independent
 
 The optional [assertion listener](assertions.md) binds its own socket and admission limits. Its writer and administrator tokens select a tenant independently of the query listener.
 
-
 ### req-p2s002: Separated read-only Query API and Streamable HTTP MCP
 
 Extend `vela serve` with an opt-in, disabled-by-default `[query_api]` surface
@@ -42,6 +41,3 @@ federation target filtering), overriding any client-supplied `tenant_id`:
 - Verified-by: `test:rust/crates/vela-cli/tests/query_service.rs::listener_preflight_fails_closed`
 - Verified-by: `test:rust/crates/vela-cli/tests/query_service.rs::authenticated_http_requires_verified_origin`
 - Verified-by: `test:rust/crates/vela-cli/tests/query_service.rs::isolated_query_api_and_mcp`
-
-
-

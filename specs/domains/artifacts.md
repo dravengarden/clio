@@ -169,4 +169,3 @@ surface:
 
 - Verified-by: `test:rust/crates/vela-server/src/artifacts.rs::artifact_stream_auth_range_refs_and_redaction`
 - Verified-by: `test:rust/crates/vela-cli/tests/query_exec_mcp.rs::artifact_cli_and_final_rpc_preview_budget`
-

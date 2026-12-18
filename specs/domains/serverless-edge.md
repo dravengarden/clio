@@ -39,6 +39,3 @@ trapping. Verify native-vs-WASM golden parity and adversarial ABI safety inside
 - Verified-by: `test:rust/crates/vela-wasm/src/lib.rs::golden_parity`
 - Verified-by: `test:rust/crates/vela-wasm/src/lib.rs::adversarial_abi`
 - Verified-by: `test:rust/crates/vela-core/src/metrics.rs::reject_invalid_scales_before_merge`
-
-
-
