@@ -814,12 +814,16 @@ fn run(cli: Cli) -> Result<()> {
                     println!("{}", serde_json::to_string_pretty(&report)?);
                 } else {
                     println!(
-                        "verified={} damaged={:?}",
-                        verified.segments, verified.damaged
+                        "verified={} damaged={:?} orphans={:?}",
+                        verified.segments, verified.damaged, verified.orphans
                     );
                 }
-                if !verified.damaged.is_empty() {
-                    bail!("{} damaged segments", verified.damaged.len());
+                if !verified.damaged.is_empty() || !verified.orphans.is_empty() {
+                    bail!(
+                        "{} damaged segments, {} orphaned segment files",
+                        verified.damaged.len(),
+                        verified.orphans.len()
+                    );
                 }
                 return Ok(());
             }

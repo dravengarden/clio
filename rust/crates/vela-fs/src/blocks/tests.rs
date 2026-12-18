@@ -875,3 +875,34 @@ fn verify_counts_records_as_sealing_does() {
     assert_eq!((report.segments, report.damaged), (1, vec![]));
 }
 
+#[test]
+fn verify_reports_half_segments_without_a_raw_copy() {
+    let dir = compressed("orphans");
+    let pace = crate::compute::fast();
+    let [payload, index, raw] = [
+        layout::seg_name(5),
+        layout::idx_name(5),
+        layout::active_name(5),
+    ]
+    .map(|name| dir.join(name));
+    let (intact, meta) = (fs::read(&payload).unwrap(), fs::read(&index).unwrap());
+    let found = || {
+        let report = verify_dir(&dir, &pace).unwrap();
+        (report.segments, report.damaged, report.orphans)
+    };
+    assert_eq!(found(), (1, vec![], vec![]));
+
+    // Only a payload, or only an index.
+    fs::remove_file(&index).unwrap();
+    assert_eq!(found(), (0, vec![], vec![5]));
+    fs::write(&index, &meta).unwrap();
+    fs::remove_file(&payload).unwrap();
+    assert_eq!(found(), (0, vec![], vec![5]));
+
+    // A raw copy still covers the generation, as while it is sealed.
+    fs::write(&raw, line(0) + "\n").unwrap();
+    assert_eq!(found(), (0, vec![], vec![]));
+    fs::write(&payload, &intact).unwrap();
+    fs::remove_file(&index).unwrap();
+    assert_eq!(found(), (0, vec![], vec![]));
+}

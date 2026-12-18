@@ -14,6 +14,10 @@ use vela_compute::Pacer;
 /// and the owner deletes it when it opens the stream.
 pub(crate) const CHECKS_FILE: &str = "checks.json";
 
+/// How long a half of a segment has to stay alone to be an orphan: sealing and
+/// reclamation leave one half alone only between two file operations.
+const ORPHAN_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// What a full read of sealed segments found.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct VerifyReport {
@@ -21,23 +25,27 @@ pub struct VerifyReport {
     pub bytes: u64,
     /// Generations that do not match their index.
     pub damaged: Vec<u64>,
+    /// Generations with only a payload or only an index, and no raw copy,
+    /// which queries count as missing input.
+    #[serde(default)]
+    pub orphans: Vec<u64>,
 }
 
 /// Read all sealed segments of `dir` in full, at the pace of `pace`, and
 /// compare each with its index.
 pub fn verify_dir(dir: &Path, pace: &Pacer) -> Result<VerifyReport, FsError> {
-    let mut numbers = Vec::new();
+    let mut numbers = std::collections::BTreeSet::new();
     for entry in std::fs::read_dir(dir)? {
-        if let Some(layout::StoreName::Segment(n)) = entry?
+        if let Some(layout::StoreName::Segment(n) | layout::StoreName::Index(n)) = entry?
             .file_name()
             .to_str()
             .and_then(layout::parse_store_name)
         {
-            numbers.push(n);
+            numbers.insert(n);
         }
     }
-    numbers.sort_unstable();
     let mut report = VerifyReport::default();
+    let mut alone = Vec::new();
     for n in numbers {
         let payload = dir.join(layout::seg_name(n));
         let index = dir.join(layout::idx_name(n));
@@ -50,6 +58,7 @@ pub fn verify_dir(dir: &Path, pace: &Pacer) -> Result<VerifyReport, FsError> {
                 .zip(index.symlink_metadata().ok())
         };
         if exists().is_none() {
+            alone.push(n);
             continue;
         }
         let intact = layout::read_meta(&index).is_some_and(|meta| intact(&payload, &meta, pace));
@@ -57,6 +66,7 @@ pub fn verify_dir(dir: &Path, pace: &Pacer) -> Result<VerifyReport, FsError> {
             return Err(io::Error::other(vela_compute::EXHAUSTED).into());
         }
         let Some((file, _)) = exists() else {
+            alone.push(n);
             continue;
         };
         report.segments += 1;
@@ -65,7 +75,25 @@ pub fn verify_dir(dir: &Path, pace: &Pacer) -> Result<VerifyReport, FsError> {
             report.damaged.push(n);
         }
     }
+    report.orphans = orphans(dir, alone);
     Ok(report)
+}
+
+/// Those of `numbers` that still have only one half of a segment and no raw
+/// copy after a while, unlike a generation being sealed (whose raw copy stays
+/// until its index is written) or being reclaimed (both halves go at once).
+fn orphans(dir: &Path, numbers: Vec<u64>) -> Vec<u64> {
+    let alone = |n: &u64| {
+        let present = |name: String| dir.join(name).symlink_metadata().is_ok();
+        present(layout::seg_name(*n)) != present(layout::idx_name(*n))
+            && !present(layout::active_name(*n))
+    };
+    let numbers: Vec<_> = numbers.into_iter().filter(alone).collect();
+    if numbers.is_empty() {
+        return numbers;
+    }
+    std::thread::sleep(ORPHAN_SETTLE);
+    numbers.into_iter().filter(alone).collect()
 }
 
 /// Whether the payload at `path` is the one that `meta` describes.

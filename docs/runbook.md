@@ -472,7 +472,10 @@ vela maintain --dir /var/lib/myapp/logs --verify --json
 
 It reads at the pace of background work, changes nothing and takes no lock, so a
 reader-group user can run it. It does no maintenance. `verified.damaged` lists
-the damaged file numbers, and the command exits with an error if there are any.
+the damaged file numbers, `verified.orphans` the numbers that have only a
+`seg-<n>.jsonl.zst` or only a `seg-<n>.idx.json` and no `active-<n>.jsonl`
+(queries count them as missing input), and the command exits with an error if
+there are any.
 To scrub regularly, schedule it, for example with a systemd timer. After you
 restore a file from a backup, run it again.
 
