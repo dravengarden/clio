@@ -106,6 +106,17 @@ pub struct Policy {
     pub segment_bytes: u64,
     pub max_bytes: u64,
     pub zstd_level: i32,
+    /// Seal an active generation that has received nothing for this long;
+    /// `0` never does (`req-y4m7c2`).
+    #[serde(default = "default_seal_idle_seconds")]
+    pub seal_idle_seconds: u64,
+}
+
+/// The least raw bytes that idle sealing compresses.
+pub const IDLE_SEAL_MIN_BYTES: u64 = 64 * 1024;
+
+const fn default_seal_idle_seconds() -> u64 {
+    60
 }
 
 impl Default for Policy {
@@ -116,11 +127,23 @@ impl Default for Policy {
             segment_bytes: 8 * 1024 * 1024,
             max_bytes: 512 * 1024 * 1024,
             zstd_level: 3,
+            seal_idle_seconds: default_seal_idle_seconds(),
         }
     }
 }
 
 impl Policy {
+    /// Whether a generation of `bytes` idle for `idle_ms` is due for
+    /// sealing. A small one is not: its segment and index would take more
+    /// than its raw lines, and a stream that writes now and then would make
+    /// a segment of each record.
+    #[must_use]
+    pub fn idle_due(&self, bytes: u64, idle_ms: u64) -> bool {
+        self.seal_idle_seconds > 0
+            && bytes >= IDLE_SEAL_MIN_BYTES
+            && idle_ms >= self.seal_idle_seconds.saturating_mul(1000)
+    }
+
     pub fn validate(&self) -> Result<(), FsError> {
         if self.retain_seconds < 60 {
             return Err(FsError::InvalidPolicy("retain_seconds must be >= 60"));
@@ -1230,6 +1253,8 @@ struct TsOnlyLine {
     observed_time_unix_nano: Option<u64>,
     #[serde(default)]
     received_unix_nano: Option<u64>,
+    #[serde(default)]
+    vela_c: Option<vela_core::compact::Compact>,
 }
 
 /// Stream an active NDJSON file line-by-line extracting ONLY effective timestamps
@@ -1266,7 +1291,8 @@ fn scan_active_ts_bounds(path: &Path) -> io::Result<(Option<u64>, Option<u64>)> 
                 .time_unix_nano
                 .filter(|&t| t > 0)
                 .or_else(|| parsed.observed_time_unix_nano.filter(|&t| t > 0))
-                .or(parsed.received_unix_nano);
+                .or(parsed.received_unix_nano)
+                .or(parsed.vela_c.map(|c| c.received));
             let Some(ns) = ns else {
                 continue;
             };

@@ -1,6 +1,8 @@
 //! Checks the lines that a writer of records makes. That is several times as
 //! fast as a JSON parser, which has to be ready for any other text.
 
+use super::compact::{self, Compact};
+
 struct Scanner<'a>(&'a [u8]);
 
 /// Values deeper than this are left to the parser.
@@ -12,8 +14,10 @@ const DEPTH: usize = 8;
 #[allow(clippy::option_option)]
 pub(super) fn record(line: &str) -> Option<Option<u32>> {
     let mut at = Scanner(line.as_bytes());
+    let mut present = 0;
     at.literal(b"{")?;
     if at.literal(b"\"redaction\":{\"policy_version\":").is_some() {
+        present |= compact::REDACTION;
         at.number(2)?;
         at.literal(b",\"removed_keys\":[")?;
         if at.literal(b"]").is_none() {
@@ -25,20 +29,49 @@ pub(super) fn record(line: &str) -> Option<Option<u32>> {
         at.number(9)?;
         at.literal(b"},")?;
     }
-    for key in [&b"\"time_unix_nano\":"[..], b"\"observed_time_unix_nano\":"] {
-        if at.literal(key).is_some() {
-            at.number(19)?;
-            at.literal(b",")?;
-        }
+    let mut time = None;
+    if at.literal(b"\"time_unix_nano\":").is_some() {
+        time = Some(at.number(19)?);
+        at.literal(b",")?;
     }
-    at.literal(b"\"received_unix_nano\":")?;
-    at.number(19)?;
-    at.member(b",\"severity_number\":", |at| at.number(2).map(drop))?;
-    at.member(b",\"severity_text\":", Scanner::string)?;
+    if at.literal(b"\"observed_time_unix_nano\":").is_some() {
+        present |= compact::OBSERVED;
+        at.number(19)?;
+        at.literal(b",")?;
+    }
+    let compact = if at.literal(b"\"received_unix_nano\":").is_some() {
+        at.number(19)?;
+        None
+    } else {
+        at.literal(b"\"vela_c\":[")?;
+        let received = at.number(19)?;
+        at.literal(b",")?;
+        let mask = u32::try_from(at.number(9)?).ok()?;
+        let rewritten = match at.literal(b",") {
+            Some(()) => Some(at.number(19)?),
+            None => None,
+        };
+        at.literal(b"]")?;
+        Some(Compact {
+            received,
+            mask,
+            rewritten,
+        })
+    };
+    let mut severity = None;
+    at.member(b",\"severity_number\":", |at| {
+        severity = Some(u8::try_from(at.number(2)?).ok()?);
+        Some(())
+    })?;
+    at.member(b",\"severity_text\":", |at| {
+        present |= compact::SEVERITY_TEXT;
+        at.string()
+    })?;
     at.member(b",\"body\":", |at| at.value(0))?;
+    let mut span = None;
     at.member(b",\"attributes\":", |at| {
         at.literal(b"{")?;
-        at.object(0)
+        at.attributes(&mut span)
     })?;
     at.member(b",\"dropped_attributes_count\":", |at| {
         at.number(9).map(drop)
@@ -46,7 +79,10 @@ pub(super) fn record(line: &str) -> Option<Option<u32>> {
     at.member(b",\"trace_id\":", Scanner::string)?;
     at.member(b",\"span_id\":", Scanner::string)?;
     at.member(b",\"flags\":", |at| at.number(9).map(drop))?;
-    at.member(b",\"event_name\":", Scanner::string)?;
+    at.member(b",\"event_name\":", |at| {
+        present |= compact::EVENT;
+        at.string()
+    })?;
     let mut definition = None;
     at.member(b",\"res\":", |at| {
         definition = Some(at.number(9)? as u32);
@@ -54,10 +90,53 @@ pub(super) fn record(line: &str) -> Option<Option<u32>> {
     })?;
     at.member(b",\"vela_service_id\":", Scanner::string)?;
     at.literal(b"}")?;
-    at.0.is_empty().then_some(definition)
+    if !at.0.is_empty() {
+        return None;
+    }
+    if let Some(compact) = compact {
+        // Restore into a stand-in of the span with the same members.
+        let mut stand_in = span.map(|span: Span| span.stand_in());
+        compact::restore(compact, time, severity, present, stand_in.as_mut()).ok()?;
+    }
+    Some(definition)
 }
 
-impl Scanner<'_> {
+/// What [`Scanner::attributes`] saw of the `otel.span` attribute.
+#[derive(Default)]
+struct Span {
+    /// The members that a mask can name.
+    keys: u32,
+    start: Option<u64>,
+    end: Option<u64>,
+}
+
+impl Span {
+    /// An object with what restoring looks at, which fails, succeeds and
+    /// reads ends the same as the real one.
+    fn stand_in(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut map = serde_json::Map::new();
+        for (bit, key) in [
+            (compact::START, "start_unix_nano"),
+            (compact::DURATION, "duration_ms"),
+            (compact::ATTRS_TRUNCATED, "attrs_truncated"),
+            (compact::STACK_TRUNCATED, "stack_truncated"),
+            (compact::DROPPED_COUNT, "dropped_count"),
+            (compact::PROJECTION, "projection"),
+        ] {
+            if self.keys & bit != 0 {
+                map.insert(key.into(), serde_json::Value::Null);
+            }
+        }
+        for (key, nanos) in [("start_unix_nano", self.start), ("end_unix_nano", self.end)] {
+            if let Some(nanos) = nanos {
+                map.insert(key.into(), nanos.to_string().into());
+            }
+        }
+        map
+    }
+}
+
+impl<'a> Scanner<'a> {
     fn literal(&mut self, text: &[u8]) -> Option<()> {
         self.0 = self.0.strip_prefix(text)?;
         Some(())
@@ -123,6 +202,76 @@ impl Scanner<'_> {
                 return (next == end).then_some(());
             }
         }
+    }
+    /// The members of `attributes`, after its `{`. Notes what `otel.span`
+    /// has, and leaves anything unusual about it to the parser.
+    fn attributes(&mut self, span: &mut Option<Span>) -> Option<()> {
+        if self.literal(b"}").is_some() {
+            return Some(());
+        }
+        self.list(b'}', |at| {
+            let key = at.text()?;
+            at.literal(b":")?;
+            if key == compact::SPAN.as_bytes() && at.0.first() == Some(&b'{') {
+                if span.is_some() {
+                    return None;
+                }
+                at.0 = &at.0[1..];
+                *span = Some(at.span()?);
+                Some(())
+            } else {
+                at.value(1)
+            }
+        })
+    }
+    fn span(&mut self) -> Option<Span> {
+        let mut span = Span::default();
+        if self.literal(b"}").is_some() {
+            return Some(span);
+        }
+        self.list(b'}', |at| {
+            let key = at.text()?;
+            at.literal(b":")?;
+            let bit = match key {
+                b"start_unix_nano" => compact::START,
+                b"duration_ms" => compact::DURATION,
+                b"attrs_truncated" => compact::ATTRS_TRUNCATED,
+                b"stack_truncated" => compact::STACK_TRUNCATED,
+                b"dropped_count" => compact::DROPPED_COUNT,
+                b"projection" => compact::PROJECTION,
+                _ => 0,
+            };
+            if span.keys & bit != 0 {
+                return None;
+            }
+            span.keys |= bit;
+            let end = key == b"end_unix_nano";
+            if end || bit == compact::START {
+                // Ends in another form, or twice, are for the parser.
+                let nanos = at.nanos()?;
+                let slot = if end { &mut span.end } else { &mut span.start };
+                if slot.replace(nanos).is_some() {
+                    return None;
+                }
+                Some(())
+            } else {
+                at.value(2)
+            }
+        })?;
+        Some(span)
+    }
+    /// A string of decimal digits, as `otel.span` keeps its ends.
+    fn nanos(&mut self) -> Option<u64> {
+        self.literal(b"\"")?;
+        let nanos = self.number(19)?;
+        self.literal(b"\"")?;
+        Some(nanos)
+    }
+    /// A string without escapes, and its text.
+    fn text(&mut self) -> Option<&'a [u8]> {
+        let before = self.0;
+        self.string()?;
+        Some(&before[1..before.len() - self.0.len() - 1])
     }
     fn object(&mut self, depth: usize) -> Option<()> {
         if self.literal(b"}").is_some() {

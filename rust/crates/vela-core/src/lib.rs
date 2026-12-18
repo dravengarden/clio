@@ -23,6 +23,7 @@ pub use metrics::{
     MAX_BUCKETS as MAX_EXPONENTIAL_HISTOGRAM_BUCKETS, MAX_EXPLICIT_HISTOGRAM_BOUNDS, Number,
     PointValue, compare_numbers_total,
 };
+pub use record::compact;
 pub use record::{
     DecodedLine, Definition, FieldView, LegacyRowView, Line, LineDecoder, LogRecord, MAX_FILE_DEFS,
     RowView, classify, severity_from_number, severity_number,

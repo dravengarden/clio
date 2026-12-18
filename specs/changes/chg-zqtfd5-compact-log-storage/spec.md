@@ -61,7 +61,8 @@ levels save another 5–10% but cost ingest CPU or random-access reads.
 ## Decision & Invariants
 
 1. **Compact record lines.** A compact line replaces the top-level
-   `received_unix_nano` with `"vela_c":[<received_unix_nano>,<mask>]`. Each
+   `received_unix_nano` with `"vela_c":[<received_unix_nano>,<mask>]`, with
+   the rewrite count of an omitted redaction as a third element. Each
    bit of `mask` names one field that the writer omitted; a field absent
    from the record is simply absent and its bit is clear, so omission and
    absence are never confused. The writer may omit a field only when its
@@ -70,12 +71,12 @@ levels save another 5–10% but cost ingest CPU or random-access reads.
    | Bit | Omitted field | Restored as | Only when |
    | --- | --- | --- | --- |
    | 0 | `otel.span.start_unix_nano` | `time_unix_nano` as a decimal string | `time_unix_nano` is present |
-   | 1 | `observed_time_unix_nano` | `otel.span.end_unix_nano` (span) or `time_unix_nano` (log) | `time_unix_nano` is present |
+   | 1 | `observed_time_unix_nano` | `otel.span.end_unix_nano` (span) or `time_unix_nano` (log) | `time_unix_nano` is present and not zero |
    | 2 | `otel.span.duration_ms` | `(end − start)` ns as f64 ÷ 1,000,000, the ingest computation | both ends are present |
    | 3 | `event_name` | `"otel.span"` | `otel.span` is present |
    | 4–7 | `otel.span` `attrs_truncated`, `stack_truncated`, `dropped_count`, `projection` | `false`, `false`, `0`, `"full"` | `otel.span` is present |
-   | 8 | `severity_text` | the OpenTelemetry short name of `severity_number` | `severity_number` is present |
-   | 9 | `redaction` with default provenance | the default provenance with the stored rewrite count | – |
+   | 8 | `severity_text` | the OpenTelemetry short name of `severity_number` | `severity_number` is 1–24 |
+   | 9 | `redaction` with default provenance | the default provenance with the rewrite count from `vela_c` | – |
 
    Before writing a compact line the writer restores it, decodes both, and
    keeps the full line if the restored `LogRecord` differs from the original
@@ -91,9 +92,12 @@ levels save another 5–10% but cost ingest CPU or random-access reads.
    without the legacy row fields, an older Vela classifies a compact line as
    unreadable and reports partial coverage instead of returning altered
    records.
-4. **Idle sealing.** An active generation that has received no record for
-   `seal_idle_seconds` (default 60, `0` disables) is rotated and sealed like
-   one that reached its size or age. Idle rotation happens only between
+4. **Idle sealing.** An active generation of at least 64 KiB that has
+   received no record for `seal_idle_seconds` (default 60, `0` disables) is
+   rotated and sealed like one that reached its size or age. A smaller one
+   waits for its size or age: sealed alone, its segment and index would take
+   more than its raw lines, and a stream that writes now and then would make
+   a segment of each record. Idle rotation happens only between
    batches. Rotation within a batch on definition exhaustion keeps its
    current behaviour and partial-commit receipt semantics.
 
@@ -121,10 +125,10 @@ rise by more than 5%; query latency must not change by more than noise.
 
 A stored record line may be compact: it replaces `received_unix_nano` with
 `"vela_c":[<received_unix_nano>,<mask>]`, whose bits name the fields the
-writer omitted. Omit only a field whose value equals its derivation from
+writer omitted, plus the rewrite count of an omitted redaction. Omit only a field whose value equals its derivation from
 the rest of the line: a span's `start_unix_nano` (from `time_unix_nano`),
 `observed_time_unix_nano` (from the span end or, for logs,
-`time_unix_nano`, only when `time_unix_nano` is present), `duration_ms`
+`time_unix_nano`, only when `time_unix_nano` is present and not zero), `duration_ms`
 (from both ends), `event_name` `otel.span`, the span defaults
 `attrs_truncated`, `stack_truncated`, `dropped_count` and `projection`, a
 canonical `severity_text`, and default redaction provenance. Keep the full
@@ -149,8 +153,8 @@ them.
 Each stream has `policy.json` and numbered `active-<n>.jsonl` raw
 generations (zero-padded generation numbers), with committed-length
 sidecars (`.len`). Rotation on size, age or idleness (no record for
-`seal_idle_seconds`, default 60, `0` disables; only between batches) seals a
-generation and compression publishes `seg-<n>.jsonl.zst` and its
+`seal_idle_seconds`, default 60, `0` disables, in a generation of at least
+64 KiB; only between batches) seals a generation and compression publishes `seg-<n>.jsonl.zst` and its
 `.idx.json` sidecar before retiring raw input. Generation identity comes
 from filenames rather than trusting the index's file field. Readers select
 one representation of a generation, not both. Older layouts remain

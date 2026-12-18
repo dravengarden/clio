@@ -294,7 +294,7 @@ impl StoredLine {
         }
         BUFFER.with_borrow_mut(|buffer| {
             buffer.clear();
-            let fits = record.write_json(buffer, max_bytes);
+            let fits = record.write_compact_json(buffer, max_bytes);
             let line = fits.then(|| Self(buffer.as_slice().into()));
             // A thread need not keep the space for a rare large record.
             buffer.shrink_to(64 * 1024);

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-use vela_core::{Definition, LocalSink};
+use vela_core::{Definition, LocalSink, LogRecord};
 
 struct TempDir(PathBuf);
 
@@ -36,6 +36,7 @@ fn small_policy() -> Policy {
         segment_bytes: 4096,
         max_bytes: 16 * 1024,
         zstd_level: 3,
+        seal_idle_seconds: 60,
     }
 }
 
@@ -2880,6 +2881,7 @@ fn reader_group_applies_0750_0640_across_lifecycle_keeping_owner_lock_private() 
         segment_bytes: 4096,
         max_bytes: 65536,
         zstd_level: 1,
+        seal_idle_seconds: 60,
     };
     let opts = WriterOptions {
         evidence_access: access,
@@ -3197,6 +3199,7 @@ fn maintain_dir_locks_before_touching_permissions_and_preserves_reader_group() {
         segment_bytes: 4096,
         max_bytes: 64 * 1024,
         zstd_level: 1,
+        seal_idle_seconds: 60,
     };
     let opts = WriterOptions {
         evidence_access: access,
@@ -3517,4 +3520,408 @@ fn space_is_reclaimed_while_compression_waits() {
     hook.0.store(true, Ordering::Relaxed);
     write(20);
     until(&|| !files(".zst").is_empty());
+}
+
+/// A span as the OTLP projection stores it, with every member that a
+/// compact line can leave out.
+fn compact_span(i: u64) -> LogRecord {
+    let start = T0 * 1_000_000 + i * 1_000_000;
+    let end = start + 1_597_474 + i;
+    let span = json!({
+        "attrs_truncated": false,
+        "dropped_count": 0,
+        "duration_ms": (end - start) as f64 / 1_000_000.0,
+        "end_unix_nano": end.to_string(),
+        "kind": "server",
+        "parent_provenance": "root",
+        "projection": "full",
+        "stack_truncated": false,
+        "start_unix_nano": start.to_string(),
+        "status": "ok",
+    });
+    LogRecord {
+        time_unix_nano: Some(start),
+        observed_time_unix_nano: Some(end),
+        received_unix_nano: start + 5_000_000,
+        severity_number: Some(9),
+        severity_text: Some("INFO".into()),
+        body: Some(json!(format!("GET /cart/{i}"))),
+        attributes: [
+            ("http.route".to_owned(), json!("/cart")),
+            ("otel.span".to_owned(), span),
+        ]
+        .into_iter()
+        .collect(),
+        trace_id: Some(format!("{:032x}", i / 4 + 1)),
+        span_id: Some(format!("{:016x}", i + 1)),
+        event_name: Some("otel.span".into()),
+        ..LogRecord::default()
+    }
+}
+
+/// A log record whose observed time, severity text and redaction are implied.
+fn compact_log(i: u64) -> LogRecord {
+    let time = T0 * 1_000_000 + i * 1_000_000;
+    LogRecord {
+        redaction: Some(Box::new(vela_core::diagnostics::Redaction {
+            policy_version: 1,
+            removed_keys: Vec::new(),
+            removed_keys_overflow: 0,
+            rewritten_values: 2,
+        })),
+        time_unix_nano: Some(time),
+        observed_time_unix_nano: Some(time),
+        received_unix_nano: time + 7_000_000,
+        severity_number: Some(13),
+        severity_text: Some("WARN".into()),
+        body: Some(json!(format!("handled request {i} from [REDACTED]"))),
+        attributes: [("user.id".to_owned(), json!(i.to_string()))]
+            .into_iter()
+            .collect(),
+        ..LogRecord::default()
+    }
+}
+
+/// Every record line of `dir`'s active file `n`, decoded.
+fn stored_records(dir: &Path, n: u64) -> (Vec<String>, Vec<LogRecord>) {
+    let text = active_text(dir, n);
+    let lines: Vec<String> = text
+        .lines()
+        .filter(|l| !l.contains("_def\""))
+        .map(str::to_owned)
+        .collect();
+    let records = lines
+        .iter()
+        .map(|line| match vela_core::classify(line) {
+            Some(vela_core::Line::Record(rec)) => rec,
+            other => panic!("not a record: {other:?} {line}"),
+        })
+        .collect();
+    (lines, records)
+}
+
+fn rows_of(dir: &Path, spec: &QuerySpec) -> Vec<serde_json::Value> {
+    let report = query_dir_report(dir, spec).expect("query");
+    assert_eq!(report.unreadable, 0);
+    report
+        .records
+        .iter()
+        .map(|row| serde_json::to_value(row).unwrap())
+        .collect()
+}
+
+fn expected_rows(records: &[LogRecord], def: &Definition) -> Vec<serde_json::Value> {
+    records
+        .iter()
+        .map(|rec| serde_json::to_value(rec.to_row(Some(def))).unwrap())
+        .collect()
+}
+
+fn everything() -> QuerySpec {
+    QuerySpec {
+        limit: 100_000,
+        max_bytes: usize::MAX,
+        ..QuerySpec::default()
+    }
+}
+
+#[test]
+fn compact_records_read_as_full_records() {
+    let tmp = TempDir::new("compact");
+    let dir = &tmp.0;
+    let def = Arc::new(Definition::service("checkout"));
+    let records: Vec<LogRecord> = (0..20)
+        .map(|i| {
+            if i % 2 == 0 {
+                compact_span(i)
+            } else {
+                compact_log(i)
+            }
+        })
+        .collect();
+    let mut store = LogFsStore::open(dir, None).expect("open");
+    for rec in &records {
+        store.write(rec, Some(&def)).expect("write");
+    }
+    store.flush().expect("flush");
+    let (lines, stored) = stored_records(dir, 1);
+    for (line, (stored, original)) in lines.iter().zip(stored.iter().zip(&records)) {
+        assert!(line.contains("\"vela_c\":["), "{line}");
+        for left_out in [
+            "received_unix_nano",
+            "observed_time_unix_nano",
+            "severity_text",
+            "start_unix_nano",
+            "duration_ms",
+            "projection",
+            "policy_version",
+            "event_name",
+        ] {
+            assert!(!line.contains(left_out), "{left_out} in {line}");
+        }
+        let mut stored = stored.clone();
+        assert_eq!(stored.res, Some(1));
+        stored.res = None;
+        assert_eq!(&stored, original, "{line}");
+    }
+    let want = expected_rows(&records, &def);
+    assert_eq!(rows_of(dir, &everything()), want);
+    store.rotate_now(T0).expect("rotate");
+    assert!(dir.join(seg_name(1)).exists());
+    assert_eq!(rows_of(dir, &everything()), want);
+    let spans = QuerySpec {
+        code: Some("otel.span".into()),
+        ..everything()
+    };
+    let want_spans: Vec<_> = want.iter().step_by(2).cloned().collect();
+    assert_eq!(rows_of(dir, &spans), want_spans);
+}
+
+#[test]
+fn compact_and_full_lines_share_a_file() {
+    let tmp = TempDir::new("compact-mixed");
+    let dir = &tmp.0;
+    let def = Arc::new(Definition::service("alpha"));
+    // Nothing of this record is implied, so its line is a full one.
+    let plain = LogRecord {
+        time_unix_nano: Some(T0 * 1_000_000),
+        received_unix_nano: T0 * 1_000_000 + 1,
+        severity_number: Some(9),
+        severity_text: Some("info".into()),
+        body: Some(json!("plain")),
+        ..LogRecord::default()
+    };
+    assert_eq!(plain.compact_mask(), 0);
+    let mut store = LogFsStore::open(dir, None).expect("open");
+    store.write_legacy_row(&rec(0, T0)).expect("legacy");
+    store.write(&plain, Some(&def)).expect("plain");
+    store.write(&compact_span(1), Some(&def)).expect("span");
+    store.write(&compact_log(2), Some(&def)).expect("log");
+    store.flush().expect("flush");
+    drop(store);
+    // A later owner continues the same file.
+    let mut store = LogFsStore::open(dir, None).expect("reopen");
+    store.write(&compact_span(3), Some(&def)).expect("span");
+    store.flush().expect("flush");
+    let text = active_text(dir, 1);
+    assert_eq!(text.matches("\"received_unix_nano\"").count(), 2, "{text}");
+    assert_eq!(text.matches("\"vela_c\"").count(), 3, "{text}");
+    let rows = rows_of(dir, &everything());
+    assert_eq!(rows.len(), 5);
+    let want = expected_rows(
+        &[plain, compact_span(1), compact_log(2), compact_span(3)],
+        &def,
+    );
+    assert_eq!(rows[1..], want[..]);
+    store.rotate_now(T0).expect("rotate");
+    assert_eq!(rows_of(dir, &everything())[1..], want[..]);
+}
+
+#[test]
+fn absent_fields_stay_absent_in_compact_lines() {
+    let tmp = TempDir::new("compact-absent");
+    let dir = &tmp.0;
+    let def = Arc::new(Definition::service("alpha"));
+    let mut span = compact_span(1);
+    {
+        let meta = span.attributes["otel.span"].as_object_mut().unwrap();
+        for key in ["projection", "dropped_count", "attrs_truncated"] {
+            meta.remove(key);
+        }
+    }
+    span.severity_text = None;
+    span.observed_time_unix_nano = None;
+    let mut log = compact_log(2);
+    log.severity_text = None;
+    log.redaction = None;
+    // A severity text that is not the short name stays.
+    let mut other = compact_log(3);
+    other.severity_text = Some("Warning".into());
+    // Implied by nothing: a time of zero and a non-default redaction.
+    let mut zero = compact_log(4);
+    zero.time_unix_nano = Some(0);
+    zero.observed_time_unix_nano = Some(0);
+    zero.redaction.as_mut().unwrap().removed_keys = vec!["password".into()];
+    let records = [span, log, other, zero];
+    let mut store = LogFsStore::open(dir, None).expect("open");
+    for rec in &records {
+        store.write(rec, Some(&def)).expect("write");
+    }
+    store.flush().expect("flush");
+    let (lines, stored) = stored_records(dir, 1);
+    assert!(lines[0].contains("\"vela_c\""), "{}", lines[0]);
+    assert!(lines[1].contains("\"vela_c\""), "{}", lines[1]);
+    assert!(
+        lines[2].contains("\"severity_text\":\"Warning\""),
+        "{}",
+        lines[2]
+    );
+    assert!(
+        lines[3].contains("\"observed_time_unix_nano\":0"),
+        "{}",
+        lines[3]
+    );
+    assert!(lines[3].contains("\"password\""), "{}", lines[3]);
+    for (mut stored, original) in stored.into_iter().zip(&records) {
+        stored.res = None;
+        assert_eq!(&stored, original);
+    }
+    let meta = &rows_of(dir, &everything())[0]["fields"]["otel.span"];
+    for key in ["projection", "dropped_count", "attrs_truncated"] {
+        assert!(meta.get(key).is_none(), "{key} in {meta}");
+    }
+    assert_eq!(meta["stack_truncated"], json!(false));
+}
+
+#[test]
+fn block_and_reverse_reads_restore_compact_lines() {
+    let tmp = TempDir::new("compact-blocks");
+    let dir = &tmp.0;
+    let def = Arc::new(Definition::service("checkout"));
+    let policy = Policy {
+        segment_bytes: 4 * 1024 * 1024,
+        max_bytes: 64 * 1024 * 1024,
+        ..Policy::default()
+    };
+    let records: Vec<LogRecord> = (0..3000)
+        .map(|i| {
+            let mut rec = if i % 3 == 0 {
+                compact_log(i)
+            } else {
+                compact_span(i)
+            };
+            rec.attributes
+                .insert("padding".into(), json!(format!("{i:0>200}")));
+            rec
+        })
+        .collect();
+    let mut store = LogFsStore::open(dir, Some(policy)).expect("open");
+    for rec in &records {
+        store.write(rec, Some(&def)).expect("write");
+    }
+    store.rotate_now(T0).expect("rotate");
+    let blocks = fs::metadata(dir.join(crate::layout::blocks_name(1)));
+    assert!(blocks.is_ok_and(|m| m.len() > 0), "no block file");
+    let want = expected_rows(&records, &def);
+    assert_eq!(rows_of(dir, &everything()), want);
+    // The newest matches, read from the end of the segment.
+    let newest = QuerySpec {
+        limit: 7,
+        ..everything()
+    };
+    assert_eq!(rows_of(dir, &newest), want[want.len() - 7..]);
+    let tail: Vec<_> = tail_dir(dir, 9, &interactive())
+        .expect("tail")
+        .records
+        .iter()
+        .map(|row| serde_json::to_value(row).unwrap())
+        .collect();
+    assert_eq!(tail, want[want.len() - 9..]);
+    // One trace in the middle, found through the block filters.
+    let trace = records[1501].trace_id.clone().unwrap();
+    let one = QuerySpec {
+        filter: Some(vela_core::Filter::parse(&format!("trace_id = \"{trace}\"")).unwrap()),
+        ..everything()
+    };
+    let want_one: Vec<_> = records
+        .iter()
+        .zip(&want)
+        .filter(|(rec, _)| rec.trace_id.as_deref() == Some(&trace))
+        .map(|(_, row)| row.clone())
+        .collect();
+    assert!(!want_one.is_empty());
+    assert_eq!(rows_of(dir, &one), want_one);
+    // Slow spans: the number is only in restored `duration_ms`.
+    let least = Least::new(1.599);
+    let mut slow = Vec::new();
+    let report = visit_dir(
+        dir,
+        &everything(),
+        Need::AtLeast("duration_ms", &least),
+        &interactive(),
+        |row| {
+            let took = row
+                .fields
+                .get("otel.span")
+                .and_then(|span| span.get("duration_ms"));
+            if took
+                .and_then(serde_json::Value::as_f64)
+                .is_some_and(|took| took >= 1.599)
+            {
+                slow.push(row.ts_ms);
+            }
+        },
+    );
+    report.expect("visit");
+    let want_slow = records
+        .iter()
+        .filter(|rec| {
+            rec.attributes
+                .get("otel.span")
+                .and_then(|span| span["duration_ms"].as_f64())
+                .is_some_and(|took| took >= 1.599)
+        })
+        .count();
+    assert!(want_slow > 0);
+    assert_eq!(slow.len(), want_slow);
+}
+
+#[test]
+fn idle_generations_are_sealed() {
+    let tmp = TempDir::new("idle");
+    let dir = &tmp.0;
+    let def = Arc::new(Definition::service("quiet"));
+    let mut store = LogFsStore::open(dir, None).expect("open");
+    assert_eq!(store.policy().seal_idle_seconds, 60);
+    // A few records stay raw however long they wait.
+    store.write(&compact_log(0), Some(&def)).expect("write");
+    store.flush().expect("flush");
+    store
+        .maintain_report(now_epoch_ms() + 600_000, false)
+        .expect("maintain");
+    assert!(
+        dir.join(active_name(1)).exists(),
+        "a small generation was sealed"
+    );
+    let mut i = 1;
+    while store.active_bytes() < IDLE_SEAL_MIN_BYTES {
+        store.write(&compact_log(i), Some(&def)).expect("write");
+        store.flush().expect("flush");
+        i += 1;
+    }
+    let now = now_epoch_ms();
+    store
+        .maintain_report(now + 30_000, false)
+        .expect("maintain");
+    assert!(
+        dir.join(active_name(1)).exists(),
+        "sealed before it was idle"
+    );
+    store
+        .maintain_report(now + 61_000, false)
+        .expect("maintain");
+    assert!(
+        !dir.join(active_name(1)).exists(),
+        "an idle generation stays raw"
+    );
+    assert!(dir.join(seg_name(1)).exists());
+    assert_eq!(rows_of(dir, &everything()).len(), i as usize);
+
+    // `0` never seals an idle generation.
+    let tmp = TempDir::new("idle-off");
+    let dir = &tmp.0;
+    let policy = Policy {
+        seal_idle_seconds: 0,
+        ..Policy::default()
+    };
+    let mut store = LogFsStore::open(dir, Some(policy)).expect("open");
+    for i in 0..1000 {
+        store.write(&compact_log(i), Some(&def)).expect("write");
+    }
+    store.flush().expect("flush");
+    assert!(store.active_bytes() >= IDLE_SEAL_MIN_BYTES);
+    store
+        .maintain_report(now_epoch_ms() + 600_000, false)
+        .expect("maintain");
+    assert!(dir.join(active_name(1)).exists());
 }

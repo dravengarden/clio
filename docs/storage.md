@@ -38,7 +38,7 @@ creates, renames, or deletes files. Temporary files end in `.tmp`.
 ### `policy.json`
 
 ```json
-{"retain_seconds":259200,"rotate_seconds":3600,"segment_bytes":8388608,"max_bytes":536870912,"zstd_level":3}
+{"retain_seconds":259200,"rotate_seconds":3600,"segment_bytes":8388608,"max_bytes":536870912,"zstd_level":3,"seal_idle_seconds":60}
 ```
 
 | Field | Default | Constraint |
@@ -48,6 +48,7 @@ creates, renames, or deletes files. Temporary files end in `.tmp`.
 | `segment_bytes` | 8 MiB | ≥ 4096 |
 | `max_bytes` | 512 MiB | ≥ 2 × `segment_bytes` |
 | `zstd_level` | 3 | 1 ..= 19 |
+| `seal_idle_seconds` | 60 | `0` never seals an idle file |
 
 The owner writes the defaults when the file is missing. `vela maintain
 --retain/--rotate/--segment-bytes/--max-bytes` replaces it.
@@ -68,6 +69,25 @@ Each line is one of:
   ```json
   {"time_unix_nano":1796028773002000000,"received_unix_nano":1796028773002104000,"severity_number":17,"severity_text":"ERROR","body":"upstream timeout","attributes":{"http.route":"/v1/items"},"trace_id":"5b8efff798038103d269b633813fc60c","span_id":"eee19b7ec3c1b174","res":1}
   ```
+
+- a **compact `record` line**, written when the rest of the record implies some
+  of its members. `"vela_c":[<received_unix_nano>,<mask>]` takes the place of
+  `received_unix_nano`, and each bit of the mask names a member that was left
+  out; readers restore them before anything else sees the record:
+
+  | Bit | Member | Restored as |
+  | --- | --- | --- |
+  | 0 | `otel.span.start_unix_nano` | `time_unix_nano` |
+  | 1 | `observed_time_unix_nano` | the span end, or `time_unix_nano` (non-zero) |
+  | 2 | `otel.span.duration_ms` | both ends of the span |
+  | 3 | `event_name` | `"otel.span"` |
+  | 4–7 | `otel.span` `attrs_truncated`, `stack_truncated`, `dropped_count`, `projection` | `false`, `false`, `0`, `"full"` |
+  | 8 | `severity_text` | the short name of `severity_number` |
+  | 9 | `redaction` | the default provenance; its rewrite count is a third element of `vela_c` |
+
+  A file can hold full and compact lines. Vela before this format reports
+  compact lines as unreadable (partial coverage); do not downgrade a store
+  that has them.
 
 Definition ids are local to a file. A reader applies a definition to the
 lines that follow it until a later definition line with the same id replaces
@@ -122,8 +142,11 @@ stream's `owner.lock`. Readers take neither lock. See
    in order on a timer and at rotation.
 2. **Write error.** A failed append can leave a committed prefix. Check
    rejections and sync errors before deciding whether to resume.
-3. **Rotate.** At `segment_bytes` or `rotate_seconds`, `fsync` and close the
-   active file and open `active-<n+1>.jsonl`.
+3. **Rotate.** At `segment_bytes` or `rotate_seconds`, or between batches once
+   an active file of at least 64 KiB has received nothing for
+   `seal_idle_seconds`, `fsync` and close the active file and open
+   `active-<n+1>.jsonl`. Smaller files wait for size or age, so that a stream
+   that writes now and then does not make a segment of each record.
 4. **Compress.** Write `seg-<n>.jsonl.zst.tmp` (ignoring a trailing partial
    line), `fsync`, rename; do the same for `seg-<n>.blocks`; write
    `seg-<n>.idx.json.tmp`, `fsync`, rename

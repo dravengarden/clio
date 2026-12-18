@@ -84,7 +84,7 @@ impl<'a> Projection<'a> {
         self.row.0.fill(S::Missing);
         if !s.contains("\"vela_def\"")
             && !s.contains("\"clio_def\"")
-            && s.contains("\"received_unix_nano\"")
+            && (s.contains("\"received_unix_nano\"") || s.contains("\"vela_c\""))
         {
             let mut de = serde_json::Deserializer::from_str(s);
             if let Ok(header) = serde::Deserializer::deserialize_map(&mut de, &mut *self)
@@ -243,6 +243,7 @@ impl<'de> Visitor<'de> for &mut Projection<'_> {
     }
     fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Header, M::Error> {
         let mut received = None;
+        let mut compact = None;
         let mut source = None;
         let mut observed = None;
         let mut severity = None;
@@ -263,6 +264,10 @@ impl<'de> Visitor<'de> for &mut Projection<'_> {
             let bit = match k.as_ref() {
                 "received_unix_nano" => {
                     received = Some(map.next_value::<u64>()?);
+                    1
+                }
+                "vela_c" => {
+                    compact = Some(map.next_value::<vela_core::compact::Compact>()?);
                     1
                 }
                 "time_unix_nano" => {
@@ -338,6 +343,21 @@ impl<'de> Visitor<'de> for &mut Projection<'_> {
                 return Err(M::Error::custom("duplicate record field"));
             }
             seen |= bit;
+        }
+        if let Some(compact) = compact {
+            use vela_core::compact as c;
+            // Restoring changes nothing here but the event name and members
+            // of `otel.span`, which the full decoder restores when asked for.
+            if compact.mask & c::SPAN_BITS != 0 && self.attrs.contains_key(c::SPAN) {
+                return Err(M::Error::custom("restore otel.span"));
+            }
+            if compact.mask & c::EVENT != 0 {
+                if header.event != S::Missing {
+                    return Err(M::Error::custom("inconsistent compact record"));
+                }
+                header.event = S::text(c::SPAN);
+            }
+            received = Some(compact.received);
         }
         let received = received.ok_or_else(|| M::Error::missing_field("received_unix_nano"))?;
         header.time = source

@@ -18,26 +18,113 @@ fn is_verbatim_in_json(s: &str) -> bool {
             .all(|b| (0x20..=0x7e).contains(&b) && b != b'"' && b != b'\\')
 }
 
-enum Needle {
+struct Needle {
+    search: Search,
+    /// The mask bits of a compact line whose restored members could hold
+    /// the text (`req-c7m2e4`).
+    restorable: u32,
+}
+
+enum Search {
     Exact(Box<memmem::Finder<'static>>),
     IgnoreCase(IgnoreCase),
 }
 
 impl Needle {
     fn new(text: &str, ignore_case: bool) -> Self {
-        if ignore_case && text.bytes().any(|b| b.is_ascii_alphabetic()) {
-            Self::IgnoreCase(IgnoreCase::new(text))
+        let ignore_case = ignore_case && text.bytes().any(|b| b.is_ascii_alphabetic());
+        let search = if ignore_case {
+            Search::IgnoreCase(IgnoreCase::new(text))
         } else {
-            Self::Exact(Box::new(memmem::Finder::new(text.as_bytes()).into_owned()))
+            Search::Exact(Box::new(memmem::Finder::new(text.as_bytes()).into_owned()))
+        };
+        Self {
+            search,
+            restorable: restorable(text, ignore_case),
         }
     }
 
     fn is_in(&self, hay: &[u8]) -> bool {
-        match self {
-            Self::Exact(finder) => finder.find(hay).is_some(),
-            Self::IgnoreCase(needle) => needle.is_in(hay),
+        match &self.search {
+            Search::Exact(finder) => finder.find(hay).is_some(),
+            Search::IgnoreCase(needle) => needle.is_in(hay),
         }
     }
+
+    /// Whether a line with this compact mask can have the text, in its
+    /// bytes or in a member that it left out.
+    fn might_be_in(&self, hay: &[u8], mask: u32) -> bool {
+        self.restorable & mask != 0 || self.is_in(hay)
+    }
+}
+
+/// The mask bits whose restored key or value can contain `text`.
+fn restorable(text: &str, ignore_case: bool) -> u32 {
+    use vela_core::compact as c;
+    let mut bits = 0;
+    if text
+        .bytes()
+        .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'+' | b'e' | b'E'))
+    {
+        bits |= c::NUMBER_BITS;
+    }
+    let text = if ignore_case {
+        Cow::Owned(text.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(text)
+    };
+    for bit in (0..u32::BITS)
+        .map(|i| 1 << i)
+        .filter(|bit| c::ALL & bit != 0)
+    {
+        let found = c::restored_texts(bit).iter().any(|restored| {
+            if ignore_case {
+                restored.to_ascii_lowercase().contains(&*text)
+            } else {
+                restored.contains(&*text)
+            }
+        });
+        if found {
+            bits |= bit;
+        }
+    }
+    bits
+}
+
+/// The digits after `key` in `hay`. With `only`, `key` must be there once:
+/// a body or another attribute can have the same key, and only the one of
+/// `otel.span` counts. Without it, the first is the top-level member that
+/// precedes the body and every attribute.
+fn nanos_after(hay: &[u8], key: &[u8], only: bool) -> Option<u64> {
+    let at = memmem::find(hay, key)? + key.len();
+    let rest = &hay[at..];
+    if only && memmem::find(rest, key).is_some() {
+        return None;
+    }
+    let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+    std::str::from_utf8(&rest[..digits]).ok()?.parse().ok()
+}
+
+/// The mask of a compact line, 0 for a full line. Anything unexpected after
+/// the key gives every bit, which only makes a line harder to skip. A full
+/// line can only have the key in its attributes, and its own bytes decide.
+fn compact_mask(finder: &memmem::Finder<'_>, hay: &[u8]) -> u32 {
+    let Some(at) = finder.find(hay) else {
+        return 0;
+    };
+    let rest = &hay[at + finder.needle().len()..];
+    let received = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+    let mask = rest
+        .get(received + 1..)
+        .filter(|_| rest.get(received) == Some(&b','))
+        .and_then(|rest| {
+            let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+            std::str::from_utf8(&rest[..digits])
+                .ok()?
+                .parse::<u32>()
+                .ok()
+        });
+    mask.unwrap_or(vela_core::compact::ALL)
 }
 
 /// ASCII case-insensitive search. Looks at many places at a time for the two
@@ -126,9 +213,39 @@ pub enum Need<'a> {
 struct AtLeast<'a> {
     key: &'a memmem::Finder<'static>,
     least: &'a Least,
+    /// Mask bits that restore a number under the key.
+    restorable: u32,
 }
 
 impl AtLeast<'_> {
+    fn might_be_in(self, hay: &[u8], mask: u32) -> bool {
+        use vela_core::compact as c;
+        let restored = self.restorable & mask;
+        if self.is_in(hay) {
+            return true;
+        }
+        if restored == 0 {
+            return false;
+        }
+        // A restored `duration_ms` is the span's length, which the line
+        // tells without decoding it.
+        if restored != c::DURATION || self.key.needle() != b"\"duration_ms\":" {
+            return true;
+        }
+        let start = if mask & c::START != 0 {
+            nanos_after(hay, b"\"time_unix_nano\":", false)
+        } else {
+            nanos_after(hay, b"\"start_unix_nano\":\"", true)
+        };
+        let end = nanos_after(hay, b"\"end_unix_nano\":\"", true);
+        match (start, end) {
+            (Some(start), Some(end)) => {
+                end.saturating_sub(start) as f64 / 1_000_000.0 >= self.least.get()
+            }
+            _ => true,
+        }
+    }
+
     fn is_in(self, hay: &[u8]) -> bool {
         let least = self.least.get();
         self.key.find_iter(hay).any(|at| {
@@ -154,6 +271,8 @@ pub(crate) struct LinePrefilter<'n> {
     /// A key with its least number. A definition line can also supply it.
     at_least: Option<(memmem::Finder<'static>, &'n Least)>,
     number_key: &'n str,
+    /// `"vela_c":[`, which starts the mask of a compact line.
+    compact: memmem::Finder<'static>,
     min_level: Option<Severity>,
     from_ms: Option<u64>,
     to_ms: Option<u64>,
@@ -199,6 +318,7 @@ impl<'n> LinePrefilter<'n> {
             to_ms: spec.to_ms,
             // The underscore keeps ids that end in "def" out.
             definition: memmem::Finder::new(b"_def\"").into_owned(),
+            compact: memmem::Finder::new(b"\"vela_c\":[").into_owned(),
         }
     }
 
@@ -243,10 +363,11 @@ impl<'n> LinePrefilter<'n> {
             filter: self,
             contains: self.contains.as_ref(),
             required: self.required.as_ref(),
-            at_least: self
-                .at_least
-                .as_ref()
-                .map(|(key, least)| AtLeast { key, least }),
+            at_least: self.at_least.as_ref().map(|(key, least)| AtLeast {
+                key,
+                least,
+                restorable: restorable(self.number_key, false),
+            }),
         }
     }
 
@@ -285,11 +406,17 @@ impl FilePrefilter<'_> {
     /// Whether no line of `text` can match, unless it has an escape. `text` must
     /// follow the lines that were offered so far.
     pub(crate) fn none_might_match(&self, text: &[u8]) -> bool {
-        let lacks = |needle: Option<&Needle>| needle.is_some_and(|needle| !needle.is_in(text));
+        // A compact line may have any needle that its restored members can hold.
+        let mask = if self.filter.compact.find(text).is_some() {
+            vela_core::compact::ALL
+        } else {
+            0
+        };
+        let lacks = |needle: &Needle| !needle.might_be_in(text, mask);
         let mut groups = self.filter.groups.iter();
-        (groups.any(|group| !group.iter().any(|needle| needle.is_in(text)))
-            || lacks(self.contains)
-            || lacks(self.required))
+        (groups.any(|group| group.iter().all(lacks))
+            || self.contains.is_some_and(lacks)
+            || self.required.is_some_and(lacks))
             && self.filter.definition.find(text).is_none()
     }
 
@@ -316,14 +443,26 @@ impl FilePrefilter<'_> {
         if escaped {
             return true;
         }
-        self.filter
-            .groups
-            .iter()
-            .all(|group| group.iter().any(|needle| needle.is_in(hay)))
-            && self.contains.is_none_or(|needle| needle.is_in(hay))
-            && self.required.is_none_or(|needle| needle.is_in(hay))
-            && self.at_least.is_none_or(|number| number.is_in(hay))
-            && !self.filter.excluded_by_header(line, self.check_time)
+        let might_match = |mask: u32| {
+            self.filter
+                .groups
+                .iter()
+                .all(|group| group.iter().any(|needle| needle.might_be_in(hay, mask)))
+                && self
+                    .contains
+                    .is_none_or(|needle| needle.might_be_in(hay, mask))
+                && self
+                    .required
+                    .is_none_or(|needle| needle.might_be_in(hay, mask))
+                && self
+                    .at_least
+                    .is_none_or(|number| number.might_be_in(hay, mask))
+        };
+        // Only a line that its bytes would skip needs its compact mask.
+        (might_match(0) || {
+            let mask = compact_mask(&self.filter.compact, hay);
+            mask != 0 && might_match(mask)
+        }) && !self.filter.excluded_by_header(line, self.check_time)
     }
 }
 
@@ -354,6 +493,11 @@ impl Header {
                         "time_unix_nano" => time = map.next_value()?,
                         "received_unix_nano" => {
                             map.next_value::<u64>()?;
+                            received = true;
+                        }
+                        // A compact line never restores the time or the level.
+                        "vela_c" => {
+                            map.next_value::<vela_core::compact::Compact>()?;
                             received = true;
                         }
                         "severity_number" => {
@@ -569,6 +713,141 @@ mod tests {
                 "{spec:?} skipped {skipped}"
             );
         }
+    }
+
+    /// A compact line leaves members out; a needle that only a restored
+    /// member holds must not skip it (`req-c7m2e4`).
+    #[test]
+    fn needles_in_restored_fields_are_not_skipped() {
+        let mut lines = vec![Definition::service("api").to_line(1)];
+        for i in 0..40_u64 {
+            let start = 5_000_000 + i;
+            let end = start + 2_000_000 * (i % 4);
+            let span = serde_json::json!({
+                "attrs_truncated": false,
+                "duration_ms": (end - start) as f64 / 1_000_000.0,
+                "end_unix_nano": end.to_string(),
+                "projection": if i % 3 == 0 { "summary" } else { "full" },
+                "start_unix_nano": start.to_string(),
+            });
+            let is_span = i % 2 == 0;
+            let number = [9_u8, 13, 17][i as usize % 3];
+            let record = LogRecord {
+                time_unix_nano: Some(start),
+                observed_time_unix_nano: Some(if is_span { end } else { start }),
+                received_unix_nano: 7_000_000,
+                severity_number: Some(number),
+                severity_text: vela_core::compact::short_name(number).map(Into::into),
+                // A body can have the keys of `otel.span` too.
+                body: Some(if i % 5 == 0 {
+                    serde_json::json!({"end_unix_nano": "1", "start_unix_nano": "0"})
+                } else {
+                    format!("request {i}").into()
+                }),
+                attributes: if is_span {
+                    [("otel.span".to_owned(), span)].into_iter().collect()
+                } else {
+                    serde_json::Map::new()
+                },
+                event_name: is_span.then(|| "otel.span".into()),
+                res: Some(1),
+                ..LogRecord::default()
+            };
+            let mut line = Vec::new();
+            assert!(record.write_compact_json(&mut line, usize::MAX));
+            let line = String::from_utf8(line).unwrap();
+            assert!(line.contains("\"vela_c\":["), "{line}");
+            assert!(!line.contains("INFO") && !line.contains("full"), "{line}");
+            lines.push(line);
+        }
+        let base = QuerySpec::default();
+        let filter = |text: &str| Some(Filter::parse(text).unwrap());
+        let specs = [
+            QuerySpec {
+                code: Some("otel.span".into()),
+                ..base.clone()
+            },
+            QuerySpec {
+                filter: filter("event_name = \"otel.span\""),
+                ..base.clone()
+            },
+            QuerySpec {
+                contains: Some("otel.span".into()),
+                ..base.clone()
+            },
+            QuerySpec {
+                contains: Some("request 3".into()),
+                ..base.clone()
+            },
+            QuerySpec {
+                min_level: Some(Severity::Warning),
+                ..base
+            },
+        ];
+        for spec in specs {
+            let prefilter = LinePrefilter::from_query(&spec);
+            let mut file = prefilter.file((0, u64::MAX));
+            let mut full = LineDecoder::default();
+            let mut filtered = LineDecoder::default();
+            let (mut expected, mut actual) = (0, 0);
+            for line in &lines {
+                expected += usize::from(full.decode(line).is_some_and(|row| spec.matches(&row)));
+                if file.line_might_match(line) {
+                    actual +=
+                        usize::from(filtered.decode(line).is_some_and(|row| spec.matches(&row)));
+                }
+            }
+            assert!(expected > 0, "{spec:?}");
+            assert_eq!(actual, expected, "{spec:?}");
+        }
+        // Text and numbers that only restored members hold.
+        let base = LinePrefilter::from_query(&QuerySpec::default());
+        for text in ["INFO", "full", "projection", "duration_ms", "false"] {
+            let need = base_need(&base, Need::Text(text));
+            let mut file = need.file((0, u64::MAX));
+            let mut held = 0;
+            for line in &lines[1..] {
+                let Some(vela_core::Line::Record(rec)) = vela_core::classify(line) else {
+                    panic!("{line}");
+                };
+                if serde_json::to_string(&rec).unwrap().contains(text) {
+                    held += 1;
+                    assert!(file.line_might_match(line), "{text} {line}");
+                }
+            }
+            assert!(held > 0, "{text}");
+        }
+        let unknown = base_need(&base, Need::Text("nowhere"));
+        let mut file = unknown.file((0, u64::MAX));
+        assert!(lines[1..].iter().all(|l| !file.line_might_match(l)));
+        let least = Least::new(3.0);
+        let slow = base_need(&base, Need::AtLeast("duration_ms", &least));
+        let mut file = slow.file((0, u64::MAX));
+        let mut decoder = LineDecoder::default();
+        let (mut slow_lines, mut skipped) = (0, 0);
+        for line in &lines {
+            let row = decoder.decode(line);
+            let took = row
+                .as_ref()
+                .and_then(|row| row.fields.get("otel.span")?.get("duration_ms")?.as_f64());
+            if took.is_some_and(|took| took >= 3.0) {
+                assert!(file.line_might_match(line), "{line}");
+                slow_lines += 1;
+            } else if took.is_some() && !line.contains("start_unix_nano") {
+                assert!(!file.line_might_match(line), "{line}");
+                skipped += 1;
+            }
+        }
+        assert!(slow_lines > 0 && skipped > 0, "{slow_lines} {skipped}");
+        // A part without the needle in its bytes may still hold it.
+        let text = lines[1..].join("\n");
+        let full_text = LinePrefilter::from_query(&QuerySpec::default());
+        let need = base_need(&full_text, Need::Text("INFO"));
+        assert!(!need.file((0, u64::MAX)).none_might_match(text.as_bytes()));
+    }
+
+    fn base_need<'a>(_: &LinePrefilter<'a>, need: Need<'a>) -> LinePrefilter<'a> {
+        LinePrefilter::from_query(&QuerySpec::default()).needing(need)
     }
 
     #[test]

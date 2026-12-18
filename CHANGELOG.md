@@ -34,6 +34,14 @@ shares one lockstep version.
 
 ### Changed
 
+- Log and trace stores take less disk. Records leave out members that the rest
+  of the record implies (span start and duration, default span flags, the
+  observed time, the canonical severity text and default redaction provenance)
+  in compact lines with `vela_c`, and an active file of at least 64 KiB that has
+  received nothing for `seal_idle_seconds` (default 60) is sealed and
+  compressed. Older Vela
+  versions report compact lines as unreadable: do not read a store with an
+  older `vela` or downgrade after upgrading.
 - `allow_raw_relay = true` now also requires `raw_relay_ack_privacy` and
   `raw_relay_streams`, and stamps the canonical node id on every shipped tier.
   Authorize that id on relay and Hub tokens first. Raw batches now carry

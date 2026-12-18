@@ -13,10 +13,17 @@ use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
+pub mod compact;
 mod plain;
 
+use compact::Compact;
+
 /// One stored log record (`OTel` log data model, natural JSON values).
+///
+/// Reading accepts full and compact lines; a compact line gets the members it
+/// left out back (see [`LogRecord::compact_mask`]).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "StoredRecord")]
 pub struct LogRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redaction: Option<Box<crate::diagnostics::Redaction>>,
@@ -50,6 +57,73 @@ pub struct LogRecord {
     /// Writer-owned opaque service selector for overflow `_other` streams (never producer-supplied).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vela_service_id: Option<String>,
+}
+
+/// A full or compact stored line, before restoring a compact one.
+#[derive(Deserialize)]
+struct StoredRecord {
+    #[serde(default)]
+    redaction: Option<Box<crate::diagnostics::Redaction>>,
+    #[serde(default)]
+    time_unix_nano: Option<u64>,
+    #[serde(default)]
+    observed_time_unix_nano: Option<u64>,
+    #[serde(default)]
+    received_unix_nano: Option<u64>,
+    #[serde(default)]
+    vela_c: Option<Compact>,
+    #[serde(default)]
+    severity_number: Option<u8>,
+    #[serde(default)]
+    severity_text: Option<String>,
+    #[serde(default)]
+    body: Option<Value>,
+    #[serde(default)]
+    attributes: Map<String, Value>,
+    #[serde(default)]
+    dropped_attributes_count: u32,
+    #[serde(default)]
+    trace_id: Option<String>,
+    #[serde(default)]
+    span_id: Option<String>,
+    #[serde(default)]
+    flags: u32,
+    #[serde(default)]
+    event_name: Option<String>,
+    #[serde(default)]
+    res: Option<u32>,
+    #[serde(default)]
+    vela_service_id: Option<String>,
+}
+
+impl TryFrom<StoredRecord> for LogRecord {
+    type Error = &'static str;
+    fn try_from(s: StoredRecord) -> Result<Self, Self::Error> {
+        let mut rec = Self {
+            redaction: s.redaction,
+            time_unix_nano: s.time_unix_nano,
+            observed_time_unix_nano: s.observed_time_unix_nano,
+            received_unix_nano: 0,
+            severity_number: s.severity_number,
+            severity_text: s.severity_text,
+            body: s.body,
+            attributes: s.attributes,
+            dropped_attributes_count: s.dropped_attributes_count,
+            trace_id: s.trace_id,
+            span_id: s.span_id,
+            flags: s.flags,
+            event_name: s.event_name,
+            res: s.res,
+            vela_service_id: s.vela_service_id,
+        };
+        match (s.received_unix_nano, s.vela_c) {
+            (Some(received), None) => rec.received_unix_nano = received,
+            (None, Some(compact)) => rec.restore(compact)?,
+            (None, None) => return Err("missing field `received_unix_nano`"),
+            (Some(_), Some(_)) => return Err("both received_unix_nano and vela_c"),
+        }
+        Ok(rec)
+    }
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -178,7 +252,7 @@ pub fn classify(line: &str) -> Option<Line> {
     // A `record` line has a top-level `received_unix_nano`; a legacy row that
     // merely mentions the name (for example in `fields`) fails `record` parsing
     // and is read as a legacy row.
-    if line.contains("\"received_unix_nano\"")
+    if (line.contains("\"received_unix_nano\"") || line.contains("\"vela_c\""))
         && let Ok(rec) = serde_json::from_str::<LogRecord>(line)
     {
         return Some(Line::Record(rec));
@@ -235,18 +309,49 @@ impl LogRecord {
     /// `false` once it takes more than `max` bytes, with a part of it written.
     #[must_use]
     pub fn write_json(&self, out: &mut Vec<u8>, max: usize) -> bool {
+        self.write_line(out, max, 0)
+    }
+
+    /// Append the stored line of `self` to `out`: compact when that leaves a
+    /// member out (`req-c7m2e4`), otherwise as [`Self::write_json`].
+    #[must_use]
+    pub fn write_compact_json(&self, out: &mut Vec<u8>, max: usize) -> bool {
+        self.write_line(out, max, self.compact_mask())
+    }
+
+    fn write_line(&self, out: &mut Vec<u8>, max: usize, mask: u32) -> bool {
+        use compact as c;
         let start = out.len();
+        let omit = |bit: u32| mask & bit != 0;
         out.push(b'{');
-        if let Some(redaction) = &self.redaction {
+        if let Some(redaction) = &self.redaction
+            && !omit(c::REDACTION)
+        {
             out.extend(b"\"redaction\":");
             json::other(out, redaction);
             out.push(b',');
         }
         json::number(out, "time_unix_nano", self.time_unix_nano);
-        json::number(out, "observed_time_unix_nano", self.observed_time_unix_nano);
-        json::number(out, "received_unix_nano", Some(self.received_unix_nano));
+        if !omit(c::OBSERVED) {
+            json::number(out, "observed_time_unix_nano", self.observed_time_unix_nano);
+        }
+        if mask == 0 {
+            json::number(out, "received_unix_nano", Some(self.received_unix_nano));
+        } else {
+            out.extend(b"\"vela_c\":[");
+            json::other(out, &self.received_unix_nano);
+            out.push(b',');
+            json::other(out, &mask);
+            if let Some(redaction) = self.redaction.as_ref().filter(|_| omit(c::REDACTION)) {
+                out.push(b',');
+                json::other(out, &redaction.rewritten_values);
+            }
+            out.extend(b"],");
+        }
         json::number(out, "severity_number", self.severity_number);
-        json::text(out, "severity_text", self.severity_text.as_deref());
+        if !omit(c::SEVERITY_TEXT) {
+            json::text(out, "severity_text", self.severity_text.as_deref());
+        }
         if let Some(body) = &self.body {
             out.extend(b"\"body\":");
             json::value(out, body);
@@ -255,7 +360,14 @@ impl LogRecord {
         if !self.attributes.is_empty() {
             out.extend(b"\"attributes\":{");
             for (name, value) in &self.attributes {
-                json::member(out, name, value);
+                match value {
+                    Value::Object(span)
+                        if mask & c::SPAN_BITS & !c::EVENT != 0 && name == c::SPAN =>
+                    {
+                        json::span(out, span, mask);
+                    }
+                    _ => json::member(out, name, value),
+                }
                 if out.len() - start > max {
                     return false;
                 }
@@ -272,7 +384,9 @@ impl LogRecord {
         json::text(out, "trace_id", self.trace_id.as_deref());
         json::text(out, "span_id", self.span_id.as_deref());
         json::number(out, "flags", nonzero(self.flags));
-        json::text(out, "event_name", self.event_name.as_deref());
+        if !omit(c::EVENT) {
+            json::text(out, "event_name", self.event_name.as_deref());
+        }
         json::number(out, "res", self.res);
         json::text(out, "vela_service_id", self.vela_service_id.as_deref());
         *out.last_mut().expect("received_unix_nano is always there") = b'}';
@@ -370,7 +484,7 @@ impl LogRecord {
 /// The parts of [`LogRecord::write_json`]. Members end with a comma.
 mod json {
     use serde::Serialize;
-    use serde_json::Value;
+    use serde_json::{Map, Value};
 
     pub(super) fn other(out: &mut Vec<u8>, value: &impl Serialize) {
         serde_json::to_writer(out, value).expect("is representable and memory does not fail");
@@ -393,6 +507,31 @@ mod json {
             string(out, text);
             out.push(b',');
         }
+    }
+    /// The `otel.span` member without the members that `mask` leaves out.
+    pub(super) fn span(out: &mut Vec<u8>, span: &Map<String, Value>, mask: u32) {
+        use super::compact as c;
+        string(out, c::SPAN);
+        out.extend(b":{");
+        for (name, value) in span {
+            let bit = match name.as_str() {
+                "start_unix_nano" => c::START,
+                "duration_ms" => c::DURATION,
+                "attrs_truncated" => c::ATTRS_TRUNCATED,
+                "stack_truncated" => c::STACK_TRUNCATED,
+                "dropped_count" => c::DROPPED_COUNT,
+                "projection" => c::PROJECTION,
+                _ => 0,
+            };
+            if mask & bit == 0 {
+                member(out, name, value);
+            }
+        }
+        match out.last_mut() {
+            Some(last @ b',') => *last = b'}',
+            _ => out.push(b'}'),
+        }
+        out.push(b',');
     }
     pub(super) fn member(out: &mut Vec<u8>, key: &str, member: &Value) {
         string(out, key);
@@ -558,9 +697,17 @@ impl LineDecoder {
     /// [`Self::decode_classified`].
     #[must_use]
     pub fn is_intact_record(&self, line: &str) -> bool {
-        self.is_plain_record(line)
-            || serde_json::from_str::<Skimmed>(line)
-                .is_ok_and(|rec| rec.res.is_none_or(|id| self.defs.contains_key(&id)))
+        let known = |res: Option<u32>| res.is_none_or(|id| self.defs.contains_key(&id));
+        if self.is_plain_record(line) {
+            return true;
+        }
+        if !line.contains("\"vela_c\"") {
+            return serde_json::from_str::<Skimmed>(line)
+                .is_ok_and(|rec| rec.received_unix_nano.is_some() && known(rec.res));
+        }
+        // Only restoring tells whether a compact line is consistent.
+        serde_json::from_str::<Skimmed>(line).is_ok()
+            && serde_json::from_str::<LogRecord>(line).is_ok_and(|rec| known(rec.res))
     }
 
     /// As [`Self::is_intact_record`], but only for lines in the form that writers
@@ -662,18 +809,50 @@ impl<'a> RowView<'a> {
     /// `None` says nothing about the line, which [`classify`] has to judge.
     #[must_use]
     pub fn parse(line: &'a str) -> Option<Self> {
-        if !line.contains("\"received_unix_nano\"") {
+        if !line.contains("\"received_unix_nano\"") && !line.contains("\"vela_c\"") {
             return None;
         }
         let rec: PlainRecord = serde_json::from_str(line).ok()?;
+        let mut fields = rec.attributes.0;
+        let mut event_name = rec.event_name.map(|text| text.0);
+        let mut observed = rec.observed_time_unix_nano;
+        let received = match (rec.received_unix_nano, rec.vela_c) {
+            (Some(received), None) => received,
+            (None, Some(compact)) => {
+                let span = fields.iter_mut().find_map(|(name, value)| match value {
+                    FieldView::Other(value) if name == compact::SPAN => {
+                        value.to_mut().as_object_mut()
+                    }
+                    _ => None,
+                });
+                let present = compact::present([
+                    (compact::OBSERVED, observed.is_some()),
+                    (compact::SEVERITY_TEXT, rec.severity_text.is_some()),
+                    (compact::EVENT, event_name.is_some()),
+                    (compact::REDACTION, rec.redaction.is_some()),
+                ]);
+                let restored = compact::restore(
+                    compact,
+                    rec.time_unix_nano,
+                    rec.severity_number,
+                    present,
+                    span,
+                )
+                .ok()?;
+                observed = observed.or(restored.observed);
+                if let Some(name) = restored.event_name {
+                    event_name = Some(Cow::Borrowed(name));
+                }
+                compact.received
+            }
+            _ => return None,
+        };
         let times = LogRecord {
             time_unix_nano: rec.time_unix_nano,
-            observed_time_unix_nano: rec.observed_time_unix_nano,
-            received_unix_nano: rec.received_unix_nano,
+            observed_time_unix_nano: observed,
+            received_unix_nano: received,
             ..LogRecord::default()
         };
-        let mut fields = rec.attributes.0;
-        let event_name = rec.event_name.map(|text| text.0);
         for (name, text) in [
             ("event_name", event_name.clone()),
             ("span_id", rec.span_id.map(|text| text.0)),
@@ -707,7 +886,8 @@ struct PlainRecord<'a> {
     redaction: Option<crate::diagnostics::Redaction>,
     time_unix_nano: Option<u64>,
     observed_time_unix_nano: Option<u64>,
-    received_unix_nano: u64,
+    received_unix_nano: Option<u64>,
+    vela_c: Option<Compact>,
     severity_number: Option<u8>,
     #[serde(borrow)]
     severity_text: Option<Text<'a>>,
@@ -834,7 +1014,8 @@ struct Skimmed<'a> {
     redaction: Option<crate::diagnostics::Redaction>,
     time_unix_nano: Option<u64>,
     observed_time_unix_nano: Option<u64>,
-    received_unix_nano: u64,
+    received_unix_nano: Option<u64>,
+    vela_c: Option<Compact>,
     severity_number: Option<u8>,
     severity_text: Option<&'a str>,
     body: Option<Skipped>,
@@ -1179,6 +1360,160 @@ mod tests {
             }
         }
         assert!(read > 1000, "{read}");
+    }
+
+    fn compact_span() -> LogRecord {
+        let span = serde_json::json!({
+            "attrs_truncated": false,
+            "dropped_count": 0,
+            "duration_ms": 1.597_474,
+            "end_unix_nano": "1797503226611597474",
+            "kind": "server",
+            "projection": "full",
+            "stack_truncated": false,
+            "start_unix_nano": "1797503226610000000",
+        });
+        LogRecord {
+            redaction: Some(Box::new(crate::diagnostics::Redaction {
+                policy_version: 1,
+                removed_keys: Vec::new(),
+                removed_keys_overflow: 0,
+                rewritten_values: 3,
+            })),
+            time_unix_nano: Some(1_797_503_226_610_000_000),
+            observed_time_unix_nano: Some(1_797_503_226_611_597_474),
+            received_unix_nano: 1_797_557_402_844_000_000,
+            severity_number: Some(9),
+            severity_text: Some("INFO".into()),
+            body: Some("GET /cart".into()),
+            attributes: [
+                ("http.route".to_owned(), "/cart".into()),
+                ("otel.span".to_owned(), span),
+            ]
+            .into_iter()
+            .collect(),
+            trace_id: Some("2aeff2df56178aa2822d3eb689d83c18".into()),
+            span_id: Some("58860aa2411fa112".into()),
+            event_name: Some("otel.span".into()),
+            res: Some(1),
+            ..LogRecord::default()
+        }
+    }
+
+    #[test]
+    fn compact_lines_restore_the_record() {
+        let record = compact_span();
+        assert_eq!(record.compact_mask(), compact::ALL);
+        let mut line = Vec::new();
+        assert!(record.write_compact_json(&mut line, usize::MAX));
+        let line = String::from_utf8(line).unwrap();
+        assert_eq!(
+            line,
+            r#"{"time_unix_nano":1797503226610000000,"vela_c":[1797557402844000000,1023,3],"severity_number":9,"body":"GET /cart","attributes":{"http.route":"/cart","otel.span":{"end_unix_nano":"1797503226611597474","kind":"server"}},"trace_id":"2aeff2df56178aa2822d3eb689d83c18","span_id":"58860aa2411fa112","res":1}"#
+        );
+        assert_eq!(serde_json::from_str::<LogRecord>(&line).unwrap(), record);
+        let mut decoder = LineDecoder::default();
+        let _ = decoder.decode(&Definition::service("api").to_line(1));
+        assert!(decoder.is_plain_record(&line));
+        let row = decoder.decode(&line).unwrap();
+        assert_eq!(row, record.to_row(decoder.definition(1)));
+        assert!(RowView::parse(&line).is_some());
+        // Without anything to leave out, the line is a full one.
+        let plain = LogRecord {
+            received_unix_nano: 5,
+            ..LogRecord::default()
+        };
+        let mut line = Vec::new();
+        assert!(plain.write_compact_json(&mut line, usize::MAX));
+        assert_eq!(line, serde_json::to_vec(&plain).unwrap());
+        for refused in [
+            // Both or neither receive time.
+            r#"{"received_unix_nano":1,"vela_c":[1,0]}"#,
+            r#"{"time_unix_nano":5}"#,
+            // Unknown bits, a missing or a stray rewrite count.
+            r#"{"vela_c":[1,1024]}"#,
+            r#"{"vela_c":[1,512]}"#,
+            r#"{"vela_c":[1,0,2]}"#,
+            r#"{"vela_c":[1]}"#,
+            // A restored member that is there as well.
+            r#"{"time_unix_nano":5,"observed_time_unix_nano":5,"vela_c":[1,2]}"#,
+            r#"{"severity_number":9,"severity_text":"INFO","vela_c":[1,256]}"#,
+            r#"{"vela_c":[1,8],"attributes":{"otel.span":{}},"event_name":"x"}"#,
+            r#"{"time_unix_nano":5,"vela_c":[1,1],"attributes":{"otel.span":{"start_unix_nano":"5"}}}"#,
+            // What a restored member comes from is missing.
+            r#"{"vela_c":[1,2]}"#,
+            r#"{"time_unix_nano":0,"vela_c":[1,2]}"#,
+            r#"{"time_unix_nano":5,"vela_c":[1,2],"attributes":{"otel.span":{}}}"#,
+            r#"{"vela_c":[1,1],"attributes":{"otel.span":{}}}"#,
+            r#"{"vela_c":[1,4],"attributes":{"otel.span":{"end_unix_nano":"9"}}}"#,
+            r#"{"vela_c":[1,8]}"#,
+            r#"{"vela_c":[1,128],"attributes":{"otel.span":"x"}}"#,
+            r#"{"severity_number":0,"vela_c":[1,256]}"#,
+            r#"{"severity_number":25,"vela_c":[1,256]}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<LogRecord>(refused).is_err(),
+                "{refused}"
+            );
+            assert!(plain::record(refused).is_none(), "{refused}");
+            assert!(RowView::parse(refused).is_none(), "{refused}");
+            assert!(!decoder.is_intact_record(refused), "{refused}");
+            assert!(decoder.decode(refused).is_none(), "{refused}");
+        }
+    }
+
+    /// The fast checks of compact lines agree with restoring them, whatever
+    /// one byte does to a line.
+    #[test]
+    fn compact_lines_are_checked_like_the_parser() {
+        let mut decoder = LineDecoder::default();
+        let _ = decoder.decode(&Definition::service("api").to_line(1));
+        let mut log = compact_span();
+        log.attributes.remove("otel.span");
+        log.event_name = None;
+        log.observed_time_unix_nano = log.time_unix_nano;
+        let (mut checked, mut compact) = (0, 0);
+        for record in [compact_span(), log] {
+            let mut line = Vec::new();
+            assert!(record.write_compact_json(&mut line, usize::MAX));
+            for at in 0..=line.len() {
+                for &byte in b"\"{}[],:019e.-x " {
+                    let mut other = line.clone();
+                    if at < line.len() {
+                        other[at] = byte;
+                    } else {
+                        other.push(byte);
+                    }
+                    let Ok(text) = std::str::from_utf8(&other) else {
+                        continue;
+                    };
+                    let parsed = serde_json::from_str::<LogRecord>(text);
+                    if let Some(res) = plain::record(text) {
+                        let parsed = parsed.as_ref().unwrap_or_else(|e| panic!("{text}: {e}"));
+                        assert_eq!(parsed.res, res, "{text}");
+                        checked += 1;
+                        compact += usize::from(text.contains("vela_c"));
+                    }
+                    if decoder.is_intact_record(text) {
+                        assert!(parsed.is_ok(), "{text}");
+                    }
+                    if let Some(view) = RowView::parse(text) {
+                        let row = parsed.unwrap_or_else(|e| panic!("{text}: {e}"));
+                        let row = row.into_row(None);
+                        assert_eq!(view.ts_ms, row.ts_ms, "{text}");
+                        assert_eq!(view.level, row.level, "{text}");
+                        assert_eq!(view.event_name.as_deref(), row.code.as_deref(), "{text}");
+                        let span = view.fields.iter().find(|(name, _)| name == "otel.span");
+                        let span = span.map(|(_, value)| match value {
+                            FieldView::Other(value) => value.clone().into_owned(),
+                            FieldView::Text(text) => Value::from(text.as_ref()),
+                        });
+                        assert_eq!(span.as_ref(), row.fields.get("otel.span"), "{text}");
+                    }
+                }
+            }
+        }
+        assert!(checked > 500 && compact > 500, "{checked} {compact}");
     }
 
     #[test]

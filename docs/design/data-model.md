@@ -75,6 +75,11 @@ TypeScript) sets `event_name`, the severity, and the attributes.
 | `event_name` | no | Non-empty when present. |
 | `res` | no | Resource/scope definition id within the file (§5). |
 
+Stored lines can be compact: they leave out members that the rest of the
+record implies and mark them in `vela_c`, which replaces `received_unix_nano`
+([storage.md](../storage.md#lines)). Readers restore them, so every reader sees
+the record above.
+
 **Effective time** (ordering, filtering, retention) is the first non-zero of
 `time_unix_nano`, `observed_time_unix_nano`, `received_unix_nano`.
 

@@ -172,6 +172,8 @@ struct Active {
     synced_len: u64,
     bytes: u64,
     opened_ms: u64,
+    /// When a record was last appended, for idle sealing.
+    last_append_ms: u64,
     /// Set if any durability sync barrier fails on this active generation; prevents retrying
     /// `sync_all` after kernel writeback discards dirty pages and falsely certifying lost writes.
     sync_poisoned: bool,
@@ -635,6 +637,13 @@ impl StreamCore {
         if now.saturating_sub(opened_ms) >= self.policy.rotate_seconds * 1000 {
             return None;
         }
+        // A generation that has been idle for long is sealed rather than continued.
+        let modified = meta.modified().ok()?;
+        let idle_ms = modified.elapsed().map_or(0, |d| d.as_millis() as u64);
+        let last_append_ms = now.saturating_sub(idle_ms);
+        if self.policy.idle_due(len, idle_ms) {
+            return None;
+        }
         // Reuse an existing valid 2-slot `.len` sidecar in place without truncating it;
         // if migrating a legacy or missing sidecar, publish the 2-slot pair atomically so a
         // crash can never leave an unreadable zero-byte `.len` file (R7#3, R8#1).
@@ -757,6 +766,7 @@ impl StreamCore {
                 synced_len: len,
                 bytes: len,
                 opened_ms,
+                last_append_ms,
                 sync_poisoned: false,
             },
             migration_delta,
@@ -1010,6 +1020,7 @@ impl StreamCore {
                 synced_len: 0,
                 bytes: 0,
                 opened_ms: now_ms,
+                last_append_ms: now_ms,
                 sync_poisoned: false,
             });
             self.file_defs.clear();
@@ -1100,6 +1111,7 @@ impl StreamCore {
             return Err(err.into());
         }
         active.bytes = new_len;
+        active.last_append_ms = now_ms;
         self.dirty_since_sync = true;
         self.marker_pending = false;
         Ok(sidecar_bytes + marker.len() as u64)
@@ -1110,6 +1122,9 @@ impl StreamCore {
         self.active.as_ref().is_some_and(|a| {
             a.bytes >= self.policy.segment_bytes
                 || now_ms.saturating_sub(a.opened_ms) >= self.policy.rotate_seconds * 1000
+                || self
+                    .policy
+                    .idle_due(a.bytes, now_ms.saturating_sub(a.last_append_ms))
         })
     }
 
@@ -2797,14 +2812,20 @@ impl LogFsStore {
     ) -> Result<(), FsError> {
         let mut record = record.clone();
         record.res = None;
-        self.push(
+        let mut line = Vec::with_capacity(512);
+        // A line too long for the store is refused below.
+        let _ = record.write_compact_json(&mut line, MAX_RECORD_LINE_BYTES);
+        self.push_line(
             def.map_or(DefRef::None, |d| DefRef::Def(Arc::clone(d))),
-            &record,
+            line,
         )
     }
 
     fn push(&mut self, def: DefRef, record: &impl serde::Serialize) -> Result<(), FsError> {
-        let line = serde_json::to_vec(record)?;
+        self.push_line(def, serde_json::to_vec(record)?)
+    }
+
+    fn push_line(&mut self, def: DefRef, line: Vec<u8>) -> Result<(), FsError> {
         let def_too_large = match &def {
             DefRef::None => false,
             DefRef::Service(svc) => {
