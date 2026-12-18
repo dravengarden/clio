@@ -21,8 +21,6 @@ pub struct VelaConfig {
     /// Host-operator stream pins. Absent means no listener and no pin state.
     pub pins_api: Option<crate::services::Config>,
     pub query_api: Option<crate::services::Config>,
-    pub hub: Option<crate::services::Config>,
-    pub relay: Option<crate::services::Config>,
     #[serde(default)]
     pub compute: vela_compute::ComputeConfig,
     /// How much of the host the server may use.
@@ -758,6 +756,9 @@ pub fn load_and_check_config_file(
             return Err(report);
         }
     };
+    if removed_in_0_4(&raw, &mut report) {
+        return Err(report);
+    }
     let cfg: VelaConfig = match toml::from_str(&raw) {
         Ok(parsed) => parsed,
         Err(err) => {
@@ -826,6 +827,78 @@ pub fn load_and_check_config_file(
     } else {
         Err(report)
     }
+}
+
+/// Sections that 0.4 deleted together with off-host raw export.
+const REMOVED_SECTIONS: [&str; 2] = ["hub", "relay"];
+/// Listener keys that only `[hub]` and `[relay]` read.
+const REMOVED_LISTENER_FIELDS: [&str; 10] = [
+    "max_bytes",
+    "max_age",
+    "lease_ttl_ms",
+    "tenant_max_bytes",
+    "tenant_max_batches",
+    "allow_raw_l0",
+    "raw_l0_max_bytes",
+    "raw_l0_tenant_max_bytes",
+    "raw_l0_max_batches",
+    "raw_l0_tenant_max_batches",
+];
+const REMOVED_TOKEN_FIELDS: [&str; 2] = ["allow_raw_l0", "authorized_node_ids"];
+const REMOVED_HINT: &str = "the self-hosted Hub, relay and raw L0 export were removed in 0.4: \
+    raw data never leaves the host, and the Cloudflare-native Hub is reached through `vela uplink`; \
+    delete this setting";
+
+/// Name every 0.3 setting that 0.4 removed, so an upgrade fails with a
+/// migration message instead of a generic unknown-field error.
+fn removed_in_0_4(raw: &str, report: &mut ConfigCheckReport) -> bool {
+    let Ok(doc) = raw.parse::<toml::Table>() else {
+        return false;
+    };
+    let before = report.diagnostics.len();
+    for name in REMOVED_SECTIONS {
+        if doc.contains_key(name) {
+            report.error(
+                name,
+                "removed_section",
+                format!(
+                    "`[{name}]` was removed in 0.4: the Hub is Cloudflare-native, reached through `vela uplink`, and hosts no longer export raw data"
+                ),
+                Some(REMOVED_HINT),
+            );
+        }
+    }
+    for api in ["query_api", "assertions_api", "pins_api"] {
+        let Some(table) = doc.get(api).and_then(toml::Value::as_table) else {
+            continue;
+        };
+        for key in REMOVED_LISTENER_FIELDS {
+            if table.contains_key(key) {
+                report.error(
+                    format!("{api}.{key}"),
+                    "removed_field",
+                    format!("`{api}.{key}` was removed in 0.4 together with `[hub]` and `[relay]`"),
+                    Some(REMOVED_HINT),
+                );
+            }
+        }
+        let tokens = table.get("tokens").and_then(toml::Value::as_array);
+        for (i, token) in tokens.into_iter().flatten().enumerate() {
+            for key in REMOVED_TOKEN_FIELDS {
+                if token.as_table().is_some_and(|t| t.contains_key(key)) {
+                    report.error(
+                        format!("{api}.tokens[{i}].{key}"),
+                        "removed_field",
+                        format!(
+                            "`{api}.tokens[{i}].{key}` was removed in 0.4 together with `[hub]` and `[relay]`"
+                        ),
+                        Some(REMOVED_HINT),
+                    );
+                }
+            }
+        }
+    }
+    report.diagnostics.len() > before
 }
 
 /// Read, parse, and strictly validate a candidate `vela.toml` file.

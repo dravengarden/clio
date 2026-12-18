@@ -9,7 +9,6 @@ use std::{
 use vela_core::protocol::QueryV1;
 use vela_query::exec::ExecPolicy;
 use vela_server::{VelaConfig, artifacts, assertions, pins, services};
-use vela_spool::ShipConfig;
 
 struct TempRoot(PathBuf);
 impl Drop for TempRoot {
@@ -22,16 +21,11 @@ impl TempRoot {
         let p = std::env::temp_dir().join(format!("vela-profile-{label}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(p.join("data")).unwrap();
-        fs::create_dir_all(p.join("spool")).unwrap();
         fs::create_dir_all(p.join("secrets")).unwrap();
         Self(p)
     }
     fn materialize_secrets(&self, toml_text: &str) -> String {
         let mut out = toml_text
-            .replace(
-                "/var/lib/vela-ship",
-                &self.0.join("spool").display().to_string(),
-            )
             .replace("/var/lib/vela", &self.0.join("data").display().to_string())
             .replace(
                 "/run/secrets/",
@@ -107,35 +101,6 @@ fn reference_profiles_pass_strict_preflight_and_schema_validation() {
         assert!(
             out.status.success(),
             "vela config check failed for {profile}: stdout={} stderr={}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-
-    // Validate shipped `vela ship` profiles (default L1-L3 and triple-key opt-in L0).
-    for (profile, file) in [
-        ("infra-ops", "ship.toml"),
-        ("frontier-eval", "ship-l0-opt-in.toml"),
-    ] {
-        let path = root.join("examples/profiles").join(profile).join(file);
-        let raw = fs::read_to_string(&path).unwrap();
-        let tmp = TempRoot::new(&format!("ship-{profile}"));
-        let materialized = tmp.materialize_secrets(&raw);
-        let ship: ShipConfig =
-            toml::from_str(&materialized).unwrap_or_else(|e| panic!("parse {profile}/{file}: {e}"));
-        ship.check()
-            .unwrap_or_else(|e| panic!("check {profile}/{file}: {e}"));
-        let ship_path = tmp.0.join(file);
-        fs::write(&ship_path, &materialized).unwrap();
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_vela"))
-            .args(["ship", "check", "--config"])
-            .arg(&ship_path)
-            .arg("--json")
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "vela ship check failed for {profile}/{file}: stdout={} stderr={}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );

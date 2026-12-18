@@ -1,5 +1,5 @@
 //! Each opt-in role has its own listener, admission budgets and authenticated callers.
-use crate::{VelaConfig, hub_relay::Store};
+use crate::VelaConfig;
 use anyhow::{Result, ensure};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
@@ -32,10 +32,7 @@ pub struct Token {
     pub tenant_id: String,
     /// `[pins_api]` only: `<kind>/<stream>` allowlist.
     pub allowed_streams: Option<Vec<String>>,
-    /// Raw L0 admission: `[hub]` needs `true`, `[relay]` refuses `false`.
-    pub allow_raw_l0: Option<bool>,
     pub allowed_targets: Option<Vec<String>>,
-    pub authorized_node_ids: Option<Vec<String>>,
     pub role: Option<String>,
     pub max_window_ms: Option<u64>,
     pub max_bytes: Option<u32>,
@@ -58,46 +55,6 @@ pub struct Config {
     pub concurrency: usize,
     pub max_body_bytes: usize,
     pub deadline_ms: u64,
-    pub max_bytes: u64,
-    pub max_age: String,
-    pub lease_ttl_ms: u64,
-    pub tenant_max_bytes: u64,
-    pub tenant_max_batches: u64,
-    /// `[hub]`: import raw L0 records (ADR-0009). `[relay]`: `false` refuses them.
-    pub allow_raw_l0: Option<bool>,
-    /// Separate L0 pool. Required on an L0 Hub; optional isolation on a relay.
-    pub raw_l0_max_bytes: u64,
-    pub raw_l0_tenant_max_bytes: u64,
-    pub raw_l0_max_batches: u64,
-    pub raw_l0_tenant_max_batches: u64,
-    pub raw_l0_max_age: String,
-}
-impl Config {
-    fn raw_l0_caps(&self) -> [u64; 4] {
-        [
-            self.raw_l0_max_bytes,
-            self.raw_l0_tenant_max_bytes,
-            self.raw_l0_max_batches,
-            self.raw_l0_tenant_max_batches,
-        ]
-    }
-    /// Do raw batches have their own pool?
-    pub(crate) fn isolates_raw_l0(&self) -> bool {
-        self.raw_l0_caps().iter().all(|n| *n > 0)
-    }
-    fn raw_l0_valid(&self, role: &str) -> bool {
-        let unset = self.raw_l0_caps() == [0; 4];
-        crate::parse_duration_ms(&self.raw_l0_max_age).is_ok_and(|v| v > 0)
-            && match role {
-                "hub" if self.allow_raw_l0 == Some(true) => self.isolates_raw_l0(),
-                "hub" | "relay" => unset || self.isolates_raw_l0(),
-                _ => {
-                    unset
-                        && self.allow_raw_l0.is_none()
-                        && self.tokens.iter().all(|t| t.allow_raw_l0.is_none())
-                }
-            }
-    }
 }
 impl Default for Config {
     fn default() -> Self {
@@ -113,17 +70,6 @@ impl Default for Config {
             concurrency: 4,
             max_body_bytes: 8 << 20,
             deadline_ms: 10000,
-            max_bytes: 4 << 30,
-            max_age: "24h".into(),
-            lease_ttl_ms: 60000,
-            tenant_max_bytes: 1 << 30,
-            tenant_max_batches: 10000,
-            allow_raw_l0: None,
-            raw_l0_max_bytes: 0,
-            raw_l0_tenant_max_bytes: 0,
-            raw_l0_max_batches: 0,
-            raw_l0_tenant_max_batches: 0,
-            raw_l0_max_age: "24h".into(),
         }
     }
 }
@@ -132,8 +78,6 @@ fn roles(c: &VelaConfig) -> impl Iterator<Item = (&'static str, &Config)> {
         ("query_api", &c.query_api),
         ("assertions_api", &c.assertions_api),
         ("pins_api", &c.pins_api),
-        ("hub", &c.hub),
-        ("relay", &c.relay),
     ]
     .into_iter()
     .filter_map(|(k, v)| v.as_ref().map(|v| (k, v)))
@@ -174,7 +118,6 @@ struct Caller {
     scope: Token,
     policy: ExecPolicy,
     catalog: TargetsConfig,
-    hub: Option<PathBuf>,
     mcp: Mutex<McpServer>,
 }
 impl Caller {
@@ -183,7 +126,6 @@ impl Caller {
             (!self.scope.tenant_id.is_empty()).then(|| self.scope.tenant_id.clone()),
             self.scope.allowed_targets.clone(),
             self.policy.clone(),
-            self.hub.clone(),
             self.catalog.clone(),
         );
         context.limits.clone_from(&self.limits);
@@ -231,34 +173,11 @@ impl Caller {
             "invalid {name} limits"
         );
         ensure!(
-            cfg.raw_l0_valid(name),
-            "invalid {name} raw L0 limits: set every raw_l0_* cap and allow_raw_l0 together"
-        );
-        ensure!(
             cfg.bearer_token_file.is_none() || cfg.tokens.is_empty(),
             "ambiguous authentication"
         );
         if let Some(p) = &cfg.bearer_token_file {
             ensure!(!p.as_os_str().is_empty(), "empty credential path");
-        }
-        if !query && !assertions && !pins {
-            ensure!(
-                !cfg.enable_mcp && cfg.targets_file.is_none(),
-                "read options on batch listener"
-            );
-            ensure!(
-                !cfg.tokens.is_empty()
-                    && cfg
-                        .data_dir
-                        .as_ref()
-                        .is_some_and(|p| !p.as_os_str().is_empty() && *p != c.storage.data_dir)
-                    && cfg.tenant_max_bytes > 0
-                    && cfg.max_bytes > 0
-                    && cfg.tenant_max_batches > 0
-                    && cfg.lease_ttl_ms > 0
-                    && crate::parse_duration_ms(&cfg.max_age).is_ok_and(|v| v > 0),
-                "invalid {name} storage or tokens"
-            );
         }
         let catalog = cfg
             .targets_file
@@ -302,22 +221,6 @@ impl Caller {
                     "invalid tenant or token"
                 );
             }
-            if !query && !assertions && !pins {
-                ensure!(
-                    scope
-                        .authorized_node_ids
-                        .as_ref()
-                        .is_some_and(|ids| !ids.is_empty() && ids.iter().all(|v| safe_id(v))),
-                    "missing node authorization"
-                );
-                ensure!(
-                    matches!(
-                        (name, scope.role.as_deref()),
-                        ("hub", None | Some("producer")) | ("relay", Some("producer" | "drainer"))
-                    ),
-                    "invalid role"
-                );
-            }
             let secret = if scope.token_file.as_os_str().is_empty() {
                 None
             } else {
@@ -347,13 +250,11 @@ impl Caller {
             policy.max_window_ms = scope.max_window_ms.unwrap_or(policy.max_window_ms);
             policy.allowed_ops.clone_from(&scope.allowed_ops);
             ExecPolicy::parse_toml(&toml::to_string(&policy)?)?;
-            let hub = c.hub.as_ref().and_then(|h| h.data_dir.clone());
             let limits = crate::limits::for_queries(c);
             let mut ctx = AuthContext::bind(
                 (!scope.tenant_id.is_empty()).then(|| scope.tenant_id.clone()),
                 scope.allowed_targets.clone(),
                 policy.clone(),
-                hub.clone(),
                 catalog.clone(),
             );
             ctx.limits.clone_from(&limits);
@@ -366,7 +267,6 @@ impl Caller {
                 scope,
                 policy,
                 catalog: catalog.clone(),
-                hub,
                 mcp,
             });
         }
@@ -392,12 +292,6 @@ pub fn validate(c: &VelaConfig) -> Result<()> {
         ensure!(a.port() == 0 || !addrs.contains(&a), "duplicate listener");
         addrs.push(a);
     }
-    if let (Some(h), Some(r)) = (&c.hub, &c.relay) {
-        ensure!(
-            h.data_dir != r.data_dir,
-            "hub and relay need separate directories"
-        );
-    }
     Ok(())
 }
 pub(crate) struct Listener {
@@ -413,7 +307,6 @@ struct Service {
     pins: Option<crate::pins::Owner>,
     cfg: Config,
     callers: Vec<Caller>,
-    store: Option<Mutex<Store>>,
     work: Arc<Semaphore>,
     body: Arc<Semaphore>,
     addr: SocketAddr,
@@ -427,11 +320,6 @@ pub(crate) async fn bind(
     for (name, cfg) in roles(c) {
         let tcp = TcpListener::bind(&cfg.listen).await?;
         let addr = tcp.local_addr()?;
-        let store = if matches!(name, "query_api" | "assertions_api" | "pins_api") {
-            None
-        } else {
-            Some(Mutex::new(Store::open(cfg, name == "relay")?))
-        };
         let service = Service {
             limits: None,
             query_memory: if name == "query_api" {
@@ -444,7 +332,6 @@ pub(crate) async fn bind(
             pins: None,
             cfg: cfg.clone(),
             callers: Caller::build(c, name, cfg)?,
-            store,
             addr,
             work: Arc::new(Semaphore::new(
                 c.limits
@@ -487,31 +374,8 @@ impl Listener {
     }
     pub async fn run(self) {
         let slots = Arc::new(Semaphore::new(self.service.cfg.max_connections));
-        // Raw records leave on time even when nobody sends anything.
-        let sweeps = self.service.role == "hub" && self.service.cfg.allow_raw_l0 == Some(true);
-        let period = Duration::from_mins(1);
-        let mut sweep = tokio::time::Instant::now();
         loop {
-            if sweeps && sweep <= tokio::time::Instant::now() {
-                sweep = tokio::time::Instant::now() + period;
-                let service = self.service.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Some(Ok(mut store)) = service.store.as_ref().map(Mutex::lock)
-                        && let Err(e) = store.expire()
-                    {
-                        eprintln!("vela: hub L0 expiry: {e}");
-                    }
-                })
-                .await;
-            }
-            let accepted = if sweeps {
-                match tokio::time::timeout_at(sweep, self.tcp.accept()).await {
-                    Ok(accepted) => accepted,
-                    Err(_) => continue,
-                }
-            } else {
-                self.tcp.accept().await
-            };
+            let accepted = self.tcp.accept().await;
             let Ok((stream, _)) = accepted else {
                 return;
             };
@@ -570,7 +434,7 @@ impl Service {
         let path = req.uri().path().to_owned();
         let pins = self.role == "pins_api";
         let (method, query) = (req.method().clone(), req.uri().query().map(str::to_owned));
-        let mcp = path == "/v1/mcp" && self.store.is_none() && !pins;
+        let mcp = path == "/v1/mcp" && !pins;
         if mcp && !self.cfg.enable_mcp {
             return Err(404);
         }
@@ -612,8 +476,6 @@ impl Service {
         let work = self.work.clone().try_acquire_owned().map_err(|_| 429u16)?;
         let limit = if self.assertions.is_some() {
             self.cfg.max_body_bytes.min(1 << 20)
-        } else if self.store.is_some() {
-            self.cfg.max_body_bytes
         } else {
             self.cfg.max_body_bytes.min(65536)
         };
@@ -656,23 +518,8 @@ impl Service {
                 return crate::assertions::request(owner, &path, &c.scope, &bytes)
                     .map(|v| reply(200, &v));
             }
-            if let Some(store) = &self.store {
-                return store
-                    .lock()
-                    .map_err(|_| 500u16)?
-                    .request(&path, &c.scope, &bytes)
-                    .map(|(code, v)| reply(code, &v))
-                    .map_err(|_| 500u16);
-            }
             let v = match path.as_str() {
-                "/v1/capabilities" => {
-                    let mut hello = c.policy.hello(env!("CARGO_PKG_VERSION"));
-                    if c.hub.is_some() && !c.scope.tenant_id.is_empty() {
-                        // Imported batches are not snapshot-addressable.
-                        hello.features.retain(|f| f != "snapshot_v1");
-                    }
-                    json!(hello)
-                }
+                "/v1/capabilities" => json!(c.policy.hello(env!("CARGO_PKG_VERSION"))),
                 "/v1/query" => {
                     let q = serde_json::from_slice(&bytes).map_err(|_| 400u16)?;
                     let start = vela_meta::enabled().then(std::time::Instant::now);

@@ -7,9 +7,8 @@ pub use auth::AuthContext;
 mod assertions;
 mod compare;
 pub mod exec;
-pub mod import;
+mod federation;
 pub mod jobs;
-pub mod l0;
 mod pages;
 mod perf;
 mod plan;
@@ -399,7 +398,7 @@ fn execute_federated(
     ) {
         (Resolution::L0, vec![])
     } else {
-        import::federation(query, &leaf_results, |id| {
+        federation::check(query, &leaf_results, |id| {
             identity(id, resolved, &attempts, ctx, per_target_deadline)
         })?
     };
@@ -783,154 +782,133 @@ fn execute_local(
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     let now_ms = vela_fs::now_epoch_ms();
 
-    let mut resolution = Resolution::L0;
-    let (data, mut coverage, mut reasons, truncated, authority) = if let Some(dir) =
-        ctx.auth.as_ref().and_then(AuthContext::hub)
-        && !matches!(
-            bounded.operation,
-            OperationV1::Assertions(_) | OperationV1::Compare(_) | OperationV1::Plan { .. }
-        )
-        && let Some(tenant) = ctx.tenant()
-    {
-        let mut answer = import::answer(dir, &tenant, &bounded)?;
-        resolution = answer.resolution;
-        let coverage = answer.coverage();
-        answer.reasons.insert(0, "imported_subset".into());
-        (
-            answer.data,
-            coverage,
-            answer.reasons,
-            answer.truncated,
-            None,
-        )
-    } else {
-        match &bounded.operation {
-            OperationV1::Assertions(a) => assertions::local(ctx, &bounded, a)?,
-            OperationV1::Plan { plan: v } => plan::run(ctx, &bounded, v)?,
-            OperationV1::Compare(c) => compare::local(ctx, &bounded, c)?,
-            OperationV1::Job { id } => jobs::execute(ctx, id, inc_from, inc_to, now_ms),
-            OperationV1::Status { service } => exec_local_status(
-                ctx,
-                service.as_deref(),
-                inc_from,
-                inc_to,
-                now_ms,
-                bounded.encoding,
-            ),
-            OperationV1::Logs {
-                service,
-                level,
-                contains,
-                filter,
-            } => exec_local_logs(
-                ctx,
-                &bounded,
-                service.as_deref(),
-                *level,
-                contains.as_deref(),
-                filter.as_deref(),
-                inc_from,
-                inc_to,
-                &bounded.budget,
-                bounded.encoding,
-            )?,
-            OperationV1::Aggregate {
-                service,
-                group_by,
-                bucket_ms,
-                metric_field,
-                filter,
-            } => exec_local_aggregate(
-                ctx,
-                &bounded,
-                service.as_deref(),
-                group_by.as_deref(),
-                *bucket_ms,
-                metric_field.as_deref(),
-                filter.as_deref(),
-                inc_from,
-                inc_to,
-                &bounded.budget,
-            )?,
-            OperationV1::Metrics {
-                query: _,
-                metric,
-                service,
-                step_ms: _,
-            } => exec_local_metrics(
-                ctx,
-                metric.as_deref(),
-                service.as_deref(),
-                inc_from,
-                inc_to,
-                bounded.encoding,
-            ),
-            OperationV1::Trace { .. } | OperationV1::Records { .. } => pages::scan(ctx, &bounded)?,
-            OperationV1::ErrorsTop {
-                service,
-                release,
-                limit,
-                include_handled,
-            } => exec_local_errors_top(
-                ctx,
-                service.as_deref(),
-                release.as_deref(),
-                (*limit).max(1) as usize,
-                *include_handled,
-                inc_from,
-                inc_to,
-                bounded.encoding,
-            ),
-            OperationV1::ErrorsShow { group, service } => {
-                exec_local_errors_show(ctx, group, service.as_deref(), inc_from, inc_to)
-            }
-            OperationV1::ErrorsCompare {
-                service,
-                release,
-                against,
-                limit,
-            } => exec_local_errors_compare(
-                ctx,
-                service.as_deref(),
-                release,
-                against,
-                (*limit).max(1) as usize,
-                inc_from,
-                inc_to,
-            ),
-            OperationV1::SlowTop {
-                service,
-                threshold_ms,
-                limit,
-            } => exec_local_slow_top(
-                ctx,
-                service.as_deref(),
-                *threshold_ms,
-                (*limit).max(1) as usize,
-                inc_from,
-                inc_to,
-                bounded.encoding,
-            ),
-            OperationV1::SlowShow { trace_id } => {
-                exec_local_slow_show(ctx, trace_id, inc_from, inc_to)?
-            }
-            OperationV1::PerfCompare {
-                service,
-                release,
-                against,
-                min_samples,
-            } => exec_local_perf_compare(
-                ctx,
-                service,
-                release,
-                against,
-                *min_samples,
-                inc_from,
-                inc_to,
-            ),
-            OperationV1::Episodes { service, open_only } => {
-                exec_local_episodes(ctx, service.as_deref(), *open_only, inc_from, inc_to)
-            }
+    let resolution = Resolution::L0;
+    let (data, mut coverage, mut reasons, truncated, authority) = match &bounded.operation {
+        OperationV1::Assertions(a) => assertions::local(ctx, &bounded, a)?,
+        OperationV1::Plan { plan: v } => plan::run(ctx, &bounded, v)?,
+        OperationV1::Compare(c) => compare::local(ctx, &bounded, c)?,
+        OperationV1::Job { id } => jobs::execute(ctx, id, inc_from, inc_to, now_ms),
+        OperationV1::Status { service } => exec_local_status(
+            ctx,
+            service.as_deref(),
+            inc_from,
+            inc_to,
+            now_ms,
+            bounded.encoding,
+        ),
+        OperationV1::Logs {
+            service,
+            level,
+            contains,
+            filter,
+        } => exec_local_logs(
+            ctx,
+            &bounded,
+            service.as_deref(),
+            *level,
+            contains.as_deref(),
+            filter.as_deref(),
+            inc_from,
+            inc_to,
+            &bounded.budget,
+            bounded.encoding,
+        )?,
+        OperationV1::Aggregate {
+            service,
+            group_by,
+            bucket_ms,
+            metric_field,
+            filter,
+        } => exec_local_aggregate(
+            ctx,
+            &bounded,
+            service.as_deref(),
+            group_by.as_deref(),
+            *bucket_ms,
+            metric_field.as_deref(),
+            filter.as_deref(),
+            inc_from,
+            inc_to,
+            &bounded.budget,
+        )?,
+        OperationV1::Metrics {
+            query: _,
+            metric,
+            service,
+            step_ms: _,
+        } => exec_local_metrics(
+            ctx,
+            metric.as_deref(),
+            service.as_deref(),
+            inc_from,
+            inc_to,
+            bounded.encoding,
+        ),
+        OperationV1::Trace { .. } | OperationV1::Records { .. } => pages::scan(ctx, &bounded)?,
+        OperationV1::ErrorsTop {
+            service,
+            release,
+            limit,
+            include_handled,
+        } => exec_local_errors_top(
+            ctx,
+            service.as_deref(),
+            release.as_deref(),
+            (*limit).max(1) as usize,
+            *include_handled,
+            inc_from,
+            inc_to,
+            bounded.encoding,
+        ),
+        OperationV1::ErrorsShow { group, service } => {
+            exec_local_errors_show(ctx, group, service.as_deref(), inc_from, inc_to)
+        }
+        OperationV1::ErrorsCompare {
+            service,
+            release,
+            against,
+            limit,
+        } => exec_local_errors_compare(
+            ctx,
+            service.as_deref(),
+            release,
+            against,
+            (*limit).max(1) as usize,
+            inc_from,
+            inc_to,
+        ),
+        OperationV1::SlowTop {
+            service,
+            threshold_ms,
+            limit,
+        } => exec_local_slow_top(
+            ctx,
+            service.as_deref(),
+            *threshold_ms,
+            (*limit).max(1) as usize,
+            inc_from,
+            inc_to,
+            bounded.encoding,
+        ),
+        OperationV1::SlowShow { trace_id } => {
+            exec_local_slow_show(ctx, trace_id, inc_from, inc_to)?
+        }
+        OperationV1::PerfCompare {
+            service,
+            release,
+            against,
+            min_samples,
+        } => exec_local_perf_compare(
+            ctx,
+            service,
+            release,
+            against,
+            *min_samples,
+            inc_from,
+            inc_to,
+        ),
+        OperationV1::Episodes { service, open_only } => {
+            exec_local_episodes(ctx, service.as_deref(), *open_only, inc_from, inc_to)
         }
     };
 

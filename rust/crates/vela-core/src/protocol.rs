@@ -1046,7 +1046,7 @@ impl PartitionIdentity {
     }
 }
 
-/// Reject overlapping populations (e.g., Hub L1 summary + Edge L0 raw for the
+/// Reject overlapping populations (e.g., an L1 summary and L0 raw rows for the
 /// same node, signal, and overlapping time window) so federated queries never
 /// silently double-count.
 pub fn check_partition_disjointness(

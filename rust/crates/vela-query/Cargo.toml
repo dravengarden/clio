@@ -16,7 +16,6 @@ name = "vela_query"
 base64 = "0.23"
 ureq.workspace = true
 http.workspace = true
-zstd.workspace = true
 anyhow.workspace = true
 vela-observability-core.workspace = true
 vela-observability-compute.workspace = true

@@ -331,7 +331,6 @@ pub fn run(cmd: Command, now: u64) -> Result<()> {
                     Some(tenant_id),
                     None,
                     policy,
-                    None,
                     TargetsConfig::default(),
                 )
                 .auth;

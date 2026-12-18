@@ -8,7 +8,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
 };
 use vela_core::{
-    batch::{BatchEnvelopeV1, safe_id, sha256_bytes},
+    batch::{safe_id, sha256_bytes},
     protocol::{
         AlgebraicPartial, ErrorTopPartition, LogPartition, PartitionIdentity, QueryV1, Resolution,
         StatusInputs, check_partition_disjointness, derive_service_status, merge_error_top_k,
@@ -135,10 +135,6 @@ export!(vela_snapshot_lift_v1, |input: Lift| {
             .lift(&input.target, input.semantic_hash, sha256_bytes)
             .map_err(|_| "invalid_snapshot")?,
     )
-});
-export!(vela_validate_batch_v1, |batch: BatchEnvelopeV1| {
-    batch.validate(16 << 20, 64 << 20)?;
-    encode(&batch.partition())
 });
 #[derive(Deserialize)]
 struct Logs {
@@ -267,15 +263,6 @@ mod tests {
             run(vela_validate_query_v1, query)["query_hash"],
             native.canonical_hash(sha256_bytes).unwrap()
         );
-        let schema: Value =
-            serde_json::from_str(include_str!("../../../../contracts/batch-envelope-v1.json"))
-                .unwrap();
-        let envelope = &schema["examples"][0];
-        let native: BatchEnvelopeV1 = serde_json::from_value(envelope.clone()).unwrap();
-        assert_eq!(
-            run(vela_validate_batch_v1, envelope.to_string().as_bytes()),
-            json!(native.partition())
-        );
     }
     #[test]
     fn adversarial_abi() {
@@ -285,7 +272,7 @@ mod tests {
         assert_eq!(vela_free(ptr, 5), 1);
         assert_eq!(vela_free(ptr, 5), 0);
         for bad in [ptr, 0, usize::MAX] {
-            let out = vela_validate_batch_v1(bad, usize::MAX);
+            let out = vela_validate_query_v1(bad, usize::MAX);
             POOL.with_borrow(|p| {
                 assert!(
                     std::str::from_utf8(&p.live[&out][4..])

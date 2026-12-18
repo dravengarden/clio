@@ -1,7 +1,6 @@
 #![cfg(target_os = "linux")]
 use serde_json::{Value, json};
 use std::{fs, net::TcpListener, process::Command, time::Duration};
-use vela_core::batch::{Batch, BatchEnvelopeV1};
 
 fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
@@ -57,18 +56,15 @@ fn authenticated_http_requires_verified_origin() {
     }
 }
 #[test]
-fn isolated_query_mcp_hub_and_fenced_relay() {
+fn isolated_query_api_and_mcp() {
     let root = std::env::temp_dir().join(format!("vela-services-{}", std::process::id()));
-    fs::create_dir_all(root.join("hub")).unwrap();
-    fs::write(root.join("hub/debris.tmp"), "unfinished").unwrap();
+    fs::create_dir_all(&root).unwrap();
     let dir = root.display();
-    for name in ["producer", "other", "drain", "reader", "restricted"] {
+    for name in ["reader", "restricted"] {
         fs::write(root.join(name), name).unwrap();
     }
-    let sockets = [(); 3].map(|()| TcpListener::bind("127.0.0.1:0").unwrap());
-    let [api, hub, relay] = sockets
-        .each_ref()
-        .map(|s| s.local_addr().unwrap().to_string());
+    let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+    let api = socket.local_addr().unwrap().to_string();
     let cfg: vela_server::VelaConfig = toml::from_str(&format!(
         r#"
 machine="edge"
@@ -87,46 +83,22 @@ allowed_targets=["local"]
 token_file="{dir}/restricted"
 tenant_id="b"
 allowed_targets=[]
-[hub]
-listen="{hub}"
-data_dir="{dir}/hub"
-tenant_max_batches=1
-[[hub.tokens]]
-token_file="{dir}/producer"
-tenant_id="a"
-authorized_node_ids=["edge"]
-[[hub.tokens]]
-token_file="{dir}/other"
-tenant_id="b"
-authorized_node_ids=["edge"]
-[relay]
-listen="{relay}"
-data_dir="{dir}/relay"
-lease_ttl_ms=400
-[[relay.tokens]]
-token_file="{dir}/producer"
-tenant_id="a"
-authorized_node_ids=["edge"]
-role="producer"
-[[relay.tokens]]
-token_file="{dir}/drain"
-tenant_id="a"
-authorized_node_ids=["edge"]
-role="drainer"
 "#
     ))
     .unwrap();
-    assert_eq!(cfg.configured_secret_paths().len(), 6);
+    assert_eq!(cfg.configured_secret_paths().len(), 2);
     let rt = tokio::runtime::Runtime::new().unwrap();
-    drop(sockets);
+    drop(socket);
     let server = rt.block_on(vela_server::start_server(&cfg, None)).unwrap();
-    assert!(!root.join("hub/debris.tmp").exists());
     let otlp = server.http_addr.unwrap();
     let query = json!({"v":1,"operation":{"op":"aggregate"},"range":{"from_ms":1,"to_ms":5},"tenant_id":"b"});
     post(&otlp.to_string(), "query", "reader", &query, 404);
     post(&api, "query", "wrong", &query, 401);
     post(&api, "query", "restricted", &query, 403);
-    post(&api, "import/batch", "reader", &query, 404);
+    // The removed Hub and relay routes are gone from every listener.
+    for path in ["import/batch", "relay/push", "relay/lease", "relay/ack"] {
+        post(&api, path, "reader", &query, 404);
+    }
     for (path, code) in [("mcp", 405), ("capabilities", 200)] {
         assert_eq!(
             agent()
@@ -162,33 +134,9 @@ role="drainer"
         &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
         202,
     );
-    let schema: Value =
-        serde_json::from_str(include_str!("../../../../contracts/batch-envelope-v1.json")).unwrap();
-    let envelope: BatchEnvelopeV1 = serde_json::from_value(schema["examples"][0].clone()).unwrap();
-    let batch = json!(Batch::seal(
-        envelope.clone(),
-        br#"{"service":"api","count":1}"#
-    ));
-    let mut changed = json!(Batch::seal(envelope, b"{}"));
-    let another = changed.clone();
-    changed["envelope"]["batch_id"] = batch["envelope"]["batch_id"].clone();
-    for (host, path) in [(&hub, "import/batch"), (&relay, "relay/push")] {
-        for duplicate in [false, true] {
-            assert_eq!(
-                post(host, path, "producer", &batch, 200)["deduplicated"],
-                duplicate
-            );
-        }
-        post(host, path, "producer", &changed, 409);
-    }
-    post(&hub, "import/batch", "producer", &another, 429);
-    assert_eq!(
-        post(&hub, "import/batch", "other", &changed, 200)["tenant_id"],
-        "b"
-    );
+    // The token binds the tenant, whatever the query names.
     let result = post(&api, "query", "reader", &query, 200);
-    assert_eq!(result["resolution"], "l1");
-    assert_eq!(result["data"]["groups"][0]["service"], "api");
+    assert_eq!(result["resolution"], "l0");
     let mut same = query.clone();
     same["tenant_id"] = json!("a");
     assert_eq!(
@@ -210,11 +158,8 @@ role="drainer"
             assert_eq!(denied["result"]["isError"], true, "{denied}");
         }
         if name == "vela_query" {
-            assert!(
-                post(&api, "mcp", "reader", &request, 200)
-                    .to_string()
-                    .contains("api")
-            );
+            let allowed = post(&api, "mcp", "reader", &request, 200);
+            assert_ne!(allowed["result"]["isError"], true, "{allowed}");
         }
     }
     let res = vela_query::exec::exec_remote_http(
@@ -225,30 +170,66 @@ role="drainer"
     )
     .unwrap();
     assert_eq!(res.query_hash, result["query_hash"]);
-    let empty = json!({});
-    post(&relay, "relay/lease", "producer", &empty, 403);
-    post(&relay, "relay/push", "drain", &batch, 403);
-    let mut lease = post(&relay, "relay/lease", "drain", &empty, 200);
-    assert!(post(&relay, "relay/lease", "drain", &empty, 200).is_null());
-    for key in ["envelope", "payload_b64", "lease_expires_ms"] {
-        lease.as_object_mut().unwrap().remove(key);
-    }
-    let wait = Duration::from_millis(450);
-    std::thread::sleep(wait);
-    post(&relay, "relay/ack", "drain", &lease, 409);
-    let next = post(&relay, "relay/lease", "drain", &empty, 200);
-    assert!(next["lease_id"].as_u64() > lease["lease_id"].as_u64());
-    post(&relay, "relay/ack", "drain", &lease, 409);
-    std::thread::sleep(wait);
-    fs::write(root.join("ship.toml"),format!("hub_url='http://{hub}'\nrelay_pull_url='http://{relay}'\nspool_dir='{dir}/queue'\nbearer_token_file='{dir}/producer'\nrelay_token_file='{dir}/drain'\npriority_isolation=false")).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_vela"))
-        .args(["ship", "drain", "--config", "ship.toml", "--once", "--json"])
-        .current_dir(&root)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{out:?}");
-    std::thread::sleep(wait);
-    assert!(post(&relay, "relay/lease", "drain", &empty, 200).is_null());
     rt.block_on(server.shutdown());
+    fs::remove_dir_all(root).unwrap();
+}
+#[test]
+fn removed_hub_and_relay_settings_fail_with_a_migration_message() {
+    let root = std::env::temp_dir().join(format!("vela-removed-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    for (body, field, code) in [
+        ("[hub]\nlisten='127.0.0.1:4323'", "hub", "removed_section"),
+        (
+            "[relay]\nlisten='127.0.0.1:4325'",
+            "relay",
+            "removed_section",
+        ),
+        (
+            "[query_api]\nlisten='127.0.0.1:4320'\nallow_raw_l0=false",
+            "query_api.allow_raw_l0",
+            "removed_field",
+        ),
+        (
+            "[query_api]\nlisten='127.0.0.1:4320'\n[[query_api.tokens]]\ntoken_file='t'\ntenant_id='a'\nauthorized_node_ids=['n']",
+            "query_api.tokens[0].authorized_node_ids",
+            "removed_field",
+        ),
+    ] {
+        let path = root.join("vela.toml");
+        fs::write(&path, format!("machine='edge'\n{body}\n")).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_vela"))
+            .args(["config", "check", "--json", "--file"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{body}");
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let diagnostic = &report["diagnostics"][0];
+        assert_eq!(diagnostic["field"], field, "{report}");
+        assert_eq!(diagnostic["code"], code, "{report}");
+        assert!(
+            diagnostic["message"]
+                .as_str()
+                .unwrap()
+                .contains("removed in 0.4"),
+            "{report}"
+        );
+        assert!(
+            diagnostic["hint"].as_str().unwrap().contains("vela uplink"),
+            "{report}"
+        );
+        // `vela serve` refuses the same file before it binds anything.
+        let serve = Command::new(env!("CARGO_BIN_EXE_vela"))
+            .args(["serve", "--config"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(!serve.status.success(), "{body}");
+        assert!(
+            String::from_utf8_lossy(&serve.stderr).contains("removed in 0.4")
+                || String::from_utf8_lossy(&serve.stdout).contains("removed in 0.4"),
+            "{serve:?}"
+        );
+    }
     fs::remove_dir_all(root).unwrap();
 }

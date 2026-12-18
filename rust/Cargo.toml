@@ -1,7 +1,6 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/vela-spool",
     "crates/vela-wasm",
     "crates/vela-compute",
     "crates/vela-promql",
@@ -27,7 +26,6 @@ rust-version = "1.97"
 authors = ["dravengarden"]
 
 [workspace.dependencies]
-vela-observability-spool = { path = "crates/vela-spool", version = "=0.3.0" }
 vela-observability-wasm = { path = "crates/vela-wasm", version = "=0.3.0" }
 vela-observability-compute = { path = "crates/vela-compute", version = "=0.3.0" }
 vela-observability-promql = { path = "crates/vela-promql", version = "=0.3.0" }

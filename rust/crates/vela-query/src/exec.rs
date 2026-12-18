@@ -341,7 +341,6 @@ pub fn serve_exec_once<R: Read, W: Write>(
             policy.tenant_id.clone(),
             None,
             policy.clone(),
-            None,
             crate::targets::TargetsConfig::default(),
         )
         .auth,

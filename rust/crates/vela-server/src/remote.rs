@@ -3600,8 +3600,6 @@ mod tests {
             assertions_api: None,
             pins_api: None,
             assertions: None,
-            hub: None,
-            relay: None,
             machine: "node-1".into(),
             server: ServerConfig::default(),
             storage: StorageConfig {

@@ -1,11 +1,9 @@
 use super::{QueryContext, QueryV1, TargetsConfig, exec::ExecPolicy};
-use std::path::PathBuf;
 #[derive(Clone)]
 pub struct AuthContext {
     tenant: Option<String>,
     targets: Option<Vec<String>>,
     policy: ExecPolicy,
-    hub: Option<PathBuf>,
 }
 impl AuthContext {
     pub(crate) fn scoped_dir(&self) -> bool {
@@ -16,14 +14,12 @@ impl AuthContext {
         tenant: Option<String>,
         targets: Option<Vec<String>>,
         policy: ExecPolicy,
-        hub: Option<PathBuf>,
         mut catalog: TargetsConfig,
     ) -> QueryContext {
         let auth = Self {
             tenant,
             targets,
             policy,
-            hub,
         };
         catalog.targets.retain(|id, _| auth.allows(id));
         if let Some(tenant) = &auth.tenant {
@@ -61,13 +57,6 @@ impl AuthContext {
             .allowed_ops
             .as_ref()
             .is_none_or(|v| v.iter().any(|s| s == op))
-    }
-    pub(crate) fn tenant_bound(&self) -> bool {
-        self.tenant.is_some()
-    }
-    #[must_use]
-    pub fn hub(&self) -> Option<&std::path::Path> {
-        self.hub.as_deref()
     }
 }
 impl QueryContext {

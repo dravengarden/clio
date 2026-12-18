@@ -7498,8 +7498,6 @@ mod tests {
             assertions_api: None,
             pins_api: None,
             assertions: None,
-            hub: None,
-            relay: None,
             machine: "test-node".into(),
             server: crate::config::ServerConfig::default(),
             storage: crate::config::StorageConfig {
@@ -9353,8 +9351,6 @@ max_bytes = "256KiB"
             assertions_api: None,
             pins_api: None,
             assertions: None,
-            hub: None,
-            relay: None,
             machine: "node-r14".into(),
             storage: crate::config::StorageConfig {
                 data_dir: dir.clone(),

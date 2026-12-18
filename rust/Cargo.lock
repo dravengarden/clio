@@ -1239,7 +1239,6 @@ dependencies = [
  "vela-observability-query",
  "vela-observability-server",
  "vela-observability-sources",
- "vela-observability-spool",
  "webpki-roots",
  "zstd",
 ]
@@ -1349,7 +1348,6 @@ dependencies = [
  "vela-observability-fs",
  "vela-observability-promql",
  "vela-observability-sources",
- "zstd",
 ]
 
 [[package]]
@@ -1396,22 +1394,6 @@ dependencies = [
  "vela-observability-fs",
  "vela-observability-otlp",
  "zstd",
-]
-
-[[package]]
-name = "vela-observability-spool"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "httpdate",
- "serde",
- "serde_json",
- "toml",
- "ureq",
- "vela-observability-core",
- "vela-observability-fs",
- "vela-observability-meta",
- "vela-observability-query",
 ]
 
 [[package]]

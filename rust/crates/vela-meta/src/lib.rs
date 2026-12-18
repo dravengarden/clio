@@ -15,8 +15,6 @@ pub enum Event {
     Ingest(u64),
     Drop(u64),
     QueryMicros(u64),
-    Spool(u64),
-    Relay(u64),
     Stored(u64),
     Pruned(u64),
     Health,
@@ -28,7 +26,7 @@ pub trait MetaSink: Sync + Send {
 }
 #[derive(Default)]
 pub struct Registry {
-    counters: [AtomicU64; 10],
+    counters: [AtomicU64; 8],
     latency: [AtomicU64; 17],
 }
 const _: () = assert!(size_of::<Registry>() <= 256 * 1024);
@@ -42,13 +40,11 @@ impl MetaSink for Registry {
                     .fetch_add(1, Relaxed);
                 (2, 1)
             }
-            Event::Spool(n) => (3, n),
-            Event::Relay(n) => (4, n),
-            Event::Stored(n) => (5, n),
-            Event::Pruned(n) => (6, n),
-            Event::Health => (7, 1),
-            Event::Budget => (8, 1),
-            Event::Unknown(_) => (9, 1),
+            Event::Stored(n) => (3, n),
+            Event::Pruned(n) => (4, n),
+            Event::Health => (5, 1),
+            Event::Budget => (6, 1),
+            Event::Unknown(_) => (7, 1),
         };
         self.counters[i].fetch_add(v, Relaxed);
     }
@@ -60,8 +56,6 @@ impl Registry {
             ingest,
             dropped,
             queries,
-            spooled,
-            relay,
             stored,
             pruned,
             health,
@@ -70,7 +64,7 @@ impl Registry {
         ] = self.counters.each_ref().map(|c| c.load(Relaxed));
         let buckets = self.latency.each_ref().map(|c| c.load(Relaxed));
         format!(
-            "ingest={ingest} dropped={dropped} queries={queries} spooled={spooled} relay={relay} stored={stored} pruned={pruned} health={health} budget={budget} unknown={unknown} latency_us_log2={buckets:?}"
+            "ingest={ingest} dropped={dropped} queries={queries} stored={stored} pruned={pruned} health={health} budget={budget} unknown={unknown} latency_us_log2={buckets:?}"
         )
     }
 }
@@ -99,14 +93,12 @@ pub fn enable() -> &'static Registry {
 pub enum Role {
     Serve,
     Pull,
-    Ship,
 }
 impl Role {
     fn directory(self, root: &Path) -> PathBuf {
         root.join(match self {
             Self::Serve => "serve-meta",
             Self::Pull => "pull-meta",
-            Self::Ship => "ship-meta",
         })
     }
 }
@@ -216,13 +208,13 @@ mod tests {
             reg.observe(Event::QueryMicros(u64::MAX));
         }
         assert!(reg.summary().contains("unknown=1000"));
-        for role in [Role::Pull, Role::Serve, Role::Ship] {
+        for role in [Role::Pull, Role::Serve] {
             let snap = Snapshot::open(&root, role, 1024).unwrap();
             snap.write(&reg).unwrap();
             fs::write(snap.dir.join("other"), [0; 800]).unwrap();
             assert!(snap.write(&reg).is_err());
         }
-        assert!(start(&root, Role::Ship, &[&root]).is_err());
+        assert!(start(&root, Role::Pull, &[&root]).is_err());
         let dir = Role::Serve.directory(&root);
         assert!(start(&root, Role::Serve, &[&dir]).is_err());
         assert!(start(&root, Role::Serve, &[&dir.join("streams")]).is_err());

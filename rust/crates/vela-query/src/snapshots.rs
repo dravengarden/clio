@@ -160,19 +160,11 @@ pub(super) fn admissible(ctx: &QueryContext, q: &QueryV1) -> Result<()> {
     if !active(q) {
         return Ok(());
     }
-    let hub = ctx
-        .auth
-        .as_ref()
-        .is_some_and(|a| a.hub().is_some() && a.tenant_bound())
-        && !matches!(
-            q.operation,
-            OperationV1::Assertions(_) | OperationV1::Compare(_) | OperationV1::Plan { .. }
-        );
     let external = ctx.sources.as_ref().is_some_and(|path| {
         vela_sources::SourcesConfig::load(path)
             .map_or(true, |c| c.sources.iter().any(|s| s.kind != "log_fs"))
     });
-    ensure!(!hub && !external, UNSUPPORTED_SNAPSHOT_OPERATION);
+    ensure!(!external, UNSUPPORTED_SNAPSHOT_OPERATION);
     let mut ids: Vec<_> = dirs(ctx, reads(&q.operation))
         .into_iter()
         .map(|(id, _)| id)

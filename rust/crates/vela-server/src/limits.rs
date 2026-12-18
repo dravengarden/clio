@@ -129,9 +129,6 @@ pub(crate) fn check(config: &VelaConfig) -> Result<(), Wrong> {
     };
     let max_request = parse_byte_size(&config.server.max_request_bytes).unwrap_or(0) as usize;
     let mut largest = crate::server::request_memory(max_request, max_request, true, true).total;
-    for api in [&config.hub, &config.relay].into_iter().flatten() {
-        largest = largest.max(api.max_body_bytes);
-    }
     if let Some(api) = &config.query_api {
         largest = largest.max(api.max_body_bytes.min(65536) + query_memory(config));
     }

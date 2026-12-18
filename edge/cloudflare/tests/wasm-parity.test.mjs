@@ -1,9 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { module, wasm, query, hash } from "./runtime.mjs";
 
-test("native normalized query and RFC 8785 hash, envelope projection", () => {
+test("native normalized query and RFC 8785 hash", () => {
   const { query: q, query_hash } = wasm.query(query);
   assert.equal(q.depth, "summary");
   const canonical = JSON.stringify(q, [
@@ -26,16 +25,6 @@ test("native normalized query and RFC 8785 hash, envelope projection", () => {
   ]);
   assert.equal(query_hash, "sha256:" + hash(canonical));
   assert.throws(() => wasm.query({ ...query, v: 2 }));
-  const envelope = JSON.parse(
-    readFileSync(new URL("../../../contracts/batch-envelope-v1.json", import.meta.url)),
-  ).examples[0];
-  assert.deepEqual(wasm.batch(envelope, 2).partition, {
-    node: "edge",
-    resolution: "l1",
-    range: query.range,
-    signal: "logs",
-  });
-  assert.throws(() => wasm.batch(envelope, 1));
 });
 test("suffix watermarks, histogram guard, count intervals and measurement health", () => {
   const rows = [1, 2, 3].map((ts_ms) => ({ ts_ms, service: "api", level: "info", msg: "x" }));
