@@ -1,20 +1,5 @@
 import { check, object, utf8 } from "./common.js";
 
-export interface Envelope {
-  v: 1;
-  node_id: string;
-  batch_id: string;
-  signal: string;
-  tier: "raw_relay" | "l1_summary" | "l2_episode" | "l3_alert";
-  encoded_bytes: number;
-  decoded_bytes: number;
-  item_count: number;
-  from_ms: number;
-  to_ms: number;
-  created_ms: number;
-  payload_sha256: string;
-  payload_encoding: "json" | "zstd_json";
-}
 export interface Partition {
   node: string;
   signal: string;
@@ -84,13 +69,6 @@ export class Bridge {
     } finally {
       a.vela_free(ptr, bytes.length);
     }
-  }
-  batch(value: unknown, max: number) {
-    check(object(value));
-    check(Number(value.encoded_bytes) <= max, 413);
-    const partition = this.call<Partition>("validate_batch_v1", value);
-    check(Object.values(value).every((x) => typeof x !== "number" || Number.isSafeInteger(x)));
-    return { envelope: value as unknown as Envelope, partition };
   }
   query(value: unknown) {
     return this.call<{ query: Query; query_hash: string }>("validate_query_v1", value);
