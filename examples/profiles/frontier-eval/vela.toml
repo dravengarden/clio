@@ -1,6 +1,6 @@
 # Vela Profile: frontier-eval
 # Reproducible multi-grader evaluation datasets, durable snapshot pins,
-# Assertion-aware Artifact GC, and optional cross-node raw L0 Hub replay (ADR-0009).
+# and Assertion-aware Artifact GC.
 #
 # Validate before starting:
 #   vela config check --file examples/profiles/frontier-eval/vela.toml --json
@@ -122,21 +122,3 @@ max_window_ms = 2592000000
 max_bytes = 262144
 max_rows = 500
 max_groups = 1024
-
-# Optional Native Hub with isolated raw L0 byte & batch pools (ADR-0009):
-# [hub]
-# listen = "127.0.0.1:4323"
-# data_dir = "/var/lib/vela-eval-hub"
-# allow_raw_l0 = true
-# raw_l0_max_bytes = 4294967296
-# raw_l0_tenant_max_bytes = 2147483648
-# raw_l0_max_batches = 16384
-# raw_l0_tenant_max_batches = 8192
-# raw_l0_max_age = "7d"
-#
-# [[hub.tokens]]
-# token_file = "/run/secrets/vela-eval-hub-producer.token"
-# tenant_id = "evals"
-# authorized_node_ids = ["<canonical store node-id from data_dir/node-id>"]
-# role = "producer"
-# allow_raw_l0 = true

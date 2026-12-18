@@ -99,22 +99,3 @@ max_memory_bytes = "4 MiB"
 # token_file = "/run/secrets/vela-pin-admin"
 # role = "pin_admin"  # or "pin_reader"
 # allowed_streams = ["logs/api"]  # omit for every stream
-#
-# --- Optional raw L0 import on a Hub (ADR-0009) ---
-#
-# [hub]
-# listen = "127.0.0.1:4323"
-# data_dir = "/var/lib/vela-hub"
-# allow_raw_l0 = true
-# raw_l0_max_bytes = 1073741824
-# raw_l0_tenant_max_bytes = 268435456
-# raw_l0_max_batches = 8192
-# raw_l0_tenant_max_batches = 2048
-# raw_l0_max_age = "24h"
-#
-# [[hub.tokens]]
-# token_file = "/run/secrets/vela-hub-producer"
-# tenant_id = "team-a"
-# authorized_node_ids = ["<canonical node id>"]
-# role = "producer"
-# allow_raw_l0 = true

@@ -12,7 +12,7 @@ import sys
 import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-INTERNAL_CRATES = ("vela-observability-core", "vela-observability-meta", "vela-observability-compute", "vela-observability-cel", "vela-observability-promql", "vela-observability-otlp", "vela-observability-fs", "vela-observability-sources", "vela-observability-query", "vela-observability-mcp", "vela-observability-spool", "vela-observability-wasm", "vela-observability-server")
+INTERNAL_CRATES = ("vela-observability-core", "vela-observability-meta", "vela-observability-compute", "vela-observability-cel", "vela-observability-promql", "vela-observability-otlp", "vela-observability-fs", "vela-observability-sources", "vela-observability-query", "vela-observability-mcp", "vela-observability-wasm", "vela-observability-server")
 
 
 def main() -> int:

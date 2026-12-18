@@ -18,7 +18,6 @@ vela-observability-fs-$version.crate
 vela-observability-sources-$version.crate
 vela-observability-query-$version.crate
 vela-observability-mcp-$version.crate
-vela-observability-spool-$version.crate
 vela-observability-wasm-$version.crate
 vela-observability-server-$version.crate
 vela-observability-$version.crate"

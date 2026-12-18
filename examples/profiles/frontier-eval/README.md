@@ -1,6 +1,6 @@
 # `frontier-eval` profile
 
-Reproducible multi-grader evaluation datasets, durable snapshot pins, Assertion-aware Artifact GC, and optional cross-node raw L0 Hub replay.
+Reproducible multi-grader evaluation datasets, durable snapshot pins, and Assertion-aware Artifact GC.
 
 ## What this profile enables
 
@@ -8,13 +8,11 @@ Reproducible multi-grader evaluation datasets, durable snapshot pins, Assertion-
 - **Multi-lineage bitemporal assertions (`:4321`)**: `365d` / `2 GiB` retention with independent grader lineages (`grader-v1`, `grader-v2`, `human-review`), explicit fork preservation, and honest `semi_join` / `left_join` / `anti_join` queries.
 - **Assertion-aware Artifact CAS (`:4322`)**: `4 GiB` domain-isolated blob/manifest store where every retained assertion `Set` row acts as a GC root.
 - **Reproducible `SnapshotFrontier` & Cohort `Compare`**: pin-first `vela snapshot capture --pin`, offline `vela snapshot verify`, exact `sum_exact` `eval-plan.json`, and `cohort-compare.json`.
-- **Optional triple-key raw L0 shipping (`ship-l0-opt-in.toml`, ADR-0009)**: off by default; additively ships explicit `<kind>/<stream>` streams in an isolated L0 pool without starving L2/L3 alerts.
 
 ## Quick start
 
 ```bash
 vela config check --file examples/profiles/frontier-eval/vela.toml --json
-vela ship check --config examples/profiles/frontier-eval/ship-l0-opt-in.toml --json
 
 # 1. Pin and capture a reproducible evaluation frontier (pin-first, rollback on failure)
 vela snapshot capture --data-dir /var/lib/vela --from 24h --pin --ttl 30d \

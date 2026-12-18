@@ -45,7 +45,6 @@
     { "file": "vela-observability-sources-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "vela-observability-sources" },
     { "file": "vela-observability-query-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "vela-observability-query" },
     { "file": "vela-observability-mcp-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "vela-observability-mcp" },
-    { "file": "vela-observability-spool-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "vela-observability-spool" },
     { "file": "vela-observability-wasm-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "vela-observability-wasm" },
     { "file": "vela-observability-server-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "vela-observability-server" },
     { "file": "vela-observability-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "vela-observability" },
