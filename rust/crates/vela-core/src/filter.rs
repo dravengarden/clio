@@ -39,6 +39,10 @@ pub struct IndexHints {
     pub event_names: Option<Vec<String>>,
     pub services: Option<Vec<String>>,
     pub min_level: Option<Severity>,
+    /// Exact string values of attributes: a matching row has, under each
+    /// key, a string equal to one of its values. A key can occur more than
+    /// once, and every entry holds.
+    pub values: Vec<(String, Vec<String>)>,
 }
 
 /// A compiled filter. Serializes as its source text.
@@ -562,6 +566,24 @@ fn union_sets(a: Option<Vec<String>>, b: Option<Vec<String>>) -> Option<Vec<Stri
     (sa.len() <= MAX_IN_ITEMS).then_some(sa)
 }
 
+/// A key constrains either side only if it constrains both.
+fn union_values(
+    a: Vec<(String, Vec<String>)>,
+    b: &[(String, Vec<String>)],
+) -> Vec<(String, Vec<String>)> {
+    let mut out: Vec<(String, Vec<String>)> = Vec::new();
+    for (key, values) in a {
+        if out.iter().any(|(done, _)| *done == key) {
+            continue;
+        }
+        let other = b.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone());
+        if let Some(values) = union_sets(Some(values), other) {
+            out.push((key, values));
+        }
+    }
+    out
+}
+
 fn next_severity(s: Severity) -> Option<Severity> {
     match s {
         Severity::Trace => Some(Severity::Debug),
@@ -602,8 +624,23 @@ fn hint_from_equality(path: &Path, lits: &[Lit]) -> IndexHints {
         Path::TraceId => out.trace_ids = collect_strings(true, false),
         Path::Field(f) if f == "span_id" => out.span_ids = collect_strings(true, true),
         Path::Code => out.codes = collect_strings(false, false),
-        Path::Field(f) if f == "event_name" => out.event_names = collect_strings(false, true),
+        Path::Field(f) if f == "event_name" => {
+            out.event_names = collect_strings(false, true);
+            out.values = out
+                .event_names
+                .clone()
+                .map(|values| (f.clone(), values))
+                .into_iter()
+                .collect();
+        }
         Path::Service => out.services = collect_strings(false, false),
+        // `span_id` compares without case.
+        Path::Field(f) if f != "span_id" => {
+            out.values = collect_strings(false, true)
+                .map(|values| (f.clone(), values))
+                .into_iter()
+                .collect();
+        }
         Path::Level => {
             let mut min_lvl: Option<Severity> = None;
             for lit in lits {
@@ -636,6 +673,7 @@ fn extract_hints(node: &Node) -> IndexHints {
                     (Some(x), None) | (None, Some(x)) => Some(x),
                     (None, None) => None,
                 },
+                values: [ha.values, hb.values].concat(),
             }
         }
         Node::Or(a, b) => {
@@ -651,6 +689,7 @@ fn extract_hints(node: &Node) -> IndexHints {
                     (Some(x), Some(y)) => Some(x.min(y)),
                     _ => None,
                 },
+                values: union_values(ha.values, &hb.values),
             }
         }
         Node::Cmp(path, Op::Eq, lit) => hint_from_equality(path, std::slice::from_ref(lit)),
@@ -996,5 +1035,89 @@ mod tests {
         assert_eq!(f_mix.index_hints().span_ids, None);
         let f_str = Filter::parse(r#"fields.span_id == "abc""#).expect("parse str span_id");
         assert_eq!(f_str.index_hints().span_ids, Some(vec!["abc".into()]));
+    }
+
+    #[test]
+    fn attribute_equality_hints_are_necessary_constraints() {
+        let values = |expr: &str| Filter::parse(expr).expect(expr).index_hints().values;
+        let pair = |key: &str, values: &[&str]| {
+            (
+                key.to_owned(),
+                values.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(
+            values(r#"attributes["user.id"] = "u1""#),
+            [pair("user.id", &["u1"])]
+        );
+        assert_eq!(
+            values(r#"fields.a in ["x", "y"] and resource.zone = "z""#),
+            [pair("a", &["x", "y"]), pair("resource.zone", &["z"])]
+        );
+        assert_eq!(
+            values(r#"a = "x" or (a = "y" and b = "z")"#),
+            [pair("a", &["x", "y"])]
+        );
+        assert_eq!(values(r#"event_name = "E""#), [pair("event_name", &["E"])]);
+        // Other literals, negations, disjunctions over different keys, case
+        // folding and the fixed paths yield none.
+        for expr in [
+            "a = 7",
+            r#"a in ["x", 7]"#,
+            "a = true",
+            r#"not a = "x""#,
+            r#"a != "x""#,
+            r#"a = "x" or b = "y""#,
+            r#"a = "x" or level >= error"#,
+            r#"span_id = "abc""#,
+            r#"service = "api""#,
+            r#"msg = "m""#,
+            r#"a =~ "x""#,
+            "exists a",
+        ] {
+            assert_eq!(values(expr), [], "{expr}");
+        }
+
+        // Every row that matches has one of the values under each key.
+        let mut rows = Vec::new();
+        for i in 0..64_u64 {
+            let mut row = rec();
+            row.fields
+                .insert("a".into(), Value::from(["x", "y", "z"][(i % 3) as usize]));
+            if i % 2 == 0 {
+                row.fields
+                    .insert("b".into(), Value::from(format!("v{}", i % 5)));
+            }
+            if i % 4 == 0 {
+                row.fields
+                    .insert("n".into(), serde_json::json!({"k": "x", "d.e": "y"}));
+            }
+            if i % 5 == 0 {
+                row.fields.insert("a".into(), Value::from(1));
+            }
+            rows.push(row);
+        }
+        for expr in [
+            r#"a = "x""#,
+            r#"a = "x" and b = "v2""#,
+            r#"(a = "x" or a = "y") and not b = "v1""#,
+            r#"a in ["x", "z"] or (a = "y" and b in ["v0", "v3"])"#,
+            r#"attributes.n.k = "x""#,
+            r#"attributes.n.d.e = "y" and a = "z""#,
+            r#"b = "v4" and (a = "q" or a = "y")"#,
+        ] {
+            let filter = Filter::parse(expr).expect(expr);
+            let hints = filter.index_hints().values;
+            assert!(!hints.is_empty(), "{expr}");
+            for row in rows.iter().filter(|row| filter.matches(row)) {
+                for (key, values) in &hints {
+                    let have = get(row, &Path::Field(key.clone()));
+                    assert!(
+                        matches!(&have, Some(Val::Str(s)) if values.contains(&s.to_string())),
+                        "{expr}: {key}"
+                    );
+                }
+            }
+        }
     }
 }
