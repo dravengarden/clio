@@ -9,9 +9,9 @@ export default defineSpecChange({
   targets: ["specs/domains/records.md", "specs/domains/storage.md"],
   created: "2026-12-18T02:23:18.124Z",
   approved: {
-    digest: "sha256:4ca73aecf81e94cd448317ba8f123674e1c725913cad36e998a1a72f848cf8f5",
-    blob: "2b9ba1515712d200f13919e3f37d229967362cc0",
-    at: "2026-12-18T04:02:22.167Z",
+    digest: "sha256:96428559d8e26246966f6a271075a93caff7a7f7f0c0b3fbfed53ef3316ccd3a",
+    blob: "583fe02a671407779a7f1e66d170d9b31559ea50",
+    at: "2026-12-18T05:42:33.857Z",
     by: "draven <dravengarden@gmail.com>",
   },
 });
