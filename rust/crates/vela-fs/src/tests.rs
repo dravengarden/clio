@@ -4395,6 +4395,24 @@ fn span_probes_verify_the_rest_of_a_payload_within_their_byte_budget() {
         (1 << 30) - left,
         (meta.compressed_bytes + meta.raw_bytes) as usize
     );
+    // Room for all but the last byte, with a candidate that is not there so
+    // that every line is read: the last one does not fit.
+    let wanted: BTreeSet<String> = [format!("{:016x}", 0), "ffffffffffffffff".into()].into();
+    let (mut lines, mut bytes) = (
+        1_000_000,
+        (meta.compressed_bytes + meta.raw_bytes - 1) as usize,
+    );
+    let found =
+        probe_matching_span_ids(dir, &trace, &wanted, None, None, &mut lines, &mut bytes).unwrap();
+    assert!(found.found.is_empty() && found.incomplete);
+    let wanted: BTreeSet<String> = [format!("{:016x}", 0)].into();
+    let probe = |budget: usize| {
+        let (mut lines, mut bytes) = (1_000_000, budget);
+        let found =
+            probe_matching_span_ids(dir, &trace, &wanted, None, None, &mut lines, &mut bytes)
+                .unwrap();
+        (found, bytes)
+    };
     // Room for the payload and the first lines only.
     let (found, left) = probe(meta.compressed_bytes as usize + 10_000);
     assert!(found.found.is_empty() && found.incomplete);

@@ -1650,8 +1650,11 @@ pub fn probe_matching_span_ids(
             if n > *max_bytes_budget
                 || (line_bytes.len() > MAX_PROBE_LINE_BYTES && !line_bytes.ends_with(b"\n"))
             {
+                // A line that was read but not paid for leaves the payload
+                // unverified within the budget, also when it was the last.
                 *max_bytes_budget = 0;
                 res.incomplete = true;
+                failed = true;
                 break;
             }
             *max_bytes_budget = max_bytes_budget.saturating_sub(n);
