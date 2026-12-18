@@ -52,8 +52,11 @@ pub struct Limits {
     pub max_series: usize,
     pub max_labels: usize,
     pub resident_bytes: usize,
-    pub overlap_bytes: usize,
-    pub overlap_chunks: usize,
+    /// Unset: what the resident budget leaves after series and labels,
+    /// at least 2 MiB and at most 8 MiB.
+    pub overlap_bytes: Option<usize>,
+    /// Unset: 8,192, but no more than [`Self::overlap_bytes`].
+    pub overlap_chunks: Option<usize>,
     pub late_window_ms: u64,
     pub block_width_ms: u64,
 }
@@ -63,31 +66,47 @@ impl Default for Limits {
             max_series: 30_000,
             max_labels: 100_000,
             resident_bytes: 32 << 20,
-            overlap_bytes: 2 << 20,
-            overlap_chunks: 256,
+            overlap_bytes: None,
+            overlap_chunks: None,
             late_window_ms: 3_600_000,
             block_width_ms: 3_600_000,
         }
     }
 }
 impl Limits {
+    fn fixed(&self) -> usize {
+        self.max_series
+            .saturating_mul(256)
+            .saturating_add(self.max_labels.saturating_mul(80))
+    }
+    /// Bytes of samples overlapping sealed blocks, per partition, until the next seal.
+    #[must_use]
+    pub fn overlap_bytes(&self) -> usize {
+        self.overlap_bytes.unwrap_or_else(|| {
+            self.resident_bytes
+                .saturating_sub(self.fixed())
+                .clamp(2 << 20, 8 << 20)
+        })
+    }
+    /// Samples overlapping sealed blocks, per partition, until the next seal.
+    #[must_use]
+    pub fn overlap_chunks(&self) -> usize {
+        self.overlap_chunks
+            .unwrap_or_else(|| self.overlap_bytes().min(8192))
+    }
     pub fn validate(&self) -> io::Result<()> {
+        let (overlap_bytes, overlap_chunks) = (self.overlap_bytes(), self.overlap_chunks());
         if !(3_600_000..=7_200_000).contains(&self.block_width_ms)
             || self.max_series == 0
             || self.max_labels == 0
-            || self.overlap_bytes == 0
-            || self.overlap_chunks == 0
+            || overlap_bytes == 0
+            || overlap_chunks == 0
             || self.late_window_ms == 0
             || self.late_window_ms.checked_mul(1_000_000).is_none()
-            || self.overlap_bytes > self.resident_bytes
+            || overlap_bytes > self.resident_bytes
             || self.resident_bytes < 4096
-            || self
-                .max_series
-                .saturating_mul(256)
-                .saturating_add(self.max_labels.saturating_mul(80))
-                .saturating_add(self.overlap_bytes)
-                > self.resident_bytes
-            || self.overlap_chunks > self.overlap_bytes
+            || self.fixed().saturating_add(overlap_bytes) > self.resident_bytes
+            || overlap_chunks > overlap_bytes
         {
             return Err(io::Error::other("inconsistent raw metric limits"));
         }
@@ -124,13 +143,22 @@ fn charge(series: &Series, sample_len: usize) -> usize {
         .saturating_add(pairs.saturating_mul(128))
 }
 
+/// The latest event time of a series, and the latest one in sealed blocks.
+/// Only a sample before `sealed` overlaps blocks; one that is late
+/// only within the WAL is sorted when the WAL is sealed.
+#[derive(Clone, Copy, Default)]
+struct Head {
+    last: u64,
+    sealed: u64,
+}
+
 #[derive(Default)]
 struct Catalog {
     saturated: bool,
-    heads: Map<Hash, u64>,
+    heads: Map<Hash, Head>,
     labels: BTreeSet<Hash>,
     services: BTreeSet<Hash>,
-    // Bound pending late contributions separately for each time partition.
+    // Bound pending samples that overlap sealed blocks, for each time partition.
     late: BTreeMap<u64, (usize, usize)>,
 }
 impl Catalog {
@@ -143,7 +171,7 @@ impl Catalog {
 // Seals and promotions never mutate the catalog before publication.
 #[derive(Default)]
 struct Undo {
-    heads: Map<Hash, Option<u64>>,
+    heads: Map<Hash, Option<Head>>,
     late: BTreeMap<u64, Option<(usize, usize)>>,
     labels: Vec<Hash>,
     services: Vec<Hash>,
@@ -411,10 +439,17 @@ impl Writer {
         let mut c = Catalog::default();
         let mut count = 0u64;
         let mut damaged = false;
-        for f in std::mem::take(&mut self.m.frames) {
+        // Blocks first, so that WAL samples are compared with sealed heads.
+        let frames = std::mem::take(&mut self.m.frames);
+        let order = (0..frames.len())
+            .filter(|&i| frames[i].block)
+            .chain((0..frames.len()).filter(|&i| !frames[i].block));
+        let mut kept = vec![false; frames.len()];
+        for index in order {
+            let frame = &frames[index];
             let result = (|| -> io::Result<()> {
                 let mut cached: Option<(Arc<vela_core::raw::Series>, Hash)> = None;
-                for r in f.rows(&self.root)? {
+                for r in frame.rows(&self.root)? {
                     let r = r?;
 
                     let s = &r.sample;
@@ -445,13 +480,15 @@ impl Writer {
                         c.services.insert(hash(s.series.service.as_bytes()));
                         c.labels.extend(labels);
                     }
-                    let last = c.heads.entry(key).or_default();
-                    if s.event_ns < *last && !f.block {
+                    let head = c.heads.entry(key).or_default();
+                    if frame.block {
+                        head.sealed = head.sealed.max(s.event_ns);
+                    } else if s.event_ns < head.sealed {
                         let late = c.late.entry(s.event_ns / self.m.width_ns).or_default();
                         late.0 += 1;
                         late.1 += charge(&s.series, encoded_len(s)?);
                     }
-                    *last = (*last).max(s.event_ns);
+                    head.last = head.last.max(s.event_ns);
                 }
                 Ok(())
             })();
@@ -465,22 +502,31 @@ impl Writer {
                             | io::ErrorKind::NotFound
                     ) =>
                 {
-                    self.m.damaged = self.m.damaged.checked_add(f.count).ok_or_else(invalid)?;
+                    self.m.damaged = self
+                        .m
+                        .damaged
+                        .checked_add(frame.count)
+                        .ok_or_else(invalid)?;
                     self.m.loss(Loss {
                         source: "*".into(),
                         cause: "damaged raw frame".into(),
-                        from_ns: f.min_ns,
-                        through_ns: f.max_ns,
-                        count: f.count,
+                        from_ns: frame.min_ns,
+                        through_ns: frame.max_ns,
+                        count: frame.count,
                     });
                     damaged = true;
                     continue;
                 }
                 Err(e) => return Err(e),
             }
-            self.m.frames.push(f.clone());
-            count = count.checked_add(f.count).ok_or_else(invalid)?;
+            kept[index] = true;
+            count = count.checked_add(frame.count).ok_or_else(invalid)?;
         }
+        self.m.frames = frames
+            .into_iter()
+            .zip(kept)
+            .filter_map(|(f, kept)| kept.then_some(f))
+            .collect();
         if count > self.m.retained().ok_or_else(invalid)? {
             count = self.unique(&[])?.0;
         }
@@ -614,14 +660,17 @@ impl Writer {
         if catalog.bytes() + pending + bytes + 384 + 80 * extra > limits.resident_bytes {
             return Err(mem);
         }
-        if let Some(&t) = last
-            && sample.event_ns < t
+        if let Some(head) = last
+            && sample.event_ns < head.last
+            && head.last - sample.event_ns > limits.late_window_ms * 1_000_000
         {
-            if t - sample.event_ns > limits.late_window_ms * 1_000_000 {
-                return Err("raw lateness limit");
-            }
+            return Err("raw lateness limit");
+        }
+        if let Some(head) = last
+            && sample.event_ns < head.sealed
+        {
             let (n, b) = catalog.late.get(&partition).copied().unwrap_or_default();
-            if n >= limits.overlap_chunks || b + bytes > limits.overlap_bytes {
+            if n >= limits.overlap_chunks() || b + bytes > limits.overlap_bytes() {
                 return Err("raw overlap limit");
             }
             self.undo
@@ -641,7 +690,7 @@ impl Writer {
         }
         parts.insert((service, partition));
         let head = catalog.heads.entry(id).or_default();
-        *head = (*head).max(sample.event_ns);
+        head.last = head.last.max(sample.event_ns);
         Ok(bytes)
     }
 }
@@ -971,6 +1020,9 @@ impl Writer {
         if previous == self.m.pruned {
             if seal {
                 self.catalog.late.clear();
+                for head in self.catalog.heads.values_mut() {
+                    head.sealed = head.last;
+                }
             }
         } else {
             self.needs_reload = true;

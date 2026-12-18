@@ -8112,7 +8112,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vela-raw-order-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let mut cfg = test_cfg(&dir);
-        cfg.signals.metrics.raw.overlap_chunks = 1;
+        cfg.signals.metrics.raw.overlap_chunks = Some(1);
         let mgr = Arc::new(StreamManager::open(&cfg, None).unwrap());
         let now = now_epoch_ms() * 1_000_000;
         let writer = mgr.raw.lock().unwrap();

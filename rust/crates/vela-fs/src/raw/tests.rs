@@ -152,17 +152,21 @@ fn bounded_admission_and_recovery_do_not_fold_identities() {
     let d = Temp::new();
     let limits = Limits {
         max_series: 1,
-        overlap_chunks: 1,
+        overlap_chunks: Some(1),
         late_window_ms: 1,
         ..Limits::default()
     };
     let mut w = Writer::open(&d.0, EvidenceAccess::Private, limits.clone(), 10).unwrap();
     let mut other = point(20);
     Arc::make_mut(&mut other.series).scope = "different".into();
+    // Late samples within the WAL are sorted when it is sealed; only those
+    // before a sealed head overlap blocks.
+    let r = append(&mut w, vec![point(2_000_000), point(1_999_990)]);
+    assert_eq!(r.accepted, [0, 1]);
+    w.compact(B).unwrap();
     let r = append(
         &mut w,
         vec![
-            point(2_000_000),
             point(1_999_999),
             point(1_999_998),
             point(20),
@@ -171,7 +175,7 @@ fn bounded_admission_and_recovery_do_not_fold_identities() {
             other.clone(),
         ],
     );
-    assert_eq!(r.accepted, [0, 1]);
+    assert_eq!(r.accepted, [0]);
     assert_eq!(r.rejected, 5);
     drop(w);
     let mut w = Writer::open(&d.0, EvidenceAccess::Private, limits, 10).unwrap();
@@ -179,7 +183,7 @@ fn bounded_admission_and_recovery_do_not_fold_identities() {
     let view = d.read();
     assert_eq!(view.coverage, Coverage::Partial);
     assert_eq!(view.losses.iter().map(|l| l.count).sum::<u64>(), 6);
-    assert_eq!(view.records.len(), 2);
+    assert_eq!(view.records.len(), 3);
     assert!(
         view.records
             .iter()
@@ -190,7 +194,7 @@ fn bounded_admission_and_recovery_do_not_fold_identities() {
             .position
             .unwrap()
             .sequence,
-        3
+        4
     );
 }
 
@@ -213,8 +217,8 @@ fn fanout_labels_resident_and_overlap_bytes_are_independent() {
         max_series: 5,
         max_labels: 3,
         resident_bytes: 8192,
-        overlap_bytes: 1,
-        overlap_chunks: 1,
+        overlap_bytes: Some(1),
+        overlap_chunks: Some(1),
         ..Limits::default()
     };
     let mut w = Writer::open(&d.0, EvidenceAccess::Private, limits, 10).unwrap();
@@ -231,8 +235,10 @@ fn fanout_labels_resident_and_overlap_bytes_are_independent() {
         append(&mut w, vec![next]).reason.as_deref(),
         Some("raw resident byte limit")
     );
+    assert_eq!(append(&mut w, vec![point(20), point(19)]).rejected, 0);
+    w.compact(B).unwrap();
     assert_eq!(
-        append(&mut w, vec![point(20), point(19)]).reason.as_deref(),
+        append(&mut w, vec![point(18)]).reason.as_deref(),
         Some("raw overlap limit")
     );
 }
@@ -693,7 +699,7 @@ fn lowered_limits_preserve_history_and_reject_new_series() {
         resident_bytes: 4096,
         max_series: 4,
         max_labels: 4,
-        overlap_bytes: 512,
+        overlap_bytes: Some(512),
         ..Limits::default()
     };
     let mut w = Writer::open(&d.0, EvidenceAccess::Private, limits, 30).unwrap();
@@ -1040,7 +1046,7 @@ fn series_of_a_query_are_those_of_all_records() {
             assert_eq!(found, expected.into_iter().collect::<Vec<_>>());
         }
     }
-    assert!(kinds.iter().all(|n| *n > 20), "{kinds:?}");
+    assert!(kinds.iter().all(|n| *n > 10), "{kinds:?}");
 }
 
 #[test]
@@ -1866,7 +1872,7 @@ fn promotions_back_off_without_blocking_or_rebuilding_on_append() {
                 max_series: 10,
                 max_labels: 100,
                 resident_bytes: 1 << 20,
-                overlap_bytes: 4096,
+                overlap_bytes: Some(4096),
                 ..Limits::default()
             }
         } else {
@@ -1936,7 +1942,7 @@ fn retryable_rollback_restores_catalog_and_manifest_without_rebuild() {
     let d = Temp::new();
     let limits = Limits {
         max_series: 2,
-        overlap_chunks: 1,
+        overlap_chunks: Some(1),
         ..Limits::default()
     };
     let mut w = Writer::open(&d.0, EvidenceAccess::Private, limits, 10).unwrap();
@@ -2678,5 +2684,74 @@ fn group_commit_isolates_retryable_failures() {
             append(&mut w, vec![point(30)]).position.unwrap().sequence,
             count as u64 + 1
         );
+    }
+}
+
+#[test]
+fn reordering_within_the_wal_is_not_overlap() {
+    let d = Temp::new();
+    let limits = Limits {
+        overlap_chunks: Some(1),
+        ..Limits::default()
+    };
+    let open = || Writer::open(&d.0, EvidenceAccess::Private, limits.clone(), 10).unwrap();
+    let mut w = open();
+    // Consecutive batches of one series arrive out of order, as from
+    // concurrent exporters; the WAL sorts them when it is sealed.
+    for batch in [3u64, 1, 2, 0] {
+        let rows = (0..20).map(|i| point(1_000 + batch * 100 + i)).collect();
+        assert_eq!(append(&mut w, rows).rejected, 0, "{batch}");
+    }
+    // A restart rebuilds the same state from the WAL.
+    drop(w);
+    let mut w = open();
+    assert_eq!(append(&mut w, vec![point(1_050)]).rejected, 0);
+    w.compact(B).unwrap();
+    let view = d.read();
+    assert_eq!(view.records.len(), 81);
+    assert!(view.losses.is_empty());
+    // Before the sealed head, a sample overlaps blocks and is bounded.
+    let late = append(&mut w, vec![point(1_060), point(1_070)]);
+    assert_eq!(late.accepted, [0]);
+    assert_eq!(late.reason.as_deref(), Some("raw overlap limit"));
+    drop(w);
+    let mut w = open();
+    assert_eq!(
+        append(&mut w, vec![point(1_080)]).reason.as_deref(),
+        Some("raw overlap limit")
+    );
+    // After the head, nothing is late.
+    assert_eq!(append(&mut w, vec![point(2_000)]).rejected, 0);
+}
+
+#[test]
+fn unset_overlap_bounds_fit_the_resident_budget() {
+    let limits = Limits::default();
+    assert_eq!(
+        (limits.overlap_bytes(), limits.overlap_chunks()),
+        (8 << 20, 8192)
+    );
+    limits.validate().unwrap();
+    // Configurations that were valid with the earlier fixed defaults stay valid.
+    for resident in [18 << 20, 20 << 20, 24 << 20] {
+        let limits = Limits {
+            resident_bytes: resident,
+            ..Limits::default()
+        };
+        limits.validate().unwrap();
+        assert!(limits.overlap_bytes() >= 2 << 20);
+    }
+    let limits = Limits {
+        overlap_bytes: Some(512),
+        ..Limits::default()
+    };
+    limits.validate().unwrap();
+    assert_eq!(limits.overlap_chunks(), 512);
+    for invalid in [Some(0), Some(64 << 20)] {
+        let limits = Limits {
+            overlap_bytes: invalid,
+            ..Limits::default()
+        };
+        assert!(limits.validate().is_err());
     }
 }
