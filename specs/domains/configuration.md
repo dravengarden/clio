@@ -114,7 +114,7 @@ proprietary Vela SDKs or ingest child processes. Use `OTEL_SERVICE_NAME`,
 `OTEL_EXPORTER_OTLP_ENDPOINT`, and `OTEL_EXPORTER_OTLP_PROTOCOL` for SDK
 integration. Maintain `examples/vela.toml`, language recipes (`examples/rust`,
 `examples/go`, `examples/python`, `examples/typescript`), `examples/targets.toml`,
-`examples/pull-probes.toml`, `examples/ship.toml`, `examples/burn-rate-rule.toml`,
+`examples/pull-probes.toml`, `examples/burn-rate-rule.toml`,
 reference workload profiles (`examples/profiles/infra-ops/`,
 `examples/profiles/agent-dev/`, `examples/profiles/frontier-eval/`), and
 `skills/vela/SKILL.md` against the shipped CLI, MCP surfaces
@@ -140,8 +140,7 @@ Measure `last_success_timestamp` in Unix seconds alongside
 Enable `include_release` under `[signals.traces.red_metrics]` to add
 `service.version` (up to 30 ASCII bytes, otherwise `unknown`).
 Use `targets.toml` for named targets (`local`, `unix://`, `ssh://`, `https://`,
-loopback `http://`) and groups, and `ship.toml` for standalone durable client
-spooling and paced recovery drain (`vela ship check|status|run|drain`).
+loopback `http://`) and groups.
 
 - Verified-by: `check:check-spec`
 - Verified-by: `test:rust/crates/vela-cli/tests/pull.rs::probe_preflight_bounds_and_examples`

@@ -23,7 +23,8 @@ operational guidance and historical design records remain in
 - [ADR 0006 — Raw time-series sample store](decisions/adr-0006-raw-timeseries-sample-store.md) — Preserve raw metric samples across block publication and offline reads.
 - [ADR 0007 — Metric compute IR and semantics](decisions/adr-0007-metric-compute-ir-and-semantics.md) — Define typed metric plans and lookbehind counter semantics for replay.
 - [ADR 0008 — Export delivery tiers](decisions/adr-0008-export-delivery-tiers.md) — Separate local retention, selective notification and full export guarantees.
-- [ADR 0009 — Opt-in L0 off-host relay](decisions/adr-0009-opt-in-l0-off-host-relay.md) — Permit raw L0 export only under explicit privacy, quota and recovery controls.
+- [ADR 0009 — Opt-in L0 off-host relay](decisions/adr-0009-opt-in-l0-off-host-relay.md) — Superseded by ADR 0010.
+- [ADR 0010 — Cloudflare-native Hub, no raw off-host export](decisions/adr-0010-cloudflare-native-hub.md) — Keep raw data on hosts; the Hub receives only events and proxies bounded drill-downs.
 
 ## specs/domains
 
@@ -41,10 +42,10 @@ operational guidance and historical design records remain in
 - [Query and ordinary aggregation](domains/query.md) — Diagnostic selection, retained ordering, coverage and ordinary aggregation.
 - [Records and values](domains/records.md) — OpenTelemetry record representation and legacy query projection.
 - [Remote sink delivery](domains/remote-sinks.md) — Define bounded asynchronous delivery, filtering, accounting and retry behavior.
-- [Serverless edge](domains/serverless-edge.md) — Define serverless forwarding, WASM summary queries, hibernating wake hints and cost limits.
+- [Serverless edge](domains/serverless-edge.md) — Define the vela-wasm bridge shared with serverless runtimes.
 - [Snapshots, stream pins and assertion joins](domains/snapshots.md) — Specify reproducible read frontiers, bounded stream pins and conflict-honest assertion joins.
 - [Query sources](domains/sources.md) — Read-only source configuration, fallback and fan-out evidence semantics.
-- [Spool and service contracts](domains/spool-and-service.md) — Define durable forwarding, authenticated services, atomic import and opt-in raw L0 relay.
+- [Service contracts](domains/spool-and-service.md) — Define the separated read-only query and MCP service.
 - [Log, span and raw metric storage](domains/storage.md) — Single-owner log, span and raw metric storage, recovery, indexing and retention.
 - [Trace retention and correlation](domains/traces.md) — Define collector span selection and offline trace timeline coverage.
 - [Signed webhooks and evidence references](domains/webhooks.md) — Specify live OpenAPI webhook envelopes, signing and offline evidence selectors.

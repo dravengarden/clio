@@ -1,6 +1,6 @@
 ---
 type: adr
-status: accepted
+status: superseded
 description: Permit raw L0 export only under explicit privacy, quota and recovery controls.
 ---
 
@@ -8,7 +8,7 @@ description: Permit raw L0 export only under explicit privacy, quota and recover
 
 ## Status
 
-Accepted. This supplies the privacy, quota and recovery contract that
+Superseded by [ADR 0010](adr-0010-cloudflare-native-hub.md) in 0.4: raw export, the Relay and the Hub import were removed. Originally accepted. This supplies the privacy, quota and recovery contract that
 [ADR 0008](adr-0008-export-delivery-tiers.md) requires before full export.
 
 ## Context

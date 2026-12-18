@@ -140,8 +140,7 @@ introducing domain nouns:
 Expose bitemporal assertion reads and bounded joins via `OperationV1::Assertions`
 (capability `assertions_v1`, OpenAPI `/v1/query`, `vela exec`, CLI, and
 existing 5-tool read-only `vela-mcp` via `vela_query` + `vela_describe` stub),
-always reading the shared `<data_dir>/assertions-v1/` root and bypassing Hub
-import paths:
+always reading the shared `<data_dir>/assertions-v1/` root:
 - Enforce immutable server-bound tenant scoping on every assertion read:
   `AuthContext.tenant_id` from HTTP bearer tokens or `ExecPolicy.tenant_id`
   on `vela exec`; local CLI / `None` maps strictly to `"default"` (never
@@ -184,9 +183,8 @@ import paths:
      pruned/loss gaps), report `coverage: "partial"` and `anti_join_honesty:
      "unverified"` with explicit reasons—never claiming absence from an
      incomplete right-hand scan.
-- Keep `edge/cloudflare` at zero extra D1/R2/DO cost when assertions are
-  disabled (`assertions_v1: false`), while supporting federated HTTPS
-  drill-down to authorized targets advertising `assertions_v1: true`.
+- Support federated drill-down to authorized targets advertising
+  `assertions_v1: true`.
 
 - Verified-by: `test:rust/crates/vela-query/src/pages.rs::assertion_lookup_latest_join_and_federation`
 - Verified-by: `test:rust/crates/vela-query/src/pages.rs::assertion_legacy_gap_and_comparison_honesty`

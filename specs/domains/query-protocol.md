@@ -91,10 +91,9 @@ and `wasm32`):
 - **Traces**: expand from seed target via bounded BFS using peer service hints
   (at most 3 hops and 16 targets), keeping `trace_completeness` orthogonal to
   scan `coverage`.
-- **Partition Disjointness**: never sum overlapping populations (such as hub
-  summaries and raw edge streams for the same node, signal, and half-open
-  window); preserve `PartitionIdentity` metadata on imported batches and
-  combine coverage conservatively against `scope.expected`.
+- **Partition Disjointness**: never sum overlapping populations (such as
+  two targets resolving to the same node, signal, and half-open window);
+  preserve `PartitionIdentity` metadata on every leaf result and combine coverage conservatively against `scope.expected`.
 
 - Verified-by: `test:rust/crates/vela-cli/tests/query_exec_mcp.rs::exec_hello_policy_and_offline_roundtrip`
 - Verified-by: `test:rust/crates/vela-query/src/exec.rs::ssh_argv_enforces_batch_mode_and_fixed_command`
@@ -104,6 +103,8 @@ and `wasm32`):
 - Verified-by: `test:rust/crates/vela-core/src/protocol.rs::federated_log_merge_preserves_adr0004_discard_boundary`
 - Verified-by: `test:rust/crates/vela-core/src/protocol.rs::federated_topk_reports_uncertainty_when_omitted_upper_bound_exists`
 - Verified-by: `test:rust/crates/vela-core/src/protocol.rs::partition_disjointness_rejects_hub_and_edge_overlap`
+- Verified-by: `test:rust/crates/vela-query/src/federation.rs::partitions_prove_disjointness_by_canonical_identity`
+- Verified-by: `test:rust/crates/vela-query/src/federation.rs::mixed_resolutions_must_not_overlap_in_time`
 
 ### req-q1p003: App health status, black-box probes, background-job freshness, and perf/release comparison
 
@@ -149,7 +150,7 @@ result is `partial` with a reason.
 ### req-a0f003: Honest trace correlation with capability-gated pagination and exact `sum_exact` aggregation
 
 Fix trace correlation, pagination, and exact integer aggregation across local,
-federated, and edge query engines:
+and federated query engines:
 - Read canonical `otel.span.parent_id` (falling back to legacy `parent_id`) in
   `vela-query` trace execution and share CLI `Integrity::assess` honesty logic
   so child spans preserve parent links and never falsely satisfy `has_root`.
@@ -174,10 +175,8 @@ federated, and edge query engines:
   empty `AlgebraicPartial` (`samples == 0`) is the exact-zero identity, whereas
   any non-empty contributor omitting `sum_exact` (older leaf, non-integer
   float, or overflow) causes the merged group to omit `sum_exact`.
-- Update `edge/cloudflare` so `metric_field` aggregate queries are permitted
-  when targeting federated live `L0` leaves (consuming `sum_exact` losslessly
-  when `sum_exact_v1` is advertised) while explicitly rejecting or marking
-  `L1` Hub summary-only targets as unsupported for raw `metric_field` sums.
+- Federated `metric_field` aggregates consume `sum_exact` losslessly when
+  every leaf advertises `sum_exact_v1`.
 
 - Verified-by: `test:rust/crates/vela-query/src/pages.rs::trace_parent_pagination_and_exact_leaf_sum`
 - Verified-by: `test:rust/crates/vela-query/src/pages.rs::federated_pages_keep_global_order`

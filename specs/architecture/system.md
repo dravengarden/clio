@@ -10,7 +10,7 @@ The optional [artifact store](../domains/artifacts.md) owns a separate lock, dis
 
 The optional [assertion store](../domains/assertions.md) shares the canonical node identity with record reads. Its owner, byte budget and WAL are independent of telemetry retention.
 
-[Snapshots and stream pins](../domains/snapshots.md) add no process, file or lock until used. Raw records leave the host only under [ADR 0009](../decisions/adr-0009-opt-in-l0-off-host-relay.md).
+[Snapshots and stream pins](../domains/snapshots.md) add no process, file or lock until used. Raw records never leave the host ([ADR 0010](../decisions/adr-0010-cloudflare-native-hub.md)).
 
 Vela ships one Rust binary for local OTLP/HTTP collection, optional
 standalone journal and Prometheus acquisition and offline diagnostics.

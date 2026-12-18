@@ -13,7 +13,7 @@ A frontier names what a query read. It holds no data and protects none. Add a st
 Define the domain-neutral `SnapshotFrontierV1` model in `vela-core` (native +
 `wasm32`, JSON Schema 2020-12 in `contracts/snapshot-frontier-v1.json`) and
 integrate capture and replay across `vela-fs`, `vela-query`, `vela-exec`,
-`vela-mcp`, `vela-observability`, `vela-wasm`, and `edge/cloudflare`:
+`vela-mcp`, `vela-observability`, and `vela-wasm`:
 - **Bounded Canonical Frontier Model (`SnapshotFrontierV1`)**:
   - Carry `v: 1` (`deny_unknown_fields`), deterministic `snapshot_id = "snap_" +
     hex(sha256(JCS(canonical frontier excluding snapshot_id, created_ms,
@@ -111,7 +111,7 @@ integrate capture and replay across `vela-fs`, `vela-query`, `vela-exec`,
     expire the frontier); `node_id` mismatches; `snapshot.semantic_hash`
     mismatches at the coordinator; or any federated target in the snapshot is
     missing or expired.
-- **Federation, MCP & Edge Boundaries**:
+- **Federation, MCP & WASM Boundaries**:
   - Advertise `snapshot_v1` in `ExecHelloV1` and `/v1/capabilities`; fail closed
     when forwarding `capture_snapshot` or `snapshot` to a target lacking
     `snapshot_v1`. Coordinator rewrites each leaf's `"local"` `TargetFrontierV1`
@@ -119,10 +119,8 @@ integrate capture and replay across `vela-fs`, `vela-query`, `vela-exec`,
     `snapshot_id`, and stamps coordinator `semantic_hash`.
   - Keep `vela-mcp` strictly at 5 read-only tools (discoverable via
     `vela_describe` topic `snapshot` / `query`).
-  - Keep `edge/cloudflare` at zero extra D1/R2/DO cost (`snapshot_v1: false` for
-    local summaries) while validating `SnapshotFrontierV1` and `semantic_hash`
-    in `vela-wasm` and forwarding `snapshot`/`capture_snapshot` strictly to
-    authorized live HTTPS leaves advertising `snapshot_v1: true`.
+  - Validate `SnapshotFrontierV1` and `semantic_hash` in `vela-wasm` with the
+    same rules as native code.
 
 - Verified-by: `check:check`
 - Verified-by: `test:rust/crates/vela-core/src/snapshot.rs::frontier_shape_and_size_fail_closed`
@@ -238,8 +236,8 @@ host-operator HTTP API, and unified CLI commands:
 ### req-c0j001: Honest bounded `semi_join` and `left_join` modes on `OperationV1::Assertions` (`assertion_joins_v1`)
 
 Complete Vela's bounded relational assertion joins on `OperationV1::Assertions`
-across `vela-core`, `vela-query`, `vela-exec`, `vela-mcp`, `vela-observability`, and
-`edge/cloudflare` without adding new MCP tools or query DSL syntax:
+across `vela-core`, `vela-query`, `vela-exec`, `vela-mcp`, and
+`vela-observability` without adding new MCP tools or query DSL syntax:
 - **Typed `AssertionValueFilter` & Join Modes**:
   - Extend `AssertionQuery.mode` to accept `"semi_join"` and `"left_join"` in
     addition to `"lookup"`, `"latest"`, and `"anti_join"`.
@@ -287,9 +285,7 @@ across `vela-core`, `vela-query`, `vela-exec`, `vela-mcp`, `vela-observability`,
     closed when targeting a peer without `assertion_joins_v1`.
   - Document `semi_join`, `left_join`, and `value_filter` in the existing
     `vela_describe` `assertions` stub (`<= 1.5 KiB`), preserving strictly 5
-    read-only MCP tools and zero extra Cloudflare D1/R2/DO cost (`edge/cloudflare`
-    forwards only to authorized live HTTPS leaves advertising
-    `assertion_joins_v1: true`).
+    read-only MCP tools.
 
 - Verified-by: `check:check`
 - Verified-by: `test:rust/crates/vela-query/src/assertions.rs::semi_join_matches_values_and_isolates_forks`
