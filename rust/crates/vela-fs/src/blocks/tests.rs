@@ -409,6 +409,7 @@ fn nested_and_typed_values_are_reachable_by_equality() {
             "ratio": 0.5,
             "dotted.key": "x",
             "list": ["a"],
+            "span_id": format!("{i:016x}"),
             "pad": format!("{i:0>200}"),
         })
     });
@@ -451,7 +452,14 @@ fn nested_and_typed_values_are_reachable_by_equality() {
     for spec in &missing {
         assert_eq!(kept(&blocks, spec), 0, "{spec:?}");
     }
-    same_without_index(&dir, &[found.to_vec(), missing.to_vec()].concat());
+    // Span ids are left to their own filter.
+    let span = equal("span_id", &format!("{:016x}", 7));
+    assert_eq!(kept(&blocks, &equal("span_id", "none")), all);
+    assert_eq!(query_dir_report(&*dir, &span).unwrap().records.len(), 1);
+    same_without_index(
+        &dir,
+        &[found.to_vec(), missing.to_vec(), vec![span]].concat(),
+    );
 }
 
 #[test]

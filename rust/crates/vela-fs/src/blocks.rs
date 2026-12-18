@@ -26,6 +26,8 @@ const MAX_FILE_BYTES: u64 = 64 << 20;
 const MAX_HEADER_BYTES: u64 = 16 << 20;
 /// The field whose largest value is kept for each block.
 const LONGEST_KEY: &str = "duration_ms";
+/// The span id of a record, which value filters leave to the `Span` filter.
+const SPAN_KEY: &str = "span_id";
 
 /// One filter for each block and kind, stored kind by kind.
 ///
@@ -459,7 +461,7 @@ impl Blocks {
     /// Drop the blocks where `key` has none of `values`. A missing filter, a
     /// key over its budget and a left-out filter keep a block.
     fn retain_values(&self, keep: &mut [bool], key: &str, values: &[String]) {
-        if !keep.contains(&true) {
+        if key == SPAN_KEY || !keep.contains(&true) {
             return;
         }
         let Some(base) = self.section(Kind::Value) else {

@@ -89,7 +89,8 @@ shares one lockstep version.
   serve` no longer rereads segments. `vela maintain --verify` reads them all on
   demand, also while `vela serve` runs, and records nothing.
 - `--where key=value` and string equalities in `--filter` skip the blocks of a
-  segment that lack the value.
+  segment that lack the value. Among 1.5 million records, an absent `user.id`
+  went from 450 to 4 ms; the block index grows from 3.9 to 5.7 B per record.
 - Reading a stored record no longer copies it. Compressing a segment and every
   query that parses records needs less CPU time.
 

@@ -1,7 +1,7 @@
 //! Writing a block index, and the payload that it describes.
 
 use super::{
-    Entry, Hash, KINDS, Kind, LONGEST_KEY, MAGIC, bits, damaged, digest, fragment_hash,
+    Entry, Hash, KINDS, Kind, LONGEST_KEY, MAGIC, SPAN_KEY, bits, damaged, digest, fragment_hash,
     letter_runs, value_hash,
 };
 use crate::bloom::{
@@ -290,6 +290,8 @@ impl BlocksBuilder {
         for (key, value) in fields {
             let key = key.borrow();
             match value {
+                // Not an attribute, and it has a filter of its own.
+                _ if key == SPAN_KEY => {}
                 FieldView::Text(text) => self.values.insert(key, text.as_bytes()),
                 FieldView::Other(value) => self.values.json(key, value),
             }
