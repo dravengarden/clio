@@ -4201,6 +4201,42 @@ fn a_damaged_sealed_copy_never_hides_its_raw_generation() {
 }
 
 #[test]
+fn a_sealed_copy_without_frame_checksums_never_hides_its_raw_generation() {
+    let tmp = TempDir::new("sealed-unchecked");
+    let dir = &tmp.0;
+    let lines = rows_lines((0..2000).map(|i| rec(i, T0)));
+    let mut meta = sealed_v7(dir, 1, &lines);
+    let raw = lines.join("\n") + "\n";
+    // The same text in a frame that zstd decodes but cannot check.
+    let seg = dir.join(seg_name(1));
+    let mut encoder = zstd::bulk::Compressor::new(3).unwrap();
+    encoder.include_checksum(false).unwrap();
+    let mut payload = encoder.compress(raw.as_bytes()).unwrap();
+    let trailer = seal::Trailer {
+        data_len: payload.len() as u64,
+        frames: 1,
+        ..meta.expected_trailer().unwrap()
+    };
+    payload.extend(trailer.encode());
+    fs::write(&seg, &payload).unwrap();
+    meta.compressed_bytes = payload.len() as u64;
+    meta.frames = Some(1);
+    meta.meta_checksum = Some(meta.compute_meta_checksum());
+    atomic_write_json(&dir.join(idx_name(1)), &meta).unwrap();
+    assert_eq!(meta.trust_for(&seg), MetaTrust::Trusted);
+    fs::write(dir.join(active_name(1)), &raw).unwrap();
+
+    let all = QuerySpec {
+        limit: 10_000,
+        max_bytes: 1 << 30,
+        ..QuerySpec::default()
+    };
+    let report = query_dir_report(dir, &all).unwrap();
+    assert_eq!(report.records.len(), 2000);
+    assert!(report.unreadable > 0);
+}
+
+#[test]
 fn span_probes_count_ids_only_from_verified_frames() {
     let tmp = TempDir::new("span-probe");
     let dir = &tmp.0;

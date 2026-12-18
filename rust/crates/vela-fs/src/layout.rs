@@ -303,7 +303,7 @@ fn list_with(
                 let differs = trusted
                     && raw_len == Some(meta.raw_bytes)
                     && meta.version >= 7
-                    && !sealed_matches_raw(&seg_path, &active_path, meta.raw_bytes, pace);
+                    && !sealed_matches_raw(&seg_path, &active_path, &meta, pace);
                 if !trusted || raw_len != Some(meta.raw_bytes) || differs {
                     listing.unreadable += 1;
                 }
@@ -356,28 +356,32 @@ fn list_with(
     Ok(listing)
 }
 
-/// Whether the sealed copy at `seg_path` decodes to exactly the first `len`
-/// bytes of the raw copy at `active_path`.
+/// Whether the frames of the sealed copy at `seg_path` all verify and decode
+/// to exactly the first `meta.raw_bytes` bytes of the raw copy at `active_path`.
 fn sealed_matches_raw(
     seg_path: &Path,
     active_path: &Path,
-    len: u64,
+    meta: &SegmentMeta,
     pace: Option<&vela_compute::Pacer>,
 ) -> bool {
     let compare = || -> io::Result<bool> {
+        let Some(expected) = meta.expected_trailer() else {
+            return Ok(false);
+        };
         let sealed = fs_security::open_regular_file_read(seg_path)?;
         let raw = fs_security::open_regular_file_read(active_path)?;
-        let mut sealed: Box<dyn Read> = match pace {
+        let sealed: Box<dyn Read> = match pace {
             Some(pace) => Box::new(crate::compute::metered(sealed, pace, true)),
             None => Box::new(sealed),
         };
-        let mut decoded = zstd::stream::read::Decoder::new(&mut sealed)?.take(len + 1);
+        let len = meta.raw_bytes;
+        let mut decoded = crate::seal::Frames::new(sealed, expected)?.take(len + 1);
         let mut raw = raw.take(len);
         let (mut a, mut b) = (vec![0; 65536], vec![0; 65536]);
         loop {
             let n = raw.read(&mut a)?;
             if n == 0 {
-                // Nothing may follow.
+                // Nothing may follow, and the trailer has to be read.
                 return Ok(raw.limit() == 0 && decoded.read(&mut b[..1])? == 0);
             }
             decoded.read_exact(&mut b[..n])?;
