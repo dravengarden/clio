@@ -4200,3 +4200,54 @@ fn a_damaged_sealed_copy_never_hides_its_raw_generation() {
     assert_eq!(ids(&report), 2000);
     assert!(report.unreadable > 0);
 }
+
+#[test]
+fn span_probes_count_ids_only_from_verified_frames() {
+    let tmp = TempDir::new("span-probe");
+    let dir = &tmp.0;
+    let trace = "ab".repeat(16);
+    let lines = rows_lines((0..2000).map(|i| {
+        let mut row = rec(i, T0);
+        row.trace_id = Some(trace.clone());
+        row.fields.insert("span_id".into(), json!(format!("{i:016x}")));
+        row
+    }));
+    let mut meta = sealed_v7(dir, 1, &lines);
+    let wanted: BTreeSet<String> = [format!("{:016x}", 5)].into();
+    let probe = || {
+        let (mut lines, mut bytes) = (1_000_000, 1 << 30);
+        probe_matching_span_ids(dir, &trace, &wanted, None, None, &mut lines, &mut bytes).unwrap()
+    };
+    let found = probe();
+    assert_eq!((found.found, found.incomplete), (wanted.clone(), false));
+
+    // Damage at the end of the payload, long after the id.
+    let seg = dir.join(seg_name(1));
+    let intact = fs::read(&seg).unwrap();
+    let mut bytes = intact.clone();
+    let at = bytes.len() - seal::LEN as usize - 100;
+    bytes[at] ^= 0x10;
+    fs::write(&seg, &bytes).unwrap();
+    let found = probe();
+    assert!(found.found.is_empty() && found.incomplete);
+
+    // Frames without checksums.
+    let raw = zstd::decode_all(&intact[..]).unwrap();
+    let mut encoder = zstd::bulk::Compressor::new(3).unwrap();
+    encoder.include_checksum(false).unwrap();
+    let mut payload = encoder.compress(&raw).unwrap();
+    let trailer = seal::Trailer {
+        data_len: payload.len() as u64,
+        frames: 1,
+        ..meta.expected_trailer().unwrap()
+    };
+    payload.extend(trailer.encode());
+    fs::write(&seg, &payload).unwrap();
+    meta.compressed_bytes = payload.len() as u64;
+    meta.frames = Some(1);
+    meta.meta_checksum = Some(meta.compute_meta_checksum());
+    atomic_write_json(&dir.join(idx_name(1)), &meta).unwrap();
+    assert_eq!(meta.trust_for(&seg), MetaTrust::Trusted);
+    let found = probe();
+    assert!(found.found.is_empty() && found.incomplete);
+}
