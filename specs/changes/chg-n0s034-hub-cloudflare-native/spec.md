@@ -65,65 +65,102 @@ D1, Queues, Cron Triggers or R2.
 
 ### Invariants
 
-1. **Authenticate before addressing.**
-   - The Worker verifies the server handshake before it calls
-     `idFromName(server_id)`. Enrolled public keys are cached from FleetDO.
-     An unenrolled `server_id` never creates a Durable Object.
-   - `server_id` comes only from the authenticated handshake, never from a
-     payload.
-   - `connection_id` is assigned only after verification and increases
-     monotonically. A stale socket can never evict the live one.
-2. **Placement.** Nothing addresses a NodeDO before its host's first
-   successful connect (`first_connected_at`). The NodeDO is therefore created
-   near its host.
-3. **Single writer per host.** All alert state for a host lives in that
-   host's NodeDO. A NodeDO commits an instance transition and its outbox row
-   in one SQLite transaction before it acks the server.
-4. **Idempotent transitions.**
-   - Each transition is keyed `(seq_epoch, seq, payload_sha256)`. A repeat
-     with the same digest is acked. A repeat with a different digest is a
-     conflict.
-   - `vela serve` persists the counter independently of rule config, so rule
-     edits or a checkpoint loss cannot reset it. State loss starts a new
-     `seq_epoch`.
+1. **Authenticate before addressing (stateless challenge).**
+   - The host first calls `POST /v1/host/challenge` and receives
+     `nonce = ts ‖ rand ‖ HMAC(worker_secret, server_id ‖ ts ‖ rand)`.
+   - The WebSocket upgrade request carries `server_id`, `nonce` and
+     `sig = Ed25519(nonce ‖ server_id ‖ hub_origin ‖ "vela-hub-v1")`.
+   - The Worker checks the MAC, freshness (≤ 60 s) and the signature
+     against the enrolled key and `key_version` before it calls
+     `idFromName(server_id)`. It fetches the key from FleetDO and caches it
+     for at most a bounded TTL.
+   - The NodeDO rejects any nonce whose `ts` is at or below
+     `last_accepted_ts`.
+   - `server_id` comes only from this handshake, never from a payload.
+   - `connection_id` is assigned after acceptance and is monotonic. Frames
+     or a close from a superseded connection never change state.
+2. **Placement.**
+   - Nothing addresses a NodeDO before its host's first successful connect
+     (`first_connected_at`). This covers FleetDO silence pushes,
+     decommission and dashboard reads.
+   - The NodeDO is therefore created near its host.
+3. **Single writer per host.**
+   - All alert state for a host lives in that host's NodeDO.
+   - A NodeDO commits the instance transition and its outbox row in one
+     SQLite transaction before it acks the server.
+4. **Idempotent transitions and epochs.**
+   - Each transition is keyed `(seq_epoch, seq, payload_sha256)`.
+   - `vela serve` persists a counter that is independent of rule config.
+     Rule edits and checkpoint rebuilds never change the epoch.
+   - `seq_epoch` is a persisted, strictly increasing value. It advances
+     only when the counter itself is lost.
+   - The NodeDO stores `current_epoch`:
+     - frames from a lower epoch are acked and dropped;
+     - a repeat with the same digest is acked;
+     - a repeat with a different digest is a conflict.
    - Every Firing↔Resolved change is forwarded, regardless of the local
      sink cooldown.
 5. **Reconnect reconciliation.**
-   - On every connect the server sends an active-instance snapshot with
+   - On every connect the server sends an active-instance snapshot carrying
      `(seq_epoch, as_of_seq)` and a per-rule `warming` flag.
-   - Instances absent from the snapshot resolve only for rules that are not
-     warming.
-   - Snapshot-implied changes are ordered against seq: transitions with
-     `seq <= as_of_seq` in the same epoch are ignored.
-6. **Notify decision.** The NodeDO notifies only when all of these hold:
-   - the instance state actually changed;
-   - no matching silence;
-   - within the per-host rate limit.
-7. **Outbox.**
-   - Each row is claimed with a lease (`claimed_by`, `lease_until`) in SQLite
-     before `fetch()`.
-   - The stored body is immutable, with `delivery_id = event_id`. Timestamp
-     and HMAC signature are computed per attempt.
-   - A newer state supersedes only unclaimed rows of the same instance.
-   - Silence is re-checked before each send.
-   - Retries use the NodeDO alarm.
-8. **Dead-man.**
-   - Each connected NodeDO keeps one alarm armed at
+   - Instances absent from the snapshot resolve only for rules that are
+     not warming.
+   - Within the current epoch, transitions with `seq <= as_of_seq` are
+     ignored.
+   - A successful handshake resolves `host_silent`.
+6. **Notify decision.**
+   - **Firing** notifies only when all of these hold:
+     - the instance state actually changed;
+     - no matching silence;
+     - within the per-host rate limit.
+
+     Firings suppressed by the rate limit are coalesced into one digest
+     notification when the window ends.
+   - **Resolved** is always delivered when the corresponding Firing was
+     delivered, regardless of silence or rate limit.
+7. **Outbox (per-instance FIFO).**
+   - Only the oldest undelivered row of an instance may be claimed, with a
+     lease (`claimed_by`, `lease_until`) recorded in SQLite before
+     `fetch()`.
+   - Before each attempt, a row that already has a newer row for the same
+     instance is dropped (superseded). Delivery order therefore always
+     matches state order.
+   - The body is immutable, with `delivery_id = event_id`, and carries
+     `(seq_epoch, seq)` so receivers can order defensively.
+   - The timestamp and HMAC signature are computed per attempt.
+   - Silence is re-checked before sending a Firing.
+8. **Single multiplexed alarm.**
+   - Each Durable Object keeps a SQLite table `due(kind, key, due_at)` for
+     dead-man deadlines, outbox retries, rate-limit windows and grace
+     timers.
+   - It always calls `setAlarm(min(due_at))`. The alarm handler processes
+     every due entry, then re-arms.
+   - Frames update `due` rows and do not call `setAlarm` unless the minimum
+     changes.
+9. **Dead-man.**
+   - A connected NodeDO keeps a `deadman` due entry at
      `last_seen + dead_man_timeout`. Alarms survive hibernation and deploys.
-   - When the alarm fires, the NodeDO compares
+   - When it fires, the NodeDO compares
      `max(last_frame, getWebSocketAutoResponseTimestamp)`. If that is stale,
-     it closes the socket (1001) and fires a `host_silent` alert through
+     it closes the socket (1001) and fires `host_silent` through
      invariant 6.
    - Liveness uses `setWebSocketAutoResponse` ping/pong and never wakes the
      DO.
-   - FleetDO's sparse alarm fires `host_never_connected` for enrolled hosts
-     past an enrollment grace.
-   - A post-deploy grace applies, keyed on the persisted Worker version id.
-9. **Hibernation first.**
-   - Durable Objects use `ctx.acceptWebSocket`, with no timers or intervals.
-   - There are no periodic heartbeat frames. Host status (spool backlog,
-     drops) rides on transitions or is read by drill-down.
-10. **Drill-down.**
+   - A post-deploy grace is keyed on the persisted Worker version id.
+10. **FleetDO events and silences.**
+    - FleetDO has its own minimal leased outbox and `due` table. Its sparse
+      alarm raises `host_never_connected` for enrolled hosts past an
+      enrollment grace; this event is delivered by FleetDO itself.
+    - Silences carry a monotonic `silence_version`. FleetDO pushes changes
+      to connected NodeDOs, with retries via its alarm.
+    - A NodeDO pulls the current version on every connect, so a missed push
+      self-heals at the next connect.
+11. **Hibernation first.**
+    - Durable Objects use `ctx.acceptWebSocket`, with no timers or
+      intervals.
+    - There are no periodic heartbeat frames. Host status rides on
+      transitions or is read by drill-down.
+12. **Drill-down.**
     - Requests are read-only and bounded. They go over the host's WebSocket
       as typed, prioritized, chunked and cancellable frames:
       transitions > control > drill-down chunks.
@@ -133,23 +170,41 @@ D1, Queues, Cron Triggers or R2.
       to enforce it.
     - Query execution must not starve OTLP ingest.
     - Artifacts are fetched only this way.
-11. **Caller auth.** This uses standard protocols only:
-    - humans: OIDC Authorization Code with PKCE, with the Hub as RP and a
-      cookie session protected by SameSite, Origin and CSRF checks;
-    - API and agents: JWT (JWKS) or RFC 7662 introspection;
-    - scopes: `query:read`, `alert:read`, `alert:silence`.
+13. **Caller auth.**
+    - **Humans:** OIDC Authorization Code with PKCE, with the Hub as RP and a
+      cookie session protected by SameSite, Origin and CSRF checks.
+    - **API and agents:** JWT validated via JWKS, or RFC 7662
+      introspection, with audience and scopes `query:read`, `alert:read`
+      and `alert:silence`.
+    - **Sender-constrained tokens** follow RFC 9449 (DPoP):
+      - verify the proof signature, `htm`, `htu`, the `iat` window and
+        `ath`;
+      - require `cnf.jkt` to match the proof key;
+      - record the proof's `jti` as single-use in the auth DO, retained for
+        the `iat` window. The access token itself is reusable.
+    - Provider-specific adapters live outside this repository.
+14. **Decommission.**
+    - FleetDO marks the host decommissioned and bumps `key_version`.
+    - If the host ever connected, its NodeDO runs these steps in order:
+      1. emit `resolved(reason=decommissioned)` for every delivered firing
+         instance;
+      2. drain the outbox, handing any remainder to FleetDO's outbox;
+      3. close its sockets (1008);
+      4. delete alarms and storage;
+      5. write a tombstone row (`decommissioned_at`, `key_version`).
+    - A NodeDO with a tombstone rejects every connection with 1008 and
+      never arms alarms.
+    - A host that never connected is handled in FleetDO only.
+15. **Fallback webhook (Hub liveness).** `vela uplink` posts `hub_unreachable`
+    to a separately keyed local webhook when either of these persists for
+    N minutes:
+    - no handshake completes;
+    - transitions stay unacked.
 
-    Sender-constrained tokens use the auth DO for `jti` replay. Any
-    provider-specific adapter lives outside this repository.
-12. **Decommission.** FleetDO marks the host decommissioned and revokes its
-    key. The NodeDO closes all sockets (1008), runs `deleteAlarm()` and then
-    `deleteAll()`.
-13. **Fallback webhook (Hub liveness).** `vela uplink` posts `hub_unreachable`
-    to a separately keyed local webhook:
-    - only on transport errors, timeouts or 5xx, never on
-      401/403/1008;
-    - rate-limited;
-    - with a recovery notice only after a successfully delivered down notice.
+    Close codes other than 1000, 1001 and 1008 count as failures.
+    401/403/1008 mean the host is decommissioned or revoked and never
+    trigger it. Notices are rate-limited, and a recovery notice is sent
+    only after a down notice was delivered.
 
 ### Cost model (to verify against current Cloudflare pricing during implementation)
 
@@ -165,52 +220,71 @@ WebSocket DO costs about 330k GB-s per host per month.
 
 ## Migration / Compatibility
 
+- **Package scope.** This package records the architecture and adds
+  `specs/domains/hub.md`. Removals and edits to existing requirements happen
+  in the P1 change package. That package must carry MODIFIED or REMOVED
+  deltas for at least the following:
+  - **Remove** req-p2s003, req-c0r001, req-p3e002, req-p3e003, req-p3e004 and
+    req-b1c004. Before removing req-p2s003, move the `BatchEnvelopeV1`
+    definition and `contracts/batch-envelope-v1.json` into a retained
+    requirement, because it is still used by `vela-spool` and `vela-wasm`.
+  - **Modify** req-p2s001 and req-a0f002 (spool and cursor semantics without
+    `vela ship`, Relay or Hub disjointness).
+  - **Modify** req-p2s002 (its Verified-by points at a relay test).
+  - **Modify** req-b20031 (`configuration.md`) and req-a1m001
+    (`meta-observability.md`), which reference `vela ship`.
+  - **Modify** req-c0s001, req-c0j001 (`snapshots.md`), req-b0q001
+    (`assertions.md`) and req-a0f003 (`query-protocol.md`), which reference
+    the edge HTTPS leaf fan-out.
+  - **Keep** local multi-node federation (req-q1p002). P1 moves
+    `import::federation` and the `PartitionIdentity` disjointness checks
+    into a retained federation module, and deletes only Hub storage and
+    read paths and raw L0.
 - **Release.** This is a semver-breaking v0.4.0 release. The published
   v0.3.0 config uses `deny_unknown_fields`, so removed sections fail
-  config check with a migration message that names the replacement.
-- **Removed from Rust:**
+  `config check` with a migration message that names the replacement.
+- **Removed from Rust (P1):**
   - the `[hub]` and `[relay]` sections, `hub_relay.rs` and their services
     wiring;
   - `/v1/import/batch` and `/v1/relay/*`;
-  - raw L0 import and query (`vela-query` `l0.rs` and `import.rs`);
-  - `BatchTier::RawRelay`, `L0RecordV1` and `SourceRange` where they are
+  - raw L0 import and query;
+  - `BatchTier::RawRelay` and `L0RecordV1`, plus `SourceRange` where it is
     only used by removed paths;
   - `contracts/l0-record-v1.json`, the relay and L0 vectors, and the
     corresponding OpenAPI paths and contract checks;
   - `vela ship`, replaced by `vela uplink`.
-- **Removed from the edge:**
-  - relay, doorbell, D1 summary Hub, usage and cost (`/v1/usage*`),
-    artifacts, and the D1 migrations and Cron Triggers;
+- **Removed from the edge (P1):**
+  - relay, doorbell, D1 summary Hub, `/v1/usage*`, artifacts, and the D1
+    migrations and Cron Triggers;
   - the HTTPS fan-out to leaf targets and static `AUTH` tokens.
 - **Kept:**
   - `vela-wasm` (req-p3e001), which now carries the shared Hub logic;
   - the local `[query_api]`, `[artifacts_api]`, `[assertions_api]` and
-    `[pins_api]` (req-p2s002 and others);
+    `[pins_api]`;
   - server-side artifacts (req-b1c001..003);
-  - `vela-spool` and its cursors (req-p2s001, req-a0f002), repurposed for
-    the transition handoff in a follow-up change.
-- **Specs.**
-  - ADR-0009 is superseded by a new ADR, "Hub is Cloudflare-native; no raw
-    off-host export".
-  - Spec files are not deleted wholesale. Retained requirements stay in
-    place.
-  - `serverless-edge.md` is rewritten around `vela-wasm` plus a pointer to
-    `hub.md`.
+  - `vela-spool`, repurposed for the transition handoff.
+- **ADR.** ADR-0009 is superseded by a new ADR, "Hub is Cloudflare-native;
+  no raw off-host export", written in P1.
 - **Phasing** (separate change packages, in order):
-  1. P1: removal (this package's REMOVED set plus code).
+  1. P1: removal and requirement edits.
   2. P2: `vela serve` (transition sample, `trace_id` and fingerprint labels,
      dynamic-key idle clear, durable seq epoch, query socket and
      `ExecPolicy` extensions).
   3. P2: `vela uplink`.
-  4. P3: Hub core (Worker, NodeDO, FleetDO, handshake, alert model, outbox,
-     dead-man).
+  4. P3: Hub core.
   5. P4: drill-down and caller auth.
   6. P5: deployment and operator docs.
 
   P1 completes before P2 starts.
-- **Rollback.** Before P1 merges, v0.3.x remains installable. After that,
-  rollback means pinning v0.3.x binaries and the old Worker version. No
-  Hub data needs migration, because the new Hub starts empty.
+- **Upgrade.** On first start, `vela uplink` quarantines a v0.3 `vela ship`
+  spool directory by renaming it with a `.v03-quarantine` suffix. It never
+  reads that directory as a transition handoff.
+- **Rollback.**
+  - Before P1 merges, v0.3.x remains installable.
+  - After that, rollback means pinning v0.3.x binaries and the previous
+    Worker version. Operators keep the old D1 database, R2 bucket and
+    bindings, without deleting them, until the rollback window closes.
+  - The new Hub starts empty, so no Hub data needs migration.
 
 ## Delta
 
@@ -228,50 +302,64 @@ its own UID, talks to the Hub over one outbound WebSocket.
 
 ### ADDED req-h8b002: Authenticated host handshake, addressing and placement
 
-The Worker verifies an Ed25519 signature over a Worker-issued nonce against the
-enrolled public key before calling `idFromName(server_id)`; unenrolled or
-decommissioned identities never create a Durable Object. `server_id` comes only
-from the handshake. `connection_id` is assigned after verification and is
-monotonic; a close or frame from a superseded connection never changes state.
-No component addresses a `NodeDO` before its host's first successful connect.
+The host obtains a stateless Worker challenge
+`ts ‖ rand ‖ HMAC(worker_secret, server_id ‖ ts ‖ rand)` and signs
+`nonce ‖ server_id ‖ hub_origin ‖ "vela-hub-v1"` with its Ed25519 key in the
+upgrade request. The Worker verifies MAC, freshness (≤ 60 s) and signature
+against the enrolled key and `key_version` (bounded cache TTL) before calling
+`idFromName(server_id)`; unenrolled identities never create a Durable Object.
+The `NodeDO` rejects nonces with `ts` at or below `last_accepted_ts` and
+rejects every connection when it holds a decommission tombstone. `server_id`
+comes only from the handshake; `connection_id` is monotonic and frames or
+closes from superseded connections never change state. No component addresses
+a `NodeDO` before its host's first successful connect.
 
-- Verified-by: manual:Worker tests for forged signature, unenrolled id, replayed nonce, stale connection close after reconnect.
+- Verified-by: manual:Worker tests for forged signature, expired or replayed nonce, unenrolled id, stale cached key after decommission, stale connection close after reconnect.
 
-### ADDED req-h8b003: Idempotent transitions and reconnect reconciliation
+### ADDED req-h8b003: Idempotent transitions, epochs and reconnect reconciliation
 
-`vela serve` persists a rule-config-independent `(seq_epoch, seq)` counter and
-hands every Firing/Resolved change durably to `vela uplink`, independent of
-local sink cooldowns. The `NodeDO` acks a transition only after committing it;
-an identical `(seq_epoch, seq, payload_sha256)` is acked again, a differing
-digest is a conflict. Each connect sends an active-instance snapshot with
+`vela serve` persists a rule-config-independent `(seq_epoch, seq)` counter;
+`seq_epoch` strictly increases and advances only when the counter is lost.
+Every Firing/Resolved change is handed durably to `vela uplink`, independent of
+local sink cooldowns. The `NodeDO` acks only after commit, acks-and-drops
+frames from epochs below `current_epoch`, acks identical
+`(seq_epoch, seq, payload_sha256)` again and treats a differing digest as a
+conflict. Each connect sends an active-instance snapshot with
 `(seq_epoch, as_of_seq)` and per-rule `warming`; absent instances resolve only
-for non-warming rules, and transitions at or below `as_of_seq` in the same
-epoch are ignored.
+for non-warming rules, and same-epoch transitions at or below `as_of_seq` are
+ignored.
 
-- Verified-by: manual:Tests for retransmit, digest conflict, rule edit (new epoch), cooldown-suppressed resolve, warming snapshot.
+- Verified-by: manual:Tests for retransmit, digest conflict, rule edit (same epoch), counter loss (new epoch) with stale backlog, cooldown-suppressed resolve, warming snapshot.
 
-### ADDED req-h8b004: Notify decision and leased webhook outbox
+### ADDED req-h8b004: Notify decision and ordered leased outbox
 
 A `NodeDO` commits the instance change and outbox row in one SQLite
-transaction and notifies only on a real state change that is not silenced and
-within the per-host rate limit. Rows are claimed with a lease before `fetch()`,
-keep an immutable body with `delivery_id = event_id`, are signed per attempt,
-re-check silences before sending, are superseded only while unclaimed, and
-retry via the Durable Object alarm.
+transaction. A Firing notifies only on a real state change that is not
+silenced and within the per-host rate limit; suppressed Firings coalesce into
+one digest. A Resolved is always delivered when its Firing was delivered. The
+outbox is FIFO per instance: only the oldest row may be claimed with a lease
+before `fetch()`, rows superseded by a newer row for the same instance are
+dropped before an attempt, bodies are immutable with `delivery_id = event_id`
+and carry `(seq_epoch, seq)`, and signatures are computed per attempt. All
+timers use one `due(kind, key, due_at)` table with
+`setAlarm(min(due_at))`.
 
-- Verified-by: manual:Tests for crash between commit and send, concurrent alarm retry, silence added while queued, receiver downtime beyond signature skew.
+- Verified-by: manual:Tests for crash between commit and send, Firing retry racing a newer Resolved, Resolved under rate limit and new silence, dead-man and retry sharing the alarm.
 
-### ADDED req-h8b005: Dead-man without wake-ups
+### ADDED req-h8b005: Dead-man and fleet events without wake-ups
 
 Durable Objects accept WebSockets with hibernation and run no timers.
-Liveness uses `setWebSocketAutoResponse`. Each connected `NodeDO` keeps one
-alarm at `last_seen + dead_man_timeout`; on fire it compares
-`max(last_frame, auto-response timestamp)` and, if stale, closes the socket
-and raises `host_silent`. `FleetDO` raises `host_never_connected` after an
-enrollment grace. A post-deploy grace keyed on the persisted Worker version
-prevents false alerts after deploys.
+Liveness uses `setWebSocketAutoResponse`. A connected `NodeDO` keeps a dead-man
+due entry at `last_seen + dead_man_timeout`; on fire it compares
+`max(last_frame, auto-response timestamp)` and, if stale, closes the socket and
+raises `host_silent`, which resolves on the next successful handshake.
+`FleetDO` raises and delivers `host_never_connected` through its own leased
+outbox after an enrollment grace. Silences carry a monotonic version pushed by
+`FleetDO` with alarm retries and pulled by each `NodeDO` on connect. A
+post-deploy grace keyed on the persisted Worker version prevents false alerts
+after deploys.
 
-- Verified-by: manual:Tests for silent host (no FIN), Worker redeploy with host offline, never-connected host, hibernation wake.
+- Verified-by: manual:Tests for silent host (no FIN), Worker redeploy with host offline, never-connected host, missed silence push healed on reconnect.
 
 ### ADDED req-h8b006: Bounded drill-down through the host tunnel
 
@@ -291,33 +379,27 @@ Human access uses OIDC Authorization Code with PKCE (Hub as RP) and a cookie
 session protected by SameSite, Origin and CSRF checks. API and agent access
 uses JWT validation via JWKS or RFC 7662 introspection with audience and
 scopes `query:read`, `alert:read`, `alert:silence`, mapped to a bounded
-`ExecPolicy`. Sender-constrained tokens record single-use `jti` in an auth
-Durable Object. Provider-specific adapters live outside this repository.
+`ExecPolicy`. Sender-constrained tokens follow RFC 9449: the Hub verifies the
+DPoP proof signature, `htm`, `htu`, `iat` window and `ath`, requires
+`cnf.jkt` to match the proof key, and records the proof `jti` as single-use in
+an auth Durable Object for the `iat` window. Provider-specific adapters live
+outside this repository.
 
-- Verified-by: manual:Tests for wrong audience, missing scope, replayed jti, CSRF/Origin rejection.
+- Verified-by: manual:Tests for wrong audience, missing scope, replayed DPoP proof, mismatched cnf.jkt, reused access token with fresh proofs, CSRF/Origin rejection.
 
 ### ADDED req-h8b008: Decommission and Hub-unreachable fallback
 
-Decommissioning marks the host in `FleetDO`, revokes its key, closes its
-sockets with 1008, deletes its alarm and then its storage. `vela uplink` posts
-`hub_unreachable` to a separately keyed local webhook only on transport
-errors, timeouts or 5xx (never 401/403/1008), rate-limited, and sends a
+Decommissioning marks the host in `FleetDO` and bumps its `key_version`. A
+`NodeDO` that ever connected first emits `resolved(reason=decommissioned)` for
+delivered firing instances, drains or hands its outbox to `FleetDO`, closes
+sockets with 1008, deletes alarms and storage, and writes a tombstone; hosts
+that never connected are handled in `FleetDO` only. `vela uplink` posts
+`hub_unreachable` to a separately keyed local webhook when no handshake
+completes or transitions stay unacked for N minutes (close codes other than
+1000/1001/1008 count; 401/403/1008 never trigger), rate-limited, with a
 recovery notice only after a delivered down notice.
 
-- Verified-by: manual:Tests for decommission with live socket and pending alarm, revoked key, local internet outage, Hub outage and recovery.
-
-### REMOVED req-p2s003 @ sha256:6f5c9c2204f1: Atomic batch_id idempotent Hub import and self-hosted Forward Relay
-
-### REMOVED req-c0r001 @ sha256:08aadf146572: Explicit opt-in L0 off-host shipping, Relay, and Native Hub import/query contract (ADR-0009, `raw_l0_import_v1`)
-
-### REMOVED req-p3e002 @ sha256:6e4ca98339b3: Stateless Cloudflare Worker and R2 Forward Relay
-
-### REMOVED req-p3e003 @ sha256:fde3cb898922: Serverless Summary Hub and read-only WASM Query/MCP API
-
-### REMOVED req-p3e004 @ sha256:c9116c902d34: Opt-in Hibernating Doorbell DO and serverless cost guardrails
-
-### REMOVED req-b1c004 @ sha256:144a10c5195f: Opt-in Cloudflare Edge R2 Artifact pass-through, cumulative quotas, and zero-break CostGuard
-
+- Verified-by: manual:Tests for decommission of a silent host with firing alerts, reconnect after decommission, Hub accepting upgrades but failing transitions, local internet outage.
 
 ## Verification
 
