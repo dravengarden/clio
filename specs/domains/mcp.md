@@ -30,8 +30,7 @@ read-only MCP tools with zero mutating, administrative, or shell-execution capab
    `error_group`, `trace_id`, or policy-enabled `artifact_id` (requiring
    explicit `allow_artifact_evidence: true`, scoped strictly to server-bound
    `tenant_id`, enforcing `max_bytes` against final serialized response JSON
-   with `offset`/`next_offset`; Edge MCP returns explicit `unsupported_on_edge`
-   rather than falling back to logs) returning a deterministic bounded incident
+   with `offset`/`next_offset`) returning a deterministic bounded incident
    packet or bounded artifact preview (`<= 8–16 KiB` default, hard ceiling
    `64 KiB`, `summary` vs `diagnostic` views; `full` requires explicit policy
    opt-in).

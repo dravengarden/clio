@@ -10,7 +10,7 @@ description: Specify release artifact inventory, native executable hygiene and p
 
 The release matrix (`packaging/release-matrix.json`, schema `vela-release-matrix`) enumerates three targets:
 x86_64 and aarch64 Linux musl and aarch64 Apple Darwin. Publish three GitHub archives
-(`vela-{version}-{triple}.tar.gz`), fourteen Cargo crates in dependency order
+(`vela-{version}-{triple}.tar.gz`), thirteen Cargo crates in dependency order
 (`vela-observability-*` libraries and `vela-observability` CLI last), three unscoped npm
 native platform packages (`vela-observability-{linux-x64-musl,linux-arm64-musl,darwin-arm64}`)
 and one unscoped npm launcher (`vela-observability`, last), and three platform-specific
@@ -23,11 +23,11 @@ publishable. See the matrix contract test (`tests/release/matrix.sh`).
 ### req-b20033: Lockstep versions
 
 The authoritative version is the Rust workspace package version; every workspace crate
-inherits it and internal workspace dependencies use exact version pins. The thirteen
+inherits it and internal workspace dependencies use exact version pins. The twelve
 internal libraries are `vela-observability-core`, `vela-observability-meta`,
 `vela-observability-compute`, `vela-observability-cel`, `vela-observability-promql`,
 `vela-observability-otlp`, `vela-observability-fs`, `vela-observability-sources`,
-`vela-observability-query`, `vela-observability-mcp`, `vela-observability-spool`,
+`vela-observability-query`, `vela-observability-mcp`,
 `vela-observability-wasm`, and `vela-observability-server` (exposing `vela_*` Rust
 library crates). Publish `vela-observability` (installing the `vela` CLI binary) last.
 Generate artifact and wrapper metadata from that version. Cargo package manifests must

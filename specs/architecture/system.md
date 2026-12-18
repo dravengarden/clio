@@ -93,16 +93,14 @@ deterministic federation merger, application status derivation, and incident
 packet assembly used identically by `vela-observability`, `vela-mcp`, and the separated
 read-only HTTP query/MCP surface in `vela-server`, while `vela-wasm` exposes
 the canonical `vela-core` validation, hashing, status, and merge primitives
-to serverless edge runtimes (`edge/cloudflare`) with identical semantics.
+to serverless runtimes with identical semantics.
 `vela-observability` reads local stores directly for query, trace, aggregation, metrics,
 errors, status, slow-trace inspection, release comparison, tail, and statistics
-without requiring a running collector, hub, relay, serverless worker, or remote
+without requiring a running collector, Hub, serverless worker, or remote
 sink. Zero-daemon cross-machine diagnostics run over `vela exec` via SSH or
 local Unix sockets without shell interpolation, while `targets.toml`
 additionally supports authenticated `https://` (and loopback `http://`)
-read-only query targets. Durable best-effort outbound spooling and paced
-recovery drain live in `vela-spool` and standalone `vela ship` without
-blocking local ingestion. Multi-source queries continue to support independent
+read-only query targets. Multi-source queries continue to support independent
 backends via `vela-sources`; coverage, resolution, freshness, and source/target
 attempts distinguish verified evidence from missing or unverifiable input.
 
