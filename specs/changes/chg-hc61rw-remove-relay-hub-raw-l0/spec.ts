@@ -24,4 +24,11 @@ export default defineSpecChange({
     at: "2026-12-18T14:17:30.427Z",
     by: "draven <dravengarden@gmail.com>",
   },
+  amendments: [
+    {
+      reason: "Fix two federation test anchor identities (drop the tests:: segment)",
+      at: "2026-12-18T14:18:19.179Z",
+      priorDigest: "sha256:630750c5d93dd2e94bd1dfea695f3e4ee271e007357c151150643ff1548a4a5d",
+    },
+  ],
 });

@@ -481,8 +481,8 @@ and `wasm32`):
 - Verified-by: `test:rust/crates/vela-core/src/protocol.rs::federated_log_merge_preserves_adr0004_discard_boundary`
 - Verified-by: `test:rust/crates/vela-core/src/protocol.rs::federated_topk_reports_uncertainty_when_omitted_upper_bound_exists`
 - Verified-by: `test:rust/crates/vela-core/src/protocol.rs::partition_disjointness_rejects_hub_and_edge_overlap`
-- Verified-by: `test:rust/crates/vela-query/src/federation.rs::tests::partitions_prove_disjointness_by_canonical_identity`
-- Verified-by: `test:rust/crates/vela-query/src/federation.rs::tests::mixed_resolutions_must_not_overlap_in_time`
+- Verified-by: `test:rust/crates/vela-query/src/federation.rs::partitions_prove_disjointness_by_canonical_identity`
+- Verified-by: `test:rust/crates/vela-query/src/federation.rs::mixed_resolutions_must_not_overlap_in_time`
 
 ## Verification
 
