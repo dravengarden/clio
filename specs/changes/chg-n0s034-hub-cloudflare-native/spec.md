@@ -54,7 +54,7 @@ Rejected sub-options:
 |---|---|---|
 | Application | host | Official OTel SDK over OTLP/HTTP to loopback `127.0.0.1:4318`. No Vela SDK. |
 | `vela serve` | host | Ingest, storage, rules, error grouping, local query. Opens no non-loopback listener and holds no Hub credential. Owns the durable `(seq_epoch, seq)` transition counter and durable transition handoff. Exposes a dedicated Unix query socket for `vela uplink` that enforces a server-side `ExecPolicy` ceiling. |
-| `vela uplink` | host, separate UID | Holds the per-host Ed25519 key. Keeps one outbound WebSocket to the Hub. Forwards transitions and snapshots. Executes Hub drill-down through the query socket. Owns the fallback webhook. Replaces `vela ship`; reuses `vela-spool` for the durable handoff. |
+| `vela uplink` | host, separate UID | Holds the per-host Ed25519 key. Keeps one outbound WebSocket to the Hub. Forwards transitions and snapshots. Executes Hub drill-down through the query socket. Owns the fallback webhook. Replaces `vela ship`. |
 | Hub Worker | Cloudflare | Entry, caller auth, server handshake verification, routing, static dashboard assets. |
 | `NodeDO` | Cloudflare, one per enrolled host | Holds that host's hibernating WebSocket, alert instance state, notify decision, webhook outbox, dead-man for that host, and drill-down proxy. |
 | `FleetDO` | Cloudflare, one | Host registry (enroll, decommission, enrolled public keys), global silences, listing index, and never-connected detection. Cold; woken only by admin actions and a sparse alarm. |
@@ -224,12 +224,10 @@ WebSocket DO costs about 330k GB-s per host per month.
   `specs/domains/hub.md`. Removals and edits to existing requirements happen
   in the P1 change package. That package must carry MODIFIED or REMOVED
   deltas for at least the following:
-  - **Remove** req-p2s003, req-c0r001, req-p3e002, req-p3e003, req-p3e004 and
-    req-b1c004. Before removing req-p2s003, move the `BatchEnvelopeV1`
-    definition and `contracts/batch-envelope-v1.json` into a retained
-    requirement, because it is still used by `vela-spool` and `vela-wasm`.
-  - **Modify** req-p2s001 and req-a0f002 (spool and cursor semantics without
-    `vela ship`, Relay or Hub disjointness).
+  - **Remove** req-p2s003, req-c0r001, req-p3e002, req-p3e003, req-p3e004,
+    req-b1c004, req-p2s001 and req-a0f002. `vela-spool`, `BatchEnvelopeV1`
+    and `contracts/batch-envelope-v1.json` only served the removed Hub and
+    Relay and are deleted; the P3 Hub defines its own frame contract.
   - **Modify** req-p2s002 (its Verified-by points at a relay test).
   - **Modify** req-b20031 (`configuration.md`) and req-a1m001
     (`meta-observability.md`), which reference `vela ship`.
@@ -262,7 +260,6 @@ WebSocket DO costs about 330k GB-s per host per month.
   - the local `[query_api]`, `[artifacts_api]`, `[assertions_api]` and
     `[pins_api]`;
   - server-side artifacts (req-b1c001..003);
-  - `vela-spool`, repurposed for the transition handoff.
 - **ADR.** ADR-0009 is superseded by a new ADR, "Hub is Cloudflare-native;
   no raw off-host export", written in P1.
 - **Phasing** (separate change packages, in order):

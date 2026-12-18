@@ -15,4 +15,11 @@ export default defineSpecChange({
     at: "2026-12-18T13:26:22.802Z",
     by: "draven <dravengarden@gmail.com>",
   },
+  amendments: [
+    {
+      reason: "vela-spool and BatchEnvelopeV1 only served the removed Hub/Relay; delete them in P1 instead of repurposing",
+      at: "2026-12-18T13:31:50.935Z",
+      priorDigest: "sha256:758fe6a59dd9cd58c0310109c9674e9cf8a08d4eaf75b3ceb6a80948b4e90665",
+    },
+  ],
 });
