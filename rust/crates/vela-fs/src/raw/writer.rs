@@ -94,6 +94,19 @@ impl Limits {
         Ok(())
     }
 }
+/// A frame written by the current transaction and not yet synced.
+struct Written {
+    file: File,
+    path: PathBuf,
+    offset: u64,
+    bytes: Vec<u8>,
+}
+
+/// The most requests that one transaction commits together.
+pub const MAX_GROUP: usize = 16;
+/// Unsealed WAL frames at which the WAL is sealed.
+const SEAL_FRAMES: usize = 64;
+
 #[derive(Default)]
 pub struct Outcome {
     pub accepted: Vec<usize>,
@@ -842,7 +855,8 @@ impl Writer {
         self.needs_reload = false;
         Ok(())
     }
-    fn write_frame(&mut self, rows: &[Record], data: &[u8], peak: u64) -> io::Result<()> {
+    /// Append a frame without syncing it; [`Self::sync_frames`] syncs and verifies.
+    fn write_frame(&mut self, rows: &[Record], data: &[u8], peak: u64) -> io::Result<Written> {
         let first = rows.iter().map(|r| r.sequence).min().ok_or_else(invalid)?;
         let last = rows.iter().map(|r| r.sequence).max().ok_or_else(invalid)?;
         let (file, offset) = self
@@ -855,6 +869,9 @@ impl Writer {
                 Ok::<_, io::Error>((f.file, f.offset.checked_add(f.len).ok_or_else(invalid)?))
             })?;
         let bytes = zstd::bulk::compress(data, 1)?;
+        if zstd::bulk::decompress(&bytes, data.len())? != data {
+            return Err(invalid());
+        }
         let f = Frame {
             block: false,
             format: 1,
@@ -884,8 +901,8 @@ impl Writer {
         // Earlier frames of this transaction are included in bytes().
         let metadata = encoded_len(&self.m)? + encoded_len(&f)? + 256;
         self.room(peak, bytes.len() + metadata)?;
+        let mut wal = secure::open_evidence_file_rw(&path, true, self.access)?;
         {
-            let mut wal = secure::open_evidence_file_rw(&path, true, self.access)?;
             if wal.metadata()?.len() != offset {
                 return Err(invalid());
             }
@@ -898,18 +915,32 @@ impl Writer {
             wrote(bytes.len());
             self.added(bytes.len());
             boundary("wal_written")?;
-            wal.sync_all()?;
-            // The directory is synced with the manifest, before CURRENT refers to it.
-            boundary("wal_synced")?;
         }
-        // Read the durable frame back. Equal bytes hold equal records.
-        let file = secure::open_regular_file_read(&path)?;
-        if super::pread(&file, offset, bytes.len())? != bytes
-            || zstd::bulk::decompress(&bytes, data.len())? != data
-        {
-            return Err(invalid());
-        }
+        let written = Written {
+            file: wal,
+            path,
+            offset,
+            bytes,
+        };
         self.m.frames.push(f);
+        Ok(written)
+    }
+
+    /// Sync the frames of a transaction once, then read each back. Equal
+    /// bytes hold equal records. Frames of one file follow on each other.
+    fn sync_frames(frames: &[Written]) -> io::Result<()> {
+        for (i, w) in frames.iter().enumerate() {
+            if frames.get(i + 1).is_none_or(|next| next.path != w.path) {
+                w.file.sync_all()?;
+            }
+        }
+        // The directory is synced with the manifest, before CURRENT refers to it.
+        boundary("wal_synced")?;
+        for w in frames {
+            if super::pread(&w.file, w.offset, w.bytes.len())? != w.bytes {
+                return Err(invalid());
+            }
+        }
         Ok(())
     }
 
@@ -1010,7 +1041,7 @@ impl Writer {
                                 / merge::DAY))
         }) || self.m.wal_bytes() >= self.limits.resident_bytes.min(16 << 20) / 4
             || self.m.wal_bytes() as u64 > b.cap / 16
-            || self.m.frames.iter().filter(|f| !f.block).count() >= 64
+            || self.m.frames.iter().filter(|f| !f.block).count() >= SEAL_FRAMES
             || self.under_pressure(b)?;
         if seal {
             self.compact(b)?;
@@ -1055,6 +1086,26 @@ impl Writer {
         losses: impl IntoIterator<Item = Loss>,
         b: Budget,
     ) -> Result<Outcome, WriteError> {
+        let mut one = Some((points, losses));
+        let mut outcomes = self.append_group(&mut std::iter::from_fn(|| one.take()), b)?;
+        outcomes.pop().ok_or_else(|| invalid().into())
+    }
+
+    /// Commit the requests of `members` in one transaction with one WAL sync
+    /// and one publication. Each request gets its own frame and outcome, as
+    /// if they had been appended one after another. Members are taken only
+    /// while the group has room; the others stay in `members`. The first is
+    /// always taken.
+    pub fn append_group<I, L, P>(
+        &mut self,
+        members: &mut impl Iterator<Item = (I, L)>,
+        b: Budget,
+    ) -> Result<Vec<Outcome>, WriteError>
+    where
+        I: IntoIterator<Item = Result<P, Loss>>,
+        L: IntoIterator<Item = Loss>,
+        P: Into<Incoming>,
+    {
         // Never open promotion inputs or poll a paused merge on the ingest path.
         if let Err(e) = self.maintain_wal(b)
             && (self.needs_reload
@@ -1065,13 +1116,48 @@ impl Writer {
         {
             return Err(e.into());
         }
-        self.transaction(b, |w| w.stage_append(points, losses, b))
+        self.transaction(b, |w| w.stage_group(members, b))
     }
 
-    fn stage_append<P: Into<Incoming>>(
+    fn stage_group<I, L, P>(
+        &mut self,
+        members: &mut impl Iterator<Item = (I, L)>,
+        b: Budget,
+    ) -> io::Result<Vec<Outcome>>
+    where
+        I: IntoIterator<Item = Result<P, Loss>>,
+        L: IntoIterator<Item = Loss>,
+        P: Into<Incoming>,
+    {
+        let unsealed = self.m.frames.iter().filter(|f| !f.block).count();
+        let room = MAX_GROUP.min(SEAL_FRAMES.saturating_sub(unsealed)).max(1);
+        let start = self.used()?;
+        let half = start.saturating_add(b.peak.min(b.cap).saturating_sub(start) / 2);
+        let mut outcomes = Vec::new();
+        let mut frames = Vec::new();
+        while outcomes.len() < room && (outcomes.is_empty() || self.used()? <= half) {
+            let Some((points, losses)) = members.next() else {
+                break;
+            };
+            outcomes.push(self.stage_member(points, losses, &mut frames, b)?);
+        }
+        if !frames.is_empty() {
+            Self::sync_frames(&frames)?;
+            let position = Some(self.m.position());
+            for outcome in &mut outcomes {
+                if !outcome.accepted.is_empty() {
+                    outcome.position.clone_from(&position);
+                }
+            }
+        }
+        Ok(outcomes)
+    }
+
+    fn stage_member<P: Into<Incoming>>(
         &mut self,
         points: impl IntoIterator<Item = Result<P, Loss>>,
         losses: impl IntoIterator<Item = Loss>,
+        frames: &mut Vec<Written>,
         b: Budget,
     ) -> io::Result<Outcome> {
         for loss in losses {
@@ -1141,9 +1227,8 @@ impl Writer {
             }
             let text = text.finish();
             self.text = (text.len() + text.len() / 8).min(1 << 20);
-            self.write_frame(&rows, &text, b.peak.min(b.cap))?;
+            frames.push(self.write_frame(&rows, &text, b.peak.min(b.cap))?);
             self.wal.append(&mut rows);
-            result.position = Some(self.m.position());
         }
         Ok(result)
     }

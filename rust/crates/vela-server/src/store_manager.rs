@@ -853,10 +853,68 @@ fn scrub_definitions<T>(batch: &mut [(Arc<Definition>, T)]) -> ServiceCache {
     services
 }
 
+/// A raw metric request waiting for a group commit (req-g7c4m2).
+struct Request {
+    id: u64,
+    points: Vec<OtlpMetricPoint>,
+    losses: Vec<raw::Loss>,
+}
+/// How a group commit failed for a member.
+#[derive(Clone, Copy)]
+enum Failure {
+    /// Nothing became visible; the client may retry.
+    Retryable,
+    /// Publication may have happened.
+    Visible,
+}
+/// The points of a request, returned to it, and its outcome.
+type Answer = (Vec<OtlpMetricPoint>, Result<raw::Outcome, Failure>);
+#[derive(Default)]
+struct QueueState {
+    leading: bool,
+    next: u64,
+    waiting: std::collections::VecDeque<Request>,
+    answers: HashMap<u64, Answer>,
+}
+#[derive(Default)]
+struct MetricQueue {
+    state: Mutex<QueueState>,
+    ready: std::sync::Condvar,
+}
+/// Answers the members of a group as uncertain if its leader panics, so
+/// that no follower waits forever.
+struct Lead<'a> {
+    queue: &'a MetricQueue,
+    ids: Vec<u64>,
+}
+impl Drop for Lead<'_> {
+    fn drop(&mut self) {
+        if self.ids.is_empty() {
+            return;
+        }
+        let mut state = self
+            .queue
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The leader itself unwinds; its followers get an answer.
+        for id in self.ids.drain(..).skip(1) {
+            state
+                .answers
+                .entry(id)
+                .or_insert_with(|| (vec![], Err(Failure::Visible)));
+        }
+        state.leading = false;
+        drop(state);
+        self.queue.ready.notify_all();
+    }
+}
+
 pub struct StreamManager {
     pub(crate) limits: Arc<Limits>,
     raw: Mutex<raw::Writer>,
     series: Mutex<SeriesCache>,
+    metric_queue: MetricQueue,
     raw_watermark: raw::Watermark,
     compute: Option<crate::live::Worker>,
     retention: Option<(vela_compute::Retention, vela_compute::Program)>,
@@ -1228,6 +1286,7 @@ impl StreamManager {
             raw_watermark: raw.watermark(),
             raw: Mutex::new(raw),
             series: Mutex::default(),
+            metric_queue: MetricQueue::default(),
             retention,
             compute: None,
             data_dir,
@@ -2655,6 +2714,143 @@ impl StreamManager {
             r.flush(self);
         }
     }
+    /// Commit one request's points together with the requests waiting
+    /// beside it (req-g7c4m2). The first waiter leads: it commits a group in
+    /// one transaction and answers each member. Nobody waits for more
+    /// requests to arrive; a lone request commits at once.
+    fn commit_raw(
+        &self,
+        points: Vec<OtlpMetricPoint>,
+        losses: Vec<raw::Loss>,
+    ) -> (Vec<OtlpMetricPoint>, Result<raw::Outcome, Failure>) {
+        let queue = &self.metric_queue;
+        let lock = || {
+            queue
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        let mut state = lock();
+        let id = state.next;
+        state.next += 1;
+        state.waiting.push_back(Request { id, points, losses });
+        loop {
+            if let Some(answer) = state.answers.remove(&id) {
+                return answer;
+            }
+            if !state.leading && state.waiting.front().is_some_and(|r| r.id == id) {
+                break;
+            }
+            state = queue
+                .ready
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        state.leading = true;
+        let n = state.waiting.len().min(raw::MAX_GROUP);
+        let mut group: Vec<Request> = state.waiting.drain(..n).collect();
+        drop(state);
+        // Waiting requests are concurrent, so no order among them is owed.
+        // Earliest samples first keeps the samples of each series in order
+        // when producers send consecutive batches at once.
+        group.sort_by_cached_key(|r| r.points.iter().map(|p| p.time_unix_nano).min());
+        let mut lead = Lead {
+            queue,
+            ids: group.iter().map(|r| r.id).collect(),
+        };
+        let (answers, rest) = self.commit_group(group);
+        let mut state = lock();
+        for request in rest.into_iter().rev() {
+            state.waiting.push_front(request);
+        }
+        state.answers.extend(answers);
+        state.leading = false;
+        lead.ids.clear();
+        drop(lead);
+        queue.ready.notify_all();
+        state
+            .answers
+            .remove(&id)
+            .unwrap_or_else(|| (vec![], Err(Failure::Visible)))
+    }
+
+    /// Commit as many requests of `group` as one transaction takes; return
+    /// their answers and the requests left for the next group.
+    fn commit_group(&self, group: Vec<Request>) -> (Vec<(u64, Answer)>, Vec<Request>) {
+        #[cfg(test)]
+        if group.iter().any(|r| {
+            r.losses
+                .iter()
+                .any(|l| l.cause == "test: panic while leading")
+        }) {
+            panic!("injected group leader panic");
+        }
+        let taken = std::cell::Cell::new(0usize);
+        let result = self.with_raw_budget(false, |writer, budget| {
+            let mut series = self
+                .series
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let samples = std::cell::RefCell::new(Points::new(&mut series));
+            let samples = &samples;
+            let mut members = group.iter().map(|request| {
+                taken.set(taken.get() + 1);
+                let input = request.points.iter().map(move |point| {
+                    let time = point.time_unix_nano;
+                    let reject = |cause: &str| raw::Loss {
+                        cause: cause.into(),
+                        source: sanitize_service_slug(&point.service),
+                        from_ns: time,
+                        through_ns: time,
+                        count: 1,
+                    };
+                    if time < budget.cutoff_ns {
+                        return Err(reject("expired raw metric"));
+                    }
+                    if time > budget.now_ns.saturating_add(300_000_000_000) {
+                        return Err(reject("future raw metric"));
+                    }
+                    samples.borrow_mut().sample(point).ok_or_else(|| {
+                        reject("expected gauge, delta or cumulative sum, explicit or exponential histogram")
+                    })
+                });
+                (input, request.losses.clone())
+            });
+            writer.append_group(&mut members, budget)
+        });
+        let taken = taken.get().max(1).min(group.len());
+        let mut group = group.into_iter();
+        let members: Vec<Request> = group.by_ref().take(taken).collect();
+        let rest = group.collect();
+        let answers = match result {
+            Ok(outcomes) => members
+                .into_iter()
+                .zip(outcomes.into_iter().map(Ok))
+                .map(|(r, outcome)| (r.id, (r.points, outcome)))
+                .collect(),
+            // Nothing became visible: commit each member alone, so that
+            // one request cannot fail another.
+            Err(raw::WriteError::Retryable(_)) if members.len() > 1 => members
+                .into_iter()
+                .map(|r| {
+                    let (mut answers, _) = self.commit_group(vec![r]);
+                    answers.pop().expect("one member")
+                })
+                .collect(),
+            Err(e) => {
+                let failure = match e {
+                    raw::WriteError::Retryable(_) => Failure::Retryable,
+                    raw::WriteError::Visible(_) => Failure::Visible,
+                };
+                members
+                    .into_iter()
+                    .map(|r| (r.id, (r.points, Err(failure))))
+                    .collect()
+            }
+        };
+        (answers, rest)
+    }
+
     pub(crate) fn ingest_raw(
         &self,
         points: Vec<OtlpMetricPoint>,
@@ -2670,33 +2866,7 @@ impl StreamManager {
             out.retryable_storage_failure = true;
             return out;
         }
-        let result = self.with_raw_budget(false, |writer, budget| {
-            let mut series = self
-                .series
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut samples = Points::new(&mut series);
-            let input = points.iter().map(|point| {
-                let time = point.time_unix_nano;
-                let reject = |cause: &str| raw::Loss {
-                    cause: cause.into(),
-                    source: sanitize_service_slug(&point.service),
-                    from_ns: time,
-                    through_ns: time,
-                    count: 1,
-                };
-                if time < budget.cutoff_ns {
-                    return Err(reject("expired raw metric"));
-                }
-                if time > budget.now_ns.saturating_add(300_000_000_000) {
-                    return Err(reject("future raw metric"));
-                }
-                samples.sample(point).ok_or_else(|| {
-                    reject("expected gauge, delta or cumulative sum, explicit or exponential histogram")
-                })
-            });
-            writer.append(input, losses, budget)
-        });
+        let (points, result) = self.commit_raw(points, losses);
         if let Ok(r) = result {
             out.accepted = r.accepted.len() as u64;
             out.rejected = r.rejected;
@@ -2733,7 +2903,7 @@ impl StreamManager {
             self.metrics_dropped
                 .fetch_add(points.len() as u64, Ordering::Relaxed);
             out.storage_failed = (points.len() as u64).max(1);
-            if matches!(result, Err(raw::WriteError::Visible(_))) {
+            if matches!(result, Err(Failure::Visible)) {
                 out.nonretryable_storage_failure = true;
                 out.set_error("raw metric publication uncertain");
             } else {
@@ -7866,6 +8036,158 @@ mod tests {
         assert!(!dir.join(raw::ROOT).join("UNCERTAIN").exists());
         drop(hold);
         assert_eq!(mgr.ingest_metrics(raw_batch()).accepted, 1);
+        drop(mgr);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn raw_generation(dir: &Path) -> u64 {
+        let current = fs::read(dir.join(raw::ROOT).join("CURRENT")).unwrap();
+        serde_json::from_slice::<(u64, serde_json::Value)>(&current)
+            .unwrap()
+            .0
+    }
+
+    /// Wait until `n` requests are queued behind a leader.
+    fn wait_for_queue(mgr: &StreamManager, n: usize) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while mgr.metric_queue.state.lock().unwrap().waiting.len() < n {
+            assert!(Instant::now() < deadline, "requests did not queue");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn concurrent_metric_requests_share_publication() {
+        let dir = std::env::temp_dir().join(format!("vela-raw-group-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mgr = Arc::new(StreamManager::open(&test_cfg(&dir), None).unwrap());
+        assert_eq!(mgr.ingest_metrics(raw_batch()).accepted, 1);
+        let generation = raw_generation(&dir);
+        // The first request leads alone and waits for the writer; the
+        // others arrive meanwhile and are committed together after it.
+        let writer = mgr.raw.lock().unwrap();
+        let spawn = |mgr: &Arc<StreamManager>| {
+            let mgr = Arc::clone(mgr);
+            std::thread::spawn(move || mgr.ingest_metrics(raw_batch()))
+        };
+        let first = spawn(&mgr);
+        while !mgr.metric_queue.state.lock().unwrap().leading {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let others: Vec<_> = (0..8).map(|_| spawn(&mgr)).collect();
+        wait_for_queue(&mgr, 8);
+        drop(writer);
+        let first = first.join().unwrap();
+        let others: Vec<_> = others.into_iter().map(|t| t.join().unwrap()).collect();
+        assert_eq!(first.accepted, 1);
+        assert_eq!(first.metric_position.unwrap().sequence, 2);
+        for out in &others {
+            assert_eq!(out.accepted, 1);
+            assert_eq!(out.storage_failed, 0);
+            assert_eq!(out.metric_position.as_ref().unwrap().sequence, 10);
+        }
+        // Two publications for nine requests.
+        assert_eq!(raw_generation(&dir), generation + 2);
+        assert_eq!(raw::read_raw(&dir, 0, u64::MAX).records.len(), 10);
+        let state = mgr.metric_queue.state.lock().unwrap();
+        assert!(!state.leading && state.waiting.is_empty() && state.answers.is_empty());
+        drop(state);
+        drop(mgr);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn raw_batch_at(time_ns: u64) -> Vec<OtlpMetricPoint> {
+        let json = format!(
+            r#"{{"resourceMetrics":[{{"scopeMetrics":[{{"metrics":[
+            {{"name":"temperature","gauge":{{"dataPoints":[{{"asInt":"7","timeUnixNano":"{time_ns}"}}]}}}}
+        ]}}]}}]}}"#
+        );
+        vela_otlp::decode_metrics_json(&json, now_epoch_ms() * 1_000_000)
+            .unwrap()
+            .points
+    }
+
+    #[test]
+    fn group_commit_orders_members_by_earliest_sample() {
+        let dir = std::env::temp_dir().join(format!("vela-raw-order-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut cfg = test_cfg(&dir);
+        cfg.signals.metrics.raw.overlap_chunks = 1;
+        let mgr = Arc::new(StreamManager::open(&cfg, None).unwrap());
+        let now = now_epoch_ms() * 1_000_000;
+        let writer = mgr.raw.lock().unwrap();
+        let ingest = |mgr: &Arc<StreamManager>, time: u64| {
+            let mgr = Arc::clone(mgr);
+            std::thread::spawn(move || mgr.ingest_metrics(raw_batch_at(time)))
+        };
+        let first = ingest(&mgr, now - 60_000_000_000);
+        while !mgr.metric_queue.state.lock().unwrap().leading {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Concurrent batches of one series arrive newest first.
+        let mut later = vec![];
+        for (n, minutes) in [3u64, 2, 1].into_iter().enumerate() {
+            later.push(ingest(
+                &mgr,
+                now - 60_000_000_000 + minutes * 10_000_000_000,
+            ));
+            wait_for_queue(&mgr, n + 1);
+        }
+        drop(writer);
+        assert_eq!(first.join().unwrap().accepted, 1);
+        for out in later {
+            let out = out.join().unwrap();
+            assert_eq!((out.accepted, out.rejected), (1, 0));
+        }
+        let view = raw::read_raw(&dir, 0, u64::MAX);
+        assert!(view.losses.is_empty(), "{:?}", view.losses);
+        drop(mgr);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn group_leader_panic_answers_followers() {
+        let dir = std::env::temp_dir().join(format!("vela-raw-panic-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mgr = Arc::new(StreamManager::open(&test_cfg(&dir), None).unwrap());
+        let writer = mgr.raw.lock().unwrap();
+        let ingest = |mgr: &Arc<StreamManager>, panic: bool| {
+            let mgr = Arc::clone(mgr);
+            let losses = if panic {
+                vec![raw::Loss {
+                    source: "test".into(),
+                    cause: "test: panic while leading".into(),
+                    from_ns: 1,
+                    through_ns: 1,
+                    count: 1,
+                }]
+            } else {
+                vec![]
+            };
+            std::thread::spawn(move || mgr.ingest_raw(raw_batch(), losses))
+        };
+        let first = ingest(&mgr, false);
+        while !mgr.metric_queue.state.lock().unwrap().leading {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let leader = ingest(&mgr, true);
+        wait_for_queue(&mgr, 1);
+        let follower = ingest(&mgr, false);
+        wait_for_queue(&mgr, 2);
+        drop(writer);
+        assert_eq!(first.join().unwrap().accepted, 1);
+        // The next leader panics; its follower must not wait forever and
+        // must not be told to retry.
+        assert!(leader.join().is_err());
+        let follower = follower.join().unwrap();
+        assert!(follower.nonretryable_storage_failure);
+        assert!(!follower.retryable_storage_failure);
+        // Later requests commit normally.
+        let after = mgr.ingest_metrics(raw_batch());
+        assert_eq!(after.accepted, 1);
+        let state = mgr.metric_queue.state.lock().unwrap();
+        assert!(!state.leading && state.waiting.is_empty() && state.answers.is_empty());
+        drop(state);
         drop(mgr);
         fs::remove_dir_all(dir).unwrap();
     }

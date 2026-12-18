@@ -2542,3 +2542,141 @@ fn distinct_series_limit_unions_overlapping_dictionaries() {
         "max_scanned_samples"
     );
 }
+
+/// Requests of the group test: some accepted, some expired, one with a
+/// decode loss of its own.
+fn group_requests() -> Vec<(Vec<Sample>, Vec<Loss>)> {
+    (0..20u64)
+        .map(|i| {
+            let mut rows = vec![point(100 + i), point(5)];
+            if i % 3 == 0 {
+                let mut other = point(200 + i);
+                Arc::make_mut(&mut other.series).name = format!("series-{i}").into();
+                rows.push(other);
+            }
+            let losses = if i == 7 {
+                vec![Loss {
+                    source: "decoder".into(),
+                    cause: "malformed".into(),
+                    from_ns: 50,
+                    through_ns: 50,
+                    count: 2,
+                }]
+            } else {
+                vec![]
+            };
+            (rows, losses)
+        })
+        .collect()
+}
+
+fn summary(o: &Outcome) -> (Vec<usize>, u64, Option<String>) {
+    (o.accepted.clone(), o.rejected, o.reason.clone())
+}
+
+#[test]
+fn group_commit_matches_sequential_commits() {
+    let requests = group_requests();
+    let one = Temp::new();
+    let mut w = one.writer();
+    let sequential: Vec<_> = requests
+        .iter()
+        .map(|(rows, losses)| {
+            w.append(rows.iter().cloned().map(Ok), losses.clone(), B)
+                .unwrap()
+        })
+        .collect();
+
+    let group = Temp::new();
+    let mut w = group.writer();
+    let mut members = requests
+        .iter()
+        .map(|(rows, losses)| (rows.iter().cloned().map(Ok), losses.clone()));
+    let first = w.append_group(&mut members, B).unwrap();
+    // One publication for the first MAX_GROUP requests; the rest wait.
+    assert_eq!(first.len(), MAX_GROUP);
+    assert_eq!(group.manifest().generation, 1);
+    assert_eq!(group.manifest().frames.len(), MAX_GROUP);
+    let position = first[0].position.clone().unwrap();
+    assert!(first.iter().all(|o| o.position.as_ref() == Some(&position)));
+    assert_eq!(
+        position.sequence,
+        sequential[MAX_GROUP - 1]
+            .position
+            .as_ref()
+            .unwrap()
+            .sequence
+    );
+    let rest = w.append_group(&mut members, B).unwrap();
+    assert_eq!(rest.len(), requests.len() - MAX_GROUP);
+    assert!(members.next().is_none());
+    assert_eq!(w.used().unwrap(), w.bytes().unwrap());
+
+    let grouped: Vec<_> = first.iter().chain(&rest).map(summary).collect();
+    assert_eq!(grouped, sequential.iter().map(summary).collect::<Vec<_>>());
+    let (a, b) = (one.read(), group.read());
+    assert_eq!(
+        serde_json::to_value(&a.records).unwrap(),
+        serde_json::to_value(&b.records).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_value(&a.losses).unwrap(),
+        serde_json::to_value(&b.losses).unwrap()
+    );
+    assert_eq!((a.coverage, a.reasons), (b.coverage, b.reasons));
+
+    // A group never passes the frames left before the WAL is sealed.
+    let d = Temp::new();
+    let mut w = d.writer();
+    for i in 0..60 {
+        append(&mut w, vec![point(1_000 + i)]);
+    }
+    let mut members = (0..10u64).map(|i| ([Ok(point(2_000 + i))], []));
+    assert_eq!(w.append_group(&mut members, B).unwrap().len(), 4);
+}
+
+#[test]
+fn group_commit_isolates_retryable_failures() {
+    let d = Temp::new();
+    let mut w = d.writer();
+    append(&mut w, vec![point(10)]);
+    let before = w.bytes().unwrap();
+    let generation = d.manifest().generation;
+    for stage in ["short_wal", "wal_synced", "manifest_synced"] {
+        writer::FAIL.set(stage);
+        let mut members = (0..3u64).map(|i| ([Ok(point(20 + i))], []));
+        let failure = w.append_group(&mut members, B);
+        writer::FAIL.set("");
+        assert!(matches!(failure, Err(WriteError::Retryable(_))), "{stage}");
+        // Nothing of the group is visible or left behind.
+        assert_eq!(w.bytes().unwrap(), before, "{stage}");
+        assert_eq!(d.manifest().generation, generation, "{stage}");
+        assert_eq!(d.read().records.len(), 1, "{stage}");
+    }
+    // Committed alone, each member gets the outcome it would have had.
+    for i in 0..3u64 {
+        let outcome = append(&mut w, vec![point(20 + i)]);
+        assert_eq!(outcome.accepted, [0]);
+        assert_eq!(outcome.position.unwrap().sequence, i + 2);
+    }
+    // An interruption after the single sync leaves every member or none.
+    for stage in ["wal_synced", "manifest_synced", "current_synced"] {
+        let d = Temp::new();
+        let mut w = d.writer();
+        append(&mut w, vec![point(10)]);
+        writer::CRASH.set(stage);
+        let interrupted = std::panic::catch_unwind(move || {
+            let mut members = (0..3u64).map(|i| ([Ok(point(20 + i))], []));
+            w.append_group(&mut members, B).unwrap();
+        });
+        writer::CRASH.set("");
+        assert!(interrupted.is_err(), "{stage}");
+        let count = if stage == "current_synced" { 4 } else { 1 };
+        assert_eq!(d.read().records.len(), count, "{stage}");
+        let mut w = d.writer();
+        assert_eq!(
+            append(&mut w, vec![point(30)]).position.unwrap().sequence,
+            count as u64 + 1
+        );
+    }
+}
