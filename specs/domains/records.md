@@ -183,3 +183,28 @@ origin identity on append, and expose a bounded canonical `records` read path:
 - Verified-by: `test:rust/crates/vela-mcp/src/lib.rs::mcp_exposes_five_readonly_tools_and_enforces_discovery_size_caps`
 - Verified-by: `test:rust/crates/vela-mcp/src/lib.rs::mcp_query_evidence_and_columnar_rows_scrub_and_bound_outputs`
 - Verified-by: `check:check-edge`
+
+### req-c7m2e4: Compact record encoding
+
+A stored record line may be compact: it replaces `received_unix_nano` with
+`"vela_c":[<received_unix_nano>,<mask>]`, whose bits name the fields the
+writer omitted, plus the rewrite count of an omitted redaction. Omit only a field whose value equals its derivation from
+the rest of the line: a span's `start_unix_nano` (from `time_unix_nano`),
+`observed_time_unix_nano` (from the span end or, for logs,
+`time_unix_nano`, only when `time_unix_nano` is present and not zero), `duration_ms`
+(from both ends), `event_name` `otel.span`, the span defaults
+`attrs_truncated`, `stack_truncated`, `dropped_count` and `projection`, a
+canonical `severity_text`, and default redaction provenance. Keep the full
+line unless the restored record equals the original in every field.
+Restore compact lines before any filter, projection, export, receipt or
+repair, including in byte-level classification, row views, timestamp
+scanning and prefilters; a prefilter skips a compact line only when its
+needle cannot occur in a restored field. Full and compact lines may share a
+file. Older readers must find compact lines unreadable rather than parse
+them.
+
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::compact_records_read_as_full_records`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::compact_and_full_lines_share_a_file`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::absent_fields_stay_absent_in_compact_lines`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::block_and_reverse_reads_restore_compact_lines`
+- Verified-by: `test:rust/crates/vela-fs/src/prefilter.rs::needles_in_restored_fields_are_not_skipped`

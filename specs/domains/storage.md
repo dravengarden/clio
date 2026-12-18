@@ -20,8 +20,9 @@ owner running or absent and do not lock the stream.
 
 Each stream has `policy.json` and numbered `active-<n>.jsonl` raw
 generations (zero-padded generation numbers), with committed-length
-sidecars (`.len`). Rotation on size or age seals a
-generation and compression publishes `seg-<n>.jsonl.zst` and its
+sidecars (`.len`). Rotation on size, age or idleness (no record for
+`seal_idle_seconds`, default 60, `0` disables, in a generation of at least
+64 KiB; only between batches) seals a generation and compression publishes `seg-<n>.jsonl.zst` and its
 `.idx.json` sidecar before retiring raw input. Generation identity comes
 from filenames rather than trusting the index's file field. Readers select
 one representation of a generation, not both. Older layouts remain
@@ -29,6 +30,7 @@ readable.
 
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::records_are_readable_before_and_after_compression_exactly_once`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::legacy_layout_stays_readable_and_sidecar_file_field_is_not_trusted`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::idle_generations_are_sealed`
 
 ### req-8n5r3x: Committed prefix and durability
 
