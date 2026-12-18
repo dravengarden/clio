@@ -22,9 +22,9 @@ metrics; nothing implements it.
 ## Design
 
 **Leader and followers.** A request that has decoded its points enqueues
-them and waits. If no commit is running, it becomes the leader: it takes the
-raw writer lock, takes the waiting requests in arrival order (itself first),
-commits them in one transaction and gives each its own outcome. A request
+them and waits. If no commit is running, the first waiter becomes the leader: it
+takes up to 16 waiting requests in arrival order, commits them in one
+transaction and gives each its own outcome. A request
 that arrives during a commit waits for the next group, whose leader is the
 first waiter. There is no timer and no wait for more requests: a lone
 request commits at once, so single-connection latency does not change.
@@ -33,8 +33,17 @@ request commits at once, so single-connection latency does not change.
 request is staged as today, with its own frame. Per-request limits (128
 partitions, half a frame, the decode-loss ledger) apply to each request on
 its own, not to the group. Limits that already add up across requests (WAL
-workspace, resident bytes, series and labels, services) add up in arrival
-order as if the requests had been committed one after another. The frames
+workspace, resident bytes, series and labels, services, out-of-order
+overlap) add up as if the requests had been committed one after another.
+
+**Order within a group.** The members of a group are concurrent, so no
+order among them is owed to any client. They are staged by their earliest
+sample time, ties in arrival order. A producer such as the OpenTelemetry
+Collector, which exports consecutive batches of the same series on several
+connections at once, then stays in order per series. Staged in arrival
+order, a group of 16 such requests reached the overlap limit and lost 46%
+of the points in the benchmark below; sorted, it lost fewer than
+sequential commits did. The frames
 are appended to the WAL file, which is synced once; then the manifest and
 `CURRENT` are published once. Each frame is read back and verified as today.
 
@@ -73,7 +82,9 @@ sync and a single publication. Never delay a request to collect others; a
 group holds only requests already waiting. Bound a group to 16 requests,
 the frames remaining before the seal threshold and one transaction's WAL
 workspace. Stage each request in its own frame with per-request limits, and
-cumulative limits in arrival order. Give each request its own accepted and
+order members by their earliest sample time, ties in arrival order, so
+that cumulative limits, including the out-of-order overlap limit, apply as
+if they had been committed one by one in that order. Give each request its own accepted and
 rejected counts and the group's committed position. On a failure before
 visibility, roll back and commit the members one by one. On uncertain
 publication or a leader panic, answer every unanswered member as
@@ -83,6 +94,7 @@ non-retryable.
 - Verified-by: test:rust/crates/vela-fs/src/raw/tests.rs::group_commit_isolates_retryable_failures
 - Verified-by: test:rust/crates/vela-server/src/store_manager.rs::concurrent_metric_requests_share_publication
 - Verified-by: test:rust/crates/vela-server/src/store_manager.rs::group_leader_panic_answers_followers
+- Verified-by: test:rust/crates/vela-server/src/store_manager.rs::group_commit_orders_members_by_earliest_sample
 
 ## Verification
 
@@ -93,5 +105,7 @@ non-retryable.
 - **Benchmark** (release build, 300,800 points / 720 requests, as in the last
   round): 1, 4 and 16 concurrent connections, before and after. Expect 1
   connection unchanged within noise; more throughput and fewer `fsync` per
-  request at 4 and 16 connections. Report CPU, p50/p99 latency and points/s.
+  request at 4 and 16 connections, and no more points lost to the overlap
+  limit than sequential commits. Report CPU, p50/p99 latency, points/s and
+  stored losses by cause.
 - `nix develop -c just check` and `nix develop -c just release-tooling-check`.
