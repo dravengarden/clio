@@ -29,7 +29,6 @@ zstdcat /var/lib/myapp/logs/seg-*.jsonl.zst | jq -c 'select(.severity_number >= 
   seg-<n>.jsonl.zst                 # finished file, zstd with content checksum, immutable
   seg-<n>.idx.json                  # index; its presence marks the segment complete
   seg-<n>.blocks                    # what each block of the segment contains
-  checks.json                       # when segments were last read in full
 ```
 
 `<n>` is a 20-digit, zero-padded, increasing file number. Only the owner
@@ -95,11 +94,18 @@ it. Field semantics are in [otel-mapping.md](otel-mapping.md).
 
 ### Index (`seg-<n>.idx.json`)
 
-New seals write v6. Keep v5 segments in place. Both verify metadata
-and the entire compressed payload before excluding candidates. Alongside
-time, severity, service, ID and event hints, v6 adds optional bounded Bloom
-filters for exact units and ASCII-folded tokens and their three-byte
-fragments. Positive probes require a normal scan. Short needles or
+New seals write v7. Keep v5 and v6 segments in place until retention removes
+them. A v7 payload ends with a seal trailer: one zstd skippable frame of 48
+bytes with a random seal id, the file number, the number of data frames and
+their total length. Decoders skip it, so `zstdcat` still prints the exact raw
+file. The index names the seal id, and is trusted when its metadata checksum
+matches and the trailer matches it. That costs a `stat` and one read of 48
+bytes, not a read of the payload. Every data frame must have a content
+checksum, which is verified whenever the frame is read. v5 and v6 indexes are
+trusted only after the entire compressed payload matches their payload tag.
+Alongside time, severity, service, ID and event hints, v6 and later add optional
+bounded Bloom filters for exact units and ASCII-folded tokens and their
+three-byte fragments. Positive probes require a normal scan. Short needles or
 omitted filters fall back to scanning.
 
 ### Block index (`seg-<n>.blocks`)
@@ -107,18 +113,23 @@ omitted filters fall back to scanning.
 A segment consists of independent zstd frames of about 256 KiB of raw text, each
 with a checksum. This binary file says what each frame contains, so that a query
 reads only those that can match. It holds nothing that is not in the segment or
-its index. You can delete it: queries then take longer and return the same.
-Older versions of Vela ignore it.
+its index. It names the seal id of its payload, and the metadata checksum of its
+index. You can delete it: queries then take longer and return the same. Older
+versions of Vela ignore it.
 
-It is not written when there is no disk space for it, or when it would be larger
-than both 64 KiB and a quarter of the segment.
+For each block it also holds the exact values of record and resource
+attributes, so that a field equality (`--where key=value`) or a string equality
+in a `--filter` skips blocks without that value. A key with more than 1,024
+values in a block, or a block with more than 256 keys, keeps the block instead.
 
-### `checks.json`
+It is not written when there is no disk space for it. When it would be larger
+than both 64 KiB and a quarter of the segment, the values of the keys with most
+values are left out first, and the file is omitted only when that is not
+enough.
 
-Lists when each segment was last read in full, and which were damaged. `vela
-serve` reads every segment once a day, and `vela maintain --verify` on demand.
-Queries skip blocks only in segments that were sealed or read in full within the
-last 3 days, and did not change since. They verify other segments completely.
+`checks.json`, written by earlier versions, is ignored and deleted by the owner.
+`vela maintain --verify` reads every segment in full on demand, also while
+`vela serve` runs, and records nothing.
 
 ### `pruned.json`
 

@@ -3,8 +3,8 @@
 
 use crate::blocks::{Block, BlockReader, Blocks};
 use crate::prefilter::{FilePrefilter, LinePrefilter};
-use crate::{MetaTrust, SegmentMeta, TAG_LANES, compute, fs_security, layout};
-use std::collections::{BTreeSet, VecDeque};
+use crate::{MetaTrust, SegmentMeta, compute, fs_security, layout, seal};
+use std::collections::BTreeSet;
 use std::io::{self, BufRead, BufReader, Read};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -429,7 +429,6 @@ pub(crate) fn scan<T: Send, V: Visit<T>>(
         visitor,
         damaged: BTreeSet::new(),
         line: (0, 0),
-        trusts: VecDeque::new(),
         spare: Vec::new(),
     };
     // The visitor can end the scan early, which is no gap.
@@ -484,7 +483,6 @@ struct Scan<'s, 'a, P, V> {
     damaged: BTreeSet<usize>,
     /// An active file, and its number of lines so far.
     line: (usize, u64),
-    trusts: VecDeque<MetaTrust>,
     spare: Vec<Vec<u8>>,
 }
 
@@ -598,23 +596,13 @@ impl<'a, P, V> Scan<'_, 'a, P, V> {
         P: Fn(Row) -> Option<T>,
     {
         let files = self.files;
-        if self.trusts.is_empty() {
-            let ahead: Vec<_> = files[number..]
-                .iter()
-                .filter_map(|file| Some((file.meta.as_ref()?, file.path.as_path())))
-                .filter(|(meta, _)| meta.blocks.is_none())
-                .take(TAG_LANES)
-                .collect();
-            let bytes: u64 = ahead.iter().map(|(meta, _)| meta.compressed_bytes).sum();
-            if !self.pace.batch(bytes as usize) {
-                return ControlFlow::Continue(());
-            }
-            self.trusts = SegmentMeta::trust_for_all(&ahead).into();
+        let path = files[number].path.as_path();
+        // A version 7 index costs a look at the end of its payload. An older
+        // one is checked against all of the payload.
+        if meta.version < 7 && !self.pace.batch(meta.compressed_bytes as usize) {
+            return ControlFlow::Continue(());
         }
-        let trust = self
-            .trusts
-            .pop_front()
-            .unwrap_or(MetaTrust::IntegrityMismatch);
+        let trust = meta.trust_for(path);
         let trusted = trust == MetaTrust::Trusted;
         // Never prune pre-upgrade, unknown-version, or integrity-mismatched segments (R10#25, R14#10).
         if trusted && !self.visitor.wants_segment(meta) {
@@ -644,7 +632,10 @@ impl<'a, P, V> Scan<'_, 'a, P, V> {
             filter.enter((meta.min_ts_ms, meta.max_ts_ms));
         }
         let mut found = Found::new(number);
-        let read = read_compressed(path, self.pace, |line| {
+        // Every frame of a sealed payload has to be checked, and it has to
+        // end where its seal says.
+        let sealed = trusted.and_then(SegmentMeta::expected_trailer);
+        let read = read_compressed(path, sealed, self.pace, |line| {
             let item = decoding.line(line, true, self.pick, &mut found);
             self.visitor.passed(std::mem::replace(&mut found.passed, 0));
             found.lines += 1;
@@ -669,11 +660,15 @@ impl<'a, P, V> Scan<'_, 'a, P, V> {
 /// read was intact.
 fn read_compressed(
     path: &Path,
+    sealed: Option<seal::Trailer>,
     pace: &Pacer,
     mut visit: impl FnMut(&str) -> ControlFlow<()>,
 ) -> io::Result<(bool, ControlFlow<()>)> {
-    let file = fs_security::open_regular_file_read(path)?;
-    let zst = zstd::stream::read::Decoder::new(compute::metered(file, pace, true))?;
+    let file = compute::metered(fs_security::open_regular_file_read(path)?, pace, true);
+    let zst: Box<dyn Read + '_> = match sealed {
+        Some(trailer) => Box::new(seal::Frames::new(file, trailer)?),
+        None => Box::new(zstd::stream::read::Decoder::new(file)?),
+    };
     let mut reader =
         BufReader::with_capacity(SCAN_BUFFER_BYTES, compute::metered(zst, pace, false));
     let mut buf = Vec::with_capacity(4096);

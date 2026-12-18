@@ -4,7 +4,7 @@
 //! - `active-<n>.jsonl` — appended by the single owner, never renamed
 //! - `seg-<n>.jsonl.zst` + `seg-<n>.idx.json` — the index rename completes a segment
 //! - `seg-<n>.blocks` — optional, see [`crate::blocks`]
-//! - `checks.json` — when segments were last verified, see [`crate::checks`]
+//! - `checks.json` — left by earlier versions, ignored, and deleted by the owner
 //!
 //! Legacy (0.1, read-only): `active.jsonl` and `seg-<min>-<max>-<seq>.jsonl.zst` with
 //! `.meta.json` sidecars. Payload names are always derived from the sidecar's own
@@ -163,24 +163,13 @@ pub(crate) fn read_meta(path: &Path) -> Option<SegmentMeta> {
 pub fn list(dir: &Path) -> Result<Listing, FsError> {
     list_paced(dir, None)
 }
-/// [`list`] for a query. The metadata of a recently verified segment comes from
-/// its block index, which has to be used to read it.
+/// [`list`] for a query. The metadata of a segment with a usable block index
+/// comes from that index, which has to be used to read it.
 pub(crate) fn list_for_query(
     dir: &Path,
     pace: Option<&vela_compute::Pacer>,
 ) -> Result<Listing, FsError> {
-    let checks = crate::checks::Checks::load(dir);
-    let mut listing = list_with(dir, pace, |n| {
-        crate::blocks::Blocks::open(dir, n, &checks, pace)
-    })?;
-    listing.unreadable += usize::from(checks.unreadable);
-    for (path, meta) in &mut listing.segments {
-        if meta.blocks.is_none() && checks.found_damaged(path) {
-            // Read what is left of it, and report it whatever this read finds.
-            meta.meta_checksum = None;
-        }
-    }
-    Ok(listing)
+    list_with(dir, pace, |n| crate::blocks::Blocks::open(dir, n, pace))
 }
 pub(crate) fn list_paced(
     dir: &Path,

@@ -116,6 +116,8 @@ impl SummaryBuilder {
                 code_bloom: None,
                 search: None,
                 payload_tag: None,
+                seal: None,
+                frames: None,
                 blocks: None,
                 meta_checksum: None,
                 catalog: None,

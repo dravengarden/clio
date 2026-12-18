@@ -1,17 +1,18 @@
 //! `seg-<n>.blocks`: what each independently compressed part of a sealed
 //! segment contains, so that a query reads only the parts that can match.
 //!
-//! The file only ever saves work. It is bound to its payload and to the version
-//! 6 index, which stays complete. Without a usable file, or when a segment was
-//! not verified recently, readers verify and read the whole payload instead.
+//! The file only ever saves work. It is bound to the seal trailer of its payload
+//! and to the version 7 index, which stays complete. Without a usable file,
+//! readers read the whole payload through that index instead. Every block that
+//! is read is checked against its content checksum.
 //! See `docs/design/storage.md`.
 
 mod build;
 #[cfg(test)]
 mod tests;
 
-use crate::bloom::{double_hash, double_hash_ascii_lower, splitmix64};
-use crate::{SegmentMeta, checks::Checks, fs_security, layout};
+use crate::bloom::{KeyHash, double_hash, double_hash_ascii_lower, splitmix64};
+use crate::{SegmentMeta, fs_security, layout, seal};
 pub(crate) use build::{BlocksBuilder, compress};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read, Seek, SeekFrom};
@@ -19,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use vela_core::{QuerySpec, Severity};
 
-const MAGIC: &[u8; 8] = b"VELABLK\x01";
+const MAGIC: &[u8; 8] = b"VELABLK\x02";
 /// Larger files, and headers, are not read.
 const MAX_FILE_BYTES: u64 = 64 << 20;
 const MAX_HEADER_BYTES: u64 = 16 << 20;
@@ -27,15 +28,31 @@ const MAX_HEADER_BYTES: u64 = 16 << 20;
 const LONGEST_KEY: &str = "duration_ms";
 
 /// One filter for each block and kind, stored kind by kind.
+///
+/// Exact values of fields are in three filters by the number of distinct
+/// values that a key has in the block. `Value` marks every key that occurs, and
+/// holds the values of keys with few of them. It also marks keys whose values
+/// are in `ValueMid` or `ValueHigh`, and keys with too many values to keep.
+/// Without room, those two are left out first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Trace,
     Span,
     Code,
-    Unit,
+    Value,
+    ValueMid,
+    ValueHigh,
     Text,
 }
-const KINDS: [Kind; 5] = [Kind::Trace, Kind::Span, Kind::Code, Kind::Unit, Kind::Text];
+const KINDS: [Kind; 7] = [
+    Kind::Trace,
+    Kind::Span,
+    Kind::Code,
+    Kind::Value,
+    Kind::ValueMid,
+    Kind::ValueHigh,
+    Kind::Text,
+];
 impl Kind {
     /// Bits for each key, and probes. A block read in vain costs far more than
     /// a few bytes, so ids get a false positive rate near 0.3%.
@@ -59,6 +76,31 @@ fn bits(len: usize, probes: u64, (h1, h2): Hash) -> impl Iterator<Item = (usize,
 }
 fn probe(filter: &[u8], probes: u64, key: Hash) -> bool {
     !filter.is_empty() && bits(filter.len(), probes, key).all(|(at, bit)| filter[at] & bit != 0)
+}
+
+/// What an entry of a value filter stands for.
+#[derive(Clone, Copy)]
+enum Entry {
+    /// A key and one of its values.
+    Pair = 0,
+    /// The key occurs in the block.
+    Present = 1,
+    /// The key has more values than the budget; none of them are kept.
+    LeftOut = 2,
+    /// The values of the key are in the `ValueMid` filter.
+    InMid = 3,
+    /// The values of the key are in the `ValueHigh` filter.
+    InHigh = 4,
+}
+/// The length of the key comes first, so that keys and values cannot run
+/// together.
+fn value_hash(entry: Entry, key: &str, value: &[u8]) -> Hash {
+    let mut hash = KeyHash::new();
+    hash.update(&[entry as u8]);
+    hash.update(&(key.len() as u64).to_le_bytes());
+    hash.update(key.as_bytes());
+    hash.update(value);
+    hash.finish()
 }
 
 /// Detects accidental damage, at several bytes for each cycle.
@@ -244,30 +286,20 @@ fn read_header(path: &Path) -> io::Result<(Vec<u8>, u64)> {
     Ok((header, file_len))
 }
 
-/// When segment `n` was sealed, if it has a block index.
-pub(crate) fn sealed_ms(dir: &Path, n: u64) -> Option<u64> {
-    let (header, _) = read_header(&dir.join(layout::blocks_name(n))).ok()?;
-    let mut input = Input(&header[16..]);
-    input.text().ok()?;
-    input.numbers::<4>().ok().map(|numbers| numbers[3])
-}
-
 impl Blocks {
-    /// What the version 6 index of a recently verified segment would say, and
-    /// its blocks. `None` means to use that index.
+    /// What the version 7 index of a segment says, and its blocks. `None`
+    /// means to use that index.
     pub(crate) fn open(
         dir: &Path,
         n: u64,
-        checks: &Checks,
         pace: Option<&vela_compute::Pacer>,
     ) -> Option<SegmentMeta> {
-        Self::read(dir, n, checks, pace).ok().flatten()
+        Self::read(dir, n, pace).ok().flatten()
     }
 
     fn read(
         dir: &Path,
         n: u64,
-        checks: &Checks,
         pace: Option<&vela_compute::Pacer>,
     ) -> io::Result<Option<SegmentMeta>> {
         let payload = dir.join(layout::seg_name(n));
@@ -277,13 +309,28 @@ impl Blocks {
             pace.batch(header.len());
         }
         let mut input = Input(&header[16..]);
-        let tag = input.text()?.to_owned();
-        let [meta_checksum, payload_len, raw_bytes, sealed_ms] = input.numbers()?;
+        let id: [u8; 16] = input.array()?;
+        let [
+            generation,
+            meta_checksum,
+            payload_len,
+            raw_bytes,
+            sealed_ms,
+            frames,
+        ] = input.numbers()?;
         let file = std::fs::symlink_metadata(&payload)?;
-        if !file.is_file()
+        let expected = seal::Trailer {
+            id,
+            generation,
+            frames,
+            data_len: payload_len.checked_sub(seal::LEN).ok_or_else(damaged)?,
+        };
+        if generation != n
+            || !file.is_file()
             || file.len() != payload_len
-            || !checks.trusts(n, sealed_ms, &file)
-            || !names_payload(&dir.join(layout::idx_name(n)), &tag, meta_checksum)?
+            || changed_ms(&file) > sealed_ms
+            || seal::read(&payload)? != (payload_len, Some(expected))
+            || !names_payload(&dir.join(layout::idx_name(n)), &expected, meta_checksum)?
         {
             return Ok(None);
         }
@@ -340,7 +387,12 @@ impl Blocks {
             *section = (at, size, u64::from_le_bytes(input.array()?));
             at = at.checked_add(size as u64).ok_or_else(damaged)?;
         }
-        if !input.0.is_empty() || offset != payload_len || raw != raw_bytes || at != file_len {
+        if !input.0.is_empty()
+            || offset.checked_add(seal::LEN) != Some(payload_len)
+            || parts.len() as u64 != frames
+            || raw != raw_bytes
+            || at != file_len
+        {
             return Err(damaged());
         }
         let mut meta = SegmentMeta::untrusted(layout::seg_name(n));
@@ -362,7 +414,8 @@ impl Blocks {
                 .or_insert(0) += count;
         }
         meta.services.clone_from(&services);
-        meta.payload_tag = Some(tag);
+        meta.seal = Some(expected.id_hex());
+        meta.frames = Some(frames);
         meta.meta_checksum = Some(meta_checksum);
         meta.blocks = Some(Arc::new(Self {
             payload,
@@ -403,6 +456,52 @@ impl Blocks {
             }
         }
     }
+    /// Drop the blocks where `key` has none of `values`. A missing filter, a
+    /// key over its budget and a left-out filter keep a block.
+    fn retain_values(&self, keep: &mut [bool], key: &str, values: &[String]) {
+        if !keep.contains(&true) {
+            return;
+        }
+        let Some(base) = self.section(Kind::Value) else {
+            return;
+        };
+        let (mid, high) = (self.section(Kind::ValueMid), self.section(Kind::ValueHigh));
+        let (_, probes) = Kind::Value.density();
+        let marker = |entry| value_hash(entry, key, &[]);
+        let pairs: Vec<Hash> = values
+            .iter()
+            .map(|value| value_hash(Entry::Pair, key, value.as_bytes()))
+            .collect();
+        for (keep, block) in keep.iter_mut().zip(&self.parts) {
+            let Some((at, len)) = block.filters[Kind::Value as usize] else {
+                continue;
+            };
+            if !*keep {
+                continue;
+            }
+            let base = &base[at..at + len];
+            let has = |hash| probe(base, probes, hash);
+            if !has(marker(Entry::Present)) {
+                *keep = false;
+                continue;
+            }
+            if has(marker(Entry::LeftOut)) || pairs.iter().any(|&pair| has(pair)) {
+                continue;
+            }
+            // A tier filter that was left out keeps every block that uses it.
+            *keep = [
+                (Entry::InMid, Kind::ValueMid, &mid),
+                (Entry::InHigh, Kind::ValueHigh, &high),
+            ]
+            .into_iter()
+            .any(|(entry, kind, section)| {
+                has(marker(entry))
+                    && tier(section.as_deref(), block, kind)
+                        .is_none_or(|tier| pairs.iter().any(|&pair| probe(tier, probes, pair)))
+            });
+        }
+    }
+
     fn retain_any(&self, keep: &mut [bool], kind: Kind, values: &[String]) {
         let keys: Vec<Hash> = values.iter().map(|v| double_hash(v.as_bytes())).collect();
         self.retain(keep, kind, |filter, probes| {
@@ -450,13 +549,14 @@ impl Blocks {
                 }
             }
         }
-        for (kind, value) in [
-            (Kind::Code, spec.code.as_ref()),
-            (Kind::Unit, spec.field_equals.get("systemd.unit")),
-        ] {
-            if let Some(value) = value {
-                self.retain_any(&mut keep, kind, std::slice::from_ref(value));
-            }
+        if let Some(code) = &spec.code {
+            self.retain_any(&mut keep, Kind::Code, std::slice::from_ref(code));
+        }
+        for (key, value) in &spec.field_equals {
+            self.retain_values(&mut keep, key, std::slice::from_ref(value));
+        }
+        for (key, values) in hints.iter().flat_map(|h| &h.values) {
+            self.retain_values(&mut keep, key, values);
         }
         if let Some(needle) = &spec.contains {
             let hashes = needle_hashes(needle);
@@ -500,9 +600,19 @@ impl Blocks {
     }
 }
 
-/// Does the version 6 index belong to this payload? It ends with both values.
-fn names_payload(path: &Path, tag: &str, checksum: u64) -> io::Result<bool> {
-    let wanted = format!("\"payload_tag\": \"{tag}\",\n  \"meta_checksum\": {checksum}\n}}");
+/// The filter of `kind` for `block`, if it was kept and is intact.
+fn tier<'a>(section: Option<&'a [u8]>, block: &Block, kind: Kind) -> Option<&'a [u8]> {
+    let (at, len) = block.filters[kind as usize]?;
+    section?.get(at..at + len)
+}
+
+/// Does the version 7 index belong to this payload? It ends with these values.
+fn names_payload(path: &Path, trailer: &seal::Trailer, checksum: u64) -> io::Result<bool> {
+    let wanted = format!(
+        "\"seal\": \"{}\",\n  \"frames\": {},\n  \"meta_checksum\": {checksum}\n}}",
+        trailer.id_hex(),
+        trailer.frames
+    );
     let mut file = fs_security::open_regular_file_read(path)?;
     let Some(at) = file.metadata()?.len().checked_sub(wanted.len() as u64) else {
         return Ok(false);
@@ -511,6 +621,22 @@ fn names_payload(path: &Path, tag: &str, checksum: u64) -> io::Result<bool> {
     let mut end = vec![0; wanted.len()];
     file.read_exact(&mut end)?;
     Ok(end == wanted.as_bytes())
+}
+
+/// When the content, owner or mode of a file last changed.
+pub(crate) fn changed_ms(file: &std::fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (file.ctime() * 1000 + file.ctime_nsec() / 1_000_000).max(0) as u64
+    }
+    #[cfg(not(unix))]
+    {
+        file.modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(u64::MAX, |d| d.as_millis() as u64)
+    }
 }
 
 /// Reads blocks in any order.
@@ -540,7 +666,7 @@ impl BlockReader<'_> {
         self.packed.resize(block.len, 0);
         self.file.seek(SeekFrom::Start(block.offset))?;
         self.file.read_exact(&mut self.packed)?;
-        if self.packed.last_chunk() != Some(&block.checksum) {
+        if self.packed.last_chunk() != Some(&block.checksum) || !seal::has_checksum(&self.packed) {
             return Err(damaged());
         }
         self.raw.clear();

@@ -61,7 +61,6 @@ ingest.
   seg-<n>.jsonl.zst               # finished file, compressed, immutable
   seg-<n>.idx.json                # index; its presence marks the segment complete
   seg-<n>.blocks                  # what each block of the segment contains
-  checks.json                     # when segments were last read in full
 ```
 
 `<n>` is a 20-digit increasing file number. Only the owner creates, renames,
@@ -147,22 +146,26 @@ Like VictoriaMetrics, startup only removes incomplete work:
   (it was just compressed); a vanished segment was removed by retention.
 - `seg-<n>.blocks` lets queries read only the blocks that can match. For each
   block it holds the time range, the number of records by service and level,
-  filters for trace ids, span ids, event names and words, and the longest span
-  duration. It also holds the resource definitions, so that a block can be
+  filters for trace ids, span ids, event names, words and exact attribute
+  values, and the longest span duration. It also holds the resource definitions, so that a block can be
   decoded without the ones before it.
 - Counts by service and level come from the index alone, for blocks that lie
   completely inside the time range.
-- Without a usable block index, a reader verifies the whole segment against
-  `seg-<n>.idx.json` and reads it, as older versions do.
+- A v7 index is trusted when its metadata checksum matches and the seal
+  trailer at the end of the payload names the same seal id, file number, frame
+  count and length. A block index is used only when it names the same seal and
+  index, and the payload did not change after the seal. Neither reads a data
+  frame.
+- Without a usable block index, a reader decodes every frame through
+  `seg-<n>.idx.json`. v5 and v6 segments are verified in full against their
+  payload tag first, as older versions do.
 - A block or segment whose checksum fails is skipped and counted as unreadable
   (`partial`).
 
-A query cannot see damage in a block that it skips. Readers therefore skip
-blocks only for 3 days after a segment was sealed or last read in full, and not
-when the file changed since then. `vela serve` reads every segment once a day
-at a limited rate, and `vela maintain --verify` does it on demand. `checks.json`
-holds the result. A damaged segment makes queries `partial` from then on, until
-a later check finds it intact.
+A query cannot see damage in a block that it skips, and that damage cannot
+change its answer. `vela maintain --verify` reads every segment in full on
+demand, without the owner lock, and records nothing. Operators who want regular
+scrubbing schedule it, for example with a systemd timer.
 
 Every line of an active file is checked as it is read, but only lines that can
 match are parsed into records.

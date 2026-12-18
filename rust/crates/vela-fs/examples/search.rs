@@ -63,7 +63,7 @@ fn copy_fixture(src: &Path, dir: &Path, v5: bool) {
         } else if name.ends_with(".idx.json") {
             let bytes = fs::read(e.path()).unwrap();
             let mut m: SegmentMeta = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!((m.version, m.record_count), (6, ROWS));
+            assert_eq!((m.version, m.record_count), (7, ROWS));
             if v5 {
                 let extra: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
                 m.catalog = Some(serde_json::from_value(extra["catalog"].clone()).unwrap());

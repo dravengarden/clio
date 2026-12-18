@@ -341,19 +341,20 @@ pub(crate) fn mixed(h1: u64, h2: u64) -> (u64, u64) {
     (splitmix64(h1), splitmix64(h2) | 1)
 }
 
-struct KeyHash(u64, u64);
+/// [`double_hash`] of several parts, which are hashed as if concatenated.
+pub(crate) struct KeyHash(u64, u64);
 
 impl KeyHash {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self(KEY_SEED.0, KEY_SEED.1)
     }
 
-    fn update(&mut self, bytes: &[u8]) {
+    pub(crate) fn update(&mut self, bytes: &[u8]) {
         self.0 = fnv1a64(bytes, self.0);
         self.1 = fnv1a64(bytes, self.1);
     }
 
-    fn finish(self) -> (u64, u64) {
+    pub(crate) fn finish(self) -> (u64, u64) {
         mixed(self.0, self.1)
     }
 }

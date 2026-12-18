@@ -24,12 +24,13 @@ mod prefilter;
 mod query;
 pub mod raw;
 mod scan;
+mod seal;
 mod store;
 mod summary;
 mod writer;
 
 pub use bloom::BloomIndex;
-pub use checks::{Verification, VerifyReport, verify_dir};
+pub use checks::{VerifyReport, verify_dir};
 pub use fs_security::EvidenceAccess;
 pub use layout::{Listing, Source, list as list_dir};
 pub use metrics::{
@@ -170,9 +171,14 @@ impl Policy {
     }
 }
 
-/// Segment index version with strict unresolved-definition validation, checksummed Bloom indexes,
-/// and empty-string presence compatibility across `trace_id`/`span_id`/`code`/`event_name` (R9#19, R10#25, R12#12).
-pub(crate) const CURRENT_INDEX_VERSION: u8 = 6;
+/// Segment index version 7 binds the index to the seal trailer of its payload
+/// instead of a tag over the whole payload. Versions 5 and 6 stay readable.
+pub(crate) const CURRENT_INDEX_VERSION: u8 = 7;
+
+/// Index versions whose metadata may prune.
+const fn known_version(version: u8) -> bool {
+    matches!(version, 5..=CURRENT_INDEX_VERSION)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SegmentMeta {
@@ -220,21 +226,29 @@ pub struct SegmentMeta {
     pub code_bloom: Option<BloomIndex>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search: Option<Box<bloom::SearchIndex>>,
-    /// 128-bit digest binding this index to its `.jsonl.zst` payload's length and full contents (R14#10).
+    /// Versions 5 and 6: 128-bit digest binding this index to its `.jsonl.zst` payload's length
+    /// and full contents (R14#10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload_tag: Option<String>,
+    /// Version 7: the seal id in the trailer of the payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seal: Option<String>,
+    /// Version 7: the number of data frames of the payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frames: Option<u64>,
     /// The verified block index, if this was read from it instead.
     #[serde(skip)]
     pub(crate) blocks: Option<std::sync::Arc<blocks::Blocks>>,
     /// 64-bit integrity checksum over the entire `SegmentMeta` (version, generation filename,
-    /// timestamps, counts, services, presence flags, Bloom digests, and `payload_tag`) (R14#10).
+    /// timestamps, counts, services, presence flags, Bloom digests, and `payload_tag` or `seal`
+    /// and `frames`) (R14#10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta_checksum: Option<u64>,
 }
 
 /// Stream the complete compressed payload through the same tag function
 /// for pre-pruning verification and for fused decompression.
-struct TaggedFile {
+pub(crate) struct TaggedFile {
     file: std::fs::File,
     len: u64,
     read: u64,
@@ -242,7 +256,7 @@ struct TaggedFile {
     h2: u64,
 }
 impl TaggedFile {
-    fn open(path: &Path) -> io::Result<Self> {
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
         let file = fs_security::open_regular_file_read(path)?;
         let len = file.metadata()?.len();
         let mut tag = Self {
@@ -263,27 +277,7 @@ impl TaggedFile {
             self.h2 = self.h2.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         }
     }
-    /// Mix one block of equal size into each lane.
-    fn mix_blocks(lanes: &mut [&mut Self; TAG_LANES], blocks: &[u8]) {
-        let size = blocks.len() / TAG_LANES;
-        let (a, rest) = blocks.split_at(size);
-        let (b, rest) = rest.split_at(size);
-        let (c, d) = rest.split_at(size);
-        let mut h1 = lanes.each_ref().map(|lane| lane.h1);
-        let mut h2 = lanes.each_ref().map(|lane| lane.h2);
-        for (((&a, &b), &c), &d) in a.iter().zip(b).zip(c).zip(d) {
-            for (lane, byte) in [a, b, c, d].into_iter().enumerate() {
-                let byte = u64::from(byte);
-                h1[lane] = (h1[lane] ^ byte).wrapping_mul(0x0100_0000_01b3);
-                h2[lane] = (h2[lane].rotate_left(7) ^ byte).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            }
-        }
-        for (lane, (h1, h2)) in lanes.iter_mut().zip(h1.into_iter().zip(h2)) {
-            lane.h1 = h1;
-            lane.h2 = h2;
-        }
-    }
-    fn finish(mut self) -> io::Result<(u64, String)> {
+    pub(crate) fn finish(mut self) -> io::Result<(u64, String)> {
         #[cfg(test)]
         TAGS_COMPUTED.set(TAGS_COMPUTED.get() + 1);
         io::copy(&mut self, &mut io::sink())?;
@@ -312,45 +306,6 @@ thread_local! {
 
 pub(crate) fn compute_payload_tag(path: &Path) -> io::Result<(u64, String)> {
     TaggedFile::open(path)?.finish()
-}
-
-/// Files whose payload tags are computed together.
-const TAG_LANES: usize = 4;
-
-/// The same tags as [`compute_payload_tag`], for several files at a time. Each
-/// step of a tag waits for the previous one, so a processor has room to advance
-/// other files meanwhile. This takes one thread.
-fn compute_payload_tags(paths: &[&Path]) -> Vec<io::Result<(u64, String)>> {
-    use std::io::Read as _;
-    const BLOCK: usize = 64 * 1024;
-    let mut tags = Vec::with_capacity(paths.len());
-    let mut blocks = vec![0_u8; TAG_LANES * BLOCK];
-    for group in paths.chunks(TAG_LANES) {
-        let mut files: Vec<_> = group.iter().map(|path| TaggedFile::open(path)).collect();
-        if let [Ok(a), Ok(b), Ok(c), Ok(d)] = files.as_mut_slice() {
-            let mut lanes = [a, b, c, d];
-            // Unequal ends, short reads and errors are left to `finish`.
-            while lanes
-                .iter()
-                .all(|f| f.len - f.read.min(f.len) >= BLOCK as u64)
-            {
-                let mut full = true;
-                for (file, block) in lanes.iter_mut().zip(blocks.chunks_exact_mut(BLOCK)) {
-                    full &= file.file.read_exact(block).is_ok();
-                }
-                if !full {
-                    // The file shrank. Its length no longer matches `read`.
-                    break;
-                }
-                TaggedFile::mix_blocks(&mut lanes, &blocks);
-                for file in &mut lanes {
-                    file.read += BLOCK as u64;
-                }
-            }
-        }
-        tags.extend(files.into_iter().map(|file| file?.finish()));
-    }
-    tags
 }
 
 fn deserialize_opt_bloom<'de, D>(deserializer: D) -> Result<Option<BloomIndex>, D::Error>
@@ -415,7 +370,7 @@ impl SegmentMeta {
             ],
         );
         // Preserve the exact v5 byte sequence, including absence of any extension marker.
-        if self.version == 6 {
+        if self.version >= 6 {
             match self.search.as_deref() {
                 Some(index) => feed(&mut h, &[1, index.tokenizer, index.width]),
                 None => feed(&mut h, &[0]),
@@ -444,14 +399,38 @@ impl SegmentMeta {
             }
             None => feed(&mut h, &[0]),
         }
+        if self.version >= 7 {
+            match (self.seal.as_deref(), self.frames) {
+                (Some(seal), Some(frames)) => {
+                    feed(&mut h, &[1]);
+                    feed_str(&mut h, seal);
+                    feed(&mut h, &frames.to_le_bytes());
+                }
+                _ => feed(&mut h, &[0]),
+            }
+        }
         h
     }
 
-    /// Seal `payload_tag` and `meta_checksum` against the finalized compressed file `seg_path`.
+    /// Bind this index to the finalized compressed file `seg_path` and seal its `meta_checksum`.
+    /// Version 7 binds to the seal trailer of the payload; older versions to a tag over all of it.
     pub fn seal_for_segment(&mut self, seg_path: &Path) -> io::Result<()> {
-        let (len, tag) = compute_payload_tag(seg_path)?;
-        self.compressed_bytes = len;
-        self.payload_tag = Some(tag);
+        if self.version >= 7 {
+            let (len, trailer) = seal::read(seg_path)?;
+            let trailer = trailer.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "payload has no seal trailer")
+            })?;
+            self.compressed_bytes = len;
+            self.payload_tag = None;
+            self.seal = Some(trailer.id_hex());
+            self.frames = Some(trailer.frames);
+        } else {
+            let (len, tag) = compute_payload_tag(seg_path)?;
+            self.compressed_bytes = len;
+            self.payload_tag = Some(tag);
+            self.seal = None;
+            self.frames = None;
+        }
         self.meta_checksum = Some(self.compute_meta_checksum());
         if let Some(c) = &mut self.catalog {
             c.seal(self.meta_checksum.unwrap());
@@ -461,30 +440,16 @@ impl SegmentMeta {
 
     /// Classify sidecar metadata trust so legacy unsealed segments fail open cleanly while
     /// sealed/current segments with integrity mismatches report partial coverage (R14#10, R16#21).
+    /// A version 7 index costs one `stat` and one read of the seal trailer; older versions read
+    /// the whole payload.
     #[must_use]
     pub(crate) fn trust_for(&self, seg_path: &Path) -> MetaTrust {
         self.trust_with(seg_path, || compute_payload_tag(seg_path))
     }
-    /// [`Self::trust_for`] for several segments, in order.
-    fn trust_for_all(segments: &[(&Self, &Path)]) -> Vec<MetaTrust> {
-        let tagged: Vec<&Path> = segments
-            .iter()
-            .filter(|(meta, _)| meta.payload_tag.is_some())
-            .map(|(_, path)| *path)
-            .collect();
-        let mut tags = compute_payload_tags(&tagged).into_iter();
-        segments
-            .iter()
-            .map(|(meta, path)| {
-                let tag = meta.payload_tag.as_ref().and_then(|_| tags.next());
-                meta.trust_with(path, || {
-                    tag.unwrap_or_else(|| Err(io::ErrorKind::NotFound.into()))
-                })
-            })
-            .collect()
-    }
 
-    fn trust_with(
+    /// As [`Self::trust_for`], with the payload tag of a version 5 or 6 index from `tag`.
+    /// A version 7 index never reads the payload.
+    pub(crate) fn trust_with(
         &self,
         seg_path: &Path,
         tag: impl FnOnce() -> io::Result<(u64, String)>,
@@ -492,11 +457,11 @@ impl SegmentMeta {
         if self.version < 5 && self.meta_checksum.is_none() && self.payload_tag.is_none() {
             return MetaTrust::LegacyUnsealed;
         }
-        if !matches!(self.version, 5 | CURRENT_INDEX_VERSION) {
+        if !known_version(self.version) {
             return MetaTrust::IntegrityMismatch;
         }
         if let Some(search) = &self.search
-            && (self.version != 6 || !search.valid())
+            && (self.version < 6 || !search.valid())
         {
             return MetaTrust::IntegrityMismatch;
         }
@@ -509,6 +474,13 @@ impl SegmentMeta {
         if expected_cksum != self.compute_meta_checksum() {
             return MetaTrust::IntegrityMismatch;
         }
+        if self.version >= 7 {
+            return if self.sealed_by(seg_path).is_some() {
+                MetaTrust::Trusted
+            } else {
+                MetaTrust::IntegrityMismatch
+            };
+        }
         let Some(expected_tag) = self.payload_tag.as_deref() else {
             return MetaTrust::IntegrityMismatch;
         };
@@ -517,6 +489,36 @@ impl SegmentMeta {
         } else {
             MetaTrust::IntegrityMismatch
         }
+    }
+
+    /// The trailer that a version 7 payload must end with, as this index records it.
+    pub(crate) fn expected_trailer(&self) -> Option<seal::Trailer> {
+        let Some(layout::StoreName::Segment(generation)) = layout::parse_store_name(&self.file)
+        else {
+            return None;
+        };
+        let seal = self.seal.as_deref()?;
+        let mut id = [0; 16];
+        if seal.len() != 32 {
+            return None;
+        }
+        for (byte, pair) in id.iter_mut().zip(seal.as_bytes().chunks(2)) {
+            *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+        }
+        let trailer = seal::Trailer {
+            id,
+            generation,
+            frames: self.frames?,
+            data_len: self.compressed_bytes.checked_sub(seal::LEN)?,
+        };
+        (trailer.id_hex() == seal).then_some(trailer)
+    }
+
+    /// The trailer of `seg_path`, when it is the one that this index records.
+    pub(crate) fn sealed_by(&self, seg_path: &Path) -> Option<seal::Trailer> {
+        let expected = self.expected_trailer()?;
+        let (len, trailer) = seal::read(seg_path).ok()?;
+        (len == self.compressed_bytes && trailer == Some(expected)).then_some(expected)
     }
 
     /// Return `true` only when this sidecar matches the supported sealed index version, generation
@@ -531,7 +533,7 @@ impl SegmentMeta {
     }
 
     fn matches_search(&self, spec: &QuerySpec) -> bool {
-        self.version != 6
+        self.version < 6
             || self
                 .search
                 .as_ref()
@@ -540,7 +542,7 @@ impl SegmentMeta {
 
     fn matches_base(&self, spec: &QuerySpec) -> bool {
         // Never prune pre-upgrade or unknown future index versions (R9#19, R10#25, R14#10).
-        if !matches!(self.version, 5 | CURRENT_INDEX_VERSION) {
+        if !known_version(self.version) {
             return true;
         }
         if let Some(from) = spec.from_ms
@@ -663,6 +665,8 @@ impl SegmentMeta {
             code_bloom: None,
             search: None,
             payload_tag: None,
+            seal: None,
+            frames: None,
             meta_checksum: None,
             blocks: None,
             catalog: None,
@@ -783,7 +787,10 @@ pub fn stats_dir_paced(dir: impl AsRef<Path>, pace: &Pacer) -> Result<StoreStats
             .filter(std::fs::Metadata::is_file)
             .map_or(0, |m| m.len());
         total_comp += actual_comp;
-        if compute::verified(path, meta, pace) {
+        if pace.expired() {
+            out_of_time = true;
+            health.store_errors = health.store_errors.saturating_add(1);
+        } else if compute::verified(path, meta, pace) {
             total_records_in_cold += meta.record_count;
             total_raw_bytes_in_cold += meta.raw_bytes;
             for (k, &v) in &meta.level_counts {

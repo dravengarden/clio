@@ -586,7 +586,18 @@ fn scan(
     pace: &Pacer,
     visit: impl FnMut(&str) -> bool,
 ) -> io::Result<bool> {
-    if let Some(m) = meta {
+    if let Some(m) = meta
+        && m.version >= 7
+    {
+        let trust = m.trust_for(path);
+        let ok = lines(
+            Meter(sealed(path, m, trust, pace)?, pace, false),
+            false,
+            None,
+            visit,
+        )?;
+        Ok(ok && trust != MetaTrust::IntegrityMismatch)
+    } else if let Some(m) = meta {
         let mut file = TaggedFile::open(path)?;
         let z = zstd::stream::read::Decoder::with_buffer(BufReader::with_capacity(
             65536,
@@ -599,6 +610,31 @@ fn scan(
         lines(Meter(file, pace, true), true, len, visit)
     }
 }
+/// The lines of a version 7 payload. When its index is trusted, every frame is
+/// checked, and the payload has to end where its seal says.
+fn sealed<'a>(
+    path: &Path,
+    m: &super::SegmentMeta,
+    trust: MetaTrust,
+    pace: &'a Pacer,
+) -> io::Result<Box<dyn Read + 'a>> {
+    let file = BufReader::with_capacity(
+        65536,
+        Meter(
+            crate::fs_security::open_regular_file_read(path)?,
+            pace,
+            true,
+        ),
+    );
+    Ok(
+        match m.expected_trailer().filter(|_| trust == MetaTrust::Trusted) {
+            Some(trailer) => Box::new(crate::seal::Frames::new(file, trailer)?),
+            None => Box::new(zstd::stream::read::Decoder::with_buffer(file)?),
+        },
+    )
+}
+/// Whether the index of a segment can be trusted. Only a version 5 or 6 index
+/// reads the payload for this.
 pub(crate) fn verified(path: &Path, m: &super::SegmentMeta, pace: &Pacer) -> bool {
     m.trust_with(path, || {
         let mut file = TaggedFile::open(path)?;
@@ -945,32 +981,45 @@ pub(crate) fn visit_file(
         visit(&pos, &rec, def);
         true
     };
-    Ok(if let Some(m) = meta {
-        let mut tagged = TaggedFile::open(path)?;
-        let mut file = tagged.file.try_clone()?;
-        io::copy(&mut Meter(&mut tagged, pace, true), &mut io::sink())?;
-        if m.trust_with(path, || tagged.finish()) == MetaTrust::Trusted {
-            use std::io::Seek;
-            file.rewind()?;
-            lines(
-                Meter(
-                    zstd::stream::read::Decoder::new(Meter(file, pace, true))?,
-                    pace,
+    Ok(
+        if let Some(m) = meta
+            && m.version >= 7
+        {
+            let trust = m.trust_for(path);
+            trust == MetaTrust::Trusted
+                && lines(
+                    Meter(sealed(path, m, trust, pace)?, pace, false),
                     false,
-                ),
-                false,
-                Some(m.raw_bytes),
-                &mut read,
-            )?
+                    Some(m.raw_bytes),
+                    &mut read,
+                )?
+        } else if let Some(m) = meta {
+            let mut tagged = TaggedFile::open(path)?;
+            let mut file = tagged.file.try_clone()?;
+            io::copy(&mut Meter(&mut tagged, pace, true), &mut io::sink())?;
+            if m.trust_with(path, || tagged.finish()) == MetaTrust::Trusted {
+                use std::io::Seek;
+                file.rewind()?;
+                lines(
+                    Meter(
+                        zstd::stream::read::Decoder::new(Meter(file, pace, true))?,
+                        pace,
+                        false,
+                    ),
+                    false,
+                    Some(m.raw_bytes),
+                    &mut read,
+                )?
+            } else {
+                false
+            }
         } else {
-            false
-        }
-    } else {
-        let (file, len) = layout::open_active_bounded(path)?;
-        if strict && len.is_none() {
-            false
-        } else {
-            lines(Meter(file, pace, true), true, len, &mut read)?
-        }
-    })
+            let (file, len) = layout::open_active_bounded(path)?;
+            if strict && len.is_none() {
+                false
+            } else {
+                lines(Meter(file, pace, true), true, len, &mut read)?
+            }
+        },
+    )
 }

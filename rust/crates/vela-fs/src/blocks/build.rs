@@ -1,13 +1,14 @@
 //! Writing a block index, and the payload that it describes.
 
 use super::{
-    Hash, KINDS, Kind, LONGEST_KEY, MAGIC, bits, damaged, digest, fragment_hash, letter_runs,
+    Entry, Hash, KINDS, Kind, LONGEST_KEY, MAGIC, bits, damaged, digest, fragment_hash,
+    letter_runs, value_hash,
 };
-use crate::SegmentMeta;
 use crate::bloom::{
     Fragments, KEY_PRIME, KEY_SEED, NO_FRAGMENTS, SearchBuilder, double_hash,
     double_hash_ascii_lower, mixed, parts,
 };
+use crate::{SegmentMeta, seal};
 use serde_json::Value;
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -19,6 +20,13 @@ use zstd::zstd_safe::{CParameter, Strategy};
 const BLOCK_BYTES: usize = 256 * 1024;
 /// Distinct keys of one filter before it is omitted.
 const MAX_KEYS: usize = 64 * 1024;
+/// Distinct values of a field in a block before they are left out.
+const MAX_VALUES: usize = 1024;
+/// Distinct fields of a block before it has no value filter.
+const MAX_VALUE_KEYS: usize = 256;
+/// Fields with at most this many values keep them in the `Value` filter, and
+/// with at most the second one in `ValueMid`.
+const TIERS: [usize; 2] = [32, 256];
 
 /// The position of a character among letters and digits, ignoring case.
 const PLACES: [u8; 256] = {
@@ -41,6 +49,102 @@ struct KeySet {
     keys: HashSet<Hash, std::hash::BuildHasherDefault<crate::bloom::MixedHasher>>,
     omitted: bool,
 }
+/// The values of each field in the open block.
+#[derive(Default)]
+struct Values {
+    keys:
+        HashMap<Box<str>, HashSet<Hash, std::hash::BuildHasherDefault<crate::bloom::MixedHasher>>>,
+    /// Fields over [`MAX_VALUES`], whose values are forgotten.
+    left_out: HashSet<Box<str>>,
+    /// More fields than [`MAX_VALUE_KEYS`].
+    omitted: bool,
+}
+impl Values {
+    fn insert(&mut self, key: &str, value: &[u8]) {
+        if self.omitted || self.left_out.contains(key) {
+            return;
+        }
+        if !self.keys.contains_key(key) {
+            if self.keys.len() + self.left_out.len() >= MAX_VALUE_KEYS {
+                self.omitted = true;
+                self.keys.clear();
+                self.left_out.clear();
+                return;
+            }
+            self.keys.insert(key.into(), HashSet::default());
+        }
+        let Some(values) = self.keys.get_mut(key) else {
+            return;
+        };
+        values.insert(value_hash(Entry::Pair, key, value));
+        if values.len() > MAX_VALUES {
+            self.keys.remove(key);
+            self.left_out.insert(key.into());
+        }
+    }
+
+    /// A value as `QuerySpec::field_equals` and filter paths compare it: a
+    /// string by its text, anything else by its JSON text. The fields of an
+    /// object are also reachable under their keys joined with `.`.
+    fn json(&mut self, key: &str, value: &Value) {
+        if let Value::String(text) = value {
+            self.insert(key, text.as_bytes());
+            return;
+        }
+        self.insert(key, value.to_string().as_bytes());
+        if let Value::Object(fields) = value {
+            for (name, value) in fields {
+                self.json(&format!("{key}.{name}"), value);
+            }
+        }
+    }
+
+    /// The filters of the open block, by tier, which are then forgotten.
+    fn take_filters(&mut self) -> [Option<Vec<u8>>; 3] {
+        if std::mem::take(&mut self.omitted) {
+            return [None, None, None];
+        }
+        let mut tiers: [Vec<Hash>; 3] = Default::default();
+        let marker = |entry, key: &str| value_hash(entry, key, &[]);
+        for (key, values) in self.keys.drain() {
+            tiers[0].push(marker(Entry::Present, &key));
+            let tier = if values.len() <= TIERS[0] {
+                0
+            } else if values.len() <= TIERS[1] {
+                tiers[0].push(marker(Entry::InMid, &key));
+                1
+            } else {
+                tiers[0].push(marker(Entry::InHigh, &key));
+                2
+            };
+            tiers[tier].extend(values);
+        }
+        for key in self.left_out.drain() {
+            tiers[0].push(marker(Entry::Present, &key));
+            tiers[0].push(marker(Entry::LeftOut, &key));
+        }
+        [Kind::Value, Kind::ValueMid, Kind::ValueHigh].map(|kind| {
+            Some(filter_of(
+                kind,
+                &tiers[kind as usize - Kind::Value as usize],
+            ))
+        })
+    }
+}
+
+/// A Bloom filter of `keys` at the density of `kind`.
+fn filter_of(kind: Kind, keys: &[Hash]) -> Vec<u8> {
+    let (density, probes) = kind.density();
+    let mut filter = vec![0_u8; (keys.len() * density).div_ceil(8)];
+    let len = filter.len();
+    for &key in keys {
+        for (at, bit) in bits(len, probes, key) {
+            filter[at] |= bit;
+        }
+    }
+    filter
+}
+
 impl KeySet {
     fn insert(&mut self, key: Hash) {
         if !self.omitted && self.keys.insert(key) && self.keys.len() > MAX_KEYS {
@@ -51,15 +155,8 @@ impl KeySet {
     /// The filter for the keys so far, which are then forgotten. `None` if it
     /// would miss some.
     fn take_filter(&mut self, kind: Kind) -> Option<Vec<u8>> {
-        let (density, probes) = kind.density();
-        let mut filter = vec![0_u8; (self.keys.len() * density).div_ceil(8)];
-        let len = filter.len();
-        for key in self.keys.drain() {
-            for (at, bit) in bits(len, probes, key) {
-                filter[at] |= bit;
-            }
-        }
-        (!std::mem::take(&mut self.omitted)).then_some(filter)
+        let keys: Vec<Hash> = self.keys.drain().collect();
+        (!std::mem::take(&mut self.omitted)).then(|| filter_of(kind, &keys))
     }
 }
 
@@ -94,6 +191,7 @@ pub(crate) struct BlocksBuilder {
     done: Vec<Draft>,
     open: Draft,
     keys: [KeySet; KINDS.len()],
+    values: Values,
     /// Of the open block, and of all blocks before it.
     fragments: Box<[Fragments; 2]>,
     services: HashMap<String, u32>,
@@ -107,6 +205,7 @@ impl Default for BlocksBuilder {
             done: Vec::new(),
             open: Draft::default(),
             keys: Default::default(),
+            values: Values::default(),
             fragments: Box::new([NO_FRAGMENTS; 2]),
             services: HashMap::new(),
             definitions: HashMap::new(),
@@ -190,13 +289,16 @@ impl BlocksBuilder {
     ) {
         for (key, value) in fields {
             let key = key.borrow();
+            match value {
+                FieldView::Text(text) => self.values.insert(key, text.as_bytes()),
+                FieldView::Other(value) => self.values.json(key, value),
+            }
             if key == "systemd.unit" {
                 // `QuerySpec` compares other values with their JSON text.
                 let unit = match value {
                     FieldView::Text(unit) => double_hash(unit.as_bytes()),
                     FieldView::Other(unit) => double_hash(unit.to_string().as_bytes()),
                 };
-                self.keys[Kind::Unit as usize].insert(unit);
                 search.unit(unit);
             }
             let most = match value {
@@ -288,6 +390,8 @@ impl BlocksBuilder {
         for kind in KINDS {
             block.filters[kind as usize] = self.keys[kind as usize].take_filter(kind);
         }
+        let values = self.values.take_filters();
+        block.filters[Kind::Value as usize..=Kind::ValueHigh as usize].clone_from_slice(&values);
         self.done.push(block);
     }
 
@@ -311,32 +415,63 @@ impl BlocksBuilder {
             as u64
     }
 
-    /// The file for a payload whose blocks were written as `frames`. `None`
-    /// when a reader could not use it, or when it would not pay off.
+    /// The file for a payload whose blocks were written as `frames`, and that
+    /// ends with `trailer`. `None` when a reader could not use it, or when it
+    /// would not pay off. Value filters are left out before the whole file,
+    /// those of keys with many values first.
     pub(crate) fn encode(
-        self,
+        mut self,
         meta: &SegmentMeta,
         frames: &[Frame],
+        trailer: &seal::Trailer,
         sealed_ms: u64,
     ) -> Option<Vec<u8>> {
-        if self.current.len() >= vela_core::MAX_FILE_DEFS || frames.len() != self.done.len() {
+        if self.current.len() >= vela_core::MAX_FILE_DEFS
+            || frames.len() != self.done.len()
+            || meta.seal.as_deref() != Some(trailer.id_hex().as_str())
+            || meta.frames != Some(trailer.frames)
+            || !trailer.covers(meta.compressed_bytes)
+        {
             return None;
         }
-        let mut out = Vec::new();
-        put_text(&mut out, meta.payload_tag.as_deref()?);
+        let most = (meta.compressed_bytes / 4).max(64 * 1024);
+        let mut file = self.file(meta, frames, trailer, sealed_ms)?;
+        for kind in [Kind::ValueHigh, Kind::ValueMid, Kind::Value] {
+            if file.len() as u64 <= most {
+                return Some(file);
+            }
+            for block in &mut self.done {
+                block.filters[kind as usize] = None;
+            }
+            file = self.file(meta, frames, trailer, sealed_ms)?;
+        }
+        // Many distinct services or definitions can outgrow the records.
+        (file.len() as u64 <= most).then_some(file)
+    }
+
+    fn file(
+        &self,
+        meta: &SegmentMeta,
+        frames: &[Frame],
+        trailer: &seal::Trailer,
+        sealed_ms: u64,
+    ) -> Option<Vec<u8>> {
+        let mut out = trailer.id.to_vec();
         put_all(
             &mut out,
             [
+                trailer.generation,
                 meta.meta_checksum?,
                 meta.compressed_bytes,
                 meta.raw_bytes,
                 sealed_ms,
+                trailer.frames,
             ],
         );
         put_table(&mut out, &self.services);
         put_table(&mut out, &self.definitions);
         put(&mut out, self.defined.len() as u64);
-        for (block, id, def) in self.defined {
+        for &(block, id, def) in &self.defined {
             put_all(&mut out, [block, id, def].map(u64::from));
         }
         put(&mut out, self.done.len() as u64);
@@ -381,14 +516,13 @@ impl BlocksBuilder {
         for section in sections {
             file.extend(section);
         }
-        // Many distinct services or definitions can outgrow the records.
-        (file.len() as u64 <= (meta.compressed_bytes / 4).max(64 * 1024)).then_some(file)
+        Some(file)
     }
 }
 
 /// Where a block ended up in the payload.
 pub(crate) struct Frame {
-    len: u64,
+    pub(crate) len: u64,
     /// The content checksum, which ends a zstd frame.
     checksum: [u8; 4],
 }
@@ -426,7 +560,7 @@ pub(crate) fn compress(
         .collect()
 }
 
-fn put(out: &mut Vec<u8>, mut number: u64) {
+pub(super) fn put(out: &mut Vec<u8>, mut number: u64) {
     while number >= 128 {
         out.push(number as u8 | 128);
         number >>= 7;

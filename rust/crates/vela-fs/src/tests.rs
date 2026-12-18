@@ -268,12 +268,12 @@ fn retention_reads_an_unchanged_segment_only_once() {
         (removed, crate::TAGS_COMPUTED.get() - before)
     };
     let keep = Policy::default();
-    assert_eq!(reads(&keep, T0), ((0, 0), 6));
+    // A version 7 index is trusted from the seal trailer of its payload.
+    assert_eq!(reads(&keep, T0), ((0, 0), 0));
     assert_eq!(reads(&keep, T0), ((0, 0), 0), "nothing changed");
 
-    // A segment that expires is checked again before it is removed.
     let now = T0 + 2500 + keep.retain_seconds * 1000;
-    assert_eq!(reads(&keep, now), ((3, 0), 3));
+    assert_eq!(reads(&keep, now), ((3, 0), 0));
 
     // Damage is noticed, and a damaged segment is never removed.
     let damaged = dir.join(seg_name(4));
@@ -320,6 +320,8 @@ fn legacy_layout_stays_readable_and_sidecar_file_field_is_not_trusted() {
         code_bloom: None,
         search: None,
         payload_tag: None,
+        seal: None,
+        frames: None,
         blocks: None,
         meta_checksum: None,
         catalog: None,
@@ -2089,11 +2091,17 @@ fn round15_full_digest_len_zero_recovery_corrupt_pruned_reopen_and_stats() {
     let mid = seg_bytes.len() / 2;
     seg_bytes[mid] ^= 0xff;
     fs::write(&seg_path, &seg_bytes).unwrap();
+    // Trust reads only the seal trailer. A read of the damaged frame finds it.
+    let report = query_dir_report(&stream, &QuerySpec::default()).unwrap();
+    assert_eq!(report.unreadable, 1, "interior byte flip must be reported");
+    let end = seg_bytes.len() - 5;
+    seg_bytes[end] ^= 0xff;
+    fs::write(&seg_path, &seg_bytes).unwrap();
 
     let meta = crate::layout::read_meta(&idx_path).unwrap();
     assert!(
         !meta.is_trusted_for(&seg_path),
-        "interior byte flip must invalidate full digest seal"
+        "a damaged seal trailer must invalidate the index"
     );
     let health = dir_health(&stream).unwrap();
     assert!(
@@ -3411,45 +3419,6 @@ fn committed_epoch_positions_survive_sealing_and_unknown_kinds() {
     assert!(seen[1].epoch.is_none());
 }
 
-#[test]
-fn grouped_payload_tags_equal_single_file_tags() {
-    let dir = TempDir::new("grouped-tags");
-    fs::create_dir_all(&dir.0).unwrap();
-    let block = 64 * 1024;
-    let sizes = [
-        3 * block,
-        2 * block + 1,
-        5 * block,
-        2 * block,
-        0,
-        7,
-        block - 1,
-        4 * block,
-        block,
-    ];
-    let mut paths: Vec<_> = sizes
-        .iter()
-        .enumerate()
-        .map(|(n, &size)| {
-            let path = dir.0.join(format!("payload-{n}"));
-            let bytes: Vec<u8> = (0..size)
-                .map(|i| (i * 31 + i / 251 + n * 7) as u8)
-                .collect();
-            fs::write(&path, bytes).unwrap();
-            path
-        })
-        .collect();
-    paths.insert(5, dir.0.join("missing"));
-    let paths: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
-    for count in 0..=paths.len() {
-        let grouped = crate::compute_payload_tags(&paths[..count]);
-        assert_eq!(grouped.len(), count);
-        for (path, tag) in paths.iter().zip(grouped) {
-            assert_eq!(tag.ok(), crate::compute_payload_tag(path).ok(), "{path:?}");
-        }
-    }
-}
-
 /// Limits delay compression, but never the reclamation of space.
 #[test]
 fn space_is_reclaimed_while_compression_waits() {
@@ -3924,4 +3893,275 @@ fn idle_generations_are_sealed() {
         .maintain_report(now_epoch_ms() + 600_000, false)
         .expect("maintain");
     assert!(dir.join(active_name(1)).exists());
+}
+
+/// Generation `n` of `dir`, sealed from these lines by the store.
+fn sealed_v7(dir: &Path, n: u64, lines: &[String]) -> SegmentMeta {
+    drop(LogFsStore::open(dir, None).unwrap());
+    let raw = lines.join("\n") + "\n";
+    fs::write(dir.join(active_name(n)), raw).unwrap();
+    assert!(store::compress(dir, n, 3).unwrap());
+    let meta = layout::read_meta(&dir.join(idx_name(n))).unwrap();
+    assert_eq!(meta.version, 7);
+    meta
+}
+
+fn rows_lines(rows: impl IntoIterator<Item = Row>) -> Vec<String> {
+    rows.into_iter()
+        .map(|row| serde_json::to_string(&row).unwrap())
+        .collect()
+}
+
+#[test]
+fn trust_reads_only_the_seal_trailer() {
+    let tmp = TempDir::new("seal-trust");
+    let dir = &tmp.0;
+    let meta = sealed_v7(dir, 1, &rows_lines((0..2000).map(|i| rec(i, T0))));
+    let seg = dir.join(seg_name(1));
+    let before = crate::TAGS_COMPUTED.get();
+    assert_eq!(meta.trust_for(&seg), MetaTrust::Trusted);
+    // Damage in the middle of the payload, which trust does not read.
+    let mut bytes = fs::read(&seg).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 0x10;
+    fs::write(&seg, &bytes).unwrap();
+    assert_eq!(meta.trust_for(&seg), MetaTrust::Trusted);
+    let pace = compute::fast();
+    assert!(compute::verified(&seg, &meta, &pace));
+    assert_eq!(crate::TAGS_COMPUTED.get(), before);
+    // The frame that a scan reads is checked.
+    let report = query_dir_report(dir, &QuerySpec::default()).unwrap();
+    assert_eq!(report.unreadable, 1);
+}
+
+#[test]
+fn a_same_length_payload_of_another_seal_is_not_trusted() {
+    let lines = rows_lines((0..500).map(|i| rec(i, T0)));
+    let (a, b) = (TempDir::new("seal-a"), TempDir::new("seal-b"));
+    let meta = sealed_v7(&a.0, 1, &lines);
+    sealed_v7(&b.0, 1, &lines);
+    let seg = a.0.join(seg_name(1));
+    let other = b.0.join(seg_name(1));
+    let intact = fs::read(&seg).unwrap();
+    let copied = fs::read(&other).unwrap();
+    assert_eq!(intact.len(), copied.len());
+    assert_ne!(intact, copied);
+    let expect_untrusted = |payload: &[u8]| {
+        fs::write(&seg, payload).unwrap();
+        assert_eq!(meta.trust_for(&seg), MetaTrust::IntegrityMismatch);
+        assert!(crate::blocks::Blocks::open(&a.0, 1, None).is_none());
+        let report = query_dir_report(&a.0, &QuerySpec::default()).unwrap();
+        assert_eq!(report.unreadable, 1);
+    };
+    // A copied file of another seal, which reads the same records.
+    expect_untrusted(&copied);
+    assert_eq!(
+        query_dir_report(&a.0, &QuerySpec::default())
+            .unwrap()
+            .records
+            .len(),
+        200
+    );
+    // The same records compressed again, with or without a trailer.
+    let raw = zstd::decode_all(&intact[..]).unwrap();
+    let mut again = zstd::encode_all(&raw[..], 3).unwrap();
+    expect_untrusted(&again);
+    again.extend(&intact[intact.len() - seal::LEN as usize..]);
+    expect_untrusted(&again);
+    // A trailer that is cut, or that says something else.
+    expect_untrusted(&intact[..intact.len() - 1]);
+    expect_untrusted(&intact[..intact.len() - seal::LEN as usize]);
+    let mut wrong = intact.clone();
+    let at = wrong.len() - 20;
+    wrong[at] ^= 1;
+    expect_untrusted(&wrong);
+    fs::write(&seg, &intact).unwrap();
+    assert_eq!(meta.trust_for(&seg), MetaTrust::Trusted);
+    // An index that names another seal.
+    let mut moved = meta.clone();
+    moved.seal = layout::read_meta(&b.0.join(idx_name(1))).unwrap().seal;
+    moved.meta_checksum = Some(moved.compute_meta_checksum());
+    assert_eq!(moved.trust_for(&seg), MetaTrust::IntegrityMismatch);
+}
+
+#[test]
+fn frames_without_a_content_checksum_are_unreadable() {
+    let tmp = TempDir::new("seal-nochecksum");
+    let dir = &tmp.0;
+    let mut meta = sealed_v7(dir, 1, &rows_lines((0..50).map(|i| rec(i, T0))));
+    let seg = dir.join(seg_name(1));
+    let raw = zstd::decode_all(&fs::read(&seg).unwrap()[..]).unwrap();
+    let mut encoder = zstd::bulk::Compressor::new(3).unwrap();
+    encoder.include_checksum(false).unwrap();
+    let mut payload = encoder.compress(&raw).unwrap();
+    let trailer = seal::Trailer {
+        data_len: payload.len() as u64,
+        frames: 1,
+        ..meta.expected_trailer().unwrap()
+    };
+    payload.extend(trailer.encode());
+    fs::write(&seg, &payload).unwrap();
+    fs::remove_file(dir.join(layout::blocks_name(1))).unwrap();
+    meta.compressed_bytes = payload.len() as u64;
+    meta.frames = Some(1);
+    meta.meta_checksum = Some(meta.compute_meta_checksum());
+    atomic_write_json(&dir.join(idx_name(1)), &meta).unwrap();
+    // The binding holds, but the frame cannot be checked.
+    assert_eq!(meta.trust_for(&seg), MetaTrust::Trusted);
+    let report = query_dir_report(dir, &QuerySpec::default()).unwrap();
+    assert_eq!((report.records.len(), report.unreadable), (0, 1));
+    let pace = compute::fast();
+    assert_eq!(verify_dir(dir, &pace).unwrap().damaged, [1]);
+}
+
+#[test]
+fn v6_segments_keep_their_payload_tag_check() {
+    let tmp = TempDir::new("v6-tag");
+    let dir = &tmp.0;
+    let raw = rows_lines((0..20).map(|i| rec(i, T0))).join("\n") + "\n";
+    let meta = search_segment(dir, 1, raw.as_bytes());
+    assert_eq!((meta.version, meta.seal.as_ref()), (6, None));
+    let seg = dir.join(seg_name(1));
+    let before = crate::TAGS_COMPUTED.get();
+    assert_eq!(meta.trust_for(&seg), MetaTrust::Trusted);
+    assert_eq!(crate::TAGS_COMPUTED.get(), before + 1);
+    // A block index of an earlier format is unknown.
+    fs::write(dir.join(layout::blocks_name(1)), b"VELABLK\x01junk").unwrap();
+    assert!(crate::blocks::Blocks::open(dir, 1, None).is_none());
+    let all = query_dir_report(dir, &QuerySpec::default()).unwrap();
+    assert_eq!((all.records.len(), all.unreadable), (20, 0));
+    // Another payload of the same length.
+    let other = raw.replace("rec-1", "rec-X");
+    let mut bytes = zstd::encode_all(other.as_bytes(), 1).unwrap();
+    bytes.resize(fs::metadata(&seg).unwrap().len() as usize, 0);
+    fs::write(&seg, &bytes).unwrap();
+    assert_eq!(meta.trust_for(&seg), MetaTrust::IntegrityMismatch);
+    assert_eq!(
+        query_dir_report(dir, &QuerySpec::default())
+            .unwrap()
+            .unreadable,
+        1
+    );
+    let pace = compute::fast();
+    assert_eq!(verify_dir(dir, &pace).unwrap().damaged, [1]);
+}
+
+#[test]
+fn a_leftover_checks_file_is_ignored() {
+    let tmp = TempDir::new("checks-leftover");
+    let dir = &tmp.0;
+    sealed_v7(dir, 1, &rows_lines((0..100).map(|i| rec(i, T0))));
+    let checks = dir.join(crate::checks::CHECKS_FILE);
+    let only = QuerySpec {
+        field_equals: BTreeMap::from([("latency_ms".into(), "12.0".into())]),
+        limit: 1000,
+        ..QuerySpec::default()
+    };
+    let expected = query_dir_report(dir, &only).unwrap();
+    assert_eq!((expected.records.len(), expected.unreadable), (4, 0));
+    for leftover in [
+        r#"{"version":1,"checked":[],"damaged":[[1,1]]}"#,
+        r#"{"version":1,"checked":[[1,1,0]],"damaged":[]}"#,
+        "{",
+    ] {
+        fs::write(&checks, leftover).unwrap();
+        let report = query_dir_report(dir, &only).unwrap();
+        assert_eq!(
+            (report.records, report.unreadable),
+            (expected.records.clone(), 0)
+        );
+        assert!(crate::blocks::Blocks::open(dir, 1, None).is_some());
+    }
+    let pace = compute::fast();
+    assert_eq!(verify_dir(dir, &pace).unwrap().damaged, [0; 0]);
+    assert!(checks.exists(), "verification changes nothing");
+    drop(LogFsStore::open(dir, None).unwrap());
+    assert!(!checks.exists(), "the owner deletes it");
+}
+
+#[test]
+fn attribute_equality_matches_full_scan_with_and_without_value_filters() {
+    let tmp = TempDir::new("value-filters");
+    let dir = &tmp.0;
+    let row = |i: u64| {
+        let mut row = rec(i, T0);
+        row.fields
+            .insert("user.id".into(), json!(format!("u{}", i % 37)));
+        row.fields.insert("n".into(), json!(i % 11));
+        row.fields
+            .insert("http".into(), json!({"route": format!("/r{}", i % 5)}));
+        if i.is_multiple_of(3) {
+            row.fields.insert("sometimes".into(), json!("yes"));
+        }
+        if i >= 3000 {
+            row.fields.insert("late".into(), json!(true));
+        }
+        row
+    };
+    // Version 6, version 7 with and without its block index, and raw.
+    let raw = |range: std::ops::Range<u64>| rows_lines(range.map(row)).join("\n") + "\n";
+    let v6 = search_segment(dir, 1, raw(0..1000).as_bytes());
+    assert_eq!(v6.version, 6);
+    sealed_v7(dir, 2, &rows_lines((1000..3500).map(row)));
+    sealed_v7(dir, 3, &rows_lines((3500..4500).map(row)));
+    fs::remove_file(dir.join(layout::blocks_name(3))).unwrap();
+    fs::write(dir.join(active_name(4)), raw(4500..4800)).unwrap();
+    let blocks = crate::blocks::Blocks::open(dir, 2, None)
+        .unwrap()
+        .blocks
+        .unwrap();
+    assert!(blocks.parts.len() > 2);
+
+    let mut specs = Vec::new();
+    for (key, value) in [
+        ("user.id", "u3"),
+        ("user.id", "u-none"),
+        ("n", "7"),
+        ("n", "70"),
+        ("sometimes", "yes"),
+        ("late", "true"),
+        ("late", "false"),
+        ("http", r#"{"route":"/r1"}"#),
+    ] {
+        specs.push(QuerySpec {
+            field_equals: BTreeMap::from([(key.into(), value.into())]),
+            ..QuerySpec::default()
+        });
+    }
+    for text in [
+        r#"attributes["user.id"] = "u5""#,
+        r#"attributes["user.id"] in ["u1", "u2", "nobody"]"#,
+        r#"attributes.http.route = "/r2""#,
+        r#"attributes.http.route = "/none""#,
+        r#"attributes.sometimes = "yes" and attributes["user.id"] = "u9""#,
+        r#"attributes.sometimes = "no" or attributes["user.id"] = "u9""#,
+        r#"not attributes["user.id"] = "u9""#,
+        "attributes.n = 7",
+    ] {
+        specs.push(QuerySpec {
+            filter: Some(vela_core::Filter::parse(text).unwrap()),
+            ..QuerySpec::default()
+        });
+    }
+    for mut spec in specs {
+        spec.limit = 100_000;
+        spec.max_bytes = 1 << 30;
+        let (expected, issues, _) = search_history(dir, &spec, true);
+        assert!(issues.is_empty(), "{issues:?}");
+        let (rows, issues, _) = search_history(dir, &spec, false);
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(rows, expected, "{spec:?}");
+        let report = query_dir_report(dir, &spec).unwrap();
+        assert!(!report.incomplete(), "{spec:?}");
+        let mut records = report.records;
+        records.sort_by_key(|row| row.ts_ms);
+        let mut expected = expected;
+        expected.sort_by_key(|row| row.ts_ms);
+        assert_eq!(records, expected, "{spec:?}");
+    }
+    let absent = QuerySpec {
+        field_equals: BTreeMap::from([("user.id".into(), "u-none".into())]),
+        ..QuerySpec::default()
+    };
+    assert!(!blocks.select(&absent).contains(&true));
 }

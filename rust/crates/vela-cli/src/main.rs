@@ -276,8 +276,8 @@ enum Commands {
         max_bytes: Option<u64>,
         #[arg(long)]
         force_rotate: bool,
-        /// Then read every sealed segment in full, and remember which are intact.
-        /// Queries rely on this for 3 days. `vela serve` does it once a day.
+        /// Then read every sealed segment in full, and report which are damaged.
+        /// It records nothing, and runs while `vela serve` owns the stream.
         #[arg(long)]
         verify: bool,
         #[arg(long)]
@@ -822,11 +822,18 @@ fn run(cli: Cli) -> Result<()> {
                 None
             };
             let report = maintain_dir(&dir, override_policy, now_ms, force_rotate)?;
-            let verified = match verify.then(|| vela_fs::verify_dir(&dir)) {
-                // Its owner verifies the stream itself.
-                None | Some(Err(vela_fs::FsError::StreamBusy)) => None,
-                Some(result) => Some(result?),
-            };
+            // It reads at the pace of background work, also while the owner runs.
+            let verified = verify
+                .then(|| {
+                    let pace = vela_compute::Pacer::new(
+                        vela_compute::Limits::default()
+                            .resolve()
+                            .map_err(anyhow::Error::msg)?,
+                        false,
+                    );
+                    anyhow::Ok(vela_fs::verify_dir(&dir, &pace)?)
+                })
+                .transpose()?;
             if json {
                 let mut report = serde_json::to_value(&report)?;
                 if let Some(verified) = &verified {

@@ -353,6 +353,14 @@ impl StreamCore {
             open_freed_bytes: old_policy_len.saturating_sub(new_policy_len),
             open_sync_error: None,
         };
+        // Earlier versions remembered their daily checks here.
+        let checks = dir.join(crate::checks::CHECKS_FILE);
+        if let Ok(file) = fs::symlink_metadata(&checks)
+            && file.is_file()
+            && fs::remove_file(&checks).is_ok()
+        {
+            core.open_freed_bytes = core.open_freed_bytes.saturating_add(file.len());
+        }
         core.recover()?;
         Ok(core)
     }
@@ -1421,7 +1429,8 @@ pub(crate) fn compress_with_delta_budgeted_with_access(
     }
     meta.file = seg_name(n);
     meta.compressed_bytes = u64::MAX;
-    meta.payload_tag = Some("0".repeat(32));
+    meta.seal = Some("0".repeat(32));
+    meta.frames = Some(u64::MAX);
     meta.meta_checksum = Some(u64::MAX);
     let idx_upper = serde_json::to_vec(&meta)
         .map_or(64 * 1024, |v| v.len() as u64)
@@ -1430,7 +1439,7 @@ pub(crate) fn compress_with_delta_budgeted_with_access(
     let cuts = blocks.finish();
     let zstd_upper = raw_len
         .saturating_add(raw_len / 64)
-        .saturating_add(4096 + 64 * cuts.len() as u64);
+        .saturating_add(4096 + 64 * cuts.len() as u64 + crate::seal::LEN);
     let workspace_upper = zstd_upper.saturating_add(idx_upper);
     let mut blocks = Some(blocks);
     let budget_guard = if let Some(hook) = disk_budget {
@@ -1461,6 +1470,9 @@ pub(crate) fn compress_with_delta_budgeted_with_access(
         // comparison below catches any other change.
         let src = fs_security::open_private_file_read(&active)?;
         let frames = crate::blocks::compress(src.take(prefix_len), &cuts, zstd_level, &mut out)?;
+        let data_len = frames.iter().map(|f| f.len).sum();
+        let trailer = crate::seal::Trailer::new(n, frames.len() as u64, data_len)?;
+        out.write_all(&trailer.encode())?;
         out.sync_all()?;
         drop(out);
         // Stream-verify the compressed copy byte-for-byte against the committed raw prefix (R16#18).
@@ -1478,7 +1490,7 @@ pub(crate) fn compress_with_delta_budgeted_with_access(
         // leaves a file that no later segment matches.
         let blocks_path = dir.join(layout::blocks_name(n));
         let blocks_len = blocks
-            .and_then(|blocks| blocks.encode(&meta, &frames, sealed_ms))
+            .and_then(|blocks| blocks.encode(&meta, &frames, &trailer, sealed_ms))
             .filter(|bytes| fs_security::atomic_write_evidence(&blocks_path, bytes, access).is_ok())
             .map_or(0, |bytes| bytes.len() as u64);
         if let Err(err) = crate::atomic_write_json_with_access(&idx, &meta, access) {
@@ -2976,7 +2988,11 @@ pub(crate) fn tests_summarize(raw: &[u8], seg: &Path) -> SegmentMeta {
         .unwrap_or_default()
         .to_owned();
     if seg.exists() {
-        let _ = meta.seal_for_segment(seg);
+        if meta.seal_for_segment(seg).is_err() {
+            // A payload without a seal trailer has a version 6 index.
+            meta.version = 6;
+            let _ = meta.seal_for_segment(seg);
+        }
     } else {
         meta.compressed_bytes = 0;
     }

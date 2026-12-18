@@ -1,9 +1,9 @@
 use super::*;
-use crate::checks::{CHECKS_FILE, Verification};
 use crate::store::{compress, compress_with_delta_budgeted};
-use crate::{EvidenceAccess, FsError, LogFsStore, QueryReport, query_dir_report, verify_dir};
+use crate::{LogFsStore, QueryReport, query_dir_report, verify_dir};
+use serde_json::{Value, json};
 use std::fs;
-use vela_core::Definition;
+use vela_core::{Definition, Filter};
 
 struct Stream(PathBuf);
 impl Drop for Stream {
@@ -50,6 +50,82 @@ fn compressed(tag: &str) -> Stream {
     assert!(compress(&dir, 5, 3).unwrap());
     dir
 }
+/// One sealed segment of records with these attributes.
+fn with_attributes(tag: &str, attributes: impl IntoIterator<Item = Value>) -> Stream {
+    let dir = sealed(tag);
+    let mut raw = Definition::service("api").to_line(1) + "\n";
+    for (i, attributes) in attributes.into_iter().enumerate() {
+        let record = json!({
+            "received_unix_nano": (i as u64 + 1) * 1_000_000,
+            "body": format!("item{i}"),
+            "attributes": attributes,
+            "res": 1,
+        });
+        raw += &record.to_string();
+        raw += "\n";
+    }
+    fs::write(dir.join(layout::active_name(5)), raw).unwrap();
+    assert!(compress(&dir, 5, 3).unwrap());
+    dir
+}
+fn equal(key: &str, value: &str) -> QuerySpec {
+    QuerySpec {
+        field_equals: BTreeMap::from([(key.into(), value.into())]),
+        limit: 100_000,
+        max_bytes: 1 << 30,
+        ..QuerySpec::default()
+    }
+}
+fn filter(text: &str) -> QuerySpec {
+    QuerySpec {
+        filter: Some(Filter::parse(text).unwrap()),
+        limit: 100_000,
+        max_bytes: 1 << 30,
+        ..QuerySpec::default()
+    }
+}
+/// The number of blocks that `spec` reads.
+fn kept(blocks: &Blocks, spec: &QuerySpec) -> usize {
+    blocks.select(spec).iter().filter(|&&keep| keep).count()
+}
+/// The same answer with and without the block index, which has to be used.
+fn same_without_index(dir: &Path, specs: &[QuerySpec]) {
+    let index = dir.join(layout::blocks_name(5));
+    let bytes = fs::read(&index).unwrap();
+    assert!(open(dir).is_some());
+    let with: Vec<_> = specs
+        .iter()
+        .map(|spec| query_dir_report(dir, spec).unwrap())
+        .collect();
+    fs::remove_file(&index).unwrap();
+    for (spec, with) in specs.iter().zip(with) {
+        let without = query_dir_report(dir, spec).unwrap();
+        assert!(!with.incomplete() && !without.incomplete(), "{spec:?}");
+        assert_eq!(with.records, without.records, "{spec:?}");
+    }
+    fs::write(&index, bytes).unwrap();
+}
+/// Damage after sealing, which only a read of the damaged part finds: the block
+/// index still claims the payload.
+fn rot(dir: &Path, payload: &[u8]) {
+    fs::write(dir.join(layout::seg_name(5)), payload).unwrap();
+    let path = dir.join(layout::blocks_name(5));
+    let mut file = fs::read(&path).unwrap();
+    let len = u64::from_le_bytes(file[8..16].try_into().unwrap()) as usize + 16;
+    // After the seal id: generation, metadata checksum, payload and raw length.
+    let mut at = 32;
+    for _ in 0..4 {
+        at += file[at..].iter().position(|&b| b < 128).unwrap() + 1;
+    }
+    let end = at + file[at..].iter().position(|&b| b < 128).unwrap() + 1;
+    let mut sealed = Vec::new();
+    build::put(&mut sealed, crate::now_epoch_ms() + 60_000);
+    assert_eq!(sealed.len(), end - at);
+    file.splice(at..end, sealed);
+    let check = digest(&file[..len]).to_le_bytes();
+    file[len..len + 8].copy_from_slice(&check);
+    fs::write(&path, file).unwrap();
+}
 fn query(dir: &Path, contains: &str) -> QueryReport {
     query_from(dir, contains, 0)
 }
@@ -64,7 +140,7 @@ fn query_from(dir: &Path, contains: &str, from_ms: u64) -> QueryReport {
     query_dir_report(dir, &spec).unwrap()
 }
 fn open(dir: &Path) -> Option<Arc<Blocks>> {
-    Blocks::open(dir, 5, &Checks::load(dir), None).map(|meta| meta.blocks.unwrap())
+    Blocks::open(dir, 5, None).map(|meta| meta.blocks.unwrap())
 }
 
 #[test]
@@ -131,8 +207,7 @@ fn damage_in_one_block_leaves_the_others() {
     let last = |dir: &Path| query_from(dir, "item2999 ", 2990);
     let blocks = open(&dir).unwrap();
     let path = dir.join(layout::seg_name(5));
-    let intact = fs::read(&path).unwrap();
-    let mut bytes = intact.clone();
+    let mut bytes = fs::read(&path).unwrap();
     let hit = &blocks.parts[1];
     bytes[hit.offset as usize + hit.len / 2] ^= 4;
     fs::write(&path, &bytes).unwrap();
@@ -140,87 +215,328 @@ fn damage_in_one_block_leaves_the_others() {
     for number in 0..blocks.parts.len() {
         assert_eq!(reader.read(number).is_ok(), number != 1);
     }
-    // A file that changed after it was sealed is not trusted, so even a query
-    // that needs none of the damaged records finds out.
+    // A file that changed after it was sealed has no usable block index. Its
+    // version 7 index reads every frame, so even a query that needs none of
+    // the damaged records finds out.
     assert!(open(&dir).is_none());
     assert_eq!(last(&dir).unreadable, 1);
 
-    // The same once the change is too long ago to notice, but found by a check.
-    assert_eq!(verify_dir(&dir).unwrap().damaged, [5]);
-    assert!(open(&dir).is_none());
-    assert_eq!(last(&dir).unreadable, 1);
-
-    // Nobody knows about damage for as long as a segment is trusted.
-    fs::remove_file(dir.join(CHECKS_FILE)).unwrap();
-    let write = |at: u64| {
-        let file = format!(r#"{{"version":1,"checked":[[5,5,{at}]],"damaged":[]}}"#);
-        fs::write(dir.join(CHECKS_FILE), file).unwrap();
-    };
-    write(crate::now_epoch_ms());
+    // Damage that comes later is found by the queries that read it. A query
+    // that needs only intact blocks is complete.
+    rot(&dir, &bytes);
+    assert!(open(&dir).is_some());
     let report = last(&dir);
     assert_eq!((report.records.len(), report.unreadable), (1, 0));
     let all = query(&dir, "word");
     assert_eq!(all.unreadable, 1);
     assert_eq!(all.records.len() as u64, 3000 - blocks.parts[1].records);
-
-    // Once found, damage is reported until a later check finds none.
-    fs::write(&path, &intact).unwrap();
-    let file = r#"{"version":1,"checked":[],"damaged":[[5,1]]}"#;
-    fs::write(dir.join(CHECKS_FILE), file).unwrap();
-    let report = last(&dir);
-    assert_eq!((report.records.len(), report.unreadable), (1, 1));
-    assert_eq!(verify_dir(&dir).unwrap().damaged, [0; 0]);
-    assert_eq!(last(&dir).unreadable, 0);
-    fs::write(&path, &bytes).unwrap();
-
-    // A check from the future proves nothing, and neither does garbage.
-    write(crate::now_epoch_ms() + 60_000);
-    assert_eq!(last(&dir).unreadable, 1);
-    fs::write(dir.join(CHECKS_FILE), "{").unwrap();
-    assert!(last(&dir).unreadable > 0);
+    assert_eq!(
+        verify_dir(&dir, &crate::compute::fast()).unwrap().damaged,
+        [5]
+    );
 }
 
 #[test]
-fn trust_ends_three_days_after_the_last_check() {
-    let dir = compressed("age");
-    let day = 24 * 3_600_000;
-    let payload = fs::symlink_metadata(dir.join(layout::seg_name(5))).unwrap();
-    let sealed = sealed_ms(&dir, 5).unwrap();
-    let trusted =
-        |days: u64, checks: Checks| checks.at(sealed + days * day).trusts(5, sealed, &payload);
-    assert!(trusted(3, Checks::load(&dir)));
-    assert!(!trusted(4, Checks::load(&dir)));
-    let checks = Checks::load(&dir).checked_at(5, sealed + 2 * day);
-    assert!(trusted(5, checks.clone()));
-    assert!(!trusted(6, checks));
+fn verify_reads_every_frame_and_records_nothing() {
+    let dir = compressed("verify");
+    let names = |dir: &Path| {
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let pace = crate::compute::fast();
+    // The owner keeps running.
+    let owner = LogFsStore::open(&*dir, None).unwrap();
+    let before = names(&dir);
+    let report = verify_dir(&dir, &pace).unwrap();
+    assert_eq!((report.segments, report.damaged.len()), (1, 0));
+    let path = dir.join(layout::seg_name(5));
+    assert_eq!(report.bytes, fs::metadata(&path).unwrap().len());
+    assert_eq!(names(&dir), before);
+
+    let intact = fs::read(&path).unwrap();
+    let blocks = open(&dir).unwrap();
+    // Damage in any frame, in the trailer, or a missing trailer.
+    let last = blocks.parts.last().unwrap();
+    let damages = [
+        blocks.parts[0].offset as usize + 20,
+        (last.offset as usize) + last.len / 2,
+        intact.len() - 3,
+    ];
+    for at in damages {
+        let mut bytes = intact.clone();
+        bytes[at] ^= 1;
+        rot(&dir, &bytes);
+        assert_eq!(verify_dir(&dir, &pace).unwrap().damaged, [5], "{at}");
+    }
+    rot(&dir, &intact[..intact.len() - seal::LEN as usize]);
+    assert_eq!(verify_dir(&dir, &pace).unwrap().damaged, [5]);
+    rot(&dir, &intact);
+    assert_eq!(verify_dir(&dir, &pace).unwrap().damaged, [0; 0]);
+    assert_eq!(names(&dir), before);
+    drop(owner);
 }
 
 #[test]
-fn checks_are_due_once_a_day_and_forget_reclaimed_segments() {
-    let dir = compressed("due");
-    let mut verification = Verification::start(&dir, false).unwrap();
-    assert!(verification.step().is_none(), "sealing reads it in full");
-    let mut verification = Verification::start(&dir, true).unwrap();
-    assert!(verification.step().is_some());
-    assert!(verification.must_save());
-    let (added, removed) = verification.save(EvidenceAccess::Private).unwrap();
-    let len = fs::metadata(dir.join(CHECKS_FILE)).unwrap().len();
-    assert_eq!((added, removed), (len, 0));
-    assert!(len <= verification.save_bytes());
-    assert!(verification.step().is_none() && !verification.must_save());
-    assert!(open(&dir).is_some());
+fn the_seal_trailer_is_skipped_by_decoders() {
+    let dir = compressed("trailer");
+    let path = dir.join(layout::seg_name(5));
+    let bytes = fs::read(&path).unwrap();
+    let meta = layout::read_meta(&dir.join(layout::idx_name(5))).unwrap();
+    let blocks = open(&dir).unwrap();
+    let (len, trailer) = seal::read(&path).unwrap();
+    let trailer = trailer.unwrap();
+    assert_eq!(len, bytes.len() as u64);
+    assert_eq!(Some(trailer), meta.expected_trailer());
+    assert_eq!(trailer.generation, 5);
+    assert_eq!(trailer.frames, blocks.parts.len() as u64);
+    assert_eq!(trailer.data_len + seal::LEN, len);
+    // A zstd skippable frame of 40 bytes.
+    let end = &bytes[bytes.len() - seal::LEN as usize..];
+    assert_eq!(end[..8], [0x5E, 0x2A, 0x4D, 0x18, 40, 0, 0, 0]);
+    assert_eq!(&end[8..24], &trailer.id);
 
-    fs::remove_file(dir.join(layout::seg_name(5))).unwrap();
-    let mut verification = Verification::start(&dir, true).unwrap();
-    assert!(verification.step().is_none());
-    verification.save(EvidenceAccess::Private).unwrap();
-    let file = fs::read_to_string(dir.join(CHECKS_FILE)).unwrap();
-    assert!(file.contains(r#""checked":[]"#), "{file}");
-    // The index alone is of no use, and goes with the next owner.
-    drop(LogFsStore::open(&*dir, None).unwrap());
-    assert!(!dir.join(layout::blocks_name(5)).exists());
+    // Any decoder sees the exact raw generation.
+    let raw = zstd::decode_all(&bytes[..]).unwrap();
+    assert_eq!(raw.len() as u64, meta.raw_bytes);
+    let mut sealed = Vec::new();
+    seal::Frames::new(&bytes[..], trailer)
+        .unwrap()
+        .read_to_end(&mut sealed)
+        .unwrap();
+    assert_eq!(sealed, raw);
+    // Two seals of the same records differ only in their id.
+    let again = compressed("trailer-again");
+    let other = fs::read(again.join(layout::seg_name(5))).unwrap();
+    let len = bytes.len();
+    assert_eq!(other.len(), len);
+    assert_eq!(other[..len - 40], bytes[..len - 40]);
+    assert_eq!(other[len - 24..], bytes[len - 24..]);
+    assert_ne!(other, bytes);
 }
 
+#[test]
+fn value_filters_never_exclude_a_matching_block() {
+    let mut state = 7_u64;
+    let mut next = |n: u64| {
+        state = crate::bloom::splitmix64(state);
+        state % n
+    };
+    let attributes: Vec<Value> = (0..5000)
+        .map(|i| {
+            let tier = ["gold", "silver", "bronze"][next(3) as usize];
+            let mut attributes = json!({
+                "user.id": format!("u{}", next(400)),
+                "tier": tier,
+                "n": next(50),
+                "obj": {"k": format!("v{}", next(20))},
+                "big": format!("b{i}"),
+                "pad": "x".repeat(next(200) as usize),
+            });
+            if i % 7 == 0 {
+                attributes["rare"] = json!(format!("r{}", i / 7 % 5));
+            }
+            if i > 4000 {
+                // Only the last blocks have this one.
+                attributes["late"] = json!("yes");
+            }
+            attributes
+        })
+        .collect();
+    let dir = with_attributes("never", attributes);
+    let blocks = open(&dir).unwrap();
+    assert!(blocks.parts.len() > 3, "{}", blocks.parts.len());
+    let mut specs = Vec::new();
+    for _ in 0..40 {
+        let user = format!("u{}", next(500));
+        let value = format!("v{}", next(25));
+        specs.extend([
+            equal("user.id", &user),
+            equal("n", &next(60).to_string()),
+            equal("big", &format!("b{}", next(6000))),
+            equal("rare", &format!("r{}", next(7))),
+            equal("obj", &format!(r#"{{"k":"{value}"}}"#)),
+            filter(&format!(r#"attributes.obj.k = "{value}""#)),
+            filter(&format!(
+                r#"attributes["user.id"] in ["{user}", "u{}"]"#,
+                next(500)
+            )),
+            filter(&format!(
+                r#"attributes.tier = "gold" and attributes["user.id"] = "{user}""#
+            )),
+            filter(&format!(
+                r#"attributes.rare = "r1" or attributes.rare = "{value}""#
+            )),
+            filter(&format!(
+                r#"attributes.rare = "r1" or attributes.tier = "{value}""#
+            )),
+            filter(&format!(r#"not attributes["user.id"] = "{user}""#)),
+        ]);
+    }
+    specs.extend([
+        equal("late", "yes"),
+        equal("late", "no"),
+        equal("absent", "x"),
+    ]);
+    same_without_index(&dir, &specs);
+    // And they prune.
+    assert!(kept(&blocks, &equal("late", "yes")) < blocks.parts.len());
+    assert_eq!(kept(&blocks, &equal("absent", "x")), 0);
+    // Filters have false positives.
+    let absent: usize = (0..20)
+        .map(|i| {
+            kept(&blocks, &equal("user.id", &format!("u-absent{i}")))
+                + kept(
+                    &blocks,
+                    &filter(&format!(r#"attributes.obj.k = "none{i}""#)),
+                )
+        })
+        .sum();
+    assert!(absent <= 4, "{absent}");
+}
+
+#[test]
+fn nested_and_typed_values_are_reachable_by_equality() {
+    let attributes = (0..2000).map(|i| {
+        json!({
+            "http": {"route": "/a", "code": 200, "inner": {"deep": "d"}, "x.y": "dotted"},
+            "count": 7,
+            "flag": true,
+            "nothing": null,
+            "ratio": 0.5,
+            "dotted.key": "x",
+            "list": ["a"],
+            "pad": format!("{i:0>200}"),
+        })
+    });
+    let dir = with_attributes("nested", attributes);
+    let blocks = open(&dir).unwrap();
+    let all = blocks.parts.len();
+    let found = [
+        equal("count", "7"),
+        equal("flag", "true"),
+        equal("nothing", "null"),
+        equal("ratio", "0.5"),
+        equal("list", r#"["a"]"#),
+        equal("dotted.key", "x"),
+        equal(
+            "http",
+            r#"{"code":200,"inner":{"deep":"d"},"route":"/a","x.y":"dotted"}"#,
+        ),
+        filter(r#"attributes.http.route = "/a""#),
+        filter(r#"attributes.http.inner.deep = "d""#),
+        filter(r#"attributes.http.x.y = "dotted""#),
+        filter(r#"attributes["dotted.key"] = "x""#),
+        filter("attributes.count = 7"),
+    ];
+    for spec in &found {
+        assert_eq!(kept(&blocks, spec), all, "{spec:?}");
+        assert_eq!(
+            query_dir_report(&*dir, spec).unwrap().records.len(),
+            2000,
+            "{spec:?}"
+        );
+    }
+    let missing = [
+        equal("count", "8"),
+        equal("flag", "false"),
+        equal("http", "/a"),
+        filter(r#"attributes.http.route = "/b""#),
+        filter(r#"attributes.http.inner = "d""#),
+        filter(r#"attributes["dotted.key"] = "y""#),
+    ];
+    for spec in &missing {
+        assert_eq!(kept(&blocks, spec), 0, "{spec:?}");
+    }
+    same_without_index(&dir, &[found.to_vec(), missing.to_vec()].concat());
+}
+
+#[test]
+fn keys_over_budget_are_marked_and_never_pruned() {
+    // Every record has a value of its own.
+    let dir = with_attributes(
+        "values",
+        (0..4000).map(|i| json!({"id": format!("{i:0>40}"), "small": "s"})),
+    );
+    let blocks = open(&dir).unwrap();
+    let full = |b: &Block| b.records > 1024;
+    assert!(blocks.parts.iter().filter(|b| full(b)).count() > 1);
+    let keep = blocks.select(&equal("id", "absent"));
+    for (keep, block) in keep.iter().zip(&blocks.parts) {
+        assert!(*keep || !full(block));
+    }
+    assert_eq!(kept(&blocks, &equal("small", "absent")), 0);
+    let found = equal("id", &format!("{:0>40}", 1234));
+    assert_eq!(query_dir_report(&*dir, &found).unwrap().records.len(), 1);
+    same_without_index(&dir, &[found, equal("id", "absent")]);
+
+    // A block with more keys has no value filter.
+    let dir = with_attributes(
+        "keys",
+        (0..300).map(|i| {
+            let keys = (0..300).map(|k| (format!("k{k}"), json!(format!("{i}"))));
+            Value::Object(keys.collect())
+        }),
+    );
+    let blocks = open(&dir).unwrap();
+    assert!(
+        blocks
+            .parts
+            .iter()
+            .any(|b| b.filters[Kind::Value as usize].is_none())
+    );
+    for block in &blocks.parts {
+        assert!(block.filters[Kind::Text as usize].is_some());
+    }
+    assert_eq!(kept(&blocks, &equal("k1", "absent")), blocks.parts.len());
+    same_without_index(&dir, &[equal("k1", "absent"), equal("k299", "17")]);
+}
+
+#[test]
+fn value_filters_are_dropped_before_the_index_is_omitted() {
+    let mut state = 11_u64;
+    let mut next = || {
+        state = crate::bloom::splitmix64(state);
+        state % 1000
+    };
+    // Values that compress far better than a filter can keep them.
+    let attributes: Vec<Value> = (0..8000)
+        .map(|_| {
+            let keys = (0..24).map(|k| (format!("k{k}"), json!(format!("{:03}", next()))));
+            let mut attributes: serde_json::Map<_, _> = keys.collect();
+            attributes.insert("few".into(), json!(format!("{}", next() % 4)));
+            Value::Object(attributes)
+        })
+        .collect();
+    let dir = with_attributes("drop", attributes);
+    let blocks = open(&dir).unwrap();
+    let has = |kind: Kind| {
+        blocks
+            .parts
+            .iter()
+            .any(|b| b.filters[kind as usize].is_some())
+    };
+    assert!(!has(Kind::ValueHigh));
+    assert!(has(Kind::Value) && has(Kind::Text));
+    let size = fs::metadata(dir.join(layout::blocks_name(5)))
+        .unwrap()
+        .len();
+    let payload = fs::metadata(dir.join(layout::seg_name(5))).unwrap().len();
+    assert!(size <= (payload / 4).max(64 * 1024), "{size} {payload}");
+    // Keys whose values were left out keep their blocks.
+    let keep = blocks.select(&equal("k3", "absent"));
+    for (keep, block) in keep.iter().zip(&blocks.parts) {
+        assert!(*keep || block.records < 1000);
+    }
+    assert_eq!(kept(&blocks, &equal("few", "absent")), 0);
+    same_without_index(
+        &dir,
+        &[equal("k3", "007"), equal("few", "2"), equal("few", "9")],
+    );
+}
 #[test]
 fn no_damage_to_the_index_changes_an_answer_or_panics() {
     let dir = compressed("fuzz");
@@ -300,13 +616,4 @@ fn without_room_a_segment_is_sealed_without_an_index() {
     assert!(asked[0] > asked[1], "{asked:?}");
     assert!(!dir.join(layout::blocks_name(5)).exists());
     assert_eq!(query(&dir, "word").records.len(), 3000);
-}
-
-#[test]
-fn only_the_owner_verifies() {
-    let dir = compressed("owner");
-    let owner = LogFsStore::open(&*dir, None).unwrap();
-    assert!(matches!(verify_dir(&dir), Err(FsError::StreamBusy)));
-    drop(owner);
-    assert_eq!(verify_dir(&dir).unwrap().segments, 1);
 }

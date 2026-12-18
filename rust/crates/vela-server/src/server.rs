@@ -457,30 +457,6 @@ pub async fn start_server(
             }
         }));
     }
-    {
-        let mut verifier = crate::verify::Verifier::new(Arc::clone(&manager));
-        let mut rx = shutdown_rx.clone();
-        let active = Arc::clone(&active_requests);
-        let drained = Arc::clone(&requests_drained);
-        accept_tasks.push(tokio::spawn(async move {
-            // The first call only lists the streams.
-            verifier.step();
-            let mut wait = Duration::from_secs(30);
-            while tokio::time::timeout(wait, rx.wait_for(|stop| *stop))
-                .await
-                .is_err()
-            {
-                let guard = CounterGuard::enter(&active, &drained);
-                let step = tokio::task::spawn_blocking(move || {
-                    let _guard = guard;
-                    let wait = verifier.step();
-                    (verifier, wait)
-                });
-                let Ok(next) = step.await else { break };
-                (verifier, wait) = next;
-            }
-        }));
-    }
     // Periodic global disk-cap and metric-retention enforcement task, tracked by the
     // active-request drain counter so shutdown waits for in-flight blocking maintenance (R9#11).
     {

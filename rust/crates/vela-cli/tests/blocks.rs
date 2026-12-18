@@ -136,6 +136,22 @@ fn specs() -> Vec<QuerySpec> {
         limit: 2,
         ..base.clone()
     });
+    for (key, value) in [("n", "3"), ("n", "30"), ("text", "x"), ("text", "y")] {
+        specs.push(QuerySpec {
+            field_equals: [(key.to_owned(), value.to_owned())].into(),
+            ..base.clone()
+        });
+    }
+    for text in [
+        "attributes[\"systemd.unit\"] = \"pool.service\"",
+        "attributes[\"systemd.unit\"] in [\"no.service\", \"none\"]",
+        "resource.zone = \"zone-9\"",
+    ] {
+        specs.push(QuerySpec {
+            filter: Some(Filter::parse(text).unwrap()),
+            ..base.clone()
+        });
+    }
     specs.push(QuerySpec {
         field_equals: [("systemd.unit".to_owned(), "pool.service".to_owned())].into(),
         max_bytes: 700,
@@ -310,5 +326,210 @@ fn answers_do_not_depend_on_the_block_index() {
     let without = answers(&dir.0);
     for (i, (a, b)) in indexed.iter().zip(&without).enumerate() {
         assert_eq!(a, b, "answer {i} without an index");
+    }
+}
+
+/// The sealed payloads of a stream, with their block indexes.
+fn sealed_files(dir: &Path) -> Vec<(PathBuf, PathBuf)> {
+    block_files(dir)
+        .into_iter()
+        .map(|blocks| {
+            let name = blocks.file_name().unwrap().to_str().unwrap();
+            let payload = blocks.with_file_name(name.replace(".blocks", ".jsonl.zst"));
+            (payload, blocks)
+        })
+        .collect()
+}
+
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// The check of a block index header.
+fn digest(bytes: &[u8]) -> u64 {
+    let mut h = 0x517c_c1b7_2722_0a95 ^ bytes.len() as u64;
+    let mut words = bytes.chunks(8);
+    let mut mix = |word: &[u8]| {
+        let mut last = [0; 8];
+        last[..word.len()].copy_from_slice(word);
+        h = (h ^ u64::from_le_bytes(last))
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .rotate_left(29);
+    };
+    let whole = bytes.len() / 8 * 8;
+    for word in words.by_ref().take(whole / 8) {
+        mix(word);
+    }
+    mix(&bytes[whole..]);
+    splitmix64(h)
+}
+
+/// Damage that comes after sealing, as bit rot does: the payload changes, and
+/// its block index still claims it.
+fn rot(payload: &Path, blocks: &Path, bytes: &[u8]) {
+    fs::write(payload, bytes).unwrap();
+    let mut file = fs::read(blocks).unwrap();
+    let len = u64::from_le_bytes(file[8..16].try_into().unwrap()) as usize + 16;
+    // After the seal id: generation, metadata checksum, payload and raw length.
+    let mut at = 32;
+    for _ in 0..4 {
+        at += file[at..].iter().position(|&b| b < 128).unwrap() + 1;
+    }
+    let end = at + file[at..].iter().position(|&b| b < 128).unwrap() + 1;
+    let mut sealed = Vec::new();
+    let mut number = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 60_000;
+    while number >= 128 {
+        sealed.push(number as u8 | 128);
+        number >>= 7;
+    }
+    sealed.push(number as u8);
+    assert_eq!(sealed.len(), end - at);
+    file.splice(at..end, sealed);
+    let check = digest(&file[..len]).to_le_bytes();
+    file[len..len + 8].copy_from_slice(&check);
+    fs::write(blocks, file).unwrap();
+}
+
+/// Flip a byte in the middle of every data frame.
+fn damage_every_frame(bytes: &mut [u8]) {
+    let magic = 0xFD2F_B528_u32.to_le_bytes();
+    let data = bytes.len() - 48;
+    let mut starts: Vec<usize> = (0..data - 4)
+        .filter(|&at| bytes[at..at + 4] == magic)
+        .collect();
+    starts.push(data);
+    for pair in starts.windows(2) {
+        bytes[usize::midpoint(pair[0], pair[1])] ^= 0x40;
+    }
+}
+
+fn report(dir: &Path, spec: &QuerySpec) -> (usize, usize) {
+    let report = vela_fs::query_dir_paced(dir, spec, &limits(2)).unwrap();
+    (report.records.len(), report.unreadable)
+}
+
+#[test]
+fn damage_in_a_skipped_block_does_not_change_a_complete_answer() {
+    let dir = Temp(std::env::temp_dir().join(format!("vela-skipped-{}", std::process::id())));
+    store(&dir.0);
+    // Only the first block of the first segment has these records.
+    let first = QuerySpec {
+        from_ms: Some(T0),
+        to_ms: Some(T0 + 30),
+        ..QuerySpec::default()
+    };
+    let wanted = vela_fs::query_dir_paced(&dir.0, &first, &limits(1)).unwrap();
+    assert!(!wanted.records.is_empty() && !wanted.incomplete());
+    let files = sealed_files(&dir.0);
+    let (payload, blocks) = &files[0];
+    let mut bytes = fs::read(payload).unwrap();
+    let last = bytes.len() - 48 - 200;
+    bytes[last] ^= 0x40;
+    rot(payload, blocks, &bytes);
+    for threads in [1, 4] {
+        let report = vela_fs::query_dir_paced(&dir.0, &first, &limits(threads)).unwrap();
+        assert_eq!(report.records, wanted.records);
+        assert!(!report.incomplete(), "{threads}");
+    }
+    // A query that reads the damaged block reports it.
+    let all = QuerySpec {
+        limit: 100_000,
+        max_bytes: 1 << 30,
+        ..QuerySpec::default()
+    };
+    let (records, unreadable) = report(&dir.0, &all);
+    assert_eq!(unreadable, 1);
+    assert!(records < RECORDS as usize, "{records}");
+}
+
+#[test]
+fn maintain_verify_reports_damage_while_the_owner_runs() {
+    let dir = Temp(std::env::temp_dir().join(format!("vela-verify-{}", std::process::id())));
+    store(&dir.0);
+    let owner = LogFsStore::open(&dir.0, None).unwrap();
+    let verify = || {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_vela"))
+            .args(["maintain", "--verify", "--json", "--dir"])
+            .arg(&dir.0)
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        (output.status.success(), report)
+    };
+    let names = || {
+        let mut names: Vec<_> = fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = names();
+    let (ok, report) = verify();
+    assert!(ok, "{report}");
+    assert_eq!(report["owner_busy"], true);
+    assert_eq!(report["verified"]["segments"], 2);
+    assert_eq!(report["verified"]["damaged"], json!([]));
+
+    let files = sealed_files(&dir.0);
+    let (payload, blocks) = &files[1];
+    let mut bytes = fs::read(payload).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 0x40;
+    rot(payload, blocks, &bytes);
+    let (ok, report) = verify();
+    assert!(!ok);
+    assert_eq!(report["verified"]["damaged"], json!([2]));
+    // It records nothing.
+    assert_eq!(names(), before);
+    drop(owner);
+}
+
+#[test]
+fn absent_attribute_values_prune_every_block() {
+    let dir = Temp(std::env::temp_dir().join(format!("vela-absent-{}", std::process::id())));
+    store(&dir.0);
+    let equal = |key: &str, value: &str| QuerySpec {
+        field_equals: [(key.to_owned(), value.to_owned())].into(),
+        limit: 100_000,
+        max_bytes: 1 << 30,
+        ..QuerySpec::default()
+    };
+    let filter = |text: &str| QuerySpec {
+        filter: Some(Filter::parse(text).unwrap()),
+        limit: 100_000,
+        max_bytes: 1 << 30,
+        ..QuerySpec::default()
+    };
+    let present = [equal("n", "3"), filter("resource.zone = \"zone-1\"")];
+    let absent = [
+        equal("user.id", "nobody"),
+        equal("n", "99"),
+        equal("text", "y"),
+        filter("attributes[\"user.id\"] = \"nobody\""),
+        filter("attributes[\"systemd.unit\"] in [\"a.service\", \"b.service\"]"),
+        filter("resource.zone = \"zone-9\""),
+    ];
+    let intact: Vec<_> = present.iter().map(|spec| report(&dir.0, spec)).collect();
+    // A query that read any block of a sealed segment would find it damaged.
+    for (payload, blocks) in sealed_files(&dir.0) {
+        let mut bytes = fs::read(&payload).unwrap();
+        damage_every_frame(&mut bytes);
+        rot(&payload, &blocks, &bytes);
+    }
+    for spec in &absent {
+        assert_eq!(report(&dir.0, spec), (0, 0), "{spec:?}");
+    }
+    for (spec, (records, _)) in present.iter().zip(intact) {
+        let (_, unreadable) = report(&dir.0, spec);
+        assert!(records > 0);
+        assert_eq!(unreadable, 2, "{spec:?}");
     }
 }

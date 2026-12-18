@@ -15,7 +15,6 @@ mod series_cache;
 pub mod server;
 pub mod services;
 pub mod store_manager;
-mod verify;
 pub mod webhook;
 
 pub use config::{

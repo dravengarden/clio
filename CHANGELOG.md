@@ -84,8 +84,12 @@ shares one lockstep version.
   ingest no more CPU time. Existing segments are read as before, and older
   versions can read new ones.
 - A query reports damage in the parts of a segment that it reads, no longer in
-  all segments. `vela serve` reads every segment in full once a day, and queries
-  over a damaged one are `partial` from then on.
+  all segments. New segments end with a seal trailer that binds their indexes,
+  so a query no longer reads a whole segment to trust its index, and `vela
+  serve` no longer rereads segments. `vela maintain --verify` reads them all on
+  demand, also while `vela serve` runs, and records nothing.
+- `--where key=value` and string equalities in `--filter` skip the blocks of a
+  segment that lack the value.
 - Reading a stored record no longer copies it. Compressing a segment and every
   query that parses records needs less CPU time.
 
