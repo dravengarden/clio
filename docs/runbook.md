@@ -123,30 +123,16 @@ A fork never counts as a match. Semi join lists it under `ambiguous`. An
 incomplete assertion scan leaves `matched` empty and reports `unverified`.
 Every federated target must advertise `assertion_joins_v1`.
 
-## Raw L0 off the host
+## Fleet Hub
 
-Summaries, episodes and alerts cover most fleets. Ship raw records only when a
-Hub must replay them. Read
-[ADR 0009](../specs/decisions/adr-0009-opt-in-l0-off-host-relay.md) first. Raw
-records can hold personal or business data that credential scrubbing keeps.
-
-1. Read the canonical node id from `<data_dir>/node-id`. Add it to
-   `authorized_node_ids` for this host's token on each relay and Hub. Raw export
-   stamps it on every tier, so alerts are refused without it.
-2. On the Hub, set `allow_raw_l0` on `[hub]` and on the token, and set all four
-   `raw_l0_*` caps. These pools are separate from the alert pools.
-3. On the host, set the three keys shown in
-   [ship.toml](../examples/ship.toml). Wildcards are refused.
-4. Run `vela ship check`, then watch `vela ship status` for rejected batches.
-
-On the Edge relay, use a dedicated tenant for raw traffic. Its quota covers all
-tiers together. Set `"allow_raw_l0": false` on the tokens of the alert tenant.
-The Edge summary Hub always refuses raw batches.
-
-The Hub drops raw batches after `raw_l0_max_age`. Queries over that time report
-`l0_hub_retention_gap`. Keep `l0-expiry.json` with the Hub data when moving it.
-Raw imports stop with `503` when it is damaged. Other tiers continue. Treat Hub
-answers as unverified because the Hub knows only what arrived.
+Vela no longer has the `[hub]` and `[relay]` sections, `vela ship`, raw L0
+export and the edge Worker. A Cloudflare-native event Hub replaces them in a
+later release. It receives alert transitions and host liveness over one
+outbound connection per host and offers an authenticated query gateway that
+reads through each host. Raw logs, traces and metrics stay on the hosts. See
+the [design](../specs/changes/chg-n0s034-hub-cloudflare-native/spec.md).
+Until then, use signed webhooks for alerts and `vela exec` or the local query
+API for remote reads.
 
 ## Journal acquisition on Linux
 
@@ -788,9 +774,3 @@ reference. Set its expiry in epoch milliseconds to cover the full retention
 period. Local assertion Set rows protect their references until pruned.
 Redaction permanently denies the same content in that domain. If purge is
 pending, retry GC or restart the owner. Backups require separate cleanup.
-
-On Edge, apply `0002_artifacts.sql`, provision a stable random
-`ARTIFACT_MASTER_KEY` secret of at least 32 bytes, add dedicated artifact roles
-to `AUTH`, then set `ARTIFACTS_ENABLED=true`. Configure cumulative limits with
-`ARTIFACT_MAX_BYTES` and `ARTIFACT_MAX_OBJECTS`. The scheduled worker cleans
-expired reservations and retired uploads. It never sweeps published evidence.

@@ -109,9 +109,9 @@ and Python.
 4. **Alert.** Rules use a bounded expression language, a strict PromQL subset or
    SLO burn rates. Alerts go to a signed webhook.
 
-Nothing leaves the machine by default. Webhooks, metric export and `vela ship`
-each need their own configuration, and sending raw records needs further
-consent from both the sender and the receiving hub.
+Nothing leaves the machine by default. Webhooks and metric export each need
+their own configuration. A Cloudflare-native event Hub for alerts, liveness and
+remote queries is being rebuilt; it keeps raw data on the hosts.
 
 [`examples/profiles/`](examples/profiles/) has starting configurations for
 production hosts, agent development and repeatable evaluations.

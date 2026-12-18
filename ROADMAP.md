@@ -60,6 +60,13 @@ application impact, and no complexity for rare losses.
 - A `composite` source kind (a fan-out group that behaves as one source) and
   optional `--dedupe`, including journald entry merging across sources.
 
+### Fleet Hub
+
+- **Cloudflare-native event Hub.** One outbound connection per host carries
+  alert transitions and liveness to a Worker with one Durable Object per host.
+  The Hub notifies, detects silent hosts and offers an authenticated query
+  gateway that reads through each host. Raw data stays on the hosts.
+
 ### Store maintenance
 
 - `vela maintain --verify`, renaming damaged segments with a `~` suffix
@@ -79,4 +86,4 @@ application impact, and no complexity for rare losses.
 
 - Exactly-once delivery, a log storage write-ahead log, or `fsync` per record.
 - Automatic repair of damaged files.
-- Shipping raw logs to a central service by default.
+- Shipping raw logs, traces or metrics off the host.

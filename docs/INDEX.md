@@ -49,7 +49,7 @@ operations, and design records.
 ### Operations
 
 - [`getting-started.md`](getting-started.md) — First record, first query, and how to read coverage
-- [`runbook.md`](runbook.md) — Inspecting and maintaining streams, retention changes, disk full, owner busy, damaged segments, legacy cutover, metric intervals, ingest, non-zero exits
+- [`runbook.md`](runbook.md) — Inspecting and maintaining streams, retention changes, disk full, owner busy, damaged segments, legacy cutover, metric intervals, ingest, non-zero exits, fleet Hub status
 - [`install.md`](install.md) — Installing and upgrading the `vela` CLI (npm, PyPI, Cargo, GitHub Releases)
 - [`releasing.md`](releasing.md) — Release process and artifact verification
 - [`integration.md`](integration.md) — Integrating applications via official OTel SDKs and OpenAPI 3.1 webhooks
@@ -76,5 +76,6 @@ describe the shipped 0.3.0 behaviour (note: `product-contract.md` covers the fou
 - [`../packaging/npm/vela-observability/README.md`](../packaging/npm/vela-observability/README.md) — npm `vela-observability` CLI launcher
 - [`../packaging/pypi/vela-observability/README.md`](../packaging/pypi/vela-observability/README.md) — PyPI `vela-observability` wheels
 - [`../packaging/cargo/vela-observability.md`](../packaging/cargo/vela-observability.md), [`vela-observability-core.md`](../packaging/cargo/vela-observability-core.md), [`vela-observability-fs.md`](../packaging/cargo/vela-observability-fs.md), [`vela-observability-otlp.md`](../packaging/cargo/vela-observability-otlp.md), [`vela-observability-sources.md`](../packaging/cargo/vela-observability-sources.md), [`vela-observability-server.md`](../packaging/cargo/vela-observability-server.md) — crates.io READMEs
+- [`../edge/cloudflare/README.md`](../edge/cloudflare/README.md) — TypeScript bridge to the `vela-wasm` module and its parity tests (no deployable Worker until the Cloudflare-native Hub lands)
 - [`../skills/vela/SKILL.md`](../skills/vela/SKILL.md) — Agent skill for querying, aggregating, and reading metrics with the `vela` CLI
 - [`../skills/vela/references/output.md`](../skills/vela/references/output.md) — JSON output shapes for the skill

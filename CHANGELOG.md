@@ -15,8 +15,6 @@ shares one lockstep version.
 - Durable log and trace stream pins with `vela pin create|list|release` and the
   opt-in, host-scoped `[pins_api]`.
 - `semi_join` and `left_join` assertion modes with typed `value_filter`.
-- Opt-in raw L0 export, relay and Hub import under ADR-0009, with separate
-  pools and durable expiry gaps.
 - Validated reference configuration profiles outside Core under
   `examples/profiles/` (`infra-ops`, `agent-dev`, `frontier-eval`) and
   `docs/profiles.md`.
@@ -42,10 +40,6 @@ shares one lockstep version.
   compressed. Older Vela
   versions report compact lines as unreadable: do not read a store with an
   older `vela` or downgrade after upgrading.
-- `allow_raw_relay = true` now also requires `raw_relay_ack_privacy` and
-  `raw_relay_streams`, and stamps the canonical node id on every shipped tier.
-  Authorize that id on relay and Hub tokens first. Raw batches now carry
-  `l0_record_v1` items instead of rows.
 - Log queries and `vela agg` skip stored lines that cannot match before parsing
   them, and check the integrity of several segments at a time. On a corpus of 2
   million records a text search took a fifth of the time and a lookup by trace
@@ -94,6 +88,22 @@ shares one lockstep version.
   over a damaged one are `partial` from then on.
 - Reading a stored record no longer copies it. Compressing a segment and every
   query that parses records needs less CPU time.
+
+### Removed
+
+- **Breaking:** the off-host shipping stack that was added after 0.3.0 and never
+  published in a release. A Cloudflare-native event Hub for alerts, host
+  liveness and an authenticated query gateway replaces it in a later release;
+  raw data stays on the hosts.
+  - The `[hub]` and `[relay]` sections of `vela.toml`, `/v1/import/batch` and
+    `/v1/relay/*`. `vela config check` rejects these sections.
+  - `vela ship` and its configuration.
+  - Raw L0 off-host export and import (ADR-0009, `allow_raw_relay`,
+    `allow_raw_l0`, `l0_record_v1`).
+  - The edge Worker under `edge/cloudflare`: the relay, the D1 summary Hub, the
+    Doorbell, `/v1/usage` cost accounting, edge artifacts, HTTPS fan-out to
+    leaf targets, static `AUTH` tokens, D1 migrations and Cron Triggers. Only
+    the `vela-wasm` bridge and its parity tests remain.
 
 ### Fixed
 

@@ -22,21 +22,15 @@ validated automatically by `just check` (`rust/crates/vela-cli/tests/profiles.rs
 | **Artifacts (`artifacts-v1/`)** | Off (zero overhead) | On (`2 GiB`, rollup tree manifests) | On (`4 GiB`, Assertion-aware GC) |
 | **Stream pins & `[pins_api]`** | Off (`max_pinned_bytes = "0"`) | Local pins up to `14d` / `2 GiB` | Live `[pins_api]` (`90d` / `4 GiB`) |
 | **MCP (`vela_evidence` artifacts)** | 5 tools (`allow_artifact_evidence = false`) | 5 tools (`allow_artifact_evidence = true`) | 5 tools (`allow_artifact_evidence = true`) |
-| **Off-host shipping (`vela ship`)** | `L1`/`L2`/`L3` only (`allow_raw_relay = false`) | Local only by default | Optional triple-key `L0` (`ship-l0-opt-in.toml`, ADR-0009) |
 
 ## Choosing and customizing a profile
 
 1. Copy the closest directory from `examples/profiles/<name>/` and replace
    placeholder secret paths (`/run/secrets/...`) with private mode-`0600` token
    files outside `storage.data_dir`.
-2. Run strict preflight before starting or replacing `vela serve` or `vela ship`:
+2. Run strict preflight before starting or replacing `vela serve`:
    ```bash
    vela config check --file vela.toml --json
-   vela ship check --config ship.toml --json
    ```
 3. Keep all listeners loopback-only unless you explicitly set
    `allow_non_loopback = true` with dedicated least-privilege bearer tokens.
-4. Before enabling `allow_raw_relay = true` from `frontier-eval/ship-l0-opt-in.toml`,
-   read [ADR 0009](../specs/decisions/adr-0009-opt-in-l0-off-host-relay.md) and
-   add the store's canonical `node-id` (`<data_dir>/node-id`) to every Relay
-   and Hub token's `authorized_node_ids`.

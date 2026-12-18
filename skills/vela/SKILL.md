@@ -251,60 +251,28 @@ returned `snapshot`. Accept only `snapshot_status: "reproducible"`. Use
 Select labelled telemetry with the `semi_join` and `left_join` assertion modes.
 Treat `ambiguous` and `unverified` as undecided, never as a match.
 
-## Forwarding and authenticated diagnostics
+## Authenticated diagnostics
 
-Run `vela ship check --config ship.toml --json` before `vela ship run --config ship.toml`.
-Inspect `ship status` for evictions, unknown versions and quarantined batches.
-Use `ship drain --once` with the same config for one paced cycle. See
-[ship.toml](../../examples/ship.toml) for profiles and relay pull mode.
-The local source exports service and severity counts, episode transitions and
-error rollups. Keep raw relay disabled unless explicitly required. Raw export
-needs `allow_raw_relay`, `raw_relay_ack_privacy` and `raw_relay_streams` on the
-host and `allow_raw_l0` on both `[hub]` and its token. Follow
-[ADR 0009](../../specs/decisions/adr-0009-opt-in-l0-off-host-relay.md).
+There is no `vela ship`, `[hub]`, `[relay]` or raw off-host export. A
+Cloudflare-native event Hub for alerts, liveness and remote queries is being
+rebuilt; it keeps raw data on the hosts. Until it lands, use signed webhooks for
+alerts and `vela exec` or `[query_api]` for remote reads.
 
 In `vela.toml`, each optional table uses its own `listen` address. Keep OTLP
 on its own port. Use a TLS terminator for remote clients. Set
 `[query_api]` with `bearer_token_file` or `[[query_api.tokens]]` entries with
 `token_file`, `tenant_id`, `allowed_targets`, and optional `allowed_ops`,
 `max_window_ms`, `max_rows`, `max_groups` and `max_bytes`. Named tenants read
-their own subdirectory or the colocated Hub. Inspect `GET /v1/capabilities`
+their own subdirectory. Inspect `GET /v1/capabilities`
 before `POST /v1/query`. Set `enable_mcp = true` for `POST /v1/mcp`.
 Use `targets_file` for named destinations. In targets.toml, set
 `via = ["https://query.example.org"]` and `bearer_token_file` per target.
 Plain HTTP bearer transport is limited to loopback.
 
-Give `[hub]` and `[relay]` distinct private `data_dir` paths and separate
-`[[hub.tokens]]` or `[[relay.tokens]]` entries with `token_file`, `tenant_id`,
-`authorized_node_ids` and `role = "producer"` or (Relay only) `"drainer"`.
-Scope the Hub producer and Relay drainer to the same tenant.
-Use `tenant_max_bytes` and `tenant_max_batches` to bound admission.
-A lease can be retried after expiry. ACK only after Hub confirmation.
-
 Validate [the BurnRate example](../../examples/burn-rate-rule.toml) with
 `vela rule check --config examples/burn-rate-rule.toml --json`.
 Use paired named windows over one count and conditional count. Higher priority
 wins. Inspect replay coverage and reasons before acting on an unknown decision.
-
-## Serverless relay and summary queries
-
-Build and verify with `nix develop -c just check-edge`. Start from
-[the Worker example](../../edge/cloudflare/wrangler.toml.example) and
-[streaming ship configuration](../../examples/ship-edge-stream.toml).
-Apply the D1 migration before serving. Scope separate producer, drainer,
-import, query, Doorbell and operator tokens to tenants and nodes.
-Use `stream_push` only for the edge relay. Keep Hub imports as JSON
-summaries and each five-minute contribution within 256 KiB. Check
-`/v1/capabilities` first. Treat summaries as unverified and telemetry as
-untrusted. Federate only disjoint populations over HTTPS.
-
-Doorbell wake hints are optional. Continue polling and ACK only after
-durable import. Use upstream WAF limits for incoming requests, inspect
-`/v1/usage` for UTC daily estimates and respect `Retry-After`. Operators
-can reconcile provider counters with explicit `reported_local` offsets.
-Use decimal strings for large values. Only attest complete reports after
-verifying all provider counters and the window. Omitted offsets leave the
-corresponding local expenditure unreported.
 
 ## Reference configuration profiles
 
