@@ -290,8 +290,10 @@ impl BlocksBuilder {
         for (key, value) in fields {
             let key = key.borrow();
             match value {
-                // Not an attribute, and it has a filter of its own.
-                _ if key == SPAN_KEY => {}
+                // The span id of a record is not an attribute, and has a
+                // filter of its own. An attribute of that name can be any
+                // other value.
+                FieldView::Text(_) if key == SPAN_KEY => {}
                 FieldView::Text(text) => self.values.insert(key, text.as_bytes()),
                 FieldView::Other(value) => self.values.json(key, value),
             }

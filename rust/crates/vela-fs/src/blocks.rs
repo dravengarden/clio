@@ -26,7 +26,8 @@ const MAX_FILE_BYTES: u64 = 64 << 20;
 const MAX_HEADER_BYTES: u64 = 16 << 20;
 /// The field whose largest value is kept for each block.
 const LONGEST_KEY: &str = "duration_ms";
-/// The span id of a record, which value filters leave to the `Span` filter.
+/// The span id of a record. Value filters leave its text to the `Span` filter,
+/// and never prune on the key itself.
 const SPAN_KEY: &str = "span_id";
 
 /// One filter for each block and kind, stored kind by kind.

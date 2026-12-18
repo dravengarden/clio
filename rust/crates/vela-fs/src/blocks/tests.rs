@@ -625,3 +625,31 @@ fn without_room_a_segment_is_sealed_without_an_index() {
     assert!(!dir.join(layout::blocks_name(5)).exists());
     assert_eq!(query(&dir, "word").records.len(), 3000);
 }
+
+#[test]
+fn span_id_objects_are_indexed_like_other_attributes() {
+    let dir = with_attributes(
+        "span-object",
+        (0..3000).map(|i| {
+            let pad = format!("{i:0>200}");
+            if i < 1500 {
+                json!({"span_id": format!("{i:016x}"), "pad": pad})
+            } else {
+                json!({"span_id": {"child": format!("c{}", i % 3)}, "pad": pad})
+            }
+        }),
+    );
+    let blocks = open(&dir).unwrap();
+    let child = filter(r#"attributes.span_id.child = "c1""#);
+    assert!(kept(&blocks, &child) > 0);
+    assert_eq!(query_dir_report(&*dir, &child).unwrap().records.len(), 500);
+    assert_eq!(kept(&blocks, &filter(r#"attributes.span_id.child = "none""#)), 0);
+    same_without_index(
+        &dir,
+        &[
+            child,
+            equal("span_id", r#"{"child":"c2"}"#),
+            equal("span_id", &format!("{:016x}", 9)),
+        ],
+    );
+}
