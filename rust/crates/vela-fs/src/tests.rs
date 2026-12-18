@@ -4400,3 +4400,37 @@ fn span_probes_verify_the_rest_of_a_payload_within_their_byte_budget() {
     assert!(found.found.is_empty() && found.incomplete);
     assert_eq!(left, 0);
 }
+
+#[test]
+fn span_probes_charge_comparing_a_sealed_copy_with_its_raw_one() {
+    let tmp = TempDir::new("span-probe-compare");
+    let dir = &tmp.0;
+    let trace = "ab".repeat(16);
+    let lines = rows_lines((0..2000).map(|i| {
+        let mut row = rec(i, T0);
+        row.trace_id = Some(trace.clone());
+        row.fields
+            .insert("span_id".into(), json!(format!("{i:016x}")));
+        row
+    }));
+    let meta = sealed_v7(dir, 1, &lines);
+    // A crash left the raw copy next to the published segment.
+    fs::write(dir.join(active_name(1)), lines.join("\n") + "\n").unwrap();
+    let wanted: BTreeSet<String> = [format!("{:016x}", 0)].into();
+    let probe = |budget: usize| {
+        let (mut lines, mut bytes) = (1_000_000, budget);
+        let found =
+            probe_matching_span_ids(dir, &trace, &wanted, None, None, &mut lines, &mut bytes)
+                .unwrap();
+        (found, budget - bytes)
+    };
+    let whole = (meta.compressed_bytes + meta.raw_bytes) as usize;
+    // The comparison, then the probe, each read all of the sealed copy.
+    let (found, charged) = probe(1 << 30);
+    assert_eq!((found.found, found.incomplete), (wanted.clone(), false));
+    assert_eq!(charged, 2 * whole);
+    // Without room to compare, neither copy is read.
+    let (found, charged) = probe(whole - 1);
+    assert!(found.found.is_empty() && found.incomplete);
+    assert_eq!(charged, 0);
+}

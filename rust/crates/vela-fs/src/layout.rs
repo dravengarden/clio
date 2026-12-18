@@ -169,18 +169,30 @@ pub(crate) fn list_for_query(
     dir: &Path,
     pace: Option<&vela_compute::Pacer>,
 ) -> Result<Listing, FsError> {
-    list_with(dir, pace, |n| crate::blocks::Blocks::open(dir, n, pace))
+    list_with(
+        dir,
+        pace,
+        |n| crate::blocks::Blocks::open(dir, n, pace),
+        None,
+    )
 }
 pub(crate) fn list_paced(
     dir: &Path,
     pace: Option<&vela_compute::Pacer>,
 ) -> Result<Listing, FsError> {
-    list_with(dir, pace, |_| None)
+    list_with(dir, pace, |_| None, None)
+}
+/// [`list`] that charges reading sealed copies in full to `budget`. A
+/// generation with both copies that does not fit is not listed, and counted
+/// as unreadable.
+pub(crate) fn list_within(dir: &Path, budget: &mut usize) -> Result<Listing, FsError> {
+    list_with(dir, None, |_| None, Some(budget))
 }
 fn list_with(
     dir: &Path,
     pace: Option<&vela_compute::Pacer>,
     blocks: impl Fn(u64) -> Option<SegmentMeta>,
+    mut budget: Option<&mut usize>,
 ) -> Result<Listing, FsError> {
     let read_meta = |path: &Path| {
         let data = crate::compute::bounded(path, MAX_INDEX_FILE_BYTES, pace).ok()?;
@@ -301,6 +313,15 @@ fn list_with(
                 // Trusting a version 7 index reads no frame, so the sealed
                 // copy has to be read in full before it hides the raw one.
                 let copy = if trusted && raw_len == Some(meta.raw_bytes) && meta.version >= 7 {
+                    let cost = meta.compressed_bytes.saturating_add(meta.raw_bytes);
+                    if let Some(budget) = budget.as_deref_mut() {
+                        if cost > *budget as u64 {
+                            // Neither copy is read.
+                            listing.unreadable += 1;
+                            continue;
+                        }
+                        *budget -= cost as usize;
+                    }
                     Some(compare_sealed(&seg_path, &active_path, &meta, pace))
                 } else {
                     None

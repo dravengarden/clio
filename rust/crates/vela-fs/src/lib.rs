@@ -1505,7 +1505,7 @@ pub fn probe_matching_span_ids(
         return Ok(res);
     }
     let dir = dir.as_ref();
-    let listing = layout::list(dir)?;
+    let listing = layout::list_within(dir, max_bytes_budget)?;
     if listing.unreadable > 0 {
         res.incomplete = true;
     }
