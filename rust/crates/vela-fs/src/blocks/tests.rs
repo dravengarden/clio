@@ -714,3 +714,29 @@ fn damage_in_a_block_that_was_read_is_reported_even_when_not_needed() {
     assert!(open(&dir).is_some());
     assert_eq!(scan_with(listing(), &mut Late::default()), 1);
 }
+
+#[test]
+fn a_segment_sealed_during_a_scan_is_read_through_its_index() {
+    let dir = sealed("race");
+    let path = dir.join(layout::seg_name(5));
+    let raw = fs::read(dir.join(layout::active_name(5))).unwrap();
+    // Listed as an active file, which is sealed before it is read.
+    let listing = layout::list_for_query(&dir, None).unwrap();
+    assert_eq!(listing.actives.len(), 1);
+    assert!(compress(&dir, 5, 3).unwrap());
+    assert_eq!(scan_with(listing, &mut Late::default()), 0);
+
+    // The same with a replacement whose seal does not match its index.
+    for name in [layout::seg_name(5), layout::idx_name(5), layout::blocks_name(5)] {
+        fs::remove_file(dir.join(name)).unwrap();
+    }
+    fs::write(dir.join(layout::active_name(5)), &raw).unwrap();
+    let listing = layout::list_for_query(&dir, None).unwrap();
+    assert_eq!(listing.actives.len(), 1);
+    assert!(compress(&dir, 5, 3).unwrap());
+    let mut bytes = fs::read(&path).unwrap();
+    let at = bytes.len() - 30;
+    bytes[at] ^= 1;
+    fs::write(&path, &bytes).unwrap();
+    assert_eq!(scan_with(listing, &mut Late::default()), 1);
+}

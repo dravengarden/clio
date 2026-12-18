@@ -571,7 +571,7 @@ impl<'a, P, V> Scan<'_, 'a, P, V> {
                 if err.kind() == io::ErrorKind::NotFound
                     && let Some(path) = layout::segment_for_active(path)
                 {
-                    return self.whole(number, &path, None);
+                    return self.replacement(number, &path);
                 }
                 self.damaged.insert(number);
                 return ControlFlow::Continue(());
@@ -588,6 +588,33 @@ impl<'a, P, V> Scan<'_, 'a, P, V> {
             self.damaged.insert(number);
         }
         ControlFlow::Continue(())
+    }
+
+    /// Read the segment that replaced active file `number` after it was
+    /// listed, through its own index. It is unreadable without a trusted one.
+    fn replacement<T>(&mut self, number: usize, path: &Path) -> ControlFlow<()>
+    where
+        V: Visit<T>,
+        P: Fn(Row) -> Option<T>,
+    {
+        let index = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(layout::parse_store_name)
+            .and_then(|name| match name {
+                layout::StoreName::Segment(n) => {
+                    layout::read_meta(&path.with_file_name(layout::idx_name(n)))
+                }
+                _ => None,
+            });
+        let meta = index.filter(|meta| {
+            (meta.version >= 7 || self.pace.batch(meta.compressed_bytes as usize))
+                && meta.trust_for(path) == MetaTrust::Trusted
+        });
+        if meta.is_none() {
+            self.damaged.insert(number);
+        }
+        self.whole(number, path, meta.as_ref())
     }
 
     /// Read a segment without a block index, after checking all of it.
