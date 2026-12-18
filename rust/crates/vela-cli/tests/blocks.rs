@@ -474,7 +474,6 @@ fn maintain_verify_reports_damage_while_the_owner_runs() {
     let before = names();
     let (ok, report) = verify();
     assert!(ok, "{report}");
-    assert_eq!(report["owner_busy"], true);
     assert_eq!(report["verified"]["segments"], 2);
     assert_eq!(report["verified"]["damaged"], json!([]));
 
@@ -532,4 +531,47 @@ fn absent_attribute_values_prune_every_block() {
         assert!(records > 0);
         assert_eq!(unreadable, 2, "{spec:?}");
     }
+}
+
+#[test]
+fn maintain_verify_changes_nothing_without_the_owner() {
+    let dir = Temp(std::env::temp_dir().join(format!("vela-verify-only-{}", std::process::id())));
+    store(&dir.0);
+    let files = sealed_files(&dir.0);
+    let (payload, blocks) = &files[0];
+    let mut bytes = fs::read(payload).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 0x40;
+    rot(payload, blocks, &bytes);
+    let state = || {
+        let mut files: Vec<_> = fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let meta = entry.metadata().unwrap();
+                (entry.file_name(), meta.len(), meta.modified().unwrap())
+            })
+            .collect();
+        files.sort();
+        files
+    };
+    let before = state();
+    let vela = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_vela"))
+            .arg("maintain")
+            .args(args)
+            .arg("--dir")
+            .arg(&dir.0)
+            .output()
+            .unwrap()
+    };
+    let output = vela(&["--verify", "--json"]);
+    assert!(!output.status.success());
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["verified"]["damaged"], json!([1]), "{report}");
+    assert_eq!(state(), before);
+    // Maintenance that would remove segments is a separate operation.
+    let output = vela(&["--verify", "--max-bytes", "1"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(state(), before);
 }

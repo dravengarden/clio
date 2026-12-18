@@ -276,9 +276,10 @@ enum Commands {
         max_bytes: Option<u64>,
         #[arg(long)]
         force_rotate: bool,
-        /// Then read every sealed segment in full, and report which are damaged.
-        /// It records nothing, and runs while `vela serve` owns the stream.
-        #[arg(long)]
+        /// Instead of maintenance, read every sealed segment in full and report
+        /// which are damaged. It changes nothing, takes no lock, and runs while
+        /// `vela serve` owns the stream.
+        #[arg(long, conflicts_with_all = ["retain", "rotate", "segment_bytes", "max_bytes", "force_rotate"])]
         verify: bool,
         #[arg(long)]
         json: bool,
@@ -799,6 +800,29 @@ fn run(cli: Cli) -> Result<()> {
             verify,
             json,
         } => {
+            if verify {
+                // It reads at the pace of background work.
+                let pace = vela_compute::Pacer::new(
+                    vela_compute::Limits::default()
+                        .resolve()
+                        .map_err(anyhow::Error::msg)?,
+                    false,
+                );
+                let verified = vela_fs::verify_dir(&dir, &pace)?;
+                if json {
+                    let report = serde_json::json!({ "verified": verified });
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!(
+                        "verified={} damaged={:?}",
+                        verified.segments, verified.damaged
+                    );
+                }
+                if !verified.damaged.is_empty() {
+                    bail!("{} damaged segments", verified.damaged.len());
+                }
+                return Ok(());
+            }
             let override_policy = if retain.is_some()
                 || rotate.is_some()
                 || segment_bytes.is_some()
@@ -822,23 +846,7 @@ fn run(cli: Cli) -> Result<()> {
                 None
             };
             let report = maintain_dir(&dir, override_policy, now_ms, force_rotate)?;
-            // It reads at the pace of background work, also while the owner runs.
-            let verified = verify
-                .then(|| {
-                    let pace = vela_compute::Pacer::new(
-                        vela_compute::Limits::default()
-                            .resolve()
-                            .map_err(anyhow::Error::msg)?,
-                        false,
-                    );
-                    anyhow::Ok(vela_fs::verify_dir(&dir, &pace)?)
-                })
-                .transpose()?;
             if json {
-                let mut report = serde_json::to_value(&report)?;
-                if let Some(verified) = &verified {
-                    report["verified"] = serde_json::to_value(verified)?;
-                }
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 println!(
@@ -848,15 +856,6 @@ fn run(cli: Cli) -> Result<()> {
                     report.pruned_by_bytes,
                     report.health.segment_count
                 );
-                if let Some(verified) = &verified {
-                    println!(
-                        "verified={} damaged={:?}",
-                        verified.segments, verified.damaged
-                    );
-                }
-            }
-            if let Some(verified) = verified.filter(|v| !v.damaged.is_empty()) {
-                bail!("{} damaged segments", verified.damaged.len());
             }
         }
         Commands::Serve {

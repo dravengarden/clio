@@ -462,16 +462,19 @@ not repaired. Retention deletes it in time; to remove it earlier, stop the
 owner and delete `seg-<n>.jsonl.zst`, `seg-<n>.idx.json` and `seg-<n>.blocks`,
 accepting the loss.
 
-A query reports damage in what it reads. `vela serve` reads every segment once a
-day, writes damaged ones to its log, and makes queries over them `partial`. To
-check a stream that has no server:
+A query reports damage in what it reads; damage in a part that no query reads
+cannot change an answer. To check every segment of a stream, also while `vela
+serve` owns it:
 
 ```bash
 vela maintain --dir /var/lib/myapp/logs --verify --json
 ```
 
-`verified.damaged` lists the damaged file numbers, and the command exits with an
-error if there are any. After you restore a file from a backup, run it again.
+It reads at the pace of background work, changes nothing and takes no lock, so a
+reader-group user can run it. It does no maintenance. `verified.damaged` lists
+the damaged file numbers, and the command exits with an error if there are any.
+To scrub regularly, schedule it, for example with a systemd timer. After you
+restore a file from a backup, run it again.
 
 ## Cut over from a legacy directory
 
