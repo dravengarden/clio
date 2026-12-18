@@ -4165,3 +4165,38 @@ fn attribute_equality_matches_full_scan_with_and_without_value_filters() {
     };
     assert!(!blocks.select(&absent).contains(&true));
 }
+
+#[test]
+fn a_damaged_sealed_copy_never_hides_its_raw_generation() {
+    let tmp = TempDir::new("sealed-and-raw");
+    let dir = &tmp.0;
+    let lines = rows_lines((0..2000).map(|i| rec(i, T0)));
+    sealed_v7(dir, 1, &lines);
+    let raw = lines.join("\n") + "\n";
+    let all = QuerySpec {
+        limit: 10_000,
+        max_bytes: 1 << 30,
+        ..QuerySpec::default()
+    };
+    let ids = |report: &QueryReport| {
+        report
+            .records
+            .iter()
+            .filter_map(|row| row.id.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    };
+    // A crash left the raw copy next to a published segment.
+    fs::write(dir.join(active_name(1)), &raw).unwrap();
+    let report = query_dir_report(dir, &all).unwrap();
+    assert_eq!((ids(&report), report.unreadable), (2000, 0));
+    // The sealed copy is damaged where trust does not look.
+    let seg = dir.join(seg_name(1));
+    let mut bytes = fs::read(&seg).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 0x10;
+    fs::write(&seg, &bytes).unwrap();
+    let report = query_dir_report(dir, &all).unwrap();
+    assert_eq!(ids(&report), 2000);
+    assert!(report.unreadable > 0);
+}
