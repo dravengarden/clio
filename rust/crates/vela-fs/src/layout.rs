@@ -310,6 +310,11 @@ fn list_with(
                 if !trusted || raw_len.is_none_or(|len| len > meta.raw_bytes) || differs {
                     conflict_actives.insert(*n);
                 }
+                // The raw copy has all that the sealed one should have, and
+                // reading both would repeat what the sealed one has intact.
+                if differs {
+                    continue;
+                }
             }
             listing.segments.push((seg_path, meta));
         } else {

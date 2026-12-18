@@ -4178,27 +4178,26 @@ fn a_damaged_sealed_copy_never_hides_its_raw_generation() {
         max_bytes: 1 << 30,
         ..QuerySpec::default()
     };
-    let ids = |report: &QueryReport| {
-        report
-            .records
-            .iter()
-            .filter_map(|row| row.id.clone())
-            .collect::<std::collections::BTreeSet<_>>()
-            .len()
+    // Every record once: as rows, distinct ids, and counted.
+    let counts = || {
+        let report = query_dir_report(dir, &all).unwrap();
+        let ids = report.records.iter().filter_map(|row| row.id.clone());
+        let ids = ids.collect::<BTreeSet<_>>().len();
+        let agg = aggregate_dir(dir, &AggregateSpec::default()).unwrap();
+        assert_eq!(report.unreadable > 0, agg.segments_unreadable > 0);
+        (report.records.len(), ids, agg.matched_records, report.unreadable > 0)
     };
     // A crash left the raw copy next to a published segment.
     fs::write(dir.join(active_name(1)), &raw).unwrap();
-    let report = query_dir_report(dir, &all).unwrap();
-    assert_eq!((ids(&report), report.unreadable), (2000, 0));
-    // The sealed copy is damaged where trust does not look.
+    assert_eq!(counts(), (2000, 2000, 2000, false));
+    // The sealed copy is damaged where trust does not look, after frames
+    // that decode.
     let seg = dir.join(seg_name(1));
     let mut bytes = fs::read(&seg).unwrap();
     let middle = bytes.len() / 2;
     bytes[middle] ^= 0x10;
     fs::write(&seg, &bytes).unwrap();
-    let report = query_dir_report(dir, &all).unwrap();
-    assert_eq!(ids(&report), 2000);
-    assert!(report.unreadable > 0);
+    assert_eq!(counts(), (2000, 2000, 2000, true));
 }
 
 #[test]
