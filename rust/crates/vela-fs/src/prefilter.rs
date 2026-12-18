@@ -358,16 +358,22 @@ impl<'n> LinePrefilter<'n> {
     /// State for one file, whose lines must be offered in order.
     /// `ts_bounds` are the trusted oldest and newest times in the file.
     pub(crate) fn file(&self, ts_bounds: (u64, u64)) -> FilePrefilter<'_> {
+        let at_least = self.at_least.as_ref().map(|(key, least)| AtLeast {
+            key,
+            least,
+            restorable: restorable(self.number_key, false),
+        });
+        let needles = self.groups.iter().flatten();
+        let needles = needles.chain(&self.contains).chain(&self.required);
         FilePrefilter {
             check_time: self.reaches_beyond(ts_bounds),
             filter: self,
             contains: self.contains.as_ref(),
             required: self.required.as_ref(),
-            at_least: self.at_least.as_ref().map(|(key, least)| AtLeast {
-                key,
-                least,
-                restorable: restorable(self.number_key, false),
+            restorable: needles.fold(at_least.map_or(0, |n| n.restorable), |bits, needle| {
+                bits | needle.restorable
             }),
+            at_least,
         }
     }
 
@@ -395,6 +401,8 @@ pub(crate) struct FilePrefilter<'a> {
     contains: Option<&'a Needle>,
     required: Option<&'a Needle>,
     at_least: Option<AtLeast<'a>>,
+    /// The mask bits that can restore something that a test looks for.
+    restorable: u32,
 }
 
 impl FilePrefilter<'_> {
@@ -459,10 +467,12 @@ impl FilePrefilter<'_> {
                     .is_none_or(|number| number.might_be_in(hay, mask))
         };
         // Only a line that its bytes would skip needs its compact mask.
-        (might_match(0) || {
-            let mask = compact_mask(&self.filter.compact, hay);
-            mask != 0 && might_match(mask)
-        }) && !self.filter.excluded_by_header(line, self.check_time)
+        (might_match(0)
+            || self.restorable != 0 && {
+                let mask = compact_mask(&self.filter.compact, hay);
+                mask != 0 && might_match(mask)
+            })
+            && !self.filter.excluded_by_header(line, self.check_time)
     }
 }
 
