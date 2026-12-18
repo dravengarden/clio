@@ -50,6 +50,10 @@ application impact, and no complexity for rare losses.
 ### Aggregation and metrics
 
 - Configurable lateness and interval-file retention for `--emit-metrics`.
+- **Declarative materialized views.** Generalize the built-in span RED
+  metrics into operator-declared views that store mergeable aggregate states
+  (counts, sums, histograms) per interval, recompute late data, roll up
+  1m to 1h, and are selected automatically by queries they cover.
 
 ### Sources
 
