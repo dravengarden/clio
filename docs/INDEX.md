@@ -53,6 +53,7 @@ operations, and design records.
 - [`install.md`](install.md) — Installing and upgrading the `vela` CLI (npm, PyPI, Cargo, GitHub Releases)
 - [`releasing.md`](releasing.md) — Release process and artifact verification
 - [`integration.md`](integration.md) — Integrating applications via official OTel SDKs and OpenAPI 3.1 webhooks
+- [`../bench/sota/README.md`](../bench/sota/README.md) — `just bench-sota`: reproducible size, ingest and query comparison against VictoriaLogs, VictoriaTraces, VictoriaMetrics, ClickHouse and Prometheus, with a 1.10x gate
 - [`profiles.md`](profiles.md) — Composable workload profiles (`infra-ops`, `agent-dev`, `frontier-eval`) built purely in TOML over the domain-neutral Vela binary
 
 ### Design records

@@ -1,0 +1,205 @@
+{
+  "_comment": "Metrics Vela knowingly misses (bench/sota/README.md). max_ratio caps regressions; null accepts any ratio. Tighten or delete entries as the storage redesign lands. Baseline: default scale, 2026-12-18.",
+  "metrics": {
+    "struct.bytes_per_record": {
+      "max_ratio": 1.5,
+      "reason": "row-oriented zstd JSONL segments plus JSON indexes; columnar per-stream parts planned"
+    },
+    "struct.query.attr_eq.p50_ms": {
+      "max_ratio": 330,
+      "reason": "full row JSON scan: no per-column value filters or columnar group-by yet"
+    },
+    "struct.query.attr_eq.p95_ms": {
+      "max_ratio": 280,
+      "reason": "full row JSON scan: no per-column value filters or columnar group-by yet"
+    },
+    "struct.query.attr_eq_absent.p50_ms": {
+      "max_ratio": 600,
+      "reason": "full row JSON scan: no per-column value filters or columnar group-by yet"
+    },
+    "struct.query.attr_eq_absent.p95_ms": {
+      "max_ratio": 550,
+      "reason": "full row JSON scan: no per-column value filters or columnar group-by yet"
+    },
+    "struct.query.error_group_topk.p50_ms": {
+      "max_ratio": 430,
+      "reason": "full row JSON scan: no per-column value filters or columnar group-by yet"
+    },
+    "struct.query.error_group_topk.p95_ms": {
+      "max_ratio": 400,
+      "reason": "full row JSON scan: no per-column value filters or columnar group-by yet"
+    },
+    "struct.query.groupby_attr_topk.p50_ms": {
+      "max_ratio": 160,
+      "reason": "full row JSON scan: no per-column value filters or columnar group-by yet"
+    },
+    "struct.query.groupby_attr_topk.p95_ms": {
+      "max_ratio": 160,
+      "reason": "full row JSON scan: no per-column value filters or columnar group-by yet"
+    },
+    "struct.query.severity_error.p50_ms": {
+      "max_ratio": 7.0,
+      "reason": "fixed per-query cost: CLI process start-up and JSON index parsing"
+    },
+    "struct.query.severity_error.p95_ms": {
+      "max_ratio": 6.5,
+      "reason": "fixed per-query cost: CLI process start-up and JSON index parsing"
+    },
+    "struct.query.window_service.p50_ms": {
+      "max_ratio": 27,
+      "reason": "fixed per-query cost: CLI process start-up and JSON index parsing"
+    },
+    "struct.query.window_service.p95_ms": {
+      "max_ratio": 21,
+      "reason": "fixed per-query cost: CLI process start-up and JSON index parsing"
+    },
+    "loghub.bytes_per_record": {
+      "max_ratio": 1.8,
+      "reason": "row-oriented zstd JSONL segments plus JSON indexes; columnar per-stream parts planned"
+    },
+    "loghub.ingest_cpu_s_per_1M": {
+      "max_ratio": 2.6,
+      "reason": "per-record JSON row encoding and seal cost dominate on short text lines"
+    },
+    "loghub.query.groupby_service_topk.p50_ms": {
+      "max_ratio": 11,
+      "reason": "fixed per-query cost: CLI process start-up and JSON index parsing"
+    },
+    "loghub.query.groupby_service_topk.p95_ms": {
+      "max_ratio": 9.9,
+      "reason": "fixed per-query cost: CLI process start-up and JSON index parsing"
+    },
+    "loghub.query.phrase.p50_ms": {
+      "max_ratio": 68,
+      "reason": "full row JSON scan: no per-column value filters or columnar group-by yet"
+    },
+    "loghub.query.phrase.p95_ms": {
+      "max_ratio": 62,
+      "reason": "full row JSON scan: no per-column value filters or columnar group-by yet"
+    },
+    "loghub.query.phrase_absent.p50_ms": {
+      "max_ratio": 9.700000000000001,
+      "reason": "fixed per-query cost: CLI process start-up and JSON index parsing"
+    },
+    "loghub.query.phrase_absent.p95_ms": {
+      "max_ratio": 6.5,
+      "reason": "fixed per-query cost: CLI process start-up and JSON index parsing"
+    },
+    "loghub.query.severity_error.p50_ms": {
+      "max_ratio": 3.0,
+      "reason": "fixed per-query cost: CLI process start-up and JSON index parsing"
+    },
+    "loghub.query.severity_error.p95_ms": {
+      "max_ratio": 2.9000000000000004,
+      "reason": "fixed per-query cost: CLI process start-up and JSON index parsing"
+    },
+    "loghub.query.window_service.p50_ms": {
+      "max_ratio": 33,
+      "reason": "fixed per-query cost: CLI process start-up and JSON index parsing"
+    },
+    "loghub.query.window_service.p95_ms": {
+      "max_ratio": 30,
+      "reason": "fixed per-query cost: CLI process start-up and JSON index parsing"
+    },
+    "traces.bytes_per_record": {
+      "max_ratio": 2.2,
+      "reason": "row-oriented zstd JSONL segments plus JSON indexes; columnar per-stream parts planned"
+    },
+    "traces.query.attr_eq.p50_ms": {
+      "max_ratio": 190,
+      "reason": "full row JSON scan: no per-column value filters or columnar group-by yet"
+    },
+    "traces.query.attr_eq.p95_ms": {
+      "max_ratio": 180,
+      "reason": "full row JSON scan: no per-column value filters or columnar group-by yet"
+    },
+    "traces.query.attr_eq_absent.p50_ms": {
+      "max_ratio": 520,
+      "reason": "full row JSON scan: no per-column value filters or columnar group-by yet"
+    },
+    "traces.query.attr_eq_absent.p95_ms": {
+      "max_ratio": 500,
+      "reason": "full row JSON scan: no per-column value filters or columnar group-by yet"
+    },
+    "traces.query.error_group_topk.p50_ms": {
+      "max_ratio": 600,
+      "reason": "full row JSON scan: no per-column value filters or columnar group-by yet"
+    },
+    "traces.query.error_group_topk.p95_ms": {
+      "max_ratio": 460,
+      "reason": "full row JSON scan: no per-column value filters or columnar group-by yet"
+    },
+    "traces.query.groupby_name_topk.p50_ms": {
+      "max_ratio": 460,
+      "reason": "full row JSON scan: no per-column value filters or columnar group-by yet"
+    },
+    "traces.query.groupby_name_topk.p95_ms": {
+      "max_ratio": 450,
+      "reason": "full row JSON scan: no per-column value filters or columnar group-by yet"
+    },
+    "traces.query.status_error.p50_ms": {
+      "max_ratio": 5.9,
+      "reason": "fixed per-query cost: CLI process start-up and JSON index parsing"
+    },
+    "traces.query.status_error.p95_ms": {
+      "max_ratio": 6.6000000000000005,
+      "reason": "fixed per-query cost: CLI process start-up and JSON index parsing"
+    },
+    "traces.query.trace_by_id.p50_ms": {
+      "max_ratio": 8.200000000000001,
+      "reason": "fixed per-query cost: CLI process start-up and JSON index parsing"
+    },
+    "traces.query.trace_by_id.p95_ms": {
+      "max_ratio": 7.800000000000001,
+      "reason": "fixed per-query cost: CLI process start-up and JSON index parsing"
+    },
+    "traces.query.window_service.p50_ms": {
+      "max_ratio": 21,
+      "reason": "fixed per-query cost: CLI process start-up and JSON index parsing"
+    },
+    "traces.query.window_service.p95_ms": {
+      "max_ratio": 20,
+      "reason": "fixed per-query cost: CLI process start-up and JSON index parsing"
+    },
+    "metrics.query.series_range_1h.correct": {
+      "max_ratio": null,
+      "reason": "metric planner refuses the query (max_scanned_samples estimate > 2M on a 7k-series store)"
+    },
+    "metrics.query.sum_by_rate_range_1h.correct": {
+      "max_ratio": null,
+      "reason": "metric planner refuses the query (max_scanned_samples estimate > 2M on a 7k-series store)"
+    },
+    "metrics.bytes_per_record": {
+      "max_ratio": 3.3000000000000003,
+      "reason": "raw metric blocks: per-series sample encoding not yet at VictoriaMetrics' decimal+delta level"
+    },
+    "metrics.ingest_cpu_s_per_1M": {
+      "max_ratio": 6.800000000000001,
+      "reason": "per-sample WAL records and series lookups; binary series-id WAL planned"
+    },
+    "metrics.query.series_range_1h.p50_ms": {
+      "max_ratio": null,
+      "reason": "metric planner refuses the query (max_scanned_samples estimate > 2M on a 7k-series store)"
+    },
+    "metrics.query.series_range_1h.p95_ms": {
+      "max_ratio": null,
+      "reason": "metric planner refuses the query (max_scanned_samples estimate > 2M on a 7k-series store)"
+    },
+    "metrics.query.sum_by_rate_instant.p50_ms": {
+      "max_ratio": 25,
+      "reason": "raw metric reads decode whole blocks; no per-series index yet"
+    },
+    "metrics.query.sum_by_rate_instant.p95_ms": {
+      "max_ratio": 21,
+      "reason": "raw metric reads decode whole blocks; no per-series index yet"
+    },
+    "metrics.query.sum_by_rate_range_1h.p50_ms": {
+      "max_ratio": null,
+      "reason": "metric planner refuses the query (max_scanned_samples estimate > 2M on a 7k-series store)"
+    },
+    "metrics.query.sum_by_rate_range_1h.p95_ms": {
+      "max_ratio": null,
+      "reason": "metric planner refuses the query (max_scanned_samples estimate > 2M on a 7k-series store)"
+    }
+  }
+}

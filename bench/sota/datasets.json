@@ -1,0 +1,67 @@
+{
+  "loghub": {
+    "source": "Loghub-2.0, Zenodo record 8275861 (https://zenodo.org/records/8275861)",
+    "systems": {
+      "OpenSSH": {
+        "url": "https://zenodo.org/api/records/8275861/files/OpenSSH.zip/content",
+        "sha256": "ed38c20d3bd775737be02b7ffa74dac33a9106488c777eab76e58c62b6b33420"
+      },
+      "OpenStack": {
+        "url": "https://zenodo.org/api/records/8275861/files/OpenStack.zip/content",
+        "sha256": "64860353633e81b33ceb493168521c73e1d8060a2c3b6bce46d1647f00deee7e"
+      },
+      "HealthApp": {
+        "url": "https://zenodo.org/api/records/8275861/files/HealthApp.zip/content",
+        "sha256": "004b5f8425efee0a74ba318f7b3397802919d5613c8ae84d40c702f3466240b8"
+      },
+      "Hadoop": {
+        "url": "https://zenodo.org/api/records/8275861/files/Hadoop.zip/content",
+        "sha256": "478c19a633a3eabc02668f791dab218179cee9638ce9287cafe3aa5ffbde4544"
+      },
+      "Zookeeper": {
+        "url": "https://zenodo.org/api/records/8275861/files/Zookeeper.zip/content",
+        "sha256": "653dfe8f1f4ec886d3fad87f03dd221eabf2b5714dc0390ff4001b792855dc93"
+      }
+    }
+  },
+  "scales": {
+    "smoke": {
+      "struct": {
+        "lines": 20000
+      },
+      "loghub": {
+        "max_lines_per_system": 20000
+      },
+      "traces": {
+        "traces": 2000
+      },
+      "metrics": {
+        "targets": 2,
+        "hours": 2
+      }
+    },
+    "default": {
+      "struct": {
+        "lines": 1000000
+      },
+      "loghub": {
+        "max_lines_per_system": null
+      },
+      "traces": {
+        "traces": 100000
+      },
+      "metrics": {
+        "targets": 25,
+        "hours": 4
+      }
+    }
+  },
+  "generated_sha256": {
+    "struct:{\"lines\": 20000}": "0815f6160ee8dbac04a82dfa49b43121ef018374e46ae7c1ee011b43181b35e1",
+    "traces:{\"traces\": 2000}": "635252ff5d3ca19649e8d9c5d0bcf7af04b69acf2ecba507cc86ef7a7bbd91f1",
+    "metrics:{\"hours\": 2, \"targets\": 2}": "db7c48af2f4db6c5564edc4c40603316173d65ff891ad97d368dd997d7c26bd5",
+    "struct:{\"lines\": 1000000}": "1d93808d5afe0433c84bb5fd19b67f730bf8fb0798ad30373690e3f767241ce0",
+    "traces:{\"traces\": 100000}": "09c8ba5974f7225e8627181ea40976248864d613a625d8ef552058859f5307e6",
+    "metrics:{\"hours\": 4, \"targets\": 25}": "3657951bac3ec35bfad861736872f1f3edb6e504a1a0f588d3dba17da229e321"
+  }
+}

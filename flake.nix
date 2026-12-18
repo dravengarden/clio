@@ -156,36 +156,52 @@
         program = "${vela}/bin/vela";
         meta.mainProgram = "vela";
       };
-      devShells.${system}.default = pkgs.mkShell {
-        packages = [
-          rustToolchain
-          pkgs.go
-          pkgs.nodejs_22
-          pkgs.typescript
-          vasco.packages.${system}.default
-          pkgs.just
-          pkgs.jq
-          pkgs.nixfmt
-          pkgs.pkg-config
-          # Release and CI tooling (scripts/, tests/, .github/).
-          pkgs.cargo-deny
-          pkgs.shellcheck
-          pkgs.actionlint
-          pkgs.uv
-          pkgs.binutils
-          pkgs.file
-          pkgs.unzip
-          (pkgs.python3.withPackages (ps: [
-            ps.build
-            ps.hatchling
-            ps.setuptools
-            ps.wheel
-            ps.twine
-            # Documentation site (scripts/build-site).
-            ps.markdown-it-py
-            ps.pygments
-          ]))
-        ];
+      devShells.${system} = rec {
+        default = pkgs.mkShell {
+          packages = [
+            rustToolchain
+            pkgs.go
+            pkgs.nodejs_22
+            pkgs.typescript
+            vasco.packages.${system}.default
+            pkgs.just
+            pkgs.jq
+            pkgs.nixfmt
+            pkgs.pkg-config
+            # Release and CI tooling (scripts/, tests/, .github/).
+            pkgs.cargo-deny
+            pkgs.shellcheck
+            pkgs.actionlint
+            pkgs.uv
+            pkgs.binutils
+            pkgs.file
+            pkgs.unzip
+            (pkgs.python3.withPackages (ps: [
+              ps.build
+              ps.hatchling
+              ps.setuptools
+              ps.wheel
+              ps.twine
+              # Documentation site (scripts/build-site).
+              ps.markdown-it-py
+              ps.pygments
+            ]))
+          ];
+        };
+        # Heavy SOTA comparison baselines for `just bench-sota` (bench/sota/),
+        # kept out of the default shell so everyday checks do not fetch them.
+        bench = pkgs.mkShell {
+          inputsFrom = [ default ];
+          packages = [
+            pkgs.victorialogs
+            pkgs.victoriatraces
+            pkgs.victoriametrics
+            pkgs.clickhouse
+            pkgs.prometheus
+            pkgs.zstd
+            pkgs.util-linux
+          ];
+        };
       };
       formatter.${system} = pkgs.nixfmt;
     };

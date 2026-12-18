@@ -117,3 +117,16 @@ release-smoke version *ecosystems:
 # Benchmark gates: log p99, writer CPU, write amplification (Linux).
 bench seconds="10":
     cd rust && cargo run -q --release -p vela-observability-fs --example bench -- {{seconds}}
+
+# SOTA comparison against VictoriaLogs/Traces/Metrics, ClickHouse and
+# Prometheus on the same data and limits (bench/sota/README.md). Heavy and
+# not part of `check`: downloads ~25 MB, needs ~10 GB of scratch space and
+# 15-30 min. Exits non-zero when Vela is more than 1.10x worse than the best
+# baseline on a metric that bench/sota/allowlist.json does not cover.
+bench-sota scratch *args:
+    cd rust && cargo build --release -p vela-observability
+    nix develop .#bench -c python3 bench/sota/sota.py run --scratch {{scratch}} {{args}}
+
+# Re-evaluate the gate for an existing results.json (no baselines needed).
+bench-sota-compare results *args:
+    python3 bench/sota/sota.py compare {{results}} {{args}}
