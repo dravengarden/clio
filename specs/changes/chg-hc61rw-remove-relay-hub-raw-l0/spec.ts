@@ -19,9 +19,9 @@ export default defineSpecChange({
   created: "2026-12-18T13:30:17.929Z",
   refs: ["chg-n0s034"],
   approved: {
-    digest: "sha256:630750c5d93dd2e94bd1dfea695f3e4ee271e007357c151150643ff1548a4a5d",
-    blob: "9e4e10e16ce7adbecba6267fea9ba350690c8205",
-    at: "2026-12-18T14:17:30.427Z",
+    digest: "sha256:fea109f1fe931003f8944483eaab0e2cfe81112893f88c395f2df18006be22ca",
+    blob: "5cbb1d5d2c4a9785a7bfc66b5dfa7ce5f6f2978d",
+    at: "2026-12-18T14:21:59.006Z",
     by: "draven <dravengarden@gmail.com>",
   },
   amendments: [
