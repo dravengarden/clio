@@ -106,7 +106,7 @@ fn count(mut reader: impl BufRead) -> io::Result<(u64, u64)> {
         bytes += n as u64;
         let text = std::str::from_utf8(&line)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "not UTF-8"))?
-            .trim_end_matches('\n');
+            .trim_end_matches(['\r', '\n']);
         let definition = (text.contains("\"vela_def\"") || text.contains("\"clio_def\""))
             && matches!(
                 vela_core::classify(text),
@@ -116,7 +116,8 @@ fn count(mut reader: impl BufRead) -> io::Result<(u64, u64)> {
                         | vela_core::Line::UnknownKind
                 )
             );
-        records += u64::from(!text.is_empty() && !definition);
+        // As sealing: a blank line is no record.
+        records += u64::from(!text.trim().is_empty() && !definition);
     }
 }
 

@@ -855,3 +855,23 @@ fn a_block_longer_than_any_block_is_never_read() {
     let report = query(&dir, "item1234 ");
     assert_eq!((report.records, report.unreadable), (wanted, 0));
 }
+
+#[test]
+fn verify_counts_records_as_sealing_does() {
+    let dir = std::env::temp_dir().join(format!("vela-blocks-blank-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    drop(LogFsStore::open(&dir, None).unwrap());
+    let dir = Stream(dir);
+    let mut raw = Definition::service("api").to_line(1) + "\r\n";
+    for i in 0..10 {
+        raw += &line(i);
+        raw += ["\n", "\r\n", "\n \t\n", "\n\r\n", "\n\n"][i as usize % 5];
+    }
+    fs::write(dir.join(layout::active_name(5)), raw).unwrap();
+    assert!(compress(&dir, 5, 3).unwrap());
+    let meta = layout::read_meta(&dir.join(layout::idx_name(5))).unwrap();
+    assert_eq!(meta.record_count, 10);
+    let report = verify_dir(&dir, &crate::compute::fast()).unwrap();
+    assert_eq!((report.segments, report.damaged), (1, vec![]));
+}
+
