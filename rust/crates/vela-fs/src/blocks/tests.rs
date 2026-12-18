@@ -653,3 +653,28 @@ fn span_id_objects_are_indexed_like_other_attributes() {
         ],
     );
 }
+
+#[test]
+fn a_block_index_is_used_only_with_a_trusted_segment_index() {
+    let dir = compressed("trusted-index");
+    let path = dir.join(layout::idx_name(5));
+    let intact = fs::read_to_string(&path).unwrap();
+    assert!(open(&dir).is_some());
+    let tail = &intact[intact.find("\"seal\"").unwrap()..];
+    let record_count = format!("\"record_count\": {}", 3000);
+    assert!(intact.contains(&record_count), "{intact}");
+    for damaged in [
+        // An earlier field that the checksum covers.
+        intact.replace(&record_count, "\"record_count\": 2999"),
+        // Not an index at all, with the right end.
+        format!("{{\"version\": 7,\n  {tail}"),
+        format!("garbage {tail}"),
+    ] {
+        fs::write(&path, &damaged).unwrap();
+        assert!(open(&dir).is_none(), "{damaged}");
+        let report = query(&dir, "item1234 ");
+        assert_eq!(report.records.len(), 1);
+    }
+    fs::write(&path, &intact).unwrap();
+    assert!(open(&dir).is_some());
+}

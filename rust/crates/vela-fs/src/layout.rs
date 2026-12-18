@@ -151,7 +151,7 @@ impl Listing {
 }
 
 /// Maximum sidecar index file size loaded into memory (R15#23).
-const MAX_INDEX_FILE_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_INDEX_FILE_BYTES: usize = 4 * 1024 * 1024;
 
 pub(crate) fn read_meta(path: &Path) -> Option<SegmentMeta> {
     let bytes = crate::fs_security::read_regular_file_bounded(path, MAX_INDEX_FILE_BYTES).ok()?;

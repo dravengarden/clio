@@ -332,8 +332,7 @@ impl Blocks {
             || !file.is_file()
             || file.len() != payload_len
             || changed_ms(&file) > sealed_ms
-            || seal::read(&payload)? != (payload_len, Some(expected))
-            || !names_payload(&dir.join(layout::idx_name(n)), &expected, meta_checksum)?
+            || !names_payload(dir, n, &expected, meta_checksum, raw_bytes, pace)
         {
             return Ok(None);
         }
@@ -609,21 +608,33 @@ fn tier<'a>(section: Option<&'a [u8]>, block: &Block, kind: Kind) -> Option<&'a 
     section?.get(at..at + len)
 }
 
-/// Does the version 7 index belong to this payload? It ends with these values.
-fn names_payload(path: &Path, trailer: &seal::Trailer, checksum: u64) -> io::Result<bool> {
-    let wanted = format!(
-        "\"seal\": \"{}\",\n  \"frames\": {},\n  \"meta_checksum\": {checksum}\n}}",
-        trailer.id_hex(),
-        trailer.frames
-    );
-    let mut file = fs_security::open_regular_file_read(path)?;
-    let Some(at) = file.metadata()?.len().checked_sub(wanted.len() as u64) else {
-        return Ok(false);
+/// Is the version 7 index of generation `n` trusted, and does it describe the
+/// payload as the block index does?
+fn names_payload(
+    dir: &Path,
+    n: u64,
+    trailer: &seal::Trailer,
+    checksum: u64,
+    raw_bytes: u64,
+    pace: Option<&vela_compute::Pacer>,
+) -> bool {
+    let Ok(bytes) = crate::compute::bounded(
+        &dir.join(layout::idx_name(n)),
+        layout::MAX_INDEX_FILE_BYTES,
+        pace,
+    ) else {
+        return false;
     };
-    file.seek(SeekFrom::Start(at))?;
-    let mut end = vec![0; wanted.len()];
-    file.read_exact(&mut end)?;
-    Ok(end == wanted.as_bytes())
+    let Ok(meta) = serde_json::from_slice::<SegmentMeta>(&bytes) else {
+        return false;
+    };
+    meta.version == crate::CURRENT_INDEX_VERSION
+        && meta.meta_checksum == Some(checksum)
+        && meta.compressed_bytes == trailer.data_len + seal::LEN
+        && meta.raw_bytes == raw_bytes
+        && meta.expected_trailer() == Some(*trailer)
+        // The checksum over all of it, and the trailer of the payload.
+        && meta.trust_for(&dir.join(layout::seg_name(n))) == crate::MetaTrust::Trusted
 }
 
 /// When the content, owner or mode of a file last changed.
