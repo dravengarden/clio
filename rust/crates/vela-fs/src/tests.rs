@@ -4163,7 +4163,7 @@ fn attribute_equality_matches_full_scan_with_and_without_value_filters() {
         field_equals: BTreeMap::from([("user.id".into(), "u-none".into())]),
         ..QuerySpec::default()
     };
-    assert!(!blocks.select(&absent).contains(&true));
+    assert!(!blocks.select(&absent, None).contains(&true));
 }
 
 #[test]
@@ -4209,7 +4209,8 @@ fn span_probes_count_ids_only_from_verified_frames() {
     let lines = rows_lines((0..2000).map(|i| {
         let mut row = rec(i, T0);
         row.trace_id = Some(trace.clone());
-        row.fields.insert("span_id".into(), json!(format!("{i:016x}")));
+        row.fields
+            .insert("span_id".into(), json!(format!("{i:016x}")));
         row
     }));
     let mut meta = sealed_v7(dir, 1, &lines);

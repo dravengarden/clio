@@ -434,8 +434,13 @@ impl Blocks {
     }
 
     /// Filters of one kind, for all blocks. `None` when they are damaged.
-    fn section(&self, kind: Kind) -> Option<Vec<u8>> {
+    fn section(&self, kind: Kind, pace: Option<&vela_compute::Pacer>) -> Option<Vec<u8>> {
         let (at, len, check) = self.sections[kind as usize];
+        #[cfg(test)]
+        tests::SECTIONS_READ.set(tests::SECTIONS_READ.get() + 1);
+        if let Some(pace) = pace {
+            pace.batch(len);
+        }
         let mut file = fs_security::open_regular_file_read(&self.index).ok()?;
         file.seek(SeekFrom::Start(at)).ok()?;
         let mut bytes = vec![0; len];
@@ -443,76 +448,9 @@ impl Blocks {
         (digest(&bytes) == check).then_some(bytes)
     }
 
-    /// Drop the blocks whose filter fails `test`.
-    fn retain(&self, keep: &mut [bool], kind: Kind, test: impl Fn(&[u8], u64) -> bool) {
-        if !keep.contains(&true) {
-            return;
-        }
-        let Some(section) = self.section(kind) else {
-            return;
-        };
-        let (_, probes) = kind.density();
-        for (keep, block) in keep.iter_mut().zip(&self.parts) {
-            if *keep && let Some((at, len)) = block.filters[kind as usize] {
-                *keep = test(&section[at..at + len], probes);
-            }
-        }
-    }
-    /// Drop the blocks where `key` has none of `values`. A missing filter, a
-    /// key over its budget and a left-out filter keep a block.
-    fn retain_values(&self, keep: &mut [bool], key: &str, values: &[String]) {
-        if key == SPAN_KEY || !keep.contains(&true) {
-            return;
-        }
-        let Some(base) = self.section(Kind::Value) else {
-            return;
-        };
-        let (mid, high) = (self.section(Kind::ValueMid), self.section(Kind::ValueHigh));
-        let (_, probes) = Kind::Value.density();
-        let marker = |entry| value_hash(entry, key, &[]);
-        let pairs: Vec<Hash> = values
-            .iter()
-            .map(|value| value_hash(Entry::Pair, key, value.as_bytes()))
-            .collect();
-        for (keep, block) in keep.iter_mut().zip(&self.parts) {
-            let Some((at, len)) = block.filters[Kind::Value as usize] else {
-                continue;
-            };
-            if !*keep {
-                continue;
-            }
-            let base = &base[at..at + len];
-            let has = |hash| probe(base, probes, hash);
-            if !has(marker(Entry::Present)) {
-                *keep = false;
-                continue;
-            }
-            if has(marker(Entry::LeftOut)) || pairs.iter().any(|&pair| has(pair)) {
-                continue;
-            }
-            // A tier filter that was left out keeps every block that uses it.
-            *keep = [
-                (Entry::InMid, Kind::ValueMid, &mid),
-                (Entry::InHigh, Kind::ValueHigh, &high),
-            ]
-            .into_iter()
-            .any(|(entry, kind, section)| {
-                has(marker(entry))
-                    && tier(section.as_deref(), block, kind)
-                        .is_none_or(|tier| pairs.iter().any(|&pair| probe(tier, probes, pair)))
-            });
-        }
-    }
-
-    fn retain_any(&self, keep: &mut [bool], kind: Kind, values: &[String]) {
-        let keys: Vec<Hash> = values.iter().map(|v| double_hash(v.as_bytes())).collect();
-        self.retain(keep, kind, |filter, probes| {
-            keys.iter().any(|&key| probe(filter, probes, key))
-        });
-    }
-
-    /// Which blocks can hold a record that matches `spec`.
-    pub(crate) fn select(&self, spec: &QuerySpec) -> Vec<bool> {
+    /// Which blocks can hold a record that matches `spec`. Reading filters is
+    /// charged to `pace`.
+    pub(crate) fn select(&self, spec: &QuerySpec, pace: Option<&vela_compute::Pacer>) -> Vec<bool> {
         let hints = spec.filter.as_ref().map(vela_core::Filter::index_hints);
         let wanted: Vec<bool> = self
             .services
@@ -528,7 +466,7 @@ impl Blocks {
             })
             .collect();
         let min_level = spec.min_level.max(hints.as_ref().and_then(|h| h.min_level));
-        let mut keep: Vec<bool> = self
+        let keep: Vec<bool> = self
             .parts
             .iter()
             .map(|b| {
@@ -539,6 +477,12 @@ impl Blocks {
                     })
             })
             .collect();
+        let mut selection = Selection {
+            blocks: self,
+            pace,
+            keep,
+            sections: Default::default(),
+        };
         if let Some(hints) = &hints {
             for (kind, values) in [
                 (Kind::Trace, &hints.trace_ids),
@@ -547,28 +491,28 @@ impl Blocks {
                 (Kind::Code, &hints.event_names),
             ] {
                 if let Some(values) = values {
-                    self.retain_any(&mut keep, kind, values);
+                    selection.retain_any(kind, values);
                 }
             }
         }
         if let Some(code) = &spec.code {
-            self.retain_any(&mut keep, Kind::Code, std::slice::from_ref(code));
+            selection.retain_any(Kind::Code, std::slice::from_ref(code));
         }
         for (key, value) in &spec.field_equals {
-            self.retain_values(&mut keep, key, std::slice::from_ref(value));
+            selection.retain_values(key, std::slice::from_ref(value));
         }
         for (key, values) in hints.iter().flat_map(|h| &h.values) {
-            self.retain_values(&mut keep, key, values);
+            selection.retain_values(key, values);
         }
         if let Some(needle) = &spec.contains {
             let hashes = needle_hashes(needle);
             if !hashes.is_empty() {
-                self.retain(&mut keep, Kind::Text, |filter, probes| {
+                selection.retain(Kind::Text, |filter, probes| {
                     hashes.iter().all(|&hash| probe(filter, probes, hash))
                 });
             }
         }
-        keep
+        selection.keep
     }
 
     /// One record for every service and level in `block`, with its count. Only
@@ -599,6 +543,113 @@ impl Blocks {
             raw: Vec::new(),
             defined: false,
         })
+    }
+}
+
+/// The blocks that one selection keeps, and the filters that it read, each
+/// at most once.
+struct Selection<'b> {
+    blocks: &'b Blocks,
+    pace: Option<&'b vela_compute::Pacer>,
+    keep: Vec<bool>,
+    /// Read when first needed. `None` is damaged.
+    sections: [std::cell::OnceCell<Option<Vec<u8>>>; KINDS.len()],
+}
+
+impl Selection<'_> {
+    fn section(&self, kind: Kind) -> Option<&[u8]> {
+        self.sections[kind as usize]
+            .get_or_init(|| self.blocks.section(kind, self.pace))
+            .as_deref()
+    }
+
+    /// Drop the blocks whose filter fails `test`.
+    fn retain(&mut self, kind: Kind, test: impl Fn(&[u8], u64) -> bool) {
+        if !self.keep.contains(&true) {
+            return;
+        }
+        let blocks = self.blocks;
+        let mut keep = std::mem::take(&mut self.keep);
+        if let Some(section) = self.section(kind) {
+            let (_, probes) = kind.density();
+            for (keep, block) in keep.iter_mut().zip(&blocks.parts) {
+                if *keep && let Some((at, len)) = block.filters[kind as usize] {
+                    *keep = test(&section[at..at + len], probes);
+                }
+            }
+        }
+        self.keep = keep;
+    }
+
+    fn retain_any(&mut self, kind: Kind, values: &[String]) {
+        let keys: Vec<Hash> = values.iter().map(|v| double_hash(v.as_bytes())).collect();
+        self.retain(kind, |filter, probes| {
+            keys.iter().any(|&key| probe(filter, probes, key))
+        });
+    }
+
+    /// Drop the blocks where `key` has none of `values`. A missing filter, a
+    /// key over its budget and a left-out filter keep a block.
+    fn retain_values(&mut self, key: &str, values: &[String]) {
+        if key == SPAN_KEY || !self.keep.contains(&true) {
+            return;
+        }
+        let blocks = self.blocks;
+        let mut keep = std::mem::take(&mut self.keep);
+        let marked = |entry| value_hash(entry, key, &[]);
+        let (_, probes) = Kind::Value.density();
+        let pairs: Vec<Hash> = values
+            .iter()
+            .map(|value| value_hash(Entry::Pair, key, value.as_bytes()))
+            .collect();
+        // For each kept block: dropped, kept, or which tiers to look at.
+        let mut tiers = Vec::new();
+        if let Some(base) = self.section(Kind::Value) {
+            for (number, (keep, block)) in keep.iter_mut().zip(&blocks.parts).enumerate() {
+                let Some((at, len)) = block.filters[Kind::Value as usize] else {
+                    continue;
+                };
+                if !*keep {
+                    continue;
+                }
+                let base = &base[at..at + len];
+                let has = |hash| probe(base, probes, hash);
+                if !has(marked(Entry::Present)) {
+                    *keep = false;
+                } else if !has(marked(Entry::LeftOut)) && !pairs.iter().any(|&pair| has(pair)) {
+                    tiers.push((
+                        number,
+                        has(marked(Entry::InMid)),
+                        has(marked(Entry::InHigh)),
+                    ));
+                }
+            }
+        }
+        // Only the tiers that are needed are read.
+        if tiers.iter().any(|t| t.1) {
+            self.section(Kind::ValueMid);
+        }
+        if tiers.iter().any(|t| t.2) {
+            self.section(Kind::ValueHigh);
+        }
+        for (number, mid, high) in tiers {
+            let block = &blocks.parts[number];
+            // A tier filter that was left out keeps every block that uses it.
+            keep[number] = [(mid, Kind::ValueMid), (high, Kind::ValueHigh)]
+                .into_iter()
+                .any(|(marked, kind)| {
+                    marked
+                        && tier(
+                            self.sections[kind as usize]
+                                .get()
+                                .and_then(Option::as_deref),
+                            block,
+                            kind,
+                        )
+                        .is_none_or(|tier| pairs.iter().any(|&pair| probe(tier, probes, pair)))
+                });
+        }
+        self.keep = keep;
     }
 }
 

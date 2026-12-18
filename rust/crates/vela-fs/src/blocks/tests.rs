@@ -5,6 +5,11 @@ use serde_json::{Value, json};
 use std::fs;
 use vela_core::{Definition, Filter};
 
+thread_local! {
+    /// Filter sections read on this thread.
+    pub(super) static SECTIONS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 struct Stream(PathBuf);
 impl Drop for Stream {
     fn drop(&mut self) {
@@ -86,7 +91,11 @@ fn filter(text: &str) -> QuerySpec {
 }
 /// The number of blocks that `spec` reads.
 fn kept(blocks: &Blocks, spec: &QuerySpec) -> usize {
-    blocks.select(spec).iter().filter(|&&keep| keep).count()
+    blocks
+        .select(spec, None)
+        .iter()
+        .filter(|&&keep| keep)
+        .count()
 }
 /// The same answer with and without the block index, which has to be used.
 fn same_without_index(dir: &Path, specs: &[QuerySpec]) {
@@ -189,7 +198,11 @@ fn a_search_text_can_start_and_end_within_words() {
             contains: Some(text.into()),
             ..QuerySpec::default()
         };
-        blocks.select(&spec).iter().filter(|&&keep| keep).count()
+        blocks
+            .select(&spec, None)
+            .iter()
+            .filter(|&&keep| keep)
+            .count()
     };
     for text in ["EM2999", "lph", "ordalpha", "word"] {
         assert!(!query(&dir, text).records.is_empty(), "{text}");
@@ -472,7 +485,7 @@ fn keys_over_budget_are_marked_and_never_pruned() {
     let blocks = open(&dir).unwrap();
     let full = |b: &Block| b.records > 1024;
     assert!(blocks.parts.iter().filter(|b| full(b)).count() > 1);
-    let keep = blocks.select(&equal("id", "absent"));
+    let keep = blocks.select(&equal("id", "absent"), None);
     for (keep, block) in keep.iter().zip(&blocks.parts) {
         assert!(*keep || !full(block));
     }
@@ -535,7 +548,7 @@ fn value_filters_are_dropped_before_the_index_is_omitted() {
     let payload = fs::metadata(dir.join(layout::seg_name(5))).unwrap().len();
     assert!(size <= (payload / 4).max(64 * 1024), "{size} {payload}");
     // Keys whose values were left out keep their blocks.
-    let keep = blocks.select(&equal("k3", "absent"));
+    let keep = blocks.select(&equal("k3", "absent"), None);
     for (keep, block) in keep.iter().zip(&blocks.parts) {
         assert!(*keep || block.records < 1000);
     }
@@ -574,10 +587,11 @@ fn no_damage_to_the_index_changes_an_answer_or_panics() {
         bytes[len..len + 8].copy_from_slice(&check);
         fs::write(&path, bytes).unwrap();
         if let Some(blocks) = open(&dir) {
-            blocks.select(&QuerySpec {
+            let spec = QuerySpec {
                 contains: Some("item1234 ".into()),
                 ..QuerySpec::default()
-            });
+            };
+            blocks.select(&spec, None);
         }
     }
 }
@@ -643,7 +657,10 @@ fn span_id_objects_are_indexed_like_other_attributes() {
     let child = filter(r#"attributes.span_id.child = "c1""#);
     assert!(kept(&blocks, &child) > 0);
     assert_eq!(query_dir_report(&*dir, &child).unwrap().records.len(), 500);
-    assert_eq!(kept(&blocks, &filter(r#"attributes.span_id.child = "none""#)), 0);
+    assert_eq!(
+        kept(&blocks, &filter(r#"attributes.span_id.child = "none""#)),
+        0
+    );
     same_without_index(
         &dir,
         &[
@@ -683,7 +700,7 @@ fn a_block_index_is_used_only_with_a_trusted_segment_index() {
 #[derive(Default)]
 struct Late(std::collections::HashSet<*const Block>);
 impl crate::scan::Visit<()> for Late {
-    fn select(&mut self, blocks: &Blocks) -> Vec<usize> {
+    fn select(&mut self, blocks: &Blocks, _: &vela_compute::Pacer) -> Vec<usize> {
         (0..blocks.parts.len()).rev().collect()
     }
     fn wants(&mut self, block: &Block) -> bool {
@@ -727,7 +744,11 @@ fn a_segment_sealed_during_a_scan_is_read_through_its_index() {
     assert_eq!(scan_with(listing, &mut Late::default()), 0);
 
     // The same with a replacement whose seal does not match its index.
-    for name in [layout::seg_name(5), layout::idx_name(5), layout::blocks_name(5)] {
+    for name in [
+        layout::seg_name(5),
+        layout::idx_name(5),
+        layout::blocks_name(5),
+    ] {
         fs::remove_file(dir.join(name)).unwrap();
     }
     fs::write(dir.join(layout::active_name(5)), &raw).unwrap();
@@ -739,4 +760,44 @@ fn a_segment_sealed_during_a_scan_is_read_through_its_index() {
     bytes[at] ^= 1;
     fs::write(&path, &bytes).unwrap();
     assert_eq!(scan_with(listing, &mut Late::default()), 1);
+}
+
+#[test]
+fn a_selection_reads_each_filter_once_at_its_pace() {
+    let dir = with_attributes(
+        "sections",
+        (0..3000).map(|i| {
+            let mut attributes =
+                json!({"a": format!("{}", i % 7), "b": "x", "pad": format!("{i:0>200}")});
+            for k in 0..20 {
+                attributes[format!("k{k}")] = json!(format!("{}", (i + k) % 31));
+            }
+            attributes
+        }),
+    );
+    let blocks = open(&dir).unwrap();
+    let spec = QuerySpec {
+        field_equals: BTreeMap::from([("a".into(), "3".into()), ("b".into(), "x".into())]),
+        filter: Some(
+            Filter::parse(r#"attributes.a in ["3", "4"] and attributes.c = "y""#).unwrap(),
+        ),
+        ..QuerySpec::default()
+    };
+    let before = SECTIONS_READ.get();
+    assert_eq!(kept(&blocks, &spec), 0);
+    // Only the base value filter: every key has few values.
+    assert_eq!(SECTIONS_READ.get() - before, 1);
+
+    // Reading it is charged to the pace of the query.
+    let len = blocks.sections[Kind::Value as usize].1 as u64;
+    assert!(len > 1000, "{len}");
+    let limits = vela_compute::Limits {
+        profile: Some("performance".into()),
+        max_read_bytes_per_sec: Some(vela_compute::Size::Bytes(len * 5)),
+        ..Default::default()
+    };
+    let pace = vela_compute::Pacer::new(limits.resolve().unwrap(), false);
+    let spec = equal("a", "3");
+    blocks.select(&spec, Some(&pace));
+    assert!(pace.throttled_ms() >= 100, "{}", pace.throttled_ms());
 }

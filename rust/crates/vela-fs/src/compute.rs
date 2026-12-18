@@ -403,7 +403,7 @@ fn matching_history(
         let Some(blocks) = &m.blocks else {
             return m.matches_query(spec) || !verified(path, m, pace);
         };
-        let mut keep = blocks.select(spec);
+        let mut keep = blocks.select(spec, Some(pace));
         for (keep, block) in keep.iter_mut().zip(&blocks.parts) {
             *keep = *keep && wanted(block);
         }

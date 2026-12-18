@@ -1148,8 +1148,8 @@ struct Aggregation<'a> {
 }
 
 impl scan::Visit<Observed> for Aggregation<'_> {
-    fn select(&mut self, blocks: &blocks::Blocks) -> Vec<usize> {
-        let selected = blocks.select(&self.groups.spec.filter);
+    fn select(&mut self, blocks: &blocks::Blocks, pace: &Pacer) -> Vec<usize> {
+        let selected = blocks.select(&self.groups.spec.filter, Some(pace));
         if !selected.contains(&true) {
             self.pruned += 1;
             return Vec::new();
