@@ -4185,7 +4185,12 @@ fn a_damaged_sealed_copy_never_hides_its_raw_generation() {
         let ids = ids.collect::<BTreeSet<_>>().len();
         let agg = aggregate_dir(dir, &AggregateSpec::default()).unwrap();
         assert_eq!(report.unreadable > 0, agg.segments_unreadable > 0);
-        (report.records.len(), ids, agg.matched_records, report.unreadable > 0)
+        (
+            report.records.len(),
+            ids,
+            agg.matched_records,
+            report.unreadable > 0,
+        )
     };
     // A crash left the raw copy next to a published segment.
     fs::write(dir.join(active_name(1)), &raw).unwrap();
@@ -4286,4 +4291,48 @@ fn span_probes_count_ids_only_from_verified_frames() {
     assert_eq!(meta.trust_for(&seg), MetaTrust::Trusted);
     let found = probe();
     assert!(found.found.is_empty() && found.incomplete);
+}
+
+#[test]
+fn span_probes_never_count_ids_of_a_sealed_payload_without_a_trusted_index() {
+    let tmp = TempDir::new("span-probe-untrusted");
+    let dir = &tmp.0;
+    let trace = "ab".repeat(16);
+    let lines = rows_lines((0..2000).map(|i| {
+        let mut row = rec(i, T0);
+        row.trace_id = Some(trace.clone());
+        row.fields
+            .insert("span_id".into(), json!(format!("{i:016x}")));
+        row
+    }));
+    let meta = sealed_v7(dir, 1, &lines);
+    let wanted: BTreeSet<String> = [format!("{:016x}", 5)].into();
+    let probe = || {
+        let (mut lines, mut bytes) = (1_000_000, 1 << 30);
+        probe_matching_span_ids(dir, &trace, &wanted, None, None, &mut lines, &mut bytes).unwrap()
+    };
+    assert_eq!(probe().found, wanted);
+    let index = dir.join(idx_name(1));
+    let seg = dir.join(seg_name(1));
+
+    // An index that does not match its checksum, one of another seal, and
+    // one that cannot be read.
+    let mut changed = meta.clone();
+    changed.record_count += 1;
+    let mut other = meta.clone();
+    other.seal = Some("00".repeat(16));
+    other.meta_checksum = Some(other.compute_meta_checksum());
+    for bytes in [
+        serde_json::to_vec(&changed).unwrap(),
+        serde_json::to_vec(&other).unwrap(),
+        b"{".to_vec(),
+    ] {
+        fs::write(&index, bytes).unwrap();
+        assert_ne!(
+            layout::read_meta(&index).map(|meta| meta.trust_for(&seg)),
+            Some(MetaTrust::Trusted)
+        );
+        let found = probe();
+        assert!(found.found.is_empty() && found.incomplete);
+    }
 }

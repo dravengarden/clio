@@ -1570,19 +1570,22 @@ pub fn probe_matching_span_ids(
         }
         let mut use_prefilter = file.meta.is_some() && trusted && prefilter.is_active();
         let mut decoder = LineDecoder::default();
-        // Span ids found in a sealed payload count once all of its frames
-        // passed their checksums.
-        let mut sealed = false;
+        // Span ids found in a compressed payload count once all of it was
+        // decoded and passed its checksums.
+        let mut deferred = true;
         let mut reader: Box<dyn BufRead> = if let Some(meta) = &file.meta {
             scanned_paths.insert(file.path.clone());
-            let Some(reader) = probe_reader(&file.path, meta, trust, &mut sealed) else {
+            let Some(reader) = probe_reader(&file.path, meta, trust) else {
                 res.incomplete = true;
                 continue;
             };
             reader
         } else {
             match layout::open_active_bounded(&file.path) {
-                Ok((bounded, _)) => Box::new(BufReader::new(bounded)),
+                Ok((bounded, _)) => {
+                    deferred = false;
+                    Box::new(BufReader::new(bounded))
+                }
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {
                     // Concurrent rotation/compression may have replaced `active-<n>` with
                     // `seg-<n>.jsonl.zst`: reopen the replacement segment if not yet scanned,
@@ -1598,11 +1601,12 @@ pub fn probe_matching_span_ids(
                             }
                             _ => None,
                         });
-                    if let Some(seg_path) = replacement
-                        && !scanned_paths.contains(&seg_path)
-                        && let Some(reader) = replacement_reader(&seg_path, &mut sealed)
-                    {
-                        if !sealed {
+                    let Some(seg_path) = replacement.filter(|p| !scanned_paths.contains(p)) else {
+                        res.incomplete = true;
+                        continue;
+                    };
+                    if let Some((reader, trusted)) = replacement_reader(&seg_path) {
+                        if !trusted {
                             // Its index could not be trusted.
                             res.incomplete = true;
                         }
@@ -1693,7 +1697,7 @@ pub fn probe_matching_span_ids(
                         .and_then(serde_json::Value::as_str)
                     {
                         let low = sid.trim().to_ascii_lowercase();
-                        if sealed {
+                        if deferred {
                             if remaining.contains(&low) {
                                 pending.insert(low);
                                 if pending.len() == remaining.len() {
@@ -1713,7 +1717,7 @@ pub fn probe_matching_span_ids(
                 }
             }
         }
-        if sealed {
+        if deferred {
             // The rest of the payload has to pass its checksums too.
             if !failed && io::copy(&mut reader, &mut io::sink()).is_ok() {
                 for id in pending {
@@ -1728,30 +1732,29 @@ pub fn probe_matching_span_ids(
     Ok(res)
 }
 
-/// The lines of a segment for a span probe. A trusted version 7 payload is
-/// read through its seal, which sets `sealed`.
-fn probe_reader(
-    path: &Path,
-    meta: &SegmentMeta,
-    trust: MetaTrust,
-    sealed: &mut bool,
-) -> Option<Box<dyn BufRead>> {
+/// The lines of a segment for a span probe. A version 7 payload is read only
+/// through its seal, with a trusted index.
+fn probe_reader(path: &Path, meta: &SegmentMeta, trust: MetaTrust) -> Option<Box<dyn BufRead>> {
     let file = fs_security::open_regular_file_read(path).ok()?;
-    if let Some(trailer) = meta
-        .expected_trailer()
-        .filter(|_| meta.version >= 7 && trust == MetaTrust::Trusted)
+    if trust == MetaTrust::Trusted
+        && meta.version >= 7
+        && let Some(trailer) = meta.expected_trailer()
     {
-        *sealed = true;
         let frames = seal::Frames::new(BufReader::new(file), trailer).ok()?;
         return Some(Box::new(BufReader::new(frames)));
+    }
+    // Without a trusted index, a sealed payload cannot be checked: zstd
+    // accepts its frames without content checksums.
+    if meta.version >= 7 || seal::read(path).is_ok_and(|(_, trailer)| trailer.is_some()) {
+        return None;
     }
     let zst = zstd::stream::read::Decoder::new(file).ok()?;
     Some(Box::new(BufReader::new(zst)))
 }
 
-/// The lines of the segment that replaced an active file during a probe,
-/// through its index when that is trusted.
-fn replacement_reader(seg_path: &Path, sealed: &mut bool) -> Option<Box<dyn BufRead>> {
+/// The lines of the segment that replaced an active file during a probe, and
+/// whether its index is trusted.
+fn replacement_reader(seg_path: &Path) -> Option<(Box<dyn BufRead>, bool)> {
     let name = seg_path.file_name()?.to_str()?;
     let layout::StoreName::Segment(n) = layout::parse_store_name(name)? else {
         return None;
@@ -1759,7 +1762,8 @@ fn replacement_reader(seg_path: &Path, sealed: &mut bool) -> Option<Box<dyn BufR
     let meta = layout::read_meta(&seg_path.with_file_name(layout::idx_name(n)))
         .unwrap_or_else(|| SegmentMeta::untrusted(name.to_owned()));
     let trust = meta.trust_for(seg_path);
-    probe_reader(seg_path, &meta, trust, sealed)
+    let reader = probe_reader(seg_path, &meta, trust)?;
+    Some((reader, trust == MetaTrust::Trusted))
 }
 
 #[cfg(test)]

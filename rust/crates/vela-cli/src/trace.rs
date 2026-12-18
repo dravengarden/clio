@@ -565,13 +565,8 @@ pub fn correlate(
                 skipped_excess.join(",")
             ));
         }
-        if probe_incomplete && !probed.is_empty() {
-            let unverified: Vec<String> = probed.into_iter().collect();
-            reasons.push(format!(
-                "bounded parent probe incomplete (unreadable files or scan budget exhausted) for {} candidate IDs: {}",
-                unverified.len(),
-                unverified.join(",")
-            ));
+        if probe_incomplete {
+            reasons.push(incomplete_probe_reason(&probed));
         }
     }
     if !missing_parents.is_empty() && coverage != "complete" {
@@ -617,6 +612,17 @@ pub fn correlate(
         linked_trace_ids: linked_traces.into_iter().collect(),
         entries,
     }
+}
+
+/// Why a parent probe that could not read everything is not a full answer,
+/// with the candidates it did not find.
+fn incomplete_probe_reason(unverified: &BTreeSet<String>) -> String {
+    let ids: Vec<&str> = unverified.iter().map(String::as_str).collect();
+    format!(
+        "bounded parent probe incomplete (unreadable files or scan budget exhausted) for {} candidate IDs: {}",
+        ids.len(),
+        ids.join(",")
+    )
 }
 
 fn validated_hex_id(raw: &str, expected_len: usize) -> Option<String> {
@@ -908,6 +914,13 @@ fn escape_filter_literal(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_incomplete_parent_probe_is_a_reason_even_when_it_found_all() {
+        assert!(incomplete_probe_reason(&BTreeSet::new()).contains("probe incomplete"));
+        let ids = ["00f067aa0ba902b7".to_owned()].into();
+        assert!(incomplete_probe_reason(&ids).ends_with("1 candidate IDs: 00f067aa0ba902b7"));
+    }
     use std::sync::Arc;
     use vela_core::{Definition, LogRecord};
     use vela_fs::{AsyncLogWriter, WriterOptions};
