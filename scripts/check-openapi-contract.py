@@ -1074,13 +1074,6 @@ def check_stage_c_contracts(root: pathlib.Path, doc: dict[str, Any]) -> None:
     assert {"semi_join", "left_join"} <= set(operation["mode"]["enum"])
     assert operation["value_filter"]["additionalProperties"] is False
 
-    record = contract("l0-record-v1")
-    for example in record.pop("examples"):
-        validate_value(schemas, record, example, "L0RecordV1")
-        refuses(record, "L0RecordV1", [
-            {k: v for k, v in example.items() if k != "origin"}, example | {"v": 2}, example | {"row": {}},
-        ])
-
     streams = doc["paths"]["/v1/pins/streams"]
     release = doc["paths"]["/v1/pins/streams/{kind}/{stream}/{pin_id}"]
     assert "200" in streams["get"]["responses"]
@@ -1108,22 +1101,14 @@ def main() -> int:
         )
 
     doc = parse_yaml_document(spec)
-    batch = json.loads((root / "contracts/batch-envelope-v1.json").read_text())
-    assert batch.pop("$schema") == "https://json-schema.org/draft/2020-12/schema"
-    examples = batch.pop("examples")
-    assert batch == doc["components"]["schemas"]["BatchEnvelopeV1"]
-    assert set(batch["required"]) == set(batch["properties"]) - {"source_range"} and not batch["additionalProperties"]
-    for example in examples:
-        validate_value({}, batch, example, "BatchEnvelopeV1")
-        assert example["from_ms"] < example["to_ms"]
-        assert example["payload_sha256"] == hashlib.sha256(b"{}").hexdigest()
-    for route in ['query', 'capabilities', 'mcp', 'import/batch', 'relay/push', 'relay/lease', 'relay/ack', 'usage', 'usage/reconcile']:
-        method = "get" if route in ("capabilities", "usage") else "post"
+    for route in ["query", "capabilities", "mcp"]:
+        method = "get" if route == "capabilities" else "post"
         assert "200" in doc["paths"]["/v1/" + route][method]["responses"]
-    assert "101" in doc["paths"]["/v1/doorbell"]["get"]["responses"]
-    push = doc["paths"]["/v1/relay/push"]["post"]
-    assert {"application/json", "application/octet-stream", "application/zstd"} <= push["requestBody"]["content"].keys()
-    assert "X-Vela-Batch-Envelope" in str(push["parameters"])
+    # The self-hosted Hub, relay, doorbell and usage routes were removed in 0.4.
+    for route in ["import/batch", "relay/push", "relay/lease", "relay/ack", "doorbell", "usage", "usage/reconcile"]:
+        assert "/v1/" + route not in doc["paths"], route
+    for schema in ["BatchEnvelopeV1", "BatchImportResponse", "RelayLeaseItem", "L0RecordV1"]:
+        assert schema not in doc["components"]["schemas"], schema
     check_plan_contract(root)
     check_stage_c_contracts(root, doc)
     rule = json.loads((root / "contracts/rule-v1.json").read_text(encoding="utf-8"))

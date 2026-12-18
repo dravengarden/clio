@@ -10,7 +10,7 @@ info:
 
     This OpenAPI document specifies:
     1. Vela's local loopback / Unix-socket health and self-observability endpoints.
-    2. Optional Query, Hub and Relay services on separate listeners.
+    2. Optional Query, Assertions, Pins and Artifacts services on separate listeners.
     3. Vela's outbound signed HTTP webhook contract for critical alerts (`L3`).
   license:
     name: MIT
@@ -261,7 +261,7 @@ paths:
       summary: Read ExecHelloV1
       responses:
         "200":
-          description: ExecHelloV1 with optional features trace_cursor_v1, sum_exact_v1, snapshot_v1, assertion_joins_v1, source_range_v1 and raw_l0_import_v1. Relay producer and drainer tokens may read the transport features of their own listener. Summary-only deployments report snapshot_v1, assertion_joins_v1 and raw_l0_import_v1 as false.
+          description: ExecHelloV1 with optional features trace_cursor_v1, sum_exact_v1, snapshot_v1 and assertion_joins_v1.
   /v1/mcp:
     servers:
       - url: http://127.0.0.1:4320
@@ -277,114 +277,6 @@ paths:
           description: JSON-RPC result
         "202":
           description: Notification accepted
-  /v1/import/batch:
-    servers:
-      - url: http://127.0.0.1:4321
-    post:
-      summary: Atomic tenant batch import
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: {"type": "object", "required": ["envelope", "payload_b64"], "properties": {"envelope": {"$ref": "#/components/schemas/BatchEnvelopeV1"}, "payload_b64": {"type": "string", "contentEncoding": "base64"}}}
-      responses:
-        "200":
-          description: BatchImportResponse
-          content:
-            application/json:
-              schema: {"$ref": "#/components/schemas/BatchImportResponse"}
-        "403":
-          description: raw_relay is refused by the listener or by the token's allow_raw_l0
-        "409":
-          description: Digest or lease conflict
-  /v1/usage:
-    get:
-      summary: Operator UTC window counters (decimal strings) and provider authority
-      responses:
-        "200":
-          description: Estimated in-Worker expenditure and latest metered snapshots
-  /v1/usage/reconcile:
-    post:
-      summary: Operator-only cumulative provider snapshot for a UTC day
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: {"type":"object","required":["provider","account_id","resource_id","window_start_ms","window_end_ms","snapshot_id","revision","complete","counters"]}
-      responses:
-        "200":
-          description: Snapshot authority and preserved unreported deltas
-        "409":
-          description: Stale revision or conflicting snapshot
-  /v1/doorbell:
-    get:
-      summary: Opt-in authenticated WebSocket wake hints for node_id
-      parameters:
-        - {"in":"query","name":"node_id","required":true,"schema":{"type":"string"}}
-      responses:
-        "101":
-          description: Switching Protocols
-        "429":
-          description: Upgrade or budget limit
-  /v1/relay/push:
-    servers:
-      - url: http://127.0.0.1:4322
-    post:
-      summary: Idempotent relay enqueue
-      description: Edge binary pushes require compact JSON X-Vela-Batch-Envelope and positive Content-Length equal to encoded_bytes. Use octet-stream for json and zstd for zstd_json.
-      parameters:
-        - {"in":"header","name":"X-Vela-Batch-Envelope","content":{"application/json":{"schema":{"$ref":"#/components/schemas/BatchEnvelopeV1"}}}}
-        - {"in":"header","name":"Content-Length","schema":{"type":"integer","minimum":1}}
-      requestBody:
-        required: true
-        content:
-          application/octet-stream:
-            schema: {"type":"string","format":"binary"}
-          application/zstd:
-            schema: {"type":"string","format":"binary"}
-          application/json:
-            schema: {"type": "object", "required": ["envelope", "payload_b64"], "properties": {"envelope": {"$ref": "#/components/schemas/BatchEnvelopeV1"}, "payload_b64": {"type": "string", "contentEncoding": "base64"}}}
-      responses:
-        "200":
-          description: BatchImportResponse
-          content:
-            application/json:
-              schema: {"$ref": "#/components/schemas/BatchImportResponse"}
-        "403":
-          description: raw_relay is refused by the listener or by the token's allow_raw_l0
-        "409":
-          description: Digest or lease conflict
-  /v1/relay/lease:
-    servers:
-      - url: http://127.0.0.1:4322
-    post:
-      summary: Lease one authorized batch
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: {"type": "object"}
-      responses:
-        "200":
-          description: RelayLeaseItem or null
-          content:
-            application/json:
-              schema: {"oneOf": [{"$ref": "#/components/schemas/RelayLeaseItem"}, {"type": "null"}]}
-  /v1/relay/ack:
-    servers:
-      - url: http://127.0.0.1:4322
-    post:
-      summary: Delete an active matching lease
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: {"type": "object", "required": ["batch_id", "node_id", "lease_id", "payload_sha256"], "properties": {"batch_id": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,95}$"}, "node_id": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,95}$"}, "payload_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "lease_id": {"type": ["integer","string"],"pattern":"^[0-9]+$"}}}
-      responses:
-        "200":
-          description: Lease acknowledged
-        "409":
-          description: Digest or lease conflict
   /healthz:
     get:
       operationId: getHealthz
@@ -615,14 +507,11 @@ components:
         pattern: "^stream=(?!_other;)[a-z0-9._-]{1,128}; epoch=[0-9a-f]{16,64}; generation=[1-9][0-9]*; end_byte=[1-9][0-9]*$"
 
   schemas:
-    BatchImportResponse: {"type": "object", "additionalProperties": false, "required": ["accepted", "deduplicated", "batch_id", "node_id", "tenant_id", "payload_sha256"], "properties": {"accepted": {"type": "boolean"}, "deduplicated": {"type": "boolean"}, "batch_id": {"type": "string"}, "node_id": {"type": "string"}, "tenant_id": {"type": "string"}, "payload_sha256": {"type": "string"}}}
-    RelayLeaseItem: {"type": "object", "additionalProperties": false, "required": ["batch_id", "node_id", "lease_id", "lease_expires_ms", "payload_sha256", "envelope", "payload_b64"], "properties": {"batch_id": {"type": "string"}, "node_id": {"type": "string"}, "lease_id": {"type": ["integer","string"],"pattern":"^[0-9]+$"}, "lease_expires_ms": {"type": "integer"}, "payload_sha256": {"type": "string"}, "envelope": {"$ref": "#/components/schemas/BatchEnvelopeV1"}, "payload_b64": {"type": "string"}}}
     QueryV1: {"title": "Vela Canonical QueryV1 Contract", "description": "Versioned, domain-neutral query IR shared by Vela CLI, remote exec, HTTP APIs, Vela MCP, and wasm32 adapters.", "type": "object", "additionalProperties": false, "required": ["v", "operation", "range"], "properties": {"v": {"type": "integer", "enum": [1]}, "operation": {"type": "object", "required": ["op"], "properties": {"op": {"type": "string", "enum": ["status", "logs", "records", "aggregate", "metrics", "trace", "errors.top", "errors.show", "errors.compare", "slow.top", "slow.show", "perf.compare", "job", "episodes", "assertions", "plan", "compare"]}, "cursor": {"type": "string", "maxLength": 2048, "pattern": "^[A-Za-z0-9_-]+$"}, "select": {"type": "array", "maxItems": 32, "uniqueItems": true, "items": {"type": "string", "minLength": 1, "maxLength": 128}}, "include_body": {"type": "boolean"}, "include_definition": {"type": "boolean"}, "filter": {"type": "string"}, "metric_field": {"type": "string"}, "mode": {"type": "string", "enum": ["lookup", "latest", "anti_join", "semi_join", "left_join"]}, "target": {"oneOf": [{"type": "object", "additionalProperties": false, "properties": {"type": {"const": "record"}, "origin": {"type": "object", "additionalProperties": false, "properties": {"node_id": {"type": "string", "minLength": 1, "maxLength": 512}, "stream_id": {"type": "string", "minLength": 1, "maxLength": 512}, "epoch": {"type": "string", "minLength": 1, "maxLength": 512}, "generation": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}, "ordinal": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}}, "required": ["node_id", "stream_id", "epoch", "generation", "ordinal"]}}, "required": ["type", "origin"]}, {"type": "object", "additionalProperties": false, "properties": {"type": {"const": "span"}, "trace_id": {"type": "string", "pattern": "^[a-f0-9]{32}$"}, "span_id": {"type": "string", "pattern": "^[a-f0-9]{16}$"}}, "required": ["type", "trace_id", "span_id"]}, {"type": "object", "additionalProperties": false, "properties": {"type": {"const": "trace"}, "trace_id": {"type": "string", "pattern": "^[a-f0-9]{32}$"}}, "required": ["type", "trace_id"]}, {"type": "object", "additionalProperties": false, "properties": {"type": {"const": "entity"}, "kind": {"type": "string", "minLength": 1, "maxLength": 64}, "id": {"type": "string", "minLength": 1, "maxLength": 256}}, "required": ["type", "kind", "id"]}]}, "targets": {"type": "array", "maxItems": 256, "items": {"oneOf": [{"type": "object", "additionalProperties": false, "properties": {"type": {"const": "record"}, "origin": {"type": "object", "additionalProperties": false, "properties": {"node_id": {"type": "string", "minLength": 1, "maxLength": 512}, "stream_id": {"type": "string", "minLength": 1, "maxLength": 512}, "epoch": {"type": "string", "minLength": 1, "maxLength": 512}, "generation": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}, "ordinal": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}}, "required": ["node_id", "stream_id", "epoch", "generation", "ordinal"]}}, "required": ["type", "origin"]}, {"type": "object", "additionalProperties": false, "properties": {"type": {"const": "span"}, "trace_id": {"type": "string", "pattern": "^[a-f0-9]{32}$"}, "span_id": {"type": "string", "pattern": "^[a-f0-9]{16}$"}}, "required": ["type", "trace_id", "span_id"]}, {"type": "object", "additionalProperties": false, "properties": {"type": {"const": "trace"}, "trace_id": {"type": "string", "pattern": "^[a-f0-9]{32}$"}}, "required": ["type", "trace_id"]}, {"type": "object", "additionalProperties": false, "properties": {"type": {"const": "entity"}, "kind": {"type": "string", "minLength": 1, "maxLength": 64}, "id": {"type": "string", "minLength": 1, "maxLength": 256}}, "required": ["type", "kind", "id"]}]}}, "recorded_range": {"type": "object", "additionalProperties": false, "properties": {"from_ns": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}, "to_ns": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}}, "required": ["from_ns", "to_ns"]}, "effective_range": {"type": "object", "additionalProperties": false, "properties": {"from_ns": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}, "to_ns": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}}, "required": ["from_ns", "to_ns"]}, "as_of_recorded_ns": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}, "include_retracted": {"type": "boolean"}, "key": {"type": "string", "minLength": 1, "maxLength": 128}, "lineage_id": {"type": "string", "minLength": 1, "maxLength": 128}, "left": {"type": "string", "enum": ["records", "traces"]}, "plan": {"type": "object", "description": "Read-only PlanV1, at most 49152 serialized bytes."}, "baseline": {"type": "object", "additionalProperties": false, "properties": {"time_range": {"type": "object", "additionalProperties": false, "required": ["from_ms", "to_ms"], "properties": {"from_ms": {"type": "integer", "minimum": 0}, "to_ms": {"type": "integer", "minimum": 1}}}, "targets": {"type": "array", "maxItems": 128, "items": {"type": "string", "minLength": 1, "maxLength": 128}}, "service": {"type": "string", "minLength": 1, "maxLength": 128}, "filter": {"type": "string"}, "assertion_filter": {"type": "object"}}, "required": ["time_range"]}, "candidate": {"type": "object", "additionalProperties": false, "properties": {"time_range": {"type": "object", "additionalProperties": false, "required": ["from_ms", "to_ms"], "properties": {"from_ms": {"type": "integer", "minimum": 0}, "to_ms": {"type": "integer", "minimum": 1}}}, "targets": {"type": "array", "maxItems": 128, "items": {"type": "string", "minLength": 1, "maxLength": 128}}, "service": {"type": "string", "minLength": 1, "maxLength": 128}, "filter": {"type": "string"}, "assertion_filter": {"type": "object"}}, "required": ["time_range"]}, "metric_fields": {"type": "array", "maxItems": 8, "items": {"type": "string", "minLength": 1, "maxLength": 128}}, "assertion_keys": {"type": "array", "maxItems": 8, "items": {"type": "string", "minLength": 1, "maxLength": 128}}, "min_samples": {"type": "integer", "minimum": 1}, "value_filter": {"type": "object", "additionalProperties": false, "description": "semi_join and left_join only. eq is exact typed equality; state matches the resolved chain.", "properties": {"eq": {"type": "object", "oneOf": [{"type": "object", "additionalProperties": false, "properties": {"type": {"const": "bool"}, "value": {"type": "boolean"}}, "required": ["type", "value"]}, {"type": "object", "additionalProperties": false, "properties": {"type": {"const": "int"}, "value": {"oneOf": [{"type": "integer", "minimum": -9007199254740991, "maximum": 9007199254740991}, {"type": "object", "additionalProperties": false, "properties": {"@t": {"const": "i64"}, "v": {"type": "string", "pattern": "^-?[1-9][0-9]{0,18}$"}}, "required": ["@t", "v"]}]}}, "required": ["type", "value"]}, {"type": "object", "additionalProperties": false, "properties": {"type": {"const": "float"}, "value": {"type": "number"}}, "required": ["type", "value"]}, {"type": "object", "additionalProperties": false, "properties": {"type": {"const": "string"}, "value": {"type": "string", "maxLength": 1024}}, "required": ["type", "value"]}, {"type": "object", "additionalProperties": false, "properties": {"type": {"const": "json"}, "value": {"description": "At most 8192 serialized bytes."}}, "required": ["type", "value"]}]}, "state": {"type": "string", "enum": ["active", "conflict", "retracted"]}}}}, "allOf": [{"if": {"properties": {"op": {"const": "assertions"}}}, "then": {"required": ["mode"]}}, {"if": {"properties": {"op": {"const": "plan"}}}, "then": {"required": ["plan"]}}, {"if": {"properties": {"op": {"const": "compare"}}}, "then": {"required": ["baseline", "candidate"]}}]}, "targets": {"type": "object", "required": ["mode"], "properties": {"mode": {"type": "string", "enum": ["local", "ids", "group"]}}}, "range": {"type": "object", "additionalProperties": false, "required": ["from_ms", "to_ms"], "properties": {"from_ms": {"type": "integer", "minimum": 0}, "to_ms": {"type": "integer", "minimum": 1}}}, "depth": {"type": "string", "enum": ["summary", "evidence"]}, "budget": {"type": "object", "additionalProperties": false, "properties": {"deadline_ms": {"type": "integer", "minimum": 100}, "max_targets": {"type": "integer", "minimum": 1}, "max_rows": {"type": "integer", "minimum": 1}, "max_bytes": {"type": "integer", "minimum": 256, "maximum": 262144}, "max_groups": {"type": "integer", "minimum": 1}}}, "encoding": {"type": "string", "enum": ["objects", "rows"]}, "tenant_id": {"type": "string", "minLength": 1, "maxLength": 128}, "capture_snapshot": {"type": "boolean", "description": "Return the reproducible frontier this page observed. Excludes cursor and snapshot."}, "snapshot": {"$ref": "#/components/schemas/SnapshotFrontierV1"}}}
     SnapshotFrontierV1: {"title": "Vela SnapshotFrontierV1 Contract", "description": "Reproducible read frontier. The serialized document is at most 32768 bytes and is refused, never truncated, above that.", "type": "object", "additionalProperties": false, "required": ["v", "snapshot_id", "created_ms", "as_of_ms", "targets"], "properties": {"v": {"type": "integer", "enum": [1]}, "snapshot_id": {"type": "string", "pattern": "^snap_[0-9a-f]{64}$", "description": "snap_ + sha256 of the RFC 8785 frontier without snapshot_id, created_ms and pin_ids."}, "created_ms": {"type": "integer", "minimum": 0}, "as_of_ms": {"type": "integer", "minimum": 0}, "semantic_hash": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}, "pin_ids": {"type": "array", "maxItems": 64, "items": {"type": "string", "minLength": 1, "maxLength": 96, "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$"}}, "targets": {"type": "array", "minItems": 1, "maxItems": 64, "items": {"type": "object", "additionalProperties": false, "required": ["target_id", "node_id", "streams"], "properties": {"target_id": {"type": "string", "minLength": 1, "maxLength": 128}, "node_id": {"type": "string", "minLength": 1, "maxLength": 512}, "streams": {"type": "array", "maxItems": 256, "items": {"type": "object", "additionalProperties": false, "required": ["stream_id", "generation_ranges", "max_generation", "legacy"], "properties": {"stream_id": {"type": "string", "pattern": "^(logs|traces)/[^/\\\\]{1,255}$"}, "generation_ranges": {"type": "array", "maxItems": 64, "items": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "integer", "minimum": 0}}, "description": "Sorted disjoint closed intervals [first, last]."}, "max_generation": {"type": "integer", "minimum": 0}, "max_ordinal": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}, "max_ordinal_epoch": {"type": "string", "pattern": "^[0-9a-f]{32}$"}, "pruned_through_ms": {"type": "integer", "minimum": 0}, "legacy": {"type": "boolean"}}}}, "assertions": {"type": "object", "additionalProperties": false, "required": ["manifest_generation", "manifest_sha256", "last_recorded_ns", "pruned_through_ns"], "properties": {"manifest_generation": {"type": "integer", "minimum": 0}, "manifest_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "last_recorded_ns": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}, "pruned_through_ns": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}}}, "artifacts": {"type": "object", "additionalProperties": false, "required": ["manifest_generation", "manifest_sha256", "domain_key_fingerprint"], "properties": {"manifest_generation": {"type": "integer", "minimum": 0}, "manifest_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "domain_key_fingerprint": {"type": "string", "minLength": 1, "maxLength": 128}, "pinned_artifact_ids": {"type": "array", "maxItems": 64, "uniqueItems": true, "items": {"type": "string", "minLength": 1, "maxLength": 128}}}}}}}}}
     StreamPinRequest: {"type": "object", "additionalProperties": false, "required": ["kind", "stream", "min_generation", "max_generation", "ttl_ms"], "properties": {"kind": {"type": "string", "enum": ["logs", "traces"]}, "stream": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,95}$"}, "pin_id": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,95}$"}, "min_generation": {"type": "integer", "minimum": 0}, "max_generation": {"type": "integer", "minimum": 0}, "reason": {"type": "string", "minLength": 1, "maxLength": 256}, "snapshot_id": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,95}$"}, "ttl_ms": {"type": "integer", "minimum": 1}}}
     StreamPin: {"type": "object", "additionalProperties": false, "required": ["kind", "stream", "pin_id", "min_generation", "max_generation", "created_ms", "expires_ms"], "properties": {"kind": {"type": "string", "enum": ["logs", "traces"]}, "stream": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,95}$"}, "pin_id": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,95}$"}, "min_generation": {"type": "integer", "minimum": 0}, "max_generation": {"type": "integer", "minimum": 0}, "reason": {"type": "string", "minLength": 1, "maxLength": 256}, "snapshot_id": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,95}$"}, "created_ms": {"type": "integer", "minimum": 0}, "expires_ms": {"type": "integer", "minimum": 0}}}
     AssertionInput: {"type": "object", "additionalProperties": false, "properties": {"assertion_id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_.:-]+$"}, "target": {"oneOf": [{"type": "object", "additionalProperties": false, "properties": {"type": {"const": "record"}, "origin": {"type": "object", "additionalProperties": false, "properties": {"node_id": {"type": "string", "minLength": 1, "maxLength": 512}, "stream_id": {"type": "string", "minLength": 1, "maxLength": 512}, "epoch": {"type": "string", "minLength": 1, "maxLength": 512}, "generation": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}, "ordinal": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}}, "required": ["node_id", "stream_id", "epoch", "generation", "ordinal"]}}, "required": ["type", "origin"]}, {"type": "object", "additionalProperties": false, "properties": {"type": {"const": "span"}, "trace_id": {"type": "string", "pattern": "^[a-f0-9]{32}$"}, "span_id": {"type": "string", "pattern": "^[a-f0-9]{16}$"}}, "required": ["type", "trace_id", "span_id"]}, {"type": "object", "additionalProperties": false, "properties": {"type": {"const": "trace"}, "trace_id": {"type": "string", "pattern": "^[a-f0-9]{32}$"}}, "required": ["type", "trace_id"]}, {"type": "object", "additionalProperties": false, "properties": {"type": {"const": "entity"}, "kind": {"type": "string", "minLength": 1, "maxLength": 64}, "id": {"type": "string", "minLength": 1, "maxLength": 256}}, "required": ["type", "kind", "id"]}]}, "key": {"type": "string", "minLength": 1, "maxLength": 128}, "lineage_id": {"type": "string", "minLength": 1, "maxLength": 128}, "revision": {"type": "string", "pattern": "^[1-9][0-9]{0,19}$"}, "op": {"oneOf": [{"type": "object", "additionalProperties": false, "properties": {"type": {"const": "set"}, "value": {"oneOf": [{"type": "object", "additionalProperties": false, "properties": {"type": {"const": "bool"}, "value": {"type": "boolean"}}, "required": ["type", "value"]}, {"type": "object", "additionalProperties": false, "properties": {"type": {"const": "int"}, "value": {"oneOf": [{"type": "integer", "minimum": -9007199254740991, "maximum": 9007199254740991}, {"type": "object", "additionalProperties": false, "properties": {"@t": {"const": "i64"}, "v": {"type": "string", "pattern": "^-?[1-9][0-9]{0,18}$"}}, "required": ["@t", "v"]}]}}, "required": ["type", "value"]}, {"type": "object", "additionalProperties": false, "properties": {"type": {"const": "float"}, "value": {"type": "number"}}, "required": ["type", "value"]}, {"type": "object", "additionalProperties": false, "properties": {"type": {"const": "string"}, "value": {"type": "string", "maxLength": 1024}}, "required": ["type", "value"]}, {"type": "object", "additionalProperties": false, "properties": {"type": {"const": "json"}, "value": {"description": "At most 8192 serialized bytes."}}, "required": ["type", "value"]}]}, "rationale": {"type": ["string", "null"], "maxLength": 4096}, "inline_evidence": {"type": "array", "maxItems": 4, "items": {}}, "evidence_refs": {"type": "array", "maxItems": 16, "items": {}}}, "required": ["type", "value"]}, {"type": "object", "additionalProperties": false, "properties": {"type": {"const": "retract"}, "reason": {"type": ["string", "null"], "maxLength": 1024}}, "required": ["type"]}]}, "actor": {"type": ["string", "null"], "maxLength": 128}, "effective_time_ns": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}}, "required": ["assertion_id", "target", "key", "lineage_id", "revision", "op"]}
-    BatchEnvelopeV1: {"type": "object", "additionalProperties": false, "required": ["v", "batch_id", "node_id", "tier", "signal", "created_ms", "from_ms", "to_ms", "payload_encoding", "payload_sha256", "encoded_bytes", "decoded_bytes", "item_count"], "properties": {"v": {"type": "integer", "const": 1}, "batch_id": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,95}$"}, "node_id": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,95}$"}, "tier": {"type": "string", "enum": ["l1_summary", "l2_episode", "l3_alert", "raw_relay"]}, "signal": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,95}$"}, "created_ms": {"type": "integer", "minimum": 0}, "from_ms": {"type": "integer", "minimum": 0}, "to_ms": {"type": "integer", "minimum": 0}, "payload_encoding": {"type": "string", "enum": ["json", "zstd_json"]}, "payload_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "encoded_bytes": {"type": "integer", "minimum": 1}, "decoded_bytes": {"type": "integer", "minimum": 1}, "item_count": {"type": "integer", "minimum": 1}, "source_range": {"type": "object", "additionalProperties": false, "required": ["stream_id", "epoch", "start_generation", "start_byte", "end_generation", "end_byte"], "properties": {"stream_id": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,95}$"}, "epoch": {"type": ["string", "null"], "pattern": "^[0-9a-fA-F]{32}$"}, "start_generation": {"type": "integer", "minimum": 0}, "start_byte": {"type": "integer", "minimum": 0}, "end_generation": {"type": "integer", "minimum": 0}, "end_byte": {"type": "integer", "minimum": 0}}}}}
     HealthResponse:
       type: object
       additionalProperties: false
