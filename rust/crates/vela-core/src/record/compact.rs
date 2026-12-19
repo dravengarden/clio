@@ -267,7 +267,7 @@ pub fn present<const N: usize>(members: [(u32, bool); N]) -> u32 {
         .fold(0, |bits, (bit, _)| bits | bit)
 }
 
-fn default_redaction(rewritten_values: u64) -> Redaction {
+pub(super) fn default_redaction(rewritten_values: u64) -> Redaction {
     Redaction {
         policy_version: 1,
         removed_keys: Vec::new(),

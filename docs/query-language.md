@@ -86,8 +86,8 @@ Keywords (`and`, `or`, `not`, `exists`, `in`) are case-insensitive.
 
 Equality and `in` predicates on `trace_id`, `span_id`, `code`/`event_name`,
 `service`, and `level` lower bounds are eligible for pruning with
-per-segment Bloom indexes (`seg-<n>.idx.json`) and raw-line byte prefiltering
-on validated compressed segments.
+the filters of each block (the footer of `seg-<n>.col`, or the indexes of older
+segments) and raw-line byte prefiltering on validated segments.
 
 New v6 segments can also rule out exact `systemd.unit` matches and
 impossible `--contains` substrings. They check required three-byte
@@ -170,7 +170,7 @@ reason on stderr.
 `vela query --file` reads, line by line:
 
 - Vela lines: legacy rows, `record`, and definition lines (so a store's
-  `active-*.jsonl` or `seg-*.jsonl.zst` can be read directly);
+  `active-*.jsonl`, `seg-*.col` or `seg-*.jsonl.zst` can be read directly);
 - OTLP/JSON `ExportLogsServiceRequest` lines (Collector file exporter);
 - any other JSON object, whose core fields are found by `--map` or by
   default keys:

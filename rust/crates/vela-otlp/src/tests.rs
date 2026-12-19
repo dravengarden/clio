@@ -1289,7 +1289,7 @@ fn known_attributes_change_neither_points_nor_rejections() {
     }
 }
 
-/// The line of a record that was not copied must be the one that redaction and
+/// The line of a record that was never copied must be the one that redaction and
 /// projection of the record give, whatever the names and texts are.
 #[test]
 fn borrowed_log_lines_equal_the_projected_records() {
@@ -1440,5 +1440,5 @@ fn borrowed_log_lines_equal_the_projected_records() {
             assert_eq!(line.record().unwrap(), record);
         }
     }
-    assert!(lines > 5_000 && records > 3_000, "{lines} {records}");
+    assert!(lines > 12_000 && records > 2_000, "{lines} {records}");
 }

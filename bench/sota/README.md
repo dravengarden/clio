@@ -66,7 +66,7 @@ before the run.
 
 | System | Version (nixpkgs 26.05) | Datasets | Ingest path | Settled size |
 |---|---|---|---|---|
-| Vela | this checkout, release build | all | OTLP/HTTP protobuf to `vela serve` | data directory after `vela serve` stops and `vela maintain --force-rotate` seals every stream (its CPU is added to ingest) |
+| Vela | this checkout, release build | all | OTLP/HTTP protobuf to `vela serve` | data directory after `vela serve` stops and `vela maintain --force-rotate` seals every stream, or `--force-compact` merges the metric blocks (its CPU is added to ingest) |
 | VictoriaLogs | 1.54.0 | `struct`, `loghub` | OTLP/HTTP protobuf | data directory after `force_flush` + `force_merge` |
 | VictoriaTraces | 0.12.0 | `traces` | OTLP/HTTP protobuf | same |
 | ClickHouse | 26.5.1 | `struct`, `loghub`, `traces` | `INSERT ... FORMAT JSONEachRow`, 10,000 rows per insert, into the OpenTelemetry Collector ClickHouse exporter's default schema (`otel_logs`; `otel_traces` plus the `otel_traces_trace_id_ts` table and materialized view) | `sum(bytes_on_disk)` of active parts after `OPTIMIZE TABLE ... FINAL` |
@@ -93,7 +93,7 @@ script falls back to `taskset` alone (`--no-scope`) and records that in
 - **Size:** both steady-state bytes per record (pre-`maintain` / pre-forced-merge,
   reported in `results.json` as `steady_state_bytes_per_record`) and post-seal
   bytes per record (`bytes_per_record` / `post_maintain_bytes`) after forced merges
-  or `vela maintain --force-rotate`.
+  or `vela maintain --force-rotate` (`--force-compact` for metrics).
 - **Ingest CPU:** the scope's `cpu.stat` `usage_usec` from the first request
   until the scope burns under 3% of a core for 5 s after forced merges,
   so background compaction is included. Reported per 1 M records and as

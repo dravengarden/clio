@@ -277,7 +277,8 @@ level/service counts from segment indexes. Its `written_records` and
 Go, Node, and Python sinks).
 
 A healthy stream contains `owner.lock`, `policy.json`, one or a few
-`active-<n>.jsonl` files, and `seg-<n>.jsonl.zst` / `seg-<n>.idx.json` pairs, most with a `seg-<n>.blocks`.
+`active-<n>.jsonl` files, and `seg-<n>.col` / `seg-<n>.idx.json` pairs. Segments of
+earlier versions are `seg-<n>.jsonl.zst`, most with a `seg-<n>.blocks`.
 Lingering `*.tmp` files or a segment without an index are cleaned up by the
 next owner start.
 
@@ -379,6 +380,19 @@ it (or pass a `Policy` when opening the Rust writer).
 `--force-rotate` closes and compresses the current active file now, for
 example before copying the stream elsewhere.
 
+### Merge metric blocks now
+
+`vela serve` merges the blocks of raw metrics an hour after another. To merge all
+of them, for example before copying the store, stop the server and run:
+
+```bash
+vela maintain --force-compact --config /etc/vela/vela.toml --json
+```
+
+It deletes no samples. If the limits of the configuration or the disk leave too
+little space, it keeps what it merged until then, says why in `deferred`, and
+exits with an error.
+
 Retention removes whole segments by their newest effective time, so data can
 stay up to one segment longer than `retain`. Queries reaching into removed
 time are reported `partial` with a retention reason.
@@ -420,7 +434,8 @@ Records dropped while the disk was full are lost by design.
 A segment that fails to decompress or fails its checksum is skipped, counted,
 and makes queries over it `partial` (`source ... is missing input`). It is
 not repaired. Retention deletes it in time; to remove it earlier, stop the
-owner and delete `seg-<n>.jsonl.zst`, `seg-<n>.idx.json` and `seg-<n>.blocks`,
+owner and delete `seg-<n>.col` (or `seg-<n>.jsonl.zst` and `seg-<n>.blocks`) and
+`seg-<n>.idx.json`,
 accepting the loss.
 
 A query reports damage in what it reads; damage in a part that no query reads
@@ -433,8 +448,8 @@ vela maintain --dir /var/lib/myapp/logs --verify --json
 
 It reads at the pace of background work, changes nothing and takes no lock, so a
 reader-group user can run it. It does no maintenance. `verified.damaged` lists
-the damaged file numbers, `verified.orphans` the numbers that have only a
-`seg-<n>.jsonl.zst` or only a `seg-<n>.idx.json` and no `active-<n>.jsonl`
+the damaged file numbers, `verified.orphans` the numbers that have only the
+data of a segment or only a `seg-<n>.idx.json` and no `active-<n>.jsonl`
 (queries count them as missing input), and the command exits with an error if
 there are any.
 To scrub regularly, schedule it, for example with a systemd timer. After you

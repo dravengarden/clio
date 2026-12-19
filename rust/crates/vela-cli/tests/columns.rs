@@ -348,3 +348,36 @@ fn outputs(dir: &std::path::Path, plans: &[PhysicalPlan], pace: &Pacer) -> Vec<V
     }
     out
 }
+
+#[test]
+fn a_segment_file_is_read_on_its_own_as_its_lines_are() {
+    let dir = Temp::new("file");
+    let mut random = Random(5);
+    let mut store = LogFsStore::open(&dir.0, None).unwrap();
+    let definitions = definitions();
+    for i in 0..300 {
+        let rec = record(&mut random, i, true);
+        let definition = random.one(&definitions);
+        store.write(&rec, definition.as_ref()).unwrap();
+    }
+    LocalSink::flush(&mut store).unwrap();
+    let active = dir.0.join("active-00000000000000000001.jsonl");
+    let lines = dir.0.join("copy.jsonl");
+    std::fs::copy(&active, &lines).unwrap();
+    assert!(store.rotate_now(T0 + 10_000).unwrap());
+    drop(store);
+    let query = |path: &std::path::Path| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_vela"))
+            .args(["query", "--limit", "1000", "--json", "--file"])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(result["coverage"], "complete");
+        result["records"].as_array().unwrap().clone()
+    };
+    let records = query(&dir.0.join("seg-00000000000000000001.col"));
+    assert_eq!(records.len(), 300);
+    assert_eq!(records, query(&lines));
+}

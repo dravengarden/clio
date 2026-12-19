@@ -123,7 +123,7 @@ enum Commands {
         /// Discover all service streams under a vela serve data directory.
         #[arg(long, conflicts_with_all=["dir","sources","files"])]
         data_dir: Option<PathBuf>,
-        /// Query NDJSON files directly (read-only; `.zst` supported). Repeatable.
+        /// Query NDJSON files directly (read-only; `.zst` and `.col` supported). Repeatable.
         #[arg(long = "file")]
         files: Vec<PathBuf>,
         /// Field mapping for --file, e.g. `time=ts,level=lvl,msg=message,service=app`.

@@ -32,7 +32,7 @@ logs/<svc>/, traces/<svc>/, metrics/, raw-metrics-v1/")]
 | `vela-observability-cel` | Typed CEL expressions for rows and decisions |
 | `vela-observability-promql` | Strict PromQL subset compiled to MetricPlanV1 |
 | `vela-observability-otlp` | Zero-macro OTLP v1 Protobuf and JSON codecs for logs, metrics, and traces. |
-| `vela-observability-fs` | Single-owner plain-file store (`active-<n>.jsonl`, `seg-<n>.jsonl.zst`, `.idx.json`), zstd compression, retention, query/agg scans, metric intervals and raw sample storage. |
+| `vela-observability-fs` | Single-owner plain-file store (`active-<n>.jsonl`, `seg-<n>.col`, `.idx.json`), columnar segments, retention, query/agg scans, metric intervals and raw sample storage. |
 | `vela-observability-sources` | Multi-source fallback and fan-out (`log_fs`, `ndjson_file`, `journald`). |
 | `vela-observability-query` | Shared diagnostic query engine, target resolver, `vela exec`, and deterministic federation merge. |
 | `vela-observability-mcp` | Read-only 5-tool stdio MCP server (`vela mcp --stdio`). |

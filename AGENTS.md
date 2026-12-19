@@ -23,7 +23,7 @@ Operating rules for coding agents and humans working in this repository.
   | `rust/crates/vela-cel` | Typed CEL expressions for rows and decisions |
   | `rust/crates/vela-promql` | Strict PromQL subset compiled to MetricPlanV1 |
   | `rust/crates/vela-otlp` | Zero-macro OTLP v1 Protobuf (`prost::encoding`) & JSON codecs for logs, metrics, and traces |
-  | `rust/crates/vela-fs` | Single-owner plain-file store (`active-<n>.jsonl`, `seg-<n>.jsonl.zst`, `.idx.json`, `pruned.json`), zstd compression, retention, query/agg scans, intervals and raw metric WAL, blocks and manifests |
+  | `rust/crates/vela-fs` | Single-owner plain-file store (`active-<n>.jsonl`, `seg-<n>.col`, `.idx.json`, `pruned.json`), columnar `VLC1` segments, retention, query/agg scans, intervals and raw metric WAL, blocks and manifests |
   | `rust/crates/vela-sources` | `log_fs`, `ndjson_file`, and `journald` local sources; fallback and fan-out |
   | `rust/crates/vela-query` | Shared diagnostic query engine, target resolver, `vela exec`, and federation merge |
   | `rust/crates/vela-mcp` | Read-only 5-tool stdio MCP server (`vela mcp --stdio`) |

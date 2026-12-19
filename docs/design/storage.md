@@ -58,14 +58,15 @@ ingest.
   policy.json                     # retention and rotation settings
   pruned.json                     # newest effective time removed by retention
   active-<n>.jsonl                # current file, appended by the owner
-  seg-<n>.jsonl.zst               # finished file, compressed, immutable
+  seg-<n>.col                     # finished file in columns, immutable
   seg-<n>.idx.json                # index; its presence marks the segment complete
-  seg-<n>.blocks                  # what each block of the segment contains
 ```
 
 `<n>` is a 20-digit increasing file number. Only the owner creates, renames,
-or deletes files. Everything is plain NDJSON (`active-*`) or zstd-compressed
-NDJSON (`seg-*`), readable with `rg`, `jq`, and `zstdcat`.
+or deletes files. `active-*` is plain NDJSON, readable with `rg` and `jq`.
+`seg-*.col` holds the same lines in columns, and `vela query --file` reads one
+without the rest of the store. Stores also have `seg-<n>.jsonl.zst` and
+`seg-<n>.blocks` of earlier versions until retention removes them.
 
 ## 2. Ownership
 
@@ -101,18 +102,18 @@ NDJSON (`seg-*`), readable with `rg`, `jq`, and `zstdcat`.
 
 For a finished `active-<n>.jsonl`:
 
-1. Compress it to `seg-<n>.jsonl.zst.tmp`, ignoring a trailing partial line;
-   `fsync`; rename to `seg-<n>.jsonl.zst`. A new zstd frame with its own
-   checksum starts about every 256 KiB of raw text. The frames together are
-   still one ordinary `.zst` file. Levels 2 and 3 use the `fast` strategy of
-   zstd with matches of 7 bytes or more: records repeat long keys and values, so
-   that this is both faster and smaller than the defaults of these levels.
-2. Write `seg-<n>.blocks` the same way. It says what each of these blocks
-   contains (see below). It is left out when there is no room for it.
+1. Split it into blocks of up to 4,096 lines and these into columns, ignoring a
+   trailing partial line. Each column is encoded by what it holds, then
+   compressed on its own with a checksum, and only if that helps. A line whose
+   parts do not make up the same bytes again is kept as it is.
+2. Write `seg-<n>.col.tmp`, with a footer that says what each block contains
+   (see below); `fsync`; rename to `seg-<n>.col`.
 3. Write `seg-<n>.idx.json.tmp` (record count, effective and received time
    range, severity counts, services, event names), `fsync`, rename to
    `seg-<n>.idx.json`. **The index rename completes the segment.**
 4. Delete `active-<n>.jsonl`; `fsync` the directory.
+
+At most four files are compressed at once, whatever the number of streams.
 
 The background thread is rate limited (default 32 MiB/s of raw input), pauses
 while the write queue is above half full, and periodically picks up any
@@ -125,12 +126,13 @@ compresses. (Lowering the OS CPU/I/O priority is planned.)
 Like VictoriaMetrics, startup only removes incomplete work:
 
 - `*.tmp` files are deleted.
-- `seg-<n>.jsonl.zst` without its index is deleted: either compression was
-  interrupted (the raw file is still there and is compressed again) or
-  retention was interrupted after removing the index (the data had expired and
-  must not come back).
+- A segment without its index is deleted if compression was interrupted (the raw
+  file is still there and is compressed again) or retention was interrupted
+  after removing the index (the data had expired and must not come back). If
+  neither is certain, a `seg-<n>.col` stays and counts as missing input.
 - `active-<n>.jsonl` with a complete segment is deleted (step 4 was
-  interrupted).
+  interrupted), after reading all of a `seg-<n>.col` and comparing the SHA-256
+  of the raw lines with the one in the index.
 - Older `active-<n>` files (from a crashed owner, or sealed after a write
   error) are compressed in the background. The newest one is reused as the
   active file if it ends with a newline and is within the rotation limits, so
@@ -143,13 +145,20 @@ Like VictoriaMetrics, startup only removes incomplete work:
   exists, otherwise `active-<n>.jsonl` up to its last newline. If an active
   file disappears during the scan, that file number's segment is read instead
   (it was just compressed); a vanished segment was removed by retention.
-- `seg-<n>.blocks` lets queries read only the blocks that can match. For each
-  block it holds the time range, the number of records by service and level,
+- The footer of a segment lets queries read only the blocks that can match. For
+  each block it holds the time range, the number of records by service and level,
   filters for trace ids, span ids, event names, words and exact attribute
-  values, and the longest span duration. It also holds the resource definitions, so that a block can be
-  decoded without the ones before it.
+  values, and the longest span duration. It also holds the resource definitions,
+  so that a block can be decoded without the ones before it. `seg-<n>.blocks` is
+  the same for a v7 segment.
+- Of the blocks that remain, plans read the columns they use, and count groups by
+  dictionary entries where that gives the same answer. Other queries find the
+  matching rows by columns and put only those lines together.
 - Counts by service and level come from the index alone, for blocks that lie
   completely inside the time range.
+- A v8 index is trusted when its metadata checksum matches and it has the SHA-256
+  of the header, footer and trailer of the segment. Footers are kept in a cache
+  of bounded size.
 - A v7 index is trusted when its metadata checksum matches and the seal
   trailer at the end of the payload names the same seal id, file number, frame
   count and length. A block index is used only when it names the same seal and

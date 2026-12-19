@@ -5,7 +5,8 @@
 //! written by the Collector file exporter), or any JSON object whose time,
 //! level, message, service, and code fields are found through a [`FieldMap`]
 //! (with common defaults such as `ts`, `timestamp`, `level`, `message`).
-//! `.zst` files are decompressed on the fly. Lines over 16 MiB are skipped and
+//! `.zst` files are decompressed on the fly, and `.col` segments are read as their
+//! lines. Lines over 16 MiB are skipped and
 //! reported. Nothing is written.
 
 use crate::SourceError;
@@ -163,7 +164,9 @@ impl NdjsonFileSource {
         let mut decoders_unresolved = 0_usize;
         for path in &self.paths {
             let opened = File::open(path).and_then(|file| -> std::io::Result<Box<dyn Read>> {
-                if path.extension().is_some_and(|e| e == "zst") {
+                if path.extension().is_some_and(|e| e == "col") {
+                    vela_fs::read_columnar_segment(path)
+                } else if path.extension().is_some_and(|e| e == "zst") {
                     Ok(Box::new(zstd::stream::read::Decoder::new(file)?))
                 } else {
                     Ok(Box::new(file))

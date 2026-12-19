@@ -74,19 +74,16 @@ impl std::hash::Hasher for KeyHasher {
 #[derive(Clone, Copy)]
 struct Name {
     sensitive: bool,
-    /// No rule looks at the name, or at the value because of it.
-    untouched: bool,
+    /// A rule depends on more than that and the value.
+    special: bool,
 }
 impl Name {
     fn new(k: &str) -> Self {
-        let sensitive = is_sensitive(k);
-        let special = body_holder(k)
-            || budget::exception(k)
-            || budget::reserved(k)
-            || matches!(k, "key" | "name" | "error.type" | "otel.span");
         Self {
-            sensitive,
-            untouched: !sensitive && !special,
+            sensitive: is_sensitive(k),
+            special: budget::exception(k)
+                || budget::reserved(k)
+                || matches!(k, "key" | "name" | "error.type" | "otel.span"),
         }
     }
     fn of(k: &str) -> Self {
@@ -119,14 +116,42 @@ impl Name {
 pub(crate) fn sensitive(k: &str) -> bool {
     Name::of(k).sensitive
 }
-/// [`project`] leaves an attribute of a log with this name as it is, if it does
-/// so with its value.
-pub(crate) fn untouched_key(k: &str) -> bool {
-    Name::of(k).untouched
-}
-/// [`scrub`] leaves this text as it is. It can be `false` for other texts too.
-pub(crate) fn untouched_text(s: &str) -> bool {
-    !may_be_json(s) && scan::suspect(s) == scan::Suspect::Nothing
+/// [`project`] for a log record that has not been copied. `false` if it needs
+/// the record: for a failure or an exception, and for text that may be JSON.
+/// The attributes are sorted by their names.
+pub(crate) fn scrub_plain(log: &mut crate::PlainLog<'_>, edits: &mut Redaction) -> bool {
+    let plain = |text: &mut Cow<'_, str>, edits: &mut Redaction| {
+        if may_be_json(text) {
+            return false;
+        }
+        if let Some(clean) = edits.changed(text) {
+            *text = Cow::Owned(clean);
+        }
+        true
+    };
+    if log.severity_number.is_some_and(|n| n >= 17) {
+        return false;
+    }
+    let mut possible = true;
+    log.attributes.retain_mut(|(name, value)| {
+        let rules = Name::of(name);
+        possible = possible && !rules.special;
+        if !possible {
+            return true;
+        }
+        if rules.sensitive {
+            edits.remove(name);
+            return false;
+        }
+        if let crate::Scalar::Text(text) = value {
+            possible = plain(text, edits);
+        }
+        true
+    });
+    possible
+        && log.body.as_mut().is_none_or(|text| plain(text, edits))
+        && plain(&mut log.event_name, edits)
+        && plain(&mut log.severity_text, edits)
 }
 fn may_be_json(s: &str) -> bool {
     s.trim_start().starts_with(['{', '['])
@@ -205,12 +230,19 @@ impl Redaction {
         }
     }
     fn rewrite(&mut self, s: &mut String) {
-        let clean = match scrubbed(s) {
-            Cow::Owned(clean) if *s != clean => clean,
-            _ => return,
-        };
-        self.rewritten_values += 1;
-        *s = clean;
+        if let Some(clean) = self.changed(s) {
+            *s = clean;
+        }
+    }
+    /// What has to replace `s`, which counts as rewritten then.
+    fn changed(&mut self, s: &str) -> Option<String> {
+        match scrubbed(s) {
+            Cow::Owned(clean) if s != clean => {
+                self.rewritten_values += 1;
+                Some(clean)
+            }
+            _ => None,
+        }
     }
 }
 pub fn scrub_fields(fields: &mut Fields) {
@@ -304,7 +336,7 @@ pub fn scrub_definition(d: &mut Definition) -> Option<Box<Redaction>> {
     edits.finish()
 }
 impl Redaction {
-    fn finish(mut self) -> Option<Box<Self>> {
+    pub(crate) fn finish(mut self) -> Option<Box<Self>> {
         if self.rewritten_values == 0
             && self.removed_keys.is_empty()
             && self.removed_keys_overflow == 0

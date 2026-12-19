@@ -371,6 +371,12 @@ pub(crate) fn unverified_text<'a>(
     Ok(Box::new(zstd::stream::read::Decoder::new(file)?))
 }
 
+/// The lines of a columnar segment file on its own, without its index. Every
+/// part that is read has a checksum.
+pub fn read_columnar_segment(path: &Path) -> io::Result<Box<dyn io::Read>> {
+    Ok(Box::new(col::file::unverified_text(path)?))
+}
+
 /// Whether the filters and the catalog of a sealed payload are intact. Only a
 /// columnar one has them.
 pub(crate) fn extras_intact(path: &Path) -> bool {

@@ -9,11 +9,13 @@ written by Vela (`vela-observability-fs`), and how the read-only legacy layout o
 0.1 is handled. The design rationale is in
 [design/storage.md](design/storage.md).
 
-Log payloads are plain NDJSON or zstd-compressed NDJSON, readable without Vela:
+Files that are still written are plain NDJSON. Finished files hold the same
+lines in columns, which need Vela to read, but neither the rest of the store nor
+a running server:
 
 ```bash
 rg 'timeout' /var/lib/myapp/logs/active-*.jsonl
-zstdcat /var/lib/myapp/logs/seg-*.jsonl.zst | jq -c 'select(.severity_number >= 17)'
+vela query --json --level error --file /var/lib/myapp/logs/seg-00000000000000000007.col
 ```
 
 ## Layout
@@ -25,9 +27,9 @@ zstdcat /var/lib/myapp/logs/seg-*.jsonl.zst | jq -c 'select(.severity_number >= 
   pull.gap                          # persistent warning for unknown journal loss
   pruned.json                       # newest effective time ever removed by retention
   active-<n>.jsonl                  # current or not-yet-compressed file (plain NDJSON)
-  seg-<n>.jsonl.zst                 # finished file, zstd with content checksum, immutable
+  seg-<n>.col                       # finished file in columns, with checksums, immutable
   seg-<n>.idx.json                  # index; its presence marks the segment complete
-  seg-<n>.blocks                    # what each block of the segment contains
+  seg-<n>.jsonl.zst, seg-<n>.blocks # finished file of an earlier version and its block index
 ```
 
 `<n>` is a 20-digit, zero-padded, increasing file number. Only the owner
@@ -94,8 +96,13 @@ it. Field semantics are in [otel-mapping.md](otel-mapping.md).
 
 ### Index (`seg-<n>.idx.json`)
 
-New seals write v7. Keep v5 and v6 segments in place until retention removes
-them. A v7 payload ends with a seal trailer: one zstd skippable frame of 48
+New seals write v8 for a columnar segment. It has the version, time range,
+counts by level, service and event hints of the segment, the length and SHA-256
+of the raw lines it replaces, its seal id, and a SHA-256 of the header, footer
+and trailer of the segment. It is trusted when its metadata checksum matches and
+so does that SHA-256, which reads no data of the segment.
+
+Segments of v5 to v7 stay in place until retention removes them. A v7 payload ends with a seal trailer: one zstd skippable frame of 48
 bytes with a random seal id, the file number, the number of data frames and
 their total length. Decoders skip it, so `zstdcat` still prints the exact raw
 file. The index names the seal id, and is trusted when its metadata checksum
@@ -108,9 +115,33 @@ bounded Bloom filters for exact units and ASCII-folded tokens and their
 three-byte fragments. Positive probes require a normal scan. Short needles or
 omitted filters fall back to scanning.
 
-### Block index (`seg-<n>.blocks`)
+### Columnar segment (`seg-<n>.col`)
 
-A segment consists of independent zstd frames of about 256 KiB of raw text, each
+The file starts with `VLC1`, its version and file number. Blocks of up to 4,096
+lines follow, then a compressed footer and a trailer of 64 bytes that says where
+the footer is. In a block, each field of the records and each frequent
+attribute is a column of its own: numbers as packed differences, texts as a
+dictionary or as a template with the parts that change. Rare attributes share
+one column. A line goes into columns only if its parts make up the same bytes
+again, and is kept as it is otherwise, so a reader gets the exact raw file and
+positions in it stay valid.
+
+The footer says where each column is, with its length and CRC-32C. For each block
+it has the time range, the number of records by service and level, the paths that
+occur, the longest span duration, and filters (`BinaryFuse8`) for trace ids,
+span ids, event names, words with their three-character parts, and exact values.
+A query skips the blocks that cannot match, and reads only the columns it needs
+of the others.
+
+Vela before this format does not know these files. It reports them as missing
+input, so do not downgrade a store that has them.
+
+A process keeps the footers and indexes it used in a cache of at most 64 MiB,
+less if little memory is left, and checks the identity of the file on each use.
+
+### Block index of v7 (`seg-<n>.blocks`)
+
+A v7 segment consists of independent zstd frames of about 256 KiB of raw text, each
 with a checksum. This binary file says what each frame contains, so that a query
 reads only those that can match. It holds nothing that is not in the segment or
 its index. It names the seal id of its payload, and the metadata checksum of its
@@ -150,9 +181,8 @@ or metric interval whose window starts at or before it is reported as
    `seal_idle_seconds`, `fsync` and close the active file and open
    `active-<n+1>.jsonl`. Smaller files wait for size or age, so that a stream
    that writes now and then does not make a segment of each record.
-4. **Compress.** Write `seg-<n>.jsonl.zst.tmp` (ignoring a trailing partial
-   line), `fsync`, rename; do the same for `seg-<n>.blocks`; write
-   `seg-<n>.idx.json.tmp`, `fsync`, rename
+4. **Compress.** Write `seg-<n>.col.tmp` (ignoring a trailing partial
+   line), `fsync`, rename; write `seg-<n>.idx.json.tmp`, `fsync`, rename
    (this completes the segment); delete `active-<n>.jsonl`; `fsync` the
    directory.
 5. **Retain.** Delete the oldest segments (index first, then data) whose
@@ -165,9 +195,11 @@ or metric interval whose window starts at or before it is reported as
 Opening a stream as owner only removes incomplete work:
 
 - `*.tmp` files are deleted.
-- `seg-<n>.jsonl.zst` without an index is deleted (interrupted compression,
-  whose raw file still exists, or interrupted retention, whose data expired).
-- `active-<n>.jsonl` whose segment is complete is deleted.
+- A segment without an index is deleted if its raw file still exists
+  (interrupted compression) or its data expired (interrupted retention).
+  Otherwise a `seg-<n>.col` stays, and queries report it as missing input.
+- `active-<n>.jsonl` whose segment is complete is deleted, once every part of a
+  `seg-<n>.col` is read and the SHA-256 of the raw lines is the one in the index.
 - Older active files are queued for compression. The newest is reused if it
   ends with a newline and is within the rotation limits, so short-lived
   owners such as `vela emit` do not create a segment per run.

@@ -9,6 +9,8 @@ shares one lockstep version.
 
 ### Added
 
+- `vela maintain --force-compact --config FILE` merges all blocks of raw metrics of a
+  stopped server. It deletes no samples.
 - Reproducible reads with `capture_snapshot` and `snapshot`, and
   `vela snapshot capture|verify`. Results state `reproducible` or
   `snapshot_expired` with reasons.
@@ -32,6 +34,17 @@ shares one lockstep version.
 
 ### Changed
 
+- New log and trace segments are columnar, `seg-<n>.col`. A store takes about half
+  the space that it took, and queries read only the columns and blocks they need.
+  On a million records, an attribute equality went from 470 to 14 ms, a count by an
+  attribute from 518 to 16 ms, and the largest error groups from 7.6 s to 55 ms.
+  One trace among a million spans went from 190 to 5 ms. Sealing takes more CPU
+  time than before. Existing segments are read as before. `zstdcat` does not read
+  the new ones, but `vela query --file` does. Older versions of Vela report them
+  as missing input: do not downgrade a store that has them.
+- `vela metrics query` evaluates `sum`, `avg`, `min`, `max` and `count` of rates and
+  other functions over time series by series. A rate over an hour with
+  289 series for each of 10 targets went from 80 to 35 ms.
 - Log and trace stores take less disk. Records leave out members that the rest
   of the record implies (span start and duration, default span flags, the
   observed time, the canonical severity text and default redaction provenance)
@@ -112,6 +125,10 @@ shares one lockstep version.
 
 ### Fixed
 
+- Raw metrics could lose a block of acknowledged samples when the server restarted.
+  While blocks were merged, a new block could get the name of a file that the
+  merge wrote next. The next start reported the lost samples as a damaged frame.
+  No release had this fault.
 - `vela slow top`, `vela status`, `vela compare` and the `errors.top`,
   `errors.show` and `episodes` query operations read every record in the
   requested range. They saw only the newest 2,048 to 16,384 records of each

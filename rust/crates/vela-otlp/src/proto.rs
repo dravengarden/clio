@@ -642,8 +642,8 @@ pub fn decode_logs_protobuf_with_budget(
     decode_logs(buf, received_unix_nano, max_decoded_bytes)
 }
 
-/// [`decode_logs_protobuf_with_budget`], but a record that no rule changes
-/// becomes its stored line at once. It accepts and rejects the same records.
+/// [`decode_logs_protobuf_with_budget`], but a record that does not need a
+/// copy for it becomes its stored line at once, after redaction. It accepts and rejects the same records.
 pub fn decode_log_entries_protobuf(
     buf: &[u8],
     received_unix_nano: u64,
@@ -665,7 +665,7 @@ impl FromWire for LogEntry {
     fn decode(buf: &[u8], received: u64, budget: &mut DecodeBudget) -> Result<Self, ProtoErr> {
         // The budget is the same, so that the limits do not depend on the way.
         let mut own = DecodeBudget::new(budget.remaining);
-        if let Some(line) = read_plain_log(buf, received, &mut own).and_then(|mut log| log.line()) {
+        if let Some(line) = read_plain_log(buf, received, &mut own).and_then(PlainLog::line) {
             *budget = own;
             return Ok(Self::Line(line));
         }
@@ -979,7 +979,7 @@ fn borrow_scalar<'a>(
     let (tag, wire) = encoding::decode_key(&mut value).ok()?;
     let ctx = DecodeContext::default();
     let scalar = match tag {
-        1 => Scalar::Text(borrow_string(wire, &mut value, budget)?),
+        1 => Scalar::Text(borrow_string(wire, &mut value, budget)?.into()),
         2 => {
             let mut b = false;
             encoding::bool::merge(wire, &mut b, &mut value, ctx).ok()?;
@@ -1032,7 +1032,7 @@ fn read_plain_log<'a>(
         match tag {
             1 => encoding::fixed64::merge(wire, &mut log.time_unix_nano, buf, ctx).ok()?,
             2 => encoding::int32::merge(wire, &mut severity, buf, ctx).ok()?,
-            3 => log.severity_text = borrow_string(wire, buf, budget)?,
+            3 => log.severity_text = borrow_string(wire, buf, budget)?.into(),
             5 => match borrow_scalar(wire, buf, budget)? {
                 Scalar::Text(text) => log.body = Some(text),
                 _ => return None,
@@ -1066,7 +1066,7 @@ fn read_plain_log<'a>(
             11 => {
                 encoding::fixed64::merge(wire, &mut log.observed_time_unix_nano, buf, ctx).ok()?;
             }
-            12 => log.event_name = borrow_string(wire, buf, budget)?,
+            12 => log.event_name = borrow_string(wire, buf, budget)?.into(),
             _ => return None,
         }
     }
