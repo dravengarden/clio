@@ -202,7 +202,7 @@ impl block::Rows for Merge {
 
 // High file ordinals are disjoint from concurrent seals in the same
 // generation. Intermediate runs never enter a published manifest.
-const FIRST_RUN: u64 = 1 << 63;
+pub(super) const FIRST_RUN: u64 = 1 << 63;
 struct Stage {
     root: PathBuf,
     access: super::EvidenceAccess,

@@ -1828,6 +1828,28 @@ fn legacy_crossing_windows_are_published_together() {
 }
 
 #[test]
+fn a_seal_never_takes_the_file_name_of_a_promotion() {
+    const RUNS: u64 = 1 << 63;
+    let d = Temp::new();
+    let root = d.0.join(ROOT);
+    let mut w = d.writer();
+    append(&mut w, vec![point(11)]);
+    // A promotion that began in this generation wrote one run, and goes on.
+    let next = d.manifest().generation + 1;
+    let run = |n: u64| root.join(format!("block-{next}-{}", RUNS + n));
+    secure::atomic_write_private(&run(1), b"run").unwrap();
+    w.compact(B).unwrap();
+    let m = d.manifest();
+    assert_eq!((m.generation, m.frames.len()), (next, 1));
+    assert!(m.frames[0].file < RUNS, "{:?}", m.frames[0]);
+    secure::atomic_write_private(&run(2), b"run").unwrap();
+    drop(w);
+    drop(d.writer());
+    assert_eq!(d.manifest().damaged, 0);
+    assert_eq!(d.read().records.len(), 1);
+}
+
+#[test]
 fn promotion_yields_across_wal_commits_and_restart() {
     let dir = Temp::new();
     let root = dir.0.join(ROOT);

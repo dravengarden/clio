@@ -729,6 +729,9 @@ impl Writer {
         self.restore(now_ns, false)
     }
 
+    /// The last file number that a seal used in `generation`. The runs of a
+    /// promotion have numbers of their own: a seal that continued them would
+    /// take the name that the promotion writes next.
     fn max_block_file_for_gen(&self, generation: u64) -> io::Result<u64> {
         let prefix = format!("block-{generation}-");
         let mut max_id = 0u64;
@@ -738,6 +741,7 @@ impl Writer {
             let name = name.to_string_lossy();
             if let Some(rest) = name.strip_prefix(&prefix)
                 && let Ok(num) = rest.parse::<u64>()
+                && num < merge::FIRST_RUN
             {
                 max_id = max_id.max(num);
             }
