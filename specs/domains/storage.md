@@ -59,30 +59,41 @@ recreation to prevent reused offsets from confirming lost writes.
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::continuous_ingestion_does_not_starve_grouped_sync_deadline`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::reopen_unsynced_tail_syncs_before_slot_reuse_and_refuses_reuse_on_sync_fault`
 
-### req-3h6v9k: Version 6 segment indexes
+### req-3h6v9k: Segment indexes
 
-New segment indexes use version 6. Metadata contains generation
+New segment indexes use version 7. Metadata contains generation
 filename, min/max effective timestamps, record/byte counts, severity counts,
 services, ID/code presence and optional Bloom filters for trace IDs, span
-IDs and code/event name. Integrity includes a metadata checksum and a
-payload tag computed over the length and **entire compressed payload**.
-Indexes may eliminate impossible matches only when trusted; invalid
-Bloom data must not silently exclude matches. Integrity mismatches are
-reported as unreadable even if some payload rows can be recovered.
+IDs and code/event name. Integrity includes a metadata checksum and the
+seal id of the payload's seal trailer (req-bk7x2m). Trust a version 7
+index only when its checksum matches, the payload has the indexed
+generation name and compressed length, and the seal trailer carries the
+same seal id, generation, frame count and data length; establishing
+trust reads no data frame. Require a content checksum in every data
+frame. Indexes may eliminate impossible matches only when trusted;
+invalid Bloom data must not silently exclude matches. Integrity
+mismatches, including a damaged frame that a scan reads, are reported as
+unreadable even if some payload rows can be recovered.
 
-Retain v5 decoding and integrity checks. Cover optional v6 per-token
-Bloom data, tokenizer version and parameters with the metadata checksum.
-Cap added filters at 64 KiB total per segment and bound decode allocations
-before use. Index exact unit values and ASCII-folded searchable tokens
-with all overlapping three-byte fragments within each token. Stream
-construction with bounded scratch space. Omit unusable or incomplete
-filters entirely. Never publish a truncated set as complete.
+Retain v5 and v6 decoding. Trust their indexes only after a payload tag
+computed over the length and entire compressed payload matches. Cover
+optional per-token Bloom data, tokenizer version and parameters with the
+metadata checksum. Cap added filters at 64 KiB total per segment and
+bound decode allocations before use. Index exact unit values and
+ASCII-folded searchable tokens with all overlapping three-byte fragments
+within each token. Stream construction with bounded scratch space. Omit
+unusable or incomplete filters entirely. Never publish a truncated set as
+complete.
 
-- Verified-by: manual:Mix v5 and v6, exceed the filter budget and corrupt metadata and payload independently.
+- Verified-by: manual:Mix v5, v6 and v7, exceed the filter budget, corrupt metadata, trailer and payload independently, and copy a same-length payload of another seal.
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::round15_full_digest_len_zero_recovery_corrupt_pruned_reopen_and_stats`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::round16_meta_integrity_mismatch_orphan_idx_and_duplicate_ledger_keys`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::v6_overflow_never_publishes_partial_search_sets`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::v6_corruption_is_reported_even_on_negative_probes`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::trust_reads_only_the_seal_trailer`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::a_same_length_payload_of_another_seal_is_not_trusted`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::frames_without_a_content_checksum_are_unreadable`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::v6_segments_keep_their_payload_tag_check`
 
 ### req-6p2t8d: Interrupted publication and recovery
 
@@ -204,16 +215,22 @@ unknown tags, trailing data and inconsistent lengths.
 
 Compress a sealed generation as independent zstd frames, each with a content
 checksum, cut at line boundaries near 256 KiB of raw text and at most one record
-larger. The concatenation remains a valid `.zst` file that decompresses to the
-exact bytes of the raw generation. With the definitions in the block index, a
-block decodes without any other block.
+larger, followed by one zstd skippable frame, the seal trailer. It carries a
+random 128-bit seal id, the generation number, the number of data frames and
+their total byte length. The concatenation remains a valid `.zst` file that
+decompresses to the exact bytes of the raw generation. With the definitions in
+the block index, a block decodes without any other block.
 
-Publish `seg-<n>.blocks` before the version 6 index, which remains complete and
-remains the commit marker. Bind the file to its payload by the payload hash and
-length of that index. A missing, damaged, unknown or mismatched block index
-never hides a record: read the segment through the version 6 index instead.
-Reserve and charge its size as part of the generation, publish it with evidence
-access, and omit it when there is no room.
+Publish `seg-<n>.blocks` before the version 7 index, which remains complete and
+remains the commit marker. Bind the file to its payload and to that index by seal
+id, generation, payload length and the index's metadata checksum. Use it only
+when all of these equal those of the trusted index and seal trailer, when its
+block lengths and the trailer cover the payload exactly, and when the payload
+did not change after the seal time that it records. A block that is read must end
+with the content checksum recorded for it. A missing, damaged, unknown or
+mismatched block index never hides a record: read the segment through the version
+7 index instead. Reserve and charge its size as part of the generation, publish
+it with evidence access, and omit it when there is no room.
 Bound every allocation made while reading the file before trusting its lengths.
 
 Filters may have false positives and never false negatives. Omit a filter that
@@ -221,11 +238,27 @@ would be incomplete. Build text filters from every maximal run of ASCII letters
 in every value that text search reads, and prune only on fragments that any match
 must contain, or on a run that is delimited on both sides in the search text.
 
+Build one exact-value filter per block over each key and value of resource and
+record attributes, under every key by which field equality or a filter path
+reaches the value, keying values other than strings by their JSON text. Mark
+each key that occurs in the block, and separately each key whose distinct values
+exceed the per-block budget; leave the values of a marked key out. Prune a block
+for an equality only when the key does not occur in it, or when the key is not
+marked and the value is absent. Omit the filter of a block whose keys exceed
+their budget. When the file would exceed its size limit, leave out values of the
+keys with most distinct values first, and omit the file only when that is not
+enough.
+
 - Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::every_block_decodes_alone_with_its_own_definitions`
 - Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::a_search_text_can_start_and_end_within_words`
 - Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::no_damage_to_the_index_changes_an_answer_or_panics`
 - Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::an_index_of_another_payload_is_not_used`
 - Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::without_room_a_segment_is_sealed_without_an_index`
+- Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::the_seal_trailer_is_skipped_by_decoders`
+- Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::value_filters_never_exclude_a_matching_block`
+- Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::nested_and_typed_values_are_reachable_by_equality`
+- Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::keys_over_budget_are_marked_and_never_pruned`
+- Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::value_filters_are_dropped_before_the_index_is_omitted`
 
 ### req-bq4n8t: Block selection and answers from counts
 
@@ -233,7 +266,7 @@ Skip a block only when the trusted block index proves that none of its records
 match. Verify the frame checksum of each block that is read, and report a
 mismatch as unreadable while returning records from the other blocks. Results,
 order, truncation and coverage equal those of a full scan, except that damage in
-a skipped block is reported under req-bv6c3w.
+a skipped block is not reported: it cannot change the answer.
 
 Answer counts by service and level, with an optional time range, from the index
 for blocks that lie wholly inside the range. Decode the others. Never mix the two
@@ -242,22 +275,18 @@ for the same block. Replay and verification of a snapshot read whole generations
 - Verified-by: `test:rust/crates/vela-cli/tests/blocks.rs::answers_do_not_depend_on_the_block_index`
 - Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::damage_in_one_block_leaves_the_others`
 - Verified-by: `test:rust/crates/vela-core/src/record.rs::intact_records_are_those_that_decode`
+- Verified-by: `test:rust/crates/vela-cli/tests/blocks.rs::damage_in_a_skipped_block_does_not_change_a_complete_answer`
 
-### req-bv6c3w: Periodic verification of sealed segments
+### req-bv6c3w: On-demand verification of sealed segments
 
-`vela serve` rereads every sealed segment once a day within the background read
-limit, also after a restart, and checks it against the index. `vela maintain
---verify` does the same on demand. Record the time of each check durably, and a
-damaged generation before reporting it.
+`vela maintain --verify` reads every sealed segment in full within the
+background read limit and checks it against its index: seal binding, the
+content checksum of every frame, decoded length and record count. It needs no
+owner lock and runs while the owner is live. It reports each damaged generation
+and exits with an error when it finds one. It records nothing. `vela serve`
+does not reread sealed segments, and readers ignore a `checks.json` file left
+by an earlier version.
 
-Skip blocks only within 3 days of the seal or the last recorded check. Verify the
-whole payload otherwise, and when the record is missing, unreadable or in the
-future. If the record of damage cannot be read, report `partial`. A query whose range can include a recorded generation
-reports `partial` with a reason, even when no block of it was read. Remove the
-record when the generation is reclaimed.
-
-- Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::damage_in_one_block_leaves_the_others`
-- Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::trust_ends_three_days_after_the_last_check`
-- Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::checks_are_due_once_a_day_and_forget_reclaimed_segments`
-- Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::only_the_owner_verifies`
-- Verified-by: `test:rust/crates/vela-server/src/store_manager.rs::sealed_segments_are_read_again_once_they_are_due`
+- Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::verify_reads_every_frame_and_records_nothing`
+- Verified-by: `test:rust/crates/vela-cli/tests/blocks.rs::maintain_verify_reports_damage_while_the_owner_runs`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::a_leftover_checks_file_is_ignored`

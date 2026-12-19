@@ -23,8 +23,8 @@ operational guidance and historical design records remain in
 - [ADR 0006 — Raw time-series sample store](decisions/adr-0006-raw-timeseries-sample-store.md) — Preserve raw metric samples across block publication and offline reads.
 - [ADR 0007 — Metric compute IR and semantics](decisions/adr-0007-metric-compute-ir-and-semantics.md) — Define typed metric plans and lookbehind counter semantics for replay.
 - [ADR 0008 — Export delivery tiers](decisions/adr-0008-export-delivery-tiers.md) — Separate local retention, selective notification and full export guarantees.
-- [ADR 0009 — Opt-in L0 off-host relay](decisions/adr-0009-opt-in-l0-off-host-relay.md) — Superseded by ADR 0010.
-- [ADR 0010 — Cloudflare-native Hub, no raw off-host export](decisions/adr-0010-cloudflare-native-hub.md) — Keep raw data on hosts; the Hub receives only events and proxies bounded drill-downs.
+- [ADR 0009 — Opt-in L0 off-host relay](decisions/adr-0009-opt-in-l0-off-host-relay.md) — Permit raw L0 export only under explicit privacy, quota and recovery controls.
+- [ADR 0010 — Cloudflare-native Hub, no raw off-host export](decisions/adr-0010-cloudflare-native-hub.md) — Keep raw telemetry on hosts and replace all off-host export with a Cloudflare-native event Hub.
 
 ## specs/domains
 

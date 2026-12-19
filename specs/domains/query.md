@@ -18,16 +18,20 @@ For `--contains`, use only necessary fragments from ASCII alphanumeric
 runs of at least three bytes in the folded needle. Index those same
 runs over every decoded searchable value. A whole-token miss cannot
 exclude an infix match. Skip only on a trusted negative for a required
-fragment or exact unit equality. Scan candidates normally on positives,
-short or unsupported needles, missing filters, v5 and raw generations.
-Preserve corruption reporting, suffix order and coverage. Charge index
-and payload reads to active compute limits where applicable.
+fragment, or for a field equality or necessary attribute equality from a
+Boolean filter that the block's exact-value filter excludes. Scan
+candidates normally on positives, short or unsupported needles, missing
+filters, v5 and raw generations. Preserve corruption reporting, suffix
+order and coverage. Charge index and payload reads to active compute
+limits where applicable.
 
-- Verified-by: manual:Compare optimized and forced scans for infixes, punctuation, JSON escapes, mixed case, Unicode, unit filters and Bloom false positives.
+- Verified-by: manual:Compare optimized and forced scans for infixes, punctuation, JSON escapes, mixed case, Unicode, attribute equality, nested and typed values and Bloom false positives.
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::service_filter_matches_the_same_records_before_and_after_compression`
 - Verified-by: `test:rust/crates/vela-core/src/lib.rs::rfc3339_and_service_matching_work`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::v6_search_matches_full_scan_with_v5_missing_filters_and_raw`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::v6_suffix_retains_conservative_truncation_and_equal_time_order`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::attribute_equality_matches_full_scan_with_and_without_value_filters`
+- Verified-by: `test:rust/crates/vela-cli/tests/blocks.rs::absent_attribute_values_prune_every_block`
 
 ### req-4c8n6p: Boolean filter language
 
@@ -36,11 +40,14 @@ membership tests on projected row paths, including resource/scope fields.
 Missing fields do not satisfy comparisons. Expressions are bounded (4096
 bytes, 64 predicates and 64 membership items); malformed filters are
 rejected. Extract only necessary pruning constraints, not substitutes for
-the final row predicate.
+the final row predicate. Attribute equality and membership with only
+string literals yield value constraints; other literals, negations and
+disjunctions over different keys yield none.
 
 - Verified-by: `test:rust/crates/vela-core/src/filter.rs::evaluates_paths_operators_and_logic`
 - Verified-by: `test:rust/crates/vela-core/src/filter.rs::rejects_malformed_or_oversized_expressions`
 - Verified-by: `test:rust/crates/vela-core/src/filter.rs::in_operator_and_index_hints_work`
+- Verified-by: `test:rust/crates/vela-core/src/filter.rs::attribute_equality_hints_are_necessary_constraints`
 
 ### req-8d7k3m: Newest retained suffix
 

@@ -66,8 +66,9 @@ reusable projected `RowSlots` without constructing legacy `Row` or full
 - Raw-byte prefilters are emitted only when provably necessary under JSON
   encoding rules; optimized execution must match reference execution on both
   results and coverage (`optimized_scan == reference_scan`).
-- Integrity verification optimizations must preserve v5 payload corruption
-  detection guarantees.
+- Integrity checks must report every damaged frame that a scan reads and
+  preserve v5 and v6 payload corruption detection; trusting a version 7
+  index reads no data frame.
 
 - Verified-by: `test:rust/crates/vela-cel/tests/alloc.rs::both_tiers_are_allocation_free`
 - Verified-by: `test:rust/crates/vela-cli/tests/live_alloc.rs::warmed_live_dispatch_does_not_allocate`
@@ -75,7 +76,7 @@ reusable projected `RowSlots` without constructing legacy `Row` or full
 - Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::v5_full_payload_tag_and_pruning`
 - Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::catalog_ranges_cohorts_and_parallel_differential`
 - Verified-by: `test:rust/crates/vela-fs/src/prefilter.rs::skipped_lines_never_match`
-- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::grouped_payload_tags_equal_single_file_tags`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::trust_reads_only_the_seal_trailer`
 
 ### req-c7m7v3: Machine-readable LLM introspection and diagnostics
 
