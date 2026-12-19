@@ -50,7 +50,7 @@ toml = "0.8"
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 webpki-roots = "1"
 ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
-zstd = { version = "0.13", default-features = false }
+zstd = { version = "0.14", default-features = false }
 vela-observability-core = { path = "crates/vela-core", version = "=0.3.0" }
 vela-observability-fs = { path = "crates/vela-fs", version = "=0.3.0" }
 vela-observability-otlp = { path = "crates/vela-otlp", version = "=0.3.0" }
