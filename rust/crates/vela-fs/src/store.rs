@@ -1891,7 +1891,7 @@ pub(crate) fn retain_with_delta_with_access(
     now_ms: u64,
     access: fs_security::EvidenceAccess,
 ) -> Result<(usize, usize, u64, u64), FsError> {
-    let listing = layout::list(dir)?;
+    let listing = layout::list_files(dir)?;
     let mut to_remove_segs: Vec<(PathBuf, u64, bool)> = Vec::new();
     let mut remaining = Vec::new();
     let mut pruned_max = None::<u64>;
@@ -2215,7 +2215,7 @@ pub fn list_evictable_segments_dir(dir: &Path) -> Result<Vec<(u64, u64, String)>
     if is_legacy_dir(dir)? {
         return Ok(Vec::new());
     }
-    let listing = layout::list(dir)?;
+    let listing = layout::list_files(dir)?;
     let mut out = Vec::with_capacity(listing.segments.len());
     for (path, meta) in listing.segments {
         let Some(max_ts) = validated_segment_max_ts_cached(dir, &path, &meta) else {
@@ -2241,7 +2241,7 @@ fn pick_oldest_validated_segment(
     if is_legacy_dir(dir)? {
         return Ok(None);
     }
-    let listing = layout::list(dir)?;
+    let listing = layout::list_files(dir)?;
     let mut best: Option<(u64, u64, PathBuf, String)> = None;
     for (path, meta) in listing.segments {
         let Some(max_ts) = validated_segment_max_ts_cached(dir, &path, &meta) else {
@@ -2747,7 +2747,7 @@ pub fn reclaimable_stream_bytes(dir: &Path, check_lock: bool) -> u64 {
             return 0;
         }
     }
-    let Ok(listing) = layout::list(dir) else {
+    let Ok(listing) = layout::list_files(dir) else {
         return 0;
     };
     let mut bytes = 0_u64;
@@ -2833,7 +2833,7 @@ pub fn estimate_age_reclaimable_bytes(dir: &Path, retain_seconds: u64, now_ms: u
     if retain_seconds == 0 {
         return 0;
     }
-    let Ok(listing) = layout::list(dir) else {
+    let Ok(listing) = layout::list_files(dir) else {
         return 0;
     };
     let cutoff = now_ms.saturating_sub(retain_seconds.saturating_mul(1000));

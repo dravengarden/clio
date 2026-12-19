@@ -146,6 +146,8 @@ pub struct Listing {
     pub max_n: Option<u64>,
     /// Segments whose index could not be read (their records are not listed).
     pub unreadable: usize,
+    /// Segments that are not read because their raw copy is.
+    superseded: Vec<(PathBuf, SegmentMeta)>,
 }
 
 impl Listing {
@@ -180,6 +182,14 @@ pub(crate) fn read_meta(path: &Path) -> Option<SegmentMeta> {
 /// segment once the index exists, otherwise from its active file, never both.
 pub fn list(dir: &Path) -> Result<Listing, FsError> {
     list_paced(dir, None)
+}
+
+/// [`list`] for whoever counts or removes files: also has those segments that
+/// take space although their raw copy is read.
+pub(crate) fn list_files(dir: &Path) -> Result<Listing, FsError> {
+    let mut listing = list(dir)?;
+    listing.segments.append(&mut listing.superseded);
+    Ok(listing)
 }
 /// [`list`] for a query. The metadata of a segment with a usable block index
 /// comes from that index, which has to be used to read it.
@@ -366,7 +376,8 @@ fn list_with(
                 );
                 // Trusting a version 7 index reads no frame, so the sealed
                 // copy has to be read in full before it hides the raw one.
-                let copy = if trusted && raw_len == Some(meta.raw_bytes) && meta.version >= 7 {
+                let comparable = raw_len.is_some_and(|len| len > 0 && len <= meta.raw_bytes);
+                let copy = if trusted && comparable && meta.version >= 7 {
                     // Columns are first checked against the index as a whole.
                     let passes = if meta.version >= 8 { 2 } else { 1 };
                     let cost = meta.compressed_bytes.saturating_add(meta.raw_bytes);
@@ -392,6 +403,7 @@ fn list_with(
                         // before its damage.
                         listing.unreadable += 1;
                         conflict_actives.insert(*n);
+                        listing.superseded.push((seg_path, meta));
                         continue;
                     }
                     Some(SealedCopy::SameAsRaw) | None => {
@@ -402,6 +414,7 @@ fn list_with(
                             conflict_actives.insert(*n);
                             // Reading both would repeat their records.
                             if raw_len.is_some_and(|len| len > 0) {
+                                listing.superseded.push((seg_path, meta));
                                 continue;
                             }
                         }
@@ -414,16 +427,15 @@ fn list_with(
             // segment payload fail-open so intact rows remain visible (R11#6, R16#21).
             // A raw copy has all of them, and reading both would repeat them.
             listing.unreadable += 1;
+            let meta = SegmentMeta::untrusted(file_name(&seg_path));
             if actives_set.contains(n) {
                 conflict_actives.insert(*n);
                 if committed_bytes(&dir.join(active_name(*n))).is_some_and(|len| len > 0) {
+                    listing.superseded.push((seg_path, meta));
                     continue;
                 }
             }
-            listing.segments.push((
-                seg_path.clone(),
-                SegmentMeta::untrusted(file_name(&seg_path)),
-            ));
+            listing.segments.push((seg_path, meta));
         }
     }
     for (meta_name, payload) in legacy_metas {
@@ -467,7 +479,7 @@ fn committed_bytes(active: &Path) -> Option<u64> {
     }
 }
 
-/// What a full read of a sealed copy found, with a raw copy of the same length.
+/// What a full read of a sealed copy found, with a raw copy that is not longer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SealedCopy {
     /// Every frame and the trailer verify, and the text is the raw copy's.
@@ -480,7 +492,7 @@ enum SealedCopy {
 }
 
 /// Read the sealed copy at `seg_path` through its frames, and compare it with
-/// the raw copy at `active_path` while that can be read.
+/// the raw copy at `active_path` while that can be read. A shorter one differs.
 fn compare_sealed(
     seg_path: &Path,
     active_path: &Path,

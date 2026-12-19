@@ -28,6 +28,8 @@ pub(crate) const TRAILER: usize = 64;
 const MAX_FOOTER_STORED: u64 = 16 << 20;
 const MAX_FOOTER: u64 = 32 << 20;
 const MAX_BLOCKS: u32 = 65_536;
+/// Most bytes of one filter.
+const MAX_FILTER: u32 = 8 << 20;
 /// A decoder accepts no larger window.
 const WINDOW_LOG: u32 = 20;
 /// The footer is mostly names, and is read by every query.
@@ -714,7 +716,10 @@ impl Footer {
             for filter in &mut filters {
                 match input.byte()? {
                     0 => {}
-                    1 if (next as usize) < chunks.len() => {
+                    1 if chunks
+                        .get(next as usize)
+                        .is_some_and(|c| c.len <= MAX_FILTER) =>
+                    {
                         *filter = Some(next);
                         next += 1;
                     }

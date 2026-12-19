@@ -1542,7 +1542,7 @@ fn scan_untrusted_segment_stats(path: &Path) -> Option<ScannedSegmentStats> {
 }
 
 pub(crate) fn dir_health(dir: &Path) -> Result<SinkHealth, FsError> {
-    let listing = layout::list(dir)?;
+    let listing = layout::list_files(dir)?;
     let mut store_errors = listing.unreadable as u64;
     let hot_bytes: u64 = listing
         .actives

@@ -4668,6 +4668,24 @@ fn a_generation_with_two_copies_is_read_once() {
     let longer = [&raw[..], &raw[last.unwrap() + 1..]].concat();
     fs::write(dir.join(active_name(1)), longer).unwrap();
     assert_eq!(records_and_matches(dir), (2001, 2001, true));
+    // The segment still takes space, and can be reclaimed.
+    assert_eq!(store::list_evictable_segments_dir(dir).unwrap().len(), 1);
+}
+
+#[test]
+fn a_shorter_raw_copy_is_read_when_its_segment_is_damaged() {
+    let tmp = TempDir::new("columns-and-less-raw");
+    let dir = &tmp.0;
+    let (raw, _) = sealed_and_raw(dir);
+    let mut ends = raw.iter().enumerate().filter(|(_, b)| **b == b'\n');
+    let end = ends.nth(999).unwrap().0 + 1;
+    fs::write(dir.join(active_name(1)), &raw[..end]).unwrap();
+    assert_eq!(records_and_matches(dir), (2000, 2000, true));
+    let seg = dir.join(layout::col_name(1));
+    let mut bytes = fs::read(&seg).unwrap();
+    bytes[crate::col::file::HEADER + 40] ^= 0x10;
+    fs::write(&seg, &bytes).unwrap();
+    assert_eq!(records_and_matches(dir), (1000, 1000, true));
 }
 
 /// Trust compares only the index and the footer. What replaces a raw copy has
