@@ -35,21 +35,37 @@ Row-based workloads compose from seven generic primitives: `Project`, `Select`, 
 
 ### req-c7m6t9: Tiered zero-alloc execution, shared dispatch, and equivalence
 
-Physical execution separates Tier 0 index/metadata pruning, Tier 1 specialized
-typed predicates, and Tier 2 compact slot-based register VM execution over
-reusable projected `RowSlots` without constructing legacy `Row` or full
-`serde_json::Value` trees for unreferenced fields:
+Physical execution separates Tier 0 index/metadata/Binary-Fuse pruning,
+Tier 1 specialized typed predicates and vectorized `VLC1` columnar scans,
+and Tier 2 compact slot-based register VM execution over reusable projected
+`RowSlots` without constructing legacy `Row` or full `serde_json::Value`
+trees for unreferenced fields:
 
 - Warm scalar predicate evaluation performs zero heap allocations.
+- On `VLC1` segments, read only columns referenced by the plan, evaluate
+  predicates into selection vectors, and use per-block dense dict-code
+  `GROUP BY` counters ONLY when `Engine::mergeable()`, predicates depend
+  solely on pushed columns, all selected rows in the block share an
+  identical window membership bitmap AND `Engine::ignores_time()` holds,
+  grouping keys preserve exact missing/invalid semantics, and reducers are
+  associative; otherwise feed ordered projected `RowSlots` preserving
+  global group admission and overflow accounting.
+- For pure `MetricPlanV1` `sum|count|avg|min|max` over `rate|increase|*_over_time`
+  of a single `select` node (excluding subqueries, binary joins, histograms,
+  and classic `le`-labeled counter buckets), fuse evaluation in bounded
+  step batches in series-major order: verify post-rollup nameless label
+  uniqueness (`METRIC_DUPLICATE`), preserve canonical reduction order,
+  pre-admit accumulator memory, collect per-step evidence (including empty
+  windows) and `[compute.limits]` charges, and emit only completed prefix
+  steps (with `compute_budget_exceeded` on exhaustion) while preserving
+  exact `req-p2e002` semantics.
 - Live `vela serve` compiles active rules into a shared dispatch graph that
   extracts overlapping fields, evaluates shared predicates, and updates
   equivalent reductions once per record.
-- Raw-byte prefilters are emitted only when provably necessary under JSON
-  encoding rules; optimized execution must match reference execution on both
-  results and coverage (`optimized_scan == reference_scan`).
-- Integrity checks must report every damaged frame that a scan reads and
-  preserve v5 and v6 payload corruption detection; trusting a version 7
-  index reads no data frame.
+- Optimized execution must match reference execution on results, ordering,
+  truncation, and coverage (`optimized_scan == reference_scan`), reporting
+  every damaged read chunk/frame while trusting v7/v8 indexes without
+  reading data chunks/frames.
 
 - Verified-by: `test:rust/crates/vela-cel/tests/alloc.rs::both_tiers_are_allocation_free`
 - Verified-by: `test:rust/crates/vela-cli/tests/live_alloc.rs::warmed_live_dispatch_does_not_allocate`

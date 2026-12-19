@@ -14,18 +14,28 @@ substring in message/code/string fields, and field equality (string value
 or serialized JSON). Combine simple predicates and any Boolean filter
 conjunctively.
 
-For `--contains`, use only necessary fragments from ASCII alphanumeric
-runs of at least three bytes in the folded needle. Index those same
-runs over every decoded searchable value. A whole-token miss cannot
-exclude an infix match. Skip only on a trusted negative for a required
-fragment, or for a field equality or necessary attribute equality from a
-Boolean filter that the block's exact-value filter excludes. Scan
-candidates normally on positives, short or unsupported needles, missing
-filters, v5 and raw generations. Preserve corruption reporting, suffix
-order and coverage. Charge index and payload reads to active compute
-limits where applicable.
+For `--contains`, both writer and reader use the unified `v2` ASCII-folded
+alphanumeric (`[0-9a-z]`) tokenizer over every decoded searchable value,
+probing only necessary overlapping 3-byte fragments and delimited whole
+runs. On `VLC1` segments, trusted `BinaryFuse8` filters, column dicts, and
+zone maps may exclude impossible blocks; for CLP template bodies, a literal
+match in the template short-circuits positively, while templates with
+variables are never skipped negatively unless the block's trusted `v2`
+trigram filter excludes the needle (otherwise evaluating candidate rows on
+ASCII-folded reconstructed text or an equivalent cross-boundary
+literal+variable matcher with `memchr::memmem`). Prune on logical attribute
+equality ONLY when the complete logical-path directory
+(`!key_directory_overflow`, respecting resource/structural precedence)
+proves absence, when `!over_budget` and the trusted filter excludes the
+value, or via a physical column dict/zone-map ONLY when proven the sole
+exhaustive reachable source of that logical path in the block (or when all
+reachable sources are jointly checked); disable negative ID probes whenever
+`has_noncanonical_id` or application `span_id` fallback applies. Scan candidates normally on
+positives, short/unsupported needles, omitted/unknown filters, legacy
+v5–v7, and raw generations, preserving corruption reporting, suffix order,
+coverage, and compute-limit charges.
 
-- Verified-by: manual:Compare optimized and forced scans for infixes, punctuation, JSON escapes, mixed case, Unicode, attribute equality, nested and typed values and Bloom false positives.
+- Verified-by: manual:Compare optimized and forced scans across VLC1, v5-v7, and raw generations for mixed alphanumeric infixes, CLP variable matches, nested/logical paths, noncanonical/attribute IDs, JSON escapes, Unicode, and BinaryFuse8 false positives.
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::service_filter_matches_the_same_records_before_and_after_compression`
 - Verified-by: `test:rust/crates/vela-core/src/lib.rs::rfc3339_and_service_matching_work`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::v6_search_matches_full_scan_with_v5_missing_filters_and_raw`
