@@ -13,7 +13,7 @@ Phase D (Unix `query_socket`) and Phase E1 (`WAL2` + `CLB3`: `0.917 B/sample` in
 ## Decision & Invariants
 
 1. **`VLC1` wire format (`seg-<n>.col`, version 1) & hard decoder bounds**:
-   - Little-endian fixed ints, shortest unsigned LEB128 varints, explicit codec tags. Hard caps checked BEFORE allocation/decompression: `footer_compressed_len <= 16 MiB`, `footer_decoded_len <= 32 MiB`, zstd window `<= 1 MiB`, `block_count <= 65_536`, `dedicated_keys <= 64`, decoded block cap `<= 16 MiB` (allowing one oversized record up to `MAX_RECORD_LINE_BYTES` = 2 MiB), bounded dictionary/filter bytes. Reject malformed/overlapping/non-contiguous chunk ranges (`[16 .. footer_offset)`).
+   - Little-endian fixed ints, shortest unsigned LEB128 varints, explicit codec tags. Hard caps checked BEFORE allocation/decompression: `footer_compressed_len <= 16 MiB`, `footer_decoded_len <= 32 MiB`, zstd window `<= 1 MiB`, `block_count <= 65_536`, `dedicated_keys <= 64`, decoded block cap `<= 16 MiB` (allowing one oversized record up to `MAX_RECORD_LINE_BYTES` = 2 MiB), bounded dictionary expansion (`<= 16 MiB`) and filter scratch (`<= 8 MiB`). Validate every nested count/length via checked conversion, `count <= remaining_bytes`, and cumulative memory budget BEFORE any `Vec` allocation; reject malformed/overlapping/non-contiguous chunk ranges (`[16 .. footer_offset)`).
    - **Envelope**: 16-byte header (`b"VLC1"`, `version: u16 = 1`, `flags: u16 = 0`, `generation: u64`), contiguous row-group blocks (target `4,096–8,192` rows; short final, byte-limited, single-record, and empty/definition-only generations permitted), zstd-compressed binary footer, and fixed 64-byte trailer (`magic = b"VLC1END\0"`, `seal_id: [u8; 16]`, `generation: u64`, `footer_offset: u64`, `footer_compressed_len: u64`, `footer_decoded_len: u64`, `block_count: u32`, `flags: u32`). Each column chunk is independently zstd-compressed with its expected decoded `CRC32C` and `(offset, compressed_len, decoded_len)` stored in its footer entry.
    - **Metadata-only trust**: on cache miss, read header (16 B), trailer (64 B), and compressed footer from the same open FD; verify `generation`/`flags` match across header/trailer, file length equals `footer_offset + footer_compressed_len + 64`, and `SHA-256(header || compressed_footer || trailer) == footer_sha256` from the checksummed v8 `.idx.json`. Zero data chunks are read to establish trust.
 2. **100% lossless `LogRecord` & committed `Position` fidelity**:
@@ -24,19 +24,19 @@ Phase D (Unix `query_socket`) and Phase E1 (`WAL2` + `CLB3`: `0.917 B/sample` in
    - Dynamic attributes: top-K (`<= 64`) frequent keys per block get dedicated typed columns (`Bool`/`Int64`/`Float64`/`String`/`MixedJson`); long-tail keys spill into one compact overflow column. Mandatory `residual_json` column stores any difference whenever typed reconstruction would diverge from the canonical stored record.
 3. **No-false-negative pruning, joint counts & versioned `BinaryFuse8` (`v1`)**:
    - Per-block footer stores joint `(service_id, level, count)` tuples (not separate marginals), time bounds, `max_duration_ms`, complete logical reachable path presence set (matching `req-bk7x2m`, bounded with `key_directory_overflow` flag disabling absence pruning when exceeded), `over_budget_keys`, and `has_noncanonical_id` flags.
-   - Versioned pure-Rust `BinaryFuse8` wire format (`version = 1`, fixed SplitMix64-keyed hash, `seed: u64`, `segment_length`, `segment_length_mask`, `segment_count`, `segment_count_length`, `fingerprints`, domain-tagged key framing, parameter validation before probe, post-build self-check of all inserted keys, deterministic golden vectors; omit as unavailable on failure/unknown version).
+   - Versioned pure-Rust `BinaryFuse8` (`v1`): wire layout `version: u8 = 1`, `seed: u64`, `segment_length: u32` (power of 2), `segment_count: u32`, `segment_count_length: u32`, `V`-prefixed `fingerprints: [u8]`; key framing `domain: u8 || len: u32 || bytes` hashed via truncated `SHA-256` mixed with `seed` by SplitMix64 (`h`), standard Graf & Lemire 3-wise indices `(h0, h1, h2)` via `mulhi(h, segment_count_length)` and `segment_length` offsets, and fingerprint `(h ^ (h >> 32)) as u8`. Validate all geometry parameters before probing, self-verify every inserted key after build, pin deterministic golden vectors (inputs, serialized bytes, probe outcomes), and omit on build failure or unknown version.
    - **Unified `v2` text tokenizer** shared by writer and reader: ASCII case-folded **alphanumeric** `[0-9a-z]` runs (`>= 3` bytes), indexing all overlapping 3-byte trigrams plus delimited whole runs. Unsupported/short probes or unknown versions disable negative pruning.
    - **Sound logical-path, ID, CLP & segment pruning**:
-     - Prune attribute equality ONLY when the logical path is proven absent (and `!key_directory_overflow` and not shadowed by resource/structural precedence) OR not in `over_budget_keys` and excluded by trusted filter/dict/zone-map.
+     - Prune attribute equality ONLY when the logical path is proven absent (and `!key_directory_overflow` and not shadowed by resource/structural precedence) OR not in `over_budget_keys` and excluded by trusted filter, OR via physical column dictionary/zone-map ONLY when that column is proven the sole exhaustive reachable source of the logical path in the block (no nested object, overflow, resource, or structural alias) or every reachable source is jointly checked.
      - Segment-level filters cover ALL blocks; if ANY block omits/overflows a key or filter, propagate unknown/omitted to segment level (never pruning on partial coverage).
      - ID filters index domain-tagged canonical/folded strings (or disable binary-only negative probes whenever `has_noncanonical_id` or application `span_id` fallback occurs).
-     - CLP template pruning: if a template literal itself contains the folded needle, all its rows match immediately; otherwise never skip a template with variables unless the block's trusted `v2` trigram filter excludes the needle, and evaluate variable values / reconstructed text per row (or per complete unique variable tuple) with `memchr::memmem`.
+     - CLP template pruning: if a template literal itself contains the folded needle, all its rows match immediately; otherwise never skip a template with variables unless the block's trusted `v2` trigram filter excludes the needle, and evaluate candidate rows against ASCII-folded reconstructed text (or an equivalent cross-boundary literal+variable matcher) with `memchr::memmem`.
 4. **Bounded resident footer cache & fresh discovery**:
-   - Hard cap `min(64 MiB, configured process memory budget)` (`<= 16 MiB` per entry), charging retained AND in-flight pinned allocations until release, bypassing caching when exhausted.
+   - Hard cap `min(64 MiB, remaining available process memory headroom)` after reserving writer, queue, other resident index, and in-flight request budgets (`req-rm5h9d`), with `<= 16 MiB` per entry, charging retained AND pinned in-flight allocations until release, evicting or bypassing caching whenever headroom is insufficient.
    - v8 `VLC1` key: `(path, len, seal_id, footer_sha256, dev, ino, mtime, ctime)`. v7 `.blocks` key validates BOTH `.blocks` and `.idx.json` `(dev, ino, mtime, ctime, len, idx_meta_checksum, seal_id, payload_len)`. Evict on unlink/prune.
    - Discovery validates each stream directory individually, refreshes active `.len` and `pruned.json` independently, and retries up to 3 times on `ENOENT`/identity change (bypassing ambiguous cache hits or reporting a gap if retries exhaust).
 5. **Mergeable vectorized execution & step-batched series-major metric fusion**:
-   - Per-block dense dict-code `GROUP BY` runs ONLY when `Engine::mergeable()`, predicates depend solely on pushed columns, window membership is uniform (or `ignores_time`), grouping keys have exact missing/invalid handling, and reducers are associative; otherwise fall back to ordered projected `RowSlots` preserving global admission and overflow accounting.
+   - Per-block dense dict-code `GROUP BY` runs ONLY when `Engine::mergeable()`, predicates depend solely on pushed columns, every selected row in the block shares the exact same window membership bitmap AND `Engine::ignores_time()` holds (for representative-timestamp batch merge), grouping keys have exact missing/invalid handling, and reducers are associative; otherwise fall back to ordered projected `RowSlots` preserving global admission and overflow accounting.
    - Series-major `MetricPlanV1` fusion runs ONLY for `sum|count|avg|min|max` over `rate|increase|*_over_time` of a single `select` node with NO subqueries, NO binary joins, NO histograms, and NO classic `le`-labeled counter buckets (`classic_resets` excluded), verifying post-rollup nameless label uniqueness (`METRIC_DUPLICATE`) and preserving canonical reduction order. Execute in bounded step batches (e.g. 16–64 steps), admitting accumulator memory upfront, charging per-step evidence/window/work/output/pacer limits, and emitting only completed prefix steps with `compute_budget_exceeded` on exhaustion.
 6. **Config-backed `vela maintain --force-compact` & borrowed OTLP ingest**:
    - `--force-compact` (mutually exclusive with `--verify`) requires `--config` (or persisted validated policy) for authoritative disk/resident/lateness/width budgets; resolves `--dir` / `--data-dir` to the single canonical `raw-metrics-v1` root (rejecting missing/mismatched stores), preserves `EvidenceAccess`/ACLs, acquires `owner.lock` BEFORE any mutation, calculates headroom first, promotes open and closed L0 partitions (`>= 1` L0 input) to L1 in bounded slices until done or deferred (never deleting retained evidence on space deferral).
@@ -89,10 +89,11 @@ compressed footer from one open file confirms matching `seal_id`,
 `generation`, `flags`, exact footer bounds, and `SHA-256(header ||
 compressed_footer || trailer) == footer_sha256`; establishing trust reads
 zero data chunks. Cache verified immutable v8 footers and v7 block indexes
-in a bounded process-wide LRU (`<= min(64 MiB, configured process memory)`,
+in a bounded process-wide LRU (`<= min(64 MiB, remaining available process
+memory headroom)` after writer/queue/index/request reserves per `req-rm5h9d`,
 `<= 16 MiB` per entry, charging retained and pinned in-flight bytes until
-release, bypassing on exhaustion). Validate all sidecar identities on cache
-hit (both `.blocks` and `.idx.json` for v7; `(path, len, seal_id,
+release, evicting or bypassing when headroom is insufficient). Validate all
+sidecar identities on cache hit (both `.blocks` and `.idx.json` for v7; `(path, len, seal_id,
 footer_sha256, dev, ino, mtime, ctime)` for v8) and evict on unlink/prune.
 Validate stream directories per directory, refresh `.len`/`pruned.json`
 independently, and retry discovery up to 3 times on races before reporting
@@ -122,10 +123,12 @@ LEB128 varints, and explicit codec tags, partitioned into row-group blocks
 final, byte-limited, single oversized record up to `MAX_RECORD_LINE_BYTES`,
 and empty/definition-only generations). Enforce hard footer/decoder caps
 (`footer_compressed_len <= 16 MiB`, `footer_decoded_len <= 32 MiB`, zstd
-window `<= 1 MiB`, `block_count <= 65_536`, non-overlapping contiguous
-chunk coverage `[16 .. footer_offset)`) BEFORE allocation or decompression,
-and verify each touched column chunk's decoded `CRC32C` against its footer
-entry.
+window `<= 1 MiB`, `block_count <= 65_536`, dictionary expansion `<= 16 MiB`,
+filter scratch `<= 8 MiB`, checked count/length `<= remaining_bytes` and
+cumulative memory admission before every `Vec` allocation, non-overlapping
+contiguous chunk coverage `[16 .. footer_offset)`) BEFORE allocation or
+decompression, and verify each touched column chunk's decoded `CRC32C`
+against its footer entry.
 
 Preserve 100% lossless `LogRecord` and committed `Position` fidelity:
 persist epoch marker runs, committed `(start_byte, end_byte)` line bounds,
@@ -141,14 +144,16 @@ Store per-block joint `(service_id, level, count)` tuples, conservative
 `Option<f64>` `max_duration_ms`, bounded complete logical-path presence
 metadata (with `key_directory_overflow` disabling absence pruning),
 `over_budget_keys`, and `has_noncanonical_id` flags. Build versioned
-pure-Rust `BinaryFuse8` (`v1`, fixed hash/seed/geometry wire format with
-post-build self-check and golden vectors; omit on failure) using the shared
-`v2` ASCII-folded alphanumeric (`[0-9a-z]`) trigram+word tokenizer for
-text, domain-tagged canonical/string IDs, and reachable `(path, value)`
-pairs (dropping highest-cardinality keys first under size caps). Propagate
-any omitted/over-budget block key to segment-level unknown state so neither
-segment nor block filters ever false-negative prune. Retain full read
-compatibility for legacy v7 `seg-<n>.jsonl.zst` + `seg-<n>.blocks`.
+pure-Rust `BinaryFuse8` (`v1`: `seed: u64`, `segment_length/count/count_length: u32`,
+`V`-prefixed fingerprints, `domain || len_u32 || bytes` SHA-256 + SplitMix64
+3-wise Graf & Lemire probe, post-build self-check, golden vectors; omit on
+failure) using the shared `v2` ASCII-folded alphanumeric (`[0-9a-z]`)
+trigram+word tokenizer for text, domain-tagged canonical/string IDs, and
+reachable `(path, value)` pairs (dropping highest-cardinality keys first
+under size caps). Propagate any omitted/over-budget block key to segment-level
+unknown state so neither segment nor block filters ever false-negative prune.
+Retain full read compatibility for legacy v7 `seg-<n>.jsonl.zst` +
+`seg-<n>.blocks`.
 
 - Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::every_block_decodes_alone_with_its_own_definitions`
 - Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::a_search_text_can_start_and_end_within_words`
@@ -222,13 +227,16 @@ runs. On `VLC1` segments, trusted `BinaryFuse8` filters, column dicts, and
 zone maps may exclude impossible blocks; for CLP template bodies, a literal
 match in the template short-circuits positively, while templates with
 variables are never skipped negatively unless the block's trusted `v2`
-trigram filter excludes the needle (otherwise evaluating variable values or
-reconstructed text per row/variable tuple with `memchr::memmem`). Prune on
-logical attribute equality ONLY when the complete logical-path directory
+trigram filter excludes the needle (otherwise evaluating candidate rows on
+ASCII-folded reconstructed text or an equivalent cross-boundary
+literal+variable matcher with `memchr::memmem`). Prune on logical attribute
+equality ONLY when the complete logical-path directory
 (`!key_directory_overflow`, respecting resource/structural precedence)
-proves absence or when `!over_budget` and the trusted filter/dict excludes
-the value; disable negative ID probes whenever `has_noncanonical_id` or
-application `span_id` fallback applies. Scan candidates normally on
+proves absence, when `!over_budget` and the trusted filter excludes the
+value, or via a physical column dict/zone-map ONLY when proven the sole
+exhaustive reachable source of that logical path in the block (or when all
+reachable sources are jointly checked); disable negative ID probes whenever
+`has_noncanonical_id` or application `span_id` fallback applies. Scan candidates normally on
 positives, short/unsupported needles, omitted/unknown filters, legacy
 v5–v7, and raw generations, preserving corruption reporting, suffix order,
 coverage, and compute-limit charges.
@@ -253,10 +261,11 @@ trees for unreferenced fields:
 - On `VLC1` segments, read only columns referenced by the plan, evaluate
   predicates into selection vectors, and use per-block dense dict-code
   `GROUP BY` counters ONLY when `Engine::mergeable()`, predicates depend
-  solely on pushed columns, window membership is uniform (or
-  `ignores_time`), grouping keys preserve exact missing/invalid semantics,
-  and reducers are associative; otherwise feed ordered projected `RowSlots`
-  preserving global group admission and overflow accounting.
+  solely on pushed columns, all selected rows in the block share an
+  identical window membership bitmap AND `Engine::ignores_time()` holds,
+  grouping keys preserve exact missing/invalid semantics, and reducers are
+  associative; otherwise feed ordered projected `RowSlots` preserving
+  global group admission and overflow accounting.
 - For pure `MetricPlanV1` `sum|count|avg|min|max` over `rate|increase|*_over_time`
   of a single `select` node (excluding subqueries, binary joins, histograms,
   and classic `le`-labeled counter buckets), fuse evaluation in bounded
