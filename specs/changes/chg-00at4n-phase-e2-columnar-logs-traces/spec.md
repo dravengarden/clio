@@ -2,46 +2,51 @@
 
 ## Context
 
-Phase D (resident Unix `query_socket`) and Phase E1 (`WAL2` + `CLB3` metrics: `0.917 B/sample` in L1, `0.855–1.19 s/1M` ingest CPU) closed the transport and metrics storage gaps. Post-Phase-E1 `just bench-sota` shows the remaining bottlenecks are concentrated in row-oriented `.jsonl.zst` sealed segments for logs and traces, uncached per-query disk index loading, row-by-row JSON parsing during analytical queries, and per-step label/series churn in `vela-compute` metric range aggregations:
-
-- **Storage density**: `struct` `128.2 B/rec` (vs VictoriaLogs `108.3`, ClickHouse `105.6`), `loghub` `19.2 B/rec` (vs `13.4`), `traces` `170.4 B/span` (vs VictoriaTraces `133.1`, ClickHouse `86.3`).
-- **Query latency**: `struct`/`traces` `attr_eq` & `groupby_*_topk` `275–400 ms` (vs `0.6–4.1 ms`), `error_group_topk` `7.5–7.8 s` (vs `1.9–19.9 ms`), `trace_by_id` `191 ms` (vs `0.9 ms`), `loghub.phrase` `802 ms` (vs `9.6–18.6 ms`), `window_service` `23–40 ms` (vs `0.7–3.0 ms`), and `metrics.sum_by_rate_range_1h` `65.7 ms` (vs VictoriaMetrics `5.7 ms`, plus L0-uncompacted clock-boundary variance `2.26–2.63 B/sample`).
+Phase D (Unix `query_socket`) and Phase E1 (`WAL2` + `CLB3`: `0.917 B/sample` in L1, `0.855–1.19 s/1M` ingest CPU) closed transport and metrics storage gaps. Post-Phase-E1 `just bench-sota` shows remaining bottlenecks come from row-oriented `.jsonl.zst` sealed segments (`struct` `128.2 B/rec`, `loghub` `19.2 B/rec`, `traces` `170.4 B/span`), uncached per-query index reads (`window_service` `23–40 ms`, `trace_by_id` `191 ms`), row-by-row JSON parsing (`attr_eq`/`groupby` `275–400 ms`, `error_group_topk` `7.5–7.8 s`, `loghub.phrase` `802 ms`), uncompacted clock-boundary L0 metric blocks (`2.26–2.63 B/sample`), and per-step label churn in `vela-compute` (`sum_by_rate_range_1h` `65.7 ms`).
 
 ## Options & Trade-offs
 
-1. **Keep row `.jsonl.zst` + add inverted sidecars** — rejected: still decompresses and parses full JSON lines for projections/group-bys and cannot match columnar compression (`<= 86 B/span`, `<= 12 B/loghub line`).
-2. **Replace per-stream directories with a new partitioned engine immediately** — rejected for Phase E2: would rewrite `Vela-Log-Position`, `.len` sidecars, retention/pruning, and multi-stream discovery in one huge blast radius.
-3. **Chosen: seal per-stream generations into single-file immutable columnar segments (`seg-<n>.col`, magic `VLC1`) with v8 `.idx.json` commit markers**, paired with a 64 MiB resident verified-footer LRU cache, vectorized columnar execution with dictionary/template pushdown, explicit `vela maintain --force-compact` for `raw-metrics-v1`, and series-major fused `agg(rollup(select))` metric evaluation. Preserves active `.jsonl` + `.len` durability receipts (`req-8n5r3x`), per-stream retention (`req-7q4n8m`), lock-free offline reads (`req-5v9k2h`), and 100% legacy v5/v6/v7 `.jsonl.zst` read compatibility.
+1. **Keep `.jsonl.zst` + inverted sidecars** — rejected: still parses JSON lines on projections/group-bys and cannot hit columnar storage targets.
+2. **Replace per-stream directories with a new partitioned engine immediately** — rejected: breaks `Vela-Log-Position`, `.len` sidecars, per-stream retention, and discovery in one blast radius.
+3. **Chosen: seal per-stream generations into immutable single-file columnar segments (`seg-<n>.col`, magic `VLC1`) with v8 `.idx.json` commit markers**, paired with a process-wide bounded footer/index LRU cache, mergeable vectorized columnar execution, explicit config-backed `vela maintain --force-compact`, and step-batched series-major metric fusion. Preserves active `.jsonl`/`.len` receipts (`req-8n5r3x`), retention (`req-7q4n8m`), lock-free offline reads (`req-5v9k2h`), and full v5–v7 `.jsonl.zst` compatibility.
 
 ## Decision & Invariants
 
-1. **Single-file columnar segment (`seg-<n>.col`, magic `VLC1`, version 1)**:
-   - **Envelope**: 16-byte header (`b"VLC1"`, `version: u16 = 1`, `flags: u16 = 0`, `generation: u64`), contiguous row-group blocks (4,096–8,192 rows, bounded `<= 16 MiB` decoded per block, allowing a single oversized record up to `MAX_RECORD_LINE_BYTES`), zstd-compressed binary footer, and fixed 64-byte authenticated trailer (`magic = b"VLC1END\0"`, `seal_id: [u8; 16]`, `generation: u64`, `footer_offset: u64`, `footer_compressed_len: u64`, `footer_decoded_len: u64`, `block_count: u32`, `flags: u32` — verified together with `footer_sha256` from the v8 `.idx.json` commit marker over the header, compressed footer, and trailer bytes; establishing trust reads only the 64-byte trailer and footer, zero data chunks).
-   - **Per-column chunk integrity**: every column chunk inside a block is independently zstd-compressed with a 4-byte `CRC32C` over its decoded bytes and exact `(offset, compressed_len, decoded_len)` in the footer; readers check arithmetic and bounds BEFORE allocating, verify `CRC32C` on every touched chunk, and never decompress unreferenced columns.
-   - **Typed structural columns + lossless OTLP fidelity**:
-     - Fixed columns: `effective_ns` (`u64` checked 2nd-order DoD), `received_delta` (signed delta from `effective_ns`, const `0` fast path), `observed_delta` (presence bitmap + delta), `ordinal` (const stride `1` fast path), `def_id` (per-block dict referencing segment `Definition` table), `level` (packed 3-bit / const / RLE), `service_id` (dict), `event_name_id` (dict), `code` (dict/raw optional), `trace_id` (presence bitmap + per-block 16-byte raw binary dict), `span_id` (presence bitmap + raw 8-byte binary), `parent_span_id` (presence bitmap + in-block parent row-index varint with raw 8-byte fallback).
-     - Typed `otel.span` columns (when spans present): `span_kind` (`u8`), `span_status` (`u8`), `span_name` (dict), `duration_ms` (`u64` varint), `start_delta` / `end_delta`, `projection_tier` (`u8`), `parent_provenance` (`u8`), `status_message` (dict/raw), `truncation_flags` (`u8`), and optional `events_links_json`.
-     - Typed `body` / `msg` column: preserves exact UTF-8 strings, typed OTLP JSON values, or empty. For UTF-8 string bodies, deterministic lossless **CLP-style template splitting** (separating static ASCII template tokens from typed integer/hex/variable columns) is selected per block **only** when byte-exact reconstruction matches every row's original UTF-8 bytes bit-for-bit; otherwise raw dict/zstd string fallback is used.
-     - Dynamic attributes: per block, top-K (`<= 64`) frequent keys get dedicated typed columns (`Bool`, `Int64`, `Float64`, `String` dict/raw, or `MixedJson` fallback when a key has heterogeneous types in that block); remaining long-tail keys spill into one compact **overflow column** (sorted key-dict + typed value list), with an optional `extra_json` column for any remaining legacy/non-canonical fields so every `LogRecord` / `Row` / `OriginId` round-trips 100% losslessly.
-   - **No-false-negative pruning & pure-Rust 3-wise Binary Fuse (`BinaryFuse8`)**:
-     - Footer stores per-block `(row_count, min_ts_ms, max_ts_ms, min_received_ns, max_received_ns, severity_counts[6], service_counts, max_duration_ms, dedicated_keys, overflow_keys, over_budget_keys)` and per-segment + per-block `BinaryFuse8` filters (~9 bits/key, pure Rust, zero external crates, deterministic bounded construction with omission fallback — never publishing an incomplete filter as complete) for `trace_id` (raw 16 B), `span_id` (raw 8 B), exact `(key, value)` attribute pairs (under every reachable filter path, respecting `over_budget_keys` and `overflow_keys`), and ASCII letter-run 3-byte fragments + delimited whole words for `--contains`.
-2. **Resident bounded footer/index LRU cache (`<= 64 MiB` hard cap, `<= 16 MiB` max entry)**:
-   - Keyed by `(path, len, seal_id, footer_sha256, dev, ino, mtime, ctime)` with upfront conservative memory accounting (including parsed `Definition`s, block directories, filter arrays, and `Vec` capacities) and explicit eviction on unlink/prune. Trusting a v8 `.idx.json` on cache miss reads only the 64-byte trailer + compressed footer (zero data blocks).
-   - Resident `data_dir` stream/generation discovery validates directory `(dev, ino, mtime, ctime)` before reusing cached segment lists, guaranteeing zero stale reads across concurrent rotations or pruning.
-3. **Vectorized columnar execution & metrics range-rate fusion (exact equivalence invariant)**:
-   - `VLC1` execution pushes `PlanV1` projections, `min_level`, `service`, `span.status`, exact attribute equalities, and `--contains` into block/column pruning, evaluates predicates once per unique dictionary or CLP template entry to build per-block selection vectors, and aggregates dictionary-coded `GROUP BY` columns directly into per-block dense code counters before merging into `Engine`.
-   - `vela-compute` adds a series-major vectorized fast path for `sum|count|avg|min|max` (by/without labels) over `rate|increase|*_over_time` of a single `select` node (no subqueries, binary joins, or histograms): precomputes each series' target group key once across all steps and sweeps contiguous `Numbers` slices with a sliding `[lo, hi)` window, preserving exact `req-p2e002` observed counter semantics, stale boundaries, predecessor loss, `Coverage`, `Quality`, and all `[compute.limits]`.
-   - Every optimized path must satisfy `optimized_scan == reference_scan` on values, ordering, truncation, and coverage.
-4. **Explicit bounded raw-metrics L1 compaction**:
-   - `vela maintain --dir <raw-metrics-dir> --force-compact` (and `vela maintain --data-dir <dir> --force-compact`) acquires `owner.lock`, seals active `WAL2`, and promotes eligible L0 blocks into L1 within configured disk/memory budgets using existing atomic `CURRENT` publication. `bench/sota` reports both `steady_state_bytes` (before forced maintain) and `post_maintain_bytes` honestly.
-5. **Borrowed OTLP log/trace ingest fast path**:
-   - Avoid per-record intermediate `serde_json::Value` map churn when encoding OTLP logs/spans into `active-<n>.jsonl` and sealing `VLC1`, preserving exact pre-persistence PII/secret scrubbing (`req-b20011`, `req-e1d001`).
+1. **`VLC1` wire format (`seg-<n>.col`, version 1) & hard decoder bounds**:
+   - Little-endian fixed ints, shortest unsigned LEB128 varints, explicit codec tags. Hard caps checked BEFORE allocation/decompression: `footer_compressed_len <= 16 MiB`, `footer_decoded_len <= 32 MiB`, zstd window `<= 1 MiB`, `block_count <= 65_536`, `dedicated_keys <= 64`, decoded block cap `<= 16 MiB` (allowing one oversized record up to `MAX_RECORD_LINE_BYTES` = 2 MiB), bounded dictionary/filter bytes. Reject malformed/overlapping/non-contiguous chunk ranges (`[16 .. footer_offset)`).
+   - **Envelope**: 16-byte header (`b"VLC1"`, `version: u16 = 1`, `flags: u16 = 0`, `generation: u64`), contiguous row-group blocks (target `4,096–8,192` rows; short final, byte-limited, single-record, and empty/definition-only generations permitted), zstd-compressed binary footer, and fixed 64-byte trailer (`magic = b"VLC1END\0"`, `seal_id: [u8; 16]`, `generation: u64`, `footer_offset: u64`, `footer_compressed_len: u64`, `footer_decoded_len: u64`, `block_count: u32`, `flags: u32`). Each column chunk is independently zstd-compressed with its expected decoded `CRC32C` and `(offset, compressed_len, decoded_len)` stored in its footer entry.
+   - **Metadata-only trust**: on cache miss, read header (16 B), trailer (64 B), and compressed footer from the same open FD; verify `generation`/`flags` match across header/trailer, file length equals `footer_offset + footer_compressed_len + 64`, and `SHA-256(header || compressed_footer || trailer) == footer_sha256` from the checksummed v8 `.idx.json`. Zero data chunks are read to establish trust.
+2. **100% lossless `LogRecord` & committed `Position` fidelity**:
+   - Persist epoch marker runs `(epoch, marker_byte)`, original committed line byte bounds `(start_byte, end_byte)` (delta-varint), and definition bindings (including absent epochs, redefinitions, compact/full/unknown definitions) so `Position` and `OriginId` match pre-seal raw files identically.
+   - Structural columns: `effective_ns` (checked wide delta/DoD or raw `u64`), source-time presence + explicit-zero flags + `received`/`observed` deltas, `ordinal` (stride-1 fast path), `def_id`, `level`, `severity_number`, `severity_text`, `flags`, dropped counts, scrub/redaction provenance, `service_id`, `event_name_id`, `code`, `trace_id` (raw 16 B per-block dict + lossless string fallback for non-hex/legacy IDs), `span_id` (raw 8 B + lossless string fallback), `parent_span_id` (in-block row-index varint or raw 8 B / string fallback).
+   - Typed `otel.span` columns: `span_kind`, `span_status`, `span_name`, `duration_ms` (exact IEEE-754 `f64` bits, or derived from `end_ns - start_ns` only when bit-exact; footer stores conservative `Option<f64>` `max_duration_ms`), `start`/`end` deltas, `projection_tier`, `parent_provenance`, `status_message`, `truncation_flags`, `events_links_json`.
+   - Typed `body`/`msg` column: UTF-8 string, typed OTLP JSON, or empty. Deterministic lossless CLP template splitting applies strictly to UTF-8 strings only when byte-exact reconstruction matches every row bit-for-bit; otherwise raw dict/zstd fallback.
+   - Dynamic attributes: top-K (`<= 64`) frequent keys per block get dedicated typed columns (`Bool`/`Int64`/`Float64`/`String`/`MixedJson`); long-tail keys spill into one compact overflow column. Mandatory `residual_json` column stores any difference whenever typed reconstruction would diverge from the canonical stored record.
+3. **No-false-negative pruning, joint counts & versioned `BinaryFuse8` (`v1`)**:
+   - Per-block footer stores joint `(service_id, level, count)` tuples (not separate marginals), time bounds, `max_duration_ms`, complete logical reachable path presence set (matching `req-bk7x2m`, bounded with `key_directory_overflow` flag disabling absence pruning when exceeded), `over_budget_keys`, and `has_noncanonical_id` flags.
+   - Versioned pure-Rust `BinaryFuse8` wire format (`version = 1`, fixed SplitMix64-keyed hash, `seed: u64`, `segment_length`, `segment_length_mask`, `segment_count`, `segment_count_length`, `fingerprints`, domain-tagged key framing, parameter validation before probe, post-build self-check of all inserted keys, deterministic golden vectors; omit as unavailable on failure/unknown version).
+   - **Unified `v2` text tokenizer** shared by writer and reader: ASCII case-folded **alphanumeric** `[0-9a-z]` runs (`>= 3` bytes), indexing all overlapping 3-byte trigrams plus delimited whole runs. Unsupported/short probes or unknown versions disable negative pruning.
+   - **Sound logical-path, ID, CLP & segment pruning**:
+     - Prune attribute equality ONLY when the logical path is proven absent (and `!key_directory_overflow` and not shadowed by resource/structural precedence) OR not in `over_budget_keys` and excluded by trusted filter/dict/zone-map.
+     - Segment-level filters cover ALL blocks; if ANY block omits/overflows a key or filter, propagate unknown/omitted to segment level (never pruning on partial coverage).
+     - ID filters index domain-tagged canonical/folded strings (or disable binary-only negative probes whenever `has_noncanonical_id` or application `span_id` fallback occurs).
+     - CLP template pruning: if a template literal itself contains the folded needle, all its rows match immediately; otherwise never skip a template with variables unless the block's trusted `v2` trigram filter excludes the needle, and evaluate variable values / reconstructed text per row (or per complete unique variable tuple) with `memchr::memmem`.
+4. **Bounded resident footer cache & fresh discovery**:
+   - Hard cap `min(64 MiB, configured process memory budget)` (`<= 16 MiB` per entry), charging retained AND in-flight pinned allocations until release, bypassing caching when exhausted.
+   - v8 `VLC1` key: `(path, len, seal_id, footer_sha256, dev, ino, mtime, ctime)`. v7 `.blocks` key validates BOTH `.blocks` and `.idx.json` `(dev, ino, mtime, ctime, len, idx_meta_checksum, seal_id, payload_len)`. Evict on unlink/prune.
+   - Discovery validates each stream directory individually, refreshes active `.len` and `pruned.json` independently, and retries up to 3 times on `ENOENT`/identity change (bypassing ambiguous cache hits or reporting a gap if retries exhaust).
+5. **Mergeable vectorized execution & step-batched series-major metric fusion**:
+   - Per-block dense dict-code `GROUP BY` runs ONLY when `Engine::mergeable()`, predicates depend solely on pushed columns, window membership is uniform (or `ignores_time`), grouping keys have exact missing/invalid handling, and reducers are associative; otherwise fall back to ordered projected `RowSlots` preserving global admission and overflow accounting.
+   - Series-major `MetricPlanV1` fusion runs ONLY for `sum|count|avg|min|max` over `rate|increase|*_over_time` of a single `select` node with NO subqueries, NO binary joins, NO histograms, and NO classic `le`-labeled counter buckets (`classic_resets` excluded), verifying post-rollup nameless label uniqueness (`METRIC_DUPLICATE`) and preserving canonical reduction order. Execute in bounded step batches (e.g. 16–64 steps), admitting accumulator memory upfront, charging per-step evidence/window/work/output/pacer limits, and emitting only completed prefix steps with `compute_budget_exceeded` on exhaustion.
+6. **Config-backed `vela maintain --force-compact` & borrowed OTLP ingest**:
+   - `--force-compact` (mutually exclusive with `--verify`) requires `--config` (or persisted validated policy) for authoritative disk/resident/lateness/width budgets; resolves `--dir` / `--data-dir` to the single canonical `raw-metrics-v1` root (rejecting missing/mismatched stores), preserves `EvidenceAccess`/ACLs, acquires `owner.lock` BEFORE any mutation, calculates headroom first, promotes open and closed L0 partitions (`>= 1` L0 input) to L1 in bounded slices until done or deferred (never deleting retained evidence on space deferral).
+   - Borrowed OTLP log/trace ingest avoids intermediate `serde_json::Value` map churn while preserving pre-persistence scrubbing (`req-b20011`, `req-e1d001`).
 
 ## Migration / Compatibility
 
-- Zero breaking changes to active files (`active-<n>.jsonl` + `.len` + `Vela-Log-Position`), `pruned.json`, `policy.json`, or `raw-metrics-v1/` (`WAL2`/`CLB2`/`CLB3`).
-- New sealed log/trace generations publish `seg-<n>.col` (`VLC1`) + v8 `seg-<n>.idx.json` (atomic `.tmp` -> `fsync` -> rename `.col` -> `.tmp` -> `fsync` -> rename `.idx.json` -> `sync_dir` -> unlink raw); existing v5/v6/v7 `seg-<n>.jsonl.zst` + `seg-<n>.blocks` remain 100% readable and verifiable indefinitely.
-- Readers select exactly one representation per generation (`seg-<n>.col` via v8 idx, OR `seg-<n>.jsonl.zst` via v5–v7 idx, OR committed prefix of `active-<n>.jsonl`), never two. Interrupted `seg-<n>.col.tmp` / orphan `.col` without v8 `.idx.json` are ignored/reclaimed cleanly on owner reopen.
+- Active files (`active-<n>.jsonl`, `.len`, `Vela-Log-Position`), `pruned.json`, `policy.json`, and `raw-metrics-v1/` remain compatible; legacy v5–v7 `seg-<n>.jsonl.zst` + `.blocks` stay 100% readable and verifiable.
+- **Crash-safe publication & recovery (`req-6p2t8d`)**: reserve full peak bytes (`.col` + `.idx.json`) before staging; write with no-follow evidence writers preserving `EvidenceAccess`/ACLs (`seg-<n>.col.tmp` -> `fsync` -> rename `.col` -> v8 `.idx.json.tmp` carrying `raw_prefix_sha256` & `raw_prefix_len` -> `fsync` -> rename `.idx.json` -> `sync_dir` -> unlink raw). Retain raw on reservation/write failure.
+- When both raw and `.col` coexist after a crash, NEVER retire or hide raw on footer trust alone: validate every `.col` chunk `CRC32C` AND verify `SHA-256(committed_raw_prefix) == raw_prefix_sha256` (plus record count) before retiring raw; preserve conflicts as unreadable on mismatch. Never delete an indexless `.col` unless an equivalent committed raw copy or durable pruning is proven; otherwise preserve the file, reserve its generation number, and report incomplete coverage.
 
 ## Delta
 
@@ -51,16 +56,21 @@ Each stream has `policy.json` and numbered `active-<n>.jsonl` raw
 generations (zero-padded generation numbers), with committed-length
 sidecars (`.len`). Rotation on size, age or idleness (no record for
 `seal_idle_seconds`, default 60, `0` disables, in a generation of at least
-64 KiB; only between batches) seals a generation and publishes an immutable
-columnar segment `seg-<n>.col` (`VLC1`) and its version 8 `.idx.json`
-commit marker before retiring raw input (syncing payload, index, and parent
-directory in order). `vela serve`'s `StreamManager` periodically invokes
-idle sealing on open log and trace streams in its background maintenance
-loop so idle active generations seal without waiting for offline
-`vela maintain`. Generation identity comes from filenames rather than
-trusting the index's file field. Readers select one representation of a
-generation (`seg-<n>.col`, legacy `seg-<n>.jsonl.zst`, or active raw), not
-multiple. Older `.jsonl.zst` layouts (v5–v7) remain fully readable.
+64 KiB; only between batches) seals a generation, reserving full peak bytes
+and publishing immutable columnar `seg-<n>.col` (`VLC1`) and its version 8
+`.idx.json` commit marker (preserving `EvidenceAccess`/ACLs via no-follow
+writers, syncing payload, index, and parent directory in order) before
+retiring raw input; retain raw on failure. `vela serve`'s `StreamManager`
+periodically invokes idle sealing on open log and trace streams so idle
+generations seal without waiting for offline `vela maintain`. Generation
+identity comes from filenames rather than trusting the index's file field.
+Readers select one verified representation per generation (`seg-<n>.col`,
+legacy `seg-<n>.jsonl.zst`, or active raw), never multiple; when raw and
+`.col` coexist after a crash, retire or supersede raw only after full chunk
+`CRC32C` and `raw_prefix_sha256` replacement validation (`req-6p2t8d`).
+Indexless `.col` payloads without a proven committed raw copy or durable
+pruning are preserved as unreadable with their generation reserved. Older
+`.jsonl.zst` layouts (v5–v7) remain fully readable.
 
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::records_are_readable_before_and_after_compression_exactly_once`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::legacy_layout_stays_readable_and_sidecar_file_field_is_not_trusted`
@@ -70,26 +80,30 @@ multiple. Older `.jsonl.zst` layouts (v5–v7) remain fully readable.
 
 New columnar segment indexes use version 8 (`format: "vlc1"`). Metadata
 contains generation filename, min/max effective timestamps, record/byte
-counts, severity counts, services, ID/code presence, `seal_id`, payload
-length, `footer_sha256`, and a metadata checksum. Trust a version 8 index
-only when its checksum matches, `seg-<n>.col` has the indexed generation
-name and exact byte length, and the 64-byte `VLC1` trailer matches
-`seal_id`, `generation`, and footer bounds (verifying `footer_sha256` over
-the header, compressed footer, and trailer before trusting block metadata
-or filters); establishing trust reads zero data chunks. Cache verified immutable
-segment footers and legacy v7 block indexes in a bounded process-wide LRU
-cache (`<= 64 MiB` total, `<= 16 MiB` per entry) keyed by `(path, len,
-seal_id, footer_sha256, dev, ino, mtime, ctime)` with upfront conservative
-memory accounting and eviction on unlink/prune.
+counts, joint `(service, level, count)` summaries, ID/code presence,
+`seal_id`, payload length, `raw_prefix_sha256`, `raw_prefix_len`,
+`footer_sha256`, and a metadata checksum. Trust a version 8 index only when
+its checksum matches, `seg-<n>.col` has the indexed generation name and
+exact length, and reading the 16-byte header, 64-byte trailer, and
+compressed footer from one open file confirms matching `seal_id`,
+`generation`, `flags`, exact footer bounds, and `SHA-256(header ||
+compressed_footer || trailer) == footer_sha256`; establishing trust reads
+zero data chunks. Cache verified immutable v8 footers and v7 block indexes
+in a bounded process-wide LRU (`<= min(64 MiB, configured process memory)`,
+`<= 16 MiB` per entry, charging retained and pinned in-flight bytes until
+release, bypassing on exhaustion). Validate all sidecar identities on cache
+hit (both `.blocks` and `.idx.json` for v7; `(path, len, seal_id,
+footer_sha256, dev, ino, mtime, ctime)` for v8) and evict on unlink/prune.
+Validate stream directories per directory, refresh `.len`/`pruned.json`
+independently, and retry discovery up to 3 times on races before reporting
+a gap.
 
-Retain version 7 (`.jsonl.zst` seal trailer), v6, and v5 decoding and
-trust checks intact. Indexes may eliminate impossible matches only when
-trusted; invalid or incomplete filters must never silently exclude
-matches. Integrity mismatches, including any damaged column chunk or data
-frame that a scan reads, are reported as unreadable even if other rows can
-be recovered.
+Retain version 7, v6, and v5 decoding and trust checks intact. Indexes may
+eliminate impossible matches only when trusted; invalid or incomplete
+filters must never silently exclude matches. Integrity mismatches in any
+read chunk or frame are reported as unreadable.
 
-- Verified-by: manual:Mix v5, v6, v7 and v8 (`VLC1`), exceed filter budgets, corrupt metadata, trailer, footer and column chunks independently, and copy a same-length payload of another seal.
+- Verified-by: manual:Mix v5, v6, v7 and v8 (`VLC1`), exceed filter budgets, corrupt header, metadata, trailer, footer and column chunks independently, and copy a same-length payload of another seal.
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::round15_full_digest_len_zero_recovery_corrupt_pruned_reopen_and_stats`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::round16_meta_integrity_mismatch_orphan_idx_and_duplicate_ledger_keys`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::v6_overflow_never_publishes_partial_search_sets`
@@ -102,39 +116,39 @@ be recovered.
 ### MODIFIED req-bk7x2m @ sha256:8bb3da42c866: Columnar segment format (`VLC1`) and block indexing
 
 Seal new generations into single-file immutable columnar segments
-`seg-<n>.col` (`VLC1`, version 1) partitioned into independent row-group
-blocks (4,096–8,192 rows, `<= 16 MiB` decoded per block, allowing one
-oversized record up to `MAX_RECORD_LINE_BYTES`). Each column chunk is
-independently zstd-compressed with a 4-byte `CRC32C` content checksum and
-exact `(offset, compressed_len, decoded_len)` in the authenticated footer;
-readers validate all arithmetic and allocation bounds before reading and
-verify `CRC32C` on every touched chunk.
+`seg-<n>.col` (`VLC1`, version 1) using little-endian fixed ints, shortest
+LEB128 varints, and explicit codec tags, partitioned into row-group blocks
+(target 4,096–8,192 rows, `<= 16 MiB` decoded per block, allowing short
+final, byte-limited, single oversized record up to `MAX_RECORD_LINE_BYTES`,
+and empty/definition-only generations). Enforce hard footer/decoder caps
+(`footer_compressed_len <= 16 MiB`, `footer_decoded_len <= 32 MiB`, zstd
+window `<= 1 MiB`, `block_count <= 65_536`, non-overlapping contiguous
+chunk coverage `[16 .. footer_offset)`) BEFORE allocation or decompression,
+and verify each touched column chunk's decoded `CRC32C` against its footer
+entry.
 
-Encode structural fields in typed columns (`effective_ns` 2nd-order DoD,
-`received`/`observed` deltas, `ordinal` stride, dictionary-coded `def_id`,
-`level`, `service`, `event_name`, raw 16 B binary `trace_id` dict, raw 8 B
-`span_id`, in-block `parent_span_id` row index with raw 8 B fallback, and
-typed `otel.span` metadata). Encode UTF-8 string bodies with deterministic
-lossless CLP-style template splitting only when byte-exact reconstruction
-matches every row bit-for-bit, otherwise raw dict/zstd string fallback;
-preserve non-string OTLP bodies and legacy/extra fields losslessly. Rank
-attribute keys per block: top-K (`<= 64`) get dedicated typed columns
-(`Bool`, `Int64`, `Float64`, `String`, or `MixedJson` fallback) while
-long-tail keys spill into one compact overflow column; record
-`dedicated_keys`, `overflow_keys`, and `over_budget_keys` in block
-metadata.
+Preserve 100% lossless `LogRecord` and committed `Position` fidelity:
+persist epoch marker runs, committed `(start_byte, end_byte)` line bounds,
+definition bindings, source-time presence/explicit-zero flags, `severity_number`,
+`severity_text`, `flags`, dropped counts, redaction provenance, exact
+`f64` `duration_ms`, raw binary + string-fallback `trace_id`/`span_id`/
+`parent_span_id`, deterministic bit-exact CLP template splitting (UTF-8
+string bodies only, with raw fallback), top-K (`<= 64`) typed attribute
+columns + compact overflow column, and mandatory `residual_json` whenever
+typed reconstruction would differ from the canonical stored record.
 
-Filters may have false positives and never false negatives; omit any filter
-that exceeds budget or cannot be built cleanly. Build segment-level and
-per-block pure-Rust 3-wise Binary Fuse (`BinaryFuse8`) filters over raw
-`trace_id`, `span_id`, ASCII letter-run 3-byte fragments + delimited words
-for searchable text, and exact `(key, value)` attribute pairs under every
-reachable path (keying non-strings by JSON text; dropping highest-cardinality
-keys first under size caps). Prune a block on attribute equality only when
-the key is absent from both `dedicated_keys` and `overflow_keys`, or when
-the key is not marked `over_budget` and its trusted filter or column
-dictionary/zone-map excludes the value. Retain full read compatibility for
-legacy v7 `seg-<n>.jsonl.zst` + `seg-<n>.blocks`.
+Store per-block joint `(service_id, level, count)` tuples, conservative
+`Option<f64>` `max_duration_ms`, bounded complete logical-path presence
+metadata (with `key_directory_overflow` disabling absence pruning),
+`over_budget_keys`, and `has_noncanonical_id` flags. Build versioned
+pure-Rust `BinaryFuse8` (`v1`, fixed hash/seed/geometry wire format with
+post-build self-check and golden vectors; omit on failure) using the shared
+`v2` ASCII-folded alphanumeric (`[0-9a-z]`) trigram+word tokenizer for
+text, domain-tagged canonical/string IDs, and reachable `(path, value)`
+pairs (dropping highest-cardinality keys first under size caps). Propagate
+any omitted/over-budget block key to segment-level unknown state so neither
+segment nor block filters ever false-negative prune. Retain full read
+compatibility for legacy v7 `seg-<n>.jsonl.zst` + `seg-<n>.blocks`.
 
 - Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::every_block_decodes_alone_with_its_own_definitions`
 - Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::a_search_text_can_start_and_end_within_words`
@@ -158,9 +172,10 @@ those of a full scan, except that damage in a skipped block or unreferenced
 column is not reported when it cannot change the answer.
 
 Answer counts by service and level, with an optional time range, directly
-from trusted block/footer counts for blocks wholly inside the range; decode
-boundary blocks. Never mix index counts and row decoding for the same
-block. Replay and `--verify` read full blocks/generations.
+from trusted joint `(service, level, count)` block entries for blocks
+wholly inside the range when no other predicates require row evidence;
+decode boundary or filtered blocks. Never mix index counts and row decoding
+for the same block. Replay and `--verify` read full blocks/generations.
 
 - Verified-by: `test:rust/crates/vela-cli/tests/blocks.rs::answers_do_not_depend_on_the_block_index`
 - Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::damage_in_one_block_leaves_the_others`
@@ -171,17 +186,22 @@ block. Replay and `--verify` read full blocks/generations.
 
 `vela maintain --verify` reads every sealed segment (`VLC1` `seg-<n>.col`
 and legacy `seg-<n>.jsonl.zst`) in full within the background read limit
-and checks it against its index: seal binding, footer SHA-256 (for `VLC1`),
-every column chunk / frame content checksum, decoded lengths, and exact
-record count. It needs no owner lock and runs while the owner is live,
-reporting each damaged generation and exiting non-zero on damage without
-mutating disk state. `vela serve` does not reread sealed segments, and
-readers ignore legacy `checks.json`.
+and checks it against its index: seal binding, `VLC1` header/footer/trailer
+SHA-256, every column chunk / frame content checksum, decoded lengths, and
+exact record count. It needs no owner lock, runs while the owner is live,
+reports each damaged generation, exits non-zero on damage without mutating
+disk state, and is mutually exclusive with `--force-compact`. `vela serve`
+does not reread sealed segments, and readers ignore legacy `checks.json`.
 
-`vela maintain --force-compact` (for a raw-metrics store or `--data-dir`)
-acquires `owner.lock`, seals active `WAL2`, and promotes eligible L0 blocks
-into L1 within configured disk and memory caps via atomic `CURRENT`
-publication without waiting for the idle `quiet_ns` delay.
+`vela maintain --force-compact` requires `--config` (or persisted validated
+policy) for authoritative global/metric disk caps, resident limits, block
+width, and lateness. It resolves `--dir`/`--data-dir` unambiguously to the
+existing canonical `raw-metrics-v1` root (rejecting missing or mismatched
+stores), preserves `EvidenceAccess`/ACLs, acquires `owner.lock` before any
+mutation, computes available headroom first, seals active `WAL2`, and
+promotes eligible open and closed L0 partitions (`>= 1` L0 input) into L1
+in bounded slices until complete or explicitly deferred (never deleting
+retained evidence when space is insufficient).
 
 - Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::verify_reads_every_frame_and_records_nothing`
 - Verified-by: `test:rust/crates/vela-cli/tests/blocks.rs::maintain_verify_reports_damage_while_the_owner_runs`
@@ -195,22 +215,25 @@ substring in message/code/string fields, and field equality (string value
 or serialized JSON). Combine simple predicates and any Boolean filter
 conjunctively.
 
-For `--contains`, use only necessary fragments from ASCII alphanumeric
-runs of at least three bytes in the folded needle, indexing those same
-runs over every decoded searchable value. A whole-token miss cannot
-exclude an infix match. On `VLC1` segments, trusted Binary Fuse filters,
-column dictionaries, zone maps, and sound CLP template checks may exclude
-impossible blocks or narrow candidate rows (short-circuiting template
-literals that already contain the needle and verifying reconstructed text
-whenever a match could span variable boundaries). Skip only on a trusted
-negative for a required fragment, `trace_id`/`span_id`, or necessary
-attribute equality when `overflow_keys` and `over_budget_keys` prove
-absence. Scan candidates normally on positives, short/unsupported needles,
-missing filters, legacy v5–v7, and raw generations. Preserve corruption
-reporting, suffix order, and coverage, charging index and chunk reads to
-active compute limits.
+For `--contains`, both writer and reader use the unified `v2` ASCII-folded
+alphanumeric (`[0-9a-z]`) tokenizer over every decoded searchable value,
+probing only necessary overlapping 3-byte fragments and delimited whole
+runs. On `VLC1` segments, trusted `BinaryFuse8` filters, column dicts, and
+zone maps may exclude impossible blocks; for CLP template bodies, a literal
+match in the template short-circuits positively, while templates with
+variables are never skipped negatively unless the block's trusted `v2`
+trigram filter excludes the needle (otherwise evaluating variable values or
+reconstructed text per row/variable tuple with `memchr::memmem`). Prune on
+logical attribute equality ONLY when the complete logical-path directory
+(`!key_directory_overflow`, respecting resource/structural precedence)
+proves absence or when `!over_budget` and the trusted filter/dict excludes
+the value; disable negative ID probes whenever `has_noncanonical_id` or
+application `span_id` fallback applies. Scan candidates normally on
+positives, short/unsupported needles, omitted/unknown filters, legacy
+v5–v7, and raw generations, preserving corruption reporting, suffix order,
+coverage, and compute-limit charges.
 
-- Verified-by: manual:Compare optimized and forced scans across VLC1, v5-v7, and raw generations for infixes, CLP variable boundaries, punctuation, JSON escapes, mixed case, Unicode, attribute equality, overflow keys, nested/typed values, and Binary Fuse false positives.
+- Verified-by: manual:Compare optimized and forced scans across VLC1, v5-v7, and raw generations for mixed alphanumeric infixes, CLP variable matches, nested/logical paths, noncanonical/attribute IDs, JSON escapes, Unicode, and BinaryFuse8 false positives.
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::service_filter_matches_the_same_records_before_and_after_compression`
 - Verified-by: `test:rust/crates/vela-core/src/lib.rs::rfc3339_and_service_matching_work`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::v6_search_matches_full_scan_with_v5_missing_filters_and_raw`
@@ -228,25 +251,28 @@ trees for unreferenced fields:
 
 - Warm scalar predicate evaluation performs zero heap allocations.
 - On `VLC1` segments, read only columns referenced by the plan, evaluate
-  predicates once per unique dictionary/CLP-template entry into selection
-  vectors, and aggregate dictionary-coded `GROUP BY` columns directly into
-  per-block dense code counters before merging into the reduction engine.
+  predicates into selection vectors, and use per-block dense dict-code
+  `GROUP BY` counters ONLY when `Engine::mergeable()`, predicates depend
+  solely on pushed columns, window membership is uniform (or
+  `ignores_time`), grouping keys preserve exact missing/invalid semantics,
+  and reducers are associative; otherwise feed ordered projected `RowSlots`
+  preserving global group admission and overflow accounting.
 - For pure `MetricPlanV1` `sum|count|avg|min|max` over `rate|increase|*_over_time`
-  of a single `select` node (without subqueries, binary joins, or
-  histograms), fuse evaluation in series-major order: precompute each
-  series' target group key once across all steps and sweep its contiguous
-  `Numbers` slice with a sliding `[lo, hi)` window, preserving exact
-  `req-p2e002` counter semantics, stale boundaries, predecessor loss,
-  `Coverage`, `Quality`, and `[compute.limits]`.
+  of a single `select` node (excluding subqueries, binary joins, histograms,
+  and classic `le`-labeled counter buckets), fuse evaluation in bounded
+  step batches in series-major order: verify post-rollup nameless label
+  uniqueness (`METRIC_DUPLICATE`), preserve canonical reduction order,
+  pre-admit accumulator memory, collect per-step evidence (including empty
+  windows) and `[compute.limits]` charges, and emit only completed prefix
+  steps (with `compute_budget_exceeded` on exhaustion) while preserving
+  exact `req-p2e002` semantics.
 - Live `vela serve` compiles active rules into a shared dispatch graph that
   extracts overlapping fields, evaluates shared predicates, and updates
   equivalent reductions once per record.
-- Raw-byte prefilters and columnar pushdowns are emitted only when provably
-  necessary; optimized execution must match reference execution on both
-  results and coverage (`optimized_scan == reference_scan`).
-- Integrity checks must report every damaged column chunk or frame that a
-  scan reads and preserve v5/v6 payload corruption detection; trusting a v7
-  or v8 index reads zero data chunks/frames.
+- Optimized execution must match reference execution on results, ordering,
+  truncation, and coverage (`optimized_scan == reference_scan`), reporting
+  every damaged read chunk/frame while trusting v7/v8 indexes without
+  reading data chunks/frames.
 
 - Verified-by: `test:rust/crates/vela-cel/tests/alloc.rs::both_tiers_are_allocation_free`
 - Verified-by: `test:rust/crates/vela-cli/tests/live_alloc.rs::warmed_live_dispatch_does_not_allocate`
@@ -260,4 +286,4 @@ trees for unreferenced fields:
 
 - Verified-by: `check:check`
 - Verified-by: `check:release-tooling-check`
-- Verified-by: `manual:Run full 4-dataset just bench-sota after Phase E2; confirm VLC1 + legacy v5-v7 differential parity, crash/corruption tests, struct <= 105 B/rec, loghub <= 13 B/rec, traces <= 86 B/span, trace_by_id <= 2 ms, attr_eq/groupby/error_group_topk <= 20 ms, and metrics <= 1.0 B/sample with sum_by_rate_range_1h <= 15 ms.`
+- Verified-by: `manual:Run full 4-dataset just bench-sota after Phase E2 (reporting steady-state, post-maintain, and any deferred compaction honestly); confirm VLC1 + v5-v7 differential parity, committed Position parity, crash/corruption tests, struct <= 105 B/rec, loghub <= 13 B/rec, traces <= 86 B/span, trace_by_id <= 2 ms, attr_eq/groupby/error_group_topk <= 20 ms, and metrics <= 1.0 B/sample with sum_by_rate_range_1h <= 15 ms.`
