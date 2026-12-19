@@ -7,6 +7,7 @@ export default defineSpecChange({
   kind: "architecture",
   areas: [
     "core",
+    "compute",
     "meta",
     "edge",
     "query",
@@ -18,6 +19,7 @@ export default defineSpecChange({
     "contracts",
     "integration",
     "release",
+    "tooling",
   ],
   targets: [
     "specs/architecture/system.md",
@@ -35,6 +37,8 @@ export default defineSpecChange({
     "specs/domains/records.md",
     "specs/domains/traces.md",
     "specs/domains/distribution.md",
+    "specs/domains/webhooks.md",
+    "specs/domains/compute.md",
   ],
   created: "2026-12-19T00:16:09.843Z",
   refs: ["adr-0010", "chg-n0s034"],

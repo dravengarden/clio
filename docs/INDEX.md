@@ -63,6 +63,7 @@ from the documents above, the product contract and reference documents
 describe the shipped 0.3.0 behaviour (note: `product-contract.md` covers the foundational `vela-observability-fs` storage guarantees; see `integration.md`, `design/otel-blackbox.md`, and `spec/openapi.yaml` for 0.3.0 OTLP/HTTP and remote sinks).
 
 - [`design/otel-blackbox.md`](design/otel-blackbox.md) — Local OTel blackbox redesign, `RemoteSink`, and OpenAPI 3.1 contract
+- [`design/sota-storage-query.md`](design/sota-storage-query.md) — Target v0.4+ SOTA columnar storage, vectorized query execution, per-stream config overrides, and minimal agent/eval rebuilds
 - [`design/overview.md`](design/overview.md) — Historical 0.2 design overview
 - [`design/storage.md`](design/storage.md) — Plain-file storage modelled on journald and VictoriaMetrics, single owner, ingest pipe, legacy compatibility
 - [`design/data-model.md`](design/data-model.md) — OTel-native records, values, definitions, idempotent metrics, traces, event projection, legacy row mapping
