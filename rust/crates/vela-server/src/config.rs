@@ -9,6 +9,8 @@ use vela_core::{AlertSeverity, MAX_WEBHOOK_PAYLOAD_BYTES};
 use vela_fs::Policy;
 
 const DEFAULT_HTTP_LISTEN: &str = "127.0.0.1:4318";
+pub const DEFAULT_QUERY_MAX_CONCURRENT: usize = 4;
+pub const MAX_QUERY_MAX_CONCURRENT: usize = 64;
 static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -332,11 +334,131 @@ impl VelaConfig {
                 }
             }
         }
+        if self.server.query_socket_group.is_some()
+            && let Some(sock_parent) = self
+                .server
+                .query_socket
+                .as_deref()
+                .and_then(Path::parent)
+                .filter(|p| !p.as_os_str().is_empty())
+        {
+            for (field, secret) in &secrets {
+                match vela_fs::fs_security::path_overlaps_tree(secret, sock_parent) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        return Err(format!(
+                            "{field} `{}` must not be placed inside delegated query socket directory `{}` when server.query_socket_group is enabled",
+                            secret.display(),
+                            sock_parent.display()
+                        ));
+                    }
+                    Err(err) => {
+                        return Err(format!(
+                            "{field} `{}` cannot be verified outside delegated query socket directory `{}`: {err}",
+                            secret.display(),
+                            sock_parent.display()
+                        ));
+                    }
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// Resolve and validate `server.query_socket_group`, requiring `server.query_socket`.
+    pub fn resolve_query_socket_group(&self) -> Result<Option<u32>, String> {
+        let Some(group) = self.server.query_socket_group.as_deref() else {
+            return Ok(None);
+        };
+        if self.server.query_socket.is_none() {
+            return Err(
+                "server.query_socket_group requires server.query_socket to be configured".into(),
+            );
+        }
+        let gid = vela_fs::fs_security::resolve_assignable_group(group)
+            .map_err(|e| format!("server.query_socket_group `{group}`: {e}"))?;
+        Ok(Some(gid))
+    }
+
+    /// Validate `server.query_socket` settings (`query_max_concurrent`, collision with
+    /// `server.unix_socket`, and `query_socket_group`).
+    pub fn validate_query_socket_settings(&self) -> Result<(), String> {
+        if let Some(n) = self.server.query_max_concurrent
+            && !(1..=MAX_QUERY_MAX_CONCURRENT).contains(&n)
+        {
+            return Err(format!(
+                "server.query_max_concurrent must be between 1 and {MAX_QUERY_MAX_CONCURRENT}"
+            ));
+        }
+        if let Some(qs) = &self.server.query_socket {
+            if qs.as_os_str().is_empty() {
+                return Err("server.query_socket must not be empty".into());
+            }
+            if let Some(us) = &self.server.unix_socket
+                && !us.as_os_str().is_empty()
+                && unix_socket_paths_collide(qs, us)
+            {
+                return Err("server.query_socket must be distinct from server.unix_socket".into());
+            }
+        }
+        let _ = self.resolve_query_socket_group()?;
+        Ok(())
+    }
+
+    /// Build the default single-owner local `ExecPolicy` bound to `storage.data_dir`
+    /// and `machine` when `server.query_policy` is omitted.
+    #[must_use]
+    pub fn default_query_policy(&self) -> vela_query::exec::ExecPolicy {
+        vela_query::exec::ExecPolicy {
+            version: 1,
+            node: self.machine.clone(),
+            data_dir: Some(self.storage.data_dir.clone()),
+            sources: None,
+            jobs: None,
+            max_window_ms: 365 * 86_400_000,
+            max_bytes: vela_core::protocol::HARD_MAX_RESULT_BYTES,
+            max_rows: 10_000,
+            max_groups: 4_096,
+            allowed_ops: None,
+            force_redact: true,
+            allow_command_source: false,
+        }
+    }
+
+    /// Load and validate `server.query_policy` when configured, or return
+    /// [`Self::default_query_policy`].
+    pub fn resolve_query_policy(&self) -> Result<vela_query::exec::ExecPolicy, String> {
+        match &self.server.query_policy {
+            None => Ok(self.default_query_policy()),
+            Some(path) => {
+                if path.as_os_str().is_empty() {
+                    return Err("server.query_policy must not be empty".into());
+                }
+                let mut policy = vela_query::exec::ExecPolicy::load_file(path)
+                    .map_err(|e| format!("server.query_policy `{}`: {e}", path.display()))?;
+                if policy.data_dir.is_none() {
+                    policy.data_dir = Some(self.storage.data_dir.clone());
+                }
+                Ok(policy)
+            }
+        }
+    }
+
+    /// Compute limits passed to in-process `query_socket` execution so local
+    /// queries run at interactive/full speed without constrained 25% throttling.
+    #[must_use]
+    pub fn query_socket_compute_limits(&self) -> vela_compute::Limits {
+        vela_compute::Limits {
+            profile: Some("interactive".into()),
+            max_threads: self.limits.max_threads.or(self.compute.limits.max_threads),
+            max_memory_bytes: self.compute.limits.max_memory_bytes.clone(),
+            ..Default::default()
+        }
     }
 }
 
-/// A validated `VelaConfig` paired with secret file contents read during the same load.
+/// A validated `VelaConfig` paired with secret file contents and optional validated
+/// `query_policy` read during the same load.
 ///
 /// Passing `LoadedConfig` directly to runtime avoids TOCTOU drift between preflight
 /// validation and daemon startup.
@@ -344,6 +466,7 @@ impl VelaConfig {
 pub struct LoadedConfig {
     pub config: VelaConfig,
     pub webhook_secrets: BTreeMap<String, String>,
+    pub query_policy: Option<vela_query::exec::ExecPolicy>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -361,6 +484,19 @@ pub struct ServerConfig {
     /// Must be distinct from `storage.reader_group`. Defaults to `None` (private `0600` socket).
     #[serde(default)]
     pub unix_socket_group: Option<String>,
+    /// Optional local Unix domain socket serving read-only `QueryV1` -> `ResultV1` queries.
+    /// Does not replace the OTLP ingest listener requirement (`http_listen` / `unix_socket`).
+    #[serde(default)]
+    pub query_socket: Option<PathBuf>,
+    /// Optional local group granted `0660` connect access to `query_socket`. Defaults to private `0600`.
+    #[serde(default)]
+    pub query_socket_group: Option<String>,
+    /// Optional path to a read-only `ExecPolicy` TOML file enforced on `query_socket`.
+    #[serde(default)]
+    pub query_policy: Option<PathBuf>,
+    /// Maximum concurrent in-process queries served on `query_socket` (default 4, range 1..=64).
+    #[serde(default)]
+    pub query_max_concurrent: Option<usize>,
     #[serde(default = "default_max_request_bytes")]
     pub max_request_bytes: String,
 }
@@ -372,6 +508,10 @@ impl Default for ServerConfig {
             allow_non_loopback: false,
             unix_socket: None,
             unix_socket_group: None,
+            query_socket: None,
+            query_socket_group: None,
+            query_policy: None,
+            query_max_concurrent: None,
             max_request_bytes: default_max_request_bytes(),
         }
     }
@@ -398,6 +538,12 @@ impl ServerConfig {
                 }
             }
         }
+    }
+
+    #[must_use]
+    pub fn effective_query_max_concurrent(&self) -> usize {
+        self.query_max_concurrent
+            .unwrap_or(DEFAULT_QUERY_MAX_CONCURRENT)
     }
 }
 
@@ -997,12 +1143,13 @@ pub fn load_and_check_config_file(
             return Err(report);
         }
     };
-    let webhook_secrets = validate_config_and_load_secrets(&cfg, &mut report);
+    let (webhook_secrets, query_policy) = validate_config_and_load_secrets(&cfg, &mut report);
     if report.ok {
         Ok((
             LoadedConfig {
                 config: cfg,
                 webhook_secrets,
+                query_policy,
             },
             report,
         ))
@@ -1099,7 +1246,10 @@ pub fn validate_config(cfg: &VelaConfig, report: &mut ConfigCheckReport) {
 fn validate_config_and_load_secrets(
     cfg: &VelaConfig,
     report: &mut ConfigCheckReport,
-) -> BTreeMap<String, String> {
+) -> (
+    BTreeMap<String, String>,
+    Option<vela_query::exec::ExecPolicy>,
+) {
     if let Err((field, why)) = crate::limits::check(cfg) {
         report.error(
             format!("limits.{field}"),
@@ -1266,6 +1416,88 @@ fn validate_config_and_load_secrets(
             check_unix_socket_path("server.unix_socket", sock, socket_group_gid, report);
         }
     }
+    if let Some(n) = cfg.server.query_max_concurrent
+        && !(1..=MAX_QUERY_MAX_CONCURRENT).contains(&n)
+    {
+        report.error(
+            "server.query_max_concurrent",
+            "invalid_query_max_concurrent",
+            format!("server.query_max_concurrent must be between 1 and {MAX_QUERY_MAX_CONCURRENT}"),
+            Some("omit for the default (4) or choose a value in 1..=64"),
+        );
+    }
+    let query_socket_group_gid = if cfg.server.query_socket_group.is_some() {
+        if cfg.server.query_socket.is_none() {
+            report.error(
+                "server.query_socket_group",
+                "query_socket_group_without_socket",
+                "server.query_socket_group requires server.query_socket to be configured",
+                Some(
+                    "set `server.query_socket = \"/run/vela/query.sock\"` or remove `query_socket_group`",
+                ),
+            );
+        }
+        check_delegated_group(
+            "server.query_socket_group",
+            cfg.server.query_socket_group.as_deref(),
+            "invalid_query_socket_group",
+            "unassignable_query_socket_group",
+            report,
+        )
+    } else {
+        None
+    };
+    if let Some(qsock) = &cfg.server.query_socket {
+        if qsock.as_os_str().is_empty() {
+            report.error(
+                "server.query_socket",
+                "empty_query_socket",
+                "server.query_socket must not be empty",
+                Some("set `query_socket = \"/run/vela/query.sock\"` or omit it"),
+            );
+        } else {
+            if let Some(usock) = &cfg.server.unix_socket
+                && !usock.as_os_str().is_empty()
+                && unix_socket_paths_collide(qsock, usock)
+            {
+                report.error(
+                    "server.query_socket",
+                    "query_socket_collides_with_unix_socket",
+                    "server.query_socket must be distinct from server.unix_socket",
+                    Some("use a separate socket path such as `/run/vela/query.sock`"),
+                );
+            }
+            check_unix_socket_path("server.query_socket", qsock, query_socket_group_gid, report);
+        }
+    }
+    let query_policy = if let Some(path) = &cfg.server.query_policy {
+        if path.as_os_str().is_empty() {
+            report.error(
+                "server.query_policy",
+                "empty_query_policy",
+                "server.query_policy must not be empty",
+                Some("specify a readable ExecPolicy TOML file or omit `query_policy`"),
+            );
+            None
+        } else {
+            match cfg.resolve_query_policy() {
+                Ok(policy) => Some(policy),
+                Err(err) => {
+                    report.error(
+                        "server.query_policy",
+                        "invalid_query_policy",
+                        err,
+                        Some("verify the path is readable and conforms to ExecPolicy TOML"),
+                    );
+                    None
+                }
+            }
+        }
+    } else if cfg.server.query_socket.is_some() {
+        Some(cfg.default_query_policy())
+    } else {
+        None
+    };
     check_size_field(
         "server.max_request_bytes",
         &cfg.server.max_request_bytes,
@@ -1733,7 +1965,48 @@ fn validate_config_and_load_secrets(
         }
     }
 
-    webhook_secrets
+    if cfg.server.query_socket_group.is_some()
+        && let Some(sock_parent) = cfg
+            .server
+            .query_socket
+            .as_deref()
+            .and_then(Path::parent)
+            .filter(|p| !p.as_os_str().is_empty())
+    {
+        for (field, secret) in cfg.configured_secret_paths() {
+            match vela_fs::fs_security::path_overlaps_tree(&secret, sock_parent) {
+                Ok(false) => {}
+                Ok(true) => {
+                    report.error(
+                        field,
+                        "secret_inside_delegated_tree",
+                        format!(
+                            "secret file `{}` overlaps delegated query socket directory `{}`",
+                            secret.display(),
+                            sock_parent.display()
+                        ),
+                        Some(
+                            "store credentials and tokens outside the delegated query socket directory",
+                        ),
+                    );
+                }
+                Err(err) => {
+                    report.error(
+                        field,
+                        "secret_inside_delegated_tree",
+                        format!(
+                            "secret file `{}` cannot be verified outside delegated query socket directory `{}`: {err}",
+                            secret.display(),
+                            sock_parent.display()
+                        ),
+                        Some("use a real, directly resolvable private path outside the delegated query socket directory"),
+                    );
+                }
+            }
+        }
+    }
+
+    (webhook_secrets, query_policy)
 }
 
 fn check_sink_name(
@@ -1858,6 +2131,26 @@ fn resolve_against_cwd(path: &Path) -> PathBuf {
     } else {
         std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
     }
+}
+
+pub(crate) fn unix_socket_paths_collide(a: &Path, b: &Path) -> bool {
+    let ra = resolve_against_cwd(a);
+    let rb = resolve_against_cwd(b);
+    if ra == rb {
+        return true;
+    }
+    let norm = |p: &Path| -> PathBuf {
+        if let Ok(c) = std::fs::canonicalize(p) {
+            return c;
+        }
+        if let (Some(parent), Some(name)) = (p.parent(), p.file_name())
+            && let Ok(cp) = std::fs::canonicalize(parent)
+        {
+            return cp.join(name);
+        }
+        p.to_path_buf()
+    };
+    norm(&ra) == norm(&rb)
 }
 
 fn check_delegated_group(
@@ -3595,6 +3888,158 @@ fn shortened_max_age_emits_preflight_warning_without_failing() {
         "unexpected warning when keeping unlimited max_age: {:?}",
         rep_keep.diagnostics
     );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn query_socket_preflight_validation_checks() {
+    let base = std::env::temp_dir().join(format!("vela-query-socket-cfg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let data = base.join("data");
+    let sock_dir = base.join("run");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&sock_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let write_and_check = |name: &str, server_block: &str| {
+        let p = base.join(name);
+        std::fs::write(
+            &p,
+            format!(
+                "machine = \"node-1\"\n[server]\n{server_block}\n[storage]\ndata_dir = \"{}\"\n",
+                data.display()
+            ),
+        )
+        .unwrap();
+        load_and_check_config_file(&p)
+    };
+
+    // 1. query_socket does NOT replace the OTLP ingest listener requirement.
+    let err = write_and_check(
+        "no-ingest.toml",
+        &format!(
+            "http_listen = \"\"\nquery_socket = \"{}\"",
+            sock_dir.join("q.sock").display()
+        ),
+    )
+    .unwrap_err();
+    assert!(
+        err.diagnostics.iter().any(|d| d.code == "no_listener"),
+        "{:?}",
+        err.diagnostics
+    );
+
+    // 2. Reject query_socket equal to unix_socket.
+    let same = sock_dir.join("shared.sock");
+    let err = write_and_check(
+        "collide.toml",
+        &format!(
+            "unix_socket = \"{}\"\nquery_socket = \"{}\"",
+            same.display(),
+            same.display()
+        ),
+    )
+    .unwrap_err();
+    assert!(
+        err.diagnostics
+            .iter()
+            .any(|d| d.code == "query_socket_collides_with_unix_socket"),
+        "{:?}",
+        err.diagnostics
+    );
+
+    // 3. Reject query_socket_group without query_socket.
+    let err = write_and_check("group-only.toml", "query_socket_group = \"wheel\"").unwrap_err();
+    assert!(
+        err.diagnostics
+            .iter()
+            .any(|d| d.code == "query_socket_group_without_socket"),
+        "{:?}",
+        err.diagnostics
+    );
+
+    // 4. Reject query_max_concurrent outside 1..=64.
+    for bad in [0_usize, 65] {
+        let err = write_and_check(
+            &format!("conc-{bad}.toml"),
+            &format!(
+                "query_socket = \"{}\"\nquery_max_concurrent = {bad}",
+                sock_dir.join("q.sock").display()
+            ),
+        )
+        .unwrap_err();
+        assert!(
+            err.diagnostics
+                .iter()
+                .any(|d| d.code == "invalid_query_max_concurrent"),
+            "{:?}",
+            err.diagnostics
+        );
+    }
+
+    // 5. Reject invalid query_policy file (e.g. force_redact = false).
+    let bad_policy = base.join("bad-policy.toml");
+    std::fs::write(&bad_policy, "version = 1\nforce_redact = false\n").unwrap();
+    let err = write_and_check(
+        "bad-policy-cfg.toml",
+        &format!(
+            "query_socket = \"{}\"\nquery_policy = \"{}\"",
+            sock_dir.join("q.sock").display(),
+            bad_policy.display()
+        ),
+    )
+    .unwrap_err();
+    assert!(
+        err.diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_query_policy"),
+        "{:?}",
+        err.diagnostics
+    );
+
+    // 6. Valid query_socket with custom query_policy loads and caches ExecPolicy during preflight.
+    let good_policy = base.join("good-policy.toml");
+    std::fs::write(
+        &good_policy,
+        "version = 1\nnode = \"edge-q\"\nallowed_ops = [\"status\", \"plan\"]\nmax_rows = 50\n",
+    )
+    .unwrap();
+    let (loaded, rep) = write_and_check(
+        "ok-policy-cfg.toml",
+        &format!(
+            "http_listen = \"127.0.0.1:0\"\nquery_socket = \"{}\"\nquery_policy = \"{}\"\nquery_max_concurrent = 8",
+            sock_dir.join("q.sock").display(),
+            good_policy.display()
+        ),
+    )
+    .unwrap();
+    assert!(rep.ok, "{:?}", rep.diagnostics);
+    let pol = loaded.query_policy.expect("preloaded query_policy");
+    assert_eq!(pol.node, "edge-q");
+    assert_eq!(pol.data_dir.as_deref(), Some(data.as_path()));
+    assert_eq!(loaded.config.server.effective_query_max_concurrent(), 8);
+
+    // 7. Valid query_socket without query_policy builds default local policy bound to machine & data_dir.
+    let (loaded_default, rep_default) = write_and_check(
+        "ok-default-cfg.toml",
+        &format!(
+            "http_listen = \"127.0.0.1:0\"\nquery_socket = \"{}\"",
+            sock_dir.join("q2.sock").display()
+        ),
+    )
+    .unwrap();
+    assert!(rep_default.ok, "{:?}", rep_default.diagnostics);
+    let def_pol = loaded_default.query_policy.expect("default query_policy");
+    assert_eq!(def_pol.node, "node-1");
+    assert_eq!(def_pol.data_dir.as_deref(), Some(data.as_path()));
+    assert!(def_pol.allowed_ops.is_none());
 
     let _ = std::fs::remove_dir_all(&base);
 }

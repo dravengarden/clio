@@ -263,8 +263,7 @@ def run_engine(name, kind, src, enc, qs, expected, ctx, args, bins, limits, work
         traceback.print_exc()
     finally:
         try:
-            if name != "vela" or eng.server.proc.poll() is None:
-                eng.server and eng.server.stop()
+            eng.stop()
         except Exception:  # noqa: BLE001
             pass
         if not args.keep:

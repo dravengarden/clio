@@ -22,6 +22,7 @@ vela-observability-compute.workspace = true
 vela-observability-cel.workspace = true
 vela-observability-promql.workspace = true
 vela-observability-fs.workspace = true
+vela-observability-query.workspace = true
 bytes.workspace = true
 vela-observability-otlp.workspace = true
 flate2.workspace = true

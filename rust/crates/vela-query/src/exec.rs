@@ -278,6 +278,39 @@ impl ExecPolicy {
     }
 }
 
+/// Build a local leaf `QueryContext` from an [`ExecPolicy`].
+pub fn build_leaf_context(
+    policy: &ExecPolicy,
+    default_data_dir: Option<PathBuf>,
+    limits: Option<vela_compute::Limits>,
+) -> Result<QueryContext> {
+    Ok(QueryContext {
+        node_id: policy.node.clone(),
+        jobs: policy
+            .jobs
+            .as_deref()
+            .map(crate::jobs::load)
+            .transpose()?
+            .unwrap_or_default(),
+        data_dir: policy.data_dir.clone().or(default_data_dir),
+        dirs: Vec::new(),
+        sources: policy.sources.clone(),
+        targets: None,
+        policy: policy.admission(),
+        limits,
+    })
+}
+
+/// Parse, validate, force `TargetSelector::Local`, and execute one `QueryV1`
+/// JSON line against a local leaf `QueryContext`.
+pub fn execute_exec_query_line(trimmed: &str, ctx: &QueryContext) -> Result<ResultV1<Value>> {
+    let mut query: QueryV1 = serde_json::from_str(trimmed).context("decode QueryV1 JSON")?;
+    query.validate().map_err(|e| anyhow::anyhow!("{e}"))?;
+    // Exec leaves execute locally only (single-level federation invariant).
+    query.targets = TargetSelector::Local;
+    crate::execute_local_query(&query, ctx)
+}
+
 /// Read one bounded JSON `QueryV1` from `reader`, enforce `policy`, execute
 /// locally (refusing recursive remote fan-out from an exec leaf), and write
 /// compact JSON `ResultV1<Value>` to `writer`.
@@ -301,27 +334,8 @@ pub fn serve_exec_once<R: Read, W: Write>(
         writer.flush()?;
         trimmed = read_request(&mut reader)?;
     }
-    let mut query: QueryV1 = serde_json::from_str(&trimmed).context("decode QueryV1 JSON")?;
-    query.validate().map_err(|e| anyhow::anyhow!("{e}"))?;
-    // Exec leaves execute locally only (single-level federation invariant).
-    query.targets = TargetSelector::Local;
-
-    let ctx = QueryContext {
-        node_id: policy.node.clone(),
-        jobs: policy
-            .jobs
-            .as_deref()
-            .map(crate::jobs::load)
-            .transpose()?
-            .unwrap_or_default(),
-        data_dir: policy.data_dir.clone().or(default_data_dir),
-        dirs: Vec::new(),
-        sources: policy.sources.clone(),
-        targets: None,
-        policy: policy.admission(),
-        limits: None,
-    };
-    let result = crate::execute_local_query(&query, &ctx)?;
+    let ctx = build_leaf_context(policy, default_data_dir, None)?;
+    let result = execute_exec_query_line(&trimmed, &ctx)?;
     let line = serde_json::to_string(&result).context("encode ResultV1 JSON")?;
     writer.write_all(line.as_bytes())?;
     writer.write_all(b"\n")?;
@@ -329,12 +343,60 @@ pub fn serve_exec_once<R: Read, W: Write>(
     Ok(result)
 }
 
-fn read_request(reader: &mut impl BufRead) -> Result<String> {
+/// Serve a persistent multi-request line-framed `QueryV1` -> `ResultV1` stream
+/// until clean EOF. Accepts optional [`HELLO_REQUEST`] frames and arbitrarily
+/// many `QueryV1` requests over the same connection, enforcing
+/// [`MAX_EXEC_REQUEST_BYTES`], `TargetSelector::Local`, and `policy`.
+///
+/// Malformed JSON, validation failures, and policy denials within framing
+/// bounds return a structured `{"error":"..."}` JSON line without panicking.
+/// Returns the number of queries answered before EOF.
+pub fn serve_exec_stream<R: Read, W: Write>(
+    reader: R,
+    mut writer: W,
+    policy: &ExecPolicy,
+    default_data_dir: Option<PathBuf>,
+    limits: Option<vela_compute::Limits>,
+) -> Result<usize> {
+    let ctx = build_leaf_context(policy, default_data_dir.clone(), limits)?;
+    let mut leaf = policy.clone();
+    leaf.data_dir = leaf.data_dir.or(default_data_dir);
+
+    let mut reader = BufReader::new(reader);
+    let mut served = 0_usize;
+    loop {
+        let Some(trimmed) = read_request_opt(&mut reader)? else {
+            return Ok(served);
+        };
+        if trimmed == HELLO_REQUEST {
+            let hello = serde_json::to_string(&leaf.hello(env!("CARGO_PKG_VERSION")))?;
+            writer.write_all(hello.as_bytes())?;
+            writer.write_all(b"\n")?;
+            writer.flush()?;
+            continue;
+        }
+        let line = match execute_exec_query_line(&trimmed, &ctx) {
+            Ok(result) => {
+                served += 1;
+                serde_json::to_string(&result).context("encode ResultV1 JSON")?
+            }
+            Err(err) => serde_json::json!({ "error": err.to_string() }).to_string(),
+        };
+        writer.write_all(line.as_bytes())?;
+        writer.write_all(b"\n")?;
+        writer.flush()?;
+    }
+}
+
+fn read_request_opt(reader: &mut impl BufRead) -> Result<Option<String>> {
     let mut raw = Vec::new();
-    reader
+    let n = reader
         .take((MAX_EXEC_REQUEST_BYTES + 1) as u64)
         .read_until(b'\n', &mut raw)
-        .context("read QueryV1 from stdin")?;
+        .context("read QueryV1 from stream")?;
+    if n == 0 {
+        return Ok(None);
+    }
     if raw.len() > MAX_EXEC_REQUEST_BYTES {
         bail!("QueryV1 request exceeds max {MAX_EXEC_REQUEST_BYTES} bytes");
     }
@@ -344,7 +406,11 @@ fn read_request(reader: &mut impl BufRead) -> Result<String> {
     if trimmed.is_empty() {
         bail!("empty QueryV1 request");
     }
-    Ok(trimmed.to_owned())
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn read_request(reader: &mut impl BufRead) -> Result<String> {
+    read_request_opt(reader)?.ok_or_else(|| anyhow::anyhow!("empty QueryV1 request"))
 }
 
 /// Build the fixed argv for SSH remote `vela exec` with mandatory `BatchMode=yes`
@@ -449,6 +515,129 @@ pub fn exec_remote_ssh(
     Ok(result)
 }
 
+/// Reusable persistent `unix://` client that negotiates [`HELLO_REQUEST`] once
+/// on connect and reuses the open Unix stream across sequential queries,
+/// reconnecting once on broken pipe or EOF (remaining compatible with
+/// single-request servers such as [`serve_exec_once`]).
+#[cfg(unix)]
+pub struct UnixExecClient {
+    socket: PathBuf,
+    hello: Value,
+    stream: Option<BufReader<std::os::unix::net::UnixStream>>,
+}
+
+#[cfg(unix)]
+impl UnixExecClient {
+    /// Connect to `socket` and negotiate capabilities via [`HELLO_REQUEST`].
+    pub fn connect(socket: impl Into<PathBuf>, deadline: Duration) -> Result<Self> {
+        let socket = socket.into();
+        let (hello, stream) = unix_hello(&socket, deadline)?;
+        Ok(Self {
+            socket,
+            hello,
+            stream: Some(stream),
+        })
+    }
+
+    /// Negotiated `ExecHello` payload advertised by the peer.
+    #[must_use]
+    pub fn hello(&self) -> &Value {
+        &self.hello
+    }
+
+    /// Execute `query` over the persistent connection, reconnecting once if the
+    /// peer closed the previous connection (e.g. a single-request server or restart).
+    pub fn execute(&mut self, query: &QueryV1, deadline: Duration) -> Result<ResultV1<Value>> {
+        let start = Instant::now();
+        capable(query, &self.hello)?;
+        let mut leaf_query = query.clone();
+        leaf_query.targets = TargetSelector::Local;
+        let payload = serde_json::to_vec(&leaf_query)?;
+
+        for attempt in 0..2 {
+            let remaining = deadline
+                .checked_sub(start.elapsed())
+                .filter(|d| !d.is_zero())
+                .ok_or_else(|| anyhow::anyhow!("unix target timed out"))?;
+            if self.stream.is_none() {
+                let (hello, stream) = unix_hello(&self.socket, remaining)?;
+                self.hello = hello;
+                self.stream = Some(stream);
+                capable(query, &self.hello)?;
+            }
+            let remaining = deadline
+                .checked_sub(start.elapsed())
+                .filter(|d| !d.is_zero())
+                .ok_or_else(|| anyhow::anyhow!("unix target timed out"))?;
+            let stream = self.stream.as_mut().expect("stream initialized");
+            stream.get_ref().set_read_timeout(Some(remaining))?;
+            stream.get_ref().set_write_timeout(Some(remaining))?;
+
+            let write_res = {
+                let out = stream.get_mut();
+                out.write_all(&payload)
+                    .and_then(|()| out.write_all(b"\n"))
+                    .and_then(|()| out.flush())
+            };
+            let line = match write_res {
+                Ok(()) => match read_line_raw(stream, MAX_EXEC_RESPONSE_BYTES) {
+                    Ok(line) if !line.trim().is_empty() => line,
+                    Ok(_) if attempt == 0 => {
+                        self.stream = None;
+                        continue;
+                    }
+                    Ok(_) => bail!("unix target closed connection before responding"),
+                    Err(err) if attempt == 0 && is_reconnectable_io(&err) => {
+                        self.stream = None;
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                },
+                Err(err) if attempt == 0 && is_reconnectable_err_kind(err.kind()) => {
+                    self.stream = None;
+                    continue;
+                }
+                Err(err) => return Err(err.into()),
+            };
+            return decode_unix_response(&line);
+        }
+        bail!("unix target closed connection")
+    }
+}
+
+#[cfg(unix)]
+fn is_reconnectable_err_kind(kind: std::io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::ConnectionAborted
+    )
+}
+
+#[cfg(unix)]
+fn is_reconnectable_io(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<std::io::Error>()
+        .is_some_and(|e| is_reconnectable_err_kind(e.kind()))
+}
+
+#[cfg(unix)]
+fn decode_unix_response(line: &str) -> Result<ResultV1<Value>> {
+    let trimmed = line.trim();
+    match serde_json::from_str::<ResultV1<Value>>(trimmed) {
+        Ok(res) => Ok(res),
+        Err(parse_err) => {
+            if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+                && let Some(msg) = val.get("error").and_then(Value::as_str)
+            {
+                bail!("{msg}");
+            }
+            Err(parse_err).context("decode unix ResultV1 JSON")
+        }
+    }
+}
+
 /// Execute `query` against a local Unix socket speaking line-framed
 /// `QueryV1` -> `ResultV1`, after the same versioned hello negotiation as
 /// `ssh://` (operations, features, canonical `node_id`, and limits).
@@ -478,9 +667,7 @@ pub fn exec_remote_unix(
     let _ = out.shutdown(std::net::Shutdown::Write);
 
     let line = read_line(&mut stream, MAX_EXEC_RESPONSE_BYTES)?;
-    let result: ResultV1<Value> =
-        serde_json::from_str(line.trim()).context("decode unix ResultV1 JSON")?;
-    Ok(result)
+    decode_unix_response(&line)
 }
 
 /// Connect and negotiate. The connection stays open for the query.
@@ -510,7 +697,7 @@ fn unix_hello(
 }
 
 #[cfg(unix)]
-fn read_line(reader: &mut impl BufRead, limit: usize) -> Result<String> {
+fn read_line_raw(reader: &mut impl BufRead, limit: usize) -> Result<String> {
     let mut line = String::new();
     reader
         .take((limit + 1) as u64)
@@ -525,6 +712,11 @@ fn read_line(reader: &mut impl BufRead, limit: usize) -> Result<String> {
         bail!("unix target response exceeded {limit} bytes");
     }
     Ok(line)
+}
+
+#[cfg(unix)]
+fn read_line(reader: &mut impl BufRead, limit: usize) -> Result<String> {
+    read_line_raw(reader, limit)
 }
 
 /// Ask a remote leaf which store it reads and how far its retention reached.
@@ -750,5 +942,138 @@ fn unix_transport_negotiates_hello_then_answers() {
         assert_eq!(node, vela_fs::node_id::resolve(&dir.join("data")).unwrap());
         assert_eq!(pruned, 0);
     });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn persistent_exec_stream_and_unix_client_reuse_and_reconnect() {
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = std::env::temp_dir().join(format!("vela-unix-persist-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("data/logs")).unwrap();
+    let socket = dir.join("q.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let policy = ExecPolicy {
+        node: "leaf".into(),
+        data_dir: Some(dir.join("data")),
+        allowed_ops: Some(vec!["status".into(), "records".into()]),
+        ..ExecPolicy::default()
+    };
+    let query = |op: Value| -> QueryV1 {
+        serde_json::from_value(
+            serde_json::json!({"v":1,"operation":op,"range":{"from_ms":0,"to_ms":1000}}),
+        )
+        .unwrap()
+    };
+
+    // 1) Persistent server: 3 sequential queries reuse a single accepted connection.
+    let accepts = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        let p = policy.clone();
+        let accepts_ref = &accepts;
+        let listener_ref = &listener;
+        s.spawn(move || {
+            let (conn, _) = listener_ref.accept().unwrap();
+            accepts_ref.fetch_add(1, Ordering::SeqCst);
+            let served =
+                serve_exec_stream(conn.try_clone().unwrap(), conn, &p, None, None).unwrap();
+            assert_eq!(served, 3);
+        });
+        let mut client = UnixExecClient::connect(&socket, Duration::from_secs(5)).unwrap();
+        assert_eq!(client.hello()["node"], "leaf");
+        for _ in 0..3 {
+            let res = client
+                .execute(
+                    &query(serde_json::json!({"op":"records"})),
+                    Duration::from_secs(5),
+                )
+                .unwrap();
+            assert_eq!(res.op, "records");
+        }
+        // Capability refusal happens client-side without tearing down the connection.
+        let err = client
+            .execute(
+                &query(serde_json::json!({"op":"plan","plan":{}})),
+                Duration::from_secs(5),
+            )
+            .unwrap_err();
+        assert_eq!(err.to_string(), "unsupported_operation");
+        drop(client);
+    });
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+    // 2) Single-request server (`serve_exec_once`): client transparently reconnects once.
+    let oneshot_accepts = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        let p = policy.clone();
+        let accepts_ref = &oneshot_accepts;
+        let listener_ref = &listener;
+        s.spawn(move || {
+            for _ in 0..2 {
+                let (conn, _) = listener_ref.accept().unwrap();
+                accepts_ref.fetch_add(1, Ordering::SeqCst);
+                let _ = serve_exec_once(conn.try_clone().unwrap(), conn, &p, None);
+            }
+        });
+        let mut client = UnixExecClient::connect(&socket, Duration::from_secs(5)).unwrap();
+        let r1 = client
+            .execute(
+                &query(serde_json::json!({"op":"status"})),
+                Duration::from_secs(5),
+            )
+            .unwrap();
+        assert_eq!(r1.op, "status");
+        let r2 = client
+            .execute(
+                &query(serde_json::json!({"op":"records"})),
+                Duration::from_secs(5),
+            )
+            .unwrap();
+        assert_eq!(r2.op, "records");
+    });
+    assert_eq!(oneshot_accepts.load(Ordering::SeqCst), 2);
+
+    // 3) Malformed JSON and denied ops on persistent stream return structured JSON errors without panicking.
+    let mut input = String::new();
+    input.push_str(HELLO_REQUEST);
+    input.push('\n');
+    input.push_str("{not-json\n");
+    input.push_str(
+        &serde_json::json!({"v":1,"operation":{"op":"logs"},"range":{"from_ms":0,"to_ms":1000}})
+            .to_string(),
+    );
+    input.push('\n');
+    input.push_str(
+        &serde_json::json!({"v":1,"operation":{"op":"status"},"range":{"from_ms":0,"to_ms":1000}})
+            .to_string(),
+    );
+    input.push('\n');
+    let mut out = Vec::new();
+    let served = serve_exec_stream(input.as_bytes(), &mut out, &policy, None, None).unwrap();
+    assert_eq!(served, 1);
+    let lines: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 4);
+    assert_eq!(lines[0]["node"], "leaf");
+    assert!(
+        lines[1]["error"]
+            .as_str()
+            .unwrap()
+            .contains("decode QueryV1")
+    );
+    assert!(
+        lines[2]["error"]
+            .as_str()
+            .unwrap()
+            .contains("denied by policy")
+    );
+    assert_eq!(lines[3]["op"], "status");
+
     let _ = std::fs::remove_dir_all(&dir);
 }

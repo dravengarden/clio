@@ -6,7 +6,9 @@ import datetime as dt
 import json
 import os
 import resource
+import socket
 import subprocess
+import time
 import urllib.error
 import urllib.parse
 from pathlib import Path
@@ -65,6 +67,11 @@ class Engine:
         if self.server:
             self.server.stop()
 
+    def stop(self) -> None:
+        """Cleanly close any open query connections and stop the server."""
+        if self.server and self.server.proc.poll() is None:
+            self.server.stop()
+
     def steady_state_bytes(self) -> int:
         """Disk footprint after ingest settles and before forced merge/maintain."""
         return dir_bytes(self.data)
@@ -89,11 +96,24 @@ class Vela(Engine):
         self.kind = kind
         self.data = workdir / "data"
         self.port = free_port()
-        cfg = workdir / "vela.toml"
-        cfg.write_text(f"""machine = "bench"
+        self.query_socket = workdir / "query.sock"
+        self.use_cli = os.environ.get("VELA_BENCH_CLI", "").lower() in ("1", "true", "yes")
+        self._query_sock: socket.socket | None = None
+        self._query_rfile = None
+        self._query_wfile = None
+        self._query_hello: dict | None = None
+        self._stored_snapshot: dict | None = None
+        os.chmod(workdir, 0o700)
+        self.cfg = workdir / "vela.toml"
+        self.cfg.write_text(f"""machine = "bench"
 [server]
 http_listen = "127.0.0.1:{self.port}"
+query_socket = "{self.query_socket}"
+query_max_concurrent = {max(4, self.limits.cores)}
 max_request_bytes = "64 MiB"
+[compute.limits]
+profile = "performance"
+max_threads = {self.limits.cores}
 [storage]
 data_dir = "{self.data}"
 global_max_bytes = "200 GiB"
@@ -111,13 +131,24 @@ mode = "full"
 max_age = "30d"
 max_bytes_per_stream = "50 GiB"
 """)
-        self.server = Server("vela", [self.bins["vela"], "serve", "--config", str(cfg)], workdir, self.limits)
+        self.server = Server("vela", [self.bins["vela"], "serve", "--config", str(self.cfg)], workdir, self.limits)
         wait_http(self.server, f"http://127.0.0.1:{self.port}/healthz")
 
     def ingest(self, kind, shards):
         return systems.load_shards(self.port, f"/v1/{SIGNAL[kind]}", shards, OTLP_HEADERS)
 
+    def _measure_stored(self) -> dict:
+        parts = {}
+        for child in self.data.iterdir():
+            parts[child.name] = dir_bytes(child)
+        raw = 0
+        for root, _d, files in os.walk(self.data):
+            raw += sum(os.lstat(os.path.join(root, f)).st_size for f in files if f.startswith("active-"))
+        return {"bytes": dir_bytes(self.data), "parts": parts, "raw_active_bytes": raw,
+                "bytes_before_maintain": self.bytes_before_maintain}
+
     def finish(self):
+        self._close_query_socket()
         self.server.stop()
         self.bytes_before_maintain = dir_bytes(self.data)
         # Seal what is still in raw active files, as `vela maintain` would on
@@ -129,6 +160,99 @@ max_bytes_per_stream = "50 GiB"
             for stream in sorted(root.iterdir()):
                 if stream.is_dir():
                     self._run_counted([self.bins["vela"], "maintain", "--dir", str(stream), "--force-rotate"])
+        self._stored_snapshot = self._measure_stored()
+        if not self.use_cli:
+            # Restart resident `vela serve` with `query_socket` enabled so timed
+            # queries run over one persistent Unix domain socket connection.
+            self.server = Server("vela", [self.bins["vela"], "serve", "--config", str(self.cfg)],
+                                 self.workdir, self.limits)
+            wait_http(self.server, f"http://127.0.0.1:{self.port}/healthz")
+            self._wait_query_socket()
+            self._connect_query_socket()
+
+    def stop(self):
+        self._close_query_socket()
+        super().stop()
+
+    def _wait_query_socket(self, timeout_s: float = 15.0) -> None:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            if self.server.proc.poll() is not None:
+                raise RuntimeError(f"vela serve exited before query_socket ready (rc={self.server.proc.returncode})")
+            if self.query_socket.exists():
+                return
+            time.sleep(0.02)
+        raise RuntimeError(f"timed out waiting for vela query_socket {self.query_socket}")
+
+    def _close_query_socket(self) -> None:
+        for handle in (self._query_wfile, self._query_rfile, self._query_sock):
+            if handle is not None:
+                try:
+                    handle.close()
+                except OSError:
+                    pass
+        self._query_wfile = None
+        self._query_rfile = None
+        self._query_sock = None
+        self._query_hello = None
+
+    def _connect_query_socket(self) -> None:
+        self._close_query_socket()
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(60.0)
+        sock.connect(str(self.query_socket))
+        rfile = sock.makefile("rb")
+        wfile = sock.makefile("wb")
+        wfile.write(b'{"hello":1}\n')
+        wfile.flush()
+        line = rfile.readline()
+        if not line:
+            wfile.close()
+            rfile.close()
+            sock.close()
+            raise RuntimeError("vela query_socket closed during hello handshake")
+        self._query_sock = sock
+        self._query_rfile = rfile
+        self._query_wfile = wfile
+        self._query_hello = json.loads(line)
+
+    def _query_unix(self, req: dict) -> dict:
+        payload = json.dumps(req, separators=(",", ":")).encode("utf-8") + b"\n"
+        for attempt in range(2):
+            if self._query_sock is None:
+                self._connect_query_socket()
+            try:
+                self._query_wfile.write(payload)
+                self._query_wfile.flush()
+                line = self._query_rfile.readline()
+                if not line:
+                    raise BrokenPipeError("EOF from vela query_socket")
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                if attempt == 0:
+                    self._connect_query_socket()
+                    continue
+                raise
+            doc = json.loads(line)
+            if "error" in doc:
+                raise RuntimeError(f"vela query_socket error: {doc['error']}")
+            cov = doc.get("coverage")
+            reasons = doc.get("reasons") or []
+            if cov != "complete":
+                # Historical metric backfill predates the freshly started server's raw cutover_ns.
+                if not (
+                    self.kind == "metrics"
+                    and cov == "partial"
+                    and reasons == ["raw history before cutover unavailable"]
+                ):
+                    raise RuntimeError(f"vela query_socket incomplete coverage={cov} reasons={reasons}")
+            return doc
+        raise RuntimeError("vela query_socket failed after reconnect")
+
+    @staticmethod
+    def _unwrap_int(val):
+        if isinstance(val, dict) and "@t" in val and "v" in val:
+            return int(val["v"])
+        return val
 
     def _run_counted(self, argv):
         before = resource.getrusage(resource.RUSAGE_CHILDREN)
@@ -142,14 +266,9 @@ max_bytes_per_stream = "50 GiB"
         return self.server.cpu_seconds() + self.extra_cpu_s
 
     def stored(self):
-        parts = {}
-        for child in self.data.iterdir():
-            parts[child.name] = dir_bytes(child)
-        raw = 0
-        for root, _d, files in os.walk(self.data):
-            raw += sum(os.lstat(os.path.join(root, f)).st_size for f in files if f.startswith("active-"))
-        return {"bytes": dir_bytes(self.data), "parts": parts, "raw_active_bytes": raw,
-                "bytes_before_maintain": self.bytes_before_maintain}
+        if self._stored_snapshot is not None:
+            return self._stored_snapshot
+        return self._measure_stored()
 
     def version(self):
         return systems.version([self.bins["vela"], "--version"])
@@ -159,17 +278,96 @@ max_bytes_per_stream = "50 GiB"
         out = subprocess.run(["taskset", "-c", self.limits.cpus, self.bins["vela"]] + argv
                              + ["--profile", "performance", "--max-threads", str(threads or self.limits.cores)],
                              capture_output=True, text=True)
-        if out.returncode != 0:
+        if out.returncode not in (0, 3):
             raise RuntimeError(f"vela {argv[0]} exit {out.returncode}: {out.stdout.strip()[:300]} "
                                f"{out.stderr.strip()[:200]}")
         doc = json.loads(out.stdout)
         cov = doc.get("coverage")
-        if cov is not None and cov != "complete":
-            raise RuntimeError(f"vela {argv[0]} incomplete coverage={cov} reasons={doc.get('reasons')}")
+        reasons = doc.get("reasons") or []
+        allow_cutover = (
+            self.kind == "metrics"
+            and cov == "partial"
+            and reasons == ["raw history before cutover unavailable"]
+        )
+        if out.returncode != 0 and not allow_cutover:
+            raise RuntimeError(f"vela {argv[0]} exit {out.returncode}: coverage={cov} reasons={reasons}")
+        if cov is not None and cov != "complete" and not allow_cutover:
+            raise RuntimeError(f"vela {argv[0]} incomplete coverage={cov} reasons={reasons}")
         return doc
 
     def log_query(self, q, ctx):
         self.last_note = None
+        if self.use_cli:
+            return self._log_query_cli(q, ctx)
+        budget = {"deadline_ms": 30_000, "max_rows": 4096, "max_bytes": 262_144, "max_groups": 4096}
+        if "window" in q:
+            from_ms = (ctx["base"] + q["window"]["from"]) // 10**6
+            to_ms = (ctx["base"] + q["window"]["to"]) // 10**6
+        else:
+            from_ms = max(0, ctx["base"] // 10**6 - 60_000)
+            to_ms = ctx["base"] // 10**6 + 24 * 3600 * 1000
+        if "trace_id" in q:
+            doc = self._query_unix({
+                "v": 1,
+                "operation": {"op": "trace", "trace_id": q["trace_id"]},
+                "targets": {"mode": "local"},
+                "range": {"from_ms": from_ms, "to_ms": to_ms},
+                "budget": budget,
+            })
+            spans = doc["data"].get("spans", [])
+            return spans if isinstance(spans, int) else len(spans)
+        fields, select = {}, []
+        op: dict = {"op": "plan", "signal": "traces" if self.kind == "traces" else "logs"}
+        if "service" in q and "service" not in q.get("group", []):
+            op["service"] = q["service"]
+        if "min_level" in q:
+            op["min_level"] = q["min_level"]
+        if "attr" in q:
+            fields["a"] = {"attr": f"attributes.{q['attr']}", "type": "int" if q.get("int") else "string",
+                           "missing": "exclude"}
+            select.append(f"a == {json.dumps(q['value'])}")
+        if "phrase" in q:
+            op["contains"] = q["phrase"]
+            fields["m"] = {"attr": "msg", "type": "string"}
+            select.append(f"m.contains({json.dumps(q['phrase'])})")
+        group = []
+        for i, g in enumerate(q.get("group", [])):
+            name = f"g{i}"
+            if g == "service":
+                fields[name] = {"attr": "service", "type": "string"}
+            elif g == "body":
+                fields[name] = {"attr": "msg", "type": "string"}
+            else:
+                fields[name] = {"attr": f"attributes.{g.split(':', 1)[1]}", "type": "int" if q.get("int") else "string",
+                                "missing": "exclude"}
+            group.append(name)
+        plan: dict = {"version": 1, "fields": fields, "reduce": {"n": {"op": "count"}}}
+        if select:
+            plan["select"] = " && ".join(select)
+        if group:
+            plan["group_by"] = group
+            plan["max_groups"] = 4096
+        op["plan"] = plan
+        doc = self._query_unix({
+            "v": 1,
+            "operation": op,
+            "targets": {"mode": "local"},
+            "range": {"from_ms": from_ms, "to_ms": to_ms},
+            "budget": budget,
+        })
+        results = doc["data"].get("results", [])
+        if q["shape"] == "count":
+            return sum(self._unwrap_int(r["values"]["n"]["value"]) for r in results)
+        groups: dict = {}
+        for r in results:
+            if r.get("overflow"):
+                self.last_note = "group overflow"
+                continue
+            key = tuple(str(self._unwrap_int(k)) for k in r["key"])
+            groups[key] = groups.get(key, 0) + self._unwrap_int(r["values"]["n"]["value"])
+        return _sorted_topk(groups, q["k"])
+
+    def _log_query_cli(self, q, ctx):
         if "trace_id" in q:
             doc = self._cli(["trace", q["trace_id"], "--data-dir", str(self.data), "--json"])
             spans = doc.get("spans", 0)
@@ -230,21 +428,46 @@ max_bytes_per_stream = "50 GiB"
     def metric_query(self, q, ctx):
         self.last_note = None
         expr = q["expr"].replace("{INSTANCE}", '{"resource.service.instance.id"="%s"}' % q.get("instance", ""))
-        if q["kind"] == "instant":
-            at = (ctx["base"] + q["at_s"] * 10**9) // 10**6
-            argv = ["--from", str(at), "--to", str(at)]
+        if self.use_cli:
+            if q["kind"] == "instant":
+                at = (ctx["base"] + q["at_s"] * 10**9) // 10**6
+                argv = ["--from", str(at), "--to", str(at)]
+            else:
+                argv = ["--from", str((ctx["base"] + q["from_s"] * 10**9) // 10**6),
+                        "--to", str((ctx["base"] + q["to_s"] * 10**9) // 10**6), "--step", f"{q['step_s']}s"]
+            doc = self._cli(["metrics", "query", "--dir", str(self.data), "--expr", expr, "--json"] + argv)
+            steps_list = doc.get("steps", [])
         else:
-            argv = ["--from", str((ctx["base"] + q["from_s"] * 10**9) // 10**6),
-                    "--to", str((ctx["base"] + q["to_s"] * 10**9) // 10**6), "--step", f"{q['step_s']}s"]
-        doc = self._cli(["metrics", "query", "--dir", str(self.data), "--expr", expr, "--json"] + argv)
+            budget = {"deadline_ms": 30_000, "max_rows": 4096, "max_bytes": 262_144, "max_groups": 4096}
+            if q["kind"] == "instant":
+                at = (ctx["base"] + q["at_s"] * 10**9) // 10**6
+                req = {
+                    "v": 1,
+                    "operation": {"op": "metrics", "query": expr},
+                    "targets": {"mode": "local"},
+                    "range": {"from_ms": at, "to_ms": at + 1},
+                    "budget": budget,
+                }
+            else:
+                from_ms = (ctx["base"] + q["from_s"] * 10**9) // 10**6
+                to_ms = (ctx["base"] + q["to_s"] * 10**9) // 10**6
+                req = {
+                    "v": 1,
+                    "operation": {"op": "metrics", "query": expr, "step_ms": q["step_s"] * 1000},
+                    "targets": {"mode": "local"},
+                    "range": {"from_ms": from_ms, "to_ms": to_ms + 1},
+                    "budget": budget,
+                }
+            doc = self._query_unix(req)
+            steps_list = doc["data"].get("steps", [])
         acc, n = {}, {}
-        for step in doc.get("steps", []):
+        for step in steps_list:
             for row in step.get("rows", []):
                 lab = row["labels"].get(q["by"], "") if q["by"] else ""
                 for s in row.get("samples", []):
                     acc[lab] = acc.get(lab, 0.0) + s["value"]
                     n[lab] = n.get(lab, 0) + 1
-        steps = max(1, len(doc.get("steps", [])))
+        steps = max(1, len(steps_list))
         return {k: v / steps for k, v in acc.items()}
 
 

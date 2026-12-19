@@ -1606,6 +1606,7 @@ mod tests {
         let loaded = LoadedConfig {
             config: cfg,
             webhook_secrets: BTreeMap::from([("alerts".into(), "test-signing-secret".into())]),
+            query_policy: None,
         };
 
         if live {
@@ -1758,6 +1759,7 @@ mod tests {
         let loaded = LoadedConfig {
             config: cfg,
             webhook_secrets: BTreeMap::from([("alerts".into(), "transition-secret".into())]),
+            query_policy: None,
         };
         let pipeline = RemotePipeline::from_loaded_config(&loaded).unwrap();
         let rule = |id: &str, input: &str, actions: &[&str]| -> vela_compute::RuleV1 {

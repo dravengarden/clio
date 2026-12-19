@@ -1388,6 +1388,7 @@ dependencies = [
  "vela-observability-fs",
  "vela-observability-otlp",
  "vela-observability-promql",
+ "vela-observability-query",
 ]
 
 [[package]]

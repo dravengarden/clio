@@ -914,6 +914,19 @@ pub fn visit_committed(
     from: u64,
     strict: bool,
     pace: &Pacer,
+    visit: impl FnMut(&Position, &vela_core::LogRecord, Option<&vela_core::Definition>),
+) -> Result<Vec<String>, FsError> {
+    visit_committed_matching(dir, from, strict, None, pace, visit)
+}
+
+/// Like [`visit_committed`], optionally skipping trusted v7 sealed segments whose
+/// verified segment/block metadata proves no record can match `spec`.
+pub fn visit_committed_matching(
+    dir: &Path,
+    from: u64,
+    strict: bool,
+    spec: Option<&QuerySpec>,
+    pace: &Pacer,
     mut visit: impl FnMut(&Position, &vela_core::LogRecord, Option<&vela_core::Definition>),
 ) -> Result<Vec<String>, FsError> {
     use layout::StoreName;
@@ -931,8 +944,21 @@ pub fn visit_committed(
     };
     files.sort_by_key(|(p, _)| generation(p));
     for (path, meta) in files {
-        let generation = generation(&path).unwrap_or(0);
-        let ok = visit_file(&path, meta.as_ref(), generation, strict, pace, &mut visit);
+        let gen_num = generation(&path).unwrap_or(0);
+        if let (Some(m), Some(spec)) = (meta.as_ref(), spec)
+            && m.version >= 7
+            && m.trust_for(&path) == MetaTrust::Trusted
+            && (!m.matches_query(spec)
+                || crate::blocks::Blocks::open(dir, gen_num, Some(pace))
+                    .and_then(|bm| bm.blocks)
+                    .is_some_and(|blocks| !blocks.select(spec, Some(pace)).contains(&true)))
+        {
+            if pace.expired() {
+                break;
+            }
+            continue;
+        }
+        let ok = visit_file(&path, meta.as_ref(), gen_num, strict, pace, &mut visit);
         if pace.expired() {
             break;
         }

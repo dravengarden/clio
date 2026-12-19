@@ -504,6 +504,33 @@ pub(super) fn scan(ctx: &QueryContext, q: &QueryV1) -> Result<LocalExecTuple> {
     dirs.sort();
     dirs.dedup();
     reasons.extend(issues);
+    let scan_spec = match &q.operation {
+        OperationV1::Trace { trace_id, .. } => {
+            let (inc_from, inc_to) = q
+                .range
+                .to_inclusive_ms()
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            Some(vela_core::QuerySpec {
+                from_ms: Some(inc_from),
+                to_ms: Some(inc_to),
+                filter: Filter::parse(&format!("trace_id == '{trace_id}'")).ok(),
+                ..vela_core::QuerySpec::default()
+            })
+        }
+        OperationV1::Records { service, .. } => {
+            let (inc_from, inc_to) = q
+                .range
+                .to_inclusive_ms()
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            Some(vela_core::QuerySpec {
+                from_ms: Some(inc_from),
+                to_ms: Some(inc_to),
+                service: service.clone(),
+                ..vela_core::QuerySpec::default()
+            })
+        }
+        _ => None,
+    };
     let mut answered = false;
     for dir in dirs {
         let stream = vela_core::batch::digest(
@@ -514,10 +541,11 @@ pub(super) fn scan(ctx: &QueryContext, q: &QueryV1) -> Result<LocalExecTuple> {
                 .as_os_str()
                 .as_encoded_bytes(),
         );
-        let result = vela_fs::compute::visit_committed(
+        let result = vela_fs::compute::visit_committed_matching(
             &dir,
             q.range.from_ms,
             false,
+            scan_spec.as_ref(),
             &ctx.pacer(),
             |pos: &Position, rec, def| {
                 let place = Place {

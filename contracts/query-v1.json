@@ -75,6 +75,24 @@
           "type": "object",
           "description": "Read-only PlanV1, at most 49152 serialized bytes."
         },
+        "signal": {
+          "type": "string",
+          "enum": [
+            "all",
+            "logs",
+            "traces"
+          ],
+          "description": "Optional signal prefilter for Plan operations (all, logs, or traces)."
+        },
+        "service": {
+          "type": "string"
+        },
+        "min_level": {
+          "type": "string"
+        },
+        "contains": {
+          "type": "string"
+        },
         "min_samples": {
           "type": "integer",
           "minimum": 1

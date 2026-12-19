@@ -7,6 +7,7 @@ pub mod journal;
 pub mod limits;
 mod live;
 pub mod metric_rules;
+mod query_socket;
 mod red;
 pub mod remote;
 mod series_cache;
@@ -24,7 +25,7 @@ pub use remote::{
     DeliveryOutcome, OutboundPayload, RemotePipeline, RemoteShutdownReport, RemoteSink,
     WebhookHttpSink, format_rfc3339_utc, new_delivery_id, send_test_webhook,
 };
-pub use server::{RunningServer, ServerShutdownReport, start_server};
+pub use server::{RunningServer, ServerShutdownReport, start_server, start_server_from_loaded};
 pub use store_manager::{
     HEADER_LOG_POSITION, HealthResponse, IngestObserver, IngestOutcome, IngestStats,
     RemoteSinkStats, StatsResponse, StorageStats, StreamManager, StreamSyncPosition,

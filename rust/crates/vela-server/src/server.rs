@@ -1,7 +1,7 @@
 //! Lightweight local OTLP/HTTP server (`vela serve`) listening on loopback
 //! TCP and/or a Unix domain socket.
 
-use crate::config::{VelaConfig, parse_byte_size};
+use crate::config::{LoadedConfig, VelaConfig, parse_byte_size};
 use crate::limits::Refused;
 use crate::store_manager::{DiskStats, IngestObserver, IngestOutcome, Slice, StreamManager};
 use bytes::Bytes;
@@ -122,6 +122,9 @@ pub struct RunningServer {
     pub unix_socket: Option<PathBuf>,
     #[cfg(unix)]
     unix_identity: Option<UnixSocketIdentity>,
+    pub query_socket: Option<PathBuf>,
+    #[cfg(unix)]
+    query_socket_identity: Option<UnixSocketIdentity>,
     pub manager: Arc<StreamManager>,
     accepting: Arc<AtomicBool>,
     shutdown_tx: watch::Sender<bool>,
@@ -185,6 +188,8 @@ impl RunningServer {
         let mgr_flush = Arc::clone(&self.manager);
         #[cfg(unix)]
         let sock_cleanup = self.unix_socket.clone().zip(self.unix_identity);
+        #[cfg(unix)]
+        let query_sock_cleanup = self.query_socket.clone().zip(self.query_socket_identity);
         let flush_ok = matches!(
             tokio::time::timeout(
                 teardown_deadline.saturating_duration_since(tokio::time::Instant::now()),
@@ -193,6 +198,10 @@ impl RunningServer {
                     mgr_flush.close_writers();
                     #[cfg(unix)]
                     if let Some((sock, ident)) = sock_cleanup {
+                        remove_unix_socket_if_owned(&sock, ident);
+                    }
+                    #[cfg(unix)]
+                    if let Some((sock, ident)) = query_sock_cleanup {
                         remove_unix_socket_if_owned(&sock, ident);
                     }
                 }),
@@ -232,25 +241,52 @@ async fn wait_counter_zero(counter: &AtomicUsize, notify: &Notify, deadline: tok
     }
 }
 
+/// Start `vela serve` with a preflight-validated [`LoadedConfig`] (reusing any
+/// validated `query_policy` without TOCTOU re-reading) and optional remote observer.
+pub async fn start_server_from_loaded(
+    loaded: &LoadedConfig,
+    observer: Option<Arc<dyn IngestObserver>>,
+) -> Result<RunningServer, String> {
+    start_server_inner(&loaded.config, loaded.query_policy.clone(), observer).await
+}
+
 /// Start `vela serve` with the validated configuration and optional remote observer.
-#[allow(clippy::too_many_lines)]
 pub async fn start_server(
     cfg: &VelaConfig,
+    observer: Option<Arc<dyn IngestObserver>>,
+) -> Result<RunningServer, String> {
+    start_server_inner(cfg, None, observer).await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn start_server_inner(
+    cfg: &VelaConfig,
+    preloaded_query_policy: Option<vela_query::exec::ExecPolicy>,
     observer: Option<Arc<dyn IngestObserver>>,
 ) -> Result<RunningServer, String> {
     let max_request_bytes =
         usize::try_from(parse_byte_size(&cfg.server.max_request_bytes)?).unwrap_or(4 * 1024 * 1024);
 
-    // Fail closed on invalid group delegation, overlapping secrets, or missing listener BEFORE
-    // binding any socket or widening any directory (req-b20026, req-b20027, #8).
+    // Fail closed on invalid group delegation, overlapping secrets, query_socket config,
+    // or missing listener BEFORE binding any socket or widening any directory (req-b20026, req-b20027, #8).
     let _evidence_access = cfg.resolve_evidence_access()?;
     let unix_socket_group = cfg.resolve_unix_socket_group()?;
+    cfg.validate_query_socket_settings()?;
+    let query_socket_group = cfg.resolve_query_socket_group()?;
     cfg.validate_secret_isolation()?;
     if cfg.server.effective_http_listen().is_none() && cfg.server.unix_socket.is_none() {
         return Err(
             "at least one of server.http_listen or server.unix_socket must be configured".into(),
         );
     }
+    let resolved_query_policy = if cfg.server.query_socket.is_some() {
+        match preloaded_query_policy {
+            Some(pol) => Some(pol),
+            None => Some(cfg.resolve_query_policy()?),
+        }
+    } else {
+        None
+    };
 
     // Bind ALL configured listeners before spawning any tasks so partial startup failures
     // never leak background loops or sockets.
@@ -286,11 +322,38 @@ pub async fn start_server(
     #[cfg(not(unix))]
     let _ = unix_socket_group;
 
+    #[cfg(unix)]
+    let query_bound: Option<(tokio::net::UnixListener, PathBuf, UnixSocketIdentity)> =
+        if let Some(qsock) = &cfg.server.query_socket {
+            match bind_unix_socket_safely(qsock, query_socket_group).await {
+                Ok(bound) => Some(bound),
+                Err(err) => {
+                    if let Some((_, sock, ident)) = unix_bound {
+                        remove_unix_socket_if_owned(&sock, ident);
+                    }
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+    #[cfg(not(unix))]
+    {
+        let _ = (query_socket_group, resolved_query_policy);
+        if cfg.server.query_socket.is_some() {
+            return Err("server.query_socket is unsupported on this platform".into());
+        }
+    }
+
     let manager = match StreamManager::open(cfg, observer) {
         Ok(m) => Arc::new(m),
         Err(err) => {
             #[cfg(unix)]
             if let Some((_, sock, ident)) = unix_bound {
+                remove_unix_socket_if_owned(&sock, ident);
+            }
+            #[cfg(unix)]
+            if let Some((_, sock, ident)) = query_bound {
                 remove_unix_socket_if_owned(&sock, ident);
             }
             return Err(err);
@@ -409,6 +472,61 @@ pub async fn start_server(
     #[cfg(not(unix))]
     let bound_unix: Option<PathBuf> = None;
 
+    #[cfg(unix)]
+    let (bound_query_socket, query_socket_identity) = if let Some((listener, sock, ident)) =
+        query_bound
+    {
+        let max_concurrent = cfg.server.effective_query_max_concurrent();
+        let policy = resolved_query_policy.expect("query policy resolved when query_socket set");
+        let qstate = match crate::query_socket::build_state(
+            policy,
+            query_socket_group,
+            max_concurrent,
+            cfg.query_socket_compute_limits(),
+            Arc::clone(&accepting),
+            Arc::clone(&active_requests),
+            Arc::clone(&requests_drained),
+        ) {
+            Ok(s) => s,
+            Err(err) => {
+                if let Some(usock) = bound_unix.as_ref().zip(unix_identity) {
+                    remove_unix_socket_if_owned(usock.0, usock.1);
+                }
+                remove_unix_socket_if_owned(&sock, ident);
+                return Err(err);
+            }
+        };
+        let max_query_conns = (max_concurrent * 4).clamp(16, 256);
+        let query_conn_slots = Arc::new(Semaphore::new(max_query_conns));
+        let rx = shutdown_rx.clone();
+        let active_c = Arc::clone(&active_connections);
+        let drained_c = Arc::clone(&connections_drained);
+        accept_tasks.push(tokio::spawn(async move {
+            while !*rx.borrow() {
+                let Ok((stream, _)) = listener.accept().await else {
+                    continue;
+                };
+                let Ok(conn_permit) = Arc::clone(&query_conn_slots).try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
+                let qst = Arc::clone(&qstate);
+                let conn_rx = rx.clone();
+                let conn_guard = CounterGuard::enter(&active_c, &drained_c);
+                tokio::spawn(async move {
+                    let _conn_permit = conn_permit;
+                    let _conn_guard = conn_guard;
+                    crate::query_socket::serve_query_connection(stream, qst, conn_rx).await;
+                });
+            }
+        }));
+        (Some(sock), Some(ident))
+    } else {
+        (None, None)
+    };
+    #[cfg(not(unix))]
+    let bound_query_socket: Option<PathBuf> = None;
+
     if cfg.signals.traces.red_metrics.enabled {
         let period = Duration::from_millis(crate::parse_duration_ms(
             &cfg.signals.traces.red_metrics.flush_interval,
@@ -511,6 +629,9 @@ pub async fn start_server(
         unix_socket: bound_unix,
         #[cfg(unix)]
         unix_identity,
+        query_socket: bound_query_socket,
+        #[cfg(unix)]
+        query_socket_identity,
         manager,
         accepting,
         shutdown_tx,
@@ -2260,6 +2381,7 @@ mod tests {
                     unix_socket: None,
                     unix_socket_group: None,
                     max_request_bytes: "1 MiB".into(),
+                    ..ServerConfig::default()
                 },
                 storage: StorageConfig {
                     data_dir: dir.clone(),
@@ -2841,6 +2963,7 @@ redaction:None,
                     unix_socket: None,
                     unix_socket_group: None,
                     max_request_bytes: "1 MiB".into(),
+                    ..ServerConfig::default()
                 },
                 storage: StorageConfig {
                     data_dir: dir.clone(),
@@ -3025,6 +3148,7 @@ redaction:None,
                     unix_socket: Some(priv_sock.clone()),
                     unix_socket_group: None,
                     max_request_bytes: "1 MiB".into(),
+                    ..ServerConfig::default()
                 },
                 storage: StorageConfig {
                     data_dir: base.join("priv-data"),
@@ -3060,6 +3184,7 @@ redaction:None,
                     unix_socket: Some(pull_sock.clone()),
                     unix_socket_group: Some(sock_group_name),
                     max_request_bytes: "1 MiB".into(),
+                    ..ServerConfig::default()
                 },
                 storage: StorageConfig {
                     data_dir: data_dir.clone(),
@@ -3342,6 +3467,7 @@ redaction:None,
                     unix_socket: Some(bad_parent.join("otlp.sock")),
                     unix_socket_group: Some(g1.clone()),
                     max_request_bytes: "1 MiB".into(),
+                    ..ServerConfig::default()
                 },
                 storage: StorageConfig {
                     data_dir: base.join("data-1"),
@@ -3372,6 +3498,7 @@ redaction:None,
                     unix_socket: Some(good_parent.join("otlp.sock")),
                     unix_socket_group: Some(g1.clone()),
                     max_request_bytes: "1 MiB".into(),
+                    ..ServerConfig::default()
                 },
                 storage: StorageConfig {
                     data_dir: base.join("data-2"),
@@ -3574,6 +3701,7 @@ redaction:None,
                         unix_socket: Some(bad_sock.clone()),
                         unix_socket_group: Some(sock_group_name.clone()),
                         max_request_bytes: "1 MiB".into(),
+                        ..ServerConfig::default()
                     },
                     storage: StorageConfig {
                         data_dir: base.join("data-ro"),
@@ -3619,6 +3747,7 @@ redaction:None,
                         unix_socket: Some(masked_sock.clone()),
                         unix_socket_group: Some(sock_group_name),
                         max_request_bytes: "1 MiB".into(),
+                        ..ServerConfig::default()
                     },
                     storage: StorageConfig {
                         data_dir: base.join("data-masked"),
@@ -3679,6 +3808,7 @@ redaction:None,
                     unix_socket: Some(sock.clone()),
                     unix_socket_group: None,
                     max_request_bytes: "1 MiB".into(),
+                    ..ServerConfig::default()
                 },
                 storage: StorageConfig {
                     data_dir: base.join("data"),
@@ -3785,6 +3915,7 @@ redaction:None,
                         unix_socket: Some(bad_sock.clone()),
                         unix_socket_group: Some(sock_group_name.clone()),
                         max_request_bytes: "1 MiB".into(),
+                        ..ServerConfig::default()
                     },
                     storage: StorageConfig {
                         data_dir: base.join("data-bad"),
@@ -3817,6 +3948,7 @@ redaction:None,
                     unix_socket: Some(ok_sock.clone()),
                     unix_socket_group: Some(sock_group_name),
                     max_request_bytes: "1 MiB".into(),
+                    ..ServerConfig::default()
                 },
                 storage: StorageConfig {
                     data_dir: base.join("data-ok"),
@@ -3875,6 +4007,7 @@ redaction:None,
                     unix_socket: Some(base.join("run/otlp.sock")),
                     unix_socket_group: Some("wheel".into()),
                     max_request_bytes: "1 MiB".into(),
+                    ..ServerConfig::default()
                 },
                 storage: StorageConfig {
                     data_dir: base.join("data"),
@@ -3998,6 +4131,7 @@ redaction:None,
                     unix_socket: Some(long_sock.clone()),
                     unix_socket_group: None,
                     max_request_bytes: "1 MiB".into(),
+                    ..ServerConfig::default()
                 },
                 storage: StorageConfig {
                     data_dir: base.join("d"),
@@ -4049,6 +4183,7 @@ redaction:None,
                     unix_socket: Some(sock.clone()),
                     unix_socket_group: None,
                     max_request_bytes: "4 MiB".into(),
+                    ..ServerConfig::default()
                 },
                 storage: StorageConfig {
                     data_dir: dir.join("data"),
@@ -4346,5 +4481,349 @@ seal_idle = "0s"
             srv.shutdown().await;
             let _ = std::fs::remove_dir_all(&dir);
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn query_socket_persistent_plan_trace_metrics_and_concurrent_ingest() {
+        use std::os::unix::fs::PermissionsExt;
+        use vela_core::protocol::{
+            OperationV1, OutputEncoding, QueryBudget, QueryDepth, QueryV1, TargetSelector,
+            TimeRange,
+        };
+        use vela_query::exec::UnixExecClient;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        let base =
+            std::env::temp_dir().join(format!("vela-query-socket-int-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let data = base.join("data");
+        let run_dir = base.join("run");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let qsock = run_dir.join("query.sock");
+
+        let cfg = VelaConfig {
+            compute: vela_compute::ComputeConfig::default(),
+            limits: crate::limits::LimitsConfig::default(),
+            machine: "resident-node".into(),
+            server: ServerConfig {
+                http_listen: Some("127.0.0.1:0".into()),
+                query_socket: Some(qsock.clone()),
+                query_max_concurrent: Some(4),
+                ..ServerConfig::default()
+            },
+            storage: StorageConfig {
+                data_dir: data.clone(),
+                global_max_bytes: "256 MiB".into(),
+                max_streams: 32,
+                reader_group: None,
+            },
+            signals: SignalsConfig {
+                traces: TracesSignalConfig {
+                    mode: TraceMode::Full,
+                    ..TracesSignalConfig::default()
+                },
+                ..SignalsConfig::default()
+            },
+            streams: vec![],
+            remote: crate::config::RemoteConfig::default(),
+        };
+
+        let now_ms = now_epoch_ms();
+        let base_ms = now_ms - 120_000;
+        let trace_id = "0123456789abcdef0123456789abcdef";
+
+        // Establish the raw metrics manifest with a historical cutover before server start
+        // so live OTLP metric samples ingested over [now-2m, now] evaluate with Complete coverage.
+        {
+            let mut raw = vela_fs::raw::Writer::open(
+                &data,
+                vela_fs::EvidenceAccess::Private,
+                vela_fs::raw::Limits::default(),
+                1,
+            )
+            .unwrap();
+            let budget = vela_fs::raw::Budget {
+                now_ns: now_ms * 1_000_000,
+                cutoff_ns: 1,
+                peak: 64 << 20,
+                cap: 64 << 20,
+                max_services: 64,
+            };
+            raw.append::<vela_core::raw::Sample>(std::iter::empty(), vec![], budget)
+                .unwrap();
+        }
+
+        let srv = rt.block_on(start_server(&cfg, None)).unwrap();
+        assert_eq!(srv.query_socket.as_deref(), Some(qsock.as_path()));
+        // Private default 0600 permissions.
+        let mode = std::fs::symlink_metadata(&qsock)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // Ingest logs, full trace spans, and raw OTLP metrics through live HTTP OTLP ingress.
+        let http_url = format!("http://{}", srv.http_addr.unwrap());
+        let agent: ureq::Agent = ureq::Agent::new_with_defaults();
+
+        let log_records: Vec<serde_json::Value> = (0..60_u64)
+            .map(|i| {
+                serde_json::json!({
+                    "timeUnixNano": ((base_ms + i * 1_000) * 1_000_000).to_string(),
+                    "severityNumber": if i % 2 == 0 { 17 } else { 9 },
+                    "severityText": if i % 2 == 0 { "ERROR" } else { "INFO" },
+                    "body": {"stringValue": if i % 4 == 0 { "db timeout" } else { "ok" }}
+                })
+            })
+            .collect();
+        let log_body = serde_json::json!({
+            "resourceLogs": [{
+                "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "checkout"}}]},
+                "scopeLogs": [{"logRecords": log_records}]
+            }]
+        });
+        assert_eq!(
+            agent
+                .post(&format!("{http_url}/v1/logs"))
+                .header("Content-Type", "application/json")
+                .send(&log_body.to_string())
+                .unwrap()
+                .status()
+                .as_u16(),
+            200
+        );
+
+        let trace_body = serde_json::json!({
+            "resourceSpans": [{
+                "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "checkout"}}]},
+                "scopeSpans": [{
+                    "spans": [
+                        {
+                            "traceId": trace_id,
+                            "spanId": "0000000000000001",
+                            "name": "POST /pay",
+                            "kind": 2,
+                            "startTimeUnixNano": ((base_ms + 1_000) * 1_000_000).to_string(),
+                            "endTimeUnixNano": ((base_ms + 1_050) * 1_000_000).to_string(),
+                            "status": {"code": 1}
+                        },
+                        {
+                            "traceId": trace_id,
+                            "spanId": "0000000000000002",
+                            "parentSpanId": "0000000000000001",
+                            "name": "SELECT orders",
+                            "kind": 3,
+                            "startTimeUnixNano": ((base_ms + 1_010) * 1_000_000).to_string(),
+                            "endTimeUnixNano": ((base_ms + 1_040) * 1_000_000).to_string(),
+                            "status": {"code": 1}
+                        }
+                    ]
+                }]
+            }]
+        });
+        assert_eq!(
+            agent
+                .post(&format!("{http_url}/v1/traces"))
+                .header("Content-Type", "application/json")
+                .send(&trace_body.to_string())
+                .unwrap()
+                .status()
+                .as_u16(),
+            200
+        );
+
+        let metric_points: Vec<serde_json::Value> = (0..=8_u64)
+            .map(|i| {
+                serde_json::json!({
+                    "attributes": [{"key": "mode", "value": {"stringValue": "user"}}],
+                    "startTimeUnixNano": (base_ms * 1_000_000).to_string(),
+                    "timeUnixNano": ((base_ms + i * 15_000) * 1_000_000).to_string(),
+                    "asDouble": (i * 15) as f64
+                })
+            })
+            .collect();
+        let metric_body = serde_json::json!({
+            "resourceMetrics": [{
+                "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "node"}}]},
+                "scopeMetrics": [{
+                    "metrics": [{
+                        "name": "node_cpu_seconds_total",
+                        "unit": "s",
+                        "sum": {
+                            "aggregationTemporality": 2,
+                            "isMonotonic": true,
+                            "dataPoints": metric_points
+                        }
+                    }]
+                }]
+            }]
+        });
+        assert_eq!(
+            agent
+                .post(&format!("{http_url}/v1/metrics"))
+                .header("Content-Type", "application/json")
+                .send(&metric_body.to_string())
+                .unwrap()
+                .status()
+                .as_u16(),
+            200
+        );
+        srv.manager.flush_all();
+
+        // Single persistent connection executes Hello + Plan + Trace + PromQL instant + PromQL range.
+        let mut client = UnixExecClient::connect(&qsock, Duration::from_secs(5)).unwrap();
+        assert_eq!(client.hello()["node"], "resident-node");
+
+        let plan_q = QueryV1 {
+            v: 1,
+            operation: OperationV1::Plan {
+                plan: serde_json::json!({"version":1,"reduce":{"n":{"op":"count"}}}),
+                signal: Some("logs".into()),
+                service: Some("checkout".into()),
+                min_level: Some("error".into()),
+                contains: Some("timeout".into()),
+            },
+            targets: TargetSelector::Local,
+            range: TimeRange {
+                from_ms: base_ms,
+                to_ms: base_ms + 120_000,
+            },
+            depth: QueryDepth::Summary,
+            budget: QueryBudget {
+                max_rows: 5,
+                max_bytes: 65_536,
+                ..QueryBudget::default()
+            },
+            encoding: OutputEncoding::Objects,
+        };
+        let plan_res = client.execute(&plan_q, Duration::from_secs(5)).unwrap();
+        assert_eq!(plan_res.coverage, vela_core::Coverage::Complete);
+        assert_eq!(plan_res.data["results"][0]["values"]["n"]["value"], 15);
+
+        let trace_q = QueryV1 {
+            v: 1,
+            operation: OperationV1::Trace {
+                trace_id: trace_id.into(),
+                cursor: None,
+            },
+            targets: TargetSelector::Local,
+            range: TimeRange {
+                from_ms: base_ms,
+                to_ms: base_ms + 120_000,
+            },
+            depth: QueryDepth::Summary,
+            budget: QueryBudget::default(),
+            encoding: OutputEncoding::Objects,
+        };
+        let trace_res = client.execute(&trace_q, Duration::from_secs(5)).unwrap();
+        assert_eq!(trace_res.coverage, vela_core::Coverage::Complete);
+        assert_eq!(trace_res.data["spans"].as_array().unwrap().len(), 2);
+
+        let instant_q = QueryV1 {
+            v: 1,
+            operation: OperationV1::Metrics {
+                query: Some("sum by (mode) (rate(node_cpu_seconds_total[1m]))".into()),
+                metric: None,
+                service: None,
+                step_ms: None,
+            },
+            targets: TargetSelector::Local,
+            range: TimeRange {
+                from_ms: base_ms + 120_000,
+                to_ms: base_ms + 120_000 + 1,
+            },
+            depth: QueryDepth::Summary,
+            budget: QueryBudget::default(),
+            encoding: OutputEncoding::Objects,
+        };
+        let instant_res = client.execute(&instant_q, Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            instant_res.coverage,
+            vela_core::Coverage::Complete,
+            "{instant_res:?}"
+        );
+        let rate_val = instant_res.data["steps"][0]["rows"][0]["samples"][0]["value"]
+            .as_f64()
+            .unwrap();
+        assert!((rate_val - 1.0).abs() < 1e-6, "got {rate_val}");
+
+        let range_q = QueryV1 {
+            v: 1,
+            operation: OperationV1::Metrics {
+                query: Some("sum by (mode) (rate(node_cpu_seconds_total[1m]))".into()),
+                metric: None,
+                service: None,
+                step_ms: Some(30_000),
+            },
+            targets: TargetSelector::Local,
+            range: TimeRange {
+                from_ms: base_ms + 60_000,
+                to_ms: base_ms + 120_000 + 1,
+            },
+            depth: QueryDepth::Summary,
+            budget: QueryBudget::default(),
+            encoding: OutputEncoding::Objects,
+        };
+        let range_res = client.execute(&range_q, Duration::from_secs(5)).unwrap();
+        assert_eq!(range_res.coverage, vela_core::Coverage::Complete);
+        assert_eq!(range_res.data["steps"].as_array().unwrap().len(), 3);
+
+        // Concurrent queries across multiple connections alongside live OTLP ingest.
+        std::thread::scope(|scope| {
+            let qsock_ref = &qsock;
+            let query_ref = &plan_q;
+            let http_ref = &http_url;
+            for _ in 0..4 {
+                scope.spawn(move || {
+                    let mut c = UnixExecClient::connect(qsock_ref, Duration::from_secs(5)).unwrap();
+                    for _ in 0..5 {
+                        let r = c.execute(query_ref, Duration::from_secs(5)).unwrap();
+                        assert_eq!(r.coverage, vela_core::Coverage::Complete);
+                    }
+                });
+            }
+            scope.spawn(move || {
+                let ag: ureq::Agent = ureq::Agent::new_with_defaults();
+                let body = serde_json::json!({
+                    "resourceLogs": [{
+                        "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "other"}}]},
+                        "scopeLogs": [{"logRecords": [{
+                            "timeUnixNano": ((base_ms + 5_000) * 1_000_000).to_string(),
+                            "severityNumber": 9,
+                            "body": {"stringValue": "concurrent ingest"}
+                        }]}]
+                    }]
+                })
+                .to_string();
+                for _ in 0..5 {
+                    assert_eq!(
+                        ag.post(&format!("{http_ref}/v1/logs"))
+                            .header("Content-Type", "application/json")
+                            .send(&body)
+                            .unwrap()
+                            .status()
+                            .as_u16(),
+                        200
+                    );
+                }
+            });
+        });
+
+        // Keep `client` open while shutting down to verify idle persistent connections drain cleanly!
+        let report = rt.block_on(srv.shutdown());
+        assert!(report.drained_cleanly, "{report:?}");
+        assert!(!qsock.exists(), "query_socket must be removed on shutdown");
+        drop(client);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

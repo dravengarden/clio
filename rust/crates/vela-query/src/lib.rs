@@ -653,7 +653,21 @@ fn execute_local(query: &QueryV1, ctx: &QueryContext) -> Result<ResultV1<Value>>
 
     let resolution = Resolution::L0;
     let (data, coverage, reasons, truncated, authority) = match &bounded.operation {
-        OperationV1::Plan { plan: v } => plan::run(ctx, &bounded, v)?,
+        OperationV1::Plan {
+            plan: v,
+            signal,
+            service,
+            min_level,
+            contains,
+        } => plan::run(
+            ctx,
+            &bounded,
+            v,
+            signal.as_deref(),
+            service.as_deref(),
+            min_level.as_deref(),
+            contains.as_deref(),
+        )?,
         OperationV1::Job { id } => jobs::execute(ctx, id, inc_from, inc_to, now_ms),
         OperationV1::Status { service } => exec_local_status(
             ctx,
@@ -697,7 +711,12 @@ fn execute_local(query: &QueryV1, ctx: &QueryContext) -> Result<ResultV1<Value>>
             &bounded.budget,
         )?,
         OperationV1::Metrics {
-            query: _,
+            query: Some(expr),
+            step_ms,
+            ..
+        } => exec_local_promql(ctx, expr, inc_from, inc_to, *step_ms, &bounded.budget)?,
+        OperationV1::Metrics {
+            query: None,
             metric,
             service,
             step_ms: _,
@@ -914,6 +933,7 @@ fn bounded_result(mut result: ResultV1<Value>, budget: QueryBudget) -> Result<Re
             }
         }
         if result.data == json!({}) {
+            result.coverage = Coverage::Partial;
             result.reasons = vec!["byte_budget".into()];
         }
         if serde_json::to_vec(&result)?.len() > budget.max_bytes as usize {
@@ -1315,6 +1335,121 @@ fn algebraic_partial(g: &vela_fs::AggregateGroup) -> AlgebraicPartial {
         max: m.map(|m| m.max),
         histogram: None,
     }
+}
+
+/// Evaluate a `PromQL` expression via `vela-promql` against the local raw metrics
+/// store in `ctx.data_dir`.
+///
+/// Half-open `QueryV1.range = [from_ms, to_ms)` is adapted to inclusive
+/// `[inc_from, inc_to] = [from_ms, to_ms - 1]`:
+/// - `step_ms == None`: instant evaluation at `inc_to` (matching `vela metrics query --from T --to T`).
+/// - `step_ms == Some(step)`: inclusive range grid over `[inc_from, inc_to]` every `step` ms.
+fn exec_local_promql(
+    ctx: &QueryContext,
+    expr: &str,
+    inc_from: u64,
+    inc_to: u64,
+    step_ms: Option<u64>,
+    budget: &QueryBudget,
+) -> Result<LocalExecTuple> {
+    let plan =
+        vela_promql::parse(expr).map_err(|e| anyhow::anyhow!("{}: {}", e.code, e.suggestion))?;
+    let checked = plan
+        .check()
+        .map_err(|e| anyhow::anyhow!("{}: {}", e.code, e.suggestion))?;
+    let grid = match step_ms {
+        None => vela_compute::metric::Grid {
+            from_ms: inc_to,
+            to_ms: inc_to,
+            step_ms: 1,
+        },
+        Some(step) => {
+            if step == 0 {
+                bail!("invalid_argument: step_ms must be positive");
+            }
+            vela_compute::metric::Grid {
+                from_ms: inc_from,
+                to_ms: inc_to,
+                step_ms: step,
+            }
+        }
+    };
+    let deadline_ms = u64::from(budget.deadline_ms);
+    let mut base_limits = ctx.limits.clone().unwrap_or_else(|| vela_compute::Limits {
+        profile: Some("performance".into()),
+        max_threads: Some(1),
+        ..Default::default()
+    });
+    base_limits.max_wall_ms = Some(
+        base_limits
+            .max_wall_ms
+            .map_or(deadline_ms, |m| m.min(deadline_ms)),
+    );
+    let resolved = base_limits
+        .resolve()
+        .map_err(|e| anyhow::anyhow!("invalid_argument: {e}"))?;
+    let pace = vela_compute::Pacer::new(resolved, false);
+
+    let root = ctx
+        .data_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("/var/lib/vela"));
+    let constant = !checked.plan.nodes.iter().any(|n| n.op == "select");
+    let mut data = vela_compute::metric::Dataset::default();
+    if constant {
+        checked
+            .admit(
+                grid,
+                vela_compute::metric::Bounds::default(),
+                pace.limits.max_memory_bytes,
+            )
+            .map_err(|e| anyhow::anyhow!("{}: {}", e.code, e.suggestion))?;
+    } else {
+        let (snap, series, _cost) =
+            vela_fs::raw::metric_series(&root, &checked, grid, &pace, false)
+                .map_err(|e| anyhow::anyhow!("{}: {}", e.code, e.suggestion))?;
+        if snap.coverage == Coverage::Unavailable {
+            return Ok((
+                json!({
+                    "population": "raw_metrics",
+                    "steps": [],
+                    "sources_tried": [vela_fs::raw::ROOT],
+                }),
+                Coverage::Unavailable,
+                vec!["raw_unavailable".into()],
+                false,
+                Some(DataAuthority::Metered),
+            ));
+        }
+        data = snap.evidence();
+        data.load_series(&checked, series, &pace)
+            .map_err(|e| anyhow::anyhow!("{}: {}", e.code, e.suggestion))?;
+    }
+    let out = checked
+        .run(grid, &data, &pace)
+        .map_err(|e| anyhow::anyhow!("{}: {}", e.code, e.suggestion))?;
+    let mut reasons: Vec<String> = out.reasons.into_iter().collect();
+    pace.report(&mut reasons);
+    let coverage = if pace.expired() && out.coverage == Coverage::Complete {
+        Coverage::Partial
+    } else {
+        out.coverage
+    };
+    let truncated = out.truncated || pace.expired();
+    let mut payload = json!({
+        "population": "raw_metrics",
+        "steps": out.steps,
+        "sources_tried": out.sources_tried,
+        "throttled_ms": out.throttled_ms,
+    });
+    vela_core::protocol::tag_integers(&mut payload);
+    Ok((
+        payload,
+        coverage,
+        reasons,
+        truncated,
+        Some(DataAuthority::Metered),
+    ))
 }
 
 fn exec_local_metrics(
@@ -3119,5 +3254,171 @@ mod tests {
         for r in [&root_a, &root_b, &root_all] {
             let _ = std::fs::remove_dir_all(r);
         }
+    }
+
+    #[test]
+    fn metrics_operation_evaluates_promql_instant_and_range_over_raw_store() {
+        use std::sync::Arc;
+        use vela_core::raw::{Kind, Sample, SampleValue, Series, Temporality};
+        use vela_fs::raw::{Budget, Limits, Writer};
+
+        let root = std::env::temp_dir().join(format!("vela-promql-op-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let base_ms = 1_700_000_000_000_u64;
+        let mut w = Writer::open(
+            &root,
+            vela_fs::EvidenceAccess::Private,
+            Limits::default(),
+            1,
+        )
+        .unwrap();
+        let make_series = |mode: &str| {
+            Arc::new(Series {
+                service: "node".into(),
+                resource: Arc::default(),
+                resource_schema: "".into(),
+                scope: "test".into(),
+                scope_version: "1".into(),
+                scope_schema: String::new(),
+                scope_labels: BTreeMap::new(),
+                name: "node_cpu_seconds_total".into(),
+                unit: "s".into(),
+                labels: BTreeMap::from([("mode".into(), json!(mode))]),
+                kind: Kind::Sum {
+                    temporality: Temporality::Cumulative,
+                    monotonic: true,
+                },
+            })
+        };
+        let s_user = make_series("user");
+        let s_idle = make_series("idle");
+        let mut samples = Vec::new();
+        // 5 samples every 15s: rate(user) = 1.0/s, rate(idle) = 2.0/s.
+        for i in 0..=8_u64 {
+            let ts_ms = base_ms + i * 15_000;
+            let event_ns = ts_ms * 1_000_000;
+            samples.push(Sample {
+                series: Arc::clone(&s_user),
+                start_ns: base_ms * 1_000_000,
+                event_ns,
+                received_ns: event_ns,
+                explicit_time: true,
+                flags: 0,
+                value: SampleValue::Double(((i * 15) as f64).to_bits()),
+            });
+            samples.push(Sample {
+                series: Arc::clone(&s_idle),
+                start_ns: base_ms * 1_000_000,
+                event_ns,
+                received_ns: event_ns,
+                explicit_time: true,
+                flags: 0,
+                value: SampleValue::Double(((i * 30) as f64).to_bits()),
+            });
+        }
+        let budget = Budget {
+            now_ns: (base_ms + 120_000) * 1_000_000,
+            cutoff_ns: 1,
+            peak: 64 << 20,
+            cap: 64 << 20,
+            max_services: 64,
+        };
+        w.append(samples.into_iter().map(Ok), vec![], budget)
+            .unwrap();
+        drop(w);
+
+        let ctx = QueryContext {
+            data_dir: Some(root.clone()),
+            ..QueryContext::default()
+        };
+
+        // Instant query at inclusive to_ms = base_ms + 120_000 (range [from, to+1)).
+        let at_ms = base_ms + 120_000;
+        let instant_q = QueryV1 {
+            v: 1,
+            operation: OperationV1::Metrics {
+                query: Some("sum by (mode) (rate(node_cpu_seconds_total[1m]))".into()),
+                metric: None,
+                service: None,
+                step_ms: None,
+            },
+            targets: TargetSelector::Local,
+            range: TimeRange {
+                from_ms: at_ms,
+                to_ms: at_ms + 1,
+            },
+            depth: QueryDepth::Summary,
+            budget: QueryBudget::default(),
+            encoding: OutputEncoding::Objects,
+        };
+        let instant_res = execute(&instant_q, &ctx).unwrap();
+        assert_eq!(instant_res.coverage, Coverage::Complete, "{instant_res:?}");
+        assert_eq!(instant_res.population, "raw_metrics");
+        let steps = instant_res.data["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 1);
+        let rows = steps[0]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        let by_mode: BTreeMap<&str, f64> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r["labels"]["mode"].as_str().unwrap(),
+                    r["samples"][0]["value"].as_f64().unwrap(),
+                )
+            })
+            .collect();
+        assert!((by_mode["user"] - 1.0).abs() < 1e-6, "{by_mode:?}");
+        assert!((by_mode["idle"] - 2.0).abs() < 1e-6, "{by_mode:?}");
+
+        // Range query over [base_ms + 60_000, base_ms + 120_000] inclusive with step 30s -> 3 steps.
+        let range_q = QueryV1 {
+            v: 1,
+            operation: OperationV1::Metrics {
+                query: Some("sum by (mode) (rate(node_cpu_seconds_total[1m]))".into()),
+                metric: None,
+                service: None,
+                step_ms: Some(30_000),
+            },
+            targets: TargetSelector::Local,
+            range: TimeRange {
+                from_ms: base_ms + 60_000,
+                to_ms: base_ms + 120_000 + 1,
+            },
+            depth: QueryDepth::Summary,
+            budget: QueryBudget::default(),
+            encoding: OutputEncoding::Objects,
+        };
+        let range_res = execute(&range_q, &ctx).unwrap();
+        assert_eq!(range_res.coverage, Coverage::Complete, "{range_res:?}");
+        let range_steps = range_res.data["steps"].as_array().unwrap();
+        assert_eq!(range_steps.len(), 3);
+        for step in range_steps {
+            assert_eq!(step["rows"].as_array().unwrap().len(), 2);
+        }
+
+        // Omitting `query` keeps the interval-summary listing behavior (`series` key).
+        let list_q = QueryV1 {
+            v: 1,
+            operation: OperationV1::Metrics {
+                query: None,
+                metric: None,
+                service: None,
+                step_ms: None,
+            },
+            targets: TargetSelector::Local,
+            range: TimeRange {
+                from_ms: base_ms,
+                to_ms: base_ms + 120_000,
+            },
+            depth: QueryDepth::Summary,
+            budget: QueryBudget::default(),
+            encoding: OutputEncoding::Objects,
+        };
+        let list_res = execute(&list_q, &ctx).unwrap();
+        assert!(list_res.data.get("series").is_some(), "{list_res:?}");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

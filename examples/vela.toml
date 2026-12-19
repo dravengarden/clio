@@ -9,8 +9,15 @@ machine = "node-1"
 [server]
 # Local loopback OTLP/HTTP endpoint (standard port 4318).
 http_listen = "127.0.0.1:4318"
-# Optional local Unix domain socket (mode 0660). Omit http_listen (or set "") to run Unix-socket-only.
+# Optional local Unix domain socket for OTLP ingest (private 0600 by default; 0660 with unix_socket_group).
+# Omit http_listen (or set "") to run Unix-socket-only.
 # unix_socket = "/run/vela/otlp.sock"
+# Optional local Unix domain socket for read-only QueryV1 execution (persistent framing, SO_PEERCRED / getpeereid).
+# Does not replace the OTLP ingest listener requirement; must be distinct from unix_socket.
+# query_socket = "/run/vela/query.sock"
+# query_socket_group = "vela-readers"
+# query_policy = "/etc/vela/exec-policy.toml"
+# query_max_concurrent = 4
 max_request_bytes = "4 MiB"
 
 # How much of the host the server may use. Every field is optional. See

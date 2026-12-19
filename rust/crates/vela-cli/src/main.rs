@@ -10,7 +10,7 @@ use vela_fs::{
 };
 use vela_server::{
     DeliveryOutcome, RemotePipeline, check_config_file, load_and_check_config_file,
-    send_test_webhook, start_server,
+    send_test_webhook, start_server_from_loaded,
 };
 use vela_sources::{
     AnySource, ChainMode, FieldMap, JournaldSource, LogFsSource, NdjsonFileSource, SourceChain,
@@ -841,7 +841,7 @@ fn run(cli: Cli) -> Result<()> {
             let observer: Option<std::sync::Arc<dyn vela_server::IngestObserver>> =
                 (!pipeline.is_empty()).then(|| std::sync::Arc::clone(&pipeline) as _);
             let serve_res = rt.block_on(async move {
-                let server = start_server(&loaded.config, observer)
+                let server = start_server_from_loaded(&loaded, observer)
                     .await
                     .map_err(anyhow::Error::msg)?;
                 if let Some(addr) = server.http_addr {
@@ -849,6 +849,9 @@ fn run(cli: Cli) -> Result<()> {
                 }
                 if let Some(sock) = &server.unix_socket {
                     eprintln!("vela serve listening on unix://{}", sock.display());
+                }
+                if let Some(qsock) = &server.query_socket {
+                    eprintln!("vela serve query socket listening on unix://{}", qsock.display());
                 }
                 wait_for_shutdown_signal().await;
                 eprintln!("vela serve shutting down...");

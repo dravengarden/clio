@@ -561,3 +561,168 @@ fn final_rpc_preview_budget() {
     assert_eq!(rpc["id"], "quoted\"");
     assert_eq!(rpc["result"]["isError"], true);
 }
+
+#[cfg(unix)]
+#[test]
+fn serve_query_socket_roundtrip_and_policy_enforcement() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+    use vela_core::protocol::{
+        OperationV1, OutputEncoding, QueryBudget, QueryDepth, QueryV1, TargetSelector, TimeRange,
+    };
+    use vela_query::exec::UnixExecClient;
+
+    let d = Data::new("serve-qsock");
+    fs::set_permissions(&d.0, fs::Permissions::from_mode(0o700)).unwrap();
+    let run_dir = d.0.join("run");
+    fs::create_dir(&run_dir).unwrap();
+    fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let qsock = run_dir.join("query.sock");
+    let policy_path = d.0.join("query-policy.toml");
+    fs::write(
+        &policy_path,
+        format!(
+            "version = 1\nnode = \"cli-node\"\ndata_dir = \"{}\"\nallowed_ops = [\"status\", \"plan\", \"trace\"]\nmax_rows = 200\nmax_groups = 1024\n",
+            d.0.display()
+        ),
+    )
+    .unwrap();
+    let cfg_path = d.0.join("vela.toml");
+    fs::write(
+        &cfg_path,
+        format!(
+            "machine = \"cli-node\"\n[server]\nhttp_listen = \"127.0.0.1:0\"\nquery_socket = \"{}\"\nquery_policy = \"{}\"\nquery_max_concurrent = 4\n[storage]\ndata_dir = \"{}\"\n[signals.traces]\nmode = \"full\"\n",
+            qsock.display(),
+            policy_path.display(),
+            d.0.display()
+        ),
+    )
+    .unwrap();
+
+    // `vela config check` validates query_socket + query_policy cleanly.
+    let check_out = Command::new(env!("CARGO_BIN_EXE_vela"))
+        .args(["config", "check", "--file"])
+        .arg(&cfg_path)
+        .output()
+        .unwrap();
+    assert!(
+        check_out.status.success(),
+        "config check failed: {check_out:?}"
+    );
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_vela"))
+        .args(["serve", "--config"])
+        .arg(&cfg_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Wait for query_socket to accept connections.
+    let start = Instant::now();
+    let mut client = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            let out = child.wait_with_output().unwrap();
+            panic!("vela serve exited early ({status}): {out:?}");
+        }
+        if let Ok(c) = UnixExecClient::connect(&qsock, Duration::from_secs(2)) {
+            break c;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "timed out waiting for query_socket {}",
+            qsock.display()
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+
+    assert_eq!(client.hello()["node"], "cli-node");
+    let now = now_epoch_ms();
+    let range = TimeRange {
+        from_ms: now.saturating_sub(60_000),
+        to_ms: now + 10_000,
+    };
+
+    // Execute Plan + Trace + Status over the same persistent connection.
+    let plan_res = client
+        .execute(
+            &QueryV1 {
+                v: 1,
+                operation: OperationV1::Plan {
+                    plan: json!({"version":1,"reduce":{"n":{"op":"count"}}}),
+                    signal: Some("logs".into()),
+                    service: Some("api".into()),
+                    min_level: None,
+                    contains: None,
+                },
+                targets: TargetSelector::Local,
+                range,
+                depth: QueryDepth::Summary,
+                budget: QueryBudget::default(),
+                encoding: OutputEncoding::Objects,
+            },
+            Duration::from_secs(5),
+        )
+        .unwrap();
+    assert_eq!(plan_res.coverage, vela_core::Coverage::Complete);
+    assert_eq!(plan_res.data["results"][0]["values"]["n"]["value"], 2);
+
+    let trace_res = client
+        .execute(
+            &QueryV1 {
+                v: 1,
+                operation: OperationV1::Trace {
+                    trace_id: TRACE.into(),
+                    cursor: None,
+                },
+                targets: TargetSelector::Local,
+                range,
+                depth: QueryDepth::Summary,
+                budget: QueryBudget::default(),
+                encoding: OutputEncoding::Objects,
+            },
+            Duration::from_secs(5),
+        )
+        .unwrap();
+    assert_eq!(trace_res.coverage, vela_core::Coverage::Complete);
+    assert_eq!(trace_res.data["spans"].as_array().unwrap().len(), 2);
+
+    // Operation excluded by query_policy fails cleanly.
+    let denied = client
+        .execute(
+            &QueryV1 {
+                v: 1,
+                operation: OperationV1::Logs {
+                    service: None,
+                    level: None,
+                    contains: None,
+                    filter: None,
+                },
+                targets: TargetSelector::Local,
+                range,
+                depth: QueryDepth::Summary,
+                budget: QueryBudget::default(),
+                encoding: OutputEncoding::Objects,
+            },
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+    assert_eq!(denied.to_string(), "unsupported_operation");
+
+    drop(client);
+
+    // Clean SIGTERM shutdown removes query_socket and exits 0.
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "vela serve failed to shut down cleanly: {out:?}"
+    );
+    assert!(
+        !qsock.exists(),
+        "query_socket should be unlinked on shutdown"
+    );
+}

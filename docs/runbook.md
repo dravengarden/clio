@@ -20,6 +20,41 @@ the [design](../specs/changes/chg-n0s034-hub-cloudflare-native/spec.md).
 Until then, use signed webhooks for alerts and `vela exec` (over SSH or local
 Unix sockets) for remote reads.
 
+## Resident local query socket (`[server].query_socket`)
+
+To avoid per-query OS process startup latency on local diagnostics without
+exposing any HTTP query port, `vela serve` can bind an optional read-only Unix
+domain socket speaking the versioned line-framed `HELLO_REQUEST`
+(`{"hello":1}`) + `QueryV1` → `ResultV1` protocol over persistent multi-request
+connections:
+
+```toml
+[server]
+http_listen = "127.0.0.1:4318"
+query_socket = "/run/vela/query.sock"
+# Optional local group granted 0660 connect access (default: private 0600, same-UID only)
+# query_socket_group = "vela-readers"
+# Optional read-only ExecPolicy TOML validated at preflight (default: local single-owner policy)
+# query_policy = "/etc/vela/exec-policy.toml"
+# Bounded concurrent in-process query executions isolated from OTLP ingest (default: 4, range: 1..=64)
+query_max_concurrent = 4
+```
+
+- **Ingest listener still required:** `query_socket` serves read-only queries
+  only; it does not disable default `http_listen` and does not satisfy the
+  requirement for at least one OTLP ingest listener (`http_listen` or
+  `unix_socket`). `query_socket` must be distinct from `unix_socket`.
+- **Peer credentials & fail-closed staging:** Before reading any request bytes,
+  `vela serve` verifies peer credentials (`SO_PEERCRED` on Linux, `getpeereid`
+  on macOS). Same-UID peers are always authorized; when `query_socket_group` is
+  configured, peers with matching primary or supplementary GID are authorized,
+  and unauthorized or unverifiable peers are disconnected immediately. Parent
+  directory pinning, private staging, and ACL validation match `unix_socket`
+  and fail closed without TCP fallback.
+- **Zero-SPOF offline diagnostics remain unchanged:** Stopping `vela serve` or
+  omitting `query_socket` never blocks offline `vela query`, `vela trace`,
+  `vela plan`, or `vela metrics` commands.
+
 ## Journal acquisition on Linux
 
 Upgrade `vela serve` first. Earlier collectors cannot prove sync. Keep

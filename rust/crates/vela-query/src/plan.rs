@@ -1,73 +1,113 @@
 //! Bounded read-only `OperationV1::Plan` over local log streams and
-//! full-mode trace streams.
+//! full-mode trace streams using parallel `vela_fs::compute::data_scan_signal`.
 use super::{
     Coverage, LocalExecTuple, QueryContext, QueryV1, Result, Value, json, resolve_log_dirs,
     resolve_trace_dirs,
 };
 use anyhow::ensure;
-pub(super) fn run(ctx: &QueryContext, q: &QueryV1, v: &Value) -> Result<LocalExecTuple> {
+use std::path::PathBuf;
+use vela_core::{QuerySpec, Severity};
+use vela_fs::SignalFilter;
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run(
+    ctx: &QueryContext,
+    q: &QueryV1,
+    v: &Value,
+    signal: Option<&str>,
+    service: Option<&str>,
+    min_level: Option<&str>,
+    contains: Option<&str>,
+) -> Result<LocalExecTuple> {
     let invalid = || anyhow::anyhow!("invalid_argument");
     let mut p: vela_compute::PlanV1 = serde_json::from_value(v.clone()).map_err(|_| invalid())?;
     p.max_groups = p.max_groups.min(q.budget.max_groups as usize);
     let checked = vela_cel::check(p).map_err(|_| invalid())?;
-    let limits = vela_compute::Limits {
-        max_wall_ms: Some(q.budget.deadline_ms.into()),
-        ..ctx.limits.clone().unwrap_or_default()
-    }
-    .resolve()
-    .map_err(|_| invalid())?;
+    let deadline_ms = u64::from(q.budget.deadline_ms);
+    let mut base_limits = ctx.limits.clone().unwrap_or_else(|| vela_compute::Limits {
+        profile: Some("performance".into()),
+        max_threads: Some(1),
+        ..Default::default()
+    });
+    base_limits.max_wall_ms = Some(
+        base_limits
+            .max_wall_ms
+            .map_or(deadline_ms, |m| m.min(deadline_ms)),
+    );
+    let limits = base_limits.resolve().map_err(|_| invalid())?;
     ensure!(
         checked.logical.state_bytes <= limits.max_memory_bytes,
         "invalid_argument"
     );
+    let (inc_from, inc_to) = q.range.to_inclusive_ms().map_err(|_| invalid())?;
+    let signal_filter = match signal {
+        Some("logs") => SignalFilter::Logs,
+        Some("traces") => SignalFilter::Traces,
+        None | Some("all") => SignalFilter::All,
+        Some(_) => return Err(invalid()),
+    };
+    let parsed_level = match min_level {
+        Some(raw) => Some(Severity::parse(raw).ok_or_else(invalid)?),
+        None => None,
+    };
+    let spec = QuerySpec {
+        from_ms: Some(inc_from),
+        to_ms: Some(inc_to),
+        service: service.map(str::to_owned),
+        min_level: parsed_level,
+        contains: contains.map(str::to_owned),
+        ..QuerySpec::default()
+    };
     let pace = vela_compute::Pacer::new(limits, false);
-    let (mut dirs, mut issues) = resolve_log_dirs(ctx);
-    let (traces, trace_issues) = resolve_trace_dirs(ctx);
-    dirs.extend(traces);
-    dirs.sort();
-    dirs.dedup();
-    issues.extend(trace_issues);
-    let mut engine = vela_compute::Engine::new(&checked);
-    let mut slots = checked.row();
-    let mut count = 0;
-    let mut truncated = false;
-    for dir in dirs {
-        if truncated {
-            break;
+    let mut out = if ctx.sources.is_none() && ctx.dirs.is_empty() {
+        let root = ctx
+            .data_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("/var/lib/vela"));
+        if let Ok(out) =
+            vela_fs::compute::data_scan_signal(&root, signal_filter, &checked, &pace, &spec)
+        {
+            out
+        } else {
+            let mut issues = vec![format!("missing_data_dir:{}", root.display())];
+            pace.report(&mut issues);
+            vela_compute::Engine::new(&checked).finish(issues)
         }
-        let pacer = ctx.pacer();
-        let result = vela_fs::compute::visit_committed(
-            &dir,
-            q.range.from_ms,
-            false,
-            &pacer,
-            |_, rec, def| {
-                let t = rec.effective_unix_nano() / 1_000_000;
-                if truncated || !(q.range.from_ms..q.range.to_ms).contains(&t) {
-                    return;
-                }
-                if count >= q.budget.max_rows
-                    || pace.expired()
-                    || count % 256 == 0 && !pace.batch(0)
-                {
-                    truncated = true;
-                    return;
-                }
-                count += 1;
-                slots.project(&checked, &rec.to_row(def), rec.event_name.as_deref());
-                engine.push(t, &mut slots);
-            },
-        );
-        match result {
-            Ok(v) => issues.extend(v),
-            Err(_) => issues.push("scan_error".into()),
+    } else {
+        let mut dirs = Vec::new();
+        let mut issues = Vec::new();
+        if matches!(signal_filter, SignalFilter::All | SignalFilter::Logs) {
+            let (log_dirs, log_issues) = resolve_log_dirs(ctx);
+            dirs.extend(log_dirs);
+            issues.extend(log_issues);
         }
-    }
-    if truncated {
-        issues.push("compute_budget_exceeded".into());
-    }
-    pace.report(&mut issues);
-    let mut out = engine.finish(issues);
+        if matches!(signal_filter, SignalFilter::All | SignalFilter::Traces) {
+            let (trace_dirs, trace_issues) = resolve_trace_dirs(ctx);
+            dirs.extend(trace_dirs);
+            issues.extend(trace_issues);
+        }
+        dirs.sort();
+        dirs.dedup();
+        let mut engine = vela_compute::Engine::new(&checked);
+        let mut slots = checked.row();
+        for dir in dirs {
+            if pace.expired() {
+                break;
+            }
+            match vela_fs::compute::filtered_history(&dir, inc_from, &pace, &spec, |row, ev, _| {
+                if spec.matches(row) {
+                    slots.project(&checked, row, ev);
+                    engine.push(row.ts_ms, &mut slots);
+                }
+            }) {
+                Ok(v) => issues.extend(v),
+                Err(_) => issues.push("scan_error".into()),
+            }
+        }
+        pace.report(&mut issues);
+        engine.finish(issues)
+    };
+    let truncated = pace.expired() || out.reasons.iter().any(|r| r == vela_compute::EXHAUSTED);
     if !checked.logical.plan.windows.is_empty() {
         let reason = "window_exceeds_query_range";
         for w in &mut out.results {
@@ -174,12 +214,12 @@ mod tests {
             ..QueryContext::default()
         };
         let mut invalid = plan(&sum());
-        if let OperationV1::Plan { plan } = &mut invalid.operation {
+        if let OperationV1::Plan { plan, .. } = &mut invalid.operation {
             plan["webhook"] = json!({});
         }
         assert!(execute(&invalid, &ctx).is_err());
         let mut window = plan(&sum());
-        if let OperationV1::Plan { plan } = &mut window.operation {
+        if let OperationV1::Plan { plan, .. } = &mut window.operation {
             plan["evaluation_ms"] = json!(9_007_199_256_u64);
             plan["windows"] = json!({"wide":{"width_ms":100}});
         }
@@ -226,5 +266,96 @@ mod tests {
                 .to_string()
                 .contains("denied by policy")
         );
+    }
+
+    #[test]
+    fn plan_prefilters_and_scans_beyond_max_rows_via_data_scan() {
+        let root = std::env::temp_dir().join(format!("vela-plan-prefilter-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let base_ms = 1_700_000_000_000_u64;
+        {
+            let mut logs_api = LogFsStore::open(root.join("logs/api"), None).unwrap();
+            let mut logs_worker = LogFsStore::open(root.join("logs/worker"), None).unwrap();
+            let mut traces_api = LogFsStore::open(root.join("traces/api"), None).unwrap();
+            for i in 0..120_u64 {
+                let ts_ns = (base_ms + i) * 1_000_000;
+                let mut rec = LogRecord {
+                    time_unix_nano: Some(ts_ns),
+                    received_unix_nano: ts_ns,
+                    severity_number: Some(if i % 3 == 0 { 17 } else { 9 }),
+                    severity_text: Some(if i % 3 == 0 { "ERROR" } else { "INFO" }.into()),
+                    body: Some(json!(if i % 4 == 0 { "upstream timeout" } else { "ok" })),
+                    ..Default::default()
+                };
+                logs_api
+                    .write(&rec, Some(&Arc::new(Definition::service("api"))))
+                    .unwrap();
+                logs_worker
+                    .write(&rec, Some(&Arc::new(Definition::service("worker"))))
+                    .unwrap();
+                rec.trace_id = Some("123456789abcdef0123456789abcdef0".into());
+                rec.span_id = Some(format!("{:016x}", i + 1));
+                rec.event_name = Some("otel.span".into());
+                traces_api
+                    .write(&rec, Some(&Arc::new(Definition::service("api"))))
+                    .unwrap();
+            }
+            logs_api.flush().unwrap();
+            logs_worker.flush().unwrap();
+            traces_api.flush().unwrap();
+        }
+        let f = Fixture(root);
+        let ctx = QueryContext {
+            data_dir: Some(f.0.clone()),
+            limits: Some(vela_compute::Limits {
+                profile: Some("performance".into()),
+                max_threads: Some(2),
+                ..Default::default()
+            }),
+            ..QueryContext::default()
+        };
+        let count_plan = json!({"version":1,"reduce":{"n":{"op":"count"}}});
+        // Even with max_rows = 5, aggregate Plan scans all 360 records across logs + traces.
+        let all_q: QueryV1 = serde_json::from_value(json!({
+            "v": 1,
+            "operation": {"op": "plan", "plan": count_plan},
+            "budget": {"max_rows": 5},
+            "range": {"from_ms": base_ms, "to_ms": base_ms + 120}
+        }))
+        .unwrap();
+        let all_res = execute(&all_q, &ctx).unwrap();
+        assert_eq!(all_res.coverage, vela_core::Coverage::Complete);
+        assert_eq!(all_res.data["results"][0]["values"]["n"]["value"], 360);
+
+        // Prefilters: signal=logs, service=api, min_level=error, contains="timeout".
+        // i in 0..120 where i % 3 == 0 && i % 4 == 0 => i % 12 == 0 => 10 records.
+        let filt_q: QueryV1 = serde_json::from_value(json!({
+            "v": 1,
+            "operation": {
+                "op": "plan",
+                "plan": count_plan,
+                "signal": "logs",
+                "service": "api",
+                "min_level": "error",
+                "contains": "timeout"
+            },
+            "budget": {"max_rows": 5},
+            "range": {"from_ms": base_ms, "to_ms": base_ms + 120}
+        }))
+        .unwrap();
+        let filt_res = execute(&filt_q, &ctx).unwrap();
+        assert_eq!(filt_res.coverage, vela_core::Coverage::Complete);
+        assert_eq!(filt_res.data["results"][0]["values"]["n"]["value"], 10);
+
+        // signal=traces with half-open upper bound excludes record at base_ms + 50.
+        let trace_q: QueryV1 = serde_json::from_value(json!({
+            "v": 1,
+            "operation": {"op": "plan", "plan": count_plan, "signal": "traces"},
+            "budget": {"max_rows": 5},
+            "range": {"from_ms": base_ms, "to_ms": base_ms + 50}
+        }))
+        .unwrap();
+        let trace_res = execute(&trace_q, &ctx).unwrap();
+        assert_eq!(trace_res.data["results"][0]["values"]["n"]["value"], 50);
     }
 }

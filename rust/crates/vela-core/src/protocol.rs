@@ -181,7 +181,17 @@ impl QueryBudget {
 #[serde(tag = "op")]
 pub enum OperationV1 {
     #[serde(rename = "plan")]
-    Plan { plan: Value },
+    Plan {
+        plan: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signal: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        service: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_level: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        contains: Option<String>,
+    },
     #[serde(rename = "status")]
     Status {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -417,9 +427,39 @@ impl QueryV1 {
         self.range.validate()?;
         let invalid = ValidationError::InvalidFormat("invalid_argument");
         match &self.operation {
-            OperationV1::Plan { plan } => {
+            OperationV1::Plan {
+                plan,
+                signal,
+                service,
+                min_level,
+                contains,
+            } => {
                 if !plan.is_object() || plan.to_string().len() > 49152 {
                     return Err(invalid);
+                }
+                if let Some(sig) = signal
+                    && !matches!(sig.as_str(), "all" | "logs" | "traces")
+                {
+                    return Err(ValidationError::InvalidFormat("operation.signal"));
+                }
+                if let Some(svc) = service {
+                    crate::check_non_empty("operation.service", svc, 256)?;
+                }
+                if let Some(lvl) = min_level
+                    && Severity::parse(lvl).is_none()
+                {
+                    return Err(ValidationError::InvalidFormat("operation.min_level"));
+                }
+                if let Some(c) = contains {
+                    crate::check_non_empty("operation.contains", c, 1024)?;
+                }
+            }
+            OperationV1::Metrics { query, step_ms, .. } => {
+                if let Some(expr) = query {
+                    crate::check_non_empty("operation.query", expr, 16_384)?;
+                }
+                if step_ms == &Some(0) {
+                    return Err(ValidationError::InvalidFormat("operation.step_ms"));
                 }
             }
             OperationV1::Records {
@@ -790,7 +830,7 @@ impl ReadAdmissionPolicy {
             if win > max_win {
                 return Err(format!("window {win}ms exceeds policy cap {max_win}ms"));
             }
-            if let OperationV1::Plan { plan } = &query.operation
+            if let OperationV1::Plan { plan, .. } = &query.operation
                 && let Some(eval) = plan["evaluation_ms"].as_u64()
                 && eval > max_win
             {
@@ -1632,4 +1672,84 @@ fn tag_integers_marks_only_unsafe_integers() {
         v,
         serde_json::json!({"a":[1,{"@t":"i64","v":"9007199254740992"},{"@t":"i64","v":"-9007199254740993"},{"@t":"u64","v":u64::MAX.to_string()}],"b":1.5})
     );
+}
+
+#[test]
+fn plan_prefilters_validate_and_preserve_canonical_hash_when_omitted() {
+    let hash = |q: &QueryV1| {
+        q.canonical_hash(|bytes| {
+            use sha2::Digest;
+            sha2::Sha256::digest(bytes).into()
+        })
+        .unwrap()
+    };
+    let plan_doc = serde_json::json!({"version":1,"reduce":{"n":{"op":"count"}}});
+    let bare: QueryV1 = serde_json::from_value(serde_json::json!({
+        "v": 1,
+        "operation": {"op": "plan", "plan": plan_doc},
+        "range": {"from_ms": 1, "to_ms": 10}
+    }))
+    .unwrap();
+    bare.validate().unwrap();
+    // Serialized form must omit absent prefilter keys so existing hashes stay identical.
+    let serialized = serde_json::to_value(&bare).unwrap();
+    let op_obj = serialized["operation"].as_object().unwrap();
+    for key in ["signal", "service", "min_level", "contains"] {
+        assert!(!op_obj.contains_key(key), "unexpected key {key}");
+    }
+    let expected_legacy = "sha256:".to_owned()
+        + &hex_lower(&{
+            use sha2::Digest;
+            let digest: [u8; 32] = sha2::Sha256::digest(
+                canonical_jcs_json(&serde_json::json!({
+                    "v": 1,
+                    "operation": {"op": "plan", "plan": plan_doc},
+                    "targets": {"mode": "local"},
+                    "range": {"from_ms": 1, "to_ms": 10},
+                    "depth": "summary",
+                    "budget": QueryBudget::default(),
+                    "encoding": "objects"
+                }))
+                .as_bytes(),
+            )
+            .into();
+            digest
+        });
+    assert_eq!(hash(&bare), expected_legacy);
+
+    let filtered: QueryV1 = serde_json::from_value(serde_json::json!({
+        "v": 1,
+        "operation": {
+            "op": "plan",
+            "plan": plan_doc,
+            "signal": "traces",
+            "service": "checkout",
+            "min_level": "error",
+            "contains": "timeout"
+        },
+        "range": {"from_ms": 1, "to_ms": 10}
+    }))
+    .unwrap();
+    filtered.validate().unwrap();
+    assert_ne!(hash(&bare), hash(&filtered));
+
+    for bad_op in [
+        serde_json::json!({"op":"plan","plan":plan_doc,"signal":"metrics"}),
+        serde_json::json!({"op":"plan","plan":plan_doc,"min_level":"loud"}),
+        serde_json::json!({"op":"plan","plan":plan_doc,"service":""}),
+        serde_json::json!({"op":"plan","plan":plan_doc,"contains":""}),
+        serde_json::json!({"op":"metrics","query":""}),
+        serde_json::json!({"op":"metrics","query":"up","step_ms":0}),
+    ] {
+        let q: QueryV1 = serde_json::from_value(serde_json::json!({
+            "v": 1,
+            "operation": bad_op,
+            "range": {"from_ms": 1, "to_ms": 10}
+        }))
+        .unwrap();
+        assert!(
+            q.validate().is_err(),
+            "expected validation failure for {q:?}"
+        );
+    }
 }
