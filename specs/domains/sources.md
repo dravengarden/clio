@@ -16,18 +16,15 @@ source kinds are rejected.
 
 ### req-r8c3p5: Source adapters
 
-Support these five read-only source kinds:
+Support these three read-only local source kinds:
 
 | Kind | Input | Coverage potential |
 | --- | --- | --- |
 | log_fs | Stream, service collection or server data directory | complete |
 | ndjson_file | NDJSON path, optional field map | complete |
-| victoria_logs | HTTP endpoint, LogsQL query | unverified |
 | journald | Journal, optional unit | unverified |
-| command | Program and argv, optional environment | unverified |
 
-A command source reads JSON rows from stdout and reports execution failure;
-the chain does not require a collector to perform diagnostics.
+The chain does not require a running collector to perform diagnostics.
 
 A version 1 `log_fs` entry represents one source attempt. Prefer a flat
 stream with policy, active or segment files. Otherwise read direct service
@@ -83,11 +80,12 @@ to the merged suffix and report truncation.
 
 ### req-4k7v2p: Shared source validation
 
-Require version 1, names of 1–128 Unicode characters and integer priorities
-of 0–1000. File sources require a non-null path, VictoriaLogs requires a
-non-null endpoint, and command sources require nonempty argv. Runtime
-loading and CLI validation use the same validated parser; constructing a
-chain directly also validates the configuration before creating adapters.
+Require version 1, names of 1–128 Unicode characters, supported local kinds
+(`log_fs`, `ndjson_file`, `journald`; rejecting retired `victoria_logs` and
+`command` in both `contracts/sources.json` and runtime parsers), and integer
+priorities of 0–1000. File sources require a non-null path. Runtime loading and
+CLI validation use the same validated parser; constructing a chain directly
+also validates the configuration before creating adapters.
 
 - Verified-by: `test:rust/crates/vela-sources/src/lib.rs::source_config_schema_bounds_and_required_fields`
 - Verified-by: `test:rust/crates/vela-cli/tests/validation.rs::source_validation_matches_runtime_and_cli`

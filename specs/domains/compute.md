@@ -116,7 +116,6 @@ invalid/missing required bindings, cardinality overflow, or dropped live
 compute batches must degrade reported coverage or finality explicitly rather
 than presenting partial evidence as complete.
 
-- Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::victoria_schema_pushes_filters_and_preserves_unverified_coverage`
 - Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::predicate_gaps_only_degrade_affected_windows`
 - Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::metric_temporality_and_queue_loss`
 - Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::pilot_replay_dir_isolated_and_unrecognized_extra_logs_partial`
@@ -221,7 +220,6 @@ Compute execution supports configurable performance ceilings in `vela.toml`
 
 - Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::source_byte_budget_and_truncation`
 - Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::profiles_wall_sources_and_decision_history`
-- Verified-by: `test:rust/crates/vela-sources/src/lib.rs::fanout_reclaims_budget_and_truncates_victoria_response_cleanly`
 
 ### req-p2e001: Typed metric plans and strict frontend
 

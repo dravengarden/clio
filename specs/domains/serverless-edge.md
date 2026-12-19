@@ -14,14 +14,17 @@ Worker remains.
 ### req-p3e001: Zero-dependency vela-wasm bridge over vela-core
 
 Provide the `vela-observability-wasm` (`vela_wasm`) crate (`cdylib` targeting
-`wasm32-unknown-unknown` plus native `rlib` for unit tests) depending strictly on existing
-workspace crates (`vela-observability-core`, `serde`, `serde_json` — zero external JS/WASM
-bindgen crates, passing `cargo deny check`). Expose a hardened linear-memory ABI
-(`vela_alloc`, `vela_free`, and versioned UTF-8 JSON entry points) executing directly on
-`vela_core`:
-- `QueryV1` normalization, validation, and canonical RFC 8785 JCS `query_hash`.
-- `BatchEnvelopeV1` structural validation, size-bound checking, and
-  `PartitionIdentity` projection.
+`wasm32-unknown-unknown` plus native `rlib` for unit tests) depending strictly
+on existing workspace crates (`vela-observability-core`, `serde`, `serde_json`
+— zero external JS/WASM bindgen crates, passing `cargo deny check`). Retire
+`SnapshotFrontierV1` exports from both `rust/crates/vela-wasm/src/lib.rs` and
+`edge/cloudflare/src/wasm.ts` in lockstep. Expose a hardened linear-memory ABI
+(`vela_alloc`, `vela_free`, and versioned UTF-8 JSON entry points) executing
+directly on `vela_core`:
+- `QueryV1` normalization, validation (rejecting removed operations/fields such
+  as `assertions`, `compare`, `tenant_id`, `snapshot`, `capture_snapshot`), and
+  canonical RFC 8785 JCS `query_hash` covering projected `records` and
+  `sum_exact`.
 - Deterministic federation merges (`merge_log_suffix` with ADR-0004
   `discard_max_ts`, algebraic metric/aggregate + `ExpHistogram` merge validating
   `ExpHistogram::is_valid()` prior to any scale arithmetic, Top-K error-group

@@ -23,14 +23,15 @@ closed value set than arbitrary OTLP AnyValue objects.
 ### req-3k7n5w: Record and definition lines
 
 A stored log record carries required local receive time
-(`received_unix_nano`) and optional source/observed times, severity
-number/text, body, attributes, dropped attribute count, flags, trace/span
-IDs and event name. A `res` reference resolves against a preceding
-file-local `{"vela_def":"res","id":...}` definition containing resource and
-instrumentation scope (including schema URLs when present); readers MUST
-also parse legacy `{"clio_def":"res","id":...}` definitions transparently so
-pre-cutover segments remain readable offline. Definitions are re-emitted on
-rotation; they are not query records.
+(`received_unix_nano`, kept monotonic by the store owner) and optional
+source/observed times, severity number/text, body, attributes, dropped
+attribute count, flags, trace/span IDs and event name. A `res` reference
+resolves against a preceding file-local `{"vela_def":"res","id":...}`
+definition containing resource and instrumentation scope (including schema URLs
+when present); readers retain read-only classification of legacy
+`{"clio_def":"res",...}` definitions until Phase E retires JSONL storage so
+pre-existing segments never misclassify definitions as records. Definitions are
+re-emitted on rotation; they are not query records.
 
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::files_hold_definition_lines_and_records`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::definitions_are_reemitted_per_file_after_rotation_and_reuse`
@@ -106,8 +107,7 @@ persisting removed secret key names:
   `vela-core::record::classify` while continuing to classify malformed `"res"`
   or `"epoch"` definitions as corrupt (`None`). Apply tolerant skipping of
   `Line::UnknownKind` strictly in LogFs (`vela-fs`) readers; preserve
-  `parse_foreign` fallback in `vela-sources::file` for foreign NDJSON files and
-  keep rejecting unknown definitions in `vela ingest`.
+  `parse_foreign` fallback in `vela-sources::file` for foreign NDJSON files.
 
 - Verified-by: `test:rust/crates/vela-core/src/diagnostics/mod.rs::gen_ai_openinference_golden`
 - Verified-by: `test:rust/crates/vela-core/src/diagnostics/scan.rs::quick_scan_never_hides_a_rule`
@@ -115,39 +115,46 @@ persisting removed secret key names:
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::committed_epoch_positions_survive_sealing_and_unknown_kinds`
 - Verified-by: `test:rust/crates/vela-sources/src/file.rs::reads_legacy_record_and_mapped_lines_and_counts_bad_ones`
 
-### req-a1r001: On-disk epoch markers, immutable origin identity, and projected canonical `records` read path
+### req-a1r001: Canonical store `node_id`, on-disk epoch markers, immutable origin identity, and projected canonical `records` read path
 
-Persist durable stream-owner epoch markers, assign an immutable domain-neutral
+Persist a canonical store-level `<data_dir>/node-id` in retained
+`vela-fs/src/node_id.rs` (proactively initialized by `vela serve` and
+`vela maintain`, and read lock-free via `vela_fs::node_id::resolve(data_dir)`
+without tenant subdirectories across restarts, target aliases, and compaction),
+persist durable stream-owner epoch markers, assign an immutable domain-neutral
 origin identity on append, and expose a bounded canonical `records` read path:
 - On stream open, reopen, rotation, or rollback in `vela_fs`, persist a
   file-local epoch marker `{"vela_def":"epoch","epoch":"<32-hex>",
-  "start_ordinal":<u64>}` (while readers also accept legacy `clio_def` epoch
-  markers) before appending records so every appended record has a stable
-  on-disk `(epoch, generation, ordinal)` that never changes across restarts or
-  generation reopens. Form `OriginId { node_id, stream_id, epoch, generation,
-  ordinal }` at local/federated read boundaries (Stage A scopes `OriginId`
-  strictly to local storage and local/federated read paths — do not inject
-  `origin` into `L1`/`L2`/`L3` summary items sent to Hub/Edge). Legacy records
-  without a preceding `"epoch"` marker **always omit** `origin`. Treat producer
-  `log.record.uid` strictly as a deduplication hint; identify spans by
-  `(trace_id, span_id)` and surface duplicate span-ID collisions explicitly in
-  conflicts rather than silently overwriting.
+  "start_ordinal":<u64>}` (retaining read-only `clio_def` epoch classification
+  until Phase E retires JSONL) before appending records so every appended
+  record has a stable on-disk `(epoch, generation, ordinal)` that never changes
+  across restarts or generation reopens. Form `OriginId { node_id, stream_id,
+  epoch, generation, ordinal }` at local/federated read boundaries using the
+  canonical `<data_dir>/node-id`. Legacy records without a preceding `"epoch"`
+  marker always omit `origin`. Treat producer `log.record.uid` strictly as a
+  deduplication hint; identify spans by `(trace_id, span_id)` and surface
+  duplicate span-ID collisions explicitly in conflicts rather than silently
+  overwriting.
 - Implement `OperationV1::Records` in `vela_core`, `vela_query`, `vela-cli`,
-  and the existing 5-tool read-only `vela_mcp` (`vela_query` + `vela_describe`
-  compact stub, keeping strictly 5 tools) to stream canonical stored records
-  in deterministic total order `(effective_ts_ns, node_id, stream_id,
-  generation, ordinal)` with resolved `Definition` (`resource`, `scope`, schema
-  URLs), `OriginId`, typed structured `body`, typed `attributes`, bounded
-  `redaction` provenance, always-decimal-string 64-bit fixed fields
-  (`time_unix_nano`, `observed_unix_nano`, `received_unix_nano`,
-  `origin.generation`, `origin.ordinal`), tagged big-integer values
-  (`{"@t":"i64","v":"..."}` / `{"@t":"u64","v":"..."}`), optional bounded
-  `--filter` predicates (`req-4c8n6p`, with exact `i128` integer comparisons on
-  `origin.*`, `*_unix_nano`, and tagged integer paths, plus
-  `redaction.redacted`), `ResultV1.next.cursor` pagination (bound to
-  cursor-excluded `query_hash`, returning `cursor_expired` on pruned
-  generations), strict `max_rows` / `max_bytes` ceilings, and
-  `telemetry_untrusted: true`.
+  and the 5-tool read-only `vela_mcp` (`vela_query` + `vela_describe` compact
+  stub, keeping strictly 5 tools) to stream canonical stored records in
+  deterministic total order `(effective_ts_ns, node_id, stream_id, generation,
+  ordinal)` with resolved `Definition` (`resource`, `scope`, schema URLs),
+  `OriginId`, typed structured `body`, typed `attributes`, bounded `redaction`
+  provenance, always-decimal-string 64-bit fixed fields (`time_unix_nano`,
+  `observed_unix_nano`, `received_unix_nano`, `origin.generation`,
+  `origin.ordinal`), tagged big-integer values (`{"@t":"i64","v":"..."}` /
+  `{"@t":"u64","v":"..."}`), optional bounded `--filter` predicates
+  (`req-4c8n6p`, with exact `i128` integer comparisons on `origin.*`,
+  `*_unix_nano`, and tagged integer paths, plus `redaction.redacted`),
+  $O(1)$ per-target bounded `ResultV1.next.cursor` pagination (`<= 2 KiB`,
+  negotiated via `records_cursor_v1`, encoding cursor-excluded `query_hash`,
+  keyset position, monotonic `as_of_received_ns` record predicate, and
+  per-target `(canonical node_id, pruned_through_ms)` watermarks — returning
+  `cursor_expired` on pruned generations, `incompatible_peer` on peers lacking
+  `records_cursor_v1`, or typed errors on target membership change / overflow
+  so late inserts never drift across pages even at 5,000+ streams), strict
+  `max_rows` / `max_bytes` ceilings, and `telemetry_untrusted: true`.
 - Support unambiguous, token-saving projection on `OperationV1::Records`:
   - `select`: optional bounded allowlist of at most **32** projected paths
     (each at most **128 bytes**), supporting exact paths (`origin`,
@@ -173,13 +180,12 @@ origin identity on append, and expose a bounded canonical `records` read path:
     column (`null` when unredacted) so columnar schemas stay identical across
     paginated pages.
 - Preserve `req-v8d2j4` legacy `Row` projection unchanged for existing `logs`
-  and `aggregate` paths.
+  and `aggregate` paths until Phase E replaces the storage and scan layer.
 
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::committed_epoch_positions_survive_sealing_and_unknown_kinds`
 - Verified-by: `test:rust/crates/vela-query/src/pages.rs::records_exact_projection_reopen_and_expiration`
 - Verified-by: `test:rust/crates/vela-query/src/pages.rs::federated_pages_keep_global_order`
 - Verified-by: `test:rust/crates/vela-core/src/protocol.rs::records_projection_validation`
-- Verified-by: `test:rust/crates/vela-cli/tests/query_exec_mcp.rs::records_and_meta_report_preserve_stdout_and_private_state`
 - Verified-by: `test:rust/crates/vela-mcp/src/lib.rs::mcp_exposes_five_readonly_tools_and_enforces_discovery_size_caps`
 - Verified-by: `test:rust/crates/vela-mcp/src/lib.rs::mcp_query_evidence_and_columnar_rows_scrub_and_bound_outputs`
 - Verified-by: `check:check-edge`

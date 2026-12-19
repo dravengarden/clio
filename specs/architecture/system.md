@@ -6,17 +6,13 @@ description: Vela collector, local stores, and independent diagnostics.
 
 # System architecture
 
-The optional [artifact store](../domains/artifacts.md) owns a separate lock, disk budget and listener. Applications send only opaque handles in telemetry.
-
-The optional [assertion store](../domains/assertions.md) shares the canonical node identity with record reads. Its owner, byte budget and WAL are independent of telemetry retention.
-
-[Snapshots and stream pins](../domains/snapshots.md) add no process, file or lock until used. Raw records never leave the host ([ADR 0010](../decisions/adr-0010-cloudflare-native-hub.md)).
+Raw records never leave the host ([ADR 0010](../decisions/adr-0010-cloudflare-native-hub.md)).
 
 Vela ships one Rust binary for local OTLP/HTTP collection, optional
 standalone journal and Prometheus acquisition and offline diagnostics.
 The canonical HTTP contract is [OpenAPI](../../spec/openapi.yaml).
 
-Record identity stays within local storage and authorized reads. The [process health registry](../domains/meta-observability.md) uses private per-role state outside business telemetry.
+Record identity stays within local storage and authorized reads.
 
 ### req-6jx4ha: Native telemetry boundary
 
@@ -90,19 +86,18 @@ Apply reader-group and safe publication rules to raw evidence too.
 
 `vela-query` owns the shared diagnostic query engine, target resolver,
 deterministic federation merger, application status derivation, and incident
-packet assembly used identically by `vela-observability`, `vela-mcp`, and the separated
-read-only HTTP query/MCP surface in `vela-server`, while `vela-wasm` exposes
-the canonical `vela-core` validation, hashing, status, and merge primitives
-to serverless runtimes with identical semantics.
-`vela-observability` reads local stores directly for query, trace, aggregation, metrics,
-errors, status, slow-trace inspection, release comparison, tail, and statistics
-without requiring a running collector, Hub, serverless worker, or remote
-sink. Zero-daemon cross-machine diagnostics run over `vela exec` via SSH or
-local Unix sockets without shell interpolation, while `targets.toml`
-additionally supports authenticated `https://` (and loopback `http://`)
-read-only query targets. Multi-source queries continue to support independent
-backends via `vela-sources`; coverage, resolution, freshness, and source/target
-attempts distinguish verified evidence from missing or unverifiable input.
+packet assembly used identically by `vela-observability` and `vela-mcp`, while
+`vela-wasm` exposes the canonical `vela-core` validation, hashing, status, and
+merge primitives to serverless runtimes with identical semantics.
+`vela-observability` reads local stores directly for query, trace, aggregation,
+metrics, errors, status, slow-trace inspection, release comparison, tail, and
+statistics without requiring a running collector, Hub, serverless worker, or
+remote sink. Zero-daemon cross-machine diagnostics run over `vela exec` via SSH
+or local Unix sockets without shell interpolation. Multi-source queries
+continue to support independent local backends (`log_fs`, `ndjson_file`,
+`journald`) via `vela-sources`; coverage, resolution, freshness, and
+source/target attempts distinguish verified evidence from missing or
+unverifiable input.
 
 - Verified-by: `test:rust/crates/vela-server/src/server.rs::otlp_http_ingests_protobuf_json_gzip_and_metrics_are_readable_offline`
 - Verified-by: `test:rust/crates/vela-sources/src/lib.rs::fallback_chain_recovers_when_primary_source_is_unavailable`
@@ -112,13 +107,12 @@ attempts distinguish verified evidence from missing or unverifiable input.
 
 ### req-h7c5r2: Isolation and cost boundaries
 
-Local storage is the primary ingestion destination. Remote sinks are
+Local storage is the primary ingestion destination. Remote webhook sinks are
 disabled unless configured and use isolated bounded queues; remote network
-or command execution must not block local writes or HTTP ingress. Local
-admission and retention protect bounded resources; remote delivery is not a
-condition of local acceptance.
+execution must not block local writes or HTTP ingress. Local admission and
+retention protect bounded resources; remote delivery is not a condition of
+local acceptance.
 
-- Verified-by: `test:rust/crates/vela-server/src/remote.rs::command_sink_returns_within_deadline_when_detached_descendant_holds_stderr`
 - Verified-by: `test:rust/crates/vela-server/src/remote.rs::webhook_sink_signs_verifies_and_respects_budget_only_on_delivery`
 
 ### req-c7m2p4: Domain-neutral compute boundary and crate separation

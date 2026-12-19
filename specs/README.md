@@ -28,14 +28,12 @@ operational guidance and historical design records remain in
 
 ## specs/domains
 
-- [Artifact storage and inspection](domains/artifacts.md) — Specify isolated opaque payloads, tree manifests, retention and bounded inspection.
-- [Assertions and bounded analysis](domains/assertions.md) — Specify late assertions, chain retention, bounded joins and cohort comparisons.
+- [Bounded query plans](domains/assertions.md) — Specify bounded read-only PlanV1 execution over QueryV1.
 - [Multi-window burn rates](domains/burn-rates.md) — Define multi-window burn-rate alerting over verified populations.
 - [Bounded compute engine](domains/compute.md) — Define domain-neutral compute plans, bounded CEL profile, tiered execution, coverage algebra, resource ceilings, and replay parity.
 - [Configuration and integration](domains/configuration.md) — Describe strict TOML defaults, preflight and standard OpenTelemetry integration.
 - [Distribution and release contracts](domains/distribution.md) — Specify release artifact inventory, native executable hygiene and publishing gates.
 - [Read-only Vela MCP](domains/mcp.md) — Specify five read-only tools, progressive discovery and bounded evidence.
-- [Process health and self-observability](domains/meta-observability.md) — Define private process health counters, latency histograms and bounded snapshots.
 - [Metric samples, intervals and aggregation](domains/metrics.md) — Define raw sample publication, lock-free diagnostics and recomputable metric intervals.
 - [OTLP ingress](domains/otlp.md) — OTLP HTTP signal ingestion, budgets, and acknowledgment semantics.
 - [Query protocol and remote execution](domains/query-protocol.md) — Define bounded queries, federation, service health and release comparisons.
@@ -43,9 +41,7 @@ operational guidance and historical design records remain in
 - [Records and values](domains/records.md) — OpenTelemetry record representation and legacy query projection.
 - [Remote sink delivery](domains/remote-sinks.md) — Define bounded asynchronous delivery, filtering, accounting and retry behavior.
 - [Serverless edge](domains/serverless-edge.md) — Define the vela-wasm bridge shared with serverless runtimes.
-- [Snapshots, stream pins and assertion joins](domains/snapshots.md) — Specify reproducible read frontiers, bounded stream pins and conflict-honest assertion joins.
 - [Query sources](domains/sources.md) — Read-only source configuration, fallback and fan-out evidence semantics.
-- [Service contracts](domains/spool-and-service.md) — Define the separated read-only query and MCP service.
 - [Log, span and raw metric storage](domains/storage.md) — Single-owner log, span and raw metric storage, recovery, indexing and retention.
 - [Trace retention and correlation](domains/traces.md) — Define collector span selection and offline trace timeline coverage.
 - [Signed webhooks and evidence references](domains/webhooks.md) — Specify live OpenAPI webhook envelopes, signing and offline evidence selectors.

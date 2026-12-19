@@ -110,8 +110,7 @@ log records carrying `exception.*` attributes into `exception.type`, scrubbed
 `vela.exception.frames`, release metadata (`service.version`,
 `vcs.ref.head.revision`, `deployment.environment.name`, `build.id`,
 `debug.id`), `vela.error.is_failure`, `vela.error.group`,
-`vela.error.group_version`, and `vela.error.group_confidence` (offline readers
-recognize legacy `clio.*` equivalents on pre-cutover segments). Classify
+`vela.error.group_version`, and `vela.error.group_confidence`. Classify
 `vela.error.is_failure` using the single authoritative precedence table:
 for spans, `status == Error` → `true`, `status == Ok` → `false`,
 `status == Unset` + non-empty `error.type` → `true`, `status == Unset` +
@@ -122,8 +121,7 @@ Compute `vela.error.group` (`v1:<16-lowercase-hex>`) using truncated `SHA-256`
 over canonical NUL-delimited UTF-8 inputs verified by golden vectors in
 `spec/vectors/error-grouping-v1.json`:
 1. Explicit override (`confidence: "override"`): non-empty `error.fingerprint`,
-   else non-empty `vela.episode_key` (falling back to legacy `clio.episode_key`,
-   trimmed, ≤ 256 B);
+   else non-empty `vela.episode_key` (trimmed, ≤ 256 B);
 2. Structured in-app frames (`confidence: "high"`): `service.name`,
    `exception.type`, and up to top 3 normalized in-app frames
    (`lowercase(normalized_module_or_path) + ":" + normalized_function`, without

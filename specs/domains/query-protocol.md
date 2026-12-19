@@ -13,34 +13,38 @@ model in `vela-core` (compiling to both native Rust and `wasm32`, without
 depending on `vela-compute`) and execute it via `vela-query`. `QueryV1` uses a
 typed discriminated operation union covering `status`, `logs`, `records`,
 `aggregate`, `metrics`, `trace`, `errors.top`, `errors.show`,
-`errors.compare`, `slow.top`, `slow.show`, `perf.compare`, `episodes`,
-`assertions`, `plan`, and `compare`, with explicit target selection, UTC
+`errors.compare`, `slow.top`, `slow.show`, `perf.compare`, `episodes`, `job`
+(scheduled-job freshness), and `plan`, with explicit target selection, UTC
 half-open time range `[from_ms, to_ms)` (explicitly adapting inclusive local
 `QuerySpec` bounds so adjacent windows never double-count), explicit `budget`
 (`deadline_ms`, `max_targets`, `max_rows`, `max_bytes`, `max_groups`), explicit
 opt-in `encoding` (`objects` default, `rows` columnar opt-in — never
-auto-switched), bounded cursor pagination reusing `ResultV1.next.cursor` for
-`records`, `trace`, and `assertions`, optional bounded field projection
-(`select`, `include_body`, `include_definition`) on `records`, and
-deterministic `query_hash` (SHA-256 over canonical RFC 8785 JCS of the
+auto-switched), bounded $O(1)$ per-target cursor pagination reusing
+`ResultV1.next.cursor` (`<= 2 KiB`) for `records` and `trace`, optional bounded
+field projection (`select`, `include_body`, `include_definition`) on `records`,
+and deterministic `query_hash` (SHA-256 over canonical RFC 8785 JCS of the
 normalized request with pagination `cursor` excluded so all pages share one
-stable hash).
+stable hash; removing optional `tenant_id`/`capture_snapshot`/`snapshot` fields
+preserves `query_hash` on retained queries).
 
-`ResultV1` emits compact semantic-key-order JSON preserving `false` and `0`,
-and carries five orthogonal honesty dimensions: `coverage`
+`ResultV1` emits compact semantic-key-order JSON preserving `false` and `0`
+(with `semantic_hash`, `snapshot`, `snapshot_status`, and `snapshot_reasons`
+retired), and carries five orthogonal honesty dimensions: `coverage`
 (`complete | unverified | partial | unavailable`), `resolution`
 (`l0 | l1 | l2 | mixed`), `as_of_ms` (freshness watermark), `population`, and
 `truncated`, plus `scope` (`expected`, `answered`, `missing`, and per-target
 `attempts`), `telemetry_untrusted: true`, optional `authority`
 (`estimated | metered | authoritative`), exact `i64`/`i128` integer
 preservation with optional decimal-string `sum_exact` on aggregate groups
-(negotiated via `sum_exact_v1` alongside backward-compatible numeric `sum`),
-always-decimal-string encoding for fixed 64-bit fields on `records` and
-`assertions` (`*_unix_nano`, `*_time_ns`, `origin.generation`, `origin.ordinal`,
-`revision`), and tagged integer encoding (`{"@t":"i64","v":"..."}` /
-`{"@t":"u64","v":"..."}`) for dynamic values exceeding 53-bit IEEE-754 safe
-integer precision. Reserve a server-bound `tenant_id` / `QuotaPolicy` admission
-hook boundary on the executor without implementing billing logic.
+(negotiated via `sum_exact_v1` alongside numeric `sum`), always-decimal-string
+encoding for fixed 64-bit fields on `records` (`*_unix_nano`,
+`origin.generation`, `origin.ordinal`), and tagged integer encoding
+(`{"@t":"i64","v":"..."}` / `{"@t":"u64","v":"..."}`) via
+`vela_core::protocol::tag_integers` for dynamic values exceeding 53-bit
+IEEE-754 safe integer precision. Enforce one retained single-owner
+`ReadAdmissionPolicy` before local execution and federated fan-out (allowed
+operations, maximum window, Plan evaluation window, forced redaction, and
+budget intersection) without multi-tenant `tenant_id` identities.
 
 - Verified-by: `test:rust/crates/vela-core/src/protocol.rs::query_v1_canonical_hash_and_half_open_bounds`
 - Verified-by: `test:rust/crates/vela-core/src/protocol.rs::columnar_rows_preserves_zero_and_false`
@@ -50,33 +54,33 @@ hook boundary on the executor without implementing billing logic.
 - Verified-by: `test:rust/crates/vela-query/src/pages.rs::trace_parent_pagination_and_exact_leaf_sum`
 - Verified-by: `test:rust/crates/vela-core/src/protocol.rs::records_projection_validation`
 - Verified-by: `test:rust/crates/vela-core/src/protocol.rs::exact_sum_identity_missing_and_overflow`
-- Verified-by: `test:rust/crates/vela-core/src/protocol.rs::assertion_cursor_hash_plan_size_and_cohort_scope`
-- Verified-by: `test:rust/crates/vela-query/src/exec.rs::assertion_capability_negotiation`
 - Verified-by: `check:check`
 
 ### req-q1p002: Zero-daemon remote exec, target resolver, and deterministic federation merge
 
 Provide `vela exec` speaking a length-delimited or line-framed versioned
 `QueryV1` → `ResultV1` protocol over stdin/stdout, with `--hello` capability
-negotiation (protocol versions, supported operations, limits, node identity)
-and `--policy <file>` read-only enforcement (maximum window, maximum result
-bytes, allowed operations, forced redaction, and disallowing untrusted
-arbitrary paths or `command` sources) suitable for SSH `authorized_keys`
+negotiation (protocol versions, supported operations, features including
+`plan_v1`/`records_cursor_v1`/`trace_cursor_v1`/`sum_exact_v1`, limits,
+canonical store `node_id`) and `--policy <file>` read-only enforcement
+(enforced through the shared single-owner `ReadAdmissionPolicy`: maximum
+window, maximum result bytes, allowed operations, forced redaction, and
+disallowing untrusted arbitrary paths) suitable for SSH `authorized_keys`
 `ForceCommand` sandboxing.
 
-Provide a declarative `targets.toml` resolver supporting `local`, `unix`,
-`ssh`, and `https`/`http` transports (with optional per-target
-`bearer_token_file`) and named target groups, usable via `--target` / `--at`.
-SSH transport must always pass `BatchMode=yes`, invoke fixed `vela exec` argv
-without ever interpolating user filters, paths, or CEL expressions into a
-remote shell, and enforce bounded fan-out concurrency (default 8) and
-per-target deadlines. Remote HTTP targets carrying `bearer_token_file` require
-verified `https://` (plaintext `http://` with bearer tokens is permitted only
-for explicit loopback addresses), enforce strict deadlines and response byte
-caps, and never forward credentials across redirects or origins. When a target
-times out or fails, return available results immediately with
-`coverage: "partial"`, explicit `missing` / `pending` targets, and per-target
-attempt reasons.
+Provide a declarative `targets.toml` resolver supporting `local`, `unix`, and
+`ssh` transports and named target groups, usable via `--target` / `--at`.
+`unix://` targets perform the same versioned hello negotiation as `ssh://`
+(exchanging operations, features, canonical `node_id`, and effective ceilings
+so `plan`, `records`, and `trace` continuations work cleanly); on Linux peer
+identity checks use `SO_PEERCRED`, and on macOS (`darwin-arm64`) `getpeereid`
+(or an explicit unsupported-platform diagnostic where peer credentials are
+unavailable). SSH transport must always pass `BatchMode=yes`, invoke fixed
+`vela exec` argv without ever interpolating user filters, paths, or CEL
+expressions into a remote shell, and enforce bounded fan-out concurrency
+(default 8) and per-target deadlines. When a target times out or fails, return
+available results immediately with `coverage: "partial"`, explicit `missing` /
+`pending` targets, and per-target attempt reasons.
 
 Implement deterministic federation merge in `vela-core` (shared between native
 and `wasm32`):
@@ -92,8 +96,9 @@ and `wasm32`):
   (at most 3 hops and 16 targets), keeping `trace_completeness` orthogonal to
   scan `coverage`.
 - **Partition Disjointness**: never sum overlapping populations (such as
-  two targets resolving to the same node, signal, and half-open window);
-  preserve `PartitionIdentity` metadata on every leaf result and combine coverage conservatively against `scope.expected`.
+  two targets resolving to the same canonical `node_id`, signal, and half-open
+  window); preserve `PartitionIdentity` metadata on every leaf result and
+  combine coverage conservatively against `scope.expected`.
 
 - Verified-by: `test:rust/crates/vela-cli/tests/query_exec_mcp.rs::exec_hello_policy_and_offline_roundtrip`
 - Verified-by: `test:rust/crates/vela-query/src/exec.rs::ssh_argv_enforces_batch_mode_and_fixed_command`
