@@ -231,8 +231,9 @@ impl<'a> Open<'a> {
             none => none.insert(blocks.reader()?),
         };
         let block = &blocks.parts[number];
-        let text = reader.read(number)?;
         let decoding = &mut self.decoding;
+        let test = decoding.prefilter.map(|filter| &filter.rows);
+        let text = reader.read_matching(number, test)?;
         if text.reset {
             *decoding = Decoding::new(decoding.prefilter);
         }
@@ -242,13 +243,23 @@ impl<'a> Open<'a> {
         if let Some(filter) = &mut decoding.filter {
             filter.enter((block.min_ts_ms, block.max_ts_ms));
         }
+        // Every line that decodes is picked, passed or a definition.
+        let mut records = 0;
         for (at, line) in text.lines.lines().enumerate() {
             // Sealing refuses lines that cannot be decoded.
-            if !line.is_empty()
-                && let Some(item) = decoding.line(line, true, pick, found)
-            {
+            if line.is_empty() {
+                continue;
+            }
+            let passed = found.passed;
+            let item = decoding.line(line, true, pick, found);
+            records += u64::from(item.is_some()) + found.passed - passed;
+            if let Some(item) = item {
+                let at = text.numbers.as_ref().map_or(at, |all| all[at] as usize);
                 found.picked.push((block.first_line + at as u64, item));
             }
+        }
+        if text.numbers.is_some() {
+            found.passed += block.records.saturating_sub(records);
         }
         Ok(())
     }

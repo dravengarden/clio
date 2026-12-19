@@ -255,6 +255,31 @@ fn specs() -> Vec<QuerySpec> {
     all
 }
 
+/// Queries for few records, which the columns find.
+fn selective() -> Vec<QuerySpec> {
+    let trace = format!("{:032x}", 4399 / 5);
+    let mut all: Vec<QuerySpec> = [
+        format!("trace_id = \"{trace}\""),
+        format!("trace_id in [\"{:032X}\", \"{trace}\"]", 3),
+        "trace_id = \"none\"".to_owned(),
+        "span_id = \"0000000000000007\"".to_owned(),
+        "fields.span_id = \"special needle\"".to_owned(),
+        format!("trace_id = \"{trace}\" or level >= critical"),
+    ]
+    .iter()
+    .map(|text| QuerySpec {
+        filter: Some(vela_core::Filter::parse(text).unwrap()),
+        ..QuerySpec::default()
+    })
+    .collect();
+    all.push(QuerySpec {
+        from_ms: Some(T0 + 4398),
+        to_ms: Some(T0 + 4402),
+        ..QuerySpec::default()
+    });
+    all
+}
+
 #[test]
 fn plans_on_columns_equal_plans_on_lines() {
     let mut random = Random(0x9e37_79b9_7f4a_7c15);
@@ -279,6 +304,16 @@ fn plans_on_columns_equal_plans_on_lines() {
             store.rotate_now(T0).unwrap();
             assert!(!dir.0.join(&name).exists());
         }
+        let records = |dir: &Temp| {
+            let queries = specs().into_iter().chain(selective());
+            let query = |spec| {
+                let found = vela_fs::query_dir_report(&dir.0, &spec).unwrap();
+                assert!(!found.incomplete());
+                json!([spec, found.records, found.truncated])
+            };
+            queries.map(query).collect::<Vec<_>>()
+        };
+        assert_eq!(records(&dir), records(&raw));
         let mut lines = Vec::new();
         for threads in [1, 3] {
             let limits = Limits {

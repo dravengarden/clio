@@ -5,6 +5,7 @@
 //! unresolved definitions, so skipping cannot hide either of them in a trusted
 //! segment. In an active file, the caller also checks every skipped line.
 
+use crate::col::file::RowTest;
 use memchr::memmem;
 use serde::de::{Deserializer as _, IgnoredAny, MapAccess, Visitor};
 use std::borrow::Cow;
@@ -277,6 +278,8 @@ pub(crate) struct LinePrefilter<'n> {
     from_ms: Option<u64>,
     to_ms: Option<u64>,
     definition: memmem::Finder<'static>,
+    /// What the columns of a segment can tell of it.
+    pub(crate) rows: RowTest,
 }
 
 impl<'n> LinePrefilter<'n> {
@@ -291,8 +294,15 @@ impl<'n> LinePrefilter<'n> {
             push(std::slice::from_ref(code), false);
         }
         let mut min_level = spec.min_level;
+        let mut rows = RowTest {
+            from_ms: spec.from_ms,
+            to_ms: spec.to_ms,
+            ..RowTest::default()
+        };
         if let Some(filter) = &spec.filter {
             let hints = filter.index_hints();
+            rows.traces.clone_from(&hints.trace_ids);
+            rows.spans.clone_from(&hints.span_ids);
             for (values, ignore_case) in [
                 (&hints.trace_ids, true),
                 (&hints.span_ids, true),
@@ -304,6 +314,7 @@ impl<'n> LinePrefilter<'n> {
             min_level = min_level.max(hints.min_level);
         }
         Self {
+            rows,
             groups,
             contains: spec
                 .contains

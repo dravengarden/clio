@@ -1088,7 +1088,7 @@ pub(crate) struct Lines<'a> {
     /// Attributes in the order of a line: name, whether of the span object,
     /// and either a column or a range of the rest.
     order: Vec<(u32, Result<usize, std::ops::Range<usize>>)>,
-    /// How much of each range of the rest was written.
+    /// How much of each range of the rest is for earlier rows.
     used: Vec<usize>,
 }
 
@@ -1145,13 +1145,16 @@ impl<'a> Lines<'a> {
         }
     }
 
-    /// Write all `lines` as they were.
+    /// Write all `lines` as they were, or without those rows that are not to
+    /// be kept. Returns the number of each line that was written then.
     pub(crate) fn write(
         &mut self,
         out: &mut Vec<u8>,
         lines: usize,
         definitions: &[Box<str>],
-    ) -> io::Result<()> {
+        keep: Option<&[bool]>,
+    ) -> io::Result<Vec<u32>> {
+        let mut written = Vec::new();
         let lengths = match self.column(Part::Lengths) {
             Some(Column::Numbers(lengths)) if lengths.len() == lines => lengths.clone(),
             _ => return Err(damaged()),
@@ -1177,15 +1180,21 @@ impl<'a> Lines<'a> {
             if kept {
                 other += 1;
             } else {
-                self.record(out, row)?;
-                out.push(b'\n');
                 row += 1;
+                if keep.is_some_and(|keep| !keep[row - 1]) {
+                    continue;
+                }
+                self.record(out, row - 1)?;
+                out.push(b'\n');
+            }
+            if keep.is_some() {
+                written.push(line as u32);
             }
             if (out.len() - before) as u64 != len || out.len() - start > super::MAX_DECODED {
                 return Err(damaged());
             }
         }
-        Ok(())
+        Ok(written)
     }
 
     fn record(&mut self, out: &mut Vec<u8>, row: usize) -> io::Result<()> {
@@ -1281,12 +1290,15 @@ impl<'a> Lines<'a> {
                     _ => None,
                 },
                 Err(range) => match self.column(Part::Rest) {
-                    Some(Column::Rest(rest))
-                        if *used < range.len()
-                            && rest.rows[range.start + *used] as usize == row =>
-                    {
-                        *used += 1;
-                        Some(rest.values.get(range.start + *used - 1))
+                    Some(Column::Rest(rest)) => {
+                        // Rows can be left out.
+                        let rows = &rest.rows[range.clone()];
+                        *used += rows[*used..]
+                            .iter()
+                            .take_while(|&&r| (r as usize) < row)
+                            .count();
+                        (rows.get(*used) == Some(&(row as u32)))
+                            .then(|| rest.values.get(range.start + *used))
                     }
                     _ => None,
                 },

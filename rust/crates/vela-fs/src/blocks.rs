@@ -14,7 +14,7 @@ mod build;
 mod tests;
 
 use crate::bloom::{KeyHash, double_hash, double_hash_ascii_lower, splitmix64};
-use crate::col::file::{Footer, Reader as ColumnReader};
+use crate::col::file::{Footer, Reader as ColumnReader, RowTest};
 use crate::col::fuse::{Domain, Filter as Fuse, key, pair};
 use crate::col::{index, token};
 use crate::{SegmentMeta, fs_security, layout, seal};
@@ -981,17 +981,35 @@ pub(crate) struct Text<'a> {
     /// Definitions to decode before `lines`.
     pub(crate) definitions: Vec<&'a str>,
     pub(crate) lines: &'a str,
+    /// Without it, all lines of the block are there.
+    pub(crate) numbers: Option<Vec<u32>>,
 }
 
 impl BlockReader<'_> {
     /// An error concerns this block only.
     pub(crate) fn read(&mut self, number: usize) -> io::Result<Text<'_>> {
+        self.read_matching(number, None)
+    }
+
+    /// As [`Self::read`], which can leave out records that fail `test`.
+    pub(crate) fn read_matching(
+        &mut self,
+        number: usize,
+        test: Option<&RowTest>,
+    ) -> io::Result<Text<'_>> {
         let index = self.index;
         let block = &index.parts[number];
         if let (Some(footer), Some(columns)) = (&index.columns, &mut self.columns) {
             self.raw.clear();
-            columns.lines(footer, number, &mut self.raw)?;
+            let test = test.filter(|test| test.applies(footer, number));
+            let numbers = if let Some(test) = test {
+                Some(columns.matching_lines(footer, number, test, &mut self.raw)?)
+            } else {
+                columns.lines(footer, number, &mut self.raw)?;
+                None
+            };
             return Ok(Text {
+                numbers,
                 reset: !index.stable,
                 definitions: index.definitions_before(number, &mut self.defined),
                 lines: std::str::from_utf8(&self.raw).map_err(|_| damaged())?,
@@ -1014,6 +1032,7 @@ impl BlockReader<'_> {
             return Err(damaged());
         }
         Ok(Text {
+            numbers: None,
             reset: !index.stable,
             definitions: index.definitions_before(number, &mut self.defined),
             lines: std::str::from_utf8(&self.raw).map_err(|_| damaged())?,

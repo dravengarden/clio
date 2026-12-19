@@ -939,12 +939,90 @@ impl Reader {
         let columns = self.columns(footer, block, |_| true)?;
         let start = out.len();
         out.try_reserve(parts.raw_len).map_err(|_| damaged())?;
-        shred::Lines::new(columns, &footer.names)?.write(out, parts.lines, &footer.definitions)?;
+        let mut lines = shred::Lines::new(columns, &footer.names)?;
+        lines.write(out, parts.lines, &footer.definitions, None)?;
         if out.len() - start == parts.raw_len {
             Ok(())
         } else {
             Err(damaged())
         }
+    }
+
+    /// As [`Self::lines`], without records that fail `test`. Returns the
+    /// number of each line within the block.
+    pub(crate) fn matching_lines(
+        &mut self,
+        footer: &Footer,
+        block: usize,
+        test: &RowTest,
+        out: &mut Vec<u8>,
+    ) -> io::Result<Vec<u32>> {
+        let parts = &footer.blocks[block].1;
+        let keep = test.rows(self, footer, block)?;
+        if parts.rows == parts.lines && !keep.contains(&true) {
+            return Ok(Vec::new());
+        }
+        let columns = self.columns(footer, block, |_| true)?;
+        let mut lines = shred::Lines::new(columns, &footer.names)?;
+        lines.write(out, parts.lines, &footer.definitions, Some(&keep))
+    }
+}
+
+/// What a record needs in order to match, as far as a few small columns tell.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct RowTest {
+    pub(crate) from_ms: Option<u64>,
+    pub(crate) to_ms: Option<u64>,
+    /// One of these, without regard to case.
+    pub(crate) traces: Option<Vec<String>>,
+    pub(crate) spans: Option<Vec<String>>,
+}
+impl RowTest {
+    /// Whether this can leave out records of a block.
+    pub(crate) fn applies(&self, footer: &Footer, block: usize) -> bool {
+        let times = &footer.blocks[block].0;
+        self.traces.is_some()
+            || self.spans.is_some() && footer.attribute("span_id").is_none()
+            || self.from_ms.is_some_and(|from| times.min_ts_ms < from)
+            || self.to_ms.is_some_and(|to| times.max_ts_ms > to)
+    }
+
+    fn rows(&self, reader: &mut Reader, footer: &Footer, block: usize) -> io::Result<Vec<bool>> {
+        let (times, parts) = &footer.blocks[block];
+        let mut keep = vec![true; parts.rows];
+        // An attribute can stand for the id of a record.
+        let spans = self.spans.as_ref();
+        let spans = spans.filter(|_| footer.attribute("span_id").is_none());
+        for (part, wanted) in [(Part::Trace, self.traces.as_ref()), (Part::Span, spans)] {
+            let Some(wanted) = wanted else { continue };
+            let columns = reader.columns(footer, block, |id| id.0 == part)?;
+            let Some((_, Column::Texts(places, texts))) = columns.first() else {
+                keep.fill(false);
+                continue;
+            };
+            let wanted = |text: &[u8]| {
+                wanted
+                    .iter()
+                    .any(|w| text.eq_ignore_ascii_case(w.as_bytes()))
+            };
+            let wanted: Vec<bool> = (0..texts.distinct.len())
+                .map(|at| wanted(texts.distinct.get(at)))
+                .collect();
+            for (row, keep) in keep.iter_mut().enumerate() {
+                let at = places.get(row);
+                *keep &= at.is_some_and(|at| wanted[texts.code(at) as usize]);
+            }
+        }
+        let (from, to) = (self.from_ms.unwrap_or(0), self.to_ms.unwrap_or(u64::MAX));
+        if (times.min_ts_ms < from || times.max_ts_ms > to) && keep.contains(&true) {
+            let columns = reader.columns(footer, block, |id| id.0 == Part::Time)?;
+            if let Some((_, Column::Numbers(times))) = columns.first() {
+                for (keep, ns) in keep.iter_mut().zip(times) {
+                    *keep &= (from..=to).contains(&(ns / 1_000_000));
+                }
+            }
+        }
+        Ok(keep)
     }
 }
 
