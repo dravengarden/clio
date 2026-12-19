@@ -3,7 +3,7 @@
 
 use super::pack::{Sink, Source, numbers, read_numbers};
 use super::{MAX_DECODED, damaged};
-use std::collections::HashMap;
+use crate::raw::fold::Map;
 use std::io;
 
 const PLAIN: u8 = 0;
@@ -85,7 +85,7 @@ fn nested(out: &mut Sink, all: &[&[u8]], depth: u8) {
     let mut codes = Vec::new();
     let mut distinct = Vec::new();
     if all.len() > 1 && depth < DEPTH {
-        let mut known: HashMap<&[u8], u64> = HashMap::new();
+        let mut known: Map<&[u8], u64> = Map::default();
         codes.reserve(all.len());
         for &text in all {
             let next = known.len() as u64;
@@ -200,7 +200,7 @@ fn cut<'a>(text: &'a [u8], shape: &mut Vec<u8>, places: &mut Vec<&'a [u8]>) -> b
 }
 
 fn template(out: &mut Sink, all: &[&[u8]], depth: u8) -> bool {
-    let mut known: HashMap<Vec<u8>, u64> = HashMap::new();
+    let mut known: Map<Vec<u8>, u64> = Map::default();
     let mut codes = Vec::with_capacity(all.len());
     let mut groups: Vec<Vec<&[u8]>> = Vec::new();
     let (mut shape, mut places) = (Vec::new(), Vec::new());
@@ -211,16 +211,15 @@ fn template(out: &mut Sink, all: &[&[u8]], depth: u8) -> bool {
         }
         varying += places.len();
         let next = known.len();
-        let code = match known.get(&shape) {
-            Some(&code) => code,
-            None => {
-                if next * 2 > all.len() {
-                    return false;
-                }
-                known.insert(shape.clone(), next as u64);
-                groups.push(Vec::new());
-                next as u64
+        let code = if let Some(&code) = known.get(&shape) {
+            code
+        } else {
+            if next * 2 > all.len() {
+                return false;
             }
+            known.insert(shape.clone(), next as u64);
+            groups.push(Vec::new());
+            next as u64
         };
         codes.push(code);
         groups[code as usize].extend(&places);
@@ -514,10 +513,10 @@ mod tests {
         assert!(round_trip(&many(|n| format!("{:06}", n % 1_000))) < 3_000 * 2);
         assert!(round_trip(&many(|n| ["red", "green"][n as usize % 2].into())) < 3_100);
         let uuid = |n: u64| {
-            let m = crate::bloom::splitmix64(n);
-            let (a, b, c) = (n >> 32, n >> 16 & 0xffff, n & 0xffff);
-            let (d, e) = (m >> 48, m & 0xffff_ffff_ffff);
-            format!("{a:08x}-{b:04x}-{c:04x}-{d:04x}-{e:012x}")
+            let hash = crate::bloom::splitmix64(n);
+            let (high, mid, low) = (n >> 32, n >> 16 & 0xffff, n & 0xffff);
+            let (node, rest) = (hash >> 48, hash & 0xffff_ffff_ffff);
+            format!("{high:08x}-{mid:04x}-{low:04x}-{node:04x}-{rest:012x}")
         };
         assert!(round_trip(&many(uuid)) < 3_000 * 17);
         round_trip(&many(|n| match n % 7 {

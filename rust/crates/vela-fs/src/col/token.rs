@@ -3,6 +3,7 @@
 //! has every three-character part of each run, and each whole run.
 
 use super::fuse::{self, Domain};
+use crate::raw::fold::Set;
 
 /// The number of different three-character parts.
 pub(crate) const TRIGRAMS: usize = 36 * 36 * 36;
@@ -33,7 +34,7 @@ pub(crate) fn trigram_text(part: usize) -> [u8; 3] {
 
 /// The position of a part among all of them.
 #[cfg(test)]
-pub(crate) fn trigram_of(text: &[u8; 3]) -> Option<usize> {
+pub(crate) fn trigram_of(text: [u8; 3]) -> Option<usize> {
     text.iter().try_fold(0, |at, &b| {
         let place = PLACES[usize::from(b)];
         (place != OTHER).then_some(at * 36 + usize::from(place))
@@ -78,7 +79,7 @@ fn word(run: &[u8]) -> u64 {
 pub(crate) struct Tokens {
     /// One bit for each part.
     parts: Box<[u64; TRIGRAMS.div_ceil(64)]>,
-    words: std::collections::HashSet<Box<[u8]>>,
+    words: Set<Box<[u8]>>,
     /// Memory for a word in lower case.
     lower: Vec<u8>,
 }
@@ -87,7 +88,7 @@ impl Default for Tokens {
     fn default() -> Self {
         Self {
             parts: Box::new([0; TRIGRAMS.div_ceil(64)]),
-            words: std::collections::HashSet::new(),
+            words: Set::default(),
             lower: Vec::new(),
         }
     }

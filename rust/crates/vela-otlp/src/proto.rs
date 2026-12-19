@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use vela_core::{Buckets, Definition, ExpHistogram, LogRecord, Number};
 use vela_core::{ExplicitHistogram, MAX_EXPLICIT_HISTOGRAM_BOUNDS};
+use vela_core::{LogEntry, PlainLog, Scalar};
 
 #[derive(Debug)]
 enum ProtoErr {
@@ -634,16 +635,59 @@ pub fn decode_logs_protobuf(buf: &[u8], received_unix_nano: u64) -> Result<Decod
 
 /// Decode an OTLP/Protobuf `ExportLogsServiceRequest` within a caller-supplied decoded budget.
 pub fn decode_logs_protobuf_with_budget(
-    mut buf: &[u8],
+    buf: &[u8],
     received_unix_nano: u64,
     max_decoded_bytes: usize,
 ) -> Result<Decoded, DecodeError> {
+    decode_logs(buf, received_unix_nano, max_decoded_bytes)
+}
+
+/// [`decode_logs_protobuf_with_budget`], but a record that no rule changes
+/// becomes its stored line at once. It accepts and rejects the same records.
+pub fn decode_log_entries_protobuf(
+    buf: &[u8],
+    received_unix_nano: u64,
+    max_decoded_bytes: usize,
+) -> Result<Decoded<LogEntry>, DecodeError> {
+    decode_logs(buf, received_unix_nano, max_decoded_bytes)
+}
+
+/// What a `LogRecord` message is decoded to.
+trait FromWire: Sized {
+    fn decode(buf: &[u8], received: u64, budget: &mut DecodeBudget) -> Result<Self, ProtoErr>;
+}
+impl FromWire for LogRecord {
+    fn decode(buf: &[u8], received: u64, budget: &mut DecodeBudget) -> Result<Self, ProtoErr> {
+        decode_log_record_pb(buf, received, budget)
+    }
+}
+impl FromWire for LogEntry {
+    fn decode(buf: &[u8], received: u64, budget: &mut DecodeBudget) -> Result<Self, ProtoErr> {
+        // The budget is the same, so that the limits do not depend on the way.
+        let mut own = DecodeBudget::new(budget.remaining);
+        if let Some(line) = read_plain_log(buf, received, &mut own).and_then(|mut log| log.line()) {
+            *budget = own;
+            return Ok(Self::Line(line));
+        }
+        decode_log_record_pb(buf, received, budget).map(Self::Record)
+    }
+}
+
+fn decode_logs<R: FromWire>(
+    mut buf: &[u8],
+    received_unix_nano: u64,
+    max_decoded_bytes: usize,
+) -> Result<Decoded<R>, DecodeError> {
     if buf.len() > MAX_LINE_BYTES {
         return Err(DecodeError::TooLarge);
     }
     let budget_limit = max_decoded_bytes.min(MAX_DECODED_BYTES);
     let ctx = DecodeContext::default();
-    let mut out = Decoded::default();
+    let mut out = Decoded {
+        records: Vec::new(),
+        rejected: 0,
+        unknown_fields: 0,
+    };
     let mut def_bytes = 0_usize;
     let mut decoded_bytes = 0_usize;
     while !buf.is_empty() {
@@ -669,13 +713,13 @@ pub fn decode_logs_protobuf_with_budget(
     Ok(out)
 }
 
-fn decode_resource_logs_pb(
+fn decode_resource_logs_pb<R: FromWire>(
     buf: &[u8],
     received_unix_nano: u64,
     budget_limit: usize,
     def_bytes: &mut usize,
     decoded_bytes: &mut usize,
-    out: &mut Decoded,
+    out: &mut Decoded<R>,
 ) -> Result<(), ProtoErr> {
     let ctx = DecodeContext::default();
     let mut resource = None;
@@ -778,7 +822,7 @@ fn decode_resource_logs_pb(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn decode_scope_logs_pb(
+fn decode_scope_logs_pb<R: FromWire>(
     buf: &[u8],
     resource: Option<&Map<String, Value>>,
     res_cost: usize,
@@ -787,7 +831,7 @@ fn decode_scope_logs_pb(
     budget_limit: usize,
     def_bytes: &mut usize,
     decoded_bytes: &mut usize,
-    out: &mut Decoded,
+    out: &mut Decoded<R>,
 ) -> Result<(), ProtoErr> {
     let ctx = DecodeContext::default();
     let mut scope = None;
@@ -892,7 +936,7 @@ fn decode_scope_logs_pb(
             }
             let avail = budget_limit.saturating_sub(*decoded_bytes);
             let mut item_budget = DecodeBudget::new(avail);
-            match decode_log_record_pb(rec_bytes, received_unix_nano, &mut item_budget) {
+            match R::decode(rec_bytes, received_unix_nano, &mut item_budget) {
                 Ok(rec) => {
                     let cost = item_budget.spent(avail).max(128);
                     if decoded_bytes.saturating_add(cost) > budget_limit {
@@ -913,6 +957,126 @@ fn decode_scope_logs_pb(
         }
     }
     Ok(())
+}
+
+/// A string field, charged as [`decode_string_bounded`] does.
+fn borrow_string<'a>(
+    wire: WireType,
+    buf: &mut &'a [u8],
+    budget: &mut DecodeBudget,
+) -> Option<&'a str> {
+    std::str::from_utf8(decode_bytes_bounded(wire, buf, budget).ok()?).ok()
+}
+/// An `AnyValue` with one scalar, charged as [`merge_any_value_state`] does.
+fn borrow_scalar<'a>(
+    wire: WireType,
+    buf: &mut &'a [u8],
+    budget: &mut DecodeBudget,
+) -> Option<Scalar<'a>> {
+    require_ld(wire, "AnyValue").ok()?;
+    let mut value = decode_len_delimited(buf).ok()?;
+    budget.charge(16).ok()?;
+    let (tag, wire) = encoding::decode_key(&mut value).ok()?;
+    let ctx = DecodeContext::default();
+    let scalar = match tag {
+        1 => Scalar::Text(borrow_string(wire, &mut value, budget)?),
+        2 => {
+            let mut b = false;
+            encoding::bool::merge(wire, &mut b, &mut value, ctx).ok()?;
+            budget.charge(16).ok()?;
+            Scalar::Bool(b)
+        }
+        3 => {
+            let mut n = 0;
+            encoding::int64::merge(wire, &mut n, &mut value, ctx).ok()?;
+            budget.charge(16).ok()?;
+            Scalar::Int(n)
+        }
+        4 => {
+            let mut f = 0.0_f64;
+            encoding::double::merge(wire, &mut f, &mut value, ctx).ok()?;
+            budget.charge(32).ok()?;
+            f.is_finite().then_some(Scalar::Double(f))?
+        }
+        _ => return None,
+    };
+    value.is_empty().then_some(scalar)
+}
+
+/// The parts of a `LogRecord` message. `None` if it has nested values, a field
+/// that should not repeat or is not known, or any error, all of which
+/// [`decode_log_record_pb`] handles.
+fn read_plain_log<'a>(
+    mut buf: &'a [u8],
+    received_unix_nano: u64,
+    budget: &mut DecodeBudget,
+) -> Option<PlainLog<'a>> {
+    budget.charge(128).ok()?;
+    let buf = &mut buf;
+    let mut log = PlainLog {
+        received_unix_nano,
+        ..PlainLog::default()
+    };
+    let mut severity = 0_i32;
+    let mut seen = 0_u32;
+    while !buf.is_empty() {
+        let (tag, wire) = encoding::decode_key(buf).ok()?;
+        if tag != 6 {
+            let bit = 1_u32.checked_shl(tag)?;
+            if seen & bit != 0 {
+                return None;
+            }
+            seen |= bit;
+        }
+        let ctx = DecodeContext::default();
+        match tag {
+            1 => encoding::fixed64::merge(wire, &mut log.time_unix_nano, buf, ctx).ok()?,
+            2 => encoding::int32::merge(wire, &mut severity, buf, ctx).ok()?,
+            3 => log.severity_text = borrow_string(wire, buf, budget)?,
+            5 => match borrow_scalar(wire, buf, budget)? {
+                Scalar::Text(text) => log.body = Some(text),
+                _ => return None,
+            },
+            6 => {
+                require_ld(wire, "KeyValue").ok()?;
+                let mut pair = decode_len_delimited(buf).ok()?;
+                let (tag, wire) = encoding::decode_key(&mut pair).ok()?;
+                if tag != 1 {
+                    return None;
+                }
+                let name = borrow_string(wire, &mut pair, budget)?;
+                let (tag, wire) = encoding::decode_key(&mut pair).ok()?;
+                if tag != 2 {
+                    return None;
+                }
+                let value = borrow_scalar(wire, &mut pair, budget)?;
+                if !pair.is_empty() {
+                    return None;
+                }
+                if !name.is_empty() {
+                    log.attributes.push((name, value));
+                }
+            }
+            7 => {
+                encoding::uint32::merge(wire, &mut log.dropped_attributes_count, buf, ctx).ok()?;
+            }
+            8 => encoding::fixed32::merge(wire, &mut log.flags, buf, ctx).ok()?,
+            9 => log.trace_id = decode_bytes_bounded(wire, buf, budget).ok()?,
+            10 => log.span_id = decode_bytes_bounded(wire, buf, budget).ok()?,
+            11 => {
+                encoding::fixed64::merge(wire, &mut log.observed_time_unix_nano, buf, ctx).ok()?;
+            }
+            12 => log.event_name = borrow_string(wire, buf, budget)?,
+            _ => return None,
+        }
+    }
+    log.severity_number = (1..=24).contains(&severity).then_some(severity as u8);
+    for (id, len) in [(&mut log.trace_id, 16), (&mut log.span_id, 8)] {
+        if id.len() != len || id.iter().all(|&b| b == 0) {
+            *id = &[];
+        }
+    }
+    Some(log)
 }
 
 fn decode_log_record_pb(

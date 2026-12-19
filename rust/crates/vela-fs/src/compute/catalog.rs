@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     borrow::Borrow,
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
     hash::{DefaultHasher, Hash, Hasher},
     path::Path,
 };
@@ -153,7 +153,7 @@ pub struct Catalog {
 #[derive(Default)]
 pub struct CatalogBuilder {
     fields: Vec<(Box<str>, Building)>,
-    places: HashMap<Box<str>, usize>,
+    places: crate::raw::fold::Map<Box<str>, usize>,
     total: u64,
     capped: bool,
 }
@@ -324,6 +324,10 @@ impl Catalog {
             });
     }
     pub(super) fn load(path: &Path, meta: &SegmentMeta, pace: &super::Pacer) -> Option<Self> {
+        #[derive(Deserialize)]
+        struct Extra {
+            catalog: Catalog,
+        }
         if meta.version >= 8 {
             let (file, footer) = meta.columns_of(path)?;
             let footer = crate::col::file::Footer::decode(footer).ok()?;
@@ -334,10 +338,6 @@ impl Catalog {
             pace.batch(raw.len());
             let c: Self = serde_json::from_slice(&raw).ok()?;
             return (c.total == meta.record_count && c.fields.len() <= 518).then_some(c);
-        }
-        #[derive(Deserialize)]
-        struct Extra {
-            catalog: Catalog,
         }
         let name = meta.file.strip_suffix(".jsonl.zst")?;
         if path.file_name()?.to_str()? != meta.file {

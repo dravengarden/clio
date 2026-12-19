@@ -2,9 +2,10 @@
 
 use super::fuse::{self, Domain};
 use super::token::Tokens;
+use crate::raw::fold::{Map, Set};
 use serde_json::Value;
 use std::borrow::Borrow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use vela_core::{FieldView, Severity};
 
 /// Distinct keys of one filter before it is left out.
@@ -34,7 +35,7 @@ pub(crate) const KINDS: [Kind; 5] = [Kind::Trace, Kind::Span, Kind::Code, Kind::
 /// Distinct texts of one kind, unless there are too many.
 #[derive(Default)]
 struct Keys {
-    texts: HashSet<Box<[u8]>>,
+    texts: Set<Box<[u8]>>,
     omitted: bool,
 }
 impl Keys {
@@ -103,11 +104,11 @@ pub(crate) struct Index {
     keys: [Keys; 3],
     tokens: Tokens,
     /// The values of each path, and whether the tokens of each are known.
-    values: HashMap<Box<str>, HashMap<Box<[u8]>, bool>>,
+    values: Map<Box<str>, Map<Box<[u8]>, bool>>,
     value_bytes: usize,
     /// More paths than [`MAX_PATHS`].
     overflow: bool,
-    services: HashMap<Box<str>, u32>,
+    services: Map<Box<str>, u32>,
 }
 
 impl Index {
@@ -226,7 +227,7 @@ impl Index {
             }
             self.value_bytes += value.len();
             self.values
-                .insert(path.into(), HashMap::from([(value.into(), text)]));
+                .insert(path.into(), Map::from_iter([(value.into(), text)]));
             return true;
         };
         if let Some(tokens) = values.get_mut(value) {

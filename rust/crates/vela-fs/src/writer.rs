@@ -298,6 +298,15 @@ pub struct StoredLine {
     received_unix_nano: u64,
     received_span: std::ops::Range<usize>,
 }
+impl From<vela_core::LogLine> for StoredLine {
+    fn from(line: vela_core::LogLine) -> Self {
+        Self {
+            line: line.line,
+            received_unix_nano: line.received_unix_nano,
+            received_span: line.received_span,
+        }
+    }
+}
 impl StoredLine {
     /// Fails with [`WriteOutcome::TooLarge`] after at most `max_bytes`.
     pub fn new(record: &vela_core::LogRecord, max_bytes: usize) -> Result<Self, WriteOutcome> {

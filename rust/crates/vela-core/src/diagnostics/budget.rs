@@ -103,8 +103,11 @@ fn clip(v: &mut Value, max: usize) -> bool {
     true
 }
 
-fn exception(k: &str) -> bool {
+pub(super) fn exception(k: &str) -> bool {
     k.starts_with("exception.") || k.starts_with("vela.exception.")
+}
+pub(super) fn reserved(k: &str) -> bool {
+    k.starts_with("vela.error.")
 }
 fn bound_evidence(m: &mut Fields, depth: u8, d: &mut Drops) {
     m.retain(|k, v| {
@@ -284,7 +287,6 @@ pub fn project(
     let failure = signal.failure(&r.attributes);
     scrub_record(r);
     let mut attrs = std::mem::take(&mut r.attributes);
-    let reserved = |k: &str| k.starts_with("vela.error.");
     let (mut any_reserved, mut any_exception) = (false, false);
     for k in attrs.keys() {
         any_reserved |= reserved(k);

@@ -504,7 +504,10 @@ impl<'a> Columnar<'a> {
         for (origin, expected) in &self.equal {
             self.retain(block, origin, &mut rows, |value| match value {
                 Decoded::Text(text) => text == *expected,
-                Decoded::Other(value) => value.to_string() == *expected,
+                Decoded::Other(value) => {
+                    let json = value.to_string();
+                    json == *expected
+                }
             })?;
         }
         if let Some(needle) = &self.contains {
@@ -552,7 +555,7 @@ impl<'a> Columnar<'a> {
                     *known.entry(id).or_insert_with(|| {
                         self.defined(id, name).is_some_and(|value| {
                             test(match value {
-                                serde_json::Value::String(text) => Decoded::Text(text.into()),
+                                serde_json::Value::String(s) => Decoded::Text(s.into()),
                                 other => Decoded::Other(other.clone()),
                             })
                         })
@@ -562,12 +565,11 @@ impl<'a> Columnar<'a> {
             }
             _ => None,
         };
-        match cells {
-            Some(cells) => cells.retain(rows, false, test),
-            None => {
-                rows.clear();
-                Ok(())
-            }
+        if let Some(cells) = cells {
+            cells.retain(rows, false, test)
+        } else {
+            rows.clear();
+            Ok(())
         }
     }
 
@@ -587,7 +589,8 @@ impl<'a> Columnar<'a> {
             let mut hit = rows.clone();
             hit.retain(|&row| {
                 let has_id = |ids: &Cells<'_>| ids.places.get(row as usize).is_some();
-                !found[row as usize] && !(hidden && ids.as_ref().is_some_and(has_id))
+                let is_hidden = hidden && ids.as_ref().is_some_and(has_id);
+                !found[row as usize] && !is_hidden
             });
             cells
                 .ok_or_else(damaged)?

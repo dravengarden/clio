@@ -15,10 +15,10 @@ pub mod signals;
 pub use attributes::Attributes;
 pub use bounded_json::{MAX_JSON_DEPTH, parse_json_bounded, parse_json_bounded_strict_numbers};
 pub use proto::{
-    decode_logs_protobuf, decode_logs_protobuf_with_budget, decode_metrics_protobuf,
-    decode_metrics_protobuf_with_budget, decode_partial_success_protobuf, decode_traces_protobuf,
-    decode_traces_protobuf_with_budget, encode_logs_protobuf, encode_metrics_protobuf,
-    encode_partial_success_protobuf, encode_rpc_status_protobuf,
+    decode_log_entries_protobuf, decode_logs_protobuf, decode_logs_protobuf_with_budget,
+    decode_metrics_protobuf, decode_metrics_protobuf_with_budget, decode_partial_success_protobuf,
+    decode_traces_protobuf, decode_traces_protobuf_with_budget, encode_logs_protobuf,
+    encode_metrics_protobuf, encode_partial_success_protobuf, encode_rpc_status_protobuf,
 };
 pub use signals::{
     AggregationTemporality, DecodedMetrics, DecodedSpans, MAX_DECODED_BYTES, MAX_ITEMS_PER_REQUEST,
@@ -42,9 +42,9 @@ pub const MAX_DEFINITION_BYTES: usize = 64 * 1024 * 1024;
 
 /// One decoded request document.
 #[derive(Debug, Default)]
-pub struct Decoded {
+pub struct Decoded<R = LogRecord> {
     /// Records with the definition they belong to.
-    pub records: Vec<(Arc<Definition>, LogRecord)>,
+    pub records: Vec<(Arc<Definition>, R)>,
     /// Malformed log records that were skipped.
     pub rejected: u64,
     /// Unknown fields that were ignored.

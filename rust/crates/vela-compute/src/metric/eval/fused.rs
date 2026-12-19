@@ -441,11 +441,11 @@ mod tests {
                         _ => {}
                     }
                     total += random(&mut state, 1000) as f64 / 7.;
-                    whole += random(&mut state, 1000) as i64;
+                    whole += random(&mut state, 1000).cast_signed();
                     let value = match (kind, random(&mut state, 40)) {
                         (3, 0) => V::Double(f64::NAN.to_bits()),
                         (3, 1) => V::Double(f64::INFINITY.to_bits()),
-                        (4, 0) | (2, 0) => V::Int((1 << 60) + whole),
+                        (4 | 2, 0) => V::Int((1 << 60) + whole),
                         (_, 2) => V::Stale,
                         (2 | 5, _) => V::Int(whole),
                         (4, x) if x % 2 == 0 => V::Int(whole),

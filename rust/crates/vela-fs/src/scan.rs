@@ -232,8 +232,8 @@ impl<'a> Open<'a> {
         };
         let block = &blocks.parts[number];
         let decoding = &mut self.decoding;
-        let test = decoding.prefilter.map(|filter| &filter.rows);
-        let text = reader.read_matching(number, test)?;
+        let rows = decoding.prefilter.map(|filter| &filter.rows);
+        let text = reader.read_matching(number, rows)?;
         if text.reset {
             *decoding = Decoding::new(decoding.prefilter);
         }

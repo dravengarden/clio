@@ -132,6 +132,7 @@ fn v5_full_payload_tag_and_pruning() {
     store.write(&record, Some(&def)).unwrap();
     assert!(store.rotate_now(11).unwrap());
     drop(store);
+    vela_fs::seal_as_version_7(&dir.0).unwrap();
     let (path, _) = vela_fs::list_dir(&dir.0).unwrap().segments.pop().unwrap();
     let make = |t| {
         plan(
@@ -731,6 +732,9 @@ fn catalog_ranges_cohorts_and_parallel_differential() {
             json!(vela_fs::compute::limited_scan(&dir.0, &checked, &pace).unwrap())
         );
     }
+    // The index of version 7 has the catalog as JSON. Nothing else changes.
+    vela_fs::seal_as_version_7(&dir.0).unwrap();
+    assert_eq!(dir.compare(&checked), expected);
     let idx = dir
         .0
         .read_dir()

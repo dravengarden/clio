@@ -799,8 +799,8 @@ fn project_file(
     if let Some(mut columns) = columns::Columnar::new(blocks, p, spec) {
         // All blocks in their order, as it can matter. Once lines have to be
         // decoded, the rest is too.
-        for number in 0..wanted.len() {
-            if !wanted[number] {
+        for (number, wanted) in wanted.iter_mut().enumerate() {
+            if !*wanted {
                 continue;
             }
             match columns.block(number, pace, push) {
@@ -809,7 +809,7 @@ fn project_file(
                 Err(_) if pace.expired() => return false,
                 Err(_) => intact = false,
             }
-            wanted[number] = false;
+            *wanted = false;
         }
     }
     let read = |line: &str| lines.line(line, p, spec, push);

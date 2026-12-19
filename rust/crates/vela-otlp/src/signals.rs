@@ -202,7 +202,16 @@ impl OtlpSpan {
         context: Option<(&Definition, vela_core::diagnostics::Sha256Digest)>,
         limit: usize,
     ) -> LogRecord {
-        let mut attrs = self.attributes.clone();
+        self.clone().into_projection(tier, context, limit)
+    }
+    /// [`Self::project`] without a copy of what the record keeps.
+    #[must_use]
+    pub fn into_projection(
+        self,
+        tier: SpanProjection,
+        context: Option<(&Definition, vela_core::diagnostics::Sha256Digest)>,
+        limit: usize,
+    ) -> LogRecord {
         let mut canonical = Map::new();
         canonical.insert("parent_provenance".into(), self.parent_provenance().into());
         canonical.insert("kind".into(), Value::from(self.kind.as_str()));
@@ -216,34 +225,37 @@ impl OtlpSpan {
             "end_unix_nano".into(),
             Value::from(self.end_time_unix_nano.to_string()),
         );
-        if let Some(parent) = &self.parent_span_id
+        if let Some(parent) = self.parent_span_id
             && !parent.is_empty()
         {
-            canonical.insert("parent_id".into(), Value::from(parent.as_str()));
+            canonical.insert("parent_id".into(), Value::from(parent));
         }
-        if let Some(msg) = &self.status_message
+        if let Some(msg) = self.status_message
             && !msg.is_empty()
         {
-            canonical.insert("status_message".into(), Value::from(msg.as_str()));
+            canonical.insert("status_message".into(), Value::from(msg));
         }
         if tier != SpanProjection::Summary {
             if tier == SpanProjection::Full
-                && let Some(ts) = &self.trace_state
+                && let Some(ts) = self.trace_state
                 && !ts.is_empty()
             {
-                canonical.insert("trace_state".into(), Value::from(ts.as_str()));
+                canonical.insert("trace_state".into(), Value::from(ts));
             }
             if !self.events.is_empty() {
                 let evs: Vec<Value> = self
                     .events
-                    .iter()
+                    .into_iter()
                     .map(|e| {
-                        serde_json::json!({
-                            "time_unix_nano": e.time_unix_nano.to_string(),
-                            "name": e.name,
-                            "attributes": e.attributes,
-                            "dropped_attributes_count": e.dropped_attributes_count,
-                        })
+                        let mut event = Map::new();
+                        event.insert("time_unix_nano".into(), e.time_unix_nano.to_string().into());
+                        event.insert("name".into(), e.name.into());
+                        event.insert("attributes".into(), e.attributes.into());
+                        event.insert(
+                            "dropped_attributes_count".into(),
+                            e.dropped_attributes_count.into(),
+                        );
+                        Value::Object(event)
                     })
                     .collect();
                 canonical.insert("events".into(), Value::Array(evs));
@@ -278,6 +290,7 @@ impl OtlpSpan {
                 );
             }
         }
+        let mut attrs = self.attributes;
         // Keep canonical span fields under reserved `otel.span` so application attributes
         // (such as an app-supplied `span.parent_id`) can never collide with or spoof them.
         attrs.insert("otel.span".into(), Value::Object(canonical));
@@ -302,12 +315,12 @@ impl OtlpSpan {
                 }
                 .into(),
             ),
-            body: Some(Value::from(self.name.as_str())),
+            body: Some(Value::from(self.name)),
             attributes: attrs,
             dropped_attributes_count: self.dropped_attributes_count,
             flags: self.flags,
-            trace_id: (!self.trace_id.is_empty()).then(|| self.trace_id.clone()),
-            span_id: (!self.span_id.is_empty()).then(|| self.span_id.clone()),
+            trace_id: (!self.trace_id.is_empty()).then_some(self.trace_id),
+            span_id: (!self.span_id.is_empty()).then_some(self.span_id),
             event_name: Some("otel.span".into()),
         };
         vela_core::diagnostics::project(

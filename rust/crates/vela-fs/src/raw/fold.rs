@@ -6,7 +6,8 @@ use std::{
     sync::LazyLock,
 };
 
-pub(super) type Map<K, V> = HashMap<K, V, State>;
+pub(crate) type Map<K, V> = HashMap<K, V, State>;
+pub(crate) type Set<K> = std::collections::HashSet<K, State>;
 
 pub(super) fn secrets() -> &'static [u64; 4] {
     static SECRETS: LazyLock<[u64; 4]> = LazyLock::new(|| {
@@ -44,14 +45,14 @@ pub(super) fn fingerprint(bytes: &[u8]) -> u128 {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct State;
+pub(crate) struct State;
 impl BuildHasher for State {
     type Hasher = Folding;
     fn build_hasher(&self) -> Folding {
         Folding(secrets()[0])
     }
 }
-pub(super) struct Folding(u64);
+pub(crate) struct Folding(u64);
 impl Hasher for Folding {
     fn write(&mut self, bytes: &[u8]) {
         let secrets = secrets();

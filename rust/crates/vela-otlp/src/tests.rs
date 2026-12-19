@@ -1288,3 +1288,157 @@ fn known_attributes_change_neither_points_nor_rejections() {
         assert_eq!(content(&known).2, content(&fresh).2, "{budget}");
     }
 }
+
+/// The line of a record that was not copied must be the one that redaction and
+/// projection of the record give, whatever the names and texts are.
+#[test]
+fn borrowed_log_lines_equal_the_projected_records() {
+    use vela_core::LogEntry;
+    use vela_core::diagnostics::{Projection, Signal, project};
+    fn digest(bytes: &[u8]) -> [u8; 32] {
+        let mut out = [0_u8; 32];
+        for (i, b) in bytes.iter().enumerate() {
+            out[i % 32] = out[i % 32].wrapping_mul(31).wrapping_add(*b);
+        }
+        out
+    }
+    const NAMES: [&str; 34] = [
+        "a",
+        "b",
+        "http.route",
+        "user.id",
+        "request",
+        "Response",
+        "password",
+        "api_key",
+        "session.token",
+        "token",
+        "key",
+        "name",
+        "value",
+        "error.type",
+        "exception.type",
+        "exception.message",
+        "vela.exception.frames",
+        "vela.error.group",
+        "vela.error.is_failure",
+        "otel.span",
+        "error.fingerprint",
+        "vela.episode_key",
+        "vela.breadcrumbs",
+        "breadcrumbs",
+        "",
+        "ключ",
+        "with \"quote",
+        "a.very.long.name.that.is.not.kept.in.the.table.of.known.names.at.all",
+        "10.0.0.1",
+        "cookie",
+        "x-ip",
+        "service.version",
+        "eyJhbGciOiJIUzI1.eyJzdWIi.abc",
+        "local_vars",
+    ];
+    const TEXTS: [&str; 26] = [
+        "",
+        "plain text",
+        "GET /v1/items 200",
+        "tab\tand \"quotes\" \\ \u{1}",
+        "naïve ☃",
+        "password=hunter2",
+        "client 10.1.2.3 left",
+        "10.1.2",
+        "Bearer abcdefgh",
+        "{\"token\":\"x\"}",
+        " [1,2]",
+        "{",
+        "fe80::1",
+        "std::io",
+        "https://u:p@example.com/",
+        "eyJhbGciOiJIUzI1.eyJzdWIi.abc",
+        "AKIAABCDEFGHIJKLMNOP",
+        "sk-0123456789abcdef0123",
+        "ghp_0123456789abcdef0123456789abcdef0123",
+        "span.started",
+        "span.heartbeat",
+        "otel.span",
+        "vela.pull.gap",
+        "INFO",
+        "WARN",
+        "ERROR",
+    ];
+    let mut state = 7_u64;
+    let mut random = move |n: usize| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        (state >> 33) as usize % n
+    };
+    let (mut lines, mut records) = (0, 0);
+    for round in 0..20_000 {
+        // Mostly plain names and texts, so that some records have nothing else.
+        let wild = round % 4 == 0;
+        let name = |random: &mut dyn FnMut(usize) -> usize| {
+            NAMES[random(if wild { NAMES.len() } else { 4 })].to_owned()
+        };
+        let text = |random: &mut dyn FnMut(usize) -> usize| {
+            TEXTS[random(if wild { TEXTS.len() } else { 5 })].to_owned()
+        };
+        let time = 1_700_000_000_000_000_000 + random(1000) as u64;
+        let mut record = LogRecord {
+            time_unix_nano: (random(5) > 0).then_some(time),
+            observed_time_unix_nano: (random(3) > 0).then_some(time + random(2) as u64),
+            severity_number: (random(4) > 0).then(|| 1 + random(if wild { 24 } else { 16 }) as u8),
+            severity_text: (random(2) > 0).then(|| ["INFO", "WARN", "odd"][random(3)].to_owned()),
+            body: (random(6) > 0).then(|| text(&mut random).into()),
+            dropped_attributes_count: random(2) as u32,
+            flags: random(2) as u32,
+            trace_id: (random(2) > 0).then(|| "0af7651916cd43dd8448eb211c80319c".into()),
+            span_id: (random(2) > 0).then(|| "b7ad6b7169203331".into()),
+            event_name: (random(4) == 0).then(|| text(&mut random)),
+            ..LogRecord::default()
+        };
+        for _ in 0..random(6) {
+            let value = match random(if wild { 9 } else { 7 }) {
+                0 => true.into(),
+                1 => (random(9).cast_signed() - 4).into(),
+                2 => i64::MIN.into(),
+                3 => 0.1.into(),
+                4 => (-1e300).into(),
+                7 => serde_json::json!({"password": "x", "n": [1, "10.0.0.1"]}),
+                8 => serde_json::Value::Null,
+                _ => text(&mut random).into(),
+            };
+            record.attributes.insert(name(&mut random), value);
+        }
+        let def = Arc::new(Definition::service("svc"));
+        let wire = encode_logs_protobuf(&[(def, record)]);
+        let budget = if random(8) == 0 { random(900) } else { 1 << 20 };
+        let owned = decode_logs_protobuf_with_budget(&wire, RECEIVED, budget).unwrap();
+        let fast = crate::decode_log_entries_protobuf(&wire, RECEIVED, budget).unwrap();
+        assert_eq!(owned.rejected, fast.rejected);
+        assert_eq!(owned.records.len(), fast.records.len());
+        for ((def, mut record), (_, entry)) in owned.records.into_iter().zip(fast.records) {
+            let line = match entry {
+                LogEntry::Line(line) => line,
+                LogEntry::Record(same) => {
+                    assert_eq!(same, record);
+                    records += 1;
+                    continue;
+                }
+            };
+            lines += 1;
+            let signal = Signal::Log(record.severity_number.unwrap_or_default());
+            let context = Some((&*def, digest as fn(&[u8]) -> [u8; 32]));
+            project(&mut record, signal, Projection::Diagnostic, context, 16384);
+            let mut expected = Vec::new();
+            let span = record.write_compact_json_with_received_span(&mut expected, usize::MAX);
+            assert_eq!(
+                String::from_utf8_lossy(&line.line),
+                String::from_utf8_lossy(&expected)
+            );
+            assert_eq!(Some(line.received_span.clone()), span);
+            assert_eq!(line.record().unwrap(), record);
+        }
+    }
+    assert!(lines > 5_000 && records > 3_000, "{lines} {records}");
+}

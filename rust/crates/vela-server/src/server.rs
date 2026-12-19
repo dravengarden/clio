@@ -25,11 +25,11 @@ use tokio::net::TcpListener;
 use tokio::sync::{Notify, Semaphore, watch};
 use vela_fs::now_epoch_ms;
 use vela_otlp::{
-    DecodeError, MAX_DECODED_BYTES, decode_logs_json_request_with_budget,
-    decode_logs_protobuf_with_budget, decode_metrics_json_with_budget,
-    decode_metrics_protobuf_with_budget, decode_traces_json_with_budget,
-    decode_traces_protobuf_with_budget, encode_partial_success_protobuf,
-    encode_rpc_status_protobuf,
+    DecodeError, MAX_DECODED_BYTES, decode_log_entries_protobuf,
+    decode_logs_json_request_with_budget, decode_logs_protobuf_with_budget,
+    decode_metrics_json_with_budget, decode_metrics_protobuf_with_budget,
+    decode_traces_json_with_budget, decode_traces_protobuf_with_budget,
+    encode_partial_success_protobuf, encode_rpc_status_protobuf,
 };
 
 const MAX_HTTP2_CONCURRENT_STREAMS: u32 = 32;
@@ -1941,6 +1941,15 @@ async fn handle_otlp(
 
         match signal {
             SignalPath::Logs => {
+                let unix = transport == IngressTransport::UnixSocket;
+                if !is_json && !mgr.keeps_log_records() {
+                    let decoded = decode_log_entries_protobuf(&payload, received_ns, decoded_cap)
+                        .map_err(map_decode_err)?;
+                    drop(payload);
+                    mgr.record_log_decode_rejections(decoded.rejected);
+                    let outcome = mgr.ingest_transport_logs(decoded.records, unix);
+                    return Ok((decoded.rejected, outcome));
+                }
                 let decoded = if is_json {
                     let s = std::str::from_utf8(&payload).map_err(|_| {
                         Failed::Final(
@@ -1957,13 +1966,8 @@ async fn handle_otlp(
                 };
                 drop(payload);
                 mgr.record_log_decode_rejections(decoded.rejected);
-                Ok((
-                    decoded.rejected,
-                    mgr.ingest_transport_logs(
-                        decoded.records,
-                        transport == IngressTransport::UnixSocket,
-                    ),
-                ))
+                let outcome = mgr.ingest_transport_logs(decoded.records, unix);
+                Ok((decoded.rejected, outcome))
             }
             SignalPath::Metrics => {
                 let result = if is_json {
@@ -4471,7 +4475,7 @@ seal_idle = "0s"
                     entries.flatten().any(|e| {
                         e.file_name()
                             .to_str()
-                            .is_some_and(|n| n.starts_with("seg-") && n.ends_with(".col"))
+                            .is_some_and(|n| n.starts_with("seg-") && n.contains(".col"))
                     })
                 })
             };

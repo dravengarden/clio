@@ -253,7 +253,7 @@ mod tests {
         assert_eq!(key(Domain::Code, b"abc"), GOLDEN_KEYS[1]);
         assert_eq!(pair("a.b", b"c"), GOLDEN_KEYS[2]);
         assert_eq!(
-            trigram(crate::col::token::trigram_of(b"a1Z").unwrap()),
+            trigram(crate::col::token::trigram_of(*b"a1Z").unwrap()),
             key(Domain::Trigram, b"a1z")
         );
         let mut set: Vec<u64> = GOLDEN_KEYS.to_vec();

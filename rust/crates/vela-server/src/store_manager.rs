@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
-use vela_core::{Definition, LogRecord};
+use vela_core::{Definition, LogEntry, LogRecord};
 use vela_fs::{
     AsyncLogWriter, DiskBudgetGuard, DiskBudgetHook, EvidenceAccess, FsError, IntervalFile,
     JobRecord, LogPosition, OTLP_INGEST_JOB_HASH, Policy, SegmentMeta, StoredLine, WriteOutcome,
@@ -1784,24 +1784,17 @@ impl StreamManager {
         dest_cache: &mut HashMap<Arc<str>, Arc<str>>,
         provisional_slugs: &mut Vec<String>,
         slug: &Arc<str>,
-        record: &mut LogRecord,
-        max_record_bytes: usize,
+        // The line with this `vela_service_id`, stored as is later, so that a
+        // record is serialized only once. That of a service without a redacted
+        // name is `None`, and then this is called once.
+        mut stored: impl FnMut(Option<String>) -> Result<StoredLine, RecordPrepError>,
     ) -> Result<(Arc<str>, StoredLine), RecordPrepError> {
-        // Stored as is later, so that a record is serialized only once.
-        let stored = |record: &LogRecord| {
-            StoredLine::new(record, max_record_bytes).map_err(|_| RecordPrepError::Rejected)
-        };
         let redacted_id = slug
-            .strip_prefix("_enc-redacted-")
+            .strip_prefix(REDACTED_SLUG)
             .map(|hex| format!("redacted-{hex}"));
 
         if let Some(dest) = dest_cache.get(slug) {
-            record.vela_service_id = if dest.as_ref() == "_other" {
-                redacted_id
-            } else {
-                None
-            };
-            let line = stored(record)?;
+            let line = stored(redacted_id.filter(|_| dest.as_ref() == "_other"))?;
             return Ok((Arc::clone(dest), line));
         }
 
@@ -1820,15 +1813,13 @@ impl StreamManager {
         }
 
         if !already_known && !has_slot {
-            record.vela_service_id = redacted_id;
-            let line = stored(record)?;
+            let line = stored(redacted_id)?;
             let dest: Arc<str> = Arc::from("_other");
             dest_cache.insert(Arc::clone(slug), Arc::clone(&dest));
             return Ok((dest, line));
         }
 
-        record.vela_service_id = None;
-        let line = stored(record)?;
+        let line = stored(None)?;
 
         let dest_key = {
             let mut pool = pool_mutex
@@ -1854,8 +1845,7 @@ impl StreamManager {
         };
 
         if dest_key.as_ref() == "_other" && redacted_id.is_some() {
-            record.vela_service_id = redacted_id;
-            let line = stored(record)?;
+            let line = stored(redacted_id)?;
             dest_cache.insert(Arc::clone(slug), Arc::clone(&dest_key));
             return Ok((dest_key, line));
         }
@@ -1891,9 +1881,41 @@ impl StreamManager {
         self.ingest_transport_logs(batch, false)
     }
 
-    pub(crate) fn ingest_transport_logs(
+    /// What is stored of a log record.
+    fn project_log(&self, def: &Definition, service: &str, mut record: LogRecord) -> LogRecord {
+        if matches!(
+            record.event_name.as_deref(),
+            Some("span.started" | "span.heartbeat")
+        ) {
+            let eff_trace_mode = self.effective_trace_settings(service).mode;
+            record.attributes.insert(
+                "vela.terminal_retained".into(),
+                (self.retention.is_none()
+                    && (matches!(eff_trace_mode, TraceMode::Full | TraceMode::Summary)
+                        || eff_trace_mode == TraceMode::ErrorsSlow && self.traces.ended_markers))
+                    .into(),
+            );
+        }
+        let signal =
+            vela_core::diagnostics::Signal::Log(record.severity_number.unwrap_or_default());
+        vela_core::diagnostics::project(
+            &mut record,
+            signal,
+            SpanProjection::Diagnostic,
+            Some((def, sha256)),
+            self.diagnostic_limit,
+        );
+        record
+    }
+
+    /// Rules or an exporter need the records themselves, not only their lines.
+    pub(crate) fn keeps_log_records(&self) -> bool {
+        self.observer.is_some() || self.compute.is_some()
+    }
+
+    pub(crate) fn ingest_transport_logs<R: Into<LogEntry>>(
         &self,
-        batch: Vec<(Arc<Definition>, LogRecord)>,
+        batch: Vec<(Arc<Definition>, R)>,
         unix: bool,
     ) -> IngestOutcome {
         let mut outcome = IngestOutcome::default();
@@ -1923,36 +1945,34 @@ impl StreamManager {
         let mut eligible_count = 0_u64;
 
         let mut batch = batch;
-        let keep_records = self.observer.is_some() || self.compute.is_some();
+        let keep_records = self.keeps_log_records();
         let mut pull_gap = false;
         let def_cache = scrub_definitions(&mut batch);
-        for (def, mut record) in batch {
+        for (def, entry) in batch {
             let def_ptr = Arc::as_ptr(&def) as usize;
             let (service, slug, edits) = &def_cache[&def_ptr];
             let (service, slug) = (service.clone(), slug.clone());
-            if matches!(
-                record.event_name.as_deref(),
-                Some("span.started" | "span.heartbeat")
-            ) {
-                let eff_trace_mode = self.effective_trace_settings(&service).mode;
-                record.attributes.insert(
-                    "vela.terminal_retained".into(),
-                    (self.retention.is_none()
-                        && (matches!(eff_trace_mode, TraceMode::Full | TraceMode::Summary)
-                            || eff_trace_mode == TraceMode::ErrorsSlow
-                                && self.traces.ended_markers))
-                        .into(),
-                );
-            }
-            let signal =
-                vela_core::diagnostics::Signal::Log(record.severity_number.unwrap_or_default());
-            vela_core::diagnostics::project(
-                &mut record,
-                signal,
-                SpanProjection::Diagnostic,
-                Some((&def, sha256)),
-                self.diagnostic_limit,
-            );
+            // A line has no place for what its definition or its stream adds.
+            let entry = match entry.into() {
+                LogEntry::Line(line)
+                    if keep_records || edits.is_some() || slug.starts_with(REDACTED_SLUG) =>
+                {
+                    let Some(record) = line.record() else {
+                        self.logs_dropped.fetch_add(1, Ordering::Relaxed);
+                        outcome.rejected += 1;
+                        outcome.set_error("log record could not be read again");
+                        continue;
+                    };
+                    LogEntry::Record(record)
+                }
+                entry => entry,
+            };
+            let entry = match entry {
+                LogEntry::Record(record) => {
+                    LogEntry::Record(self.project_log(&def, &service, record))
+                }
+                line @ LogEntry::Line(_) => line,
+            };
             let (bare_def_bytes, def_bytes) = *def_len_cache.entry(def_ptr).or_insert_with(|| {
                 let bare = serde_json::to_vec(def.as_ref()).map_or(u64::MAX, |v| v.len() as u64);
                 (bare, exact_def_disk_bytes(&def))
@@ -1963,17 +1983,35 @@ impl StreamManager {
                 outcome.set_error("log resource/scope definition exceeded writer size limit");
                 continue;
             }
-            if let Some(e) = edits {
-                e.attach(&mut record);
-            }
-            match self.prepare_stream_record(
-                &self.log_streams,
-                &mut dest_cache,
-                &mut provisional_slugs,
-                &slug,
-                &mut record,
-                max_record_bytes,
-            ) {
+            let is_gap = matches!(&entry, LogEntry::Record(record)
+                if record.event_name.as_deref() == Some("vela.pull.gap"));
+            let mut record = None;
+            let prepared = match entry {
+                LogEntry::Line(line) => {
+                    let mut line = Some(line);
+                    self.prepare_stream_record(
+                        &self.log_streams,
+                        &mut dest_cache,
+                        &mut provisional_slugs,
+                        &slug,
+                        |_| line.take().map(Into::into).ok_or(RecordPrepError::Rejected),
+                    )
+                }
+                LogEntry::Record(entry) => {
+                    let record = record.insert(entry);
+                    if let Some(e) = edits {
+                        e.attach(record);
+                    }
+                    self.prepare_stream_record(
+                        &self.log_streams,
+                        &mut dest_cache,
+                        &mut provisional_slugs,
+                        &slug,
+                        store_record(record, max_record_bytes),
+                    )
+                }
+            };
+            match prepared {
                 Ok((dest_key, line)) => {
                     dest_policies
                         .entry(Arc::clone(&dest_key))
@@ -1985,9 +2023,7 @@ impl StreamManager {
                             }
                         });
                     let rec_bytes = line.max_disk_bytes();
-                    pull_gap |= unix
-                        && dest_key.as_ref() == "journald"
-                        && record.event_name.as_deref() == Some("vela.pull.gap");
+                    pull_gap |= unix && dest_key.as_ref() == "journald" && is_gap;
                     let entry = stream_bytes
                         .entry(Arc::clone(&dest_key))
                         .or_insert((0, 0, 0));
@@ -2007,7 +2043,7 @@ impl StreamManager {
                         service,
                         def,
                         line,
-                        keep_records.then_some(record),
+                        record.filter(|_| keep_records),
                     ));
                     eligible_count += 1;
                 }
@@ -2421,7 +2457,7 @@ impl StreamManager {
                     ..Default::default()
                 }
             } else {
-                span.project(tier, Some((&def, sha256)), self.diagnostic_limit)
+                span.into_projection(tier, Some((&def, sha256)), self.diagnostic_limit)
             };
             let (service, slug, edits) = &def_cache[&def_ptr];
             let (service, slug) = (service.clone(), slug.clone());
@@ -2433,8 +2469,7 @@ impl StreamManager {
                 &mut dest_cache,
                 &mut provisional_slugs,
                 &slug,
-                &mut record,
-                max_record_bytes,
+                store_record(&mut record, max_record_bytes),
             ) {
                 Ok((dest_key, line)) => {
                     dest_policies
@@ -5011,6 +5046,20 @@ impl StreamManager {
 }
 
 type PoolBatchWriteResult = (PathBuf, Vec<WriteOutcome>, u64, u64, Option<LogPosition>);
+
+/// How the stream name of a service with a redacted name begins.
+const REDACTED_SLUG: &str = "_enc-redacted-";
+
+/// [`StreamManager::prepare_stream_record`] for a record.
+fn store_record(
+    record: &mut LogRecord,
+    max_bytes: usize,
+) -> impl FnMut(Option<String>) -> Result<StoredLine, RecordPrepError> {
+    move |service_id| {
+        record.vela_service_id = service_id;
+        StoredLine::new(record, max_bytes).map_err(|_| RecordPrepError::Rejected)
+    }
+}
 
 enum RecordPrepError {
     Rejected,

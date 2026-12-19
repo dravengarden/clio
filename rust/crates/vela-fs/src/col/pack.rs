@@ -16,7 +16,7 @@ pub(crate) const fn zigzag(number: i64) -> u64 {
     ((number << 1) ^ (number >> 63)) as u64
 }
 pub(crate) const fn unzigzag(number: u64) -> i64 {
-    (number >> 1) as i64 ^ -((number & 1) as i64)
+    (number >> 1).cast_signed() ^ -(number & 1).cast_signed()
 }
 
 /// The streams of an encoded column: small ones share the first, so that only
@@ -195,14 +195,19 @@ pub(crate) fn numbers(out: &mut Sink, numbers: &[u64], base: Option<&[u64]>) {
         let mut last = 0_u64;
         let mut deltas: Vec<u64> = numbers
             .iter()
-            .map(|&n| zigzag(n.wrapping_sub(std::mem::replace(&mut last, n)) as i64))
+            .map(|&n| {
+                zigzag(
+                    n.wrapping_sub(std::mem::replace(&mut last, n))
+                        .cast_signed(),
+                )
+            })
             .collect();
         // The first one is stored apart, as it would widen all others.
         deltas[0] = deltas[1];
         offer(Trial::new(DELTA, deltas));
     }
     if let Some(base) = base {
-        let less = |(&n, &b): (&u64, &u64)| zigzag(n.wrapping_sub(b) as i64);
+        let less = |(&n, &b): (&u64, &u64)| zigzag(n.wrapping_sub(b).cast_signed());
         offer(Trial::new(
             BASED,
             numbers.iter().zip(base).map(less).collect(),

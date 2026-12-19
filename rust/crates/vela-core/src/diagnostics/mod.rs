@@ -70,31 +70,69 @@ impl std::hash::Hasher for KeyHasher {
     }
 }
 
+/// What the rules say of an attribute name.
+#[derive(Clone, Copy)]
+struct Name {
+    sensitive: bool,
+    /// No rule looks at the name, or at the value because of it.
+    untouched: bool,
+}
+impl Name {
+    fn new(k: &str) -> Self {
+        let sensitive = is_sensitive(k);
+        let special = body_holder(k)
+            || budget::exception(k)
+            || budget::reserved(k)
+            || matches!(k, "key" | "name" | "error.type" | "otel.span");
+        Self {
+            sensitive,
+            untouched: !sensitive && !special,
+        }
+    }
+    fn of(k: &str) -> Self {
+        use std::{cell::RefCell, collections::HashMap, hash::BuildHasherDefault};
+        // Attribute keys repeat from record to record. Long keys are not worth
+        // keeping, and a full table starts again.
+        const MAX_KEYS: usize = 512;
+        const MAX_KEY_BYTES: usize = 64;
+        thread_local! {
+            static KNOWN: RefCell<HashMap<Box<str>, Name, BuildHasherDefault<KeyHasher>>> =
+                RefCell::default();
+        }
+        if k.len() > MAX_KEY_BYTES {
+            return Self::new(k);
+        }
+        KNOWN.with_borrow_mut(|known| {
+            if let Some(&answer) = known.get(k) {
+                return answer;
+            }
+            if known.len() >= MAX_KEYS {
+                known.clear();
+            }
+            let answer = Self::new(k);
+            known.insert(k.into(), answer);
+            answer
+        })
+    }
+}
 #[must_use]
 pub(crate) fn sensitive(k: &str) -> bool {
-    use std::{cell::RefCell, collections::HashMap, hash::BuildHasherDefault};
-    // Attribute keys repeat from record to record. Long keys are not worth
-    // keeping, and a full table starts again.
-    const MAX_KEYS: usize = 512;
-    const MAX_KEY_BYTES: usize = 64;
-    thread_local! {
-        static KNOWN: RefCell<HashMap<Box<str>, bool, BuildHasherDefault<KeyHasher>>> =
-            RefCell::default();
-    }
-    if k.len() > MAX_KEY_BYTES {
-        return is_sensitive(k);
-    }
-    KNOWN.with_borrow_mut(|known| {
-        if let Some(&answer) = known.get(k) {
-            return answer;
-        }
-        if known.len() >= MAX_KEYS {
-            known.clear();
-        }
-        let answer = is_sensitive(k);
-        known.insert(k.into(), answer);
-        answer
-    })
+    Name::of(k).sensitive
+}
+/// [`project`] leaves an attribute of a log with this name as it is, if it does
+/// so with its value.
+pub(crate) fn untouched_key(k: &str) -> bool {
+    Name::of(k).untouched
+}
+/// [`scrub`] leaves this text as it is. It can be `false` for other texts too.
+pub(crate) fn untouched_text(s: &str) -> bool {
+    !may_be_json(s) && scan::suspect(s) == scan::Suspect::Nothing
+}
+fn may_be_json(s: &str) -> bool {
+    s.trim_start().starts_with(['{', '['])
+}
+fn body_holder(k: &str) -> bool {
+    k.eq_ignore_ascii_case("request") || k.eq_ignore_ascii_case("response")
 }
 fn is_sensitive(k: &str) -> bool {
     SENSITIVE.is_match(k) || SECRET.is_match(k) || scrub_text(k) != k
@@ -188,8 +226,6 @@ fn clean_fields(fields: &mut Fields, edits: &mut Redaction) {
     {
         edits.remove("value");
     }
-    let body_holder =
-        |k: &str| k.eq_ignore_ascii_case("request") || k.eq_ignore_ascii_case("response");
     // Most fields lose nothing but text. Removing costs more than all the rest.
     let mut special = None;
     for (k, v) in fields.iter_mut() {
@@ -232,7 +268,7 @@ pub(crate) fn scrub(v: &mut Value, edits: &mut Redaction) {
         Value::Object(m) => clean_fields(m, edits),
         Value::Array(a) => a.iter_mut().for_each(|v| scrub(v, edits)),
         Value::String(s) => {
-            if s.trim_start().starts_with(['{', '['])
+            if may_be_json(s)
                 && let Ok(mut nested) = serde_json::from_str::<Value>(s)
             {
                 let before = (

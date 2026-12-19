@@ -4,7 +4,7 @@
 mod block;
 mod codec;
 pub(crate) mod crc32c;
-mod fold;
+pub(crate) mod fold;
 mod identity;
 mod inflate;
 mod read_plan;

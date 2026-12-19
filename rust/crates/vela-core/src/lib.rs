@@ -26,6 +26,7 @@ pub use record::{
     DecodedLine, Definition, FieldView, LegacyRowView, Line, LineDecoder, LogRecord, MAX_FILE_DEFS,
     RowView, classify, severity_from_number, severity_number,
 };
+pub use record::{LogEntry, LogLine, PlainLog, Scalar};
 pub use webhook::{
     AlertSeverity, AlertState, DeliveryTier, EvidenceHint, EvidenceHintKind, EvidenceRef,
     MAX_WEBHOOK_PAYLOAD_BYTES, ScalarAttr, SuggestedQueryRef, WebhookEvent, WebhookKind,

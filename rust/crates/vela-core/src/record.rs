@@ -15,8 +15,10 @@ use std::collections::BTreeMap;
 
 pub mod compact;
 mod plain;
+mod plain_log;
 
 use compact::Compact;
+pub use plain_log::{LogEntry, LogLine, PlainLog, Scalar};
 
 /// One stored log record (`OTel` log data model, natural JSON values).
 ///
@@ -534,6 +536,16 @@ mod json {
             out.push(b',');
         }
     }
+    /// The text of `bytes` in lower-case hexadecimal digits.
+    pub(super) fn hex(out: &mut Vec<u8>, key: &str, bytes: &[u8]) {
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        name(out, key);
+        out.push(b'"');
+        for b in bytes {
+            out.extend([DIGITS[usize::from(b >> 4)], DIGITS[usize::from(b & 15)]]);
+        }
+        out.extend(b"\",");
+    }
     /// The `otel.span` member without the members that `mask` leaves out.
     pub(super) fn span(out: &mut Vec<u8>, span: &Map<String, Value>, mask: u32) {
         use super::compact as c;
@@ -589,7 +601,7 @@ mod json {
     }
 
     /// Text mostly has nothing to escape, which eight bytes at a time tell.
-    fn string(out: &mut Vec<u8>, text: &str) {
+    pub(super) fn string(out: &mut Vec<u8>, text: &str) {
         const ONES: u64 = u64::MAX / 255;
         let plain = |word: &[u8]| {
             let word = u64::from_le_bytes(word.try_into().expect("has eight bytes"));

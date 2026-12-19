@@ -16,8 +16,8 @@ use super::pack::{Source, put};
 use super::shred::{self, Column, ColumnId, Name, Names, Part};
 use super::{MAX_DECODED, MAX_ROWS, TARGET_RAW_BYTES, damaged};
 use crate::raw::crc32c::crc32c;
+use crate::raw::fold::Map;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
 const MAGIC: &[u8; 4] = b"VLC1";
@@ -102,13 +102,11 @@ type Run = (u32, u32);
 /// The columns and filters of one block.
 #[derive(Debug)]
 pub(crate) struct Parts {
-    /// Bytes of the generation before this block, and in it.
-    pub(crate) start: u64,
+    /// Bytes of this block in its generation.
     pub(crate) raw_len: usize,
     pub(crate) lines: usize,
     /// Lines that are in columns. The others are kept as they are.
     pub(crate) rows: usize,
-    pub(crate) odd_ids: bool,
     /// Sorted paths of the segment. `None` is an incomplete directory.
     pub(crate) paths: Option<Vec<u32>>,
     pub(crate) over_budget: Vec<u32>,
@@ -149,14 +147,12 @@ pub(crate) struct Counted {
 /// What the footer of a segment says.
 #[derive(Debug)]
 pub(crate) struct Footer {
-    pub(crate) trailer: Trailer,
-    pub(crate) sha256: [u8; 32],
     pub(crate) services: Vec<String>,
     pub(crate) definitions: Vec<Box<str>>,
     /// Definition `.2` applies to id `.1` after block `.0`.
     pub(crate) defined: Vec<(u32, u32, u32)>,
     pub(crate) names: Vec<Name>,
-    paths: HashMap<Box<str>, u32>,
+    paths: Map<Box<str>, u32>,
     pub(crate) blocks: Vec<(Counted, Parts)>,
     catalog: Option<Chunk>,
     pub(crate) raw_len: u64,
@@ -216,10 +212,10 @@ pub(crate) struct Writer<W> {
     all_lines: u64,
     raw_len: u64,
     names: Names,
-    definitions: HashMap<Box<str>, u32>,
+    definitions: Map<Box<str>, u32>,
     defined: Vec<(u32, u32, u32)>,
-    current: HashMap<u32, u32>,
-    paths: HashMap<Box<str>, u32>,
+    current: Map<u32, u32>,
+    paths: Map<Box<str>, u32>,
     blocks: Vec<u8>,
     block_count: u32,
     counts: Counts,
@@ -273,10 +269,10 @@ impl<W: Write> Writer<W> {
             all_lines: 0,
             raw_len: 0,
             names: Names::default(),
-            definitions: HashMap::new(),
+            definitions: Map::default(),
             defined: Vec::new(),
-            current: HashMap::new(),
-            paths: HashMap::new(),
+            current: Map::default(),
+            paths: Map::default(),
             blocks: Vec::new(),
             block_count: 0,
             counts: std::collections::BTreeMap::new(),
@@ -286,12 +282,11 @@ impl<W: Write> Writer<W> {
     /// A definition, before its line.
     pub(crate) fn definition(&mut self, id: u32, line: &str) {
         let next = self.definitions.len() as u32;
-        let def = match self.definitions.get(line) {
-            Some(&def) => def,
-            None => {
-                self.definitions.insert(line.into(), next);
-                next
-            }
+        let def = if let Some(&def) = self.definitions.get(line) {
+            def
+        } else {
+            self.definitions.insert(line.into(), next);
+            next
         };
         if self.current.insert(id, def) != Some(def) {
             self.defined.push((self.block_count, id, def));
@@ -477,7 +472,7 @@ fn bound(header: &[u8], footer: &[u8], trailer: &[u8]) -> [u8; 32] {
     hash.finalize().into()
 }
 
-fn sorted(table: &HashMap<Box<str>, u32>) -> Vec<&str> {
+fn sorted(table: &Map<Box<str>, u32>) -> Vec<&str> {
     let mut all: Vec<_> = table.iter().map(|(text, &at)| (at, &**text)).collect();
     all.sort_unstable();
     all.into_iter().map(|text| text.1).collect()
@@ -594,9 +589,7 @@ fn decoder() -> io::Result<zstd::bulk::Decompressor<'static>> {
 
 impl Footer {
     /// Decode a footer whose checksum the caller compares.
-    pub(crate) fn decode(
-        (trailer, stored, sha256): (Trailer, Vec<u8>, [u8; 32]),
-    ) -> io::Result<Self> {
+    pub(crate) fn decode((trailer, stored, _): (Trailer, Vec<u8>, [u8; 32])) -> io::Result<Self> {
         let bytes = [unpack(
             &mut decoder()?,
             &stored,
@@ -647,6 +640,7 @@ impl Footer {
             if raw > MAX_DECODED {
                 return Err(damaged());
             }
+            // The first says that some id is unusual. The filters have those too.
             let flags = input.byte()?;
             if flags > 3 {
                 return Err(damaged());
@@ -726,11 +720,9 @@ impl Footer {
                 return Err(damaged());
             }
             let parts = Parts {
-                start,
                 raw_len: raw,
                 lines,
                 rows,
-                odd_ids: flags & 1 != 0,
                 paths: directory,
                 over_budget,
                 columns,
@@ -765,8 +757,6 @@ impl Footer {
         }
         source.finish()?;
         Ok(Self {
-            trailer,
-            sha256,
             services,
             definitions,
             defined,

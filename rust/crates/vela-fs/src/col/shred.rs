@@ -7,7 +7,7 @@
 use super::damaged;
 use super::pack::{Sink, Source, bits, numbers, read_bits, read_numbers, unzigzag, zigzag};
 use super::text::{Texts, read_texts, texts};
-use std::collections::HashMap;
+use crate::raw::fold::Map;
 use std::io;
 
 /// Attributes with a column of their own in one block.
@@ -98,7 +98,7 @@ pub(crate) struct Name {
 #[derive(Debug, Default)]
 pub(crate) struct Names {
     pub(crate) all: Vec<Name>,
-    known: [HashMap<Box<str>, u32>; 2],
+    known: [Map<Box<str>, u32>; 2],
 }
 impl Names {
     pub(crate) fn number(&mut self, span: bool, text: &str) -> u32 {
@@ -114,10 +114,9 @@ impl Names {
         });
         number
     }
-    pub(crate) fn find(&self, span: bool, text: &str) -> Option<u32> {
-        self.known[usize::from(span)].get(text).copied()
-    }
 }
+
+type Number = fn(&Record<'_>) -> Option<u64>;
 
 /// A JSON value in the exact text of its line.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -564,7 +563,7 @@ pub(crate) fn encode(
     let mut others: Vec<&[u8]> = Vec::new();
     let mut references = Vec::new();
     let mut records: Vec<Record<'_>> = Vec::new();
-    let mut attributes: HashMap<(bool, &str), Vec<(u32, Value<'_>)>> = HashMap::new();
+    let mut attributes: Map<(bool, &str), Vec<(u32, Value<'_>)>> = Map::default();
     let mut fields = Vec::new();
     for line in text.split_inclusive(|&b| b == b'\n') {
         lengths.push(line.len() as u64);
@@ -640,7 +639,6 @@ pub(crate) fn encode(
     numbers(&mut sink, &received, Some(&times));
     add(Part::Received, 0, sink.into_streams());
 
-    type Number = fn(&Record<'_>) -> Option<u64>;
     let optional_numbers: [(Part, Number); 7] = [
         (Part::Observed, |r| r.observed),
         (Part::Compact, |r| r.compact.map(|c| c.0)),
@@ -1464,7 +1462,7 @@ mod tests {
         // A last line without an end, which a seal never has.
         round_trip(all.trim_end().as_bytes());
         let many: String = (0..300)
-            .map(|n| lines[n * 7 % lines.len()].replace("3", &n.to_string()) + "\n")
+            .map(|n| lines[n * 7 % lines.len()].replace('3', &n.to_string()) + "\n")
             .collect();
         round_trip(many.as_bytes());
     }

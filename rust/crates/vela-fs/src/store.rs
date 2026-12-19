@@ -1523,13 +1523,12 @@ fn seal_prefix(
             .file
             .take()
             .ok_or_else(|| FsError::Io(io::Error::other("missing pinned temp file handle")))?;
-        match written.target {
-            Target::Memory(bytes) => out.write_all(&bytes)?,
-            _ => {
-                let (again, _) = write(Target::File(out.try_clone()?))?;
-                if again.meta_checksum != meta.meta_checksum {
-                    return Err(FsError::Io(io::Error::other("raw generation changed")));
-                }
+        if let Target::Memory(bytes) = written.target {
+            out.write_all(&bytes)?;
+        } else {
+            let (again, _) = write(Target::File(out.try_clone()?))?;
+            if again.meta_checksum != meta.meta_checksum {
+                return Err(FsError::Io(io::Error::other("raw generation changed")));
             }
         }
         out.sync_all()?;
@@ -1597,13 +1596,13 @@ fn remove_empty(
             if let Some(g) = mut_guard {
                 g.settle(0, removed);
             }
-            return Ok(false);
+            Ok(false)
         }
         Err(err) => {
             if let Some(g) = mut_guard {
                 g.mark_dirty();
             }
-            return Err(err);
+            Err(err)
         }
     }
 }

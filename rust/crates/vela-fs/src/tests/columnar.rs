@@ -33,9 +33,9 @@ fn everything_spec() -> QuerySpec {
         ..QuerySpec::default()
     }
 }
-fn footer_of(dir: &Path) -> Footer {
+fn footer_at(dir: &Path) -> usize {
     let mut file = File::open(dir.join(col_name(1))).unwrap();
-    Footer::decode(read_footer(&mut file).unwrap()).unwrap()
+    read_footer(&mut file).unwrap().0.footer_at as usize
 }
 
 #[test]
@@ -46,7 +46,7 @@ fn trust_reads_no_chunk_and_verification_reads_all() {
     let seg = dir.join(col_name(1));
     let intact = fs::read(&seg).unwrap();
     assert_eq!(verify_dir(dir, &compute::fast()).unwrap().damaged, [0; 0]);
-    let stored = footer_of(dir).trailer.footer_at as usize;
+    let stored = footer_at(dir);
     let mut bytes = intact.clone();
     bytes[HEADER..stored].fill(0);
     fs::write(&seg, &bytes).unwrap();
@@ -65,7 +65,7 @@ fn damage_anywhere_is_found_by_verification_and_never_changes_an_answer_silently
     let intact = fs::read(&seg).unwrap();
     let all = query_dir_report(dir, &everything_spec()).unwrap().records;
     assert_eq!(all.len(), 9000);
-    let footer_at = footer_of(dir).trailer.footer_at as usize;
+    let footer_at = footer_at(dir);
     let end = intact.len();
     let chunks = (HEADER..footer_at).step_by((footer_at - HEADER) / 12);
     let places: Vec<usize> = [0, 5, 6, 9, 15]
@@ -225,7 +225,7 @@ fn recovery_completes_every_interrupted_seal() {
         assert_eq!(verify_dir(dir, &compute::fast()).unwrap().damaged, [0; 0]);
         for entry in fs::read_dir(dir).unwrap() {
             let name = entry.unwrap().file_name().into_string().unwrap();
-            assert!(!name.ends_with(".tmp"), "{name}");
+            assert!(!name.contains(".tmp"), "{name}");
         }
     }
 }
