@@ -6,3 +6,4 @@
 /ts/node_modules/
 *.swp
 .DS_Store
+__pycache__/

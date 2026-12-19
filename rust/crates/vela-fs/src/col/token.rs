@@ -147,7 +147,7 @@ mod tests {
     #[test]
     fn no_part_of_a_text_is_missed() {
         let texts = [
-            "GET /api/v2/Users/42abc failed: timeout=1500ms (retry 3)",
+            "GET /api/v2/Accounts/42abc failed: timeout=1500ms (retry 3)",
             "ÄÖ über-naïve7x straße\u{212a}elvin \"quoted\\n\" a_b-cd_efg",
             "0123456789 x yy zzz",
             "",
