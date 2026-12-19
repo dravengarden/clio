@@ -195,6 +195,7 @@ fn recovery_handles_every_interrupted_compression_step() {
                 f.write_all(b"{\"ts_ms\":1,\"lev").expect("torn");
             }
         }
+        assert_eq!(layout::list(dir).unwrap().unreadable, 0, "step {step}");
         // Readers already see each record once, even before recovery.
         assert_eq!(all_ids(dir).len(), 20, "step {step} before recovery");
         let mut store = LogFsStore::open(dir, None).expect("reopen");
@@ -4956,8 +4957,6 @@ fn a_segment_without_an_index_is_compared_with_its_raw_copy() {
 /// What was submitted before closing but comes after it is not accepted either.
 #[test]
 fn nothing_is_accepted_after_the_sync_of_closing() {
-    use std::sync::atomic::Ordering;
-
     for _ in 0..20 {
         let tmp = TempDir::new("close-race");
         let opts = WriterOptions {
@@ -4989,12 +4988,80 @@ fn nothing_is_accepted_after_the_sync_of_closing() {
             assert_eq!(at_close, accepted);
             accepted
         });
-        // One that passed the check before closing, and is sent only now.
-        writer.stats().closed.store(false, Ordering::Release);
-        let batch = [(Arc::clone(&def), sample_log_record("late", T0))];
-        assert_eq!(writer.write_batch_sync(&batch).0, [WriteOutcome::Closed]);
-        assert_eq!(writer.stats().queued_bytes.load(Ordering::Acquire), 0);
+        assert_eq!(
+            writer
+                .stats()
+                .queued_bytes
+                .load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
         drop(writer);
         assert_eq!(records_and_matches(&tmp.0).0, accepted);
+    }
+}
+
+/// Closing waits for who was let in, so that what is taken is also synced.
+#[test]
+fn closing_waits_for_records_that_are_being_sent() {
+    for drops in [false, true] {
+        let tmp = TempDir::new("close-waits");
+        let opts = WriterOptions {
+            sync_interval: Duration::from_mins(1),
+            ..WriterOptions::default()
+        };
+        let writer = AsyncLogWriter::open(&tmp.0, None, &opts).unwrap();
+        let logger = writer.logger(vela_core::Resource::service("race"));
+        let sending = logger.stats().sending().unwrap();
+        std::thread::scope(|s| {
+            let closing = s.spawn(move || {
+                if !drops {
+                    writer.close().unwrap();
+                }
+                drop(writer);
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!closing.is_finished());
+            drop(sending);
+        });
+        assert!(logger.stats().sending().is_none());
+        assert!(!logger.info("late", &[]));
+    }
+}
+
+/// What a logger was told is taken is in the store.
+#[test]
+fn a_logger_is_told_of_what_closing_drops() {
+    for _ in 0..20 {
+        let tmp = TempDir::new("close-loggers");
+        let writer = AsyncLogWriter::open(&tmp.0, None, &WriterOptions::default()).unwrap();
+        let taken: usize = std::thread::scope(|s| {
+            let threads: Vec<_> = (0..4)
+                .map(|_| {
+                    let logger = writer.logger(vela_core::Resource::service("race"));
+                    s.spawn(move || (0..2000).filter(|_| logger.info("x", &[])).count())
+                })
+                .collect();
+            std::thread::sleep(Duration::from_millis(1));
+            writer.close().unwrap();
+            threads.into_iter().map(|t| t.join().unwrap()).sum()
+        });
+        assert_eq!(records_and_matches(&tmp.0).1, taken as u64);
+    }
+}
+
+/// Comparing a segment without an index costs what it reads.
+#[test]
+fn an_unfinished_seal_is_compared_within_the_budget() {
+    let tmp = TempDir::new("indexless-budget");
+    let dir = &tmp.0;
+    let (raw, _) = sealed_and_raw(dir);
+    fs::remove_file(dir.join(idx_name(1))).unwrap();
+    let stored = fs::metadata(dir.join(layout::col_name(1))).unwrap().len() as usize;
+    let cost = raw.len() + stored;
+    for (budget, unreadable, rest) in [(cost, 0, 0), (cost - 1, 1, cost - 1)] {
+        let mut left = budget;
+        let listing = layout::list_within(dir, &mut left).unwrap();
+        assert_eq!((listing.unreadable, left), (unreadable, rest));
+        assert_eq!(listing.actives.len(), 1);
     }
 }

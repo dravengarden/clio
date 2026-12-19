@@ -80,6 +80,7 @@ recreation to prevent reused offsets from confirming lost writes.
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::a_lost_tail_does_not_hide_what_was_synced_before`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::a_batch_that_was_not_synced_is_not_accepted`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::nothing_is_accepted_after_the_sync_of_closing`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::closing_waits_for_records_that_are_being_sent`
 - Verified-by: `test:rust/crates/vela-server/src/store_manager.rs::records_that_were_not_synced_fail_the_request_for_good`
 
 ### req-3h6v9k: Segment indexes
@@ -136,6 +137,7 @@ reopening an active generation.
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::sealing_never_replaces_a_segment_that_has_more`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::sealing_never_trusts_the_index_of_another_segment`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::a_segment_without_an_index_is_compared_with_its_raw_copy`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::an_unfinished_seal_is_compared_within_the_budget`
 
 ### req-7q4n8m: Retention and evidence gaps
 

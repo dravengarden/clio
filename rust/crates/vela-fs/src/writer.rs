@@ -13,7 +13,7 @@ use crate::store::{
 };
 use crate::{FsError, Policy, now_epoch_ms};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -132,8 +132,37 @@ pub struct WriterStats {
     /// nested deeper than [`vela_core::MAX_ATTR_DEPTH`]).
     pub dropped_invalid: AtomicU64,
     pub queued_bytes: AtomicU64,
-    pub(crate) closed: AtomicBool,
+    closed: AtomicBool,
+    /// Producers between their last look at `closed` and their send.
+    sending: AtomicUsize,
     halted: AtomicBool,
+}
+
+/// While this is held, what is sent is in the queue before closing goes on.
+pub(crate) struct Sending<'a>(&'a AtomicUsize);
+
+impl Drop for Sending<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl WriterStats {
+    /// `None` when closed. Never waits.
+    pub(crate) fn sending(&self) -> Option<Sending<'_>> {
+        // One of this and `close` sees what the other wrote.
+        self.sending.fetch_add(1, Ordering::SeqCst);
+        let sending = Sending(&self.sending);
+        (!self.closed.load(Ordering::SeqCst)).then_some(sending)
+    }
+
+    /// Take no more records, and wait for those that are being sent.
+    fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        while self.sending.load(Ordering::SeqCst) > 0 {
+            std::thread::sleep(Duration::from_micros(20));
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -174,8 +203,6 @@ enum Msg {
     SyncBatch(Vec<Pending>, u64, SyncSender<SyncBatchAck>),
     Flush(SyncSender<()>),
     SyncNow(SyncSender<SyncNowAck>),
-    /// Sync what came before, and take nothing that comes after.
-    Close(SyncSender<SyncNowAck>),
     SealIfIdle(u64, SyncSender<Result<bool, FsError>>),
     ForceRotate(SyncSender<ForceRotateAck>),
     SealedRawGens(SyncSender<Vec<u64>>),
@@ -275,6 +302,11 @@ impl LogHandle {
                 }))
             }
             DefRef::None | DefRef::Service(_) => None,
+        };
+        let Some(_sending) = stats.sending() else {
+            stats.queued_bytes.fetch_sub(len, Ordering::AcqRel);
+            stats.dropped_closed.fetch_add(1, Ordering::Relaxed);
+            return false;
         };
         match self.tx.try_send(Msg::Line(Pending {
             def,
@@ -728,15 +760,12 @@ impl AsyncLogWriter {
         if self.handle.stats.closed.load(Ordering::Acquire) {
             return Ok(self.synced_through());
         }
-        self.sync_writer(Msg::SyncNow)
+        self.sync_writer()
     }
 
-    fn sync_writer(
-        &self,
-        message: impl FnOnce(SyncSender<SyncNowAck>) -> Msg,
-    ) -> Result<Option<LogPosition>, FsError> {
+    fn sync_writer(&self) -> Result<Option<LogPosition>, FsError> {
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-        if self.handle.tx.send(message(ack_tx)).is_err() {
+        if self.handle.tx.send(Msg::SyncNow(ack_tx)).is_err() {
             return Err(FsError::Io(std::io::Error::other(
                 "writer thread exited during sync",
             )));
@@ -753,8 +782,8 @@ impl AsyncLogWriter {
     ///
     /// When records that were taken may not be durable.
     pub fn close(&self) -> Result<(), FsError> {
-        self.handle.stats.closed.store(true, Ordering::Release);
-        self.sync_writer(Msg::Close).map(|_| ())
+        self.handle.stats.close();
+        self.sync_writer().map(|_| ())
     }
 
     /// Seal the active generation if it has been idle for `seal_idle_seconds` (>= 64 KiB,
@@ -911,11 +940,24 @@ impl AsyncLogWriter {
 
         let all_admitted = pending_indices.len() == count;
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-        match self
+        let Some(sending) = stats.sending() else {
+            stats
+                .queued_bytes
+                .fetch_sub(batch_line_bytes, Ordering::AcqRel);
+            stats
+                .dropped_closed
+                .fetch_add(pending_indices.len() as u64, Ordering::Relaxed);
+            for idx in pending_indices {
+                outcomes[idx] = WriteOutcome::Closed;
+            }
+            return (outcomes, 0, None);
+        };
+        let sent = self
             .handle
             .tx
-            .try_send(Msg::SyncBatch(pending, batch_line_bytes, ack_tx))
-        {
+            .try_send(Msg::SyncBatch(pending, batch_line_bytes, ack_tx));
+        drop(sending);
+        match sent {
             Ok(()) => {
                 stats
                     .enqueued
@@ -1209,7 +1251,7 @@ impl AsyncLogWriter {
 impl Drop for AsyncLogWriter {
     fn drop(&mut self) {
         // 1. Close admission: records logged from now on are dropped and counted.
-        self.handle.stats.closed.store(true, Ordering::Release);
+        self.handle.stats.close();
         // 2. The writer appends everything already queued, then returns the core
         //    (which still holds owner.lock).
         let _ = self.handle.tx.send(Msg::Shutdown);
@@ -1223,21 +1265,6 @@ impl Drop for AsyncLogWriter {
         // 4. Only now release ownership.
         drop(core);
     }
-}
-
-/// Whether a message has records, which a closed writer drops. Whoever waits for
-/// an answer gets none, and takes that as closed.
-fn refuse(msg: &Msg, stats: &WriterStats) -> bool {
-    let (records, bytes) = match msg {
-        Msg::Line(rec) => (1, rec.line.len() as u64 + 1),
-        Msg::SyncBatch(batch, bytes, _) => (batch.len(), *bytes),
-        _ => return false,
-    };
-    stats.queued_bytes.fetch_sub(bytes, Ordering::AcqRel);
-    stats
-        .dropped_closed
-        .fetch_add(records as u64, Ordering::Relaxed);
-    true
 }
 
 /// Cap for one batch so a sustained burst is still appended in bounded steps.
@@ -1395,7 +1422,6 @@ fn writer_loop(
             .min(sync_interval)
             .min(Duration::from_millis(50))
     };
-    let mut closed = false;
     loop {
         loop {
             // Never allow continuous ingestion traffic to starve `sync_deadline` (#4).
@@ -1411,7 +1437,6 @@ fn writer_loop(
                 deadline = Instant::now() + flush_interval;
             }
             match rx.try_recv() {
-                Ok(msg) if closed && refuse(&msg, stats) => {}
                 Ok(Msg::Line(rec)) => {
                     buf_bytes += rec.line.len() + 1;
                     buf.push(rec);
@@ -1509,7 +1534,7 @@ fn writer_loop(
                     );
                     let _ = ack.send(());
                 }
-                Ok(msg @ (Msg::SyncNow(_) | Msg::Close(_))) => {
+                Ok(Msg::SyncNow(ack)) => {
                     flush(
                         &mut core,
                         &mut buf,
@@ -1518,10 +1543,7 @@ fn writer_loop(
                         &mut last_received_ns,
                     );
                     let res = run_grouped_sync(&mut core, &mut sync_deadline);
-                    closed |= matches!(msg, Msg::Close(_));
-                    if let Msg::SyncNow(ack) | Msg::Close(ack) = msg {
-                        let _ = ack.send(res);
-                    }
+                    let _ = ack.send(res);
                 }
                 Ok(Msg::SealIfIdle(now_ms, ack)) => {
                     if buf.is_empty() {
@@ -1592,7 +1614,6 @@ fn writer_loop(
                     // Drain what was accepted before the shutdown request.
                     while let Ok(msg) = rx.try_recv() {
                         match msg {
-                            msg if closed && refuse(&msg, stats) => {}
                             Msg::Line(rec) => {
                                 buf_bytes += rec.line.len() + 1;
                                 buf.push(rec);
@@ -1644,7 +1665,7 @@ fn writer_loop(
                                 );
                                 let _ = ack.send(());
                             }
-                            Msg::SyncNow(ack) | Msg::Close(ack) => {
+                            Msg::SyncNow(ack) => {
                                 flush(
                                     &mut core,
                                     &mut buf,

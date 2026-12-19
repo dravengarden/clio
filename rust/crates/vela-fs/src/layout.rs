@@ -365,10 +365,16 @@ fn list_with(
             continue;
         }
         let path = payload(dir, n);
-        // It may have got its index, or have been removed, since.
         let covered = actives_set.contains(&n)
-            && crate::col::file::raw_len_of(&path)
-                .is_none_or(|sealed| seals(&path, sealed, &dir.join(active_name(n))));
+            && match crate::col::file::raw_len_of(&path) {
+                // It was removed since.
+                Err(err) if err.kind() == io::ErrorKind::NotFound => true,
+                Err(_) => false,
+                Ok(sealed) => {
+                    let active = dir.join(active_name(n));
+                    seals(&path, sealed, &active, pace, budget.as_deref_mut())
+                }
+            };
         if !covered {
             listing.unreadable += 1;
         }
@@ -492,14 +498,37 @@ fn file_name(path: &Path) -> String {
 }
 
 /// Whether a segment that says to be of `sealed` bytes has the text of a whole
-/// raw file.
-fn seals(segment: &Path, sealed: u64, active: &Path) -> bool {
-    open_active_bounded(active).is_ok_and(|(raw, expected)| {
-        let len = expected.map_or_else(|| raw.get_ref().metadata().map(|m| m.len()), Ok);
-        len.is_ok_and(|len| {
-            len == sealed && raw.limit() >= len && crate::store::same_text(segment, raw, len)
-        })
-    })
+/// raw file. One that cannot be read within the limits does not.
+fn seals(
+    segment: &Path,
+    sealed: Option<u64>,
+    active: &Path,
+    pace: Option<&vela_compute::Pacer>,
+    budget: Option<&mut usize>,
+) -> bool {
+    let Ok((raw, expected)) = open_active_bounded(active) else {
+        return false;
+    };
+    let len = expected.map_or_else(|| raw.get_ref().metadata().map(|m| m.len()), Ok);
+    let (Ok(len), Ok(stored)) = (len, fs::symlink_metadata(segment)) else {
+        return false;
+    };
+    if raw.limit() < len || sealed.is_some_and(|sealed| sealed != len) {
+        return false;
+    }
+    let stored = usize::try_from(stored.len()).unwrap_or(usize::MAX);
+    if let Some(budget) = budget {
+        let cost = usize::try_from(len).map_or(usize::MAX, |len| len.saturating_add(stored));
+        let Some(rest) = budget.checked_sub(cost) else {
+            return false;
+        };
+        *budget = rest;
+    }
+    let Some(pace) = pace else {
+        return crate::store::same_text(segment, raw, len);
+    };
+    pace.batch(stored)
+        && crate::store::same_text(segment, crate::compute::metered(raw, pace, true), len)
 }
 
 /// Bytes of a raw file that can be read.

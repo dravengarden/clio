@@ -1042,19 +1042,15 @@ pub(crate) fn is_columnar(path: &std::path::Path) -> io::Result<bool> {
     Ok(start == MAGIC)
 }
 
-/// The length of the raw copy of the segment at `path`. 0 for another format, and
-/// [`u64::MAX`] for a damaged footer. `None` if the file is gone.
-pub(crate) fn raw_len_of(path: &std::path::Path) -> Option<u64> {
+/// The length of the raw copy of the segment at `path`. `None` for a format that
+/// does not say.
+pub(crate) fn raw_len_of(path: &std::path::Path) -> io::Result<Option<u64>> {
     if path.extension().is_none_or(|ext| ext != "col") {
-        return Some(0);
+        return Ok(None);
     }
-    let mut file = match crate::fs_security::open_regular_file_read(path) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return None,
-        Err(_) => return Some(u64::MAX),
-        Ok(file) => file,
-    };
-    let footer = read_footer(&mut file).and_then(Footer::decode);
-    Some(footer.map_or(u64::MAX, |footer| footer.raw_len))
+    let mut file = crate::fs_security::open_regular_file_read(path)?;
+    let footer = Footer::decode(read_footer(&mut file)?)?;
+    Ok(Some(footer.raw_len))
 }
 
 /// Check the filters and the catalog of the segment at `path`.
