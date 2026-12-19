@@ -31,6 +31,7 @@ operational guidance and historical design records remain in
 - [Bounded query plans](domains/assertions.md) — Specify bounded read-only PlanV1 execution over QueryV1.
 - [Multi-window burn rates](domains/burn-rates.md) — Define multi-window burn-rate alerting over verified populations.
 - [Bounded compute engine](domains/compute.md) — Define domain-neutral compute plans, bounded CEL profile, tiered execution, coverage algebra, resource ceilings, and replay parity.
+- [Metric plans](domains/metric-plans.md) — Define typed metric plans, observed counter and distribution semantics, and evidence-aware absence.
 - [Configuration and integration](domains/configuration.md) — Describe strict TOML defaults, preflight and standard OpenTelemetry integration.
 - [Distribution and release contracts](domains/distribution.md) — Specify release artifact inventory, native executable hygiene and publishing gates.
 - [Read-only Vela MCP](domains/mcp.md) — Specify five read-only tools, progressive discovery and bounded evidence.

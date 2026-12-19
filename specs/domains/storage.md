@@ -41,6 +41,10 @@ pruning are preserved as unreadable with their generation reserved. Older
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::records_are_readable_before_and_after_compression_exactly_once`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::legacy_layout_stays_readable_and_sidecar_file_field_is_not_trusted`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::idle_generations_are_sealed`
+- Verified-by: `test:rust/crates/vela-fs/src/tests/columnar.rs::recovery_completes_every_interrupted_seal`
+- Verified-by: `test:rust/crates/vela-fs/src/tests/columnar.rs::raw_is_only_retired_for_an_equal_and_intact_payload`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::a_seal_that_does_not_hold_never_retires_its_raw_generation`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::a_generation_with_two_copies_is_read_once`
 
 ### req-8n5r3x: Committed prefix and durability
 
@@ -106,6 +110,8 @@ read chunk or frame are reported as unreadable.
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::a_same_length_payload_of_another_seal_is_not_trusted`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::frames_without_a_content_checksum_are_unreadable`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::v6_segments_keep_their_payload_tag_check`
+- Verified-by: `test:rust/crates/vela-fs/src/tests/columnar.rs::trust_reads_no_chunk_and_verification_reads_all`
+- Verified-by: `test:rust/crates/vela-fs/src/tests/columnar.rs::an_index_is_kept_until_one_of_its_files_changes`
 
 ### req-6p2t8d: Interrupted publication and recovery
 
@@ -212,6 +218,10 @@ Retain full read compatibility for legacy v7 `seg-<n>.jsonl.zst` +
 - Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::nested_and_typed_values_are_reachable_by_equality`
 - Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::keys_over_budget_are_marked_and_never_pruned`
 - Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::value_filters_are_dropped_before_the_index_is_omitted`
+- Verified-by: `test:rust/crates/vela-fs/src/col/shred.rs::any_lines_come_back_as_they_were`
+- Verified-by: `test:rust/crates/vela-fs/src/tests/columnar.rs::no_footer_makes_a_reader_panic`
+- Verified-by: `test:rust/crates/vela-fs/src/col/fuse.rs::golden_vectors`
+- Verified-by: `test:rust/crates/vela-fs/src/col/token.rs::no_part_of_a_text_is_missed`
 
 ### req-bq4n8t: Block selection and answers from counts
 
@@ -233,6 +243,7 @@ for the same block. Replay and `--verify` read full blocks/generations.
 - Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::damage_in_one_block_leaves_the_others`
 - Verified-by: `test:rust/crates/vela-core/src/record.rs::intact_records_are_those_that_decode`
 - Verified-by: `test:rust/crates/vela-cli/tests/blocks.rs::damage_in_a_skipped_block_does_not_change_a_complete_answer`
+- Verified-by: `test:rust/crates/vela-fs/src/tests/columnar.rs::damage_anywhere_is_found_by_verification_and_never_changes_an_answer_silently`
 
 ### req-bv6c3w: On-demand verification and explicit compaction
 
@@ -258,3 +269,5 @@ retained evidence when space is insufficient).
 - Verified-by: `test:rust/crates/vela-fs/src/blocks/tests.rs::verify_reads_every_frame_and_records_nothing`
 - Verified-by: `test:rust/crates/vela-cli/tests/blocks.rs::maintain_verify_reports_damage_while_the_owner_runs`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::a_leftover_checks_file_is_ignored`
+- Verified-by: `test:rust/crates/vela-cli/tests/maintain.rs::force_compact_merges_the_store_of_a_configuration`
+- Verified-by: `test:rust/crates/vela-cli/tests/maintain.rs::force_compact_refuses_other_and_missing_stores`

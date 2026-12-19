@@ -4718,47 +4718,6 @@ fn a_seal_that_does_not_hold_never_retires_its_raw_generation() {
     assert_eq!(records_and_matches(&tmp.0), (2000, 2000, false));
 }
 
-/// Whoever can write a footer can also give it its checksum.
-#[test]
-fn no_footer_makes_a_reader_panic() {
-    use crate::col::file::{Footer, TRAILER, read_footer};
-    let mut lines = rows_lines((0..40).map(|i| rec(i, T0)));
-    for other in [false, true] {
-        if other {
-            // Not a record, so this one is kept as it is.
-            lines.insert(20, "{\"vela_def\":\"unknown\"}".into());
-        }
-        let tmp = TempDir::new("footers");
-        let dir = &tmp.0;
-        sealed_v8(dir, 1, &lines);
-        let path = dir.join(layout::col_name(1));
-        let bytes = fs::read(&path).unwrap();
-        let (trailer, stored, _) = read_footer(&mut fs::File::open(&path).unwrap()).unwrap();
-        let footer = zstd::bulk::decompress(&stored, trailer.footer_len as usize).unwrap();
-        let chunks = &bytes[..trailer.footer_at as usize];
-        let copy = dir.join("copy.col");
-        let mut decoded = 0;
-        for at in 0..footer.len() {
-            let was = footer[at];
-            for byte in [0, 1, was ^ 1, was.wrapping_add(1), was ^ 0x80, 0xff] {
-                let mut footer = footer.clone();
-                footer[at] = byte;
-                let packed = zstd::bulk::compress(&footer, 1).unwrap();
-                let mut end = bytes[bytes.len() - TRAILER..].to_vec();
-                end[40..48].copy_from_slice(&(packed.len() as u64).to_le_bytes());
-                fs::write(&copy, [chunks, &packed, &end].concat()).unwrap();
-                let read = read_footer(&mut fs::File::open(&copy).unwrap()).unwrap();
-                decoded += usize::from(Footer::decode(read).is_ok());
-                if let Ok(mut text) = crate::read_columnar_segment(&copy) {
-                    let _ = std::io::copy(&mut text, &mut std::io::sink());
-                }
-                let _ = crate::extras_intact(&copy);
-            }
-        }
-        assert!(decoded > 100, "{decoded}");
-    }
-}
-
 /// Retention protects the newest raw file, which has to be the one in use.
 #[test]
 fn a_raw_file_older_than_a_conflicting_copy_is_not_continued() {

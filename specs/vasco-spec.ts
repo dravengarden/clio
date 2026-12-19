@@ -9,13 +9,18 @@ export default defineSpecConfig({
       specs: [
         "specs/architecture/system.md",
         "specs/domains/compute.md",
+        "specs/domains/metric-plans.md",
         "specs/domains/burn-rates.md",
       ],
       requireSpec: true,
     },
     cel: {
       paths: ["rust/crates/vela-cel/**"],
-      specs: ["specs/architecture/system.md", "specs/domains/compute.md"],
+      specs: [
+        "specs/architecture/system.md",
+        "specs/domains/compute.md",
+        "specs/domains/metric-plans.md",
+      ],
       requireSpec: true,
     },
     core: {
@@ -77,12 +82,17 @@ export default defineSpecConfig({
         "specs/domains/query.md",
         "specs/domains/metrics.md",
         "specs/domains/compute.md",
+        "specs/domains/metric-plans.md",
       ],
       requireSpec: true,
     },
     sources: {
       paths: ["rust/crates/vela-sources/**"],
-      specs: ["specs/domains/sources.md", "specs/domains/compute.md"],
+      specs: [
+        "specs/domains/sources.md",
+        "specs/domains/compute.md",
+        "specs/domains/metric-plans.md",
+      ],
       requireSpec: true,
     },
     collector: {
@@ -95,6 +105,7 @@ export default defineSpecConfig({
         "specs/domains/metrics.md",
         "specs/domains/traces.md",
         "specs/domains/compute.md",
+        "specs/domains/metric-plans.md",
         "specs/domains/burn-rates.md",
         "specs/decisions/adr-0010-cloudflare-native-hub.md",
       ],
@@ -109,6 +120,7 @@ export default defineSpecConfig({
         "specs/domains/traces.md",
         "specs/domains/configuration.md",
         "specs/domains/compute.md",
+        "specs/domains/metric-plans.md",
         "specs/domains/burn-rates.md",
         "specs/domains/assertions.md",
       ],
@@ -121,6 +133,7 @@ export default defineSpecConfig({
         "specs/domains/sources.md",
         "specs/domains/webhooks.md",
         "specs/domains/compute.md",
+        "specs/domains/metric-plans.md",
         "specs/domains/query-protocol.md",
         "specs/domains/mcp.md",
         "specs/domains/serverless-edge.md",
