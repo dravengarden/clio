@@ -13,45 +13,32 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use vela_core::protocol::{
-    HARD_MAX_RESULT_BYTES, OperationV1, PROTOCOL_VERSION, QueryBudget, QueryV1, ResultV1,
-    StaticQuotaPolicy, TargetSelector,
+    HARD_MAX_RESULT_BYTES, OperationV1, PROTOCOL_VERSION, QueryBudget, QueryV1,
+    ReadAdmissionPolicy, ResultV1, TargetSelector,
 };
 
 /// Every capability a peer must advertise before it receives `query`, with
 /// the typed refusal. Empty for queries any Phase 1 peer understands.
 fn required(query: &QueryV1) -> Vec<(&'static str, &'static str)> {
-    let mut out = vec![];
     match &query.operation {
-        OperationV1::Assertions(a) => {
-            out.push(("assertions_v1", "unsupported_operation"));
-            if a.joins() {
-                out.push(("assertion_joins_v1", "unsupported_operation"));
-            }
-        }
-        OperationV1::Plan { .. } => out.push(("plan_v1", "unsupported_operation")),
-        OperationV1::Compare(_) => out.push(("compare_v1", "unsupported_operation")),
-        OperationV1::Trace {
-            cursor: Some(_), ..
-        } => out.push(("trace_cursor_v1", "unsupported_cursor")),
-        OperationV1::Records {
-            cursor: Some(_), ..
-        } => out.push(("records", "unsupported_cursor")),
-        _ => (),
+        OperationV1::Plan { .. } => vec![("plan_v1", "unsupported_operation")],
+        // A continuation fence names the peer's canonical store and retention
+        // watermark, so even page 1 needs a peer that negotiates cursors.
+        OperationV1::Trace { .. } => vec![("trace_cursor_v1", "incompatible_peer")],
+        OperationV1::Records { .. } => vec![("records_cursor_v1", "incompatible_peer")],
+        _ => vec![],
     }
-    if query.snapshot.is_some() || query.captures() {
-        out.push(("snapshot_v1", "unsupported_snapshot"));
-    }
-    out
 }
 /// Fail closed on the first capability the peer does not advertise.
 fn capable(query: &QueryV1, hello: &Value) -> Result<()> {
+    if !hello["ops"]
+        .as_array()
+        .is_none_or(|v| v.iter().any(|s| s == query.operation.op_name()))
+    {
+        bail!("unsupported_operation")
+    }
     for (feature, refusal) in required(query) {
-        let key = if feature == "records" {
-            "ops"
-        } else {
-            "features"
-        };
-        if !hello[key]
+        if !hello["features"]
             .as_array()
             .is_some_and(|v| v.iter().any(|s| s == feature))
         {
@@ -67,9 +54,7 @@ pub const ALL_SUPPORTED_OPS: &[&str] = &[
     "status",
     "logs",
     "records",
-    "assertions",
     "plan",
-    "compare",
     "aggregate",
     "metrics",
     "trace",
@@ -83,16 +68,17 @@ pub const ALL_SUPPORTED_OPS: &[&str] = &[
     "job",
 ];
 
-/// Operations that accept `capture_snapshot` and `snapshot`.
-pub const SNAPSHOT_OPS: &[&str] = &[
-    "records",
-    "trace",
-    "logs",
-    "aggregate",
-    "assertions",
-    "plan",
-    "compare",
+/// Optional features a leaf negotiates in its hello.
+pub const FEATURES: &[&str] = &[
+    "plan_v1",
+    "records_cursor_v1",
+    "trace_cursor_v1",
+    "sum_exact_v1",
 ];
+
+/// First line a client sends on a `unix://` connection to negotiate before
+/// sending its `QueryV1`.
+pub const HELLO_REQUEST: &str = r#"{"hello":1}"#;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecHello {
@@ -104,6 +90,9 @@ pub struct ExecHello {
     /// Canonical identity of the store behind this policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store_node_id: Option<String>,
+    /// Newest effective time (ms) retention has removed from this store.
+    #[serde(default)]
+    pub pruned_through_ms: u64,
     pub ops: Vec<String>,
     pub limits: ExecLimits,
 }
@@ -121,11 +110,6 @@ pub struct ExecLimits {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecPolicy {
-    #[serde(default)]
-    pub allow_artifact_evidence: bool,
-    #[serde(skip)]
-    pub artifact_root: Option<PathBuf>,
-    pub tenant_id: Option<String>,
     #[serde(default = "default_version")]
     pub version: u8,
     #[serde(default = "default_node")]
@@ -179,7 +163,6 @@ impl Default for ExecPolicy {
     fn default() -> Self {
         Self {
             version: 1,
-            tenant_id: None,
             node: default_node(),
             data_dir: None,
             sources: None,
@@ -191,8 +174,6 @@ impl Default for ExecPolicy {
             allowed_ops: None,
             force_redact: true,
             allow_command_source: false,
-            allow_artifact_evidence: false,
-            artifact_root: None,
         }
     }
 }
@@ -206,13 +187,6 @@ impl ExecPolicy {
 
     pub fn parse_toml(text: &str) -> Result<Self> {
         let policy: Self = toml::from_str(text).context("parse exec policy TOML")?;
-        if policy
-            .tenant_id
-            .as_deref()
-            .is_some_and(|s| !vela_core::batch::safe_id(s))
-        {
-            bail!("invalid tenant_id")
-        }
         if policy.version != 1 {
             bail!(
                 "unsupported exec policy version {} (expected 1)",
@@ -245,9 +219,11 @@ impl ExecPolicy {
         Ok(policy)
     }
 
+    /// The single-owner read-admission ceiling this policy enforces on every
+    /// transport (stdio MCP, `vela exec`, SSH, and `unix://`).
     #[must_use]
-    pub fn to_quota_policy(&self) -> StaticQuotaPolicy {
-        StaticQuotaPolicy {
+    pub fn admission(&self) -> ReadAdmissionPolicy {
+        ReadAdmissionPolicy {
             max_budget: QueryBudget {
                 deadline_ms: 30_000,
                 max_targets: 1,
@@ -260,6 +236,7 @@ impl ExecPolicy {
                 .as_ref()
                 .map(|ops| ops.iter().cloned().collect::<BTreeSet<_>>()),
             max_window_ms: Some(self.max_window_ms),
+            force_redact: self.force_redact,
         }
     }
 
@@ -269,33 +246,27 @@ impl ExecPolicy {
             .allowed_ops
             .clone()
             .unwrap_or_else(|| ALL_SUPPORTED_OPS.iter().map(|s| (*s).to_owned()).collect());
+        let fence = self
+            .data_dir
+            .as_deref()
+            .filter(|d| d.is_dir())
+            .and_then(|d| crate::pages::store_fence(d).ok());
         ExecHello {
-            features: [
-                "trace_cursor_v1",
-                "sum_exact_v1",
-                "plan_v1",
-                "compare_v1",
-                "assertions_v1",
-                "assertion_joins_v1",
-                "snapshot_v1",
-            ]
-            .into_iter()
-            .filter(|f| match *f {
-                "trace_cursor_v1" | "sum_exact_v1" => true,
-                "assertion_joins_v1" => ops.iter().any(|op| op == "assertions"),
-                "snapshot_v1" => ops.iter().any(|op| SNAPSHOT_OPS.contains(&op.as_str())),
-                _ => ops.iter().any(|op| format!("{op}_v1") == *f),
-            })
-            .map(str::to_string)
-            .collect(),
+            features: FEATURES
+                .iter()
+                .filter(|f| match **f {
+                    "plan_v1" => ops.iter().any(|op| op == "plan"),
+                    "records_cursor_v1" => ops.iter().any(|op| op == "records"),
+                    "trace_cursor_v1" => ops.iter().any(|op| op == "trace"),
+                    _ => true,
+                })
+                .map(|f| (*f).to_owned())
+                .collect(),
             proto: vec![PROTOCOL_VERSION],
             version: version.to_owned(),
             node: self.node.clone(),
-            store_node_id: self
-                .data_dir
-                .as_deref()
-                .filter(|d| d.is_dir())
-                .and_then(|d| vela_fs::assertions::node_id(d).ok()),
+            pruned_through_ms: fence.as_ref().map_or(0, |f| f.1),
+            store_node_id: fence.map(|f| f.0),
             ops,
             limits: ExecLimits {
                 max_window_ms: self.max_window_ms,
@@ -310,40 +281,32 @@ impl ExecPolicy {
 /// Read one bounded JSON `QueryV1` from `reader`, enforce `policy`, execute
 /// locally (refusing recursive remote fan-out from an exec leaf), and write
 /// compact JSON `ResultV1<Value>` to `writer`.
+///
+/// A first line equal to [`HELLO_REQUEST`] is answered with the policy's
+/// hello before the query line is read (the `unix://` negotiation).
 pub fn serve_exec_once<R: Read, W: Write>(
     reader: R,
     mut writer: W,
     policy: &ExecPolicy,
     default_data_dir: Option<PathBuf>,
 ) -> Result<ResultV1<Value>> {
-    let mut raw = Vec::new();
-    BufReader::new(reader.take((MAX_EXEC_REQUEST_BYTES + 1) as u64))
-        .read_until(b'\n', &mut raw)
-        .context("read QueryV1 from stdin")?;
-    if raw.len() > MAX_EXEC_REQUEST_BYTES {
-        bail!("QueryV1 request exceeds max {MAX_EXEC_REQUEST_BYTES} bytes");
+    let mut reader = BufReader::new(reader);
+    let mut trimmed = read_request(&mut reader)?;
+    if trimmed == HELLO_REQUEST {
+        let mut leaf = policy.clone();
+        leaf.data_dir = leaf.data_dir.or_else(|| default_data_dir.clone());
+        let hello = serde_json::to_string(&leaf.hello(env!("CARGO_PKG_VERSION")))?;
+        writer.write_all(hello.as_bytes())?;
+        writer.write_all(b"\n")?;
+        writer.flush()?;
+        trimmed = read_request(&mut reader)?;
     }
-    let trimmed = std::str::from_utf8(&raw)
-        .context("QueryV1 request is not valid UTF-8")?
-        .trim();
-    if trimmed.is_empty() {
-        bail!("empty QueryV1 request");
-    }
-    let mut query: QueryV1 = serde_json::from_str(trimmed).context("decode QueryV1 JSON")?;
+    let mut query: QueryV1 = serde_json::from_str(&trimmed).context("decode QueryV1 JSON")?;
     query.validate().map_err(|e| anyhow::anyhow!("{e}"))?;
-    let asked = query.clone();
     // Exec leaves execute locally only (single-level federation invariant).
     query.targets = TargetSelector::Local;
-    query.tenant_id = None;
 
     let ctx = QueryContext {
-        auth: crate::AuthContext::bind(
-            policy.tenant_id.clone(),
-            None,
-            policy.clone(),
-            crate::targets::TargetsConfig::default(),
-        )
-        .auth,
         node_id: policy.node.clone(),
         jobs: policy
             .jobs
@@ -355,17 +318,33 @@ pub fn serve_exec_once<R: Read, W: Write>(
         dirs: Vec::new(),
         sources: policy.sources.clone(),
         targets: None,
-        policy: Box::new(policy.to_quota_policy()),
+        policy: policy.admission(),
         limits: None,
     };
-    let result = crate::snapshots::guarded(&asked, &ctx, |semantic| {
-        crate::execute_local(&query, &ctx, semantic)
-    })?;
+    let result = crate::execute_local_query(&query, &ctx)?;
     let line = serde_json::to_string(&result).context("encode ResultV1 JSON")?;
     writer.write_all(line.as_bytes())?;
     writer.write_all(b"\n")?;
     writer.flush()?;
     Ok(result)
+}
+
+fn read_request(reader: &mut impl BufRead) -> Result<String> {
+    let mut raw = Vec::new();
+    reader
+        .take((MAX_EXEC_REQUEST_BYTES + 1) as u64)
+        .read_until(b'\n', &mut raw)
+        .context("read QueryV1 from stdin")?;
+    if raw.len() > MAX_EXEC_REQUEST_BYTES {
+        bail!("QueryV1 request exceeds max {MAX_EXEC_REQUEST_BYTES} bytes");
+    }
+    let trimmed = std::str::from_utf8(&raw)
+        .context("QueryV1 request is not valid UTF-8")?
+        .trim();
+    if trimmed.is_empty() {
+        bail!("empty QueryV1 request");
+    }
+    Ok(trimmed.to_owned())
 }
 
 /// Build the fixed argv for SSH remote `vela exec` with mandatory `BatchMode=yes`
@@ -470,33 +449,71 @@ pub fn exec_remote_ssh(
     Ok(result)
 }
 
-/// Execute `query` against a local Unix socket speaking line-framed `QueryV1` -> `ResultV1`.
+/// Execute `query` against a local Unix socket speaking line-framed
+/// `QueryV1` -> `ResultV1`, after the same versioned hello negotiation as
+/// `ssh://` (operations, features, canonical `node_id`, and limits).
 #[cfg(unix)]
 pub fn exec_remote_unix(
     socket: &Path,
     query: &QueryV1,
     deadline: Duration,
 ) -> Result<ResultV1<Value>> {
-    use std::os::unix::net::UnixStream;
-    // This transport has no capability exchange.
-    capable(query, &Value::Null)?;
-
-    let mut stream = UnixStream::connect(socket)
-        .with_context(|| format!("connect unix query socket {}", socket.display()))?;
-    stream.set_read_timeout(Some(deadline))?;
-    stream.set_write_timeout(Some(deadline))?;
+    let start = Instant::now();
+    let (hello, mut stream) = unix_hello(socket, deadline)?;
+    capable(query, &hello)?;
+    let remaining = deadline
+        .checked_sub(start.elapsed())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| anyhow::anyhow!("unix target timed out"))?;
+    stream.get_ref().set_read_timeout(Some(remaining))?;
+    stream.get_ref().set_write_timeout(Some(remaining))?;
 
     let mut leaf_query = query.clone();
     leaf_query.targets = TargetSelector::Local;
     let payload = serde_json::to_vec(&leaf_query)?;
-    stream.write_all(&payload)?;
+    let out = stream.get_mut();
+    out.write_all(&payload)?;
+    out.write_all(b"\n")?;
+    out.flush()?;
+    let _ = out.shutdown(std::net::Shutdown::Write);
+
+    let line = read_line(&mut stream, MAX_EXEC_RESPONSE_BYTES)?;
+    let result: ResultV1<Value> =
+        serde_json::from_str(line.trim()).context("decode unix ResultV1 JSON")?;
+    Ok(result)
+}
+
+/// Connect and negotiate. The connection stays open for the query.
+#[cfg(unix)]
+fn unix_hello(
+    socket: &Path,
+    deadline: Duration,
+) -> Result<(Value, BufReader<std::os::unix::net::UnixStream>)> {
+    use std::os::unix::net::UnixStream;
+    let mut stream = UnixStream::connect(socket)
+        .with_context(|| format!("connect unix query socket {}", socket.display()))?;
+    stream.set_read_timeout(Some(deadline))?;
+    stream.set_write_timeout(Some(deadline))?;
+    stream.write_all(HELLO_REQUEST.as_bytes())?;
     stream.write_all(b"\n")?;
     stream.flush()?;
-    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let mut reader = BufReader::new(stream);
+    let line = read_line(&mut reader, 65_536)?;
+    let hello: Value = serde_json::from_str(line.trim()).context("decode unix hello")?;
+    if !hello["proto"].as_array().is_some_and(|v| {
+        v.iter()
+            .any(|p| p.as_u64() == Some(u64::from(PROTOCOL_VERSION)))
+    }) {
+        bail!("incompatible_peer")
+    }
+    Ok((hello, reader))
+}
 
-    let mut reader = BufReader::new(stream.take((MAX_EXEC_RESPONSE_BYTES + 1) as u64));
+#[cfg(unix)]
+fn read_line(reader: &mut impl BufRead, limit: usize) -> Result<String> {
     let mut line = String::new();
     reader
+        .take((limit + 1) as u64)
         .read_line(&mut line)
         .map_err(|err| match err.kind() {
             std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
@@ -504,47 +521,20 @@ pub fn exec_remote_unix(
             }
             _ => err.into(),
         })?;
-    if line.len() > MAX_EXEC_RESPONSE_BYTES {
-        bail!("unix target response exceeded {MAX_EXEC_RESPONSE_BYTES} bytes");
+    if line.len() > limit {
+        bail!("unix target response exceeded {limit} bytes");
     }
-    let result: ResultV1<Value> =
-        serde_json::from_str(line.trim()).context("decode unix ResultV1 JSON")?;
-    Ok(result)
+    Ok(line)
 }
 
-fn http_hello(agent: &ureq::Agent, origin: &str, bearer: Option<&Path>) -> Result<Value> {
-    let mut get = agent.get(format!("{origin}/v1/capabilities"));
-    if let Some(path) = bearer {
-        get = get.header(
-            "Authorization",
-            format!("Bearer {}", crate::targets::token(path)?),
-        );
-    }
-    Ok(serde_json::from_slice(
-        &get.call()?
-            .body_mut()
-            .with_config()
-            .limit(65536)
-            .read_to_vec()?,
-    )?)
-}
-/// Ask a remote leaf which store it reads. `None` is unverifiable.
-pub(crate) fn store_identity(
+/// Ask a remote leaf which store it reads and how far its retention reached.
+/// `None` is unverifiable.
+pub(crate) fn store_fence(
     via: &crate::targets::Transport,
     deadline: Duration,
-) -> Option<String> {
+) -> Option<(String, u64)> {
     use crate::targets::Transport;
     let hello = match via {
-        Transport::Http { origin, bearer } => {
-            crate::targets::validate_origin(origin, bearer.is_some()).ok()?;
-            let agent = ureq::Agent::config_builder()
-                .proxy(None)
-                .max_redirects(0)
-                .timeout_global(Some(deadline))
-                .build()
-                .new_agent();
-            http_hello(&agent, origin, bearer.as_deref()).ok()?
-        }
         Transport::Ssh {
             destination,
             vela_bin,
@@ -553,12 +543,15 @@ pub(crate) fn store_identity(
             let connect_secs = deadline.as_secs().clamp(1, 30);
             ssh_hello(&ssh_exec_argv(destination, vela_bin, connect_secs)).ok()?
         }
-        Transport::Local { .. } | Transport::Unix { .. } => return None,
+        #[cfg(unix)]
+        Transport::Unix { socket } => unix_hello(socket, deadline).ok()?.0,
+        _ => return None,
     };
-    hello["store_node_id"]
+    let node = hello["store_node_id"]
         .as_str()
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    Some((node, hello["pruned_through_ms"].as_u64().unwrap_or(0)))
 }
 fn ssh_hello(args: &[String]) -> Result<Value> {
     let output = Command::new("ssh")
@@ -572,51 +565,6 @@ fn ssh_hello(args: &[String]) -> Result<Value> {
     } else {
         Value::Null
     })
-}
-
-pub fn exec_remote_http(
-    origin: &str,
-    bearer: Option<&Path>,
-    query: &QueryV1,
-    deadline: Duration,
-) -> Result<ResultV1<Value>> {
-    crate::targets::validate_origin(origin, bearer.is_some())?;
-    let agent = ureq::Agent::config_builder()
-        .proxy(None)
-        .max_redirects(0)
-        .timeout_global(Some(deadline))
-        .build()
-        .new_agent();
-    if !required(query).is_empty() {
-        let hello = http_hello(&agent, origin, bearer)?;
-        capable(query, &hello)?;
-    }
-    let mut req = agent.post(format!("{origin}/v1/query"));
-    if let Some(path) = bearer {
-        req = req.header(
-            "Authorization",
-            format!("Bearer {}", crate::targets::token(path)?),
-        );
-    }
-    let mut leaf = query.clone();
-    leaf.targets = TargetSelector::Local;
-    let mut resp = req.send_json(&leaf)?;
-    if resp.status() != 200 {
-        bail!("query HTTP {}", resp.status())
-    }
-    let bytes = resp
-        .body_mut()
-        .with_config()
-        .limit(u64::from(query.budget.max_bytes))
-        .read_to_vec()?;
-    let result: ResultV1<Value> = serde_json::from_slice(&bytes)?;
-    if result.v != PROTOCOL_VERSION
-        || result.op != query.operation.op_name()
-        || !result.telemetry_untrusted
-    {
-        bail!("invalid query response")
-    }
-    Ok(result)
 }
 
 #[cfg(not(unix))]
@@ -674,9 +622,6 @@ allowed_ops = ["status", "errors.top"]
             depth: QueryDepth::Summary,
             budget: QueryBudget::default(),
             encoding: OutputEncoding::Objects,
-            tenant_id: None,
-            capture_snapshot: None,
-            snapshot: None,
         };
         let input = serde_json::to_vec(&denied_query).unwrap();
         let mut out = Vec::new();
@@ -694,30 +639,116 @@ allowed_ops = ["status", "errors.top"]
 }
 
 #[test]
-fn trace_continuation_requires_explicit_feature() {
-    let query:QueryV1=serde_json::from_value(serde_json::json!({"v":1,"operation":{"op":"trace","trace_id":"a".repeat(32),"cursor":"x"},"range":{"from_ms":1,"to_ms":2}})).unwrap();
-    assert!(capable(&query, &serde_json::json!({"ops":["trace"]})).is_err());
-    assert!(capable(&query, &serde_json::json!(ExecPolicy::default().hello("1"))).is_ok());
-}
-
-#[test]
-fn assertion_capability_negotiation() {
-    for op in [
-        serde_json::json!({"op":"assertions","mode":"lookup"}),
-        serde_json::json!({"op":"plan","plan":{}}),
-        serde_json::json!({"op":"compare","baseline":{"time_range":{"from_ms":0,"to_ms":1}},"candidate":{"time_range":{"from_ms":0,"to_ms":1}},"metric_fields":["a"]}),
+fn continuations_and_plans_require_explicit_features() {
+    let hello = serde_json::json!(ExecPolicy::default().hello("test"));
+    for (op, refusal) in [
+        (
+            serde_json::json!({"op":"trace","trace_id":"a".repeat(32),"cursor":"x"}),
+            "incompatible_peer",
+        ),
+        (serde_json::json!({"op":"records"}), "incompatible_peer"),
+        (
+            serde_json::json!({"op":"plan","plan":{}}),
+            "unsupported_operation",
+        ),
     ] {
         let query: QueryV1 = serde_json::from_value(
             serde_json::json!({"v":1,"operation":op,"range":{"from_ms":0,"to_ms":1}}),
         )
         .unwrap();
-        assert!(capable(&query, &serde_json::json!({"ops":["records"]})).is_err());
+        let old = serde_json::json!({"ops":["trace","records","plan"]});
+        assert_eq!(capable(&query, &old).unwrap_err().to_string(), refusal);
+        assert!(capable(&query, &hello).is_ok());
+    }
+    let features = hello["features"].as_array().unwrap();
+    for f in FEATURES {
+        assert!(features.iter().any(|v| v == f), "{f}");
+    }
+    for retired in [
+        "assertions_v1",
+        "compare_v1",
+        "snapshot_v1",
+        "assertion_joins_v1",
+    ] {
+        assert!(!features.iter().any(|v| v == retired));
+    }
+    let narrow = ExecPolicy::parse_toml("version = 1\nallowed_ops = [\"status\"]\n").unwrap();
+    assert!(
+        narrow
+            .hello("t")
+            .features
+            .iter()
+            .all(|f| f == "sum_exact_v1")
+    );
+    for retired in ["assertions", "compare"] {
         assert!(
-            capable(
-                &query,
-                &serde_json::json!(ExecPolicy::default().hello("test"))
-            )
-            .is_ok()
+            ExecPolicy::parse_toml(&format!("version = 1\nallowed_ops = [\"{retired}\"]\n"))
+                .is_err()
         );
     }
+    assert!(ExecPolicy::parse_toml("version = 1\ntenant_id = \"a\"\n").is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_transport_negotiates_hello_then_answers() {
+    use std::os::unix::net::UnixListener;
+    let dir = std::env::temp_dir().join(format!("vela-unix-hello-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("data/logs")).unwrap();
+    let socket = dir.join("q.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let policy = ExecPolicy {
+        node: "leaf".into(),
+        data_dir: Some(dir.join("data")),
+        allowed_ops: Some(vec!["status".into(), "records".into()]),
+        ..ExecPolicy::default()
+    };
+    let serve = |policy: ExecPolicy| {
+        let (conn, _) = listener.accept().unwrap();
+        let _ = serve_exec_once(conn.try_clone().unwrap(), conn, &policy, None);
+    };
+    let query = |op: Value| -> QueryV1 {
+        serde_json::from_value(
+            serde_json::json!({"v":1,"operation":op,"range":{"from_ms":0,"to_ms":1000}}),
+        )
+        .unwrap()
+    };
+    std::thread::scope(|s| {
+        let p = policy.clone();
+        s.spawn(move || serve(p));
+        let r = exec_remote_unix(
+            &socket,
+            &query(serde_json::json!({"op":"records"})),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(r.op, "records");
+    });
+    std::thread::scope(|s| {
+        let p = policy.clone();
+        s.spawn(move || serve(p));
+        // The peer does not advertise `plan`: refused before the query is sent.
+        let err = exec_remote_unix(
+            &socket,
+            &query(serde_json::json!({"op":"plan","plan":{}})),
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "unsupported_operation");
+    });
+    std::thread::scope(|s| {
+        let p = policy.clone();
+        s.spawn(move || serve(p));
+        let (node, pruned) = store_fence(
+            &crate::targets::Transport::Unix {
+                socket: socket.clone(),
+            },
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(node, vela_fs::node_id::resolve(&dir.join("data")).unwrap());
+        assert_eq!(pruned, 0);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
 }

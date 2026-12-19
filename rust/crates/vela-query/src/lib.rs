@@ -2,20 +2,14 @@
 //! coordinator, application status derivation, slow/perf diagnostics, and
 //! bounded AI incident packets.
 
-mod auth;
-pub use auth::AuthContext;
-mod assertions;
-mod compare;
 pub mod exec;
 mod federation;
 pub mod jobs;
 mod pages;
 mod perf;
 mod plan;
-mod snapshots;
 pub mod targets;
 pub mod trace;
-pub use snapshots::{capture_frontier, verify_frontier};
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -28,11 +22,10 @@ use targets::{MAX_FANOUT_CONCURRENCY, ResolvedTarget, TargetsConfig, Transport};
 use vela_core::diagnostics::scrub_text;
 use vela_core::protocol::{
     AlgebraicPartial, DataAuthority, ErrorTopPartition, HealthState, LogPartition, NextHandle,
-    OperationV1, OutputEncoding, PROTOCOL_VERSION, QueryBudget, QueryV1, QuotaDecision,
-    QuotaPolicy, RedSnapshot, Resolution, ResultV1, Scope, ScopeBasis, ServiceStatusV1,
-    StaticQuotaPolicy, StatusInputs, TargetAttempt, TargetSelector, TimeRange,
-    combine_federated_coverage, derive_service_status, merge_error_top_k, merge_log_suffix,
-    to_columnar_rows,
+    OperationV1, OutputEncoding, PROTOCOL_VERSION, QueryBudget, QueryV1, ReadAdmissionPolicy,
+    RedSnapshot, Resolution, ResultV1, Scope, ScopeBasis, ServiceStatusV1, StatusInputs,
+    TargetAttempt, TargetSelector, TimeRange, combine_federated_coverage, derive_service_status,
+    merge_error_top_k, merge_log_suffix, to_columnar_rows,
 };
 use vela_core::{
     Coverage, EvidenceRef, ExpHistogram, Filter, QuerySpec, Row, Severity, SuggestedQueryRef,
@@ -51,14 +44,15 @@ const MAX_EPISODES: usize = 2_048;
 const MAX_COMPARED_OPERATIONS: usize = 16_384;
 
 pub struct QueryContext {
-    pub auth: Option<AuthContext>,
     pub jobs: Vec<jobs::Profile>,
     pub node_id: String,
     pub data_dir: Option<PathBuf>,
     pub dirs: Vec<PathBuf>,
     pub sources: Option<PathBuf>,
     pub targets: Option<TargetsConfig>,
-    pub policy: Box<dyn QuotaPolicy>,
+    /// Single-owner read admission enforced before local execution and
+    /// before federated fan-out.
+    pub policy: ReadAdmissionPolicy,
     /// For reading stored data. Without them, one thread reads as fast as it can.
     pub limits: Option<vela_compute::Limits>,
 }
@@ -77,14 +71,13 @@ impl QueryContext {
 impl Default for QueryContext {
     fn default() -> Self {
         Self {
-            auth: None,
             node_id: "local".into(),
             jobs: Vec::new(),
             data_dir: None,
             dirs: Vec::new(),
             sources: None,
             targets: None,
-            policy: Box::new(StaticQuotaPolicy::default()),
+            policy: ReadAdmissionPolicy::default(),
             limits: None,
         }
     }
@@ -169,7 +162,7 @@ fn text_field<'a>(row: &'a Row, keys: [&str; 2]) -> Option<&'a str> {
 }
 
 fn error_group(row: &Row) -> Option<&str> {
-    text_field(row, ["vela.error.group", "clio.error.group"])
+    row.fields.get("vela.error.group")?.as_str()
 }
 
 fn release_of(row: &Row) -> Option<&str> {
@@ -179,41 +172,13 @@ fn release_of(row: &Row) -> Option<&str> {
 /// Execute a canonical `QueryV1` against local storage or a multi-target set
 /// resolved via `targets.toml` (`local`, `unix`, `ssh`).
 pub fn execute(query: &QueryV1, ctx: &QueryContext) -> Result<ResultV1<Value>> {
-    snapshots::guarded(query, ctx, |semantic| coordinate(query, ctx, semantic))
-}
-
-fn coordinate(
-    query: &QueryV1,
-    ctx: &QueryContext,
-    semantic: Option<String>,
-) -> Result<ResultV1<Value>> {
-    let query = &ctx.bound(query);
     query.validate().map_err(|e| anyhow::anyhow!("{e}"))?;
-    let effective_budget = match ctx.policy.admit(query) {
-        QuotaDecision::Allow { effective_budget } => effective_budget,
-        QuotaDecision::Deny { reason } => bail!("{reason}"),
-    };
+    let effective_budget = ctx.policy.admit(query).map_err(anyhow::Error::msg)?;
     let mut bounded_query = query.clone();
     bounded_query.budget = effective_budget;
 
     let targets_cfg = ctx.targets.clone().unwrap_or_default();
     let resolved = targets_cfg.resolve(&bounded_query.targets, ctx.data_dir.clone())?;
-    if let Some(auth) = &ctx.auth
-        && resolved.iter().any(|t| !auth.allows(&t.id))
-    {
-        bail!("target denied")
-    }
-    if let OperationV1::Compare(c) = &query.operation {
-        for cohort in [&c.baseline, &c.candidate] {
-            if cohort
-                .targets
-                .as_ref()
-                .is_some_and(|ids| ids.iter().any(|id| !resolved.iter().any(|t| &t.id == id)))
-            {
-                bail!("invalid_argument")
-            }
-        }
-    }
     let max_targets = usize::from(bounded_query.budget.max_targets);
     if resolved.len() > max_targets {
         bail!(
@@ -223,41 +188,37 @@ fn coordinate(
     }
 
     if matches!(query.targets, TargetSelector::Local) {
-        return execute_local(&bounded_query, ctx, semantic);
+        return execute_local(&bounded_query, ctx);
     }
     if let [target] = resolved.as_slice()
         && let [Transport::Local { data_dir }] = target.via.as_slice()
     {
         let local = QueryContext {
-            auth: ctx.auth.clone(),
             node_id: target.id.clone(),
             data_dir: data_dir.clone(),
             jobs: ctx.jobs.clone(),
             dirs: ctx.dirs.clone(),
             sources: ctx.sources.clone(),
             targets: None,
-            policy: Box::new(StaticQuotaPolicy {
+            policy: ReadAdmissionPolicy {
                 max_budget: effective_budget,
-                ..Default::default()
-            }),
+                ..ctx.policy.clone()
+            },
             limits: ctx.limits.clone(),
         };
-        return execute_local(&bounded_query, &local, semantic);
+        return execute_local(&bounded_query, &local);
     }
 
-    execute_federated(&bounded_query, &resolved, ctx, semantic)
+    execute_federated(&bounded_query, &resolved, ctx)
 }
 
 fn execute_federated(
     query: &QueryV1,
     resolved: &[ResolvedTarget],
     ctx: &QueryContext,
-    semantic: Option<String>,
 ) -> Result<ResultV1<Value>> {
     let qhash = query_hash(query)?;
-    if !matches!(query.operation, OperationV1::Assertions(_)) {
-        pages::decode(query)?;
-    }
+    let cont = pages::decode(query)?;
     let expected = resolved.len() as u32;
     let per_target_deadline = Duration::from_millis(u64::from(query.budget.deadline_ms));
     let mut leaf_results: Vec<(String, ResultV1<Value>)> = Vec::new();
@@ -267,77 +228,21 @@ fn execute_federated(
     let mut reasons: Vec<String> = Vec::new();
 
     let mut leaf = query.clone();
-    match &mut leaf.operation {
-        OperationV1::Assertions(a) => {
-            assertions::resume(query, a)?;
-            if a.joins() {
-                // Only the coordinator sees every variant of a chain.
-                a.value_filter = None;
-                a.candidates = Some(true);
-            } else if a.mode != "lookup" {
-                a.include_retracted = true;
-            }
-        }
-        OperationV1::Compare(c) => {
-            c.baseline.targets = None;
-            c.candidate.targets = None;
-        }
-        _ => (),
-    }
     if matches!(
         query.operation,
         OperationV1::Logs { .. } | OperationV1::Status { .. } | OperationV1::SlowTop { .. }
     ) {
         leaf.encoding = OutputEncoding::Objects;
     }
-    let resume = matches!(&query.operation,OperationV1::Assertions(a) if a.cursor.is_some());
     let leaf = &leaf;
+    let cont_ref = cont.as_ref();
     for chunk in resolved.chunks(MAX_FANOUT_CONCURRENCY) {
         let chunk_outcomes: Vec<(String, TargetAttempt, Option<ResultV1<Value>>)> =
             std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(chunk.len());
                 for target in chunk {
                     handles.push(scope.spawn(move || {
-                        let start = Instant::now();
-                        let (id, mut attempt, mut result) =
-                            pages::target(target, leaf, ctx, per_target_deadline);
-                        if resume
-                            && let Some(page) = &mut result
-                            && let Some(cursor) = page.next.as_ref().and_then(|n| n.cursor.clone())
-                        {
-                            let mut next =
-                                snapshots::leaf(leaf, &target.id).unwrap_or_else(|| leaf.clone());
-                            if let OperationV1::Assertions(a) = &mut next.operation {
-                                a.cursor = Some(cursor);
-                            }
-                            let (_, second, more) = run_single_target(
-                                target,
-                                &next,
-                                ctx,
-                                per_target_deadline.saturating_sub(start.elapsed()),
-                            );
-                            if let Some(more) = more
-                                && more.coverage == Coverage::Complete
-                            {
-                                if let Some(rows) = page.data["assertions"].as_array_mut() {
-                                    rows.extend_from_slice(assertions::array(
-                                        &more.data,
-                                        "assertions",
-                                    ));
-                                }
-                                page.next = more.next;
-                            } else {
-                                attempt.coverage = Coverage::Partial;
-                                page.coverage = Coverage::Partial;
-                                page.next = None;
-                                page.reasons.push(
-                                    second
-                                        .reason
-                                        .unwrap_or_else(|| "assertion_target_incomplete".into()),
-                                );
-                            }
-                        }
-                        (id, attempt, result)
+                        pages::target(target, leaf, cont_ref, ctx, per_target_deadline)
                     }));
                 }
                 handles
@@ -383,7 +288,7 @@ fn execute_federated(
     }
 
     let answered = leaf_results.len() as u32;
-    let mut coverage = combine_federated_coverage(&attempts, expected, false);
+    let coverage = combine_federated_coverage(&attempts, expected, false);
     let as_of_ms = leaf_results
         .iter()
         .map(|(_, r)| r.as_of_ms)
@@ -392,36 +297,34 @@ fn execute_federated(
         .unwrap_or(0);
     let truncated = leaf_results.iter().any(|(_, r)| r.truncated);
 
-    let (resolution, partitions) = if matches!(
-        query.operation,
-        OperationV1::Assertions(_) | OperationV1::Plan { .. } | OperationV1::Compare(_)
-    ) {
+    let fences = std::cell::RefCell::new(BTreeMap::new());
+    let fence_of = |id: &str| {
+        fences
+            .borrow_mut()
+            .entry(id.to_owned())
+            .or_insert_with(|| fence(id, resolved, &attempts, ctx, per_target_deadline))
+            .clone()
+    };
+    let (resolution, partitions) = if matches!(query.operation, OperationV1::Plan { .. }) {
         (Resolution::L0, vec![])
     } else {
-        federation::check(query, &leaf_results, |id| {
-            identity(id, resolved, &attempts, ctx, per_target_deadline)
-        })?
+        federation::check(query, &leaf_results, |id| fence_of(id).map(|f| f.0))?
     };
-    let (mut merged_data, extra_reasons, extra_truncated) = if let OperationV1::Assertions(a) =
-        &query.operation
-    {
-        let incomplete = coverage != Coverage::Complete || truncated || answered != expected;
-        let result = assertions::merge(query, a, &leaf_results, incomplete, answered == expected)?;
-        if (incomplete || result.2) && answered > 0 {
-            coverage = Coverage::Partial;
-        }
-        result
-    } else if let OperationV1::Compare(c) = &query.operation {
-        (
-            compare::merge(c, &leaf_results, coverage != Coverage::Complete, truncated)?,
-            vec![],
-            false,
-        )
-    } else if matches!(
+    let (mut merged_data, extra_reasons, extra_truncated) = if matches!(
         query.operation,
         OperationV1::Trace { .. } | OperationV1::Records { .. }
     ) {
-        pages::merge(query, &leaf_results, coverage)?
+        let current: Vec<pages::Fence> = resolved
+            .iter()
+            .map(|t| {
+                let (node, pruned) = fence_of(&t.id).unwrap_or_default();
+                (t.id.clone(), node, pruned)
+            })
+            .collect();
+        if let Some(c) = &cont {
+            c.check(&current)?;
+        }
+        pages::merge(query, &leaf_results, coverage, cont.as_ref(), &current)?
     } else {
         merge_federated_payloads(query, &leaf_results)
     };
@@ -433,15 +336,6 @@ fn execute_federated(
         merged_data["partitions"] = json!(partitions);
     }
 
-    let outcome = snapshots::federate(
-        query,
-        &leaf_results,
-        &missing,
-        semantic,
-        &mut reasons,
-        &mut coverage,
-    )?;
-
     let next = if pending.is_empty() {
         None
     } else {
@@ -452,8 +346,7 @@ fn execute_federated(
         })
     };
 
-    snapshots::bind(
-        query,
+    bounded_result(
         ResultV1 {
             v: PROTOCOL_VERSION,
             op: query.operation.op_name().into(),
@@ -475,24 +368,20 @@ fn execute_federated(
             reasons,
             data: merged_data,
             next,
-            semantic_hash: None,
-            snapshot: None,
-            snapshot_status: None,
-            snapshot_reasons: vec![],
         },
-        outcome,
-        |r| bounded_result(r, query.budget),
+        query.budget,
     )
 }
 
-/// Canonical store identity behind the transport that answered for a target.
-fn identity(
+/// Canonical store identity and retention watermark behind the transport
+/// that answered for a target.
+fn fence(
     id: &str,
     resolved: &[ResolvedTarget],
     attempts: &[TargetAttempt],
     ctx: &QueryContext,
     deadline: Duration,
-) -> Option<String> {
+) -> Option<(String, u64)> {
     let label = &attempts.iter().find(|a| a.target == id)?.via;
     match resolved
         .iter()
@@ -502,9 +391,9 @@ fn identity(
         .find(|v| v.label() == *label)?
     {
         Transport::Local { data_dir } => {
-            vela_fs::assertions::node_id(data_dir.as_ref().or(ctx.data_dir.as_ref())?).ok()
+            pages::store_fence(data_dir.as_ref().or(ctx.data_dir.as_ref())?).ok()
         }
-        remote => exec::store_identity(remote, deadline),
+        remote => exec::store_fence(remote, deadline),
     }
 }
 
@@ -526,20 +415,16 @@ fn run_single_target(
         let res = match via {
             Transport::Local { data_dir } => {
                 let local_ctx = QueryContext {
-                    auth: ctx.auth.clone(),
                     node_id: target.id.clone(),
                     jobs: ctx.jobs.clone(),
                     data_dir: data_dir.clone().or_else(|| ctx.data_dir.clone()),
                     dirs: ctx.dirs.clone(),
                     sources: ctx.sources.clone(),
                     targets: None,
-                    policy: Box::new(StaticQuotaPolicy::default()),
+                    policy: ReadAdmissionPolicy::default(),
                     limits: ctx.limits.clone(),
                 };
-                execute_local(query, &local_ctx, None)
-            }
-            Transport::Http { origin, bearer } => {
-                exec::exec_remote_http(origin, bearer.as_deref(), query, deadline)
+                execute_local(query, &local_ctx)
             }
             Transport::Unix { socket } => exec::exec_remote_unix(socket, query, deadline),
             Transport::Ssh {
@@ -750,31 +635,15 @@ fn merge_federated_payloads(
 /// Execute a validated `QueryV1` strictly against local storage (`ctx.data_dir`
 /// / `ctx.dirs`). Used directly by Mode 0 CLI, `vela exec`, and `vela-mcp`.
 pub fn execute_local_query(query: &QueryV1, ctx: &QueryContext) -> Result<ResultV1<Value>> {
-    snapshots::guarded(query, ctx, |semantic| execute_local(query, ctx, semantic))
+    execute_local(query, ctx)
 }
 
-fn execute_local(
-    query: &QueryV1,
-    ctx: &QueryContext,
-    semantic: Option<String>,
-) -> Result<ResultV1<Value>> {
-    let query = &ctx.bound(query);
+fn execute_local(query: &QueryV1, ctx: &QueryContext) -> Result<ResultV1<Value>> {
     query.validate().map_err(|e| anyhow::anyhow!("{e}"))?;
-    let effective_budget = match ctx.policy.admit(query) {
-        QuotaDecision::Allow { effective_budget } => effective_budget,
-        QuotaDecision::Deny { reason } => bail!("{reason}"),
-    };
+    let effective_budget = ctx.policy.admit(query).map_err(anyhow::Error::msg)?;
     let mut bounded = query.clone();
     bounded.budget = effective_budget;
     let qhash = query_hash(&bounded)?;
-    let asked = bounded.clone();
-    snapshots::admissible(ctx, &bounded)?;
-    let mut captured = None;
-    if bounded.captures() {
-        let frontier = snapshots::capture(ctx, &bounded, semantic.clone(), &[])?;
-        bounded = bounded.replaying(frontier.clone());
-        captured = Some(frontier);
-    }
     let start = Instant::now();
     let (inc_from, inc_to) = bounded
         .range
@@ -783,10 +652,8 @@ fn execute_local(
     let now_ms = vela_fs::now_epoch_ms();
 
     let resolution = Resolution::L0;
-    let (data, mut coverage, mut reasons, truncated, authority) = match &bounded.operation {
-        OperationV1::Assertions(a) => assertions::local(ctx, &bounded, a)?,
+    let (data, coverage, reasons, truncated, authority) = match &bounded.operation {
         OperationV1::Plan { plan: v } => plan::run(ctx, &bounded, v)?,
-        OperationV1::Compare(c) => compare::local(ctx, &bounded, c)?,
         OperationV1::Job { id } => jobs::execute(ctx, id, inc_from, inc_to, now_ms),
         OperationV1::Status { service } => exec_local_status(
             ctx,
@@ -803,7 +670,6 @@ fn execute_local(
             filter,
         } => exec_local_logs(
             ctx,
-            &bounded,
             service.as_deref(),
             *level,
             contains.as_deref(),
@@ -821,7 +687,6 @@ fn execute_local(
             filter,
         } => exec_local_aggregate(
             ctx,
-            &bounded,
             service.as_deref(),
             group_by.as_deref(),
             *bucket_ms,
@@ -912,14 +777,6 @@ fn execute_local(
         }
     };
 
-    let outcome = snapshots::outcome(
-        ctx,
-        &bounded,
-        semantic,
-        captured,
-        &mut reasons,
-        &mut coverage,
-    );
     let attempt = TargetAttempt {
         target: ctx.node_id.clone(),
         via: "local".into(),
@@ -930,8 +787,7 @@ fn execute_local(
         reason: reasons.first().cloned(),
     };
 
-    snapshots::bind(
-        &asked,
+    bounded_result(
         ResultV1 {
             v: PROTOCOL_VERSION,
             op: bounded.operation.op_name().into(),
@@ -961,13 +817,8 @@ fn execute_local(
             reasons,
             data,
             next: None,
-            semantic_hash: None,
-            snapshot: None,
-            snapshot_status: None,
-            snapshot_reasons: vec![],
         },
-        outcome,
-        |r| bounded_result(r, bounded.budget),
+        bounded.budget,
     )
 }
 
@@ -996,9 +847,6 @@ fn redact_projection(value: &mut Value) {
 fn bounded_result(mut result: ResultV1<Value>, budget: QueryBudget) -> Result<ResultV1<Value>> {
     if matches!(result.op.as_str(), "records" | "trace") && result.data.get("_order").is_some() {
         return pages::finish(result, budget);
-    }
-    if result.op == "assertions" && result.data.get("_more").is_some() {
-        return assertions::finish(result, budget);
     }
     redact_projection(&mut result.data);
     if let Some(data) = result.data.as_object_mut() {
@@ -1029,16 +877,9 @@ fn bounded_result(mut result: ResultV1<Value>, budget: QueryBudget) -> Result<Re
     }
     if serde_json::to_vec(&result)?.len() > budget.max_bytes as usize {
         result.truncated = true;
-        if matches!(result.op.as_str(), "assertions" | "compare" | "plan") {
+        if result.op == "plan" {
             result.coverage = Coverage::Partial;
-            result.data = match result.op.as_str() {
-                "compare" => json!({"comparable":false,"incomparable_reasons":["truncated"]}),
-                "assertions" if result.data.get("join_honesty").is_some() => {
-                    json!({"matched":[],"rows":[],"join_honesty":"unverified"})
-                }
-                "assertions" => json!({"anti_join_honesty":"unverified","state":"unknown"}),
-                _ => json!({}),
-            };
+            result.data = json!({});
         }
         result.reasons.push("byte_budget".into());
         // Retain a bounded prefix (newest suffix for logs) when possible.
@@ -1084,9 +925,7 @@ fn bounded_result(mut result: ResultV1<Value>, budget: QueryBudget) -> Result<Re
 
 fn federated_population_label(op: &OperationV1) -> &'static str {
     match op {
-        OperationV1::Assertions(_) => "assertions",
         OperationV1::Plan { .. } => "plan",
-        OperationV1::Compare(_) => "cohorts",
         OperationV1::Job { .. } => "scheduled_jobs",
         OperationV1::Status { .. } => "observed_services",
         OperationV1::Records { .. } | OperationV1::Logs { .. } | OperationV1::Aggregate { .. } => {
@@ -1264,7 +1103,6 @@ fn configured(
 #[allow(clippy::too_many_arguments)]
 fn exec_local_logs(
     ctx: &QueryContext,
-    query: &QueryV1,
     service: Option<&str>,
     level: Option<Severity>,
     contains: Option<&str>,
@@ -1292,18 +1130,6 @@ fn exec_local_logs(
         limit: budget.max_rows as usize,
         max_bytes: budget.max_bytes as usize,
     };
-    if query.snapshot.is_some() {
-        let (merged, reasons) = snapshots::logs(ctx, query, &spec);
-        let coverage = if resolve_log_dirs(ctx).0.is_empty() {
-            Coverage::Unavailable
-        } else if reasons.is_empty() {
-            Coverage::Complete
-        } else {
-            Coverage::Partial
-        };
-        let data = format_logs_data(&merged.rows, merged.discard_max_ts, encoding);
-        return Ok((data, coverage, reasons, merged.truncated, None));
-    }
     if let Some(path) = &ctx.sources {
         let output = configured(ctx, path, &spec)?;
         return Ok((
@@ -1414,7 +1240,6 @@ fn group_rows(groups: Groups, limit: usize) -> Vec<Value> {
 #[allow(clippy::too_many_arguments)]
 fn exec_local_aggregate(
     ctx: &QueryContext,
-    query: &QueryV1,
     service: Option<&str>,
     group_by: Option<&str>,
     bucket_ms: Option<u64>,
@@ -1448,16 +1273,7 @@ fn exec_local_aggregate(
     let mut truncated = false;
     let pace = ctx.pacer();
     for dir in &dirs {
-        let report = if query.snapshot.is_some() {
-            match snapshots::aggregate(ctx, query, dir, &spec) {
-                Ok(None) => continue,
-                Ok(Some(rep)) => Ok(rep),
-                Err(e) => Err(e),
-            }
-        } else {
-            aggregate_dir_paced(dir, &spec, &pace)
-        };
-        match report {
+        match aggregate_dir_paced(dir, &spec, &pace) {
             Ok(rep) => {
                 if rep.coverage == Coverage::Partial {
                     coverage = Coverage::Partial;
@@ -1465,7 +1281,7 @@ fn exec_local_aggregate(
                 truncated |= rep.truncated;
                 reasons.extend(rep.reasons);
                 for g in rep.groups {
-                    let part = snapshots::partial(&g);
+                    let part = algebraic_partial(&g);
                     let entry = merged_groups.entry((g.bucket_ms, g.key)).or_default();
                     let _ = entry.merge(&part);
                 }
@@ -1484,6 +1300,21 @@ fn exec_local_aggregate(
         truncated,
         None,
     ))
+}
+
+/// Fold one aggregate group into the algebraic form leaves exchange.
+fn algebraic_partial(g: &vela_fs::AggregateGroup) -> AlgebraicPartial {
+    let m = g.metric.as_ref();
+    AlgebraicPartial {
+        count: g.count.cast_signed(),
+        failures: g.error_count.cast_signed(),
+        sum: m.map_or(0.0, |m| m.sum),
+        samples: m.map_or(0, |m| m.samples),
+        sum_exact: m.and_then(|m| m.sum_exact.clone()),
+        min: m.map(|m| m.min),
+        max: m.map(|m| m.max),
+        histogram: None,
+    }
 }
 
 fn exec_local_metrics(
@@ -1614,12 +1445,7 @@ fn exec_local_status(
         let Some(entry) = per_service.get_mut(&row.service) else {
             return;
         };
-        if let Some(key) = row
-            .fields
-            .get("vela.episode_key")
-            .or_else(|| row.fields.get("clio.episode_key"))
-            .and_then(Value::as_str)
-        {
+        if let Some(key) = row.fields.get("vela.episode_key").and_then(Value::as_str) {
             let known = entry.episodes.get(key);
             if known.is_none() && entry.episodes.len() >= MAX_EPISODES {
                 unkept = true;
@@ -1893,14 +1719,12 @@ fn exec_local_trace(
             ..Default::default()
         },
         encoding: OutputEncoding::Objects,
-        tenant_id: None,
-        capture_snapshot: None,
-        snapshot: None,
     };
     let mut result = pages::scan(ctx, &q)?;
     if let Some(m) = result.0.as_object_mut() {
-        m.remove("_order");
-        m.remove("_more");
+        for private in ["_order", "_more", "_as_of", "_fences"] {
+            m.remove(private);
+        }
     }
     Ok(result)
 }
@@ -1948,7 +1772,6 @@ fn exec_local_errors_top(
             let is_failure = row
                 .fields
                 .get("vela.error.is_failure")
-                .or_else(|| row.fields.get("clio.error.is_failure"))
                 .and_then(Value::as_bool)
                 .unwrap_or(row.level >= Severity::Error);
             if !include_handled && !is_failure {
@@ -2602,7 +2425,10 @@ fn exec_local_episodes(
     let pace = ctx.pacer();
     for dir in &dirs {
         let report = visit_dir(dir, &spec, Need::Nothing, &pace, |row| {
-            let key = text_field(row, ["vela.episode_key", "clio.episode_key"])
+            let key = row
+                .fields
+                .get("vela.episode_key")
+                .and_then(Value::as_str)
                 .or_else(|| error_group(row))
                 .unwrap_or(&row.service);
             if by_key.get(key).is_some_and(|seen| seen.0 > row.ts_ms) {
@@ -2806,9 +2632,6 @@ pub fn assemble_evidence_packet(
             ..QueryBudget::default()
         },
         encoding: OutputEncoding::Objects,
-        tenant_id: ctx.tenant(),
-        capture_snapshot: None,
-        snapshot: None,
     };
 
     let res = execute(&q, ctx)?;
@@ -2924,9 +2747,6 @@ mod tests {
                 depth: QueryDepth::Summary,
                 budget: QueryBudget::default(),
                 encoding: OutputEncoding::Objects,
-                tenant_id: None,
-                capture_snapshot: None,
-                snapshot: None,
             },
             &ctx,
         )
@@ -2949,9 +2769,6 @@ mod tests {
                 depth: QueryDepth::Summary,
                 budget: QueryBudget::default(),
                 encoding: OutputEncoding::Objects,
-                tenant_id: None,
-                capture_snapshot: None,
-                snapshot: None,
             },
             &ctx,
         )
@@ -2972,9 +2789,6 @@ mod tests {
                 depth: QueryDepth::Summary,
                 budget: QueryBudget::default(),
                 encoding: OutputEncoding::Objects,
-                tenant_id: None,
-                capture_snapshot: None,
-                snapshot: None,
             },
             &ctx,
         )
@@ -2995,9 +2809,6 @@ mod tests {
                 depth: QueryDepth::Summary,
                 budget: QueryBudget::default(),
                 encoding: OutputEncoding::Objects,
-                tenant_id: None,
-                capture_snapshot: None,
-                snapshot: None,
             },
             &ctx,
         )
@@ -3229,7 +3040,6 @@ mod tests {
         targets.targets.insert(
             "node-a".into(),
             targets::TargetEntry {
-                bearer_token_file: None,
                 via: vec!["local".into()],
                 data_dir: Some(root_a.clone()),
                 services: vec!["api".into()],
@@ -3238,7 +3048,6 @@ mod tests {
         targets.targets.insert(
             "node-b".into(),
             targets::TargetEntry {
-                bearer_token_file: None,
                 via: vec!["local".into()],
                 data_dir: Some(root_b.clone()),
                 services: vec!["api".into()],
@@ -3272,9 +3081,6 @@ mod tests {
                 depth: QueryDepth::Summary,
                 budget: QueryBudget::default(),
                 encoding: OutputEncoding::Objects,
-                tenant_id: None,
-                capture_snapshot: None,
-                snapshot: None,
             },
             &fed_ctx,
         )
@@ -3298,9 +3104,6 @@ mod tests {
                 depth: QueryDepth::Summary,
                 budget: QueryBudget::default(),
                 encoding: OutputEncoding::Objects,
-                tenant_id: None,
-                capture_snapshot: None,
-                snapshot: None,
             },
             &single_ctx,
         )
@@ -3316,26 +3119,5 @@ mod tests {
         for r in [&root_a, &root_b, &root_all] {
             let _ = std::fs::remove_dir_all(r);
         }
-    }
-}
-
-#[cfg(test)]
-mod protocol_test {
-    use vela_core::{Definition, LocalSink, LogRecord};
-    /// One record per number: millisecond `n` on trace `n`.
-    pub(crate) fn record_store(dir: &std::path::Path, numbers: &[u64]) {
-        let mut store = vela_fs::LogFsStore::open(dir, None).unwrap();
-        let service = std::sync::Arc::new(Definition::service("api"));
-        for n in numbers {
-            let rec = LogRecord {
-                time_unix_nano: Some(n * 1_000_000),
-                received_unix_nano: n * 1_000_000,
-                trace_id: Some(format!("{n:032x}")),
-                attributes: serde_json::json!({ "n": n }).as_object().unwrap().clone(),
-                ..Default::default()
-            };
-            store.write(&rec, Some(&service)).unwrap();
-        }
-        store.flush().unwrap();
     }
 }

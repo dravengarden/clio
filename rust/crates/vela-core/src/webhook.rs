@@ -33,10 +33,8 @@ pub enum AlertSeverity {
 pub enum EvidenceHintKind {
     LogFs,
     Journald,
-    VictoriaLogs,
     Trace,
     Vela,
-    Clio,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -363,10 +361,8 @@ impl EvidenceRef {
         }
         for hint in &self.hints {
             check_non_empty("evidence_ref.hints[].locator", &hint.locator, 512)?;
-            if (hint.kind == EvidenceHintKind::Vela
-                && !is_valid_locator_with_scheme(&hint.locator, "vela://"))
-                || (hint.kind == EvidenceHintKind::Clio
-                    && !is_valid_locator_with_scheme(&hint.locator, "clio://"))
+            if hint.kind == EvidenceHintKind::Vela
+                && !is_valid_locator_with_scheme(&hint.locator, "vela://")
             {
                 return Err(ValidationError::InvalidFormat(
                     "evidence_ref.hints[].locator",
@@ -621,7 +617,6 @@ mod tests {
         evidence.hints = [
             (EvidenceHintKind::LogFs, "example"),
             (EvidenceHintKind::Journald, "example"),
-            (EvidenceHintKind::VictoriaLogs, "example"),
             (EvidenceHintKind::Trace, "example"),
             (EvidenceHintKind::Vela, "vela://node-1/logs/api"),
         ]
@@ -904,12 +899,15 @@ mod tests {
         bad_gen.generation = Some(0);
         assert!(bad_gen.validate().is_err());
 
-        // Accept legacy clio:// evidence locator for transition read compatibility
-        let mut legacy = clean;
-        legacy.evidence_ref.hints.push(EvidenceHint {
-            kind: EvidenceHintKind::Clio,
-            locator: "clio://node-a/logs/api".into(),
-        });
-        assert_eq!(legacy.validate(), Ok(()));
+        // Retired `clio` and `victoria_logs` hint kinds no longer parse.
+        for kind in ["clio", "victoria_logs"] {
+            assert!(
+                serde_json::from_value::<EvidenceHint>(
+                    serde_json::json!({"kind":kind,"locator":"clio://node-a/logs/api"})
+                )
+                .is_err()
+            );
+        }
+        assert_eq!(clean.validate(), Ok(()));
     }
 }

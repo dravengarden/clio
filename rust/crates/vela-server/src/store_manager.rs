@@ -247,7 +247,7 @@ pub struct RemoteSinkStats {
     pub sent: u64,
     pub retried: u64,
     pub dropped: u64,
-    /// Records or data points reported rejected in downstream OTLP `partialSuccess`.
+    /// Events the webhook receiver refused permanently.
     #[serde(default)]
     pub rejected: u64,
     pub backlog: u64,
@@ -1006,21 +1006,25 @@ impl MetricsState {
     }
 }
 
-impl StreamManager {
-    /// The live writer that owns a stream, if this daemon has it open.
-    pub(crate) fn writer(&self, kind: &str, stream: &str) -> Option<Arc<AsyncLogWriter>> {
-        let pool = match kind {
-            "logs" => &self.log_streams,
-            "traces" => &self.trace_streams,
-            _ => return None,
-        };
-        pool.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .open
-            .get(stream)
-            .cloned()
+/// Persist `<data_dir>/node-id` and, under `storage.reader_group`, grant the reader
+/// group the same read-only access as other retained evidence so lock-free readers
+/// resolve the persisted identity and restarts pass the evidence-tree audit.
+fn initialize_node_id(data_dir: &Path, access: EvidenceAccess) -> std::io::Result<String> {
+    let id = vela_fs::node_id::initialize(data_dir)?;
+    if let Some(gid) = access.group_gid() {
+        let file =
+            fs_security::open_regular_file_read(&data_dir.join(vela_fs::node_id::NODE_ID_FILE))?;
+        fs_security::fchown_group_fd(&file, gid)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(access.file_mode()))?;
+        }
     }
+    Ok(id)
+}
 
+impl StreamManager {
     pub fn open(
         cfg: &VelaConfig,
         observer: Option<Arc<dyn IngestObserver>>,
@@ -1066,6 +1070,11 @@ impl StreamManager {
                 ));
             }
         }
+
+        // The owner persists the canonical store identity on open so every origin,
+        // partition and cursor names this store stably across restarts and aliases.
+        initialize_node_id(&data_dir, evidence_access)
+            .map_err(|e| format!("initialize node id in `{}`: {e}", data_dir.display()))?;
 
         let seed_stream_names = |root: &Path| -> BTreeSet<String> {
             list_subdir_paths(root)
@@ -1997,11 +2006,6 @@ impl StreamManager {
                 }
             }
         }
-        vela_meta::emit(vela_meta::Event::Stored(outcome.accepted));
-        vela_meta::emit(vela_meta::Event::Ingest(outcome.accepted));
-        vela_meta::emit(vela_meta::Event::Drop(
-            outcome.rejected + outcome.dropped_by_policy + outcome.storage_failed,
-        ));
         outcome
     }
 
@@ -2082,11 +2086,6 @@ impl StreamManager {
                 }
             }
         }
-        vela_meta::emit(vela_meta::Event::Stored(outcome.accepted));
-        vela_meta::emit(vela_meta::Event::Ingest(outcome.accepted));
-        vela_meta::emit(vela_meta::Event::Drop(
-            outcome.rejected + outcome.dropped_by_policy + outcome.storage_failed,
-        ));
         outcome
     }
 
@@ -5074,21 +5073,11 @@ fn reap_crash_debris(
 /// Measure total on-disk bytes under `path` fail-closed: any unreadable directory, entry, or
 /// metadata read returns `Err` so accounting never clears `needs_reconcile` on a partial scan (R14#28).
 fn storage_bytes(path: &Path) -> std::io::Result<u64> {
-    count_bytes(path, true)
+    dir_bytes(path)
 }
 fn dir_bytes(path: &Path) -> std::io::Result<u64> {
-    count_bytes(path, false)
-}
-fn count_bytes(path: &Path, root: bool) -> std::io::Result<u64> {
     let mut sum = 0_u64;
     for entry in fs::read_dir(path)? {
-        if root
-            && entry
-                .as_ref()
-                .is_ok_and(|e| e.file_name() == "assertions-v1")
-        {
-            continue;
-        }
         let entry = entry?;
         let ep = entry.path();
         let meta = fs::symlink_metadata(&ep)?;
@@ -5128,12 +5117,6 @@ mod tests {
         VelaConfig {
             limits: crate::limits::LimitsConfig::default(),
             compute: vela_compute::ComputeConfig::default(),
-            query_api: None,
-            artifacts_api: None,
-            artifacts: None,
-            assertions_api: None,
-            pins_api: None,
-            assertions: None,
             machine: "test-node".into(),
             server: crate::config::ServerConfig::default(),
             storage: crate::config::StorageConfig {
@@ -6631,19 +6614,11 @@ max_bytes = "256KiB"
         let cfg = VelaConfig {
             limits: crate::limits::LimitsConfig::default(),
             compute: vela_compute::ComputeConfig::default(),
-            query_api: None,
-            artifacts_api: None,
-            artifacts: None,
-            assertions_api: None,
-            pins_api: None,
-            assertions: None,
             machine: "node-r14".into(),
             storage: crate::config::StorageConfig {
                 data_dir: dir.clone(),
                 global_max_bytes: "24 KiB".into(),
                 max_streams: 16,
-                max_pin_ttl: "30d".into(),
-                max_pinned_bytes: None,
                 reader_group: None,
             },
             signals: crate::config::SignalsConfig {

@@ -1282,36 +1282,19 @@ fn source_byte_budget_and_truncation() {
 }
 
 #[test]
-fn victoria_schema_pushes_filters_and_preserves_unverified_coverage() {
-    use std::io::{Read, Write};
-    let dir = Temp::new("victoria-schema");
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let config = json!({"version":1,"sources":[{"kind":"victoria_logs","name":"remote","endpoint":endpoint}]});
+fn schema_over_configured_sources_applies_filters() {
+    let dir = Temp::new("source-schema");
+    fs::write(
+        dir.0.join("app.ndjson"),
+        r#"{"ts_ms":1234,"service":"api","level":"error","msg":"timeout","code":"slow"}
+{"ts_ms":1235,"service":"api","level":"info","msg":"timeout","code":"info"}
+{"ts_ms":1236,"service":"web","level":"error","msg":"timeout","code":"other"}
+"#,
+    )
+    .unwrap();
+    let config =
+        json!({"version":1,"sources":[{"kind":"ndjson_file","name":"app","path":"app.ndjson"}]});
     fs::write(dir.0.join("sources.json"), config.to_string()).unwrap();
-    let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-            .unwrap();
-        let mut request = String::new();
-        let mut buffer = [0; 4096];
-        while !request.contains("limit=") {
-            let n = stream.read(&mut buffer).unwrap();
-            assert_ne!(n, 0);
-            request.push_str(&String::from_utf8_lossy(&buffer[..n]));
-        }
-        let body = r#"{"ts_ms":1234,"_SYSTEMD_UNIT":"api.service","PRIORITY":"3","_msg":"timeout","code":"slow"}
-{"ts_ms":1235,"_SYSTEMD_UNIT":"api.service","PRIORITY":"6","_msg":"timeout","code":"info"}
-"#;
-        write!(
-            stream,
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        )
-        .unwrap();
-        request
-    });
     let schema = dir.run(
         &[
             "schema",
@@ -1324,16 +1307,10 @@ fn victoria_schema_pushes_filters_and_preserves_unverified_coverage() {
             "--level",
             "error",
         ],
-        3,
+        0,
     );
-    let request = server.join().unwrap();
-    assert!(
-        request.contains("_SYSTEMD_UNIT")
-            && request.contains("api.service")
-            && request.contains("timeout")
-    );
-    assert_eq!(schema["coverage"], "unverified");
-    assert_eq!(schema["records"], 1);
+    assert_eq!(schema["coverage"], "complete", "{schema}");
+    assert_eq!(schema["records"], 1, "{schema}");
     assert_eq!(schema["paths"]["event_name"]["top"], json!([["slow", 1]]));
 }
 

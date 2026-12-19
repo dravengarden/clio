@@ -481,11 +481,19 @@ fn resolved_local_parent_and_retention_gap_while_writer_is_open() {
 #[cfg(unix)]
 #[test]
 fn configured_unverified_source_preserves_coverage_and_exit() {
+    use std::os::unix::fs::PermissionsExt;
     let d = Fixture::new();
+    // journald is the one source kind that cannot prove completeness; a stub
+    // `journalctl` keeps the test independent of the host journal.
+    let bin = d.0.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let stub = bin.join("journalctl");
+    std::fs::write(&stub, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
     let path = d.0.join("sources.json");
     std::fs::write(
         &path,
-        json!({"version":1,"sources":[{"name":"empty","kind":"command","command":["true"]}]})
+        json!({"version":1,"sources":[{"name":"empty","kind":"journald","unit":"api.service"}]})
             .to_string(),
     )
     .unwrap();
@@ -494,9 +502,23 @@ fn configured_unverified_source_preserves_coverage_and_exit() {
         ["errors", "top", "--sources", file],
         ["trace", TRACE, "--sources", file],
     ] {
-        let r = d.run(&args, 3);
-        assert_eq!(r["coverage"], "unverified");
-        assert_eq!(r["trace_completeness"], "unverified");
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_vela"));
+        cmd.args(args).arg("--json").env("PATH", &bin);
+        if args[0] == "trace" {
+            cmd.arg("--data-dir").arg(&d.0);
+        }
+        let out = cmd.output().unwrap();
+        let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(out.status.code(), Some(3), "{r}");
+        // Never upgraded to complete; the trace path's unpaced journald scan
+        // also reports its byte cap, which is partial rather than unverified.
+        let expected = if args[0] == "trace" {
+            "partial"
+        } else {
+            "unverified"
+        };
+        assert_eq!(r["coverage"], expected, "{r}");
+        assert_eq!(r["trace_completeness"], expected, "{r}");
         assert!(!r["reasons"].as_array().unwrap().is_empty());
     }
 }

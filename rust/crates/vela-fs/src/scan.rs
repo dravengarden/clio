@@ -794,6 +794,51 @@ mod tests {
         serde_json::to_string(&record).unwrap()
     }
 
+    struct Root(std::path::PathBuf);
+    impl Drop for Root {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    impl Root {
+        fn new(label: &str) -> Self {
+            let p = std::env::temp_dir().join(format!("vela-{label}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+        fn dir(&self, stream: &str) -> std::path::PathBuf {
+            self.0.join("logs").join(stream)
+        }
+        /// One sealed generation per timestamp, then an active file with `tail`.
+        fn fill(&self, stream: &str, sealed: &[u64], tail: &[u64]) -> std::path::PathBuf {
+            use vela_core::LocalSink;
+            let dir = self.dir(stream);
+            let policy = crate::Policy {
+                segment_bytes: 1 << 20,
+                ..crate::Policy::default()
+            };
+            let mut store = crate::LogFsStore::open(&dir, Some(policy)).unwrap();
+            let def = std::sync::Arc::new(Definition::service("app"));
+            let at = |ms: u64| vela_core::LogRecord {
+                time_unix_nano: Some(ms * 1_000_000),
+                received_unix_nano: ms * 1_000_000,
+                body: Some(format!("at {ms}").into()),
+                ..Default::default()
+            };
+            for &ts in sealed {
+                store.write(&at(ts), Some(&def)).unwrap();
+                store.flush().unwrap();
+                assert!(store.rotate_now(crate::now_epoch_ms()).unwrap());
+            }
+            for &ts in tail {
+                store.write(&at(ts), Some(&def)).unwrap();
+            }
+            store.flush().unwrap();
+            dir
+        }
+    }
+
     fn all() -> QuerySpec {
         QuerySpec {
             limit: 1 << 20,
@@ -806,7 +851,7 @@ mod tests {
     /// and the result is what one decoder makes of the whole file.
     #[test]
     fn parts_of_an_active_file_add_up_to_it() {
-        let root = crate::pins::tests::Root::new("scan-parts");
+        let root = Root::new("scan-parts");
         let dir = root.dir("app");
         std::fs::create_dir_all(&dir).unwrap();
         let mut lines = vec![Definition::service("first").to_line(1)];
@@ -873,7 +918,7 @@ mod tests {
 
     #[test]
     fn a_time_limit_is_a_gap_and_not_damage() {
-        let root = crate::pins::tests::Root::new("scan-time");
+        let root = Root::new("scan-time");
         let dir = root.fill("app", &[100, 200], &[300, 301]);
         let budget = |max_wall_ms| Limits {
             max_wall_ms: Some(max_wall_ms),

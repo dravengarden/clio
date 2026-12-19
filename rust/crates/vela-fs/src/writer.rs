@@ -897,22 +897,6 @@ impl AsyncLogWriter {
         crate::store::list_evictable_segments_dir(&self.dir).unwrap_or_default()
     }
 
-    /// Run a pin mutation as this stream's owner, excluded from retention and
-    /// compression. The caller already holds the store-wide pin lock.
-    pub fn with_pins<T>(
-        &self,
-        mutate: impl FnOnce(&Path, EvidenceAccess) -> std::io::Result<T>,
-    ) -> std::io::Result<T> {
-        let _guard = self
-            .retain_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.handle.stats.closed.load(Ordering::Acquire) {
-            return Err(std::io::Error::other("stream_busy"));
-        }
-        mutate(&self.dir, self.evidence_access)
-    }
-
     /// Evict the oldest finalized segment in this stream under owner coordination only if its
     /// filename still equals `expected_name`, returning `(added_bytes, reclaimed_bytes)`.
     pub fn evict_segment_if_oldest_with_delta(

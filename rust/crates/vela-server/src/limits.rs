@@ -128,10 +128,7 @@ pub(crate) fn check(config: &VelaConfig) -> Result<(), Wrong> {
         return Ok(());
     };
     let max_request = parse_byte_size(&config.server.max_request_bytes).unwrap_or(0) as usize;
-    let mut largest = crate::server::request_memory(max_request, max_request, true, true).total;
-    if let Some(api) = &config.query_api {
-        largest = largest.max(api.max_body_bytes.min(65536) + query_memory(config));
-    }
+    let largest = crate::server::request_memory(max_request, max_request, true, true).total;
     let needed = RESERVED_MEMORY + fixed_memory(config) + largest as u64;
     if memory < needed {
         return Err((
@@ -143,15 +140,6 @@ pub(crate) fn check(config: &VelaConfig) -> Result<(), Wrong> {
         ));
     }
     Ok(())
-}
-
-/// What one stored-data query may hold.
-pub(crate) fn query_memory(config: &VelaConfig) -> usize {
-    config
-        .compute
-        .limits
-        .resolve()
-        .map_or(0, |budget| budget.max_memory_bytes)
 }
 
 /// Caches that have one size from start to end.
@@ -583,21 +571,6 @@ pub fn report(
     }}))
 }
 
-/// The compute limits for a query that someone else sent. `None` keeps the
-/// defaults of the query.
-pub(crate) fn for_queries(config: &VelaConfig) -> Option<vela_compute::Limits> {
-    let given = &config.compute.limits;
-    let most = config.limits.max_threads;
-    if *given == vela_compute::Limits::default() {
-        return None;
-    }
-    let mut limits = given.clone();
-    if let (Some(most), Ok(budget)) = (most, limits.resolve()) {
-        limits.max_threads = Some(budget.max_threads.min(most));
-    }
-    Some(limits)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -876,43 +849,6 @@ mod tests {
     }
 
     #[test]
-    fn a_remote_query_uses_the_compute_limits() {
-        let dir = Dir::new("query");
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = free.local_addr().unwrap();
-        drop(free);
-        let ask = |limits: &str| {
-            let config = dir.config(&format!(
-                "max_threads = 2\n[query_api]\nlisten = '{address}'\n{limits}"
-            ));
-            let mut answer = Value::Null;
-            with_server(&config, |_, url| {
-                assert_eq!(send(url, &logs(0, 10)).0, 200);
-                let now = vela_fs::now_epoch_ms();
-                let query = json!({
-                    "v": 1,
-                    "operation": {"op": "records"},
-                    "range": {"from_ms": now - 60_000, "to_ms": now + 60_000}
-                });
-                answer = ureq::post(format!("http://{address}/v1/query"))
-                    .send_json(query)
-                    .unwrap()
-                    .body_mut()
-                    .read_json()
-                    .unwrap();
-            });
-            answer
-        };
-        assert_eq!(ask("")["coverage"], "complete");
-        let late = ask("[compute.limits]\nmax_wall_ms = 0");
-        assert_eq!(late["coverage"], "partial");
-        assert!(late.to_string().contains(vela_compute::EXHAUSTED), "{late}");
-
-        let config = dir.config("max_threads = 2\n[compute.limits]\nmax_threads = 8");
-        assert_eq!(for_queries(&config).unwrap().max_threads, Some(2));
-    }
-
-    #[test]
     fn an_estimate_is_replaced_by_what_was_written() {
         let dir = Dir::new("estimate");
         let limits = Limits::new(&dir.config("max_write_bytes_per_sec = '1000'")).unwrap();
@@ -937,7 +873,6 @@ mod tests {
         }
         assert_eq!(limits.stats().max_connections.limit, Some(128.0));
         assert_eq!(limits.stats().max_memory_bytes.limit, None);
-        assert_eq!(for_queries(&dir.config("max_threads = 1")), None);
         for (wrong, field) in [
             ("max_threads = 0", "max_threads"),
             ("max_connections = 0", "max_connections"),

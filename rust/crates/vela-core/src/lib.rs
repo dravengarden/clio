@@ -4,7 +4,6 @@
 //! This crate intentionally performs no filesystem or network I/O and compiles
 //! cleanly to `wasm32-unknown-unknown`.
 
-pub mod assertion;
 mod attr;
 pub mod batch;
 pub mod diagnostics;
@@ -13,7 +12,6 @@ mod metrics;
 pub mod protocol;
 pub mod raw;
 mod record;
-pub mod snapshot;
 mod webhook;
 
 pub use attr::{Attr, AttrMap, AttrValue, LogEvent, MAX_ATTR_DEPTH, Resource};
@@ -991,7 +989,7 @@ pub enum Coverage {
     /// Nothing is known to be missing (also when a fallback source answered
     /// completely after an earlier source failed).
     Complete,
-    /// The source cannot prove completeness (journald, `VictoriaLogs`, command).
+    /// The source cannot prove completeness (journald).
     Unverified,
     /// Some input is known to be missing (unreadable files, retention, caps,
     /// failed sources in fan-out).
@@ -1053,7 +1051,7 @@ pub trait LocalSink {
     fn health(&self) -> Result<SinkHealth, Self::Error>;
 }
 
-/// Extensible read-only log backend port (filesystem, `SQLite`, journald, `VictoriaLogs`, SSH, ...).
+/// Extensible read-only log backend port (filesystem, NDJSON files, journald, ...).
 pub trait LogSource {
     type Error;
     fn name(&self) -> &str;
@@ -1578,4 +1576,3 @@ User-Agent: vela-test",
         assert!(eh.relative_error().is_finite());
     }
 }
-pub mod artifact;

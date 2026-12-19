@@ -20,14 +20,16 @@ interface Query {
   encoding: "rows" | "objects";
   operation: {
     op: string;
-    mode?: string;
     service?: string;
     metric_field?: string;
     limit?: number;
-    value_filter?: unknown;
+    filter?: string;
+    select?: string[];
+    include_body?: boolean;
+    include_definition?: boolean;
+    cursor?: string;
+    plan?: Record<string, unknown>;
   };
-  capture_snapshot?: boolean;
-  snapshot?: unknown;
   range: Partition["range"];
   targets: { mode: string; ids?: string[] };
   budget: {
@@ -72,15 +74,6 @@ export class Bridge {
   }
   query(value: unknown) {
     return this.call<{ query: Query; query_hash: string }>("validate_query_v1", value);
-  }
-  slice(query: unknown, target: string) {
-    return this.call<{ matches: boolean; semantic_hash: string; snapshot: unknown; unselected: string[] }>(
-      "snapshot_slice_v1",
-      { query, target },
-    );
-  }
-  lift(snapshot: unknown, target: string, semantic_hash: string) {
-    return this.call<unknown>("snapshot_lift_v1", { snapshot, target, semantic_hash });
   }
   disjoint(parts: { partition: Partition; batch_id?: string }[]) {
     return this.call<boolean>("check_disjointness", parts);

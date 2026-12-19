@@ -1,5 +1,6 @@
 [package]
 name = "vela-observability-mcp"
+publish = false
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -14,7 +15,6 @@ description = "Read-only 5-tool AI-first MCP server (stdio JSON-RPC 2.0) over Ve
 name = "vela_mcp"
 [dependencies]
 anyhow.workspace = true
-base64="0.23"
 vela-observability-core.workspace = true
 vela-observability-fs.workspace = true
 vela-observability-query.workspace = true

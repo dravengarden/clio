@@ -123,12 +123,6 @@ impl McpServer {
         }
         let id = id.unwrap_or(Value::Null);
 
-        if method == "tools/call"
-            && params["name"] == "vela_evidence"
-            && params["arguments"].get("artifact_id").is_some()
-        {
-            return Some(self.preview(&id, &params["arguments"]));
-        }
         let result = match method {
             "initialize" => Ok(json!({
                 "protocolVersion": MCP_PROTOCOL_VERSION,
@@ -188,12 +182,7 @@ impl McpServer {
                 };
                 if serde_json::to_vec(&payload).unwrap_or_default().len() > cap {
                     if name == "vela_describe" {
-                        payload["targets"] =
-                            if self.ctx.auth.as_ref().is_some_and(|a| !a.allows("local")) {
-                                json!([])
-                            } else {
-                                json!(["local"])
-                            };
+                        payload["targets"] = json!(["local"]);
                         if payload.get("groups").is_some() {
                             payload["groups"] = json!({});
                         }
@@ -233,9 +222,6 @@ impl McpServer {
 
         if topic == "root" {
             let mut target_names: Vec<String> = vec!["local".into()];
-            if self.ctx.auth.as_ref().is_some_and(|a| !a.allows("local")) {
-                target_names.clear();
-            }
             if let Some(t) = &self.ctx.targets {
                 for id in t.targets.keys().take(12) {
                     target_names.push(id.clone());
@@ -246,7 +232,7 @@ impl McpServer {
             }
             let payload = json!({
                 "tools": ["vela_describe", "vela_status", "vela_query", "vela_evidence", "vela_job"],
-                "ops": vela_query::exec::ALL_SUPPORTED_OPS.iter().filter(|op|self.ctx.auth.as_ref().is_none_or(|a|a.permits(op))).collect::<Vec<_>>(),
+                "ops": vela_query::exec::ALL_SUPPORTED_OPS.iter().filter(|op| self.permits(op)).collect::<Vec<_>>(),
                 "targets": target_names,
                 "defaults": { "window": "15m", "rows": 50, "bytes": DEFAULT_MAX_BYTES, "encoding": "objects" },
                 "hint": "Call vela_describe({topic:<op|targets|capabilities>}) for compact TS stub."
@@ -256,9 +242,6 @@ impl McpServer {
 
         if topic == "targets" {
             let mut entries = vec![json!({ "id": "local", "via": ["local"] })];
-            if self.ctx.auth.as_ref().is_some_and(|a| !a.allows("local")) {
-                entries.clear();
-            }
             if let Some(t) = &self.ctx.targets {
                 for (id, e) in &t.targets {
                     entries.push(json!({ "id": id, "via": e.via, "services": e.services }));
@@ -278,18 +261,18 @@ impl McpServer {
         }
 
         if topic == "capabilities" {
-            let permits = |op: &str| self.ctx.auth.as_ref().is_none_or(|a| a.permits(op));
-            let mut features: Vec<_> = ["assertions", "plan", "compare"]
-                .into_iter()
-                .filter(|op| permits(op))
-                .map(|op| format!("{op}_v1"))
+            // Same feature gating as `ExecPolicy::hello`: an operation-bound
+            // feature is advertised only when its operation is allowed.
+            let features: Vec<&str> = vela_query::exec::FEATURES
+                .iter()
+                .copied()
+                .filter(|f| match *f {
+                    "plan_v1" => self.permits("plan"),
+                    "records_cursor_v1" => self.permits("records"),
+                    "trace_cursor_v1" => self.permits("trace"),
+                    _ => true,
+                })
                 .collect();
-            if permits("assertions") {
-                features.push("assertion_joins_v1".into());
-            }
-            if vela_query::exec::SNAPSHOT_OPS.iter().any(|op| permits(op)) {
-                features.push("snapshot_v1".into());
-            }
             return Ok(json!({
                 "topic": "capabilities","features":features,
                 "proto": [PROTOCOL_VERSION],
@@ -308,7 +291,7 @@ impl McpServer {
             return Err(json!({
                 "error": format!("unknown describe topic `{topic}`"),
                 "valid_topics": [
-                    "root", "targets", "capabilities", "status", "logs", "snapshot", "assertions","compare","plan","records","aggregate",
+                    "root", "targets", "capabilities", "status", "logs", "plan", "records", "aggregate",
                     "metrics", "trace", "errors.top", "errors.show", "errors.compare",
                     "slow.top", "slow.show", "perf.compare", "episodes", "evidence", "job"
                 ]
@@ -351,11 +334,17 @@ impl McpServer {
                 ..QueryBudget::default()
             },
             encoding,
-            tenant_id: self.ctx.tenant(),
-            capture_snapshot: None,
-            snapshot: None,
         };
         self.execute_query(query)
+    }
+
+    /// Whether the single-owner read admission policy allows `op`.
+    fn permits(&self, op: &str) -> bool {
+        self.ctx
+            .policy
+            .allowed_ops
+            .as_ref()
+            .is_none_or(|ops| ops.contains(op))
     }
 
     fn execute_query(&self, mut query: QueryV1) -> std::result::Result<Value, Value> {
@@ -365,7 +354,6 @@ impl McpServer {
         {
             return Err(json!({"error":"use configured target names","stub":stub}));
         }
-        query.tenant_id = self.ctx.tenant();
         query.budget.max_bytes = query.budget.max_bytes.min(self.max_bytes);
         let res =
             execute(&query, &self.ctx).map_err(|e| json!({"error":e.to_string(),"stub":stub}))?;
@@ -390,11 +378,7 @@ impl McpServer {
                 "stub": operation_ts_stub(op_name).unwrap_or_default()
             })
         })?;
-        let targets = if op_name == "assertions" && args["target"].is_object() {
-            TargetSelector::Local
-        } else {
-            parse_target_selector(args)?
-        };
+        let targets = parse_target_selector(args)?;
         let encoding = parse_encoding(args).map_err(|msg| json!({ "error": msg }))?;
         let op_args = args.get("args").unwrap_or(args);
         let operation = parse_operation(op_name, args, op_args).map_err(|msg| {
@@ -404,16 +388,6 @@ impl McpServer {
             })
         })?;
 
-        let snapshot = args
-            .get("snapshot")
-            .map(|v| serde_json::from_value(v.clone()))
-            .transpose()
-            .map_err(|e| {
-                json!({
-                    "error": format!("invalid snapshot: {e}"),
-                    "stub": operation_ts_stub("snapshot").unwrap_or_default()
-                })
-            })?;
         let max_rows = args
             .get("limit")
             .and_then(Value::as_u64)
@@ -437,9 +411,6 @@ impl McpServer {
                 ..QueryBudget::default()
             },
             encoding,
-            tenant_id: self.ctx.tenant(),
-            capture_snapshot: args.get("capture_snapshot").and_then(Value::as_bool),
-            snapshot,
         };
         self.execute_query(query)
     }
@@ -520,12 +491,7 @@ impl McpServer {
     }
 
     fn tool_job(&mut self, args: &Value) -> std::result::Result<Value, Value> {
-        if self
-            .ctx
-            .auth
-            .as_ref()
-            .is_some_and(|a| !a.permits("job") || !a.allows("local"))
-        {
+        if !self.permits("job") {
             return Err(json!({"error":"job denied"}));
         }
         let id = args
@@ -699,12 +665,9 @@ fn parse_operation(
             service: svc,
             step_ms: args.get("step_ms").and_then(Value::as_u64),
         }),
-        "records" | "assertions" | "plan" | "compare" => {
+        "records" | "plan" => {
             let mut value = args.clone();
             value["op"] = op_name.into();
-            if op_name == "assertions" && !value["target"].is_object() {
-                value.as_object_mut().unwrap().remove("target");
-            }
             serde_json::from_value(value).map_err(|e| e.to_string())
         }
         "trace" => Ok(OperationV1::Trace {
@@ -778,23 +741,7 @@ fn parse_operation(
 #[must_use]
 pub fn operation_ts_stub(topic: &str) -> Option<&'static str> {
     Some(match topic {
-        "assertions" => {
-            r#"type AssertionsArgs={op:"assertions",mode:"lookup"|"latest"|"anti_join"|"semi_join"|"left_join",left?:"records"|"traces",key?:string,lineage_id?:string,value_filter?:{eq?:{type:"bool"|"int"|"float"|"string"|"json",value:unknown},state?:"active"|"retracted"|"conflict"},as_of_recorded_ns?:string,cursor?:string,targets?:object[]}
-// value_filter: joins only. semi_join -> {matched,ambiguous,unaddressable_count,join_honesty}; left_join -> {rows:{target,assertions,unmatched}[],unaddressable_count,join_honesty}
-// join_honesty "unverified": never read a missing match as absence"#
-        }
-        "snapshot" => {
-            r#"type SnapshotArgs={capture_snapshot?:true,snapshot?:SnapshotFrontierV1}
-// Add to records|trace|logs|aggregate|assertions|plan|compare. Capture returns result.snapshot
-// (<=32 KiB, else snapshot_too_large). Replay: same op, targets and absolute from_ms/to_ms plus
-// snapshot; pass next.cursor for page 2. Budget and encoding may change.
-// Result: snapshot_status "reproducible"|"snapshot_expired", snapshot_reasons?, semantic_hash.
-// Expired data is partial evidence. Pins are created by operators, never by these tools."#
-        }
         "plan" => r#"type PlanArgs={op:"plan",plan:object}"#,
-        "compare" => {
-            r#"type CompareArgs={op:"compare",baseline:object,candidate:object,metric_fields?:string[],assertion_keys?:string[],min_samples?:number}"#
-        }
         "status" => {
             "type StatusArgs={target?:string|string[];service?:string;since?:string;encoding?:\"objects\"|\"rows\";max_bytes?:number};"
         }
@@ -835,7 +782,7 @@ pub fn operation_ts_stub(topic: &str) -> Option<&'static str> {
             "type EpisodesArgs={op:\"episodes\";service?:string;open_only?:boolean;target?:string|string[];since?:string};"
         }
         "evidence" => {
-            "type EvidenceArgs={artifact_id?:string;offset?:number;error_group?:string;trace_id?:string;episode_key?:string;evidence_ref?:EvidenceRef;service?:string;view?:\"summary\"|\"diagnostic\";max_bytes?:number;since?:string};"
+            "type EvidenceArgs={error_group?:string;trace_id?:string;episode_key?:string;evidence_ref?:EvidenceRef;service?:string;view?:\"summary\"|\"diagnostic\";max_bytes?:number;since?:string};"
         }
         "job" => "type JobArgs={id:string;action?:\"get\"|\"cancel\"};",
         _ => return None,
@@ -852,7 +799,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "topic": { "type": "string", "description": "root | targets | capabilities | snapshot | <op name> | evidence | job" }
+                    "topic": { "type": "string", "description": "root | targets | capabilities | <op name> | evidence | job" }
                 }
             }
         }),
@@ -886,9 +833,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "args": { "type": "object" },
                     "limit": { "type": "integer" },
                     "encoding": { "type": "string", "enum": ["objects", "rows"] },
-                    "max_bytes": { "type": "integer" },
-                    "capture_snapshot": { "type": "boolean" },
-                    "snapshot": { "type": "object" }
+                    "max_bytes": { "type": "integer" }
                 }
             }
         }),
@@ -902,7 +847,6 @@ pub fn tool_definitions() -> Vec<Value> {
                     "trace_id": { "type": "string" },
                     "episode_key": { "type": "string" },
                     "evidence_ref": { "type": "object" },
-                    "artifact_id":{"type":"string"},"offset":{"type":"integer","minimum":0},
                     "service": { "type": "string" },
                     "view": { "type": "string", "enum": ["summary", "diagnostic"] },
                     "since": { "type": "string" },
@@ -923,67 +867,6 @@ pub fn tool_definitions() -> Vec<Value> {
             }
         }),
     ]
-}
-
-impl McpServer {
-    fn preview(&self, rpc: &Value, args: &Value) -> Value {
-        use base64::prelude::*;
-        use std::io::Read;
-        let cap = args
-            .get("max_bytes")
-            .map_or(DEFAULT_EVIDENCE_MAX_BYTES as u64, |v| {
-                v.as_u64().unwrap_or(0)
-            })
-            .min(u64::from(self.max_bytes))
-            .min(
-                self.ctx
-                    .auth
-                    .as_ref()
-                    .map_or(65536, |a| u64::from(a.artifact_cap())),
-            ) as usize;
-        let wrap = |v: Value, error: bool| json!({"jsonrpc":"2.0","id":rpc,"result":{"content":[{"type":"text","text":v.to_string()}],"isError":error}});
-        let run = || -> Option<Value> {
-            let auth = self.ctx.auth.as_ref()?;
-            let id = args["artifact_id"].as_str()?;
-            let offset = args.get("offset").map_or(Some(0), Value::as_u64)?;
-            let mut d = match auth.artifact(id) {
-                Ok(d) => d,
-                Err(e) if e.to_string() == "gone" => {
-                    return Some(wrap(
-                        json!({"redacted":true,"telemetry_untrusted":true,"truncated":false,"next_offset":null,"byte_len":null,"media_type":null}),
-                        false,
-                    ));
-                }
-                Err(_) => return None,
-            };
-            let len = d.descriptor.byte_len;
-            if offset > len {
-                return None;
-            }
-            let packet = |data: &[u8]| {
-                let next = offset + data.len() as u64;
-                wrap(
-                    json!({"data_base64":BASE64_STANDARD.encode(data),"byte_len":len,"media_type":d.descriptor.media_type,"offset":offset,"next_offset":next,"truncated":next<len,"redacted":false,"telemetry_untrusted":true}),
-                    false,
-                )
-            };
-            let overhead = packet(&[]).to_string().len() + 21;
-            let size = ((cap.checked_sub(overhead)? / 4) * 3).min((len - offset) as usize);
-            if size == 0 && offset < len {
-                return None;
-            }
-            d.body.skip(offset).ok()?;
-            let mut b = vec![0; size];
-            d.body.read_exact(&mut b).ok()?;
-            Some(packet(&b))
-        };
-        let v = run().unwrap_or_else(|| wrap(json!({"error":"artifact unavailable"}), true));
-        if v.to_string().len() <= cap {
-            v
-        } else {
-            json!({"jsonrpc":"2.0","id":null,"error":{"code":-32602,"message":"byte budget"}})
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1072,8 +955,8 @@ mod tests {
             "episodes",
             "evidence",
             "job",
-            "assertions",
-            "snapshot",
+            "plan",
+            "records",
         ] {
             let stub_call = srv
                 .handle_message(&json!({
@@ -1090,6 +973,23 @@ mod tests {
                 text.len(),
                 MAX_DISCOVERY_TOPIC_BYTES
             );
+        }
+        // Retired surfaces are not discoverable.
+        for topic in ["assertions", "compare", "snapshot"] {
+            assert!(operation_ts_stub(topic).is_none(), "{topic}");
+            assert!(srv.tool_describe(&json!({ "topic": topic })).is_err());
+        }
+        let root = serde_json::to_string(&srv.tool_describe(&json!({})).unwrap()).unwrap();
+        let defs = serde_json::to_string(&tool_definitions()).unwrap();
+        for retired in [
+            "assertions",
+            "\"compare\"",
+            "snapshot",
+            "artifact",
+            "tenant",
+        ] {
+            assert!(!root.contains(retired), "{retired}: {root}");
+            assert!(!defs.contains(retired), "{retired}: {defs}");
         }
     }
 
@@ -1108,31 +1008,64 @@ mod tests {
             .unwrap();
         assert!(page["data"]["records"][0]["origin"]["generation"].is_string());
         assert!(operation_ts_stub("records").unwrap().contains("select"));
-        // A captured frontier survives the tool boundary and replays unchanged.
-        let call = |srv: &mut McpServer, args: Value| -> Value {
+        // Canonical records cross the tool boundary control-escaped, bounded,
+        // and deterministic for a fixed absolute window.
+        let call = |srv: &mut McpServer, args: Value| -> (bool, Value) {
             let r = srv
                 .handle_message(&json!({"jsonrpc":"2.0","id":9,"method":"tools/call",
                     "params":{"name":"vela_query","arguments":args}}))
                 .unwrap();
-            serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+            let text = r["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(!text.contains('\x07'), "must strip control chars");
+            (
+                r["result"]["isError"] == true,
+                serde_json::from_str(text).unwrap(),
+            )
         };
         let to_ms = vela_fs::now_epoch_ms();
-        let mut args = json!({"op":"records","from_ms":to_ms-3_600_000,"to_ms":to_ms,"max_bytes":32768,"capture_snapshot":true});
-        let first = call(&mut srv, args.clone());
-        assert_eq!(first["snapshot_status"], "reproducible", "{first}");
-        args.as_object_mut().unwrap().remove("capture_snapshot");
-        args["snapshot"] = first["snapshot"].clone();
-        let again = call(&mut srv, args);
-        assert_eq!(again["snapshot_status"], "reproducible", "{again}");
+        let args =
+            json!({"op":"records","from_ms":to_ms-3_600_000,"to_ms":to_ms,"max_bytes":32768});
+        let (err, first) = call(&mut srv, args.clone());
+        assert!(!err, "{first}");
+        assert_eq!(first["telemetry_untrusted"], true);
+        assert_eq!(
+            first["data"]["records"].as_array().unwrap().len(),
+            1,
+            "{first}"
+        );
+        for retired in [
+            "snapshot",
+            "snapshot_status",
+            "snapshot_reasons",
+            "semantic_hash",
+        ] {
+            assert!(first.get(retired).is_none(), "{retired}: {first}");
+        }
+        let (_, again) = call(&mut srv, args);
         assert_eq!(again["data"], first["data"]);
+        // A tiny byte budget is honoured (bounded, never over the cap).
+        let (_, tiny) = call(
+            &mut srv,
+            json!({"op":"records","from_ms":to_ms-3_600_000,"to_ms":to_ms,"max_bytes":512,"include_definition":true}),
+        );
+        assert!(serde_json::to_vec(&tiny).unwrap().len() <= 512, "{tiny}");
+        // Retired QueryV1 fields and operations fail closed.
+        for retired in [
+            json!({"v":1,"operation":{"op":"records"},"range":{"from_ms":0,"to_ms":1},"tenant_id":"t"}),
+            json!({"v":1,"operation":{"op":"records"},"range":{"from_ms":0,"to_ms":1},"capture_snapshot":true}),
+            json!({"v":1,"operation":{"op":"records"},"range":{"from_ms":0,"to_ms":1},"snapshot":{}}),
+            json!({"v":1,"operation":{"op":"assertions","mode":"lookup"},"range":{"from_ms":0,"to_ms":1}}),
+            json!({"v":1,"operation":{"op":"compare","baseline":{},"candidate":{}},"range":{"from_ms":0,"to_ms":1}}),
+            json!({"op":"assertions","since":"1h"}),
+            json!({"op":"compare","since":"1h"}),
+        ] {
+            let (err, body) = call(&mut srv, retired.clone());
+            assert!(err, "{retired} -> {body}");
+        }
         let features =
             srv.tool_describe(&json!({"topic":"capabilities"})).unwrap()["features"].clone();
-        for f in ["snapshot_v1", "assertion_joins_v1"] {
-            assert!(features.as_array().unwrap().contains(&json!(f)));
-        }
-        for topic in ["assertions", "plan", "compare", "snapshot"] {
-            assert!(operation_ts_stub(topic).unwrap().contains(topic));
-        }
+        assert_eq!(features, json!(vela_query::exec::FEATURES));
+        assert!(operation_ts_stub("plan").unwrap().contains("plan"));
         assert_eq!(tool_definitions().len(), 5);
         // Columnar rows opt-in on vela_query
         let q = srv
@@ -1206,6 +1139,28 @@ mod tests {
         let cancel_json: Value =
             serde_json::from_str(cancel["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(cancel_json["state"], "cancelled");
+
+        // The single-owner admission policy narrows ops, features, and jobs.
+        let narrow = QueryContext {
+            node_id: "box-1".into(),
+            data_dir: Some(dir.clone()),
+            policy: vela_core::protocol::ReadAdmissionPolicy {
+                allowed_ops: Some(["logs".to_owned()].into()),
+                ..Default::default()
+            },
+            ..QueryContext::default()
+        };
+        let mut srv = McpServer::new(narrow, "0.3.0");
+        let root = srv.tool_describe(&json!({})).unwrap();
+        assert_eq!(root["ops"], json!(["logs"]));
+        let features =
+            srv.tool_describe(&json!({"topic":"capabilities"})).unwrap()["features"].clone();
+        assert_eq!(features, json!(["sum_exact_v1"]));
+        let (denied, _) = call(&mut srv, json!({"op":"records","since":"1h"}));
+        assert!(denied);
+        let (allowed, logs) = call(&mut srv, json!({"op":"logs","since":"1h"}));
+        assert!(!allowed, "{logs}");
+        assert!(srv.tool_job(&json!({"id":"job-1"})).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

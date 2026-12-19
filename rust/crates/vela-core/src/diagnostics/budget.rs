@@ -104,14 +104,12 @@ fn clip(v: &mut Value, max: usize) -> bool {
 }
 
 fn exception(k: &str) -> bool {
-    k.starts_with("exception.")
-        || k.starts_with("vela.exception.")
-        || k.starts_with("clio.exception.")
+    k.starts_with("exception.") || k.starts_with("vela.exception.")
 }
 fn bound_evidence(m: &mut Fields, depth: u8, d: &mut Drops) {
     m.retain(|k, v| {
         match k.as_str() {
-            "vela.exception.frames" | "clio.exception.frames" | "exception.frames" | "frames" => {
+            "vela.exception.frames" | "exception.frames" | "frames" => {
                 let inner = if v.get("frames").is_some() {
                     &mut v["frames"]
                 } else {
@@ -147,9 +145,7 @@ fn bound_evidence(m: &mut Fields, depth: u8, d: &mut Drops) {
                     return false;
                 }
             }
-            "vela.exception.cause_depth"
-            | "clio.exception.cause_depth"
-            | "exception.cause_depth" => {
+            "vela.exception.cause_depth" | "exception.cause_depth" => {
                 if v.as_u64().unwrap_or(4) > 3 {
                     d.stack(1);
                     *v = json!(3);
@@ -160,9 +156,7 @@ fn bound_evidence(m: &mut Fields, depth: u8, d: &mut Drops) {
             | "exception.cause"
             | "exception.causes"
             | "vela.exception.cause"
-            | "vela.exception.causes"
-            | "clio.exception.cause"
-            | "clio.exception.causes" => {
+            | "vela.exception.causes" => {
                 if depth >= 3 {
                     d.stack(1);
                     return false;
@@ -209,11 +203,7 @@ fn fit_evidence(m: &mut Fields, max: usize, d: &mut Drops) {
         }
     }
     let mut bytes = size(m);
-    for key in [
-        "vela.exception.frames",
-        "clio.exception.frames",
-        "exception.frames",
-    ] {
+    for key in ["vela.exception.frames", "exception.frames"] {
         if let Some(v) = m.get_mut(key) {
             let inner = if v.get("frames").is_some() {
                 &mut v["frames"]
@@ -294,7 +284,7 @@ pub fn project(
     let failure = signal.failure(&r.attributes);
     scrub_record(r);
     let mut attrs = std::mem::take(&mut r.attributes);
-    let reserved = |k: &str| k.starts_with("vela.error.") || k.starts_with("clio.error.");
+    let reserved = |k: &str| k.starts_with("vela.error.");
     let (mut any_reserved, mut any_exception) = (false, false);
     for k in attrs.keys() {
         any_reserved |= reserved(k);
@@ -325,12 +315,7 @@ pub fn project(
             if exception(k)
                 || matches!(
                     k.as_str(),
-                    "error.fingerprint"
-                        | "vela.episode_key"
-                        | "clio.episode_key"
-                        | "vela.breadcrumbs"
-                        | "clio.breadcrumbs"
-                        | "breadcrumbs"
+                    "error.fingerprint" | "vela.episode_key" | "vela.breadcrumbs" | "breadcrumbs"
                 )
             {
                 attrs.entry(k.clone()).or_insert_with(|| v.clone());

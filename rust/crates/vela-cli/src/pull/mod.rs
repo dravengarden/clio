@@ -36,8 +36,6 @@ The target_id label and the up and scrape_* metrics are reserved. Run under a
 separate account with private state and delegated socket access. Journal access
 is needed only with source, pull_unit and serve_unit configured."#)]
 pub struct Args {
-    #[arg(long)]
-    meta: bool,
     #[arg(long, global = true)]
     config: Option<PathBuf>,
     #[command(subcommand)]
@@ -243,9 +241,6 @@ impl Config {
                 }
                 let next = State::After(last);
                 self.save(&next).map_err(Failure::uncertain)?;
-                if count > 0 {
-                    vela_meta::emit(vela_meta::Event::Ingest(count as u64));
-                }
                 *state = next;
                 Ok(if end { Step::CaughtUp } else { Step::More })
             }
@@ -322,10 +317,6 @@ pub fn run(args: Args) -> Result<()> {
             ensure!(Some(source) == cfg.source.as_ref(), "unknown source");
         }
         None => {}
-    }
-    if args.meta && args.action.is_none() {
-        fs_security::ensure_private_dir(&cfg.state_dir)?;
-        vela_meta::start(&cfg.state_dir, vela_meta::Role::Pull, &[])?;
     }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

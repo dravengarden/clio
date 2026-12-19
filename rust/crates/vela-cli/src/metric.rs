@@ -80,7 +80,7 @@ pub struct Query {
 #[allow(clippy::needless_pass_by_value)]
 fn fail(e: Error) -> ! {
     println!("{}", json!({"ok":false,"diagnostics":[e]}));
-    crate::exit_with_meta(2)
+    crate::exit(2)
 }
 fn duration(s: &str) -> u64 {
     s.parse()
@@ -199,7 +199,7 @@ pub fn plan_query(
         )
         .unwrap_or_else(|e| fail(e));
         println!("{}", json!({"ok":true,"plan":c.plan,"types":c.types}));
-        crate::exit_with_meta(0)
+        crate::exit(0)
     }
     run(&c, common, grid, explain, None)
 }
@@ -255,7 +255,7 @@ fn run(
                 "{}",
                 json!({"ok":true,"plan":c.plan,"types":c.types,"cost":cost,"active_limits":pace.limits})
             );
-            crate::exit_with_meta(0)
+            crate::exit(0)
         }
     } else {
         let (mut snap, series, cost) = if diag.is_some() {
@@ -266,8 +266,7 @@ fn run(
             metric_series(&common.dir, c, grid, &pace, explain).unwrap_or_else(|e| fail(e))
         };
         // Optional sizing counters stay off the diagnostic JSON stream.
-        if (std::env::var_os("VELA_METRIC_SIZING").is_some()
-            || std::env::var_os("CLIO_METRIC_SIZING").is_some())
+        if std::env::var_os("VELA_METRIC_SIZING").is_some()
             && let Some(c) = &cost
         {
             eprintln!(
@@ -280,14 +279,14 @@ fn run(
                 "{}",
                 json!({"coverage":snap.coverage,"reasons":["raw_unavailable"],"sources_tried":[ROOT],"limits":pace.limits,"truncated":false,"results":[]})
             );
-            crate::exit_with_meta(1)
+            crate::exit(1)
         }
         if explain {
             println!(
                 "{}",
                 json!({"ok":true,"plan":c.plan,"types":c.types,"cost":cost,"active_limits":pace.limits,"coverage":snap.coverage,"reasons":snap.reasons,"sources_tried":[ROOT]})
             );
-            crate::exit_with_meta(snap.coverage.exit_code())
+            crate::exit(snap.coverage.exit_code())
         }
         let records = std::mem::take(&mut snap.records);
         data = snap.evidence();
@@ -326,11 +325,11 @@ fn run(
     // Standard output by itself writes a kilobyte at a time.
     let mut stdout = std::io::BufWriter::with_capacity(1 << 16, std::io::stdout().lock());
     if serde_json::to_writer(&mut stdout, &out).is_err() || stdout.flush().is_err() {
-        crate::exit_with_meta(1)
+        crate::exit(1)
     }
     drop(stdout);
     println!();
-    crate::exit_with_meta(out.coverage.exit_code())
+    crate::exit(out.coverage.exit_code())
 }
 #[derive(Default)]
 struct Stats {
@@ -601,5 +600,5 @@ fn inspect(
         "{}",
         json!({"results":results,"coverage":coverage,"reasons":reasons,"sources_tried":d.sources_tried,"from_ns":from,"through_ns":to,"limits":pace.limits,"limit":limit,"truncated":truncated,"throttled_ms":pace.throttled_ms()})
     );
-    crate::exit_with_meta(coverage.exit_code())
+    crate::exit(coverage.exit_code())
 }

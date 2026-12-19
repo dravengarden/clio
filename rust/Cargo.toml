@@ -6,7 +6,6 @@ members = [
     "crates/vela-promql",
     "crates/vela-cel",
     "crates/vela-core",
-    "crates/vela-meta",
     "crates/vela-fs",
     "crates/vela-otlp",
     "crates/vela-sources",
@@ -26,7 +25,6 @@ rust-version = "1.97"
 authors = ["dravengarden"]
 
 [workspace.dependencies]
-vela-observability-wasm = { path = "crates/vela-wasm", version = "=0.3.0" }
 vela-observability-compute = { path = "crates/vela-compute", version = "=0.3.0" }
 vela-observability-promql = { path = "crates/vela-promql", version = "=0.3.0" }
 vela-observability-cel = { path = "crates/vela-cel", version = "=0.3.0" }
@@ -54,7 +52,6 @@ webpki-roots = "1"
 ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
 zstd = { version = "0.13", default-features = false }
 vela-observability-core = { path = "crates/vela-core", version = "=0.3.0" }
-vela-observability-meta = { path = "crates/vela-meta", version = "=0.3.0" }
 vela-observability-fs = { path = "crates/vela-fs", version = "=0.3.0" }
 vela-observability-otlp = { path = "crates/vela-otlp", version = "=0.3.0" }
 vela-observability-sources = { path = "crates/vela-sources", version = "=0.3.0" }

@@ -97,6 +97,31 @@ fn exec_hello_policy_and_offline_roundtrip() {
             .unwrap();
     assert_eq!(hello["node"], "node-a");
     assert_eq!(hello["ops"], json!(["status", "logs"]));
+    // Only features the allowed operations can use; never retired ones.
+    assert_eq!(hello["features"], json!(["sum_exact_v1"]));
+    assert_eq!(
+        hello["store_node_id"],
+        vela_fs::node_id::resolve(&d.0).unwrap()
+    );
+    let full: Value = serde_json::from_str(&d.run(&["exec", "--hello"], "", 0)).unwrap();
+    for feature in [
+        "plan_v1",
+        "records_cursor_v1",
+        "trace_cursor_v1",
+        "sum_exact_v1",
+    ] {
+        assert!(
+            full["features"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f == feature),
+            "{full}"
+        );
+    }
+    for retired in ["assertions", "compare"] {
+        assert!(!full["ops"].as_array().unwrap().iter().any(|f| f == retired));
+    }
     let now = now_epoch_ms();
     let query = |op: &str| {
         json!({"v":1,"operation":{"op":op},"range":{"from_ms":now-60000,"to_ms":now}}).to_string()
@@ -190,6 +215,8 @@ fn status_targets_slow_and_release_comparison() {
         "../../../../examples/targets.toml"
     ))
     .unwrap();
+    vela_query::exec::ExecPolicy::parse_toml(include_str!("../../../../examples/exec-policy.toml"))
+        .unwrap();
 }
 
 #[test]
@@ -446,94 +473,91 @@ fn federation_retains_local_answer_on_timeout() {
 }
 
 #[test]
-fn records_and_meta_report_preserve_stdout_and_private_state() {
+fn records_preserve_stdout_and_private_state() {
     let data = Data::new("records");
     let before = fs::read_dir(&data.0).unwrap().count();
-    for report in [false, true] {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_vela"));
-        cmd.current_dir(&data.0).args([
+    let output = Command::new(env!("CARGO_BIN_EXE_vela"))
+        .current_dir(&data.0)
+        .args([
             "records",
             "--data-dir",
             ".",
             "--select",
             "origin,trace_id",
             "--json",
-        ]);
-        if report {
-            cmd.arg("--meta-report");
-        }
-        let output = cmd.output().unwrap();
-        assert!(output.status.success(), "{output:?}");
-        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(result["data"]["records"].as_array().unwrap().len(), 4);
-        assert_eq!(
-            String::from_utf8(output.stderr).unwrap().lines().count(),
-            usize::from(report)
-        );
-        assert_eq!(fs::read_dir(&data.0).unwrap().count(), before);
-    }
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["data"]["records"].as_array().unwrap().len(), 4);
+    assert!(output.stderr.is_empty(), "{output:?}");
+    // Readers never write, not even the store identity.
+    assert_eq!(fs::read_dir(&data.0).unwrap().count(), before);
+    data.run(&["records", "--data-dir", ".", "--meta-report"], "", 2);
 }
 
 #[test]
-fn assertion_cli_busy_and_exec_tenant() {
-    let fixture = Data::new("assertion");
-    let v = json!({"target":{"type":"entity","kind":"x","id":"y"},"key":"label","lineage_id":"test","revision":"1","assertion_id":"a","op":{"type":"set","value":{"type":"bool","value":false}}});
-    let args = ["assert", "put", "--data-dir", "."];
-    assert!(fixture.run(&args, &v.to_string(), 0).contains("created"));
-    let owner =
-        vela_fs::assertions::Owner::open(&fixture.0, vela_fs::assertions::Limits::default())
-            .unwrap();
-    fixture.run(&args, &v.to_string(), 1);
-    let query=json!({"v":1,"range":{"from_ms":0,"to_ms":1},"operation":{"op":"assertions","mode":"latest"},"tenant_id":"other"}).to_string();
-    let res = fixture.run(&["exec", "--data-dir", "."], &query, 0);
-    assert!(res.contains("\"source\":\"cli\""));
-    fs::write(
-        fixture.0.join("policy.toml"),
-        "tenant_id='other'\ndata_dir='.'",
-    )
-    .unwrap();
-    assert!(
-        !fixture
-            .run(&["exec", "--policy", "policy.toml"], &query, 0)
-            .contains("label")
-    );
-    drop(owner);
-}
-
-#[test]
-fn artifact_cli_and_final_rpc_preview_budget() {
-    let d = Data::new("artifact");
-    fs::write(d.0.join("file"), vec![42; 8000]).unwrap();
-    let put: Value =
-        serde_json::from_str(&d.run(&["artifact", "put", "file", "--data-dir", "."], "", 0))
-            .unwrap();
-    let id = put["artifact_id"].as_str().unwrap();
-    assert_eq!(
-        d.run(&["artifact", "get", id, "--data-dir", "."], "", 0),
-        "*".repeat(8000)
-    );
-    let input=json!({"jsonrpc":"2.0","id":"quoted\"","method":"tools/call","params":{"name":"vela_evidence","arguments":{"artifact_id":id,"max_bytes":512,"offset":7}}}).to_string();
-    for (flags, denied) in [
-        (&[][..], true),
-        (&["--allow-artifact-evidence", "--tenant-id", "b"][..], true),
-        (&["--allow-artifact-evidence"][..], false),
+fn retired_commands_fields_and_policies_are_refused() {
+    let d = Data::new("retired");
+    for args in [
+        &["assert", "put", "--data-dir", "."][..],
+        &["artifact", "put", "file", "--data-dir", "."],
+        &["snapshot", "capture", "--data-dir", "."],
+        &["pin", "list", "--data-dir", "."],
+        &["ingest", "--stream", "logs/x"],
+        &["serve", "--meta-state-dir", "."],
+        &["pull", "--meta"],
+        &["mcp", "--stdio", "--tenant-id", "b"],
+        &["mcp", "--stdio", "--allow-artifact-evidence"],
     ] {
-        let mut args = vec!["mcp", "--stdio", "--data-dir", "."];
-        args.extend_from_slice(flags);
-        let out = d.run(&args, &input, 0);
-        assert!(out.len() <= 512);
-        let rpc: Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(rpc["result"]["isError"], denied);
-        if !denied {
-            let v: Value =
-                serde_json::from_str(rpc["result"]["content"][0]["text"].as_str().unwrap())
-                    .unwrap();
-            assert_eq!(v["truncated"], true);
-            assert_eq!(v["telemetry_untrusted"], true);
-            assert_eq!(
-                v["next_offset"],
-                7 + v["data_base64"].as_str().unwrap().len() / 4 * 3
-            );
-        }
+        d.run(args, "", 2);
     }
+    let now = now_epoch_ms();
+    for extra in [
+        json!({"tenant_id":"other"}),
+        json!({"capture_snapshot":true}),
+        json!({"snapshot":{}}),
+    ] {
+        let mut q =
+            json!({"v":1,"range":{"from_ms":now-1000,"to_ms":now},"operation":{"op":"status"}});
+        q.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        assert!(
+            d.run(&["exec", "--data-dir", "."], &q.to_string(), 1)
+                .is_empty()
+        );
+    }
+    for op in [
+        json!({"op":"assertions","mode":"latest"}),
+        json!({"op":"compare","baseline":{},"candidate":{}}),
+    ] {
+        let q = json!({"v":1,"range":{"from_ms":now-1000,"to_ms":now},"operation":op});
+        assert!(
+            d.run(&["exec", "--data-dir", "."], &q.to_string(), 1)
+                .is_empty()
+        );
+    }
+    fs::write(d.0.join("policy.toml"), "tenant_id='other'\ndata_dir='.'").unwrap();
+    let q = json!({"v":1,"range":{"from_ms":now-1000,"to_ms":now},"operation":{"op":"status"}});
+    assert!(
+        d.run(&["exec", "--policy", "policy.toml"], &q.to_string(), 1)
+            .is_empty()
+    );
+}
+
+#[test]
+fn final_rpc_preview_budget() {
+    let d = Data::new("preview");
+    let input=json!({"jsonrpc":"2.0","id":"quoted\"","method":"tools/call","params":{"name":"vela_evidence","arguments":{"artifact_id":"x".repeat(4096),"max_bytes":512}}}).to_string();
+    let out = d.run(
+        &["mcp", "--stdio", "--data-dir", ".", "--max-bytes", "512"],
+        &input,
+        0,
+    );
+    assert!(out.len() <= 512, "{out}");
+    let rpc: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(rpc["id"], "quoted\"");
+    assert_eq!(rpc["result"]["isError"], true);
 }

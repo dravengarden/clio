@@ -1233,7 +1233,6 @@ dependencies = [
  "vela-observability-core",
  "vela-observability-fs",
  "vela-observability-mcp",
- "vela-observability-meta",
  "vela-observability-otlp",
  "vela-observability-promql",
  "vela-observability-query",
@@ -1298,17 +1297,12 @@ name = "vela-observability-mcp"
 version = "0.3.0"
 dependencies = [
  "anyhow",
- "base64",
  "serde",
  "serde_json",
  "vela-observability-core",
  "vela-observability-fs",
  "vela-observability-query",
 ]
-
-[[package]]
-name = "vela-observability-meta"
-version = "0.3.0"
 
 [[package]]
 name = "vela-observability-otlp"
@@ -1354,7 +1348,6 @@ dependencies = [
 name = "vela-observability-server"
 version = "0.3.0"
 dependencies = [
- "anyhow",
  "bytes",
  "flate2",
  "hmac",
@@ -1363,7 +1356,6 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
- "prost",
  "serde",
  "serde_json",
  "sha2",
@@ -1375,11 +1367,8 @@ dependencies = [
  "vela-observability-compute",
  "vela-observability-core",
  "vela-observability-fs",
- "vela-observability-mcp",
- "vela-observability-meta",
  "vela-observability-otlp",
  "vela-observability-promql",
- "vela-observability-query",
 ]
 
 [[package]]
@@ -1389,7 +1378,6 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
- "ureq",
  "vela-observability-core",
  "vela-observability-fs",
  "vela-observability-otlp",

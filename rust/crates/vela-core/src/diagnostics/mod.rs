@@ -403,13 +403,12 @@ pub fn group(
         .map(|k| text(attrs, k))
         .find(|v| !v.is_empty())
         .unwrap_or_default();
-    let key = ["error.fingerprint", "vela.episode_key", "clio.episode_key"]
+    let key = ["error.fingerprint", "vela.episode_key"]
         .into_iter()
         .map(|k| text(attrs, k).trim())
         .find(|v| !v.is_empty() && v.len() <= 256);
     let mut frames = attrs
         .get("vela.exception.frames")
-        .or_else(|| attrs.get("clio.exception.frames"))
         .or_else(|| attrs.get("exception.frames"))
         .and_then(|v| v.get("frames").unwrap_or(v).as_array())
         .into_iter()
@@ -605,7 +604,7 @@ fn gen_ai_openinference_golden() {
 }
 
 #[test]
-fn legacy_clio_episode_key_matches_vela_grouping() {
+fn retired_clio_episode_key_is_a_plain_attribute() {
     let sha = |bytes: &[u8]| -> [u8; 32] {
         use sha2::{Digest, Sha256};
         Sha256::digest(bytes).into()
@@ -614,7 +613,7 @@ fn legacy_clio_episode_key_matches_vela_grouping() {
     vela_attrs.insert("vela.episode_key".into(), Value::from("ep-1"));
     let mut clio_attrs = Fields::new();
     clio_attrs.insert("clio.episode_key".into(), Value::from("ep-1"));
-    assert_eq!(
+    assert_ne!(
         group("svc", &vela_attrs, "", "", sha),
         group("svc", &clio_attrs, "", "", sha)
     );

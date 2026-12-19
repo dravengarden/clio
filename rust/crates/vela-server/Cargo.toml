@@ -1,5 +1,6 @@
 [package]
 name = "vela-observability-server"
+publish = false
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,16 +11,12 @@ authors.workspace = true
 readme = "../../../packaging/cargo/vela-observability-server.md"
 keywords = ["opentelemetry", "otlp", "logging", "observability", "webhook"]
 categories = ["development-tools::debugging", "network-programming"]
-description = "Vela local OTLP/HTTP server, TOML configuration validation, and signed remote sinks"
+description = "Vela local OTLP/HTTP server, TOML configuration validation, and signed webhook sinks"
 
 
 [lib]
 name = "vela_server"
 [dependencies]
-vela-observability-meta.workspace = true
-vela-observability-query.workspace = true
-vela-observability-mcp.workspace = true
-anyhow.workspace = true
 vela-observability-core.workspace = true
 vela-observability-compute.workspace = true
 vela-observability-cel.workspace = true
@@ -32,7 +29,6 @@ http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
-prost.workspace = true
 tokio.workspace = true
 hmac.workspace = true
 serde.workspace = true

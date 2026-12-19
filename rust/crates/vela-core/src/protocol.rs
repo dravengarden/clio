@@ -5,7 +5,6 @@
 //! `wasm32-unknown-unknown`.
 
 use crate::diagnostics::Sha256Digest;
-use crate::snapshot::{SnapshotFrontierV1, SnapshotStatus};
 use crate::{Coverage, ExpHistogram, Row, Severity, SuggestedQueryRef, ValidationError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -178,107 +177,11 @@ impl QueryBudget {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct NsRange {
-    pub from_ns: String,
-    pub to_ns: String,
-}
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AssertionQuery {
-    pub mode: String,
-    pub target: Option<crate::assertion::TargetRef>,
-    #[serde(default)]
-    pub targets: Vec<crate::assertion::TargetRef>,
-    pub key: Option<String>,
-    pub lineage_id: Option<String>,
-    pub as_of_recorded_ns: Option<String>,
-    pub recorded_range: Option<NsRange>,
-    pub effective_range: Option<NsRange>,
-    #[serde(default)]
-    pub include_retracted: bool,
-    pub left: Option<String>,
-    pub service: Option<String>,
-    pub filter: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cursor: Option<String>,
-    /// Applied only by the coordinator of `semi_join` and `left_join`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub value_filter: Option<AssertionValueFilter>,
-    /// Set by a federating coordinator: a join leaf returns its unresolved
-    /// candidate variants and left targets instead of a local verdict.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub candidates: Option<bool>,
-}
-impl AssertionQuery {
-    /// Modes that resolve assertions against bounded left-hand telemetry.
-    #[must_use]
-    pub fn joins(&self) -> bool {
-        matches!(self.mode.as_str(), "semi_join" | "left_join")
-    }
-}
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum ChainState {
-    Active,
-    Conflict,
-    Retracted,
-}
-impl ChainState {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Active => "active",
-            Self::Conflict => "conflict",
-            Self::Retracted => "retracted",
-        }
-    }
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AssertionValueFilter {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub eq: Option<crate::assertion::AssertionValue>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub state: Option<ChainState>,
-}
-impl PartialEq for AssertionValueFilter {
-    fn eq(&self, other: &Self) -> bool {
-        // Wire equality: exact typed values, never an approximate float match.
-        self.state == other.state
-            && serde_json::to_value(&self.eq).ok() == serde_json::to_value(&other.eq).ok()
-    }
-}
-impl Eq for AssertionValueFilter {}
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct Cohort {
-    pub time_range: TimeRange,
-    pub targets: Option<Vec<String>>,
-    pub service: Option<String>,
-    pub filter: Option<String>,
-    pub assertion_filter: Option<Value>,
-}
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Comparison {
-    pub baseline: Cohort,
-    pub candidate: Cohort,
-    #[serde(default)]
-    pub metric_fields: Vec<String>,
-    #[serde(default)]
-    pub assertion_keys: Vec<String>,
-    pub min_samples: Option<u64>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op")]
 pub enum OperationV1 {
-    #[serde(rename = "assertions")]
-    Assertions(Box<AssertionQuery>),
     #[serde(rename = "plan")]
     Plan { plan: Value },
-    #[serde(rename = "compare")]
-    Compare(Box<Comparison>),
     #[serde(rename = "status")]
     Status {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -461,7 +364,6 @@ impl OperationV1 {
     #[must_use]
     pub fn cursor(&self) -> Option<&str> {
         match self {
-            Self::Assertions(a) => a.cursor.as_deref(),
             Self::Records { cursor, .. } | Self::Trace { cursor, .. } => cursor.as_deref(),
             _ => None,
         }
@@ -470,8 +372,6 @@ impl OperationV1 {
     #[must_use]
     pub const fn op_name(&self) -> &'static str {
         match self {
-            Self::Assertions(_) => "assertions",
-            Self::Compare(_) => "compare",
             Self::Plan { .. } => "plan",
             Self::Status { .. } => "status",
             Self::Logs { .. } => "logs",
@@ -506,16 +406,6 @@ pub struct QueryV1 {
     pub budget: QueryBudget,
     #[serde(default)]
     pub encoding: OutputEncoding,
-    /// Server-bound tenant identifier (reserved for multi-tenant isolation and
-    /// external metering/quota admission; never trusted from untrusted callers).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tenant_id: Option<String>,
-    /// Return the frontier this query executed under.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub capture_snapshot: Option<bool>,
-    /// Replay strictly under a previously captured frontier.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub snapshot: Option<Box<SnapshotFrontierV1>>,
 }
 
 impl QueryV1 {
@@ -525,87 +415,10 @@ impl QueryV1 {
         }
         self.targets.validate()?;
         self.range.validate()?;
-        if let Some(tenant) = &self.tenant_id {
-            crate::check_non_empty("tenant_id", tenant, 128)?;
-        }
-        self.validate_snapshot()?;
         let invalid = ValidationError::InvalidFormat("invalid_argument");
         match &self.operation {
             OperationV1::Plan { plan } => {
                 if !plan.is_object() || plan.to_string().len() > 49152 {
-                    return Err(invalid);
-                }
-            }
-            OperationV1::Assertions(a) => {
-                use crate::assertion::decimal;
-                if !matches!(a.mode.as_str(), "lookup" | "latest" | "anti_join") && !a.joins()
-                    || (a.value_filter.is_some() || a.candidates.is_some()) && !a.joins()
-                    || a.targets.len() > 256
-                    || a.target.is_some() && !a.targets.is_empty()
-                    || a.targets.iter().chain(&a.target).any(|t| !t.valid())
-                    || a.as_of_recorded_ns
-                        .as_deref()
-                        .is_some_and(|s| decimal(s).is_none())
-                    || a.left
-                        .as_deref()
-                        .is_some_and(|l| !matches!(l, "records" | "traces"))
-                    || a.mode != "lookup"
-                        && (a.cursor.is_some()
-                            || a.recorded_range.is_some()
-                            || a.effective_range.is_some())
-                {
-                    return Err(invalid);
-                }
-                for r in a.recorded_range.iter().chain(&a.effective_range) {
-                    if !matches!((decimal(&r.from_ns),decimal(&r.to_ns)),(Some(f),Some(t)) if f<t) {
-                        return Err(invalid);
-                    }
-                }
-            }
-            OperationV1::Compare(c) => {
-                if c.metric_fields
-                    .iter()
-                    .chain(&c.assertion_keys)
-                    .any(|s| s.is_empty() || s.len() > 128)
-                    || c.metric_fields.iter().collect::<BTreeSet<_>>().len()
-                        != c.metric_fields.len()
-                    || c.assertion_keys.iter().collect::<BTreeSet<_>>().len()
-                        != c.assertion_keys.len()
-                    || c.metric_fields.len() > 8
-                    || c.assertion_keys.len() > 8
-                    || c.metric_fields.is_empty() && c.assertion_keys.is_empty()
-                    || c.min_samples == Some(0)
-                {
-                    return Err(invalid);
-                }
-                let mut union = BTreeSet::new();
-                for cohort in [&c.baseline, &c.candidate] {
-                    if let Some(f) = &cohort.assertion_filter
-                        && f["key"]
-                            .as_str()
-                            .is_none_or(|s| s.is_empty() || s.len() > 128)
-                    {
-                        return Err(invalid);
-                    }
-                    let range = cohort.time_range;
-                    range.validate()?;
-                    if range.from_ms < self.range.from_ms || range.to_ms > self.range.to_ms {
-                        return Err(invalid);
-                    }
-                    if let Some(ids) = &cohort.targets {
-                        if ids.is_empty()
-                            || ids.iter().any(|id| match &self.targets {
-                                TargetSelector::Ids { ids } => !ids.contains(id),
-                                TargetSelector::Local => id != "local",
-                                TargetSelector::Group { .. } => true,
-                            })
-                        {
-                            return Err(invalid);
-                        }
-                        union.extend(ids.iter());
-                    }
-                }
-                if union.len() > usize::from(self.budget.max_targets) {
                     return Err(invalid);
                 }
             }
@@ -683,15 +496,6 @@ impl QueryV1 {
             serde_json::to_value(self).map_err(|_| ValidationError::InvalidFormat("query_v1"))?;
         if let Some(op) = value["operation"].as_object_mut() {
             op.remove("cursor");
-        }
-        if let Some(query) = value.as_object_mut() {
-            query.remove("capture_snapshot");
-            // The captured content stays in the hash. The digests derived from
-            // it do not, so a leaf cursor survives the coordinator's restamp.
-            if let Some(s) = query.get_mut("snapshot").and_then(Value::as_object_mut) {
-                s.remove("snapshot_id");
-                s.remove("semantic_hash");
-            }
         }
         let canonical = canonical_jcs_json(&value);
         let digest = sha256(canonical.as_bytes());
@@ -820,14 +624,6 @@ pub struct ResultV1<T> {
     pub data: T,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<NextHandle>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub semantic_hash: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub snapshot: Option<Box<SnapshotFrontierV1>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub snapshot_status: Option<SnapshotStatus>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub snapshot_reasons: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -947,47 +743,82 @@ pub fn derive_service_status(inputs: StatusInputs) -> (HealthState, HealthState,
 }
 
 // ---------------------------------------------------------------------------
-// Reserved Quota / Entitlement admission SPI (Phase 1 static, Phase 2+ pluggable)
+// Single-owner read admission (shared by stdio MCP, `vela exec`, SSH, and
+// `unix://` leaves before local execution and before federated fan-out).
 // ---------------------------------------------------------------------------
 
+/// Read-admission ceiling for one store owner: allowed operations, maximum
+/// query window (also bounding Plan `evaluation_ms`), forced redaction, and the
+/// budget every admitted query is intersected with. There are no tenant
+/// identities; the gate is the same for every read transport.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum QuotaDecision {
-    Allow { effective_budget: QueryBudget },
-    Deny { reason: String },
-}
-
-pub trait QuotaPolicy: Send + Sync {
-    fn admit(&self, query: &QueryV1) -> QuotaDecision;
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct StaticQuotaPolicy {
+pub struct ReadAdmissionPolicy {
     pub max_budget: QueryBudget,
     pub allowed_ops: Option<BTreeSet<String>>,
     pub max_window_ms: Option<u64>,
+    pub force_redact: bool,
 }
 
-impl QuotaPolicy for StaticQuotaPolicy {
-    fn admit(&self, query: &QueryV1) -> QuotaDecision {
+impl Default for ReadAdmissionPolicy {
+    fn default() -> Self {
+        Self {
+            max_budget: QueryBudget {
+                deadline_ms: u32::MAX,
+                max_targets: u16::MAX,
+                max_rows: u32::MAX,
+                max_bytes: HARD_MAX_RESULT_BYTES,
+                max_groups: u32::MAX,
+            },
+            allowed_ops: None,
+            max_window_ms: None,
+            force_redact: true,
+        }
+    }
+}
+
+impl ReadAdmissionPolicy {
+    /// Admit `query` and return the effective budget, or the refusal reason.
+    pub fn admit(&self, query: &QueryV1) -> Result<QueryBudget, String> {
+        let op = query.operation.op_name();
         if let Some(allowed) = &self.allowed_ops
-            && !allowed.contains(query.operation.op_name())
+            && !allowed.contains(op)
         {
-            return QuotaDecision::Deny {
-                reason: format!("operation `{}` denied by policy", query.operation.op_name()),
-            };
+            return Err(format!("operation `{op}` denied by policy"));
         }
         if let Some(max_win) = self.max_window_ms {
             let win = query.range.to_ms.saturating_sub(query.range.from_ms);
-            if win > max_win
-                || matches!(&query.operation,OperationV1::Plan{plan} if plan["evaluation_ms"].as_u64().is_some_and(|n|n>max_win))
+            if win > max_win {
+                return Err(format!("window {win}ms exceeds policy cap {max_win}ms"));
+            }
+            if let OperationV1::Plan { plan } = &query.operation
+                && let Some(eval) = plan["evaluation_ms"].as_u64()
+                && eval > max_win
             {
-                return QuotaDecision::Deny {
-                    reason: format!("window {win}ms exceeds policy cap {max_win}ms"),
-                };
+                return Err(format!(
+                    "plan evaluation_ms {eval} exceeds policy cap {max_win}ms"
+                ));
             }
         }
-        QuotaDecision::Allow {
-            effective_budget: query.budget.intersect(self.max_budget),
+        Ok(query.budget.intersect(self.max_budget))
+    }
+
+    /// The tighter of two ceilings, as applied by a coordinator before it fans
+    /// a query out to leaves that enforce their own policy again.
+    #[must_use]
+    pub fn intersect(&self, other: &Self) -> Self {
+        let allowed_ops = match (&self.allowed_ops, &other.allowed_ops) {
+            (Some(a), Some(b)) => Some(a.intersection(b).cloned().collect()),
+            (a, b) => a.clone().or_else(|| b.clone()),
+        };
+        let max_window_ms = match (self.max_window_ms, other.max_window_ms) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        Self {
+            max_budget: self.max_budget.intersect(other.max_budget),
+            allowed_ops,
+            max_window_ms,
+            force_redact: self.force_redact || other.force_redact,
         }
     }
 }
@@ -1435,9 +1266,6 @@ mod tests {
             depth: QueryDepth::Summary,
             budget: QueryBudget::default(),
             encoding: OutputEncoding::Objects,
-            tenant_id: Some("tenant-a".into()),
-            capture_snapshot: None,
-            snapshot: None,
         };
         assert_eq!(q.validate(), Ok(()));
         assert_eq!(q.range.to_inclusive_ms(), Ok((1_000, 1_999)));
@@ -1680,39 +1508,128 @@ fn records_projection_validation() {
 }
 
 #[test]
-fn assertion_cursor_hash_plan_size_and_cohort_scope() {
+fn read_admission_enforces_every_ceiling() {
+    let query = |op: Value, to_ms: u64| {
+        serde_json::from_value::<QueryV1>(serde_json::json!({"v":1,"operation":op,"range":{"from_ms":0,"to_ms":to_ms},"budget":{"max_rows":500,"max_bytes":100_000}})).unwrap()
+    };
+    let policy = ReadAdmissionPolicy {
+        max_budget: QueryBudget {
+            max_rows: 20,
+            max_bytes: 8192,
+            ..QueryBudget::default()
+        },
+        allowed_ops: Some(["records".to_owned(), "plan".to_owned()].into()),
+        max_window_ms: Some(1_000),
+        force_redact: true,
+    };
+    let ok = policy
+        .admit(&query(serde_json::json!({"op":"records"}), 1_000))
+        .unwrap();
+    assert_eq!((ok.max_rows, ok.max_bytes), (20, 8192));
+    assert!(
+        policy
+            .admit(&query(serde_json::json!({"op":"logs"}), 10))
+            .unwrap_err()
+            .contains("denied by policy")
+    );
+    assert!(
+        policy
+            .admit(&query(serde_json::json!({"op":"records"}), 1_001))
+            .unwrap_err()
+            .contains("exceeds policy cap")
+    );
+    assert!(
+        policy
+            .admit(&query(
+                serde_json::json!({"op":"plan","plan":{"evaluation_ms":5_000}}),
+                10
+            ))
+            .unwrap_err()
+            .contains("evaluation_ms")
+    );
+    let narrower = ReadAdmissionPolicy {
+        allowed_ops: Some(["plan".to_owned()].into()),
+        max_window_ms: Some(10),
+        ..ReadAdmissionPolicy::default()
+    };
+    let both = policy.intersect(&narrower);
+    assert_eq!(both.allowed_ops, Some(["plan".to_owned()].into()));
+    assert_eq!(both.max_window_ms, Some(10));
+    assert_eq!(both.max_budget.max_rows, 20);
+    assert!(both.force_redact);
+}
+
+#[test]
+fn cursor_excluded_hash_plan_size_and_removed_fields() {
     let query = |op: Value| {
         serde_json::from_value::<QueryV1>(
             serde_json::json!({"v":1,"operation":op,"range":{"from_ms":1,"to_ms":5}}),
         )
+    };
+    let hash = |q: &QueryV1| {
+        q.canonical_hash(|bytes| {
+            use sha2::Digest;
+            sha2::Sha256::digest(bytes).into()
+        })
         .unwrap()
     };
-    let a = query(serde_json::json!({"op":"assertions","mode":"lookup"}));
-    let b = query(serde_json::json!({"op":"assertions","mode":"lookup","cursor":"page"}));
+    let a = query(serde_json::json!({"op":"records"})).unwrap();
+    let b = query(serde_json::json!({"op":"records","cursor":"page"})).unwrap();
+    assert_eq!(hash(&a), hash(&b));
+    // Removing the optional snapshot and tenant fields keeps retained hashes.
     assert_eq!(
-        a.canonical_hash(|bytes| {
-            use sha2::Digest;
-            sha2::Sha256::digest(bytes).into()
-        })
-        .unwrap(),
-        b.canonical_hash(|bytes| {
-            use sha2::Digest;
-            sha2::Sha256::digest(bytes).into()
-        })
-        .unwrap()
+        hash(&a),
+        "sha256:".to_owned()
+            + &hex_lower(&{
+                use sha2::Digest;
+                let digest: [u8; 32] = sha2::Sha256::digest(
+                    canonical_jcs_json(&serde_json::json!({"v":1,"operation":{"op":"records"},"targets":{"mode":"local"},"range":{"from_ms":1,"to_ms":5},"depth":"summary","budget":QueryBudget::default(),"encoding":"objects"})).as_bytes(),
+                )
+                .into();
+                digest
+            })
     );
     assert!(
         query(serde_json::json!({"op":"plan","plan":{"x":"a".repeat(49152)}}))
+            .unwrap()
             .validate()
             .is_err()
     );
-    let valid = serde_json::json!({"time_range":{"from_ms":1,"to_ms":4}});
-    for bad in [
-        serde_json::json!({"time_range":{"from_ms":0,"to_ms":4}}),
-        serde_json::json!({"time_range":{"from_ms":1,"to_ms":4},"targets":["unknown"]}),
+    for removed in [
+        serde_json::json!({"op":"assertions","mode":"lookup"}),
+        serde_json::json!({"op":"compare","baseline":{},"candidate":{}}),
     ] {
-        for (base, candidate) in [(&bad, &valid), (&valid, &bad)] {
-            assert!(query(serde_json::json!({"op":"compare","baseline":base,"candidate":candidate,"metric_fields":["x"]})).validate().is_err());
-        }
+        assert!(query(removed).is_err());
     }
+    for field in ["tenant_id", "capture_snapshot", "snapshot"] {
+        let mut q =
+            serde_json::json!({"v":1,"operation":{"op":"records"},"range":{"from_ms":1,"to_ms":5}});
+        q[field] = serde_json::json!(true);
+        assert!(serde_json::from_value::<QueryV1>(q).is_err());
+    }
+}
+
+/// Preserve dynamic integers before they cross a JSON transport.
+pub fn tag_integers(v: &mut Value) {
+    match v {
+        Value::Object(m) => m.values_mut().for_each(tag_integers),
+        Value::Array(a) => a.iter_mut().for_each(tag_integers),
+        Value::Number(n)
+            if n.as_i64().is_some_and(|i| i.unsigned_abs() >= 1 << 53)
+                || n.as_u64().is_some_and(|i| i >= 1 << 53) =>
+        {
+            *v = serde_json::json!({"@t":if n.is_i64(){"i64"}else{"u64"},"v":n.to_string()});
+        }
+        _ => (),
+    }
+}
+
+#[test]
+fn tag_integers_marks_only_unsafe_integers() {
+    let mut v = serde_json::json!({"a":[1, 9_007_199_254_740_992_u64, -9_007_199_254_740_993_i64, u64::MAX],"b":1.5});
+    tag_integers(&mut v);
+    assert_eq!(
+        v,
+        serde_json::json!({"a":[1,{"@t":"i64","v":"9007199254740992"},{"@t":"i64","v":"-9007199254740993"},{"@t":"u64","v":u64::MAX.to_string()}],"b":1.5})
+    );
 }

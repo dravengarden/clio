@@ -109,3 +109,33 @@ fn single_stream_commands_refuse_a_collection() {
     }
     std::fs::remove_dir_all(data).unwrap();
 }
+
+#[test]
+fn reference_config_passes_preflight() {
+    // The example's `/tmp` data_dir is deliberately refused by the storage
+    // preflight, so check it against a private directory instead.
+    let dir = std::env::temp_dir().join(format!("vela-reference-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("data")).unwrap();
+    let example = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../examples/vela.toml"
+    ))
+    .unwrap();
+    let data_dir = format!("data_dir = {:?}", dir.join("data").to_str().unwrap());
+    assert!(example.contains("data_dir = \"/tmp/vela-example\""));
+    let config = dir.join("vela.toml");
+    std::fs::write(
+        &config,
+        example.replace("data_dir = \"/tmp/vela-example\"", &data_dir),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_vela"))
+        .args(["config", "check", "--json", "--file"])
+        .arg(&config)
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(output.status.success(), "{report}");
+    assert_eq!(report["ok"], true);
+}

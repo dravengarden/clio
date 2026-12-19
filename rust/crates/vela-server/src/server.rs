@@ -82,8 +82,6 @@ struct StatsRefreshState {
 }
 
 struct AppState {
-    _assertion_owner: Option<crate::assertions::Shared>,
-    mapping: Option<Arc<crate::assertions::Queue>>,
     manager: Arc<StreamManager>,
     max_request_bytes: usize,
     body_budget_kib: Arc<Semaphore>,
@@ -248,14 +246,6 @@ pub async fn start_server(
     let _evidence_access = cfg.resolve_evidence_access()?;
     let unix_socket_group = cfg.resolve_unix_socket_group()?;
     cfg.validate_secret_isolation()?;
-    crate::services::validate(cfg).map_err(|e| e.to_string())?;
-    let owner = crate::assertions::open(cfg).map_err(|e| e.to_string())?;
-    let artifacts = crate::artifacts::bind(cfg)
-        .await
-        .map_err(|e| e.to_string())?;
-    let mut services = crate::services::bind(cfg, owner.as_ref())
-        .await
-        .map_err(|e| e.to_string())?;
     if cfg.server.effective_http_listen().is_none() && cfg.server.unix_socket.is_none() {
         return Err(
             "at least one of server.http_listen or server.unix_socket must be configured".into(),
@@ -307,10 +297,6 @@ pub async fn start_server(
         }
     };
 
-    for service in &mut services {
-        service.attach(cfg, &manager).map_err(|e| e.to_string())?;
-    }
-
     // Budget covers overlapping wire (chunked + contiguous), expanded, JSON parse tree,
     // and decoded output buffers so at least one max-size compressed JSON request fits (#12).
     let max_expand = max_request_bytes.saturating_mul(4).min(16 * 1024 * 1024);
@@ -334,8 +320,6 @@ pub async fn start_server(
     let connections_drained = Arc::new(Notify::new());
 
     let state = Arc::new(AppState {
-        mapping: crate::assertions::Queue::start(cfg, owner.clone()),
-        _assertion_owner: owner,
         manager: Arc::clone(&manager),
         max_request_bytes,
         body_budget_kib: Arc::new(Semaphore::new(budget_units)),
@@ -351,12 +335,6 @@ pub async fn start_server(
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let mut accept_tasks = Vec::new();
-    if let Some(listener) = artifacts {
-        accept_tasks.push(tokio::spawn(listener.run()));
-    }
-    for service in services {
-        accept_tasks.push(tokio::spawn(service.run()));
-    }
     let http_addr = tcp_bound.as_ref().map(|(_, a)| *a);
 
     if let Some((listener, _)) = tcp_bound {
@@ -1759,9 +1737,8 @@ async fn handle_otlp(
 
     // Move BOTH `budget_permit` and `req_guard` into `spawn_blocking` so gzip expansion runs
     // off the Tokio runtime AND shutdown/admission wait until ingestion finishes (#2, #14).
-    let received_ns = now_epoch_ms().saturating_mul(1_000_000);
+    let received_ns = monotonic_received_ns();
     let mgr = Arc::clone(&state.manager);
-    let mapping = state.mapping.clone();
     let ingest_res = tokio::task::spawn_blocking(move || {
         let _permit = (budget_permit, memory, slot, limits.work());
         let _guard = req_guard;
@@ -1822,11 +1799,6 @@ async fn handle_otlp(
                         .map_err(map_decode_err)?
                 };
                 drop(payload);
-                if let Some(queue) = mapping {
-                    for (d, r) in &decoded.records {
-                        queue.send(d, r);
-                    }
-                }
                 mgr.record_log_decode_rejections(decoded.rejected);
                 Ok((
                     decoded.rejected,
@@ -2136,6 +2108,16 @@ fn plain_response(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
     resp
 }
 
+/// Receive time for an accepted request. It never goes backwards in this
+/// process, so a continuation cursor's `as_of_received_ns` cut is not undone
+/// by a wall-clock step back.
+fn monotonic_received_ns() -> u64 {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = now_epoch_ms().saturating_mul(1_000_000);
+    LAST.fetch_max(now, std::sync::atomic::Ordering::Relaxed)
+        .max(now)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2256,8 +2238,6 @@ mod tests {
             let cfg = VelaConfig {
                 limits: crate::limits::LimitsConfig::default(),
                 compute: vela_compute::ComputeConfig::default(),
-                query_api: None,
-artifacts_api:None,artifacts:None,assertions_api:None,pins_api: None,assertions:None,
                 machine: "test-host".into(),
                 server: ServerConfig {
                     http_listen: Some("127.0.0.1:0".into()),
@@ -2270,8 +2250,6 @@ artifacts_api:None,artifacts:None,assertions_api:None,pins_api: None,assertions:
                     data_dir: dir.clone(),
                     global_max_bytes: "64 MiB".into(),
                     max_streams: 16,
-                    max_pin_ttl: "30d".into(),
-                    max_pinned_bytes: None,
                     reader_group: None,
                 },
                 signals: SignalsConfig {
@@ -2712,6 +2690,37 @@ redaction:None,
     }
 
     #[test]
+    fn server_startup_initializes_persistent_node_id() {
+        let dir = std::env::temp_dir().join(format!("vela-node-id-serve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg: VelaConfig = toml::from_str(&format!(
+            "machine = 'test-host'\n[server]\nhttp_listen = '127.0.0.1:0'\n[storage]\ndata_dir = '{}'\n",
+            dir.display()
+        ))
+        .unwrap();
+        let node_file = dir.join(vela_fs::node_id::NODE_ID_FILE);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let first = rt.block_on(async {
+            let srv = start_server(&cfg, None).await.expect("start server");
+            let id = std::fs::read_to_string(&node_file).expect("serve persists node-id");
+            srv.shutdown().await;
+            id
+        });
+        assert!(!first.trim().is_empty());
+        assert_eq!(vela_fs::node_id::resolve(&dir).unwrap(), first.trim());
+        // A restart keeps the persisted identity.
+        rt.block_on(async {
+            let srv = start_server(&cfg, None).await.expect("restart server");
+            srv.shutdown().await;
+        });
+        assert_eq!(std::fs::read_to_string(&node_file).unwrap(), first);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn stats_response_with_configured_sink_matches_openapi_schema() {
         let spec_path =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../spec/openapi.yaml");
@@ -2766,8 +2775,8 @@ redaction:None,
             },
             remote_sinks: vec![
                 crate::store_manager::RemoteSinkStats {
-                    name: "otlp-prod".into(),
-                    kind: "otlp_http".into(),
+                    name: "hook-prod".into(),
+                    kind: "webhook".into(),
                     sent: 4,
                     retried: 1,
                     dropped: 0,
@@ -2809,8 +2818,6 @@ redaction:None,
             let cfg = VelaConfig {
                 limits: crate::limits::LimitsConfig::default(),
                 compute: vela_compute::ComputeConfig::default(),
-                query_api: None,
-artifacts_api:None,artifacts:None,assertions_api:None,pins_api: None,assertions:None,
                 machine: "node-r14".into(),
                 server: ServerConfig {
                     http_listen: Some("127.0.0.1:0".into()),
@@ -2823,8 +2830,6 @@ artifacts_api:None,artifacts:None,assertions_api:None,pins_api: None,assertions:
                     data_dir: dir.clone(),
                     global_max_bytes: "64 MiB".into(),
                     max_streams: 16,
-                    max_pin_ttl: "30d".into(),
-                    max_pinned_bytes: None,
                     reader_group: None,
                 },
                 signals: SignalsConfig::default(),
@@ -2996,8 +3001,6 @@ artifacts_api:None,artifacts:None,assertions_api:None,pins_api: None,assertions:
             let priv_cfg = VelaConfig {
                 limits: crate::limits::LimitsConfig::default(),
                 compute: vela_compute::ComputeConfig::default(),
-                query_api: None,
-artifacts_api:None,artifacts:None,assertions_api:None,pins_api: None,assertions:None,
                 machine: "test-host".into(),
                 server: ServerConfig {
                     http_listen: None,
@@ -3010,8 +3013,6 @@ artifacts_api:None,artifacts:None,assertions_api:None,pins_api: None,assertions:
                     data_dir: base.join("priv-data"),
                     global_max_bytes: "64 MiB".into(),
                     max_streams: 4,
-                    max_pin_ttl: "30d".into(),
-                    max_pinned_bytes: None,
                     reader_group: None,
                 },
                 signals: SignalsConfig::default(),
@@ -3034,8 +3035,6 @@ artifacts_api:None,artifacts:None,assertions_api:None,pins_api: None,assertions:
             let cfg = VelaConfig {
                 limits: crate::limits::LimitsConfig::default(),
                 compute: vela_compute::ComputeConfig::default(),
-                query_api: None,
-artifacts_api:None,artifacts:None,assertions_api:None,pins_api: None,assertions:None,
                 machine: "test-host".into(),
                 server: ServerConfig {
                     http_listen: Some("127.0.0.1:0".into()),
@@ -3048,8 +3047,6 @@ artifacts_api:None,artifacts:None,assertions_api:None,pins_api: None,assertions:
                     data_dir: data_dir.clone(),
                     global_max_bytes: "64 MiB".into(),
                     max_streams: 1,
-                    max_pin_ttl: "30d".into(),
-                    max_pinned_bytes: None,
                     reader_group: reader_group_pair.as_ref().map(|(_, n)| n.clone()),
                 },
                 signals: SignalsConfig::default(),
@@ -3319,12 +3316,6 @@ redaction:None,
             let cfg_bad_parent = VelaConfig {
                 limits: crate::limits::LimitsConfig::default(),
                 compute: vela_compute::ComputeConfig::default(),
-                query_api: None,
-                artifacts_api: None,
-                artifacts: None,
-                assertions_api: None,
-                pins_api: None,
-                assertions: None,
                 machine: "test-host".into(),
                 server: ServerConfig {
                     http_listen: Some("127.0.0.1:0".into()),
@@ -3337,8 +3328,6 @@ redaction:None,
                     data_dir: base.join("data-1"),
                     global_max_bytes: "64 MiB".into(),
                     max_streams: 4,
-                    max_pin_ttl: "30d".into(),
-                    max_pinned_bytes: None,
                     reader_group: None,
                 },
                 signals: SignalsConfig::default(),
@@ -3356,12 +3345,6 @@ redaction:None,
             let cfg_same_group = VelaConfig {
                 limits: crate::limits::LimitsConfig::default(),
                 compute: vela_compute::ComputeConfig::default(),
-                query_api: None,
-                artifacts_api: None,
-                artifacts: None,
-                assertions_api: None,
-                pins_api: None,
-                assertions: None,
                 machine: "test-host".into(),
                 server: ServerConfig {
                     http_listen: Some("127.0.0.1:0".into()),
@@ -3374,8 +3357,6 @@ redaction:None,
                     data_dir: base.join("data-2"),
                     global_max_bytes: "64 MiB".into(),
                     max_streams: 4,
-                    max_pin_ttl: "30d".into(),
-                    max_pinned_bytes: None,
                     reader_group: Some(g1),
                 },
                 signals: SignalsConfig::default(),
@@ -3565,8 +3546,6 @@ redaction:None,
                 let bad_cfg = VelaConfig {
                     limits: crate::limits::LimitsConfig::default(),
                     compute: vela_compute::ComputeConfig::default(),
-                    query_api: None,
-artifacts_api:None,artifacts:None,assertions_api:None,pins_api: None,assertions:None,
                     machine: "test-host".into(),
                     server: ServerConfig {
                         http_listen: Some("127.0.0.1:0".into()),
@@ -3579,8 +3558,6 @@ artifacts_api:None,artifacts:None,assertions_api:None,pins_api: None,assertions:
                         data_dir: base.join("data-ro"),
                         global_max_bytes: "32 MiB".into(),
                         max_streams: 4,
-                        max_pin_ttl: "30d".into(),
-                        max_pinned_bytes: None,
                         reader_group: None,
                     },
                     signals: SignalsConfig::default(),
@@ -3613,8 +3590,6 @@ artifacts_api:None,artifacts:None,assertions_api:None,pins_api: None,assertions:
                 let masked_cfg = VelaConfig {
                     limits: crate::limits::LimitsConfig::default(),
                     compute: vela_compute::ComputeConfig::default(),
-                    query_api: None,
-artifacts_api:None,artifacts:None,assertions_api:None,pins_api: None,assertions:None,
                     machine: "test-host".into(),
                     server: ServerConfig {
                         http_listen: None,
@@ -3627,8 +3602,6 @@ artifacts_api:None,artifacts:None,assertions_api:None,pins_api: None,assertions:
                         data_dir: base.join("data-masked"),
                         global_max_bytes: "32 MiB".into(),
                         max_streams: 4,
-                        max_pin_ttl: "30d".into(),
-                        max_pinned_bytes: None,
                         reader_group: None,
                     },
                     signals: SignalsConfig::default(),
@@ -3676,12 +3649,6 @@ artifacts_api:None,artifacts:None,assertions_api:None,pins_api: None,assertions:
             let cfg = VelaConfig {
                 limits: crate::limits::LimitsConfig::default(),
                 compute: vela_compute::ComputeConfig::default(),
-                query_api: None,
-                artifacts_api: None,
-                artifacts: None,
-                assertions_api: None,
-                pins_api: None,
-                assertions: None,
                 machine: "test-host".into(),
                 server: ServerConfig {
                     http_listen: Some("127.0.0.1:0".into()),
@@ -3694,8 +3661,6 @@ artifacts_api:None,artifacts:None,assertions_api:None,pins_api: None,assertions:
                     data_dir: base.join("data"),
                     global_max_bytes: "32 MiB".into(),
                     max_streams: 4,
-                    max_pin_ttl: "30d".into(),
-                    max_pinned_bytes: None,
                     reader_group: None,
                 },
                 signals: SignalsConfig::default(),
@@ -3789,12 +3754,6 @@ artifacts_api:None,artifacts:None,assertions_api:None,pins_api: None,assertions:
                 let bad_cfg = VelaConfig {
                     limits: crate::limits::LimitsConfig::default(),
                     compute: vela_compute::ComputeConfig::default(),
-                    query_api: None,
-                    artifacts_api: None,
-                    artifacts: None,
-                    assertions_api: None,
-                    pins_api: None,
-                    assertions: None,
                     machine: "test-host".into(),
                     server: ServerConfig {
                         http_listen: Some("127.0.0.1:0".into()),
@@ -3807,8 +3766,6 @@ artifacts_api:None,artifacts:None,assertions_api:None,pins_api: None,assertions:
                         data_dir: base.join("data-bad"),
                         global_max_bytes: "32 MiB".into(),
                         max_streams: 4,
-                        max_pin_ttl: "30d".into(),
-                        max_pinned_bytes: None,
                         reader_group: None,
                     },
                     signals: SignalsConfig::default(),
@@ -3828,12 +3785,6 @@ artifacts_api:None,artifacts:None,assertions_api:None,pins_api: None,assertions:
             let ok_cfg = VelaConfig {
                 limits: crate::limits::LimitsConfig::default(),
                 compute: vela_compute::ComputeConfig::default(),
-                query_api: None,
-                artifacts_api: None,
-                artifacts: None,
-                assertions_api: None,
-                pins_api: None,
-                assertions: None,
                 machine: "test-host".into(),
                 server: ServerConfig {
                     http_listen: None,
@@ -3846,8 +3797,6 @@ artifacts_api:None,artifacts:None,assertions_api:None,pins_api: None,assertions:
                     data_dir: base.join("data-ok"),
                     global_max_bytes: "32 MiB".into(),
                     max_streams: 4,
-                    max_pin_ttl: "30d".into(),
-                    max_pinned_bytes: None,
                     reader_group: None,
                 },
                 signals: SignalsConfig::default(),
@@ -3893,12 +3842,6 @@ artifacts_api:None,artifacts:None,assertions_api:None,pins_api: None,assertions:
             let cfg = VelaConfig {
                 limits: crate::limits::LimitsConfig::default(),
                 compute: vela_compute::ComputeConfig::default(),
-                query_api: None,
-                artifacts_api: None,
-                artifacts: None,
-                assertions_api: None,
-                pins_api: None,
-                assertions: None,
                 machine: "test-host".into(),
                 server: ServerConfig {
                     http_listen: None,
@@ -3911,8 +3854,6 @@ artifacts_api:None,artifacts:None,assertions_api:None,pins_api: None,assertions:
                     data_dir: base.join("data"),
                     global_max_bytes: "32 MiB".into(),
                     max_streams: 4,
-                    max_pin_ttl: "30d".into(),
-                    max_pinned_bytes: None,
                     reader_group: Some("staff".into()),
                 },
                 signals: SignalsConfig::default(),
@@ -4023,12 +3964,6 @@ artifacts_api:None,artifacts:None,assertions_api:None,pins_api: None,assertions:
             let cfg = VelaConfig {
                 limits: crate::limits::LimitsConfig::default(),
                 compute: vela_compute::ComputeConfig::default(),
-                query_api: None,
-                artifacts_api: None,
-                artifacts: None,
-                assertions_api: None,
-                pins_api: None,
-                assertions: None,
                 machine: "test-host".into(),
                 server: ServerConfig {
                     http_listen: None,
@@ -4041,8 +3976,6 @@ artifacts_api:None,artifacts:None,assertions_api:None,pins_api: None,assertions:
                     data_dir: base.join("d"),
                     global_max_bytes: "32 MiB".into(),
                     max_streams: 4,
-                    max_pin_ttl: "30d".into(),
-                    max_pinned_bytes: None,
                     reader_group: None,
                 },
                 signals: SignalsConfig::default(),
@@ -4081,8 +4014,6 @@ artifacts_api:None,artifacts:None,assertions_api:None,pins_api: None,assertions:
             let cfg = VelaConfig {
                 limits: crate::limits::LimitsConfig::default(),
                 compute: vela_compute::ComputeConfig::default(),
-                query_api: None,
-artifacts_api:None,artifacts:None,assertions_api:None,pins_api: None,assertions:None,
                 machine: "test-host".into(),
                 server: ServerConfig {
                     http_listen: None,
@@ -4095,8 +4026,6 @@ artifacts_api:None,artifacts:None,assertions_api:None,pins_api: None,assertions:
                     data_dir: dir.join("data"),
                     global_max_bytes: "32 MiB".into(),
                     max_streams: 4,
-                    max_pin_ttl: "30d".into(),
-                    max_pinned_bytes: None,
                     reader_group: None,
                 },
                 signals: SignalsConfig::default(),

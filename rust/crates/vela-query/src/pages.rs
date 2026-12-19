@@ -7,27 +7,134 @@ use super::{
 };
 use anyhow::ensure;
 use base64::prelude::*;
+use serde::{Deserialize, Serialize};
 use vela_core::{Definition, LogRecord, protocol::OriginId};
 use vela_fs::compute::Position;
 
 // The second component is empty for records and the span ID for traces.
 pub(super) type Key = (u64, String, String, String, u64, u64, Option<String>);
-pub(super) fn decode(q: &QueryV1) -> Result<Option<Key>> {
+
+/// Longest cursor a client must carry, independent of the stream count.
+pub(super) const MAX_CURSOR_BYTES: usize = 2048;
+
+/// Fence of one target: its label, canonical store `node_id` (empty when
+/// unverifiable), and newest effective time (ms) retention had removed.
+pub(super) type Fence = (String, String, u64);
+
+/// `records_cursor_v1` / `trace_cursor_v1`: a keyset position with an
+/// `O(1)`-per-target fence, so it stays bounded whatever the stream count.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CursorV1 {
+    v: u8,
+    /// Cursor-excluded `query_hash`: every page of one query shares it.
+    h: String,
+    /// Last key returned.
+    k: Key,
+    /// Records received after this instant are never on any later page.
+    a: String,
+    t: Vec<Fence>,
+}
+
+/// A decoded continuation.
+pub(super) struct Continuation {
+    pub key: Key,
+    pub as_of_received_ns: u64,
+    pub fences: Vec<Fence>,
+}
+
+pub(super) fn decode(q: &QueryV1) -> Result<Option<Continuation>> {
     let Some(cursor) = q.operation.cursor() else {
         return Ok(None);
     };
-    ensure!(cursor.len() <= 2048, "invalid_cursor");
-    let Some((hash, key)) = BASE64_URL_SAFE_NO_PAD
+    ensure!(cursor.len() <= MAX_CURSOR_BYTES, "cursor_too_large");
+    let Some(c) = BASE64_URL_SAFE_NO_PAD
         .decode(cursor)
         .ok()
-        .and_then(|v| serde_json::from_slice::<(String, Key)>(&v).ok())
+        .and_then(|v| serde_json::from_slice::<CursorV1>(&v).ok())
+        .filter(|c| c.v == 1)
     else {
         bail!("invalid_cursor")
     };
-    ensure!(hash == query_hash(q)?, "invalid_cursor");
-    Ok(Some(key))
+    ensure!(c.h == query_hash(q)?, "invalid_cursor");
+    let Ok(as_of_received_ns) = c.a.parse::<u64>() else {
+        bail!("invalid_cursor")
+    };
+    Ok(Some(Continuation {
+        key: c.k,
+        as_of_received_ns,
+        fences: c.t,
+    }))
 }
-use vela_core::assertion::tag_integers as tag;
+
+fn encode(hash: &str, key: &Value, as_of: &Value, fences: &Value) -> Result<String> {
+    let cursor = BASE64_URL_SAFE_NO_PAD.encode(serde_json::to_vec(
+        &json!({"v":1,"h":hash,"k":key,"a":as_of,"t":fences}),
+    )?);
+    ensure!(cursor.len() <= MAX_CURSOR_BYTES, "cursor_too_large");
+    Ok(cursor)
+}
+
+impl Continuation {
+    /// Refuse to continue over a different target set or a store whose
+    /// retention has since removed records this cursor has not returned.
+    pub(super) fn check(&self, current: &[Fence]) -> Result<()> {
+        let labels = |f: &[Fence]| f.iter().map(|t| t.0.clone()).collect::<BTreeSet<_>>();
+        ensure!(
+            labels(&self.fences) == labels(current),
+            "target_membership_changed"
+        );
+        let position_ms = self.key.0 / 1_000_000;
+        for (label, node, pruned) in current {
+            let Some((_, was_node, was_pruned)) = self.fences.iter().find(|f| &f.0 == label) else {
+                bail!("target_membership_changed")
+            };
+            ensure!(
+                node.is_empty() || was_node.is_empty() || node == was_node,
+                "target_membership_changed"
+            );
+            ensure!(
+                *pruned <= *was_pruned || *pruned < position_ms,
+                "cursor_expired"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Canonical identity and retention watermark of the store a context reads.
+pub(super) fn local_fence(ctx: &QueryContext) -> (String, u64) {
+    let node = ctx
+        .data_dir
+        .as_deref()
+        .filter(|d| d.is_dir())
+        .and_then(|d| vela_fs::node_id::resolve(d).ok())
+        .unwrap_or_else(|| ctx.node_id.clone());
+    let (mut dirs, _) = resolve_log_dirs(ctx);
+    dirs.extend(resolve_trace_dirs(ctx).0);
+    let pruned = dirs
+        .iter()
+        .filter_map(vela_fs::pruned_watermark)
+        .max()
+        .unwrap_or(0);
+    (node, pruned)
+}
+
+/// The fence `vela exec --hello` advertises for the store at `data_dir`.
+pub(crate) fn store_fence(data_dir: &std::path::Path) -> std::io::Result<(String, u64)> {
+    let node = vela_fs::node_id::resolve(data_dir)?;
+    let ctx = QueryContext {
+        data_dir: Some(data_dir.to_owned()),
+        ..QueryContext::default()
+    };
+    Ok((node, local_fence(&ctx).1))
+}
+
+fn now_ns() -> u64 {
+    vela_fs::now_epoch_ms().saturating_mul(1_000_000)
+}
+
+use vela_core::protocol::tag_integers as tag;
 fn path_value(v: &Value, key: &str) -> Option<Value> {
     if let Some(prefix) = key.strip_suffix('*') {
         return Some(Value::Object(
@@ -195,6 +302,10 @@ pub(super) struct Page<'a> {
     service: Option<&'a String>,
     cols: Vec<&'a str>,
     after: Option<Key>,
+    /// Set while continuing: later receipts are not part of this query.
+    as_of_received_ns: Option<u64>,
+    /// Newest receipt seen, which page 1 turns into the cursor's cut.
+    max_received_ns: u64,
     found: bool,
     rows: BTreeMap<Key, Value>,
     entries: Vec<TraceTimelineEntry>,
@@ -203,8 +314,8 @@ pub(super) struct Page<'a> {
     more: bool,
 }
 impl<'a> Page<'a> {
-    pub(super) fn new(q: &'a QueryV1) -> Result<Self> {
-        let after = decode(q)?;
+    pub(super) fn new(q: &'a QueryV1, cont: Option<&Continuation>) -> Result<Self> {
+        let after = cont.map(|c| c.key.clone());
         let (trace, filter, service) = match &q.operation {
             OperationV1::Trace { trace_id, .. } => (Some(trace_id), None, None),
             OperationV1::Records {
@@ -224,6 +335,8 @@ impl<'a> Page<'a> {
             cols: q.operation.record_columns(),
             found: after.is_none(),
             after,
+            as_of_received_ns: cont.map(|c| c.as_of_received_ns),
+            max_received_ns: 0,
             rows: BTreeMap::new(),
             entries: Vec::new(),
             used: 0,
@@ -244,9 +357,13 @@ impl<'a> Page<'a> {
         if !(self.q.range.from_ms..self.q.range.to_ms).contains(&(ns / 1_000_000))
             || self.trace.is_some_and(|t| rec.trace_id.as_ref() != Some(t))
             || self.service.is_some_and(|s| rec.to_row(def).service != *s)
+            || self
+                .as_of_received_ns
+                .is_some_and(|cut| rec.received_unix_nano > cut)
         {
             return;
         }
+        self.max_received_ns = self.max_received_ns.max(rec.received_unix_nano);
         let mut key = (
             ns,
             String::new(),
@@ -262,7 +379,7 @@ impl<'a> Page<'a> {
             self.found |= self.after.as_ref() == Some(&key);
             if e.kind == "span" && self.after.as_ref().is_none_or(|a| &key > a) {
                 let meta = e.fields.get("otel.span");
-                let mut span = json!({"trace_id":trace,"span_id":e.span_id,"parent_span_id":e.parent_span_id,"node":label,"stream_id":place.stream,"service":e.service,"name":e.msg,"start_ns":ns.to_string(),"start_ms":e.ts_ms,"duration_ms":e.duration_ms.unwrap_or_default() as u64,"status":meta.and_then(|m|m.get("status")).and_then(Value::as_str).unwrap_or("unset"),"peer_service":e.fields.get("peer.service"),"lifecycle":"ended"});
+                let mut span = json!({"trace_id":trace,"span_id":e.span_id,"parent_span_id":e.parent_span_id,"node":label,"stream_id":place.stream,"service":e.service,"name":e.msg,"start_ns":ns.to_string(),"received_unix_nano":rec.received_unix_nano.to_string(),"start_ms":e.ts_ms,"duration_ms":e.duration_ms.unwrap_or_default() as u64,"status":meta.and_then(|m|m.get("status")).and_then(Value::as_str).unwrap_or("unset"),"peer_service":e.fields.get("peer.service"),"lifecycle":"ended"});
                 if let Some(epoch) = &key.6 {
                     span["origin"] = json!(OriginId {
                         node_id: key.2.clone(),
@@ -313,8 +430,11 @@ impl<'a> Page<'a> {
         }
     }
     /// Project the page. Also returns whether anything was left out.
-    pub(super) fn finish(self, coverage: Coverage) -> Result<(Value, bool)> {
+    pub(super) fn finish(self, coverage: Coverage, fence: &Fence) -> Result<(Value, bool)> {
         ensure!(self.found, "cursor_expired");
+        let as_of = self
+            .as_of_received_ns
+            .unwrap_or_else(|| now_ns().max(self.max_received_ns));
         let (q, after, entries) = (self.q, self.after, self.entries);
         let limit = q.budget.max_rows as usize;
         let mut truncated = self.truncated;
@@ -365,18 +485,25 @@ impl<'a> Page<'a> {
         };
         data["_more"] = self.more.into();
         data["_order"] = json!(order);
+        data["_as_of"] = as_of.to_string().into();
+        data["_fences"] = json!([fence]);
         Ok((data, truncated))
     }
 }
 pub(super) fn scan(ctx: &QueryContext, q: &QueryV1) -> Result<LocalExecTuple> {
-    let mut page = Page::new(q)?;
+    let (node, pruned) = local_fence(ctx);
+    let fence = (ctx.node_id.clone(), node.clone(), pruned);
+    let cont = decode(q)?;
+    if let Some(c) = &cont {
+        c.check(std::slice::from_ref(&fence))?;
+    }
+    let mut page = Page::new(q, cont.as_ref())?;
     let (mut dirs, mut reasons) = resolve_log_dirs(ctx);
     let (more, issues) = resolve_trace_dirs(ctx);
     dirs.extend(more);
     dirs.sort();
     dirs.dedup();
     reasons.extend(issues);
-    let node = super::snapshots::node_id(ctx)?;
     let mut answered = false;
     for dir in dirs {
         let stream = vela_core::batch::digest(
@@ -387,16 +514,22 @@ pub(super) fn scan(ctx: &QueryContext, q: &QueryV1) -> Result<LocalExecTuple> {
                 .as_os_str()
                 .as_encoded_bytes(),
         );
-        let result = super::snapshots::scan(ctx, q, &dir, |pos: &Position, rec, def| {
-            let place = Place {
-                node: &node,
-                stream: &stream,
-                generation: pos.generation,
-                ordinal: pos.last_ordinal,
-                epoch: pos.epoch.as_deref(),
-            };
-            page.observe(&ctx.node_id, &place, rec, def);
-        });
+        let result = vela_fs::compute::visit_committed(
+            &dir,
+            q.range.from_ms,
+            false,
+            &ctx.pacer(),
+            |pos: &Position, rec, def| {
+                let place = Place {
+                    node: &node,
+                    stream: &stream,
+                    generation: pos.generation,
+                    ordinal: pos.last_ordinal,
+                    epoch: pos.epoch.as_deref(),
+                };
+                page.observe(&ctx.node_id, &place, rec, def);
+            },
+        );
         match result {
             Ok(v) => {
                 answered = true;
@@ -412,12 +545,16 @@ pub(super) fn scan(ctx: &QueryContext, q: &QueryV1) -> Result<LocalExecTuple> {
     } else {
         Coverage::Partial
     };
-    let (data, truncated) = page.finish(coverage)?;
+    let (data, truncated) = page.finish(coverage, &fence)?;
     Ok((data, coverage, reasons, truncated, None))
 }
 pub(super) fn finish(mut result: ResultV1<Value>, budget: QueryBudget) -> Result<ResultV1<Value>> {
     let order = std::mem::take(&mut result.data["_order"]);
-    result.data.as_object_mut().unwrap().remove("_order");
+    let as_of = std::mem::take(&mut result.data["_as_of"]);
+    let fences = std::mem::take(&mut result.data["_fences"]);
+    for private in ["_order", "_as_of", "_fences"] {
+        result.data.as_object_mut().unwrap().remove(private);
+    }
     let key = if result.op == "trace" {
         "spans"
     } else if result.data.get("cols").is_some() {
@@ -448,9 +585,7 @@ pub(super) fn finish(mut result: ResultV1<Value>, budget: QueryBudget) -> Result
         }
         let n = result.data[key].as_array().map_or(0, Vec::len);
         if more && n > 0 {
-            let cursor = BASE64_URL_SAFE_NO_PAD
-                .encode(serde_json::to_vec(&(&result.query_hash, &order[n - 1]))?);
-            ensure!(cursor.len() <= 2048, "invalid_cursor");
+            let cursor = encode(&result.query_hash, &order[n - 1], &as_of, &fences)?;
             result.next = Some(NextHandle {
                 cursor: Some(cursor),
                 ..Default::default()
@@ -503,28 +638,20 @@ pub(super) fn finish(mut result: ResultV1<Value>, budget: QueryBudget) -> Result
     }
 }
 
-/// Use each leaf's own continuation. Its normalized hash and tenant may differ
-/// from the coordinator's. Stop as soon as this leaf crosses the global key.
+/// Use each leaf's own continuation. Its normalized hash may differ from the
+/// coordinator's. Stop as soon as this leaf crosses the global key, and drop
+/// every record received after the continuation's cut.
 pub(super) fn target(
     target: &super::ResolvedTarget,
     q: &QueryV1,
+    cont: Option<&Continuation>,
     ctx: &QueryContext,
     deadline: std::time::Duration,
 ) -> (String, super::TargetAttempt, Option<ResultV1<Value>>) {
     let started = std::time::Instant::now();
-    let after = decode(q).ok().flatten();
-    let Some(mut leaf) = super::snapshots::leaf(q, &target.id) else {
-        let attempt = super::TargetAttempt {
-            target: target.id.clone(),
-            via: "snapshot".into(),
-            coverage: Coverage::Unavailable,
-            resolution: super::Resolution::L0,
-            as_of_ms: 0,
-            latency_ms: 0,
-            reason: Some("target_not_in_snapshot".into()),
-        };
-        return (target.id.clone(), attempt, None);
-    };
+    let after = cont.map(|c| c.key.clone());
+    let cut = cont.map(|c| c.as_of_received_ns);
+    let mut leaf = q.clone();
     let name = match &mut leaf.operation {
         OperationV1::Records { select, cursor, .. } => {
             *cursor = None;
@@ -555,7 +682,7 @@ pub(super) fn target(
     };
     let mut found = false;
     let mut offset = 0;
-    let mut frontier = None;
+    let mut max_received = 0_u64;
     loop {
         let (id, mut attempt, res) = super::run_single_target(
             target,
@@ -566,13 +693,6 @@ pub(super) fn target(
         let Some(mut res) = res else {
             return (id, attempt, None);
         };
-        // Later leaf pages must replay the frontier page 1 captured.
-        if leaf.captures()
-            && let Some(s) = &res.snapshot
-        {
-            frontier.clone_from(&res.snapshot);
-            leaf = leaf.replaying((**s).clone());
-        }
         let mut order = vec![];
         let mut kept = vec![];
         if let Some(items) = res.data.get_mut(name).and_then(Value::as_array_mut) {
@@ -596,6 +716,11 @@ pub(super) fn target(
                         .unwrap_or(0)
                         .saturating_mul(1_000_000)
                 });
+                let received = n(&v["received_unix_nano"]).unwrap_or(0);
+                if cut.is_some_and(|cut| received > cut) {
+                    continue;
+                }
+                max_received = max_received.max(received);
                 let origin = &v["origin"];
                 let span = if name == "spans" {
                     v["span_id"].as_str().unwrap_or_default()
@@ -643,9 +768,7 @@ pub(super) fn target(
         if !order.is_empty() || next.is_none() {
             res.data["_order"] = json!(order);
             res.data["_found"] = found.into();
-            if frontier.is_some() {
-                res.snapshot = frontier;
-            }
+            res.data["_max_received"] = max_received.into();
             return (id, attempt, Some(res));
         }
         if next.as_deref() == leaf.operation.cursor() || started.elapsed() >= deadline {
@@ -666,11 +789,14 @@ pub(super) fn merge(
     q: &QueryV1,
     leaves: &[(String, ResultV1<Value>)],
     coverage: Coverage,
+    cont: Option<&Continuation>,
+    fences: &[Fence],
 ) -> Result<(Value, Vec<String>, bool)> {
     let trace = q.operation.op_name() == "trace";
     let name = if trace { "spans" } else { "records" };
     let mut values = BTreeMap::new();
     let mut frontier = None;
+    let mut max_received = 0;
     let mut seen = BTreeSet::new();
     let mut conflicts = Vec::new();
     let mut lifecycle = Map::new();
@@ -678,6 +804,10 @@ pub(super) fn merge(
     let mut found = q.operation.cursor().is_none();
     for (_, res) in leaves {
         found |= res.data["_found"] == true;
+        max_received = res.data["_max_received"]
+            .as_u64()
+            .unwrap_or(0)
+            .max(max_received);
         let keys: Vec<Key> = serde_json::from_value(res.data["_order"].clone())?;
         if res.next.as_ref().is_some_and(|n| n.cursor.is_some())
             && let Some(last) = keys.last()
@@ -739,8 +869,11 @@ pub(super) fn merge(
     } else {
         json!({"records":rows})
     };
+    let as_of = cont.map_or_else(|| now_ns().max(max_received), |c| c.as_of_received_ns);
     data["_order"] = json!(order);
     data["_more"] = more.into();
+    data["_as_of"] = as_of.to_string().into();
+    data["_fences"] = json!(fences);
     Ok((data, vec![], truncated))
 }
 
@@ -804,218 +937,6 @@ mod tests {
             }
             _ => unreachable!(),
         }
-    }
-    #[test]
-    fn assertion_lookup_latest_join_and_federation() {
-        use vela_core::assertion::Source;
-        use vela_fs::assertions::{Limits, Owner};
-        let first = Fixture::new("assert-a");
-        let second = Fixture::new("assert-b");
-        let mut ctx = first.context();
-        let mut latest = query(&json!({"op":"assertions","mode":"latest"}));
-        latest.budget.max_rows = 10;
-        assert_eq!(
-            execute(&latest, &ctx).unwrap().coverage,
-            Coverage::Unavailable
-        );
-        let mut a = Owner::open(&first.0, Limits::default()).unwrap();
-        let mut b = Owner::open(&second.0, Limits::default()).unwrap();
-        let input = |id: &str, rev: &str| json!({"target":{"type":"trace","trace_id":TRACE},"assertion_id":id,"revision":rev,"lineage_id":"one","key":"valid","op":{"type":"set","value":{"type":"bool","value":true}}});
-        a.put(
-            "default",
-            Source::Api,
-            vec![input("a", "1"), input("b", "2")],
-        )
-        .unwrap();
-        let mut lookup = query(
-            &json!({"op":"assertions","mode":"lookup","recorded_range":{"from_ns":"0","to_ns":u64::MAX.to_string()}}),
-        );
-        let page = execute(&lookup, &ctx).unwrap();
-        let OperationV1::Assertions(args) = &mut lookup.operation else {
-            unreachable!()
-        };
-        args.cursor = page.next.unwrap().cursor;
-        a.put("default", Source::Api, vec![input("c", "3")])
-            .unwrap();
-        let page2 = execute(&lookup, &ctx).unwrap();
-        assert_eq!(page.query_hash, page2.query_hash);
-        assert_eq!(page2.data["assertions"][0]["assertion_id"], "b");
-        assert!(page2.next.is_none());
-        let mut join = query(&json!({"op":"assertions","mode":"anti_join","left":"traces"}));
-        join.budget.max_rows = 10;
-        let result = execute(&join, &ctx).unwrap();
-        assert_eq!(result.data["missing"], json!([]));
-        assert_eq!(result.data["anti_join_honesty"], "verified", "{result:?}");
-        b.put("default", Source::Api, vec![input("d", "3")])
-            .unwrap();
-        ctx.targets=Some(serde_json::from_value(json!({"targets":{"a":{"via":["local"],"data_dir":first.0},"b":{"via":["local"],"data_dir":second.0}}})).unwrap());
-        latest.targets = TargetSelector::Ids {
-            ids: vec!["a".into(), "b".into()],
-        };
-        join.targets = latest.targets.clone();
-        let mut multi = query(
-            &json!({"op":"assertions","mode":"lookup","recorded_range":{"from_ns":"0","to_ns":u64::MAX.to_string()}}),
-        );
-        multi.targets = latest.targets.clone();
-        for expected in ["a", "b", "c", "d"] {
-            let page = execute(&multi, &ctx).unwrap();
-            assert_eq!(page.data["assertions"][0]["assertion_id"], expected);
-            if let OperationV1::Assertions(a) = &mut multi.operation {
-                a.cursor = page.next.and_then(|n| n.cursor);
-            }
-        }
-        let conflict = execute(&latest, &ctx).unwrap();
-        assert_eq!(
-            conflict.data["assertions"][0]["state"], "conflict",
-            "{conflict:?}"
-        );
-        let mut retract = input("e", "4");
-        retract["op"] = json!({"type":"retract"});
-        b.put("default", Source::Api, vec![retract]).unwrap();
-        assert_eq!(
-            execute(&latest, &ctx).unwrap().data["assertions"],
-            json!([])
-        );
-        assert_eq!(
-            execute(&join, &ctx).unwrap().data["missing"][0]["trace_id"],
-            TRACE
-        );
-        b.loss("otlp_mapping_queue_loss", 1).unwrap();
-        let partial = execute(&latest, &ctx).unwrap();
-        assert_eq!(partial.coverage, Coverage::Partial);
-        assert_eq!(partial.data["assertions"][0]["state"], "unknown");
-        assert_eq!(
-            execute(&join, &ctx).unwrap().data["anti_join_honesty"],
-            "unverified"
-        );
-    }
-    #[test]
-    fn assertion_plan_and_compare_end_to_end() {
-        let fixture = Fixture::new("plan-compare");
-        let mut ctx = fixture.context();
-        let mut plan = query(
-            &json!({"op":"plan","plan":{"version":1,"fields":{"n":{"attr":"attributes.a.b","type":"int"}},"reduce":{"total":{"op":"sum","expr":"n"}}}}),
-        );
-        plan.budget.max_rows = 10;
-        let actual = execute(&plan, &ctx).unwrap();
-        assert_eq!(
-            actual.data["results"][0]["values"]["total"]["sum_exact"], "18014398509481987",
-            "{actual:?}"
-        );
-        let mut invalid = plan.clone();
-        if let OperationV1::Plan { plan } = &mut invalid.operation {
-            plan["webhook"] = json!({});
-        }
-        assert!(execute(&invalid, &ctx).is_err());
-        let mut window = plan.clone();
-        if let OperationV1::Plan { plan } = &mut window.operation {
-            plan["evaluation_ms"] = json!(9_007_199_256_u64);
-            plan["windows"] = json!({"wide":{"width_ms":100}});
-        }
-        assert!(
-            execute(&window, &ctx)
-                .unwrap()
-                .reasons
-                .iter()
-                .any(|r| r == "window_exceeds_query_range")
-        );
-        let cohort = json!({"time_range":plan.range});
-        let mut compare = query(
-            &json!({"op":"compare","baseline":cohort,"candidate":cohort,"metric_fields":["a.b"]}),
-        );
-        compare.budget.max_rows = 10;
-        let result = execute(&compare, &ctx).unwrap();
-        assert_eq!(
-            result.data["baseline"]["metrics"]["a.b"]["sum_exact"], "18014398509481987",
-            "{result:?}"
-        );
-        assert_eq!(result.data["comparable"], true);
-        compare.budget.max_rows = 1;
-        assert_eq!(execute(&compare, &ctx).unwrap().data["comparable"], false);
-        ctx.targets = Some(
-            serde_json::from_value(
-                json!({"targets":{"a":{"via":["local"]},"b":{"via":["local"]}}}),
-            )
-            .unwrap(),
-        );
-        plan.targets = TargetSelector::Ids {
-            ids: vec!["a".into(), "b".into()],
-        };
-        assert_eq!(
-            execute(&plan, &ctx).unwrap().data["merge_mode"],
-            "per_target"
-        );
-    }
-    #[test]
-    fn assertion_legacy_gap_and_comparison_honesty() {
-        use vela_core::assertion::Source;
-        use vela_fs::assertions::{Limits, Owner};
-        let fixture = Fixture::new("legacy-assert");
-        let ctx = fixture.context();
-        let mut owner = Owner::open(&fixture.0, Limits::default()).unwrap();
-        let legacy = fixture.0.join("logs/old");
-        fs::create_dir_all(&legacy).unwrap();
-        fs::write(
-            legacy.join("active-00000000000000000001.jsonl"),
-            "{\"received_unix_nano\":9007199254740994}\n",
-        )
-        .unwrap();
-        let mut join = query(&json!({"op":"assertions","mode":"anti_join","left":"records"}));
-        join.budget.max_rows = 10;
-        let result = execute(&join, &ctx).unwrap();
-        assert_eq!(result.data["unaddressable_count"], 1, "{result:?}");
-        assert_eq!(result.data["missing"].as_array().unwrap().len(), 2);
-        let input = |id: &str| json!({"assertion_id":id,"key":"ok","lineage_id":"one","target":{"type":"trace","trace_id":TRACE},"revision":"1","op":{"type":"set","value":{"type":"bool","value":true}}});
-        owner
-            .put("default", Source::Api, vec![input("one")])
-            .unwrap();
-        let cohort = json!({"time_range":join.range});
-        let mut comparison = query(
-            &json!({"op":"compare","baseline":cohort,"candidate":cohort,"assertion_keys":["ok"]}),
-        );
-        comparison.budget.max_rows = 10;
-        let result = execute(&comparison, &ctx).unwrap();
-        assert_eq!(
-            result.data["baseline"]["assertions"]["ok"]["one"]["ratio"], 1.0,
-            "{result:?}"
-        );
-        assert_eq!(result.data["assertion_deltas"]["ok"]["one"]["total"], 0);
-        owner
-            .put("default", Source::Api, vec![input("two")])
-            .unwrap();
-        let result = execute(&comparison, &ctx).unwrap();
-        assert_eq!(result.data["comparable"], false);
-        assert!(
-            result.data["incomparable_reasons"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("assertion_conflict"))
-        );
-        let mut lookup = query(
-            &json!({"op":"assertions","mode":"lookup","recorded_range":{"from_ns":"0","to_ns":u64::MAX.to_string()}}),
-        );
-        let page = execute(&lookup, &ctx).unwrap();
-        if let OperationV1::Assertions(a) = &mut lookup.operation {
-            a.cursor = page.next.unwrap().cursor;
-        }
-        drop(owner);
-        let mut owner = Owner::open(
-            &fixture.0,
-            Limits {
-                max_age_ns: 1,
-                ..Limits::default()
-            },
-        )
-        .unwrap();
-        owner.compact().unwrap();
-        assert_eq!(
-            execute(&lookup, &ctx).unwrap_err().to_string(),
-            "cursor_expired"
-        );
-        assert_eq!(
-            execute(&join, &ctx).unwrap().data["anti_join_honesty"],
-            "unverified"
-        );
     }
     #[test]
     fn records_exact_projection_reopen_and_expiration() {
@@ -1101,15 +1022,131 @@ mod tests {
             } else {
                 "records"
             };
-            let node = vela_fs::assertions::node_id(&fixture.0).unwrap();
+            let node = vela_fs::node_id::resolve(&fixture.0).unwrap();
             for (i, alias) in ["a", "b", "a", "b"].into_iter().enumerate() {
                 let r = execute(&q, &ctx).unwrap();
                 assert_eq!(r.data[name][0]["origin"]["node_id"], node, "{r:?}");
                 if i < 3 {
                     advance(&mut q, &r);
-                    assert_eq!(decode(&q).unwrap().unwrap().2, alias);
+                    assert_eq!(decode(&q).unwrap().unwrap().key.2, alias);
                 }
             }
         }
+    }
+    #[test]
+    fn continuation_cuts_late_receipts_and_refuses_changed_fences() {
+        let fixture = Fixture::new("cursor-cut");
+        let ctx = fixture.context();
+        let mut q = query(&json!({"op":"records"}));
+        let first = execute(&q, &ctx).unwrap();
+        let cursor = first.next.as_ref().unwrap().cursor.clone().unwrap();
+        let wire: Value =
+            serde_json::from_slice(&BASE64_URL_SAFE_NO_PAD.decode(&cursor).unwrap()).unwrap();
+        assert_eq!(wire["h"], first.query_hash);
+        assert_eq!(wire["t"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            wire["t"][0][1],
+            vela_fs::node_id::resolve(&fixture.0).unwrap()
+        );
+        advance(&mut q, &first);
+        // A record received after the cut never appears on a later page, even
+        // though it sorts after the cursor position.
+        let mut store = LogFsStore::open(fixture.0.join("logs/api"), None).unwrap();
+        let late = LogRecord {
+            time_unix_nano: Some(9_007_199_255_000_000),
+            received_unix_nano: u64::MAX - 1,
+            body: Some(json!("late")),
+            ..Default::default()
+        };
+        store
+            .write(&late, Some(&Arc::new(Definition::service("api"))))
+            .unwrap();
+        store.flush().unwrap();
+        drop(store);
+        let mut seen = vec![];
+        loop {
+            let page = execute(&q, &ctx).unwrap();
+            seen.extend(page.data["records"].as_array().unwrap().clone());
+            if page.next.is_none() {
+                break;
+            }
+            advance(&mut q, &page);
+        }
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(!seen.iter().any(|r| r["body"] == "late"));
+        // Retention that reaches past the position expires the cursor.
+        let pruned = q.clone();
+        fs::write(
+            fixture.0.join("logs/api/pruned.json"),
+            json!({"pruned_effective_max_ms": 9_007_199_256_u64}).to_string(),
+        )
+        .unwrap();
+        assert!(vela_fs::pruned_watermark(fixture.0.join("logs/api")).is_some());
+        assert_eq!(
+            execute(&pruned, &ctx).unwrap_err().to_string(),
+            "cursor_expired"
+        );
+        fs::remove_file(fixture.0.join("logs/api/pruned.json")).unwrap();
+        // A cursor names its targets: when a group's membership changes
+        // between pages, the same query refuses to continue.
+        let catalog = |members: &[&str]| {
+            Some(
+                serde_json::from_value::<TargetsConfig>(json!({
+                    "targets":{"a":{"via":["local"]},"b":{"via":["local"]}},
+                    "groups":{"g":members}
+                }))
+                .unwrap(),
+            )
+        };
+        let mut multi = ctx;
+        multi.targets = catalog(&["a"]);
+        let mut grouped = query(&json!({"op":"records"}));
+        grouped.targets = TargetSelector::Group { name: "g".into() };
+        let page = execute(&grouped, &multi).unwrap();
+        advance(&mut grouped, &page);
+        assert!(execute(&grouped, &multi).is_ok());
+        multi.targets = catalog(&["a", "b"]);
+        assert_eq!(
+            execute(&grouped, &multi).unwrap_err().to_string(),
+            "target_membership_changed"
+        );
+    }
+    #[test]
+    fn oversized_or_tampered_cursors_are_typed_errors() {
+        let mut q = query(&json!({"op":"records"}));
+        if let OperationV1::Records { cursor, .. } = &mut q.operation {
+            *cursor = Some("A".repeat(MAX_CURSOR_BYTES + 1));
+        }
+        assert_eq!(decode(&q).err().unwrap().to_string(), "cursor_too_large");
+        let hash = query_hash(&q).unwrap();
+        let fences = json!(
+            (0..64)
+                .map(|i| (format!("target-{i:03}"), "f".repeat(64), 0))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            encode(
+                &hash,
+                &json!([0, "", "", "", 0, 0, null]),
+                &json!("0"),
+                &fences
+            )
+            .unwrap_err()
+            .to_string(),
+            "cursor_too_large"
+        );
+        let ok = encode(
+            &hash,
+            &json!([0, "", "", "", 0, 0, null]),
+            &json!("0"),
+            &json!([["local", "n", 0]]),
+        )
+        .unwrap();
+        if let OperationV1::Records { cursor, .. } = &mut q.operation {
+            *cursor = Some(ok);
+        }
+        assert!(decode(&q).unwrap().is_some());
+        q.range.to_ms += 1;
+        assert_eq!(decode(&q).err().unwrap().to_string(), "invalid_cursor");
     }
 }

@@ -21,15 +21,6 @@ pub enum Command {
         #[command(flatten)]
         options: Options,
     },
-    /// Offline assertion maintenance. Read JSON input on stdin.
-    Assert {
-        #[arg(value_enum)]
-        action: Action,
-        #[arg(long)]
-        data_dir: PathBuf,
-        #[arg(long)]
-        pin_id: Option<String>,
-    },
     /// Read canonical stored records.
     Records {
         #[arg(long)]
@@ -64,10 +55,6 @@ pub enum Command {
     },
     /// Serve the five read-only MCP tools on stdio.
     Mcp {
-        #[arg(long)]
-        allow_artifact_evidence: bool,
-        #[arg(long, default_value = "default")]
-        tenant_id: String,
         #[arg(long)]
         stdio: bool,
         #[command(flatten)]
@@ -104,14 +91,6 @@ pub enum Command {
     },
 }
 
-#[derive(Clone, clap::ValueEnum)]
-pub enum Action {
-    Put,
-    Retract,
-    Compact,
-    Pin,
-    Unpin,
-}
 #[derive(Subcommand)]
 pub enum Slow {
     Top {
@@ -151,11 +130,8 @@ impl Store {
         let targets = self.targets.or_else(|| {
             user_base
                 .iter()
-                .flat_map(|d| [d.join("vela/targets.toml"), d.join("clio/targets.toml")])
-                .chain([
-                    PathBuf::from("/etc/vela/targets.toml"),
-                    PathBuf::from("/etc/clio/targets.toml"),
-                ])
+                .map(|d| d.join("vela/targets.toml"))
+                .chain([PathBuf::from("/etc/vela/targets.toml")])
                 .find(|p| p.is_file())
         });
         Ok(QueryContext {
@@ -198,56 +174,6 @@ pub fn run(cmd: Command, now: u64) -> Result<()> {
     let (operation, options, span) = match cmd {
         Command::Inspect { operation, options } => {
             (serde_json::from_str(&operation)?, options, "1h")
-        }
-        Command::Assert {
-            action,
-            data_dir,
-            pin_id,
-        } => {
-            use serde_json::{Value, json};
-            use std::io::Read;
-            use vela_core::assertion::Source;
-            let mut owner = vela_fs::assertions::Owner::open(
-                &data_dir,
-                vela_fs::assertions::Limits::default(),
-            )?;
-            let input = || serde_json::from_reader::<_, Value>(io::stdin().lock().take(1 << 20));
-            match action {
-                Action::Put | Action::Retract => {
-                    let mut v = input()?;
-                    if matches!(action, Action::Retract) {
-                        v["op"] = json!({"type":"retract","reason":v["reason"]});
-                        if let Some(m) = v.as_object_mut() {
-                            m.remove("reason");
-                        }
-                    }
-                    let items = owner.put("default", Source::Cli, vec![v])?;
-                    println!("{}", json!(items));
-                    ensure!(
-                        matches!(
-                            items[0]["status"].as_str(),
-                            Some("created" | "deduplicated")
-                        ),
-                        "assertion rejected"
-                    );
-                }
-                Action::Compact => owner.compact()?,
-                Action::Pin | Action::Unpin => {
-                    let id = pin_id.ok_or_else(|| anyhow::anyhow!("missing --pin-id"))?;
-                    let chain = if matches!(action, Action::Pin) {
-                        let v = input()?;
-                        Some((
-                            serde_json::from_value(v["target"].clone())?,
-                            serde_json::from_value(v["key"].clone())?,
-                            serde_json::from_value(v["lineage_id"].clone())?,
-                        ))
-                    } else {
-                        None
-                    };
-                    owner.pin("default", &id, chain)?;
-                }
-            }
-            return Ok(());
         }
         Command::Records {
             service,
@@ -311,8 +237,6 @@ pub fn run(cmd: Command, now: u64) -> Result<()> {
             return Ok(());
         }
         Command::Mcp {
-            allow_artifact_evidence,
-            tenant_id,
             store,
             node,
             max_bytes,
@@ -321,20 +245,6 @@ pub fn run(cmd: Command, now: u64) -> Result<()> {
             let mut ctx = store.context()?;
             ctx.node_id = node;
             ctx.limits = Some(crate::compute::Options::default().interactive_limits());
-            if allow_artifact_evidence {
-                let policy = ExecPolicy {
-                    allow_artifact_evidence: true,
-                    data_dir: ctx.data_dir.clone(),
-                    ..Default::default()
-                };
-                ctx.auth = vela_query::AuthContext::bind(
-                    Some(tenant_id),
-                    None,
-                    policy,
-                    TargetsConfig::default(),
-                )
-                .auth;
-            }
             return vela_mcp::McpServer::new(ctx, env!("CARGO_PKG_VERSION"))
                 .with_max_bytes(max_bytes)
                 .serve_stdio(io::stdin().lock(), io::stdout().lock());
@@ -401,9 +311,6 @@ pub fn run(cmd: Command, now: u64) -> Result<()> {
         },
         depth: vela_core::protocol::QueryDepth::default(),
         budget,
-        tenant_id: None,
-        capture_snapshot: None,
-        snapshot: None,
     };
     let result = vela_query::execute(&query, &ctx)?;
     if options.json {
@@ -448,6 +355,6 @@ pub fn run(cmd: Command, now: u64) -> Result<()> {
 
 fn finish(coverage: Coverage, truncated: bool) {
     if truncated || coverage != Coverage::Complete {
-        crate::exit_with_meta(3)
+        crate::exit(3)
     }
 }

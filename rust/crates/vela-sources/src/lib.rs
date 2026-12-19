@@ -23,8 +23,6 @@ pub enum SourceError {
     Fs(#[from] vela_fs::FsError),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
-    #[error("http error: {0}")]
-    Http(String),
     #[error("command failed ({status}): {stderr}")]
     CommandFailed { status: i32, stderr: String },
     #[error("unavailable: {0}")]
@@ -152,194 +150,6 @@ impl LogSource for LogFsSource {
     fn query(&self, spec: &QuerySpec) -> Result<(Vec<Row>, bool), Self::Error> {
         let (records, truncated, _) = self.query_ex(spec)?;
         Ok((records, truncated))
-    }
-}
-
-pub struct VictoriaLogsSource {
-    name: String,
-    endpoint: String,
-    timeout: Duration,
-}
-impl VictoriaLogsSource {
-    #[must_use]
-    pub fn new(name: impl Into<String>, endpoint: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            endpoint: endpoint.into(),
-            timeout: Duration::from_secs(5),
-        }
-    }
-}
-impl LogSource for VictoriaLogsSource {
-    type Error = SourceError;
-    fn name(&self) -> &str {
-        &self.name
-    }
-    fn kind(&self) -> &'static str {
-        "victoria_logs"
-    }
-    fn query(&self, spec: &QuerySpec) -> Result<(Vec<Row>, bool), Self::Error> {
-        self.snapshot(spec, None)
-    }
-}
-impl VictoriaLogsSource {
-    fn snapshot(
-        &self,
-        spec: &QuerySpec,
-        pace: Option<&Pacer>,
-    ) -> Result<(Vec<Row>, bool), SourceError> {
-        let mut parts = Vec::new();
-        if let Some(svc) = &spec.service {
-            let base = svc.strip_suffix(".service").unwrap_or(svc);
-            let unit = format!("{base}.service");
-            let q_base = base.replace('"', "\\\"");
-            let q_unit = unit.replace('"', "\\\"");
-            parts.push(format!(
-                "(_SYSTEMD_UNIT:=\"{q_unit}\" OR _systemd_unit:=\"{q_unit}\" OR SYSLOG_IDENTIFIER:=\"{q_base}\" OR service:=\"{q_base}\")"
-            ));
-        }
-        if let Some(needle) = &spec.contains {
-            parts.push(format!("\"{}\"", needle.replace('"', "\\\"")));
-        }
-        let query = if parts.is_empty() {
-            "*".to_owned()
-        } else {
-            parts.join(" AND ")
-        };
-        let limit = if spec.limit == 0 { 200 } else { spec.limit };
-        let url = format!(
-            "{}/select/logsql/query",
-            self.endpoint.trim_end_matches('/')
-        );
-        let agent = ureq::Agent::config_builder()
-            .timeout_global(Some(phase_timeout(pace, self.timeout)))
-            .build()
-            .new_agent();
-        let mut form = vec![("query", query), ("limit", limit.to_string())];
-        if let Some(from) = spec.from_ms {
-            form.push(("start", (from / 1000).to_string()));
-        }
-        if let Some(to) = spec.to_ms {
-            form.push(("end", to.saturating_add(999).div_euclid(1000).to_string()));
-        }
-        let mut resp = agent
-            .post(&url)
-            .send_form(form)
-            .map_err(|e| SourceError::Http(e.to_string()))?;
-        let (text, byte_truncated) = if let Some(pace) = pace {
-            use std::io::Read;
-            let mut raw = Vec::new();
-            vela_fs::compute::metered(resp.body_mut().as_reader(), pace, true)
-                .take(spec.max_bytes as u64 + 1)
-                .read_to_end(&mut raw)?;
-            let truncated = raw.len() > spec.max_bytes;
-            if truncated {
-                raw.truncate(spec.max_bytes);
-                if let Some(last_nl) = raw.iter().rposition(|&b| b == b'\n') {
-                    raw.truncate(last_nl + 1);
-                } else {
-                    raw.clear();
-                }
-            }
-            let text = String::from_utf8(raw)
-                .map_err(|e| SourceError::Http(format!("victoria_logs invalid utf-8: {e}")))?;
-            (text, truncated)
-        } else {
-            (
-                resp.body_mut()
-                    .read_to_string()
-                    .map_err(|e| SourceError::Http(e.to_string()))?,
-                false,
-            )
-        };
-        let mut out = Vec::new();
-        let mut raw_rows = 0_usize;
-        for line in text.lines() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            raw_rows += 1;
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-                continue;
-            };
-            let rec = parse_victoria_record(&v, line);
-            if spec.matches(&rec) {
-                out.push(rec);
-            }
-        }
-        // The backend stopped at its row or byte cap: more rows may exist.
-        Ok((out, raw_rows >= limit || byte_truncated))
-    }
-}
-
-fn severity_from_syslog_priority(prio: u8) -> Severity {
-    match prio {
-        0..=2 => Severity::Critical,
-        3 => Severity::Error,
-        4 => Severity::Warning,
-        5..=6 => Severity::Info,
-        _ => Severity::Debug,
-    }
-}
-
-fn parse_victoria_record(v: &serde_json::Value, raw_line: &str) -> Row {
-    let ts_ms = v
-        .get("ts_ms")
-        .and_then(serde_json::Value::as_u64)
-        .or_else(|| {
-            v.get("__REALTIME_TIMESTAMP")
-                .and_then(|x| x.as_str())
-                .and_then(|s| s.parse::<u64>().ok())
-                .map(|us| us / 1000)
-        })
-        .or_else(|| {
-            v.get("_time")
-                .and_then(|x| x.as_str())
-                .and_then(vela_core::parse_rfc3339_ms)
-        })
-        .unwrap_or(0);
-    let level = v
-        .get("level")
-        .and_then(|x| x.as_str())
-        .and_then(Severity::parse)
-        .or_else(|| {
-            v.get("PRIORITY")
-                .and_then(|x| x.as_str())
-                .and_then(|s| s.parse::<u8>().ok())
-                .map(severity_from_syslog_priority)
-        })
-        .unwrap_or(Severity::Info);
-    let service = v
-        .get("_SYSTEMD_UNIT")
-        .or_else(|| v.get("_systemd_unit"))
-        .or_else(|| v.get("service"))
-        .or_else(|| v.get("SYSLOG_IDENTIFIER"))
-        .and_then(|x| x.as_str())
-        .unwrap_or("victoria")
-        .to_owned();
-    Row {
-        ts_ms,
-        id: v
-            .get("__SEQNUM")
-            .and_then(|x| x.as_str())
-            .map(ToOwned::to_owned),
-        level,
-        service,
-        code: v
-            .get("code")
-            .and_then(|x| x.as_str())
-            .map(ToOwned::to_owned),
-        trace_id: v
-            .get("trace_id")
-            .and_then(|x| x.as_str())
-            .map(ToOwned::to_owned),
-        msg: v
-            .get("_msg")
-            .and_then(|x| x.as_str())
-            .unwrap_or(raw_line)
-            .to_owned(),
-        vela_service_id: None,
-        fields: BTreeMap::new(),
     }
 }
 
@@ -753,153 +563,10 @@ pub fn journald_message(v: &serde_json::Value) -> String {
     }
 }
 
-pub struct CommandSource {
-    name: String,
-    argv: Vec<String>,
-    env: BTreeMap<String, String>,
-}
-impl CommandSource {
-    #[must_use]
-    pub fn new(name: impl Into<String>, argv: Vec<String>, env: BTreeMap<String, String>) -> Self {
-        Self {
-            name: name.into(),
-            argv,
-            env,
-        }
-    }
-}
-impl CommandSource {
-    // A compute scan must bound stdout before parsing or buffering it.
-    fn snapshot(
-        &self,
-        spec: &QuerySpec,
-        pace: &Pacer,
-    ) -> Result<(Vec<Row>, bool, bool, Option<u64>), SourceError> {
-        use std::io::Read;
-        use std::process::Stdio;
-        let Some((program, args)) = self.argv.split_first() else {
-            return Err(SourceError::Unavailable("empty command".into()));
-        };
-        let mut child = Command::new(program)
-            .args(args)
-            .envs(&self.env)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let mut stdout = child.stdout.take().unwrap();
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        std::thread::spawn(move || {
-            loop {
-                let mut block = vec![0; 65536];
-                match stdout.read(&mut block) {
-                    Ok(n) => {
-                        block.truncate(n);
-                        if tx.send(Ok(block)).is_err() || n == 0 {
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        let _ = tx.send(Err(e));
-                        break;
-                    }
-                }
-            }
-        });
-        let mut bytes = vec![];
-        let mut complete = false;
-        let deadline = std::time::Instant::now() + pace.remaining(Duration::from_secs(10));
-        while let Ok(Ok(block)) =
-            rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
-        {
-            if block.is_empty() {
-                complete = true;
-                break;
-            }
-            if !pace.batch(block.len()) || bytes.len() + block.len() > spec.max_bytes {
-                break;
-            }
-            bytes.extend(block);
-        }
-        let status = loop {
-            if let Some(status) = child.try_wait()? {
-                break status;
-            }
-            if !complete || std::time::Instant::now() >= deadline {
-                let _ = child.kill();
-                break child.wait()?;
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        };
-        if !complete || !status.success() {
-            return Err(SourceError::Unavailable(
-                "compute command failed or exceeded time/byte budget".into(),
-            ));
-        }
-        let mut rows = Vec::new();
-        let mut bad = false;
-        for line in bytes.split(|&b| b == b'\n').filter(|line| !line.is_empty()) {
-            match serde_json::from_slice::<Row>(line) {
-                Ok(row) if spec.matches(&row) => {
-                    if rows.len() >= spec.limit {
-                        return Ok((rows, true, bad, None));
-                    }
-                    rows.push(row);
-                }
-                Ok(_) => (),
-                Err(_) => bad = true,
-            }
-        }
-        rows.sort_by_key(|row| row.ts_ms);
-        Ok((rows, false, bad, None))
-    }
-}
-impl LogSource for CommandSource {
-    type Error = SourceError;
-    fn name(&self) -> &str {
-        &self.name
-    }
-    fn kind(&self) -> &'static str {
-        "command"
-    }
-    fn query(&self, spec: &QuerySpec) -> Result<(Vec<Row>, bool), Self::Error> {
-        let Some((program, args)) = self.argv.split_first() else {
-            return Err(SourceError::Unavailable("empty command".into()));
-        };
-        let mut cmd = Command::new(program);
-        cmd.args(args);
-        for (k, v) in &self.env {
-            cmd.env(k, v);
-        }
-        let output = cmd.output()?;
-        if !output.status.success() {
-            return Err(SourceError::CommandFailed {
-                status: output.status.code().unwrap_or(-1),
-                stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-            });
-        }
-        let limit = if spec.limit == 0 { 200 } else { spec.limit };
-        let mut out: Vec<Row> = String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Row>(line).ok())
-            .filter(|rec| spec.matches(rec))
-            .collect();
-        // Keep the newest matches, whatever order the command printed them in.
-        out.sort_by_key(|r| r.ts_ms);
-        let truncated = out.len() > limit;
-        if truncated {
-            out.drain(..out.len() - limit);
-        }
-        Ok((out, truncated))
-    }
-}
-
 pub enum AnySource {
     LogFs(LogFsSource),
     NdjsonFile(NdjsonFileSource),
-    VictoriaLogs(VictoriaLogsSource),
     Journald(JournaldSource),
-    Command(CommandSource),
 }
 impl AnySource {
     /// Whether the source can prove a result complete (local files).
@@ -913,20 +580,7 @@ impl AnySource {
         match self {
             Self::LogFs(s) => s.query_ex(spec),
             Self::NdjsonFile(s) => s.query_ex(spec),
-            // VictoriaLogs and journald cap rows before Vela's own predicates
-            // run. A capped result is only missing matches when some predicate
-            // was applied after the cap; otherwise the cap is plain `--limit`
-            // truncation and the newest rows are all there.
             Self::Journald(s) => s.query_ex(spec),
-            Self::VictoriaLogs(_) => {
-                let local_only = spec.min_level.is_some()
-                    || spec.code.is_some()
-                    || !spec.field_equals.is_empty()
-                    || spec.filter.is_some();
-                self.query(spec).map(|(r, t)| (r, t, t && local_only))
-            }
-            // A command's whole output is read, so its limit only truncates.
-            other @ Self::Command(_) => other.query(spec).map(|(r, t)| (r, t, false)),
         }
     }
 
@@ -952,12 +606,6 @@ impl AnySource {
                     return src.query_ex_with_discard(spec);
                 }
                 Self::LogFs(src) => return src.query_streams(spec, pace, reasons),
-                Self::VictoriaLogs(src) => {
-                    return src
-                        .snapshot(spec, Some(pace))
-                        .map(|(rows, trunc)| (rows, trunc, trunc, None));
-                }
-                Self::Command(src) => return src.snapshot(spec, pace),
                 Self::Journald(src) => {
                     let (rows, trunc, inc) = src.snapshot(spec, Some(pace))?;
                     let bytes = rows
@@ -971,7 +619,7 @@ impl AnySource {
         match self {
             Self::LogFs(s) => s.query_streams(spec, local, reasons),
             Self::NdjsonFile(s) => s.query_ex_with_discard(spec),
-            _ => self.query_ex(spec).map(|(r, t, inc)| (r, t, inc, None)),
+            Self::Journald(s) => s.query_ex(spec).map(|(r, t, inc)| (r, t, inc, None)),
         }
     }
 }
@@ -982,27 +630,21 @@ impl LogSource for AnySource {
         match self {
             Self::LogFs(s) => s.name(),
             Self::NdjsonFile(s) => s.name(),
-            Self::VictoriaLogs(s) => s.name(),
             Self::Journald(s) => s.name(),
-            Self::Command(s) => s.name(),
         }
     }
     fn kind(&self) -> &'static str {
         match self {
             Self::LogFs(s) => s.kind(),
             Self::NdjsonFile(_) => "ndjson_file",
-            Self::VictoriaLogs(s) => s.kind(),
             Self::Journald(s) => s.kind(),
-            Self::Command(s) => s.kind(),
         }
     }
     fn query(&self, spec: &QuerySpec) -> Result<(Vec<Row>, bool), Self::Error> {
         match self {
             Self::LogFs(s) => s.query(spec),
             Self::NdjsonFile(s) => s.query_ex(spec).map(|(r, t, _)| (r, t)),
-            Self::VictoriaLogs(s) => s.query(spec),
             Self::Journald(s) => s.query(spec),
-            Self::Command(s) => s.query(spec),
         }
     }
 }
@@ -1017,13 +659,7 @@ pub struct SourceEntryConfig {
     #[serde(default)]
     pub path: Option<String>,
     #[serde(default)]
-    pub endpoint: Option<String>,
-    #[serde(default)]
     pub unit: Option<String>,
-    #[serde(default)]
-    pub command: Vec<String>,
-    #[serde(default)]
-    pub env: BTreeMap<String, String>,
     /// Field mapping for `ndjson_file` sources.
     #[serde(default)]
     pub map: Option<FieldMap>,
@@ -1067,9 +703,7 @@ impl SourcesConfig {
             }
             let reason = match entry.kind.as_str() {
                 "log_fs" | "ndjson_file" if entry.path.is_none() => "file source requires path",
-                "victoria_logs" if entry.endpoint.is_none() => "victoria_logs requires endpoint",
-                "command" if entry.command.is_empty() => "command requires nonempty argv",
-                "log_fs" | "ndjson_file" | "victoria_logs" | "journald" | "command" => continue,
+                "log_fs" | "ndjson_file" | "journald" => continue,
                 other => {
                     return Err(SourceError::Unavailable(format!(
                         "unknown source kind `{other}`"
@@ -1109,14 +743,7 @@ impl SourcesConfig {
                     ],
                     e.map.unwrap_or_default(),
                 )),
-                "victoria_logs" => AnySource::VictoriaLogs(VictoriaLogsSource::new(
-                    e.name,
-                    e.endpoint.ok_or_else(|| {
-                        SourceError::Unavailable("victoria_logs requires endpoint".into())
-                    })?,
-                )),
                 "journald" => AnySource::Journald(JournaldSource::new(e.name, e.unit)),
-                "command" => AnySource::Command(CommandSource::new(e.name, e.command, e.env)),
                 other => {
                     return Err(SourceError::Unavailable(format!(
                         "unknown source kind `{other}`"
@@ -1205,7 +832,7 @@ impl SourceChain {
                 .map(|src| match src {
                     AnySource::LogFs(s) => vela_fs::check_log_root(&s.dir).is_ok(),
                     AnySource::NdjsonFile(s) => s.is_accessible(),
-                    _ => true,
+                    AnySource::Journald(_) => true,
                 })
                 .collect()
         } else {
@@ -1290,8 +917,7 @@ impl SourceChain {
             (Vec::new(), false, Coverage::Unavailable)
         } else if mode == ChainMode::Fallback {
             // The first answer with records, in priority order. Sources often
-            // hold different data (a remote log service, then unrelated local
-            // stores), so an empty answer never wins over records, however
+            // hold different data (journald, then unrelated local stores), so an empty answer never wins over records, however
             // complete it is. When every answer is empty, "nothing found" is
             // only as certain as the weakest source that was asked.
             if let Some(pick) = answers.iter().position(|a| !a.0.is_empty()) {
@@ -1361,7 +987,7 @@ impl SourceChain {
             }
         }
         if coverage == Coverage::Unverified {
-            reasons.push("remote sources cannot prove completeness".to_owned());
+            reasons.push("journald sources cannot prove completeness".to_owned());
         }
         records.sort_by_key(|r| r.ts_ms);
         let limit = if spec.limit == 0 { 200 } else { spec.limit };
@@ -1412,22 +1038,13 @@ mod tests {
         let good = serde_json::json!({"version": 1, "sources": [
             {"kind": "journald", "name": "é".repeat(max_name), "priority": max_priority},
             {"kind": "log_fs", "name": "local", "path": "."},
-            {"kind": "ndjson_file", "name": "file", "path": ".", "map": {"time": null}},
-            {"kind": "victoria_logs", "name": "remote", "endpoint": "http://example.com"},
-            {"kind": "command", "name": "argv", "command": ["example"]}
+            {"kind": "ndjson_file", "name": "file", "path": ".", "map": {"time": null}}
         ]});
         let parse =
             |value: &serde_json::Value| SourcesConfig::parse(&serde_json::to_vec(value).unwrap());
         let cfg = parse(&good).unwrap();
         assert!(cfg.build_chain().is_ok());
-        for (index, field) in [
-            (0, "name"),
-            (0, "kind"),
-            (1, "path"),
-            (2, "path"),
-            (3, "endpoint"),
-            (4, "command"),
-        ] {
+        for (index, field) in [(0, "name"), (0, "kind"), (1, "path"), (2, "path")] {
             let mut invalid = good.clone();
             invalid["sources"][index]
                 .as_object_mut()
@@ -1444,6 +1061,36 @@ mod tests {
             let mut invalid = good.clone();
             invalid["sources"][0][field] = value;
             assert!(parse(&invalid).is_err(), "{invalid}");
+        }
+        // Retired kinds and their fields are rejected by the runtime parser,
+        // matching `contracts/sources.json`.
+        let kinds = props["kind"]["enum"].as_array().unwrap();
+        for retired in [
+            serde_json::json!({"kind": "victoria_logs", "name": "remote", "endpoint": "http://example.com"}),
+            serde_json::json!({"kind": "victoria_logs", "name": "remote"}),
+            serde_json::json!({"kind": "command", "name": "argv", "command": ["example"]}),
+            serde_json::json!({"kind": "command", "name": "argv"}),
+            serde_json::json!({"kind": "log_fs", "name": "x", "path": ".", "endpoint": "http://e"}),
+            serde_json::json!({"kind": "log_fs", "name": "x", "path": ".", "command": ["e"]}),
+            serde_json::json!({"kind": "log_fs", "name": "x", "path": ".", "env": {"A": "b"}}),
+        ] {
+            let invalid = serde_json::json!({"version": 1, "sources": [retired]});
+            assert!(parse(&invalid).is_err(), "{invalid}");
+        }
+        for name in ["victoria_logs", "command"] {
+            assert!(!kinds.contains(&serde_json::json!(name)), "{name}");
+            let direct = SourcesConfig {
+                version: 1,
+                sources: vec![SourceEntryConfig {
+                    name: "retired".into(),
+                    kind: name.into(),
+                    priority: 0,
+                    path: Some(".".into()),
+                    unit: None,
+                    map: None,
+                }],
+            };
+            assert!(direct.build_chain().is_err(), "{name}");
         }
         let mut invalid = cfg;
         invalid.version = 2;
@@ -1515,43 +1162,21 @@ mod tests {
             .expect("write");
         vela_core::LocalSink::flush(&mut store).expect("flush");
         let mut chain = SourceChain::new();
-        chain.push(AnySource::VictoriaLogs(VictoriaLogsSource::new(
-            "victoria-local",
-            "http://127.0.0.1:1",
+        // A local primary whose input file is missing is unavailable.
+        chain.push(AnySource::NdjsonFile(NdjsonFileSource::new(
+            "missing-primary",
+            vec![dir.join("missing.ndjson")],
+            FieldMap::default(),
         )));
         chain.push(AnySource::LogFs(LogFsSource::new("disk-fallback", &dir)));
         let res = chain.query(&QuerySpec::default(), ChainMode::Fallback);
         // The fallback answered completely after the primary failed.
         assert_eq!(res.coverage, Coverage::Complete);
         assert_eq!(res.reasons.len(), 1);
-        assert_eq!(res.sources_tried[0].status, SourceStatus::Error);
+        assert_eq!(res.sources_tried[0].status, SourceStatus::Unavailable);
         assert_eq!(res.sources_tried[1].status, SourceStatus::Ok);
         assert_eq!(res.records.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn victoria_record_parses_vector_journald_fields() {
-        let v = serde_json::json!({
-            "PRIORITY": "3",
-            "SYSLOG_IDENTIFIER": "billing-worker",
-            "_SYSTEMD_UNIT": "billing-worker.service",
-            "__REALTIME_TIMESTAMP": "1795872582905611",
-            "_time": "2026-11-28T13:29:42.905611Z",
-            "_msg": "connection dropped"
-        });
-        let rec = parse_victoria_record(&v, "{}");
-        assert_eq!(rec.ts_ms, 1_795_872_582_905);
-        assert_eq!(rec.level, Severity::Error);
-        assert_eq!(rec.service, "billing-worker.service");
-        assert_eq!(rec.msg, "connection dropped");
-        let spec = QuerySpec {
-            from_ms: Some(1_795_872_500_000),
-            service: Some("billing-worker".into()),
-            min_level: Some(Severity::Warning),
-            ..QuerySpec::default()
-        };
-        assert!(spec.matches(&rec));
     }
 
     #[test]
@@ -1771,41 +1396,34 @@ mod tests {
     }
 
     #[test]
-    fn fanout_reclaims_budget_and_truncates_victoria_response_cleanly() {
-        use std::fmt::Write as _;
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-
-        let dir = std::env::temp_dir().join(format!("vela-fanout-budget-{}", std::process::id()));
+    fn fanout_reclaims_budget_from_missing_and_empty_sources() {
+        let dir = std::env::temp_dir().join(format!(
+            "vela-fanout-budget-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         let empty_dir = dir.join("empty");
-        std::fs::create_dir_all(&empty_dir).unwrap();
-
-        let mut payload = String::new();
-        for i in 0..20 {
-            let _ = writeln!(
-                payload,
-                "{{\"_time\":\"2026-01-01T00:00:{i:02}Z\",\"_msg\":\"row-{i:02}-padding-for-size-test\",\"service\":\"web\"}}"
-            );
+        let full_dir = dir.join("full");
+        drop(LogFsStore::open(&empty_dir, None).expect("open empty"));
+        let mut store = LogFsStore::open(&full_dir, None).expect("open full");
+        for i in 0..20_u64 {
+            store
+                .write_legacy_row(&Row {
+                    ts_ms: 1_795_800_001_000 + i,
+                    id: None,
+                    level: Severity::Info,
+                    service: "web".into(),
+                    code: None,
+                    trace_id: None,
+                    msg: format!("row-{i:02}-padding-for-size-test"),
+                    vela_service_id: None,
+                    fields: BTreeMap::new(),
+                })
+                .expect("write");
         }
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let body_for_server = payload.clone();
-        let server = std::thread::spawn(move || {
-            for _ in 0..2 {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut req_buf = [0_u8; 4096];
-                let _ = stream.read(&mut req_buf);
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/stream+json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body_for_server.len(),
-                    body_for_server
-                );
-                let _ = stream.write_all(resp.as_bytes());
-                let _ = stream.flush();
-            }
-        });
+        vela_core::LocalSink::flush(&mut store).expect("flush");
+        drop(store);
 
         let mut chain = SourceChain::new();
         chain.push(AnySource::LogFs(LogFsSource::new(
@@ -1817,10 +1435,7 @@ mod tests {
             dir.join("missing-2"),
         )));
         chain.push(AnySource::LogFs(LogFsSource::new("empty", &empty_dir)));
-        chain.push(AnySource::VictoriaLogs(VictoriaLogsSource::new(
-            "victoria",
-            format!("http://{addr}"),
-        )));
+        chain.push(AnySource::LogFs(LogFsSource::new("full", &full_dir)));
 
         let pace = Pacer::new(
             vela_fs::compute::Limits {
@@ -1832,7 +1447,7 @@ mod tests {
             false,
         );
 
-        // 1. Tight byte budget truncates VictoriaLogs cleanly at newline boundary instead of Unavailable.
+        // 1. A tight byte budget truncates the last source instead of failing it.
         let truncated_res = chain.query_paced(
             &QuerySpec {
                 limit: 100,
@@ -1845,13 +1460,13 @@ mod tests {
         let vl_attempt = truncated_res
             .sources_tried
             .iter()
-            .find(|a| a.name == "victoria")
-            .expect("victoria attempt");
+            .find(|a| a.name == "full")
+            .expect("full attempt");
         assert_eq!(vl_attempt.status, SourceStatus::Ok);
         assert!(vl_attempt.truncated);
         assert!(
             !truncated_res.records.is_empty() && truncated_res.records.len() < 20,
-            "expected partial newline-truncated rows, got {}",
+            "expected partial budget-truncated rows, got {}",
             truncated_res.records.len()
         );
 
@@ -1868,13 +1483,12 @@ mod tests {
         let vl_full = full_res
             .sources_tried
             .iter()
-            .find(|a| a.name == "victoria")
-            .expect("victoria attempt");
+            .find(|a| a.name == "full")
+            .expect("full attempt");
         assert_eq!(vl_full.status, SourceStatus::Ok);
         assert!(!vl_full.truncated);
         assert_eq!(full_res.records.len(), 20);
 
-        server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

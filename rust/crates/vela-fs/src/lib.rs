@@ -8,18 +8,16 @@
 //! readable.
 //! See `docs/design/storage.md`.
 
-pub mod assertions;
 mod blocks;
 pub mod bloom;
 mod checks;
 pub mod compute;
 mod discovery;
-pub mod frontier;
 pub use discovery::{check_log_root, stream_inside, visit_log_streams};
 pub mod fs_security;
 mod layout;
 mod metrics;
-pub mod pins;
+pub mod node_id;
 mod prefilter;
 mod query;
 pub mod raw;
@@ -1802,45 +1800,3 @@ fn replacement_reader(seg_path: &Path) -> Option<(Box<dyn BufRead>, bool)> {
 
 #[cfg(test)]
 mod tests;
-
-/// Same-directory transitions for a single writer of immutable batch files.
-pub mod durable {
-    use std::{
-        fs::{self, File},
-        io::{self, Write},
-        path::Path,
-    };
-    pub fn owner(dir: &Path) -> io::Result<File> {
-        fs::create_dir_all(dir)?;
-        let lock = File::options()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(dir.join(".batch.lock"))?;
-        lock.try_lock()?;
-        Ok(lock)
-    }
-    pub fn sync(path: &Path) -> io::Result<()> {
-        File::open(path.parent().unwrap())?.sync_all()
-    }
-    pub fn remove(path: &Path) -> io::Result<()> {
-        fs::remove_file(path)?;
-        sync(path)
-    }
-    pub fn rename(src: &Path, dest: &Path) -> io::Result<()> {
-        fs::rename(src, dest)?;
-        sync(dest)
-    }
-    pub fn save(path: &Path, bytes: &[u8]) -> io::Result<()> {
-        let tmp = path.with_extension("tmp");
-        if tmp.try_exists()? {
-            remove(&tmp)?;
-        }
-        let mut file = File::create_new(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        rename(&tmp, path)
-    }
-}
-pub mod artifacts;

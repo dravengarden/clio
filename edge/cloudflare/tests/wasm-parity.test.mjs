@@ -134,3 +134,53 @@ test("exact aggregate identity and bounded record columns", () => {
   assert.deepEqual(wasm.columns(cols, []).cols, cols);
   assert.throws(() => wasm.columns([...cols, "extra"], []));
 });
+
+const jcs = (v) =>
+  Array.isArray(v)
+    ? `[${v.map(jcs).join(",")}]`
+    : v && typeof v === "object"
+      ? `{${Object.keys(v)
+          .sort()
+          .map((k) => `${JSON.stringify(k)}:${jcs(v[k])}`)
+          .join(",")}}`
+      : JSON.stringify(v);
+
+test("projected records and exact plans hash canonically; cursors do not", () => {
+  const records = (operation) => wasm.query({ ...query, operation });
+  const projected = records({ op: "records", select: ["origin", "attributes.a.b"], include_body: true });
+  assert.deepEqual(projected.query.operation.select, ["origin", "attributes.a.b"]);
+  assert.equal(projected.query_hash, "sha256:" + hash(jcs(projected.query)));
+  assert.notEqual(projected.query_hash, records({ op: "records" }).query_hash);
+  const paged = records({ op: "records", select: ["origin", "attributes.a.b"], include_body: true, cursor: "c" });
+  assert.equal(paged.query.operation.cursor, "c");
+  assert.equal(paged.query_hash, projected.query_hash);
+  const plan = (expr) =>
+    wasm.query({
+      ...query,
+      operation: {
+        op: "plan",
+        plan: { version: 1, fields: { n: { attr: "attributes.a.b", type: "int" } }, reduce: { total: { op: "sum", expr } } },
+      },
+    });
+  const sum = plan("n");
+  assert.equal(sum.query_hash, "sha256:" + hash(jcs(sum.query)));
+  assert.notEqual(sum.query_hash, plan("n + 1").query_hash);
+  const exact = { count: 1, failures: 0, samples: 1, sum: 9007199254740992, sum_exact: "9007199254740993" };
+  assert.equal(wasm.aggregate([exact]).sum_exact, "9007199254740993");
+});
+
+test("retired operations, fields and snapshot exports are gone", async () => {
+  for (const retired of [
+    { ...query, operation: { op: "assertions", mode: "lookup" } },
+    { ...query, operation: { op: "compare", baseline: {}, candidate: {} } },
+    { ...query, tenant_id: "t" },
+    { ...query, snapshot: {} },
+    { ...query, capture_snapshot: true },
+  ])
+    assert.throws(() => wasm.query(retired), undefined, JSON.stringify(retired));
+  const exports = Object.keys((await WebAssembly.instantiate(module)).exports);
+  assert.ok(exports.includes("vela_validate_query_v1"));
+  assert.ok(!exports.some((name) => name.includes("snapshot")), exports.join(","));
+  assert.equal(wasm.slice, undefined);
+  assert.equal(wasm.lift, undefined);
+});

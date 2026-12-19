@@ -163,10 +163,9 @@ struct Aggregate {
 impl Aggregate {
     fn observe(&mut self, cmd: &Command, row: &Row) {
         let (Some(key), Some(failure)) = (
-            field(row, "vela.error.group").or_else(|| field(row, "clio.error.group")),
+            field(row, "vela.error.group"),
             row.fields
                 .get("vela.error.is_failure")
-                .or_else(|| row.fields.get("clio.error.is_failure"))
                 .and_then(Value::as_bool),
         ) else {
             return;
@@ -225,16 +224,9 @@ impl Aggregate {
             .entry(key.to_owned())
             .or_insert_with(|| Summary {
                 group: bounded(key, 256),
-                group_version: bounded(
-                    field(row, "vela.error.group_version")
-                        .or_else(|| field(row, "clio.error.group_version"))
-                        .unwrap_or("v1"),
-                    32,
-                ),
+                group_version: bounded(field(row, "vela.error.group_version").unwrap_or("v1"), 32),
                 confidence: bounded(
-                    field(row, "vela.error.group_confidence")
-                        .or_else(|| field(row, "clio.error.group_confidence"))
-                        .unwrap_or("low"),
+                    field(row, "vela.error.group_confidence").unwrap_or("low"),
                     32,
                 ),
                 service: bounded(&row.service, 256),
@@ -284,10 +276,7 @@ impl Aggregate {
 
 fn rank(row: &Row) -> (bool, bool, bool, u64) {
     (
-        row.fields
-            .get("vela.error.is_failure")
-            .or_else(|| row.fields.get("clio.error.is_failure"))
-            == Some(&Value::Bool(true)),
+        row.fields.get("vela.error.is_failure") == Some(&Value::Bool(true)),
         trace_id(row).is_some(),
         field(row, "exception.stacktrace").is_some(),
         row.ts_ms,
@@ -594,7 +583,7 @@ pub fn run(cmd: &Command, now: u64) -> anyhow::Result<()> {
         println!("{}", serde_json::to_string_pretty(&packet)?);
     }
     if result.coverage != Coverage::Complete {
-        crate::exit_with_meta(result.coverage.exit_code());
+        crate::exit(result.coverage.exit_code());
     }
     Ok(())
 }
@@ -624,7 +613,6 @@ fn representative(row: &Row) -> Value {
     let stack = fields.remove("exception.stacktrace");
     let frames = fields
         .remove("vela.exception.frames")
-        .or_else(|| fields.remove("clio.exception.frames"))
         .or_else(|| fields.remove("exception.frames"))
         .map(|mut v| if v.is_object() { v["frames"].take() } else { v });
     let crumbs = fields

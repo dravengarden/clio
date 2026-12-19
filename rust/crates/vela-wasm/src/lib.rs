@@ -14,7 +14,6 @@ use vela_core::{
         StatusInputs, check_partition_disjointness, derive_service_status, merge_error_top_k,
         merge_log_suffix,
     },
-    snapshot::SnapshotFrontierV1,
 };
 
 const MAX: usize = 1 << 20;
@@ -94,47 +93,6 @@ export!(vela_validate_query_v1, |query: QueryV1| {
         .canonical_hash(sha256_bytes)
         .map_err(|_| "invalid_hash")?;
     encode(&json!({"query":query,"query_hash":hash}))
-});
-#[derive(Deserialize)]
-struct Slice {
-    /// The caller's query before any tenant, target or projection rewrite.
-    query: QueryV1,
-    target: String,
-}
-// Verify a snapshot question once and cut the frontier one leaf may see.
-export!(vela_snapshot_slice_v1, |input: Slice| {
-    input.query.validate().map_err(|_| "invalid_query")?;
-    let semantic = input
-        .query
-        .semantic_hash(sha256_bytes)
-        .map_err(|_| "invalid_hash")?;
-    let given = input.query.snapshot.as_deref();
-    let leaf = given
-        .and_then(|s| s.slice(&input.target, sha256_bytes))
-        .transpose()
-        .map_err(|_| "invalid_snapshot")?;
-    encode(&json!({
-        "matches": given.and_then(|s| s.semantic_hash.as_ref()).is_none_or(|h| *h == semantic),
-        "semantic_hash": semantic,
-        "snapshot": leaf,
-        "unselected": given.map_or_else(Vec::new, |s| {
-            s.targets.iter().map(|t| &t.target_id).filter(|id| **id != input.target).collect()
-        }),
-    }))
-});
-#[derive(Deserialize)]
-struct Lift {
-    snapshot: SnapshotFrontierV1,
-    target: String,
-    semantic_hash: String,
-}
-export!(vela_snapshot_lift_v1, |input: Lift| {
-    encode(
-        &input
-            .snapshot
-            .lift(&input.target, input.semantic_hash, sha256_bytes)
-            .map_err(|_| "invalid_snapshot")?,
-    )
 });
 #[derive(Deserialize)]
 struct Logs {
@@ -255,14 +213,57 @@ mod tests {
         assert_eq!(vela_free(ptr, bytes.len()), 1);
         result
     }
+    fn hash(query: &Value) -> Value {
+        let out = run(vela_validate_query_v1, query.to_string().as_bytes());
+        let native: QueryV1 = serde_json::from_value(query.clone()).unwrap();
+        assert_eq!(
+            out["query_hash"],
+            native.canonical_hash(sha256_bytes).unwrap(),
+            "{query}"
+        );
+        out["query_hash"].clone()
+    }
     #[test]
     fn golden_parity() {
-        let query = br#"{"v":1,"operation":{"op":"status"},"range":{"from_ms":1,"to_ms":2}}"#;
-        let native: QueryV1 = serde_json::from_slice(query).unwrap();
+        let range = json!({"from_ms":1,"to_ms":2});
+        hash(&json!({"v":1,"operation":{"op":"status"},"range":range}));
+        // Projected canonical `records`: the projection is part of the
+        // question, the continuation cursor is not.
+        let records = |op: Value| hash(&json!({"v":1,"operation":op,"range":range}));
+        let all = records(json!({"op":"records"}));
+        let projected = records(json!({"op":"records","select":["origin","attributes.a.b"]}));
+        let with_body = records(json!({"op":"records","select":["origin"],"include_body":true}));
+        assert_ne!(all, projected);
+        assert_ne!(projected, with_body);
         assert_eq!(
-            run(vela_validate_query_v1, query)["query_hash"],
-            native.canonical_hash(sha256_bytes).unwrap()
+            projected,
+            records(json!({"op":"records","select":["origin","attributes.a.b"],"cursor":"c"}))
         );
+        // Exact `sum_exact` plans keep integers beyond 2^53 distinct.
+        let plan = |n: u64| {
+            hash(&json!({"v":1,"operation":{"op":"plan","plan":{"version":1,
+                "fields":{"n":{"attr":"attributes.a.b","type":"int"}},
+                "threshold":n,
+                "reduce":{"total":{"op":"sum","expr":"n"}}}},"range":range}))
+        };
+        assert_ne!(plan(9_007_199_254_740_992), plan(9_007_199_254_740_993));
+        let exact = json!([{"count":1,"failures":0,"samples":1,"sum":9.007_199_254_740_992e15,"sum_exact":"9007199254740993"}]);
+        assert_eq!(
+            run(vela_merge_aggregates, exact.to_string().as_bytes())["sum_exact"],
+            "9007199254740993"
+        );
+        // Retired operations and fields fail validation closed.
+        for retired in [
+            json!({"v":1,"operation":{"op":"assertions","mode":"lookup"},"range":range}),
+            json!({"v":1,"operation":{"op":"compare","baseline":{},"candidate":{}},"range":range}),
+            json!({"v":1,"operation":{"op":"status"},"range":range,"tenant_id":"t"}),
+            json!({"v":1,"operation":{"op":"status"},"range":range,"snapshot":{}}),
+            json!({"v":1,"operation":{"op":"status"},"range":range,"capture_snapshot":true}),
+        ] {
+            let out = run(vela_validate_query_v1, retired.to_string().as_bytes());
+            assert!(out["error"].is_string(), "{retired} -> {out}");
+            assert!(out.get("query_hash").is_none());
+        }
     }
     #[test]
     fn adversarial_abi() {

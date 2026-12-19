@@ -17,12 +17,9 @@ use vela_sources::{
     SourcesConfig,
 };
 
-mod artifact;
 mod compute;
 mod errors;
-mod ingest;
 mod metric;
-mod pins;
 mod protocol;
 #[cfg(target_os = "linux")]
 mod pull;
@@ -35,8 +32,6 @@ mod trace;
     about = "Fast, low-footprint CLI for segmented local logs, multi-source queries, streaming aggregation, and tiered events"
 )]
 struct Cli {
-    #[arg(long, global = true)]
-    meta_report: bool,
     #[command(subcommand)]
     command: Commands,
 }
@@ -60,7 +55,7 @@ enum ValidateKind {
 enum WebhookCommand {
     /// Send a signed synthetic `kind: "test"` event to a configured `[[remote.webhook]]` sink.
     Test {
-        /// Path to `vela.toml` (defaults to `VELA_CONFIG`, falling back to `CLIO_CONFIG`).
+        /// Path to `vela.toml` (defaults to `VELA_CONFIG`).
         #[arg(long, env = "VELA_CONFIG")]
         config: Option<PathBuf>,
         /// Name of the `[[remote.webhook]]` sink to test.
@@ -73,7 +68,7 @@ enum WebhookCommand {
 enum ConfigCommand {
     /// Validate a candidate `vela.toml` file before starting or replacing `vela serve`.
     Check {
-        /// Path to the candidate TOML configuration file (defaults to `VELA_CONFIG`, falling back to `CLIO_CONFIG`).
+        /// Path to the candidate TOML configuration file (defaults to `VELA_CONFIG`).
         #[arg(long, alias = "config", env = "VELA_CONFIG")]
         file: Option<PathBuf>,
         /// Emit structured JSON diagnostics.
@@ -84,14 +79,6 @@ enum ConfigCommand {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Manage opaque, unsanitized payloads offline.
-    Artifact(artifact::Args),
-    /// Capture or verify a reproducible read frontier.
-    #[command(subcommand)]
-    Snapshot(pins::Snapshot),
-    /// Manage durable retention pins on log and trace streams.
-    #[command(subcommand)]
-    Pin(pins::Pin),
     #[command(flatten)]
     Protocol(protocol::Command),
     /// Send local journal entries and Prometheus scrapes over a restricted Vela Unix socket.
@@ -287,9 +274,7 @@ enum Commands {
     /// Run the local OTLP/HTTP receiver (`POST /v1/logs`, `/v1/metrics`, `/v1/traces`),
     /// local storage manager, `/healthz`, `/stats`, and configured remote sinks.
     Serve {
-        #[arg(long)]
-        meta_state_dir: Option<PathBuf>,
-        /// Path to `vela.toml` (defaults to `VELA_CONFIG`, falling back to `CLIO_CONFIG`).
+        /// Path to `vela.toml` (defaults to `VELA_CONFIG`).
         #[arg(long, env = "VELA_CONFIG")]
         config: Option<PathBuf>,
     },
@@ -331,17 +316,6 @@ enum Commands {
     Config {
         #[command(subcommand)]
         command: ConfigCommand,
-    },
-    /// Own a stream directory and append records read from files or stdin
-    /// (best effort; prints a JSON summary on stderr).
-    Ingest {
-        /// Stream directory to own.
-        #[arg(long, alias = "dir")]
-        stream: PathBuf,
-        #[arg(long, value_enum, default_value = "ndjson")]
-        format: ingest::IngestFormat,
-        /// Input files (stdin when none).
-        files: Vec<PathBuf>,
     },
     /// Validate a JSON document against Vela contracts (webhook event, legacy row, or sources).
     Validate {
@@ -392,7 +366,7 @@ fn diagnostic_window(from: Option<&str>, to: Option<&str>, now: u64) -> (Option<
         (Ok(start), Ok(end)) if start.zip(end).is_none_or(|(a, b)| a <= b) => (start, end),
         _ => {
             eprintln!("invalid diagnostic time window");
-            crate::exit_with_meta(2)
+            crate::exit(2)
         }
     }
 }
@@ -401,11 +375,6 @@ fn resolve_config_arg(opt: Option<PathBuf>, flag: &str) -> PathBuf {
     use clap::CommandFactory;
     if let Some(path) = opt {
         return path;
-    }
-    if let Some(legacy) = std::env::var_os("CLIO_CONFIG")
-        && !legacy.is_empty()
-    {
-        return PathBuf::from(legacy);
     }
     Cli::command()
         .error(
@@ -416,33 +385,20 @@ fn resolve_config_arg(opt: Option<PathBuf>, flag: &str) -> PathBuf {
 }
 
 fn discover_default_sources() -> Option<PathBuf> {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-        && !xdg.trim().is_empty()
-    {
-        for rel in ["vela/sources.json", "clio/sources.json"] {
-            let p = PathBuf::from(&xdg).join(rel);
-            if p.is_file() {
-                return Some(p);
-            }
-        }
-    }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
-    {
-        for rel in [".config/vela/sources.json", ".config/clio/sources.json"] {
-            let p = PathBuf::from(&home).join(rel);
-            if p.is_file() {
-                return Some(p);
-            }
-        }
-    }
-    for sys in ["/etc/vela/sources.json", "/etc/clio/sources.json"] {
-        let p = PathBuf::from(sys);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    None
+    let under = |var: &str, rel: &str| {
+        std::env::var(var)
+            .ok()
+            .filter(|base| !base.trim().is_empty())
+            .map(|base| PathBuf::from(base).join(rel))
+    };
+    [
+        under("XDG_CONFIG_HOME", "vela/sources.json"),
+        under("HOME", ".config/vela/sources.json"),
+        Some(PathBuf::from("/etc/vela/sources.json")),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|p| p.is_file())
 }
 
 fn parse_field_filters(items: &[String]) -> Result<BTreeMap<String, String>> {
@@ -479,41 +435,16 @@ fn one_stream(dir: &std::path::Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-static REPORT: std::sync::OnceLock<(std::time::Instant, bool)> = std::sync::OnceLock::new();
-fn report(code: i32) {
-    if let Some((start, enabled)) = REPORT.get()
-        && (*enabled || code != 0)
-    {
-        let elapsed = start.elapsed().as_micros();
-        let registry = vela_meta::enable();
-        vela_meta::emit(vela_meta::Event::QueryMicros(elapsed as u64));
-        eprintln!(
-            "vela meta exit={code} elapsed_us={elapsed} {}",
-            registry.summary()
-        );
-    }
-}
-fn exit_with_meta(code: i32) -> ! {
-    report(code);
+fn exit(code: i32) -> ! {
     std::process::exit(code)
 }
 fn main() -> Result<()> {
-    let cli = Cli::parse();
-    let _ = REPORT.set((std::time::Instant::now(), cli.meta_report));
-    if cli.meta_report {
-        vela_meta::enable();
-    }
-    let result = run(cli);
-    report(i32::from(result.is_err()));
-    result
+    run(Cli::parse())
 }
 fn run(cli: Cli) -> Result<()> {
     let now_ms = now_epoch_ms();
     match cli.command {
         Commands::Protocol(cmd) => protocol::run(cmd, now_ms)?,
-        Commands::Artifact(args) => artifact::run(args)?,
-        Commands::Snapshot(action) => pins::snapshot(action, now_ms)?,
-        Commands::Pin(action) => pins::pin(action)?,
         #[cfg(target_os = "linux")]
         Commands::Pull(args) => pull::run(args)?,
 
@@ -560,11 +491,7 @@ fn run(cli: Cli) -> Result<()> {
                 max_bytes,
             };
             let sources = if data_dir.is_none() {
-                sources.or_else(|| {
-                    std::env::var_os("VELA_SOURCES")
-                        .or_else(|| std::env::var_os("CLIO_SOURCES"))
-                        .map(PathBuf::from)
-                })
+                sources.or_else(|| std::env::var_os("VELA_SOURCES").map(PathBuf::from))
             } else {
                 None
             };
@@ -633,7 +560,7 @@ fn run(cli: Cli) -> Result<()> {
             // 0 complete, 3 partial or unverified, 1 no source answered.
             let code = result.coverage.exit_code();
             if code != 0 {
-                crate::exit_with_meta(code);
+                crate::exit(code);
             }
         }
         Commands::Agg {
@@ -739,7 +666,7 @@ fn run(cli: Cli) -> Result<()> {
             }
             if res.coverage != vela_core::Coverage::Complete {
                 eprintln!("# partial: {}", res.reasons.join("; "));
-                crate::exit_with_meta(res.coverage.exit_code());
+                crate::exit(res.coverage.exit_code());
             }
         }
         Commands::Stats { dir, limits, json } => {
@@ -760,7 +687,7 @@ fn run(cli: Cli) -> Result<()> {
             }
             if !st.reasons.is_empty() {
                 eprintln!("# partial: {}", st.reasons.join("; "));
-                crate::exit_with_meta(vela_core::Coverage::Partial.exit_code());
+                crate::exit(vela_core::Coverage::Partial.exit_code());
             }
         }
         Commands::Tail {
@@ -787,7 +714,7 @@ fn run(cli: Cli) -> Result<()> {
             }
             if report.out_of_time {
                 eprintln!("# partial: {}", report.reasons().join("; "));
-                crate::exit_with_meta(vela_core::Coverage::Partial.exit_code());
+                crate::exit(vela_core::Coverage::Partial.exit_code());
             }
         }
         Commands::Maintain {
@@ -849,6 +776,16 @@ fn run(cli: Cli) -> Result<()> {
             } else {
                 None
             };
+            // The owner of a stream inside `<data_dir>/{logs,traces}/` also
+            // owns the store identity every origin and cursor names.
+            if let Some(data_dir) = dir
+                .parent()
+                .filter(|p| p.file_name().is_some_and(|n| n == "logs" || n == "traces"))
+                .and_then(std::path::Path::parent)
+            {
+                vela_fs::node_id::initialize(data_dir)
+                    .with_context(|| format!("initialize {}/node-id", data_dir.display()))?;
+            }
             let report = maintain_dir(&dir, override_policy, now_ms, force_rotate)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -862,10 +799,7 @@ fn run(cli: Cli) -> Result<()> {
                 );
             }
         }
-        Commands::Serve {
-            config,
-            meta_state_dir,
-        } => {
+        Commands::Serve { config } => {
             let config = resolve_config_arg(config, "--config <CONFIG>");
             let (loaded, report) = match load_and_check_config_file(&config) {
                 Ok(pair) => pair,
@@ -887,13 +821,6 @@ fn run(cli: Cli) -> Result<()> {
                     "vela serve [{:?}] {} ({}): {}",
                     diag.severity, diag.field, diag.code, diag.message
                 );
-            }
-            if let Some(root) = meta_state_dir {
-                vela_meta::start(
-                    &root,
-                    vela_meta::Role::Serve,
-                    &[&loaded.config.storage.data_dir],
-                )?;
             }
             let mut runtime = tokio::runtime::Builder::new_multi_thread();
             if let Some(most) = loaded.config.limits.max_threads {
@@ -1018,8 +945,8 @@ fn run(cli: Cli) -> Result<()> {
             }
             match report.coverage {
                 "complete" => {}
-                "unavailable" => crate::exit_with_meta(1),
-                _ => crate::exit_with_meta(3),
+                "unavailable" => crate::exit(1),
+                _ => crate::exit(3),
             }
         }
         Commands::Webhook { command } => match command {
@@ -1044,18 +971,8 @@ fn run(cli: Cli) -> Result<()> {
                     DeliveryOutcome::Delivered => {
                         println!("webhook `{sink}` delivered in {elapsed_ms}ms");
                     }
-                    DeliveryOutcome::Partial { rejected, reason } => {
-                        println!(
-                            "webhook `{sink}` partially accepted in {elapsed_ms}ms ({rejected} rejected: {reason})"
-                        );
-                    }
                     DeliveryOutcome::Retryable { reason, .. } => {
                         bail!("webhook `{sink}` retryable failure ({elapsed_ms}ms): {reason}");
-                    }
-                    DeliveryOutcome::Indeterminate { reason } => {
-                        bail!(
-                            "webhook `{sink}` indeterminate 2xx response ({elapsed_ms}ms): {reason}"
-                        );
                     }
                     DeliveryOutcome::Permanent { reason } => {
                         bail!("webhook `{sink}` permanent rejection ({elapsed_ms}ms): {reason}");
@@ -1087,7 +1004,7 @@ fn run(cli: Cli) -> Result<()> {
                     }
                 }
                 if !report.ok {
-                    crate::exit_with_meta(1);
+                    crate::exit(1);
                 }
             }
         },
@@ -1162,15 +1079,8 @@ fn run(cli: Cli) -> Result<()> {
                 }
             }
             if report.coverage != "complete" {
-                crate::exit_with_meta(3);
+                crate::exit(3);
             }
-        }
-        Commands::Ingest {
-            stream,
-            format,
-            files,
-        } => {
-            ingest::run(&stream, format, files)?;
         }
         Commands::Validate { kind, file } => {
             let p = if file == "-" {

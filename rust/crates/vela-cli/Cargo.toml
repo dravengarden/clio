@@ -1,5 +1,6 @@
 [package]
 name = "vela-observability"
+publish = false
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -17,7 +18,6 @@ name = "vela"
 path = "src/main.rs"
 
 [dependencies]
-vela-observability-meta.workspace = true
 vela-observability-query = { workspace = true }
 vela-observability-mcp = { workspace = true }
 vela-observability-cel.workspace = true

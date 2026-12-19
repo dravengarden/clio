@@ -1,4 +1,9 @@
-# Reference Vela configuration (`vela config check --file examples/vela.toml`)
+# Reference Vela configuration (`vela config check --file examples/vela.toml`).
+#
+# Defaults follow the low-cost infrastructure profile: raw logs stay local,
+# traces keep only errors and slow spans, and pre-drop RED metrics carry the
+# release so `vela compare` works offline. For full-sequence agent tracing set
+# `signals.traces.mode = "full"`.
 machine = "node-1"
 
 [server]
@@ -23,10 +28,6 @@ max_request_bytes = "4 MiB"
 data_dir = "/tmp/vela-example"
 global_max_bytes = "2 GiB"
 max_streams = 64
-# Stream retention pins: longest TTL (at most 365d) and the bytes pins may hold
-# (25% of global_max_bytes when omitted, "0" disables pins).
-# max_pin_ttl = "30d"
-# max_pinned_bytes = "512 MiB"
 
 [signals.logs]
 enabled = true
@@ -42,7 +43,7 @@ max_bytes = "256 MiB"
 
 [signals.traces]
 # off | errors_slow | summary | full
-mode = "off"
+mode = "errors_slow"
 slow_threshold_ms = 1000
 diagnostic_max_bytes = "16 KiB"
 pending_ancestor_max_entries = 64000
@@ -55,28 +56,20 @@ max_age = "24h"
 max_bytes_per_stream = "128 MiB"
 
 [signals.traces.red_metrics]
-# To enable, also set traces.mode to errors_slow, summary or full and keep metrics enabled.
-enabled = false
+# Requires traces.mode errors_slow, summary or full and metrics enabled.
+enabled = true
+# Add `service.version` so releases can be compared.
+include_release = true
 flush_interval = "15s"
 max_series_per_service = 2000
 max_global_series = 16000
 max_services = 64
 max_memory_bytes = "4 MiB"
 
-# --- Optional Remote Sinks (all disabled unless explicitly configured) ---
+# --- Optional signed webhook (disabled unless explicitly configured) ---
 #
-# [[remote.otlp]]
-# name = "central-metrics"
-# endpoint = "https://metrics.example.com/v1/metrics"
-# signal = "metrics"
-# encoding = "protobuf"
-# compression = "gzip"
-# bearer_token_file = "/run/secrets/vela-metrics-token"
-# allow_metrics = ["http.server.request.duration", "process.runtime.memory"]
-# allow_attributes = []  # default empty: drop dynamic attributes unless explicitly allowlisted
-# flush_interval = "60s"
-# queue_capacity = 256
-# max_bytes_per_hour = "10 MiB"
+# Delivers accepted error/fatal logs and live rule transitions (Firing and
+# Resolved) for log, metric, and span rules.
 #
 # [[remote.webhook]]
 # name = "critical-alerts"
@@ -89,13 +82,3 @@ max_memory_bytes = "4 MiB"
 # max_events_per_hour = 30
 # cooldown = "5m"
 # queue_capacity = 128
-
-# --- Optional host-operator pin listener (disabled unless configured) ---
-#
-# [pins_api]
-# listen = "127.0.0.1:4324"
-#
-# [[pins_api.tokens]]
-# token_file = "/run/secrets/vela-pin-admin"
-# role = "pin_admin"  # or "pin_reader"
-# allowed_streams = ["logs/api"]  # omit for every stream

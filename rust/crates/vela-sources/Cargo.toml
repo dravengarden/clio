@@ -1,5 +1,6 @@
 [package]
 name = "vela-observability-sources"
+publish = false
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,9 +9,9 @@ homepage.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 readme = "../../../packaging/cargo/vela-observability-sources.md"
-keywords = ["logging", "journald", "victorialogs", "query", "observability"]
+keywords = ["logging", "journald", "ndjson", "query", "observability"]
 categories = ["development-tools::debugging"]
-description = "Zero-SPOF multi-backend log query chain (LogFs, VictoriaLogs, journald, arbitrary CLI/SSH commands)"
+description = "Zero-SPOF local log query chain (LogFs, NDJSON files, journald)"
 
 
 [lib]
@@ -22,7 +23,6 @@ vela-observability-otlp.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-ureq.workspace = true
 zstd.workspace = true
 
 [lints]

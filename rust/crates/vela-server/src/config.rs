@@ -14,13 +14,6 @@ static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VelaConfig {
-    pub artifacts: Option<crate::artifacts::Settings>,
-    pub artifacts_api: Option<crate::artifacts::Api>,
-    pub assertions_api: Option<crate::services::Config>,
-    pub assertions: Option<crate::assertions::Settings>,
-    /// Host-operator stream pins. Absent means no listener and no pin state.
-    pub pins_api: Option<crate::services::Config>,
-    pub query_api: Option<crate::services::Config>,
     #[serde(default)]
     pub compute: vela_compute::ComputeConfig,
     /// How much of the host the server may use.
@@ -111,23 +104,17 @@ impl VelaConfig {
     /// Return all configured credential/secret file paths paired with their config field names.
     #[must_use]
     pub fn configured_secret_paths(&self) -> Vec<(String, PathBuf)> {
-        let mut out = Vec::new();
-        for (idx, sink) in self.remote.otlp.iter().enumerate() {
-            if let Some(path) = &sink.bearer_token_file {
-                out.push((
-                    format!("remote.otlp[{idx}].bearer_token_file"),
-                    path.clone(),
-                ));
-            }
-        }
-        for (idx, sink) in self.remote.webhook.iter().enumerate() {
-            out.push((
-                format!("remote.webhook[{idx}].signing_secret_file"),
-                sink.signing_secret_file.clone(),
-            ));
-        }
-        out.extend(crate::services::secrets(self));
-        out
+        self.remote
+            .webhook
+            .iter()
+            .enumerate()
+            .map(|(idx, sink)| {
+                (
+                    format!("remote.webhook[{idx}].signing_secret_file"),
+                    sink.signing_secret_file.clone(),
+                )
+            })
+            .collect()
     }
 
     /// Ensure no configured credential/secret file is placed inside a group-delegated storage
@@ -197,7 +184,6 @@ impl VelaConfig {
 #[derive(Debug, Clone)]
 pub struct LoadedConfig {
     pub config: VelaConfig,
-    pub otlp_bearer_tokens: BTreeMap<String, String>,
     pub webhook_secrets: BTreeMap<String, String>,
 }
 
@@ -265,12 +251,6 @@ pub struct StorageConfig {
     pub global_max_bytes: String,
     #[serde(default = "default_max_streams")]
     pub max_streams: usize,
-    /// Longest admissible stream pin, at most `365d`.
-    #[serde(default = "default_max_pin_ttl")]
-    pub max_pin_ttl: String,
-    /// Most bytes pins may hold; 25% of `global_max_bytes` when omitted, `0` disables pins.
-    #[serde(default)]
-    pub max_pinned_bytes: Option<String>,
     /// Optional local Unix group granted read-only (`0750`/`0640`) access to retained evidence.
     /// Writer-only state (`owner.lock`, credentials) remains strictly private (`0600`).
     #[serde(default)]
@@ -283,8 +263,6 @@ impl Default for StorageConfig {
             data_dir: default_data_dir(),
             global_max_bytes: default_global_max_bytes(),
             max_streams: default_max_streams(),
-            max_pin_ttl: default_max_pin_ttl(),
-            max_pinned_bytes: None,
             reader_group: None,
         }
     }
@@ -293,7 +271,6 @@ impl Default for StorageConfig {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SignalsConfig {
-    pub assertions: Option<crate::assertions::Bridge>,
     #[serde(default)]
     pub logs: LogsSignalConfig,
     #[serde(default)]
@@ -496,62 +473,7 @@ impl Default for TracesSignalConfig {
 #[serde(deny_unknown_fields)]
 pub struct RemoteConfig {
     #[serde(default)]
-    pub otlp: Vec<OtlpRemoteConfig>,
-    #[serde(default)]
     pub webhook: Vec<WebhookRemoteConfig>,
-    #[serde(default)]
-    pub command: Vec<CommandRemoteConfig>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RemoteSignal {
-    Logs,
-    Metrics,
-    Traces,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OtlpEncoding {
-    #[default]
-    Protobuf,
-    Json,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CompressionKind {
-    #[default]
-    Gzip,
-    None,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OtlpRemoteConfig {
-    pub name: String,
-    pub endpoint: String,
-    pub signal: RemoteSignal,
-    #[serde(default)]
-    pub encoding: OtlpEncoding,
-    #[serde(default)]
-    pub compression: CompressionKind,
-    #[serde(default)]
-    pub bearer_token_file: Option<PathBuf>,
-    #[serde(default)]
-    pub allow_metrics: Vec<String>,
-    /// Explicit outbound attribute key allowlist. Empty drops dynamic attributes by default.
-    #[serde(default)]
-    pub allow_attributes: Vec<String>,
-    #[serde(default)]
-    pub min_severity: Option<AlertSeverity>,
-    #[serde(default = "default_flush_interval")]
-    pub flush_interval: String,
-    #[serde(default = "default_queue_capacity")]
-    pub queue_capacity: usize,
-    #[serde(default = "default_max_bytes_per_hour")]
-    pub max_bytes_per_hour: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -573,22 +495,6 @@ pub struct WebhookRemoteConfig {
     pub max_events_per_hour: u32,
     #[serde(default = "default_cooldown")]
     pub cooldown: String,
-    #[serde(default = "default_webhook_queue")]
-    pub queue_capacity: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CommandRemoteConfig {
-    pub name: String,
-    pub argv: Vec<String>,
-    #[serde(default = "default_webhook_severity")]
-    pub min_severity: AlertSeverity,
-    /// Explicit outbound attribute key allowlist. Empty drops dynamic attributes by default.
-    #[serde(default)]
-    pub allow_attributes: Vec<String>,
-    #[serde(default = "default_command_timeout")]
-    pub timeout: String,
     #[serde(default = "default_webhook_queue")]
     pub queue_capacity: usize,
 }
@@ -814,12 +720,11 @@ pub fn load_and_check_config_file(
             return Err(report);
         }
     };
-    let (otlp_bearer_tokens, webhook_secrets) = validate_config_and_load_secrets(&cfg, &mut report);
+    let webhook_secrets = validate_config_and_load_secrets(&cfg, &mut report);
     if report.ok {
         Ok((
             LoadedConfig {
                 config: cfg,
-                otlp_bearer_tokens,
                 webhook_secrets,
             },
             report,
@@ -831,21 +736,24 @@ pub fn load_and_check_config_file(
 
 /// Sections that 0.4 deleted together with off-host raw export.
 const REMOVED_SECTIONS: [&str; 2] = ["hub", "relay"];
-/// Listener keys that only `[hub]` and `[relay]` read.
-const REMOVED_LISTENER_FIELDS: [&str; 11] = [
-    "max_bytes",
-    "max_age",
-    "lease_ttl_ms",
-    "tenant_max_bytes",
-    "tenant_max_batches",
-    "allow_raw_l0",
-    "raw_l0_max_bytes",
-    "raw_l0_tenant_max_bytes",
-    "raw_l0_max_batches",
-    "raw_l0_tenant_max_batches",
-    "raw_l0_max_age",
+/// Local HTTP query, assertion, artifact and pin services removed in 0.4.
+const REMOVED_SERVICE_SECTIONS: [&str; 6] = [
+    "query_api",
+    "assertions",
+    "assertions_api",
+    "artifacts",
+    "artifacts_api",
+    "pins_api",
 ];
-const REMOVED_TOKEN_FIELDS: [&str; 2] = ["allow_raw_l0", "authorized_node_ids"];
+/// Nested settings removed in 0.4, keyed by their parent table.
+const REMOVED_NESTED_FIELDS: [(&str, &[&str]); 3] = [
+    ("remote", &["otlp", "command"]),
+    ("signals", &["assertions"]),
+    ("storage", &["max_pin_ttl", "max_pinned_bytes"]),
+];
+const REMOVED_SERVICE_HINT: &str = "local HTTP query, assertion, artifact and pin services and the \
+    `remote.otlp`/`remote.command` sinks were removed in 0.4: read with `vela mcp --stdio` or the \
+    `vela` CLI, alert through `[[remote.webhook]]`, and delete this setting";
 const REMOVED_HINT: &str = "the self-hosted Hub, relay and raw L0 export were removed in 0.4: \
     raw data never leaves the host, and the Cloudflare-native Hub is reached through `vela uplink`; \
     delete this setting";
@@ -869,33 +777,28 @@ fn removed_in_0_4(raw: &str, report: &mut ConfigCheckReport) -> bool {
             );
         }
     }
-    for api in ["query_api", "assertions_api", "pins_api"] {
-        let Some(table) = doc.get(api).and_then(toml::Value::as_table) else {
+    for name in REMOVED_SERVICE_SECTIONS {
+        if doc.contains_key(name) {
+            report.error(
+                name,
+                "removed_section",
+                format!("`[{name}]` was removed in 0.4"),
+                Some(REMOVED_SERVICE_HINT),
+            );
+        }
+    }
+    for (table, keys) in REMOVED_NESTED_FIELDS {
+        let Some(fields) = doc.get(table).and_then(toml::Value::as_table) else {
             continue;
         };
-        for key in REMOVED_LISTENER_FIELDS {
-            if table.contains_key(key) {
+        for key in keys {
+            if fields.contains_key(*key) {
                 report.error(
-                    format!("{api}.{key}"),
+                    format!("{table}.{key}"),
                     "removed_field",
-                    format!("`{api}.{key}` was removed in 0.4 together with `[hub]` and `[relay]`"),
-                    Some(REMOVED_HINT),
+                    format!("`{table}.{key}` was removed in 0.4"),
+                    Some(REMOVED_SERVICE_HINT),
                 );
-            }
-        }
-        let tokens = table.get("tokens").and_then(toml::Value::as_array);
-        for (i, token) in tokens.into_iter().flatten().enumerate() {
-            for key in REMOVED_TOKEN_FIELDS {
-                if token.as_table().is_some_and(|t| t.contains_key(key)) {
-                    report.error(
-                        format!("{api}.tokens[{i}].{key}"),
-                        "removed_field",
-                        format!(
-                            "`{api}.tokens[{i}].{key}` was removed in 0.4 together with `[hub]` and `[relay]`"
-                        ),
-                        Some(REMOVED_HINT),
-                    );
-                }
             }
         }
     }
@@ -919,10 +822,7 @@ pub fn validate_config(cfg: &VelaConfig, report: &mut ConfigCheckReport) {
 fn validate_config_and_load_secrets(
     cfg: &VelaConfig,
     report: &mut ConfigCheckReport,
-) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
-    if let Err(e) = crate::services::validate(cfg) {
-        report.error("services", "invalid_listener", e.to_string(), None);
-    }
+) -> BTreeMap<String, String> {
     if let Err((field, why)) = crate::limits::check(cfg) {
         report.error(
             format!("limits.{field}"),
@@ -958,16 +858,11 @@ fn validate_config_and_load_secrets(
                 .webhook
                 .iter()
                 .any(|s| s.name == *name && s.min_severity <= r.severity)
-                && !cfg
-                    .remote
-                    .command
-                    .iter()
-                    .any(|s| s.name == *name && s.min_severity <= r.severity)
             {
                 report.error(
                     format!("compute.rules[{i}].actions"),
                     "RULE_ROUTE",
-                    "choose a configured webhook or command accepting this severity",
+                    "choose a configured webhook accepting this severity",
                     None,
                 );
             }
@@ -986,7 +881,6 @@ fn validate_config_and_load_secrets(
             );
         }
     }
-    let mut otlp_tokens = BTreeMap::new();
     let mut webhook_secrets = BTreeMap::new();
 
     if cfg.machine.trim().is_empty() || cfg.machine.len() > 128 {
@@ -1169,15 +1063,6 @@ fn validate_config_and_load_secrets(
         );
     }
 
-    if let Err(e) = crate::pins::limits(cfg) {
-        report.error(
-            "storage",
-            "invalid_pin_limits",
-            e.to_string(),
-            Some("use `max_pin_ttl` up to `365d` and a `max_pinned_bytes` size"),
-        );
-    }
-
     // Signal checks.
     let logs_age_ok = check_duration_field(
         "signals.logs.max_age",
@@ -1294,74 +1179,6 @@ fn validate_config_and_load_secrets(
 
     // Remote sink checks.
     let mut names = HashSet::new();
-    for (idx, sink) in cfg.remote.otlp.iter().enumerate() {
-        let prefix = format!("remote.otlp[{idx}]");
-        check_sink_name(&prefix, &sink.name, &mut names, report);
-        check_http_endpoint(&format!("{prefix}.endpoint"), &sink.endpoint, report);
-        if sink.encoding == OtlpEncoding::Json {
-            report.error(
-                format!("{prefix}.encoding"),
-                "unsupported_otlp_encoding",
-                "remote OTLP JSON encoding is not implemented yet; only protobuf is supported",
-                Some("set `encoding = \"protobuf\"`"),
-            );
-        }
-        match sink.signal {
-            RemoteSignal::Metrics if sink.allow_metrics.is_empty() => {
-                report.error(
-                    format!("{prefix}.allow_metrics"),
-                    "missing_allowlist",
-                    "remote OTLP metrics sink must specify a non-empty `allow_metrics` allowlist",
-                    Some("explicitly allowlist low-cardinality metric names to bound remote cost"),
-                );
-            }
-            RemoteSignal::Logs if sink.min_severity.is_none() => {
-                report.error(
-                    format!("{prefix}.min_severity"),
-                    "missing_severity_floor",
-                    "remote OTLP logs sink must specify `min_severity` (`error` or `fatal`)",
-                    Some("never ship raw info/debug L0 logs remotely; set `min_severity = \"fatal\"` or `\"error\"`"),
-                );
-            }
-            RemoteSignal::Traces => {
-                report.error(
-                    format!("{prefix}.signal"),
-                    "unsupported_remote_signal",
-                    "remote OTLP trace export is not implemented yet; only logs and metrics are supported",
-                    Some("keep traces local in `signals.traces` or remove this remote OTLP trace sink"),
-                );
-            }
-            _ => {}
-        }
-        if let Some(secret) = &sink.bearer_token_file
-            && let Some(val) =
-                check_secret_file(&format!("{prefix}.bearer_token_file"), secret, report)
-        {
-            otlp_tokens.insert(sink.name.clone(), val);
-        }
-        check_duration_field(
-            &format!("{prefix}.flush_interval"),
-            &sink.flush_interval,
-            1_000,
-            report,
-        );
-        check_size_field(
-            &format!("{prefix}.max_bytes_per_hour"),
-            &sink.max_bytes_per_hour,
-            1024,
-            u64::MAX,
-            report,
-        );
-        if sink.queue_capacity == 0 {
-            report.error(
-                format!("{prefix}.queue_capacity"),
-                "invalid_queue_capacity",
-                "queue_capacity must be >= 1",
-                None,
-            );
-        }
-    }
-
     for (idx, sink) in cfg.remote.webhook.iter().enumerate() {
         let prefix = format!("remote.webhook[{idx}]");
         check_sink_name(&prefix, &sink.name, &mut names, report);
@@ -1392,28 +1209,6 @@ fn validate_config_and_load_secrets(
             );
         }
         check_duration_field(&format!("{prefix}.cooldown"), &sink.cooldown, 1_000, report);
-        if sink.queue_capacity == 0 {
-            report.error(
-                format!("{prefix}.queue_capacity"),
-                "invalid_queue_capacity",
-                "queue_capacity must be >= 1",
-                None,
-            );
-        }
-    }
-
-    for (idx, sink) in cfg.remote.command.iter().enumerate() {
-        let prefix = format!("remote.command[{idx}]");
-        check_sink_name(&prefix, &sink.name, &mut names, report);
-        if sink.argv.is_empty() || sink.argv[0].trim().is_empty() {
-            report.error(
-                format!("{prefix}.argv"),
-                "empty_command_argv",
-                "command sink argv must contain at least an executable path",
-                None,
-            );
-        }
-        check_duration_field(&format!("{prefix}.timeout"), &sink.timeout, 100, report);
         if sink.queue_capacity == 0 {
             report.error(
                 format!("{prefix}.queue_capacity"),
@@ -1497,7 +1292,7 @@ fn validate_config_and_load_secrets(
         }
     }
 
-    (otlp_tokens, webhook_secrets)
+    webhook_secrets
 }
 
 fn check_sink_name(
@@ -1518,7 +1313,7 @@ fn check_sink_name(
             format!("{prefix}.name"),
             "duplicate_sink_name",
             format!("duplicate remote sink name `{name}`"),
-            Some("every remote sink across otlp/webhook/command must have a unique name"),
+            Some("every remote webhook sink must have a unique name"),
         );
     }
 }
@@ -1907,9 +1702,6 @@ fn default_data_dir() -> PathBuf {
 fn default_global_max_bytes() -> String {
     "2 GiB".into()
 }
-fn default_max_pin_ttl() -> String {
-    "30d".into()
-}
 fn default_max_streams() -> usize {
     64
 }
@@ -1943,15 +1735,6 @@ fn default_traces_max_age() -> String {
 fn default_traces_max_bytes() -> String {
     "128 MiB".into()
 }
-fn default_flush_interval() -> String {
-    "60s".into()
-}
-fn default_queue_capacity() -> usize {
-    256
-}
-fn default_max_bytes_per_hour() -> String {
-    "10 MiB".into()
-}
 fn default_webhook_severity() -> AlertSeverity {
     AlertSeverity::Fatal
 }
@@ -1970,10 +1753,6 @@ fn default_cooldown() -> String {
 fn default_webhook_queue() -> usize {
     128
 }
-fn default_command_timeout() -> String {
-    "10s".into()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2139,12 +1918,13 @@ segment_bytes = "8 MiB"
 max_age = "30m"
 rotate_interval = "1h"
 
-[[remote.otlp]]
-name = "traces-remote"
-endpoint = "http://127.0.0.1.evil.com/v1/traces"
-signal = "traces"
-encoding = "json"
+[[remote.webhook]]
+name = "alerts"
+url = "http://127.0.0.1.evil.com/hooks/vela"
+signing_secret_file = "{}/missing.secret"
+max_payload_bytes = 8192
 "#,
+                dir.display(),
                 dir.display()
             ),
         )
@@ -2154,15 +1934,32 @@ encoding = "json"
         assert!(!report.ok);
         let codes: HashSet<&str> = report.diagnostics.iter().map(|d| d.code.as_str()).collect();
         assert!(codes.contains("invalid_log_policy"), "codes: {codes:?}");
-        assert!(
-            codes.contains("unsupported_remote_signal"),
-            "codes: {codes:?}"
-        );
-        assert!(
-            codes.contains("unsupported_otlp_encoding"),
-            "codes: {codes:?}"
-        );
         assert!(codes.contains("plaintext_remote_url"), "codes: {codes:?}");
+        assert!(codes.contains("payload_cap_exceeded"), "codes: {codes:?}");
+
+        // Removed sinks are rejected by name, and remain unknown to the strict schema.
+        for (sink, body) in [
+            (
+                "otlp",
+                "name = \"m\"\nendpoint = \"https://otlp.example/v1/logs\"\nsignal = \"logs\"\n",
+            ),
+            ("command", "name = \"c\"\nargv = [\"/bin/true\"]\n"),
+        ] {
+            let path = dir.join(format!("remote-{sink}.toml"));
+            let raw = format!("machine = \"node-1\"\n[[remote.{sink}]]\n{body}");
+            std::fs::write(&path, &raw).unwrap();
+            let report = check_config_file(&path);
+            assert!(!report.ok, "remote.{sink} must be rejected");
+            assert!(
+                report
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "removed_field" && d.field == format!("remote.{sink}")),
+                "{:?}",
+                report.diagnostics
+            );
+            assert!(toml::from_str::<VelaConfig>(&raw).is_err());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2178,26 +1975,111 @@ encoding = "json"
         assert!(!r1.ok);
         assert_eq!(r1.diagnostics[0].code, "invalid_toml");
 
-        let no_allowlist = dir.join("no-allowlist.toml");
-        std::fs::write(
-            &no_allowlist,
-            format!(
-                r#"
-machine = "node-1"
-[storage]
-data_dir = "{}"
-[[remote.otlp]]
-name = "m"
-endpoint = "https://metrics.example.com/v1/metrics"
-signal = "metrics"
-"#,
-                dir.display()
+        // Removed local HTTP services and their nested settings fail with a migration
+        // diagnostic and stay unknown to the strict schema.
+        for (raw, field, code) in [
+            (
+                "[query_api]\nlisten = \"127.0.0.1:4320\"\n",
+                "query_api",
+                "removed_section",
             ),
-        )
-        .unwrap();
-        let r2 = check_config_file(&no_allowlist);
-        assert!(!r2.ok);
-        assert!(r2.diagnostics.iter().any(|d| d.code == "missing_allowlist"));
+            (
+                "[pins_api]\nlisten = \"127.0.0.1:4321\"\n",
+                "pins_api",
+                "removed_section",
+            ),
+            (
+                "[artifacts]\nenabled = true\n",
+                "artifacts",
+                "removed_section",
+            ),
+            (
+                "[assertions]\nenabled = true\n",
+                "assertions",
+                "removed_section",
+            ),
+            (
+                "[assertions_api]\nlisten = \"127.0.0.1:4322\"\n",
+                "assertions_api",
+                "removed_section",
+            ),
+            (
+                "[artifacts_api]\nlisten = \"127.0.0.1:4323\"\n",
+                "artifacts_api",
+                "removed_section",
+            ),
+            (
+                "[signals.assertions]\nenabled = true\n",
+                "signals.assertions",
+                "removed_field",
+            ),
+            (
+                "[storage]\nmax_pin_ttl = \"30d\"\n",
+                "storage.max_pin_ttl",
+                "removed_field",
+            ),
+        ] {
+            let path = dir.join("removed.toml");
+            let raw = format!("machine = \"node-1\"\n{raw}");
+            std::fs::write(&path, &raw).unwrap();
+            let report = check_config_file(&path);
+            assert!(!report.ok, "{field} must be rejected");
+            assert!(
+                report
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == code && d.field == field),
+                "{field}: {:?}",
+                report.diagnostics
+            );
+            assert!(toml::from_str::<VelaConfig>(&raw).is_err(), "{field}");
+        }
+
+        // Webhook sinks stay strictly validated: unknown keys, missing secrets, and
+        // zero rate budgets all fail preflight.
+        let secret = dir.join("hook.secret");
+        std::fs::write(&secret, "s3cr3t\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let webhook = |extra: &str| {
+            let path = dir.join("webhook.toml");
+            std::fs::write(
+                &path,
+                format!(
+                    "machine = \"node-1\"\n[storage]\ndata_dir = \"{}\"\n[[remote.webhook]]\nname = \"alerts\"\nurl = \"https://hooks.example/vela\"\n{extra}",
+                    dir.join("data").display()
+                ),
+            )
+            .unwrap();
+            check_config_file(&path)
+        };
+        let missing_secret = webhook("");
+        assert!(!missing_secret.ok);
+        assert_eq!(missing_secret.diagnostics[0].code, "invalid_toml");
+        let unknown_key = webhook(&format!(
+            "signing_secret_file = \"{}\"\nallow_metrics = [\"x\"]\n",
+            secret.display()
+        ));
+        assert!(!unknown_key.ok);
+        assert_eq!(unknown_key.diagnostics[0].code, "invalid_toml");
+        let no_budget = webhook(&format!(
+            "signing_secret_file = \"{}\"\nmax_events_per_hour = 0\n",
+            secret.display()
+        ));
+        assert!(!no_budget.ok);
+        assert!(
+            no_budget
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "invalid_rate_budget"),
+            "{:?}",
+            no_budget.diagnostics
+        );
+        let valid = webhook(&format!("signing_secret_file = \"{}\"\n", secret.display()));
+        assert!(valid.ok, "{:?}", valid.diagnostics);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2261,14 +2143,12 @@ signal = "metrics"
                 r#"machine = "node-1"
 [storage]
 data_dir = "{}"
-[[remote.sinks]]
-name = "otlp-bad"
-kind = "otlp_http"
-endpoint = "http://user:topsecret99@example.com/v1/logs?token=qssecret88"
-allow_plaintext_http = true
-[remote.sinks.export]
-logs = {{ allow_attributes = ["code"] }}
+[[remote.webhook]]
+name = "hook-bad"
+url = "http://user:topsecret99@example.com/hooks/vela?token=qssecret88"
+signing_secret_file = "{}/missing.secret"
 "#,
+                dir.display(),
                 dir.display()
             ),
         )
@@ -2301,7 +2181,7 @@ logs = {{ allow_attributes = ["code"] }}
         let cfg = dir.join("bad.toml");
         std::fs::write(
             &cfg,
-            "machine = \"node-1\"\n[remote.otlp]\nendpoint = \"https://u:toml_pw_secret@otlp.example/v1/logs\" broken\n",
+            "machine = \"node-1\"\n[[remote.webhook]]\nurl = \"https://u:toml_pw_secret@hooks.example/vela\" broken\n",
         )
         .unwrap();
         let rep = check_config_file(&cfg);
@@ -2691,9 +2571,9 @@ signing_secret_file = "{}"
             toml::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
         assert!(parsed.validate_secret_isolation().is_err());
 
-        // Also reject OTLP bearer_token_file placed inside a delegated unix socket parent directory.
+        // Also reject a webhook signing_secret_file placed inside a delegated unix socket parent directory.
         let sock_dir = base.join("run");
-        let token_in_sock = sock_dir.join("otlp.token");
+        let token_in_sock = sock_dir.join("hook.secret");
         std::fs::create_dir(&sock_dir).unwrap();
         std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o750)).unwrap();
         std::fs::write(&token_in_sock, "bearer-token-value\n").unwrap();
@@ -2709,11 +2589,10 @@ unix_socket = "{}"
 unix_socket_group = "{g1}"
 [storage]
 data_dir = "{}"
-[[remote.otlp]]
+[[remote.webhook]]
 name = "ship"
-signal = "logs"
-endpoint = "https://example.com/v1/logs"
-bearer_token_file = "{}"
+url = "https://example.com/hooks/vela"
+signing_secret_file = "{}"
 "#,
                 sock_dir.join("otlp.sock").display(),
                 base.join("priv-data").display(),

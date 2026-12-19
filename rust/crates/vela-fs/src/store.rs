@@ -10,7 +10,6 @@ use crate::fs_security;
 use crate::layout::{
     self, LOCK_FILE, StoreName, active_name, idx_name, parse_store_name, seg_name,
 };
-use crate::pins::Protected;
 use crate::summary::SummaryBuilder;
 use crate::{FsError, MaintainReport, POLICY_FILE, Policy, SegmentMeta, now_epoch_ms};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -539,7 +538,6 @@ impl StreamCore {
             }
         }
         let pruned_watermark = read_pruned_checked(&self.dir).ok().flatten();
-        let pins = Protected::load(&self.dir, crate::now_epoch_ms());
         let mut ambiguous_gens = BTreeSet::new();
         for &n in &segments {
             if indexes.contains(&n) {
@@ -549,11 +547,10 @@ impl StreamCore {
             let active_path = self.dir.join(active_name(n));
             let disposable = (actives.contains(&n)
                 && compressed_matches_committed_raw(&seg_path, &active_path))
-                || pins.as_ref().is_ok_and(|p| !p.contains(n))
-                    && pruned_watermark.is_some_and(|wm| {
-                        validated_segment_max_ts(&seg_path, &SegmentMeta::untrusted(seg_name(n)))
-                            .is_some_and(|max_ts| max_ts <= wm)
-                    });
+                || pruned_watermark.is_some_and(|wm| {
+                    validated_segment_max_ts(&seg_path, &SegmentMeta::untrusted(seg_name(n)))
+                        .is_some_and(|max_ts| max_ts <= wm)
+                });
             if disposable {
                 let len = fs::symlink_metadata(&seg_path).map_or(0, |m| m.len());
                 if fs::remove_file(&seg_path).is_ok() {
@@ -1659,10 +1656,6 @@ pub(crate) fn retain_with_delta_with_access(
     let mut to_remove_segs: Vec<(PathBuf, u64, bool)> = Vec::new();
     let mut remaining = Vec::new();
     let mut pruned_max = None::<u64>;
-    // Pinned generations are never victims. Unreadable pins refuse every
-    // removal below, exactly as an unreadable watermark does.
-    let pins = Protected::load(dir, now_ms);
-    let pinned = |path: &Path| pins.as_ref().is_ok_and(|p| p.covers(path));
 
     for (path, meta) in listing.segments {
         // Trust sidecar `max_ts_ms` only when the full index checksum + payload tag verify;
@@ -1670,10 +1663,9 @@ pub(crate) fn retain_with_delta_with_access(
         // every seal, so a file that has not changed is not read again just to keep it. The
         // payload is always checked again before it is removed.
         let expired = |max: &u64| *max < cutoff;
-        if !pinned(&path)
-            && validated_segment_max_ts_cached(dir, &path, &meta)
-                .as_ref()
-                .is_some_and(expired)
+        if validated_segment_max_ts_cached(dir, &path, &meta)
+            .as_ref()
+            .is_some_and(expired)
             && let Some(valid_max) = validated_segment_max_ts(&path, &meta).filter(expired)
         {
             let obs_len = segment_generation_bytes(dir, &path);
@@ -1685,19 +1677,14 @@ pub(crate) fn retain_with_delta_with_access(
     }
     // Include observed payload + sidecar (`.idx.json`, `.meta.json`, `.len`) sizes in both
     // starting totals and planned debits so Bloom indexes cannot push a stream over `max_bytes` (R13#13, R14#30).
-    // Exclude pinned generations from the per-stream cap total (they are bounded by the
-    // store-wide `effective_pin_cap` and global disk cap) so granting a pin cannot force
-    // retention to delete every newly sealed unpinned generation in this stream.
     let active_bytes: u64 = listing
         .actives
         .iter()
-        .filter(|p| !pinned(p))
         .map(|p| active_generation_bytes(p))
         .sum();
     let mut total: u64 = active_bytes
         + remaining
             .iter()
-            .filter(|(p, _)| !pinned(p))
             .map(|(p, _)| segment_generation_bytes(dir, p))
             .sum::<u64>();
     if total > policy.max_bytes {
@@ -1705,7 +1692,6 @@ pub(crate) fn retain_with_delta_with_access(
         // untrusted segment with a stale sidecar timestamp is ordered accurately (R12#11, R13#12, R14#10).
         let mut ranked: Vec<(u64, &PathBuf, &SegmentMeta)> = remaining
             .iter()
-            .filter(|(path, _)| !pinned(path))
             .filter_map(|(path, meta)| {
                 let valid_max = validated_segment_max_ts_cached(dir, path, meta)?;
                 Some((valid_max, path, meta))
@@ -1740,9 +1726,6 @@ pub(crate) fn retain_with_delta_with_access(
         if total <= policy.max_bytes {
             break;
         }
-        if pinned(path) {
-            continue;
-        }
         let len = active_generation_bytes(path);
         let mtime_ms = path
             .metadata()
@@ -1764,8 +1747,6 @@ pub(crate) fn retain_with_delta_with_access(
     if to_remove_segs.is_empty() && to_remove_raw.is_empty() {
         return Ok((0, 0, 0, 0));
     }
-    pins?;
-
     let mut added_bytes = 0_u64;
     let mut freed_bytes = 0_u64;
     if let Some(max) = pruned_max {
@@ -1989,15 +1970,9 @@ pub fn list_evictable_segments_dir(dir: &Path) -> Result<Vec<(u64, u64, String)>
     if is_legacy_dir(dir)? {
         return Ok(Vec::new());
     }
-    let Ok(pins) = Protected::load(dir, crate::now_epoch_ms()) else {
-        return Ok(Vec::new());
-    };
     let listing = layout::list(dir)?;
     let mut out = Vec::with_capacity(listing.segments.len());
     for (path, meta) in listing.segments {
-        if pins.covers(&path) {
-            continue;
-        }
         let Some(max_ts) = validated_segment_max_ts_cached(dir, &path, &meta) else {
             continue;
         };
@@ -2021,15 +1996,9 @@ fn pick_oldest_validated_segment(
     if is_legacy_dir(dir)? {
         return Ok(None);
     }
-    let Ok(pins) = Protected::load(dir, crate::now_epoch_ms()) else {
-        return Ok(None);
-    };
     let listing = layout::list(dir)?;
     let mut best: Option<(u64, u64, PathBuf, String)> = None;
     for (path, meta) in listing.segments {
-        if pins.covers(&path) {
-            continue;
-        }
         let Some(max_ts) = validated_segment_max_ts_cached(dir, &path, &meta) else {
             continue;
         };
@@ -2300,10 +2269,6 @@ pub fn oldest_evictable_raw_dir(
     if !include_newest {
         raws.pop();
     }
-    let Ok(pins) = Protected::load(dir, crate::now_epoch_ms()) else {
-        return Ok(None);
-    };
-    raws.retain(|p| !pins.covers(p));
     let mut best: Option<(u64, u64, String)> = None;
     for path in raws {
         let Ok((_, checked_meta, _)) = summarize_active_file_checked(path) else {
@@ -2373,9 +2338,8 @@ pub(crate) fn oldest_evictable_sealed_raw_in(
     dir: &Path,
     allowed_sealed_gens: &[u64],
 ) -> Option<(u64, String)> {
-    let pins = Protected::load(dir, crate::now_epoch_ms()).ok()?;
     let mut best: Option<(u64, String)> = None;
-    for &n in allowed_sealed_gens.iter().filter(|n| !pins.contains(**n)) {
+    for &n in allowed_sealed_gens {
         let name = active_name(n);
         let path = dir.join(&name);
         let Ok((_, checked_meta, _)) = summarize_active_file_checked(&path) else {
@@ -2403,7 +2367,6 @@ pub fn reconcile_dormant_indexless_segments(dir: &Path, _lock: &File) -> bool {
         return false;
     };
     let pruned_watermark = read_pruned_checked(dir).ok().flatten();
-    let pins = Protected::load(dir, crate::now_epoch_ms());
     let mut removed_any = false;
     for entry in entries.flatten() {
         let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
@@ -2425,11 +2388,10 @@ pub fn reconcile_dormant_indexless_segments(dir: &Path, _lock: &File) -> bool {
         let active_path = dir.join(active_name(n));
         let disposable = (active_path.exists()
             && compressed_matches_committed_raw(&seg_path, &active_path))
-            || pins.as_ref().is_ok_and(|p| !p.contains(n))
-                && pruned_watermark.is_some_and(|wm| {
-                    validated_segment_max_ts(&seg_path, &SegmentMeta::untrusted(seg_name(n)))
-                        .is_some_and(|max_ts| max_ts <= wm)
-                });
+            || pruned_watermark.is_some_and(|wm| {
+                validated_segment_max_ts(&seg_path, &SegmentMeta::untrusted(seg_name(n)))
+                    .is_some_and(|max_ts| max_ts <= wm)
+            });
         if disposable && fs::remove_file(&seg_path).is_ok() {
             removed_any = true;
         }
@@ -2529,9 +2491,6 @@ pub fn reclaimable_stream_bytes(dir: &Path, check_lock: bool) -> u64 {
     if read_pruned_checked(dir).is_err() {
         return 0;
     }
-    let Ok(pins) = Protected::load(dir, crate::now_epoch_ms()) else {
-        return 0;
-    };
     if check_lock {
         if fs_security::validate_dir_read_only(dir).is_err() {
             return 0;
@@ -2548,7 +2507,7 @@ pub fn reclaimable_stream_bytes(dir: &Path, check_lock: bool) -> u64 {
     };
     let mut bytes = 0_u64;
     for (seg_path, seg_meta) in &listing.segments {
-        if pins.covers(seg_path) || !segment_payload_valid(seg_path, seg_meta) {
+        if !segment_payload_valid(seg_path, seg_meta) {
             continue;
         }
         bytes = bytes.saturating_add(segment_generation_bytes(dir, seg_path));
@@ -2559,7 +2518,7 @@ pub fn reclaimable_stream_bytes(dir: &Path, check_lock: bool) -> u64 {
             .and_then(|n| n.to_str())
             .and_then(parse_store_name)
             .is_some_and(|sn| matches!(sn, StoreName::Active(_)));
-        if !is_store_raw || pins.covers(raw_path) {
+        if !is_store_raw {
             continue;
         }
         if summarize_active_file_checked(raw_path).is_ok() {
@@ -2658,11 +2617,8 @@ pub fn retain_unopened_age_only_with_access(
 
     // Also age-prune dormant v2 raw active files whose validated max_ts < cutoff (R15#29).
     let cutoff = now_ms.saturating_sub(retain_seconds.saturating_mul(1000));
-    if let (Ok(listing), Ok(pins)) = (layout::list(dir), Protected::load(dir, now_ms)) {
+    if let Ok(listing) = layout::list(dir) {
         for raw_path in listing.actives {
-            if pins.covers(&raw_path) {
-                continue;
-            }
             let Some(fname) = raw_path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };

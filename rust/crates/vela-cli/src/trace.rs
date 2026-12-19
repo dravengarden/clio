@@ -329,7 +329,7 @@ pub fn correlate(
         }
     }
 
-    // Optional `sources.json` fan-out / fallback (e.g. journald or VictoriaLogs).
+    // Optional `sources.json` fan-out / fallback (e.g. journald or NDJSON files).
     if let Some((label, cfg)) = config {
         match cfg.build_chain() {
             Ok(chain) => {

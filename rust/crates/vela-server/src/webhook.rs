@@ -12,28 +12,8 @@ pub const HEADER_DELIVERY_ID: &str = "X-Vela-Delivery-Id";
 pub const HEADER_TIMESTAMP: &str = "X-Vela-Timestamp";
 pub const HEADER_SIGNATURE: &str = "X-Vela-Signature";
 
-pub const LEGACY_HEADER_DELIVERY_ID: &str = "X-Clio-Delivery-Id";
-pub const LEGACY_HEADER_TIMESTAMP: &str = "X-Clio-Timestamp";
-pub const LEGACY_HEADER_SIGNATURE: &str = "X-Clio-Signature";
-
-/// Resolve a webhook header accepting the canonical `X-Vela-*` name or its
-/// legacy `X-Clio-*` transition alias, rejecting conflicting dual values.
-pub fn resolve_compat_header<'a>(
-    primary: Option<&'a str>,
-    legacy: Option<&'a str>,
-) -> Result<Option<&'a str>, VerifyError> {
-    match (primary, legacy) {
-        (Some(p), Some(l)) if p != l => Err(VerifyError::ConflictingHeaders),
-        (Some(p), _) => Ok(Some(p)),
-        (None, Some(l)) => Ok(Some(l)),
-        (None, None) => Ok(None),
-    }
-}
-
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum VerifyError {
-    #[error("conflicting X-Vela-* and legacy X-Clio-* headers")]
-    ConflictingHeaders,
     #[error("invalid timestamp header")]
     InvalidTimestamp,
     #[error("timestamp outside allowed replay window ({skew_seconds}s > {max_skew_seconds}s)")]
@@ -276,17 +256,4 @@ fn verify_webhook_enforces_exact_10_to_13_ascii_digit_timestamp() {
             "expected InvalidTimestamp for `{bad_ts}`"
         );
     }
-}
-
-#[cfg(test)]
-#[test]
-fn resolve_compat_header_accepts_legacy_and_rejects_conflicts() {
-    assert_eq!(resolve_compat_header(Some("a"), None), Ok(Some("a")));
-    assert_eq!(resolve_compat_header(None, Some("a")), Ok(Some("a")));
-    assert_eq!(resolve_compat_header(Some("a"), Some("a")), Ok(Some("a")));
-    assert_eq!(resolve_compat_header(None, None), Ok(None));
-    assert_eq!(
-        resolve_compat_header(Some("a"), Some("b")),
-        Err(VerifyError::ConflictingHeaders)
-    );
 }
