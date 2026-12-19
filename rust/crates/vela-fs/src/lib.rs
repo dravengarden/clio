@@ -612,13 +612,13 @@ impl SegmentMeta {
 
     /// Whether the chunks of a trusted columnar payload that its text does
     /// not need are intact: filters and the catalog.
-    pub(crate) fn extras_intact(&self, path: &Path, pace: &Pacer) -> io::Result<bool> {
+    pub(crate) fn extras_intact(&self, path: &Path, pace: Option<&Pacer>) -> io::Result<bool> {
         let Some((file, footer)) = self.columns_of(path) else {
             return Ok(false);
         };
         let footer = col::file::Footer::decode(footer)?;
         let read = col::file::Reader::new(file)?.extras(&footer)?;
-        Ok(pace.batch(read))
+        Ok(pace.is_none_or(|pace| pace.batch(read)))
     }
 
     /// The text of a sealed payload of version 7 or 8 that this index, which

@@ -75,11 +75,19 @@ fn word(run: &[u8]) -> u64 {
     }
 }
 
+/// Most distinct words of a block, and bytes of them. With these, words and
+/// the memory to build their filter stay within 8 MiB.
+const MAX_WORDS: usize = 1 << 16;
+const MAX_WORD_BYTES: usize = 2 << 20;
+
 /// The tokens of the texts of one block.
 pub(crate) struct Tokens {
     /// One bit for each part.
     parts: Box<[u64; TRIGRAMS.div_ceil(64)]>,
     words: Set<Box<[u8]>>,
+    word_bytes: usize,
+    /// More words than a filter can take.
+    overflow: bool,
     /// Memory for a word in lower case.
     lower: Vec<u8>,
 }
@@ -89,6 +97,8 @@ impl Default for Tokens {
         Self {
             parts: Box::new([0; TRIGRAMS.div_ceil(64)]),
             words: Set::default(),
+            word_bytes: 0,
+            overflow: false,
             lower: Vec::new(),
         }
     }
@@ -96,6 +106,9 @@ impl Default for Tokens {
 
 impl Tokens {
     pub(crate) fn add(&mut self, text: &[u8]) {
+        if self.overflow {
+            return;
+        }
         for (_, run) in runs(text) {
             for part in trigrams(run) {
                 self.parts[part / 64] |= 1 << (part % 64);
@@ -103,13 +116,25 @@ impl Tokens {
             self.lower.clear();
             self.lower.extend(run.iter().map(u8::to_ascii_lowercase));
             if !self.words.contains(&self.lower[..]) {
+                self.word_bytes += self.lower.len();
+                if self.words.len() >= MAX_WORDS || self.word_bytes > MAX_WORD_BYTES {
+                    self.overflow = true;
+                    self.words = Set::default();
+                    return;
+                }
                 self.words.insert(self.lower.as_slice().into());
             }
         }
     }
 
-    /// The keys of all tokens so far, which are then forgotten.
-    pub(crate) fn take(&mut self) -> Vec<u64> {
+    /// The keys of all tokens so far, which are then forgotten. `None` when
+    /// there were too many: a filter without some of them would hide records.
+    pub(crate) fn take(&mut self) -> Option<Vec<u64>> {
+        self.word_bytes = 0;
+        if std::mem::take(&mut self.overflow) {
+            self.parts.fill(0);
+            return None;
+        }
         let mut keys: Vec<u64> = self.words.drain().map(|run| word(&run)).collect();
         for (at, bits) in self.parts.iter_mut().enumerate() {
             let mut bits = std::mem::take(bits);
@@ -118,7 +143,7 @@ impl Tokens {
                 bits &= bits - 1;
             }
         }
-        keys
+        Some(keys)
     }
 }
 
@@ -155,7 +180,7 @@ mod tests {
         for text in texts {
             let mut tokens = Tokens::default();
             tokens.add(text.as_bytes());
-            let filter = fuse::build(&mut tokens.take()).unwrap();
+            let filter = fuse::build(&mut tokens.take().unwrap()).unwrap();
             let filter = fuse::Filter::parse(&filter).unwrap();
             for from in 0..text.len() {
                 for to in from..=text.len() {
@@ -180,8 +205,23 @@ mod tests {
         let mut tokens = Tokens::default();
         tokens.add(b"alpha beta2");
         // Three parts of each word, and two words.
-        assert_eq!(tokens.take().len(), 8);
-        assert!(tokens.take().is_empty());
+        assert_eq!(tokens.take().unwrap().len(), 8);
+        assert!(tokens.take().unwrap().is_empty());
         assert!(needle("ab c- 1").is_empty());
+    }
+
+    /// Nothing is left of a block with too many words for the next one.
+    #[test]
+    fn too_many_words_give_no_filter() {
+        let mut tokens = Tokens::default();
+        for n in 0..=MAX_WORDS {
+            tokens.add(format!("w{n:06}").as_bytes());
+        }
+        assert!(tokens.take().is_none());
+        tokens.add(b"next");
+        let keys = tokens.take().unwrap();
+        assert_eq!(keys.len(), 3);
+        tokens.add(&vec![b'a'; MAX_WORD_BYTES + 1]);
+        assert!(tokens.take().is_none());
     }
 }

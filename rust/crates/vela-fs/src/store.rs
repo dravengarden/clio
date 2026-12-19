@@ -583,7 +583,7 @@ impl StreamCore {
                 let idx_meta = layout::read_meta(&idx_path);
                 let trusted_seal = idx_meta
                     .as_ref()
-                    .is_some_and(|meta| meta.is_trusted_for(&seg_path));
+                    .is_some_and(|meta| crate::checks::replaces_raw(&seg_path, meta, None));
                 let exact_match =
                     trusted_seal && compressed_matches_committed_raw(&seg_path, &active_path);
                 if exact_match && let Ok(freed) = remove_active_and_sidecar(&active_path) {
@@ -1505,11 +1505,10 @@ fn seal_prefix(
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(err) => return Err(err.into()),
     };
-    let idx_upper = serde_json::to_vec(&meta)
-        .map_or(64 * 1024, |v| v.len() as u64)
-        .saturating_add(256);
+    // As it is written below.
+    let idx_len = serde_json::to_vec_pretty(&meta)?.len() as u64;
     let budget_guard = if let Some(hook) = disk_budget {
-        let Some(guard) = hook.try_reserve(written.len.saturating_add(idx_upper)) else {
+        let Some(guard) = hook.try_reserve(written.len.saturating_add(idx_len)) else {
             return Ok(false);
         };
         Some(guard)
@@ -1647,7 +1646,7 @@ pub(crate) fn compress_lines(
     meta.seal = Some("0".repeat(32));
     meta.frames = Some(u64::MAX);
     meta.meta_checksum = Some(u64::MAX);
-    let idx_upper = serde_json::to_vec(&meta)
+    let idx_upper = serde_json::to_vec_pretty(&meta)
         .map_or(64 * 1024, |v| v.len() as u64)
         .saturating_add(256);
     let raw_len = prefix_len;

@@ -29,6 +29,7 @@ pub(crate) struct Trailer {
 
 impl Trailer {
     /// A trailer with a new random seal id.
+    #[cfg(any(test, feature = "legacy-writer"))]
     pub(crate) fn new(generation: u64, frames: u64, data_len: u64) -> io::Result<Self> {
         let mut id = [0; 16];
         getrandom::getrandom(&mut id).map_err(|e| io::Error::other(e.to_string()))?;
@@ -40,6 +41,7 @@ impl Trailer {
         })
     }
 
+    #[cfg(any(test, feature = "legacy-writer"))]
     pub(crate) fn encode(&self) -> [u8; LEN as usize] {
         let mut out = [0; LEN as usize];
         out[..4].copy_from_slice(&MAGIC.to_le_bytes());

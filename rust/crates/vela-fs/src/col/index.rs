@@ -268,7 +268,8 @@ impl Index {
             let keys = self.keys[kind as usize].take(domain);
             open.filters[kind as usize] = keys.and_then(|mut keys| fuse::build(&mut keys));
         }
-        open.filters[Kind::Text as usize] = fuse::build(&mut self.tokens.take());
+        let tokens = self.tokens.take();
+        open.filters[Kind::Text as usize] = tokens.and_then(|mut keys| fuse::build(&mut keys));
         self.value_bytes = 0;
         if !std::mem::take(&mut self.overflow) {
             let mut paths = open.over_budget.clone();

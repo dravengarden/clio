@@ -359,11 +359,7 @@ fn list_with(
                 // Conflicting preserved raw + sealed generation must report incomplete coverage
                 // and keep an intact raw copy readable if the sealed copy fails trust or is shorter (R17#2).
                 let active_path = dir.join(active_name(*n));
-                let raw_len = match open_active_bounded(&active_path) {
-                    Ok((_, Some(exp_len))) => Some(exp_len),
-                    Ok((_, None)) => fs::symlink_metadata(&active_path).ok().map(|m| m.len()),
-                    Err(_) => None,
-                };
+                let raw_len = committed_bytes(&active_path);
                 let trusted = pace.map_or_else(
                     || meta.is_trusted_for(&seg_path),
                     |p| crate::compute::verified(&seg_path, &meta, p),
@@ -371,7 +367,10 @@ fn list_with(
                 // Trusting a version 7 index reads no frame, so the sealed
                 // copy has to be read in full before it hides the raw one.
                 let copy = if trusted && raw_len == Some(meta.raw_bytes) && meta.version >= 7 {
+                    // Columns are first checked against the index as a whole.
+                    let passes = if meta.version >= 8 { 2 } else { 1 };
                     let cost = meta.compressed_bytes.saturating_add(meta.raw_bytes);
+                    let cost = cost.saturating_mul(passes);
                     if let Some(budget) = budget.as_deref_mut() {
                         if cost > *budget as u64 {
                             // Neither copy is read.
@@ -401,6 +400,10 @@ fn list_with(
                         }
                         if !trusted || raw_len.is_none_or(|len| len > meta.raw_bytes) {
                             conflict_actives.insert(*n);
+                            // Reading both would repeat their records.
+                            if raw_len.is_some_and(|len| len > 0) {
+                                continue;
+                            }
                         }
                     }
                 }
@@ -409,9 +412,13 @@ fn list_with(
         } else {
             // Sidecar cannot be trusted/parsed: report unreadable while still scanning the
             // segment payload fail-open so intact rows remain visible (R11#6, R16#21).
+            // A raw copy has all of them, and reading both would repeat them.
             listing.unreadable += 1;
             if actives_set.contains(n) {
                 conflict_actives.insert(*n);
+                if committed_bytes(&dir.join(active_name(*n))).is_some_and(|len| len > 0) {
+                    continue;
+                }
             }
             listing.segments.push((
                 seg_path.clone(),
@@ -452,6 +459,14 @@ fn file_name(path: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// Bytes of a raw file that can be read.
+fn committed_bytes(active: &Path) -> Option<u64> {
+    match open_active_bounded(active).ok()? {
+        (_, Some(len)) => Some(len),
+        (_, None) => fs::symlink_metadata(active).ok().map(|meta| meta.len()),
+    }
+}
+
 /// What a full read of a sealed copy found, with a raw copy of the same length.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SealedCopy {
@@ -472,6 +487,9 @@ fn compare_sealed(
     meta: &SegmentMeta,
     pace: Option<&vela_compute::Pacer>,
 ) -> SealedCopy {
+    if meta.version >= 8 && !crate::checks::replaces_raw(seg_path, meta, pace) {
+        return SealedCopy::Damaged;
+    }
     let sealed = meta.sealed_text(seg_path, |file| match pace {
         Some(pace) => Box::new(crate::compute::metered(file, pace, true)),
         None => Box::new(file),

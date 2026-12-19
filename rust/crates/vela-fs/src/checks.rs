@@ -62,7 +62,8 @@ pub fn verify_dir(dir: &Path, pace: &Pacer) -> Result<VerifyReport, FsError> {
             alone.push(n);
             continue;
         }
-        let intact = layout::read_meta(&index).is_some_and(|meta| intact(&payload, &meta, pace));
+        let intact =
+            layout::read_meta(&index).is_some_and(|meta| intact(&payload, &meta, Some(pace)));
         if pace.expired() {
             return Err(io::Error::other(vela_compute::EXHAUSTED).into());
         }
@@ -97,8 +98,15 @@ fn orphans(dir: &Path, numbers: Vec<u64>) -> Vec<u64> {
     numbers.into_iter().filter(alone).collect()
 }
 
+/// Whether the payload at `path` can stand for the raw copy that it was made
+/// from: its index is trusted, and everything that the index says of the
+/// content holds. Before version 7, the index itself has a hash of the payload.
+pub(crate) fn replaces_raw(path: &Path, meta: &SegmentMeta, pace: Option<&Pacer>) -> bool {
+    meta.is_trusted_for(path) && (meta.version < 7 || intact(path, meta, pace))
+}
+
 /// Whether the payload at `path` is the one that `meta` describes.
-fn intact(path: &Path, meta: &SegmentMeta, pace: &Pacer) -> bool {
+fn intact(path: &Path, meta: &SegmentMeta, pace: Option<&Pacer>) -> bool {
     if meta.version < 7 {
         // An index from before payload hashes has nothing to compare with.
         return meta.trust_with(path, || {
@@ -165,12 +173,12 @@ impl<R: Read> Read for Hashed<R> {
     }
 }
 
-struct Paced<'a, R>(R, &'a Pacer);
+struct Paced<'a, R>(R, Option<&'a Pacer>);
 impl<R: Read> Read for Paced<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let size = buf.len().min(65536);
         let n = self.0.read(&mut buf[..size])?;
-        if !self.1.batch(n) {
+        if self.1.is_some_and(|pace| !pace.batch(n)) {
             return Err(io::Error::other(vela_compute::EXHAUSTED));
         }
         Ok(n)

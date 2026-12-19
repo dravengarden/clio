@@ -4620,3 +4620,123 @@ fn unlimited_max_age_skips_age_pruning_but_enforces_byte_cap() {
     );
 }
 mod columnar;
+
+/// A columnar segment next to the raw generation that it was made from.
+fn sealed_and_raw(dir: &Path) -> (Vec<u8>, SegmentMeta) {
+    let lines = rows_lines((0..2000).map(|i| rec(i, T0)));
+    let meta = sealed_v8(dir, 1, &lines);
+    let raw = (lines.join("\n") + "\n").into_bytes();
+    fs::write(dir.join(active_name(1)), &raw).unwrap();
+    (raw, meta)
+}
+
+/// Records of a query, matches of an aggregation, and whether both say that
+/// something was not readable.
+fn records_and_matches(dir: &Path) -> (usize, u64, bool) {
+    let all = QuerySpec {
+        limit: 10_000,
+        max_bytes: 1 << 30,
+        ..QuerySpec::default()
+    };
+    let report = query_dir_report(dir, &all).unwrap();
+    let agg = aggregate_dir(dir, &AggregateSpec::default()).unwrap();
+    assert_eq!(report.unreadable > 0, agg.segments_unreadable > 0);
+    (
+        report.records.len(),
+        agg.matched_records,
+        report.unreadable > 0,
+    )
+}
+
+#[test]
+fn a_generation_with_two_copies_is_read_once() {
+    let tmp = TempDir::new("columns-and-raw");
+    let dir = &tmp.0;
+    let (raw, _) = sealed_and_raw(dir);
+    let index = fs::read(dir.join(idx_name(1))).unwrap();
+    assert_eq!(records_and_matches(dir), (2000, 2000, false));
+    // An index that does not parse, one that is not trusted, and a longer raw copy.
+    fs::write(dir.join(idx_name(1)), b"{").unwrap();
+    assert_eq!(records_and_matches(dir), (2000, 2000, true));
+    let other = String::from_utf8(index.clone()).unwrap();
+    let other = other.replacen("\"record_count\": 2000", "\"record_count\": 2001", 1);
+    assert_ne!(other.as_bytes(), index);
+    fs::write(dir.join(idx_name(1)), other).unwrap();
+    assert_eq!(records_and_matches(dir), (2000, 2000, true));
+    fs::write(dir.join(idx_name(1)), &index).unwrap();
+    let last = raw[..raw.len() - 1].iter().rposition(|&b| b == b'\n');
+    let longer = [&raw[..], &raw[last.unwrap() + 1..]].concat();
+    fs::write(dir.join(active_name(1)), longer).unwrap();
+    assert_eq!(records_and_matches(dir), (2001, 2001, true));
+}
+
+/// Trust compares only the index and the footer. What replaces a raw copy has
+/// to hold in every part.
+#[test]
+fn a_seal_that_does_not_hold_never_retires_its_raw_generation() {
+    type Change = fn(&mut SegmentMeta);
+    let changes: [Change; 3] = [
+        |meta| meta.record_count += 1,
+        |meta| meta.raw_prefix_sha256 = Some("0".repeat(64)),
+        |meta| meta.raw_prefix_len = Some(1),
+    ];
+    for change in changes {
+        let tmp = TempDir::new("seal-does-not-hold");
+        let dir = &tmp.0;
+        let (_, mut meta) = sealed_and_raw(dir);
+        change(&mut meta);
+        meta.meta_checksum = Some(meta.compute_meta_checksum());
+        atomic_write_json(&dir.join(idx_name(1)), &meta).unwrap();
+        assert!(meta.is_trusted_for(&dir.join(layout::col_name(1))));
+        assert_eq!(records_and_matches(dir), (2000, 2000, true));
+        drop(LogFsStore::open(dir, None).unwrap());
+        assert!(dir.join(active_name(1)).exists());
+    }
+    // An intact one does.
+    let tmp = TempDir::new("seal-holds");
+    sealed_and_raw(&tmp.0);
+    drop(LogFsStore::open(&tmp.0, None).unwrap());
+    assert!(!tmp.0.join(active_name(1)).exists());
+    assert_eq!(records_and_matches(&tmp.0), (2000, 2000, false));
+}
+
+/// Whoever can write a footer can also give it its checksum.
+#[test]
+fn no_footer_makes_a_reader_panic() {
+    use crate::col::file::{Footer, TRAILER, read_footer};
+    let mut lines = rows_lines((0..40).map(|i| rec(i, T0)));
+    for other in [false, true] {
+        if other {
+            // Not a record, so this one is kept as it is.
+            lines.insert(20, "{\"vela_def\":\"unknown\"}".into());
+        }
+        let tmp = TempDir::new("footers");
+        let dir = &tmp.0;
+        sealed_v8(dir, 1, &lines);
+        let path = dir.join(layout::col_name(1));
+        let bytes = fs::read(&path).unwrap();
+        let (trailer, stored, _) = read_footer(&mut fs::File::open(&path).unwrap()).unwrap();
+        let footer = zstd::bulk::decompress(&stored, trailer.footer_len as usize).unwrap();
+        let chunks = &bytes[..trailer.footer_at as usize];
+        let copy = dir.join("copy.col");
+        let mut decoded = 0;
+        for at in 0..footer.len() {
+            let was = footer[at];
+            for byte in [0, 1, was ^ 1, was.wrapping_add(1), was ^ 0x80, 0xff] {
+                let mut footer = footer.clone();
+                footer[at] = byte;
+                let packed = zstd::bulk::compress(&footer, 1).unwrap();
+                let mut end = bytes[bytes.len() - TRAILER..].to_vec();
+                end[40..48].copy_from_slice(&(packed.len() as u64).to_le_bytes());
+                fs::write(&copy, [chunks, &packed, &end].concat()).unwrap();
+                let read = read_footer(&mut fs::File::open(&copy).unwrap()).unwrap();
+                decoded += usize::from(Footer::decode(read).is_ok());
+                if let Ok(mut text) = crate::read_columnar_segment(&copy) {
+                    let _ = std::io::copy(&mut text, &mut std::io::sink());
+                }
+                let _ = crate::extras_intact(&copy);
+            }
+        }
+        assert!(decoded > 100, "{decoded}");
+    }
+}

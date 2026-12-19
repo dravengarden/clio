@@ -667,12 +667,16 @@ impl Footer {
             };
             let over = input.count()?;
             let over_budget = rising(input, over, path_count)?;
+            let mut decoded = 0;
             let chunks = list(input, |i| {
                 let stored = small(i)?;
                 let packed = stored & 1 == 1;
                 let stored = stored >> 1;
                 let len = if packed { small(i)? } else { stored };
-                if len as usize > MAX_DECODED {
+                decoded += len as usize;
+                // Packing that saves nothing is never used, so this limits
+                // what is read too.
+                if decoded > MAX_DECODED || stored > len {
                     return Err(damaged());
                 }
                 let chunk = Chunk {
@@ -702,7 +706,8 @@ impl Footer {
                 }
                 Ok(((part, name), (from, next)))
             })?;
-            if !columns.is_sorted_by(|a, b| a.0 < b.0) {
+            let others = columns.iter().any(|column| column.0.0 == Part::Other);
+            if !columns.is_sorted_by(|a, b| a.0 < b.0) || rows < lines && !others {
                 return Err(damaged());
             }
             let mut filters = [None; KINDS.len()];
@@ -752,6 +757,7 @@ impl Footer {
         if at + u64::from(catalog.stored) != trailer.footer_at
             || start != raw_len
             || catalog.len as usize > MAX_DECODED
+            || catalog.stored > catalog.len
         {
             return Err(damaged());
         }
