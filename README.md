@@ -53,17 +53,21 @@ collector is stopped.
 | What happened to this request? | `vela trace <trace_id>` |
 | Which records match this filter? | `vela query`, `vela agg`, `vela metrics` |
 | When would this alert have fired? | `vela replay` |
-| Can I get the same answer again later? | `vela snapshot`, `vela pin` |
 
-`vela query` can also read journald, VictoriaLogs, NDJSON files or the output
-of a command, either as fallbacks or combined. See the
+`vela query` can also read local `log_fs` stores, NDJSON/OTLP files, or
+`journald`, either as fallbacks or combined. See the
 [query language](docs/query-language.md).
 
 ## Install
 
-Vela is not on crates.io, npm or PyPI yet, and release 0.3.0 predates the
-rename from Clio: its command is called `clio`. For now, build from source with
-Rust 1.97 or newer and a C compiler:
+Vela is distributed via GitHub Release binary archives (`x86_64-unknown-linux-musl`,
+`aarch64-unknown-linux-musl`, `aarch64-apple-darwin`) and the Nix flake:
+
+```bash
+nix profile install github:dravengarden/vela
+```
+
+Or build from source with Rust 1.97 or newer and a C compiler:
 
 ```bash
 cargo install --locked --git https://github.com/dravengarden/vela vela-observability
@@ -109,12 +113,13 @@ and Python.
 4. **Alert.** Rules use a bounded expression language, a strict PromQL subset or
    SLO burn rates. Alerts go to a signed webhook.
 
-Nothing leaves the machine by default. Webhooks and metric export each need
-their own configuration. A Cloudflare-native event Hub for alerts, liveness and
+Nothing leaves the machine by default. Signed webhooks require explicit
+configuration. A Cloudflare-native event Hub for alerts, liveness and
 remote queries is being rebuilt; it keeps raw data on the hosts.
 
-[`examples/profiles/`](examples/profiles/) has starting configurations for
-production hosts, agent development and repeatable evaluations.
+[`examples/vela.toml`](examples/vela.toml) provides the reference collector
+configuration, and [`examples/exec-policy.toml`](examples/exec-policy.toml)
+provides a read-only `vela exec` policy.
 
 ## Limits
 
@@ -133,7 +138,6 @@ production hosts, agent development and repeatable evaluations.
 | [Get started](docs/getting-started.md) | Store a first record and read an answer |
 | [Integration](docs/integration.md) | Connect an application and verify webhooks |
 | [Runbook](docs/runbook.md) | Operate Vela as a service |
-| [Profiles](docs/profiles.md) | Choose a starting configuration |
 | [Query language](docs/query-language.md) | Write filters and read results |
 | [Architecture](docs/architecture.md) and [storage](docs/storage.md) | Understand the components and file formats |
 | [Living specs](specs/README.md) | Check what Vela guarantees |

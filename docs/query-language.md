@@ -202,9 +202,7 @@ A sources file selects and orders sources:
   "sources": [
     {"name": "local", "kind": "log_fs", "priority": 0, "path": "/var/lib/myapp/logs"},
     {"name": "export", "kind": "ndjson_file", "priority": 5, "path": "/var/log/otel/logs.json", "map": {"time": "ts"}},
-    {"name": "vlogs", "kind": "victoria_logs", "priority": 10, "endpoint": "https://logs.example.com"},
-    {"name": "journal", "kind": "journald", "priority": 20, "unit": "myapp.service"},
-    {"name": "remote", "kind": "command", "priority": 30, "command": ["ssh", "node-1.example.test", "vela", "query", "..."], "env": {}}
+    {"name": "journal", "kind": "journald", "priority": 20, "unit": "myapp.service"}
   ]
 }
 ```
@@ -213,14 +211,10 @@ A sources file selects and orders sources:
 | --- | --- | --- |
 | `log_fs` | `path` (server data directory, logs root or stream) | `complete` or `partial` |
 | `ndjson_file` | `path`; optional `map` | `complete` or `partial` |
-| `victoria_logs` | `endpoint` | `unverified`, or `partial` when its row cap was hit |
 | `journald` | optional `unit` (else `--service`) | `unverified`, or `partial` when its row cap was hit |
-| `command` | `command` argv (no shell); optional `env` | `unverified`, or `partial` when it printed more than `--limit` matches |
 
-Sources run in ascending `priority`. Unknown fields are rejected; validate a
-file with `vela validate --kind sources --file sources.json`. A `command`
-source must print legacy rows (`ts_ms`, `level`, `service`, `msg`, ...;
-`contracts/legacy-row.json`).
+Sources run in ascending `priority`. Unknown fields and retired source kinds
+are rejected; validate a file with `vela validate --kind sources --file sources.json`.
 
 `--mode fallback` (default) and `--mode fanout` are described in
 [architecture.md](architecture.md#read-path-zero-spof). Fan-out does not
@@ -255,7 +249,7 @@ deduplicate rows returned by more than one source.
 | Coverage | When | Exit |
 | --- | --- | --- |
 | `complete` | Local sources read everything in the window | `0` |
-| `unverified` | The answer came from journald, VictoriaLogs, or a command | `3` |
+| `unverified` | The answer came from `journald` | `3` |
 | `partial` | Unreadable files, a window reaching into pruned data, a remote row cap, or a failed source in fan-out | `3` |
 | `unavailable` | No source answered | `1` |
 

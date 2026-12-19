@@ -35,11 +35,10 @@ NAV = [
         ("docs/getting-started.md", "getting-started", "Get started", "Store a first record and read an answer."),
         ("docs/install.md", "install", "Install", "Platforms, channels and upgrades."),
         ("docs/integration.md", "integration", "Connect an application", "OpenTelemetry setup for Rust, Go, TypeScript and Python, and signed webhooks."),
-        ("docs/profiles.md", "profiles", "Configuration profiles", "Starting points for hosts, agents and evaluations."),
     ]),
     ("Use and operate", [
         ("docs/query-language.md", "query-language", "Query language", "Filters, sources, coverage and exit codes."),
-        ("docs/runbook.md", "runbook", "Runbook", "Retention, snapshots, journal collection, metric rules and recovery."),
+        ("docs/runbook.md", "runbook", "Runbook", "Retention, journal collection, metric rules and recovery."),
     ]),
     ("Reference", [
         ("docs/architecture.md", "architecture", "Architecture", "Components, and the paths that data takes."),

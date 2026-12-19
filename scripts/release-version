@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Print the lockstep Vela version after checking every manifest agrees.
 
-Sources: rust/Cargo.toml [workspace.package] (authoritative) and every
-internal [workspace.dependencies] pin.
+Sources: rust/Cargo.toml [workspace.package] (authoritative), every internal
+[workspace.dependencies] pin, and every workspace crate's version/publish flags.
 """
 
 from __future__ import annotations
@@ -12,7 +12,18 @@ import sys
 import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-INTERNAL_CRATES = ("vela-observability-core", "vela-observability-meta", "vela-observability-compute", "vela-observability-cel", "vela-observability-promql", "vela-observability-otlp", "vela-observability-fs", "vela-observability-sources", "vela-observability-query", "vela-observability-mcp", "vela-observability-wasm", "vela-observability-server")
+INTERNAL_CRATES = (
+    "vela-observability-core",
+    "vela-observability-compute",
+    "vela-observability-cel",
+    "vela-observability-promql",
+    "vela-observability-otlp",
+    "vela-observability-fs",
+    "vela-observability-sources",
+    "vela-observability-query",
+    "vela-observability-mcp",
+    "vela-observability-server",
+)
 
 
 def main() -> int:
@@ -31,8 +42,11 @@ def main() -> int:
 
     for manifest in sorted((ROOT / "rust" / "crates").glob("*/Cargo.toml")):
         package = tomllib.loads(manifest.read_text(encoding="utf-8"))["package"]
+        rel = manifest.relative_to(ROOT)
         if package.get("version") != {"workspace": True}:
-            errors.append(f"{manifest.relative_to(ROOT)}: version must be version.workspace = true")
+            errors.append(f"{rel}: version must be version.workspace = true")
+        if package.get("publish") is not False:
+            errors.append(f"{rel}: publish must be false")
 
     if errors:
         print("\n".join(errors), file=sys.stderr)

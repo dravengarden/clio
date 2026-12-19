@@ -24,7 +24,6 @@ zstdcat /var/lib/myapp/logs/seg-*.jsonl.zst | jq -c 'select(.severity_number >= 
   policy.json                       # rotation and retention settings
   pull.gap                          # persistent warning for unknown journal loss
   pruned.json                       # newest effective time ever removed by retention
-  pins.json                         # operator pins that hold generations until they expire
   active-<n>.jsonl                  # current or not-yet-compressed file (plain NDJSON)
   seg-<n>.jsonl.zst                 # finished file, zstd with content checksum, immutable
   seg-<n>.idx.json                  # index; its presence marks the segment complete
@@ -137,14 +136,6 @@ Records the newest effective time (ms) that retention has removed. A query
 or metric interval whose window starts at or before it is reported as
 `partial` with a retention reason.
 
-### `pins.json`
-
-Present only after the first stream pin. Each pin names a closed range of file
-numbers and an expiry. Retention skips those files until then. Pin changes
-across all streams are serialized by `<data_dir>/pins.lock`, taken before the
-stream's `owner.lock`. Readers take neither lock. See
-[stream pins](runbook.md#reproducible-snapshots-and-stream-pins).
-
 ## Write lifecycle
 
 1. **Append.** The owner publishes the committed active prefix via
@@ -223,8 +214,8 @@ with legacy rows such as
 - **Read-only.** `vela query`, `agg`, `tail`, and `stats` read legacy
   files, including `active.jsonl` up to its last newline. Payload names are derived
   from the sidecar file name; the sidecar's `file` field is not trusted.
-- **Never written.** Opening a legacy directory as owner (an embedded writer,
-  `vela ingest`, `vela emit --dir`) or running `vela maintain` on it fails
+- **Never written.** Opening a legacy directory as owner (an embedded writer
+  or `vela emit --dir`) or running `vela maintain` on it fails
   with "legacy (0.1) directory: this version only reads it; stop the 0.1
   writer and write to a new directory".
 - **No migration.** Keep the old directory as a read-only source until its

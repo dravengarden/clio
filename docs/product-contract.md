@@ -15,7 +15,7 @@ and loss policies depend on the exporter. `vela serve` accepts bounded
 OTLP/HTTP logs, metrics and traces on loopback by default. Unix sockets
 and explicitly authorized external binds are deployment options.
 [Linux journal acquisition](runbook.md#journal-acquisition-on-linux)
-runs separately. Explicit `vela ingest` can import logs offline.
+runs separately.
 
 One owner holds each stream's lock. Local log acknowledgment follows
 append. Check partial success for rejected siblings. A crash or power

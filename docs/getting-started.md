@@ -9,12 +9,16 @@ Rust 1.97 or newer, a C compiler and `curl`.
 
 ## Install the command
 
+Install via the Nix flake, download a verified binary archive from GitHub
+Releases, or build from source:
+
 ```bash
-cargo install --locked --git https://github.com/dravengarden/vela vela-observability
+nix profile install github:dravengarden/vela
 vela --version
 ```
 
-See [Install](install.md) for supported platforms and other channels.
+See [Install](install.md) for supported platforms, checksum verification, and
+source builds.
 
 ## Start the collector
 
@@ -92,6 +96,5 @@ See [Coverage and exit codes](query-language.md#coverage-and-exit-codes).
 ## Next steps
 
 - [Connect your application](integration.md).
-- [Choose a configuration profile](profiles.md).
 - [Learn the query language](query-language.md).
 - [Run Vela as a service](runbook.md).

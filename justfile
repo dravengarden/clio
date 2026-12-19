@@ -56,8 +56,7 @@ scan-private:
     python3 tests/package/scan-private-strings.py --tree .
 
 test-release-contracts:
-    python3 -c 'import sys; [compile(open(p, encoding="utf-8").read(), p, "exec") for p in sys.argv[1:]]' scripts/release-matrix scripts/release-version scripts/registry-state scripts/create-release-archive.py scripts/build-site tests/package/scan-private-strings.py packaging/pypi/vela-observability/setup.py packaging/pypi/vela-observability/vela/__init__.py
-    node --check packaging/npm/vela-observability/bin/vela.js
+    python3 -c 'import sys; [compile(open(p, encoding="utf-8").read(), p, "exec") for p in sys.argv[1:]]' scripts/release-matrix scripts/release-version scripts/create-release-archive.py scripts/build-site tests/package/scan-private-strings.py
     scripts/release-version >/dev/null
     tests/release/workflows.sh
     tests/release/render-notes.sh
@@ -92,9 +91,6 @@ release-verify dist:
       tests/package/check-artifact-hygiene.sh "$work/vela-$version-aarch64-apple-darwin/vela" macos-executable
       python3 tests/package/scan-private-strings.py "{{dist}}/vela-$version-aarch64-apple-darwin.tar.gz"
     fi
-    tests/npm/run-acceptance.sh "{{dist}}"
-    tests/pypi/run-acceptance.sh "{{dist}}"
-    tests/cargo/run-acceptance.sh "{{dist}}" 
     echo "release verification OK: {{dist}}"
 
 # Local Linux end-to-end: partial build plus every Linux acceptance test.
@@ -110,9 +106,9 @@ release-check-linux:
 release-github:
     scripts/publish-github-release
 
-# Install published packages by exact version in clean environments.
-release-smoke version *ecosystems:
-    tests/smoke/post-publish.sh {{version}} {{ecosystems}}
+# Verify published GitHub Release archives by exact version in clean environments.
+release-smoke version:
+    tests/smoke/post-publish.sh {{version}}
 
 # Benchmark gates: log p99, writer CPU, write amplification (Linux).
 bench seconds="10":

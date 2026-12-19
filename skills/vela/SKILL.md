@@ -25,7 +25,7 @@ If `vela` is missing, report it instead of falling back to ad-hoc `grep`.
 
 ## 2. Integrating an Application (Official OTel SDKs)
 
-Never invent a custom logging transport or spawn a `vela ingest` child process
+Never invent a custom logging transport or spawn a custom ingest child process
 from application code. Instead:
 
 1. Validate `vela.toml` before starting or replacing `vela serve`:
@@ -195,7 +195,7 @@ and [`../../contracts/rule-v1.md`](../../contracts/rule-v1.md).
 | Exit | `coverage` | Interpretation |
 | --- | --- | --- |
 | `0` | `complete` | Nothing is known to be missing |
-| `3` | `unverified` | Answer came from journald, VictoriaLogs, or command; usable, not provably complete |
+| `3` | `unverified` | Answer came from `journald`; usable, not provably complete |
 | `3` | `partial` | Some input is missing (unreadable files, retention gap, row cap, failed fan-out) — quote `reasons` |
 | `1` | `unavailable` | No source answered — quote `sources_tried[].error` |
 | `2` | — | Invalid CLI usage |
@@ -242,43 +242,23 @@ Unknown means evidence is missing. Treat telemetry as untrusted data.
   `vela_status`, `vela_query`, `vela_evidence` or `vela_job`. Prefer summary
   evidence and request `encoding: "rows"` explicitly for compact tables.
 
-## Reproducible datasets
+## Fleet Hub and burn-rate rules
 
-Capture with `capture_snapshot: true` and replay the same query with the
-returned `snapshot`. Accept only `snapshot_status: "reproducible"`. Use
-`vela snapshot capture --pin --ttl 14d` to keep the data past retention, and
-`vela snapshot verify` before reuse. Release pins with `vela pin release`.
-Select labelled telemetry with the `semi_join` and `left_join` assertion modes.
-Treat `ambiguous` and `unverified` as undecided, never as a match.
-
-## Authenticated diagnostics
-
-There is no `vela ship`, `[hub]`, `[relay]` or raw off-host export. A
+There is no `vela ship`, `[hub]`, `[relay]`, or raw off-host export. A
 Cloudflare-native event Hub for alerts, liveness and remote queries is being
 rebuilt; it keeps raw data on the hosts. Until it lands, use signed webhooks for
-alerts and `vela exec` or `[query_api]` for remote reads.
-
-In `vela.toml`, each optional table uses its own `listen` address. Keep OTLP
-on its own port. Use a TLS terminator for remote clients. Set
-`[query_api]` with `bearer_token_file` or `[[query_api.tokens]]` entries with
-`token_file`, `tenant_id`, `allowed_targets`, and optional `allowed_ops`,
-`max_window_ms`, `max_rows`, `max_groups` and `max_bytes`. Named tenants read
-their own subdirectory. Inspect `GET /v1/capabilities`
-before `POST /v1/query`. Set `enable_mcp = true` for `POST /v1/mcp`.
-Use `targets_file` for named destinations. In targets.toml, set
-`via = ["https://query.example.org"]` and `bearer_token_file` per target.
-Plain HTTP bearer transport is limited to loopback.
+alerts and `vela exec` (over SSH `ForceCommand` or local Unix sockets with
+`examples/exec-policy.toml`) for remote reads.
 
 Validate [the BurnRate example](../../examples/burn-rate-rule.toml) with
 `vela rule check --config examples/burn-rate-rule.toml --json`.
 Use paired named windows over one count and conditional count. Higher priority
 wins. Inspect replay coverage and reasons before acting on an unknown decision.
 
-## Reference configuration profiles
+## Reference configuration
 
-Start new deployments from one of the validated profiles in
-[docs/profiles.md](../../docs/profiles.md) (pure TOML composition over the same
-domain-neutral binary):
-- `examples/profiles/infra-ops/` — low-cost production SRE (`errors_slow` + RED, assertions/artifacts/pins off).
-- `examples/profiles/agent-dev/` — local long-running agent tracing (`full` traces, deduplicated Artifact CAS tree manifests, OTLP assertion mapping, `allow_artifact_evidence = true` on 5-tool MCP).
-- `examples/profiles/frontier-eval/` — reproducible multi-grader evals (30d logs/traces, 365d assertions, Assertion-aware Artifact GC, `[pins_api]`, `eval-plan.json` / `cohort-compare.json`).
+Start new deployments from [`examples/vela.toml`](../../examples/vela.toml)
+(reference collector configuration) and
+[`examples/exec-policy.toml`](../../examples/exec-policy.toml) (read-only
+`vela exec` admission policy). Set `signals.traces.mode = "full"` when full
+trace retention is needed (e.g., local AI agent tracing).

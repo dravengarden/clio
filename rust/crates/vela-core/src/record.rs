@@ -309,17 +309,35 @@ impl LogRecord {
     /// `false` once it takes more than `max` bytes, with a part of it written.
     #[must_use]
     pub fn write_json(&self, out: &mut Vec<u8>, max: usize) -> bool {
-        self.write_line(out, max, 0)
+        self.write_line(out, max, 0).is_some()
     }
 
     /// Append the stored line of `self` to `out`: compact when that leaves a
     /// member out (`req-c7m2e4`), otherwise as [`Self::write_json`].
     #[must_use]
     pub fn write_compact_json(&self, out: &mut Vec<u8>, max: usize) -> bool {
+        self.write_compact_json_with_received_span(out, max)
+            .is_some()
+    }
+
+    /// Append the compact stored line of `self` to `out` and return the byte
+    /// range of `received_unix_nano`'s decimal digits in `out`, or `None` when
+    /// the line exceeds `max` bytes.
+    #[must_use]
+    pub fn write_compact_json_with_received_span(
+        &self,
+        out: &mut Vec<u8>,
+        max: usize,
+    ) -> Option<std::ops::Range<usize>> {
         self.write_line(out, max, self.compact_mask())
     }
 
-    fn write_line(&self, out: &mut Vec<u8>, max: usize, mask: u32) -> bool {
+    fn write_line(
+        &self,
+        out: &mut Vec<u8>,
+        max: usize,
+        mask: u32,
+    ) -> Option<std::ops::Range<usize>> {
         use compact as c;
         let start = out.len();
         let omit = |bit: u32| mask & bit != 0;
@@ -335,11 +353,18 @@ impl LogRecord {
         if !omit(c::OBSERVED) {
             json::number(out, "observed_time_unix_nano", self.observed_time_unix_nano);
         }
-        if mask == 0 {
-            json::number(out, "received_unix_nano", Some(self.received_unix_nano));
+        let received_span = if mask == 0 {
+            out.extend(b"\"received_unix_nano\":");
+            let r_start = out.len();
+            json::other(out, &self.received_unix_nano);
+            let r_end = out.len();
+            out.push(b',');
+            r_start..r_end
         } else {
             out.extend(b"\"vela_c\":[");
+            let r_start = out.len();
             json::other(out, &self.received_unix_nano);
+            let r_end = out.len();
             out.push(b',');
             json::other(out, &mask);
             if let Some(redaction) = self.redaction.as_ref().filter(|_| omit(c::REDACTION)) {
@@ -347,7 +372,8 @@ impl LogRecord {
                 json::other(out, &redaction.rewritten_values);
             }
             out.extend(b"],");
-        }
+            r_start..r_end
+        };
         json::number(out, "severity_number", self.severity_number);
         if !omit(c::SEVERITY_TEXT) {
             json::text(out, "severity_text", self.severity_text.as_deref());
@@ -369,7 +395,7 @@ impl LogRecord {
                     _ => json::member(out, name, value),
                 }
                 if out.len() - start > max {
-                    return false;
+                    return None;
                 }
             }
             *out.last_mut().expect("has a comma") = b'}';
@@ -390,7 +416,7 @@ impl LogRecord {
         json::number(out, "res", self.res);
         json::text(out, "vela_service_id", self.vela_service_id.as_deref());
         *out.last_mut().expect("received_unix_nano is always there") = b'}';
-        out.len() - start <= max
+        (out.len() - start <= max).then_some(received_span)
     }
 
     /// Project into the [`Row`] shape used by query and aggregation.

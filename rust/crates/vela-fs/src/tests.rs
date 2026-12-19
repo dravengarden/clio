@@ -2963,6 +2963,7 @@ fn reopen_unsynced_tail_syncs_before_slot_reuse_and_refuses_reuse_on_sync_fault(
     let make_pending = |msg: &str, ts: u64| Pending {
         def: DefRef::Def(Arc::new(Definition::service("journal"))),
         line: serde_json::to_vec(&sample_log_record(msg, ts)).unwrap(),
+        received_span: None,
         _def_charge: None,
     };
 
@@ -3309,6 +3310,7 @@ fn reopen_sync_fault_surfaces_in_writer_stats_and_last_sync_error() {
     let make_pending = |msg: &str, ts: u64| Pending {
         def: DefRef::Def(Arc::new(Definition::service("journal"))),
         line: serde_json::to_vec(&sample_log_record(msg, ts)).unwrap(),
+        received_span: None,
         _def_charge: None,
     };
 
@@ -4459,4 +4461,89 @@ fn span_probes_charge_comparing_a_sealed_copy_with_its_raw_one() {
     let (found, charged) = probe(whole - 1);
     assert!(found.found.is_empty() && found.incomplete);
     assert_eq!(charged, 0);
+}
+
+#[test]
+fn writer_monotonic_received_clamps_inverted_live_writes_without_mutating_offline_writes() {
+    use vela_core::{Line, classify};
+
+    let def = Arc::new(Definition::service("api"));
+    let full = |received_ns: u64, msg: &str| LogRecord {
+        time_unix_nano: Some(T0 * 1_000_000),
+        received_unix_nano: received_ns,
+        severity_number: Some(9),
+        severity_text: Some("info".into()),
+        body: Some(json!(msg)),
+        ..LogRecord::default()
+    };
+    let compact = |received_ns: u64, msg: &str| LogRecord {
+        time_unix_nano: Some(T0 * 1_000_000),
+        received_unix_nano: received_ns,
+        severity_number: Some(9),
+        severity_text: Some("INFO".into()),
+        body: Some(json!(msg)),
+        ..LogRecord::default()
+    };
+    assert_eq!(full(1, "a").compact_mask(), 0);
+    assert_ne!(compact(1, "b").compact_mask(), 0);
+
+    let read_received = |dir: &Path| -> Vec<u64> {
+        active_text(dir, 1)
+            .lines()
+            .filter_map(|line| match classify(line) {
+                Some(Line::Record(rec)) => Some(rec.received_unix_nano),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // 1. Live writer (`monotonic_received: true`) clamps inverted full and compact records
+    //    monotonically on the writer thread (including digit-length growth).
+    let live_tmp = TempDir::new("monotonic-live");
+    let writer = AsyncLogWriter::open(
+        &live_tmp.0,
+        None,
+        &WriterOptions {
+            monotonic_received: true,
+            ..WriterOptions::default()
+        },
+    )
+    .expect("open live writer");
+    let (outs1, _) = writer.write_batch_sync(&[(Arc::clone(&def), full(2_000_000_000, "first"))]);
+    assert_eq!(outs1, vec![WriteOutcome::Accepted]);
+    let (outs2, _) = writer.write_batch_sync(&[
+        (Arc::clone(&def), full(99, "inverted-full")),
+        (Arc::clone(&def), compact(1_500_000_000, "inverted-compact")),
+        (Arc::clone(&def), compact(3_000_000_000, "newer-compact")),
+        (Arc::clone(&def), full(2_500_000_000, "inverted-again")),
+    ]);
+    assert!(outs2.iter().all(|o| *o == WriteOutcome::Accepted));
+    writer.flush();
+    drop(writer);
+    assert_eq!(
+        read_received(&live_tmp.0),
+        vec![
+            2_000_000_000,
+            2_000_000_000,
+            2_000_000_000,
+            3_000_000_000,
+            3_000_000_000,
+        ]
+    );
+
+    // 2. Offline `LogFsStore::write` preserves explicit historical/out-of-order timestamps.
+    let offline_tmp = TempDir::new("monotonic-offline");
+    let mut store = LogFsStore::open(&offline_tmp.0, None).expect("open offline store");
+    store
+        .write(&full(2_000_000_000, "first"), Some(&def))
+        .expect("write 1");
+    store
+        .write(&compact(1_000_000_000, "second"), Some(&def))
+        .expect("write 2");
+    store.flush().expect("flush");
+    drop(store);
+    assert_eq!(
+        read_received(&offline_tmp.0),
+        vec![2_000_000_000, 1_000_000_000]
+    );
 }

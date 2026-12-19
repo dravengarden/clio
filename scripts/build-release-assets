@@ -1,13 +1,11 @@
 #!/usr/bin/env bash
 # Build the complete release artifact set into an empty DIST directory:
 #   1. Linux CLI archives from pinned Nix (.#release, .#release-aarch64);
-#   2. the macOS archive from the release Mac (VELA_MACOS_BUILD_HOST), or a
-#      prebuilt one copied from VELA_MACOS_ARCHIVE_DIR;
-#   3. npm, PyPI, and crates.io assets derived from those archives/sources;
-#   4. an exact comparison against packaging/release-matrix.json.
+#   2. the macOS archive from the release Mac (VELA_MACOS_BUILD_HOST);
+#   3. an exact comparison against packaging/release-matrix.json.
 #
-# Local partial builds: --skip-macos excludes the aarch64-apple-darwin target
-# (and its npm/PyPI packages). Such a set can never be published.
+# Local partial builds: --skip-macos excludes the aarch64-apple-darwin target.
+# Such a set can never be published.
 set -euo pipefail
 
 usage() {
@@ -73,10 +71,6 @@ if [[ $skip_macos == 0 ]]; then
   scripts/build-macos-release-assets-remote "${signing[@]}" "$dist"
   (cd "$dist" && sha256sum -c "$mac_archive.sha256")
 fi
-
-scripts/build-npm-release-assets "$dist"
-scripts/build-pypi-release-assets "$dist"
-scripts/build-cargo-release-assets "$dist"
 
 check_args=()
 for target in "${exclude[@]}"; do

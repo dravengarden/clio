@@ -21,19 +21,20 @@ application impact, and no complexity for rare losses.
   background compression, and retention by age and bytes.
 - `record` (OTel `LogRecord`) with per-file resource/scope definitions;
   read-only compatibility with legacy (0.1) directories.
-- `vela query` over stores, NDJSON/OTLP files, journald, VictoriaLogs, and
-  commands with fallback and fan-out, `--filter` expressions, explicit
-  coverage, and exit codes `0`/`3`/`1`.
+- `vela query` over stores, NDJSON/OTLP files, and `journald` with fallback
+  and fan-out, `--filter` expressions, explicit coverage, and exit codes
+  `0`/`3`/`1`.
 - `vela agg` grouping with p50/p95/p99, and idempotent metric intervals via
   `--emit-metrics` read back by `vela metrics`.
 - OTLP/HTTP collector for logs, metrics and traces including opt-in full
-  traces. Use official OpenTelemetry SDKs. Offline `vela ingest` imports logs.
-- Selective opt-in remote sinks, signed webhooks and delivery budgets.
+  traces. Use official OpenTelemetry SDKs.
+- Opt-in signed webhook delivery (`[[remote.webhook]]`) with episode budgets.
 - [Standalone Linux journal acquisition](docs/runbook.md#journal-acquisition-on-linux)
   with grouped sync proof, explicit gap recovery and optional reader access.
 - v5 event indexes and v6 substring and unit pruning. Bounded aggregation
   omits excess groups and reports partial coverage.
-- CLI packages for Linux x86_64/aarch64 and macOS Apple silicon.
+- GitHub Release binary archives and Nix flake for Linux x86_64/aarch64 and
+  macOS Apple silicon.
 
 ## Planned
 

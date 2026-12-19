@@ -4,7 +4,9 @@
 //! identity, so it must not change across restarts, target aliases, or
 //! compaction. Owners (`vela serve`, `vela maintain`) persist it on open;
 //! readers resolve it lock-free and never write.
-use crate::fs_security::{create_private_temp_file, read_regular_file_bounded, sync_dir};
+use crate::fs_security::{
+    EvidenceAccess, create_evidence_temp_file, read_regular_file_bounded, sync_dir,
+};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -38,14 +40,15 @@ pub fn resolve(data_dir: &Path) -> Result<String> {
 }
 
 /// Persist the identity of the store at `data_dir` if it is not yet persisted,
-/// and return it. Only a store owner calls this.
-pub fn initialize(data_dir: &Path) -> Result<String> {
+/// applying `access` atomically on creation, and return it. Only a store owner
+/// calls this.
+pub fn initialize(data_dir: &Path, access: EvidenceAccess) -> Result<String> {
     let path = data_dir.join(NODE_ID_FILE);
     if path.try_exists()? {
         return resolve(data_dir);
     }
     let id = derive(data_dir)?;
-    let (tmp, mut file) = create_private_temp_file(data_dir, "node")?;
+    let (tmp, mut file) = create_evidence_temp_file(data_dir, "node", access)?;
     file.write_all(id.as_bytes())?;
     file.sync_all()?;
     // A concurrent owner may win the link; both wrote the same derivation.
@@ -77,16 +80,40 @@ mod tests {
         let dir = root.join("data");
         let derived = resolve(&dir).unwrap();
         assert!(!dir.join(NODE_ID_FILE).exists(), "readers never write");
-        assert_eq!(initialize(&dir).unwrap(), derived);
-        assert_eq!(initialize(&dir).unwrap(), derived);
+        assert_eq!(initialize(&dir, EvidenceAccess::Private).unwrap(), derived);
+        assert_eq!(initialize(&dir, EvidenceAccess::Private).unwrap(), derived);
         #[cfg(unix)]
         {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir.join(NODE_ID_FILE))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
             let alias = root.join("alias");
             std::os::unix::fs::symlink(&dir, &alias).unwrap();
             assert_eq!(resolve(&alias).unwrap(), derived);
         }
         fs::write(dir.join(NODE_ID_FILE), "  \n").unwrap();
         assert!(resolve(&dir).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn initialize_applies_reader_group_access_atomically() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let egid = unsafe { libc::getegid() };
+        let root = std::env::temp_dir().join(format!("vela-node-id-group-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let access = EvidenceAccess::ReaderGroup(egid);
+        let id = initialize(&root, access).unwrap();
+        assert!(!id.is_empty());
+        let meta = fs::metadata(root.join(NODE_ID_FILE)).unwrap();
+        assert_eq!(meta.gid(), egid);
+        assert_eq!(meta.permissions().mode() & 0o777, 0o640);
         let _ = fs::remove_dir_all(&root);
     }
 }

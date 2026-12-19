@@ -24,8 +24,11 @@ Operating rules for coding agents and humans working in this repository.
   | `rust/crates/vela-promql` | Strict PromQL subset compiled to MetricPlanV1 |
   | `rust/crates/vela-otlp` | Zero-macro OTLP v1 Protobuf (`prost::encoding`) & JSON codecs for logs, metrics, and traces |
   | `rust/crates/vela-fs` | Single-owner plain-file store (`active-<n>.jsonl`, `seg-<n>.jsonl.zst`, `.idx.json`, `pruned.json`), zstd compression, retention, query/agg scans, intervals and raw metric WAL, blocks and manifests |
-  | `rust/crates/vela-sources` | `log_fs`, `ndjson_file`, `journald`, `victoria_logs`, and `command` sources; fallback and fan-out |
-  | `rust/crates/vela-server` | Strict `vela.toml` parser & `config check`, HMAC-SHA256 webhook signing/verification, multi-service `StreamManager`, OTLP/HTTP server (`vela serve`), and decoupled `RemoteSink` pipeline (`otlp_http`, `webhook`, `command`) |
+  | `rust/crates/vela-sources` | `log_fs`, `ndjson_file`, and `journald` local sources; fallback and fan-out |
+  | `rust/crates/vela-query` | Shared diagnostic query engine, target resolver, `vela exec`, and federation merge |
+  | `rust/crates/vela-mcp` | Read-only 5-tool stdio MCP server (`vela mcp --stdio`) |
+  | `rust/crates/vela-wasm` | Zero-dependency `wasm32` bridge over `vela-core` |
+  | `rust/crates/vela-server` | Strict `vela.toml` parser & `config check`, HMAC-SHA256 webhook signing/verification, multi-service `StreamManager`, OTLP/HTTP server (`vela serve`), and decoupled `remote.webhook` pipeline |
   | `rust/crates/vela-cli` | The `vela` binary |
   | `spec/` | `openapi.yaml` (OpenAPI 3.1) and deterministic `vectors/` |
   | `examples/` | Reference `vela.toml` and 20-line official OTel SDK recipes |
@@ -46,10 +49,10 @@ Operating rules for coding agents and humans working in this repository.
 - **100% OTLP/HTTP compatibility:** Never add proprietary client logging SDKs
   or child-process ingest wrappers in other languages.
 - **One owner per stream, zero-SPOF reads:** Only `vela serve` (or explicit
-  `vela ingest`/`maintain`) holds `owner.lock`. Query/trace/agg/metrics never
+  `vela maintain`) holds `owner.lock`. Query/trace/agg/metrics never
   take locks and never require `vela serve` to be alive.
-- **Cost & isolation:** Remote sinks default to disabled, require explicit
-  metric allowlists or error/fatal severity floors, cap webhooks at 4 KiB,
+- **Cost & isolation:** Remote webhook sinks default to disabled, require
+  error/fatal severity floors (or live rule transitions), cap webhooks at 4 KiB,
   and run on isolated bounded queues that never block local storage or OTLP
   ingress.
 - **Honest results:** Every query and trace result carries `coverage`,

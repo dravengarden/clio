@@ -74,6 +74,10 @@ pub struct WriterOptions {
     pub channel_capacity: usize,
     /// Evidence permission policy (`Private` `0700`/`0600` default or opt-in `ReaderGroup(gid)`).
     pub evidence_access: EvidenceAccess,
+    /// Clamp `received_unix_nano` monotonically on the writer thread so concurrent live writes to
+    /// the same stream never invert `received_unix_nano` on disk. Defaults to `false` so offline
+    /// and replay tests with explicit timestamps remain unchanged; `vela serve` enables it.
+    pub monotonic_received: bool,
     #[cfg(test)]
     pub(crate) sync_hook: Option<crate::store::SyncHook>,
 }
@@ -90,6 +94,7 @@ impl std::fmt::Debug for WriterOptions {
             .field("has_disk_budget", &self.disk_budget.is_some())
             .field("channel_capacity", &self.channel_capacity)
             .field("evidence_access", &self.evidence_access)
+            .field("monotonic_received", &self.monotonic_received)
             .finish_non_exhaustive()
     }
 }
@@ -106,6 +111,7 @@ impl Default for WriterOptions {
             disk_budget: None,
             channel_capacity: 65_536,
             evidence_access: EvidenceAccess::Private,
+            monotonic_received: false,
             #[cfg(test)]
             sync_hook: None,
         }
@@ -259,6 +265,7 @@ impl LogHandle {
         match self.tx.try_send(Msg::Line(Pending {
             def,
             line,
+            received_span: None,
             _def_charge: def_charge,
         })) {
             Ok(()) => {
@@ -285,7 +292,11 @@ fn estimate_def_bytes(def: &Definition) -> u64 {
 
 /// A record as it is stored, apart from the reference to its definition.
 #[derive(Debug)]
-pub struct StoredLine(Vec<u8>);
+pub struct StoredLine {
+    line: Vec<u8>,
+    received_unix_nano: u64,
+    received_span: std::ops::Range<usize>,
+}
 impl StoredLine {
     /// Fails with [`WriteOutcome::TooLarge`] after at most `max_bytes`.
     pub fn new(record: &vela_core::LogRecord, max_bytes: usize) -> Result<Self, WriteOutcome> {
@@ -294,8 +305,12 @@ impl StoredLine {
         }
         BUFFER.with_borrow_mut(|buffer| {
             buffer.clear();
-            let fits = record.write_compact_json(buffer, max_bytes);
-            let line = fits.then(|| Self(buffer.as_slice().into()));
+            let received_span = record.write_compact_json_with_received_span(buffer, max_bytes);
+            let line = received_span.map(|received_span| Self {
+                line: buffer.as_slice().into(),
+                received_unix_nano: record.received_unix_nano,
+                received_span,
+            });
             // A thread need not keep the space for a rare large record.
             buffer.shrink_to(64 * 1024);
             line.ok_or(WriteOutcome::TooLarge)
@@ -305,7 +320,7 @@ impl StoredLine {
     /// The most that it takes in a store, with `,"res":4294967295` and a newline.
     #[must_use]
     pub fn max_disk_bytes(&self) -> u64 {
-        self.0.len() as u64 + 20
+        self.line.len() as u64 + 20
     }
 }
 
@@ -543,6 +558,7 @@ impl AsyncLogWriter {
         let w_sync_state = Arc::clone(&sync_state);
         let flush_interval = options.flush_interval;
         let sync_interval = options.sync_interval.max(Duration::from_millis(10));
+        let monotonic_received = options.monotonic_received;
         let writer = std::thread::Builder::new()
             .name("vela-writer".into())
             .spawn(move || {
@@ -554,6 +570,7 @@ impl AsyncLogWriter {
                     &w_sync_state,
                     flush_interval,
                     sync_interval,
+                    monotonic_received,
                 )
             })?;
         let stop_background = Arc::new(AtomicBool::new(false));
@@ -732,7 +749,7 @@ impl AsyncLogWriter {
     ) -> (Vec<WriteOutcome>, u64, Option<LogPosition>) {
         let max_bytes = self.handle.max_record_bytes;
         self.write_lines(items.into_iter().map(|(def, line)| {
-            let fits = line.0.len() <= max_bytes;
+            let fits = line.line.len() <= max_bytes;
             let line = move || fits.then_some(line).ok_or(WriteOutcome::TooLarge);
             (def, line)
         }))
@@ -789,8 +806,8 @@ impl AsyncLogWriter {
                 }
             };
 
-            let line = match line() {
-                Ok(StoredLine(line)) => line,
+            let stored = match line() {
+                Ok(stored) => stored,
                 Err(outcome) => {
                     let dropped = match outcome {
                         WriteOutcome::TooLarge => &stats.dropped_too_large,
@@ -801,7 +818,7 @@ impl AsyncLogWriter {
                     continue;
                 }
             };
-            let len = line.len() as u64 + 1;
+            let len = stored.line.len() as u64 + 1;
             let before = stats.queued_bytes.fetch_add(len, Ordering::AcqRel);
             if before + len > self.handle.max_queued_bytes {
                 stats.queued_bytes.fetch_sub(len, Ordering::AcqRel);
@@ -812,7 +829,12 @@ impl AsyncLogWriter {
             batch_line_bytes = batch_line_bytes.saturating_add(len);
             pending.push(Pending {
                 def: DefRef::Def(def),
-                line,
+                line: stored.line,
+                received_span: Some((
+                    stored.received_unix_nano,
+                    stored.received_span.start,
+                    stored.received_span.end,
+                )),
                 _def_charge: Some(def_charge),
             });
             pending_indices.push(idx);
@@ -1157,6 +1179,26 @@ fn publish_sync_state(sync_state: &Mutex<SyncState>, core: &StreamCore, sync_err
     }
 }
 
+fn clamp_pending_received(recs: &mut [Pending], last_received_ns: &mut u64) {
+    use std::fmt::Write as _;
+    let mut digits = String::new();
+    for rec in recs {
+        let Some((received, start, end)) = rec.received_span else {
+            continue;
+        };
+        if received < *last_received_ns {
+            digits.clear();
+            let _ = write!(&mut digits, "{last_received_ns}");
+            rec.line
+                .splice(start..end, digits.as_bytes().iter().copied());
+            rec.received_span = Some((*last_received_ns, start, start + digits.len()));
+        } else {
+            *last_received_ns = received;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn writer_loop(
     mut core: StreamCore,
     rx: &Receiver<Msg>,
@@ -1165,11 +1207,13 @@ fn writer_loop(
     sync_state: &Mutex<SyncState>,
     flush_interval: Duration,
     sync_interval: Duration,
+    monotonic_received: bool,
 ) -> StreamCore {
     let mut buf: Vec<Pending> = Vec::with_capacity(1024);
     let mut buf_bytes = 0_usize;
     let mut deadline = Instant::now() + flush_interval;
     let mut sync_deadline: Option<Instant> = None;
+    let mut last_received_ns = 0_u64;
 
     let arm_sync_deadline = |core: &StreamCore, sync_deadline: &mut Option<Instant>| {
         if core.has_unsynced_data() {
@@ -1184,9 +1228,13 @@ fn writer_loop(
     let flush = |core: &mut StreamCore,
                  buf: &mut Vec<Pending>,
                  buf_bytes: &mut usize,
-                 sync_deadline: &mut Option<Instant>| {
+                 sync_deadline: &mut Option<Instant>,
+                 last_received_ns: &mut u64| {
         let now_ms = now_epoch_ms();
         if !buf.is_empty() {
+            if monotonic_received {
+                clamp_pending_received(buf, last_received_ns);
+            }
             let prev_epoch = core.epoch().to_owned();
             if core.append_records(buf, now_ms).is_err() {
                 // Disk full or similar: drop this batch, keep running.
@@ -1261,7 +1309,13 @@ fn writer_loop(
         loop {
             // Never allow continuous ingestion traffic to starve `sync_deadline` (#4).
             if sync_deadline.is_some_and(|dl| Instant::now() >= dl) {
-                flush(&mut core, &mut buf, &mut buf_bytes, &mut sync_deadline);
+                flush(
+                    &mut core,
+                    &mut buf,
+                    &mut buf_bytes,
+                    &mut sync_deadline,
+                    &mut last_received_ns,
+                );
                 let _ = run_grouped_sync(&mut core, &mut sync_deadline);
                 deadline = Instant::now() + flush_interval;
             }
@@ -1276,15 +1330,30 @@ fn writer_loop(
                         || sync_due
                         || (buf.len().is_multiple_of(256) && now >= deadline)
                     {
-                        flush(&mut core, &mut buf, &mut buf_bytes, &mut sync_deadline);
+                        flush(
+                            &mut core,
+                            &mut buf,
+                            &mut buf_bytes,
+                            &mut sync_deadline,
+                            &mut last_received_ns,
+                        );
                         deadline = Instant::now() + flush_interval;
                         if sync_deadline.is_some_and(|dl| Instant::now() >= dl) {
                             let _ = run_grouped_sync(&mut core, &mut sync_deadline);
                         }
                     }
                 }
-                Ok(Msg::SyncBatch(batch, batch_bytes, ack)) => {
-                    flush(&mut core, &mut buf, &mut buf_bytes, &mut sync_deadline);
+                Ok(Msg::SyncBatch(mut batch, batch_bytes, ack)) => {
+                    flush(
+                        &mut core,
+                        &mut buf,
+                        &mut buf_bytes,
+                        &mut sync_deadline,
+                        &mut last_received_ns,
+                    );
+                    if monotonic_received {
+                        clamp_pending_received(&mut batch, &mut last_received_ns);
+                    }
                     let now_ms = now_epoch_ms();
                     let prev_epoch = core.epoch().to_owned();
                     let total_batch = batch.len();
@@ -1331,16 +1400,34 @@ fn writer_loop(
                     }
                 }
                 Ok(Msg::Flush(ack)) => {
-                    flush(&mut core, &mut buf, &mut buf_bytes, &mut sync_deadline);
+                    flush(
+                        &mut core,
+                        &mut buf,
+                        &mut buf_bytes,
+                        &mut sync_deadline,
+                        &mut last_received_ns,
+                    );
                     let _ = ack.send(());
                 }
                 Ok(Msg::SyncNow(ack)) => {
-                    flush(&mut core, &mut buf, &mut buf_bytes, &mut sync_deadline);
+                    flush(
+                        &mut core,
+                        &mut buf,
+                        &mut buf_bytes,
+                        &mut sync_deadline,
+                        &mut last_received_ns,
+                    );
                     let res = run_grouped_sync(&mut core, &mut sync_deadline);
                     let _ = ack.send(res);
                 }
                 Ok(Msg::ForceRotate(ack)) => {
-                    flush(&mut core, &mut buf, &mut buf_bytes, &mut sync_deadline);
+                    flush(
+                        &mut core,
+                        &mut buf,
+                        &mut buf_bytes,
+                        &mut sync_deadline,
+                        &mut last_received_ns,
+                    );
                     let zstd_level = core.policy().zstd_level;
                     let rotated = match core.rotate() {
                         Ok(opt) => {
@@ -1378,8 +1465,17 @@ fn writer_loop(
                                 buf_bytes += rec.line.len() + 1;
                                 buf.push(rec);
                             }
-                            Msg::SyncBatch(batch, batch_bytes, ack) => {
-                                flush(&mut core, &mut buf, &mut buf_bytes, &mut sync_deadline);
+                            Msg::SyncBatch(mut batch, batch_bytes, ack) => {
+                                flush(
+                                    &mut core,
+                                    &mut buf,
+                                    &mut buf_bytes,
+                                    &mut sync_deadline,
+                                    &mut last_received_ns,
+                                );
+                                if monotonic_received {
+                                    clamp_pending_received(&mut batch, &mut last_received_ns);
+                                }
                                 let now_ms = now_epoch_ms();
                                 let total_batch = batch.len();
                                 let (committed, written_bytes, pos, res) =
@@ -1399,16 +1495,34 @@ fn writer_loop(
                                 let _ = ack.send((committed, written_bytes, pos));
                             }
                             Msg::Flush(ack) => {
-                                flush(&mut core, &mut buf, &mut buf_bytes, &mut sync_deadline);
+                                flush(
+                                    &mut core,
+                                    &mut buf,
+                                    &mut buf_bytes,
+                                    &mut sync_deadline,
+                                    &mut last_received_ns,
+                                );
                                 let _ = ack.send(());
                             }
                             Msg::SyncNow(ack) => {
-                                flush(&mut core, &mut buf, &mut buf_bytes, &mut sync_deadline);
+                                flush(
+                                    &mut core,
+                                    &mut buf,
+                                    &mut buf_bytes,
+                                    &mut sync_deadline,
+                                    &mut last_received_ns,
+                                );
                                 let res = run_grouped_sync(&mut core, &mut sync_deadline);
                                 let _ = ack.send(res);
                             }
                             Msg::ForceRotate(ack) => {
-                                flush(&mut core, &mut buf, &mut buf_bytes, &mut sync_deadline);
+                                flush(
+                                    &mut core,
+                                    &mut buf,
+                                    &mut buf_bytes,
+                                    &mut sync_deadline,
+                                    &mut last_received_ns,
+                                );
                                 let _ = ack.send(Ok(None));
                             }
                             Msg::SealedRawGens(ack) => {
@@ -1417,7 +1531,13 @@ fn writer_loop(
                             Msg::Shutdown => {}
                         }
                     }
-                    flush(&mut core, &mut buf, &mut buf_bytes, &mut sync_deadline);
+                    flush(
+                        &mut core,
+                        &mut buf,
+                        &mut buf_bytes,
+                        &mut sync_deadline,
+                        &mut last_received_ns,
+                    );
                     let _ = run_grouped_sync(&mut core, &mut sync_deadline);
                     return core;
                 }
@@ -1425,7 +1545,13 @@ fn writer_loop(
         }
         let now = Instant::now();
         if now >= deadline {
-            flush(&mut core, &mut buf, &mut buf_bytes, &mut sync_deadline);
+            flush(
+                &mut core,
+                &mut buf,
+                &mut buf_bytes,
+                &mut sync_deadline,
+                &mut last_received_ns,
+            );
             deadline = Instant::now() + flush_interval;
         }
         if let Some(sd) = sync_deadline

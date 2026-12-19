@@ -100,30 +100,25 @@ When `severity_number` is absent or 0, the level is parsed from
 OTLP/JSON accepts `severityNumber` as a number or as an enum name such as
 `SEVERITY_NUMBER_ERROR2` (= 18).
 
-journald and VictoriaLogs rows carry syslog priorities: 0–2 → `critical`,
+journald rows carry syslog priorities: 0–2 → `critical`,
 3 → `error`, 4 → `warning`, 5–6 → `info`, 7 → `debug`.
 
-## OTLP/JSON logs import
+## OTLP/JSON logs reading
 
-`vela ingest --format otlp-json` reads `ExportLogsServiceRequest` documents,
-one per line, as written by the OTel Collector file exporter:
+`vela serve` (`POST /v1/logs`), `vela query --file`, and the `ndjson_file`
+source decode OTLP/JSON `ExportLogsServiceRequest` documents:
 
 - `resourceLogs[].resource` and `scopeLogs[].scope` become definitions; every
   `logRecords[]` entry becomes a `record` with `received_unix_nano` set to
-  the ingest time.
+  the receive time.
 - camelCase and snake_case field names are both accepted. Integers may be
   numbers, strings, or exact decimal/exponent forms (`"1.0"`, `"1.5e3"`).
 - `traceId` and `spanId` are hex strings in OTLP/JSON and are stored
   lowercased.
-- Unknown fields are ignored and counted (`unknown_fields`). A malformed
-  record (invalid ids, out-of-range integers, unrepresentable values, nesting
-  deeper than 32) is rejected and counted; valid siblings continue.
-- Lines longer than 16 MiB are skipped and counted (`oversized_lines`).
-- Documents containing `resourceMetrics` or `resourceSpans` are rejected as
-  unsupported. OTLP metrics and traces import is deferred.
-
-`vela query --file` and the `ndjson_file` source decode the same OTLP/JSON
-lines directly, without ingesting them.
+- Unknown fields are ignored. A malformed record (invalid ids, out-of-range
+  integers, unrepresentable values, nesting deeper than 32) is rejected;
+  valid siblings continue.
+- Lines longer than 16 MiB are skipped when reading NDJSON files.
 
 ## Query projection
 
@@ -151,9 +146,8 @@ legacy directories keep their shape (`ts_ms`, `level`, `service`, `code`,
 `id`, `trace_id`, `msg`, `fields`) in query output, and the 0.1 filters
 (`--where`, `--code`, `--service`) behave as in Vela 0.1.
 
-When a legacy row is written (`LogFsStore::write_legacy_row`,
-`vela emit --dir`, or a legacy row sent to
-`vela ingest`), it is stored as `record`:
+When a legacy row is written (`LogFsStore::write_legacy_row` or
+`vela emit --dir`), it is stored as `record`:
 
 | Legacy row field | `record` |
 | --- | --- |

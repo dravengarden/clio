@@ -155,6 +155,9 @@ impl Drop for DefCharge {
 pub(crate) struct Pending {
     pub(crate) def: DefRef,
     pub(crate) line: Vec<u8>,
+    /// Optional `(received_unix_nano, digits_start, digits_end)` byte range inside `line`
+    /// used by `AsyncLogWriter` when `monotonic_received` clamping is enabled.
+    pub(crate) received_span: Option<(u64, usize, usize)>,
     pub(crate) _def_charge: Option<Arc<DefCharge>>,
 }
 
@@ -2813,6 +2816,7 @@ impl LogFsStore {
         self.buffer.push(Pending {
             def,
             line,
+            received_span: None,
             _def_charge: None,
         });
         self.written_records += 1;

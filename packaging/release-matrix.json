@@ -1,61 +1,26 @@
 {
   "schema": "vela-release-matrix",
-  "description": "Every artifact a Vela release publishes. {version} is the lockstep version. Each artifact is accompanied by <file>.sha256. Within a registry, entries are listed in publication order.",
+  "description": "Every artifact a Vela release publishes. {version} is the lockstep version. Each artifact is accompanied by <file>.sha256.",
   "targets": [
     {
       "triple": "x86_64-unknown-linux-musl",
       "builder": "nix .#release",
-      "elf_machine": "Advanced Micro Devices X86-64",
-      "npm_package": "vela-observability-linux-x64-musl",
-      "npm_os": "linux",
-      "npm_cpu": "x64",
-      "wheel_platform": "manylinux_2_17_x86_64.musllinux_1_2_x86_64"
+      "elf_machine": "Advanced Micro Devices X86-64"
     },
     {
       "triple": "aarch64-unknown-linux-musl",
       "builder": "nix .#release-aarch64",
-      "elf_machine": "AArch64",
-      "npm_package": "vela-observability-linux-arm64-musl",
-      "npm_os": "linux",
-      "npm_cpu": "arm64",
-      "wheel_platform": "manylinux_2_17_aarch64.musllinux_1_2_aarch64"
+      "elf_machine": "AArch64"
     },
     {
       "triple": "aarch64-apple-darwin",
       "builder": "release Mac: scripts/build-macos-release-assets",
-      "elf_machine": null,
-      "npm_package": "vela-observability-darwin-arm64",
-      "npm_os": "darwin",
-      "npm_cpu": "arm64",
-      "wheel_platform": "macosx_11_0_arm64"
+      "elf_machine": null
     }
   ],
   "artifacts": [
     { "file": "vela-{version}-x86_64-unknown-linux-musl.tar.gz", "kind": "archive", "registry": "github", "target": "x86_64-unknown-linux-musl" },
     { "file": "vela-{version}-aarch64-unknown-linux-musl.tar.gz", "kind": "archive", "registry": "github", "target": "aarch64-unknown-linux-musl" },
-    { "file": "vela-{version}-aarch64-apple-darwin.tar.gz", "kind": "archive", "registry": "github", "target": "aarch64-apple-darwin" },
-
-    { "file": "vela-observability-core-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "vela-observability-core" },
-    { "file": "vela-observability-meta-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "vela-observability-meta" },
-    { "file": "vela-observability-compute-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "vela-observability-compute" },
-    { "file": "vela-observability-cel-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "vela-observability-cel" },
-    { "file": "vela-observability-promql-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "vela-observability-promql" },
-    { "file": "vela-observability-otlp-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "vela-observability-otlp" },
-    { "file": "vela-observability-fs-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "vela-observability-fs" },
-    { "file": "vela-observability-sources-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "vela-observability-sources" },
-    { "file": "vela-observability-query-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "vela-observability-query" },
-    { "file": "vela-observability-mcp-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "vela-observability-mcp" },
-    { "file": "vela-observability-wasm-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "vela-observability-wasm" },
-    { "file": "vela-observability-server-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "vela-observability-server" },
-    { "file": "vela-observability-{version}.crate", "kind": "crate", "registry": "crates.io", "package": "vela-observability" },
-
-    { "file": "vela-observability-linux-x64-musl-{version}.tgz", "kind": "npm", "registry": "npm", "package": "vela-observability-linux-x64-musl", "target": "x86_64-unknown-linux-musl" },
-    { "file": "vela-observability-linux-arm64-musl-{version}.tgz", "kind": "npm", "registry": "npm", "package": "vela-observability-linux-arm64-musl", "target": "aarch64-unknown-linux-musl" },
-    { "file": "vela-observability-darwin-arm64-{version}.tgz", "kind": "npm", "registry": "npm", "package": "vela-observability-darwin-arm64", "target": "aarch64-apple-darwin" },
-    { "file": "vela-observability-{version}.tgz", "kind": "npm", "registry": "npm", "package": "vela-observability" },
-
-    { "file": "vela_observability-{version}-py3-none-manylinux_2_17_x86_64.musllinux_1_2_x86_64.whl", "kind": "wheel", "registry": "pypi", "package": "vela-observability", "target": "x86_64-unknown-linux-musl" },
-    { "file": "vela_observability-{version}-py3-none-manylinux_2_17_aarch64.musllinux_1_2_aarch64.whl", "kind": "wheel", "registry": "pypi", "package": "vela-observability", "target": "aarch64-unknown-linux-musl" },
-    { "file": "vela_observability-{version}-py3-none-macosx_11_0_arm64.whl", "kind": "wheel", "registry": "pypi", "package": "vela-observability", "target": "aarch64-apple-darwin" }
+    { "file": "vela-{version}-aarch64-apple-darwin.tar.gz", "kind": "archive", "registry": "github", "target": "aarch64-apple-darwin" }
   ]
 }

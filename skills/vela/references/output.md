@@ -33,8 +33,8 @@ omitted when empty.
   (priority order) with `status` `ok` and `records > 0`.
 - `reasons` (optional): why coverage is not complete, or which sources
   failed before a fallback answered.
-- `sources_tried[].kind`: `log_fs` | `ndjson_file` | `journald` |
-  `victoria_logs` | `command`. `status`: `ok` | `unavailable` | `error`;
+- `sources_tried[].kind`: `log_fs` | `ndjson_file` | `journald`.
+  `status`: `ok` | `unavailable` | `error`;
   `error` is present when not `ok`.
 - `records` are oldest first. Optional record fields: `id`, `code`,
   `trace_id`, `fields`. `level` is `trace` | `debug` | `info` | `warning` |
@@ -133,13 +133,3 @@ from the CLI.
 
 `owner_busy: true` means another process owns the stream and nothing was
 changed.
-
-## `vela ingest` (stderr summary)
-
-```json
-{"committed": 1200, "failed": 0, "rejected": 3, "unknown_fields": 0, "oversized_lines": 0, "input_errors": 0}
-```
-
-With batch framing, each `{"batch":<seq>,"lines":<n>}` header is answered on
-stdout with `{"batch":<seq>,"ok":true,"rejected":0}` or
-`{"batch":<seq>,"ok":false,"error":"...","rejected":<n>}`.

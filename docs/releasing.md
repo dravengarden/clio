@@ -5,31 +5,29 @@ description: Describes the release workflow, artifact matrix, and verification p
 # Releasing Vela
 
 Vela releases follow one rule: **local build and verification are
-authoritative**. Every artifact is built and installed by an acceptance test
-on the release hosts before anything is tagged; GitHub stores the tags, the
-release notes, and the exact verified files; registry workflows only re-check
-and upload those files. Nothing is compiled in GitHub Actions for a release.
+authoritative**. Every binary archive is built and installed by an acceptance
+test on the release hosts before anything is tagged; GitHub stores the tags,
+the release notes, and the exact verified archives and SHA-256 sidecars.
+Nothing is compiled in GitHub Actions for a release.
 
-Normative design: [design/release.md](design/release.md) §1, §3, §5.
+Distribution uses the Nix flake and GitHub Release binary archives only.
+Workspace crates set `publish = false`.
 
 ## Version and artifacts
 
 - One lockstep version. `rust/Cargo.toml` `[workspace.package].version` is
   authoritative; every internal crate dependency (`version = "=X.Y.Z"` next to
-  `path`) must match. `scripts/release-version` prints the version and fails on
-  any drift.
+  `path`) must match, and every workspace crate must set `publish = false`.
+  `scripts/release-version` prints the version and fails on any drift.
 - [`packaging/release-matrix.json`](../packaging/release-matrix.json) lists
-  every artifact of a release, in publication order per registry. Each
-  artifact has a `<file>.sha256`. `scripts/release-matrix check VERSION DIR`
-  fails on a missing, extra, or mismatching file; the release transaction
-  refuses to publish otherwise.
+  every artifact of a release. Each archive has a `<file>.sha256` sidecar.
+  `scripts/release-matrix check VERSION DIR` fails on a missing, extra, or
+  mismatching file; the release transaction refuses to publish otherwise.
 
-| Registry | Artifacts (publication order) |
+| Channel | Artifacts |
 |---|---|
-| GitHub Release | `vela-VERSION-{x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,aarch64-apple-darwin}.tar.gz` |
-| crates.io | `vela-observability-core`, `vela-observability-compute`, `vela-observability-cel`, `vela-observability-promql`, `vela-observability-otlp`, `vela-observability-fs`, `vela-observability-sources`, `vela-observability-server`, `vela-observability` (dependency order) |
-| npm | the three `vela-observability-<platform>` packages, then the `vela-observability` launcher |
-| PyPI | three `vela-observability` platform wheels |
+| GitHub Release | `vela-VERSION-x86_64-unknown-linux-musl.tar.gz`, `vela-VERSION-aarch64-unknown-linux-musl.tar.gz`, `vela-VERSION-aarch64-apple-darwin.tar.gz` (plus `.sha256` sidecar each) |
+| Nix flake | `github:dravengarden/vela/vVERSION` |
 
 ## Build hosts
 
@@ -45,8 +43,6 @@ Normative design: [design/release.md](design/release.md) §1, §3, §5.
   and only the archive and checksum come back. The Mac needs `rustup` with the
   toolchain from `rust-toolchain.toml` (plus the `aarch64-apple-darwin`
   target), Python 3, and the Xcode command-line tools.
-- npm, PyPI, and crates.io assets are derived on the Linux host from those
-  archives and from the repository (`scripts/build-{npm,pypi,cargo}-release-assets`).
 
 ### macOS signing
 
@@ -61,12 +57,11 @@ xcrun notarytool store-credentials vela-notary
 The profile stays in the Mac keychain; nothing secret crosses SSH or enters
 GitHub. With more than one Developer ID Application identity, set
 `VELA_MACOS_SIGNING_IDENTITY_SHA1`. Set `VELA_MACOS_SIGNING=adhoc` to build
-an ad hoc signed archive instead. Gatekeeper does not quarantine binaries
-installed through npm, pip, or Cargo, but a browser-downloaded ad hoc archive
-needs `xattr -d com.apple.quarantine vela`; state that in the release notes if
-you choose it. The macOS archive is always built from the release commit on
-the release Mac, where its native acceptance test runs; prebuilt archives
-are not accepted.
+an ad hoc signed archive instead; a browser-downloaded ad hoc archive needs
+`xattr -d com.apple.quarantine vela` — state that in the release notes if you
+choose it. The macOS archive is always built from the release commit on the
+release Mac, where its native acceptance test runs; prebuilt archives are not
+accepted.
 
 ## Changelog
 
@@ -90,10 +85,10 @@ All commands run in the pinned dev shell (`nix develop -c ...`).
 
 | Command | What it proves |
 |---|---|
-| `just check` | Rust (fmt, clippy, tests, wasm32 build), TypeScript, Go, Python gates |
-| `just release-tooling-check` | `cargo deny`, `shellcheck`, `actionlint`, private-string tree scan, workflow/matrix/notes/archive contracts (CI runs this) |
-| `just release-check-linux` | Linux-only partial build plus every Linux acceptance test (local rehearsal; never publishable) |
-| `just release-verify DIST` | every acceptance test against an already built directory |
+| `just check` | Rust (fmt, clippy, workspace tests, wasm32 build), Cloudflare edge WASM parity, OpenAPI contract and Vasco spec checks |
+| `just release-tooling-check` | `cargo deny`, `shellcheck`, `actionlint`, private-string tree scan, workflow/matrix/notes/archive contracts, and documentation site link checks (CI runs this) |
+| `just release-check-linux` | Linux-only partial build plus every Linux archive acceptance test (local rehearsal; never publishable) |
+| `just release-verify DIST` | every archive acceptance test against an already built directory |
 
 Acceptance tests install the final files, not the sources:
 
@@ -102,27 +97,11 @@ Acceptance tests install the final files, not the sources:
   paths), ELF machine, `vela --version` (native or under qemu);
   `tests/package/run-macos-acceptance.sh` does the Mach-O equivalent plus
   signature checks on the Mac.
-- `tests/npm/run-acceptance.sh` — inventories, no install scripts, os/cpu
-  fields, offline install of launcher + host platform package + SDK into a
-  clean project, `vela --version`, the missing-platform help path, SDK
-  imports, and byte equality of every bundled binary with its archive.
-- `tests/pypi/run-acceptance.sh` — `twine check --strict`, wheel inventories,
-  tags, and executable bits, offline install into a clean venv, `vela
-  --version` and `python -m vela`, SDK import, sdist rebuild.
-- `tests/cargo/run-acceptance.sh` — crate manifests (exact internal version
-  pins, no paths, metadata), a verifying `cargo package --workspace` whose
-  `.crate` bytes must equal the release files, and `cargo install` of the
-  packaged CLI.
-- `tests/go/run-acceptance.sh` — module path, no `replace`, and a clean
-  consumer module that imports and runs `…/go/vela`.
 - `tests/package/scan-private-strings.py` — rejects personal paths, internal
   hostnames, overlay addresses, and build/store paths in every artifact
   (member by member) and in the tree. Owner-specific names are stored only as
   SHA-256 token digests; add local-only patterns with
   `VELA_PRIVATE_STRINGS_FILE=<file outside the repo>`.
-
-Set `VELA_RELEASE_ALLOW_DIRTY=1` only for local rehearsals from a dirty tree
-(it lets `cargo package` run); the release transaction requires a clean tree.
 
 ## Publication transaction
 
@@ -137,70 +116,21 @@ nix develop -c just release-github
 and `just release-tooling-check`, builds the full artifact set
 (`scripts/build-release-assets`), runs `just release-verify` on it, enforces
 the release matrix with no exclusions, then creates and pushes the annotated
-tag `vVERSION` on `HEAD`, and creates the GitHub Release
-with every artifact and checksum. An existing Release or a tag pointing
+tag `vVERSION` on `HEAD`, and creates the GitHub Release with every binary
+archive and `.sha256` sidecar. An existing Release or a tag pointing
 elsewhere is a hard failure. Never move a published tag; repair a bad release
 with a new version.
 
-## Registry workflows
+## Post-publish verification
 
-Publishing the GitHub Release triggers `publish-cargo.yml`, `publish-npm.yml`,
-and `publish-pypi.yml`. Each runs in the `release` environment with
-`id-token: write`, checks out the release tag, downloads exactly the release
-matrix files for its registry, verifies their checksums, and delegates to a
-checked-in script:
+Publishing the GitHub Release triggers `.github/workflows/post-publish-smoke.yml`
+on Linux x86_64, Linux arm64, and macOS arm64. It runs
+`tests/smoke/post-publish.sh VERSION`, which downloads the host archive and
+sidecar, verifies the SHA-256 digest, runs `vela --version`, and confirms that
+the published GitHub Release asset list equals `packaging/release-matrix.json`.
+Run it locally with `just release-smoke VERSION`.
 
-- `scripts/publish-crates` re-creates every `.crate` with
-  `cargo package --workspace --locked --no-verify` and requires byte equality,
-  then publishes in dependency order with a short-lived token from
-  `rust-lang/crates-io-auth-action`, waiting for each crate to reach the
-  sparse index before its dependents.
-- `scripts/publish-npm` publishes the three platform packages and the
-  launcher last, through npm trusted publishing (provenance is automatic).
-- `scripts/publish-pypi` uploads with `uv publish --trusted-publishing always`.
+## One-time GitHub setup
 
-All three are idempotent: `scripts/registry-state` compares each local file
-with the registry. A version already published with identical bytes is
-skipped; one published with different bytes fails the job. A partially failed
-job can therefore simply be re-run.
-
-`post-publish-smoke.yml` runs after each publish workflow (and on demand) on
-Linux x86_64, Linux arm64, and macOS arm64: `tests/smoke/post-publish.sh
-VERSION [github|npm|pypi|cargo|all]` installs each CLI package by exact
-version in a clean environment, runs `vela --version`, and compares the GitHub
-Release asset list with the release matrix. Run it locally with
-`just release-smoke VERSION all`.
-
-## One-time registry setup
-
-Do this once, before the first release, with the owner's accounts.
-
-1. **GitHub**: create the environment `release` (optionally with required
-   reviewers) and enable GitHub Pages with "GitHub Actions" as the source
-   (`docs-pages.yml` builds `site/` and the documents with `scripts/build-site`).
-2. **npm**: create or confirm the `@dravengarden` scope. npm trusted
-   publishing can only be configured for an existing package, so publish the
-   first release's tarballs manually from the verified release directory
-   (`npm login`, then `scripts/publish-npm DIST VERSION`; the script skips
-   anything already identical). Then, for each of the four packages, add a
-   trusted publisher: owner `dravengarden`, repository `vela`, workflow
-   `publish-npm.yml`, environment `release`.
-3. **crates.io**: a new crate must be published once with an API token before
-   trusted publishing can be configured. Keep the repository variable
-   `CARGO_TRUSTED_PUBLISHING_ENABLED` unset, `cargo login`, run
-   `scripts/publish-crates DIST VERSION` from the verified release directory,
-   then `cargo logout`. Configure trusted publishing for each of the nine
-   crates (owner `dravengarden`, repository `vela`, workflow
-   `publish-cargo.yml`, environment `release`) and set
-   `CARGO_TRUSTED_PUBLISHING_ENABLED=true`.
-4. **PyPI**: register a pending publisher for `vela-observability` with owner
-   `dravengarden`, repository `vela`, workflow `publish-pypi.yml`, environment
-   `release`. The first OIDC upload creates the project.
-
-## After publication
-
-Check the release page, run `just release-smoke VERSION all` (or watch the
-smoke workflow), and confirm `cargo info vela-observability@VERSION`,
-`npm view vela-observability@VERSION`, and the PyPI project pages show the
-expected version. Registry versions are immutable: never unpublish to repair
-content; release a new version.
+Enable GitHub Pages with "GitHub Actions" as the source (`docs-pages.yml`
+builds `site/` and the documents with `scripts/build-site`).

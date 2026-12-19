@@ -3,8 +3,7 @@
 Vela runs a local OTLP/HTTP telemetry receiver (`vela serve`) and an offline
 diagnostic CLI (`vela query`, `vela trace`, `vela agg`, `vela metrics`,
 `vela tail`, `vela stats`, `vela config check`, `vela webhook test`). It can
-also forward allowlisted subsets of telemetry and signed compact alerts over
-HTTP (`otlp_http`, `webhook`) or local commands (`command`). Bugs can leak
+also send signed compact alerts over HTTP (`[[remote.webhook]]`). Bugs can leak
 log contents, expose credentials in outbound events, or let crafted input
 exhaust memory or disk.
 
@@ -37,16 +36,15 @@ In scope:
 - Parsing of untrusted input: OTLP/Protobuf, OTLP/JSON, NDJSON, `--filter`
   expressions, `vela.toml`, `sources.json`, store files, and metric interval
   files
-- Outbound redaction, allowlists, HMAC-SHA256 webhook signing/verification,
-  and command-sink supervision
-- The npm (`vela-observability`) and PyPI (`vela-observability`) CLI wrapper packages
+- Outbound redaction, allowlists, and HMAC-SHA256 webhook signing/verification
+- The GitHub Release binary archives and Nix flake package
 
 Out of scope:
 
 - Vulnerabilities in upstream OpenTelemetry SDKs or other dependencies that do
   not manifest through Vela; report those upstream.
-- Behaviour of remote sources (`journald`, `victoria_logs`, user-configured
-  commands) or downstream webhook/OTLP receivers themselves.
+- Behaviour of external local sources (`journald`) or downstream webhook
+  receivers themselves.
 - Denial of service caused by an operator-chosen configuration, such as a
   very large `--limit`, high retention budget, or opting into an unauthenticated
   non-loopback bind on an untrusted network.
@@ -74,8 +72,8 @@ Out of scope:
 - **Stored logs are not redacted.** Records are written locally as emitted by
   the application. Keep secrets out of log bodies and attributes, or redact
   them at the source before exporting OTLP.
-- **Outbound uploads are opt-in and sanitized.** Remote sinks are disabled by
-  default. When enabled, outbound `otlp_http`, `webhook`, and `command`
+- **Outbound alerts are opt-in and sanitized.** Remote webhook sinks are
+  disabled by default. When enabled, outbound `[[remote.webhook]]`
   payloads enforce attribute allowlists, strip sensitive keys and nested OTLP
   `kvlist` secrets, replace token-like strings (`Bearer ...`, common API key
   prefixes, `token=`/`password=`/`api_key=` pairs) with `[REDACTED]`, strip
@@ -87,13 +85,9 @@ Out of scope:
   simultaneously live decode memory, JSON tree size/depth, Protobuf nested
   allocations, `--filter` expressions (4 KiB / 64 predicates), and linear-time
   regexes are all bounded before allocation.
-- **Commands are explicit.** `remote.command` and `sources.json` `command`
-  entries execute the configured `argv` directly without a shell and run
-  under process-group timeout supervision. Treat `vela.toml` and
-  `sources.json` as code and keep them writable only by their owner.
-- **Secrets stay in files, not CLI arguments.** Remote bearer tokens and
-  webhook signing secrets are read from `0600` files (`bearer_token_file`,
-  `signing_secret_file`) rather than command-line flags or inline TOML.
+- **Secrets stay in files, not CLI arguments.** Webhook signing secrets are
+  read from `0600` files (`signing_secret_file`) rather than command-line flags
+  or inline TOML.
 
 ## Hardening recommendations
 
@@ -101,8 +95,8 @@ Out of scope:
   `server.unix_socket` with dedicated OS user/group permissions.
 - Keep `storage.data_dir` on a local disk owned by the daemon user (`0700`)
   and set `storage.global_max_bytes` and per-signal retention caps.
-- Store `bearer_token_file` and `signing_secret_file` with mode `0600` and
-  use HTTPS endpoints for all `remote.otlp` and `remote.webhook` sinks.
+- Store `signing_secret_file` with mode `0600` and use HTTPS endpoints for all
+  `remote.webhook` sinks.
 - Verify inbound Vela webhooks using the raw-body `<= 4096` byte check,
   timestamp replay window, constant-time HMAC-SHA256 check, and
   `X-Vela-Delivery-Id == event.event_id` validation (`spec/openapi.yaml`).

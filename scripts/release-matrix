@@ -7,7 +7,7 @@
       Require DIRECTORY to contain exactly the expected artifacts plus one
       matching <file>.sha256 each; every checksum must verify.
   release-matrix target TRIPLE FIELD
-      Print one field of a CLI target (for example npm_package).
+      Print one field of a CLI target (for example elf_machine).
 
 --exclude-target exists only for local partial builds (for example a Linux
 host without the release Mac); scripts/publish-github-release never uses it.

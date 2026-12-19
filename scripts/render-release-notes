@@ -56,47 +56,34 @@ ${section}
 
 ## Install
 
+Download a release archive below, or install directly from the Nix flake:
+
 \`\`\`bash
-npm install --global vela-observability   # CLI via npm
-uv tool install vela-observability                  # CLI via PyPI
-cargo install vela-observability --locked           # CLI from source
+nix profile install github:dravengarden/vela/${tag}
 \`\`\`
 
 Applications integrate through official OpenTelemetry SDKs over OTLP/HTTP
-and Vela's OpenAPI 3.1 contract (\`spec/openapi.yaml\`). Every CLI package
+and Vela's OpenAPI 3.1 contract (\`spec/openapi.yaml\`). Every archive
 carries version ${version}. The
 [versioned installation guide](${repository_url}/blob/${tag}/docs/install.md)
 covers archive checksum verification, upgrade, and uninstall.
 
 ## Release artifacts
 
-One SHA-256 file accompanies each artifact.
+One SHA-256 sidecar (\`<file>.sha256\`) accompanies each archive.
 
 CLI archives (static Linux musl binaries; macOS Apple silicon):
 
 $(artifact_list github)
 
-crates.io (published in dependency order):
-
-$(artifact_list crates.io)
-
-npm (platform packages before the launcher):
-
-$(artifact_list npm)
-
-PyPI:
-
-$(artifact_list pypi)
-
 ## Verification
 
-Every artifact was built and verified locally before this release was
+Every archive was built and verified locally before this release was
 created: all language gates passed; Linux binaries were built in pinned Nix
-environments and the macOS binary natively on Apple silicon; each archive,
-npm package, wheel, and crate was installed by its acceptance test, checked
-for version, target, and private strings, and compared against
-\`packaging/release-matrix.json\`. Registry publication re-verifies every
-checksum and reproduces each \`.crate\` byte for byte.
+environments and the macOS binary natively on Apple silicon; each archive
+was installed by its acceptance test, checked for version, target, binary
+hygiene, and private strings, and compared against
+\`packaging/release-matrix.json\`.
 
 ## Full changelog
 

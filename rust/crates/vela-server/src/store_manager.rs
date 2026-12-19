@@ -1006,24 +1006,6 @@ impl MetricsState {
     }
 }
 
-/// Persist `<data_dir>/node-id` and, under `storage.reader_group`, grant the reader
-/// group the same read-only access as other retained evidence so lock-free readers
-/// resolve the persisted identity and restarts pass the evidence-tree audit.
-fn initialize_node_id(data_dir: &Path, access: EvidenceAccess) -> std::io::Result<String> {
-    let id = vela_fs::node_id::initialize(data_dir)?;
-    if let Some(gid) = access.group_gid() {
-        let file =
-            fs_security::open_regular_file_read(&data_dir.join(vela_fs::node_id::NODE_ID_FILE))?;
-        fs_security::fchown_group_fd(&file, gid)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(access.file_mode()))?;
-        }
-    }
-    Ok(id)
-}
-
 impl StreamManager {
     pub fn open(
         cfg: &VelaConfig,
@@ -1071,9 +1053,10 @@ impl StreamManager {
             }
         }
 
-        // The owner persists the canonical store identity on open so every origin,
-        // partition and cursor names this store stably across restarts and aliases.
-        initialize_node_id(&data_dir, evidence_access)
+        // The owner persists the canonical store identity on open with the store's
+        // evidence access permissions so every origin, partition and cursor names
+        // this store stably across restarts and aliases.
+        vela_fs::node_id::initialize(&data_dir, evidence_access)
             .map_err(|e| format!("initialize node id in `{}`: {e}", data_dir.display()))?;
 
         let seed_stream_names = |root: &Path| -> BTreeSet<String> {
@@ -4314,6 +4297,7 @@ impl StreamManager {
             // of permanent idle queue allocation across 64 streams (R14#18).
             channel_capacity: 64,
             evidence_access: self.evidence_access,
+            monotonic_received: true,
             disk_budget: Some(Arc::new(ManagerDiskHook {
                 limits: Arc::clone(&self.limits),
                 acct: Arc::clone(&self.disk_acct),

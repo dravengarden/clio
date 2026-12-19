@@ -1,40 +1,30 @@
 #!/usr/bin/env bash
 # scripts/release-matrix and scripts/release-version contracts: lockstep
-# versions, publication order, and exact artifact-set enforcement.
+# versions, three-archive GitHub Release inventory, and exact artifact-set
+# enforcement.
 set -euo pipefail
 
 repo_root=$(git rev-parse --show-toplevel)
 cd "$repo_root"
 version=$(scripts/release-version)
 
-# Crates must be listed in dependency order; npm launcher last.
-expected_crates="vela-observability-core-$version.crate
-vela-observability-meta-$version.crate
-vela-observability-compute-$version.crate
-vela-observability-cel-$version.crate
-vela-observability-promql-$version.crate
-vela-observability-otlp-$version.crate
-vela-observability-fs-$version.crate
-vela-observability-sources-$version.crate
-vela-observability-query-$version.crate
-vela-observability-mcp-$version.crate
-vela-observability-wasm-$version.crate
-vela-observability-server-$version.crate
-vela-observability-$version.crate"
-[[ $(scripts/release-matrix list "$version" --kind crate) == "$expected_crates" ]]
-[[ $(scripts/release-matrix list "$version" --registry npm | tail -n 1) == "vela-observability-$version.tgz" ]]
-[[ $(scripts/release-matrix list "$version" --registry npm | wc -l) -eq 4 ]]
-[[ $(scripts/release-matrix list "$version" --registry github | wc -l) -eq 3 ]]
+expected_archives="vela-$version-x86_64-unknown-linux-musl.tar.gz
+vela-$version-aarch64-unknown-linux-musl.tar.gz
+vela-$version-aarch64-apple-darwin.tar.gz"
+[[ $(scripts/release-matrix list "$version") == "$expected_archives" ]]
+[[ $(scripts/release-matrix list "$version" --registry github) == "$expected_archives" ]]
+[[ $(scripts/release-matrix list "$version" --kind archive) == "$expected_archives" ]]
 
-# Every workspace crate is in the matrix, and nothing else.
-workspace_crates=$(cd rust && cargo metadata --no-deps --format-version 1 --offline |
-  jq -r '.packages[].name' | sort)
-matrix_crates=$(scripts/release-matrix list "$version" --kind crate | sed "s/-$version\.crate$//" | sort)
-[[ $workspace_crates == "$matrix_crates" ]] || {
-  printf 'workspace crates and release matrix differ:\n%s\n---\n%s\n' \
-    "$workspace_crates" "$matrix_crates" >&2
-  exit 1
-}
+# Retired package registries must not appear in the release matrix.
+for retired in npm pypi crates.io; do
+  if [[ -n $(scripts/release-matrix list "$version" --registry "$retired") ]]; then
+    printf 'retired registry %s still appears in release-matrix.json\n' "$retired" >&2
+    exit 1
+  fi
+done
+
+# Every workspace crate sets publish = false (enforced by scripts/release-version).
+scripts/release-version >/dev/null
 
 # The Nix release archives carry the same version (evaluation only).
 if command -v nix >/dev/null 2>&1 && [[ ${VELA_SKIP_NIX_EVAL:-} != 1 ]]; then
@@ -58,7 +48,7 @@ if scripts/release-matrix check "$version" "$dist" >/dev/null 2>&1; then
 fi
 rm "$dist/unexpected.txt"
 
-victim=$(scripts/release-matrix list "$version" --registry pypi | head -n 1)
+victim=$(scripts/release-matrix list "$version" --registry github | head -n 1)
 printf 'tampered\n' >"$dist/$victim"
 if scripts/release-matrix check "$version" "$dist" >/dev/null 2>&1; then
   echo 'matrix check accepted a checksum mismatch' >&2

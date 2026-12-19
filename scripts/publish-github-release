@@ -7,8 +7,7 @@
 #   4. run every acceptance test against those exact files and require the
 #      set to equal packaging/release-matrix.json;
 #   5. tag vX.Y.Z on HEAD, push the tag, and create the GitHub
-#      Release with every artifact and checksum. Publishing the Release
-#      triggers the crates.io, npm, and PyPI workflows.
+#      Release with every binary archive and SHA-256 sidecar.
 set -euo pipefail
 
 repo_root=$(git rev-parse --show-toplevel)
@@ -70,4 +69,4 @@ gh release create "$tag" "$stage/dist"/* \
   --verify-tag \
   --notes-file "$stage/release-notes.md" \
   --title "Vela $tag"
-printf 'published GitHub Release %s; registry workflows start now\n' "$tag"
+printf 'published GitHub Release %s\n' "$tag"

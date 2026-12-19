@@ -62,7 +62,6 @@
             <button role="tab" id="t-compare" aria-controls="p-compare" aria-selected="false" tabindex="-1">Did the release break it?</button>
             <button role="tab" id="t-errors" aria-controls="p-errors" aria-selected="false" tabindex="-1">Which errors are new?</button>
             <button role="tab" id="t-trace" aria-controls="p-trace" aria-selected="false" tabindex="-1">What happened to this request?</button>
-            <button role="tab" id="t-snapshot" aria-controls="p-snapshot" aria-selected="false" tabindex="-1">Will I get this answer again?</button>
           </div>
           <div class="answers">
             <div role="tabpanel" id="p-status" aria-labelledby="t-status" tabindex="0">
@@ -112,17 +111,6 @@
 ]</code></pre>
               <p>Spans and logs share one timeline. The peers tell you which host to ask next.</p>
             </div>
-            <div role="tabpanel" id="p-snapshot" aria-labelledby="t-snapshot" tabindex="0" hidden>
-              <pre class="cmd"><code data-lang="sh">vela snapshot capture --pin --ttl 14d</code></pre>
-              <pre><code data-lang="json">"snapshot": {
-  "snapshot_id": "snap_246348ce67b05a6c37829aff849de128…",
-  "targets": [{ "streams": [
-    { "stream_id": "logs/checkout", "max_ordinal": "223" },
-    { "stream_id": "traces/checkout", "max_ordinal": "103" }
-  ] }]
-}</code></pre>
-              <p>A snapshot fixes what a query may read, and a pin keeps that data past its normal retention. Replays report <code>reproducible</code> or <code>snapshot_expired</code>.</p>
-            </div>
           </div>
         </div>
       </section>
@@ -150,7 +138,7 @@
           </li>
           <li>
             <h3>Ask</h3>
-            <p>Readers take no locks and need no running server. They can also read journald, VictoriaLogs, other files or any command.</p>
+            <p>Readers take no locks and need no running server. They can also read local NDJSON/OTLP files or the systemd journal.</p>
             <p>Plans use one thread, and a quarter of its time, unless you raise the limit.</p>
           </li>
         </ol>
@@ -208,14 +196,13 @@ total = { op = "count" }
               <caption class="visually-hidden">Optional forwarding</caption>
               <thead><tr><th scope="col">Setting</th><th scope="col">What is sent</th></tr></thead>
               <tbody>
-                <tr><th scope="row">Signed webhook</th><td>Alerts, fatal only unless you lower the threshold</td></tr>
-                <tr><th scope="row">OTLP export</th><td>Metrics you name, within an hourly byte limit</td></tr>
+                <tr><th scope="row">Signed webhook</th><td>Alerts, fatal only unless you lower the threshold, plus live rule transitions</td></tr>
               </tbody>
             </table>
           <div class="panel caveats">
             <h3>Know before you choose it</h3>
             <ul>
-              <li>There is no dashboard. Vela is a command line, an HTTP query API and an MCP server.</li>
+              <li>There is no dashboard. Vela is a command line, an SSH/Unix exec protocol, and a read-only stdio MCP server.</li>
               <li>A crash can lose the last moments of acknowledged logs. Vela does not sync every record to disk.</li>
               <li>Delivery is not exactly once. Retries can store a record twice.</li>
               <li>Stored evidence is not redacted. Protect the data directory like the application itself.</li>
@@ -225,34 +212,15 @@ total = { op = "count" }
         </div>
       </section>
 
-      <section class="section wrap" id="profiles">
-        <div class="section-head">
-          <h2>Pick a starting configuration</h2>
-          <p>All three use the same binary. They differ in what is kept and for how long. <a href="docs/profiles/">Compare them in full</a>.</p>
-        </div>
-        <div class="table-scroll" tabindex="0" role="region" aria-label="Configuration profiles">
-          <table class="profiles">
-            <thead><tr><th scope="col">Profile</th><th scope="col">For</th><th scope="col">Traces recorded</th><th scope="col">Logs kept</th><th scope="col">Disk limit</th></tr></thead>
-            <tbody>
-              <tr><th scope="row"><a href="https://github.com/dravengarden/vela/tree/main/examples/profiles/infra-ops">infra-ops</a></th><td>Production hosts and incident triage</td><td>Errors and slow requests</td><td>3 days</td><td>2 GiB</td></tr>
-              <tr><th scope="row"><a href="https://github.com/dravengarden/vela/tree/main/examples/profiles/agent-dev">agent-dev</a></th><td>Tracing long-running agents locally</td><td>All</td><td>7 days</td><td>8 GiB</td></tr>
-              <tr><th scope="row"><a href="https://github.com/dravengarden/vela/tree/main/examples/profiles/frontier-eval">frontier-eval</a></th><td>Repeatable evaluations with several graders</td><td>All</td><td>30 days</td><td>16 GiB</td></tr>
-            </tbody>
-          </table>
-        </div>
-      </section>
-
       <section class="install" id="install">
         <canvas data-sky="band" data-seed="41" data-rise="true" aria-hidden="true"></canvas>
         <div class="split wrap">
           <div>
             <h2>Install Vela</h2>
-            <p>Build from source with a Rust toolchain. Vela runs on Linux and macOS. Collecting from journald needs Linux.</p>
-            <p>Packages for crates.io, npm and PyPI are not published yet. Release 0.3.0 predates the rename and still installs the command as <code>clio</code>.</p>
+            <p>Download a verified GitHub Release binary archive (Linux x86_64/aarch64 or macOS Apple silicon) or install via the Nix flake. Collecting from journald needs Linux.</p>
             <div class="actions"><a class="button" href="docs/getting-started/">Get started</a><a href="docs/integration/">Connect an application</a></div>
           </div>
-          <div class="panel code"><button type="button" data-copy>Copy</button><pre><code data-lang="sh">cargo install --locked \
-  --git https://github.com/dravengarden/vela vela-observability
+          <div class="panel code"><button type="button" data-copy>Copy</button><pre><code data-lang="sh">nix profile install github:dravengarden/vela
 
 cat &gt; vela.toml &lt;&lt;'EOF'
 machine = "dev"

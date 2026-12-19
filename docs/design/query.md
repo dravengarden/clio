@@ -1,8 +1,8 @@
 ---
-description: Records the historical query, aggregation, ingest, and performance design.
+description: Records the historical query, aggregation, and performance design.
 ---
 
-# Vela query, aggregation, and ingest
+# Vela query and aggregation
 
 Status: **Draft, revision 7** (aligned with the file-based storage,
 revision 10). Part of the [design](overview.md).
@@ -65,9 +65,8 @@ literal := "string" | number | true | false | null
 - Every result carries an outcome: `coverage` (`complete`, `partial`, or
   `unverified`), `reasons`, whether a `--limit` or a cap truncated it, and
   `sources_tried`.
-- `log_fs` streams report `complete` when nothing was missing. Remote sources
-  (journald, VictoriaLogs, command) cannot prove completeness and report
-  `unverified`.
+- `log_fs` streams report `complete` when nothing was missing. External local
+  sources (`journald`) cannot prove completeness and report `unverified`.
 - **Fallback:** sources are tried in priority order; the first result with
   records is used (an empty complete result never wins over records, since
   sources may hold different data); when all are empty, coverage is the
@@ -98,20 +97,12 @@ files (`active.jsonl`, `seg-<min>-<max>-<seq>.jsonl.zst` + legacy sidecars). A p
 NDJSON file can be queried directly with `vela query --file` (read-only;
 legacy rows and `record` lines detected automatically, other JSON lines via `--map`).
 
-## 6. OTLP logs ingest
+## 6. OTLP logs reading
 
-`vela ingest --stream <dir> --format otlp-json [FILE…]` reads
-`ExportLogsServiceRequest` documents (one per line, as written by the OTel
-Collector file exporter, or from stdin), decodes them with bounded memory
-(line ≤ 16 MiB, nesting ≤ 32), and writes them as the stream owner.
-ProtoJSON number forms (strings, exponents, `1.0`) are accepted when the
-value is an in-range integer; files containing metrics or spans are rejected
-as unsupported. The command prints counts of committed, rejected, and failed
-records.
-
-`vela query --file` (and the `ndjson_file` source) also reads Collector
-output directly: lines that are OTLP/JSON logs requests are decoded with the
-same decoder.
+`vela serve` (`POST /v1/logs`), `vela query --file`, and the `ndjson_file`
+source decode `ExportLogsServiceRequest` documents with bounded memory
+(line ≤ 16 MiB, nesting ≤ 32). ProtoJSON number forms (strings, exponents,
+`1.0`) are accepted when the value is an in-range integer.
 
 ## 7. Benchmark gates
 

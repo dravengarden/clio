@@ -22,6 +22,12 @@ while IFS= read -r artifact; do
     exit 1
   }
 done < <(scripts/release-matrix list 0.2.0)
+for retired in 'npm install' 'uv tool install' 'cargo install' 'crates.io' 'PyPI'; do
+  if grep -Fq "$retired" <<<"$notes"; then
+    printf 'release notes still reference retired distribution channel: %s\n' "$retired" >&2
+    exit 1
+  fi
+done
 grep -Fq 'https://github.com/example/vela/compare/v0.1.0...v0.2.0' <<<"$notes"
 grep -Fq 'https://github.com/example/vela/blob/v0.2.0/docs/install.md' <<<"$notes"
 

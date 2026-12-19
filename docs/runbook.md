@@ -9,120 +9,6 @@ below are examples (`/var/lib/myapp/logs`); use your own. The normative
 guarantees are in [Living Specs](../specs/README.md) and the file
 layout in [storage.md](storage.md).
 
-## Assertion writes and read-only analysis
-
-Set the independent store limits in `vela.toml` and use a separate TCP
-listener for durable writes. The listener and OTLP mapping queue are off by
-default. Keep token files outside the data directory. Use an
-`assertion_writer` token for normal ingestion and a separate
-`assertion_admin` token for pin changes.
-
-```toml
-[assertions]
-profile = "standard"
-max_age = "365d"
-max_bytes = "512MiB"
-
-[assertions_api]
-listen = "127.0.0.1:4321"
-max_body_bytes = 1048576
-max_connections = 16
-concurrency = 2
-deadline_ms = 5000
-
-[[assertions_api.tokens]]
-token_file = "/etc/vela/assertion-writer"
-tenant_id = "default"
-role = "assertion_writer"
-```
-
-Use `POST /v1/assertions` with a single object or up to 256 objects. Check
-each item in the response. Retry ambiguous results with the same ID and
-payload. A new revision needs a new ID. Two IDs at the same revision
-produce a conflict until a higher revision supersedes them.
-
-For offline work, stop the owner before running the following example.
-
-```sh
-vela assert put --data-dir ./data <<'JSON'
-{"assertion_id":"check-1","target":{"type":"entity","kind":"batch","id":"42"},"key":"valid","lineage_id":"checks","revision":"1","op":{"type":"set","value":{"type":"bool","value":true}}}
-JSON
-vela inspect --data-dir ./data --operation '{"op":"assertions","mode":"latest","key":"valid"}'
-```
-
-`vela assert retract` accepts the same identifiers and an optional `reason`
-on stdin. Use `vela assert pin --pin-id NAME` with a JSON object containing
-`target`, `key` and `lineage_id`. Use `unpin --pin-id NAME` to remove it.
-Supply `--data-dir` to all offline commands. For live pin changes, include
-`pin_id` in a POST to `/v1/assertions/pins` or DELETE
-`/v1/assertions/pins/{pin_id}`. Compaction retains or evicts a whole chain.
-
-Each optional `[[signals.assertions.otlp_mappings]]` entry requires
-`event_name`, `tenant_id` and a nonempty `allowed_lineages` list. Set
-`service` for an exact service name match. The optional `prefix` applies
-to each attribute name. Supply `assertion_id`, `target`, `key`, `lineage_id`,
-decimal string `revision` and `op` (`set` or `retract`). Supply the typed
-`value` and optional `rationale` for sets. Use the write listener when the
-caller needs durable acknowledgement. OTLP mapping is asynchronous.
-
-Send a [QueryV1](../contracts/query-v1.json) to `vela exec`, the query
-listener or MCP. Use explicit bounds for pagination. A lookup cursor pins
-the recorded cutoff. Check coverage before interpreting latest state or
-absence. A missing store is unavailable. Compare reports reasons when a
-comparison is unsafe. Plan results remain separate per target.
-
-## Reproducible snapshots and stream pins
-
-Capture what a query read, then replay it later. Add `capture_snapshot: true`
-to a QueryV1 for `records`, `trace`, `logs`, `aggregate`, `assertions`, `plan`
-or `compare`. Keep the returned `snapshot`. Send the same query with that
-`snapshot` to read the same records. Pass `next.cursor` with it for page two.
-Change the budget or encoding freely. Any other change reports
-`semantic_hash_mismatch`.
-
-Read `snapshot_status` before using a replay. `reproducible` means every
-captured generation is present and intact. `snapshot_expired` lists reasons
-in `snapshot_reasons` and lowers coverage. A frontier is at most 32 KiB. Narrow
-the range or filter when a capture reports `snapshot_too_large`.
-
-A snapshot protects nothing from retention. Add a pin for that.
-
-```sh
-vela snapshot capture --data-dir ./data --from 24h --pin --ttl 14d --reason "dataset 7" > frontier.json
-vela snapshot verify --data-dir ./data frontier.json
-vela pin list --data-dir ./data
-vela pin release --data-dir ./data --kind logs --stream api PIN_ID
-```
-
-`verify` exits 0 when reproducible, 3 when expired and 1 on errors. Offline pin
-changes need a stopped owner. For a running collector, configure `[pins_api]`
-as in [vela.toml](../examples/vela.toml) and replace `--data-dir` with
-`--api-url http://127.0.0.1:4324 --token-file /etc/vela/pin-admin`. Streams
-belong to the host, so every pin token is an operator credential. Never issue
-one to a tenant.
-
-Every pin needs a TTL. `storage.max_pin_ttl` defaults to 30 days. Pins may hold
-at most `storage.max_pinned_bytes`, a quarter of `global_max_bytes` by default,
-and at least half of the reclaimable space stays free for new data. An active
-file counts at its full segment size. A refused pin reports
-`pin_budget_exceeded` or `pin_limit_exceeded`. Lowering the cap keeps existing
-pins and refuses new ones. A damaged `pins.json` stops eviction for that stream
-until it is repaired.
-
-## Assertion joins
-
-Use `semi_join` to keep left records or traces with a matching assertion. Use
-`left_join` to attach the latest assertion of each chain to every left item.
-Filter on an exact typed value, a chain state, or both.
-
-```sh
-vela inspect --data-dir ./data --from 24h --operation '{"op":"assertions","mode":"semi_join","left":"traces","key":"verdict","value_filter":{"eq":{"type":"string","value":"rejected"},"state":"active"}}'
-```
-
-A fork never counts as a match. Semi join lists it under `ambiguous`. An
-incomplete assertion scan leaves `matched` empty and reports `unverified`.
-Every federated target must advertise `assertion_joins_v1`.
-
 ## Fleet Hub
 
 Vela no longer has the `[hub]` and `[relay]` sections, `vela ship`, raw L0
@@ -131,8 +17,8 @@ later release. It receives alert transitions and host liveness over one
 outbound connection per host and offers an authenticated query gateway that
 reads through each host. Raw logs, traces and metrics stay on the hosts. See
 the [design](../specs/changes/chg-n0s034-hub-cloudflare-native/spec.md).
-Until then, use signed webhooks for alerts and `vela exec` or the local query
-API for remote reads.
+Until then, use signed webhooks for alerts and `vela exec` (over SSH or local
+Unix sockets) for remote reads.
 
 ## Journal acquisition on Linux
 
@@ -283,7 +169,7 @@ background_cpu_ratio = 0.5
 | --- | --- | --- |
 | `max_threads` | all cores | Requests wait. At most this many requests are decoded at a time, at most this many remote queries run, and a quarter of it works in the background. |
 | `max_memory_bytes` | none | `503` and `Retry-After` |
-| `max_connections` | 128 | New OTLP connections are closed. The other listeners have their own `max_connections`. |
+| `max_connections` | 128 | New OTLP connections are closed. |
 | `max_ingest_bytes_per_sec` | none | `429` and `Retry-After`. Counts request bodies as sent, so compressed ones count compressed. |
 | `max_write_bytes_per_sec` | none | Compression waits, for at most a minute per file. If that is not enough, `429` and `Retry-After`. |
 | `background_bytes_per_sec` | 32 MiB | Compression and verification pause. Applies to each stream. |
@@ -339,11 +225,6 @@ After `--max-wall-ms`, the answer has what was found until then, the coverage
 `partial`, the reason `compute_budget_exceeded` and exit code 3. The number of
 threads never changes an answer.
 
-A server that answers remote queries uses `[compute.limits]` with the same names.
-Without that section, each query uses one thread as fast as it can. Reading a
-[snapshot](#reproducible-snapshots-and-stream-pins) always uses one thread
-without a rate limit.
-
 ## Inspect a stream
 
 ```bash
@@ -371,8 +252,7 @@ Rotation, compression, and retention are done by the **owner**:
 
 | Owner | Maintenance |
 | --- | --- |
-| Rust application with `AsyncLogWriter` | Background thread: compression after rotation, retention every minute |
-| `vela ingest` (Go, Node, Python SDKs, OTLP import) | Every minute and at exit |
+| `vela serve` (or a Rust application with `AsyncLogWriter`) | Background thread: compression after rotation, retention every minute |
 | Nobody (for example a stream written only by `vela emit --dir`) | Run `vela maintain` periodically |
 
 `vela maintain` takes ownership for its run. If another process owns the
@@ -449,8 +329,8 @@ Records dropped while the disk was full are lost by design.
   `lsof /var/lib/myapp/logs/owner.lock`.
 - A stream has exactly one writer. Point additional producers at their own
   stream directories and query them together with a fan-out sources file.
-- `vela emit --dir` and `vela ingest` are meant for directories they own; do
-  not point them at an application's stream.
+- `vela emit --dir` is meant for directories it owns; do not point it at a
+  stream owned by `vela serve` or an application.
 - The lock is released when the owner exits, including on a crash; there is
   no stale-lock cleanup to perform.
 
@@ -555,33 +435,13 @@ closed after the last emitter run is `missing` until the next run. After the
 first run only the recent window exists, so `vela metrics --from 1h` reports
 older intervals as `missing` until you backfill them.
 
-## Ingest
-
-`vela ingest --stream DIR [--format ndjson|otlp-json] [FILE...]` reads files
-or stdin and prints a summary on stderr when the input ends:
-
-```json
-{"committed":1200,"failed":0,"rejected":3,"unknown_fields":0,"oversized_lines":0,"input_errors":0}
-```
-
-- `rejected`: malformed lines or records (also unknown definition ids).
-- `failed`: accepted records the store could not append (for example disk
-  full).
-- `unknown_fields`: OTLP fields ignored.
-
-To import Collector output once:
-
-```bash
-vela ingest --stream /var/lib/otel/logs --format otlp-json /var/log/otel/logs.json
-```
-
 ## Queries that do not exit 0
 
 | Exit | Meaning | Next step |
 | --- | --- | --- |
-| `3` with `unverified` | Answer came from journald, VictoriaLogs, or a command | Usable; it cannot be proven complete |
+| `3` with `unverified` | Answer came from `journald` | Usable; it cannot be proven complete |
 | `3` with `partial` | Unreadable files, retention gap, row cap, or a failed fan-out member | Read `reasons`; narrow `--from` to inside the retention window |
-| `1` with `unavailable` | No source answered | Inspect `sources_tried[].error`; check paths, `journalctl`, endpoints |
+| `1` with `unavailable` | No source answered | Inspect `sources_tried[].error`; check paths and `journalctl` |
 | `1` otherwise | Invalid filter or configuration | Fix the message shown; `vela validate --kind sources --file FILE` |
 | `2` | Invalid command line | `vela <command> --help` |
 
@@ -731,52 +591,3 @@ positional reads of indexes and payloads.
 | --- | ---: | ---: | ---: | ---: | ---: |
 | constrained | 30 | 3116.476809 | 30,715,420 | 8,086,262 | 8,086,262 |
 | performance | 30 | 757.535299 | 30,715,420 | 8,086,262 | 8,086,262 |
-
-## Optional opaque artifacts
-
-Vela stores artifact bytes exactly as supplied. Remove secrets before upload.
-Keep the private domain key and index together in backups. Losing or rotating
-a key prevents reads and writes. Configure a separate listener behind TLS for
-network use. This example grants write access to one domain.
-
-```toml
-[artifacts]
-profile = "standard"
-max_pack_bytes = "64MiB"
-max_wal_bytes = "16MiB"
-max_objects = 1000000
-
-[artifacts_api]
-listen = "127.0.0.1:4322"
-max_blob_bytes = 16777216
-deadline_ms = 60000
-max_connections = 32
-concurrency = 4
-
-[[artifacts_api.tokens]]
-tenant_id = "example"
-role = "artifact_writer"
-token_file = "/etc/vela/artifact-writer.token"
-```
-
-Use separate tokens for `artifact_reader` and `artifact_admin`. You can override
-the default domain with `security_domain` on an artifact token. Query tokens
-can enable `allow_artifact_evidence` for their own tenant. The local equivalent
-is `vela mcp --stdio --data-dir DATA --tenant-id example --allow-artifact-evidence`.
-Read `data_base64` and advance to `next_offset` while `truncated` is true.
-
-For offline use, stop the artifact owner before running these commands.
-
-```sh
-vela artifact --data-dir DATA --domain example put payload.bin
-vela artifact --data-dir DATA --domain example inspect "$artifact_id"
-vela artifact --data-dir DATA --domain example ref report --artifact-id "$artifact_id" --expires-ms "$expires_ms"
-vela artifact --data-dir DATA --domain example get "$artifact_id" > restored.bin
-vela artifact --data-dir DATA --domain example gc
-```
-
-Register a ref before the upload lease expires for every log or remote host
-reference. Set its expiry in epoch milliseconds to cover the full retention
-period. Local assertion Set rows protect their references until pruned.
-Redaction permanently denies the same content in that domain. If purge is
-pending, retry GC or restart the owner. Backups require separate cleanup.

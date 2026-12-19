@@ -1,21 +1,20 @@
 (() => {
   // Recorded runs of one command against a demo service.
-  const REFUSED = "connection refused";
   const SCENES = {
     complete: { tab: "All intact", coverage: "complete", exit: 0,
       sources: [["disk", "read in full", true]],
       verdict: "34 errors. Nothing is known to be missing." },
-    fallback: { tab: "Backend down", coverage: "complete", exit: 0,
-      sources: [["victorialogs", REFUSED, false], ["disk", "read in full", true]],
+    fallback: { tab: "Primary missing", coverage: "complete", exit: 0,
+      sources: [["archive", "path unavailable", false], ["disk", "read in full", true]],
       verdict: "34 errors. The local copy answered in full." },
     partial: { tab: "Damaged file", coverage: "partial", exit: 3,
       sources: [["disk", "1 unreadable or damaged file", false]],
       verdict: "At least 34 errors. One file could not be read." },
-    unverified: { tab: "Remote only", coverage: "unverified", exit: 3,
-      sources: [["gateway", "cannot prove completeness", false]],
+    unverified: { tab: "Journal only", coverage: "unverified", exit: 3,
+      sources: [["journald", "cannot prove completeness", false]],
       verdict: "3 errors reported. There may be more." },
     unavailable: { tab: "Nothing reachable", coverage: "unavailable", exit: 1,
-      sources: [["victorialogs", REFUSED, false]],
+      sources: [["disk", "directory unavailable", false]],
       verdict: "No answer. That does not mean no errors." },
   };
   const term = document.querySelector("[data-evidence]");

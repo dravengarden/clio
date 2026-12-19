@@ -783,7 +783,7 @@ fn run(cli: Cli) -> Result<()> {
                 .filter(|p| p.file_name().is_some_and(|n| n == "logs" || n == "traces"))
                 .and_then(std::path::Path::parent)
             {
-                vela_fs::node_id::initialize(data_dir)
+                vela_fs::node_id::initialize(data_dir, vela_fs::EvidenceAccess::Private)
                     .with_context(|| format!("initialize {}/node-id", data_dir.display()))?;
             }
             let report = maintain_dir(&dir, override_policy, now_ms, force_rotate)?;

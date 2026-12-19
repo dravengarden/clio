@@ -19,12 +19,10 @@ flowchart LR
     P -->|"Unix OTLP and sync polling"| S
     S --> FS[("vela-observability-fs
 logs/<svc>/, traces/<svc>/, metrics/, raw-metrics-v1/")]
-    S -.->|"Isolated Bounded Queues"| R["RemotePipeline (RemoteSink)"]
+    S -.->|"Isolated Bounded Queues"| R["RemotePipeline (remote.webhook)"]
     FS --> Q["vela query / trace / agg / metrics"]
-    EXT["journald / VictoriaLogs / NDJSON / command"] --> Q
-    R -->|"otlp_http (allowlisted L1)"| OTLP["Remote OTLP Backend"]
+    EXT["journald / NDJSON files"] --> Q
     R -->|"webhook (signed L3, <=4 KiB)"| WH["Alert Router / Webhook"]
-    R -->|"command (extensible)"| CMD["External Adapter"]
 ```
 
 | Crate | Role |
@@ -35,8 +33,11 @@ logs/<svc>/, traces/<svc>/, metrics/, raw-metrics-v1/")]
 | `vela-observability-promql` | Strict PromQL subset compiled to MetricPlanV1 |
 | `vela-observability-otlp` | Zero-macro OTLP v1 Protobuf and JSON codecs for logs, metrics, and traces. |
 | `vela-observability-fs` | Single-owner plain-file store (`active-<n>.jsonl`, `seg-<n>.jsonl.zst`, `.idx.json`), zstd compression, retention, query/agg scans, metric intervals and raw sample storage. |
-| `vela-observability-sources` | Multi-source fallback and fan-out (`log_fs`, `ndjson_file`, `journald`, `victoria_logs`, `command`). |
-| `vela-observability-server` | `vela.toml` validation (`config check`), HMAC-SHA256 webhook signing/verification, per-service `StreamManager`, OTLP/HTTP loopback/Unix-socket server, and `RemoteSink` pipeline. |
+| `vela-observability-sources` | Multi-source fallback and fan-out (`log_fs`, `ndjson_file`, `journald`). |
+| `vela-observability-query` | Shared diagnostic query engine, target resolver, `vela exec`, and deterministic federation merge. |
+| `vela-observability-mcp` | Read-only 5-tool stdio MCP server (`vela mcp --stdio`). |
+| `vela-observability-wasm` | Zero-dependency `wasm32` bridge over `vela-observability-core`. |
+| `vela-observability-server` | `vela.toml` validation (`config check`), HMAC-SHA256 webhook signing/verification, per-service `StreamManager`, OTLP/HTTP loopback/Unix-socket server, and `remote.webhook` pipeline. |
 | `vela-observability` | The `vela` binary. |
 
 ## Write Path (`vela serve`)
@@ -70,12 +71,11 @@ on that same stream and epoch before retiring the group.
 Remote delivery is disabled by default and strictly decoupled from local disk
 writes:
 
-- Every configured sink (`[[remote.otlp]]`, `[[remote.webhook]]`,
-  `[[remote.command]]`) owns an independent bounded queue and worker thread.
-- `otlp_http` requires an explicit `allow_metrics` list or `min_severity`
-  floor plus an hourly byte budget (`max_bytes_per_hour`).
-- `webhook` filters by `min_severity` (default `fatal`), redacts secrets,
-  caps payloads to `<= 4096` bytes, enforces `EpisodeBudget` deduplication,
+- Every configured `[[remote.webhook]]` sink owns an independent bounded queue
+  and worker thread.
+- `webhook` filters direct log alerts by `min_severity` (default `fatal`) and
+  delivers live rule transitions (`Firing`/`Resolved`), redacts secrets, caps
+  payloads to `<= 4096` bytes, enforces `EpisodeBudget` deduplication,
   attaches `evidence_ref`, and signs every request with HMAC-SHA256
   (`X-Vela-Delivery-Id`, `X-Vela-Timestamp`, `X-Vela-Signature`) per
   [`spec/openapi.yaml`](../spec/openapi.yaml).

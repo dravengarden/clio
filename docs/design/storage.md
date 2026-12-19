@@ -73,9 +73,8 @@ NDJSON (`seg-*`), readable with `rg`, `jq`, and `zstdcat`.
   `stream_busy`. This removes the 0.1 data-loss race, where `vela maintain`
   renamed `active.jsonl` while a writer still held it: now nobody but the
   owner ever touches the active file.
-- Owners: a Rust program embedding `vela-observability-fs`; `vela ingest` (used by the Go,
-  Python, and Node SDKs and any NDJSON/OTLP producer); `vela maintain` when no
-  other owner is running.
+- Owners: `vela serve` (or a Rust program embedding `vela-observability-fs`),
+  and `vela maintain` when no other owner is running.
 - Readers take no locks.
 
 ## 3. Writing
@@ -199,29 +198,11 @@ On shutdown the writer stops accepting records, appends everything already
 queued, lets the background thread finish its current job, and only then
 releases `owner.lock`.
 
-Every write path follows the single-owner rule: `vela emit --dir` and
-`vela ingest` fail with `stream_busy` when an application already owns the
-directory; they are meant for directories they own (for example a CLI-only
-stream).
+Every write path follows the single-owner rule: `vela emit --dir` fails with
+`stream_busy` when another owner already holds the directory; it is meant for
+directories it owns (for example a CLI-only stream).
 
-## 9. `vela ingest` (pipe owner)
-
-- The sink checks `vela --version` (at least 0.2.0) and spawns
-  `vela ingest --stream <dir>`; batches are NDJSON with a small header
-  (`{"batch":<seq>,"lines":<n>}`) and their own definition lines; a metric
-  interval batch carries the complete point set and is written as one
-  interval file.
-- **Sink side:** a `Logger` call only enqueues into a bounded
-  in-memory queue (drops counted); a background thread writes batches to the
-  pipe and reads replies, so a slow or stuck child never blocks the caller.
-- **Replies:** `ok` (after the batch was appended) or `error{reason}`. On a
-  clean close the sink sends EOF and waits briefly (default 2 s) for the
-  replies; the child appends everything it received before exiting.
-- Delivery is best effort: no retries; a batch without reply when the child
-  exits is counted as unknown; the sink restarts the child (at most 3 times
-  per minute) and drops records meanwhile.
-
-## 10. Legacy (0.1) compatibility
+## 9. Legacy (0.1) compatibility
 
 Vela never owns or maintains a legacy directory: opening one for writing or
 `vela maintain` fails with `legacy_layout` and explains the cutover. A
@@ -232,7 +213,7 @@ names derived from sidecar file names, fixing the 0.1 code that trusted
 start the new writer on a new directory, and query both until the legacy
 data expires.
 
-## 11. Tests
+## 10. Tests
 
 - Kill the owner at every step of sections 3–5 and 7, restart, and read:
   nothing half-written is visible; at most the last flush interval is lost;
