@@ -89,17 +89,18 @@ streams 64. Logs and metrics are enabled by default. Logs retain 72 hours with
 512 MiB per-stream cap, 8 MiB segments, one-hour rotation, 60-second idle seal
 (`seal_idle = "60s"`, `"0s"` disables), and configurable grouped `sync_interval`
 (default `"250ms"` on current LogFs; `"0s"` forces per-batch sync). Metrics
-retain seven days with 256 MiB cap. Traces default to `off`, with 1,000 ms slow
-threshold, 24-hour age, 128 MiB per-stream cap, 60-second idle seal, 16 KiB
-`Diagnostic` payload cap, pending-ancestor LRU defaults of 64,000 entries and
-60 s TTL (hard resident ceiling ≤ 4 MiB), optional per-kind slow thresholds,
-optional additive `keep_if`, and opt-in `red_metrics` (default `false`, flush
-interval `15 s`, per-service series cap default `2,000` with minimum `32`,
-global RED series cap `16,000`, global RED service cap `64`, and accumulator
-RAM ceiling ≤ 4 MiB). Preflight must reject `red_metrics.enabled = true` when
-`signals.metrics.enabled = false` or when neither global `signals.traces.mode`
-nor any `[[streams]]` override enables traces, and reject per-service RED caps
-below the reserved overflow floor.
+retain seven days with 256 MiB cap and configurable grouped `sync_interval`
+(default `"1s"`, `"0s"` forces strict per-batch sync). Traces default to `off`,
+with 1,000 ms slow threshold, 24-hour age, 128 MiB per-stream cap, 60-second
+idle seal, 16 KiB `Diagnostic` payload cap, pending-ancestor LRU defaults of
+64,000 entries and 60 s TTL (hard resident ceiling ≤ 4 MiB), optional per-kind
+slow thresholds, optional additive `keep_if`, and opt-in `red_metrics` (default
+`false`, flush interval `15 s`, per-service series cap default `2,000` with
+minimum `32`, global RED series cap `16,000`, global RED service cap `64`, and
+accumulator RAM ceiling ≤ 4 MiB). Preflight must reject `red_metrics.enabled =
+true` when `signals.metrics.enabled = false` or when neither global
+`signals.traces.mode` nor any `[[streams]]` override enables traces, and reject
+per-service RED caps below the reserved overflow floor.
 
 Each `[[streams]]` override may override `max_age` (including `"0"` for
 age-unlimited retention bounded by byte caps), `max_bytes`, `sync_interval`,

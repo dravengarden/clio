@@ -122,68 +122,13 @@ aggregation.
 
 ### req-p2b001: Durable sample publication and retention
 
-Identify series by canonical resource, scope, metric name, unit, point
-labels, kind, monotonicity and temporality. Reserve memory and cardinality
-before interning labels or extending heads, indexes or overlap buffers.
-Reject excess raw series with durable loss accounting. Never merge into
-`__overflow__`. Bound samples older than the newest of their series by
-the late window. Bound samples older than the newest sealed sample of their
-series, which overlap sealed blocks, by bytes and count per partition until
-the next seal. Samples out of order only within the WAL are sorted when it
-is sealed and are not overlap. Reject excess with a reason. Sort by event
-time then write sequence. Keep timestamp ties distinct in storage.
+Identify series by canonical resource, scope, metric name, unit, point labels, kind, monotonicity and temporality. Intern admitted series in a bounded in-memory table by canonical identity so repeated samples avoid per-sample JSON serialization and SHA-256. Reserve memory and cardinality before interning labels or extending heads, indexes or overlap buffers. Reject excess raw series with durable loss accounting; never merge into `__overflow__`. Bound samples older than the newest of their series by the late window, and bound samples overlapping sealed blocks by bytes and count per partition until the next seal. Samples out of order only within the WAL sort on seal and are not overlap. Reject excess with a reason. Sort by event time then write sequence and keep timestamp ties distinct.
 
-Append checksummed WAL records with strictly increasing store-wide write
-sequences. Persist the high-water mark through restart and pruning.
-Sync WAL data before publishing a checksummed committed prefix. Use
-CLB2 for new immutable blocks as specified by req-p2b004.
-Sync new blocks,
-indexes, versioned manifest with exact block and WAL ranges, and required
-directory entries before atomic `CURRENT` replacement. Sync its parent
-before acknowledgment or reclamation. Publish pruning bounds in the
-replacement before deleting files. Ignore unpublished files and
-uncommitted tails on recovery. Never infer commitment from file size.
+Append self-framed CRC32C binary `WAL2` records (preallocated via `fallocate` where supported) with strictly increasing store-wide write sequences, writing each new `SeriesDef` strictly before any sample frame referencing it. Persist the high-water mark through restart and pruning. Honor configurable `[signals.metrics].sync_interval` (default `"1s"` grouped `fdatasync`, `"0s"` strict per-batch sync; overridable per stream, awaiting the strictest durability class in a mixed request). Under grouped sync, WAL frames become visible on write and update the manifest only on block seal, compaction, pruning, or clean shutdown; unclean recovery scans active `WAL2` frames forward by CRC32C, ignores uncommitted torn tails, and records a durable `power_loss_gap` for any lost acknowledged range. Use `CLB3` (req-p2b004) for new immutable blocks while keeping existing `CLB2` and v1 blocks readable. Never infer commitment from file size.
 
-Only the owner schedules maintenance. Seal committed WAL at the existing
-bounded threshold or partition rollover into L0 by event partition,
-without reading historical blocks. Keep manifest `width_ns` fixed at
-the configured 1–2 hours for admission, late accounting and L1. Use
-half-open Unix epoch windows. Schedule L1 when eight L0 inputs accumulate
-or the partition ends with pending L0 data. Merge all its seals and existing L1 into one L1
-even for strictly in-order input. Promote a lone closed seal too. Treat
-legacy blocks as L0 and split crossing inputs atomically.
+Only the owner schedules maintenance. Seal bounded in-memory head buffers or committed WAL at threshold or partition rollover into L0 by event partition without reading historical blocks. Keep manifest `width_ns` fixed at 1–2 hours for admission, late accounting and L1 over half-open Unix epoch windows. Schedule L1 when eight L0 inputs accumulate or a partition ends with pending L0 data, merging all seals and existing L1 into one L1 (promoting a lone closed seal too; treating legacy blocks as L0 and splitting crossing inputs atomically). Once a UTC day ends plus configured lateness, combine its L1 data into one 24-hour L2, splitting non-dividing L1 windows at midnight and forcing straddling partitions before closing the day; include existing L2 when late/backfilled rows reopen a day. Drain eligible work oldest first in bounded slices between WAL commits. Prune whole blocks by actual max event time below cutoff or oldest first under byte pressure (allowing < 1 extra day at the age boundary for daily blocks). Record exact unique losses and bounds once even across overlap.
 
-Once a UTC day ends plus configured lateness according to maintenance
-time, combine its L1 data into one 24-hour L2. Split non-dividing L1
-windows at midnight and publish any remainder with the replacement.
-Force L1 processing for a straddling partition before closing the day.
-Include existing L2 when accepted late or backfilled rows reopen a day.
-Do not change per-series late admission. Drain eligible work oldest
-first with bounded slices between WAL commits. Prune whole blocks by
-actual max event time below cutoff or oldest first under byte pressure.
-Allow less than one extra day at the age boundary for daily blocks.
-Record exact unique losses and bounds once even across overlap.
-
-Stream sorted cursors with a bounded fan-in heap, remap IDs by canonical
-identity and spill sorted runs for additional passes, postings and
-sequence validation. Stream footer construction. Bound resident input,
-output, codec, catalog and scratch buffers together. Never materialize
-whole L1 or L2 blocks. Count live files, pinned retired bytes, scratch,
-worst-case compressed output and publication metadata against both
-metric and global caps before writing. Reserve incrementally with hard
-limits, preserving WAL headroom. On insufficient space or memory discard
-unpublished work and defer with a reason. Never exceed 4 MiB per manifest.
-If admission cannot proceed, report durable loss. Preserve epoch, high
-water, all loss and pruning ledgers, ties and stale markers. Collapse
-only identical sequence copies. Abort on conflict or corrupt input.
-
-Fsync staged outputs, rename to fresh immutable names, sync the parent,
-then write, fsync, rename and directory-sync the versioned manifest.
-Fsync a temporary CURRENT, atomically replace CURRENT and sync its parent
-before reclaim() removes superseded files. Recheck the pinned generation
-before publication and retry stale work. On uncertain publication stop
-mutation until recovery validates CURRENT. Recover only that generation,
-ignore abandoned outputs and clean orphans after validation.
+Stream sorted cursors with a bounded fan-in heap, remap IDs by canonical identity, spill sorted runs when needed, and stream footer construction within combined resident memory and global/metric byte caps (preserving WAL headroom; never exceeding 4 MiB per manifest). On insufficient space or memory discard unpublished work and defer with a reason. Preserve epoch, high water, loss and pruning ledgers, ties and stale markers; collapse only identical sequence copies and abort on conflict or corruption. Fsync staged outputs, rename to fresh immutable names, sync the parent, then write, fsync, rename and directory-sync the versioned manifest; fsync temporary `CURRENT`, atomically replace `CURRENT` and sync its parent before `reclaim()` removes superseded files. Recheck pinned generation before publication, stop mutation on uncertain publication until recovery validates `CURRENT`, and clean orphans only after validation.
 
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::restart_at_each_publication_operation`
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::threshold_spill_daily_reopen_and_prune`
@@ -200,48 +145,13 @@ ignore abandoned outputs and clean orphans after validation.
 
 ### req-p2b002: Lock-free raw snapshot
 
-Pin one manifest and open its blocks and bounded WAL prefixes without
-a writer or lock. Retry discovery as a unit within a finite budget on
-reclamation races. Validate lengths, checksums and index integrity
-before trusting exclusions. Return each retained committed sequence
-once across WAL and block overlap. Conflicting copies, missing ranges,
-short reads, corruption and pruning yield explicit gaps. If no snapshot
-answers, report unavailable. Use bounded `pread` first. Correctness
-must never require `mmap`. Only `performance` may optimize sealed blocks
-with mappings where truncation-induced `SIGBUS` is precluded.
+Pin one manifest and open its blocks (`CLB3`, `CLB2`, or legacy v1) and active `WAL2`/v1 prefixes without a writer or lock. Retry discovery as a unit within a finite budget on reclamation races. Validate lengths, checksums (SHA-256 for blocks, CRC32C per `WAL2` frame) and index integrity before trusting exclusions. Return each retained committed sequence once across WAL and block overlap. Conflicting copies, missing ranges, short reads, corruption, pruning, and `power_loss_gap` entries yield explicit gaps; if no snapshot answers, report unavailable. Use bounded `pread` first; correctness must never require `mmap`, and only `performance` may use mappings where truncation-induced `SIGBUS` is precluded. Record an interval-to-raw `cutover_ns` gap (`raw history before cutover unavailable`) only when legacy interval metrics actually preceded raw storage; a freshly initialized raw-only store with no legacy interval history does not fabricate cutover gaps for backfilled historical timestamps.
 
-Push safe necessary equalities on metric_name, service and exact labels
-from each MetricPlanV1 selector, CLI read and applicable diagnostic into
-storage. Include all lookback and offset windows. Intersect postings
-within conjunctions and union alternatives. Keep candidates when missing
-labels can match or coercion, negation or regex prevents exact lookup.
-Check actual dictionary identities and reapply full predicates to rows.
+Push safe necessary equalities on `metric_name`, `service` and exact labels from each `MetricPlanV1` selector, CLI read and diagnostic into storage, including lookback and offset windows. Intersect postings within conjunctions and union alternatives, keeping candidates when missing labels can match or negation/regex prevents exact lookup; check actual dictionary identities and reapply full predicates to rows.
 
-For each CLB2 file check regular file size against manifest, bound trailer
-ranges then pread header, trailer and footer. Verify digest before bounded
-decompression and validate the directory, postings and runs before any
-exclusion. Stream large indexes in bounded passes. Read only groups whose
-ID and event ranges intersect candidates, except for overlap verification.
-Verify every touched SHA-256 before decoding, check decoded lengths,
-order, counts, IDs, sequence membership and extrema before emitting.
-Validate full v1 frames and committed WAL prefixes with existing checks.
-No selective result certifies untouched payloads. Full scans verify every
-group and reconstruct runs. Report mismatch, short read or corruption as
-a bounded gap with reason and source, never as an empty complete answer.
+For each `CLB2`/`CLB3` file check regular file size against manifest, bound trailer ranges then pread header, trailer and footer. Verify digest before bounded decompression and validate directory, postings and runs before any exclusion. Stream large indexes in bounded passes and read only groups whose ID and event ranges intersect candidates, except for overlap verification. Verify every touched group SHA-256 before decoding, and check decoded lengths, order, counts, IDs, sequence membership and extrema before emitting. Validate active `WAL2` frames via CRC32C and legacy v1 WAL prefixes with existing checks. No selective result certifies untouched payloads; full scans verify every group and reconstruct runs. Report mismatch, short read or corruption as a bounded gap with reason and source, never an empty complete answer.
 
-Merge authenticated run streams, WAL intervals and validated v1 sequence
-sets across the entire snapshot, including excluded times. Count skipped
-groups via authenticated counts reconciled to block runs. Count each
-sequence once and require union size equal to retained = high minus
-pruned minus damaged, with all IDs in 1..=high. For actual intersections
-decode all potentially contributing groups even outside the selector.
-Compare full canonical records bitwise per repeated sequence before
-filtering. Suppress conflicts with explicit gaps. Bound overlap state
-by processing sequence ranges in passes. Charge index, I/O, decoding,
-deduplication, evaluation and output against plan limits in both profiles.
-Report exhaustion as incomplete. Preserve coverage, reasons, sources
-tried, privacy defaults and exits 0 complete, 3 partial or unverified,
-1 unavailable and 2 usage.
+Merge authenticated run streams, WAL intervals and validated v1 sequence sets across the entire snapshot including excluded times. Count skipped groups via authenticated counts reconciled to block runs. Count each sequence once and require union size equal to `retained = high - pruned - damaged` with all IDs in `1..=high`. For actual intersections decode all potentially contributing groups, compare canonical records bitwise per repeated sequence before filtering, and suppress conflicts with explicit gaps. Bound overlap state in passes and charge index, I/O, decoding, deduplication, evaluation and output against plan limits in both profiles; report exhaustion as incomplete. Preserve coverage, reasons, sources tried, privacy defaults and exits 0 complete, 3 partial or unverified, 1 unavailable and 2 usage.
 
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::indexed_mixed_store_matches_scan_and_skips_payload_ranges`
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::daily_time_admission_reads_only_intersecting_groups`

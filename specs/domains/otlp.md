@@ -80,9 +80,13 @@ has become visible, the explicit nonretryable storage failure path returns
 500 INTERNAL rather than retryable 503, avoiding replay of committed metric
 deltas. This is not an exactly-once guarantee or per-request fsync guarantee.
 
-For raw metrics wait for durable committed prefix publication before
-acknowledging accepted points. Allow bounded group sync. Classify
-uncertain publication as nonretryable. Keep log sync proof separate.
+For raw metrics wait for WAL append visibility honoring the configured
+`sync_interval` (default `"1s"` grouped `fdatasync`; `"0s"` forces strict
+per-batch durable publication before acknowledging accepted points) and
+expose `synced_through` durability progress alongside `power_loss_gap`
+detection on unclean restart. Allow bounded group commit. Classify uncertain
+post-visibility publication as nonretryable (HTTP 500). Keep log sync proof
+separate.
 
 For a fully accepted single-stream log batch on the pull socket return
 an additive `Vela-Log-Position` HTTP header carrying stream, epoch,
@@ -100,7 +104,6 @@ watermark at or beyond every associated receipt. Missing, malformed,
 stale or incomparable proof blocks retirement. Poll with bounded
 backoff and deadline. Neither HTTP 200 alone nor remote delivery proves
 sync. Retention can still expire previously durable data.
-
 
 - Verified-by: `test:rust/crates/vela-server/src/server.rs::round14_empty_logs_json_string_partial_success_and_decode_drop_stats`
 - Verified-by: `test:rust/crates/vela-server/src/server.rs::pull_unix_socket_emits_log_position_receipt_and_stats_synced_through`
