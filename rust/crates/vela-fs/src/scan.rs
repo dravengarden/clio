@@ -3,7 +3,7 @@
 
 use crate::blocks::{Block, BlockReader, Blocks};
 use crate::prefilter::{FilePrefilter, LinePrefilter};
-use crate::{MetaTrust, SegmentMeta, compute, fs_security, layout, seal};
+use crate::{MetaTrust, SegmentMeta, compute, layout};
 use std::collections::BTreeSet;
 use std::io::{self, BufRead, BufReader, Read};
 use std::ops::ControlFlow;
@@ -662,7 +662,7 @@ impl<'a, P, V> Scan<'_, 'a, P, V> {
         let mut found = Found::new(number);
         // Every frame of a sealed payload has to be checked, and it has to
         // end where its seal says.
-        let sealed = trusted.and_then(SegmentMeta::expected_trailer);
+        let sealed = trusted.filter(|meta| meta.version >= 7);
         let read = read_compressed(path, sealed, self.pace, |line| {
             let item = decoding.line(line, true, self.pick, &mut found);
             self.visitor.passed(std::mem::replace(&mut found.passed, 0));
@@ -688,14 +688,14 @@ impl<'a, P, V> Scan<'_, 'a, P, V> {
 /// read was intact.
 fn read_compressed(
     path: &Path,
-    sealed: Option<seal::Trailer>,
+    sealed: Option<&SegmentMeta>,
     pace: &Pacer,
     mut visit: impl FnMut(&str) -> ControlFlow<()>,
 ) -> io::Result<(bool, ControlFlow<()>)> {
-    let file = compute::metered(fs_security::open_regular_file_read(path)?, pace, true);
+    let meter = |file| -> Box<dyn Read + '_> { Box::new(compute::metered(file, pace, true)) };
     let zst: Box<dyn Read + '_> = match sealed {
-        Some(trailer) => Box::new(seal::Frames::new(file, trailer)?),
-        None => Box::new(zstd::stream::read::Decoder::new(file)?),
+        Some(meta) => meta.sealed_text(path, meter)?,
+        None => crate::unverified_text(path, meter)?,
     };
     let mut reader =
         BufReader::with_capacity(SCAN_BUFFER_BYTES, compute::metered(zst, pace, false));

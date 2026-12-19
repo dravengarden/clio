@@ -3,7 +3,7 @@
 //! follows EOF or directory listings to discover committed data.
 mod block;
 mod codec;
-mod crc32c;
+pub(crate) mod crc32c;
 mod fold;
 mod identity;
 mod inflate;

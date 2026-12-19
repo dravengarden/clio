@@ -31,6 +31,21 @@ pub(crate) fn seg_name(n: u64) -> String {
 }
 
 #[must_use]
+pub(crate) fn col_name(n: u64) -> String {
+    format!("seg-{n:020}.col")
+}
+
+/// The payload of generation `n`: a columnar one if there is such a file.
+pub(crate) fn payload(dir: &Path, n: u64) -> PathBuf {
+    let columns = dir.join(col_name(n));
+    if columns.symlink_metadata().is_ok() {
+        columns
+    } else {
+        dir.join(seg_name(n))
+    }
+}
+
+#[must_use]
 pub(crate) fn idx_name(n: u64) -> String {
     format!("seg-{n:020}.idx.json")
 }
@@ -84,7 +99,10 @@ pub fn parse_store_name(name: &str) -> Option<StoreName> {
             .map(StoreName::Active);
     }
     let rest = name.strip_prefix("seg-")?;
-    if let Some(d) = rest.strip_suffix(".jsonl.zst") {
+    if let Some(d) = rest
+        .strip_suffix(".col")
+        .or_else(|| rest.strip_suffix(".jsonl.zst"))
+    {
         return parse_number(d).map(StoreName::Segment);
     }
     rest.strip_suffix(".idx.json")
@@ -267,7 +285,7 @@ fn list_with(
     let complete: std::collections::BTreeSet<u64> = indexes
         .iter()
         .copied()
-        .filter(|n| dir.join(seg_name(*n)).symlink_metadata().is_ok())
+        .filter(|n| payload(dir, *n).symlink_metadata().is_ok())
         .collect();
     let indexes_set: std::collections::BTreeSet<u64> = indexes.iter().copied().collect();
     // Orphan `seg-<n>.idx.json` whose `.jsonl.zst` payload is missing and uncovered by an
@@ -289,8 +307,7 @@ fn list_with(
         if pace.is_some_and(vela_compute::Pacer::expired) {
             return Ok(listing);
         }
-        let seg = seg_name(*n);
-        let seg_path = dir.join(&seg);
+        let seg_path = payload(dir, *n);
         // Both copies have to be compared in full when a raw one is left.
         if !actives_set.contains(n)
             && let Some(meta) = blocks(*n)
@@ -355,9 +372,10 @@ fn list_with(
             if actives_set.contains(n) {
                 conflict_actives.insert(*n);
             }
-            listing
-                .segments
-                .push((seg_path, SegmentMeta::untrusted(seg)));
+            listing.segments.push((
+                seg_path.clone(),
+                SegmentMeta::untrusted(file_name(&seg_path)),
+            ));
         }
     }
     for (meta_name, payload) in legacy_metas {
@@ -387,6 +405,12 @@ fn list_with(
     Ok(listing)
 }
 
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
 /// What a full read of a sealed copy found, with a raw copy of the same length.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SealedCopy {
@@ -407,17 +431,11 @@ fn compare_sealed(
     meta: &SegmentMeta,
     pace: Option<&vela_compute::Pacer>,
 ) -> SealedCopy {
-    let Some(expected) = meta.expected_trailer() else {
-        return SealedCopy::Damaged;
-    };
-    let Ok(sealed) = fs_security::open_regular_file_read(seg_path) else {
-        return SealedCopy::Damaged;
-    };
-    let sealed: Box<dyn Read> = match pace {
-        Some(pace) => Box::new(crate::compute::metered(sealed, pace, true)),
-        None => Box::new(sealed),
-    };
-    let Ok(mut decoded) = crate::seal::Frames::new(sealed, expected) else {
+    let sealed = meta.sealed_text(seg_path, |file| match pace {
+        Some(pace) => Box::new(crate::compute::metered(file, pace, true)),
+        None => Box::new(file),
+    });
+    let Ok(mut decoded) = sealed else {
         return SealedCopy::Damaged;
     };
     let mut raw = fs_security::open_regular_file_read(active_path)
@@ -456,7 +474,7 @@ pub(crate) fn segment_for_active(active: &Path) -> Option<PathBuf> {
     dir.join(idx_name(n))
         .symlink_metadata()
         .is_ok()
-        .then(|| dir.join(seg_name(n)))
+        .then(|| payload(dir, n))
 }
 
 /// Sidecar recording the committed byte prefix of an active file whose failed append

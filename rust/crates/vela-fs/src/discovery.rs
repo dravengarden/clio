@@ -27,7 +27,7 @@ fn stream_marker(dir: &Path, pace: Option<&Pacer>) -> io::Result<bool> {
         let name = name.to_string_lossy();
         if (name == "policy.json"
             || name.starts_with("active") && name.ends_with(".jsonl")
-            || name.starts_with("seg-") && name.ends_with(".jsonl.zst"))
+            || name.starts_with("seg-") && (name.ends_with(".col") || name.ends_with(".jsonl.zst")))
             && !entry.file_type()?.is_dir()
         {
             return Ok(true);

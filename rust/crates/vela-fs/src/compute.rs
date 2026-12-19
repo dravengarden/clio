@@ -639,20 +639,14 @@ fn sealed<'a>(
     trust: MetaTrust,
     pace: &'a Pacer,
 ) -> io::Result<Box<dyn Read + 'a>> {
-    let file = BufReader::with_capacity(
-        65536,
-        Meter(
-            crate::fs_security::open_regular_file_read(path)?,
-            pace,
-            true,
-        ),
-    );
-    Ok(
-        match m.expected_trailer().filter(|_| trust == MetaTrust::Trusted) {
-            Some(trailer) => Box::new(crate::seal::Frames::new(file, trailer)?),
-            None => Box::new(zstd::stream::read::Decoder::with_buffer(file)?),
-        },
-    )
+    let meter = |file| -> Box<dyn Read + 'a> {
+        Box::new(BufReader::with_capacity(65536, Meter(file, pace, true)))
+    };
+    if trust == MetaTrust::Trusted {
+        m.sealed_text(path, meter)
+    } else {
+        crate::unverified_text(path, meter)
+    }
 }
 /// Whether the index of a segment can be trusted. Only a version 5 or 6 index
 /// reads the payload for this.

@@ -36,7 +36,7 @@ static TABLES: [[u32; 256]; 8] = make_tables();
 
 /// Compute Castagnoli CRC32C over `bytes`.
 #[must_use]
-pub(super) fn crc32c(bytes: &[u8]) -> u32 {
+pub(crate) fn crc32c(bytes: &[u8]) -> u32 {
     crc32c_append(0, bytes)
 }
 

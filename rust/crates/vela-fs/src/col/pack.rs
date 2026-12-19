@@ -99,6 +99,14 @@ impl<'a> Source<'a> {
         }
         Err(damaged())
     }
+    /// A number of things that each take at least one byte.
+    pub(crate) fn count(&mut self) -> io::Result<usize> {
+        let count = self.number()?;
+        if count > self.main.len() as u64 {
+            return Err(damaged());
+        }
+        Ok(count as usize)
+    }
     pub(crate) fn blob(&mut self) -> io::Result<&'a [u8]> {
         match self.byte()? {
             0 => {

@@ -7,13 +7,20 @@
 //! is read is checked against its content checksum.
 //! See `docs/design/storage.md`.
 
+// Writing version 7 is left to tests.
+#[cfg_attr(not(any(test, feature = "legacy-writer")), allow(dead_code))]
 mod build;
 #[cfg(test)]
 mod tests;
 
 use crate::bloom::{KeyHash, double_hash, double_hash_ascii_lower, splitmix64};
+use crate::col::file::{Footer, Reader as ColumnReader};
+use crate::col::fuse::{Domain, Filter as Fuse, key, pair};
+use crate::col::{index, token};
 use crate::{SegmentMeta, fs_security, layout, seal};
-pub(crate) use build::{BlocksBuilder, compress};
+pub(crate) use build::BlocksBuilder;
+#[cfg(any(test, feature = "legacy-writer"))]
+pub(crate) use build::compress;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -269,6 +276,8 @@ pub(crate) struct Blocks {
     pub(crate) parts: Vec<Block>,
     /// Offset, length and digest of the filters of each kind.
     sections: [(u64, usize, u64); KINDS.len()],
+    /// The footer of a columnar segment, which has no file of its own.
+    pub(crate) columns: Option<Arc<Footer>>,
 }
 
 fn read_header(path: &Path) -> io::Result<(Vec<u8>, u64)> {
@@ -300,7 +309,65 @@ impl Blocks {
         n: u64,
         pace: Option<&vela_compute::Pacer>,
     ) -> Option<SegmentMeta> {
+        if dir.join(layout::col_name(n)).symlink_metadata().is_ok() {
+            return Self::read_columns(dir, n, pace);
+        }
         Self::read(dir, n, pace).ok().flatten()
+    }
+
+    /// The trusted version 8 index of a segment, with its footer.
+    fn read_columns(dir: &Path, n: u64, pace: Option<&vela_compute::Pacer>) -> Option<SegmentMeta> {
+        let index = dir.join(layout::idx_name(n));
+        let payload = dir.join(layout::col_name(n));
+        let bytes = crate::compute::bounded(&index, layout::MAX_INDEX_FILE_BYTES, pace).ok()?;
+        let mut meta: SegmentMeta = serde_json::from_slice(&bytes).ok()?;
+        if meta.version != crate::CURRENT_INDEX_VERSION
+            || meta.meta_checksum != Some(meta.compute_meta_checksum())
+        {
+            return None;
+        }
+        let (_, stored) = meta.columns_of(&payload)?;
+        if let Some(pace) = pace {
+            pace.batch(stored.1.len());
+        }
+        let footer = Footer::decode(stored).ok()?;
+        if footer.raw_len != meta.raw_bytes {
+            return None;
+        }
+        let parts = footer.blocks.iter().map(|(counted, parts)| Block {
+            offset: 0,
+            len: counted.stored,
+            raw_len: parts.raw_len,
+            checksum: [0; 4],
+            first_line: counted.first_line,
+            records: counted.records,
+            min_ts_ms: counted.min_ts_ms,
+            max_ts_ms: counted.max_ts_ms,
+            counts: counted
+                .counts
+                .iter()
+                .map(|&(service, level, count)| {
+                    (service, vela_core::severity_from_number(level), count)
+                })
+                .collect(),
+            longest: counted.longest.unwrap_or(f64::NEG_INFINITY),
+            filters: [None; KINDS.len()],
+        });
+        let mut known = HashMap::new();
+        let mut defined = footer.defined.iter();
+        meta.blocks = Some(Arc::new(Self {
+            payload,
+            index,
+            payload_len: meta.compressed_bytes,
+            services: footer.services.clone(),
+            definitions: Vec::new(),
+            defined: Vec::new(),
+            stable: defined.all(|&(_, id, def)| known.insert(id, def).is_none_or(|old| old == def)),
+            parts: parts.collect(),
+            sections: Default::default(),
+            columns: Some(Arc::new(footer)),
+        }));
+        Some(meta)
     }
 
     fn read(
@@ -406,7 +473,7 @@ impl Blocks {
             return Err(damaged());
         }
         let mut meta = SegmentMeta::untrusted(layout::seg_name(n));
-        meta.version = crate::CURRENT_INDEX_VERSION;
+        meta.version = crate::LINES_INDEX_VERSION;
         meta.min_ts_ms = parts
             .iter()
             .filter(|b| b.records > 0)
@@ -437,6 +504,7 @@ impl Blocks {
             stable,
             parts,
             sections,
+            columns: None,
         }));
         Ok(Some(meta))
     }
@@ -487,6 +555,10 @@ impl Blocks {
                     })
             })
             .collect();
+        if let Some(footer) = &self.columns {
+            let wanted = Wanted::new(spec, hints.as_ref());
+            return self.select_columns(footer, &wanted, keep, pace);
+        }
         let mut selection = Selection {
             blocks: self,
             pace,
@@ -525,6 +597,92 @@ impl Blocks {
         selection.keep
     }
 
+    fn select_columns(
+        &self,
+        footer: &Footer,
+        wanted: &Wanted,
+        mut keep: Vec<bool>,
+        pace: Option<&vela_compute::Pacer>,
+    ) -> Vec<bool> {
+        let number = |path: &str| footer.path(path);
+        let paths: Vec<_> = wanted.pairs.iter().map(|pair| number(&pair.0)).collect();
+        let mut reader = None;
+        for (keep, (_, parts)) in keep.iter_mut().zip(&footer.blocks) {
+            if !*keep {
+                continue;
+            }
+            // The directory of paths costs no read.
+            let mut pairs = Vec::new();
+            if let Some(directory) = &parts.paths {
+                for (&path, (_, keys)) in paths.iter().zip(&wanted.pairs) {
+                    match path.filter(|path| directory.binary_search(path).is_ok()) {
+                        None => *keep = false,
+                        Some(path) if parts.over_budget.binary_search(&path).is_err() => {
+                            pairs.push(keys);
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+            let pairs = (index::Kind::Pair, pairs);
+            let all = wanted.any.iter().map(|(kind, keys)| (*kind, vec![keys]));
+            for (kind, sets) in all.chain([pairs]) {
+                if !*keep || sets.is_empty() {
+                    continue;
+                }
+                // Past its deadline, a query reads no more filters: it keeps
+                // every block, and reports the exhausted budget anyway.
+                if pace.is_some_and(vela_compute::Pacer::expired) {
+                    return vec![true; footer.blocks.len()];
+                }
+                *keep = self.filter(&mut reader, parts, kind, pace, |filter| {
+                    sets.iter()
+                        .all(|keys| keys.iter().any(|&key| filter.has(key)))
+                });
+            }
+            if *keep && !wanted.text.is_empty() {
+                *keep = self.filter(&mut reader, parts, index::Kind::Text, pace, |filter| {
+                    wanted.text.iter().all(|&key| filter.has(key))
+                });
+            }
+        }
+        keep
+    }
+
+    /// What `test` says of a filter. One that is missing or damaged excludes
+    /// nothing.
+    fn filter(
+        &self,
+        reader: &mut Option<ColumnReader>,
+        parts: &crate::col::file::Parts,
+        kind: index::Kind,
+        pace: Option<&vela_compute::Pacer>,
+        test: impl Fn(&Fuse<'_>) -> bool,
+    ) -> bool {
+        if reader.is_none() {
+            *reader = self.open_columns().ok();
+        }
+        let Some(Ok(Some(bytes))) = reader
+            .as_mut()
+            .map(|reader| reader.filter(parts, kind as usize))
+        else {
+            return true;
+        };
+        if let Some(pace) = pace {
+            pace.batch(bytes.len());
+        }
+        Fuse::parse(&bytes).is_none_or(|filter| test(&filter))
+    }
+
+    /// Open the payload of a columnar segment.
+    pub(crate) fn open_columns(&self) -> io::Result<ColumnReader> {
+        let file = fs_security::open_regular_file_read(&self.payload)?;
+        if file.metadata()?.len() != self.payload_len {
+            return Err(damaged());
+        }
+        ColumnReader::new(file)
+    }
+
     /// One record for every service and level in `block`, with its count. Only
     /// these two fields are right, and the time is one within the block.
     pub(crate) fn count_rows<'a>(
@@ -540,12 +698,40 @@ impl Blocks {
         })
     }
 
+    /// Definitions to decode before block `number`.
+    fn definitions_before(&self, number: usize, defined: &mut bool) -> Vec<&str> {
+        let (all, lines) = match &self.columns {
+            Some(footer) => (&footer.defined, &footer.definitions),
+            None => (&self.defined, &self.definitions),
+        };
+        let line = |def: u32| &*lines[def as usize];
+        if !self.stable {
+            let mut current = BTreeMap::new();
+            for &(from, id, def) in all {
+                if (from as usize) < number {
+                    current.insert(id, def);
+                }
+            }
+            current.into_values().map(line).collect()
+        } else if std::mem::replace(defined, true) {
+            Vec::new()
+        } else {
+            // Sealing refuses a record that comes before its definition.
+            all.iter().map(|&(_, _, def)| line(def)).collect()
+        }
+    }
+
     pub(crate) fn reader(&self) -> io::Result<BlockReader<'_>> {
         let file = fs_security::open_regular_file_read(&self.payload)?;
         if file.metadata()?.len() != self.payload_len {
             return Err(damaged());
         }
+        let columns = match &self.columns {
+            Some(_) => Some(ColumnReader::new(file.try_clone()?)?),
+            None => None,
+        };
         Ok(BlockReader {
+            columns,
             index: self,
             file,
             decoder: zstd::bulk::Decompressor::new()?,
@@ -553,6 +739,64 @@ impl Blocks {
             raw: Vec::new(),
             defined: false,
         })
+    }
+}
+
+/// What records have to contain to match a query, as keys of filters.
+struct Wanted {
+    /// Any key of each.
+    any: Vec<(index::Kind, Vec<u64>)>,
+    /// Any value of each path.
+    pairs: Vec<(String, Vec<u64>)>,
+    /// All of these.
+    text: Vec<u64>,
+}
+impl Wanted {
+    fn new(spec: &QuerySpec, hints: Option<&vela_core::IndexHints>) -> Self {
+        let mut any = Vec::new();
+        let mut add = |kind, domain, values: &[String], fold: bool| {
+            let key = |value: &String| {
+                if fold {
+                    // As the ids of records are stored.
+                    key(domain, value.to_ascii_lowercase().as_bytes())
+                } else {
+                    key(domain, value.as_bytes())
+                }
+            };
+            any.push((kind, values.iter().map(key).collect()));
+        };
+        if let Some(hints) = hints {
+            for (kind, domain, values, fold) in [
+                (index::Kind::Trace, Domain::Trace, &hints.trace_ids, true),
+                (index::Kind::Span, Domain::Span, &hints.span_ids, true),
+                (index::Kind::Code, Domain::Code, &hints.codes, false),
+                (index::Kind::Code, Domain::Code, &hints.event_names, false),
+            ] {
+                if let Some(values) = values {
+                    add(kind, domain, values, fold);
+                }
+            }
+        }
+        if let Some(code) = &spec.code {
+            let code = std::slice::from_ref(code);
+            add(index::Kind::Code, Domain::Code, code, false);
+        }
+        let equal = spec.field_equals.iter();
+        let equal = equal.map(|(path, value)| (path, std::slice::from_ref(value)));
+        let hinted = hints.into_iter().flat_map(|hints| &hints.values);
+        let hinted = hinted.map(|(path, values)| (path, &values[..]));
+        let pairs = equal.chain(hinted).map(|(path, values)| {
+            let keys = values.iter().map(|value| pair(path, value.as_bytes()));
+            (path.clone(), keys.collect())
+        });
+        Self {
+            any,
+            pairs: pairs.collect(),
+            text: spec
+                .contains
+                .as_deref()
+                .map_or_else(Vec::new, token::needle),
+        }
     }
 }
 
@@ -689,7 +933,7 @@ fn names_payload(
     let Ok(meta) = serde_json::from_slice::<SegmentMeta>(&bytes) else {
         return false;
     };
-    meta.version == crate::CURRENT_INDEX_VERSION
+    meta.version == crate::LINES_INDEX_VERSION
         && meta.meta_checksum == Some(checksum)
         && meta.compressed_bytes == trailer.data_len + seal::LEN
         && meta.raw_bytes == raw_bytes
@@ -717,6 +961,7 @@ pub(crate) fn changed_ms(file: &std::fs::Metadata) -> u64 {
 /// Reads blocks in any order.
 pub(crate) struct BlockReader<'a> {
     index: &'a Blocks,
+    columns: Option<ColumnReader>,
     file: std::fs::File,
     decoder: zstd::bulk::Decompressor<'static>,
     packed: Vec<u8>,
@@ -738,6 +983,15 @@ impl BlockReader<'_> {
     pub(crate) fn read(&mut self, number: usize) -> io::Result<Text<'_>> {
         let index = self.index;
         let block = &index.parts[number];
+        if let (Some(footer), Some(columns)) = (&index.columns, &mut self.columns) {
+            self.raw.clear();
+            columns.lines(footer, number, &mut self.raw)?;
+            return Ok(Text {
+                reset: !index.stable,
+                definitions: index.definitions_before(number, &mut self.defined),
+                lines: std::str::from_utf8(&self.raw).map_err(|_| damaged())?,
+            });
+        }
         self.packed.clear();
         self.packed.try_reserve(block.len).map_err(|_| damaged())?;
         self.packed.resize(block.len, 0);
@@ -754,24 +1008,9 @@ impl BlockReader<'_> {
         if self.raw.len() != block.raw_len {
             return Err(damaged());
         }
-        let line = |def: u32| &*index.definitions[def as usize];
-        let definitions = if !index.stable {
-            let mut current = BTreeMap::new();
-            for &(from, id, def) in &index.defined {
-                if (from as usize) < number {
-                    current.insert(id, def);
-                }
-            }
-            current.into_values().map(line).collect()
-        } else if std::mem::replace(&mut self.defined, true) {
-            Vec::new()
-        } else {
-            // Sealing refuses a record that comes before its definition.
-            index.defined.iter().map(|&(_, _, def)| line(def)).collect()
-        };
         Ok(Text {
             reset: !index.stable,
-            definitions,
+            definitions: index.definitions_before(number, &mut self.defined),
             lines: std::str::from_utf8(&self.raw).map_err(|_| damaged())?,
         })
     }

@@ -78,7 +78,9 @@ fn word(run: &[u8]) -> u64 {
 pub(crate) struct Tokens {
     /// One bit for each part.
     parts: Box<[u64; TRIGRAMS.div_ceil(64)]>,
-    words: std::collections::HashSet<u64>,
+    words: std::collections::HashSet<Box<[u8]>>,
+    /// Memory for a word in lower case.
+    lower: Vec<u8>,
 }
 
 impl Default for Tokens {
@@ -86,6 +88,7 @@ impl Default for Tokens {
         Self {
             parts: Box::new([0; TRIGRAMS.div_ceil(64)]),
             words: std::collections::HashSet::new(),
+            lower: Vec::new(),
         }
     }
 }
@@ -96,13 +99,17 @@ impl Tokens {
             for part in trigrams(run) {
                 self.parts[part / 64] |= 1 << (part % 64);
             }
-            self.words.insert(word(run));
+            self.lower.clear();
+            self.lower.extend(run.iter().map(u8::to_ascii_lowercase));
+            if !self.words.contains(&self.lower[..]) {
+                self.words.insert(self.lower.as_slice().into());
+            }
         }
     }
 
     /// The keys of all tokens so far, which are then forgotten.
     pub(crate) fn take(&mut self) -> Vec<u64> {
-        let mut keys: Vec<u64> = self.words.drain().collect();
+        let mut keys: Vec<u64> = self.words.drain().map(|run| word(&run)).collect();
         for (at, bits) in self.parts.iter_mut().enumerate() {
             let mut bits = std::mem::take(bits);
             while bits != 0 {

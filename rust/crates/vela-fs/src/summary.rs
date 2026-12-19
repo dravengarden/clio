@@ -4,6 +4,8 @@ use crate::blocks::BlocksBuilder;
 use crate::bloom::{
     BloomIndex, HashKeys, MAX_BLOOM_KEYS, SearchBuilder, double_hash, double_hash_ascii_lower,
 };
+use crate::col::file::{Target, Writer};
+use crate::col::index::Index;
 use crate::compute::CatalogBuilder;
 use crate::{CURRENT_INDEX_VERSION, SegmentMeta};
 use std::borrow::Borrow;
@@ -93,13 +95,46 @@ pub(crate) struct SummaryBuilder {
     shared: HashMap<u32, Shared>,
     catalog: CatalogBuilder,
     blocks: BlocksBuilder,
+    /// Instead of `blocks`, `search` and the filters of the generation.
+    columns: Option<Columns>,
+}
+
+struct Columns {
+    writer: Writer<Target>,
+    index: Index,
+    /// Why writing failed.
+    error: Option<std::io::Error>,
+}
+
+/// A columnar segment that was written in full.
+pub(crate) struct Written {
+    pub(crate) target: Target,
+    pub(crate) len: u64,
+    pub(crate) footer_sha256: [u8; 32],
 }
 
 impl SummaryBuilder {
+    /// Write a columnar segment while reading its lines.
+    pub(crate) fn with_columns(raw_bytes: u64, writer: Writer<Target>) -> Self {
+        let mut builder = Self::new(raw_bytes);
+        builder.meta.version = CURRENT_INDEX_VERSION;
+        builder.columns = Some(Columns {
+            writer,
+            index: Index::default(),
+            error: None,
+        });
+        builder
+    }
+
+    /// Why [`Self::line`] failed, if that was not because of the line.
+    pub(crate) fn take_error(&mut self) -> Option<std::io::Error> {
+        self.columns.as_mut()?.error.take()
+    }
+
     pub(crate) fn new(raw_bytes: u64) -> Self {
         Self {
             meta: SegmentMeta {
-                version: CURRENT_INDEX_VERSION,
+                version: crate::LINES_INDEX_VERSION,
                 file: String::new(),
                 min_ts_ms: u64::MAX,
                 max_ts_ms: 0,
@@ -118,6 +153,11 @@ impl SummaryBuilder {
                 payload_tag: None,
                 seal: None,
                 frames: None,
+                format: None,
+                counts: Vec::new(),
+                raw_prefix_sha256: None,
+                raw_prefix_len: None,
+                footer_sha256: None,
                 blocks: None,
                 meta_checksum: None,
                 catalog: None,
@@ -134,16 +174,24 @@ impl SummaryBuilder {
             shared: HashMap::new(),
             catalog: CatalogBuilder::default(),
             blocks: BlocksBuilder::default(),
+            columns: None,
         }
     }
 
-    /// Account for a stored line, which has `len` bytes with its end.
-    pub(crate) fn line(&mut self, line: &str, len: usize) -> Result<(), ()> {
+    /// Account for a stored line, which is `raw` with its end.
+    pub(crate) fn line(&mut self, line: &str, raw: &[u8]) -> Result<(), ()> {
         if !line.trim().is_empty() && !self.plain(line) {
             self.any(line)?;
         }
-        self.blocks.end_line(len);
-        Ok(())
+        let Some(columns) = &mut self.columns else {
+            self.blocks.end_line(raw.len());
+            return Ok(());
+        };
+        columns
+            .writer
+            .line(raw, &mut columns.index)
+            .map(|_| ())
+            .map_err(|err| columns.error = Some(err))
     }
 
     /// A record whose row is cheap to find out. `false` did nothing.
@@ -169,7 +217,10 @@ impl SummaryBuilder {
                 let service = definition.row_service();
                 entry.insert(Shared {
                     service: service.into(),
-                    service_number: self.blocks.service(service),
+                    service_number: match &mut self.columns {
+                        Some(columns) => columns.index.service(service),
+                        None => self.blocks.service(service),
+                    },
                     places: self.catalog.places(&fields),
                     fields,
                     records: 0,
@@ -179,9 +230,15 @@ impl SummaryBuilder {
             Entry::Occupied(_) => return false,
         };
         shared.records += 1;
-        let block = self.blocks.current();
+        let block = match &self.columns {
+            Some(columns) => columns.writer.current(),
+            None => self.blocks.current(),
+        };
         if shared.block.replace(block) != Some(block) {
-            self.blocks.fields(&shared.fields, &mut self.search);
+            match &mut self.columns {
+                Some(columns) => columns.index.fields(&shared.fields),
+                None => self.blocks.fields(&shared.fields, &mut self.search),
+            }
         }
         let (service, number) = (Arc::clone(&shared.service), shared.service_number);
         let event = view.event_name.as_deref();
@@ -203,7 +260,10 @@ impl SummaryBuilder {
         let event = match &decoded {
             Line::Record(record) => record.event_name.clone(),
             Line::Definition(id, _) => {
-                self.blocks.definition(*id, line);
+                match &mut self.columns {
+                    Some(columns) => columns.writer.definition(*id, line),
+                    None => self.blocks.definition(*id, line),
+                }
                 self.forget(*id);
                 None
             }
@@ -215,7 +275,10 @@ impl SummaryBuilder {
         if self.decoder.unresolved() > 0 {
             return Err(());
         }
-        let number = self.blocks.service(&row.service);
+        let number = match &mut self.columns {
+            Some(columns) => columns.index.service(&row.service),
+            None => self.blocks.service(&row.service),
+        };
         self.record(
             &Record::of(&row, event.as_deref()),
             number,
@@ -244,6 +307,16 @@ impl SummaryBuilder {
         *self.level_counts.entry(record.level).or_insert(0) += 1;
         self.service(record.service);
 
+        if let Some(columns) = &mut self.columns {
+            let found = index(&mut columns.index, record, service_number, fields);
+            for (keys, found) in [&mut self.traces, &mut self.spans, &mut self.codes]
+                .into_iter()
+                .zip(found)
+            {
+                keys.any |= found;
+            }
+            return;
+        }
         let blocks = &mut self.blocks;
         blocks.record(record.ts_ms, service_number, record.level);
         if let Some(id) = record.trace_id {
@@ -321,4 +394,82 @@ impl SummaryBuilder {
         meta.code_bloom = self.codes.finish();
         (meta, self.blocks)
     }
+
+    /// End a columnar segment. The index still lacks the payload.
+    pub(crate) fn finish_columns(mut self) -> std::io::Result<(SegmentMeta, Written)> {
+        let Columns {
+            writer, mut index, ..
+        } = self
+            .columns
+            .take()
+            .ok_or_else(|| std::io::Error::other("no columns"))?;
+        for id in self.shared.keys().copied().collect::<Vec<_>>() {
+            self.forget(id);
+        }
+        let mut meta = self.meta;
+        if meta.record_count == 0 {
+            meta.min_ts_ms = 0;
+        }
+        meta.level_counts = self
+            .level_counts
+            .into_iter()
+            .map(|(level, count)| (level.as_str().to_owned(), count))
+            .collect();
+        (meta.has_traces, meta.has_spans, meta.has_codes) =
+            (self.traces.any, self.spans.any, self.codes.any);
+        // The same services, by the numbers that the counts have.
+        let services = index.services();
+        if !self.services_overflow {
+            meta.services = services;
+        }
+        let catalog = serde_json::to_vec(&self.catalog.finish())?;
+        let (target, len, footer_sha256, counts) = writer.finish(&mut index, &catalog)?;
+        if !self.services_overflow {
+            meta.counts = counts.into_iter().map(|((s, l), n)| (s, l, n)).collect();
+        }
+        meta.format = Some(crate::FORMAT.into());
+        let written = Written {
+            target,
+            len,
+            footer_sha256,
+        };
+        Ok((meta, written))
+    }
+}
+
+/// Add a record to the index of its block. Returns whether it has a trace id,
+/// a span id and a code.
+fn index<K: Borrow<str>>(
+    index: &mut Index,
+    record: &Record,
+    service: u32,
+    fields: &[(K, FieldView)],
+) -> [bool; 3] {
+    let mut found = [record.trace_id.is_some(), false, record.code.is_some()];
+    index.record(record.ts_ms, service, record.level);
+    if let Some(id) = record.trace_id {
+        index.trace(id);
+    }
+    if let Some(code) = record.code {
+        index.code(code);
+    }
+    for (name, value) in fields {
+        match (name.borrow(), value.as_str()) {
+            ("span_id", Some(id)) => {
+                index.span(id);
+                found[1] = true;
+            }
+            ("event_name", Some(event)) => {
+                index.code(event);
+                found[2] = true;
+            }
+            _ => {}
+        }
+    }
+    index.text(record.msg);
+    if let Some(code) = record.code {
+        index.text(code);
+    }
+    index.fields(fields);
+    found
 }

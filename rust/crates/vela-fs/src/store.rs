@@ -6,12 +6,15 @@
 //! creates, renames, or deletes files, and the active file is never renamed.
 
 use crate::blocks::BlocksBuilder;
+use crate::col::file::{Target, Writer};
 use crate::fs_security;
-use crate::layout::{
-    self, LOCK_FILE, StoreName, active_name, idx_name, parse_store_name, seg_name,
-};
+#[cfg(any(test, feature = "legacy-writer"))]
+use crate::layout::seg_name;
+use crate::layout::{self, LOCK_FILE, StoreName, active_name, idx_name, parse_store_name};
 use crate::summary::SummaryBuilder;
+use crate::summary::Written;
 use crate::{FsError, MaintainReport, POLICY_FILE, Policy, SegmentMeta, now_epoch_ms};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -546,12 +549,12 @@ impl StreamCore {
             if indexes.contains(&n) {
                 continue;
             }
-            let seg_path = self.dir.join(seg_name(n));
+            let seg_path = layout::payload(&self.dir, n);
             let active_path = self.dir.join(active_name(n));
             let disposable = (actives.contains(&n)
                 && compressed_matches_committed_raw(&seg_path, &active_path))
                 || pruned_watermark.is_some_and(|wm| {
-                    validated_segment_max_ts(&seg_path, &SegmentMeta::untrusted(seg_name(n)))
+                    validated_segment_max_ts(&seg_path, &SegmentMeta::untrusted(String::new()))
                         .is_some_and(|max_ts| max_ts <= wm)
                 });
             if disposable {
@@ -574,7 +577,7 @@ impl StreamCore {
                 continue;
             }
             let active_path = self.dir.join(active_name(n));
-            let seg_path = self.dir.join(seg_name(n));
+            let seg_path = layout::payload(&self.dir, n);
             let idx_path = self.dir.join(idx_name(n));
             if indexes.contains(&n) && seg_path.exists() {
                 let idx_meta = layout::read_meta(&idx_path);
@@ -1279,10 +1282,7 @@ fn compressed_matches_committed_raw(seg_path: &Path, active_path: &Path) -> bool
     let Ok(raw_f) = fs_security::open_private_file_read(active_path) else {
         return false;
     };
-    let Ok(seg_f) = fs_security::open_private_file_read(seg_path) else {
-        return false;
-    };
-    let Ok(mut dec) = zstd::stream::read::Decoder::new(seg_f) else {
+    let Ok(mut dec) = crate::unverified_text(seg_path, |file| Box::new(file)) else {
         return false;
     };
     let mut raw = raw_f.take(prefix_len);
@@ -1297,7 +1297,7 @@ fn compressed_matches_committed_raw(seg_path: &Path, active_path: &Path) -> bool
             let Ok(extra) = dec.read(&mut dbuf[..1]) else {
                 return false;
             };
-            return extra == 0 && total == prefix_len;
+            return extra == 0 && total == prefix_len && crate::extras_intact(seg_path);
         }
         let mut filled = 0;
         while filled < rn {
@@ -1316,14 +1316,25 @@ fn compressed_matches_committed_raw(seg_path: &Path, active_path: &Path) -> bool
 /// Stream-validate and summarize the committed prefix of `active-<n>.jsonl` in O(1) RAM (R16#18).
 fn summarize_active_file_checked(path: &Path) -> io::Result<(u64, SegmentMeta, BlocksBuilder)> {
     let prefix_len = committed_active_prefix_len(path)?;
-    if prefix_len == 0 {
-        let (meta, blocks) = SummaryBuilder::new(0).finish();
-        return Ok((0, meta, blocks));
+    let mut builder = SummaryBuilder::new(prefix_len);
+    if prefix_len > 0 {
+        summarize_prefix(path, prefix_len, &mut builder)?;
     }
+    let (meta, blocks) = builder.finish();
+    Ok((prefix_len, meta, blocks))
+}
+
+/// Show `builder` the first `prefix_len` bytes of a raw file, and return their
+/// SHA-256.
+fn summarize_prefix(
+    path: &Path,
+    prefix_len: u64,
+    builder: &mut SummaryBuilder,
+) -> io::Result<[u8; 32]> {
+    let mut hash = Sha256::new();
     let f = fs_security::open_private_file_read(path)?;
     let mut reader = BufReader::new(f.take(prefix_len));
     let mut line_buf = Vec::with_capacity(4096);
-    let mut builder = SummaryBuilder::new(prefix_len);
     let mut read_total = 0_u64;
     loop {
         line_buf.clear();
@@ -1333,6 +1344,7 @@ fn summarize_active_file_checked(path: &Path) -> io::Result<(u64, SegmentMeta, B
             break;
         }
         read_total += n as u64;
+        hash.update(&line_buf);
         if line_buf.len() > MAX_VALIDATE_LINE_BYTES || line_buf.last() != Some(&b'\n') {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1342,11 +1354,13 @@ fn summarize_active_file_checked(path: &Path) -> io::Result<(u64, SegmentMeta, B
         let line = std::str::from_utf8(&line_buf)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 active line"))?
             .trim_end_matches(['\r', '\n']);
-        builder.line(line, n).map_err(|()| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "active file contains corrupt or unresolved line",
-            )
+        builder.line(line, &line_buf).map_err(|()| {
+            builder.take_error().unwrap_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "active file contains corrupt or unresolved line",
+                )
+            })
         })?;
     }
     if read_total != prefix_len {
@@ -1355,8 +1369,7 @@ fn summarize_active_file_checked(path: &Path) -> io::Result<(u64, SegmentMeta, B
             "active file truncated during streaming summary",
         ));
     }
-    let (meta, blocks) = builder.finish();
-    Ok((prefix_len, meta, blocks))
+    Ok(hash.finalize().into())
 }
 
 /// Unlink raw active file FIRST, sync directory (propagating any error!), and only then
@@ -1383,9 +1396,158 @@ fn remove_active_and_sidecar(path: &Path) -> io::Result<u64> {
     Ok(freed)
 }
 
-/// Compress `active-<n>.jsonl` into `seg-<n>.jsonl.zst` + `seg-<n>.idx.json`, reserving a
-/// checked upper bound for BOTH outputs BEFORE creating any temporary file when a global
-/// [`crate::DiskBudgetHook`] is attached (R10#19, R11#7, R11#8).
+/// Up to this much raw text, a segment is written to memory first.
+const MAX_SEALED_IN_MEMORY: u64 = 64 * 1024 * 1024;
+
+/// Seal `active-<n>.jsonl` as `seg-<n>.col` and `seg-<n>.idx.json`. The bytes
+/// of both are known and reserved before any file is created when a global
+/// [`crate::DiskBudgetHook`] is attached (R10#19, R11#7, R11#8). `false` keeps
+/// the raw file, as does any error.
+pub(crate) fn compress_with_delta_budgeted_with_access(
+    dir: &Path,
+    n: u64,
+    zstd_level: i32,
+    disk_budget: Option<&dyn crate::DiskBudgetHook>,
+    access: fs_security::EvidenceAccess,
+) -> Result<bool, FsError> {
+    let active = dir.join(active_name(n));
+    let prefix_len = match committed_active_prefix_len(&active) {
+        Ok(len) => len,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err.into()),
+    };
+    if prefix_len == 0 {
+        return remove_empty(dir, &active, disk_budget);
+    }
+    let mut id = [0; 16];
+    getrandom::getrandom(&mut id).map_err(|e| io::Error::other(e.to_string()))?;
+    // Both passes over a large generation write the same bytes.
+    let write = |target: Target| -> io::Result<(SegmentMeta, Written)> {
+        let writer = Writer::new(target, n, id, zstd_level)?;
+        let mut builder = SummaryBuilder::with_columns(prefix_len, writer);
+        let raw = summarize_prefix(&active, prefix_len, &mut builder)?;
+        let (mut meta, written) = builder.finish_columns()?;
+        meta.file = layout::col_name(n);
+        meta.compressed_bytes = written.len;
+        meta.seal = Some(crate::seal::hex(&id));
+        meta.footer_sha256 = Some(crate::seal::hex(&written.footer_sha256));
+        meta.raw_prefix_sha256 = Some(crate::seal::hex(&raw));
+        meta.raw_prefix_len = Some(prefix_len);
+        meta.meta_checksum = Some(meta.compute_meta_checksum());
+        Ok((meta, written))
+    };
+    let (meta, written) = match write(if prefix_len <= MAX_SEALED_IN_MEMORY {
+        Target::Memory(Vec::new())
+    } else {
+        Target::Nowhere
+    }) {
+        Ok(written) => written,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err.into()),
+    };
+    let idx_upper = serde_json::to_vec(&meta)
+        .map_or(64 * 1024, |v| v.len() as u64)
+        .saturating_add(256);
+    let budget_guard = if let Some(hook) = disk_budget {
+        let Some(guard) = hook.try_reserve(written.len.saturating_add(idx_upper)) else {
+            return Ok(false);
+        };
+        Some(guard)
+    } else {
+        None
+    };
+    let res = (|| -> Result<(u64, u64), FsError> {
+        let seg = dir.join(layout::col_name(n));
+        let mut pinned = fs_security::create_pinned_evidence_temp_file(&seg, access)?;
+        let mut out = pinned
+            .file
+            .take()
+            .ok_or_else(|| FsError::Io(io::Error::other("missing pinned temp file handle")))?;
+        match written.target {
+            Target::Memory(bytes) => out.write_all(&bytes)?,
+            _ => {
+                let (again, _) = write(Target::File(out.try_clone()?))?;
+                if again.meta_checksum != meta.meta_checksum {
+                    return Err(FsError::Io(io::Error::other("raw generation changed")));
+                }
+            }
+        }
+        out.sync_all()?;
+        drop(out);
+        // Every chunk has to be intact, and the lines the same as the raw ones (R16#18).
+        if !compressed_matches_committed_raw(&pinned.path, &active) {
+            return Err(FsError::Io(io::Error::other("columnar segment mismatch")));
+        }
+        match pinned.sync_and_publish(&seg)? {
+            fs_security::AtomicWriteOutcome::Synced => {}
+            fs_security::AtomicWriteOutcome::PublishedUnsynced(err) => return Err(err.into()),
+        }
+        let idx = dir.join(idx_name(n));
+        // The index completes the segment.
+        if meta.columns_of(&seg).is_none() {
+            let _ = fs::remove_file(&seg);
+            return Err(FsError::Io(io::Error::other("columnar segment mismatch")));
+        }
+        if let Err(err) = crate::atomic_write_json_with_access(&idx, &meta, access) {
+            let _ = fs::remove_file(&seg);
+            return Err(err);
+        }
+        let idx_len = idx.metadata().map_or(0, |m| m.len());
+        let removed_raw = remove_active_and_sidecar(&active)?;
+        sync_dir(dir);
+        Ok((meta.compressed_bytes.saturating_add(idx_len), removed_raw))
+    })();
+    settle(res, budget_guard)
+}
+
+fn settle(
+    result: Result<(u64, u64), FsError>,
+    guard: Option<Box<dyn crate::DiskBudgetGuard>>,
+) -> Result<bool, FsError> {
+    match result {
+        Ok((added, removed)) => {
+            if let Some(g) = guard {
+                g.settle(added, removed);
+            }
+            Ok(true)
+        }
+        Err(err) => {
+            if let Some(g) = guard {
+                g.mark_dirty();
+            }
+            Err(err)
+        }
+    }
+}
+
+/// Remove a raw file without any committed line.
+fn remove_empty(
+    dir: &Path,
+    active: &Path,
+    disk_budget: Option<&dyn crate::DiskBudgetHook>,
+) -> Result<bool, FsError> {
+    let mut_guard = disk_budget.and_then(|h| h.begin_mutation(0));
+    let res = (|| -> Result<u64, FsError> {
+        let removed = remove_active_and_sidecar(active)?;
+        sync_dir_checked(dir)?;
+        Ok(removed)
+    })();
+    match res {
+        Ok(removed) => {
+            if let Some(g) = mut_guard {
+                g.settle(0, removed);
+            }
+            return Ok(false);
+        }
+        Err(err) => {
+            if let Some(g) = mut_guard {
+                g.mark_dirty();
+            }
+            return Err(err);
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn compress_with_delta_budgeted(
     dir: &Path,
@@ -1402,7 +1564,10 @@ pub(crate) fn compress_with_delta_budgeted(
     )
 }
 
-pub(crate) fn compress_with_delta_budgeted_with_access(
+/// As the writer of version 7 did: compressed lines in `seg-<n>.jsonl.zst` with
+/// `seg-<n>.idx.json` and `seg-<n>.blocks`. Only tests of reading them need it.
+#[cfg(any(test, feature = "legacy-writer"))]
+pub(crate) fn compress_lines(
     dir: &Path,
     n: u64,
     zstd_level: i32,
@@ -1416,26 +1581,7 @@ pub(crate) fn compress_with_delta_budgeted_with_access(
         Err(err) => return Err(err.into()),
     };
     if prefix_len == 0 {
-        let mut_guard = disk_budget.and_then(|h| h.begin_mutation(0));
-        let res = (|| -> Result<u64, FsError> {
-            let removed = remove_active_and_sidecar(&active)?;
-            sync_dir_checked(dir)?;
-            Ok(removed)
-        })();
-        match res {
-            Ok(removed) => {
-                if let Some(g) = mut_guard {
-                    g.settle(0, removed);
-                }
-                return Ok(false);
-            }
-            Err(err) => {
-                if let Some(g) = mut_guard {
-                    g.mark_dirty();
-                }
-                return Err(err);
-            }
-        }
+        return remove_empty(dir, &active, disk_budget);
     }
     meta.file = seg_name(n);
     meta.compressed_bytes = u64::MAX;
@@ -1519,20 +1665,18 @@ pub(crate) fn compress_with_delta_budgeted_with_access(
         ))
     })();
 
-    match res {
-        Ok((added, removed)) => {
-            if let Some(g) = budget_guard {
-                g.settle(added, removed);
-            }
-            Ok(true)
-        }
-        Err(err) => {
-            if let Some(g) = budget_guard {
-                g.mark_dirty();
-            }
-            Err(err)
-        }
-    }
+    settle(res, budget_guard)
+}
+
+#[cfg(test)]
+pub(crate) fn compress_old(dir: &Path, n: u64, zstd_level: i32) -> Result<bool, FsError> {
+    compress_lines(
+        dir,
+        n,
+        zstd_level,
+        None,
+        fs_security::EvidenceAccess::Private,
+    )
 }
 
 #[cfg(test)]
@@ -1559,7 +1703,7 @@ fn summarize_checked(bytes: &[u8]) -> Result<SegmentMeta, ()> {
             continue;
         }
         let line = std::str::from_utf8(raw_line).map_err(|_| ())?;
-        builder.line(line, raw_line.len() + 1)?;
+        builder.line(line, &[raw_line, b"\n"].concat())?;
     }
     Ok(builder.finish().0)
 }
@@ -1625,7 +1769,9 @@ pub(crate) fn remove_orphan_blocks(dir: &Path, n: u64) -> u64 {
     let Ok(file) = fs::symlink_metadata(&path) else {
         return 0;
     };
-    if exists(seg_name(n)) && exists(idx_name(n)) || fs::remove_file(&path).is_err() {
+    if layout::payload(dir, n).symlink_metadata().is_ok() && exists(idx_name(n))
+        || fs::remove_file(&path).is_err()
+    {
         return 0;
     }
     file.len()
@@ -1914,7 +2060,8 @@ fn validated_segment_max_ts(path: &Path, meta: &SegmentMeta) -> Option<u64> {
             .saturating_mul(256)
             .min(MAX_LEGACY_VALIDATE_DECOMPRESSED_BYTES),
     );
-    let dec = zstd::stream::read::Decoder::new(f).ok()?;
+    drop(f);
+    let dec = crate::unverified_text(path, |file| Box::new(file)).ok()?;
     let mut reader = BufReader::new(dec);
     let mut decoder = LineDecoder::default();
     let mut buf = Vec::with_capacity(4096);
@@ -2406,7 +2553,7 @@ pub fn reconcile_dormant_indexless_segments(dir: &Path, _lock: &File) -> bool {
         let disposable = (active_path.exists()
             && compressed_matches_committed_raw(&seg_path, &active_path))
             || pruned_watermark.is_some_and(|wm| {
-                validated_segment_max_ts(&seg_path, &SegmentMeta::untrusted(seg_name(n)))
+                validated_segment_max_ts(&seg_path, &SegmentMeta::untrusted(String::new()))
                     .is_some_and(|max_ts| max_ts <= wm)
             });
         if disposable && fs::remove_file(&seg_path).is_ok() {

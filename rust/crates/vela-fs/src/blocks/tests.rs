@@ -1,5 +1,5 @@
 use super::*;
-use crate::store::{compress, compress_with_delta_budgeted};
+use crate::store::{compress_lines, compress_old as compress};
 use crate::{LogFsStore, QueryReport, query_dir_report, verify_dir};
 use serde_json::{Value, json};
 use std::fs;
@@ -633,7 +633,16 @@ fn without_room_a_segment_is_sealed_without_an_index() {
     }
     let dir = sealed("room");
     let hook = Hook(std::sync::Mutex::default());
-    assert!(compress_with_delta_budgeted(&dir, 5, 3, Some(&hook)).unwrap());
+    assert!(
+        compress_lines(
+            &dir,
+            5,
+            3,
+            Some(&hook),
+            crate::fs_security::EvidenceAccess::Private
+        )
+        .unwrap()
+    );
     let asked = hook.0.into_inner().unwrap();
     assert!(asked[0] > asked[1], "{asked:?}");
     assert!(!dir.join(layout::blocks_name(5)).exists());

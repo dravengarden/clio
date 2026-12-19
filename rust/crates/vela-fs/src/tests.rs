@@ -1,5 +1,5 @@
 use super::*;
-use crate::layout::{active_name, idx_name, seg_name};
+use crate::layout::{active_name, col_name, idx_name, seg_name};
 use serde_json::json;
 use std::fs::{self, File};
 use std::io::Write;
@@ -204,7 +204,8 @@ fn recovery_handles_every_interrupted_compression_step() {
         assert_eq!(all_ids(dir).len(), 20, "step {step} after recovery");
         assert!(!dir.join(format!("{}.tmp", seg_name(1))).exists());
         assert!(!active.exists(), "step {step}: finished file compressed");
-        assert!(seg.exists() && dir.join(idx_name(1)).exists());
+        let sealed = seg.exists() || dir.join(col_name(1)).exists();
+        assert!(sealed && dir.join(idx_name(1)).exists());
     }
 }
 
@@ -227,7 +228,7 @@ fn interrupted_retention_does_not_resurrect_expired_data() {
     fs::remove_file(dir.join(idx_name(1))).expect("unlink idx");
     assert!(all_ids(dir).is_empty());
     let _store = LogFsStore::open(dir, None).expect("reopen");
-    assert!(!dir.join(seg_name(1)).exists());
+    assert!(!dir.join(col_name(1)).exists());
     assert!(all_ids(dir).is_empty());
 }
 
@@ -277,7 +278,7 @@ fn retention_reads_an_unchanged_segment_only_once() {
     assert_eq!(reads(&keep, now), ((3, 0), 0));
 
     // Damage is noticed, and a damaged segment is never removed.
-    let damaged = dir.join(seg_name(4));
+    let damaged = dir.join(col_name(4));
     let len = fs::metadata(&damaged).expect("segment").len();
     let file = File::options().write(true).open(&damaged).expect("open");
     file.set_len(len / 2).expect("truncate");
@@ -323,6 +324,11 @@ fn legacy_layout_stays_readable_and_sidecar_file_field_is_not_trusted() {
         payload_tag: None,
         seal: None,
         frames: None,
+        format: None,
+        counts: Vec::new(),
+        raw_prefix_sha256: None,
+        raw_prefix_len: None,
+        footer_sha256: None,
         blocks: None,
         meta_checksum: None,
         catalog: None,
@@ -423,7 +429,7 @@ fn corrupted_segment_is_skipped_and_reported() {
         store.write_legacy_row(&rec(i, T0)).expect("write");
     }
     store.flush().expect("flush");
-    fs::write(dir.join(seg_name(1)), b"not zstd").expect("corrupt");
+    fs::write(dir.join(col_name(1)), b"not zstd").expect("corrupt");
     let agg = aggregate_dir(dir, &AggregateSpec::default()).expect("agg");
     assert_eq!(agg.segments_unreadable, 1);
     assert_eq!(agg.matched_records, 5);
@@ -528,16 +534,16 @@ fn query_reports_unreadable_and_retention_gaps_as_incomplete() {
     store.rotate_now(T0).expect("rotate");
     let all = QuerySpec::default();
     assert!(!query_dir_report(dir, &all).expect("q").incomplete());
-    let orig_seg = fs::read(dir.join(seg_name(1))).expect("orig seg");
-    fs::write(dir.join(seg_name(1)), b"not zstd").expect("corrupt");
+    let orig_seg = fs::read(dir.join(col_name(1))).expect("orig seg");
+    fs::write(dir.join(col_name(1)), b"not zstd").expect("corrupt");
     assert!(query_dir_report(dir, &all).expect("q").incomplete());
     // R14#10: a mismatched/corrupted payload must NOT be blindly age-evicted via its old sidecar.
     store
         .maintain_report(T0 + 10_000_000, false)
         .expect("preserve mismatched");
-    assert!(dir.join(seg_name(1)).exists());
+    assert!(dir.join(col_name(1)).exists());
     // Restore the valid segment and verify age retention prunes it and records `retention_gap`.
-    fs::write(dir.join(seg_name(1)), orig_seg).expect("restore seg");
+    fs::write(dir.join(col_name(1)), orig_seg).expect("restore seg");
     store
         .maintain_report(T0 + 10_000_000, false)
         .expect("prune");
@@ -1104,8 +1110,7 @@ fn eviction_retires_duplicate_raw_generation_without_resurrection() {
     let raw_dup = dir.join(active_name(1));
     let mut decompressed = Vec::new();
     std::io::Read::read_to_end(
-        &mut zstd::stream::read::Decoder::new(fs::File::open(dir.join(&seg_name)).unwrap())
-            .unwrap(),
+        &mut crate::unverified_text(&dir.join(&seg_name), |file| Box::new(file)).unwrap(),
         &mut decompressed,
     )
     .expect("decompress seg");
@@ -1976,7 +1981,7 @@ fn round14_len_discriminator_meta_seal_corrupt_watermark_and_loss_ledger() {
         .unwrap()
         .flatten()
         .map(|e| e.path())
-        .find(|p| p.to_string_lossy().ends_with(".jsonl.zst"))
+        .find(|p| p.to_string_lossy().ends_with(".col"))
         .expect("compressed segment");
     let meta_path = seg_path.with_file_name(idx_name(1));
     let orig_meta_bytes = fs::read(&meta_path).unwrap();
@@ -2085,14 +2090,14 @@ fn round15_full_digest_len_zero_recovery_corrupt_pruned_reopen_and_stats() {
     // Rotate & compress active-1 into seg-1, then verify R15#9 interior byte flip invalidates seal
     // and R15#42 dir_health reports store_errors instead of trusting forged index metadata.
     maintain_dir(&stream, Some(policy.clone()), 100, true).unwrap();
-    let seg_path = stream.join(seg_name(1));
+    let seg_path = stream.join(col_name(1));
     let idx_path = stream.join(idx_name(1));
     assert!(seg_path.exists() && idx_path.exists());
     let mut seg_bytes = fs::read(&seg_path).unwrap();
-    let mid = seg_bytes.len() / 2;
-    seg_bytes[mid] ^= 0xff;
+    // The first chunk after the header holds columns that every read needs.
+    seg_bytes[20] ^= 0xff;
     fs::write(&seg_path, &seg_bytes).unwrap();
-    // Trust reads only the seal trailer. A read of the damaged frame finds it.
+    // Trust reads no chunk. A read of the damaged one finds it.
     let report = query_dir_report(&stream, &QuerySpec::default()).unwrap();
     assert_eq!(report.unreadable, 1, "interior byte flip must be reported");
     let end = seg_bytes.len() - 5;
@@ -2129,7 +2134,7 @@ fn round15_full_digest_len_zero_recovery_corrupt_pruned_reopen_and_stats() {
         let mut core = crate::store::StreamCore::open(&rec_dir, Some(policy.clone())).unwrap();
         core.rotate().unwrap();
     }
-    fs::write(rec_dir.join(seg_name(1)), b"corrupt-zstd-payload").unwrap();
+    fs::write(rec_dir.join(col_name(1)), b"corrupt-zstd-payload").unwrap();
     fs::write(
         rec_dir.join(idx_name(1)),
         serde_json::to_vec(&meta).unwrap(),
@@ -2178,7 +2183,7 @@ fn round16_meta_integrity_mismatch_orphan_idx_and_duplicate_ledger_keys() {
     drop(store);
 
     // R16#21: tampering a sealed v5 sidecar reports unreadable >= 1 even when zstd parses cleanly.
-    let seg_path = dir.join(seg_name(1));
+    let seg_path = dir.join(col_name(1));
     let idx_path = dir.join(idx_name(1));
     let orig_idx = fs::read(&idx_path).expect("read idx");
     let mut meta: SegmentMeta = serde_json::from_slice(&orig_idx).expect("parse idx");
@@ -2263,7 +2268,7 @@ fn round17_recovery_preserves_conflicts_indexless_and_enforces_line_limit() {
         let _reopen = LogFsStore::open(dir, None).expect("reopen conflict");
     }
     assert!(
-        dir.join(seg_name(1)).exists(),
+        dir.join(col_name(1)).exists(),
         "sealed segment must be preserved on conflict"
     );
     assert!(
@@ -2290,7 +2295,7 @@ fn round17_recovery_preserves_conflicts_indexless_and_enforces_line_limit() {
         let _reopen = LogFsStore::open(d2, None).expect("reopen2");
     }
     assert!(
-        d2.join(seg_name(1)).exists(),
+        d2.join(col_name(1)).exists(),
         "sole unpruned indexless segment must be preserved"
     );
     assert!(list_dir(d2).expect("list").unreadable > 0);
@@ -2835,7 +2840,7 @@ fn proven_prefix_survives_len_slot_reuse_generation_replacement_and_epoch_change
 
     // Force rotation + compression (generation replacement: active-1 -> seg-1.jsonl.zst + idx).
     assert!(writer.force_rotate_and_compress());
-    assert!(tmp.0.join(seg_name(1)).exists());
+    assert!(tmp.0.join(col_name(1)).exists());
     assert!(tmp.0.join(idx_name(1)).exists());
     assert!(!tmp.0.join(active_name(1)).exists());
     let synced_after_rot = writer.synced_through().expect("preserved through rotation");
@@ -3243,7 +3248,7 @@ fn maintain_dir_locks_before_touching_permissions_and_preserves_reader_group() {
     let rep = maintain_dir(&stream_dir, None, now_ms + 2000, true).unwrap();
     assert!(!rep.owner_busy);
     assert!(rep.rotated);
-    assert!(stream_dir.join(seg_name(1)).exists());
+    assert!(stream_dir.join(col_name(1)).exists());
     assert!(stream_dir.join(idx_name(1)).exists());
     assert_eq!(
         fs::symlink_metadata(&stream_dir).unwrap().mode() & 0o777,
@@ -3297,7 +3302,7 @@ fn maintain_dir_rejects_mixed_0750_dir_with_private_0600_active_files() {
         "maintain_dir must fail closed on mixed 0750/0600 stream"
     );
     assert!(
-        !stream_dir.join(seg_name(1)).exists(),
+        !stream_dir.join(col_name(1)).exists(),
         "must not publish 0640 compressed segment from mixed private active file"
     );
     let act_meta = fs::symlink_metadata(stream_dir.join(active_name(1))).unwrap();
@@ -3490,10 +3495,10 @@ fn space_is_reclaimed_while_compression_waits() {
     };
     write(200);
     until(&|| files(".jsonl").iter().sum::<u64>() <= 32 * 1024);
-    assert!(files(".zst").is_empty());
+    assert!(files(".col").is_empty());
     hook.0.store(true, Ordering::Relaxed);
     write(20);
-    until(&|| !files(".zst").is_empty());
+    until(&|| !files(".col").is_empty());
 }
 
 /// A span as the OTLP projection stores it, with every member that a
@@ -3641,7 +3646,7 @@ fn compact_records_read_as_full_records() {
     let want = expected_rows(&records, &def);
     assert_eq!(rows_of(dir, &everything()), want);
     store.rotate_now(T0).expect("rotate");
-    assert!(dir.join(seg_name(1)).exists());
+    assert!(dir.join(col_name(1)).exists());
     assert_eq!(rows_of(dir, &everything()), want);
     let spans = QuerySpec {
         code: Some("otel.span".into()),
@@ -3774,8 +3779,8 @@ fn block_and_reverse_reads_restore_compact_lines() {
         store.write(rec, Some(&def)).expect("write");
     }
     store.rotate_now(T0).expect("rotate");
-    let blocks = fs::metadata(dir.join(crate::layout::blocks_name(1)));
-    assert!(blocks.is_ok_and(|m| m.len() > 0), "no block file");
+    let blocks = crate::blocks::Blocks::open(dir, 1, None).unwrap();
+    assert!(blocks.blocks.unwrap().columns.is_some());
     let want = expected_rows(&records, &def);
     assert_eq!(rows_of(dir, &everything()), want);
     // The newest matches, read from the end of the segment.
@@ -3878,7 +3883,7 @@ fn idle_generations_are_sealed() {
         !dir.join(active_name(1)).exists(),
         "an idle generation stays raw"
     );
-    assert!(dir.join(seg_name(1)).exists());
+    assert!(dir.join(col_name(1)).exists());
     assert_eq!(rows_of(dir, &everything()).len(), i as usize);
 
     // `0` never seals an idle generation.
@@ -3905,9 +3910,20 @@ fn sealed_v7(dir: &Path, n: u64, lines: &[String]) -> SegmentMeta {
     drop(LogFsStore::open(dir, None).unwrap());
     let raw = lines.join("\n") + "\n";
     fs::write(dir.join(active_name(n)), raw).unwrap();
-    assert!(store::compress(dir, n, 3).unwrap());
+    assert!(store::compress_old(dir, n, 3).unwrap());
     let meta = layout::read_meta(&dir.join(idx_name(n))).unwrap();
     assert_eq!(meta.version, 7);
+    meta
+}
+
+/// The same in columns.
+fn sealed_v8(dir: &Path, n: u64, lines: &[String]) -> SegmentMeta {
+    drop(LogFsStore::open(dir, None).unwrap());
+    let raw = lines.join("\n") + "\n";
+    fs::write(dir.join(active_name(n)), raw).unwrap();
+    assert!(store::compress(dir, n, 3).unwrap());
+    let meta = layout::read_meta(&dir.join(idx_name(n))).unwrap();
+    assert_eq!(meta.version, 8);
     meta
 }
 
@@ -4110,7 +4126,8 @@ fn attribute_equality_matches_full_scan_with_and_without_value_filters() {
     sealed_v7(dir, 2, &rows_lines((1000..3500).map(row)));
     sealed_v7(dir, 3, &rows_lines((3500..4500).map(row)));
     fs::remove_file(dir.join(layout::blocks_name(3))).unwrap();
-    fs::write(dir.join(active_name(4)), raw(4500..4800)).unwrap();
+    sealed_v8(dir, 4, &rows_lines((4500..14_500).map(row)));
+    fs::write(dir.join(active_name(5)), raw(14_500..14_800)).unwrap();
     let blocks = crate::blocks::Blocks::open(dir, 2, None)
         .unwrap()
         .blocks
@@ -4169,6 +4186,8 @@ fn attribute_equality_matches_full_scan_with_and_without_value_filters() {
         ..QuerySpec::default()
     };
     assert!(!blocks.select(&absent, None).contains(&true));
+    let columns = crate::blocks::Blocks::open(dir, 4, None).unwrap();
+    assert!(columns.blocks.unwrap().parts.len() > 2);
 }
 
 #[test]
@@ -4600,3 +4619,4 @@ fn unlimited_max_age_skips_age_pruning_but_enforces_byte_cap() {
         "byte cap must still reclaim oldest segments when retain_seconds == 0"
     );
 }
+mod columnar;

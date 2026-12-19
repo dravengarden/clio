@@ -4,8 +4,9 @@
 //! they skip cannot change their answer. A full read therefore only finds damage
 //! that no query has read yet. It records nothing, and needs no owner lock.
 
-use crate::{FsError, MetaTrust, SegmentMeta, fs_security, layout, seal};
+use crate::{FsError, MetaTrust, SegmentMeta, layout};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 use vela_compute::Pacer;
@@ -47,7 +48,7 @@ pub fn verify_dir(dir: &Path, pace: &Pacer) -> Result<VerifyReport, FsError> {
     let mut report = VerifyReport::default();
     let mut alone = Vec::new();
     for n in numbers {
-        let payload = dir.join(layout::seg_name(n));
+        let payload = layout::payload(dir, n);
         let index = dir.join(layout::idx_name(n));
         // The index completes a segment, and a segment can be reclaimed while
         // it is read.
@@ -85,7 +86,7 @@ pub fn verify_dir(dir: &Path, pace: &Pacer) -> Result<VerifyReport, FsError> {
 fn orphans(dir: &Path, numbers: Vec<u64>) -> Vec<u64> {
     let alone = |n: &u64| {
         let present = |name: String| dir.join(name).symlink_metadata().is_ok();
-        present(layout::seg_name(*n)) != present(layout::idx_name(*n))
+        layout::payload(dir, *n).symlink_metadata().is_ok() != present(layout::idx_name(*n))
             && !present(layout::active_name(*n))
     };
     let numbers: Vec<_> = numbers.into_iter().filter(alone).collect();
@@ -110,13 +111,19 @@ fn intact(path: &Path, meta: &SegmentMeta, pace: &Pacer) -> bool {
         if meta.trust_for(path) != MetaTrust::Trusted {
             return Ok(false);
         }
-        let Some(expected) = meta.expected_trailer() else {
+        if meta.version >= 8 && !meta.extras_intact(path, pace)? {
             return Ok(false);
-        };
-        let file = fs_security::open_regular_file_read(path)?;
-        let frames = seal::Frames::new(Paced(file, pace), expected)?;
-        let (bytes, records) = count(BufReader::with_capacity(65536, frames))?;
-        Ok(bytes == meta.raw_bytes && records == meta.record_count)
+        }
+        let text = meta.sealed_text(path, |file| Box::new(Paced(file, pace)))?;
+        // Text of columns is not metered where it is read.
+        let text = Paced(Hashed(text, Sha256::new()), pace);
+        let mut reader = BufReader::with_capacity(65536, text);
+        let (bytes, records) = count(&mut reader)?;
+        let hash = crate::seal::hex(&reader.into_inner().0.1.finalize());
+        Ok(bytes == meta.raw_bytes
+            && records == meta.record_count
+            && (meta.version < 8
+                || meta.raw_prefix_sha256 == Some(hash) && meta.raw_prefix_len == Some(bytes)))
     };
     read().unwrap_or(false)
 }
@@ -146,6 +153,15 @@ fn count(mut reader: impl BufRead) -> io::Result<(u64, u64)> {
             );
         // As sealing: a blank line is no record.
         records += u64::from(!text.trim().is_empty() && !definition);
+    }
+}
+
+struct Hashed<R>(R, Sha256);
+impl<R: Read> Read for Hashed<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.0.read(buf)?;
+        self.1.update(&buf[..n]);
+        Ok(n)
     }
 }
 

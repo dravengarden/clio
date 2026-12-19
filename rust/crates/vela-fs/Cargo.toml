@@ -16,6 +16,10 @@ description = "High-speed, low-write-amplification segmented NDJSON + zstd local
 
 [lib]
 name = "vela_fs"
+[features]
+# Writes version 7 segments, so that tests can read them.
+legacy-writer = []
+
 [dependencies]
 vela-observability-compute.workspace = true
 vela-observability-core.workspace = true

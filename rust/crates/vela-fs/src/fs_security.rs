@@ -4088,10 +4088,10 @@ pub fn is_vela_crash_tmp_filename(name: &str) -> bool {
     if is_vela_private_tmp_filename(name) {
         return true;
     }
-    if let Some(rest) = name
-        .strip_prefix("seg-")
-        .and_then(|s| s.strip_suffix(".jsonl.zst.tmp"))
-    {
+    if let Some(rest) = name.strip_prefix("seg-").and_then(|s| {
+        s.strip_suffix(".jsonl.zst.tmp")
+            .or_else(|| s.strip_suffix(".col.tmp"))
+    }) {
         return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
     }
     let Some(inner) = name.strip_prefix('.').and_then(|s| s.strip_suffix(".tmp")) else {
@@ -4125,6 +4125,7 @@ fn is_vela_atomic_target_stem(stem: &str) -> bool {
     }
     if let Some(rest) = stem.strip_prefix("seg-").and_then(|s| {
         s.strip_suffix(".jsonl.zst")
+            .or_else(|| s.strip_suffix(".col"))
             .or_else(|| s.strip_suffix(".idx.json"))
             .or_else(|| s.strip_suffix(".blocks"))
     }) {
