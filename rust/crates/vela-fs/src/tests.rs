@@ -4758,3 +4758,25 @@ fn no_footer_makes_a_reader_panic() {
         assert!(decoded > 100, "{decoded}");
     }
 }
+
+/// Retention protects the newest raw file, which has to be the one in use.
+#[test]
+fn a_raw_file_older_than_a_conflicting_copy_is_not_continued() {
+    let tmp = TempDir::new("conflict-is-newer");
+    let dir = &tmp.0;
+    let lines = rows_lines((0..2000).map(|i| rec(i, T0)));
+    sealed_v8(dir, 2, &lines);
+    let raw = lines[..10].join("\n") + "\n";
+    fs::write(dir.join(active_name(2)), &raw).unwrap();
+    fs::write(dir.join(active_name(1)), &raw).unwrap();
+    let seg = dir.join(layout::col_name(2));
+    let mut bytes = fs::read(&seg).unwrap();
+    bytes[crate::col::file::HEADER + 40] ^= 0x10;
+    fs::write(&seg, &bytes).unwrap();
+    let mut store = LogFsStore::open(dir, None).unwrap();
+    store.write_legacy_row(&rec(5000, T0)).unwrap();
+    store.flush().unwrap();
+    assert_eq!(fs::read_to_string(dir.join(active_name(1))).unwrap(), raw);
+    let newest = layout::list(dir).unwrap().actives.pop().unwrap();
+    assert_eq!(newest, dir.join(active_name(3)));
+}

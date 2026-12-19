@@ -598,7 +598,10 @@ impl StreamCore {
         // Keep appending to the newest raw file if it ends cleanly and is small,
         // so short-lived owners (one `vela emit` per call) do not create one
         // segment per run.
+        // Retention keeps only the newest raw file for its writer, so one that is
+        // older than a conflicting copy is finished instead.
         if let Some(&last) = open_raw.last()
+            && actives.last() == Some(&last)
             && let Some((active, migration_delta)) = self.reopen(last)
         {
             open_raw.pop();
