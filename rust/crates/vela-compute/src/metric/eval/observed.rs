@@ -1,5 +1,5 @@
 //! Samples as evaluation reads them. A window of a range selector lends them.
-use super::ops::{Estimate, Rollup, rollup, seconds, statistic};
+use super::ops::{Estimate, Rollup, folded, rollup, seconds, statistic};
 use super::{Histogram, Point, Reading, number};
 use crate::metric::{Distributions, Numbers, SeriesData, data::Starts, histogram::Restarts};
 use std::{borrow::Cow, sync::OnceLock};
@@ -19,6 +19,34 @@ pub(super) struct Observed<'a> {
     points: OnceLock<Vec<Point>>,
     /// None unless all values are integers.
     restarts: OnceLock<Option<Vec<Restart>>>,
+    /// None unless all values are finite doubles.
+    growth: OnceLock<Option<Growth>>,
+}
+/// How much a counter of doubles grew from the sample before to each, and the
+/// number of restarts up to each. A window adds the growth of its samples in
+/// their order, since the sum of doubles depends on it.
+struct Growth {
+    by: Vec<f64>,
+    restarts: Vec<u32>,
+}
+/// Part of a series that a selector sees at one step.
+#[derive(Clone, Copy)]
+pub(super) struct Window {
+    pub lo: usize,
+    pub hi: usize,
+    /// What a counter has lost before the window.
+    pub lost: [Option<&'static str>; 2],
+}
+/// The bounds of the windows of one step.
+#[derive(Clone, Copy)]
+pub(super) struct Bounds {
+    /// Nothing before this is of use.
+    pub from: u64,
+    pub start: u64,
+    pub end: u64,
+    pub instant: bool,
+    /// Whether the last sample before the window is needed.
+    pub pre: bool,
 }
 /// A sample at which a counter began again. An increase is the difference of
 /// two values and what the restarts between them hide. Integers make it exact.
@@ -46,6 +74,7 @@ impl<'a> Observed<'a> {
                 .any(|s| matches!(s.value, V::Explicit(_) | V::Exponential(_))),
             points: OnceLock::new(),
             restarts: OnceLock::new(),
+            growth: OnceLock::new(),
         }
     }
     pub fn columns(data: &'a SeriesData) -> Self {
@@ -68,6 +97,7 @@ impl<'a> Observed<'a> {
             stale,
             points: OnceLock::new(),
             restarts: OnceLock::new(),
+            growth: OnceLock::new(),
         }
     }
     /// Where the series began at a sample, and its value unless that is a
@@ -120,6 +150,39 @@ impl<'a> Observed<'a> {
     pub fn at(&self, i: usize) -> u64 {
         self.times[i]
     }
+    pub fn has_histograms(&self) -> bool {
+        self.histograms
+    }
+    /// `hint` is where the last window began and ended. None is an empty one.
+    pub fn window(&self, b: Bounds, hint: &mut [usize; 2]) -> Option<Window> {
+        let hi = self.until(b.end, hint[1]);
+        let mut lo = self.until(b.start, hint[0]).min(hi);
+        *hint = [lo, hi];
+        let mut lost = [None; 2];
+        if b.instant || b.pre {
+            lo = lo.saturating_sub(1);
+        }
+        if lo < hi && self.at(lo) < b.from {
+            lo += 1;
+        }
+        // A marker ends what was before it.
+        if let Some(j) = self.stale.iter().rfind(|j| **j < hi)
+            && *j >= lo
+        {
+            lo = j + 1;
+            if b.pre && lo < hi {
+                lost[0] = Some("stale_boundary");
+            }
+        }
+        if lo == hi || b.pre && self.at(hi - 1) <= b.start {
+            return None;
+        }
+        if b.pre && self.at(lo) > b.start {
+            lost[1] = Some("lost_predecessor");
+        }
+        Some(Window { lo, hi, lost })
+    }
+
     /// The number of samples up to `t`. The next step of a query moves only a
     /// little, so the search starts at the last answer.
     pub fn until(&self, t: u64, hint: usize) -> usize {
@@ -170,6 +233,49 @@ impl<'a> Observed<'a> {
                 }))
             })
             .as_deref()
+    }
+    /// As [`Self::increase`] if all values are finite doubles.
+    fn growth(&self, first: usize, last: usize) -> Option<(f64, u64)> {
+        let growth = self.growth.get_or_init(|| {
+            let Source::Numbers(n) = &self.source else {
+                return None;
+            };
+            let mut out = Growth {
+                by: Vec::with_capacity(n.values.len()),
+                restarts: Vec::with_capacity(n.values.len()),
+            };
+            let mut last: Option<(u64, u64, f64)> = None;
+            let mut count = 0;
+            for (i, x) in n.values.iter().enumerate() {
+                let mut by = 0.;
+                match *x {
+                    // A window never goes across a marker.
+                    Reading::Stale => last = None,
+                    Reading::Int(_) => return None,
+                    Reading::Double(bits) => {
+                        let (at, start, x) = (n.at_ns[i], n.start_ns.at(i), f64::from_bits(bits));
+                        if !x.is_finite() {
+                            return None;
+                        }
+                        if let Some((before, old, y)) = last {
+                            let restart = restarted(before, old, start) || x < y;
+                            by = if restart { x } else { x - y };
+                            count += u32::from(restart);
+                        }
+                        last = Some((at, start, x));
+                    }
+                }
+                out.by.push(by);
+                out.restarts.push(count);
+            }
+            Some(out)
+        });
+        let growth = growth.as_ref()?;
+        let sum = growth.by[first + 1..=last]
+            .iter()
+            .fold(0., |sum, x| sum + x);
+        let restarts = growth.restarts[last] - growth.restarts[first];
+        Some((sum, u64::from(restarts)))
     }
     /// The increase from one sample to another and the restarts between them,
     /// if all values are integers.
@@ -290,6 +396,10 @@ impl Samples<'_> {
                 let seconds = seconds(all.times[lo], all.times[hi - 1])?;
                 return op.finish(t, sum, 0., resets, seconds, None);
             }
+            if let Some((sum, resets)) = all.growth(lo, hi - 1) {
+                let seconds = seconds(all.times[lo], all.times[hi - 1])?;
+                return op.finish(t, 0, sum, resets, seconds, None);
+            }
             if let Some((h, resets)) = all.distribution(lo, hi - 1) {
                 let seconds = seconds(all.times[lo], all.times[hi - 1])?;
                 return op.finish(t, 0, 0., resets, seconds, Some(Box::new(h)));
@@ -299,6 +409,9 @@ impl Samples<'_> {
             && let Source::Numbers(n) = all.source
         {
             let values = n.values[*lo..*hi].iter().map(|x| number(*x));
+            if let Some(x) = folded(stat, values.clone()) {
+                return Ok(Point::new(t, x));
+            }
             return statistic(stat, values.collect(), params).map(|x| Point::new(t, x));
         }
         rollup(op, &self.points(), params, t)
@@ -417,6 +530,57 @@ mod tests {
                             assert_eq!(text(window.rollup(op, &[], 5)), text(direct));
                             compared += 1;
                         }
+                    }
+                }
+            }
+        }
+        assert!(compared > 10_000);
+    }
+
+    #[test]
+    fn windows_of_doubles_equal_the_sum_of_their_steps() {
+        let mut compared = 0;
+        for seed in 1..6 {
+            let samples = samples(false, seed);
+            let mut numbers = Numbers::new(samples[0].series.clone(), samples.len());
+            let mut state = seed;
+            for s in &samples {
+                let value = match Reading::of(&s.value).unwrap() {
+                    // Small enough to lose no digits, and not a whole number.
+                    Reading::Int(x) => {
+                        let x = (i128::from(x) - i128::from(i64::MAX)) as f64;
+                        let x = x.abs() + random(&mut state, 100) as f64 / 7.;
+                        Reading::Double(x.to_bits())
+                    }
+                    other => other,
+                };
+                numbers.push(s.event_ns, s.start_ns, value);
+            }
+            let data = SeriesData::Numbers(numbers);
+            let all = Observed::columns(&data);
+            assert!(all.growth(0, 0).is_some());
+            for lo in 0..samples.len() {
+                for hi in lo + 1..=(lo + 25).min(samples.len()) {
+                    if all.stale.iter().any(|i| (lo..hi).contains(i)) {
+                        break;
+                    }
+                    let window = Samples::Window(&all, lo, hi);
+                    for op in [
+                        "rate",
+                        "irate",
+                        "increase",
+                        "resets",
+                        "sum_over_time",
+                        "avg_over_time",
+                        "min_over_time",
+                        "max_over_time",
+                        "count_over_time",
+                    ] {
+                        let op = Rollup::new(op).unwrap();
+                        let bits = |r: Estimate<Point>| r.map(|p| p.value.to_bits());
+                        let direct = rollup(op, &window.points(), &[], 5);
+                        assert_eq!(bits(window.rollup(op, &[], 5)), bits(direct));
+                        compared += 1;
                     }
                 }
             }

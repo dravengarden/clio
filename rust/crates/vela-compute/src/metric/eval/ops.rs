@@ -3,7 +3,7 @@ use super::{
     Point, Positions, Quality, Result, Rows, Series, error, restarted, without,
 };
 pub(super) type Estimate<T> = std::result::Result<T, &'static str>;
-fn key(i: usize, n: &Node, l: &Labels, labels: &mut Interner) -> Labels {
+pub(super) fn key(i: usize, n: &Node, l: &Labels, labels: &mut Interner) -> Labels {
     labels.derive(i, Derive::Key, l, |l| select(n, l))
 }
 fn select(n: &Node, l: &LabelSet) -> LabelSet {
@@ -138,6 +138,18 @@ pub(super) fn binary<'a>(
         rows.push(Series::single(labels, Point::new(t, x)));
     }
     Ok(rows)
+}
+/// As [`statistic`], for those that need no list of the values.
+pub(super) fn folded(op: &str, xs: impl ExactSizeIterator<Item = f64>) -> Option<f64> {
+    let len = xs.len() as f64;
+    Some(match op {
+        "count" => len,
+        "sum" => xs.sum(),
+        "avg" => xs.sum::<f64>() / len,
+        "min" => xs.fold(f64::INFINITY, f64::min),
+        "max" => xs.fold(f64::NEG_INFINITY, f64::max),
+        _ => return None,
+    })
 }
 pub(super) fn statistic(op: &str, mut xs: Vec<f64>, p: &[f64]) -> Estimate<f64> {
     let len = xs.len() as f64;

@@ -18,13 +18,14 @@ use std::{
     sync::Arc,
 };
 use vela_core::{Coverage, raw::Sample};
+mod fused;
 mod labels;
 mod observed;
 mod ops;
 pub use labels::Labels;
 use labels::{Derive, Interner, Positions, sort_key, without};
 pub(super) use observed::restarted;
-use observed::{Observed, Samples};
+use observed::{Bounds, Observed, Samples, Window};
 use ops::Rollup;
 use ops::{aggregate, binary, distribution};
 
@@ -212,7 +213,26 @@ static SPEED: Speed = Speed::new(200_000);
 /// Enough windows for a thread to take at a time.
 const WINDOWS: u64 = 1024;
 impl Checked {
+    fn bounds(&self, i: usize, start: u64, end: u64, pre: bool) -> Bounds {
+        let instant = self.plan.nodes[i].window_ms == 0;
+        let from = if instant || pre {
+            start.saturating_sub(self.plan.lookback_ms * 1_000_000)
+        } else {
+            start.saturating_add(1)
+        };
+        Bounds {
+            from,
+            start,
+            end,
+            instant,
+            pre,
+        }
+    }
     pub fn run(&self, grid: Grid, data: &Dataset, pace: &Pacer) -> Result<Output> {
+        self.run_with(grid, data, pace, true)
+    }
+    /// `fuse` only says how to evaluate. The answer is the same.
+    fn run_with(&self, grid: Grid, data: &Dataset, pace: &Pacer, fuse: bool) -> Result<Output> {
         self.admit(grid, super::Bounds::default(), pace.limits.max_memory_bytes)?;
         let mut labels = Interner::default();
         let observed: HashMap<&LabelSet, _> = data
@@ -256,8 +276,8 @@ impl Checked {
         } else {
             pace.limits.max_threads
         };
-        let mut out = None;
-        if threads > 1 && windows > 2 * WINDOWS {
+        let mut out = fuse.then(|| input.fuse(grid, steps, threads)).flatten();
+        if out.is_none() && threads > 1 && windows > 2 * WINDOWS {
             out = input.parallel(grid, steps, windows / steps, threads);
         }
         let mut out = out.unwrap_or_else(|| {
@@ -631,12 +651,8 @@ impl<'a> Eval<'a> {
         Ok(rows)
     }
     fn select(&mut self, i: usize, start: u64, end: u64, pre: bool) -> Rows<'a> {
-        let instant = self.c.plan.nodes[i].window_ms == 0;
-        let from = if instant || pre {
-            start.saturating_sub(self.c.plan.lookback_ms * 1_000_000)
-        } else {
-            start.saturating_add(1)
-        };
+        let bounds = self.c.bounds(i, start, end, pre);
+        let Bounds { from, instant, .. } = bounds;
         let selected = Arc::clone(&self.selected);
         let selected = selected.get(&i).map_or(&[][..], Vec::as_slice);
         let mut rows = Vec::with_capacity(selected.len());
@@ -644,29 +660,11 @@ impl<'a> Eval<'a> {
         let mut hints = std::mem::take(&mut self.hints[i]);
         hints.resize(selected.len(), [0; 2]);
         for (k, (labels, all)) in selected.iter().enumerate() {
-            let hi = all.until(end, hints[k][1]);
-            let mut lo = all.until(start, hints[k][0]).min(hi);
-            hints[k] = [lo, hi];
-            if instant || pre {
-                lo = lo.saturating_sub(1);
-            }
-            if lo < hi && all.at(lo) < from {
-                lo += 1;
-            }
-            // A marker ends what was before it.
-            if let Some(j) = all.stale.iter().rfind(|j| **j < hi)
-                && *j >= lo
-            {
-                lo = j + 1;
-                if pre && lo < hi {
-                    self.q.note(Coverage::Partial, "stale_boundary");
-                }
-            }
-            if lo == hi || pre && all.at(hi - 1) <= start {
+            let Some(Window { lo, hi, lost }) = all.window(bounds, &mut hints[k]) else {
                 continue;
-            }
-            if pre && all.at(lo) > start {
-                self.q.note(Coverage::Partial, "lost_predecessor");
+            };
+            for reason in lost.into_iter().flatten() {
+                self.q.note(Coverage::Partial, reason);
             }
             count += (hi - lo) as u64;
             if !instant && count > self.c.plan.limits.max_window_samples
