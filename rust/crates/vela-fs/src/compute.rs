@@ -1031,8 +1031,8 @@ pub fn visit_committed(
     visit_committed_matching(dir, from, strict, None, pace, visit)
 }
 
-/// Like [`visit_committed`], optionally skipping trusted v7 sealed segments whose
-/// verified segment/block metadata proves no record can match `spec`.
+/// Like [`visit_committed`], optionally leaving out sealed records that cannot
+/// match `spec`. Positions need not have their bytes then.
 pub fn visit_committed_matching(
     dir: &Path,
     from: u64,
@@ -1042,7 +1042,10 @@ pub fn visit_committed_matching(
     mut visit: impl FnMut(&Position, &vela_core::LogRecord, Option<&vela_core::Definition>),
 ) -> Result<Vec<String>, FsError> {
     use layout::StoreName;
-    let listing = layout::list(dir)?;
+    let listing = match spec {
+        Some(_) => layout::list_for_query(dir, Some(pace))?,
+        None => layout::list(dir)?,
+    };
     let mut bad = listing.unreadable;
     let mut files = listing
         .segments
@@ -1055,20 +1058,48 @@ pub fn visit_committed_matching(
         StoreName::Index(_) => None,
     };
     files.sort_by_key(|(p, _)| generation(p));
-    for (path, meta) in files {
+    for (mut path, mut meta) in files {
+        if pace.expired() {
+            break;
+        }
         let gen_num = generation(&path).unwrap_or(0);
-        if let (Some(m), Some(spec)) = (meta.as_ref(), spec)
-            && m.version >= 7
-            && m.trust_for(&path) == MetaTrust::Trusted
-            && (!m.matches_query(spec)
-                || crate::blocks::Blocks::open(dir, gen_num, Some(pace))
-                    .and_then(|bm| bm.blocks)
-                    .is_some_and(|blocks| !blocks.select(spec, Some(pace)).contains(&true)))
-        {
-            if pace.expired() {
-                break;
+        if let Some(spec) = spec {
+            if meta.is_none()
+                && !path.exists()
+                && let Some((sealed, index)) = layout::sealed_since(&path, Some(pace))
+            {
+                (path, meta) = (sealed, Some(index));
             }
-            continue;
+            if let Some(blocks) = meta.as_ref().and_then(|meta| meta.blocks.clone()) {
+                let keep = blocks.select(spec, Some(pace));
+                if !keep.contains(&true) {
+                    continue;
+                }
+                if let Some(records) = blocks.records_in_columns() {
+                    let wanted = Wanted {
+                        keep,
+                        records,
+                        test: crate::LinePrefilter::from_query(spec).rows,
+                    };
+                    bad += usize::from(
+                        !visit_columns(&blocks, &wanted, gen_num, pace, &mut visit)
+                            && !pace.expired(),
+                    );
+                    continue;
+                }
+                // All of it is read by its own index.
+                meta = layout::read_index(dir, gen_num, Some(pace));
+                if meta.is_none() {
+                    bad += 1;
+                    continue;
+                }
+            } else if let Some(m) = &meta
+                && m.version >= 7
+                && m.trust_for(&path) == MetaTrust::Trusted
+                && !m.matches_query(spec)
+            {
+                continue;
+            }
         }
         let ok = visit_file(&path, meta.as_ref(), gen_num, strict, pace, &mut visit);
         if pace.expired() {
@@ -1079,6 +1110,122 @@ pub fn visit_committed_matching(
     let mut reasons = reasons(dir, bad, from);
     pace.report(&mut reasons);
     Ok(reasons)
+}
+
+/// What to read of a columnar segment.
+struct Wanted {
+    keep: Vec<bool>,
+    /// In each block.
+    records: Vec<usize>,
+    test: crate::col::file::RowTest,
+}
+
+/// As [`visit_file`], but only those records that may be wanted. Returns
+/// `false` if a block that was needed is damaged.
+fn visit_columns(
+    blocks: &Blocks,
+    wanted: &Wanted,
+    generation: u64,
+    pace: &Pacer,
+    visit: &mut impl FnMut(&Position, &vela_core::LogRecord, Option<&vela_core::Definition>),
+) -> bool {
+    use vela_core::Line;
+    let Ok(mut reader) = blocks.reader() else {
+        return false;
+    };
+    let mut pos = Position {
+        marker_byte: 0,
+        generation,
+        epoch: None,
+        start_byte: 0,
+        end_byte: 0,
+        last_ordinal: 0,
+    };
+    let mut defs = std::collections::BTreeMap::new();
+    // The ordinal that the first record of the block has, or would have.
+    let mut first = 0_u64;
+    let last = wanted.keep.iter().rposition(|&keep| keep).unwrap_or(0);
+    for (number, &records) in wanted.records.iter().enumerate().take(last + 1) {
+        if !pace.batch(0) {
+            return false;
+        }
+        // An epoch starts the count again, so each has to be seen.
+        let mut epochs = Vec::new();
+        let Ok(marks) = reader.marks(number) else {
+            return false;
+        };
+        for (before, mark) in marks {
+            if let Some(Line::Epoch(epoch, start)) = vela_core::classify(&mark) {
+                epochs.push((before as u64, epoch, start));
+            }
+        }
+        let mut epochs = epochs.into_iter().peekable();
+        // Records before the current epoch in this block.
+        let mut skipped = 0;
+        if wanted.keep[number] {
+            let Ok(text) = reader.read_matching(number, Some(&wanted.test)) else {
+                return false;
+            };
+            if text.reset {
+                defs.clear();
+            }
+            for line in text.definitions {
+                if let Some(Line::Definition(id, def)) = vela_core::classify(line) {
+                    defs.insert(id, def);
+                }
+            }
+            let mut others = 0;
+            for (at, line) in text.lines.lines().enumerate() {
+                let at = text.numbers.as_ref().map_or(at, |all| all[at] as usize);
+                if at % 256 == 255 && !pace.batch(0) {
+                    return false;
+                }
+                let record = match vela_core::classify(line) {
+                    Some(Line::Record(record)) => record,
+                    Some(Line::Legacy(row)) => {
+                        vela_core::LogRecord::from_row(&row, row.ts_ms.saturating_mul(1_000_000))
+                    }
+                    Some(Line::Definition(id, def)) => {
+                        defs.insert(id, def);
+                        others += 1;
+                        continue;
+                    }
+                    Some(_) => {
+                        others += 1;
+                        continue;
+                    }
+                    None if line.trim().is_empty() => {
+                        others += 1;
+                        continue;
+                    }
+                    None => return false,
+                };
+                let row = (at - others) as u64;
+                while let Some((before, epoch, start)) = epochs.next_if(|next| next.0 <= row) {
+                    (skipped, first) = (before, start);
+                    pos.epoch = Some(epoch);
+                }
+                let Some(ordinal) = first.checked_add(row - skipped) else {
+                    return false;
+                };
+                pos.last_ordinal = ordinal;
+                let def = record.res.and_then(|id| defs.get(&id));
+                if record.res.is_some() && def.is_none() {
+                    return false;
+                }
+                visit(&pos, &record, def);
+            }
+        }
+        for (before, epoch, start) in epochs {
+            (skipped, first) = (before, start);
+            pos.epoch = Some(epoch);
+        }
+        let Some(next) = first.checked_add(records as u64 - skipped) else {
+            return false;
+        };
+        first = next;
+    }
+    true
 }
 
 /// Read one generation in ordinal order. Returns `false` when it is damaged.

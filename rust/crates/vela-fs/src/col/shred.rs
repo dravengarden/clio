@@ -945,9 +945,16 @@ pub(crate) struct Others {
 }
 
 impl Others {
-    /// Those that are no definition of the segment.
-    pub(crate) fn unknown(&self) -> impl Iterator<Item = &[u8]> {
-        (0..self.texts.len()).map(|at| self.texts.get(at))
+    /// Those that are no definition of the segment, with the number of records
+    /// before each in the block.
+    pub(crate) fn unknown(&self) -> impl Iterator<Item = (usize, &[u8])> {
+        let others = self.is_other.iter().enumerate();
+        let others = others.filter(|(_, other)| **other);
+        let others = others.zip(&self.known).enumerate();
+        others.filter_map(|(before, ((line, _), known))| {
+            let text = known.err()?;
+            Some((line - before, self.texts.get(text as usize)))
+        })
     }
 }
 

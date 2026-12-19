@@ -17,6 +17,7 @@ use crate::bloom::{KeyHash, double_hash, double_hash_ascii_lower, splitmix64};
 use crate::cache::{self, Identity};
 use crate::col::file::{Footer, Reader as ColumnReader, RowTest};
 use crate::col::fuse::{Domain, Filter as Fuse, key, pair};
+use crate::col::shred::{Column, Part};
 use crate::col::{index, token};
 use crate::{SegmentMeta, fs_security, layout, seal};
 pub(crate) use build::BlocksBuilder;
@@ -773,6 +774,14 @@ impl Blocks {
         }
     }
 
+    /// The number of records of each block, if none is kept as a line.
+    pub(crate) fn records_in_columns(&self) -> Option<Vec<usize>> {
+        let blocks = self.columns.as_ref()?.blocks.iter();
+        blocks
+            .map(|(counted, parts)| (counted.records == parts.rows as u64).then_some(parts.rows))
+            .collect()
+    }
+
     pub(crate) fn reader(&self) -> io::Result<BlockReader<'_>> {
         let file = fs_security::open_regular_file_read(&self.payload)?;
         if file.metadata()?.len() != self.payload_len {
@@ -1033,6 +1042,25 @@ pub(crate) struct Text<'a> {
 }
 
 impl BlockReader<'_> {
+    /// Lines of a columnar block that are neither records nor definitions,
+    /// with the number of records before each.
+    pub(crate) fn marks(&mut self, number: usize) -> io::Result<Vec<(usize, String)>> {
+        let (Some(footer), Some(columns)) = (&self.index.columns, &mut self.columns) else {
+            return Err(damaged());
+        };
+        let parts = &footer.blocks[number].1;
+        if parts.rows == parts.lines {
+            return Ok(Vec::new());
+        }
+        let found = columns.columns(footer, number, |id| id.0 == Part::Other)?;
+        let Some((_, Column::Others(others))) = found.first() else {
+            return Err(damaged());
+        };
+        let text = |text: &[u8]| String::from_utf8(text.to_vec()).map_err(|_| damaged());
+        let marks = others.unknown();
+        marks.map(|(at, mark)| Ok((at, text(mark)?))).collect()
+    }
+
     /// An error concerns this block only.
     pub(crate) fn read(&mut self, number: usize) -> io::Result<Text<'_>> {
         self.read_matching(number, None)

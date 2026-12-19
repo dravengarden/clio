@@ -369,3 +369,58 @@ fn an_active_file_that_is_sealed_after_it_was_listed_is_read_as_a_segment() {
     assert_eq!(path, dir.join(col_name(1)));
     assert!(meta.blocks.is_some());
 }
+
+#[test]
+fn matching_records_keep_the_positions_they_have_in_the_whole_file() {
+    let tmp = TempDir::new("positions");
+    let dir = &tmp.0;
+    let mut all = lines();
+    // Epochs in, before and after blocks that are read, and twice in a row.
+    for (at, start) in [
+        (8999, 5),
+        (7000, 900),
+        (4096, 40),
+        (4096, 7),
+        (30, 1),
+        (0, 70),
+    ] {
+        let epoch = format!("{:032x}", at + start);
+        all.insert(
+            at,
+            format!("{{\"vela_def\":\"epoch\",\"epoch\":\"{epoch}\",\"start_ordinal\":{start}}}"),
+        );
+    }
+    all.insert(5000, "{\"vela_def\":\"future\"}".into());
+    for line in all.iter().filter(|line| line.contains("start_ordinal")) {
+        let epoch = vela_core::classify(line);
+        assert!(matches!(epoch, Some(vela_core::Line::Epoch(..))), "{line}");
+    }
+    sealed_v8(dir, 1, &all);
+    let visit = |spec: Option<&QuerySpec>| {
+        let mut seen = Vec::new();
+        let issues =
+            compute::visit_committed_matching(dir, 0, true, spec, &compute::fast(), |p, r, _| {
+                seen.push((
+                    (p.generation, p.epoch.clone(), p.last_ordinal),
+                    r.trace_id.clone(),
+                    r.received_unix_nano,
+                ));
+            });
+        (seen, issues.unwrap())
+    };
+    let (whole, issues) = visit(None);
+    assert_eq!((whole.len(), issues.len()), (9000, 0));
+    for at in [0, 3, 29, 30, 4090, 4096, 6999, 7001, 8990, 8999] {
+        let id = whole[at].1.clone().unwrap();
+        let spec = QuerySpec {
+            filter: Some(vela_core::Filter::parse(&format!("trace_id = '{id}'")).unwrap()),
+            ..QuerySpec::default()
+        };
+        let (seen, issues) = visit(Some(&spec));
+        assert_eq!(issues.len(), 0);
+        let wanted = whole.iter().filter(|r| r.1.as_ref() == Some(&id));
+        assert_eq!(seen, wanted.cloned().collect::<Vec<_>>(), "{at}");
+    }
+    let (seen, _) = visit(Some(&QuerySpec::default()));
+    assert_eq!(seen, whole);
+}

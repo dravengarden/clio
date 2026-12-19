@@ -237,6 +237,16 @@ pub(crate) fn list_paced(
 pub(crate) fn list_within(dir: &Path, budget: &mut usize) -> Result<Listing, FsError> {
     list_with(dir, None, |_| None, Some(budget))
 }
+/// What the index file of a generation says.
+pub(crate) fn read_index(
+    dir: &Path,
+    n: u64,
+    pace: Option<&vela_compute::Pacer>,
+) -> Option<SegmentMeta> {
+    let path = dir.join(idx_name(n));
+    let data = crate::compute::bounded(&path, MAX_INDEX_FILE_BYTES, pace).ok()?;
+    serde_json::from_slice(&data).ok()
+}
 fn list_with(
     dir: &Path,
     pace: Option<&vela_compute::Pacer>,
