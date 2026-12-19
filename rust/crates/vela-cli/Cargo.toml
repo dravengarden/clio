@@ -38,7 +38,6 @@ toml.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 tokio = { workspace = true, features = ["process"] }
 libc.workspace = true
-mimalloc = { version = "0.1", default-features = false }
 flate2.workspace = true
 rustls.workspace = true
 webpki-roots.workspace = true
@@ -46,6 +45,9 @@ ureq.workspace = true
 httparse = "1"
 httpdate = "1"
 sha2.workspace = true
+
+[target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]
+mimalloc = { version = "0.1" }
 
 [lints]
 workspace = true
