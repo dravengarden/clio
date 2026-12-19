@@ -246,13 +246,59 @@ A healthy stream contains `owner.lock`, `policy.json`, one or a few
 Lingering `*.tmp` files or a segment without an index are cleaned up by the
 next owner start.
 
+## Per-stream configuration overrides (`[[streams]]`)
+
+Global defaults in `[signals.logs]` and `[signals.traces]` accept `sync_interval`
+(default `"250ms"`, `"0s"` for per-batch `fsync`) and `seal_idle` (default
+`"60s"`, `"0s"` to disable live idle sealing). Individual services or service
+prefixes can override global defaults via `[[streams]]` while inheriting every
+omitted field:
+
+```toml
+[signals.logs]
+max_age = "72h"
+sync_interval = "250ms"
+seal_idle = "60s"
+
+[signals.traces]
+mode = "off"
+seal_idle = "60s"
+
+[[streams]]
+service = "agent-*"
+max_age = "0"          # age-unlimited; bounded by max_bytes and global_max_bytes
+max_bytes = "2 GiB"
+sync_interval = "0s"   # per-batch durability fsync
+seal_idle = "30s"
+traces = { mode = "full" }
+
+[[streams]]
+service = "agent-critical"
+signal = "traces"
+traces = { mode = "errors_slow", slow_threshold_ms = 250 }
+```
+
+- **Selector syntax:** exact canonical `service.name` or a single trailing prefix
+  glob (`"<prefix>*"` with a non-empty literal prefix). Optional `signal`
+  (`"logs" | "traces" | "metrics"`) narrows the override; omitting `signal`
+  matches all signals.
+- **Precedence:** exact `service` match beats prefix globs; among prefix globs
+  the longest literal prefix wins; for identical `service` selectors, a
+  signal-specific entry beats a signal-omitted entry. Duplicate `(service, signal)`
+  selectors and `traces` overrides on `signal = "logs" | "metrics"` are rejected
+  by `vela config check`.
+- **Shortened `max_age` warning:** when `vela config check` detects that a
+  stream's effective `max_age` is shorter than its existing on-disk `policy.json`
+  (or changes from unlimited `"0"` to finite) and on-disk bytes would immediately
+  become eligible for reclamation, it emits a warning without failing preflight.
+
 ## Who maintains a stream
 
-Rotation, compression, and retention are done by the **owner**:
+Rotation, compression, idle sealing, and retention are done by the **owner**:
 
 | Owner | Maintenance |
 | --- | --- |
-| `vela serve` (or a Rust application with `AsyncLogWriter`) | Background thread: compression after rotation, retention every minute |
+| `vela serve` (or a Rust application with `AsyncLogWriter`) | Background maintenance loop: live idle sealing (`seal_idle`, >= 64 KiB active generation), compression after rotation, and retention every minute |
 | Nobody (for example a stream written only by `vela emit --dir`) | Run `vela maintain` periodically |
 
 `vela maintain` takes ownership for its run. If another process owns the

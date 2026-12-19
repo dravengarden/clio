@@ -66,6 +66,9 @@ pub struct Scan {
     /// Minimum severity.
     #[arg(long, value_parser = parse_level)]
     level: Option<Severity>,
+    /// Restrict `--data-dir` discovery to a single signal (`all`, `logs`, or `traces`).
+    #[arg(long, value_parser = ["all", "logs", "traces"])]
+    signal: Option<String>,
 }
 
 fn parse_level(value: &str) -> Result<Severity, String> {
@@ -73,6 +76,13 @@ fn parse_level(value: &str) -> Result<Severity, String> {
 }
 
 impl Scan {
+    fn signal_filter(&self) -> vela_fs::SignalFilter {
+        match self.signal.as_deref() {
+            Some("logs") => vela_fs::SignalFilter::Logs,
+            Some("traces") => vela_fs::SignalFilter::Traces,
+            _ => vela_fs::SignalFilter::All,
+        }
+    }
     fn filters(&self) -> QuerySpec {
         let now = vela_fs::now_epoch_ms();
         let to_ms = self.to.as_deref().map(|s| parse_time_arg(s, now, "to"));
@@ -447,6 +457,7 @@ pub fn plan(action: Action) -> Result<()> {
                     || scan.level.is_some()
                     || scan.service.is_some()
                     || scan.contains.is_some()
+                    || scan.signal.is_some()
                 {
                     invalid_limit("use metric label selectors for raw queries")
                 }
@@ -528,8 +539,14 @@ pub fn plan(action: Action) -> Result<()> {
                 attempts = Some(q.sources_tried);
                 out
             } else if let Some(root) = &scan.data_dir {
-                vela_fs::compute::data_scan(root, &checked, &pace, &spec)
-                    .unwrap_or_else(|e| unavailable(e))
+                vela_fs::compute::data_scan_signal(
+                    root,
+                    scan.signal_filter(),
+                    &checked,
+                    &pace,
+                    &spec,
+                )
+                .unwrap_or_else(|e| unavailable(e))
             } else {
                 vela_fs::compute::filtered_scan(&scan.dir, &checked, &pace, &spec)
                     .unwrap_or_else(|e| unavailable(e))
@@ -591,7 +608,7 @@ pub fn schema(scan: &Scan, options: &Offline) -> Result<()> {
         )
     } else {
         let (catalog, reasons) = if let Some(root) = &scan.data_dir {
-            vela_fs::compute::data_schema(root, &pace, &spec)
+            vela_fs::compute::data_schema_signal(root, scan.signal_filter(), &pace, &spec)
         } else {
             vela_fs::compute::filtered_schema(&scan.dir, &pace, &spec)
         }

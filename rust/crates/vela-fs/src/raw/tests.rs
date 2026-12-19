@@ -1686,7 +1686,7 @@ fn streamed_time_window_keeps_scan_limits_and_bounds_retained_rows() {
     assert_eq!(append(&mut w, samples).accepted.len(), 5002);
     w.compact(B).unwrap();
     let mut plan:MetricPlanV1=serde_json::from_str(r#"{"version":1,"lookback_ms":1,"nodes":[{"op":"select","matchers":[{"key":"__name__","op":"=","value":"requests"}]}]}"#).unwrap();
-    plan.limits.max_intermediate_bytes = 1 << 20;
+    plan.limits.max_intermediate_bytes = 512 << 10;
     let grid = Grid {
         from_ms: 50,
         to_ms: 50,
@@ -1703,7 +1703,7 @@ fn streamed_time_window_keeps_scan_limits_and_bounds_retained_rows() {
         let footer = u64::from_le_bytes(bytes[bytes.len() - 8..].try_into().unwrap());
         assert_eq!(cost.bounds.decoded_bytes, f.decoded as u64 - footer);
         assert_eq!(cost.selected_series, 1);
-        assert!(cost.intermediate_bytes <= 1 << 20);
+        assert!(cost.intermediate_bytes <= 512 << 10);
         assert_eq!(snap.records.len(), usize::from(!explain));
     }
     let many = Grid {
@@ -2754,4 +2754,307 @@ fn unset_overlap_bounds_fit_the_resident_budget() {
         };
         assert!(limits.validate().is_err());
     }
+}
+
+#[test]
+fn metric_planner_narrows_wal_and_admits_multi_thousand_series_range_queries() {
+    use vela_compute::{Limits as ComputeLimits, metric::MetricPlanV1};
+
+    let d = Temp::new();
+    let limits = Limits {
+        max_series: 16_000,
+        max_labels: 16_000,
+        resident_bytes: 32 << 20,
+        ..Limits::default()
+    };
+    let base_ns = 1_700_000_000_u64 * 1_000_000_000;
+    let mut w = Writer::open(&d.0, EvidenceAccess::Private, limits, base_ns).unwrap();
+
+    // Build 3,500+ series:
+    // - 20 instances x 16 CPUs x 8 modes = 2,560 `node_cpu_seconds_total` counter series
+    // - 20 instances x 1 `node_memory_MemAvailable_bytes` gauge series
+    // - 1,000 background noise series
+    // Spanning 2 hours (1h compacted into binary block + 1h in live WAL frames) plus an
+    // out-of-range WAL frame 3 hours earlier.
+    let modes = [
+        "idle", "user", "system", "iowait", "irq", "softirq", "steal", "nice",
+    ];
+    let make_series = |name: &str, inst: &str, extra: &[(&str, &str)], counter: bool| {
+        let mut labels = BTreeMap::new();
+        labels.insert("instance".into(), inst.into());
+        for (k, v) in extra {
+            labels.insert((*k).into(), (*v).into());
+        }
+        Arc::new(Series {
+            service: "node".into(),
+            resource: BTreeMap::from([("service.instance.id".into(), inst.into())]).into(),
+            resource_schema: String::new().into(),
+            scope: String::new(),
+            scope_version: String::new(),
+            scope_schema: String::new(),
+            scope_labels: BTreeMap::new(),
+            name: name.into(),
+            unit: String::new().into(),
+            labels,
+            kind: if counter {
+                vela_core::raw::Kind::Sum {
+                    temporality: vela_core::raw::Temporality::Cumulative,
+                    monotonic: true,
+                }
+            } else {
+                vela_core::raw::Kind::Gauge
+            },
+        })
+    };
+    let mut cpu_series = Vec::new();
+    let mut mem_series = Vec::new();
+    for t in 0..20 {
+        let inst = format!("node-{t:03}:9100");
+        mem_series.push(make_series(
+            "node_memory_MemAvailable_bytes",
+            &inst,
+            &[],
+            false,
+        ));
+        for c in 0..16 {
+            let cpu = c.to_string();
+            for m in modes {
+                cpu_series.push(make_series(
+                    "node_cpu_seconds_total",
+                    &inst,
+                    &[("cpu", &cpu), ("mode", m)],
+                    true,
+                ));
+            }
+        }
+    }
+    let noise_series: Vec<Arc<Series>> = (0..1000)
+        .map(|i| make_series(&format!("noise_metric_{i}"), "node-000:9100", &[], false))
+        .collect();
+
+    let mk_sample = |series: &Arc<Series>, ts_ns: u64, v: f64| Sample {
+        series: Arc::clone(series),
+        start_ns: base_ns,
+        event_ns: ts_ns,
+        received_ns: ts_ns,
+        explicit_time: true,
+        flags: 0,
+        value: V::Double(v.to_bits()),
+    };
+
+    let b = Budget {
+        cap: 512 << 20,
+        now_ns: base_ns + 5 * HOUR,
+        cutoff_ns: 0,
+        peak: 128 << 20,
+        ..B
+    };
+
+    // 1. First hour (base_ns .. base_ns + 1h) -> compact into binary block.
+    for step in 0..12_u64 {
+        let ts = base_ns + step * 300_000_000_000;
+        let mut batch =
+            Vec::with_capacity(cpu_series.len() + mem_series.len() + noise_series.len());
+        for s in &mem_series {
+            batch.push(Ok(mk_sample(s, ts, 1024.0 + step as f64)));
+        }
+        for s in &cpu_series {
+            batch.push(Ok(mk_sample(s, ts, (step * 300) as f64)));
+        }
+        for s in &noise_series {
+            batch.push(Ok(mk_sample(s, ts, step as f64)));
+        }
+        w.append(batch, [], b).unwrap();
+    }
+    w.compact(b).unwrap();
+
+    // 2. Second hour: append steps 12..24 at real-time now_ns so the tail remains in live WAL
+    // frames (not auto-closed into a block), plus an out-of-range WAL frame at +2h30m.
+    for step in 12..24_u64 {
+        let ts = base_ns + step * 300_000_000_000;
+        let mut batch =
+            Vec::with_capacity(cpu_series.len() + mem_series.len() + noise_series.len());
+        for s in &mem_series {
+            batch.push(Ok(mk_sample(s, ts, 1024.0 + step as f64)));
+        }
+        for s in &cpu_series {
+            batch.push(Ok(mk_sample(s, ts, (step * 300) as f64)));
+        }
+        for s in &noise_series {
+            batch.push(Ok(mk_sample(s, ts, step as f64)));
+        }
+        w.append(batch, [], Budget { now_ns: ts, ..b }).unwrap();
+    }
+    // Out-of-range WAL frame at +2h30m (must be excluded from scanned sample counts).
+    let far_ts = base_ns + 2 * HOUR + 1_800_000_000_000;
+    w.append(
+        noise_series
+            .iter()
+            .map(|s| Ok(mk_sample(s, far_ts, 99.0)))
+            .collect::<Vec<_>>(),
+        [],
+        Budget {
+            now_ns: far_ts,
+            ..b
+        },
+    )
+    .unwrap();
+    drop(w);
+
+    let perf = Pacer::new(
+        ComputeLimits {
+            profile: Some("performance".into()),
+            ..Default::default()
+        }
+        .resolve()
+        .unwrap(),
+        false,
+    );
+
+    // Verify we have both compacted binary blocks and live WAL frames on disk.
+    let manifest = d.manifest();
+    assert!(manifest.frames.iter().any(|f| f.block));
+    assert!(manifest.frames.iter().any(|f| !f.block));
+    let total_wal_samples: u64 = manifest
+        .frames
+        .iter()
+        .filter(|f| !f.block)
+        .map(|f| f.count)
+        .sum();
+    assert!(
+        total_wal_samples > 1_000,
+        "expected > 1000 live WAL samples, got {total_wal_samples}"
+    );
+    let max_block_ns = manifest
+        .frames
+        .iter()
+        .filter(|f| f.block)
+        .map(|f| f.max_ns)
+        .max()
+        .unwrap();
+    let wal_only_from_ms = (max_block_ns / 1_000_000) + 120_000;
+    let at_ms = (base_ns + 23 * 300_000_000_000) / 1_000_000;
+    let wal_window_ms = at_ms.saturating_sub(wal_only_from_ms);
+    assert!(wal_window_ms >= 300_000, "wal_window_ms={wal_window_ms}");
+
+    // A1. Single-series WAL query must narrow WAL frames BEFORE check_scan even with
+    // a tiny max_scanned_samples limit far smaller than total WAL samples,
+    // and exclude out-of-range WAL frames.
+    let mut wal_single_plan: MetricPlanV1 = serde_json::from_str(&format!(
+        r#"{{
+            "version": 1,
+            "lookback_ms": 60000,
+            "nodes": [
+                {{"op": "select", "window_ms": {wal_window_ms}, "matchers": [
+                    {{"key": "__name__", "op": "=", "value": "node_memory_MemAvailable_bytes"}},
+                    {{"key": "instance", "op": "=", "value": "node-007:9100"}}
+                ]}},
+                {{"op": "count_over_time", "args": [0]}}
+            ]
+        }}"#
+    ))
+    .unwrap();
+    wal_single_plan.limits.max_scanned_samples = 500;
+    let wal_single_checked = wal_single_plan.check().unwrap();
+    let single_grid = Grid {
+        from_ms: at_ms,
+        to_ms: at_ms,
+        step_ms: 60_000,
+    };
+    let (wal_snap, wal_series, wal_cost) =
+        metric_series(&d.0, &wal_single_checked, single_grid, &perf, false)
+            .expect("single-series WAL range must narrow WAL before check_scan");
+    assert_eq!(wal_snap.coverage, Coverage::Complete);
+    assert_eq!(wal_series.len(), 1);
+    let wal_cost = wal_cost.unwrap();
+    assert_eq!(wal_cost.selected_series, 1);
+    assert!(
+        wal_cost.bounds.samples > 0 && wal_cost.bounds.samples <= 12,
+        "WAL narrowing + out-of-range exclusion must keep only matching WAL samples: {}",
+        wal_cost.bounds.samples
+    );
+
+    // A2. Single-series 1h range spanning both compacted binary blocks and WAL frames
+    // admits cleanly under default limits with WAL frames narrowed before check_scan.
+    let single_plan: MetricPlanV1 = serde_json::from_str(
+        r#"{
+            "version": 1,
+            "nodes": [
+                {"op": "select", "window_ms": 3600000, "matchers": [
+                    {"key": "__name__", "op": "=", "value": "node_memory_MemAvailable_bytes"},
+                    {"key": "instance", "op": "=", "value": "node-007:9100"}
+                ]},
+                {"op": "count_over_time", "args": [0]}
+            ]
+        }"#,
+    )
+    .unwrap();
+    let single_checked = single_plan.check().unwrap();
+    let (snap, series, cost) = metric_series(&d.0, &single_checked, single_grid, &perf, false)
+        .expect("single-series 1h range across blocks + WAL must admit under default limits");
+    assert_eq!(snap.coverage, Coverage::Complete);
+    assert_eq!(series.len(), 1);
+    let cost = cost.unwrap();
+    assert_eq!(cost.selected_series, 1);
+    assert!(
+        cost.bounds.samples < 80_000,
+        "WAL narrowing must exclude non-matching WAL series: {}",
+        cost.bounds.samples
+    );
+
+    // B. visit_diagnostic must ALSO narrow WAL frames before check_scan.
+    let mut diag_plan: MetricPlanV1 = serde_json::from_str(
+        r#"{
+            "version": 1,
+            "nodes": [{"op": "select", "matchers": [
+                {"key": "__name__", "op": "=", "value": "node_memory_MemAvailable_bytes"},
+                {"key": "instance", "op": "=", "value": "node-007:9100"}
+            ]}]
+        }"#,
+    )
+    .unwrap();
+    diag_plan.limits.max_scanned_samples = 500;
+    let diag_checked = diag_plan.check().unwrap();
+    let diag_grid = Grid {
+        from_ms: wal_only_from_ms,
+        to_ms: at_ms,
+        step_ms: 60_000,
+    };
+    let mut diag_seen = 0_usize;
+    let diag_snap = visit_diagnostic(&d.0, &diag_checked, diag_grid, &perf, false, |_, _| {
+        diag_seen += 1;
+        true
+    })
+    .expect("visit_diagnostic must narrow WAL before check_scan")
+    .expect("diagnostic fold succeeded");
+    assert_eq!(diag_snap.coverage, Coverage::Complete);
+    assert!(diag_seen > 0 && diag_seen <= 12, "diag_seen={diag_seen}");
+
+    // C. Aggregated 1h range query (`sum by (mode) (rate(node_cpu_seconds_total[5m]))`) over
+    // 2,560 CPU series across blocks + WAL admits cleanly under default MetricLimits.
+    let agg_plan: MetricPlanV1 = serde_json::from_str(
+        r#"{
+            "version": 1,
+            "nodes": [
+                {"op": "select", "window_ms": 300000, "matchers": [
+                    {"key": "__name__", "op": "=", "value": "node_cpu_seconds_total"}
+                ]},
+                {"op": "rate", "args": [0]},
+                {"op": "sum", "args": [1], "grouping": "by", "labels": ["mode"]}
+            ]
+        }"#,
+    )
+    .unwrap();
+    let agg_checked = agg_plan.check().unwrap();
+    let agg_grid = Grid {
+        from_ms: at_ms - 3_600_000,
+        to_ms: at_ms,
+        step_ms: 60_000,
+    };
+    let (agg_snap, agg_series, agg_cost) =
+        metric_series(&d.0, &agg_checked, agg_grid, &perf, false)
+            .expect("aggregated 1h range over multi-thousand-series blocks+WAL must admit cleanly");
+    assert_eq!(agg_snap.coverage, Coverage::Complete);
+    assert_eq!(agg_series.len(), 2560);
+    assert!(agg_cost.unwrap().intermediate_bytes <= 256 << 20);
 }

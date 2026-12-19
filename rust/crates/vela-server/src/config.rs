@@ -27,45 +27,204 @@ pub struct VelaConfig {
     #[serde(default)]
     pub signals: SignalsConfig,
     #[serde(default)]
+    pub streams: Vec<StreamOverrideConfig>,
+    #[serde(default)]
     pub remote: RemoteConfig,
 }
 
 impl VelaConfig {
-    /// Build and validate the runtime `vela_fs::Policy` for log streams.
+    /// Build and validate the runtime `vela_fs::Policy` for log streams using global defaults.
     pub fn logs_policy(&self) -> Result<Policy, String> {
-        let retain_ms = parse_duration_ms(&self.signals.logs.max_age)?;
+        self.logs_policy_for_override(None)
+    }
+
+    /// Build and validate the runtime `vela_fs::Policy` for a log stream with an optional override.
+    pub fn logs_policy_for_override(
+        &self,
+        ov: Option<&StreamOverrideConfig>,
+    ) -> Result<Policy, String> {
+        let retain_raw = ov
+            .and_then(|o| o.max_age.as_deref())
+            .unwrap_or(&self.signals.logs.max_age);
+        let retain_ms = parse_zeroable_duration_ms(retain_raw)?;
+        if retain_ms > 0 && retain_ms < 60_000 {
+            return Err(format!(
+                "max_age `{retain_raw}` ({retain_ms} ms) must be 0 (unlimited) or >= 60s"
+            ));
+        }
         let rotate_ms = parse_duration_ms(&self.signals.logs.rotate_interval)?;
-        let max_bytes = parse_byte_size(&self.signals.logs.max_bytes_per_stream)?;
+        let max_bytes = parse_byte_size(
+            ov.and_then(|o| o.max_bytes.as_deref())
+                .unwrap_or(&self.signals.logs.max_bytes_per_stream),
+        )?;
         let segment_bytes = parse_byte_size(&self.signals.logs.segment_bytes)?;
+        let sync_interval_ms = parse_zeroable_duration_ms(
+            ov.and_then(|o| o.sync_interval.as_deref())
+                .unwrap_or(&self.signals.logs.sync_interval),
+        )?;
+        let seal_idle_raw = ov
+            .and_then(|o| o.seal_idle.as_deref())
+            .unwrap_or(&self.signals.logs.seal_idle);
+        let seal_idle_ms = parse_zeroable_duration_ms(seal_idle_raw)?;
+        if seal_idle_ms > 0 && seal_idle_ms < 1_000 {
+            return Err(format!(
+                "seal_idle `{seal_idle_raw}` ({seal_idle_ms} ms) must be 0s or >= 1s"
+            ));
+        }
         let policy = Policy {
             retain_seconds: retain_ms / 1000,
             max_bytes,
             segment_bytes,
             rotate_seconds: rotate_ms / 1000,
+            seal_idle_seconds: seal_idle_ms / 1000,
+            sync_interval_ms,
             ..Policy::default()
         };
         policy.validate().map_err(|e| e.to_string())?;
         Ok(policy)
     }
 
-    /// Build and validate the runtime `vela_fs::Policy` for trace streams.
+    /// Build and validate the runtime `vela_fs::Policy` for trace streams using global defaults.
     pub fn traces_policy(&self) -> Result<Policy, String> {
-        let retain_ms = parse_duration_ms(&self.signals.traces.max_age)?;
-        let max_bytes = parse_byte_size(&self.signals.traces.max_bytes_per_stream)?;
+        self.traces_policy_for_override(None)
+    }
+
+    /// Build and validate the runtime `vela_fs::Policy` for a trace stream with an optional override.
+    pub fn traces_policy_for_override(
+        &self,
+        ov: Option<&StreamOverrideConfig>,
+    ) -> Result<Policy, String> {
+        let retain_raw = ov
+            .and_then(|o| o.max_age.as_deref())
+            .unwrap_or(&self.signals.traces.max_age);
+        let retain_ms = parse_zeroable_duration_ms(retain_raw)?;
+        if retain_ms > 0 && retain_ms < 60_000 {
+            return Err(format!(
+                "max_age `{retain_raw}` ({retain_ms} ms) must be 0 (unlimited) or >= 60s"
+            ));
+        }
+        let max_bytes = parse_byte_size(
+            ov.and_then(|o| o.max_bytes.as_deref())
+                .unwrap_or(&self.signals.traces.max_bytes_per_stream),
+        )?;
+        let sync_interval_ms = parse_zeroable_duration_ms(
+            ov.and_then(|o| o.sync_interval.as_deref())
+                .unwrap_or(&self.signals.traces.sync_interval),
+        )?;
+        let seal_idle_raw = ov
+            .and_then(|o| o.seal_idle.as_deref())
+            .unwrap_or(&self.signals.traces.seal_idle);
+        let seal_idle_ms = parse_zeroable_duration_ms(seal_idle_raw)?;
+        if seal_idle_ms > 0 && seal_idle_ms < 1_000 {
+            return Err(format!(
+                "seal_idle `{seal_idle_raw}` ({seal_idle_ms} ms) must be 0s or >= 1s"
+            ));
+        }
         let retain_seconds = retain_ms / 1000;
         let segment_bytes = (max_bytes / 4)
             .clamp(64 * 1024, 8 * 1024 * 1024)
             .min(max_bytes / 2);
-        let rotate_seconds = 3600_u64.min(retain_seconds).max(1);
+        let rotate_seconds = if retain_seconds == 0 {
+            3600
+        } else {
+            3600_u64.min(retain_seconds).max(1)
+        };
         let policy = Policy {
             retain_seconds,
             max_bytes,
             segment_bytes,
             rotate_seconds,
+            seal_idle_seconds: seal_idle_ms / 1000,
+            sync_interval_ms,
             ..Policy::default()
         };
         policy.validate().map_err(|e| e.to_string())?;
         Ok(policy)
+    }
+
+    /// Find the highest-precedence `[[streams]]` override matching `(canonical_service, signal)`.
+    ///
+    /// Precedence: exact service match > longest literal prefix glob > signal-specific over
+    /// signal-omitted for identical selectors.
+    #[must_use]
+    pub fn matching_stream_override(
+        &self,
+        canonical_service: &str,
+        signal: StreamSignal,
+    ) -> Option<&StreamOverrideConfig> {
+        let mut best: Option<((bool, usize, bool), &StreamOverrideConfig)> = None;
+        for entry in &self.streams {
+            if entry.signal.is_some_and(|s| s != signal) {
+                continue;
+            }
+            let Ok(sel) = ServiceSelector::parse(&entry.service) else {
+                continue;
+            };
+            if !sel.matches(canonical_service) {
+                continue;
+            }
+            let (is_exact, prefix_len) = sel.precedence();
+            let key = (is_exact, prefix_len, entry.signal.is_some());
+            if best.as_ref().is_none_or(|(best_key, _)| key > *best_key) {
+                best = Some((key, entry));
+            }
+        }
+        best.map(|(_, entry)| entry)
+    }
+
+    /// Resolve effective log `Policy` for a canonical `service.name`.
+    pub fn logs_policy_for_service(&self, canonical_service: &str) -> Result<Policy, String> {
+        self.logs_policy_for_override(
+            self.matching_stream_override(canonical_service, StreamSignal::Logs),
+        )
+    }
+
+    /// Resolve effective trace `Policy` for a canonical `service.name`.
+    pub fn traces_policy_for_service(&self, canonical_service: &str) -> Result<Policy, String> {
+        self.traces_policy_for_override(
+            self.matching_stream_override(canonical_service, StreamSignal::Traces),
+        )
+    }
+
+    /// Resolve effective trace retention mode and optional per-stream slow threshold override
+    /// for a canonical `service.name`.
+    #[must_use]
+    pub fn trace_settings_for_service(&self, canonical_service: &str) -> EffectiveTraceSettings {
+        let ov = self.matching_stream_override(canonical_service, StreamSignal::Traces);
+        let mode = ov
+            .and_then(|o| o.traces.as_ref())
+            .and_then(|t| t.mode)
+            .unwrap_or(self.signals.traces.mode);
+        let slow_threshold_ms = ov
+            .and_then(|o| o.traces.as_ref())
+            .and_then(|t| t.slow_threshold_ms);
+        EffectiveTraceSettings {
+            mode,
+            slow_threshold_ms,
+        }
+    }
+
+    /// Return `true` if global `signals.traces.mode` or any `[[streams]]` override enables traces.
+    #[must_use]
+    pub fn any_traces_enabled(&self) -> bool {
+        self.signals.traces.mode != TraceMode::Off
+            || self.streams.iter().any(|s| {
+                matches!(s.signal, None | Some(StreamSignal::Traces))
+                    && s.traces
+                        .as_ref()
+                        .and_then(|t| t.mode)
+                        .is_some_and(|m| m != TraceMode::Off)
+            })
+    }
+
+    /// Return `true` if global `signals.traces.mode` or any `[[streams]]` override uses `errors_slow`.
+    #[must_use]
+    pub fn any_traces_errors_slow(&self) -> bool {
+        self.signals.traces.mode == TraceMode::ErrorsSlow
+            || self.streams.iter().any(|s| {
+                matches!(s.signal, None | Some(StreamSignal::Traces))
+                    && s.traces.as_ref().and_then(|t| t.mode) == Some(TraceMode::ErrorsSlow)
+            })
     }
 
     /// Build and validate the runtime `vela_fs::EvidenceAccess` from `storage.reader_group`.
@@ -292,6 +451,10 @@ pub struct LogsSignalConfig {
     pub segment_bytes: String,
     #[serde(default = "default_rotate_interval")]
     pub rotate_interval: String,
+    #[serde(default = "default_sync_interval")]
+    pub sync_interval: String,
+    #[serde(default = "default_seal_idle")]
+    pub seal_idle: String,
 }
 
 impl Default for LogsSignalConfig {
@@ -302,6 +465,101 @@ impl Default for LogsSignalConfig {
             max_bytes_per_stream: default_logs_max_bytes(),
             segment_bytes: default_segment_bytes(),
             rotate_interval: default_rotate_interval(),
+            sync_interval: default_sync_interval(),
+            seal_idle: default_seal_idle(),
+        }
+    }
+}
+
+/// Signal discriminator for `[[streams]]` overrides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamSignal {
+    Logs,
+    Traces,
+    Metrics,
+}
+
+/// Per-stream trace retention overrides inside `[[streams]]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StreamTracesOverride {
+    #[serde(default)]
+    pub mode: Option<TraceMode>,
+    #[serde(default)]
+    pub slow_threshold_ms: Option<u64>,
+}
+
+/// Per-stream policy override inheriting omitted fields from global defaults (`req-b20026`, `req-b20028`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StreamOverrideConfig {
+    pub service: String,
+    #[serde(default)]
+    pub signal: Option<StreamSignal>,
+    #[serde(default)]
+    pub max_age: Option<String>,
+    #[serde(default)]
+    pub max_bytes: Option<String>,
+    #[serde(default)]
+    pub sync_interval: Option<String>,
+    #[serde(default)]
+    pub seal_idle: Option<String>,
+    #[serde(default)]
+    pub traces: Option<StreamTracesOverride>,
+}
+
+/// Effective trace retention settings resolved for a single canonical `service.name`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EffectiveTraceSettings {
+    pub mode: TraceMode,
+    /// `Some(ms)` when a matching `[[streams]]` entry explicitly overrides `slow_threshold_ms`.
+    pub slow_threshold_ms: Option<u64>,
+}
+
+/// Parsed canonical `service.name` selector for `[[streams]]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServiceSelector {
+    Exact(String),
+    Prefix(String),
+}
+
+impl ServiceSelector {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        if raw.is_empty() || raw.trim() != raw {
+            return Err(
+                "service selector must be non-empty without leading or trailing whitespace".into(),
+            );
+        }
+        let stars = raw.bytes().filter(|&b| b == b'*').count();
+        if stars == 0 {
+            return Ok(Self::Exact(raw.to_owned()));
+        }
+        if stars == 1
+            && let Some(prefix) = raw.strip_suffix('*')
+            && !prefix.is_empty()
+        {
+            return Ok(Self::Prefix(prefix.to_owned()));
+        }
+        Err(
+            "service selector must be an exact service name or a single trailing prefix glob `<prefix>*` with a non-empty prefix"
+                .into(),
+        )
+    }
+
+    #[must_use]
+    pub fn matches(&self, canonical_service: &str) -> bool {
+        match self {
+            Self::Exact(exact) => canonical_service == exact,
+            Self::Prefix(prefix) => canonical_service.starts_with(prefix.as_str()),
+        }
+    }
+
+    #[must_use]
+    pub fn precedence(&self) -> (bool, usize) {
+        match self {
+            Self::Exact(exact) => (true, exact.len()),
+            Self::Prefix(prefix) => (false, prefix.len()),
         }
     }
 }
@@ -385,9 +643,13 @@ fn keep_predicate<'de, D: serde::Deserializer<'de>>(
 }
 
 impl TracesSignalConfig {
-    pub(crate) fn validate_limits(&self, metrics: bool) -> Result<(), String> {
+    pub(crate) fn validate_limits_with_any_traces(
+        &self,
+        metrics: bool,
+        any_traces_enabled: bool,
+    ) -> Result<(), String> {
         let red = &self.red_metrics;
-        if red.enabled && (!metrics || self.mode == TraceMode::Off) {
+        if red.enabled && (!metrics || !any_traces_enabled) {
             return Err("red_metrics requires enabled metrics and an active trace mode".into());
         }
         if red.max_series_per_service < 32
@@ -448,6 +710,10 @@ pub struct TracesSignalConfig {
     pub max_age: String,
     #[serde(default = "default_traces_max_bytes")]
     pub max_bytes_per_stream: String,
+    #[serde(default = "default_sync_interval")]
+    pub sync_interval: String,
+    #[serde(default = "default_seal_idle")]
+    pub seal_idle: String,
 }
 
 impl Default for TracesSignalConfig {
@@ -465,6 +731,8 @@ impl Default for TracesSignalConfig {
             slow_threshold_ms: default_slow_threshold_ms(),
             max_age: default_traces_max_age(),
             max_bytes_per_stream: default_traces_max_bytes(),
+            sync_interval: default_sync_interval(),
+            seal_idle: default_seal_idle(),
         }
     }
 }
@@ -609,6 +877,15 @@ pub fn parse_byte_size(raw: &str) -> Result<u64, String> {
     value
         .checked_mul(mul)
         .ok_or_else(|| "invalid byte size: value overflows u64".to_owned())
+}
+
+/// Parse a duration string where bare `"0"` or `"0s"` / `"0ms"` means zero (e.g. age-unlimited
+/// `max_age`, per-batch `sync_interval`, or disabled `seal_idle`).
+pub fn parse_zeroable_duration_ms(raw: &str) -> Result<u64, String> {
+    if raw.trim() == "0" {
+        return Ok(0);
+    }
+    parse_duration_ms(raw)
 }
 
 /// Parse a positive duration such as `"500ms"`, `"60s"`, `"5m"`, `"72h"`, or `"7d"`.
@@ -837,7 +1114,7 @@ fn validate_config_and_load_secrets(
     if let Err(msg) = cfg
         .signals
         .traces
-        .validate_limits(cfg.signals.metrics.enabled)
+        .validate_limits_with_any_traces(cfg.signals.metrics.enabled, cfg.any_traces_enabled())
     {
         report.error("signals.traces", "invalid_trace_limits", msg, None);
     }
@@ -867,8 +1144,7 @@ fn validate_config_and_load_secrets(
                 );
             }
         }
-        if matches!(r.input, vela_compute::Signal::Span)
-            && cfg.signals.traces.mode == TraceMode::Off
+        if matches!(r.input, vela_compute::Signal::Span) && !cfg.any_traces_enabled()
             || matches!(r.input, vela_compute::Signal::Log) && !cfg.signals.logs.enabled
             || (matches!(r.input, vela_compute::Signal::Metric) || r.emit_metric.is_some())
                 && !cfg.signals.metrics.enabled
@@ -1064,7 +1340,7 @@ fn validate_config_and_load_secrets(
     }
 
     // Signal checks.
-    let logs_age_ok = check_duration_field(
+    let logs_age_ok = check_zeroable_min_duration_field(
         "signals.logs.max_age",
         &cfg.signals.logs.max_age,
         60_000,
@@ -1092,8 +1368,24 @@ fn validate_config_and_load_secrets(
         report,
     )
     .is_some();
+    let logs_sync_ok = check_zeroable_min_duration_field(
+        "signals.logs.sync_interval",
+        &cfg.signals.logs.sync_interval,
+        0,
+        report,
+    )
+    .is_some();
+    let logs_seal_ok = check_zeroable_min_duration_field(
+        "signals.logs.seal_idle",
+        &cfg.signals.logs.seal_idle,
+        1_000,
+        report,
+    )
+    .is_some();
     if logs_age_ok
         && logs_rot_ok
+        && logs_sync_ok
+        && logs_seal_ok
         && logs_max.is_some()
         && seg_bytes.is_some()
         && let Err(err) = cfg.logs_policy()
@@ -1150,7 +1442,7 @@ fn validate_config_and_load_secrets(
         u64::MAX,
         report,
     );
-    let traces_age_ok = check_duration_field(
+    let traces_age_ok = check_zeroable_min_duration_field(
         "signals.traces.max_age",
         &cfg.signals.traces.max_age,
         60_000,
@@ -1165,16 +1457,165 @@ fn validate_config_and_load_secrets(
         report,
     )
     .is_some();
+    let traces_sync_ok = check_zeroable_min_duration_field(
+        "signals.traces.sync_interval",
+        &cfg.signals.traces.sync_interval,
+        0,
+        report,
+    )
+    .is_some();
+    let traces_seal_ok = check_zeroable_min_duration_field(
+        "signals.traces.seal_idle",
+        &cfg.signals.traces.seal_idle,
+        1_000,
+        report,
+    )
+    .is_some();
     if traces_age_ok
         && traces_max_ok
+        && traces_sync_ok
+        && traces_seal_ok
         && let Err(err) = cfg.traces_policy()
     {
         report.error(
             "signals.traces",
             "invalid_trace_policy",
             format!("invalid trace retention policy: {err}"),
-            Some("ensure traces.max_age >= 60s and traces.max_bytes_per_stream >= 1 MiB"),
+            Some("ensure traces.max_age is 0 or >= 60s and traces.max_bytes_per_stream >= 1 MiB"),
         );
+    }
+
+    // Per-stream override checks (`[[streams]]`).
+    let mut seen_stream_selectors: HashSet<(String, Option<StreamSignal>)> = HashSet::new();
+    for (idx, ov) in cfg.streams.iter().enumerate() {
+        let prefix = format!("streams[{idx}]");
+        if let Err(err) = ServiceSelector::parse(&ov.service) {
+            report.error(
+                format!("{prefix}.service"),
+                "invalid_stream_selector",
+                err,
+                Some("use an exact canonical service.name or a trailing prefix glob such as \"agent-*\""),
+            );
+        } else if !seen_stream_selectors.insert((ov.service.clone(), ov.signal)) {
+            report.error(
+                format!("{prefix}.service"),
+                "duplicate_stream_selector",
+                format!(
+                    "duplicate [[streams]] selector for service `{}`",
+                    ov.service
+                ),
+                Some("remove duplicate (service, signal) override entries"),
+            );
+        }
+        if ov.traces.is_some()
+            && matches!(ov.signal, Some(StreamSignal::Logs | StreamSignal::Metrics))
+        {
+            report.error(
+                format!("{prefix}.traces"),
+                "invalid_stream_traces_signal",
+                "traces overrides are only valid when signal is omitted or \"traces\"",
+                Some("remove the traces sub-table or set signal = \"traces\""),
+            );
+        }
+        if let Some(traces_ov) = &ov.traces
+            && traces_ov.slow_threshold_ms == Some(0)
+        {
+            report.error(
+                format!("{prefix}.traces.slow_threshold_ms"),
+                "invalid_slow_threshold",
+                "traces.slow_threshold_ms must be >= 1 ms",
+                None,
+            );
+        }
+        let mut fields_ok = true;
+        if let Some(age) = &ov.max_age {
+            fields_ok &= check_zeroable_min_duration_field(
+                &format!("{prefix}.max_age"),
+                age,
+                60_000,
+                report,
+            )
+            .is_some();
+        }
+        if let Some(bytes) = &ov.max_bytes {
+            let parsed = check_size_field(
+                &format!("{prefix}.max_bytes"),
+                bytes,
+                1024 * 1024,
+                u64::MAX,
+                report,
+            );
+            fields_ok &= parsed.is_some();
+            if let (Some(g), Some(s)) = (global_max, parsed)
+                && s > g
+            {
+                report.warning(
+                    format!("{prefix}.max_bytes"),
+                    "stream_cap_exceeds_global",
+                    "per-stream cap exceeds storage.global_max_bytes; global cap will evict earlier",
+                    None,
+                );
+            }
+        }
+        if let Some(sync) = &ov.sync_interval {
+            fields_ok &= check_zeroable_min_duration_field(
+                &format!("{prefix}.sync_interval"),
+                sync,
+                0,
+                report,
+            )
+            .is_some();
+        }
+        if let Some(idle) = &ov.seal_idle {
+            fields_ok &= check_zeroable_min_duration_field(
+                &format!("{prefix}.seal_idle"),
+                idle,
+                1_000,
+                report,
+            )
+            .is_some();
+        }
+        if fields_ok {
+            if matches!(ov.signal, None | Some(StreamSignal::Logs))
+                && logs_age_ok
+                && logs_rot_ok
+                && logs_sync_ok
+                && logs_seal_ok
+                && logs_max.is_some()
+                && seg_bytes.is_some()
+                && let Err(err) = cfg.logs_policy_for_override(Some(ov))
+            {
+                report.error(
+                    prefix.clone(),
+                    "invalid_stream_policy",
+                    format!("invalid effective log policy: {err}"),
+                    Some("ensure effective max_bytes >= 2 * segment_bytes and rotate_interval <= max_age"),
+                );
+            }
+            if matches!(ov.signal, None | Some(StreamSignal::Traces))
+                && traces_age_ok
+                && traces_max_ok
+                && traces_sync_ok
+                && traces_seal_ok
+                && let Err(err) = cfg.traces_policy_for_override(Some(ov))
+            {
+                report.error(
+                    prefix,
+                    "invalid_stream_policy",
+                    format!("invalid effective trace policy: {err}"),
+                    Some("ensure effective traces policy bounds are valid"),
+                );
+            }
+        }
+    }
+
+    // Warn (do not fail) when a shortened effective max_age makes existing on-disk bytes
+    // immediately eligible for reclamation.
+    if !cfg.storage.data_dir.as_os_str().is_empty() {
+        let resolved_data = resolve_against_cwd(&cfg.storage.data_dir);
+        if vela_fs::fs_security::validate_dir_read_only(&resolved_data).is_ok_and(|exists| exists) {
+            warn_shortened_max_age(cfg, &resolved_data, report);
+        }
     }
 
     // Remote sink checks.
@@ -1693,6 +2134,112 @@ fn check_duration_field(
     }
 }
 
+fn check_zeroable_min_duration_field(
+    field: &str,
+    raw: &str,
+    min_nonzero_ms: u64,
+    report: &mut ConfigCheckReport,
+) -> Option<u64> {
+    match parse_zeroable_duration_ms(raw) {
+        Ok(0) => Some(0),
+        Ok(ms) if ms < min_nonzero_ms => {
+            report.error(
+                field,
+                "duration_too_short",
+                format!("duration `{raw}` ({ms} ms) must be 0 or >= {min_nonzero_ms} ms"),
+                None,
+            );
+            None
+        }
+        Ok(ms) => Some(ms),
+        Err(err) => {
+            report.error(field, "invalid_duration", err, None);
+            None
+        }
+    }
+}
+
+fn warn_shortened_max_age(cfg: &VelaConfig, data_dir: &Path, report: &mut ConfigCheckReport) {
+    let now_ms = vela_fs::now_epoch_ms();
+    for (sig, subdir) in [
+        (StreamSignal::Logs, "logs"),
+        (StreamSignal::Traces, "traces"),
+    ] {
+        let root = data_dir.join(subdir);
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        let mut dirs: Vec<(String, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let ft = e.file_type().ok()?;
+                if !ft.is_dir() {
+                    return None;
+                }
+                let name = e.file_name().to_str()?.to_owned();
+                Some((name, e.path()))
+            })
+            .collect();
+        dirs.sort_by(|a, b| a.0.cmp(&b.0));
+        for (slug, stream_dir) in dirs {
+            let pol_path = stream_dir.join(vela_fs::POLICY_FILE);
+            let Ok(raw_pol) = vela_fs::fs_security::read_regular_file_bounded(&pol_path, 64 * 1024)
+            else {
+                continue;
+            };
+            let Ok(old_pol) = serde_json::from_slice::<Policy>(&raw_pol) else {
+                continue;
+            };
+            let new_pol = match sig {
+                StreamSignal::Logs => {
+                    if slug == "_other" {
+                        cfg.logs_policy()
+                    } else {
+                        cfg.logs_policy_for_service(&slug)
+                    }
+                }
+                StreamSignal::Traces => {
+                    if slug == "_other" {
+                        cfg.traces_policy()
+                    } else {
+                        cfg.traces_policy_for_service(&slug)
+                    }
+                }
+                StreamSignal::Metrics => continue,
+            };
+            let Ok(new_pol) = new_pol else {
+                continue;
+            };
+            let shortened = new_pol.retain_seconds > 0
+                && (old_pol.retain_seconds == 0 || new_pol.retain_seconds < old_pol.retain_seconds);
+            if !shortened {
+                continue;
+            }
+            let eligible = vela_fs::estimate_age_reclaimable_bytes(
+                &stream_dir,
+                new_pol.retain_seconds,
+                now_ms,
+            );
+            if eligible > 0 {
+                let prev_desc = if old_pol.retain_seconds == 0 {
+                    "unlimited".to_owned()
+                } else {
+                    format!("{}s", old_pol.retain_seconds)
+                };
+                report.warning(
+                    format!("storage.data_dir/{subdir}/{slug}"),
+                    "shortened_max_age_reclamation",
+                    format!(
+                        "stream `{slug}` ({subdir}) shortened max_age from {prev_desc} to {}s; ~{eligible} bytes on disk are immediately eligible for reclamation",
+                        new_pol.retain_seconds
+                    ),
+                    Some("increase max_age or archive older evidence before restarting vela serve"),
+                );
+            }
+        }
+    }
+}
+
 fn default_max_request_bytes() -> String {
     "4 MiB".into()
 }
@@ -1719,6 +2266,12 @@ fn default_segment_bytes() -> String {
 }
 fn default_rotate_interval() -> String {
     "1h".into()
+}
+fn default_sync_interval() -> String {
+    "250ms".into()
+}
+fn default_seal_idle() -> String {
+    "60s".into()
 }
 fn default_metrics_max_age() -> String {
     "7d".into()
@@ -2769,4 +3322,279 @@ fn red_release_is_opt_in() {
             .unwrap()
             .include_release
     );
+}
+
+#[test]
+fn streams_inheritance_precedence_and_preflight_validation() {
+    let base = std::env::temp_dir().join(format!(
+        "vela-cfg-streams-{}-{}",
+        std::process::id(),
+        PROBE_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let validate = |body: &str| {
+        let path = base.join("test.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "machine = \"node-1\"\n[storage]\ndata_dir = \"{}\"\n{body}",
+                base.join("data").display()
+            ),
+        )
+        .unwrap();
+        check_config_file(&path)
+    };
+
+    // Valid inheritance + precedence + unlimited max_age + per-batch sync + red_metrics via stream override.
+    let ok_toml = r#"
+[signals.logs]
+max_age = "72h"
+max_bytes_per_stream = "512 MiB"
+sync_interval = "250ms"
+seal_idle = "60s"
+
+[signals.traces]
+mode = "off"
+max_age = "24h"
+max_bytes_per_stream = "128 MiB"
+sync_interval = "250ms"
+seal_idle = "60s"
+red_metrics.enabled = true
+
+[[streams]]
+service = "agent-*"
+max_age = "0"
+sync_interval = "0s"
+seal_idle = "15s"
+traces = { mode = "full" }
+
+[[streams]]
+service = "agent-*"
+signal = "traces"
+max_bytes = "256 MiB"
+traces = { mode = "errors_slow", slow_threshold_ms = 250 }
+
+[[streams]]
+service = "agent-eval-*"
+max_age = "30d"
+traces = { mode = "summary" }
+
+[[streams]]
+service = "agent-eval-prod"
+max_age = "0s"
+seal_idle = "0s"
+traces = { mode = "full" }
+"#;
+    let rep = validate(ok_toml);
+    assert!(rep.ok, "unexpected errors: {:?}", rep.diagnostics);
+    let cfg: VelaConfig = toml::from_str(&format!(
+        "machine = \"node-1\"\n[storage]\ndata_dir = \"{}\"\n{ok_toml}",
+        base.join("data").display()
+    ))
+    .unwrap();
+
+    // Unmatched service inherits global defaults.
+    let infra_logs = cfg.logs_policy_for_service("infra-api").unwrap();
+    assert_eq!(infra_logs.retain_seconds, 72 * 3600);
+    assert_eq!(infra_logs.sync_interval_ms, 250);
+    assert_eq!(infra_logs.seal_idle_seconds, 60);
+    assert_eq!(
+        cfg.trace_settings_for_service("infra-api").mode,
+        TraceMode::Off
+    );
+
+    // Prefix `agent-*` matches logs via signal-omitted rule, and traces via signal-specific rule.
+    let agent_logs = cfg.logs_policy_for_service("agent-1").unwrap();
+    assert_eq!(agent_logs.retain_seconds, 0);
+    assert_eq!(agent_logs.sync_interval_ms, 0);
+    assert_eq!(agent_logs.seal_idle_seconds, 15);
+    assert_eq!(agent_logs.max_bytes, 512 * 1024 * 1024); // inherited from global
+
+    let agent_traces_pol = cfg.traces_policy_for_service("agent-1").unwrap();
+    assert_eq!(agent_traces_pol.max_bytes, 256 * 1024 * 1024);
+    assert_eq!(agent_traces_pol.retain_seconds, 24 * 3600); // inherited from global
+    let agent_trace_cfg = cfg.trace_settings_for_service("agent-1");
+    assert_eq!(agent_trace_cfg.mode, TraceMode::ErrorsSlow);
+    assert_eq!(agent_trace_cfg.slow_threshold_ms, Some(250));
+
+    // Longer literal prefix `agent-eval-*` beats `agent-*`.
+    let eval_logs = cfg.logs_policy_for_service("agent-eval-dev").unwrap();
+    assert_eq!(eval_logs.retain_seconds, 30 * 86_400);
+    assert_eq!(
+        cfg.trace_settings_for_service("agent-eval-dev").mode,
+        TraceMode::Summary
+    );
+
+    // Exact match `agent-eval-prod` beats `agent-eval-*`.
+    let prod_logs = cfg.logs_policy_for_service("agent-eval-prod").unwrap();
+    assert_eq!(prod_logs.retain_seconds, 0);
+    assert_eq!(prod_logs.seal_idle_seconds, 0);
+    assert_eq!(
+        cfg.trace_settings_for_service("agent-eval-prod").mode,
+        TraceMode::Full
+    );
+
+    // Reject malformed selectors.
+    for bad_sel in ["", "*", "a*b", "a**", "*a", " lead"] {
+        let r = validate(&format!("[[streams]]\nservice = \"{bad_sel}\"\n"));
+        assert!(!r.ok, "selector `{bad_sel}` must fail");
+        assert!(
+            r.diagnostics
+                .iter()
+                .any(|d| d.code == "invalid_stream_selector"),
+            "{bad_sel}: {:?}",
+            r.diagnostics
+        );
+    }
+
+    // Reject duplicate (service, signal) selectors.
+    let dup = validate(
+        "[[streams]]\nservice = \"agent-*\"\n[[streams]]\nservice = \"agent-*\"\nmax_age = \"0\"\n",
+    );
+    assert!(!dup.ok);
+    assert!(
+        dup.diagnostics
+            .iter()
+            .any(|d| d.code == "duplicate_stream_selector"),
+        "{:?}",
+        dup.diagnostics
+    );
+
+    // Reject traces override on logs or metrics signal.
+    for sig in ["logs", "metrics"] {
+        let r = validate(&format!(
+            "[[streams]]\nservice = \"api\"\nsignal = \"{sig}\"\ntraces = {{ mode = \"full\" }}\n"
+        ));
+        assert!(!r.ok, "traces on signal={sig} must fail");
+        assert!(
+            r.diagnostics
+                .iter()
+                .any(|d| d.code == "invalid_stream_traces_signal"),
+            "{:?}",
+            r.diagnostics
+        );
+    }
+
+    // Reject invalid slow_threshold_ms, seal_idle < 1s, max_age < 60s, max_bytes < 2*segment_bytes.
+    for bad in [
+        "[[streams]]\nservice = \"api\"\ntraces = { mode = \"errors_slow\", slow_threshold_ms = 0 }\n",
+        "[[streams]]\nservice = \"api\"\nseal_idle = \"500ms\"\n",
+        "[[streams]]\nservice = \"api\"\nmax_age = \"30s\"\n",
+        "[[streams]]\nservice = \"api\"\nmax_bytes = \"10 MiB\"\n",
+    ] {
+        let r = validate(bad);
+        assert!(!r.ok, "expected rejection for:\n{bad}");
+    }
+
+    // Reject red_metrics when signals.metrics.enabled = false even if stream enables traces.
+    let red_no_metrics = validate(
+        "[signals.metrics]\nenabled = false\n[signals.traces]\nmode = \"off\"\nred_metrics.enabled = true\n[[streams]]\nservice = \"agent-*\"\ntraces = { mode = \"full\" }\n",
+    );
+    assert!(!red_no_metrics.ok);
+    assert!(
+        red_no_metrics
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_trace_limits"),
+        "{:?}",
+        red_no_metrics.diagnostics
+    );
+
+    // Reject red_metrics when global traces is off and stream override also sets traces = off.
+    let red_all_off = validate(
+        "[signals.traces]\nmode = \"off\"\nred_metrics.enabled = true\n[[streams]]\nservice = \"agent-*\"\ntraces = { mode = \"off\" }\n",
+    );
+    assert!(!red_all_off.ok);
+    assert!(
+        red_all_off
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_trace_limits"),
+        "{:?}",
+        red_all_off.diagnostics
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn shortened_max_age_emits_preflight_warning_without_failing() {
+    let base = std::env::temp_dir().join(format!(
+        "vela-cfg-shorten-{}-{}",
+        std::process::id(),
+        PROBE_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let data = base.join("data");
+    let stream_dir = data.join("logs").join("agent-1");
+    std::fs::create_dir_all(&stream_dir).unwrap();
+
+    // Seed an on-disk stream with unlimited retain_seconds = 0 and a record from 48h ago.
+    let old_pol = Policy {
+        retain_seconds: 0,
+        ..Policy::default()
+    };
+    let mut store = vela_fs::LogFsStore::open(&stream_dir, Some(old_pol)).unwrap();
+    let old_ms = vela_fs::now_epoch_ms().saturating_sub(48 * 3_600_000);
+    let rec = vela_core::LogRecord {
+        time_unix_nano: Some(old_ms * 1_000_000),
+        received_unix_nano: old_ms * 1_000_000,
+        severity_number: Some(9),
+        body: Some(serde_json::Value::String("historical agent log".into())),
+        ..Default::default()
+    };
+    let def = std::sync::Arc::new(vela_core::Definition::service("agent-1"));
+    store.write(&rec, Some(&def)).unwrap();
+    store.rotate_now(vela_fs::now_epoch_ms()).unwrap();
+    drop(store);
+
+    // 1. Shortening from unlimited to 1h warns without failing preflight.
+    let cfg_short = base.join("short.toml");
+    std::fs::write(
+        &cfg_short,
+        format!(
+            "machine = \"node-1\"\n[storage]\ndata_dir = \"{}\"\n[[streams]]\nservice = \"agent-*\"\nmax_age = \"1h\"\n",
+            data.display()
+        ),
+    )
+    .unwrap();
+    let rep = check_config_file(&cfg_short);
+    assert!(
+        rep.ok,
+        "warning must not fail preflight: {:?}",
+        rep.diagnostics
+    );
+    assert!(
+        rep.diagnostics.iter().any(|d| {
+            d.severity == CheckSeverity::Warning
+                && d.code == "shortened_max_age_reclamation"
+                && d.message.contains("agent-1")
+        }),
+        "expected shortened_max_age_reclamation warning, got {:?}",
+        rep.diagnostics
+    );
+
+    // 2. Keeping unlimited ("0") produces no reclamation warning.
+    let cfg_keep = base.join("keep.toml");
+    std::fs::write(
+        &cfg_keep,
+        format!(
+            "machine = \"node-1\"\n[storage]\ndata_dir = \"{}\"\n[[streams]]\nservice = \"agent-*\"\nmax_age = \"0\"\n",
+            data.display()
+        ),
+    )
+    .unwrap();
+    let rep_keep = check_config_file(&cfg_keep);
+    assert!(rep_keep.ok, "{:?}", rep_keep.diagnostics);
+    assert!(
+        !rep_keep
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "shortened_max_age_reclamation"),
+        "unexpected warning when keeping unlimited max_age: {:?}",
+        rep_keep.diagnostics
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
 }

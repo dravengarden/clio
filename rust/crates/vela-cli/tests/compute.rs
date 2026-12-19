@@ -2351,3 +2351,169 @@ fn burn_plan_requires_both_windows_and_exact_population() {
     fs::write(file, spec.to_string()).unwrap();
     dir.run(&["plan", "check", "--file", "p.json"], 2);
 }
+
+#[test]
+fn plan_run_and_schema_data_dir_cover_traces_and_respect_signal_filter() {
+    use vela_core::LocalSink as _;
+    let dir = Temp::new("plan-traces-data-dir");
+    let data = dir.0.join("data");
+    let log_dir = data.join("logs/api");
+    let trace_a = data.join("traces/checkout");
+    let trace_b = data.join("traces/payment");
+    fs::create_dir_all(&log_dir).unwrap();
+    fs::create_dir_all(&trace_a).unwrap();
+    fs::create_dir_all(&trace_b).unwrap();
+
+    // Populate 3 log records under data/logs/api/.
+    let mut log_store = vela_fs::LogFsStore::open(&log_dir, None).unwrap();
+    let log_def = std::sync::Arc::new(vela_core::Definition::service("api"));
+    for i in 0..3_u64 {
+        let mut attrs = serde_json::Map::new();
+        attrs.insert("log_only_attr".into(), json!("from_logs"));
+        let rec = vela_core::LogRecord {
+            time_unix_nano: Some((1_700_000_000_000 + i * 1000) * 1_000_000),
+            received_unix_nano: (1_700_000_000_000 + i * 1000) * 1_000_000,
+            severity_number: Some(9),
+            body: Some(json!(format!("log-{i}"))),
+            attributes: attrs,
+            ..Default::default()
+        };
+        log_store.write(&rec, Some(&log_def)).unwrap();
+    }
+    log_store.flush().unwrap();
+    drop(log_store);
+
+    // Populate 3 trace spans under data/traces/checkout/ and 2 under data/traces/payment/.
+    let write_spans = |stream: &std::path::Path, svc: &str, count: u64, status_code: i64| {
+        let mut s = vela_fs::LogFsStore::open(stream, None).unwrap();
+        let def = std::sync::Arc::new(vela_core::Definition::service(svc));
+        for i in 0..count {
+            let mut attrs = serde_json::Map::new();
+            attrs.insert("http.response.status_code".into(), json!(status_code));
+            attrs.insert("span_only_attr".into(), json!(svc));
+            let rec = vela_core::LogRecord {
+                time_unix_nano: Some((1_700_000_010_000 + i * 1000) * 1_000_000),
+                received_unix_nano: (1_700_000_010_000 + i * 1000) * 1_000_000,
+                severity_number: Some(17),
+                body: Some(json!(format!("span-{svc}-{i}"))),
+                event_name: Some("otel.span".into()),
+                trace_id: Some(format!("{:032x}", i + 1)),
+                span_id: Some(format!("{:016x}", i + 1)),
+                attributes: attrs,
+                ..Default::default()
+            };
+            s.write(&rec, Some(&def)).unwrap();
+        }
+        s.flush().unwrap();
+    };
+    write_spans(&trace_a, "checkout", 3, 503);
+    write_spans(&trace_b, "payment", 2, 200);
+
+    let count_plan = dir.0.join("count.json");
+    fs::write(
+        &count_plan,
+        json!({"version": 1, "fields": {}, "reduce": {"n": {"op": "count"}}}).to_string(),
+    )
+    .unwrap();
+    let status_503_plan = dir.0.join("status503.json");
+    fs::write(
+        &status_503_plan,
+        json!({
+            "version": 1,
+            "fields": {"status": {"attr": "attributes.http.response.status_code", "type": "int", "missing": "exclude"}},
+            "select": "status == 503",
+            "reduce": {"n": {"op": "count"}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 1. plan run --data-dir scans BOTH logs/ and traces/ (3 + 5 = 8).
+    let all = dir.run(
+        &["plan", "run", "--data-dir", "data", "--file", "count.json"],
+        0,
+    );
+    assert_eq!(all["coverage"], "complete");
+    assert_eq!(all["results"][0]["values"]["n"]["value"], 8);
+
+    // 2. plan run --data-dir --signal traces scans only traces/ (5).
+    let traces_only = dir.run(
+        &[
+            "plan",
+            "run",
+            "--data-dir",
+            "data",
+            "--signal",
+            "traces",
+            "--file",
+            "count.json",
+        ],
+        0,
+    );
+    assert_eq!(traces_only["coverage"], "complete");
+    assert_eq!(traces_only["results"][0]["values"]["n"]["value"], 5);
+
+    // 3. plan run --data-dir --signal logs scans only logs/ (3).
+    let logs_only = dir.run(
+        &[
+            "plan",
+            "run",
+            "--data-dir",
+            "data",
+            "--signal",
+            "logs",
+            "--file",
+            "count.json",
+        ],
+        0,
+    );
+    assert_eq!(logs_only["coverage"], "complete");
+    assert_eq!(logs_only["results"][0]["values"]["n"]["value"], 3);
+
+    // 4. Attribute filter plan over traces/ matches exact count (3).
+    let attr_match = dir.run(
+        &[
+            "plan",
+            "run",
+            "--data-dir",
+            "data",
+            "--signal",
+            "traces",
+            "--file",
+            "status503.json",
+        ],
+        0,
+    );
+    assert_eq!(attr_match["coverage"], "complete");
+    assert_eq!(attr_match["results"][0]["values"]["n"]["value"], 3);
+
+    // 5. schema --data-dir covers both logs/ and traces/ fields.
+    let schema_all = dir.run(&["schema", "--data-dir", "data"], 0);
+    assert_eq!(schema_all["coverage"], "complete");
+    assert_eq!(schema_all["records"], 8);
+    assert!(
+        schema_all["paths"]
+            .get("attributes.log_only_attr")
+            .is_some()
+    );
+    assert!(
+        schema_all["paths"]
+            .get("attributes.span_only_attr")
+            .is_some()
+    );
+
+    // 6. schema --data-dir --signal traces covers only traces/ fields.
+    let schema_traces = dir.run(&["schema", "--data-dir", "data", "--signal", "traces"], 0);
+    assert_eq!(schema_traces["coverage"], "complete");
+    assert_eq!(schema_traces["records"], 5);
+    assert!(
+        schema_traces["paths"]
+            .get("attributes.span_only_attr")
+            .is_some()
+    );
+    assert!(
+        schema_traces["paths"]
+            .get("attributes.log_only_attr")
+            .is_none()
+    );
+}

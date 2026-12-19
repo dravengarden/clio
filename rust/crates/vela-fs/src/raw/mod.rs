@@ -711,15 +711,18 @@ fn scan(
             view.gap(EXHAUSTED);
             return Ok((view, None));
         };
-        if let (Some((plan, _, pace, _)), None) = (query, &visit) {
-            // Only after the limits that do not depend on the series.
-            plan.check_scan(read_plan.scan_bounds())?;
+        if let Some((plan, _, pace, _)) = query {
+            // Narrow candidate WAL frames by time range (including lookbehind) and exact
+            // label selectors before checking scan bounds, including in visit_diagnostic.
             read_plan.select_wal(
                 &m.frames,
                 (from_ns, through_ns),
                 filter,
                 pace.limits.max_threads,
             );
+            if visit.is_none() {
+                plan.check_scan(read_plan.scan_bounds())?;
+            }
         }
         let read_plan::Plan {
             mut reads,

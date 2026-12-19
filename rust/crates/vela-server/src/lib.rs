@@ -15,9 +15,10 @@ pub mod store_manager;
 pub mod webhook;
 
 pub use config::{
-    CheckDiagnostic, CheckSeverity, ConfigCheckReport, LoadedConfig, TraceMode, VelaConfig,
-    WebhookRemoteConfig, check_config_file, load_and_check_config_file, parse_byte_size,
-    parse_duration_ms,
+    CheckDiagnostic, CheckSeverity, ConfigCheckReport, EffectiveTraceSettings, LoadedConfig,
+    ServiceSelector, StreamOverrideConfig, StreamSignal, StreamTracesOverride, TraceMode,
+    VelaConfig, WebhookRemoteConfig, check_config_file, load_and_check_config_file,
+    parse_byte_size, parse_duration_ms, parse_zeroable_duration_ms,
 };
 pub use remote::{
     DeliveryOutcome, OutboundPayload, RemotePipeline, RemoteShutdownReport, RemoteSink,

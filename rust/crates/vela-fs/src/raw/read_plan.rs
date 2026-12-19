@@ -169,21 +169,37 @@ impl Plan {
             }
             // Open the snapshot as a unit before any paced footer scans.
             // A concurrent promotion can immediately retire a WAL or seal.
+            // Always verify WAL file commitment (length >= offset + len) even for out-of-range
+            // WAL frames so truncated/missing WAL tails still surface partial coverage, while
+            // keeping out-of-range WAL frames out of scanned sample counts.
             let needed =
                 f.format == 2 || !f.block || candidate || (f.min_ns <= to && f.max_ns >= from);
+            let mut broken = false;
             let pinned = if needed {
                 let path = root.join(f.name());
                 let pin = super::Pin::new(&path);
-                super::secure::open_regular_file_read(&path)
-                    .ok()
-                    .map(|file| (file, pin))
+                if let Ok(file) = super::secure::open_regular_file_read(&path) {
+                    let committed = f.block
+                        || file
+                            .metadata()
+                            .is_ok_and(|m| m.len() >= f.offset.saturating_add(f.len));
+                    if committed {
+                        Some((file, pin))
+                    } else {
+                        broken = true;
+                        None
+                    }
+                } else {
+                    broken = true;
+                    None
+                }
             } else {
                 None
             };
             reads.push(Read {
-                broken: needed && pinned.is_none(),
-                pinned,
+                broken,
                 candidate,
+                pinned,
                 ..Read::default()
             });
         }
@@ -360,10 +376,9 @@ impl Plan {
         for (read, f) in reads.iter_mut().zip(frames) {
             if let Some(index) = &read.binary {
                 read.bounds = index.bounds(from, to, read.full);
-            } else if f.format == 1
-                && (!f.block || read.full || (f.min_ns <= to && f.max_ns >= from))
-            {
-                // Legacy frames have no authenticated series directory.
+            } else if f.format == 1 && (read.full || (f.min_ns <= to && f.max_ns >= from)) {
+                // Legacy frames and WAL frames have no authenticated series directory.
+                // Out-of-range non-overlapping WAL frames are excluded from scanned bounds.
                 if f.min_ns <= to && f.max_ns >= from {
                     series = series.saturating_add(f.count);
                 }
@@ -415,10 +430,17 @@ impl Plan {
             .reads
             .iter_mut()
             .zip(frames)
-            // Overlapping frames are compared as a whole.
-            .filter(|(read, f)| !f.block && f.format == 1 && !read.broken && !read.full)
+            // Overlapping frames are compared as a whole; out-of-range WAL frames are already excluded.
+            .filter(|(read, f)| {
+                !f.block
+                    && f.format == 1
+                    && !read.broken
+                    && !read.full
+                    && f.min_ns <= to
+                    && f.max_ns >= from
+            })
             // The decoded records of a frame are in memory at once.
-            .filter(|(_, f)| filter.is_none_or(|filter| f.decoded <= filter.memory / 8))
+            .filter(|(_, f)| filter.is_none_or(|filter| f.decoded <= filter.memory / 4))
             .collect();
         let mut series = HashMap::new();
         let known = &self.identities;
@@ -453,6 +475,7 @@ impl Plan {
                 } else {
                     0
                 };
+                read.bounds.series = series.len() as u64;
                 read.bounds.samples = rows.len() as u64;
                 // Only the parts of the kept records remain.
                 read.bounds.decoded_bytes =

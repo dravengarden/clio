@@ -90,8 +90,10 @@ cores). Go servers also get `GOMAXPROCS=<cores>` and ClickHouse
 script falls back to `taskset` alone (`--no-scope`) and records that in
 `results.json`.
 
-- **Size:** bytes per record (line, span or sample) after the system is
-  idle and forced merges are done.
+- **Size:** both steady-state bytes per record (pre-`maintain` / pre-forced-merge,
+  reported in `results.json` as `steady_state_bytes_per_record`) and post-seal
+  bytes per record (`bytes_per_record` / `post_maintain_bytes`) after forced merges
+  or `vela maintain --force-rotate`.
 - **Ingest CPU:** the scope's `cpu.stat` `usage_usec` from the first request
   until the scope burns under 3% of a core for 5 s after forced merges,
   so background compaction is included. Reported per 1 M records and as
@@ -99,11 +101,14 @@ script falls back to `taskset` alone (`--no-scope`) and records that in
 - **Peak RSS:** the largest resident set of the scope's processes, sampled
   every 250 ms and from `VmHWM` (cgroup `memory.peak`, which also counts page
   cache, is in `results.json` as `memory_peak_cgroup`).
-- **Queries:** one warm-up run (whose answer is checked) then up to 10 timed
-  runs; p50 and p95 wall time, warm page cache, measured from the client
-  (HTTP round trip for servers, process start to exit for the Vela CLI).
-  VictoriaMetrics runs with `-search.disableCache` so repeated queries are not
-  served from its rollup cache.
+- **Queries:** one warm-up run then up to 10 timed runs; p50 and p95 wall
+  time, warm page cache, measured from the client (HTTP round trip for
+  servers, process start to exit for the Vela CLI). Every warm-up and timed
+  run answer is validated against ground truth outside the timed interval,
+  requiring exit code `0` and `coverage == "complete"` for Vela (exit `3` or
+  any partial/wrong answer fails the query). VictoriaMetrics runs with
+  `-search.disableCache` so repeated queries are not served from its rollup
+  cache.
 
 ### Query suite
 
@@ -126,12 +131,10 @@ system's latency counts only if its answer is correct.
 | `metrics` | `series_range_1h` | `count_over_time` of one series over 1 h |
 | `metrics` | `sum_by_rate_instant` / `sum_by_rate_range_1h` | `sum by (mode) (rate(node_cpu_seconds_total[5m]))` at one instant / over 1 h at a 1 min step (within 2% of a reference rate; extrapolation differs between engines) |
 
-Per engine: Vela uses `vela plan run --data-dir` (with `--service`,
-`--level`, `--from/--to` and `--contains` prefilters), `vela trace` and `vela
-metrics query`. `plan run --data-dir` discovers log streams only and a
-`log_fs` source over `traces/` stops at the source-chain scan cap, so span
-queries run one `plan run --dir traces/<service>` per stream (concurrently,
-one thread each) and merge the results; VictoriaLogs and VictoriaTraces use LogsQL `stats`; ClickHouse uses SQL
+Per engine: Vela uses `vela plan run --data-dir` (with `--signal traces` for
+span queries, plus `--service`, `--level`, `--from/--to` and `--contains`
+prefilters), `vela trace` and `vela metrics query`; VictoriaLogs and
+VictoriaTraces use LogsQL `stats`; ClickHouse uses SQL
 over the exporter schema (trace lookup through `otel_traces_trace_id_ts`);
 VictoriaMetrics and Prometheus use their PromQL HTTP API.
 

@@ -165,20 +165,36 @@ def run_queries(eng, kind, qs, expected, ctx, runs: int) -> dict:
     out = {}
     for q in qs:
         fn = eng.metric_query if kind == "metrics" else eng.log_query
-        lat, got, err = [], None, None
+        lat, got, answers, err = [], None, [], None
         try:
             t = time.perf_counter()
-            got = fn(q, ctx)  # warm-up and the result we check
+            got = fn(q, ctx)  # warm-up run
             warm_ms = (time.perf_counter() - t) * 1000
             # Bound slow queries to about 30 s each, but keep at least 3 runs.
             for _ in range(min(runs, max(3, int(30_000 / max(warm_ms, 1.0))))):
                 t = time.perf_counter()
-                fn(q, ctx)
+                run_got = fn(q, ctx)
                 lat.append((time.perf_counter() - t) * 1000)
+                answers.append(run_got)
         except Exception as e:  # noqa: BLE001
             err = f"{type(e).__name__}: {e}"
-        ok, detail = (False, err) if err else queries.compare(q, expected[q["id"]], got)
-        entry = {"correct": ok, "detail": detail, "result": got if q["shape"] != "topk" else (got or [])[:3]}
+        # Validate warm-up and every timed run outside the timed interval.
+        if err:
+            ok, detail = False, err
+        else:
+            ok, detail = queries.compare(q, expected[q["id"]], got)
+            if ok:
+                for idx, ans in enumerate(answers, start=1):
+                    run_ok, run_detail = queries.compare(q, expected[q["id"]], ans)
+                    if not run_ok:
+                        ok, detail = False, f"timed run {idx}: {run_detail}"
+                        break
+        entry = {
+            "correct": ok,
+            "detail": detail,
+            "validated_runs": len(answers) + (1 if got is not None else 0),
+            "result": got if q["shape"] != "topk" else (got or [])[:3],
+        }
         if lat:
             entry.update(p50_ms=pct(lat, 0.50), p95_ms=pct(lat, 0.95), runs=len(lat))
         else:
@@ -207,6 +223,7 @@ def run_engine(name, kind, src, enc, qs, expected, ctx, args, bins, limits, work
             log(f"  {name}: {len(load.errors)} request errors, first: {load.errors[0]}")
         settle1 = eng.server.settle()
         cpu_settled = eng.server.cpu_seconds()
+        pre_maintain_bytes = eng.steady_state_bytes()
         if name == "vela":
             eng.server_cpu = cpu_settled
             entry["peak_rss_bytes"] = eng.server.peak_rss()
@@ -221,8 +238,13 @@ def run_engine(name, kind, src, enc, qs, expected, ctx, args, bins, limits, work
             entry["memory_peak_cgroup"] = eng.server.memory_peak()
         n = enc[eng.fmt]["records"]
         stored = eng.stored()
+        steady_bytes = stored.get("bytes_before_maintain", pre_maintain_bytes)
         entry.update({
-            "version": eng.version(), "records": n, "stored": stored, "bytes_per_record": stored["bytes"] / n,
+            "version": eng.version(), "records": n, "stored": stored,
+            "steady_state_bytes": steady_bytes,
+            "steady_state_bytes_per_record": steady_bytes / n,
+            "post_maintain_bytes": stored["bytes"],
+            "bytes_per_record": stored["bytes"] / n,
             "ingest_cpu_s": ingest_cpu, "ingest_cpu_s_per_1M": ingest_cpu / n * 1e6,
             "records_per_cpu_s": n / ingest_cpu if ingest_cpu else None,
             "load_wall_s": load.wall_s, "wall_records_per_s": n / load.wall_s, "settle_s": settle1,
@@ -230,8 +252,8 @@ def run_engine(name, kind, src, enc, qs, expected, ctx, args, bins, limits, work
             "request_p50_ms": pct(load.latencies_ms, 0.5) if load.latencies_ms else None,
             "request_p99_ms": pct(load.latencies_ms, 0.99) if load.latencies_ms else None,
         })
-        log(f"  {name}: {stored['bytes'] / n:.1f} B/rec, {ingest_cpu:.1f} CPU-s, "
-            f"wall {load.wall_s:.1f}s, rss {entry['peak_rss_bytes'] / 2**20:.0f} MiB")
+        log(f"  {name}: steady {steady_bytes / n:.1f} B/rec, post-seal {stored['bytes'] / n:.1f} B/rec, "
+            f"{ingest_cpu:.1f} CPU-s, wall {load.wall_s:.1f}s, rss {entry['peak_rss_bytes'] / 2**20:.0f} MiB")
         entry["queries"] = run_queries(eng, kind, qs, expected, ctx, args.query_runs)
         if eng.notes:
             entry["notes"] = eng.notes

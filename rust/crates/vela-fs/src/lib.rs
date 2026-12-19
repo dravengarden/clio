@@ -13,7 +13,9 @@ pub mod bloom;
 mod checks;
 pub mod compute;
 mod discovery;
-pub use discovery::{check_log_root, stream_inside, visit_log_streams};
+pub use discovery::{
+    SignalFilter, check_log_root, stream_inside, visit_data_streams, visit_log_streams,
+};
 pub mod fs_security;
 mod layout;
 mod metrics;
@@ -42,7 +44,7 @@ pub use metrics::{
 };
 pub use store::LogFsStore;
 pub use store::{
-    LogPosition, MAX_RECORD_LINE_BYTES, evict_oldest_raw_locked,
+    LogPosition, MAX_RECORD_LINE_BYTES, estimate_age_reclaimable_bytes, evict_oldest_raw_locked,
     evict_oldest_raw_with_delta_and_lock, evict_oldest_raw_with_delta_and_lock_access,
     evict_oldest_raw_with_lock, evict_oldest_segment_locked,
     evict_oldest_segment_with_delta_and_lock, evict_oldest_segment_with_delta_and_lock_access,
@@ -100,6 +102,7 @@ pub enum FsError {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Policy {
+    /// Age retention in seconds; `0` means age-unlimited (bounded only by byte caps).
     pub retain_seconds: u64,
     pub rotate_seconds: u64,
     pub segment_bytes: u64,
@@ -109,6 +112,9 @@ pub struct Policy {
     /// `0` never does (`req-y4m7c2`).
     #[serde(default = "default_seal_idle_seconds")]
     pub seal_idle_seconds: u64,
+    /// Grouped durability sync interval in milliseconds; `0` forces per-batch sync (`req-b20028`).
+    #[serde(default = "default_sync_interval_ms")]
+    pub sync_interval_ms: u64,
 }
 
 /// The least raw bytes that idle sealing compresses.
@@ -116,6 +122,10 @@ pub const IDLE_SEAL_MIN_BYTES: u64 = 64 * 1024;
 
 const fn default_seal_idle_seconds() -> u64 {
     60
+}
+
+const fn default_sync_interval_ms() -> u64 {
+    250
 }
 
 impl Default for Policy {
@@ -127,6 +137,7 @@ impl Default for Policy {
             max_bytes: 512 * 1024 * 1024,
             zstd_level: 3,
             seal_idle_seconds: default_seal_idle_seconds(),
+            sync_interval_ms: default_sync_interval_ms(),
         }
     }
 }
@@ -144,12 +155,16 @@ impl Policy {
     }
 
     pub fn validate(&self) -> Result<(), FsError> {
-        if self.retain_seconds < 60 {
-            return Err(FsError::InvalidPolicy("retain_seconds must be >= 60"));
-        }
-        if self.rotate_seconds == 0 || self.rotate_seconds > self.retain_seconds {
+        if self.retain_seconds != 0 && self.retain_seconds < 60 {
             return Err(FsError::InvalidPolicy(
-                "rotate_seconds must be in 1..=retain_seconds",
+                "retain_seconds must be 0 (unlimited) or >= 60",
+            ));
+        }
+        if self.rotate_seconds == 0
+            || (self.retain_seconds != 0 && self.rotate_seconds > self.retain_seconds)
+        {
+            return Err(FsError::InvalidPolicy(
+                "rotate_seconds must be >= 1 and <= retain_seconds",
             ));
         }
         if self.segment_bytes < 4096 || self.segment_bytes > 256 * 1024 * 1024 {

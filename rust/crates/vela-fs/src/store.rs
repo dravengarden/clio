@@ -1136,6 +1136,16 @@ impl StreamCore {
         })
     }
 
+    /// Seal the active generation when it meets the idle sealing policy
+    /// (`seal_idle_seconds > 0`, `>= 64 KiB`, idle for `>= seal_idle_seconds`).
+    pub(crate) fn seal_if_idle(&mut self, now_ms: u64) -> Result<Option<u64>, FsError> {
+        let due = self.active.as_ref().is_some_and(|a| {
+            self.policy
+                .idle_due(a.bytes, now_ms.saturating_sub(a.last_append_ms))
+        });
+        if due { self.rotate() } else { Ok(None) }
+    }
+
     /// Close the active file (after ordered `data -> len -> dir` `fsync`) and queue it for compression.
     /// Syncs data, `.len` boundary, and directory BEFORE clearing `self.active` / `self.file_defs`
     /// or advancing `synced_through`, so a transient barrier failure retains the live generation
@@ -1655,28 +1665,32 @@ pub(crate) fn retain_with_delta_with_access(
     access: fs_security::EvidenceAccess,
 ) -> Result<(usize, usize, u64, u64), FsError> {
     let listing = layout::list(dir)?;
-    let cutoff = now_ms.saturating_sub(policy.retain_seconds.saturating_mul(1000));
     let mut to_remove_segs: Vec<(PathBuf, u64, bool)> = Vec::new();
     let mut remaining = Vec::new();
     let mut pruned_max = None::<u64>;
 
-    for (path, meta) in listing.segments {
-        // Trust sidecar `max_ts_ms` only when the full index checksum + payload tag verify;
-        // otherwise stream-validate the payload (R13#12, R14#10, R14#17). Retention runs after
-        // every seal, so a file that has not changed is not read again just to keep it. The
-        // payload is always checked again before it is removed.
-        let expired = |max: &u64| *max < cutoff;
-        if validated_segment_max_ts_cached(dir, &path, &meta)
-            .as_ref()
-            .is_some_and(expired)
-            && let Some(valid_max) = validated_segment_max_ts(&path, &meta).filter(expired)
-        {
-            let obs_len = segment_generation_bytes(dir, &path);
-            pruned_max = Some(pruned_max.map_or(valid_max, |m: u64| m.max(valid_max)));
-            to_remove_segs.push((path, obs_len, true));
-            continue;
+    if policy.retain_seconds > 0 {
+        let cutoff = now_ms.saturating_sub(policy.retain_seconds.saturating_mul(1000));
+        for (path, meta) in listing.segments {
+            // Trust sidecar `max_ts_ms` only when the full index checksum + payload tag verify;
+            // otherwise stream-validate the payload (R13#12, R14#10, R14#17). Retention runs after
+            // every seal, so a file that has not changed is not read again just to keep it. The
+            // payload is always checked again before it is removed.
+            let expired = |max: &u64| *max < cutoff;
+            if validated_segment_max_ts_cached(dir, &path, &meta)
+                .as_ref()
+                .is_some_and(expired)
+                && let Some(valid_max) = validated_segment_max_ts(&path, &meta).filter(expired)
+            {
+                let obs_len = segment_generation_bytes(dir, &path);
+                pruned_max = Some(pruned_max.map_or(valid_max, |m: u64| m.max(valid_max)));
+                to_remove_segs.push((path, obs_len, true));
+                continue;
+            }
+            remaining.push((path, meta));
         }
-        remaining.push((path, meta));
+    } else {
+        remaining = listing.segments;
     }
     // Include observed payload + sidecar (`.idx.json`, `.meta.json`, `.len`) sizes in both
     // starting totals and planned debits so Bloom indexes cannot push a stream over `max_bytes` (R13#13, R14#30).
@@ -2583,12 +2597,51 @@ pub fn retain_unopened_age_only(
     )
 }
 
+/// Read-only, lock-free estimate of on-disk bytes in `dir` that would immediately
+/// become eligible for age-based reclamation under `retain_seconds` at `now_ms`.
+/// Returns `0` when `retain_seconds == 0` (age-unlimited) or when the directory is unreadable.
+#[must_use]
+pub fn estimate_age_reclaimable_bytes(dir: &Path, retain_seconds: u64, now_ms: u64) -> u64 {
+    if retain_seconds == 0 {
+        return 0;
+    }
+    let Ok(listing) = layout::list(dir) else {
+        return 0;
+    };
+    let cutoff = now_ms.saturating_sub(retain_seconds.saturating_mul(1000));
+    let mut eligible = 0_u64;
+    for (path, meta) in &listing.segments {
+        let max_ts = validated_segment_max_ts_cached(dir, path, meta).unwrap_or(meta.max_ts_ms);
+        if max_ts > 0 && max_ts < cutoff {
+            eligible = eligible.saturating_add(segment_generation_bytes(dir, path));
+        }
+    }
+    for raw_path in &listing.actives {
+        let Some(fname) = raw_path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !matches!(layout::parse_store_name(fname), Some(StoreName::Active(_))) {
+            continue;
+        }
+        if let Ok((_, summary, _)) = summarize_active_file_checked(raw_path)
+            && summary.record_count > 0
+            && summary.max_ts_ms < cutoff
+        {
+            eligible = eligible.saturating_add(active_generation_bytes(raw_path));
+        }
+    }
+    eligible
+}
+
 pub fn retain_unopened_age_only_with_access(
     dir: &Path,
     retain_seconds: u64,
     now_ms: u64,
     access: fs_security::EvidenceAccess,
 ) -> Result<(usize, u64, u64), FsError> {
+    if retain_seconds == 0 {
+        return Ok((0, 0, 0));
+    }
     if is_legacy_dir(dir)? {
         return Ok((0, 0, 0));
     }

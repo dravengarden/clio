@@ -1,4 +1,4 @@
-use super::{BINARY, COUNTER, Checked, Error, MAX_MS, Result, Shape, error};
+use super::{AGG, BINARY, COUNTER, Checked, Error, MAX_MS, Result, Shape, error};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -19,11 +19,11 @@ impl Default for MetricLimits {
     fn default() -> Self {
         Self {
             max_selected_series: 100_000,
-            max_scanned_samples: 2_000_000,
+            max_scanned_samples: 10_000_000,
             max_decoded_bytes: 256 << 20,
             max_output_samples: 1_000_000,
             max_evaluation_steps: 10_000_000,
-            max_window_samples: 1_000_000,
+            max_window_samples: 2_000_000,
             max_join_entries: 200_000,
             max_histogram_buckets: 1_000_000,
             max_regex_work: 64 << 20,
@@ -52,13 +52,14 @@ pub struct Bounds {
 }
 /// What a sample takes in memory while it is read, loaded and evaluated. The
 /// labels of its series and the buckets of a histogram are charged apart.
-pub const SAMPLE_BYTES: u64 = 256;
+/// Columnar `Numbers` holds `at_ns` (8 B), optional `start_ns` (0–8 B), and
+/// `Reading` (16 B), plus vector growth and transient decode overhead.
+pub const SAMPLE_BYTES: u64 = 64;
 impl Bounds {
     /// Resident input charge before allocating evaluation and output vectors.
     #[must_use]
     pub fn input_bytes(self) -> u64 {
         self.decoded_bytes
-            .saturating_mul(5)
             .saturating_add(self.frame_bytes)
             .saturating_add(self.workspace_bytes)
             .saturating_add(self.samples.saturating_mul(SAMPLE_BYTES))
@@ -166,6 +167,7 @@ impl Checked {
             let op = n.op.as_str();
             let width = if self.types[i].shape == Shape::Scalar
                 || matches!(op, "vector" | "absent" | "absent_over_time")
+                || (AGG.contains(&op) && n.grouping.is_none())
             {
                 1
             } else if op == "select" {
@@ -214,7 +216,7 @@ impl Checked {
             regex = regex.saturating_add(patterns.saturating_mul(nodes[i]));
             check(i, "max_regex_work", regex, l.max_regex_work)?;
             bytes = bytes
-                .saturating_add(width.saturating_mul(mult).saturating_mul(384))
+                .saturating_add(width.saturating_mul(mult).saturating_mul(128))
                 .saturating_add(patterns.saturating_mul(131_072));
         }
         // Each encoded numeric bucket has at least one byte, which gives an
@@ -244,7 +246,7 @@ impl Checked {
             nodes[last]
         };
         check(last, "max_output_samples", output, l.max_output_samples)?;
-        bytes = bytes.saturating_add(output.saturating_mul(384));
+        bytes = bytes.saturating_add(output.saturating_mul(96));
         check(
             last,
             "max_intermediate_bytes",

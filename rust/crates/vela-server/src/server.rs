@@ -444,6 +444,8 @@ pub async fn start_server(
         let drained_m = Arc::clone(&requests_drained);
         accept_tasks.push(tokio::spawn(async move {
             let mut next_sweep = tokio::time::Instant::now() + Duration::from_mins(1);
+            let idle_period = mgr.idle_seal_tick_interval();
+            let mut next_idle_seal = idle_period.map(|p| tokio::time::Instant::now() + p);
             let mut slices = tokio::time::interval(Duration::from_millis(500));
             slices.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut deferred = false;
@@ -456,10 +458,15 @@ pub async fn start_server(
                 if sweep {
                     next_sweep = now + Duration::from_mins(1);
                 }
+                let idle_due = next_idle_seal.is_some_and(|t| now >= t);
+                if idle_due && let Some(period) = idle_period {
+                    next_idle_seal = Some(now + period);
+                }
                 if mgr.limits.limits_memory() {
                     mgr.measure_memory();
                 }
-                if !sweep && (deferred || now < resting) {
+                let raw_due = !deferred && now >= resting;
+                if !sweep && !idle_due && !raw_due {
                     continue;
                 }
                 if *rx.borrow() {
@@ -476,16 +483,24 @@ pub async fn start_server(
                         m.enforce_global_cap();
                         return Slice::Done(Duration::ZERO);
                     }
+                    if idle_due {
+                        let _ = m.seal_idle_streams();
+                    }
+                    if !raw_due {
+                        return Slice::Done(Duration::ZERO);
+                    }
                     m.drain_raw_slice(waited)
                 })
                 .await
                 .unwrap_or(Slice::Failed);
-                deferred = matches!(slice, Slice::Failed);
-                if !matches!(slice, Slice::Waits) {
-                    waiting = None;
-                }
-                if let Slice::Done(rest) = slice {
-                    resting = now + rest;
+                if raw_due || sweep {
+                    deferred = matches!(slice, Slice::Failed);
+                    if !matches!(slice, Slice::Waits) {
+                        waiting = None;
+                    }
+                    if let Slice::Done(rest) = slice {
+                        resting = now + rest;
+                    }
                 }
             }
         }));
@@ -2260,6 +2275,7 @@ mod tests {
                     },
                     ..SignalsConfig::default()
                 },
+                streams: Vec::new(),
                 remote: crate::config::RemoteConfig::default(),
             };
 
@@ -2833,6 +2849,7 @@ redaction:None,
                     reader_group: None,
                 },
                 signals: SignalsConfig::default(),
+                streams: Vec::new(),
                 remote: crate::config::RemoteConfig::default(),
             };
             let srv = start_server(&cfg, None).await.expect("start server");
@@ -3016,6 +3033,7 @@ redaction:None,
                     reader_group: None,
                 },
                 signals: SignalsConfig::default(),
+                streams: Vec::new(),
                 remote: crate::config::RemoteConfig::default(),
             };
             let priv_srv = start_server(&priv_cfg, None).await.expect("start private unix");
@@ -3050,6 +3068,7 @@ redaction:None,
                     reader_group: reader_group_pair.as_ref().map(|(_, n)| n.clone()),
                 },
                 signals: SignalsConfig::default(),
+                streams: Vec::new(),
                 remote: crate::config::RemoteConfig::default(),
             };
             let srv = start_server(&cfg, None).await.expect("start delegated pull server");
@@ -3331,6 +3350,7 @@ redaction:None,
                     reader_group: None,
                 },
                 signals: SignalsConfig::default(),
+                streams: Vec::new(),
                 remote: crate::config::RemoteConfig::default(),
             };
             assert!(
@@ -3360,6 +3380,7 @@ redaction:None,
                     reader_group: Some(g1),
                 },
                 signals: SignalsConfig::default(),
+                streams: Vec::new(),
                 remote: crate::config::RemoteConfig::default(),
             };
             assert!(
@@ -3561,7 +3582,8 @@ redaction:None,
                         reader_group: None,
                     },
                     signals: SignalsConfig::default(),
-                    remote: crate::config::RemoteConfig::default(),
+                    streams: Vec::new(),
+                remote: crate::config::RemoteConfig::default(),
                 };
                 assert!(
                     start_server(&bad_cfg, None).await.is_err(),
@@ -3605,7 +3627,8 @@ redaction:None,
                         reader_group: None,
                     },
                     signals: SignalsConfig::default(),
-                    remote: crate::config::RemoteConfig::default(),
+                    streams: Vec::new(),
+                remote: crate::config::RemoteConfig::default(),
                 };
                 assert!(
                     start_server(&masked_cfg, None).await.is_err(),
@@ -3664,6 +3687,7 @@ redaction:None,
                     reader_group: None,
                 },
                 signals: SignalsConfig::default(),
+                streams: Vec::new(),
                 remote: crate::config::RemoteConfig::default(),
             };
             assert!(
@@ -3769,6 +3793,7 @@ redaction:None,
                         reader_group: None,
                     },
                     signals: SignalsConfig::default(),
+                    streams: Vec::new(),
                     remote: crate::config::RemoteConfig::default(),
                 };
                 assert!(
@@ -3800,6 +3825,7 @@ redaction:None,
                     reader_group: None,
                 },
                 signals: SignalsConfig::default(),
+                streams: Vec::new(),
                 remote: crate::config::RemoteConfig::default(),
             };
             let srv = start_server(&ok_cfg, None)
@@ -3857,6 +3883,7 @@ redaction:None,
                     reader_group: Some("staff".into()),
                 },
                 signals: SignalsConfig::default(),
+                streams: Vec::new(),
                 remote: crate::config::RemoteConfig::default(),
             };
             assert!(
@@ -3979,6 +4006,7 @@ redaction:None,
                     reader_group: None,
                 },
                 signals: SignalsConfig::default(),
+                streams: Vec::new(),
                 remote: crate::config::RemoteConfig::default(),
             };
             let srv = start_server(&cfg, None)
@@ -4029,6 +4057,7 @@ redaction:None,
                     reader_group: None,
                 },
                 signals: SignalsConfig::default(),
+                streams: Vec::new(),
                 remote: crate::config::RemoteConfig::default(),
             };
             let srv = start_server(&cfg, None).await.unwrap();
@@ -4174,6 +4203,146 @@ redaction:None,
                 "partial success: {}",
                 String::from_utf8_lossy(&body)
             );
+            srv.shutdown().await;
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn live_idle_sealing_compresses_active_generation_in_serve() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(format!(
+                "vela-idle-seal-live-{}-{}",
+                std::process::id(),
+                vela_fs::now_epoch_ms()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let data = dir.join("data");
+            let mut cfg: VelaConfig = toml::from_str(&format!(
+                r#"
+machine = "idle-test"
+[server]
+http_listen = "127.0.0.1:0"
+[storage]
+data_dir = "{}"
+[signals.logs]
+seal_idle = "1s"
+[signals.traces]
+mode = "full"
+seal_idle = "1s"
+[[streams]]
+service = "no-seal-svc"
+seal_idle = "0s"
+"#,
+                data.display()
+            ))
+            .unwrap();
+            cfg.server.http_listen = Some("127.0.0.1:0".into());
+            let srv = start_server(&cfg, None).await.unwrap();
+            let now_ns = vela_fs::now_epoch_ms().saturating_mul(1_000_000);
+            let pad = "x".repeat(512);
+
+            // Ingest > 64 KiB into idle-log-svc, no-seal-svc (logs), and idle-trace-svc (traces).
+            let make_logs = |svc: &str| {
+                let def = Arc::new(vela_core::Definition::service(svc));
+                (0..200_u64)
+                    .map(|i| {
+                        (
+                            Arc::clone(&def),
+                            vela_core::LogRecord {
+                                time_unix_nano: Some(now_ns + i * 1_000_000),
+                                received_unix_nano: now_ns + i * 1_000_000,
+                                severity_number: Some(9),
+                                body: Some(serde_json::Value::String(format!("rec-{i}-{pad}"))),
+                                ..Default::default()
+                            },
+                        )
+                    })
+                    .collect()
+            };
+            assert_eq!(
+                srv.manager.ingest_logs(make_logs("idle-log-svc")).accepted,
+                200
+            );
+            assert_eq!(
+                srv.manager.ingest_logs(make_logs("no-seal-svc")).accepted,
+                200
+            );
+
+            let trace_def = Arc::new(vela_core::Definition::service("idle-trace-svc"));
+            let spans = (0..200_u64)
+                .map(|i| {
+                    (
+                        Arc::clone(&trace_def),
+                        vela_otlp::OtlpSpan {
+                            trace_id: format!("{:032x}", i + 1),
+                            span_id: format!("{:016x}", i + 1),
+                            parent_span_id: None,
+                            trace_state: None,
+                            flags: 0,
+                            name: format!("span-{i}-{pad}"),
+                            kind: vela_otlp::SpanKind::Internal,
+                            start_time_unix_nano: now_ns + i * 1_000_000,
+                            end_time_unix_nano: now_ns + (i + 5) * 1_000_000,
+                            received_unix_nano: now_ns + i * 1_000_000,
+                            status_code: vela_otlp::SpanStatusCode::Ok,
+                            status_message: None,
+                            attributes: serde_json::Map::new(),
+                            dropped_attributes_count: 0,
+                            events: Vec::new(),
+                            dropped_events_count: 0,
+                            links: Vec::new(),
+                            dropped_links_count: 0,
+                        },
+                    )
+                })
+                .collect();
+            assert_eq!(srv.manager.ingest_traces(spans).accepted, 200);
+
+            let has_segment = |stream_dir: &Path| {
+                std::fs::read_dir(stream_dir).ok().is_some_and(|entries| {
+                    entries.flatten().any(|e| {
+                        e.file_name()
+                            .to_str()
+                            .is_some_and(|n| n.starts_with("seg-") && n.ends_with(".jsonl.zst"))
+                    })
+                })
+            };
+
+            let log_dir = data.join("logs/idle-log-svc");
+            let trace_dir = data.join("traces/idle-trace-svc");
+            let no_seal_dir = data.join("logs/no-seal-svc");
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+            while tokio::time::Instant::now() < deadline {
+                if has_segment(&log_dir) && has_segment(&trace_dir) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert!(
+                has_segment(&log_dir),
+                "idle log stream >= 64 KiB must auto-seal and compress while vela serve runs"
+            );
+            assert!(
+                has_segment(&trace_dir),
+                "idle trace stream >= 64 KiB must auto-seal and compress while vela serve runs"
+            );
+            assert!(
+                !has_segment(&no_seal_dir),
+                "stream with seal_idle = \"0s\" must NOT idle-seal"
+            );
+
             srv.shutdown().await;
             let _ = std::fs::remove_dir_all(&dir);
         });

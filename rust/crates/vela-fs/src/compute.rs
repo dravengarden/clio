@@ -206,15 +206,27 @@ pub fn filtered_scan(
     Ok(engine.finish(issues))
 }
 
-/// Share one reduction state, including Track and group admission, across services.
+/// Share one reduction state, including Track and group admission, across services
+/// in both `<data_dir>/logs/` and `<data_dir>/traces/`.
 pub fn data_scan(
     dir: &Path,
     p: &PhysicalPlan,
     pace: &Pacer,
     spec: &QuerySpec,
 ) -> Result<Output, FsError> {
+    data_scan_signal(dir, super::SignalFilter::All, p, pace, spec)
+}
+
+/// As [`data_scan`], restricting discovery to a specific [`super::SignalFilter`].
+pub fn data_scan_signal(
+    dir: &Path,
+    signal: super::SignalFilter,
+    p: &PhysicalPlan,
+    pace: &Pacer,
+    spec: &QuerySpec,
+) -> Result<Output, FsError> {
     let mut engine = Engine::new(p);
-    let mut issues = super::visit_log_streams(dir, Some(pace), |path| {
+    let mut issues = super::visit_data_streams(dir, signal, Some(pace), |path| {
         scan_into(path, p, pace, spec, &mut engine)
     })?;
     pace.report(&mut issues);
@@ -266,8 +278,17 @@ pub fn data_schema(
     pace: &Pacer,
     spec: &QuerySpec,
 ) -> Result<(Catalog, Vec<String>), FsError> {
+    data_schema_signal(dir, super::SignalFilter::All, pace, spec)
+}
+
+pub fn data_schema_signal(
+    dir: &Path,
+    signal: super::SignalFilter,
+    pace: &Pacer,
+    spec: &QuerySpec,
+) -> Result<(Catalog, Vec<String>), FsError> {
     let mut fields = Catalog::default();
-    let issues = super::visit_log_streams(dir, Some(pace), |path| {
+    let issues = super::visit_data_streams(dir, signal, Some(pace), |path| {
         let (catalog, issues) = filtered_schema(path, pace, spec)?;
         fields.merge(catalog);
         Ok(issues)

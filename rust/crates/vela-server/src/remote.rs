@@ -1587,6 +1587,7 @@ mod tests {
                 ..StorageConfig::default()
             },
             signals: crate::config::SignalsConfig::default(),
+            streams: Vec::new(),
             remote: RemoteConfig {
                 webhook: vec![WebhookRemoteConfig {
                     name: "alerts".into(),
@@ -1738,6 +1739,7 @@ mod tests {
                 ..StorageConfig::default()
             },
             signals: crate::config::SignalsConfig::default(),
+            streams: Vec::new(),
             remote: RemoteConfig {
                 webhook: vec![WebhookRemoteConfig {
                     name: "alerts".into(),

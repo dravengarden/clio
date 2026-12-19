@@ -37,6 +37,7 @@ fn small_policy() -> Policy {
         max_bytes: 16 * 1024,
         zstd_level: 3,
         seal_idle_seconds: 60,
+        ..Policy::default()
     }
 }
 
@@ -2890,6 +2891,7 @@ fn reader_group_applies_0750_0640_across_lifecycle_keeping_owner_lock_private() 
         max_bytes: 65536,
         zstd_level: 1,
         seal_idle_seconds: 60,
+        ..Policy::default()
     };
     let opts = WriterOptions {
         evidence_access: access,
@@ -3209,6 +3211,7 @@ fn maintain_dir_locks_before_touching_permissions_and_preserves_reader_group() {
         max_bytes: 64 * 1024,
         zstd_level: 1,
         seal_idle_seconds: 60,
+        ..Policy::default()
     };
     let opts = WriterOptions {
         evidence_access: access,
@@ -4545,5 +4548,55 @@ fn writer_monotonic_received_clamps_inverted_live_writes_without_mutating_offlin
     assert_eq!(
         read_received(&offline_tmp.0),
         vec![2_000_000_000, 1_000_000_000]
+    );
+}
+
+#[test]
+fn unlimited_max_age_skips_age_pruning_but_enforces_byte_cap() {
+    let tmp = TempDir::new("unlimited-max-age");
+    let policy = Policy {
+        retain_seconds: 0,
+        rotate_seconds: 600,
+        segment_bytes: 4096,
+        max_bytes: 16 * 1024,
+        zstd_level: 1,
+        seal_idle_seconds: 0,
+        sync_interval_ms: 0,
+    };
+    policy
+        .validate()
+        .expect("unlimited retain_seconds is valid");
+    let mut store = LogFsStore::open(&tmp.0, Some(policy)).expect("open");
+    // Write records timestamped 30 days in the past.
+    let old_ts = T0;
+    for i in 0..40 {
+        store.write_legacy_row(&rec(i, old_ts)).expect("write");
+    }
+    let far_future = old_ts + 30 * 86_400_000;
+    let rep = store.maintain_report(far_future, true).expect("maintain");
+    assert_eq!(
+        rep.pruned_by_age, 0,
+        "retain_seconds == 0 must never age-prune"
+    );
+    let count_before = query_dir(&tmp.0, &QuerySpec::default()).unwrap().0.len();
+    assert_eq!(count_before, 40);
+
+    // Writing past max_bytes (16 KiB) must still trigger byte-cap eviction.
+    let mut total_by_bytes = 0;
+    for batch in 1..=25_u64 {
+        for i in 0..80_u64 {
+            let mut r = rec(batch * 100 + i, old_ts + batch * 1000);
+            r.msg = format!("payload-{batch}-{i}-{}", "z".repeat(120));
+            store.write_legacy_row(&r).expect("write");
+        }
+        let m = store
+            .maintain_report(far_future + batch * 1000, true)
+            .expect("maintain");
+        assert_eq!(m.pruned_by_age, 0);
+        total_by_bytes += m.pruned_by_bytes;
+    }
+    assert!(
+        total_by_bytes > 0,
+        "byte cap must still reclaim oldest segments when retain_seconds == 0"
     );
 }

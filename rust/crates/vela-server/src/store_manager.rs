@@ -4,7 +4,10 @@
 //! incoming OTLP metrics to the versioned raw store, enforces `storage.max_streams`,
 //! `signals.metrics.*`, and `storage.global_max_bytes`, and tracks `/stats`.
 
-use crate::config::{TraceMode, VelaConfig, parse_byte_size, parse_duration_ms};
+use crate::config::{
+    EffectiveTraceSettings, ServiceSelector, StreamSignal, TraceMode, VelaConfig, parse_byte_size,
+    parse_duration_ms,
+};
 use crate::limits::{Limits, LimitsStats};
 use crate::series_cache::{Points, SeriesCache};
 use serde::{Deserialize, Serialize};
@@ -870,6 +873,16 @@ impl Drop for Lead<'_> {
     }
 }
 
+/// Pre-compiled per-stream override entry for lock-free, allocation-free resolution on ingest.
+struct CompiledStreamOverride {
+    selector: ServiceSelector,
+    signal: Option<StreamSignal>,
+    logs_policy: Option<Policy>,
+    traces_policy: Option<Policy>,
+    trace_mode: Option<TraceMode>,
+    slow_threshold_ms: Option<u64>,
+}
+
 pub struct StreamManager {
     pub(crate) limits: Arc<Limits>,
     raw: Mutex<raw::Writer>,
@@ -887,6 +900,7 @@ pub struct StreamManager {
     metrics_max_age_ms: u64,
     metrics_max_bytes: u64,
     traces_mode: TraceMode,
+    any_traces_enabled: bool,
     traces: crate::config::TracesSignalConfig,
     diagnostic_limit: usize,
     pending: Option<Mutex<crate::ancestors::Pending>>,
@@ -894,6 +908,7 @@ pub struct StreamManager {
     red: Option<crate::red::Worker>,
     logs_policy: Policy,
     traces_policy: Policy,
+    stream_overrides: Vec<CompiledStreamOverride>,
     started_at: Instant,
     evict_lock: Mutex<()>,
     log_streams: Mutex<StreamPool>,
@@ -1012,7 +1027,8 @@ impl StreamManager {
         observer: Option<Arc<dyn IngestObserver>>,
     ) -> Result<Self, String> {
         let traces = &cfg.signals.traces;
-        traces.validate_limits(cfg.signals.metrics.enabled)?;
+        let any_traces_enabled = cfg.any_traces_enabled();
+        traces.validate_limits_with_any_traces(cfg.signals.metrics.enabled, any_traces_enabled)?;
         cfg.validate_secret_isolation()?;
         let limits = Limits::new(cfg)?;
         let evidence_access = cfg.resolve_evidence_access()?;
@@ -1080,6 +1096,57 @@ impl StreamManager {
         logs_policy.segment_bytes = logs_policy.segment_bytes.min(max_active_seg);
         traces_policy.segment_bytes = traces_policy.segment_bytes.min(max_active_seg);
 
+        // Compile and validate per-stream overrides once at startup.
+        let mut seen_selectors: HashSet<(String, Option<StreamSignal>)> = HashSet::new();
+        let mut stream_overrides = Vec::with_capacity(cfg.streams.len());
+        for ov in &cfg.streams {
+            let selector = ServiceSelector::parse(&ov.service)?;
+            if !seen_selectors.insert((ov.service.clone(), ov.signal)) {
+                return Err(format!(
+                    "duplicate [[streams]] selector for service `{}`",
+                    ov.service
+                ));
+            }
+            if ov.traces.is_some()
+                && matches!(ov.signal, Some(StreamSignal::Logs | StreamSignal::Metrics))
+            {
+                return Err(format!(
+                    "[[streams]] service `{}` cannot set traces overrides on signal {:?}",
+                    ov.service, ov.signal
+                ));
+            }
+            if let Some(t) = &ov.traces
+                && t.slow_threshold_ms == Some(0)
+            {
+                return Err(format!(
+                    "[[streams]] service `{}` traces.slow_threshold_ms must be >= 1",
+                    ov.service
+                ));
+            }
+            let ov_logs = if matches!(ov.signal, None | Some(StreamSignal::Logs)) {
+                let mut p = cfg.logs_policy_for_override(Some(ov))?;
+                p.segment_bytes = p.segment_bytes.min(max_active_seg);
+                Some(p)
+            } else {
+                None
+            };
+            let ov_traces = if matches!(ov.signal, None | Some(StreamSignal::Traces)) {
+                let mut p = cfg.traces_policy_for_override(Some(ov))?;
+                p.segment_bytes = p.segment_bytes.min(max_active_seg);
+                Some(p)
+            } else {
+                None
+            };
+            stream_overrides.push(CompiledStreamOverride {
+                selector,
+                signal: ov.signal,
+                logs_policy: ov_logs,
+                traces_policy: ov_traces,
+                trace_mode: ov.traces.as_ref().and_then(|t| t.mode),
+                slow_threshold_ms: ov.traces.as_ref().and_then(|t| t.slow_threshold_ms),
+            });
+        }
+
         // Reap leftover crash-debris temp files and orphan sidecars under owner locks BEFORE
         // measuring baseline disk usage or building the metrics retention index (R15#15, #3/#9).
         reap_crash_debris(
@@ -1132,10 +1199,11 @@ impl StreamManager {
             metrics_max_age_ms,
             metrics_max_bytes,
             traces_mode: cfg.signals.traces.mode,
+            any_traces_enabled,
             traces: traces.clone(),
             // Leave room for the writer's resource ID and overflow selector.
             diagnostic_limit: parse_byte_size(&traces.diagnostic_max_bytes)? as usize - 72,
-            pending: if traces.mode == TraceMode::ErrorsSlow {
+            pending: if cfg.any_traces_errors_slow() {
                 Some(Mutex::new(crate::ancestors::Pending::new(
                     traces.pending_ancestor_max_entries,
                     parse_duration_ms(&traces.pending_ancestor_ttl)?,
@@ -1152,6 +1220,7 @@ impl StreamManager {
             red: crate::red::Worker::start(&traces.red_metrics)?,
             logs_policy,
             traces_policy,
+            stream_overrides,
             started_at: Instant::now(),
             log_streams: Mutex::new(StreamPool {
                 open: BTreeMap::new(),
@@ -1210,10 +1279,100 @@ impl StreamManager {
             mgr.compute = crate::live::Worker::start(
                 cfg,
                 mgr.observer.clone(),
-                mgr.stream_writer_options().disk_budget.unwrap(),
+                mgr.stream_writer_options(&mgr.logs_policy)
+                    .disk_budget
+                    .unwrap(),
             )?;
         }
         Ok(mgr)
+    }
+
+    fn matching_override(
+        &self,
+        canonical_service: &str,
+        signal: StreamSignal,
+    ) -> Option<&CompiledStreamOverride> {
+        let mut best: Option<((bool, usize, bool), &CompiledStreamOverride)> = None;
+        for entry in &self.stream_overrides {
+            if entry.signal.is_some_and(|s| s != signal) {
+                continue;
+            }
+            if !entry.selector.matches(canonical_service) {
+                continue;
+            }
+            let (is_exact, prefix_len) = entry.selector.precedence();
+            let key = (is_exact, prefix_len, entry.signal.is_some());
+            if best.as_ref().is_none_or(|(best_key, _)| key > *best_key) {
+                best = Some((key, entry));
+            }
+        }
+        best.map(|(_, entry)| entry)
+    }
+
+    fn effective_logs_policy(&self, canonical_service: &str) -> &Policy {
+        self.matching_override(canonical_service, StreamSignal::Logs)
+            .and_then(|ov| ov.logs_policy.as_ref())
+            .unwrap_or(&self.logs_policy)
+    }
+
+    fn effective_traces_policy(&self, canonical_service: &str) -> &Policy {
+        self.matching_override(canonical_service, StreamSignal::Traces)
+            .and_then(|ov| ov.traces_policy.as_ref())
+            .unwrap_or(&self.traces_policy)
+    }
+
+    fn effective_trace_settings(&self, canonical_service: &str) -> EffectiveTraceSettings {
+        let ov = self.matching_override(canonical_service, StreamSignal::Traces);
+        EffectiveTraceSettings {
+            mode: ov.and_then(|o| o.trace_mode).unwrap_or(self.traces_mode),
+            slow_threshold_ms: ov.and_then(|o| o.slow_threshold_ms),
+        }
+    }
+
+    /// Responsive tick interval for live idle sealing across open log and trace streams,
+    /// or `None` when every global and per-stream policy disables idle sealing (`seal_idle = "0s"`).
+    pub(crate) fn idle_seal_tick_interval(&self) -> Option<Duration> {
+        let mut min_secs: Option<u64> = None;
+        let mut consider = |secs: u64| {
+            if secs > 0 {
+                min_secs = Some(min_secs.map_or(secs, |cur| cur.min(secs)));
+            }
+        };
+        consider(self.logs_policy.seal_idle_seconds);
+        consider(self.traces_policy.seal_idle_seconds);
+        for ov in &self.stream_overrides {
+            if let Some(p) = &ov.logs_policy {
+                consider(p.seal_idle_seconds);
+            }
+            if let Some(p) = &ov.traces_policy {
+                consider(p.seal_idle_seconds);
+            }
+        }
+        min_secs.map(|s| Duration::from_secs(s.clamp(1, 5)))
+    }
+
+    /// Trigger idle sealing (`seal_if_idle`) on all currently open log and trace streams
+    /// so idle active generations >= 64 KiB compress to `.jsonl.zst` while `vela serve` runs.
+    pub fn seal_idle_streams(&self) -> usize {
+        if self.writers_closed.load(Ordering::Acquire) {
+            return 0;
+        }
+        let mut writers: Vec<Arc<AsyncLogWriter>> = Vec::new();
+        for pool in [&self.log_streams, &self.trace_streams] {
+            if let Ok(g) = pool.lock() {
+                writers.extend(g.open.values().cloned());
+            }
+        }
+        let mut sealed = 0_usize;
+        for w in writers {
+            if self.writers_closed.load(Ordering::Acquire) {
+                break;
+            }
+            if w.seal_if_idle().unwrap_or(false) {
+                sealed += 1;
+            }
+        }
+        sealed
     }
 
     #[must_use]
@@ -1674,8 +1833,8 @@ impl StreamManager {
 
         let max_record_bytes = WriterOptions::default().max_record_bytes;
         let max_def_bytes = max_record_bytes as u64;
-        let seg_bytes = self.logs_policy.segment_bytes.max(1);
         let mut dest_cache: HashMap<Arc<str>, Arc<str>> = HashMap::new();
+        let mut dest_policies: HashMap<Arc<str>, Policy> = HashMap::new();
         let mut provisional_slugs: Vec<String> = Vec::new();
         let mut def_len_cache: HashMap<usize, (u64, u64)> = HashMap::new();
         let mut stream_def_uses: HashMap<(Arc<str>, usize), (u64, u64)> = HashMap::new();
@@ -1690,15 +1849,19 @@ impl StreamManager {
         let mut pull_gap = false;
         let def_cache = scrub_definitions(&mut batch);
         for (def, mut record) in batch {
+            let def_ptr = Arc::as_ptr(&def) as usize;
+            let (service, slug, edits) = &def_cache[&def_ptr];
+            let (service, slug) = (service.clone(), slug.clone());
             if matches!(
                 record.event_name.as_deref(),
                 Some("span.started" | "span.heartbeat")
             ) {
+                let eff_trace_mode = self.effective_trace_settings(&service).mode;
                 record.attributes.insert(
                     "vela.terminal_retained".into(),
                     (self.retention.is_none()
-                        && (matches!(self.traces_mode, TraceMode::Full | TraceMode::Summary)
-                            || self.traces_mode == TraceMode::ErrorsSlow
+                        && (matches!(eff_trace_mode, TraceMode::Full | TraceMode::Summary)
+                            || eff_trace_mode == TraceMode::ErrorsSlow
                                 && self.traces.ended_markers))
                         .into(),
                 );
@@ -1712,7 +1875,6 @@ impl StreamManager {
                 Some((&def, sha256)),
                 self.diagnostic_limit,
             );
-            let def_ptr = Arc::as_ptr(&def) as usize;
             let (bare_def_bytes, def_bytes) = *def_len_cache.entry(def_ptr).or_insert_with(|| {
                 let bare = serde_json::to_vec(def.as_ref()).map_or(u64::MAX, |v| v.len() as u64);
                 (bare, exact_def_disk_bytes(&def))
@@ -1723,8 +1885,6 @@ impl StreamManager {
                 outcome.set_error("log resource/scope definition exceeded writer size limit");
                 continue;
             }
-            let (service, slug, edits) = &def_cache[&def_ptr];
-            let (service, slug) = (service.clone(), slug.clone());
             if let Some(e) = edits {
                 e.attach(&mut record);
             }
@@ -1737,6 +1897,15 @@ impl StreamManager {
                 max_record_bytes,
             ) {
                 Ok((dest_key, line)) => {
+                    dest_policies
+                        .entry(Arc::clone(&dest_key))
+                        .or_insert_with(|| {
+                            if dest_key.as_ref() == "_other" {
+                                self.logs_policy.clone()
+                            } else {
+                                self.effective_logs_policy(&service).clone()
+                            }
+                        });
                     let rec_bytes = line.max_disk_bytes();
                     pull_gap |= unix
                         && dest_key.as_ref() == "journald"
@@ -1779,6 +1948,11 @@ impl StreamManager {
 
         let mut per_stream_reserved: HashMap<Arc<str>, u64> = HashMap::new();
         for (dest_key, (rec_sum, unique_def_sum, rec_count)) in &stream_bytes {
+            let seg_bytes = dest_policies
+                .get(dest_key)
+                .unwrap_or(&self.logs_policy)
+                .segment_bytes
+                .max(1);
             let byte_rots = rec_sum.saturating_add(*unique_def_sum) / seg_bytes;
             let def_rots = (*stream_def_counts.get(dest_key).unwrap_or(&0) / 256) as u64;
             let max_mid_rotations = rec_count
@@ -1820,12 +1994,8 @@ impl StreamManager {
             // Slow/evicting path: pin healthy destination writers before eviction (R14#2, R15#2).
             let mut unwritable: Vec<(Arc<str>, String)> = Vec::new();
             for dest_key in grouped.keys() {
-                match self.pin_stream_dest_writer(
-                    &self.log_streams,
-                    "logs",
-                    dest_key,
-                    &self.logs_policy,
-                ) {
+                let policy = dest_policies.get(dest_key).unwrap_or(&self.logs_policy);
+                match self.pin_stream_dest_writer(&self.log_streams, "logs", dest_key, policy) {
                     Ok(Some(pinned)) => {
                         pinned_writers.insert(Arc::clone(dest_key), pinned);
                     }
@@ -1899,13 +2069,14 @@ impl StreamManager {
                 })
                 .unzip();
             let count = records.len() as u64;
+            let policy = dest_policies.get(&dest_key).unwrap_or(&self.logs_policy);
             let commit = CommitGuard::enter(&self.disk_acct);
             if let Ok((stream_dir, outcomes, written_bytes, open_freed, log_pos)) = self
                 .write_batch_to_pool(
                     &self.log_streams,
                     "logs",
                     &dest_key,
-                    &self.logs_policy,
+                    policy,
                     pull_gap && dest_key.as_ref() == "journald",
                     lines,
                     pinned_writers.remove(&dest_key),
@@ -1992,14 +2163,15 @@ impl StreamManager {
         outcome
     }
 
-    /// Synchronously ingest decoded OTLP trace spans according to `signals.traces.mode`,
-    /// returning exact append outcomes so failed disk writes are never acknowledged.
+    /// Synchronously ingest decoded OTLP trace spans according to effective per-stream
+    /// trace modes (`signals.traces.mode` + `[[streams]]` overrides), returning exact append
+    /// outcomes so failed disk writes are never acknowledged.
     pub fn ingest_traces(&self, spans: Vec<(Arc<Definition>, OtlpSpan)>) -> IngestOutcome {
         let mut outcome = IngestOutcome::default();
         if spans.is_empty() {
             return outcome;
         }
-        if self.traces_mode == TraceMode::Off {
+        if !self.any_traces_enabled {
             let n = spans.len() as u64;
             self.traces_dropped_by_policy
                 .fetch_add(n, Ordering::Relaxed);
@@ -2012,10 +2184,24 @@ impl StreamManager {
         let batch_size = spans.len();
         let mut keep = Vec::with_capacity(batch_size);
         let mut tiers = Vec::with_capacity(batch_size);
+        let mut modes = Vec::with_capacity(batch_size);
+        let mut any_errors_slow = false;
         let mut updates = self.red.as_ref().map(|_| Vec::with_capacity(batch_size));
         for (def, s) in &spans {
+            let def_ptr = Arc::as_ptr(def) as usize;
+            let service = &def_cache[&def_ptr].0;
+            let settings = self.effective_trace_settings(service);
+            modes.push(settings.mode);
+            if settings.mode == TraceMode::Off {
+                keep.push(false);
+                tiers.push(SpanProjection::Summary);
+                continue;
+            }
             if let Some(batch) = &mut updates {
                 batch.push(crate::red::Update::new(def, s));
+            }
+            if settings.mode == TraceMode::ErrorsSlow {
+                any_errors_slow = true;
             }
             let diagnostic = s.is_failure()
                 || s.events.iter().any(|e| e.name == "exception")
@@ -2023,15 +2209,17 @@ impl StreamManager {
                     .get("error.type")
                     .and_then(serde_json::Value::as_str)
                     .is_some_and(|v| !v.trim().is_empty());
-            let threshold = self
-                .traces
-                .slow_threshold_by_kind
-                .get(s.kind.as_str())
-                .unwrap_or(&self.traces.slow_threshold_ms);
+            let threshold = settings.slow_threshold_ms.unwrap_or_else(|| {
+                *self
+                    .traces
+                    .slow_threshold_by_kind
+                    .get(s.kind.as_str())
+                    .unwrap_or(&self.traces.slow_threshold_ms)
+            });
             keep.push(
-                self.pending.is_none()
+                settings.mode != TraceMode::ErrorsSlow
                     || diagnostic
-                    || s.duration_ms() >= *threshold as f64
+                    || s.duration_ms() >= threshold as f64
                     || self
                         .traces
                         .keep_if
@@ -2044,21 +2232,37 @@ impl StreamManager {
                             spec.matches(p, &full.to_row(Some(def)), full.event_name.as_deref())
                         }),
             );
-            tiers.push(match self.traces_mode {
+            tiers.push(match settings.mode {
                 TraceMode::Full => SpanProjection::Full,
                 TraceMode::ErrorsSlow if diagnostic => SpanProjection::Diagnostic,
                 _ => SpanProjection::Summary,
             });
         }
         let elapsed_ms = || self.started_at.elapsed().as_millis() as u64;
-        let plan = self.pending.as_ref().map(|pending| {
-            let changes = pending
-                .lock()
-                .unwrap()
-                .plan(&spans, &mut keep, elapsed_ms());
-            (pending, changes)
-        });
-        let outcome = self.store_trace_batch(spans, &def_cache, keep, tiers);
+        let plan = if any_errors_slow {
+            self.pending.as_ref().map(|pending| {
+                let all_es = modes.iter().all(|&m| m == TraceMode::ErrorsSlow);
+                let changes = if all_es {
+                    pending
+                        .lock()
+                        .unwrap()
+                        .plan_eligible(&spans, &mut keep, None, elapsed_ms())
+                } else {
+                    let eligible: Vec<bool> =
+                        modes.iter().map(|&m| m == TraceMode::ErrorsSlow).collect();
+                    pending.lock().unwrap().plan_eligible(
+                        &spans,
+                        &mut keep,
+                        Some(&eligible),
+                        elapsed_ms(),
+                    )
+                };
+                (pending, changes)
+            })
+        } else {
+            None
+        };
+        let outcome = self.store_trace_batch(spans, &def_cache, keep, tiers, modes);
         if !outcome.should_retry() {
             if let Some((pending, changes)) = plan {
                 pending.lock().unwrap().commit(changes, elapsed_ms());
@@ -2078,13 +2282,14 @@ impl StreamManager {
         def_cache: &ServiceCache,
         keep: Vec<bool>,
         tiers: Vec<SpanProjection>,
+        modes: Vec<TraceMode>,
     ) -> IngestOutcome {
         let mut outcome = IngestOutcome::default();
         let batch_size = spans.len();
         let max_record_bytes = WriterOptions::default().max_record_bytes;
         let max_def_bytes = max_record_bytes as u64;
-        let seg_bytes = self.traces_policy.segment_bytes.max(1);
         let mut dest_cache: HashMap<Arc<str>, Arc<str>> = HashMap::new();
+        let mut dest_policies: HashMap<Arc<str>, Policy> = HashMap::new();
         let mut provisional_slugs: Vec<String> = Vec::new();
         let mut def_len_cache: HashMap<usize, (u64, u64)> = HashMap::new();
         let mut stream_def_uses: HashMap<(Arc<str>, usize), (u64, u64)> = HashMap::new();
@@ -2094,10 +2299,11 @@ impl StreamManager {
         let mut kept_count = 0_u64;
         let mut exact_growth = 0_u64;
 
-        for (((def, span), keep), tier) in spans.into_iter().zip(keep).zip(tiers) {
-            let marker =
-                !keep && self.traces.ended_markers && self.traces_mode == TraceMode::ErrorsSlow;
-            if !keep && !marker
+        for ((((def, span), keep), tier), mode) in spans.into_iter().zip(keep).zip(tiers).zip(modes)
+        {
+            let marker = !keep && self.traces.ended_markers && mode == TraceMode::ErrorsSlow;
+            if mode == TraceMode::Off
+                || !keep && !marker
                 || self.retention.as_ref().is_some_and(|(spec, p)| {
                     let mut full = span.to_log_record(SpanProjection::Full);
                     full.attributes
@@ -2139,8 +2345,8 @@ impl StreamManager {
             } else {
                 span.project(tier, Some((&def, sha256)), self.diagnostic_limit)
             };
-            let (_, slug, edits) = &def_cache[&def_ptr];
-            let slug = slug.clone();
+            let (service, slug, edits) = &def_cache[&def_ptr];
+            let (service, slug) = (service.clone(), slug.clone());
             if let Some(e) = edits {
                 e.attach(&mut record);
             }
@@ -2153,6 +2359,15 @@ impl StreamManager {
                 max_record_bytes,
             ) {
                 Ok((dest_key, line)) => {
+                    dest_policies
+                        .entry(Arc::clone(&dest_key))
+                        .or_insert_with(|| {
+                            if dest_key.as_ref() == "_other" {
+                                self.traces_policy.clone()
+                            } else {
+                                self.effective_traces_policy(&service).clone()
+                            }
+                        });
                     let rec_bytes = line.max_disk_bytes();
                     let entry = stream_bytes
                         .entry(Arc::clone(&dest_key))
@@ -2191,6 +2406,11 @@ impl StreamManager {
 
         let mut per_stream_reserved: HashMap<Arc<str>, u64> = HashMap::new();
         for (dest_key, (rec_sum, unique_def_sum, rec_count)) in &stream_bytes {
+            let seg_bytes = dest_policies
+                .get(dest_key)
+                .unwrap_or(&self.traces_policy)
+                .segment_bytes
+                .max(1);
             let byte_rots = rec_sum.saturating_add(*unique_def_sum) / seg_bytes;
             let def_rots = (*stream_def_counts.get(dest_key).unwrap_or(&0) / 256) as u64;
             let max_mid_rotations = rec_count
@@ -2235,12 +2455,8 @@ impl StreamManager {
             // Slow/evicting path: pin healthy destination writers before eviction (R14#2, R15#2).
             let mut unwritable: Vec<(Arc<str>, String)> = Vec::new();
             for dest_key in grouped.keys() {
-                match self.pin_stream_dest_writer(
-                    &self.trace_streams,
-                    "traces",
-                    dest_key,
-                    &self.traces_policy,
-                ) {
+                let policy = dest_policies.get(dest_key).unwrap_or(&self.traces_policy);
+                match self.pin_stream_dest_writer(&self.trace_streams, "traces", dest_key, policy) {
                     Ok(Some(pinned)) => {
                         pinned_writers.insert(Arc::clone(dest_key), pinned);
                     }
@@ -2307,12 +2523,13 @@ impl StreamManager {
                 .unzip();
             let count = records.len() as u64;
             let stream_res = per_stream_reserved.get(&dest_key).copied().unwrap_or(0);
+            let policy = dest_policies.get(&dest_key).unwrap_or(&self.traces_policy);
             let commit = CommitGuard::enter(&self.disk_acct);
             if let Ok((_, outcomes, written_bytes, open_freed, _)) = self.write_batch_to_pool(
                 &self.trace_streams,
                 "traces",
                 &dest_key,
-                &self.traces_policy,
+                policy,
                 false,
                 lines,
                 pinned_writers.remove(&dest_key),
@@ -3031,6 +3248,7 @@ impl StreamManager {
     }
 
     pub fn enforce_global_cap(&self) -> bool {
+        let _ = self.seal_idle_streams();
         if self
             .with_raw_budget(true, |w, b| Ok(w.maintain(b)?))
             .is_err()
@@ -3062,19 +3280,33 @@ impl StreamManager {
             .map(|g| g.open.keys().cloned().collect())
             .unwrap_or_default();
         let mut candidates: Vec<(PathBuf, u64)> = Vec::new();
-        for (sub, open_slugs, retain_secs) in [
-            ("logs", &open_logs, self.logs_policy.retain_seconds),
-            ("traces", &open_traces, self.traces_policy.retain_seconds),
-        ] {
+        for (sub, open_slugs, is_logs) in
+            [("logs", &open_logs, true), ("traces", &open_traces, false)]
+        {
             let mut dirs = Self::list_stream_dirs(&self.data_dir.join(sub));
             dirs.sort();
             for dir in dirs {
-                if let Some(name) = dir.file_name().and_then(|n| n.to_str())
-                    && open_slugs.contains(name)
-                {
+                let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if open_slugs.contains(name) {
                     continue;
                 }
                 if is_legacy_stream_dir(&dir).unwrap_or(true) {
+                    continue;
+                }
+                let retain_secs = if name == "_other" {
+                    if is_logs {
+                        self.logs_policy.retain_seconds
+                    } else {
+                        self.traces_policy.retain_seconds
+                    }
+                } else if is_logs {
+                    self.effective_logs_policy(name).retain_seconds
+                } else {
+                    self.effective_traces_policy(name).retain_seconds
+                };
+                if retain_secs == 0 {
                     continue;
                 }
                 candidates.push((dir, retain_secs));
@@ -4289,9 +4521,10 @@ impl StreamManager {
         self.data_dir.join(kind).join(slug)
     }
 
-    fn stream_writer_options(&self) -> WriterOptions {
+    fn stream_writer_options(&self, policy: &Policy) -> WriterOptions {
         WriterOptions {
             flush_interval: Duration::from_secs(1),
+            sync_interval: Duration::from_millis(policy.sync_interval_ms),
             maintain_interval: Duration::from_mins(1),
             // Server writers use synchronous batches; a small channel avoids hundreds of MiB
             // of permanent idle queue allocation across 64 streams (R14#18).
@@ -4451,7 +4684,7 @@ impl StreamManager {
                     None
                 }
             };
-            let opts = self.stream_writer_options();
+            let opts = self.stream_writer_options(policy);
             let commit = CommitGuard::enter(&self.disk_acct);
             let w = match open_writer(&dir, policy, &opts) {
                 Ok(w) => {
@@ -4546,7 +4779,7 @@ impl StreamManager {
                             self.write_errors.fetch_add(1, Ordering::Relaxed);
                             return Err(());
                         }
-                        let opts = self.stream_writer_options();
+                        let opts = self.stream_writer_options(policy);
                         let Ok(w) = open_writer(&dir, policy, &opts) else {
                             self.mark_disk_acct_dirty();
                             self.write_errors.fetch_add(1, Ordering::Relaxed);
@@ -5108,6 +5341,7 @@ mod tests {
                 ..crate::config::StorageConfig::default()
             },
             signals: crate::config::SignalsConfig::default(),
+            streams: Vec::new(),
             remote: crate::config::RemoteConfig::default(),
         }
     }
@@ -6599,6 +6833,7 @@ max_bytes = "256KiB"
             limits: crate::limits::LimitsConfig::default(),
             compute: vela_compute::ComputeConfig::default(),
             machine: "node-r14".into(),
+            streams: Vec::new(),
             storage: crate::config::StorageConfig {
                 data_dir: dir.clone(),
                 global_max_bytes: "24 KiB".into(),
@@ -7263,6 +7498,122 @@ max_bytes = "256KiB"
         fs_security::atomic_write_private(&cp, b"{}\n").unwrap();
         fs::set_permissions(&cp, fs::Permissions::from_mode(0o600)).unwrap();
         fs_security::audit_existing_tree_read_only(&dir, access).unwrap();
+
+        mgr.close_writers();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_stream_trace_overrides_policy_and_per_batch_sync() {
+        let dir = std::env::temp_dir().join(format!(
+            "vela-stream-overrides-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut cfg = test_cfg(&dir);
+        cfg.signals.traces.mode = TraceMode::Off;
+        cfg.signals.traces.slow_threshold_ms = 1000;
+        cfg.streams = vec![
+            crate::config::StreamOverrideConfig {
+                service: "agent-*".into(),
+                signal: None,
+                max_age: Some("0".into()),
+                max_bytes: None,
+                sync_interval: Some("0s".into()),
+                seal_idle: Some("10s".into()),
+                traces: Some(crate::config::StreamTracesOverride {
+                    mode: Some(TraceMode::Full),
+                    slow_threshold_ms: None,
+                }),
+            },
+            crate::config::StreamOverrideConfig {
+                service: "slow-*".into(),
+                signal: Some(StreamSignal::Traces),
+                max_age: None,
+                max_bytes: None,
+                sync_interval: None,
+                seal_idle: None,
+                traces: Some(crate::config::StreamTracesOverride {
+                    mode: Some(TraceMode::ErrorsSlow),
+                    slow_threshold_ms: Some(50),
+                }),
+            },
+        ];
+
+        let mgr = StreamManager::open(&cfg, None).expect("open manager");
+        let now_ns = now_epoch_ms().saturating_mul(1_000_000);
+        let make_span = |svc: &str, name: &str, dur_ms: u64| {
+            let def = Arc::new(Definition::service(svc));
+            let mut attributes = serde_json::Map::new();
+            attributes.insert("detail".into(), Value::String("kept".into()));
+            let span = OtlpSpan {
+                trace_id: "0123456789abcdef0123456789abcdef".into(),
+                span_id: format!("{dur_ms:016x}"),
+                parent_span_id: None,
+                trace_state: None,
+                flags: 0,
+                name: name.into(),
+                kind: vela_otlp::SpanKind::Server,
+                start_time_unix_nano: now_ns,
+                end_time_unix_nano: now_ns + dur_ms * 1_000_000,
+                received_unix_nano: now_ns,
+                status_code: vela_otlp::SpanStatusCode::Ok,
+                status_message: None,
+                attributes,
+                dropped_attributes_count: 0,
+                events: Vec::new(),
+                dropped_events_count: 0,
+                links: Vec::new(),
+                dropped_links_count: 0,
+            };
+            (def, span)
+        };
+
+        // Mixed batch: agent-1 (full), infra-api (global off), slow-svc (errors_slow @ 50ms).
+        let out = mgr.ingest_traces(vec![
+            make_span("agent-1", "agent.step", 5),
+            make_span("infra-api", "http.get", 5000),
+            make_span("slow-svc", "fast.op", 10),
+            make_span("slow-svc", "slow.op", 80),
+        ]);
+        assert_eq!(out.accepted, 2, "agent-1 + slow.op should be accepted");
+        assert_eq!(
+            out.dropped_by_policy, 2,
+            "infra-api + fast.op should be dropped by policy"
+        );
+        assert!(!dir.join("traces/infra-api").exists());
+
+        // Verify persisted policy.json on agent-1 reflects max_age="0", sync_interval="0s", seal_idle="10s".
+        let agent_pol: Policy =
+            serde_json::from_slice(&fs::read(dir.join("traces/agent-1/policy.json")).unwrap())
+                .unwrap();
+        assert_eq!(agent_pol.retain_seconds, 0);
+        assert_eq!(agent_pol.sync_interval_ms, 0);
+        assert_eq!(agent_pol.seal_idle_seconds, 10);
+
+        // Verify per-batch sync (sync_interval = "0s") immediately advances synced_through on logs.
+        let log_def = Arc::new(Definition::service("agent-1"));
+        let log_rec = LogRecord {
+            time_unix_nano: Some(now_ns),
+            received_unix_nano: now_ns,
+            severity_number: Some(9),
+            body: Some(Value::String("durable immediately".into())),
+            ..Default::default()
+        };
+        let log_out = mgr.ingest_transport_logs(vec![(log_def, log_rec)], true);
+        assert_eq!(log_out.accepted, 1);
+        let receipt = log_out.log_position.expect("log receipt");
+        let stats = mgr.stats();
+        assert!(
+            stats
+                .storage
+                .synced_through
+                .iter()
+                .any(|wm| wm.covers(&receipt)),
+            "per-batch sync must cover receipt immediately: receipt={receipt:?} watermarks={:?}",
+            stats.storage.synced_through
+        );
 
         mgr.close_writers();
         let _ = fs::remove_dir_all(&dir);

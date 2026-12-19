@@ -36,17 +36,18 @@ creates, renames, or deletes files. Temporary files end in `.tmp`.
 ### `policy.json`
 
 ```json
-{"retain_seconds":259200,"rotate_seconds":3600,"segment_bytes":8388608,"max_bytes":536870912,"zstd_level":3,"seal_idle_seconds":60}
+{"retain_seconds":259200,"rotate_seconds":3600,"segment_bytes":8388608,"max_bytes":536870912,"zstd_level":3,"seal_idle_seconds":60,"sync_interval_ms":250}
 ```
 
 | Field | Default | Constraint |
 | --- | --- | --- |
-| `retain_seconds` | 259200 (72 h) | ≥ 60 |
-| `rotate_seconds` | 3600 (1 h) | 1 ..= `retain_seconds` |
+| `retain_seconds` | 259200 (72 h) | `0` (age-unlimited, bounded by byte caps) or ≥ 60 |
+| `rotate_seconds` | 3600 (1 h) | ≥ 1 (and ≤ `retain_seconds` when finite) |
 | `segment_bytes` | 8 MiB | ≥ 4096 |
 | `max_bytes` | 512 MiB | ≥ 2 × `segment_bytes` |
 | `zstd_level` | 3 | 1 ..= 19 |
 | `seal_idle_seconds` | 60 | `0` never seals an idle file |
+| `sync_interval_ms` | 250 | `0` forces per-batch `fsync` (`data -> len -> dir`) |
 
 The owner writes the defaults when the file is missing. `vela maintain
 --retain/--rotate/--segment-bytes/--max-bytes` replaces it.

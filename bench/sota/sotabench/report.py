@@ -100,7 +100,15 @@ def summary_md(results: dict, rows: list[dict]) -> str:
         out.append("|---|" + "---|" * len(names))
         def row(label, fn):
             out.append(f"| {label} | " + " | ".join(fn(engines[n]) for n in names) + " |")
-        row(f"bytes/{info['unit']}", lambda e: _fmt(e.get("bytes_per_record"), ""))
+        def steady_bpr(e):
+            if e.get("steady_state_bytes_per_record") is not None:
+                return e["steady_state_bytes_per_record"]
+            b = e.get("stored", {}).get("bytes_before_maintain")
+            n = e.get("records")
+            return b / n if b is not None and n else None
+
+        row(f"bytes/{info['unit']} (steady-state)", lambda e: _fmt(steady_bpr(e), ""))
+        row(f"bytes/{info['unit']} (post-maintain)", lambda e: _fmt(e.get("bytes_per_record"), ""))
         row("ingest CPU s / 1M", lambda e: _fmt(e.get("ingest_cpu_s_per_1M"), ""))
         row(f"{info['unit']}s / CPU-s", lambda e: _fmt(e.get("records_per_cpu_s"), ""))
         row(f"wall {info['unit']}s/s", lambda e: _fmt(e.get("wall_records_per_s"), ""))

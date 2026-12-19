@@ -9,7 +9,6 @@ import resource
 import subprocess
 import urllib.error
 import urllib.parse
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import systems
@@ -65,6 +64,10 @@ class Engine:
         """Stop the server (and run any offline compaction)."""
         if self.server:
             self.server.stop()
+
+    def steady_state_bytes(self) -> int:
+        """Disk footprint after ingest settles and before forced merge/maintain."""
+        return dir_bytes(self.data)
 
     def stored(self) -> dict:
         raise NotImplementedError
@@ -133,7 +136,7 @@ max_bytes_per_stream = "50 GiB"
         after = resource.getrusage(resource.RUSAGE_CHILDREN)
         self.extra_cpu_s += (after.ru_utime - before.ru_utime) + (after.ru_stime - before.ru_stime)
         if out.returncode != 0:
-            self.notes.append(f"{' '.join(argv[1:3])}: exit {out.returncode}: {out.stderr.strip()[:300]}")
+            raise RuntimeError(f"{' '.join(argv[1:3])}: exit {out.returncode}: {out.stderr.strip()[:300]}")
 
     def cpu_seconds(self):
         return self.server.cpu_seconds() + self.extra_cpu_s
@@ -156,13 +159,13 @@ max_bytes_per_stream = "50 GiB"
         out = subprocess.run(["taskset", "-c", self.limits.cpus, self.bins["vela"]] + argv
                              + ["--profile", "performance", "--max-threads", str(threads or self.limits.cores)],
                              capture_output=True, text=True)
-        if out.returncode not in (0, 3):
+        if out.returncode != 0:
             raise RuntimeError(f"vela {argv[0]} exit {out.returncode}: {out.stdout.strip()[:300]} "
                                f"{out.stderr.strip()[:200]}")
         doc = json.loads(out.stdout)
         cov = doc.get("coverage")
-        if cov and cov != "complete":
-            self.last_note = f"coverage={cov} reasons={doc.get('reasons')}"
+        if cov is not None and cov != "complete":
+            raise RuntimeError(f"vela {argv[0]} incomplete coverage={cov} reasons={doc.get('reasons')}")
         return doc
 
     def log_query(self, q, ctx):
@@ -208,18 +211,11 @@ max_bytes_per_stream = "50 GiB"
             plan["max_groups"] = 4096
         pf = self.workdir / "plan.json"
         pf.write_text(json.dumps(plan))
-        argv += ["--file", str(pf)]
+        argv += ["--file", str(pf), "--data-dir", str(self.data)]
         if self.kind == "traces":
-            # `plan run --data-dir` discovers log streams only, and a log_fs
-            # source over traces/ hits the source-chain scan cap, so run the
-            # plan on every trace stream directory concurrently and merge.
-            streams = [d for d in sorted((self.data / "traces").iterdir()) if d.is_dir()
-                       and ("service" not in q or "service" in q.get("group", []) or d.name == q["service"])]
-            with ThreadPoolExecutor(self.limits.cores) as ex:
-                docs = list(ex.map(lambda d: self._cli(argv + ["--dir", str(d)], threads=1), streams))
-        else:
-            docs = [self._cli(argv + ["--data-dir", str(self.data)])]
-        results = [r for doc in docs for r in doc.get("results", [])]
+            argv += ["--signal", "traces"]
+        doc = self._cli(argv)
+        results = doc.get("results", [])
         if q["shape"] == "count":
             return sum(r["values"]["n"]["value"] for r in results)
         groups: dict = {}

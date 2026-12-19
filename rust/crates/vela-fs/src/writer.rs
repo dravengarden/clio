@@ -163,6 +163,7 @@ enum Msg {
     SyncBatch(Vec<Pending>, u64, SyncSender<SyncBatchAck>),
     Flush(SyncSender<()>),
     SyncNow(SyncSender<SyncNowAck>),
+    SealIfIdle(u64, SyncSender<Result<bool, FsError>>),
     ForceRotate(SyncSender<ForceRotateAck>),
     SealedRawGens(SyncSender<Vec<u64>>),
     Shutdown,
@@ -557,7 +558,11 @@ impl AsyncLogWriter {
         let w_stats = Arc::clone(&stats);
         let w_sync_state = Arc::clone(&sync_state);
         let flush_interval = options.flush_interval;
-        let sync_interval = options.sync_interval.max(Duration::from_millis(10));
+        let sync_interval = if options.sync_interval.is_zero() {
+            Duration::ZERO
+        } else {
+            options.sync_interval.max(Duration::from_millis(10))
+        };
         let monotonic_received = options.monotonic_received;
         let writer = std::thread::Builder::new()
             .name("vela-writer".into())
@@ -711,6 +716,25 @@ impl AsyncLogWriter {
         ack_rx
             .recv()
             .map_err(|_| FsError::Io(std::io::Error::other("writer thread exited during sync")))?
+    }
+
+    /// Seal the active generation if it has been idle for `seal_idle_seconds` (>= 64 KiB,
+    /// `seal_idle_seconds > 0`), queuing the sealed generation for background compression.
+    pub fn seal_if_idle(&self) -> Result<bool, FsError> {
+        if self.handle.stats.closed.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        if self
+            .handle
+            .tx
+            .send(Msg::SealIfIdle(now_epoch_ms(), ack_tx))
+            .is_err()
+        {
+            return Ok(false);
+        }
+        self.wake_writer();
+        ack_rx.recv().unwrap_or(Ok(false))
     }
 
     /// Synchronously validate, enqueue, and append a batch of OTLP records, returning per-item
@@ -1215,9 +1239,12 @@ fn writer_loop(
     let mut sync_deadline: Option<Instant> = None;
     let mut last_received_ns = 0_u64;
 
+    let per_batch_sync = sync_interval.is_zero();
     let arm_sync_deadline = |core: &StreamCore, sync_deadline: &mut Option<Instant>| {
         if core.has_unsynced_data() {
-            if sync_deadline.is_none() {
+            if per_batch_sync {
+                *sync_deadline = Some(Instant::now());
+            } else if sync_deadline.is_none() {
                 *sync_deadline = Some(Instant::now() + sync_interval);
             }
         } else {
@@ -1302,9 +1329,13 @@ fn writer_loop(
     // `recv` makes every `log` call wake it (a futex syscall and a context
     // switch per record). Parked between polls, the writer is woken only by
     // `flush` and shutdown, and producers never make a syscall.
-    let poll = flush_interval
-        .min(sync_interval)
-        .min(Duration::from_millis(50));
+    let poll = if per_batch_sync {
+        flush_interval.min(Duration::from_millis(50))
+    } else {
+        flush_interval
+            .min(sync_interval)
+            .min(Duration::from_millis(50))
+    };
     loop {
         loop {
             // Never allow continuous ingestion traffic to starve `sync_deadline` (#4).
@@ -1394,8 +1425,11 @@ fn writer_loop(
                         }
                     }
                     arm_sync_deadline(&core, &mut sync_deadline);
+                    if per_batch_sync && core.has_unsynced_data() {
+                        let _ = run_grouped_sync(&mut core, &mut sync_deadline);
+                    }
                     let _ = ack.send((committed, written_bytes, pos));
-                    if sync_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    if !per_batch_sync && sync_deadline.is_some_and(|dl| Instant::now() >= dl) {
                         let _ = run_grouped_sync(&mut core, &mut sync_deadline);
                     }
                 }
@@ -1419,6 +1453,34 @@ fn writer_loop(
                     );
                     let res = run_grouped_sync(&mut core, &mut sync_deadline);
                     let _ = ack.send(res);
+                }
+                Ok(Msg::SealIfIdle(now_ms, ack)) => {
+                    if buf.is_empty() {
+                        let res = match core.seal_if_idle(now_ms) {
+                            Ok(Some(n)) => {
+                                publish_sync_state(sync_state, &core, SyncErrorUpdate::Clear);
+                                arm_sync_deadline(&core, &mut sync_deadline);
+                                let _ = bg_tx.send(n);
+                                Ok(true)
+                            }
+                            Ok(None) => Ok(false),
+                            Err(err) => {
+                                stats.sync_errors.fetch_add(1, Ordering::Relaxed);
+                                publish_sync_state(
+                                    sync_state,
+                                    &core,
+                                    SyncErrorUpdate::Set(err.to_string()),
+                                );
+                                Err(err)
+                            }
+                        };
+                        if core.is_halted() {
+                            stats.halted.store(true, Ordering::Release);
+                        }
+                        let _ = ack.send(res);
+                    } else {
+                        let _ = ack.send(Ok(false));
+                    }
                 }
                 Ok(Msg::ForceRotate(ack)) => {
                     flush(
@@ -1514,6 +1576,9 @@ fn writer_loop(
                                 );
                                 let res = run_grouped_sync(&mut core, &mut sync_deadline);
                                 let _ = ack.send(res);
+                            }
+                            Msg::SealIfIdle(_, ack) => {
+                                let _ = ack.send(Ok(false));
                             }
                             Msg::ForceRotate(ack) => {
                                 flush(

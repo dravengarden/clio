@@ -158,16 +158,21 @@ impl Pending {
         self.tail = i;
     }
 
-    pub(crate) fn plan(
+    pub(crate) fn plan_eligible(
         &self,
         batch: &[(Arc<Definition>, OtlpSpan)],
         keep: &mut [bool],
+        eligible: Option<&[bool]>,
         now: u64,
     ) -> Changes {
         let mut changes = Changes::default();
         let keys: Vec<_> = batch
             .iter()
-            .map(|(def, s)| {
+            .enumerate()
+            .map(|(i, (def, s))| {
+                if eligible.is_some_and(|e| !e[i]) {
+                    return None;
+                }
                 Some(Key {
                     trace: id(&s.trace_id)?,
                     service: self.hash.hash_one(def.service_name()),
