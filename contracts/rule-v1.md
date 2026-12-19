@@ -34,7 +34,7 @@ Run `vela rule check --config vela.toml --json` before starting the server.
 Use [cel-v1](cel-v1.md) over typed fields in select and reducers. Use
 `window_reducer` variables in decisions and metric output. The numeric
 reducers accept count, count_if, sum, min, max, first and last. Set actions
-to configured webhook or command names. Enabling a route preserves its
+to configured webhook names. Enabling a route preserves its
 existing severity-based log forwarding and delivery budgets. Rule cooldown
 only gates delivery. The episode identity combines rule id, episode_key
 and a digest of the group, keeping raw keys out of notifications.

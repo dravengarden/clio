@@ -874,8 +874,8 @@ def validate_spec_contract(spec: str, vec_bytes: bytes) -> None:
         },
         "remote_sinks": [
             {
-                "name": "otlp-prod",
-                "kind": "otlp_http",
+                "name": "oncall",
+                "kind": "webhook",
                 "sent": 4,
                 "retried": 1,
                 "dropped": 0,
@@ -1026,6 +1026,11 @@ def check_query_v1_contract(root: pathlib.Path, spec: str) -> None:
         {"v": 2, "operation": {"op": "status"}, "range": {"from_ms": 0, "to_ms": 1000}},
         {"v": 1, "operation": {"op": "sql"}, "range": {"from_ms": 0, "to_ms": 1000}},
         {"v": 1, "operation": {"op": "status"}, "range": {"from_ms": 0, "to_ms": 1000}, "encoding": "toon"},
+        {"v": 1, "operation": {"op": "assertions"}, "range": {"from_ms": 0, "to_ms": 1000}},
+        {"v": 1, "operation": {"op": "compare"}, "range": {"from_ms": 0, "to_ms": 1000}},
+        {"v": 1, "operation": {"op": "status"}, "range": {"from_ms": 0, "to_ms": 1000}, "tenant_id": "t"},
+        {"v": 1, "operation": {"op": "status"}, "range": {"from_ms": 0, "to_ms": 1000}, "capture_snapshot": True},
+        {"v": 1, "operation": {"op": "status"}, "range": {"from_ms": 0, "to_ms": 1000}, "snapshot": {}},
     ):
         try:
             validate_value({}, query_schema, invalid, "QueryV1")
@@ -1034,58 +1039,41 @@ def check_query_v1_contract(root: pathlib.Path, spec: str) -> None:
         raise AssertionError(f"QueryV1 accepted invalid payload {invalid}")
 
 
-def check_stage_c_contracts(root: pathlib.Path, doc: dict[str, Any]) -> None:
-    """Snapshot, join, pin and raw L0 contracts stay identical to their OpenAPI copies."""
+def check_phase_c_contracts(root: pathlib.Path, doc: dict[str, Any]) -> None:
+    """QueryV1 stays identical to its OpenAPI copy; retired surfaces stay absent."""
     schemas = doc["components"]["schemas"]
-
-    def contract(name: str) -> dict[str, Any]:
-        value = json.loads((root / f"contracts/{name}.json").read_text(encoding="utf-8"))
-        assert value.pop("$schema") == "https://json-schema.org/draft/2020-12/schema"
-        value.pop("$id")
-        return value
-
-    def refuses(schema: dict[str, Any], label: str, values: list[Any]) -> None:
-        for value in values:
-            try:
-                validate_value(schemas, schema, value, label)
-            except AssertionError:
-                continue
-            raise AssertionError(f"{label} accepted {value}")
-
-    frontier = contract("snapshot-frontier-v1")
-    examples = frontier.pop("examples")
-    assert frontier == schemas["SnapshotFrontierV1"], "SnapshotFrontierV1 drifted from OpenAPI"
-    for example in examples:
-        validate_value(schemas, frontier, example, "SnapshotFrontierV1")
-        body = {k: v for k, v in example.items() if k not in {"snapshot_id", "created_ms", "pin_ids"}}
-        digest = hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-        assert example["snapshot_id"] == "snap_" + digest, "frontier example digest"
-    refuses(frontier, "SnapshotFrontierV1", [
-        examples[0] | change for change in ({"v": 2}, {"targets": []}, {"snapshot_id": "x"}, {"extra": 1})
-    ])
-
-    query = contract("query-v1")
+    query = json.loads((root / "contracts/query-v1.json").read_text(encoding="utf-8"))
+    assert query.pop("$schema") == "https://json-schema.org/draft/2020-12/schema"
+    query.pop("$id")
     query.pop("examples")
-    mirrored = json.loads(json.dumps(schemas["QueryV1"]))
-    assert mirrored["properties"].pop("snapshot") == {"$ref": "#/components/schemas/SnapshotFrontierV1"}
-    assert query["properties"].pop("snapshot")["type"] == "object"
-    assert query == mirrored, "QueryV1 drifted from OpenAPI"
-    operation = query["properties"]["operation"]["properties"]
-    assert {"semi_join", "left_join"} <= set(operation["mode"]["enum"])
-    assert operation["value_filter"]["additionalProperties"] is False
+    assert query == schemas["QueryV1"], "QueryV1 drifted from OpenAPI"
+    ops = set(query["properties"]["operation"]["properties"]["op"]["enum"])
+    assert {"plan", "records", "trace"} <= ops, ops
+    assert not ops & {"assertions", "compare"}, ops
+    for field in ("tenant_id", "capture_snapshot", "snapshot"):
+        assert field not in query["properties"], field
 
-    streams = doc["paths"]["/v1/pins/streams"]
-    release = doc["paths"]["/v1/pins/streams/{kind}/{stream}/{pin_id}"]
-    assert "200" in streams["get"]["responses"]
-    assert {"200", "400", "403", "404", "409", "422", "503"} <= streams["post"]["responses"].keys()
-    assert {"200", "403", "404", "503"} <= release["delete"]["responses"].keys()
-    pin = {"kind": "logs", "stream": "app", "min_generation": 1, "max_generation": 3}
-    validate_value(schemas, schemas["StreamPinRequest"], pin | {"ttl_ms": 1000}, "StreamPinRequest")
-    validate_value(schemas, schemas["StreamPin"],
-                   pin | {"pin_id": "p", "created_ms": 1, "expires_ms": 2}, "StreamPin")
-    refuses(schemas["StreamPinRequest"], "StreamPinRequest", [
-        pin, pin | {"ttl_ms": 0}, pin | {"ttl_ms": 1, "kind": "metrics"}, pin | {"ttl_ms": 1, "stream": "../x"},
-    ])
+    assert schemas["WebhookEvent"]["properties"]["evidence_ref"] == {
+        "$ref": "#/components/schemas/EvidenceRef"
+    }, "WebhookEvent must carry EvidenceRef"
+    assert set(schemas["EvidenceHint"]["properties"]["kind"]["enum"]) == {
+        "log_fs", "journald", "trace", "vela"
+    }, "EvidenceHint kinds drifted"
+    assert schemas["RemoteSinkStats"]["properties"]["kind"]["enum"] == ["webhook"]
+
+    for route in doc["paths"]:
+        for retired in ("/v1/query", "/v1/capabilities", "/v1/mcp", "/v1/artifacts",
+                        "/v1/assertions", "/v1/pins"):
+            assert route != retired and not route.startswith(retired + "/"), route
+    for schema in ("SnapshotFrontierV1", "StreamPin", "StreamPinRequest", "AssertionInput"):
+        assert schema not in schemas, schema
+    assert "ArtifactBearer" not in doc["components"].get("securitySchemes", {})
+    for name in ("assertion-v1", "artifact-v1", "snapshot-frontier-v1"):
+        assert not (root / f"contracts/{name}.json").exists(), name
+
+    sources = json.loads((root / "contracts/sources.json").read_text(encoding="utf-8"))
+    kinds = set(re.findall(r'"(victoria_logs|command)"', json.dumps(sources)))
+    assert not kinds, f"retired source kinds remain: {kinds}"
 
 
 def main() -> int:
@@ -1101,16 +1089,13 @@ def main() -> int:
         )
 
     doc = parse_yaml_document(spec)
-    for route in ["query", "capabilities", "mcp"]:
-        method = "get" if route == "capabilities" else "post"
-        assert "200" in doc["paths"]["/v1/" + route][method]["responses"]
     # The self-hosted Hub, relay, doorbell and usage routes were removed in 0.4.
     for route in ["import/batch", "relay/push", "relay/lease", "relay/ack", "doorbell", "usage", "usage/reconcile"]:
         assert "/v1/" + route not in doc["paths"], route
     for schema in ["BatchEnvelopeV1", "BatchImportResponse", "RelayLeaseItem", "L0RecordV1"]:
         assert schema not in doc["components"]["schemas"], schema
     check_plan_contract(root)
-    check_stage_c_contracts(root, doc)
+    check_phase_c_contracts(root, doc)
     rule = json.loads((root / "contracts/rule-v1.json").read_text(encoding="utf-8"))
     assert rule["$schema"] == "https://json-schema.org/draft/2020-12/schema"
     assert rule["properties"]["input"]["enum"] == ["log", "span", "metric"]
