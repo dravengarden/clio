@@ -321,3 +321,51 @@ fn what_segments_hold() {
         }
     }
 }
+
+#[test]
+fn an_index_is_kept_until_one_of_its_files_changes() {
+    let tmp = TempDir::new("cache-hit");
+    let dir = &tmp.0;
+    sealed_v8(dir, 1, &lines());
+    let settle = || std::thread::sleep(std::time::Duration::from_millis(250));
+    let open = || {
+        let listing = layout::list_for_query(dir, None).unwrap();
+        assert_eq!((listing.segments.len(), listing.unreadable), (1, 0));
+        listing.segments[0].1.blocks.clone().unwrap()
+    };
+    settle();
+    let first = open();
+    assert!(Arc::ptr_eq(&first, &open()));
+    for name in [col_name(1), idx_name(1)] {
+        // The same bytes in another file.
+        let before = open();
+        let (file, copy) = (dir.join(name), dir.join("copy"));
+        fs::copy(&file, &copy).unwrap();
+        fs::rename(&copy, &file).unwrap();
+        // This could change again within the same tick of the clock.
+        assert!(!Arc::ptr_eq(&before, &open()) && !Arc::ptr_eq(&open(), &open()));
+        settle();
+        assert!(Arc::ptr_eq(&open(), &open()));
+    }
+    // Damage in place is seen although the index was kept.
+    let path = dir.join(col_name(1));
+    let mut bytes = fs::read(&path).unwrap();
+    let last = bytes.len() - TRAILER - 6;
+    bytes[last] ^= 1;
+    fs::write(&path, bytes).unwrap();
+    let report = query_dir_report(dir, &everything_spec()).unwrap();
+    assert_eq!((report.records.len(), report.unreadable), (0, 1));
+}
+
+#[test]
+fn an_active_file_that_is_sealed_after_it_was_listed_is_read_as_a_segment() {
+    let tmp = TempDir::new("sealed-since");
+    let dir = &tmp.0;
+    let active = dir.join(active_name(1));
+    assert!(layout::sealed_since(&active, None).is_none());
+    sealed_v8(dir, 1, &lines());
+    assert!(!active.exists());
+    let (path, meta) = layout::sealed_since(&active, None).unwrap();
+    assert_eq!(path, dir.join(col_name(1)));
+    assert!(meta.blocks.is_some());
+}

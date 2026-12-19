@@ -187,12 +187,43 @@ pub(crate) fn list_for_query(
     dir: &Path,
     pace: Option<&vela_compute::Pacer>,
 ) -> Result<Listing, FsError> {
-    list_with(
-        dir,
-        pace,
-        |n| crate::blocks::Blocks::open(dir, n, pace),
-        None,
-    )
+    let blocks = |n| crate::blocks::Blocks::open(dir, n, pace);
+    let mut retries = LIST_RETRIES;
+    loop {
+        let before = store_names(dir)?;
+        let mut listing = list_with(dir, pace, blocks, None)?;
+        // A generation that is sealed or removed meanwhile can have been seen
+        // in neither form, or in one that is gone.
+        let is_stable = before.is_subset(&store_names(dir)?);
+        if is_stable || pace.is_some_and(vela_compute::Pacer::expired) {
+            return Ok(listing);
+        }
+        if retries == 0 {
+            listing.unreadable += 1;
+            return Ok(listing);
+        }
+        retries -= 1;
+    }
+}
+/// How often to list a directory again that keeps changing.
+const LIST_RETRIES: usize = 3;
+
+/// The generations of `dir` and their indexes.
+fn store_names(dir: &Path) -> io::Result<std::collections::BTreeSet<(u64, u8)>> {
+    let mut names = std::collections::BTreeSet::new();
+    let entries = match fs::read_dir(dir) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(names),
+        entries => entries?,
+    };
+    for entry in entries {
+        match entry?.file_name().to_str().and_then(parse_store_name) {
+            Some(StoreName::Active(n)) => names.insert((n, 0)),
+            Some(StoreName::Index(n)) => names.insert((n, 1)),
+            Some(StoreName::Segment(n)) => names.insert((n, 2)),
+            None => false,
+        };
+    }
+    Ok(names)
 }
 pub(crate) fn list_paced(
     dir: &Path,
@@ -475,6 +506,20 @@ pub(crate) fn segment_for_active(active: &Path) -> Option<PathBuf> {
         .symlink_metadata()
         .is_ok()
         .then(|| payload(dir, n))
+}
+
+/// The segment that replaced an active file after it was listed, with its
+/// trusted index.
+pub(crate) fn sealed_since(
+    active: &Path,
+    pace: Option<&vela_compute::Pacer>,
+) -> Option<(PathBuf, SegmentMeta)> {
+    let path = segment_for_active(active)?;
+    let StoreName::Active(n) = parse_store_name(active.file_name()?.to_str()?)? else {
+        return None;
+    };
+    let meta = crate::blocks::Blocks::open(active.parent()?, n, pace)?;
+    Some((path, meta))
 }
 
 /// Sidecar recording the committed byte prefix of an active file whose failed append

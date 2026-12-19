@@ -982,10 +982,23 @@ fn project_into<'a>(
         if pace.expired() {
             break;
         }
+        // It may have been sealed after it was listed, and is not counted then.
+        let sealed = match path.symlink_metadata() {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                layout::sealed_since(&path, Some(pace))
+            }
+            _ => None,
+        };
+        let (path, meta) = sealed.map_or((path, None), |(path, meta)| (path, Some(meta)));
+        let all = meta.as_ref().and_then(|meta| meta.blocks.as_ref());
         let from = Source {
             path: &path,
-            meta: None,
-            keep: &[],
+            meta: meta.as_ref(),
+            keep: &all.map_or_else(Vec::new, |blocks| vec![true; blocks.parts.len()]),
+        };
+        let what = Scope {
+            counted: false,
+            ..what
         };
         if !project_file(&from, p, pace, what, &mut Reduce(engine)) && !pace.expired() {
             damaged += 1;

@@ -10,6 +10,7 @@
 
 mod blocks;
 pub mod bloom;
+mod cache;
 mod checks;
 mod col;
 pub mod compute;
@@ -31,6 +32,7 @@ mod summary;
 mod writer;
 
 pub use bloom::BloomIndex;
+pub use cache::{index_cache_bytes, limit_index_cache};
 pub use checks::{VerifyReport, verify_dir};
 pub use fs_security::EvidenceAccess;
 pub use layout::{Listing, Source, list as list_dir};

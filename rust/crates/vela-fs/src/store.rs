@@ -1729,6 +1729,7 @@ fn remove_segment_checked(dir: &Path, payload: &Path) -> Result<u64, FsError> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => 0,
         Err(err) => return Err(err.into()),
     };
+    crate::cache::forget(payload);
     match fs::remove_file(payload) {
         Ok(()) => freed = freed.saturating_add(payload_len),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}

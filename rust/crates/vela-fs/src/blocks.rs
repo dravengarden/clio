@@ -14,6 +14,7 @@ mod build;
 mod tests;
 
 use crate::bloom::{KeyHash, double_hash, double_hash_ascii_lower, splitmix64};
+use crate::cache::{self, Identity};
 use crate::col::file::{Footer, Reader as ColumnReader, RowTest};
 use crate::col::fuse::{Domain, Filter as Fuse, key, pair};
 use crate::col::{index, token};
@@ -278,6 +279,8 @@ pub(crate) struct Blocks {
     sections: [(u64, usize, u64); KINDS.len()],
     /// The footer of a columnar segment, which has no file of its own.
     pub(crate) columns: Option<Arc<Footer>>,
+    /// Their memory, if the cache keeps them.
+    charge: Option<crate::cache::Charge>,
 }
 
 fn read_header(path: &Path) -> io::Result<(Vec<u8>, u64)> {
@@ -302,17 +305,59 @@ fn read_header(path: &Path) -> io::Result<(Vec<u8>, u64)> {
 }
 
 impl Blocks {
-    /// What the version 7 index of a segment says, and its blocks. `None`
-    /// means to use that index.
+    /// What the index of version 7 or 8 of a segment says, and its blocks.
+    /// `None` means to use that index.
     pub(crate) fn open(
         dir: &Path,
         n: u64,
         pace: Option<&vela_compute::Pacer>,
     ) -> Option<SegmentMeta> {
-        if dir.join(layout::col_name(n)).symlink_metadata().is_ok() {
-            return Self::read_columns(dir, n, pace);
+        let columns = dir.join(layout::col_name(n));
+        let is_columnar = columns.symlink_metadata().is_ok();
+        let index = dir.join(layout::idx_name(n));
+        let blocks = dir.join(layout::blocks_name(n));
+        let payload = if is_columnar {
+            columns
+        } else {
+            dir.join(layout::seg_name(n))
+        };
+        // Any of them can be damaged or replaced on its own.
+        let files = [&*payload, &index, &blocks];
+        let files = Identity::of(&files[..if is_columnar { 2 } else { 3 }]);
+        if let Some(files) = &files
+            && let Some(meta) = cache::get(&payload, files)
+        {
+            return Some(meta);
         }
-        Self::read(dir, n, pace).ok().flatten()
+        let mut meta = if is_columnar {
+            Self::read_columns(dir, n, pace)
+        } else {
+            Self::read(dir, n, pace).ok().flatten()
+        }?;
+        if let Some(files) = files
+            && let Some(blocks) = meta.blocks.as_mut().and_then(Arc::get_mut)
+        {
+            blocks.charge = cache::charge(blocks.size());
+            if blocks.charge.is_some() {
+                cache::put(&payload, files, &meta);
+            }
+        }
+        Some(meta)
+    }
+
+    /// About how much memory this takes.
+    fn size(&self) -> usize {
+        let texts = self.services.iter().map(String::len);
+        let texts = texts.chain(self.definitions.iter().map(|text| text.len()));
+        let parts = self.parts.iter();
+        size_of::<Self>()
+            + size_of::<SegmentMeta>()
+            + texts.map(|len| len + 24).sum::<usize>()
+            + self.defined.len() * 12
+            + parts
+                .map(|part| size_of::<Block>() + part.counts.len() * 16)
+                .sum::<usize>()
+            + self.columns.as_ref().map_or(0, |footer| footer.size())
     }
 
     /// The trusted version 8 index of a segment, with its footer.
@@ -366,6 +411,7 @@ impl Blocks {
             parts: parts.collect(),
             sections: Default::default(),
             columns: Some(Arc::new(footer)),
+            charge: None,
         }));
         Some(meta)
     }
@@ -505,6 +551,7 @@ impl Blocks {
             parts,
             sections,
             columns: None,
+            charge: None,
         }));
         Ok(Some(meta))
     }

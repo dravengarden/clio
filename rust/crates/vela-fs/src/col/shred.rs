@@ -1399,7 +1399,7 @@ pub(crate) fn round_trip(text: &[u8]) -> (Vec<Encoded>, usize) {
     }
     let mut out = Vec::new();
     let mut whole = Lines::new(columns, &names.all).unwrap();
-    whole.write(&mut out, lines, &definitions).unwrap();
+    whole.write(&mut out, lines, &definitions, None).unwrap();
     if out != text {
         let pairs = out.split(|&b| b == b'\n').zip(text.split(|&b| b == b'\n'));
         for (out, text) in pairs {

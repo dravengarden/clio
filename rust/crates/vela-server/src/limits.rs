@@ -417,6 +417,16 @@ impl Limits {
         self.resident.store(resident, Relaxed);
     }
 
+    /// Memory that nothing but a cache with `cached` bytes may use.
+    pub(crate) fn spare_memory(&self, cached: u64) -> usize {
+        let used = self.other_memory().saturating_sub(cached) + self.requests.load(Relaxed);
+        let spare = self
+            .values
+            .memory
+            .map_or(u64::MAX, |max| max.saturating_sub(used));
+        usize::try_from(spare).unwrap_or(usize::MAX)
+    }
+
     pub(crate) fn limits_memory(&self) -> bool {
         self.values.memory.is_some()
     }

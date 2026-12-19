@@ -933,7 +933,7 @@ pub struct StreamManager {
     writers_closed: Arc<AtomicBool>,
     synced_metrics_pruned_wm: AtomicU64,
     /// See [`Self::measure_memory`].
-    resident: Mutex<[u64; 5]>,
+    resident: Mutex<[u64; 6]>,
     dormant_sweep_cursor: AtomicUsize,
     observer: Option<Arc<dyn IngestObserver>>,
     observer_closed: AtomicBool,
@@ -1303,7 +1303,7 @@ impl StreamManager {
             last_cap_check_ms: AtomicU64::new(0),
             writers_closed: Arc::new(AtomicBool::new(false)),
             synced_metrics_pruned_wm: AtomicU64::new(0),
-            resident: Mutex::new([0; 5]),
+            resident: Mutex::new([0; 6]),
             dormant_sweep_cursor: AtomicUsize::new(0),
             observer,
             observer_closed: AtomicBool::new(false),
@@ -3391,7 +3391,9 @@ impl StreamManager {
             }
         }
         sizes[4] = self.observer.as_ref().map_or(0, |o| o.queued_bytes());
+        sizes[5] = vela_fs::index_cache_bytes() as u64;
         self.limits.measured(sizes.iter().sum());
+        vela_fs::limit_index_cache(self.limits.spare_memory(sizes[5]));
     }
 
     pub fn enforce_global_cap(&self) -> bool {
