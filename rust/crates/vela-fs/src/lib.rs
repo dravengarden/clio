@@ -11,6 +11,7 @@
 mod blocks;
 pub mod bloom;
 mod checks;
+mod col;
 pub mod compute;
 mod discovery;
 pub use discovery::{
