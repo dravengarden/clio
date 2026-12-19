@@ -755,7 +755,7 @@ impl DiskBudgetHook for ManagerDiskHook {
     }
 }
 
-fn write_admission_cap(global_max_bytes: u64) -> u64 {
+pub(crate) fn write_admission_cap(global_max_bytes: u64) -> u64 {
     if global_max_bytes >= 8192 {
         global_max_bytes.saturating_sub(RETENTION_WATERMARK_RESERVE)
     } else {
@@ -1395,7 +1395,7 @@ impl StreamManager {
     }
 
     /// Trigger idle sealing (`seal_if_idle`) on all currently open log and trace streams
-    /// so idle active generations >= 64 KiB compress to `.jsonl.zst` while `vela serve` runs.
+    /// so idle active generations >= 64 KiB compress to `.col` while `vela serve` runs.
     pub fn seal_idle_streams(&self) -> usize {
         if self.writers_closed.load(Ordering::Acquire) {
             return 0;
@@ -5409,7 +5409,9 @@ fn reap_crash_debris(
                         if let Some(gen_str) = stem.strip_prefix("seg-")
                             && !gen_str.is_empty()
                             && gen_str.bytes().all(|b| b.is_ascii_digit())
-                            && !sdir.join(format!("{stem}.jsonl.zst")).exists()
+                            && ![".col", ".jsonl.zst"]
+                                .iter()
+                                .any(|end| sdir.join(format!("{stem}{end}")).exists())
                         {
                             sdir.join(format!("active-{gen_str}.jsonl")).exists()
                                 || fs_security::read_regular_file_bounded(&path, 256 * 1024)
@@ -5438,7 +5440,7 @@ fn reap_crash_debris(
 
 /// Measure total on-disk bytes under `path` fail-closed: any unreadable directory, entry, or
 /// metadata read returns `Err` so accounting never clears `needs_reconcile` on a partial scan (R14#28).
-fn dir_bytes_or_absent(path: &Path) -> std::io::Result<u64> {
+pub(crate) fn dir_bytes_or_absent(path: &Path) -> std::io::Result<u64> {
     match dir_bytes(path) {
         Ok(n) => Ok(n),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
@@ -7324,6 +7326,7 @@ max_bytes = "256KiB"
             let raw_copy = fs::read(sdir.join("active-00000000000000000001.jsonl")).unwrap();
             st.rotate_now(1_700_000_000_000).unwrap();
             drop(st);
+            assert!(sdir.join("seg-00000000000000000001.col").exists());
             fs::remove_file(sdir.join("seg-00000000000000000001.idx.json")).unwrap();
             fs_security::atomic_write_private(
                 &sdir.join("active-00000000000000000001.jsonl"),
@@ -7348,11 +7351,48 @@ max_bytes = "256KiB"
         }
         let lock = vela_fs::try_lock_stream_dir(&sdir).expect("lock");
         assert!(reconcile_dormant_indexless_segments(&sdir, &lock));
-        assert!(!sdir.join("seg-00000000000000000001.jsonl.zst").exists());
+        assert!(!sdir.join("seg-00000000000000000001.col").exists());
         assert!(sdir.join("seg-00000000000000000002.jsonl.zst").exists());
         assert!(sdir.join("seg-00000000000000000003.jsonl.zst").exists());
         drop(lock);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The watermark can be newer than records that were not removed.
+    #[test]
+    fn startup_keeps_the_index_of_a_segment_below_the_watermark() {
+        let tmp = std::env::temp_dir().join(format!("vela-sm-keep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let sdir = tmp.join("logs/svc");
+        let mut store = vela_fs::LogFsStore::open(&sdir, None).expect("open store");
+        let row = vela_core::LogRecord {
+            time_unix_nano: Some(1_700_000_000_000_000_000),
+            received_unix_nano: 1_700_000_000_000_000_000,
+            body: Some(serde_json::json!("ok")),
+            ..Default::default()
+        };
+        let def = Arc::new(vela_core::Definition::service("svc"));
+        store.write(&row, Some(&def)).unwrap();
+        vela_core::LocalSink::flush(&mut store).unwrap();
+        store.rotate_now(1_700_000_000_000).unwrap();
+        drop(store);
+        fs_security::atomic_write_private(
+            &sdir.join("pruned.json"),
+            br#"{"pruned_effective_max_ms":1800000000000}"#,
+        )
+        .unwrap();
+        assert!(stream_watermark_covers(&sdir, 1_700_000_000_000));
+        let index = sdir.join("seg-00000000000000000001.idx.json");
+        let reap = || {
+            let [logs, traces, metrics] = ["logs", "traces", "metrics"].map(|n| tmp.join(n));
+            reap_crash_debris(&tmp, &logs, &traces, &metrics, EvidenceAccess::Private);
+        };
+        reap();
+        assert!(index.exists());
+        fs::remove_file(sdir.join("seg-00000000000000000001.col")).unwrap();
+        reap();
+        assert!(!index.exists());
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

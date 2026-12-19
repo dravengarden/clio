@@ -1728,6 +1728,28 @@ pub(crate) fn compress_lines(
     settle(res, budget_guard)
 }
 
+/// Seal all segments of `dir` again as the writer of version 7 did. It has no
+/// owner meanwhile.
+#[cfg(feature = "legacy-writer")]
+pub fn seal_as_version_7(dir: &Path) -> Result<(), FsError> {
+    for (path, _) in layout::list(dir)?.segments {
+        let name = path.file_name().and_then(|name| name.to_str());
+        let Some(StoreName::Segment(n)) = name.and_then(parse_store_name) else {
+            continue;
+        };
+        let mut raw = Vec::new();
+        crate::unverified_text(&path, |file| Box::new(file))?.read_to_end(&mut raw)?;
+        fs_security::atomic_write_private(&dir.join(active_name(n)), &raw)?;
+        fs::remove_file(dir.join(idx_name(n)))?;
+        fs::remove_file(&path)?;
+        let access = fs_security::EvidenceAccess::Private;
+        if !compress_lines(dir, n, 3, None, access)? {
+            return Err(FsError::Io(io::Error::other("nothing to seal")));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 pub(crate) fn compress_old(dir: &Path, n: u64, zstd_level: i32) -> Result<bool, FsError> {
     compress_lines(

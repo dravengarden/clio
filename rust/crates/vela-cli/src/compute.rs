@@ -878,7 +878,10 @@ pub fn replay(args: &Replay) -> Result<()> {
                 } else if ft.is_file() {
                     let name = entry.file_name();
                     let s = name.to_string_lossy();
-                    if s.ends_with(".jsonl") || s.ends_with(".jsonl.zst") {
+                    if [".jsonl", ".jsonl.zst", ".col"]
+                        .iter()
+                        .any(|end| s.ends_with(end))
+                    {
                         has_stream_files = true;
                     }
                 }

@@ -4471,7 +4471,7 @@ seal_idle = "0s"
                     entries.flatten().any(|e| {
                         e.file_name()
                             .to_str()
-                            .is_some_and(|n| n.starts_with("seg-") && n.ends_with(".jsonl.zst"))
+                            .is_some_and(|n| n.starts_with("seg-") && n.ends_with(".col"))
                     })
                 })
             };

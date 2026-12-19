@@ -160,6 +160,9 @@ max_bytes_per_stream = "50 GiB"
             for stream in sorted(root.iterdir()):
                 if stream.is_dir():
                     self._run_counted([self.bins["vela"], "maintain", "--dir", str(stream), "--force-rotate"])
+        if self.kind == "metrics":
+            self._run_counted([self.bins["vela"], "maintain", "--force-compact", "--config", str(self.cfg),
+                               "--data-dir", str(self.data)])
         self._stored_snapshot = self._measure_stored()
         if not self.use_cli:
             # Restart resident `vela serve` with `query_socket` enabled so timed

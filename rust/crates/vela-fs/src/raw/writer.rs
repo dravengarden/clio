@@ -10,7 +10,7 @@ use super::{
     identity::{Identity, Incoming},
     invalid, io, secure, small, wal2,
 };
-pub use merge::Deferral;
+pub use merge::{Compaction, Deferral};
 use std::cell::Cell;
 use std::hash::{BuildHasher, Hash as _, Hasher as _};
 use std::sync::{Arc, RwLock};

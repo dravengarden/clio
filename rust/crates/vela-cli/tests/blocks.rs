@@ -1,5 +1,6 @@
 //! Every query gives the same answer with the block index, without it, and
-//! with a damaged one, on any number of threads.
+//! with a damaged one, on any number of threads. These segments are of version
+//! 7. `columns.rs` compares those of version 8.
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -74,6 +75,8 @@ fn store(dir: &Path) {
         }
     }
     store.flush().unwrap();
+    drop(store);
+    vela_fs::seal_as_version_7(dir).unwrap();
 }
 
 fn specs() -> Vec<QuerySpec> {

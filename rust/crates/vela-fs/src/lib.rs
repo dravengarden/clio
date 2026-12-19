@@ -46,6 +46,8 @@ pub use metrics::{
     read_metrics_paced, valid_interval, validate_otlp_job_record, write_metric_loss_ledger,
 };
 pub use store::LogFsStore;
+#[cfg(feature = "legacy-writer")]
+pub use store::seal_as_version_7;
 pub use store::{
     LogPosition, MAX_RECORD_LINE_BYTES, estimate_age_reclaimable_bytes, evict_oldest_raw_locked,
     evict_oldest_raw_with_delta_and_lock, evict_oldest_raw_with_delta_and_lock_access,

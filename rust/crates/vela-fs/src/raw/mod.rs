@@ -38,7 +38,8 @@ use vela_core::{
 #[cfg(test)]
 pub(crate) use writer::boundary;
 pub use writer::{
-    Budget, Deferral, Limits, MAX_GROUP, Outcome, Watermark, WriteError, Writer, take_written,
+    Budget, Compaction, Deferral, Limits, MAX_GROUP, Outcome, Watermark, WriteError, Writer,
+    take_written,
 };
 
 pub const ROOT: &str = "raw-metrics-v1";

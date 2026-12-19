@@ -1302,6 +1302,83 @@ fn threshold_spill_daily_reopen_and_prune() {
 }
 
 #[test]
+fn forced_compaction_merges_open_windows_and_removes_nothing() {
+    const HOUR: u64 = 3_600_000_000_000;
+    let dir = Temp::new();
+    let mut w = dir.writer();
+    w.quiet_ns = u64::MAX;
+    // Every record but the last ones is older than the retention allows.
+    let b = Budget {
+        now_ns: 50 * HOUR,
+        cutoff_ns: 0,
+        ..B
+    };
+    for i in 0..9 {
+        // Some reach into the next window.
+        let hours = [
+            1, 1, 2, 3, 3, 30, 48, 49, 49, 49, 49, 49, 49, 50, 50, 50, 50, 50,
+        ];
+        let rows = [2 * i, 2 * i + 1].map(|n| point(hours[n as usize] * HOUR + n));
+        w.append(rows.map(Ok), [], b).unwrap();
+        if i < 8 {
+            w.compact(b).unwrap();
+        }
+    }
+    let records = || {
+        let all = dir.read().records;
+        let mut all: Vec<_> = all.into_iter().map(|r| r.fingerprint().unwrap()).collect();
+        all.sort_unstable();
+        all
+    };
+    let before = records();
+    assert_eq!(before.len(), 18);
+    let levels = || {
+        let frames = dir.manifest().frames;
+        frames.iter().map(|f| f.level).collect::<Vec<_>>()
+    };
+    assert!(levels().iter().all(|l| *l == Some(0)) && levels().len() >= 8);
+
+    // Without space it ends early, says so, and keeps all.
+    let used = w.bytes().unwrap();
+    for peak in [0, used, used + 1500] {
+        let cutoff_ns = 49 * HOUR;
+        let done = w.force_compact(Budget {
+            peak,
+            cutoff_ns,
+            ..b
+        });
+        let done = done.unwrap();
+        assert!(done.deferred.is_some(), "{peak}");
+        assert_eq!(records(), before);
+    }
+    let cap = used / 2;
+    let done = w
+        .force_compact(Budget {
+            peak: cap,
+            cap,
+            ..b
+        })
+        .unwrap();
+    assert!(done.deferred.is_some());
+    assert_eq!(records(), before);
+
+    let cutoff_ns = 49 * HOUR;
+    let done = w.force_compact(Budget { cutoff_ns, ..b }).unwrap();
+    assert_eq!((done.waiting, done.deferred), (0, None));
+    assert!(done.merged >= 5 && done.bytes_after < done.bytes_before);
+    assert_eq!(records(), before);
+    assert!(levels().iter().all(|l| l.unwrap() >= 1));
+    let again = w.force_compact(b).unwrap();
+    assert_eq!((again.merged, again.waiting), (0, 0));
+    // The owner goes on as before.
+    w.append([Ok(point(50 * HOUR + 99))], [], b).unwrap();
+    drop(w);
+    let mut w = dir.writer();
+    assert_eq!(w.force_compact(b).unwrap().deferred, None);
+    assert_eq!(records().len(), 19);
+}
+
+#[test]
 fn force_straddling_partition_then_split_at_midnight() {
     let dir = Temp::new();
     let limits = Limits {

@@ -79,6 +79,20 @@ impl Manifest {
     }
 }
 
+/// What [`Writer::force_compact`] did.
+#[derive(Debug, Default, serde::Serialize)]
+pub struct Compaction {
+    /// Windows and days that were merged.
+    pub merged: usize,
+    /// Sealed blocks that still wait for a merge.
+    pub waiting: usize,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    /// Why it ended before all was merged. Nothing was removed for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deferred: Option<String>,
+}
+
 type Key = (Arc<str>, Arc<str>, Arc<[u8]>);
 fn key(r: &Record) -> io::Result<Key> {
     let s = &r.sample.series;
@@ -379,6 +393,81 @@ impl Writer {
             .job(now, self.limits.late_window_ms * 1_000_000, |part| {
                 self.quiet(part, now)
             })
+    }
+    fn waiting(&self) -> impl Iterator<Item = &Frame> {
+        let blocks = self.m.frames.iter().filter(|f| f.block);
+        blocks.filter(|f| f.level.unwrap_or(0) == 0)
+    }
+    /// Seal what is pending, and merge every sealed block into its window, even
+    /// if that is still open or has no other block, and closed days as usual.
+    /// Removes no observation: it stops if there is no space.
+    pub fn force_compact(&mut self, b: Budget) -> io::Result<Compaction> {
+        if self.needs_reload {
+            self.reload(b.now_ns)?;
+        }
+        let mut out = Compaction {
+            bytes_before: self.bytes()?,
+            ..Compaction::default()
+        };
+        // Retention is for the owner that runs all the time.
+        let b = Budget { cutoff_ns: 0, ..b };
+        let reserved = b.cap.div_ceil(16).min(2 << 20);
+        let stage = Budget {
+            peak: b.peak.min(b.cap).saturating_sub(reserved),
+            ..b
+        };
+        let result = if self.under_pressure(b)? {
+            Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "the metric store is at its size limit",
+            ))
+        } else {
+            self.merge_all(b, stage, &mut out)
+        };
+        match result {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::StorageFull | io::ErrorKind::OutOfMemory
+                ) =>
+            {
+                out.deferred = Some(e.to_string());
+                if !self.needs_reload {
+                    self.reclaim()?;
+                }
+            }
+            result => result?,
+        }
+        out.waiting = self.waiting().count();
+        out.bytes_after = self.bytes()?;
+        Ok(out)
+    }
+    fn merge_all(&mut self, b: Budget, stage: Budget, out: &mut Compaction) -> io::Result<()> {
+        if self.wal2.is_some()
+            || self.m.active_wal.is_some()
+            || self.m.frames.iter().any(|f| !f.block)
+        {
+            self.compact(b)?;
+        }
+        loop {
+            // The oldest first, since a block can reach into later windows.
+            let oldest = self.waiting().map(|f| f.min_ns).min();
+            let late = self.limits.late_window_ms * 1_000_000;
+            let job = oldest
+                .map(|t| Job::new(t, self.m.width_ns, 1))
+                .or_else(|| self.m.job(b.now_ns, late, |_| true));
+            let Some(job) = job else { return Ok(()) };
+            let generation = self.m.generation;
+            self.deferred = None;
+            self.promote(stage, job)?;
+            while self.promotion.is_some() {
+                self.promote(stage, job)?;
+            }
+            if self.needs_reload || self.m.generation == generation {
+                return Err(invalid());
+            }
+            out.merged += 1;
+        }
     }
     pub const WAL_WORKSPACE: u64 = 32 << 20;
     /// True when another bounded owner slice can advance compaction.

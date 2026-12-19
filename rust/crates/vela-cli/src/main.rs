@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::collections::BTreeMap;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use vela_core::{Filter, QuerySpec, Row, Severity, WebhookEvent};
 use vela_fs::{
     AggregateSpec, MetricJob, MetricsQuery, Policy, aggregate_dir_paced, maintain_dir,
@@ -255,8 +255,11 @@ enum Commands {
     },
     /// Run one-shot rotation, compression, and retention maintenance on a stream directory.
     Maintain {
-        #[arg(long)]
-        dir: PathBuf,
+        #[arg(long, required_unless_present = "data_dir")]
+        dir: Option<PathBuf>,
+        /// The data directory of `vela serve`, for `--force-compact`.
+        #[arg(long, requires = "force_compact", conflicts_with = "dir")]
+        data_dir: Option<PathBuf>,
         #[arg(long)]
         retain: Option<String>,
         #[arg(long)]
@@ -272,6 +275,14 @@ enum Commands {
         /// `vela serve` owns the stream.
         #[arg(long, conflicts_with_all = ["retain", "rotate", "segment_bytes", "max_bytes", "force_rotate"])]
         verify: bool,
+        /// Instead of maintenance, merge all metric blocks of the store of a
+        /// configuration whose server does not run. It deletes no samples, and
+        /// fails if the limits of the configuration leave too little space.
+        #[arg(long, requires = "config", conflicts_with_all = ["verify", "retain", "rotate", "segment_bytes", "max_bytes", "force_rotate"])]
+        force_compact: bool,
+        /// Path to `vela.toml`, for `--force-compact` (defaults to `VELA_CONFIG`).
+        #[arg(long, env = "VELA_CONFIG")]
+        config: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -442,6 +453,31 @@ fn one_stream(dir: &std::path::Path) -> anyhow::Result<()> {
 fn exit(code: i32) -> ! {
     std::process::exit(code)
 }
+fn compact_metrics(config: &Path, target: &Path, json: bool) -> anyhow::Result<()> {
+    let (loaded, _) = load_and_check_config_file(config).map_err(|report| {
+        let first = report.diagnostics.first();
+        anyhow::anyhow!(
+            "{}: {}",
+            config.display(),
+            first.map_or("invalid configuration", |d| &*d.message)
+        )
+    })?;
+    let done = vela_server::force_compact(&loaded.config, target).map_err(anyhow::Error::msg)?;
+    if json {
+        let report = serde_json::json!({ "compacted": done });
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "merged={} waiting={} bytes_before={} bytes_after={}",
+            done.merged, done.waiting, done.bytes_before, done.bytes_after
+        );
+    }
+    if let Some(reason) = done.deferred {
+        bail!("compaction is not complete: {reason}");
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     run(Cli::parse())
 }
@@ -729,8 +765,16 @@ fn run(cli: Cli) -> Result<()> {
             max_bytes,
             force_rotate,
             verify,
+            data_dir,
+            force_compact,
+            config,
             json,
         } => {
+            let dir = data_dir.or(dir).context("--dir is required")?;
+            if force_compact {
+                let config = config.context("--force-compact needs --config")?;
+                return compact_metrics(&config, &dir, json);
+            }
             if verify {
                 // It reads at the pace of background work.
                 let pace = vela_compute::Pacer::new(

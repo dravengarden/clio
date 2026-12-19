@@ -2,6 +2,7 @@
 //! signed webhook cryptography, and outbound `RemoteSink` pipeline.
 
 mod ancestors;
+mod compaction;
 pub mod config;
 pub mod journal;
 pub mod limits;
@@ -15,6 +16,7 @@ pub mod server;
 pub mod store_manager;
 pub mod webhook;
 
+pub use compaction::force_compact;
 pub use config::{
     CheckDiagnostic, CheckSeverity, ConfigCheckReport, EffectiveTraceSettings, LoadedConfig,
     ServiceSelector, StreamOverrideConfig, StreamSignal, StreamTracesOverride, TraceMode,
