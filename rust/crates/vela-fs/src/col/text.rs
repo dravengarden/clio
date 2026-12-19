@@ -68,9 +68,12 @@ impl Texts {
     pub(crate) fn len(&self) -> usize {
         self.codes.as_ref().map_or(self.distinct.len(), Vec::len)
     }
+    /// Which of the distinct texts a row has.
+    pub(crate) fn code(&self, row: usize) -> u32 {
+        self.codes.as_ref().map_or(row as u32, |codes| codes[row])
+    }
     pub(crate) fn get(&self, row: usize) -> &[u8] {
-        self.distinct
-            .get(self.codes.as_ref().map_or(row, |codes| codes[row] as usize))
+        self.distinct.get(self.code(row) as usize)
     }
 }
 

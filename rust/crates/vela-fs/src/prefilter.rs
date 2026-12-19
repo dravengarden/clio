@@ -129,14 +129,14 @@ fn compact_mask(finder: &memmem::Finder<'_>, hay: &[u8]) -> u32 {
 
 /// ASCII case-insensitive search. Looks at many places at a time for the two
 /// bytes that are expected to be the rarest in a stored record.
-struct IgnoreCase {
+pub(crate) struct IgnoreCase {
     lower: Vec<u8>,
     /// Their places in `lower`.
     rare: [usize; 2],
 }
 
 impl IgnoreCase {
-    fn new(text: &str) -> Self {
+    pub(crate) fn new(text: &str) -> Self {
         const RARE_FIRST: &[u8] =
             b"zqxjkwvyhgfbpm#@!%&*+=;<>?~^|$()[]/9876543210dculsnroatie_.-:, ";
         let lower = text.to_ascii_lowercase().into_bytes();
@@ -150,7 +150,7 @@ impl IgnoreCase {
         }
     }
 
-    fn is_in(&self, hay: &[u8]) -> bool {
+    pub(crate) fn is_in(&self, hay: &[u8]) -> bool {
         const STEP: usize = 32;
         // Letters differ by this bit only. Other bytes can look equal too, and
         // are told apart later.

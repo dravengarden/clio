@@ -1,6 +1,7 @@
 //! Offline scans. Index hints are necessary conditions only. No substring
 //! test is sound for arbitrary escaped JSON keys or values.
 mod catalog;
+mod columns;
 mod project;
 use super::{
     FsError, MetaTrust, TaggedFile,
@@ -15,7 +16,7 @@ use std::{
     path::Path,
 };
 pub use vela_compute::{EXHAUSTED, Limits, Pacer};
-use vela_compute::{Engine, Output, PhysicalPlan};
+use vela_compute::{Engine, Output, PhysicalPlan, RowSlots};
 use vela_core::{QuerySpec, Row};
 
 fn reasons(dir: &Path, unreadable: usize, from: u64) -> Vec<String> {
@@ -201,7 +202,7 @@ pub fn filtered_scan(
     spec: &QuerySpec,
 ) -> Result<Output, FsError> {
     let mut engine = Engine::new(p);
-    let mut issues = scan_into(dir, p, pace, spec, &mut engine)?;
+    let mut issues = project_into(dir, p, pace, spec, &mut engine)?;
     pace.report(&mut issues);
     Ok(engine.finish(issues))
 }
@@ -227,50 +228,10 @@ pub fn data_scan_signal(
 ) -> Result<Output, FsError> {
     let mut engine = Engine::new(p);
     let mut issues = super::visit_data_streams(dir, signal, Some(pace), |path| {
-        scan_into(path, p, pace, spec, &mut engine)
+        project_into(path, p, pace, spec, &mut engine)
     })?;
     pace.report(&mut issues);
     Ok(engine.finish(issues))
-}
-
-fn scan_into<'a>(
-    dir: &Path,
-    p: &'a PhysicalPlan,
-    pace: &Pacer,
-    spec: &QuerySpec,
-    engine: &mut Engine<'a>,
-) -> Result<Vec<String>, FsError> {
-    if !has_filters(spec) {
-        return project_into(dir, p, pace, spec.from_ms, spec.to_ms, engine);
-    }
-    let mut slots = p.row();
-    let lower = spec.from_ms.unwrap_or(0).max(from(p));
-    // A condition on anything but service, level and time needs the records.
-    let counting = uses_counts(p, engine)
-        && spec.contains.is_none()
-        && spec.code.is_none()
-        && spec.field_equals.is_empty()
-        && spec.filter.is_none();
-    let mut listing = layout::list_for_query(dir, Some(pace))?;
-    if counting {
-        push_counts(&listing.segments, p, spec, engine);
-    }
-    let (from_ms, to_ms) = bounds(spec);
-    let wanted = |block: &Block| !counting || windows(p, block, from_ms, to_ms).is_none();
-    Ok(matching_history(
-        dir,
-        &mut listing,
-        lower,
-        pace,
-        spec,
-        wanted,
-        |row, event, _| {
-            if spec.matches(row) {
-                slots.project(p, row, event);
-                engine.push(row.ts_ms, &mut slots);
-            }
-        },
-    ))
 }
 
 pub fn data_schema(
@@ -677,35 +638,145 @@ pub fn optimized_scan(dir: &Path, p: &PhysicalPlan) -> Result<Output, FsError> {
 }
 /// Which records to project.
 #[derive(Clone, Copy)]
-struct Scope {
-    from_ms: Option<u64>,
-    to_ms: Option<u64>,
+struct Scope<'a> {
+    spec: &'a QuerySpec,
+    /// `spec` has more than a time.
+    filters: bool,
     /// [`push_counts`] has accounted for the blocks that it can.
     counted: bool,
 }
-impl Scope {
+impl Scope<'_> {
     fn includes(self, p: &PhysicalPlan, block: &Block) -> bool {
-        let (from_ms, to_ms) = (self.from_ms.unwrap_or(0), self.to_ms.unwrap_or(u64::MAX));
+        let (from_ms, to_ms) = bounds(self.spec);
         block.within(from_ms, to_ms) != Some(false)
             && p.intersects(block.min_ts_ms, block.max_ts_ms)
             && !(self.counted && windows(p, block, from_ms, to_ms).is_some())
     }
 }
-fn project_file_range(
-    path: &Path,
-    m: Option<&super::SegmentMeta>,
+
+/// Pushes records into the state of a plan.
+struct Reduce<'e, 'a>(&'e mut Engine<'a>);
+impl columns::Push for Reduce<'_, '_> {
+    fn one(&mut self, ts_ms: u64, row: &mut RowSlots) {
+        self.0.push(ts_ms, row);
+    }
+    fn counts(&self) -> bool {
+        self.0.ignores_time()
+    }
+    fn many(&mut self, ts_ms: u64, row: &mut RowSlots, count: u64) {
+        self.0.push_many(ts_ms, row, count);
+    }
+}
+/// Hands every record on.
+struct Forward<F>(F);
+impl<F: FnMut(u64, &mut RowSlots)> columns::Push for Forward<F> {
+    fn one(&mut self, ts_ms: u64, row: &mut RowSlots) {
+        (self.0)(ts_ms, row);
+    }
+    fn many(&mut self, ts_ms: u64, row: &mut RowSlots, count: u64) {
+        for _ in 0..count {
+            (self.0)(ts_ms, &mut row.clone());
+        }
+    }
+}
+
+/// Projects the matching records of one file, line by line.
+enum ByLine<'a> {
+    /// Only the time has to match.
+    Projected(project::Projection<'a>),
+    Filtered(Box<vela_core::LineDecoder>, RowSlots),
+}
+impl<'a> ByLine<'a> {
+    fn new(p: &'a PhysicalPlan, what: Scope<'_>) -> Self {
+        if what.filters {
+            Self::Filtered(Box::default(), p.row())
+        } else {
+            Self::Projected(project::Projection::new(p))
+        }
+    }
+    fn line(
+        &mut self,
+        line: &str,
+        p: &PhysicalPlan,
+        spec: &QuerySpec,
+        push: &mut impl columns::Push,
+    ) -> bool {
+        match self {
+            Self::Projected(projection) => projection.line(line, &mut |t, slots| {
+                let (from_ms, to_ms) = bounds(spec);
+                if (from_ms..=to_ms).contains(&t) {
+                    push.one(t, slots);
+                }
+            }),
+            Self::Filtered(decoder, slots) => {
+                if line.trim().is_empty() {
+                    return true;
+                }
+                let Some(line) = vela_core::classify(line) else {
+                    return false;
+                };
+                let event = match &line {
+                    vela_core::Line::Record(record) => record.event_name.clone(),
+                    vela_core::Line::Legacy(row) => row.code.clone(),
+                    _ => None,
+                };
+                if let Some(row) = decoder.accept(line)
+                    && spec.matches(&row)
+                {
+                    slots.project(p, &row, event.as_deref());
+                    push.one(row.ts_ms, slots);
+                }
+                true
+            }
+        }
+    }
+    /// Whether every record had its definition.
+    fn finish(&self) -> bool {
+        match self {
+            Self::Projected(_) => true,
+            Self::Filtered(decoder, _) => decoder.unresolved() == 0,
+        }
+    }
+}
+
+/// One file, and which of its blocks can have matching records.
+struct Source<'a> {
+    path: &'a Path,
+    meta: Option<&'a super::SegmentMeta>,
+    keep: &'a [bool],
+}
+type Kept = std::collections::HashMap<std::path::PathBuf, Vec<bool>>;
+impl<'a> Source<'a> {
+    fn of((path, meta): &'a (std::path::PathBuf, super::SegmentMeta), kept: &'a Kept) -> Self {
+        Self {
+            path,
+            meta: Some(meta),
+            keep: kept.get(path).map_or(&[], Vec::as_slice),
+        }
+    }
+}
+
+/// Returns whether all that had to be read was intact.
+fn project_file(
+    from: &Source<'_>,
     p: &PhysicalPlan,
     pace: &Pacer,
-    scope: Scope,
-    mut push: impl FnMut(u64, &mut vela_compute::RowSlots),
+    what: Scope<'_>,
+    push: &mut impl columns::Push,
 ) -> bool {
-    let Scope { from_ms, to_ms, .. } = scope;
-    if let Some(m) = m {
-        let out_of_range =
-            from_ms.is_some_and(|lo| m.max_ts_ms < lo) || to_ms.is_some_and(|hi| m.min_ts_ms > hi);
+    let &Source { path, meta, keep } = from;
+    let spec = what.spec;
+    if let Some(m) = meta
+        && !what.filters
+    {
+        let out_of_range = spec.from_ms.is_some_and(|lo| m.max_ts_ms < lo)
+            || spec.to_ms.is_some_and(|hi| m.min_ts_ms > hi);
+        // Reading a column tells as much as the catalog, and costs less.
+        let by_line = m.blocks.as_ref().is_none_or(|b| b.columns.is_none());
         if (out_of_range
             || !p.intersects(m.min_ts_ms, m.max_ts_ms)
-            || (p.track.is_none()
+            || (by_line
+                && p.track.is_none()
                 && p.predicate.as_ref().is_some_and(|v| !v.tests.is_empty())
                 && Catalog::load(path, m, pace).is_some_and(|c| c.excludes(p))))
             && (m.blocks.is_some() || verified(path, m, pace))
@@ -713,19 +784,37 @@ fn project_file_range(
             return true;
         }
     }
-    let mut projection = project::Projection::new(p);
-    let read = |s: &str| {
-        projection.line(s, &mut |t, slots| {
-            if from_ms.is_some_and(|lo| t < lo) || to_ms.is_some_and(|hi| t > hi) {
-                return;
-            }
-            push(t, slots);
-        })
+    let mut lines = ByLine::new(p, what);
+    let Some(blocks) = meta.and_then(|m| m.blocks.as_ref()) else {
+        let read = |line: &str| lines.line(line, p, spec, push);
+        return scan(path, meta, pace, read).unwrap_or(false) && lines.finish();
     };
-    match m.and_then(|m| m.blocks.as_ref()) {
-        Some(blocks) => scan_blocks(blocks, pace, |_, block| scope.includes(p, block), read),
-        None => scan(path, m, pace, read).unwrap_or(false),
+    let mut wanted: Vec<bool> = blocks
+        .parts
+        .iter()
+        .zip(keep)
+        .map(|(block, keep)| *keep && what.includes(p, block))
+        .collect();
+    let mut intact = true;
+    if let Some(mut columns) = columns::Columnar::new(blocks, p, spec) {
+        // All blocks in their order, as it can matter. Once lines have to be
+        // decoded, the rest is too.
+        for number in 0..wanted.len() {
+            if !wanted[number] {
+                continue;
+            }
+            match columns.block(number, pace, push) {
+                Ok(Some(())) => {}
+                Ok(None) => break,
+                Err(_) if pace.expired() => return false,
+                Err(_) => intact = false,
+            }
+            wanted[number] = false;
+        }
     }
+    let read = |line: &str| lines.line(line, p, spec, push);
+    let all = !wanted.contains(&true) || scan_blocks(blocks, pace, |n, _| wanted[n], read);
+    intact && all && lines.finish()
 }
 pub fn limited_scan(dir: &Path, p: &PhysicalPlan, pace: &Pacer) -> Result<Output, FsError> {
     limited_scan_range(dir, p, pace, None, None)
@@ -737,8 +826,13 @@ pub fn limited_scan_range(
     from_ms: Option<u64>,
     to_ms: Option<u64>,
 ) -> Result<Output, FsError> {
+    let spec = QuerySpec {
+        from_ms,
+        to_ms,
+        ..QuerySpec::default()
+    };
     let mut engine = Engine::new(p);
-    let mut issues = project_into(dir, p, pace, from_ms, to_ms, &mut engine)?;
+    let mut issues = project_into(dir, p, pace, &spec, &mut engine)?;
     pace.report(&mut issues);
     Ok(engine.finish(issues))
 }
@@ -747,34 +841,48 @@ fn project_into<'a>(
     dir: &Path,
     p: &'a PhysicalPlan,
     pace: &Pacer,
-    from_ms: Option<u64>,
-    to_ms: Option<u64>,
+    spec: &QuerySpec,
     engine: &mut Engine<'a>,
 ) -> Result<Vec<String>, FsError> {
     dir.read_dir()?;
     let mut listing = layout::list_for_query(dir, Some(pace))?;
     let mut damaged = listing.unreadable;
-    let counted = uses_counts(p, engine);
+    // A condition on anything but service, level and time needs the records.
+    let counted = uses_counts(p, engine)
+        && spec.contains.is_none()
+        && spec.code.is_none()
+        && spec.field_equals.is_empty()
+        && spec.filter.is_none();
     if counted {
-        let spec = QuerySpec {
-            from_ms,
-            to_ms,
-            ..QuerySpec::default()
-        };
-        push_counts(&listing.segments, p, &spec, engine);
+        push_counts(&listing.segments, p, spec, engine);
     }
     let what = Scope {
-        from_ms,
-        to_ms,
+        spec,
+        filters: has_filters(spec),
         counted,
     };
     // Do not spend a thread on a segment without anything to read.
-    listing.segments.retain(|(_, m)| {
-        m.blocks.as_ref().is_none_or(|blocks| {
-            let mut parts = blocks.parts.iter();
-            parts.any(|block| what.includes(p, block))
-        })
+    let mut kept = Kept::new();
+    listing.segments.retain(|(path, m)| {
+        if pace.expired() {
+            return false;
+        }
+        let Some(blocks) = &m.blocks else {
+            return !what.filters || m.matches_query(spec) || !verified(path, m, pace);
+        };
+        let keep = if what.filters {
+            blocks.select(spec, Some(pace))
+        } else {
+            vec![true; blocks.parts.len()]
+        };
+        let mut parts = blocks.parts.iter().zip(&keep);
+        let any = parts.any(|(block, keep)| *keep && what.includes(p, block));
+        if any {
+            kept.insert(path.clone(), keep);
+        }
+        any
     });
+    let source = |segment| Source::of(segment, &kept);
     let local = engine.mergeable();
     let workers = pace.limits.max_threads.min(
         1 + pace
@@ -797,21 +905,17 @@ fn project_into<'a>(
             if local {
                 let tasks: Vec<_> = chunk[1..]
                     .iter()
-                    .map(|(path, m)| {
+                    .map(|segment| {
+                        let from = source(segment);
                         scope.spawn(move || {
                             let mut partial = Engine::new(p);
-                            let ok = project_file_range(path, Some(m), p, pace, what, |t, row| {
-                                partial.push(t, row);
-                            });
+                            let ok = project_file(&from, p, pace, what, &mut Reduce(&mut partial));
                             (partial, ok)
                         })
                     })
                     .collect();
-                let (path, m) = &chunk[0];
-                if !project_file_range(path, Some(m), p, pace, what, |t, row| {
-                    engine.push(t, row);
-                }) && !pace.expired()
-                {
+                let from = source(&chunk[0]);
+                if !project_file(&from, p, pace, what, &mut Reduce(engine)) && !pace.expired() {
                     damaged += 1;
                 }
                 for task in tasks {
@@ -822,12 +926,13 @@ fn project_into<'a>(
                 return;
             }
             let mut pending = vec![];
-            for (path, m) in &chunk[1..] {
+            for segment in &chunk[1..] {
+                let from = source(segment);
                 let (tx, rx) = std::sync::mpsc::sync_channel(1);
                 let task = scope.spawn(move || {
                     let mut batch = Vec::new();
                     let mut size = 0;
-                    let ok = project_file_range(path, Some(m), p, pace, what, |t, row| {
+                    let mut forward = Forward(|t, row: &mut RowSlots| {
                         size += 24
                             + row.0.len() * 40
                             + row
@@ -847,6 +952,7 @@ fn project_into<'a>(
                             size = 0;
                         }
                     });
+                    let ok = project_file(&from, p, pace, what, &mut forward);
                     if !batch.is_empty() {
                         let _ = tx.send(batch);
                     }
@@ -854,11 +960,8 @@ fn project_into<'a>(
                 });
                 pending.push((rx, task));
             }
-            let (path, m) = &chunk[0];
-            if !project_file_range(path, Some(m), p, pace, what, |t, row| {
-                engine.push(t, row);
-            }) && !pace.expired()
-            {
+            let from = source(&chunk[0]);
+            if !project_file(&from, p, pace, what, &mut Reduce(engine)) && !pace.expired() {
                 damaged += 1;
             }
             for (rx, task) in pending {
@@ -879,14 +982,16 @@ fn project_into<'a>(
         if pace.expired() {
             break;
         }
-        if !project_file_range(&path, None, p, pace, what, |t, row| {
-            engine.push(t, row);
-        }) && !pace.expired()
-        {
+        let from = Source {
+            path: &path,
+            meta: None,
+            keep: &[],
+        };
+        if !project_file(&from, p, pace, what, &mut Reduce(engine)) && !pace.expired() {
             damaged += 1;
         }
     }
-    let lower = from_ms.map_or_else(|| from(p), |lo| lo.max(from(p)));
+    let lower = spec.from_ms.unwrap_or(0).max(from(p));
     Ok(reasons(dir, damaged, lower))
 }
 

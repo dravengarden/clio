@@ -118,9 +118,16 @@ pub(crate) struct Parts {
 }
 
 impl Parts {
-    /// Bytes of the columns in the segment.
-    fn stored(&self) -> usize {
-        let runs = self.columns.iter().map(|column| column.1);
+    pub(crate) fn ids(&self) -> impl Iterator<Item = ColumnId> {
+        self.columns.iter().map(|column| column.0)
+    }
+    pub(crate) fn has(&self, id: ColumnId) -> bool {
+        self.columns.binary_search_by_key(&id, |c| c.0).is_ok()
+    }
+    /// Bytes of some columns in the segment.
+    pub(crate) fn stored(&self, wanted: impl Fn(ColumnId) -> bool) -> usize {
+        let columns = self.columns.iter().filter(|column| wanted(column.0));
+        let runs = columns.map(|column| column.1);
         runs.flat_map(|(from, to)| &self.chunks[from as usize..to as usize])
             .map(|chunk| chunk.stored as usize)
             .sum()
@@ -737,7 +744,7 @@ impl Footer {
                 max_ts_ms,
                 counts,
                 longest,
-                stored: parts.stored(),
+                stored: parts.stored(|_| true),
             };
             blocks.push((counted, parts));
             start += raw as u64;
@@ -771,6 +778,12 @@ impl Footer {
         })
     }
 
+    /// The number of an attribute name.
+    pub(crate) fn attribute(&self, name: &str) -> Option<u32> {
+        let mut names = self.names.iter();
+        let at = names.position(|other| !other.span && &*other.text == name)?;
+        Some(at as u32)
+    }
     pub(crate) fn path(&self, path: &str) -> Option<u32> {
         self.paths.get(path).copied()
     }

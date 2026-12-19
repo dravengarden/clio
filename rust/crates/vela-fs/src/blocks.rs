@@ -674,6 +674,11 @@ impl Blocks {
         Fuse::parse(&bytes).is_none_or(|filter| test(&filter))
     }
 
+    /// Whether no id ever changes its definition.
+    pub(crate) fn is_stable(&self) -> bool {
+        self.stable
+    }
+
     /// Open the payload of a columnar segment.
     pub(crate) fn open_columns(&self) -> io::Result<ColumnReader> {
         let file = fs_security::open_regular_file_read(&self.payload)?;

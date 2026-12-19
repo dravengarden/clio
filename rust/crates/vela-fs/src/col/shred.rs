@@ -746,6 +746,14 @@ pub(crate) enum Places {
 }
 const NOWHERE: u32 = u32::MAX;
 impl Places {
+    /// Values `first` and following belong to these rows of `count`.
+    pub(crate) fn of(count: usize, rows: &[u32], first: usize) -> Self {
+        let mut places = vec![NOWHERE; count];
+        for (&row, place) in rows.iter().zip(first as u32..) {
+            places[row as usize] = place;
+        }
+        Self::Some(places)
+    }
     fn read(input: &mut Source<'_>, rows: usize) -> io::Result<(Self, usize)> {
         let there = read_bits(input, rows)?;
         if there.iter().all(|&there| there) {
@@ -854,11 +862,15 @@ impl Values {
             other,
         })
     }
-    pub(crate) fn get(&self, at: usize) -> Got<'_> {
-        let (kind, at) = match &self.kinds {
+    /// The kind of a value, and where it is among those of its kind.
+    fn place(&self, at: usize) -> (u8, usize) {
+        match &self.kinds {
             Ok(kind) => (*kind, at),
             Err(places) => (places[at].0, places[at].1 as usize),
-        };
+        }
+    }
+    pub(crate) fn get(&self, at: usize) -> Got<'_> {
+        let (kind, at) = self.place(at);
         Got::Value(match kind {
             0 => match (&self.near, &self.plain) {
                 (Some(near), _) => return Got::Digits(near[at]),
@@ -877,13 +889,28 @@ impl Values {
             }
         })
     }
-    /// The texts, when all values are plain ones.
-    pub(crate) fn texts(&self) -> Option<&Texts> {
-        self.plain.as_ref().filter(|_| self.kinds == Ok(0))
+    /// A small number for a value, which no other value of the column has, or
+    /// an integer that has none.
+    pub(crate) fn code(&self, at: usize) -> Result<u32, u64> {
+        let (kind, at) = self.place(at);
+        let plain = self
+            .plain
+            .as_ref()
+            .map_or(0, |texts| texts.distinct.len() as u32);
+        match kind {
+            0 => match &self.plain {
+                Some(plain) => Ok(2 + plain.code(at)),
+                None => Err(self.near.as_ref().map_or(0, |near| near[at])),
+            },
+            1 => Err(self.ints[at]),
+            2 | 3 => Ok(u32::from(kind == 3)),
+            _ => Ok(2 + plain + self.other.as_ref().map_or(0, |other| other.code(at))),
+        }
     }
-    /// Zigzag numbers, when all values are such.
-    pub(crate) fn ints(&self) -> Option<&[u64]> {
-        (self.kinds == Ok(1)).then_some(&self.ints[..])
+    /// Distinct codes of [`Self::code`].
+    pub(crate) fn codes(&self) -> u32 {
+        let texts = [&self.plain, &self.other].into_iter().flatten();
+        2 + texts.map(|texts| texts.distinct.len() as u32).sum::<u32>()
     }
 }
 impl Got<'_> {
@@ -915,6 +942,13 @@ pub(crate) struct Others {
     /// A definition of the segment, or one of `texts`.
     known: Vec<Result<u32, u32>>,
     texts: Texts,
+}
+
+impl Others {
+    /// Those that are no definition of the segment.
+    pub(crate) fn unknown(&self) -> impl Iterator<Item = &[u8]> {
+        (0..self.texts.len()).map(|at| self.texts.get(at))
+    }
 }
 
 /// Something that was read of a block.
