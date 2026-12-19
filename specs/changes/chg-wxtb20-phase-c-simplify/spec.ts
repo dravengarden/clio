@@ -42,4 +42,10 @@ export default defineSpecChange({
   ],
   created: "2026-12-19T00:16:09.843Z",
   refs: ["adr-0010", "chg-n0s034"],
+  approved: {
+    digest: "sha256:5d0bf7a5f88d15398f9a406e49483e9d6c2df17f483648d601c3f1cf3ae4e492",
+    blob: "29260eb7f91eba993fdd6b786f3be4fcbc31e270",
+    at: "2026-12-19T01:18:14.356Z",
+    by: "draven <dravengarden@gmail.com>",
+  },
 });
