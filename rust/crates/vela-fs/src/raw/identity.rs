@@ -55,6 +55,12 @@ impl Incoming {
     pub fn sample(&self) -> &Sample {
         &self.sample
     }
+    pub(super) fn has_identity(&self) -> bool {
+        self.identity.is_some()
+    }
+    pub(super) fn into_sample(self) -> Sample {
+        self.sample
+    }
     pub(super) fn identified(self) -> io::Result<(Sample, Arc<Identity>)> {
         let mut sample = self.sample;
         let identity = match self.identity {

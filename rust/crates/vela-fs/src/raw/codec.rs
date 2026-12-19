@@ -1,6 +1,7 @@
 //! Each chunk has one identity, numeric type and histogram schema. Integers
 //! use modular arithmetic so even transitions between signed extremes invert.
 pub(super) mod binary;
+pub(super) mod clb3;
 use super::{BTreeMap, BTreeSet, Deserialize, Hash, Record, Sample, Serialize, hash, invalid, io};
 use std::sync::Arc;
 use vela_core::raw::{SampleValue as V, Series};
@@ -38,10 +39,10 @@ fn get_long(bytes: &mut &[u8]) -> io::Result<u64> {
     }
     Err(invalid())
 }
-fn zig(x: i64) -> u64 {
+pub(super) fn zig(x: i64) -> u64 {
     ((x << 1) ^ (x >> 63)).cast_unsigned()
 }
-fn unzig(x: u64) -> i64 {
+pub(super) fn unzig(x: u64) -> i64 {
     (x >> 1).cast_signed() ^ -(x & 1).cast_signed()
 }
 

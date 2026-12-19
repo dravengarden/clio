@@ -2,19 +2,20 @@
 pub(super) mod density;
 mod merge;
 use super::{
-    BTreeMap, BTreeSet, Deserialize, Digest, EvidenceAccess, File, Frame, Hash, Loss, MAX_FRAME,
-    MAX_MANIFEST, Manifest, Path, PathBuf, Position, ROOT, Record, Sample, Serialize, Sha256,
-    codec,
-    fold::Map,
+    ActiveWal, BTreeMap, BTreeSet, Deserialize, Digest, EvidenceAccess, File, Frame, Hash, Loss,
+    MAX_FRAME, MAX_MANIFEST, Manifest, Path, PathBuf, Position, ROOT, Record, Sample, Serialize,
+    Sha256, codec,
+    fold::{self, Map},
     fs, hash,
     identity::{Identity, Incoming},
-    invalid, io, secure, small,
+    invalid, io, secure, small, wal2,
 };
 pub use merge::Deferral;
 use std::cell::Cell;
-use std::hash::BuildHasher;
+use std::hash::{BuildHasher, Hash as _, Hasher as _};
 use std::sync::{Arc, RwLock};
-use vela_core::raw::Series;
+use std::time::{Duration, Instant};
+use vela_core::raw::{Kind, Labels, Series};
 
 #[derive(Debug, thiserror::Error)]
 pub enum WriteError {
@@ -41,6 +42,12 @@ impl Watermark {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             (m.high > 0).then(|| m.position());
+    }
+    fn set_position(&self, pos: Option<Position>) {
+        *self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = pos;
     }
 }
 
@@ -201,7 +208,161 @@ impl Undo {
     }
 }
 
+const WAL2_ACTIVE_MARKER: &str = "WAL2_ACTIVE";
+const POWER_LOSS_GAP: &str = "power_loss_gap";
+
+fn hash_json_value(v: &serde_json::Value, h: &mut fold::Folding) {
+    match v {
+        serde_json::Value::Null => 0u8.hash(h),
+        serde_json::Value::Bool(b) => {
+            1u8.hash(h);
+            b.hash(h);
+        }
+        serde_json::Value::Number(n) => {
+            2u8.hash(h);
+            n.to_string().hash(h);
+        }
+        serde_json::Value::String(s) => {
+            3u8.hash(h);
+            s.hash(h);
+        }
+        serde_json::Value::Array(arr) => {
+            4u8.hash(h);
+            arr.len().hash(h);
+            for item in arr {
+                hash_json_value(item, h);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            5u8.hash(h);
+            map.len().hash(h);
+            for (k, val) in map {
+                k.hash(h);
+                hash_json_value(val, h);
+            }
+        }
+    }
+}
+
+fn hash_labels(map: &Labels, h: &mut fold::Folding) {
+    map.len().hash(h);
+    for (k, v) in map {
+        k.hash(h);
+        hash_json_value(v, h);
+    }
+}
+
+fn hash_series(s: &Series) -> u64 {
+    let mut h = fold::State.build_hasher();
+    s.service.hash(&mut h);
+    s.name.hash(&mut h);
+    s.unit.hash(&mut h);
+    s.resource_schema.hash(&mut h);
+    s.scope.hash(&mut h);
+    s.scope_version.hash(&mut h);
+    s.scope_schema.hash(&mut h);
+    match s.kind {
+        Kind::Gauge => 0u8.hash(&mut h),
+        Kind::Sum {
+            temporality,
+            monotonic,
+        } => {
+            1u8.hash(&mut h);
+            (temporality as u8).hash(&mut h);
+            monotonic.hash(&mut h);
+        }
+        Kind::Explicit(t) => {
+            2u8.hash(&mut h);
+            (t as u8).hash(&mut h);
+        }
+        Kind::Exponential(t) => {
+            3u8.hash(&mut h);
+            (t as u8).hash(&mut h);
+        }
+    }
+    hash_labels(s.resource.as_ref(), &mut h);
+    hash_labels(&s.scope_labels, &mut h);
+    hash_labels(&s.labels, &mut h);
+    h.finish()
+}
+
+/// Bounded in-memory series interning table avoiding per-sample JSON serialization
+/// and SHA-256 on repeated series.
+struct SeriesInterner {
+    buckets: Map<u64, Vec<Arc<Identity>>>,
+    count: usize,
+    cap: usize,
+}
+
+impl SeriesInterner {
+    fn new(cap: usize) -> Self {
+        Self {
+            buckets: Map::default(),
+            count: 0,
+            cap: cap.max(64),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.buckets.clear();
+        self.count = 0;
+    }
+
+    fn resolve(&mut self, incoming: Incoming) -> io::Result<(Sample, Arc<Identity>)> {
+        if incoming.has_identity() {
+            return incoming.identified();
+        }
+        let sample = incoming.into_sample();
+        let h = hash_series(&sample.series);
+        if let Some(bucket) = self.buckets.get(&h)
+            && let Some(found) = bucket.iter().find(|id| **id.series() == *sample.series)
+        {
+            let mut s = sample;
+            s.series = Arc::clone(found.series());
+            return Ok((s, Arc::clone(found)));
+        }
+        let identity = Arc::new(Identity::new(Arc::clone(&sample.series))?);
+        if self.count < self.cap {
+            self.buckets
+                .entry(h)
+                .or_default()
+                .push(Arc::clone(&identity));
+            self.count += 1;
+        }
+        let mut s = sample;
+        s.series = Arc::clone(identity.series());
+        Ok((s, identity))
+    }
+}
+
+struct Wal2State {
+    file_id: u64,
+    file: File,
+    #[allow(dead_code)]
+    path: PathBuf,
+    offset: u64,
+    file_len: u64,
+    base_sequence: u64,
+    written_high: u64,
+    synced_high: u64,
+    min_ns: u64,
+    max_ns: u64,
+    count: u64,
+    mem_bytes: usize,
+    last_sync: Instant,
+    encoder: wal2::Encoder,
+    losses: Vec<Loss>,
+}
+
+fn has_legacy_interval_metrics(data_dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(data_dir.join("metrics")) else {
+        return false;
+    };
+    entries.flatten().any(|e| e.file_name() != "owner.lock")
+}
+
 pub struct Writer {
+    data_dir: PathBuf,
     root: PathBuf,
     access: EvidenceAccess,
     promotion: Option<merge::Promotion>,
@@ -209,8 +370,14 @@ pub struct Writer {
     undo: Undo,
     _owner: File,
     m: Manifest,
-    /// The records of the WAL frames, unless they have to be read.
+    /// The records of the WAL frames (or active WAL2 head buffer), unless they have to be read.
     wal: Vec<Record>,
+    /// Active binary WAL2 segment under grouped sync (`sync_interval > 0`).
+    wal2: Option<Wal2State>,
+    /// Configured grouped sync interval (`0` = strict per-batch sync).
+    sync_interval: Duration,
+    /// Fast bounded series interning table.
+    interned: SeriesInterner,
     /// When records last arrived for an event partition, for a short time.
     touched: BTreeMap<u64, u64>,
     pub(super) quiet_ns: u64,
@@ -316,11 +483,16 @@ impl Writer {
             {
                 return Err(invalid());
             }
+            let cutover_ns = if has_legacy_interval_metrics(dir) {
+                now_ns
+            } else {
+                0
+            };
             Manifest {
                 version: 1,
                 width_ns,
                 epoch: epoch(),
-                cutover_ns: now_ns,
+                cutover_ns,
                 ..Manifest::default()
             }
         };
@@ -329,7 +501,9 @@ impl Writer {
                 "raw block width differs from published width",
             ));
         }
+        let intern_cap = limits.max_series;
         let mut w = Self {
+            data_dir: dir.to_path_buf(),
             root,
             access,
             promotion: None,
@@ -338,6 +512,9 @@ impl Writer {
             _owner: owner,
             m,
             wal: vec![],
+            wal2: None,
+            sync_interval: Duration::ZERO,
+            interned: SeriesInterner::new(intern_cap),
             touched: BTreeMap::new(),
             quiet_ns: QUIET_NS,
             limits,
@@ -350,6 +527,22 @@ impl Writer {
         };
         w.restore(now_ns, true)?;
         Ok(w)
+    }
+
+    /// Configure grouped `fdatasync` cadence (`Duration::ZERO` enforces strict per-batch sync).
+    pub fn set_sync_interval(&mut self, interval: Duration) {
+        self.sync_interval = interval;
+    }
+
+    #[must_use]
+    pub fn sync_interval(&self) -> Duration {
+        self.sync_interval
+    }
+
+    #[cfg(test)]
+    pub(super) fn simulate_crash(mut self) {
+        // Drop without flushing WAL2 or clearing WAL2_ACTIVE, simulating SIGKILL / power loss.
+        self.wal2 = None;
     }
 
     #[must_use]
@@ -367,6 +560,8 @@ impl Writer {
         self.promotion = None;
         self.encoded.set(None);
         self.wal.clear();
+        self.wal2 = None;
+        self.interned.clear();
         self.m = if self.root.join("CURRENT").try_exists()? {
             Manifest::load(&self.root)?
         } else if self.watermark.get().is_none() && !self.root.join("ESTABLISHED").try_exists()? {
@@ -387,9 +582,11 @@ impl Writer {
         secure::sync_dir(&self.root)?;
         let marker = self.root.join("UNCERTAIN");
         let pending = marker.try_exists()?;
+        let wal2_marker = self.root.join(WAL2_ACTIVE_MARKER);
+        let wal2_dirty = wal2_marker.try_exists()?;
         let mut repair = self.rebuild()?;
         let through = now_ns.saturating_add(300_000_000_000);
-        let from = self
+        let mut from = self
             .m
             .frames
             .iter()
@@ -397,6 +594,79 @@ impl Writer {
             .max()
             .unwrap_or(self.m.cutover_ns)
             .min(through);
+        if let Some(active) = self.m.active_wal.take() {
+            let wal_path = self.root.join(active.name());
+            let scanned = secure::open_regular_file_read(&wal_path).and_then(|file| {
+                wal2::scan(
+                    &file,
+                    active.file,
+                    &self.m.epoch,
+                    active.base_sequence,
+                    None,
+                    None,
+                    None,
+                )
+            });
+            if let Ok(scanned) = scanned {
+                if scanned.total_count > 0 {
+                    from = scanned.max_ns.min(through);
+                    self.m.high = self.m.high.max(scanned.last_seq);
+                    // Seal recovered WAL2 rows into L0 CLB3 blocks directly under the next generation.
+                    let next_gen = self.m.generation.checked_add(1).ok_or_else(invalid)?;
+                    let mut parts = BTreeMap::<u64, Vec<Record>>::new();
+                    for r in scanned.rows {
+                        parts
+                            .entry(r.sample.event_ns / self.m.width_ns)
+                            .or_default()
+                            .push(r);
+                    }
+                    for (i, rows) in parts.into_values().enumerate() {
+                        let sorted = merge::sort_records(rows)?;
+                        let frame = super::block::write(
+                            &self.root,
+                            self.access,
+                            next_gen,
+                            i as u64 + 1,
+                            0,
+                            u64::MAX / 2,
+                            sorted.into_iter().map(Ok),
+                        )?
+                        .ok_or_else(invalid)?;
+                        self.m.frames.push(frame);
+                    }
+                }
+                for loss in scanned.losses {
+                    self.m.loss(loss);
+                }
+                let lost_synced = self
+                    .m
+                    .synced_high
+                    .is_some_and(|sh| scanned.last_seq < sh && sh >= active.base_sequence);
+                if scanned.saw_torn_tail || (reopening && wal2_dirty) || lost_synced {
+                    self.m.loss(Loss {
+                        source: "*".into(),
+                        cause: POWER_LOSS_GAP.into(),
+                        from_ns: from,
+                        through_ns: through,
+                        count: 0,
+                    });
+                }
+                self.m.synced_high = Some(self.m.high);
+                repair = true;
+            } else {
+                self.m.loss(Loss {
+                    source: "*".into(),
+                    cause: POWER_LOSS_GAP.into(),
+                    from_ns: from,
+                    through_ns: through,
+                    count: 0,
+                });
+                self.m.synced_high = Some(self.m.high);
+                repair = true;
+            }
+            // Rebuild catalog so recovered L0 blocks are reflected in heads/labels.
+            let _ = self.rebuild()?;
+        }
         // Migrate the original open-ended loss entries on the first reopen.
         for loss in &mut self.m.losses {
             if loss.through_ns == u64::MAX {
@@ -429,6 +699,10 @@ impl Writer {
                 secure::sync_dir(&self.root)?;
             }
             self.watermark.set(&self.m);
+        }
+        if wal2_dirty && wal2_marker.try_exists()? {
+            let _ = fs::remove_file(&wal2_marker);
+            let _ = secure::sync_dir(&self.root);
         }
         self.needs_reload = false;
         Ok(())
@@ -551,13 +825,16 @@ impl Writer {
     fn remove_old(&self) -> io::Result<()> {
         self.used.set(None);
         let mut used = Some(0u64);
-        let live: BTreeSet<_> = self.m.frames.iter().map(Frame::name).collect();
+        let mut live: BTreeSet<_> = self.m.frames.iter().map(Frame::name).collect();
+        if let Some(active) = &self.m.active_wal {
+            live.insert(active.name());
+        }
         for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
             let name = entry.file_name();
             let name = name.to_string_lossy();
             let keep = |used: &mut Option<u64>| -> io::Result<()> {
-                if name != "UNCERTAIN" {
+                if name != "UNCERTAIN" && name != WAL2_ACTIVE_MARKER {
                     let len = entry.metadata()?.len();
                     *used = used.map(|n| n.saturating_add(len));
                 }
@@ -567,7 +844,7 @@ impl Writer {
                 keep(&mut used)?;
                 continue;
             }
-            let generated = ["wal-", "block-", "manifest-"].iter().any(|p| {
+            let generated = ["wal-", "wal2-", "block-", "manifest-"].iter().any(|p| {
                 name.strip_prefix(p)
                     .is_some_and(|n| n.split('-').all(|s| s.parse::<u64>().is_ok()))
             });
@@ -600,11 +877,13 @@ impl Writer {
         self.used.set(used);
         Ok(())
     }
+    #[allow(clippy::too_many_arguments)]
     fn admit(
         &mut self,
         sample: &Sample,
         identity: &Identity,
         sample_len: usize,
+        wal2_binary: bool,
         parts: &mut BTreeSet<(Hash, u64)>,
         pending: usize,
         b: Budget,
@@ -628,7 +907,20 @@ impl Writer {
             return Err("metric service limit");
         }
         let mem = "raw resident byte limit";
-        let bytes = charge(&sample.series, sample_len);
+        let bytes = if wal2_binary {
+            let extra_val = match &sample.value {
+                vela_core::raw::SampleValue::Explicit(h) => {
+                    64 + (h.bounds.len() + h.bucket_counts.len()) * 8
+                }
+                vela_core::raw::SampleValue::Exponential(h) => {
+                    96 + (h.positive.bucket_counts.len() + h.negative.bucket_counts.len()) * 8
+                }
+                _ => 0,
+            };
+            size_of::<Record>().saturating_add(extra_val)
+        } else {
+            charge(&sample.series, sample_len)
+        };
         let wal_limit = usize::try_from(b.cap / 8).unwrap_or(usize::MAX);
         if pending.saturating_add(bytes) > wal_limit {
             return Err("raw WAL workspace limit");
@@ -725,7 +1017,9 @@ impl Writer {
     /// Memory of the index of series and of the manifest, roughly.
     #[must_use]
     pub fn resident_bytes(&self) -> usize {
-        let wal = if self.wal.is_empty() {
+        let wal = if let Some(w2) = &self.wal2 {
+            w2.mem_bytes
+        } else if self.wal.is_empty() {
             0
         } else {
             // The text is larger than the records.
@@ -803,6 +1097,10 @@ impl Writer {
         let wal = self.wal.len();
         self.needs_reload = true;
         self.m.generation = generation;
+        if generation == 1 && self.m.cutover_ns == 0 && has_legacy_interval_metrics(&self.data_dir)
+        {
+            self.m.cutover_ns = b.now_ns;
+        }
         let result = stage(self).map_err(WriteError::from).and_then(|value| {
             if generation > 1 && Manifest::pointer(&self.root)?.0 != generation - 1 {
                 return Err(invalid().into());
@@ -1001,7 +1299,9 @@ impl Writer {
         // A maintenance error cannot have published the caller's new batch.
         let previous = self.m.pruned;
         let over_cap = self.under_pressure(b)?;
-        let seal = self.m.frames.iter().any(|f| !f.block);
+        let seal = self.wal2.is_some()
+            || self.m.active_wal.is_some()
+            || self.m.frames.iter().any(|f| !f.block);
         let expired = self.m.frames.iter().any(|f| f.max_ns < b.cutoff_ns);
         let job = if seal || over_cap || expired {
             None
@@ -1015,8 +1315,23 @@ impl Writer {
             self.promotion = None;
             self.reclaim()?;
         }
+        if let Some(w2) = &mut self.wal2
+            && w2.written_high > w2.synced_high
+        {
+            w2.file.sync_data()?;
+            w2.synced_high = w2.written_high;
+            w2.last_sync = Instant::now();
+        }
         self.transaction(b, |w| w.seal(b, over_cap))
             .map_err(maintenance_error)?;
+        if seal {
+            self.wal2 = None;
+            let marker = self.root.join(WAL2_ACTIVE_MARKER);
+            if marker.try_exists()? {
+                let _ = fs::remove_file(&marker);
+                let _ = secure::sync_dir(&self.root);
+            }
+        }
         if previous == self.m.pruned {
             if seal {
                 self.catalog.late.clear();
@@ -1082,16 +1397,40 @@ impl Writer {
         if self.needs_reload {
             self.reload(b.now_ns)?;
         }
-        let seal = self.m.frames.iter().any(|f| {
-            f.max_ns < b.cutoff_ns
-                || (!f.block
-                    && self.quiet(f.min_ns / self.m.width_ns, b.now_ns)
-                    && (f.min_ns / self.m.width_ns < b.now_ns / self.m.width_ns
-                        || f.min_ns / merge::DAY
-                            < b.now_ns
-                                .saturating_sub(self.limits.late_window_ms * 1_000_000)
-                                / merge::DAY))
-        }) || self.m.wal_bytes() >= self.limits.resident_bytes.min(16 << 20) / 4
+        let wal2_seal = if let Some(w2) = &self.wal2 {
+            let mem_limit = self
+                .limits
+                .resident_bytes
+                .saturating_sub(self.catalog.bytes())
+                .min(24 << 20)
+                / 2;
+            let disk_limit = (b.cap / 8).clamp(256 << 10, 32 << 20);
+            w2.count > 0
+                && (w2.mem_bytes >= mem_limit.max(256 << 10)
+                    || w2.offset >= disk_limit
+                    || w2.count >= 210_000
+                    || w2.max_ns < b.cutoff_ns
+                    || (self.quiet(w2.min_ns / self.m.width_ns, b.now_ns)
+                        && (w2.min_ns / self.m.width_ns < b.now_ns / self.m.width_ns
+                            || w2.min_ns / merge::DAY
+                                < b.now_ns
+                                    .saturating_sub(self.limits.late_window_ms * 1_000_000)
+                                    / merge::DAY)))
+        } else {
+            false
+        };
+        let seal = wal2_seal
+            || self.m.frames.iter().any(|f| {
+                f.max_ns < b.cutoff_ns
+                    || (!f.block
+                        && self.quiet(f.min_ns / self.m.width_ns, b.now_ns)
+                        && (f.min_ns / self.m.width_ns < b.now_ns / self.m.width_ns
+                            || f.min_ns / merge::DAY
+                                < b.now_ns
+                                    .saturating_sub(self.limits.late_window_ms * 1_000_000)
+                                    / merge::DAY))
+            })
+            || self.m.wal_bytes() >= self.limits.resident_bytes.min(16 << 20) / 4
             || self.m.wal_bytes() as u64 > b.cap / 16
             || self.m.frames.iter().filter(|f| !f.block).count() >= SEAL_FRAMES
             || self.under_pressure(b)?;
@@ -1099,6 +1438,62 @@ impl Writer {
             self.compact(b)?;
         }
         Ok(seal)
+    }
+
+    /// Periodic grouped `fdatasync` advancing `synced_through` at `sync_interval` cadence.
+    pub fn sync_wal(&mut self) -> io::Result<bool> {
+        if self.needs_reload {
+            return Ok(false);
+        }
+        let Some(w2) = &mut self.wal2 else {
+            return Ok(false);
+        };
+        if w2.written_high <= w2.synced_high || w2.last_sync.elapsed() < self.sync_interval {
+            return Ok(false);
+        }
+        w2.file.sync_data()?;
+        w2.synced_high = w2.written_high;
+        w2.last_sync = Instant::now();
+        self.watermark.set_position(Some(Position {
+            epoch: self.m.epoch.clone(),
+            sequence: w2.synced_high,
+        }));
+        Ok(true)
+    }
+
+    /// Force an immediate `fdatasync` on an active `WAL2` segment (used on clean shutdown or strict sync).
+    pub fn force_sync_wal(&mut self) -> io::Result<bool> {
+        if self.needs_reload {
+            return Ok(false);
+        }
+        let Some(w2) = &mut self.wal2 else {
+            return Ok(false);
+        };
+        if w2.written_high <= w2.synced_high {
+            return Ok(false);
+        }
+        w2.file.sync_data()?;
+        w2.synced_high = w2.written_high;
+        w2.last_sync = Instant::now();
+        self.watermark.set_position(Some(Position {
+            epoch: self.m.epoch.clone(),
+            sequence: w2.synced_high,
+        }));
+        Ok(true)
+    }
+
+    /// Clean shutdown hook: seal any pending `WAL2` into compact `CLB3` blocks and sync cleanly.
+    pub fn flush_on_shutdown(&mut self, b: Budget) -> io::Result<()> {
+        if (self.wal2.is_some() || self.m.active_wal.is_some()) && self.compact(b).is_err() {
+            let _ = self.force_sync_wal();
+            if let Some(w2) = &mut self.wal2
+                && w2.file.sync_data().is_ok()
+            {
+                let _ = fs::remove_file(self.root.join(WAL2_ACTIVE_MARKER));
+                let _ = secure::sync_dir(&self.root);
+            }
+        }
+        Ok(())
     }
 
     /// Whether a past partition no longer receives records. Those that arrive
@@ -1158,6 +1553,23 @@ impl Writer {
         L: IntoIterator<Item = Loss>,
         P: Into<Incoming>,
     {
+        let sync = self.sync_interval;
+        self.append_group_with_sync(members, b, sync)
+    }
+
+    /// Commit `members` honoring `effective_sync_interval` (`Duration::ZERO` awaits
+    /// immediate durability; non-zero uses binary `WAL2` with grouped `fdatasync`).
+    pub fn append_group_with_sync<I, L, P>(
+        &mut self,
+        members: &mut impl Iterator<Item = (I, L)>,
+        b: Budget,
+        effective_sync_interval: Duration,
+    ) -> Result<Vec<Outcome>, WriteError>
+    where
+        I: IntoIterator<Item = Result<P, Loss>>,
+        L: IntoIterator<Item = Loss>,
+        P: Into<Incoming>,
+    {
         // Never open promotion inputs or poll a paused merge on the ingest path.
         if let Err(e) = self.maintain_wal(b)
             && (self.needs_reload
@@ -1168,7 +1580,300 @@ impl Writer {
         {
             return Err(e.into());
         }
-        self.transaction(b, |w| w.stage_group(members, b))
+        if effective_sync_interval.is_zero() && self.sync_interval.is_zero() && self.wal2.is_none()
+        {
+            return self.transaction(b, |w| w.stage_group(members, b));
+        }
+        self.append_group_wal2(members, b, effective_sync_interval)
+    }
+
+    fn ensure_wal2(&mut self, b: Budget) -> Result<(), WriteError> {
+        if self.wal2.is_some() {
+            return Ok(());
+        }
+        if self.needs_reload {
+            self.reload(b.now_ns)?;
+        }
+        let peak = b.peak.min(b.cap);
+        let available = peak.saturating_sub(self.used()?);
+        let prealloc = if available >= 256 << 10 {
+            (available / 4).min(8 << 20)
+        } else {
+            0
+        };
+        let wal_id = self.m.generation.checked_add(1).ok_or_else(invalid)?;
+        let active = ActiveWal {
+            file: wal_id,
+            base_sequence: self.m.high.checked_add(1).ok_or_else(invalid)?,
+        };
+        let path = self.root.join(active.name());
+        let header = wal2::encode_header(wal_id, &self.m.epoch)?;
+        self.room(peak, (header.len() as u64).max(prealloc) as usize)?;
+        let mut file = secure::open_evidence_file_rw(&path, true, self.access)?;
+        wal2::preallocate(&file, prealloc);
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(&header)?;
+        file.sync_data()?;
+        wrote(header.len());
+        let file_len = file.metadata()?.len();
+        self.used.set(None);
+        // Mark active grouped-sync WAL2 for power-loss gap detection on unclean restart.
+        let marker = self.root.join(WAL2_ACTIVE_MARKER);
+        let _ = secure::atomic_write_evidence(&marker, b"1", self.access);
+        let synced_high = self.m.high;
+        self.transaction(b, |w| {
+            w.m.active_wal = Some(active.clone());
+            w.m.synced_high = Some(synced_high);
+            Ok(())
+        })?;
+        self.wal2 = Some(Wal2State {
+            file_id: wal_id,
+            file,
+            path,
+            offset: wal2::HEADER_LEN as u64,
+            file_len,
+            base_sequence: active.base_sequence,
+            written_high: synced_high,
+            synced_high,
+            min_ns: u64::MAX,
+            max_ns: 0,
+            count: 0,
+            mem_bytes: 0,
+            last_sync: Instant::now(),
+            encoder: wal2::Encoder::new(),
+            losses: Vec::new(),
+        });
+        Ok(())
+    }
+
+    fn append_group_wal2<I, L, P>(
+        &mut self,
+        members: &mut impl Iterator<Item = (I, L)>,
+        b: Budget,
+        effective_sync_interval: Duration,
+    ) -> Result<Vec<Outcome>, WriteError>
+    where
+        I: IntoIterator<Item = Result<P, Loss>>,
+        L: IntoIterator<Item = Loss>,
+        P: Into<Incoming>,
+    {
+        self.ensure_wal2(b)?;
+        let peak = b.peak.min(b.cap);
+        let pinned_high = self.m.high;
+        let mut outcomes = Vec::new();
+        let mut batch_rows: Vec<Record> = Vec::new();
+        let mut batch_identities: Vec<Arc<Identity>> = Vec::new();
+        let mut batch_losses: Vec<Loss> = Vec::new();
+        let mut member_highs: Vec<Option<u64>> = Vec::new();
+        let mut partitions = BTreeSet::new();
+        let mut pending = self.wal2.as_ref().map_or(0, |w| w.mem_bytes);
+
+        let stage_res = (|| -> io::Result<()> {
+            let mem_soft_cap = self
+                .limits
+                .resident_bytes
+                .saturating_sub(self.catalog.bytes())
+                .min(24 << 20)
+                / 2;
+            while outcomes.len() < MAX_GROUP && (outcomes.is_empty() || pending < mem_soft_cap) {
+                let Some((points, losses)) = members.next() else {
+                    break;
+                };
+                for loss in losses {
+                    batch_losses.push(loss);
+                }
+                let mut result = Outcome::default();
+                let mut accepted_any = false;
+                for (i, item) in points.into_iter().enumerate() {
+                    let loss = match item {
+                        Err(loss) => loss,
+                        Ok(point) => {
+                            let point: Incoming = point.into();
+                            let s = point.sample();
+                            let (service, time) = (Arc::clone(&s.series.service), s.event_ns);
+                            let cause = if time < b.cutoff_ns {
+                                "expired raw metric"
+                            } else if time > b.now_ns.saturating_add(300_000_000_000) {
+                                "future raw metric"
+                            } else {
+                                let sequence = self.m.high.checked_add(1).ok_or_else(invalid)?;
+                                let (sample, identity) = self.interned.resolve(point)?;
+                                let est_sample_len = identity.text.len() + 96;
+                                match self.admit(
+                                    &sample,
+                                    &identity,
+                                    est_sample_len,
+                                    true,
+                                    &mut partitions,
+                                    pending,
+                                    b,
+                                ) {
+                                    Ok(bytes) => {
+                                        pending = pending.saturating_add(bytes);
+                                        self.m.high = sequence;
+                                        batch_rows.push(Record { sequence, sample });
+                                        batch_identities.push(identity);
+                                        result.accepted.push(i);
+                                        accepted_any = true;
+                                        continue;
+                                    }
+                                    Err(cause) => cause,
+                                }
+                            };
+                            Loss {
+                                source: format!("{:x}", Sha256::digest(service.as_bytes())),
+                                cause: cause.into(),
+                                from_ns: time,
+                                through_ns: time,
+                                count: 1,
+                            }
+                        }
+                    };
+                    result.rejected += loss.count;
+                    result.reason.get_or_insert_with(|| loss.cause.clone());
+                    batch_losses.push(loss);
+                }
+                member_highs.push(accepted_any.then_some(self.m.high));
+                outcomes.push(result);
+            }
+            Ok(())
+        })();
+
+        if let Err(e) = stage_res {
+            self.m.high = pinned_high;
+            std::mem::take(&mut self.undo).restore(&mut self.catalog);
+            return Err(WriteError::Retryable(e));
+        }
+
+        if batch_rows.is_empty() && batch_losses.is_empty() {
+            let _ = std::mem::take(&mut self.undo);
+            return Ok(outcomes);
+        }
+
+        // Encode binary WAL2 frames (SeriesDef strictly before SampleBatch, plus LossRecord).
+        let enc_res = (|| -> io::Result<()> {
+            let w2 = self.wal2.as_mut().ok_or_else(invalid)?;
+            w2.encoder.clear_frames();
+            if !batch_rows.is_empty() {
+                let id_refs: Vec<(Hash, &[u8])> = batch_identities
+                    .iter()
+                    .map(|id| (id.id, id.text.as_ref()))
+                    .collect();
+                w2.encoder.encode_batch(&batch_rows, &id_refs)?;
+            }
+            if !batch_losses.is_empty() {
+                w2.encoder.encode_losses(&batch_losses)?;
+            }
+            Ok(())
+        })();
+
+        if let Err(e) = enc_res {
+            self.m.high = pinned_high;
+            std::mem::take(&mut self.undo).restore(&mut self.catalog);
+            return Err(WriteError::Retryable(e));
+        }
+
+        let (frame_len, grow_bytes, write_offset) = {
+            let w2 = self.wal2.as_ref().unwrap();
+            let frame_len = w2.encoder.frame_bytes().len();
+            let end = w2.offset.saturating_add(frame_len as u64);
+            let grow = end.saturating_sub(w2.file_len) as usize;
+            (frame_len, grow, w2.offset)
+        };
+        if grow_bytes > 0
+            && let Err(e) = self.room(peak, grow_bytes)
+        {
+            self.m.high = pinned_high;
+            std::mem::take(&mut self.undo).restore(&mut self.catalog);
+            return Err(WriteError::Retryable(e));
+        }
+
+        // Write SeriesDef + SampleBatch atomically into WAL2 at `write_offset`.
+        // Any failure during/after write or fdatasync is classified as `Visible` (HTTP 500)
+        // because frames may already be visible to lock-free readers (ADR-0003).
+        let write_result = (|| -> io::Result<()> {
+            boundary("wal")?;
+            let w2 = self.wal2.as_mut().ok_or_else(invalid)?;
+            let bytes = w2.encoder.frame_bytes();
+            w2.file.seek(SeekFrom::Start(write_offset))?;
+            w2.file.write_all(bytes)?;
+            wrote(frame_len);
+            boundary("wal_written")?;
+            Ok(())
+        })();
+        if let Err(e) = write_result {
+            self.needs_reload = true;
+            let _ = std::mem::take(&mut self.undo);
+            let _ = self.reload(b.now_ns);
+            return Err(WriteError::Visible(e));
+        }
+
+        // Commit catalog state & in-memory head buffer.
+        let _ = std::mem::take(&mut self.undo);
+        let quiet = self.quiet_ns;
+        self.touched
+            .retain(|_, t| (*t..t.saturating_add(quiet)).contains(&b.now_ns));
+        for (_, partition) in partitions {
+            self.touched.insert(partition, b.now_ns);
+        }
+
+        let new_offset = write_offset + frame_len as u64;
+        let mut added_delta = 0usize;
+        let mut sync_failed: Option<io::Error> = None;
+        let mut new_watermark: Option<Option<Position>> = None;
+        if let Some(w2) = self.wal2.as_mut() {
+            w2.encoder.commit_defs();
+            w2.offset = new_offset;
+            if new_offset > w2.file_len {
+                added_delta = (new_offset - w2.file_len) as usize;
+                w2.file_len = new_offset;
+            }
+            for r in &batch_rows {
+                w2.min_ns = w2.min_ns.min(r.sample.event_ns);
+                w2.max_ns = w2.max_ns.max(r.sample.event_ns);
+            }
+            w2.count = w2.count.saturating_add(batch_rows.len() as u64);
+            w2.mem_bytes = pending;
+            w2.written_high = self.m.high;
+            w2.losses.extend(batch_losses);
+
+            let should_sync = effective_sync_interval.is_zero()
+                || w2.last_sync.elapsed() >= effective_sync_interval;
+            if should_sync {
+                if let Err(e) = w2.file.sync_data() {
+                    sync_failed = Some(e);
+                } else {
+                    w2.synced_high = w2.written_high;
+                    w2.last_sync = Instant::now();
+                    new_watermark = Some((w2.synced_high > 0).then(|| Position {
+                        epoch: self.m.epoch.clone(),
+                        sequence: w2.synced_high,
+                    }));
+                }
+            }
+        }
+        if added_delta > 0 {
+            self.added(added_delta);
+        }
+        if let Some(e) = sync_failed {
+            self.needs_reload = true;
+            let _ = self.reload(b.now_ns);
+            return Err(WriteError::Visible(e));
+        }
+        if let Some(pos) = new_watermark {
+            self.watermark.set_position(pos);
+        }
+        self.wal.append(&mut batch_rows);
+
+        for (outcome, mhigh) in outcomes.iter_mut().zip(member_highs) {
+            if let Some(seq) = mhigh {
+                outcome.position = Some(Position {
+                    epoch: self.m.epoch.clone(),
+                    sequence: seq,
+                });
+            }
+        }
+        Ok(outcomes)
     }
 
     fn stage_group<I, L, P>(
@@ -1234,12 +1939,13 @@ impl Writer {
                         "future raw metric"
                     } else {
                         let sequence = self.m.high.checked_add(1).ok_or_else(invalid)?;
-                        let (sample, identity) = point.identified()?;
+                        let (sample, identity) = self.interned.resolve(point)?;
                         text.push(sequence, &sample, &identity.text)?;
                         match self.admit(
                             &sample,
                             &identity,
                             text.sample_len(),
+                            false,
                             &mut partitions,
                             pending,
                             b,
@@ -1306,5 +2012,16 @@ fn encoded_len(value: &impl Serialize) -> io::Result<usize> {
 fn maintenance_error(e: WriteError) -> io::Error {
     match e {
         WriteError::Visible(e) | WriteError::Retryable(e) => e,
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        if let Some(w2) = &mut self.wal2
+            && w2.file.sync_data().is_ok()
+        {
+            let _ = fs::remove_file(self.root.join(WAL2_ACTIVE_MARKER));
+            let _ = secure::sync_dir(&self.root);
+        }
     }
 }

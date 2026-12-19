@@ -267,25 +267,37 @@ frame integrity and pin a consistent snapshot without an owner lock.
 
 ### Blocks and indexes
 
-Manifest version 1 supports both generations of blocks. A missing
-`format` or `format: 1` denotes a legacy block or WAL prefix. WAL framing
-is unchanged. A `format: 2` frame names a complete immutable CLB2 file at
-offset zero, with its level, exact length, decoded size, sequence and
-event extrema, sample count and digest. The manifest still has a 4 MiB
-limit. See [the wire contract](../specs/domains/storage.md#req-p2b004-compact-raw-metric-block-wire-format)
+Manifest version 1 supports three generations of blocks alongside binary
+`WAL2` active segments. A missing `format` or `format: 1` denotes a legacy
+block or JSON WAL prefix. `format: 2` (`CLB2`) and `format: 3` (`CLB3`)
+name complete immutable columnar files at offset zero, with level (`0..=2`),
+exact length, decoded size, sequence and event extrema, sample count and
+digest. All new immutable blocks are emitted in `CLB3`, while existing
+`CLB2` and v1 blocks remain readable. Active metrics writes under grouped
+`[signals.metrics].sync_interval` (default `"1s"`, `"0s"` for strict
+per-batch sync; overridable per stream via `[[streams]]`) append CRC32C-framed
+binary `WAL2` records (`SeriesDef` strictly before `SampleBatch`) to
+preallocated `wal2-<id>` segments, avoiding per-request manifest rewrites
+and recording a durable `power_loss_gap` on unclean torn-tail recovery.
+The manifest still has a 4 MiB limit. See
+[the wire contract](../specs/domains/storage.md#req-p2b004-compact-raw-metric-block-wire-format)
 for field encodings and codec tags.
 
 | Region in file order | Contents |
 | --- | --- |
-| Header | Four ASCII bytes `CLB2`, level byte, three zero bytes |
-| Chunk groups | Independent zstd frames targeting 128 KiB decoded, ordered by series ID, event time and sequence |
+| Header | Four ASCII bytes `CLB3` (or `CLB2`), level byte, three zero bytes |
+| Chunk groups | Independent zstd frames targeting 256 KiB decoded (`CLB3`, zstd level 3; 128 KiB for `CLB2`), ordered by series ID, event time and sequence |
 | Footer | Independent zstd frame with bounds, canonical series dictionary, inverted postings, group directory and maximal sequence runs |
 | Trailer | Three little-endian u64 values for footer offset, compressed size and decoded size |
 
-Each group holds columnar chunks with predictive sequence and time
-columns, packed flags, and lossless values including staleness. The
+Each `CLB3` group starts with a delta-varint shared batch table
+`[(seq_base, received_ns, common_event_ns)]`, followed by 1,024–4,096 sample
+columnar chunks with constant-flag fast paths, 2nd-order Int/Decimal DoD,
+bit-level Gorilla/Chimp XOR, and compact explicit/exponential histograms. The
 manifest SHA-256 covers the header, compressed footer and trailer. Each
-directory entry authenticates its compressed group separately.
+directory entry authenticates its compressed group separately. Resident
+readers (`vela serve` `query_socket`) cache verified immutable footers in a
+bounded LRU while cold CLI reads always verify full footer integrity on disk.
 
 Readers validate footer postings against the dictionary before using them.
 They use only the sequence runs of a block outside the requested time.

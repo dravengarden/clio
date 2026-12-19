@@ -50,7 +50,7 @@ pub(super) struct Read {
     binary: Option<block::View>,
     /// Already decoded and selected.
     rows: Option<Vec<Record>>,
-    pinned: Option<(super::File, super::Pin)>,
+    pinned: Option<(super::PathBuf, super::File, super::Pin)>,
 }
 
 impl Read {
@@ -64,10 +64,44 @@ impl Read {
         filter: Option<(&super::selector::Filter, &block::Known)>,
         visit: impl FnMut(u64, u64),
     ) -> io::Result<block::View> {
-        let (file, _) = self.pinned.as_ref().ok_or_else(invalid)?;
+        let (path, file, _) = self.pinned.as_ref().ok_or_else(invalid)?;
         let intersects = f.min_ns <= to && f.max_ns >= from;
         let partial = intersects && (filter.is_some() || f.min_ns < from || f.max_ns > to);
-        block::View::open(file.try_clone()?, f, partial, intersects, filter, visit)
+        block::View::open(
+            path,
+            file.try_clone()?,
+            f,
+            partial,
+            intersects,
+            filter,
+            visit,
+        )
+    }
+    /// Split a non-overlapping indexed block read into up to `max_shards` parallel
+    /// group-range reads when multiple worker threads are available.
+    pub fn split_for_parallel(mut self, from: u64, to: u64, max_shards: usize) -> Vec<Self> {
+        if max_shards <= 1 || self.broken || self.full || self.rows.is_some() {
+            return vec![self];
+        }
+        let Some(view) = self.binary.take() else {
+            return vec![self];
+        };
+        let Ok(shards) = view.split_groups(from, to, max_shards) else {
+            self.broken = true;
+            return vec![self];
+        };
+        shards
+            .into_iter()
+            .map(|(v, bounds)| Self {
+                bounds,
+                full: false,
+                broken: false,
+                candidate: self.candidate,
+                binary: Some(v),
+                rows: None,
+                pinned: None,
+            })
+            .collect()
     }
     /// Records that the filter may select, by series. Only for frames that share
     /// no sequence with others.
@@ -102,8 +136,8 @@ impl Read {
         } else if let Some(index) = self.binary.take() {
             Ok(Box::new(index.chunks(f, from, to, self.full)?))
         } else {
-            let (file, _) = self.pinned.as_ref().ok_or_else(invalid)?;
-            if f.format == 2 {
+            let (_, file, _) = self.pinned.as_ref().ok_or_else(invalid)?;
+            if f.is_columnar() {
                 let cursor = block::Cursor::open(file.try_clone()?, f)?;
                 Ok(Box::new(cursor.chunks()))
             } else {
@@ -134,7 +168,7 @@ pub(super) struct Plan {
     pub evidence: u64,
     pub workspace_bytes: u64,
     /// The selected series of the blocks, without those of other frames.
-    identities: block::Known,
+    pub identities: block::Known,
 }
 impl Plan {
     pub fn prepare(
@@ -173,7 +207,7 @@ impl Plan {
             // WAL frames so truncated/missing WAL tails still surface partial coverage, while
             // keeping out-of-range WAL frames out of scanned sample counts.
             let needed =
-                f.format == 2 || !f.block || candidate || (f.min_ns <= to && f.max_ns >= from);
+                f.is_columnar() || !f.block || candidate || (f.min_ns <= to && f.max_ns >= from);
             let mut broken = false;
             let pinned = if needed {
                 let path = root.join(f.name());
@@ -184,7 +218,7 @@ impl Plan {
                             .metadata()
                             .is_ok_and(|m| m.len() >= f.offset.saturating_add(f.len));
                     if committed {
-                        Some((file, pin))
+                        Some((path, file, pin))
                     } else {
                         broken = true;
                         None
@@ -256,7 +290,7 @@ impl Plan {
         let alone: Vec<_> = reads
             .iter_mut()
             .zip(frames)
-            .filter(|(read, f)| f.format == 2 && !read.candidate && !read.broken)
+            .filter(|(read, f)| f.is_columnar() && !read.candidate && !read.broken)
             .collect();
         let mut alone = alone.into_iter();
         // Blocks mostly have the same series. The first one to be read checks
@@ -306,7 +340,7 @@ impl Plan {
                 if read.broken || !read.candidate || f.last < spans.after.0 {
                     continue;
                 }
-                if f.format == 2 {
+                if f.is_columnar() {
                     let visit = |a, b| {
                         spans.add((a, b, i));
                     };
@@ -329,7 +363,7 @@ impl Plan {
                     if pace.is_some_and(|p| !p.batch(f.len as usize)) {
                         return None;
                     }
-                    match f.read_file(&read.pinned.as_ref()?.0) {
+                    match f.read_file(&read.pinned.as_ref()?.1) {
                         Ok(rows) => {
                             for r in rows {
                                 spans.add((r.sequence, r.sequence, i));
@@ -450,7 +484,7 @@ impl Plan {
             &SELECT,
             || (),
             |(), (read, f): (&mut Read, &Frame)| {
-                let (file, _) = read.pinned.as_ref()?;
+                let (_, file, _) = read.pinned.as_ref()?;
                 let (mut rows, series) =
                     f.select(file, (from, to), filter, known).or_else(|| {
                         // In another form. This also finds out whether it is damaged.

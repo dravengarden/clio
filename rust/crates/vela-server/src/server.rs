@@ -564,14 +564,25 @@ async fn start_server_inner(
             let mut next_sweep = tokio::time::Instant::now() + Duration::from_mins(1);
             let idle_period = mgr.idle_seal_tick_interval();
             let mut next_idle_seal = idle_period.map(|p| tokio::time::Instant::now() + p);
-            let mut slices = tokio::time::interval(Duration::from_millis(500));
+            let raw_sync_period = mgr.raw_sync_tick_interval();
+            let mut next_raw_sync = raw_sync_period.map(|p| tokio::time::Instant::now() + p);
+            let tick_ms =
+                raw_sync_period.map_or(500, |p| (p.as_millis() as u64 / 2).clamp(50, 500));
+            let mut slices = tokio::time::interval(Duration::from_millis(tick_ms));
             slices.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut deferred = false;
             // Since when a slice of metric compaction waits for its turn.
             let mut waiting: Option<std::time::Instant> = None;
             let mut resting = tokio::time::Instant::now();
+            let mut burst_raw = false;
             while !*rx.borrow() {
-                let now = slices.tick().await;
+                let now = if burst_raw {
+                    burst_raw = false;
+                    tokio::task::yield_now().await;
+                    tokio::time::Instant::now()
+                } else {
+                    slices.tick().await
+                };
                 let sweep = now >= next_sweep;
                 if sweep {
                     next_sweep = now + Duration::from_mins(1);
@@ -580,11 +591,15 @@ async fn start_server_inner(
                 if idle_due && let Some(period) = idle_period {
                     next_idle_seal = Some(now + period);
                 }
+                let raw_sync_due = next_raw_sync.is_some_and(|t| now >= t);
+                if raw_sync_due && let Some(period) = raw_sync_period {
+                    next_raw_sync = Some(now + period);
+                }
                 if mgr.limits.limits_memory() {
                     mgr.measure_memory();
                 }
                 let raw_due = !deferred && now >= resting;
-                if !sweep && !idle_due && !raw_due {
+                if !sweep && !idle_due && !raw_sync_due && !raw_due {
                     continue;
                 }
                 if *rx.borrow() {
@@ -597,6 +612,9 @@ async fn start_server_inner(
                     .elapsed();
                 let slice = tokio::task::spawn_blocking(move || {
                     let _guard = guard;
+                    if raw_sync_due {
+                        m.sync_raw_wal();
+                    }
                     if sweep {
                         m.enforce_global_cap();
                         return Slice::Done(Duration::ZERO);
@@ -618,6 +636,9 @@ async fn start_server_inner(
                     }
                     if let Slice::Done(rest) = slice {
                         resting = now + rest;
+                        if rest.is_zero() && !*rx.borrow() && mgr.has_pending_raw_promotion() {
+                            burst_raw = true;
+                        }
                     }
                 }
             }

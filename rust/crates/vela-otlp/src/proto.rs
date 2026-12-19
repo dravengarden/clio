@@ -474,7 +474,11 @@ impl PointAttributes {
         decode_point_attributes(run, self.keep_empty, &mut self.pairs, budget)
     }
     fn finish(self) -> Attributes {
-        self.shared.unwrap_or_else(|| self.pairs.into())
+        match self.shared {
+            Some(shared) => shared,
+            None if self.pairs.is_empty() => Attributes::empty(),
+            None => self.pairs.into(),
+        }
     }
 }
 fn decode_point_attributes(

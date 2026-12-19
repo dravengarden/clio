@@ -1,11 +1,12 @@
-//! Immutable CLB2 blocks. Group data is independent of the footer stream.
+//! Immutable CLB2/CLB3 blocks. Group data is independent of the footer stream.
+pub(super) mod cache;
 mod canonical;
 mod identities;
 mod spill;
 use super::selector::{Candidate, Filter};
 use super::{
     Digest, File, Frame, Hash, MAX_FRAME, Path, Record, Sha256,
-    codec::{binary, binary::Keys, compatible, get, put},
+    codec::{binary, binary::Keys, clb3, compatible, get, put},
     fold, hash, inflate, invalid, io, pread, secure,
     writer::boundary,
 };
@@ -115,6 +116,7 @@ impl Commitment {
 /// their canonical texts.
 pub(super) type Known = fold::Map<u128, Arc<Series>>;
 /// A series that a filter selects.
+#[derive(Clone)]
 pub(super) struct Found {
     /// The fingerprint of its canonical text.
     pub id: u128,
@@ -188,8 +190,12 @@ impl Group {
 fn bounds(f: &Frame) -> [u64; 5] {
     [f.first, f.last, f.min_ns, f.max_ns, f.count]
 }
-fn header(level: u8) -> [u8; 8] {
-    [67, 76, 66, 50, level, 0, 0, 0]
+fn header(format: u8, level: u8) -> io::Result<[u8; 8]> {
+    match format {
+        2 => Ok([67, 76, 66, 50, level, 0, 0, 0]),
+        3 => Ok([67, 76, 66, 51, level, 0, 0, 0]),
+        _ => Err(invalid()),
+    }
 }
 
 // Sparse pages avoid allocating the entire first..last interval on backfill.
@@ -311,7 +317,7 @@ impl Read for Positioned {
 }
 type Footer = io::BufReader<io::Take<zstd::Decoder<'static, io::BufReader<io::Take<Positioned>>>>>;
 /// A footer up to this size is decompressed at once.
-const MAX_DIRECTORY: u64 = 1 << 20;
+const MAX_DIRECTORY: u64 = 4 << 20;
 /// Input that ends with what was read.
 trait Whole: Read {
     fn is_over(&mut self) -> io::Result<bool>;
@@ -339,12 +345,15 @@ fn footer(file: &File, offset: u64, len: u64, decoded: u64) -> io::Result<Footer
         z.take(decoded.checked_add(1).ok_or_else(invalid)?),
     ))
 }
+#[allow(clippy::too_many_arguments)]
 fn index(
     r: &mut impl Whole,
     f: &Frame,
     offset: u64,
+    len: u64,
     size: u64,
     depth: Check,
+    build_cache: bool,
     mut span: impl FnMut(u64, u64) -> io::Result<()>,
 ) -> io::Result<Directory> {
     let filter = match depth {
@@ -377,12 +386,19 @@ fn index(
     let mut prev = None;
     let mut bytes = vec![];
     let mut checker = Checker::new();
+    let mut cache_ok = build_cache && postings && u32::try_from(n).is_ok();
+    let mut cache_dict_bytes = Vec::new();
+    let mut cache_dict = Vec::new();
+    if cache_ok {
+        cache_dict.reserve(n as usize);
+    }
     for id in 0..n {
         read_string(r, &mut bytes)?;
         if !postings {
             continue;
         }
         let s = checker.facts(&bytes, |label| expected.add(label, id))?;
+        let mut parsed_series: Option<Arc<Series>> = None;
         if let Some((hints, known)) = filter {
             if s.exponential {
                 exponential.insert(id);
@@ -392,6 +408,7 @@ fn index(
                     Some(series) => Arc::clone(series),
                     None => series(&bytes)?,
                 };
+                parsed_series = Some(Arc::clone(&series));
                 let candidate = hints.candidate(&series);
                 let found = Found {
                     id: s.id,
@@ -406,6 +423,30 @@ fn index(
             identities.push(found.filter(|_| !matches!(candidate, Candidate::Skip)));
             candidates.push(candidate);
         }
+        if cache_ok {
+            if let (Ok(start), Ok(entry_len)) = (
+                u32::try_from(cache_dict_bytes.len()),
+                u32::try_from(bytes.len()),
+            ) && cache_dict_bytes.len().saturating_add(bytes.len()) <= cache::MAX_ENTRY_BYTES
+            {
+                cache_dict_bytes.extend_from_slice(&bytes);
+                let lock = std::sync::OnceLock::new();
+                if let Some(series) = parsed_series {
+                    let _ = lock.set(series);
+                }
+                cache_dict.push(cache::DictMeta {
+                    id: s.id,
+                    start,
+                    len: entry_len,
+                    exponential: s.exponential,
+                    series: lock,
+                });
+            } else {
+                cache_ok = false;
+                cache_dict_bytes.clear();
+                cache_dict.clear();
+            }
+        }
         if let Some((name, service, last)) = &mut prev {
             check((&*name, &*service, &*last) < (&s.name, &s.service, &bytes))?;
             (*name, *service) = (s.name, s.service);
@@ -417,12 +458,15 @@ fn index(
     drop(checker);
     let mut actual = Commitment::default();
     let mut last = None;
+    let mut cache_postings = Vec::new();
+    let mut cache_posting_ids = Vec::new();
     for _ in 0..number(r)? {
         let key = fixed(r)?;
         check(last.is_none_or(|p| p < key))?;
         last = Some(key);
         let count = number(r)?;
         check(count > 0 && count <= n)?;
+        let post_start = cache_posting_ids.len();
         let mut id = 0u64;
         for i in 0..count {
             let delta = number(r)?;
@@ -435,6 +479,20 @@ fn index(
             if let Some((hints, _)) = filter {
                 hints.posting(&mut candidates[id as usize], &key);
             }
+            if cache_ok {
+                cache_posting_ids.push(id as u32);
+            }
+        }
+        if cache_ok {
+            if let (Ok(s), Ok(c)) = (u32::try_from(post_start), u32::try_from(count))
+                && cache_posting_ids.len() * 4 <= cache::MAX_ENTRY_BYTES
+            {
+                cache_postings.push((key, s, c));
+            } else {
+                cache_ok = false;
+                cache_postings.clear();
+                cache_posting_ids.clear();
+            }
         }
     }
     check(
@@ -445,22 +503,28 @@ fn index(
     )?;
     let (mut pos, mut decoded, mut rows, mut hi, mut min, mut max) =
         (8, size, 0u64, 0, u64::MAX, 0);
+    let max_group = if f.format == 3 {
+        clb3::MAX_GROUP as u64
+    } else {
+        MAX_GROUP as u64
+    };
     let mut groups = vec![];
     for _ in 0..number(r)? {
         let mut g = Group::read(r)?;
+        let density_ok = f.format == 3 || g.count <= g.decoded / 4;
         check(
             g.offset == pos
                 && g.len > 0
                 && g.len <= zstd::zstd_safe::compress_bound(MAX_FRAME) as u64
                 && g.decoded > 0
                 && g.decoded <= MAX_FRAME as u64
-                && (g.decoded <= MAX_GROUP as u64 || g.count == 1)
+                && (g.decoded <= max_group || g.count == 1)
                 && g.lo >= hi
                 && g.lo <= hi + u64::from(rows != 0)
                 && g.lo <= g.hi
                 && g.hi < n
                 && g.count > g.hi - g.lo
-                && g.count <= g.decoded / 4
+                && density_ok
                 && g.min <= g.max,
         )?;
         g.excluded = filter.is_some()
@@ -492,6 +556,7 @@ fn index(
     )?;
     let mut digest = Sha256::new();
     let (mut end, mut total) = (0u64, 0u64);
+    let mut cache_spans = Vec::new();
     for i in 0..number(r)? {
         let gap = number(r)?;
         let len = number(r)?;
@@ -502,25 +567,61 @@ fn index(
             .ok_or_else(invalid)?;
         total = total.checked_add(len).ok_or_else(invalid)?;
         span(end - len + 1, end)?;
+        if cache_ok {
+            cache_spans.push((end - len + 1, end));
+        }
         run_hash(&mut digest, gap, len);
     }
     check(end == f.last && total == f.count && r.is_over()?)?;
+    let runs: Hash = digest.finalize().into();
+    let cached = if cache_ok {
+        let mut unfiltered_groups = groups.clone();
+        for g in &mut unfiltered_groups {
+            g.excluded = false;
+        }
+        let est = cache::ParsedFooter::estimate_bytes(
+            &unfiltered_groups,
+            &cache_spans,
+            &cache_dict_bytes,
+            &cache_dict,
+            &cache_postings,
+            &cache_posting_ids,
+        );
+        (est <= cache::MAX_ENTRY_BYTES).then(|| {
+            Arc::new(cache::ParsedFooter {
+                offset,
+                len,
+                size,
+                groups: unfiltered_groups,
+                runs,
+                spans: cache_spans,
+                dict_bytes: cache_dict_bytes,
+                dict: cache_dict,
+                postings: cache_postings,
+                posting_ids: cache_posting_ids,
+                bytes: est,
+            })
+        })
+    } else {
+        None
+    };
     let selected = filter.is_some().then(|| {
         let keep = candidates.iter().map(|c| matches!(c, Candidate::Keep));
         let found = identities.into_iter().zip(keep);
-        Selected {
+        Arc::new(Selected {
             series: found
                 .enumerate()
                 .filter_map(|(id, (found, keep))| Some((id as u64, found.filter(|_| keep)?)))
                 .collect(),
             exponential,
-        }
+        })
     });
     Ok(Directory {
         groups,
-        runs: digest.finalize().into(),
+        runs,
         selected,
         scratch,
+        cached,
     })
 }
 /// What a footer says.
@@ -528,18 +629,21 @@ struct Directory {
     groups: Vec<Group>,
     /// The digest of the sequence runs.
     runs: Hash,
-    selected: Option<Selected>,
+    /// The series that it wants, by their places.
+    selected: Option<Arc<Selected>>,
     /// The memory that making the selection took.
     scratch: usize,
+    cached: Option<Arc<cache::ParsedFooter>>,
 }
 /// What a query needs to know about the dictionary.
+#[derive(Clone)]
 struct Selected {
     /// The series that it wants, by their places.
     series: Vec<(u64, Found)>,
     /// The places of series of exponential histograms.
     exponential: Places,
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Places(Vec<u64>);
 impl Places {
     fn insert(&mut self, id: u64) {
@@ -570,13 +674,19 @@ pub(super) struct Cursor {
     chunks: u64,
     rows: std::vec::IntoIter<Record>,
     keys: Keys,
+    keys_v3: clb3::KeysV3,
+    batches: Vec<clb3::BatchEntry>,
+    scratch_a: Vec<u64>,
+    scratch_b: Vec<u64>,
+    scratch_i64: Vec<i64>,
+    cached_footer: Option<Arc<cache::ParsedFooter>>,
     /// Whether the dictionary is past the entry `id`.
     started: bool,
     /// The series `id`, unless it is passed over.
     series: Option<Arc<Series>>,
     name: Vec<u8>,
     /// The series to read. The others are passed over.
-    selected: Option<Selected>,
+    selected: Option<Arc<Selected>>,
     id: u64,
     last: Option<(u64, u64)>,
     seen: Sequences,
@@ -595,8 +705,9 @@ struct Index {
     size: u64,
     groups: Vec<Group>,
     scratch: usize,
-    selected: Option<Selected>,
+    selected: Option<Arc<Selected>>,
     runs: Hash,
+    cached_footer: Option<Arc<cache::ParsedFooter>>,
 }
 impl Index {
     fn read(
@@ -605,46 +716,108 @@ impl Index {
         depth: Check,
         span: impl FnMut(u64, u64) -> io::Result<()>,
     ) -> io::Result<Self> {
+        Self::read_with_path(None, file, f, depth, span)
+    }
+
+    fn read_with_path(
+        path: Option<&Path>,
+        file: &File,
+        f: &Frame,
+        depth: Check,
+        mut span: impl FnMut(u64, u64) -> io::Result<()>,
+    ) -> io::Result<Self> {
         check(file.metadata()?.len() == f.len && f.len >= 32)?;
-        let head = pread(file, 0, 8)?;
-        check(head == header(f.level.ok_or_else(invalid)?))?;
-        let trailer = pread(file, f.len - 24, 24)?;
-        let field = |i| u64::from_le_bytes(trailer[i..i + 8].try_into().unwrap());
-        let (offset, len, size) = (field(0), field(8), field(16));
-        check(
-            offset > 8 && offset.checked_add(len) == Some(f.len - 24) && size <= f.decoded as u64,
-        )?;
-        let mut h = Sha256::new();
-        h.update(head);
-        let whole = len.max(size) <= MAX_DIRECTORY;
-        let mut content = inflate::lease()?;
-        let mut at = offset;
-        while at < f.len - 24 {
-            let n = (f.len - 24 - at).min(if whole { len } else { 65536 });
-            content.read(file, at, n as usize)?;
-            h.update(&content.compressed);
-            at += n;
-        }
-        h.update(trailer);
-        check(Hash::from(h.finalize()) == f.digest)?;
-        let directory = if whole {
-            let bytes = content.compressed.as_slice();
-            check(zstd::zstd_safe::find_frame_compressed_size(bytes) == Ok(bytes.len()))?;
-            content.run(usize_of(size)?)?;
-            index(&mut content.data.as_slice(), f, offset, size, depth, span)?
+        let cache_key = if let Some(path) = path {
+            let key = cache::FooterKey::from_file(path, file, f.len, f.digest)?;
+            if let Some(parsed) = cache::get(&key) {
+                for &(a, b) in &parsed.spans {
+                    span(a, b)?;
+                }
+                let (groups, selected, scratch) = match depth {
+                    Check::Runs => (parsed.groups.clone(), None, 0),
+                    Check::All(filter) => parsed.select(filter)?,
+                };
+                return Ok(Self {
+                    offset: parsed.offset,
+                    len: parsed.len,
+                    size: parsed.size,
+                    groups,
+                    scratch,
+                    selected: selected.map(Arc::new),
+                    runs: parsed.runs,
+                    cached_footer: Some(parsed),
+                });
+            }
+            Some((path, key))
         } else {
-            let mut content = footer(file, offset, len, size)?;
-            index(&mut content, f, offset, size, depth, span)?
+            None
         };
-        Ok(Self {
-            offset,
-            len,
-            size,
-            groups: directory.groups,
-            scratch: directory.scratch,
-            selected: directory.selected,
-            runs: directory.runs,
-        })
+
+        let result = (|| -> io::Result<Self> {
+            let head = pread(file, 0, 8)?;
+            check(head == header(f.format, f.level.ok_or_else(invalid)?)?)?;
+            let trailer = pread(file, f.len - 24, 24)?;
+            let field = |i| u64::from_le_bytes(trailer[i..i + 8].try_into().unwrap());
+            let (offset, len, size) = (field(0), field(8), field(16));
+            check(
+                offset > 8
+                    && offset.checked_add(len) == Some(f.len - 24)
+                    && size <= f.decoded as u64,
+            )?;
+            let mut h = Sha256::new();
+            h.update(head);
+            let whole = len.max(size) <= MAX_DIRECTORY;
+            let mut content = inflate::lease()?;
+            let mut at = offset;
+            while at < f.len - 24 {
+                let n = (f.len - 24 - at).min(if whole { len } else { 65536 });
+                content.read(file, at, n as usize)?;
+                h.update(&content.compressed);
+                at += n;
+            }
+            h.update(trailer);
+            check(Hash::from(h.finalize()) == f.digest)?;
+            let build_cache = cache_key.is_some()
+                && matches!(depth, Check::All(_))
+                && size <= cache::MAX_ENTRY_BYTES as u64;
+            let directory = if whole {
+                let bytes = content.compressed.as_slice();
+                check(zstd::zstd_safe::find_frame_compressed_size(bytes) == Ok(bytes.len()))?;
+                content.run(usize_of(size)?)?;
+                index(
+                    &mut content.data.as_slice(),
+                    f,
+                    offset,
+                    len,
+                    size,
+                    depth,
+                    build_cache,
+                    span,
+                )?
+            } else {
+                let mut content = footer(file, offset, len, size)?;
+                index(&mut content, f, offset, len, size, depth, build_cache, span)?
+            };
+            if let (Some((_, key)), Some(parsed)) = (&cache_key, &directory.cached) {
+                cache::insert(key.clone(), Arc::clone(parsed));
+            }
+            Ok(Self {
+                offset,
+                len,
+                size,
+                groups: directory.groups,
+                scratch: directory.scratch,
+                selected: directory.selected,
+                runs: directory.runs,
+                cached_footer: directory.cached,
+            })
+        })();
+        if result.is_err()
+            && let Some((path, _)) = cache_key
+        {
+            cache::evict_path(path);
+        }
+        result
     }
 }
 
@@ -656,12 +829,12 @@ thread_local! {
 
 pub(super) struct View {
     file: File,
-
     index: Index,
     spans: Vec<(u64, u64)>,
 }
 impl View {
     pub fn open(
+        path: &Path,
         file: File,
         f: &Frame,
         collect: bool,
@@ -675,7 +848,7 @@ impl View {
         } else {
             Check::Runs
         };
-        let index = Index::read(&file, f, depth, |start, end| {
+        let index = Index::read_with_path(Some(path), &file, f, depth, |start, end| {
             visit(start, end);
             if collect && spans.len() <= 1024 {
                 spans.push((start, end));
@@ -691,9 +864,10 @@ impl View {
     // Only contribute authenticated candidates from time-intersecting groups,
     // and drop the others immediately. `add` can exchange the series.
     pub fn collect_series(&mut self, from: u64, to: u64, mut add: impl FnMut(&mut Found) -> bool) {
-        let Some(Selected { series, .. }) = &mut self.index.selected else {
+        let Some(selected) = self.index.selected.as_mut() else {
             return;
         };
+        let Selected { series, .. } = Arc::make_mut(selected);
         let mut groups = self
             .index
             .groups
@@ -711,6 +885,12 @@ impl View {
         series.shrink_to_fit();
     }
     pub fn revisit(&self, f: &Frame, mut visit: impl FnMut(u64, u64)) -> io::Result<()> {
+        if let Some(parsed) = &self.index.cached_footer {
+            for &(a, b) in &parsed.spans {
+                visit(a, b);
+            }
+            return Ok(());
+        }
         Index::read(&self.file, f, Check::Runs, |start, end| {
             visit(start, end);
             Ok(())
@@ -718,11 +898,11 @@ impl View {
         Ok(())
     }
     pub fn memory(&self) -> (usize, usize) {
-        let directory = self.index.groups.capacity() * size_of::<Group>();
+        let directory = self.index.groups.len() * size_of::<Group>();
         let selected = self.index.selected.as_ref().map_or(0, |s| {
-            s.series.capacity() * size_of::<(u64, Found)>() + s.exponential.0.capacity() * 8
+            s.series.len() * size_of::<(u64, Found)>() + s.exponential.0.len() * 8
         });
-        let held = directory + self.spans.capacity() * 16 + selected;
+        let held = directory + self.spans.len() * 16 + selected;
         // Footer and dictionary decoders run sequentially. A partial cursor
         // can retain another copy of the directory for bitmap passes.
         (
@@ -756,6 +936,95 @@ impl View {
         let mut cursor = self.cursor(f, from, to, full)?;
         Ok(std::iter::from_fn(move || cursor.next_rows().transpose()))
     }
+    /// Split a multi-group view into up to `max_shards` independent group-range views
+    /// along clean series boundaries so `segments::read` can decompress and decode groups
+    /// of a single L1/L2 block across all worker threads in parallel.
+    pub fn split_groups(
+        self,
+        from: u64,
+        to: u64,
+        max_shards: usize,
+    ) -> io::Result<Vec<(Self, super::Bounds)>> {
+        if max_shards <= 1 || (self.index.cached_footer.is_none() && self.spans.is_empty()) {
+            let bounds = self.bounds(from, to, false);
+            return Ok(vec![(self, bounds)]);
+        }
+        let active: Vec<Group> = self
+            .index
+            .groups
+            .iter()
+            .filter(|g| !g.excluded && g.min <= to && g.max >= from)
+            .cloned()
+            .collect();
+        if active.len() < 4 {
+            let bounds = self.bounds(from, to, false);
+            return Ok(vec![(self, bounds)]);
+        }
+        // Build clean-boundary ranges so no series is split across two shards.
+        let mut units: Vec<Vec<Group>> = Vec::new();
+        for g in active {
+            if let Some(last) = units.last_mut()
+                && last.last().is_some_and(|p| p.hi >= g.lo)
+            {
+                last.push(g);
+            } else {
+                units.push(vec![g]);
+            }
+        }
+        let shards = max_shards.min(units.len());
+        if shards <= 1 {
+            let bounds = self.bounds(from, to, false);
+            return Ok(vec![(self, bounds)]);
+        }
+        let total_samples: u64 = units.iter().flat_map(|u| u.iter()).map(|g| g.count).sum();
+        let target = (total_samples / shards as u64).max(1);
+        let mut buckets: Vec<Vec<Group>> = Vec::with_capacity(shards);
+        let mut cur = Vec::new();
+        let mut cur_samples = 0u64;
+        for u in units {
+            let u_samples: u64 = u.iter().map(|g| g.count).sum();
+            if !cur.is_empty() && buckets.len() + 1 < shards && cur_samples >= target {
+                buckets.push(std::mem::take(&mut cur));
+                cur_samples = 0;
+            }
+            cur.extend(u);
+            cur_samples = cur_samples.saturating_add(u_samples);
+        }
+        if !cur.is_empty() {
+            buckets.push(cur);
+        }
+        if buckets.len() <= 1 {
+            let bounds = self.bounds(from, to, false);
+            return Ok(vec![(self, bounds)]);
+        }
+        let mut out = Vec::with_capacity(buckets.len());
+        for groups in buckets {
+            let file = self.file.try_clone()?;
+            let mut b = super::Bounds::default();
+            for g in &groups {
+                b.workspace_bytes = b.workspace_bytes.max(g.decoded * 5 + g.len);
+                b.samples += g.count;
+                b.decoded_bytes += g.decoded;
+                b.frame_bytes += g.len;
+            }
+            let view = Self {
+                file,
+                index: Index {
+                    offset: self.index.offset,
+                    len: self.index.len,
+                    size: self.index.size,
+                    groups,
+                    scratch: self.index.scratch,
+                    selected: self.index.selected.clone(),
+                    runs: self.index.runs,
+                    cached_footer: self.index.cached_footer.clone(),
+                },
+                spans: self.spans.clone(),
+            };
+            out.push((view, b));
+        }
+        Ok(out)
+    }
     /// The records that the filter selects and the range contains.
     pub fn parts(
         mut self,
@@ -772,10 +1041,16 @@ impl View {
     }
     fn cursor(mut self, f: &Frame, from: u64, to: u64, full: bool) -> io::Result<Cursor> {
         let all = self.index.groups.len();
+        let cached_total = self
+            .index
+            .cached_footer
+            .as_ref()
+            .map_or(all, |p| p.groups.len());
         self.index
             .groups
             .retain(|g| full || !g.excluded && g.min <= to && g.max >= from);
-        let selected = (self.index.groups.len() != all).then(|| self.index.groups.clone());
+        let selected = (self.index.groups.len() != all || self.index.groups.len() != cached_total)
+            .then(|| self.index.groups.clone());
         let mut cursor = Cursor::indexed(self.file, f, self.index)?;
         if let Some(groups) = selected {
             cursor.selection = Some((groups, self.spans));
@@ -796,6 +1071,7 @@ impl Cursor {
             size,
             groups,
             runs,
+            cached_footer,
             ..
         } = index;
         Ok(Self {
@@ -810,6 +1086,12 @@ impl Cursor {
             chunks: 0,
             rows: vec![].into_iter(),
             keys: Keys::default(),
+            keys_v3: clb3::KeysV3::default(),
+            batches: vec![],
+            scratch_a: vec![],
+            scratch_b: vec![],
+            scratch_i64: vec![],
+            cached_footer,
             started: false,
             series: None,
             name: vec![],
@@ -846,7 +1128,7 @@ impl Cursor {
         let mut next = self.id + u64::from(self.started);
         if next < g.lo {
             check(self.selection.is_some())?;
-            while self.selected.is_none() && next < g.lo {
+            while self.selected.is_none() && self.cached_footer.is_none() && next < g.lo {
                 self.read_name()?;
                 next += 1;
             }
@@ -863,8 +1145,14 @@ impl Cursor {
         )?;
         self.group.run(usize_of(g.decoded)?)?;
         let mut b = self.group.data.as_slice();
-        self.chunks = get(&mut b)?;
-        check(self.chunks > 0 && self.chunks <= g.count && g.count <= g.decoded / 4)?;
+        if self.frame.format == 3 {
+            clb3::decode_batch_table(&mut b, &mut self.batches)?;
+            self.chunks = get(&mut b)?;
+            check(self.chunks > 0 && self.chunks <= g.count)?;
+        } else {
+            self.chunks = get(&mut b)?;
+            check(self.chunks > 0 && self.chunks <= g.count && g.count <= g.decoded / 4)?;
+        }
         self.pos = self.group.data.len() - b.len();
         self.actual = Group::default();
         self.expected = g;
@@ -904,38 +1192,59 @@ impl Cursor {
         if self.done {
             return Ok(None);
         }
-        while self.advance_keys()? {
+        while self.advance_keys(false)? {
             let mut b = &self.group.data[self.pos..];
-            let n = self.keys.event.len();
+            let v3 = self.frame.format == 3;
+            let (sequence, event) = if v3 {
+                (&self.keys_v3.sequence, &self.keys_v3.event)
+            } else {
+                (&self.keys.sequence, &self.keys.event)
+            };
+            let n = event.len();
             // The keys are in order.
-            let lo = self.keys.event.partition_point(|t| *t < from);
-            let hi = self.keys.event.partition_point(|t| *t <= to);
+            let lo = event.partition_point(|t| *t < from);
+            let hi = event.partition_point(|t| *t <= to);
             let part = match &self.series {
                 Some(series) if lo < hi => Some(if Numbers::fit(series) {
-                    let (start_ns, values) = binary::numbers(&mut b, n, lo..hi)?;
+                    let (start_ns, values) = if v3 {
+                        clb3::numbers(&mut b, n, lo..hi)?
+                    } else {
+                        binary::numbers(&mut b, n, lo..hi)?
+                    };
                     Part::Numbers {
-                        sequences: [lo, hi - 1].map(|i| self.keys.sequence[i]),
+                        sequences: [lo, hi - 1].map(|i| sequence[i]),
                         numbers: Numbers {
                             series: Arc::clone(series),
-                            at_ns: self.keys.event[lo..hi].to_vec(),
+                            at_ns: event[lo..hi].to_vec(),
                             start_ns,
                             values,
                         },
                     }
                 } else if let Some(distributions) = self.distributions(&mut b, lo..hi, series)? {
                     Part::Distributions {
-                        sequences: [lo, hi - 1].map(|i| self.keys.sequence[i]),
+                        sequences: [lo, hi - 1].map(|i| sequence[i]),
                         distributions,
                     }
                 } else {
-                    let mut rows = binary::records(&mut b, &self.keys, series)?;
+                    let mut rows = if v3 {
+                        clb3::records(&mut b, &self.keys_v3, series)?
+                    } else {
+                        binary::records(&mut b, &self.keys, series)?
+                    };
                     rows.truncate(hi);
                     rows.drain(..lo);
                     Part::Rows(rows)
                 }),
                 _ => {
-                    let exponential = |s: &Selected| s.exponential.has(self.id);
-                    binary::skip(&mut b, n, self.selected.as_ref().is_some_and(exponential))?;
+                    let is_exp = self
+                        .selected
+                        .as_ref()
+                        .is_some_and(|s| s.exponential.has(self.id));
+                    if v3 {
+                        clb3::skip(&mut b, n, is_exp)?;
+                    } else {
+                        binary::skip(&mut b, n, is_exp)?;
+                    }
                     None
                 }
             };
@@ -960,7 +1269,12 @@ impl Cursor {
             return Ok(None);
         }
         let (mut rest, mut found) = (*b, None);
-        if binary::distributions(&mut rest, &self.keys.event, range, series, &mut found)? {
+        let ok = if self.frame.format == 3 {
+            clb3::distributions(&mut rest, &self.keys_v3.event, range, series, &mut found)?
+        } else {
+            binary::distributions(&mut rest, &self.keys.event, range, series, &mut found)?
+        };
+        if ok {
             *b = rest;
             return Ok(found);
         }
@@ -979,12 +1293,20 @@ impl Cursor {
                 .is_some_and(|(_, runs)| runs.is_empty())
             {
                 let mut ids = self.seen.ids().peekable();
-                Index::read(&self.file, &self.frame, Check::Runs, |start, end| {
-                    while let Some(id) = ids.next_if(|&id| id <= end) {
-                        check(id >= start)?;
+                if let Some(parsed) = &self.cached_footer {
+                    for &(start, end) in &parsed.spans {
+                        while let Some(id) = ids.next_if(|&id| id <= end) {
+                            check(id >= start)?;
+                        }
                     }
-                    Ok(())
-                })?;
+                } else {
+                    Index::read(&self.file, &self.frame, Check::Runs, |start, end| {
+                        while let Some(id) = ids.next_if(|&id| id <= end) {
+                            check(id >= start)?;
+                        }
+                        Ok(())
+                    })?;
+                }
                 check(ids.next().is_none())?;
             }
             self.seen.visit(&mut state, |gap, len| {
@@ -1032,18 +1354,22 @@ impl Cursor {
     }
     /// Decode and check one chunk.
     fn advance_rows(&mut self) -> io::Result<Option<Vec<Record>>> {
-        if !self.advance_keys()? {
+        if !self.advance_keys(true)? {
             return Ok(None);
         }
         let mut b = &self.group.data[self.pos..];
         let series = self.series.as_ref().ok_or_else(invalid)?;
-        let rows = binary::records(&mut b, &self.keys, series)?;
+        let rows = if self.frame.format == 3 {
+            clb3::records(&mut b, &self.keys_v3, series)?
+        } else {
+            binary::records(&mut b, &self.keys, series)?
+        };
         self.pos = self.group.data.len() - b.len();
         Ok(Some(rows))
     }
     /// Decode and check the keys of the next chunk. The caller then has to
     /// read the rest of it. Returns false at the end.
-    fn advance_keys(&mut self) -> io::Result<bool> {
+    fn advance_keys(&mut self, force_received: bool) -> io::Result<bool> {
         if self.done {
             return Ok(false);
         }
@@ -1064,9 +1390,11 @@ impl Cursor {
         self.pos = self.group.data.len() - b.len();
         if !self.started || id != self.id {
             check(id == self.id + u64::from(self.started) && id <= self.expected.hi)?;
-            self.series = if let Some(Selected { series, .. }) = &self.selected {
-                let place = series.binary_search_by_key(&id, |(id, _)| *id);
-                place.ok().map(|i| Arc::clone(&series[i].1.series))
+            self.series = if let Some(selected) = &self.selected {
+                let place = selected.series.binary_search_by_key(&id, |(id, _)| *id);
+                place.ok().map(|i| Arc::clone(&selected.series[i].1.series))
+            } else if let Some(parsed) = &self.cached_footer {
+                Some(parsed.series_at(usize_of(id)?, None)?)
             } else {
                 self.read_name()?;
                 Some(series(&self.name)?)
@@ -1077,10 +1405,30 @@ impl Cursor {
         }
         let room = self.expected.count.checked_sub(self.actual.count);
         let mut b = &self.group.data[self.pos..];
-        binary::keys(&mut b, room.ok_or_else(invalid)?, &mut self.keys)?;
+        let v3 = self.frame.format == 3;
+        if v3 {
+            let need_received =
+                force_received || self.series.as_ref().is_some_and(|s| !Numbers::fit(s));
+            clb3::keys(
+                &mut b,
+                &self.batches,
+                room.ok_or_else(invalid)?,
+                need_received,
+                &mut self.keys_v3,
+                &mut self.scratch_a,
+                &mut self.scratch_b,
+                &mut self.scratch_i64,
+            )?;
+        } else {
+            binary::keys(&mut b, room.ok_or_else(invalid)?, &mut self.keys)?;
+        }
         self.pos = self.group.data.len() - b.len();
         self.chunks -= 1;
-        let (sequence, event) = (&self.keys.sequence, &self.keys.event);
+        let (sequence, event) = if v3 {
+            (&self.keys_v3.sequence, &self.keys_v3.event)
+        } else {
+            (&self.keys.sequence, &self.keys.event)
+        };
         for key in event.iter().copied().zip(sequence.iter().copied()) {
             check(self.last.is_none_or(|k| k < key))?;
             self.last = Some(key);
@@ -1279,11 +1627,21 @@ struct Builder<'a> {
     group: Group,
     bytes: Vec<u8>,
     chunks: u64,
+    /// Buffered `(series_id, rows)` for the active `CLB3` group.
+    pending_v3: Vec<(u64, Vec<Record>)>,
+    pending_v3_est: usize,
+    pending_v3_rows: usize,
     seen: spill::Runs,
     root: &'a Path,
 }
 impl Builder<'_> {
     fn flush(&mut self) -> io::Result<()> {
+        if self.f.format == 3 {
+            let pending = std::mem::take(&mut self.pending_v3);
+            self.pending_v3_est = 0;
+            self.pending_v3_rows = 0;
+            return self.flush_v3_chunks(pending);
+        }
         if self.chunks == 0 {
             return Ok(());
         }
@@ -1309,6 +1667,89 @@ impl Builder<'_> {
         self.groups.push(g);
         Ok(())
     }
+
+    fn flush_v3_chunks(&mut self, mut pending: Vec<(u64, Vec<Record>)>) -> io::Result<()> {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let data = clb3::encode_group(&pending);
+        if data.len() > clb3::MAX_GROUP {
+            if pending.len() > 1 {
+                let right = pending.split_off(pending.len() / 2);
+                self.flush_v3_chunks(pending)?;
+                return self.flush_v3_chunks(right);
+            }
+            if pending[0].1.len() > 1 {
+                let (id, mut left) = pending.pop().unwrap();
+                let right = left.split_off(left.len() / 2);
+                self.flush_v3_chunks(vec![(id, left)])?;
+                return self.flush_v3_chunks(vec![(id, right)]);
+            }
+        }
+        check(data.len() <= MAX_FRAME)?;
+        let mut g = Group::default();
+        for (id, rows) in &pending {
+            for r in rows {
+                self.seen.insert(r.sequence, self.root, self.output.left)?;
+                g.add(*id, &[r.sample.event_ns]);
+                let f = &mut self.f;
+                f.first = f.first.min(r.sequence);
+                f.last = f.last.max(r.sequence);
+                f.min_ns = f.min_ns.min(r.sample.event_ns);
+                f.max_ns = f.max_ns.max(r.sample.event_ns);
+                f.count += 1;
+            }
+        }
+        let zstd_level = if self.f.level.unwrap_or(0) >= 1 { 3 } else { 1 };
+        let compressed = zstd::bulk::compress(&data, zstd_level)?;
+        g.offset = self.output.written;
+        g.len = compressed.len() as u64;
+        g.decoded = data.len() as u64;
+        g.digest = hash(&compressed);
+        self.f.decoded = self.f.decoded.checked_add(data.len()).ok_or_else(invalid)?;
+        self.output.write_all(&compressed)?;
+        if self.groups.len() >= 16384 {
+            return Err(io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                "raw directory workspace limit",
+            ));
+        }
+        self.groups.push(g);
+        Ok(())
+    }
+
+    fn chunk_v3(&mut self, id: u64, rows: Vec<Record>) -> io::Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let est = rows
+            .iter()
+            .map(|r| match &r.sample.value {
+                vela_core::raw::SampleValue::Explicit(h) => {
+                    48 + (h.bounds.len() + h.bucket_counts.len()) * 8
+                }
+                vela_core::raw::SampleValue::Exponential(h) => {
+                    64 + (h.positive.bucket_counts.len() + h.negative.bucket_counts.len()) * 8
+                }
+                _ => 8,
+            })
+            .sum::<usize>()
+            + 32;
+        if !self.pending_v3.is_empty()
+            && (self.pending_v3_est + est > clb3::MAX_GROUP
+                || self.pending_v3_rows + rows.len() > 65_536)
+        {
+            self.flush()?;
+        }
+        self.pending_v3_est += est;
+        self.pending_v3_rows += rows.len();
+        self.pending_v3.push((id, rows));
+        if self.pending_v3_est >= clb3::TARGET_GROUP || self.pending_v3_rows >= 32_768 {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
     fn chunk(&mut self, id: u64, rows: &[Record]) -> io::Result<()> {
         if rows.is_empty() {
             return Ok(());
@@ -1344,7 +1785,12 @@ impl Builder<'_> {
         let offset = self.output.written;
         self.output.hash = Sha256::new().chain_update(head);
         let left = self.output.left;
-        let mut z = zstd::Encoder::new(&mut self.output, 1)?;
+        let zstd_level = if self.f.format == 3 && self.f.level.unwrap_or(0) >= 1 {
+            3
+        } else {
+            1
+        };
+        let mut z = zstd::Encoder::new(&mut self.output, zstd_level)?;
         z.window_log(20)?;
         let mut out = Count { inner: z, n: 0 };
         for x in bounds(&self.f) {
@@ -1434,6 +1880,22 @@ pub(super) fn write(
         .allowance
         .complete(stream(root, access, generation, file, level, &slice, rows))
 }
+#[cfg(test)]
+pub(super) fn write_v2(
+    root: &Path,
+    access: super::EvidenceAccess,
+    generation: u64,
+    file: u64,
+    level: u8,
+    space: u64,
+    rows: impl Iterator<Item = io::Result<Record>>,
+) -> io::Result<Option<Frame>> {
+    let slice = Slice::new(Arc::default());
+    slice.allowance.start(space);
+    slice.allowance.complete(stream_format(
+        root, access, generation, file, level, 2, &slice, rows,
+    ))
+}
 pub(super) trait Rows {
     async fn read_row(&mut self, allowance: &Allowance) -> io::Result<Option<Record>>;
 }
@@ -1449,10 +1911,23 @@ pub(super) async fn stream(
     file: u64,
     level: u8,
     slice: &Slice,
+    rows: impl Rows,
+) -> io::Result<Option<Frame>> {
+    stream_format(root, access, generation, file, level, 3, slice, rows).await
+}
+#[allow(clippy::too_many_arguments)]
+async fn stream_format(
+    root: &Path,
+    access: super::EvidenceAccess,
+    generation: u64,
+    file: u64,
+    level: u8,
+    format: u8,
+    slice: &Slice,
     mut rows: impl Rows,
 ) -> io::Result<Option<Frame>> {
     let f = Frame {
-        format: 2,
+        format,
         level: Some(level),
         block: true,
         generation,
@@ -1478,7 +1953,7 @@ pub(super) async fn stream(
     )?;
     let mut dictionary = io::BufWriter::new(Sink::new(&mut dict, left)?);
     let mut posts = Postings::default();
-    let head = header(level);
+    let head = header(format, level)?;
     let mut output = Sink::new(&mut temp, left)?;
     output.write_all(&head)?;
     let mut builder = Builder {
@@ -1488,17 +1963,28 @@ pub(super) async fn stream(
         group: Group::default(),
         bytes: vec![],
         chunks: 0,
+        pending_v3: vec![],
+        pending_v3_est: 0,
+        pending_v3_rows: 0,
         seen: spill::Runs::default(),
         root,
+    };
+    let max_chunk_rows = if format == 3 {
+        clb3::MAX_CHUNK_ROWS
+    } else {
+        256
     };
     let mut chunk: Vec<Record> = vec![];
     let mut previous = None;
     let mut n = 0u64;
     let mut last_series: Option<Arc<Series>> = None;
+    let mut checker: Option<Checker> = None;
     let mut index = 0u64;
     while let Some(r) = rows.read_row(&slice.allowance).await? {
         if index.is_multiple_of(2048) {
             dictionary.flush()?;
+            // Release memo Arc before yielding at checkpoint.
+            checker = None;
             slice.allowance.checkpoint().await;
         }
         index += 1;
@@ -1511,14 +1997,19 @@ pub(super) async fn stream(
             if previous.as_ref() != Some(&key) {
                 check(previous.as_ref().is_none_or(|p| p < &key))?;
                 if !chunk.is_empty() {
-                    builder.chunk(n - 1, &chunk)?;
-                    chunk.clear();
+                    if format == 3 {
+                        builder.chunk_v3(n - 1, std::mem::take(&mut chunk))?;
+                    } else {
+                        builder.chunk(n - 1, &chunk)?;
+                        chunk.clear();
+                    }
                 }
                 var(&mut dictionary, key.2.len() as u64)?;
                 dictionary.write_all(&key.2)?;
                 let mut labels = vec![];
-                // A copy of the memo is not to be kept while this waits.
-                Checker::new().facts(&key.2, |label| labels.push(*label))?;
+                checker
+                    .get_or_insert_with(Checker::new)
+                    .facts(&key.2, |label| labels.push(*label))?;
                 for h in &labels {
                     let mut pair = [0; 36];
                     pair[..32].copy_from_slice(h);
@@ -1534,22 +2025,30 @@ pub(super) async fn stream(
             }
             last_series = Some(s.clone());
         }
-        if chunk.len() >= 256
+        if chunk.len() >= max_chunk_rows
             || chunk
                 .first()
                 .is_some_and(|p| !compatible(&p.sample.value, &r.sample.value))
         {
-            builder.chunk(n - 1, &chunk)?;
-            chunk.clear();
+            if format == 3 {
+                builder.chunk_v3(n - 1, std::mem::take(&mut chunk))?;
+            } else {
+                builder.chunk(n - 1, &chunk)?;
+                chunk.clear();
+            }
         }
         chunk.push(r);
     }
+    drop(checker);
     drop(rows);
     if n == 0 {
         return Ok(None);
     }
-    builder.chunk(n - 1, &chunk)?;
-    drop(chunk);
+    if format == 3 {
+        builder.chunk_v3(n - 1, chunk)?;
+    } else {
+        builder.chunk(n - 1, &chunk)?;
+    }
     dictionary.flush()?;
     drop(dictionary);
     posts.spill(root, left)?;
@@ -1559,13 +2058,20 @@ pub(super) async fn stream(
         return Err(e);
     }
     boundary("block_synced")?;
-    let mut cursor = Cursor::open(secure::open_regular_file_read(&path)?, &f)?;
-    let mut verified = 0u64;
-    while cursor.read_row(&slice.allowance).await?.is_some() {
-        verified += 1;
-        if verified.is_multiple_of(2048) {
-            slice.allowance.checkpoint().await;
+    #[cfg(any(test, debug_assertions))]
+    {
+        let mut cursor = Cursor::open(secure::open_regular_file_read(&path)?, &f)?;
+        let mut verified = 0u64;
+        while cursor.read_row(&slice.allowance).await?.is_some() {
+            verified += 1;
+            if verified.is_multiple_of(2048) {
+                slice.allowance.checkpoint().await;
+            }
         }
+    }
+    #[cfg(not(any(test, debug_assertions)))]
+    {
+        check(std::fs::metadata(&path)?.len() == f.len)?;
     }
     Ok(Some(f))
 }

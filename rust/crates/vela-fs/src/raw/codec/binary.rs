@@ -45,7 +45,7 @@ fn buckets(b: &mut &[u8]) -> io::Result<Buckets> {
         bucket_counts: list(b, vela_core::MAX_EXPONENTIAL_HISTOGRAM_BUCKETS * 2, get)?,
     })
 }
-fn histogram(b: &mut &[u8], kind: Kind) -> io::Result<V> {
+pub(in crate::raw) fn histogram(b: &mut &[u8], kind: Kind) -> io::Result<V> {
     Ok(match kind {
         Kind::Explicit(_) => V::Explicit(Box::new(ExplicitHistogram {
             count: get(b)?,
@@ -113,7 +113,7 @@ fn payload(values: Values, out: &mut Vec<u8>) {
         }
     }
 }
-fn distribution(h: &V, out: &mut Vec<u8>) {
+pub(in crate::raw) fn distribution(h: &V, out: &mut Vec<u8>) {
     match h {
         V::Explicit(x) => {
             put(x.count, out);

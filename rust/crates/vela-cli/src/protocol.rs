@@ -37,7 +37,7 @@ pub enum Command {
         cursor: Option<String>,
         #[arg(long,visible_alias="limit",value_parser=clap::value_parser!(u32).range(1..))]
         max_rows: Option<u32>,
-        #[arg(long,value_parser=clap::value_parser!(u32).range(256..=262144))]
+        #[arg(long,value_parser=clap::value_parser!(u32).range(256..=4_194_304))]
         max_bytes: Option<u32>,
         #[command(flatten)]
         options: Options,

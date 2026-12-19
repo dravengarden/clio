@@ -144,7 +144,8 @@ fn native_values_ties_schema_and_staleness_survive_restart() {
         serde_json::to_vec(&snap.records.iter().map(|r| &r.sample).collect::<Vec<_>>()).unwrap(),
         expected
     );
-    assert_eq!(read_raw(&d.0, 0, 15).coverage, Coverage::Partial);
+    // Fresh raw-only store (no legacy `metrics/` interval history) has cutover_ns == 0.
+    assert_eq!(read_raw(&d.0, 0, 15).coverage, Coverage::Complete);
 }
 
 #[test]
@@ -890,7 +891,7 @@ fn a_query_pays_for_the_series_that_it_selects() {
     };
     let ask = |explain| {
         let (view, series, cost) = metric_series(&d.0, &plan, grid, &pace, explain).unwrap();
-        assert_eq!(view.reasons, ["raw history before cutover unavailable"]);
+        assert!(view.reasons.is_empty(), "{:?}", view.reasons);
         (series, cost.unwrap())
     };
     for sealed in [false, true] {
@@ -1333,7 +1334,7 @@ fn golden_mixed_store_and_pinned_reclamation() {
     );
     assert_eq!(
         format!("{:x}", golden.finalize()),
-        "7fd0ed80cfe962852d7194774b09cde01f33b0097fc0b3429142081b7c8d76a5"
+        "e167ff27fa5b097994ff9a93f2e108b53f247e16b373cabf6305e0fbd0d7750a"
     );
 }
 
@@ -1840,11 +1841,16 @@ fn manifest_rejects_invalid_format_level_and_offsets() {
     drop(w);
     let root = dir.0.join(ROOT);
     for (index, format, level, offset) in [
-        (0, 3, Some(0), 0),
+        (0, 4, Some(0), 0),
+        (0, 0, Some(0), 0),
         (0, 2, None, 0),
         (0, 2, Some(3), 0),
         (0, 2, Some(0), 1),
+        (0, 3, None, 0),
+        (0, 3, Some(3), 0),
+        (0, 3, Some(0), 1),
         (1, 2, Some(0), 0),
+        (1, 3, Some(0), 0),
         (1, 1, None, u64::MAX),
     ] {
         let mut m = orig.clone();
@@ -2299,17 +2305,27 @@ fn indexed_mixed_store_matches_scan_and_skips_payload_ranges() {
             if i % 2 == 1 {
                 series.labels.insert("zone".into(), (i % 3).into());
             }
-            for j in 0..400 {
+            for j in 0..800 {
                 seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
                 s.event_ns += 100_000 + seed % 1000;
                 s.value = V::Double((seed >> 12) | (1023 << 52));
                 rows.push(Record {
-                    sequence: file + 2 * (i * 400 + j),
+                    sequence: file + 2 * (i * 800 + j),
                     sample: s.clone(),
                 });
             }
         }
-        m.frames.push(
+        let written = if file == 3 {
+            block::write_v2(
+                &root,
+                EvidenceAccess::Private,
+                1,
+                file,
+                2,
+                B.peak,
+                rows.into_iter().map(Ok),
+            )
+        } else {
             block::write(
                 &root,
                 EvidenceAccess::Private,
@@ -2319,11 +2335,10 @@ fn indexed_mixed_store_matches_scan_and_skips_payload_ranges() {
                 B.peak,
                 rows.into_iter().map(Ok),
             )
-            .unwrap()
-            .unwrap(),
-        );
+        };
+        m.frames.push(written.unwrap().unwrap());
     }
-    m.high = 48_002;
+    m.high = 96_002;
     publish_fixture(&root, &m);
     block::READ_GROUPS.with_borrow_mut(Vec::clear);
     let mut oracle = dir.read();
@@ -3057,4 +3072,388 @@ fn metric_planner_narrows_wal_and_admits_multi_thousand_series_range_queries() {
     assert_eq!(agg_snap.coverage, Coverage::Complete);
     assert_eq!(agg_series.len(), 2560);
     assert!(agg_cost.unwrap().intermediate_bytes <= 256 << 20);
+}
+
+#[test]
+fn clb3_codecs_roundtrip_bit_exact_including_signed_zero_nan_decimal_gorilla_and_histograms() {
+    let dir = Temp::new();
+    let mut w = dir.writer();
+    let base_ns = 1_700_000_000_000_000_000u64;
+    let b = Budget {
+        now_ns: base_ns + 10_000_000_000,
+        cutoff_ns: 1,
+        ..B
+    };
+    let mut expected_rows: Vec<Sample> = Vec::new();
+    let make_series = |name: &str, kind: Kind| -> Arc<Series> {
+        Arc::new(Series {
+            service: "bench".into(),
+            name: name.into(),
+            unit: "1".into(),
+            resource: Arc::default(),
+            resource_schema: "".into(),
+            scope: String::new(),
+            scope_version: String::new(),
+            scope_schema: String::new(),
+            scope_labels: BTreeMap::new(),
+            labels: BTreeMap::new(),
+            kind,
+        })
+    };
+
+    let s_const = make_series("m_const_neg_zero", Kind::Gauge);
+    let s_int = make_series("m_int_extremes", Kind::Gauge);
+    let s_dec = make_series(
+        "m_decimal_counter",
+        Kind::Sum {
+            temporality: Temporality::Cumulative,
+            monotonic: true,
+        },
+    );
+    let s_gorilla = make_series("m_gorilla_specials", Kind::Gauge);
+    let s_stale = make_series("m_stale", Kind::Gauge);
+    let s_hist = make_series("m_explicit_hist", Kind::Explicit(Temporality::Cumulative));
+    let s_exp = make_series("m_exp_hist", Kind::Exponential(Temporality::Delta));
+
+    let nan_payload_a = f64::from_bits(0x7ff8_0000_0000_0042).to_bits();
+    let nan_payload_b = f64::from_bits(0x7ff8_0000_0000_1337).to_bits();
+
+    for step in 0..40u64 {
+        let t = base_ns + step * 15_000_000_000;
+        let recv = base_ns + step * 15_000_000_000 + 5_000_000;
+        let mut push_s = |series: &Arc<Series>, start: u64, exp_t: bool, fl: u32, val: V| {
+            expected_rows.push(Sample {
+                series: Arc::clone(series),
+                start_ns: start,
+                event_ns: t,
+                received_ns: recv,
+                explicit_time: exp_t,
+                flags: fl,
+                value: val,
+            });
+        };
+        push_s(&s_const, 0, true, 0, V::Double((-0.0f64).to_bits()));
+        let int_v = match step % 4 {
+            0 => i64::MIN,
+            1 => i64::MAX,
+            2 => step.cast_signed() * 1000 - 500,
+            _ => -step.cast_signed(),
+        };
+        push_s(&s_int, 0, step % 2 == 0, 0, V::Int(int_v));
+        // Decimal 2nd-order DoD: 2 decimal places monotonic counter.
+        let dec_v = ((step * step + 100 * step) as f64) / 100.0;
+        push_s(&s_dec, base_ns, true, 0, V::Double(dec_v.to_bits()));
+        // Non-decimal / signed-zero / NaN payload / subnormal -> Gorilla/Chimp XOR.
+        let g_bits = match step % 6 {
+            0 => (-0.0f64).to_bits(),
+            1 => 0.0f64.to_bits(),
+            2 => nan_payload_a,
+            3 => nan_payload_b,
+            4 => f64::from_bits(1).to_bits(),
+            _ => (std::f64::consts::PI * (step as f64 + 1.0)).to_bits(),
+        };
+        push_s(&s_gorilla, 0, true, 0, V::Double(g_bits));
+        push_s(
+            &s_stale,
+            0,
+            true,
+            vela_core::raw::FLAG_NO_RECORDED_VALUE,
+            V::Stale,
+        );
+        push_s(
+            &s_hist,
+            base_ns,
+            true,
+            0,
+            V::Explicit(Box::new(vela_core::ExplicitHistogram {
+                count: (step + 1) * 3,
+                sum: Some((step as f64 + 1.0) * 1.5),
+                min: Some(0.1),
+                max: Some(10.0),
+                bounds: vec![0.5, 2.0, 5.0],
+                bucket_counts: vec![step + 1, step + 1, step + 1, 0],
+            })),
+        );
+        push_s(
+            &s_exp,
+            base_ns,
+            true,
+            0,
+            V::Exponential(Box::new(vela_core::ExpHistogram {
+                scale: 1,
+                count: 2,
+                sum: 3.5,
+                min: 1.0,
+                max: 2.5,
+                zero_count: 0,
+                zero_threshold: 0.0,
+                positive: vela_core::Buckets {
+                    offset: 0,
+                    bucket_counts: vec![1, 1],
+                },
+                negative: vela_core::Buckets::default(),
+            })),
+        );
+    }
+
+    let b_big = Budget {
+        now_ns: base_ns + 40 * 15_000_000_000 + 1_000_000,
+        cutoff_ns: 1,
+        ..b
+    };
+    w.append(expected_rows.iter().cloned().map(Ok), [], b_big)
+        .unwrap();
+    w.compact(b_big).unwrap();
+    let m = dir.manifest();
+    assert!(!m.frames.is_empty());
+    assert!(m.frames.iter().all(|f| f.block && f.format == 3));
+    drop(w);
+
+    let snap = read_raw(&dir.0, 0, u64::MAX);
+    assert_eq!(snap.coverage, Coverage::Complete);
+    assert_eq!(snap.records.len(), expected_rows.len());
+    // Bit-exact comparison of every single Sample (including -0.0 and NaN payloads!).
+    let mut got: Vec<&Sample> = snap.records.iter().map(|r| &r.sample).collect();
+    let mut exp: Vec<&Sample> = expected_rows.iter().collect();
+    got.sort_by_key(|s| (s.series.name.clone(), s.event_ns));
+    exp.sort_by_key(|s| (s.series.name.clone(), s.event_ns));
+    assert_eq!(
+        serde_json::to_vec(&got).unwrap(),
+        serde_json::to_vec(&exp).unwrap()
+    );
+    // Also check exact IEEE-754 bits on -0.0 and NaN payloads.
+    for (g, e) in got.iter().zip(exp.iter()) {
+        if let (V::Double(gb), V::Double(eb)) = (&g.value, &e.value) {
+            assert_eq!(gb, eb, "bit mismatch on {}", g.series.name);
+        }
+    }
+}
+
+#[test]
+fn wal2_grouped_sync_lock_free_reads_and_power_loss_gap_recovery() {
+    let dir = Temp::new();
+    let mut w = dir.writer();
+    w.set_sync_interval(std::time::Duration::from_mins(1));
+
+    // Batch 1: written under grouped sync (visible immediately to lock-free readers,
+    // watermark NOT yet advanced until fdatasync).
+    let out1 = w.append([Ok(point(100)), Ok(point(200))], [], B).unwrap();
+    assert_eq!(out1.accepted, [0, 1]);
+    assert_eq!(out1.position.as_ref().map(|p| p.sequence), Some(2));
+    assert_eq!(w.position(), None);
+
+    // Lock-free reader sees batch 1 immediately without any manifest rewrite!
+    let live_snap = read_raw(&dir.0, 0, u64::MAX);
+    assert_eq!(live_snap.coverage, Coverage::Complete);
+    assert_eq!(live_snap.records.len(), 2);
+    assert_eq!(live_snap.records[0].sequence, 1);
+    assert_eq!(live_snap.records[1].sequence, 2);
+
+    // Explicit sync advances synced_through watermark.
+    assert!(w.force_sync_wal().unwrap());
+    assert_eq!(w.position().map(|p| p.sequence), Some(2));
+
+    // Batch 2: written and NOT synced yet.
+    let out2 = w.append([Ok(point(300))], [], B).unwrap();
+    assert_eq!(out2.accepted, [0]);
+    assert_eq!(w.position().map(|p| p.sequence), Some(2));
+
+    // Simulate unclean crash (no flush / no WAL2_ACTIVE removal) + corrupt/torn tail bytes!
+    let active_name = dir.manifest().active_wal.unwrap().name();
+    let wal_path = dir.0.join(ROOT).join(active_name);
+    w.simulate_crash();
+
+    // Append torn non-zero garbage frame at end of WAL2.
+    {
+        let mut f = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&wal_path)
+            .unwrap();
+        let len = f.metadata().unwrap().len();
+        // Find valid end by scanning or corrupt the tail right after valid data.
+        let mut bytes = fs::read(&wal_path).unwrap();
+        // Overwrite the last non-zero byte of batch 2 (corrupting batch 2's CRC32C!).
+        if let Some(pos) = bytes.iter().rposition(|&b| b != 0) {
+            bytes[pos] ^= 0xFF;
+            std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(0)).unwrap();
+            f.write_all(&bytes).unwrap();
+        }
+        assert!(len > 36);
+    }
+
+    // Reopen recovers valid prefix (batch 1), ignores torn batch 2, seals to CLB3,
+    // and records durable `power_loss_gap`!
+    let w2 = dir.writer();
+    assert_eq!(w2.position().map(|p| p.sequence), Some(2));
+    drop(w2);
+
+    let after = read_raw(&dir.0, 0, u64::MAX);
+    assert_eq!(after.records.len(), 2);
+    assert_eq!(after.coverage, Coverage::Partial);
+    assert!(
+        after.reasons.iter().any(|r| r == "power_loss_gap"),
+        "expected power_loss_gap, got {:?}",
+        after.reasons
+    );
+    assert!(
+        dir.manifest()
+            .frames
+            .iter()
+            .all(|f| f.block && f.format == 3)
+    );
+    assert!(dir.manifest().active_wal.is_none());
+}
+
+#[test]
+fn mixed_clb2_clb3_and_wal2_differential_and_footer_cache() {
+    use vela_compute::{Limits as ComputeLimits, metric::MetricPlanV1};
+
+    block::cache::clear();
+    let dir = Temp::new();
+    let root = dir.0.join(ROOT);
+    let mut w = dir.writer();
+    // Write initial CLB3 block via strict path.
+    let base = 1_000_000_000u64;
+    let b = Budget {
+        now_ns: base + 10_000_000_000,
+        cutoff_ns: 1,
+        ..B
+    };
+    let mut b1_rows = Vec::new();
+    for i in 0..20u64 {
+        let mut s = sample(base + i * 1_000_000, V::Double((i as f64 * 0.25).to_bits()));
+        Arc::make_mut(&mut s.series).name = "cpu".into();
+        b1_rows.push(s);
+    }
+    w.append(b1_rows.into_iter().map(Ok), [], b).unwrap();
+    w.compact(b).unwrap();
+    // Add a legacy CLB2 block (format = 2) manually into the manifest with disjoint sequences.
+    drop(w);
+    let mut m = dir.manifest();
+    let mut v2_rows = Vec::new();
+    for i in 0..20u64 {
+        let mut s = sample(
+            base + (20 + i) * 1_000_000,
+            V::Double(((20 + i) as f64 * 0.25).to_bits()),
+        );
+        Arc::make_mut(&mut s.series).name = "cpu".into();
+        v2_rows.push(Record {
+            sequence: m.high + 1 + i,
+            sample: s,
+        });
+    }
+    let f_v2 = block::write_v2(
+        &root,
+        EvidenceAccess::Private,
+        m.generation,
+        99,
+        0,
+        b.peak,
+        v2_rows.into_iter().map(Ok),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(f_v2.format, 2);
+    m.high += 20;
+    m.frames.push(f_v2);
+    let data = serde_json::to_vec(&m).unwrap();
+    secure::atomic_write_private(&root.join(m.name()), &data).unwrap();
+    secure::atomic_write_private(
+        &root.join("CURRENT"),
+        &serde_json::to_vec(&(m.generation, hash(&data))).unwrap(),
+    )
+    .unwrap();
+
+    // Reopen with grouped sync and append live WAL2 tail!
+    let mut w = dir.writer();
+    w.set_sync_interval(std::time::Duration::from_secs(10));
+    let mut wal2_rows = Vec::new();
+    for i in 0..20u64 {
+        let mut s = sample(
+            base + (40 + i) * 1_000_000,
+            V::Double(((40 + i) as f64 * 0.25).to_bits()),
+        );
+        Arc::make_mut(&mut s.series).name = "cpu".into();
+        wal2_rows.push(s);
+    }
+    w.append(wal2_rows.into_iter().map(Ok), [], b).unwrap();
+
+    // Verify cold read (populates footer cache) and warm read (hits footer cache) agree bit-for-bit!
+    let plan: MetricPlanV1 = serde_json::from_str(
+        r#"{"version":1,"nodes":[{"op":"select","matchers":[{"key":"__name__","op":"=","value":"cpu"}]}]}"#,
+    )
+    .unwrap();
+    let checked = plan.check().unwrap();
+    let grid = Grid {
+        from_ms: 1000,
+        to_ms: 1060,
+        step_ms: 10,
+    };
+    let pace = Pacer::new(ComputeLimits::default().resolve().unwrap(), false);
+    let (snap1, series1, cost1) = metric_series(&dir.0, &checked, grid, &pace, false).unwrap();
+    let (snap2, series2, cost2) = metric_series(&dir.0, &checked, grid, &pace, false).unwrap();
+    assert_eq!(snap1.coverage, Coverage::Complete);
+    assert_eq!(snap2.coverage, Coverage::Complete);
+    assert_eq!(series1.len(), 1);
+    assert_eq!(series1[0].len(), 60);
+    assert_eq!(series2.len(), 1);
+    assert_eq!(series2[0].len(), 60);
+    let (c1, c2) = (cost1.unwrap(), cost2.unwrap());
+    assert_eq!(c1.intermediate_bytes, c2.intermediate_bytes);
+    // Warm read skipped footer I/O via the resident immutable footer cache!
+    assert!(
+        c2.bytes_read < c1.bytes_read,
+        "expected warm cache hit bytes_read ({}) < cold bytes_read ({})",
+        c2.bytes_read,
+        c1.bytes_read
+    );
+
+    // Clean shutdown seals WAL2 into CLB3 cleanly with zero power_loss_gap!
+    w.flush_on_shutdown(b).unwrap();
+    drop(w);
+    let final_snap = read_raw(&dir.0, 0, u64::MAX);
+    assert_eq!(final_snap.coverage, Coverage::Complete);
+    assert_eq!(final_snap.records.len(), 60);
+    assert!(dir.manifest().active_wal.is_none());
+}
+
+#[test]
+fn clean_cutover_on_fresh_store_vs_legacy_interval_store() {
+    // 1. Fresh raw-only store (even with empty `metrics/owner.lock` created by StreamManager):
+    let fresh = Temp::new();
+    secure::ensure_private_dir(&fresh.0.join("metrics")).unwrap();
+    fs::write(fresh.0.join("metrics/owner.lock"), b"").unwrap();
+    let mut w = Writer::open(
+        &fresh.0,
+        EvidenceAccess::Private,
+        Limits::default(),
+        1_000_000,
+    )
+    .unwrap();
+    append(&mut w, vec![point(500)]);
+    let snap = read_raw(&fresh.0, 0, 1_000_000);
+    assert_eq!(snap.coverage, Coverage::Complete);
+    assert_eq!(snap.cutover_ns, Some(0));
+    assert!(snap.reasons.is_empty());
+
+    // 2. Store with legacy interval emitter directory:
+    let legacy = Temp::new();
+    secure::ensure_private_dir(&legacy.0.join("metrics/otlp-legacy")).unwrap();
+    let mut w = Writer::open(
+        &legacy.0,
+        EvidenceAccess::Private,
+        Limits::default(),
+        1_000_000,
+    )
+    .unwrap();
+    append(&mut w, vec![point(1_000_500)]);
+    let snap = read_raw(&legacy.0, 0, 2_000_000);
+    assert_eq!(snap.coverage, Coverage::Partial);
+    assert_eq!(snap.cutover_ns, Some(1_000_000));
+    assert!(
+        snap.reasons
+            .iter()
+            .any(|r| r == "raw history before cutover unavailable")
+    );
 }

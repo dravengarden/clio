@@ -1,20 +1,61 @@
 //! Identities of the metric series that producers send with every request.
-use std::{collections::HashMap, num::NonZeroU64, sync::Arc};
+use std::{
+    collections::HashMap,
+    hash::{BuildHasher, Hasher},
+    num::NonZeroU64,
+    sync::{Arc, LazyLock},
+};
 use vela_core::raw::{Kind, Sample};
 use vela_fs::raw::{Identity, Incoming};
 use vela_otlp::OtlpMetricPoint;
 
 /// For the whole process.
-const MAX_BYTES: usize = 4 << 20;
+const MAX_BYTES: usize = 16 << 20;
+
+#[derive(Clone, Default)]
+struct FastHashState;
+impl BuildHasher for FastHashState {
+    type Hasher = FastHasher;
+    fn build_hasher(&self) -> FastHasher {
+        static SEED: LazyLock<[u64; 3]> = LazyLock::new(|| {
+            let r = std::hash::RandomState::new();
+            [r.hash_one(0u64), r.hash_one(1u64), r.hash_one(2u64)]
+        });
+        FastHasher(SEED[0], SEED[1], SEED[2])
+    }
+}
+struct FastHasher(u64, u64, u64);
+#[inline]
+fn mix(a: u64, b: u64) -> u64 {
+    let x = u128::from(a).wrapping_mul(u128::from(b));
+    (x as u64) ^ ((x >> 64) as u64)
+}
+impl Hasher for FastHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, rest) = bytes.as_chunks::<8>();
+        for c in chunks {
+            self.0 = mix(self.0 ^ u64::from_le_bytes(*c), self.1);
+        }
+        if !rest.is_empty() {
+            let mut last = [0u8; 8];
+            last[..rest.len()].copy_from_slice(rest);
+            self.0 = mix(self.0 ^ u64::from_le_bytes(last), self.2);
+        }
+        self.0 ^= bytes.len() as u64;
+    }
+    fn finish(&self) -> u64 {
+        mix(self.0, self.2)
+    }
+}
 
 /// Texts are named by numbers that are not used again, so nothing here can refer
 /// to what is no longer kept.
 #[derive(Default)]
 pub(crate) struct SeriesCache {
     /// Resources with their scope, and metrics of a stream.
-    names: HashMap<Box<[u8]>, u64>,
+    names: HashMap<Box<[u8]>, u64, FastHashState>,
     /// By the metric and the name of the attributes.
-    series: HashMap<(u64, NonZeroU64), Arc<Identity>>,
+    series: HashMap<(u64, NonZeroU64), Arc<Identity>, FastHashState>,
     last: u64,
     used: usize,
     refused: usize,

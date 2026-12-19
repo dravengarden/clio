@@ -90,6 +90,9 @@ fn key(r: &Record) -> io::Result<Key> {
 }
 /// By series, time and sequence. Equal series share one copy afterwards, which
 /// the block writer then encodes once.
+pub(super) fn sort_records(rows: Vec<Record>) -> io::Result<Vec<Record>> {
+    sort(rows)
+}
 fn sort(mut rows: Vec<Record>) -> io::Result<Vec<Record>> {
     let mut places = HashMap::<*const Series, usize>::new();
     let mut keys = vec![];
@@ -399,17 +402,56 @@ impl Writer {
     pub(super) fn seal(&mut self, b: Budget, over_cap: bool) -> io::Result<()> {
         let w = self;
         let mut parts = BTreeMap::<u64, Vec<Record>>::new();
-        // The records were compared with the file when it was written.
+        // The records were compared with the file when it was written (or buffered directly in WAL2 head).
         let mut wal = std::mem::take(&mut w.wal);
-        let committed = || w.m.frames.iter().filter(|f| !f.block);
-        let (first, last) = (committed().next(), committed().next_back());
-        if wal.len() as u64 != committed().map(|f| f.count).sum::<u64>()
-            || wal.first().map(|r| r.sequence) != first.map(|f| f.first)
-            || wal.last().map(|r| r.sequence) != last.map(|f| f.last)
-        {
-            wal.clear();
-            for f in committed() {
+        if let Some(active) = w.m.active_wal.take() {
+            let expected_count = w.wal2.as_ref().map_or(0, |w2| w2.count);
+            let mem_matches = w.wal2.as_ref().is_some_and(|w2| {
+                w2.file_id == active.file
+                    && wal.len() as u64 == expected_count
+                    && (expected_count == 0
+                        || (wal.first().map(|r| r.sequence) == Some(w2.base_sequence)
+                            && wal.last().map(|r| r.sequence) == Some(w2.written_high)))
+            });
+            if !mem_matches {
+                wal.clear();
+                let path = w.root.join(active.name());
+                let file = super::secure::open_regular_file_read(&path)?;
+                let scanned = super::wal2::scan(
+                    &file,
+                    active.file,
+                    &w.m.epoch,
+                    active.base_sequence,
+                    None,
+                    None,
+                    None,
+                )?;
+                wal = scanned.rows;
+                for loss in scanned.losses {
+                    w.m.loss(loss);
+                }
+                w.m.high = w.m.high.max(scanned.last_seq);
+            } else if let Some(w2) = &w.wal2 {
+                for loss in &w2.losses {
+                    w.m.loss(loss.clone());
+                }
+            }
+            w.m.synced_high = Some(w.m.high);
+            // Also drain any legacy format-1 WAL frames if mixed.
+            for f in w.m.frames.iter().filter(|f| !f.block) {
                 wal.append(&mut f.read(&w.root)?);
+            }
+        } else {
+            let committed = || w.m.frames.iter().filter(|f| !f.block);
+            let (first, last) = (committed().next(), committed().next_back());
+            if wal.len() as u64 != committed().map(|f| f.count).sum::<u64>()
+                || wal.first().map(|r| r.sequence) != first.map(|f| f.first)
+                || wal.last().map(|r| r.sequence) != last.map(|f| f.last)
+            {
+                wal.clear();
+                for f in committed() {
+                    wal.append(&mut f.read(&w.root)?);
+                }
             }
         }
         for r in wal {

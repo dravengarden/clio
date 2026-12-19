@@ -188,6 +188,16 @@ impl VelaConfig {
         )
     }
 
+    /// Resolve effective metrics `sync_interval` in milliseconds (default `1000`, `0` = strict per-batch).
+    pub fn metrics_sync_interval_ms(&self, canonical_service: Option<&str>) -> Result<u64, String> {
+        let ov = canonical_service
+            .and_then(|svc| self.matching_stream_override(svc, StreamSignal::Metrics));
+        let raw = ov
+            .and_then(|o| o.sync_interval.as_deref())
+            .unwrap_or_else(|| self.signals.metrics.effective_sync_interval());
+        parse_zeroable_duration_ms(raw)
+    }
+
     /// Resolve effective trace retention mode and optional per-stream slow threshold override
     /// for a canonical `service.name`.
     #[must_use]
@@ -721,6 +731,9 @@ pub struct MetricsSignalConfig {
     pub max_age: String,
     #[serde(default = "default_metrics_max_bytes")]
     pub max_bytes: String,
+    /// Grouped `fdatasync` cadence for binary metrics WAL2 (default `"1s"`; `"0s"` forces strict per-batch sync).
+    #[serde(default)]
+    pub sync_interval: Option<String>,
 }
 
 impl Default for MetricsSignalConfig {
@@ -730,7 +743,16 @@ impl Default for MetricsSignalConfig {
             max_age: default_metrics_max_age(),
             raw: vela_fs::raw::Limits::default(),
             max_bytes: default_metrics_max_bytes(),
+            sync_interval: None,
         }
+    }
+}
+
+impl MetricsSignalConfig {
+    /// Effective global metrics sync interval string (defaults to `"1s"` when unset).
+    #[must_use]
+    pub fn effective_sync_interval(&self) -> &str {
+        self.sync_interval.as_deref().unwrap_or("1s")
     }
 }
 
@@ -1674,6 +1696,9 @@ fn validate_config_and_load_secrets(
         u64::MAX,
         report,
     );
+    if let Some(sync) = cfg.signals.metrics.sync_interval.as_deref() {
+        check_zeroable_min_duration_field("signals.metrics.sync_interval", sync, 0, report);
+    }
     let traces_age_ok = check_zeroable_min_duration_field(
         "signals.traces.max_age",
         &cfg.signals.traces.max_age,
@@ -2660,9 +2685,36 @@ mod tests {
                 .any(|d| d.code == "raw_retention_sizing")
         );
         let good = validate(
-            "max_age='30d'\nmax_bytes='1 GiB'\n[signals.metrics.raw]\nblock_width_ms=7200000",
+            "max_age='30d'\nmax_bytes='1 GiB'\nsync_interval='1s'\n[signals.metrics.raw]\nblock_width_ms=7200000",
         );
         assert!(good.ok, "{good:?}");
+        let strict = validate("sync_interval='0s'");
+        assert!(strict.ok, "{strict:?}");
+        let bad_sync = validate("sync_interval='not-a-duration'");
+        assert!(!bad_sync.ok);
+        // Verify default `"1s"` and per-stream `[[streams]]` `sync_interval` override resolution.
+        let cfg: VelaConfig = toml::from_str(
+            r#"
+machine = "example"
+[signals.metrics]
+[[streams]]
+service = "critical-*"
+signal = "metrics"
+sync_interval = "0s"
+[[streams]]
+service = "fast"
+signal = "metrics"
+sync_interval = "250ms"
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.metrics_sync_interval_ms(None).unwrap(), 1_000);
+        assert_eq!(cfg.metrics_sync_interval_ms(Some("other")).unwrap(), 1_000);
+        assert_eq!(
+            cfg.metrics_sync_interval_ms(Some("critical-pay")).unwrap(),
+            0
+        );
+        assert_eq!(cfg.metrics_sync_interval_ms(Some("fast")).unwrap(), 250);
         let _ = std::fs::remove_dir_all(&data);
     }
 

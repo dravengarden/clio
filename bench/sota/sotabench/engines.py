@@ -299,7 +299,7 @@ max_bytes_per_stream = "50 GiB"
         self.last_note = None
         if self.use_cli:
             return self._log_query_cli(q, ctx)
-        budget = {"deadline_ms": 30_000, "max_rows": 4096, "max_bytes": 262_144, "max_groups": 4096}
+        budget = {"deadline_ms": 30_000, "max_rows": 4096, "max_bytes": 4_194_304, "max_groups": 4096}
         if "window" in q:
             from_ms = (ctx["base"] + q["window"]["from"]) // 10**6
             to_ms = (ctx["base"] + q["window"]["to"]) // 10**6
@@ -438,7 +438,7 @@ max_bytes_per_stream = "50 GiB"
             doc = self._cli(["metrics", "query", "--dir", str(self.data), "--expr", expr, "--json"] + argv)
             steps_list = doc.get("steps", [])
         else:
-            budget = {"deadline_ms": 30_000, "max_rows": 4096, "max_bytes": 262_144, "max_groups": 4096}
+            budget = {"deadline_ms": 30_000, "max_rows": 4096, "max_bytes": 4_194_304, "max_groups": 4096}
             if q["kind"] == "instant":
                 at = (ctx["base"] + q["at_s"] * 10**9) // 10**6
                 req = {

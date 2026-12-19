@@ -3,6 +3,7 @@
 //! follows EOF or directory listings to discover committed data.
 mod block;
 mod codec;
+mod crc32c;
 mod fold;
 mod identity;
 mod inflate;
@@ -10,6 +11,7 @@ mod read_plan;
 mod segments;
 mod selector;
 mod wal;
+mod wal2;
 use segments::Segments;
 use selector::Filter;
 mod writer;
@@ -166,6 +168,10 @@ fn legacy() -> u8 {
     1
 }
 impl Frame {
+    #[inline]
+    fn is_columnar(&self) -> bool {
+        self.format == 2 || self.format == 3
+    }
     fn name(&self) -> String {
         if self.block {
             format!("block-{}-{}", self.generation, self.file)
@@ -174,7 +180,7 @@ impl Frame {
         }
     }
     fn rows(&self, root: &Path) -> io::Result<Box<dyn Iterator<Item = io::Result<Record>> + Send>> {
-        if self.format == 2 {
+        if self.is_columnar() {
             let pin = Pin::new(&root.join(self.name()));
             let mut cur = block::Cursor::open(
                 secure::open_regular_file_read(&root.join(self.name()))?,
@@ -276,6 +282,17 @@ impl Frame {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct ActiveWal {
+    file: u64,
+    base_sequence: u64,
+}
+impl ActiveWal {
+    fn name(&self) -> String {
+        format!("wal2-{}", self.file)
+    }
+}
+
 #[derive(Default, Clone, Serialize, Deserialize)]
 struct Manifest {
     version: u32,
@@ -291,6 +308,13 @@ struct Manifest {
     pruned_through: Option<u64>,
     losses: Vec<Loss>,
     frames: Vec<Frame>,
+    /// Active binary WAL2 segment appended under grouped sync; readers scan
+    /// valid CRC32C-framed records forward without requiring per-batch manifest writes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active_wal: Option<ActiveWal>,
+    /// Last durable sequence confirmed by `fdatasync` on `active_wal` (if any).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    synced_high: Option<u64>,
 }
 impl Manifest {
     fn retained(&self) -> Option<u64> {
@@ -342,7 +366,7 @@ impl Manifest {
                                 || f.decoded > MAX_FRAME
                                 || f.offset.checked_add(f.len).is_none()
                         }
-                        2 => !f.block || f.offset != 0 || !matches!(f.level, Some(0..=2)),
+                        2 | 3 => !f.block || f.offset != 0 || !matches!(f.level, Some(0..=2)),
                         _ => true,
                     }
                     || f.last > m.high
@@ -728,26 +752,75 @@ fn scan(
             mut reads,
             duplicates,
             union,
-            series,
-            evidence,
+            mut series,
+            mut evidence,
             workspace_bytes,
-            ..
+            mut identities,
         } = read_plan;
         let overlap = !duplicates.is_empty();
         let mut damaged = reads.iter().any(|r| r.broken);
+        let mut wal2_rows: Vec<Record> = Vec::new();
+        let mut wal2_bounds = Bounds::default();
+        if let Some(active) = &m.active_wal {
+            let wal_path = root.join(active.name());
+            let _wal_pin = Pin::new(&wal_path);
+            let scanned = secure::open_regular_file_read(&wal_path).and_then(|file| {
+                wal2::scan(
+                    &file,
+                    active.file,
+                    &m.epoch,
+                    active.base_sequence,
+                    Some((from_ns, through_ns)),
+                    filter,
+                    Some(&identities),
+                )
+            });
+            if let Ok(scanned) = scanned {
+                for s in scanned.selected_series {
+                    if let Ok(text) = serde_json::to_vec(s.as_ref()) {
+                        let fp = fold::fingerprint(&text);
+                        if let std::collections::hash_map::Entry::Vacant(new) = identities.entry(fp)
+                        {
+                            new.insert(Arc::clone(&s));
+                            series = series.saturating_add(1);
+                            evidence = evidence.saturating_add(u64::from(
+                                filter.is_some_and(|f| f.only_evidence(&s)),
+                            ));
+                        }
+                    }
+                }
+                for l in scanned.losses {
+                    if l.from_ns <= through_ns && l.through_ns >= from_ns {
+                        view.gap(&l.cause);
+                        view.losses.push(l);
+                    }
+                }
+                wal2_bounds.samples = scanned.rows.len() as u64;
+                wal2_bounds.decoded_bytes = scanned.total_payload_bytes;
+                wal2_bounds.frame_bytes = scanned.valid_end;
+                wal2_rows = scanned.rows;
+            } else {
+                // Concurrent seal/reclaim can retire `wal2-<file>`; retry CURRENT.
+                view.gap("missing or damaged raw frame");
+                damaged = true;
+            }
+        }
         if Some(union) != m.retained().map(u128::from) {
             view.gap("missing raw sequences");
             damaged = true;
         }
         let reorder =
             || vela_compute::metric::error("METRIC_REORDER", [0, 0], "use sorted snapshot");
-        if visit.is_some() && (overlap || damaged) {
+        if visit.is_some() && (overlap || damaged || !wal2_rows.is_empty()) {
             return Err(reorder());
         }
         let mut available = 0;
         let mut window = None;
-        let partial = |f: &Frame| f.format == 2;
+        let partial = |f: &Frame| f.is_columnar();
         if let Some((plan, grid, pace, _)) = query {
+            if visit.is_none() && wal2_bounds.samples > 0 {
+                plan.check_scan(wal2_bounds)?;
+            }
             let mut b = Bounds {
                 series,
                 evidence,
@@ -765,7 +838,7 @@ fn scan(
                 for (read, f) in reads.iter().zip(&m.frames) {
                     let r = read.bounds;
                     plan.check_scan(r)?;
-                    if f.format == 2 {
+                    if f.is_columnar() {
                         decoder = decoder.max(r.workspace_bytes);
                     } else {
                         b.samples = b.samples.max(r.samples);
@@ -781,6 +854,11 @@ fn scan(
             } else {
                 // Groups of blocks are decoded one at a time by each thread.
                 let mut live = Bounds::default();
+                b.samples = b.samples.saturating_add(wal2_bounds.samples);
+                b.decoded_bytes = b.decoded_bytes.saturating_add(wal2_bounds.decoded_bytes);
+                b.frame_bytes = b.frame_bytes.max(wal2_bounds.frame_bytes);
+                live.samples = live.samples.saturating_add(wal2_bounds.samples);
+                live.decoded_bytes = live.decoded_bytes.saturating_add(wal2_bounds.decoded_bytes);
                 for (lo, hi) in read_plan::batches(&duplicates) {
                     for (f, read) in m.frames.iter().zip(&reads) {
                         if !read.in_batch(f, lo, hi) {
@@ -855,7 +933,10 @@ fn scan(
                 || pace.limits.max_memory_bytes as u64 / SAMPLE_BYTES,
                 |budget| budget.limit,
             );
-            let live = AtomicU64::new(0);
+            let live = AtomicU64::new(wal2_rows.iter().map(segments::weight).sum());
+            if !explain && !wal2_rows.is_empty() {
+                segments.add_rows(std::mem::take(&mut wal2_rows));
+            }
             let units = reads
                 .iter_mut()
                 .map(std::mem::take)
@@ -901,6 +982,9 @@ fn scan(
             view.synced_through = None;
             answer = view;
             continue;
+        }
+        if !explain && !wal2_rows.is_empty() {
+            view.records.append(&mut wal2_rows);
         }
         for (lo, hi) in read_plan::batches(&duplicates) {
             let mut seen = BTreeMap::new();

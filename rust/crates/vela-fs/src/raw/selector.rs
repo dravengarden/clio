@@ -145,4 +145,74 @@ impl<'a> Filter<'a> {
     pub fn matches(&self, s: &Series) -> bool {
         !matches!(self.candidate(s), Candidate::Skip)
     }
+
+    /// Return a sound, sorted, deduplicated superset of series IDs that could match
+    /// this filter using exact string postings (`__name__`, `__service__`, and
+    /// optional scrape evidence `prometheus`), or `None` if all series must be checked.
+    pub fn posting_candidates(
+        &self,
+        postings: &[(Hash, u32, u32)],
+        posting_ids: &[u32],
+    ) -> Option<Vec<u32>> {
+        let lookup = |key: &Hash| -> Option<&[u32]> {
+            let idx = postings.binary_search_by_key(key, |(h, _, _)| *h).ok()?;
+            let (_, start, count) = postings[idx];
+            Some(&posting_ids[start as usize..(start + count) as usize])
+        };
+
+        if self.branches.is_empty() {
+            return None;
+        }
+        let mut out: Vec<u32> = Vec::new();
+        if self.evidence {
+            let prom = label(1, &[], b"prometheus");
+            if let Some(ids) = lookup(&prom) {
+                out.extend_from_slice(ids);
+            }
+        }
+        if self.evidence_only {
+            out.sort_unstable();
+            out.dedup();
+            return Some(out);
+        }
+        for b in &self.branches {
+            let mut slices: Vec<&[u32]> = Vec::new();
+            let mut empty_branch = false;
+            for &(k, v) in &b.terms {
+                let hash = match k {
+                    "__name__" => label(0, &[], v.as_bytes()),
+                    "__service__" => label(1, &[], v.as_bytes()),
+                    _ => continue,
+                };
+                if let Some(ids) = lookup(&hash) {
+                    slices.push(ids);
+                } else {
+                    empty_branch = true;
+                    break;
+                }
+            }
+            if empty_branch {
+                continue;
+            }
+            if slices.is_empty() {
+                return None;
+            }
+            slices.sort_unstable_by_key(|s| s.len());
+            if slices.len() == 1 {
+                out.extend_from_slice(slices[0]);
+            } else {
+                let mut cur: Vec<u32> = slices[0].to_vec();
+                for other in &slices[1..] {
+                    cur.retain(|id| other.binary_search(id).is_ok());
+                    if cur.is_empty() {
+                        break;
+                    }
+                }
+                out.extend_from_slice(&cur);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        Some(out)
+    }
 }

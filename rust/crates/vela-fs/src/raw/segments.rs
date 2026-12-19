@@ -306,38 +306,75 @@ pub(super) fn read(
         pace.batch(extra as usize)
             .then(|| (result.map(|_| out), bytes))
     };
-    let frames: Vec<_> = units.iter().map(|(_, f)| *f).collect();
-    let mut frames = frames.into_iter();
-    let threads = threads(&pace.limits).min(units.len().max(1));
+    let max_threads = threads(&pace.limits);
+    let mut work: Vec<(usize, usize, Read, &Frame)> = Vec::with_capacity(units.len());
+    for (frame_idx, (read, f)) in units.into_iter().enumerate() {
+        let shards = if max_threads > 1 {
+            read.split_for_parallel(from, to, max_threads)
+        } else {
+            vec![read]
+        };
+        let n_shards = shards.len();
+        for shard in shards {
+            work.push((frame_idx, n_shards, shard, f));
+        }
+    }
+    let meta: Vec<(usize, usize, &Frame)> =
+        work.iter().map(|(fi, ns, _, f)| (*fi, *ns, *f)).collect();
+    let mut meta = meta.into_iter();
+    let pool_threads = max_threads.min(work.len().max(1));
+    let mut cur_frame: Option<(usize, usize, usize, Option<io::Result<Segments>>)> = None;
     with_pool(
-        threads,
-        units.len(),
+        pool_threads,
+        work.len(),
         &SPEED,
         || (),
-        |(), unit| {
+        |(), (_, _, read, f)| {
             let before = IO_BYTES.get();
-            let result = one((), unit);
+            let result = one((), (read, f));
             IO_BYTES.set(before);
             result
         },
         |pool| {
-            let mut accept = |unit: Option<(Rows, u64)>| {
-                let f = frames.next().expect("one result for each frame");
-                accept(
-                    f,
-                    unit.map(|(rows, bytes)| {
-                        super::account_read(bytes as usize);
-                        rows
-                    }),
-                )
+            let mut accept_shard = |unit: Option<(Rows, u64)>| {
+                let (fi, n_shards, f) = meta.next().expect("one result for each shard");
+                let shard_rows = unit.map(|(rows, bytes)| {
+                    super::account_read(bytes as usize);
+                    rows
+                });
+                if n_shards == 1 {
+                    return accept(f, shard_rows);
+                }
+                let (_, _, seen, acc) =
+                    cur_frame.get_or_insert((fi, n_shards, 0, Some(Ok(Segments::default()))));
+                *seen += 1;
+                match shard_rows {
+                    None => *acc = None,
+                    Some(Err(e)) => {
+                        if matches!(acc, Some(Ok(_))) {
+                            *acc = Some(Err(e));
+                        }
+                    }
+                    Some(Ok(rows)) => {
+                        if let Some(Ok(merged)) = acc {
+                            merged.add(rows);
+                        }
+                    }
+                }
+                if *seen == n_shards {
+                    let (_, _, _, merged) = cur_frame.take().unwrap();
+                    accept(f, merged)
+                } else {
+                    ControlFlow::Continue(())
+                }
             };
-            for unit in units {
-                let records = unit.0.bounds.samples;
-                if pool.push(records, unit, &mut accept).is_break() {
+            for item in work {
+                let records = item.2.bounds.samples;
+                if pool.push(records, item, &mut accept_shard).is_break() {
                     return;
                 }
             }
-            let _ = pool.finish(&mut accept);
+            let _ = pool.finish(&mut accept_shard);
         },
     );
 }
