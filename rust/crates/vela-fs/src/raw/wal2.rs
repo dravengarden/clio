@@ -268,15 +268,15 @@ impl Encoder {
     /// Encode new `SeriesDef` entries (strictly before `SampleBatch`) and a `SampleBatch`
     /// frame for `rows` (which must have strictly contiguous sequences `seq_base..`).
     /// `identities` must have the exact same length as `rows`, providing `(hash, canonical_bytes)`.
-    /// `ends` are the ascending ends of the requests in `rows`: no frame has
-    /// rows of two, so a torn frame only loses those of one request.
+    /// `members` are the ascending ends of the requests in `rows`, and what each
+    /// has lost. No frame is of two, so a torn one only loses those of one.
     pub(super) fn encode_batch(
         &mut self,
         rows: &[Record],
         identities: &[(Hash, &[u8])],
-        ends: &[usize],
+        members: &[(usize, Vec<Loss>)],
     ) -> io::Result<()> {
-        if rows.is_empty() || rows.len() != identities.len() {
+        if members.last().map(|m| m.0) != Some(rows.len()) || rows.len() != identities.len() {
             return Err(invalid());
         }
         // 1. Assign dense per-WAL series IDs without mutating committed `series_ids` yet.
@@ -331,14 +331,21 @@ impl Encoder {
         // 2. Encode SampleBatch in chunks bounded below MAX_FRAME.
         // Group consecutive rows that share received_ns (normally the entire request!).
         let mut start = 0;
-        let mut ends = ends.iter().copied().peekable();
+        for (limit, losses) in members {
+            self.encode_samples(&rows[start..*limit], &row_sids[start..*limit])?;
+            self.encode_losses(losses)?;
+            start = *limit;
+        }
+        Ok(())
+    }
+
+    fn encode_samples(&mut self, rows: &[Record], row_sids: &[u32]) -> io::Result<()> {
+        let mut start = 0;
         while start < rows.len() {
-            while ends.next_if(|e| *e <= start).is_some() {}
-            let limit = ends.peek().map_or(rows.len(), |e| rows.len().min(*e));
             let recv = rows[start].sample.received_ns;
             let mut end = start + 1;
             let mut est_bytes = 64usize;
-            while end < limit
+            while end < rows.len()
                 && rows[end].sample.received_ns == recv
                 && rows[end].sequence == rows[end - 1].sequence.wrapping_add(1)
             {

@@ -73,6 +73,7 @@ gauges use latest timestamp with deterministic numeric tie-breaking. Storage seq
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::full_disk_and_bounded_loss_ledger_are_visible_offline`
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::recovery_uncertainty_is_published_bounded_and_expires`
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::losses_that_do_not_touch_stay_apart`
+- Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::grouped_requests_keep_their_own_losses`
 - Verified-by: `test:rust/crates/vela-server/src/store_manager.rs::malformed_metric_loss_has_finite_receive_window`
 
 ### req-b20006: Exponential histogram
@@ -146,6 +147,7 @@ Stream sorted cursors with a bounded fan-in heap, remap IDs by canonical identit
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::unset_overlap_bounds_fit_the_resident_budget`
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::a_failed_seal_keeps_the_proof_of_its_sync`
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::unsynced_frames_are_written_again_after_a_failed_sync`
+- Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::a_shorter_file_is_a_gap_however_often_recovery_fails`
 
 ### req-p2b002: Lock-free raw snapshot
 

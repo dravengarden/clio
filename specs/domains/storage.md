@@ -67,7 +67,8 @@ required directory entries are synced in that order. Preserve the proven
 prefix through later length-slot reuse and generation replacement.
 On any failed sync retain only proven progress and surface the error: a
 stream that syncs every batch then fails the request as non-retryable, and a
-shutdown does not report a clean drain.
+shutdown does not report a clean drain. Accept nothing after the sync of a
+shutdown.
 Never compare across epochs. Change epoch on restart, rollback or stream
 recreation to prevent reused offsets from confirming lost writes.
 
@@ -78,6 +79,7 @@ recreation to prevent reused offsets from confirming lost writes.
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::reopen_unsynced_tail_syncs_before_slot_reuse_and_refuses_reuse_on_sync_fault`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::a_lost_tail_does_not_hide_what_was_synced_before`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::a_batch_that_was_not_synced_is_not_accepted`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::nothing_is_accepted_after_the_sync_of_closing`
 - Verified-by: `test:rust/crates/vela-server/src/store_manager.rs::records_that_were_not_synced_fail_the_request_for_good`
 
 ### req-3h6v9k: Segment indexes
@@ -132,6 +134,8 @@ reopening an active generation.
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::recovery_handles_every_interrupted_compression_step`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::round17_recovery_preserves_conflicts_indexless_and_enforces_line_limit`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::sealing_never_replaces_a_segment_that_has_more`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::sealing_never_trusts_the_index_of_another_segment`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::a_segment_without_an_index_is_compared_with_its_raw_copy`
 
 ### req-7q4n8m: Retention and evidence gaps
 

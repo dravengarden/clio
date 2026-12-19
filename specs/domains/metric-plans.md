@@ -69,6 +69,7 @@ with a reason. Never silently discard incompatible contributions.
 - Verified-by: `test:rust/crates/vela-promql/tests/operators.rs::counters_of_a_subquery_do_not_bridge_what_ended`
 - Verified-by: `test:rust/crates/vela-promql/tests/operators.rs::histograms_without_buckets_keep_their_counts`
 - Verified-by: `test:rust/crates/vela-promql/tests/operators.rs::the_highest_quantile_is_in_the_last_bucket`
+- Verified-by: `test:rust/crates/vela-promql/tests/operators.rs::the_highest_quantile_survives_the_rounding_of_counts`
 - Verified-by: `test:rust/crates/vela-promql/tests/operators.rs::a_nan_is_neither_the_least_nor_the_greatest`
 - Verified-by: `test:rust/crates/vela-compute/src/metric/eval/fused.rs::the_answer_is_that_of_the_general_evaluation`
 

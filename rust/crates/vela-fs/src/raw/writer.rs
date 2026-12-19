@@ -544,6 +544,8 @@ pub struct Writer {
     /// The kernel can drop pages that it failed to write, and report the next
     /// sync as done: what is not synced has to be written again first.
     sync_failed: bool,
+    /// File, highest sequence and end of the `WAL2` segment before a reload.
+    expected: Option<(u64, u64, u64)>,
     watermark: Watermark,
     /// Bytes in the directory, if nothing changed it since they were counted.
     used: Cell<Option<u64>>,
@@ -679,6 +681,7 @@ impl Writer {
             catalog: Catalog::default(),
             needs_reload: false,
             sync_failed: false,
+            expected: None,
             watermark: Watermark::default(),
             used: Cell::new(None),
             encoded: Cell::new(None),
@@ -778,7 +781,11 @@ impl Writer {
         self.promotion = None;
         self.encoded.set(None);
         self.wal.clear();
-        self.wal2 = None;
+        if let Some(w2) = self.wal2.take() {
+            // One that is still here is of a reload that did not complete.
+            self.expected
+                .get_or_insert((w2.file_id, w2.written_high, w2.written_offset));
+        }
         self.interned.clear();
         self.m = if self.root.join("CURRENT").try_exists()? {
             Manifest::load(&self.root)?
@@ -865,7 +872,13 @@ impl Writer {
                         (ph >= active.base_sequence && scanned.last_seq < ph)
                             || scanned.valid_end < po
                     });
-                    let lost_synced = lost_manifest_synced || lost_proof_synced;
+                    // Nor can it be shorter than what this process wrote.
+                    let lost_written = self.expected.is_some_and(|(file, high, offset)| {
+                        file == active.file
+                            && (scanned.last_seq < high && high >= active.base_sequence
+                                || scanned.valid_end < offset)
+                    });
+                    let lost_synced = lost_manifest_synced || lost_proof_synced || lost_written;
                     let unclean = scanned.saw_torn_tail || (reopening && wal2_dirty) || lost_synced;
                     let keep_open = |w: &mut Self,
                                      scanned: wal2::Scanned,
@@ -1145,6 +1158,7 @@ impl Writer {
         if self.wal2.is_none() {
             self.remove_wal2_sidecars()?;
         }
+        self.expected = None;
         self.needs_reload = false;
         Ok(())
     }
@@ -1885,8 +1899,12 @@ impl Writer {
         if !w2.is_dirty() {
             return Ok(false);
         }
-        if self.sync_failed {
-            w2.rewrite_unsynced()?;
+        if self.sync_failed
+            && let Err(e) = w2.rewrite_unsynced()
+        {
+            // Recovery finds out what is left, and records the gap.
+            self.needs_reload = true;
+            return Err(e);
         }
         self.sync_failed = true;
         w2.file.sync_data()?;
@@ -2186,8 +2204,8 @@ impl Writer {
             let mut batch_rows: Vec<Record> = Vec::new();
             let mut batch_identities: Vec<Arc<Identity>> = Vec::new();
             let mut newly_admitted_ids: Vec<Arc<Identity>> = Vec::new();
-            let mut batch_losses: Vec<Loss> = Vec::new();
-            let mut member_ends: Vec<usize> = Vec::new();
+            // Where the rows of each request end, and what it has lost.
+            let mut staged: Vec<(usize, Vec<Loss>)> = Vec::new();
             let mut touched = BTreeSet::new();
             let prior_count = self.wal2.as_ref().map_or(0, |w| w.count);
             let mut pending = self.wal2.as_ref().map_or(0, |w| w.mem_bytes);
@@ -2217,6 +2235,7 @@ impl Writer {
                     let mut result = Outcome::default();
                     // The bound is that of a request, not of those it is grouped with.
                     let mut partitions = BTreeSet::new();
+                    let mut batch_losses: Vec<Loss> = Vec::new();
                     let mut handle_point = |w: &mut Self,
                                             losses_out: &mut Vec<Loss>,
                                             i: usize,
@@ -2313,7 +2332,7 @@ impl Writer {
                     }
                     outcomes.push(result);
                     touched.append(&mut partitions);
-                    member_ends.push(batch_rows.len());
+                    staged.push((batch_rows.len(), batch_losses));
                 }
                 Ok(())
             })();
@@ -2344,7 +2363,7 @@ impl Writer {
             }
             let _ = buffered_first.take();
 
-            if batch_rows.is_empty() && batch_losses.is_empty() {
+            if batch_rows.is_empty() && staged.iter().all(|(_, losses)| losses.is_empty()) {
                 let _ = std::mem::take(&mut self.undo);
                 return Ok(outcomes);
             }
@@ -2353,17 +2372,11 @@ impl Writer {
             let enc_res = (|| -> io::Result<()> {
                 let w2 = self.wal2.as_mut().ok_or_else(invalid)?;
                 w2.encoder.clear_frames();
-                if !batch_rows.is_empty() {
-                    let id_refs: Vec<(Hash, &[u8])> = batch_identities
-                        .iter()
-                        .map(|id| (id.id, id.text.as_ref()))
-                        .collect();
-                    w2.encoder
-                        .encode_batch(&batch_rows, &id_refs, &member_ends)?;
-                }
-                if !batch_losses.is_empty() {
-                    w2.encoder.encode_losses(&batch_losses)?;
-                }
+                let id_refs: Vec<(Hash, &[u8])> = batch_identities
+                    .iter()
+                    .map(|id| (id.id, id.text.as_ref()))
+                    .collect();
+                w2.encoder.encode_batch(&batch_rows, &id_refs, &staged)?;
                 Ok(())
             })();
 
@@ -2471,7 +2484,7 @@ impl Writer {
                 w2.count = w2.count.saturating_add(batch_rows.len() as u64);
                 w2.mem_bytes = pending;
                 w2.written_high = next_seq;
-                for loss in batch_losses {
+                for loss in staged.into_iter().flat_map(|(_, losses)| losses) {
                     coalesce_loss(&mut w2.losses, loss);
                 }
 

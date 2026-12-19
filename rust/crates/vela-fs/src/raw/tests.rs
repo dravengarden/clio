@@ -4853,17 +4853,84 @@ fn unsynced_frames_are_written_again_after_a_failed_sync() {
             bytes[wal2::HEADER_LEN..].fill(0);
             fs::write(&path, bytes).unwrap();
         }
+        let epoch = dir.manifest().epoch;
         assert_eq!(w.force_sync_wal().is_ok(), !lost);
         assert_eq!(w.position().is_some(), !lost);
-        if lost {
-            let tight = Budget {
-                cap: w.bytes().unwrap(),
-                peak: w.bytes().unwrap(),
-                ..B
-            };
-            assert!(w.flush_on_shutdown(tight).is_err());
-            assert!(dir.0.join(ROOT).join("WAL2_ACTIVE").exists());
+        // What was lost has no number that another sample may get.
+        w.append([Ok(point(101))], [], B).unwrap();
+        w.flush_on_shutdown(B).unwrap();
+        let m = dir.manifest();
+        assert_eq!(m.epoch != epoch, lost);
+        assert_eq!(m.losses.iter().any(|l| l.cause == "power_loss_gap"), lost);
+    }
+}
+
+/// A recovery that fails does not make the next one forget what was written.
+#[test]
+fn a_shorter_file_is_a_gap_however_often_recovery_fails() {
+    let dir = Temp::new();
+    let mut w = dir.writer();
+    w.set_sync_interval(std::time::Duration::from_mins(1));
+    w.append([Ok(point(100))], [], B).unwrap();
+    w.append([Ok(point(101))], [], B).unwrap();
+    let before = dir.manifest();
+    let path = dir.0.join(ROOT).join(before.active_wal.unwrap().name());
+    writer::FAIL.set("wal_synced");
+    assert!(w.force_sync_wal().is_err());
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[wal2::HEADER_LEN..].fill(0);
+    fs::write(&path, bytes).unwrap();
+    writer::FAIL.set("");
+    assert!(w.force_sync_wal().is_err());
+    for _ in 0..3 {
+        writer::FAIL.set("catalog_rebuild");
+        assert!(w.append([Ok(point(102))], [], B).is_err());
+    }
+    writer::FAIL.set("");
+    w.append([Ok(point(103))], [], B).unwrap();
+    let after = dir.manifest();
+    assert_ne!(after.epoch, before.epoch);
+    assert!(after.losses.iter().any(|l| l.cause == "power_loss_gap"));
+}
+
+/// A torn frame only loses what its own request had lost.
+#[test]
+fn grouped_requests_keep_their_own_losses() {
+    let dir = Temp::new();
+    let mut w = dir.writer();
+    let loss = |source: &str| Loss {
+        source: source.into(),
+        cause: "test".into(),
+        from_ns: 100,
+        through_ns: 101,
+        count: 1,
+    };
+    let mut members = [
+        (vec![Ok(point(100))], [loss("a")]),
+        (vec![], [loss("b")]),
+        (vec![Ok(point(101))], [loss("c")]),
+    ]
+    .into_iter();
+    assert_eq!(w.append_group(&mut members, B).unwrap().len(), 3);
+    let name = dir.manifest().active_wal.unwrap().name();
+    let bytes = fs::read(dir.0.join(ROOT).join(name)).unwrap();
+    let mut at = wal2::HEADER_LEN;
+    let mut kinds = Vec::new();
+    while let Some(len) = bytes.get(at..at + 4) {
+        let len = u32::from_le_bytes(len.try_into().unwrap()) as usize;
+        if len == 0 {
+            break;
         }
+        kinds.push(bytes[at + 4]);
+        at += wal2::FRAME_HEADER_LEN + len;
+    }
+    kinds.retain(|kind| *kind != 1);
+    assert_eq!(kinds, [2, 3, 3, 2, 3]);
+    drop(w);
+    let losses = dir.read().losses;
+    let sources: BTreeSet<_> = losses.into_iter().map(|l| l.source).collect();
+    for source in ["a", "b", "c"] {
+        assert!(sources.contains(source), "{sources:?}");
     }
 }
 

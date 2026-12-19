@@ -4765,6 +4765,7 @@ fn a_lost_tail_does_not_hide_what_was_synced_before() {
         .open(dir.join(active_name(1)))
         .unwrap();
     file.set_len(synced).unwrap();
+    assert!(store::has_committed_stream_data(dir));
     assert_eq!(records_and_matches(dir), (1, 1, true));
     let mut store = LogFsStore::open(dir, None).unwrap();
     store.write_legacy_row(&rec(3, T0)).unwrap();
@@ -4773,6 +4774,15 @@ fn a_lost_tail_does_not_hide_what_was_synced_before() {
     // Sealing it would hide that something was lost.
     assert!(store::compress(dir, 1, 3).is_err());
     assert_eq!(records_and_matches(dir), (2, 2, true));
+    // So would retention.
+    let policy = Policy {
+        max_bytes: 1,
+        ..Policy::default()
+    };
+    let access = crate::fs_security::EvidenceAccess::Private;
+    let _ = store::retain_with_delta_with_access(dir, &policy, crate::now_epoch_ms(), access);
+    assert!(dir.join(active_name(1)).exists());
+    assert!(records_and_matches(dir).2);
 }
 
 /// Recovery keeps both copies of a generation that differ, and so does sealing.
@@ -4906,4 +4916,85 @@ fn a_batch_that_was_not_synced_is_not_accepted() {
     let _ = writer.write_batch_sync(&batch);
     fail.store(true, Ordering::Relaxed);
     assert!(writer.close().is_err());
+}
+
+/// An index of another segment says nothing about the one that is there.
+#[test]
+fn sealing_never_trusts_the_index_of_another_segment() {
+    let tmp = TempDir::new("seal-stale-index");
+    let dir = &tmp.0;
+    let (raw, _) = sealed_and_raw(dir);
+    let index = fs::read(dir.join(idx_name(1))).unwrap();
+    let other = TempDir::new("seal-stale-index-other");
+    sealed_v8(&other.0, 1, &rows_lines((0..2100).map(|i| rec(i, T0))));
+    let segment = fs::read(other.0.join(layout::col_name(1))).unwrap();
+    fs::write(dir.join(layout::col_name(1)), &segment).unwrap();
+    fs::write(dir.join(idx_name(1)), index).unwrap();
+    fs::write(dir.join(active_name(1)), raw).unwrap();
+    let _ = store::compress(dir, 1, 3);
+    assert_eq!(fs::read(dir.join(layout::col_name(1))).unwrap(), segment);
+    assert!(dir.join(active_name(1)).exists());
+}
+
+/// Copies of the same length can still differ.
+#[test]
+fn a_segment_without_an_index_is_compared_with_its_raw_copy() {
+    for differs in [false, true] {
+        let tmp = TempDir::new("indexless-differs");
+        let dir = &tmp.0;
+        let (mut raw, _) = sealed_and_raw(dir);
+        fs::remove_file(dir.join(idx_name(1))).unwrap();
+        if differs {
+            let at = raw.windows(6).position(|w| w == b"\"msg\":").unwrap() + 7;
+            raw[at] = if raw[at] == b'z' { b'y' } else { b'z' };
+        }
+        fs::write(dir.join(active_name(1)), raw).unwrap();
+        assert_eq!(layout::list(dir).unwrap().unreadable, usize::from(differs));
+    }
+}
+
+/// What was submitted before closing but comes after it is not accepted either.
+#[test]
+fn nothing_is_accepted_after_the_sync_of_closing() {
+    use std::sync::atomic::Ordering;
+
+    for _ in 0..20 {
+        let tmp = TempDir::new("close-race");
+        let opts = WriterOptions {
+            sync_interval: Duration::from_mins(1),
+            ..WriterOptions::default()
+        };
+        let writer = AsyncLogWriter::open(&tmp.0, None, &opts).unwrap();
+        let def = Arc::new(Definition::service("race"));
+        let accepted = std::thread::scope(|s| {
+            let threads: Vec<_> = (0..4)
+                .map(|_| {
+                    s.spawn(|| {
+                        let batch = [(Arc::clone(&def), sample_log_record("x", T0))];
+                        let mut accepted = 0;
+                        loop {
+                            match writer.write_batch_sync(&batch).0[0] {
+                                WriteOutcome::Accepted | WriteOutcome::Unsynced => accepted += 1,
+                                WriteOutcome::Closed => return accepted,
+                                other => panic!("{other:?}"),
+                            }
+                        }
+                    })
+                })
+                .collect();
+            std::thread::sleep(Duration::from_millis(3));
+            writer.close().unwrap();
+            let at_close = records_and_matches(&tmp.0).0;
+            let accepted: usize = threads.into_iter().map(|t| t.join().unwrap()).sum();
+            assert_eq!(at_close, accepted);
+            accepted
+        });
+        // One that passed the check before closing, and is sent only now.
+        writer.stats().closed.store(false, Ordering::Release);
+        let batch = [(Arc::clone(&def), sample_log_record("late", T0))];
+        assert_eq!(writer.write_batch_sync(&batch).0, [WriteOutcome::Closed]);
+        assert_eq!(writer.stats().queued_bytes.load(Ordering::Acquire), 0);
+        drop(writer);
+        assert_eq!(records_and_matches(&tmp.0).0, accepted);
+    }
 }

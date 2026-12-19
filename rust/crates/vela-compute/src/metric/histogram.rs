@@ -379,7 +379,11 @@ impl Histogram {
         let rest = self.count * 1e-9;
         let last = self.bins.values().rposition(|b| b.count > 0.);
         for (i, b) in self.bins.values().enumerate().filter(|(_, b)| b.count > 0.) {
-            if rank <= b.count || Some(i) == last && rank <= b.count + rest {
+            let is_last = Some(i) == last;
+            if args[0] >= 1. && !is_last {
+                continue;
+            }
+            if rank <= b.count || is_last && (args[0] >= 1. || rank <= b.count + rest) {
                 let f = (rank / b.count).min(1.);
                 return Ok(if !b.high.is_finite() {
                     b.low

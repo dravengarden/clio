@@ -1285,10 +1285,15 @@ fn compressed_matches_committed_raw(seg_path: &Path, active_path: &Path) -> bool
     let Ok(raw_f) = fs_security::open_private_file_read(active_path) else {
         return false;
     };
+    same_text(seg_path, raw_f.take(prefix_len), prefix_len)
+}
+
+/// Whether a segment has the text of `raw`, which has `prefix_len` bytes, and
+/// is intact.
+pub(crate) fn same_text(seg_path: &Path, mut raw: impl Read, prefix_len: u64) -> bool {
     let Ok(mut dec) = crate::unverified_text(seg_path, |file| Box::new(file)) else {
         return false;
     };
-    let mut raw = raw_f.take(prefix_len);
     let mut rbuf = [0u8; 8192];
     let mut dbuf = [0u8; 8192];
     let mut total = 0_u64;
@@ -1318,12 +1323,7 @@ fn compressed_matches_committed_raw(seg_path: &Path, active_path: &Path) -> bool
 
 /// Stream-validate and summarize the committed prefix of `active-<n>.jsonl` in O(1) RAM (R16#18).
 fn summarize_active_file_checked(path: &Path) -> io::Result<(u64, SegmentMeta, BlocksBuilder)> {
-    let prefix_len = match committed_active_prefix_len(path) {
-        // After a power loss, what was synced before is still there. It is not
-        // sealed, as that would hide that more was committed.
-        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => layout::readable_len(path)?,
-        len => len?,
-    };
+    let prefix_len = committed_active_prefix_len(path)?;
     let mut builder = SummaryBuilder::new(prefix_len);
     if prefix_len > 0 {
         summarize_prefix(path, prefix_len, &mut builder)?;
@@ -1498,7 +1498,8 @@ fn may_replace_segment(dir: &Path, n: u64, active: &Path, prefix_len: u64) -> bo
         io::copy(&mut raw, &mut hash)?;
         Ok(crate::seal::hex(&hash.finalize()))
     };
-    meta.meta_checksum == Some(meta.compute_meta_checksum())
+    // The index has to be that of this segment, and not of one that it replaced.
+    meta.is_trusted_for(&seg)
         && meta.raw_prefix_len == Some(prefix_len)
         && meta.raw_prefix_sha256.is_some()
         && meta.raw_prefix_sha256 == raw().ok()
@@ -2356,16 +2357,17 @@ fn active_has_committed_record(path: &Path) -> bool {
     let Ok((bounded, limit)) = layout::open_active_bounded(path) else {
         return false;
     };
-    if let Some(max_len) = limit {
-        if max_len == 0 {
+    // Verify that the committed prefix ends on a newline before scanning rows
+    // (R15#25). After a power loss, it can be shorter than the newest length.
+    if limit.is_some() {
+        let Some(last) = bounded.limit().checked_sub(1) else {
             return false;
-        }
-        // Verify declared committed prefix ends on a newline before scanning rows (R15#25).
+        };
         let Ok(mut check_f) = fs_security::open_regular_file_read(path) else {
             return false;
         };
         let mut last_b = [0_u8; 1];
-        if std::io::Seek::seek(&mut check_f, std::io::SeekFrom::Start(max_len - 1)).is_err()
+        if std::io::Seek::seek(&mut check_f, std::io::SeekFrom::Start(last)).is_err()
             || check_f.read_exact(&mut last_b).is_err()
             || last_b[0] != b'\n'
         {

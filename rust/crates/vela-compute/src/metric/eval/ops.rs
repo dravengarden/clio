@@ -239,7 +239,10 @@ pub(super) fn aggregate<'a>(
                 let cmp = a.total_cmp(&b);
                 let cmp = if op == "topk" { cmp.reverse() } else { cmp };
                 // A NaN is neither large nor small.
-                a.is_nan().cmp(&b.is_nan()).then(cmp)
+                match (a.is_nan(), b.is_nan()) {
+                    (false, false) => cmp,
+                    (a, b) => a.cmp(&b),
+                }
             });
             out.extend(group.into_iter().take(p[0] as usize));
             continue;

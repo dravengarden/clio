@@ -365,11 +365,10 @@ fn list_with(
             continue;
         }
         let path = payload(dir, n);
+        // It may have got its index, or have been removed, since.
         let covered = actives_set.contains(&n)
-            && committed_bytes(&dir.join(active_name(n))).is_some_and(|raw| {
-                // It may have got its index, or have been removed, since.
-                crate::col::file::raw_len_of(&path).is_none_or(|sealed| sealed <= raw)
-            });
+            && crate::col::file::raw_len_of(&path)
+                .is_none_or(|sealed| seals(&path, sealed, &dir.join(active_name(n))));
         if !covered {
             listing.unreadable += 1;
         }
@@ -490,6 +489,17 @@ fn file_name(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default()
+}
+
+/// Whether a segment that says to be of `sealed` bytes has the text of a whole
+/// raw file.
+fn seals(segment: &Path, sealed: u64, active: &Path) -> bool {
+    open_active_bounded(active).is_ok_and(|(raw, expected)| {
+        let len = expected.map_or_else(|| raw.get_ref().metadata().map(|m| m.len()), Ok);
+        len.is_ok_and(|len| {
+            len == sealed && raw.limit() >= len && crate::store::same_text(segment, raw, len)
+        })
+    })
 }
 
 /// Bytes of a raw file that can be read.
@@ -783,15 +793,6 @@ fn readable_prefix(limit: Option<(u64, Option<u64>)>, len: u64) -> io::Result<u6
             "active file shorter than committed .len boundary",
         )),
     }
-}
-
-/// The bytes of an active file that can be read, although more may have been committed.
-pub(crate) fn readable_len(path: &Path) -> io::Result<u64> {
-    let limit = read_committed_lens(path, true)?;
-    readable_prefix(
-        limit,
-        fs_security::open_private_file_read(path)?.metadata()?.len(),
-    )
 }
 
 #[cfg(test)]

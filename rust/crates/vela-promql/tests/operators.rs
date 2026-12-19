@@ -1093,4 +1093,39 @@ fn a_nan_is_neither_the_least_nor_the_greatest() {
             ],
         );
     }
+    // Which of two is kept does not depend on their signs.
+    let both = [double("a", 14, -f64::NAN), double("b", 14, f64::NAN)];
+    for rows in [
+        both.clone(),
+        both.map(|mut p| {
+            let V::Double(bits) = &mut p.value else {
+                unreachable!()
+            };
+            *bits ^= 1 << 63;
+            p
+        }),
+    ] {
+        for expr in ["topk(1,x)", "bottomk(1,x)"] {
+            let out = execute(expr, &rows).unwrap();
+            let kept = &out.steps[0].rows;
+            assert_eq!(kept.len(), 1);
+            assert_eq!(kept[0].labels["id"], json!("a"), "{expr}");
+        }
+    }
+}
+
+/// The counts of the buckets can be too large to add one to.
+#[test]
+fn the_highest_quantile_survives_the_rounding_of_counts() {
+    let mut p = point("h", "a", 14, 0);
+    Arc::make_mut(&mut p.series).kind = Kind::Explicit(Temporality::Cumulative);
+    p.value = V::Explicit(Box::new(ExplicitHistogram {
+        count: (1 << 53) + 1,
+        sum: None,
+        min: None,
+        max: None,
+        bounds: vec![1., 2.],
+        bucket_counts: vec![1 << 53, 1, 0],
+    }));
+    expect(&[p], &[("histogram_quantile(1,h)", 2.)]);
 }
