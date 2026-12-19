@@ -1181,9 +1181,10 @@ impl StreamManager {
 
         // Fail closed on disk-usage stat failures: pass 0 recovery headroom so startup
         // syncs/preserves any existing WAL2 without creating new blocks over uncertain budgets.
+        // Treat absent optional subdirectories (`metrics/`, `raw-metrics-v1/`) as 0 bytes.
         let raw_disk_cap = match (
-            dir_bytes(&metrics_root),
-            dir_bytes(&data_dir.join(raw::ROOT)),
+            dir_bytes_or_absent(&metrics_root),
+            dir_bytes_or_absent(&data_dir.join(raw::ROOT)),
             storage_bytes(&data_dir),
         ) {
             (Ok(legacy_metrics_bytes), Ok(raw_existing_bytes), Ok(total_storage_bytes)) => {
@@ -1474,10 +1475,11 @@ impl StreamManager {
             let now = now_epoch_ms();
             let now_ns = now.saturating_mul(1_000_000);
             // Fail closed on disk-usage stat errors: only sync the existing WAL2 instead
-            // of sealing new blocks against a fabricated budget.
+            // of sealing new blocks against a fabricated budget. Treat an absent legacy
+            // `metrics/` directory as 0 bytes on fresh raw-only stores.
             match (
                 raw.used(),
-                dir_bytes(&self.data_dir.join("metrics")),
+                dir_bytes_or_absent(&self.data_dir.join("metrics")),
                 dir_bytes(&self.data_dir),
             ) {
                 (Ok(before), Ok(legacy), Ok(total_disk)) => {
@@ -5434,6 +5436,13 @@ fn reap_crash_debris(
 
 /// Measure total on-disk bytes under `path` fail-closed: any unreadable directory, entry, or
 /// metadata read returns `Err` so accounting never clears `needs_reconcile` on a partial scan (R14#28).
+fn dir_bytes_or_absent(path: &Path) -> std::io::Result<u64> {
+    match dir_bytes(path) {
+        Ok(n) => Ok(n),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(e),
+    }
+}
 fn storage_bytes(path: &Path) -> std::io::Result<u64> {
     dir_bytes(path)
 }
@@ -7946,6 +7955,47 @@ max_bytes = "256KiB"
                 >= vela_core::protocol::HARD_MAX_RESULT_BYTES as usize + 64 * 1024
         );
         mgr.close_writers();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_writers_seals_wal2_when_legacy_metrics_dir_is_absent() {
+        let dir = std::env::temp_dir().join(format!(
+            "vela-close-seals-wal2-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut cfg = test_cfg(&dir);
+        cfg.signals.metrics.enabled = true;
+        cfg.signals.metrics.sync_interval = Some("1s".into());
+
+        let mgr = StreamManager::open(&cfg, None).unwrap();
+        let out = mgr.ingest_metrics(raw_batch());
+        assert_eq!(out.accepted, 1);
+        assert_eq!(out.rejected, 0);
+        // Simulate a raw-only data dir without legacy `metrics/` before shutdown.
+        let _ = fs::remove_dir_all(dir.join("metrics"));
+        assert!(!dir.join("metrics").exists());
+        assert_eq!(dir_bytes_or_absent(&dir.join("metrics")).unwrap(), 0);
+        mgr.close_writers();
+
+        let raw_root = dir.join(raw::ROOT);
+        let current: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(raw_root.join("CURRENT")).unwrap()).unwrap();
+        let generation = current[0].as_u64().unwrap();
+        let manifest_text =
+            fs::read_to_string(raw_root.join(format!("manifest-{generation}"))).unwrap();
+        let manifest: serde_json::Value = serde_json::from_str(&manifest_text).unwrap();
+        assert!(
+            manifest.get("active_wal").is_none() || manifest["active_wal"].is_null(),
+            "close_writers must seal active WAL2 into CLB3 even when legacy metrics/ is absent: {manifest}"
+        );
+        let frames = manifest["frames"].as_array().unwrap();
+        assert!(
+            frames.iter().any(|f| f["format"] == 3),
+            "expected sealed CLB3 block in manifest: {manifest}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
