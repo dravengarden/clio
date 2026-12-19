@@ -284,3 +284,40 @@ fn a_payload_without_an_index_is_kept_and_its_number_reserved() {
             > 0
     );
 }
+
+/// `VELA_COL_SEGMENTS=<dir> cargo test --release what_segments -- --ignored --nocapture`
+#[test]
+#[ignore = "describes given segments"]
+fn what_segments_hold() {
+    let dir = std::env::var("VELA_COL_SEGMENTS").unwrap();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "col") {
+            let footer = read_footer(&mut File::open(&path).unwrap()).unwrap();
+            let size = footer.1.len();
+            let footer = Footer::decode(footer).unwrap();
+            let mut ids: Vec<_> = footer.defined.iter().map(|d| d.1).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            println!(
+                "{path:?}: footer {size} of {}, {} blocks, {} names, {} definitions, {} of {} ids",
+                fs::metadata(&path).unwrap().len(),
+                footer.blocks.len(),
+                footer.names.len(),
+                footer.definitions.len(),
+                footer.defined.len(),
+                ids.len(),
+            );
+            println!(
+                "{:?}",
+                footer.names.iter().map(|n| &*n.text).collect::<Vec<_>>()
+            );
+            for (counted, parts) in &footer.blocks {
+                println!(
+                    "  {} lines, {} records, {} in columns",
+                    parts.lines, counted.records, parts.rows
+                );
+            }
+        }
+    }
+}

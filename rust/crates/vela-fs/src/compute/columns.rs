@@ -20,13 +20,6 @@ use vela_core::{Line, QuerySpec, Severity, classify, compact, severity_from_numb
 /// Combinations of two values up to this are numbered without hashing.
 const SMALL_TABLE: usize = 1 << 14;
 
-/// Attributes that a record shows elsewhere, or that others take the place of.
-fn is_special(name: &str) -> bool {
-    matches!(name, "legacy.code" | "legacy.id" | "span_id" | "event_name")
-        || name.starts_with("resource.")
-        || name.starts_with("scope.")
-}
-
 /// Where a field of a plan, or a member of a condition, comes from.
 #[derive(Debug, Clone, PartialEq)]
 enum Origin {
@@ -47,14 +40,24 @@ impl Origin {
     /// Of a member of the fields of a record.
     fn field(footer: &Footer, name: &str) -> Option<Self> {
         Some(match name {
-            "span_id" => Self::Span,
-            "event_name" => Self::Event,
-            // Only a whole object has this name.
+            // An object, and attributes that a record shows elsewhere.
             SPAN | "legacy.code" | "legacy.id" => return None,
-            _ if name.starts_with("resource.") || name.starts_with("scope.") => {
-                Self::Defined(name.to_owned())
+            _ => {
+                let attribute = footer.attribute(name);
+                let other = match name {
+                    "span_id" => Self::Span,
+                    "event_name" => Self::Event,
+                    _ if name.starts_with("resource.") || name.starts_with("scope.") => {
+                        Self::Defined(name.to_owned())
+                    }
+                    _ => return Some(Self::Attribute(attribute)),
+                };
+                // Which of the two a record shows is up to the record.
+                if attribute.is_some() {
+                    return None;
+                }
+                other
             }
-            _ => Self::Attribute(footer.attribute(name)),
         })
     }
 }
@@ -309,10 +312,19 @@ impl<'a> Columnar<'a> {
         if spec.filter.is_some()
             || !blocks.is_stable()
             || footer.defined.len() > vela_core::MAX_FILE_DEFS
-            || footer
-                .names
-                .iter()
-                .any(|name| !name.span && is_special(&name.text))
+            || spec.code.is_some() && footer.attribute("legacy.code").is_some()
+        {
+            return None;
+        }
+        // Attributes that are not searched as such, or not always.
+        if spec.contains.is_some()
+            && footer.names.iter().any(|name| {
+                let text = &*name.text;
+                !name.span
+                    && (matches!(text, "legacy.code" | "legacy.id" | "event_name")
+                        || text.starts_with("resource.")
+                        || text.starts_with("scope."))
+            })
         {
             return None;
         }
@@ -567,38 +579,39 @@ impl<'a> Columnar<'a> {
     /// among their fields.
     fn search(&self, block: &Block, needle: &IgnoreCase, rows: &mut Vec<u32>) -> io::Result<()> {
         let mut found = vec![false; block.rows];
-        let mut search = |cells: &Cells<'_>, message: bool, left: &mut Vec<u32>| {
-            let mut miss = Vec::new();
-            let mut hit = left.clone();
-            cells.retain(&mut hit, false, |value| {
-                let text = match value {
-                    Decoded::Other(_) if !message => return false,
-                    value => value.message(),
-                };
-                needle.is_in(text.as_bytes())
-            })?;
-            for &row in &hit {
+        // The id of a record hides an attribute of that name.
+        let ids = block.cells((Part::Span, 0));
+        let mut search = |cells: Option<Cells<'_>>, id: ColumnId| {
+            let name = self.footer.names.get(id.1 as usize);
+            let hidden = id.0 == Part::Attribute && name.is_some_and(|n| &*n.text == "span_id");
+            let mut hit = rows.clone();
+            hit.retain(|&row| {
+                let has_id = |ids: &Cells<'_>| ids.places.get(row as usize).is_some();
+                !found[row as usize] && !(hidden && ids.as_ref().is_some_and(has_id))
+            });
+            cells
+                .ok_or_else(damaged)?
+                .retain(&mut hit, false, |value| match value {
+                    Decoded::Other(_) if id.0 != Part::Body => false,
+                    value => needle.is_in(value.message().as_bytes()),
+                })?;
+            for row in hit {
                 found[row as usize] = true;
             }
-            miss.extend(left.iter().copied().filter(|&row| !found[row as usize]));
-            *left = miss;
             io::Result::Ok(())
         };
-        let mut left = rows.clone();
-        for (id, _) in &block.columns {
-            let message = id.0 == Part::Body;
-            if message || matches!(id.0, Part::Event | Part::Span | Part::Attribute) {
-                search(&block.cells(*id).ok_or_else(damaged)?, message, &mut left)?;
+        for &(id, _) in &block.columns {
+            if matches!(
+                id.0,
+                Part::Body | Part::Event | Part::Span | Part::Attribute
+            ) {
+                search(block.cells(id), id)?;
             }
         }
         if let Some(Column::Rest(rest)) = block.column((Part::Rest, 0)) {
-            for (name, _) in &rest.names {
-                if !self.footer.names[*name as usize].span {
-                    search(
-                        &block.attribute(*name).ok_or_else(damaged)?,
-                        false,
-                        &mut left,
-                    )?;
+            for &(name, _) in &rest.names {
+                if !self.footer.names[name as usize].span {
+                    search(block.attribute(name), (Part::Attribute, name))?;
                 }
             }
         }
